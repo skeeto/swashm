@@ -1,0 +1,4221 @@
+# swashm design
+
+This is the authoritative architecture for swashm, version 1 (2026-12).
+Implementation agents work from this file and `swashm.h` alone. It
+supersedes the three proposals in `doc/research/`. It cites the research
+digests by section where they hold detail too long to repeat:
+
+| Tag | File |
+|---|---|
+| BV | `doc/research/binary-validation.md` |
+| EX | `doc/research/execution.md` |
+| SI | `doc/research/simd.md` |
+| IN | `doc/research/interpreters.md` |
+| TE | `doc/research/testing.md` |
+
+Conventions:
+- "Must" marks a requirement that a gate checks.
+- Code sketches are house style (skeeto-style C++). Real code may differ
+  in detail but not in the contracts the sketches show.
+- A *slot* is one 8-byte cell of an exec's value stack.
+- *Region* means a Wasm basic block for fuel (§6.6). *Store region*
+  means the memory a store owns (§3.3).
+
+Contents:
+0. Summary and lineage
+1. Source layout and build
+2. Public API
+3. Memory management
+4. Internal data structures
+5. Decoder and validator
+6. Translator and IR
+7. Interpreter
+8. Instantiation
+9. Testing
+10. Performance
+11. Wasm 3.0, and room for GC
+12. Milestones and parallel work
+13. Decision records
+14. Implementation limits
+15. Judges' flaws: fixed or rejected
+16. Questions for the user
+17. The lead's review notes
+
+
+## 0. Summary and lineage
+
+### 0.1 Goals and non-goals
+
+Goals:
+- **Wasm 2.0 complete**, then the 3.0 features: tail calls, extended
+  constant expressions, multi-memory, memory64 and table64, relaxed SIMD
+  (deterministic), typed function references, exception handling. GC is
+  deferred, but its representation is reserved now (§11.3).
+- **Airtight.** For any input bytes and any execution, swashm never
+  accesses host memory outside what it was given, never executes UB, and
+  never recurses natively without bound. Fuzzing verifies this (§9.5).
+- **Fuel.** Deterministic, resumable metering, always on.
+- **Fast without a JIT.** Parity with wasm3 at M5 (§10).
+- **The house style.** C++20 used as "C with a few templates", arenas
+  for everything, no libc beyond `memcpy`/`memmove`/`memset`, GCC 12+ and
+  Clang 17+ only, CMake and FetchContent.
+
+Non-goals: WASI, a JIT, threads and shared memory, the text format (tests
+go through `wast2json`), legacy exception handling (`try`/`delegate`), and
+a stable binary interface (swashm is built from source with its host).
+
+### 0.2 The design in twelve points
+
+1. **One translation unit.** `src/swashm.cpp` includes everything. CMake
+   builds it as a static library. The C API, `swashm.h`, sits at the
+   repository root and includes no system header.
+2. **Load = decode + validate + translate**, one pass per function body.
+   The first error wins and reports `{status, offset, message}`. Time and
+   memory are linear in the input: vector counts are bounded by the
+   remaining bytes, and a work budget bounds validation (§5.5).
+3. **A register IR over 8-byte slots.** Slot = operand stack depth, with
+   u16 operands. `local.get` emits nothing (an alias), `local.set`
+   retargets the producer, compare and branch fuse, and `br_table` is
+   O(targets) with per-entry value moves.
+4. **Instructions are cells.** An 8-byte handler cell holds the label
+   address ("CG8"), followed by payload cells. Most instructions are 16
+   bytes.
+5. **Dispatch** is direct-threaded computed goto in a single `run()`. The
+   same code runs on every target, `-O0` and PowerPC included.
+6. **An always-on IR verifier.** Host memory safety rests on the
+   verifier, the checks inside handlers and the stack checks. It does not
+   rest on the decoder, validator or translator (§6.13).
+7. **Fuel is always on.** Costs are exact and carried on control-flow
+   edges over Wasm basic blocks. Each block is prepaid, and no dispatch
+   exists only to charge, except a split every 65,535 straight-line
+   instructions. Fuel is sliced, a stop reports `need`, interrupts are
+   per exec, and a stop is resumable when no host frame lies between.
+8. **Frames.** Each exec has a value stack and a separate frame-record
+   array. `call` is fused with function entry. Wasm-to-Wasm calls never
+   recurse natively.
+9. **Memory.** A store owns one region. Linear memories live in it with a
+   movable base, and their old blocks are never freed, so a stale
+   (base, size) pair stays in bounds. A host hook gives fixed-base
+   memories instead.
+10. **References.** A funcref is a `Func` pointer, an externref a tagged
+    word, an exnref a checked handle. Types are canonicalized per store,
+    so `call_indirect` is one pointer compare.
+11. **Instantiation** runs the start function itself. Instances are
+    `READY`, `INITIALIZING` or `FAILED`, and nothing rolls back.
+12. **Testing.** The spec suites run through `wast2json` under CTest,
+    and runner modes double as oracles. An in-project generator, `smith`,
+    feeds the differential fuzzers: plain vs optimized translation,
+    resume equivalence, fuel twin, OOM injection, chaos, and comparison
+    with wasm3 and wabt. Six host configurations gate each milestone.
+
+### 0.3 Lineage
+
+The base is **embed's embedding architecture**, which two of the three
+judges ranked first. On top of it come **safe's safety core** and
+**perf's speed features**. Where the judges disagreed, §13 records the
+choice and the reason.
+
+| From | Taken |
+|---|---|
+| embed | Store/exec/instance model. Positional imports plus a linker. Tagged checked calls beside raw calls. Start inside instantiate, with initializing and failed states. Edge-carried exact fuel, `need`, slicing, interrupts, yields with `resumed`. The fixed-base allocator hook. Backtraces. `BORROW`/`NAMES`/`CUSTOM`. Evolution rules. Runner modes (chunk, reenter, alloc, canon) and the fuel digest. smith's instrumented twin. The C-only FetchContent test. Tagged reference words reserved for GC. Delta-LEB offset maps. The shared empty memory. The 3.0/GC roadmap shape. |
+| safe | The TCB argument and invariants I1-I12. The always-on verifier. The per-instruction work budget. `harden` sites. The separate record stack. `affirm`. The two-ended scratch idea, kept as an option. Pre-sized instantiation that fails before any visible effect. The plain mode as an oracle. Handler rules for `-O0`, with frame-size gates. Fuzz targets: chaos, OOM injection, stack monotonicity. Structural limits fixed at compile time. Cross-host digest gates. ariel naming (`swashm_Module`, `#define SWASHM_VERSION`). |
+| perf | `call` fused with entry. `RETP` result retargeting. Memory reload only when `rinst != inst`. Immediate forms, compare+branch, float immediates, address fusion. The dispatch, symbol, unityhost and fma-canary CTests. Read-only catch search charged before unwinding. Precise reference maps. Lazy passive element segments. wasm3 benchmark gates. |
+
+### 0.4 The orchestrator's decisions
+
+All are adopted. These are adjusted or flagged:
+
+| Decision | Verdict |
+|---|---|
+| 2.0 features individually or as a group | **One group, `SWASHM_F_POSTMVP`, plus `SWASHM_F_SIMD`.** Individual 2.0 bits would multiply configurations the suites can't test. `SWASHM_F_MVP` exists so that a nonzero mask can mean "MVP only". Zero means everything implemented. |
+| Runner only warns on category mismatch | **Adjusted.** `LIMIT` or `OOM` on an `assert_malformed`/`assert_invalid` command is a *failure*, since a limit could mask a missing check. A MALFORMED/INVALID swap warns during development, but the M1 gate requires zero swaps. |
+| JS API limits as defaults | **Compile-time constants** in `src/limits.inc`, overridable with `-D`. A runtime setting would make validity depend on host configuration. Resource caps (pages, elements, stack, frames, reentry) stay in the runtime config. |
+| About 205 frames by default | **16,384 frame records and a 1 MiB value stack.** 205 is the deepest legitimate recursion in the suite, a floor. Real programs recurse deeper. |
+| Fuel stop location deterministic | **Deterministic per `SWASHM_FUELVERSION`.** Regions are Wasm basic blocks, not IR artifacts, so fusion and other translator changes never move a stop. |
+| Instantiation never rolls back | **Strengthened:** never rewind an arena that long-lived structures link into. Load rewinds `*perm` on failure, which only its own private allocations reference. Instantiation never rewinds; it sizes first (§3.3). |
+| Relaxed SIMD per SI §3.5 | **Adopted, flagged.** The dot product choice (b unsigned, saturating) is the only one in both the spec's allowed set and the tests. It is not the deterministic profile's. See §16. |
+| 3.0 EH tests are not a blocker | **Agreed for M6-M9, not for M10:** exceptions without `try_table` tests are untested. M10's gate needs those tests in some form: split and hand-encoded (§9.2), or converted by a tool the user allows (§16). |
+| Always-on vs load-time metering | **Always on.** Edge charging costs 0-2% (judge measurement), and one translation keeps one handler set and one test matrix. |
+| `-ffp-contract=off` mandatory | **Enforced three ways:** the CMake flag, in-source pragmas, and a load-time canary that fails load with `LIMIT` if contraction happens anyway (clang with an explicit `-ffp-contract=fast` ignores the pragma). |
+
+
+## 1. Source layout and build
+
+### 1.1 Files
+
+```
+swashm.h                public C API; the only header, at the root
+CMakeLists.txt          library target; tests and tools when top level
+src/swashm.cpp          unity root: guards, pragmas, then every file below
+src/base.cpp            guarded base block, affirm/harden, xcpy/xmov/xset,
+                        make/makeback/makebytes, string helpers, merge sort
+src/limits.inc          structural limits, each #ifndef-overridable
+src/defs.cpp            internal structs and cross-file prototypes: the
+                        frozen interface between agents
+src/wasmops.inc         X-list of Wasm opcodes; includes, in order,
+                        wasmops_core.inc, wasmops_ctl.inc, wasmops_simd.inc
+                        (3.0: wasmops_exn.inc)
+src/irops.inc           X-list of IR ops; includes, in order, irops_ctl.inc,
+                        irops_int.inc, irops_float.inc, irops_mem.inc,
+                        irops_ref.inc, irops_simd.inc, irops_fused.inc
+                        (3.0: irops_exn.inc)
+src/numeric.cpp         scalar numerics on bits: rounding, conversions,
+                        min/max, software sqrt
+src/simd.cpp            v128 lane helpers, big-endian swaps, relaxed choices
+src/reader.cpp          Reader: bounded sub-readers, LEB128, UTF-8
+src/types.cpp           ValType, DefType, rec groups, canonical registry
+src/module.cpp          sections, imports, exports, limits, constant
+                        expressions, segments, names, custom sections
+src/valid.cpp           per-function loop: decode and validate each
+                        instruction, then call translator hooks
+src/valid_simd.cpp      validation of the 0xFD prefix
+src/xlat.cpp            translator: virtual stack, regions and costs,
+                        labels and patch chains, branches, calls, emitters
+src/xlat_simd.cpp       translation of the 0xFD prefix
+src/verify.cpp          IR verifier, linker, disassembler (test builds)
+src/interp.cpp          run(): registers, macros, exits; includes h_*.inc
+src/h_ctl.inc           ENTER, EXIT, branches, br_table, calls, returns, FUEL
+src/h_int.inc           integer ALU, compares, compare+branch, imm forms
+src/h_float.inc         float arithmetic, compares, conversions
+src/h_mem.inc           loads, stores, memory.size/grow, bulk memory
+src/h_ref.inc           tables, references, globals, select, copies
+src/h_simd.inc          v128 handlers, bodies in simd.cpp
+src/h_fused.inc         superinstructions (M5)
+src/store.cpp           Store, Exec, Func/Memory/Table/Global/Tag objects,
+                        growth, host reference checks
+src/instance.cpp        linking, instantiation, segments, start
+src/api.cpp             extern "C" functions: argument checks, results
+src/end.inc             #undef internal macros, pop macros and pragmas
+src/valid_exn.cpp       3.0 (M10): try_table, throw, throw_ref, tags;
+                        included after valid_simd.cpp
+src/xlat_exn.cpp        3.0 (M10): catch tables, clauses, reference maps;
+                        included after xlat_simd.cpp
+src/exn.cpp             3.0 (M10): exception heap, throw routine, collector;
+                        included after store.cpp
+src/h_exn.inc           3.0 (M10): THROW, THROWREF; included by run()
+
+tests/CMakeLists.txt    unit, API, header, consumer, unityhost, spec suites
+tests/unit.cpp          white-box tests: #include "../src/swashm.cpp", then
+                        the fragments below
+tests/unit_*.inc        one fragment per area and owner (§9.3): alloc,
+                        reader, numeric, types, xlat, verify, fuel, store,
+                        exn
+tests/api.c             every API function, C99 -pedantic
+tests/header.c          #include "../swashm.h", compiled as C99, C11, C++20
+tests/cconsumer/        project(LANGUAGES C) consuming swashm via FetchContent
+tests/unityhost/        house base.cpp, then swashm.cpp, in one TU
+tests/spectest.cpp      spec runner on the public API (§9.2)
+tests/json.cpp          arena JSON parser for wast2json output
+tests/main_posix.cpp    runner platform layer (files, memory, threads)
+tests/main_win32.cpp    the same for Windows, CRT-free
+tests/wast2json.cmake   converter wrapper (TE §6.3)
+tests/features.inc      per-file feature needs for the spec runner
+tests/wastsplit.cmake   splits unconvertible .wast files by command (M10)
+tests/wast/*.wast       swashm's own scripts: fuel, limits, API behavior
+tests/wast/eh/          hand-encoded exception tests (M10)
+tests/wast/types/       hand-encoded rec-group tests (M9)
+
+fuzz/smith.cpp          generator of valid modules, with fuel twin;
+fuzz/smith_*.cpp          per-area fragments (core, simd, tail, mem,
+                          refs, exn)
+fuzz/fuzz_*.cpp         targets (§9.5); fuzz/main_fuzz.cpp drives AFL++
+                        and corpus replay
+fuzz/slowverify.cpp     independent IR checker for fuzz_verify
+fuzz/corpus/            minimized seeds per target
+fuzz/regress/           every finding, replayed by CTest
+fuzz/ledger.md          one line per fuzzing campaign
+bench/kernels/          the interp-bench kernels (IN §4.14), plus simd,
+                        hostcall, big, tailcall and throw (§10.1)
+bench/swashm-bench.cpp  load, instantiate, run(n), print checksum and time
+bench/run.py            harness, run with `uv run`
+tools/symcheck.cmake    undefined-symbol allowlist gate
+tools/stackusage.cmake  run() frame-size gate
+tools/dispatch.cmake    indirect-branch count gate
+tools/swashm-run.cpp    CLI: run an export with fuel and limits
+tools/remote/           scripts for the remote host matrix (§9.6)
+doc/design.md           this document
+doc/embedding.md        host guide: arenas, the hook recipes, fuel (M4)
+```
+
+Why this split:
+- Each file has one owner per milestone (§12), so parallel agents never
+  edit the same file.
+- The shared X-lists are split into per-area fragments
+  (`irops_int.inc`, `wasmops_simd.inc`, ...) that agents append to
+  independently. `irops.inc` and `wasmops.inc` only include them, in a
+  fixed order.
+- `run()` must be one function for computed goto, so its handler bodies
+  live in `h_*.inc` fragments that different agents own.
+- The style has no internal headers: `defs.cpp` holds the shared structs
+  and forward declarations of static functions defined later in the
+  unity build.
+
+### 1.2 The unity root
+
+```cpp
+// swashm: WebAssembly interpreter library, unity build root
+//
+// $ c++ -std=c++20 -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics
+//       -ffp-contract=off -fno-math-errno -c src/swashm.cpp
+//
+// This is free and unencumbered software released into the public domain.
+#include "../swashm.h"
+
+#if !defined(__GNUC__)
+#  error "swashm: GCC or Clang required"
+#endif
+#if defined(__clang__) ? __clang_major__ < 17 : __GNUC__ < 12
+#  error "swashm: GCC 12 or Clang 17 required"
+#endif
+#if __cplusplus < 202002L
+#  error "swashm: C++20 required"
+#endif
+#if defined(__FAST_MATH__) || __FINITE_MATH_ONLY__
+#  error "swashm: -ffast-math breaks Wasm floating point"
+#endif
+#if defined(__i386__) && !defined(__SSE2_MATH__)
+#  error "swashm: i686 needs -msse2 -mfpmath=sse"
+#endif
+
+// Targets known to compile sqrt to one instruction. Others use the
+// integer softsqrt: clang for ppc32 and riscv32, and GCC for ppc32
+// without fsqrt, all emit a libm call (SI §4.4; embed appendix A).
+#if defined(__SSE2_MATH__) || defined(__aarch64__) || \
+    defined(__powerpc64__) || defined(_ARCH_PPCSQ) || \
+    (defined(__arm__) && defined(__ARM_FP) && (__ARM_FP & 8))
+#  define SWASHM_HWSQRT 1
+#  if !__has_builtin(__builtin_elementwise_sqrt) && !defined(__NO_MATH_ERRNO__)
+#    error "swashm: build with -fno-math-errno"
+#  endif
+#endif
+
+#if defined(__clang__)
+#  pragma float_control(push)
+#  pragma clang fp contract(off)
+#else
+#  pragma GCC push_options
+#  pragma GCC optimize("fp-contract=off")
+#endif
+#pragma push_macro("countof")
+#undef countof
+
+#include "base.cpp"
+#include "limits.inc"
+#include "defs.cpp"
+#include "numeric.cpp"
+#include "simd.cpp"
+#include "reader.cpp"
+#include "types.cpp"
+#include "module.cpp"
+#include "xlat.cpp"
+#include "xlat_simd.cpp"
+#include "valid.cpp"
+#include "valid_simd.cpp"
+#include "verify.cpp"
+#include "interp.cpp"
+#include "store.cpp"
+#include "instance.cpp"
+#include "api.cpp"
+#include "end.inc"
+```
+
+`base.cpp` starts with the guarded base block, copied from the house
+base:
+
+```cpp
+#ifndef SWASHM_HOSTBASE
+using u8   = unsigned char;
+using b32  = decltype(0);
+using i32  = decltype(0);
+using u32  = decltype(0u);
+using i64  = decltype(0ll);
+using u64  = decltype(0ull);
+using iz   = decltype((u8 *)0 - (u8 *)0);
+using uz   = decltype(sizeof(0));
+using byte = decltype('0');
+template<typename T> void *operator new(uz, T *p) noexcept { return p; }
+struct Arena { byte *beg = {}; byte *end = {}; };
+#endif
+using i8   = signed char;           // identical redeclarations are legal
+using u16  = unsigned short;        // C++, so these need no guard
+using i16  = short;
+using f32  = float;
+using f64  = double;
+using uptr = decltype((uz)0);
+
+#ifndef affirm
+#  define SWASHM_AFFIRM 1
+#  if defined(SWASHM_TEST) || defined(SWASHM_TRAP)
+#    define affirm(c)  while (!(c)) __builtin_trap()
+#  else
+#    define affirm(c)  while (!(c)) __builtin_unreachable()
+#  endif
+#endif
+#define harden(c)    while (!(c)) __builtin_trap()
+#define countof(a)   (iz)(sizeof(a) / sizeof(*(a)))
+```
+
+- **`affirm`** states an internal invariant. It traps in `SWASHM_TEST`
+  and `SWASHM_TRAP` builds and is an optimization hint otherwise. It is
+  never placed on a path hostile input can reach.
+- **`harden`** is a fail-stop check kept in release builds. It goes only
+  where a broken internal invariant would otherwise become a wild host
+  access: handle dereferences, frame-record pops, the catch-table walk.
+  A CI grep caps it at 10 sites.
+- `uptr` is `uz` because every supported target has `size_t` as wide as
+  a pointer.
+
+### 1.3 Inclusion into another unity build
+
+Supported for hosts written in the house style:
+
+```cpp
+#include "base.cpp"                 // the host's own base block
+#define SWASHM_HOSTBASE             // swashm uses it instead of its own
+#include "swashm/src/swashm.cpp"
+```
+
+The contract:
+- With `SWASHM_HOSTBASE`, the host already defines `u8 b32 i32 u32 i64
+  u64 iz uz byte` with the house meanings, the placement-new template,
+  and an `Arena` with `byte *beg, *end`.
+- Outside that block, swashm defines no name from the house base:
+  `Str`, `Slice`, `Map`, `Buf`, `push`, `alloc`, `new`, `hash`, `clone`,
+  `concat`, `print` and the rest. It uses `swashm_Str` for strings and
+  `make`/`makeback`/`makebytes` for allocation. These return null on
+  failure, so they never clash with a host `alloc` that calls `os_oom`.
+- Public names carry the prefix: `swashm_` functions, `swashm_Type`
+  types, `SWASHM_` constants. Internal names stay short, per the house
+  rule. A host whose own names collide with them (`Code`, `Cell`,
+  `Frame`, ...) compiles `swashm.cpp` as its own translation unit.
+- `end.inc` undefines every internal macro (`OA`, `NEXT`, `CHARGE`,
+  `harden`, ...), undefines `affirm` if swashm defined it, pops
+  `countof`, and pops the FP pragmas. Code after the include sees its own
+  definitions again.
+- Public functions keep external linkage, with no API macro, as in
+  ariel. In a unity build they are prefixed and harmless.
+- The host must satisfy the `#error` guards. The pragmas protect it from
+  FP contraction, except clang with an explicit `-ffp-contract=fast`,
+  which the load-time canary turns into a loud `LIMIT` failure (§7.8).
+
+The `unityhost` CTest compiles two TUs with `-Wall -Wextra -Werror`:
+ssg's `base.cpp` (copied verbatim into `tests/unityhost/`) followed by
+`SWASHM_HOSTBASE` and `swashm.cpp`; and `swashm.cpp` alone.
+
+### 1.4 CMake
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(swashm VERSION 0.1.0 LANGUAGES CXX)
+
+if(NOT DEFINED PROJECT_IS_TOP_LEVEL)                      # CMake < 3.21
+  string(COMPARE EQUAL "${CMAKE_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}"
+         PROJECT_IS_TOP_LEVEL)
+endif()
+option(SWASHM_TESTS "Build tests and spec suites" ${PROJECT_IS_TOP_LEVEL})
+option(SWASHM_TOOLS "Build swashm-run" ${PROJECT_IS_TOP_LEVEL})
+option(SWASHM_FUZZ  "Build fuzz targets" OFF)
+option(SWASHM_BENCH "Build benchmarks" OFF)
+
+add_library(swashm STATIC src/swashm.cpp)                 # never SHARED
+add_library(swashm::swashm ALIAS swashm)
+target_include_directories(swashm PUBLIC
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>)
+target_compile_features(swashm PRIVATE cxx_std_20)
+target_compile_options(swashm PRIVATE
+  -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-stack-protector
+  -ffp-contract=off -fno-math-errno
+  $<$<CONFIG:Debug>:-Og -g3>)
+target_compile_definitions(swashm PRIVATE $<$<CONFIG:Debug>:SWASHM_TRAP>)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  target_compile_options(swashm PRIVATE -O2)              # no -O0 by accident
+endif()
+if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(i.86|x86|x86_64|AMD64)$")
+  target_compile_options(swashm PRIVATE -msse2 -mfpmath=sse)
+endif()
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-fsanitize-trap=undefined SWASHM_HAVE_UBTRAP)
+if(SWASHM_HAVE_UBTRAP)
+  target_compile_options(swashm PRIVATE
+    $<$<CONFIG:Debug>:-fsanitize=undefined -fsanitize-trap=undefined>)
+endif()
+
+if(SWASHM_TESTS)
+  enable_testing()                  # never include(CTest) in a library
+  add_subdirectory(tests)
+endif()
+if(SWASHM_TOOLS)
+  add_subdirectory(tools)
+endif()
+if(SWASHM_FUZZ)
+  add_subdirectory(fuzz)
+endif()
+if(SWASHM_BENCH)
+  add_subdirectory(bench)
+endif()
+```
+
+- **STATIC only.** A shared build would follow `BUILD_SHARED_LIBS` and
+  link a C++ runtime.
+- The i686 test matches `x86_64`/`AMD64` too, because w64devkit and
+  `-m32` builds report the host processor.
+- The Debug configuration uses `-Og`: it runs at `-O2` speed (IN §3.14).
+  Its UBSan needs no runtime.
+- Under FetchContent nothing test-related is configured (TE §6.1).
+- clang's `-mllvm -tail-dup-*` flags are *not* set: they slowed the call
+  micro-benchmark from 0.51 to 1.08-1.32 ns (judge measurement). The
+  dispatch gate (§9.4) watches for clang merging dispatch blocks instead.
+
+### 1.5 Flags
+
+| Flag | Why |
+|---|---|
+| `-fno-exceptions -fno-rtti -fno-threadsafe-statics` | no C++ runtime references |
+| `-fno-stack-protector` | distribution GCCs default it on, pulling in `__stack_chk_fail` |
+| `-ffp-contract=off` | Wasm rounds every operation (mandatory) |
+| `-fno-math-errno` | `__builtin_sqrt` stays one instruction under GCC (mandatory where hardware sqrt is used) |
+| `-msse2 -mfpmath=sse` on i686 | no x87 for Wasm floats (mandatory) |
+| no `-fno-strict-aliasing` | all punning goes through `__builtin_memcpy` and `__builtin_bit_cast` |
+| no `-fwrapv` | arithmetic is unsigned by construction; `-fwrapv` would hide signed overflow from UBSan |
+| no `-fno-asynchronous-unwind-tables` | profilers and debuggers need the unwind tables; host callbacks are instead forbidden to throw or longjmp through swashm |
+
+### 1.6 C consumers, Windows, 32-bit, big-endian
+
+- **Pure C consumers.** The library references no libstdc++ symbol: only
+  placement new, no exceptions, no RTTI, no thread-safe statics. A
+  `project(app LANGUAGES C)` that fetches swashm links with the C driver
+  (verified, embed appendix A). A consumer that enables C++ gets the C++
+  driver and an unused libc++; `--as-needed` drops it on ELF.
+- **mingw/w64devkit.** The library has no platform code. A CRT-free
+  consumer links `-lmemory` (w64devkit) or provides the three `mem*`
+  functions. Every frame stays under 4 KiB (no `___chkstk_ms`), which the
+  symbol gate checks.
+- **32-bit hosts.** The IR layout is unchanged: pointers sit in 8-byte
+  cells, zero-extended. `iz` is 32 bits, so a store region is below
+  2 GiB, and the default memory cap is 16,384 pages (1 GiB). Addresses
+  are computed in u64. 64-bit division and conversions call libgcc
+  helpers, which the symbol gate allows.
+- **Big-endian hosts.** Slots hold native integers. Linear memory and
+  v128 images stay little-endian: scalar loads and stores swap with
+  `__builtin_bswap*`, and SIMD lane helpers swap per lane. Moves,
+  loads, stores and bitwise v128 operations never swap (SI §4.9). ppc32
+  under QEMU gates every milestone.
+
+
+## 2. Public API
+
+`swashm.h` is the contract. It is complete for v1, including the 3.0
+exception functions, and it compiles as C99, C11 and C++20 with no system
+header. It falls back to `<stddef.h>` only on a non-GNU compiler. This
+section gives the rules the header assumes.
+
+### 2.1 Conventions
+
+- **Names** follow ariel: functions `swashm_lowercase`, types
+  `swashm_Capitalized`, constants and macros `SWASHM_UPPER`, with one
+  lowercase macro, `swashm_str`. The version is a string,
+  `SWASHM_VERSION`.
+- **No `const`** anywhere, as in the house style. Adding it later is
+  source compatible for C callers.
+- **Results come back as structs.** There are no out-parameters except
+  caller-supplied arrays with a count (`swashm_backtrace`,
+  `swashm_resolve`, the arrays of `swashm_call`).
+- **Zero means default** in every config field, and a null config
+  pointer means all defaults.
+- **Checked misuse.** Each API function checks its cheap preconditions:
+  - an object's magic word and owning store;
+  - argument counts and value types against the function type;
+  - the exec's state;
+  - references against the store (§4.6).
+
+  A failed check returns `SWASHM_BADCALL`, or 0 for constructors.
+- **No hidden allocation, global state or I/O.** Load allocates from the
+  arenas it is given, store objects from the store region, and memories
+  optionally through the host's hook.
+- **Values as bits.** `swashm_Val` and `swashm_Value` carry f32/f64 as
+  integers, v128 as a little-endian byte image, an externref as a tagged
+  word.
+
+### 2.2 Object model and states
+
+```
+Module (host perm arena, immutable, shareable across stores and threads)
+Store (owns a region; one thread at a time)
+ ├─ Exec: value stack, frame records, fuel, interrupt flag, one suspension
+ ├─ Instance: READY | INITIALIZING | FAILED
+ ├─ Func (Wasm or host), Table, Memory, Global, Tag, FuncType
+ └─ Linker
+```
+
+Exec states, and the calls each allows:
+
+| State | Allowed | Notes |
+|---|---|---|
+| idle | `swashm_call`, `swashm_callraw`, `swashm_instantiate` | |
+| running | the same, from a host function only | nested: a reentrant call |
+| suspended | `swashm_resume`, `swashm_abandon` | anything else is `BADCALL` |
+
+**Stops.** `OUTOFFUEL`, `INTERRUPTED` and `YIELDED` are stops. A stop is
+resumable when it happens in the exec's bottom run activation, that is,
+when no host function of this exec lies between the outermost call and
+the stop point.
+- A resumable stop suspends the exec. The host may add fuel and call
+  `swashm_resume`.
+- A stop inside a nested call cannot resume. The nested call returns the
+  status with `resumable = 0`, its frames are discarded, and the host
+  function decides: it can return a trap, or return the same status,
+  which stops the outer call *before* the host call. Resuming then calls
+  the host function again with `resumed` set.
+- `EXHAUSTED`, `TRAP`, `EXCEPTION` and `OOM` end the call and discard its
+  frames.
+- Running out of fuel never looks like stack exhaustion, and the reverse
+  is also true, because they are different checks with different
+  statuses.
+
+### 2.3 The three call interfaces
+
+| Interface | Values | Checks | Use |
+|---|---|---|---|
+| `swashm_call` | `swashm_Val` (type + 16-byte union) | counts, types, references | general hosts, the spec runner |
+| `swashm_callraw` | slots | slot count, references | hot host-to-Wasm calls |
+| host functions | slots in place on the value stack | none needed: swashm wrote them | Wasm-to-host calls, zero copy |
+
+The slot encoding is documented at `swashm_Call` in the header. Host
+functions get a pointer straight into the value stack, so a host call
+copies no arguments. This answers the judge's objection to 16-byte
+marshaling.
+
+### 2.4 Host access to the caller's memory
+
+A host function reaches its caller's memory as
+`swashm_membytes(swashm_memoryof(call->caller, 0))`. That works in every
+instance state, including during the start function. Without a hook the
+returned pointer is valid until Wasm runs again or the memory grows, so a
+host function that makes a reentrant call must fetch it again afterwards.
+
+### 2.5 Evolution rules
+
+- Additive only. New functions, new enumerators at the end, and new
+  fields at the end of config and result structs, where zero keeps the old
+  behavior.
+- There is no binary compatibility promise: swashm builds from source
+  with its host, so the header and library always match.
+- `SWASHM_VERSION` follows semver. `SWASHM_FUELVERSION` changes whenever
+  any fuel cost changes, since every recorded fuel count changes with it.
+
+### 2.6 Inventory
+
+| Area | Functions |
+|---|---|
+| load and introspection | `load`, `importcount`, `importinfo`, `exportcount`, `exportinfo`, `exportindex`, `modulesig`, `customcount`, `customat` |
+| store and exec | `newstore`, `release`, `newexec`, `setfuel`, `fuel`, `interrupt` |
+| host functions | `newfunctype`, `signature`, `reftype`, `newfunc`, `trap`, `charge` |
+| host externs | `newmemory`, `newtable`, `newglobal`, `newtag` |
+| instantiation | `instantiate`, `newlinker`, `define`, `defineinstance`, `resolve`, `instancestate`, `moduleof` |
+| access | `export`, `exportat`, `memoryof`, `externtype`, `functypeof`, `membytes`, `memgrow`, `globalget`, `globalset`, `tablesize`, `tableget`, `tableset`, `tablegrow` |
+| calls | `call`, `callraw`, `resume`, `abandon` |
+| exceptions (3.0) | `newexn`, `throw`, `exntag`, `exnargs` |
+| diagnostics | `backtrace`, `statusname` |
+
+That is 55 functions. The exception functions return `BADCALL` or 0 until
+M10.
+
+
+
+## 3. Memory management
+
+### 3.1 Allocators
+
+Two allocation directions in one arena type. Permanent objects come
+from the front, temporary work from the back. Restoring `end` releases
+the back. This avoids the classic overlap of a scratch arena copied from
+perm (`Arena tmp = *perm`).
+
+```cpp
+// Front allocation, zeroed, for objects that live as long as the arena.
+// Returns null instead of aborting; the caller reports SWASHM_OOM.
+template<typename T>
+static T *make(Arena *a, iz count = 1)
+{
+    iz size  = sizeof(T);
+    iz pad   = -(uptr)a->beg & (alignof(T) - 1);
+    iz avail = a->end - a->beg;
+    if (count<0 || pad>avail || count>(avail - pad)/size || failpoint()) {
+        return 0;                   // pad is checked first: a zero count
+    }                               // must not move beg past end
+    T *r = (T *)(a->beg + pad);
+    a->beg += pad + count*size;
+    for (iz i = 0; i < count; i++) {
+        new (r+i) T();              // becomes memset for trivial types
+    }
+    return r;
+}
+
+// Back allocation, zeroed, for temporary work. Released by restoring
+// a->end to a value saved before.
+template<typename T>
+static T *makeback(Arena *a, iz count = 1)
+{
+    iz size  = sizeof(T);
+    iz avail = a->end - a->beg;
+    if (count<0 || count>avail/size || failpoint()) {
+        return 0;
+    }
+    iz off = avail - count*size;                // offsets, never stray pointers
+    off -= (uptr)(a->beg + off) & (alignof(T) - 1);
+    if (off < 0) {
+        return 0;
+    }
+    a->end = a->beg + off;
+    T *r = (T *)a->end;
+    for (iz i = 0; i < count; i++) {
+        new (r+i) T();
+    }
+    return r;
+}
+
+// Uninitialized front allocation, for linear memory and IR.
+static byte *makebytes(Arena *a, iz len, iz align);
+```
+
+- `failpoint()` is `0` in normal builds. In `SWASHM_TEST` builds it
+  decrements a test-only counter and fails the allocation that reaches
+  zero (OOM injection, §9.5). That counter is the library's only static
+  variable, and it exists only in test builds.
+- `xcpy`, `xmov` and `xset` wrap `__builtin_memcpy`/`memmove`/`memset`
+  and skip zero lengths, since a null pointer with length zero is UB in
+  the libc functions.
+- Growable scratch stacks double into fresh back space. The old copy is
+  garbage until the scratch mark is restored, at most 2x the live size.
+
+### 3.2 Load: perm and scratch
+
+```
+*perm:  beg →  | Module | arrays | Code[] | IR f0 | map f0 | IR f1 | ...   →
+scratch (its back, or the back of *perm when the scratch arena is empty):
+                      ← operand and control stacks, local types, charge
+                        sites, patch lists, verifier bitset, sort buffers | end
+```
+
+- **The IR is built in place** at `perm->beg`, which is the IR's end.
+  Each emit checks against the current `end`, and each back allocation
+  against the current `beg`, so the two cannot overlap. Nothing is
+  copied afterwards, and no IR size is guessed. Patching (displacements,
+  costs, retargeting) writes cells behind `beg`, and dropping a trailing
+  instruction during fusion moves `beg` back.
+- **Scratch is reset after every function**: the loader saves
+  `scratch->end` before a body and restores it after. Peak scratch is the
+  largest single function's need, not the sum.
+- **Everything the module keeps is copied** into perm, so the host may
+  free the binary after load: data segments, names, constant
+  expressions, custom sections. `SWASHM_LOAD_BORROW` keeps pointers into
+  the input instead.
+- **Failure restores `*perm`** (and the shared scratch end) exactly. Only
+  the failed load's own allocations are discarded, and nothing outside
+  them points into them.
+- **Bounds**: perm plus scratch peak at no more than 40 bytes per input
+  byte plus 1 MiB (§5.5). Hosts loading untrusted modules size their
+  arenas from that.
+
+Two arguments rather than safe's single two-ended arena, because the
+house idiom is perm plus scratch, and a host that keeps a scratch arena
+can reuse it across loads. An empty scratch selects safe's behavior, so a
+C host still sizes only one block.
+
+### 3.3 The store region
+
+`swashm_newstore` places the `Store` at the front of the region and takes
+all of it. Every store object comes from the front, and nothing is freed
+until the host discards the region. Temporary work (the collector's mark
+stack in 3.0, sort buffers) borrows the back and returns it before the
+function returns.
+
+| Object | Allocated by | Size |
+|---|---|---|
+| Store | `newstore` | about 300 B |
+| Exec | `newexec` | stack bytes + frames × 24 B + reentry × 80 B + about 700 B (1.4 MiB by default) |
+| CanonType | `instantiate`, `newfunctype` | about 80 B + 8 B per value |
+| Instance | `instantiate` | about 120 B + 8 B per type, function, table, memory, global, tag, plus 2 bitsets |
+| Func | `instantiate` (own functions), `newfunc` | 56 B |
+| Memory | `instantiate`, `newmemory` | 80 B, plus pages unless hooked |
+| Table | `instantiate`, `newtable`, growth | 64 B + 8 B per element; doubles on growth |
+| Global, Tag | `instantiate`, `newglobal`, `newtag` | 48 B, 32 B |
+| Linker entry | `define` | about 64 B + names |
+| exception objects (3.0) | catch with `_ref` | 16 B + 8 B per payload slot |
+
+**Instantiation sizes before it allocates** (§8.1):
+- It computes an upper bound of every byte it will take: the sum of
+  sizes plus alignment slack per allocation, every canonical type
+  counted as new, and memory min sizes unless hooked.
+- One check against the free space decides `SWASHM_OOM`, with nothing
+  changed.
+- After the check, allocations cannot fail (`affirm`).
+- Hooked memories are requested before any region allocation. If the
+  hook refuses one, the memories already obtained are released through
+  the hook, and the result is `SWASHM_OOM`.
+
+So the store region is never rewound. This fixes embed's flaw, where
+types were registered and then the region was rewound, leaving dangling
+trie nodes.
+
+### 3.4 OOM handling, without longjmp or scattered checks
+
+- **Load**:
+  - A `Loader` carries a sticky `Err`. Every allocation goes through a
+    helper that records `SWASHM_OOM` (if no error is set yet) and returns
+    null. About 25 allocation sites check and return.
+  - **Emission never checks.** `emit()` returns space at the IR end, or,
+    once perm is exhausted, a sink buffer inside the Loader after
+    recording the error:
+
+    ```cpp
+    // Space for an n-cell instruction at the IR end, or a sink that
+    // absorbs the writes once perm is full: the load then fails at the
+    // next instruction boundary.
+    static Cell *emit(Xlat *x, i32 n)
+    {
+        affirm(n <= countof(x->sink));
+        Arena *a = x->perm;
+        if (n > (a->end - a->beg)/(iz)sizeof(Cell)) {
+            fail(x->err, SWASHM_OOM, "out of memory");
+            return x->sink;
+        }
+        Cell *c = (Cell *)a->beg;
+        a->beg += n*(iz)sizeof(Cell);
+        return c;
+    }
+    ```
+  - The per-instruction loop checks the sticky error once per Wasm
+    instruction. Label binding and fusion, the only code that reads IR
+    back, are skipped once an error is set.
+- **Instantiation**: one check after sizing, then infallible.
+- **Run time**:
+  - `memory.grow` and `table.grow` return -1 when the region or the hook
+    refuses, which the spec always allows.
+  - Exception objects (3.0) that don't fit even after collection end the
+    call with `SWASHM_OOM`, a status distinct from `SWASHM_EXHAUSTED`.
+  - Host-facing constructors return 0.
+
+Rejected: `longjmp` and `__builtin_setjmp`, which are libc or a builtin
+clang lacks on arm64, and skip partial state. Also rejected: a worst-case
+reservation up front (a 7.6 MB body would need about 245 MB of headroom).
+
+### 3.5 Linear memory
+
+**Default: in the store region, with a movable base.**
+
+- A memory starts with capacity equal to its min size. A zero-size
+  memory points its base at a valid sentinel, never null.
+- `memory.grow` by n pages, in order:
+  1. Fail with -1 if the new size exceeds `max` (the declared max, the
+     type's limit, and `mempages`).
+  2. Charge fuel (§6.6). A stop here has changed nothing.
+  3. Find room: within the capacity; in place, when the block is the
+     region's newest allocation and the region has room; in a new block
+     of `clamp(max(new, 2 × cap), max)` pages, or of exactly `new` pages
+     when that doesn't fit, copying `size` bytes. A hooked memory asks
+     the hook instead. Fail with -1 if none works. The fuel stays
+     charged.
+  4. Zero the new pages. An old block is *abandoned*: never freed or
+     reused, because arenas only grow.
+- **Why charge before allocating.** The charge then depends only on the
+  program and the configured caps, never on where memory comes from, so
+  both memory modes (and every host with the same configuration) charge
+  the same. The hook can't be asked whether a grow would fit without
+  committing it, so "charge only once it is known to fit" would make
+  the two modes differ. A failed grow is rare, and paying for the
+  attempt is fair.
+- **Invariant I7: `(mem, memsize)` is always a pair read from one Memory
+  at one moment, and is always replaced as a pair.** A missed reload
+  therefore leaves a stale pair: an abandoned block of at least `memsize`
+  bytes, still owned by swashm. The result is wrong values, never an
+  out-of-bounds host access.
+- **Missed reloads are bugs the fuzzers must find.** ASan builds poison
+  abandoned blocks (`__asan_poison_memory_region`), which turns any stale
+  access into a report. Without ASan, the differential fuzzers see wrong
+  results.
+- **Reload points**:
+  - after `memory.grow` of memory 0, in the handler;
+  - on instance switch, when a call or return changes instances;
+  - after every host call;
+  - at `run()` entry, which covers resume;
+  - after a catch (3.0).
+- **Garbage**: geometric growth bounds a memory's abandoned blocks below
+  its final capacity, so a memory uses at most 3x its final size of
+  region. `memory_grow.wast` (804 pages) needs about 160 MB.
+
+**Optional: fixed base through `swashm_Alloc`.**
+- `instantiate` and `newmemory` call
+  `alloc(ctx, 0, 0, min, max)` with
+  `max = min(declared max, mempages) × 64 KiB`.
+- Growth calls `alloc(ctx, base, old, new, max)`. The hook commits in
+  place and returns `base`, or returns 0 for -1. Any other pointer breaks
+  the contract: the host may already have freed the block, so swashm
+  fail-stops (`harden`).
+- Committed bytes must read as zero, which is what `mmap` and
+  `VirtualAlloc` give.
+- `swashm_release` calls `alloc(ctx, base, size, 0, max)` for each hooked
+  memory.
+- The base never moves, so `swashm_membytes` pointers stay valid for the
+  store's lifetime.
+- Recipes, in `doc/embedding.md` (M4): POSIX `mmap(PROT_NONE)` +
+  `mprotect`, Windows `VirtualAlloc(MEM_RESERVE)` + `MEM_COMMIT`, and a
+  smaller max on 32-bit hosts. The `spec2-alloc` runner mode exercises
+  this path over the whole suite.
+
+Fuel charges are identical in both modes.
+
+Rejected alternatives:
+- **safe's immutable reservation.** Every memory without a max reserves
+  `mempages` (4 GiB) up front. wasm-ld emits `initial=2` with no max, the
+  worst suite file would need 180 GiB, Windows commits what it reserves,
+  and 32-bit hosts can't express it at all. The hook gives the same
+  guarantee to hosts that want it.
+- **perf's memories holding the caller's `Arena *`.** They would point
+  into an arena the host may reset.
+- **realloc with a free.** A missed reload would be a use after free.
+
+### 3.6 Tables, globals and exec stacks
+
+- **Tables** grow by allocating `max(new, 2 × cap)` capped at `max`
+  (exactly `new` when that doesn't fit), copying, and abandoning the old
+  storage, in the order memories use: limit check, charge, then
+  allocate. No code caches an element pointer: handlers read
+  `t->elems` and `t->size` on each access, and the API works by index.
+  Growth beyond `tableelems` returns -1. A `(table 0 0xffff_ffff
+  funcref)` allocates nothing until it grows.
+- **Globals** are fixed cells shared by pointer between instances.
+- **Exec stacks** are allocated once by `swashm_newexec` and never grow.
+  Overflow is `SWASHM_EXHAUSTED`.
+
+### 3.7 Lifetimes
+
+| What | Where | Valid until | The host keeps alive |
+|---|---|---|---|
+| module, IR, module strings | host's perm | the host discards perm | perm, longer than every store using the module; the input too, with `BORROW` |
+| store objects | store region | the host discards the region | the region (call `swashm_release` first if hooked) |
+| `swashm_membytes` data | region or hook | Wasm next runs or the memory grows; hooked: store lifetime | |
+| `swashm_Result.message` | static, or the exec | static; host trap text until the exec runs again | |
+| exnref words (3.0) | store | Wasm next runs in the store, unless Wasm can reach them | |
+| backtrace frames | exec | the exec runs again | |
+| arrays of a suspended call | host | the call completes or is abandoned | yes |
+
+
+## 4. Internal data structures
+
+These are the structs of `src/defs.cpp`. The field lists are the frozen
+interface between agents: additions are small reviewed changes. Public
+object types are defined under their public names, as ariel does with
+`ariel_Term`, and internal-only types get short names.
+
+### 4.1 Value types
+
+```cpp
+// A value type as the module states it. The low byte is the binary
+// code, so numeric types are small constants.
+//   bits 0-7    code: 0x7f i32 ... 0x7b v128; abstract heap types
+//               0x69-0x74; VT_CONCRETE; VT_BOT, the validator's unknown
+//   bit 8       VT_NULLABLE, for references
+//   bits 12-31  module type index when VT_CONCRETE (20 bits hold the
+//               1,000,000-type limit)
+typedef u32 ValType;
+
+enum : u32 {
+    VT_BOT       = 0x00,
+    VT_CONCRETE  = 0x01,
+    VT_I32       = 0x7f,  VT_I64 = 0x7e,  VT_F32 = 0x7d,  VT_F64 = 0x7c,
+    VT_V128      = 0x7b,
+    HT_FUNC      = 0x70,  HT_EXTERN   = 0x6f,  HT_EXN      = 0x69,
+    HT_NOFUNC    = 0x73,  HT_NOEXTERN = 0x72,  HT_NOEXN    = 0x74,
+    HT_ANY       = 0x6e,  HT_EQ       = 0x6d,  HT_I31      = 0x6c,
+    HT_STRUCT    = 0x6b,  HT_ARRAY    = 0x6a,  HT_NONE     = 0x71,
+    VT_NULLABLE  = 1u<<8,
+    VT_FUNCREF   = HT_FUNC   | VT_NULLABLE,
+    VT_EXTERNREF = HT_EXTERN | VT_NULLABLE,
+    VT_EXNREF    = HT_EXN    | VT_NULLABLE,
+};
+```
+
+- **Width.** v128 takes two slots, everything else one.
+- **Subtyping** (`vtsub(m, a, b)`):
+  - numeric and vector types match only themselves;
+  - `VT_BOT` is a subtype of everything;
+  - `(ref null? h1) <: (ref null? h2)` when the nullability allows it
+    and `h1 <: h2`;
+  - the abstract hierarchy: none <: i31, struct, array <: eq <: any;
+    nofunc <: concrete function types <: func; noextern <: extern;
+    noexn <: exn;
+  - concrete types: equal module-canonical ids (§4.2), or (3.0) a chain
+    of declared supertypes.
+- **The public `swashm_Type`** converts at the boundary. Same low byte;
+  the public flag is `SWASHM_NONNULL` where the internal one is
+  `VT_NULLABLE`, so the public `SWASHM_FUNCREF` (0x70) means funcref as
+  in the binary shorthand; concrete indexes move to the upper 32 bits.
+
+### 4.2 Defined types and rec groups
+
+```cpp
+enum : u8 { DT_FUNC, DT_STRUCT, DT_ARRAY };   // STRUCT and ARRAY: GC, reserved
+
+struct DefType {                // a type section entry
+    u8       kind;
+    u8       final;             // every 2.0 type is final
+    i32      group;             // index of its rec group's first type
+    i32      ngroup;            // types in that group
+    i32      super;             // declared supertype index, -1 if none (3.0)
+    i32      canon;             // module-canonical id: equal iff equivalent
+    i32      nparams;
+    i32      nresults;
+    ValType *vals;              // params, then results
+};
+```
+
+The type section is canonicalized within the module at load:
+- Each rec group is hashed in a form whose internal references are
+  group-relative. Equal groups, compared structurally on a hash match,
+  share an id. Probes and comparisons charge the work budget.
+- Validation then compares types by `canon`, an integer compare,
+  including 3.0's iso-recursive equivalence.
+- In 2.0 every type is a singleton group, and `canon` merely dedupes
+  identical function types.
+
+### 4.3 Canonical types in a store
+
+```cpp
+struct CanonType {              // one canonical defined type, per store
+    u32           magic;
+    u32           id;           // store-relative: the public concrete index
+    u8            kind;         // DT_FUNC
+    u8            final;
+    u16           depth;        // length of its supertype chain
+    CanonType   **supers;       // supers[d] is the ancestor at depth d:
+                                //   the display for O(1) subtype checks
+    CanonType    *group;        // first type of its rec group
+    i32           ingroup;      // position within the group
+    i32           nparams, nresults;
+    i32           pslots, rslots;   // slot counts, v128 counted twice
+    u64          *vals;         // canonical value types, params then results
+    u64           hash;         // of the whole rec group
+    CanonType    *child[4];     // registry hash trie
+    swashm_Store *store;
+};
+```
+
+- **Canonical value types** are u64: the ValType's low bits, and for a
+  concrete reference either the referenced type's canonical id (outside
+  the group) or a group-relative index with a `CV_REC` flag (inside).
+- **The registry** is a 4-ary hash trie of rec groups keyed by a 64-bit
+  hash of that form. Equal hashes compare structurally.
+  - Lookups and inserts charge probes to an instantiation work budget:
+    16 × type-section bytes + 2^16.
+  - Running out of budget fails instantiation with `SWASHM_LIMIT`
+    "module too complex". Only a module built to collide hashes gets
+    there.
+  - There is no hash seed. Determinism matters more, and the budget
+    bounds the damage.
+- **Instances** map module type indexes to canonical pointers
+  (`inst->types`). `swashm_FuncType *` is a `CanonType *` cast at the
+  API.
+- **`call_indirect`** checks `f->type == inst->types[x]`. With declared
+  subtyping (3.0, non-final types) it adds
+  `f->type->depth > want->depth && f->type->supers[want->depth] == want`.
+- **Canonical types never live in a module.** perf kept them in the
+  first instantiator's perm, which risked type confusion after a reset.
+
+### 4.4 Module and code
+
+```cpp
+struct Limits    { u64 min, max; u32 flags; };      // SWASHM_HASMAX, ADDR64
+struct ConstExpr { u8 *beg; i32 len; i32 depth; };  // validated; peak slots
+struct Import    { swashm_Str module, name; u8 kind; u32 index; };
+struct TableDef  { ValType type; Limits lim; ConstExpr init; };
+struct GlobalDef { ValType type; b32 mut; ConstExpr init; };
+struct Export    { swashm_Str name; u8 kind; u32 index; };
+
+enum : u8 { ITEM_NULL, ITEM_FUNC, ITEM_GLOBAL };
+struct ElemItem  { u8 op; u32 index; };             // every 2.0/3.0 item form
+enum : u8 { SEG_ACTIVE, SEG_PASSIVE, SEG_DECLARATIVE };
+struct ElemSeg   { u8 mode; ValType type; u32 table; ConstExpr offset;
+                   i32 count; ElemItem *items; };
+struct DataSeg   { u8 mode; u32 memory; ConstExpr offset; swashm_Str bytes; };
+
+struct Code {                   // one translated function, shared by instances
+    Cell    *ir;                // linked IR
+    i32      len;               // cells
+    u32      cost;              // entry chain cost + zeroing, paid by each call
+    u16      pslots, rslots;    // parameter and result slots
+    u16      frameslots;        // the whole frame (§6.3)
+    u16      zfrom, zcount;     // declared locals to zero at entry
+    u32      typeidx, funcidx;
+    u8      *offmap;            // delta-LEB (cell, byte offset) pairs at
+    i32      noffmap;           //   trapping instructions and call sites
+    Catch   *catches;   i32 ncatches;   // 3.0 (§11.7): try_table ranges
+    Clause  *clauses;   i32 nclauses;
+    RefMap  *refmaps;   i32 nrefmaps;   // 3.0 (§11.7): sorted by cell
+    RefNode *refnodes;  i32 nrefnodes;  //   traced-temp stacks maps point into
+    u16     *reflocals; i32 nreflocals; //   traced locals, always scanned
+};
+
+struct swashm_Module {
+    u32         magic;
+    u32         features;       // normalized SWASHM_F_* mask
+    u32         flags;          // SWASHM_LOAD_*
+    i32         ntypes;     DefType   *types;
+    i32         nimports;   Import    *imports;
+    i32         nfuncs,     nfuncimports;     u32       *functypes;
+    Code       *codes;                        // [nfuncs - nfuncimports]
+    i32         ntables,    ntableimports;    TableDef  *tables;
+    i32         nmems,      nmemimports;      Limits    *mems;
+    i32         nglobals,   nglobalimports;   GlobalDef *globals;
+    i32         ntags,      ntagimports;      u32       *tagtypes;
+    i32         nexports;   Export    *exports;    // module order
+    i32        *byname;                            // export indexes by name
+    i32         nelems;     ElemSeg   *elems;
+    i32         ndatas;     DataSeg   *datas;
+    i32         start;                             // -1 if none
+    i32         constdepth;                        // peak slots, any ConstExpr
+    swashm_Str *funcnames;                         // SWASHM_LOAD_NAMES
+    i32         ncustoms;   swashm_Custom *customs;
+};
+```
+
+- **Exports** are sorted by name at load (`byname`): a merge sort in
+  scratch, one work unit per comparison. Duplicates end up adjacent
+  ("duplicate export name"). Lookup is a binary search. No hashing means
+  no collision attacks.
+- **Element items** are pre-decoded at load to `{op, index}`. That covers
+  every non-GC item form, including 3.0's global references. So the lazy
+  evaluation of passive segments at `table.init` is cheap and needs no
+  constant-expression interpreter.
+- **Offsets and global initializers** stay as validated bytes and are
+  evaluated at instantiation. That path isn't hot, and one evaluator
+  serves both 2.0 and extended constants.
+
+### 4.5 Store, exec and frame records
+
+```cpp
+struct Frame {                  // one per active Wasm call: 24 B, 12 on 32-bit
+    Cell            *ret;       // where the caller continues
+    u64             *fp;        // the caller's frame
+    swashm_Instance *inst;      // the caller's instance
+};
+
+enum : i32 { EXEC_IDLE, EXEC_RUNNING, EXEC_SUSPENDED };
+
+struct Regs {                   // an activation's saved state
+    Cell            *ip;
+    u64             *fp;
+    Frame           *rec;
+    swashm_Instance *inst;
+    u64             *top;       // first free slot, where a nested call starts
+    swashm_Func     *target;    // ENTER's callee
+    swashm_Val      *results;   // the call's result arrays, for resume
+    u64             *rawslots;
+    i32              nresults;
+};
+
+struct Activation {             // one nested run() activation
+    Regs             outer;     // the outer activation at its host call
+    swashm_Func     *host;      // the host function in between
+};
+
+struct swashm_Exec {
+    u32              magic;
+    i32              state;
+    swashm_Store    *store;
+    u64             *stack, *stackend;  // value stack
+    Frame           *recs, *recend;     // frame records, separate from slots
+    Activation      *acts;      // conf.reentry entries: acts[0..depth)
+    i32              depth;     // run() activations on this exec
+    i64              fuel;      // the reserve; outside run() all the fuel
+    i64              slice;
+    i64              need;      // the last stop's
+    i32              interrupt; // set by swashm_interrupt, atomically
+    Regs             r;         // valid when suspended, stopped, or in a host call
+    Cell             stub[3];   // ENTER (2 cells), EXIT: under every activation
+    swashm_Instance *starting;  // instance whose start function runs here
+    i32              trap;
+    i32              msglen;
+    u8               msg[256];  // a host trap's text
+    Regs             stop;      // backtrace snapshot of the last trap or stop
+    i32              stopdepth;
+    u64              exn;       // 3.0: exception in flight or uncaught
+    i64              debt;      // 3.0: collector work not yet charged
+    swashm_Exec     *next;      // the store's list
+};
+
+struct swashm_Store {
+    u32            magic;
+    Arena          region;      // objects from the front, temporary work from the back
+    uptr           lo, span;    // region bounds at creation, to check references
+    swashm_Config  conf;        // with defaults filled in
+    CanonType     *registry;    // canonical rec groups (trie root)
+    CanonType    **byid;        // public type index → CanonType
+    i32            ntypes, captypes;
+    i32            depth;       // run() activations on the native stack
+    swashm_Memory  empty;       // memory 0 of instances without one
+    swashm_Memory *hooked;      // memories from the hook, for release
+    swashm_Exec   *execs;
+    ExnHeap        exns;        // 3.0 (§11.7)
+};
+```
+
+The frame records live apart from the slots. So no slot index, however
+wrong, can overwrite a return address, a frame pointer or an instance
+pointer. This fixes perf's records-in-frames flaw, where a slot bug could
+hijack control.
+
+### 4.6 Instances and runtime objects
+
+```cpp
+enum : u32 { M_FUNC = 0x4e554673, M_MEM = 0x4d454d73, ... };  // per type
+
+struct swashm_Instance {
+    u32              magic;
+    i32              state;     // SWASHM_READY, INITIALIZING, FAILED
+    swashm_Module   *module;
+    swashm_Store    *store;
+    CanonType      **types;     // per module type index
+    swashm_Func    **funcs;     // every function index, imports included
+    swashm_Table   **tables;
+    swashm_Memory  **mems;
+    swashm_Memory   *mem0;      // mems[0], or &store->empty
+    swashm_Global  **globals;
+    swashm_Tag     **tags;
+    u8              *elemdropped;   // one bit per segment
+    u8              *datadropped;
+};
+
+struct swashm_Func {            // 8-aligned, so funcref words end in 00
+    u32              magic;
+    b32              host;
+    CanonType       *type;
+    swashm_Store    *store;
+    swashm_Instance *inst;      // Wasm: the owning instance
+    Code            *code;      // Wasm: shared code
+    swashm_HostFunc  fn;        // host
+    void            *user;      // host
+};
+
+struct swashm_Memory {
+    u32              magic;
+    u32              flags;     // SWASHM_ADDR64, SWASHM_HASMAX, MEM_HOOKED
+    u8              *base;      // never null: a size-0 memory has a sentinel
+    u64              size;      // bytes, a multiple of 64 KiB; never shrinks
+    u64              cap;       // bytes allocated or committed
+    u64              max;       // bytes: min(declared max, type limit, mempages)
+    Limits           lim;       // declared limits, for import matching
+    swashm_Store    *store;
+    swashm_Memory   *next;      // hooked list
+};
+
+struct swashm_Table {
+    u32              magic;
+    u32              flags;     // SWASHM_ADDR64, SWASHM_HASMAX
+    u64             *elems;     // reference words; moves on growth
+    u64              size, cap, max;
+    u64              type;      // canonical element type
+    Limits           lim;
+    swashm_Store    *store;
+};
+
+struct swashm_Global {
+    u64              val[2];    // v128 uses both
+    u64              type;      // canonical value type
+    b32              mut;
+    u32              magic;
+    swashm_Store    *store;
+};
+
+struct swashm_Tag {             // the object is the identity; imports share it
+    u32              magic;
+    CanonType       *type;
+    swashm_Store    *store;
+};
+```
+
+Every Wasm function of an instance gets a `swashm_Func`, allocated as one
+array. The IR names other functions only through `Code *` (direct calls
+within the module) or through `inst->funcs` (imports, tables), so code is
+instance-independent and shared.
+
+### 4.7 References
+
+| Reference | Word (u64) |
+|---|---|
+| null, any type | 0 |
+| funcref | `swashm_Func` pointer, zero-extended; low bits 00 |
+| externref | `(payload << 2) \| 2`, payload below 2^62 |
+| exnref (3.0) | handle `generation << 32 \| index << 2 \| 3` (§11.7) |
+| GC, reserved | object pointer (low bits 00), i31 as `(v << 1) \| 1` |
+
+exnref and the any hierarchy never mix (no conversion exists between
+them), so their encodings may overlap.
+
+**Handlers are memory-safe for any slot contents.** Wasm cannot forge a
+reference, because no instruction turns an integer into one. A translator
+bug could still put an integer in a slot that a handler reads as a
+reference, and chaos fuzzing (§9.5) writes arbitrary slot values on
+purpose. So the handlers never follow an unchecked word that came from a
+slot:
+- **Funcref words** are checked where they enter a table from a slot
+  (`table.set`, `table.fill`, `table.grow`), where they are called from a
+  slot (`call_ref`, 3.0), and at the API boundary (call arguments, host
+  results, `tableset`, `globalset`). The check: the word lies inside the
+  store region (`word - lo < span`), is 8-aligned, and points at an
+  object with `M_FUNC` magic and this store. Failure is
+  `SWASHM_TRAP_INTERNAL` inside Wasm and `SWASHM_BADCALL` at the API.
+- Tables therefore hold only checked words. `call_indirect`, the hot
+  path, does no extra work.
+- **exnref handles** are checked on every use (§11.7). Externref words are
+  never followed.
+
+This keeps perf's pointer speed and safe's property that a forged
+reference cannot reach wild memory. A residual risk remains in default
+memory mode: linear memory sits inside the region, so a fake object built
+in it would need both a translator bug and knowledge of addresses.
+
+
+## 5. Decoder and validator
+
+### 5.1 Passes and error reporting
+
+`swashm_load` runs these steps, and stops at the first error:
+1. **Header and sections**, in order: decode each section into module
+   structures, validating module-level rules as it goes.
+2. **The code section, one function at a time.** `valid.cpp` decodes and
+   validates each instruction, then calls the translator's hook for it
+   (§6). After each body, the function's IR is verified (§6.13) and its
+   offset map is copied out of scratch.
+3. **After all sections**: the function and code counts must agree, the
+   data count must match, and exports are sorted with duplicates
+   checked.
+4. **Linking** resolves IR op numbers to label addresses and code indexes
+   to `Code *`. It cannot fail, because the verifier ran first.
+5. **The FP canary** (§7.8) runs once, the first time it is needed.
+
+The error is `{status, func, offset, message}`:
+- `offset` is the byte offset of the offending construct's first byte.
+- `message` is static and worded like the reference interpreter's
+  (BV §1.11, §2.8), so the runner can prefix-match.
+- The status follows the reference's category: MALFORMED for decoding,
+  INVALID for typing, LIMIT for implementation limits and unsupported
+  features, OOM.
+
+**First error wins**, with no decode-only continuation. The reference
+decodes the whole binary before validating, so a module with an invalid
+body followed by a malformed byte could swap categories. The suites are
+mostly minimal one-error modules. M1 measures the swaps, and its gate
+requires zero:
+- each swap is fixed by check order if possible;
+- if some can't be, M1 adds a decode-only skim of the remaining bodies,
+  driven by the same opcode table as the decoder.
+
+That skim is a contingency, not planned work: the judges objected to its
+cost and to the risk that it disagrees with the decoder.
+
+### 5.2 The reader and LEB128
+
+```cpp
+struct Reader {                 // a bounded view of the input
+    u8  *beg, *end;
+    u8  *base;                  // start of the module, for offsets
+    Err *err;                   // sticky: only the first error is kept
+};
+
+// Read a u32 LEB128. The reference reports "integer too large" before
+// "integer representation too long" on the fifth byte (BV §1.2), so the
+// unused bits are checked before the continuation bit.
+static u32 readu32(Reader *r)
+{
+    u32 v = 0;
+    for (i32 shift = 0;; shift += 7) {
+        if (r->beg == r->end) {
+            return eof(r);      // message depends on context (BV §1.1)
+        }
+        u32 b = *r->beg++;
+        if (shift == 28) {
+            if (b & 0x70) return fail(r, SWASHM_MALFORMED, "integer too large");
+            if (b & 0x80) return fail(r, SWASHM_MALFORMED,
+                                      "integer representation too long");
+            return v | b<<28;
+        }
+        v |= (b & 0x7f) << shift;
+        if (!(b & 0x80)) return v;
+    }
+}
+```
+
+- The signed forms check that the unused bits of the last byte are a
+  sign extension. s33, used for block types, has 5 meaningful bits in
+  its fifth byte.
+- `fail` records the error once, sets `beg = end` so every loop
+  terminates, and returns 0. Code after a failed read needs no check of
+  its own until the next instruction boundary.
+- Names must be strict UTF-8: "malformed UTF-8 encoding".
+- A vector count may not exceed the bytes remaining in its section,
+  since every element takes at least one byte. Allocation is then linear
+  in the input before any element is read.
+
+### 5.3 Module-level decoding
+
+- **Section order** is checked, including 3.0's (tag section 13 between
+  memory and global, data count before code), with BV's messages.
+- **Limits**: flags 0x00/0x01 in 2.0. With `MEMORY64`, 0x04/0x05 take
+  u64 bounds. Flag values beyond the enabled set get the 2.0 verdict.
+- **Memory** min ≤ max, and at most 65,536 pages for i32 ("memory size
+  must be at most 65536 pages (4GiB)"). An i64 memory is bounded by
+  2^48 pages for validity; the runtime caps apply at instantiation.
+- **Constant expressions** are validated at load:
+  - 2.0 allows `*.const`, `ref.null`, `ref.func` and `global.get` of an
+    imported global (C′, BV §2.5).
+  - `EXTCONST` adds `i32`/`i64` `add`, `sub` and `mul`, and `global.get`
+    of any earlier immutable global.
+- **`ref.func` declarations**: a `ref.func` in a body must name a
+  function in C.refs (exports, element segments, constant expressions
+  outside bodies), else "undeclared function reference".
+- **The start function** must have type [] → [].
+- **"too many locals"**: local counts are summed in 64 bits. A total of
+  2^32 or more is MALFORMED (the reference's decoding check), and a total
+  above 50,000 including parameters is LIMIT. That fixes embed's
+  reporting of the latter as MALFORMED.
+
+### 5.4 Function bodies
+
+```cpp
+struct Operand {                // one operand stack entry
+    ValType type;
+    u8      kind;               // E_TEMP, E_LOCAL (alias), E_CONST (pending)
+    u16     slot;               // home slot: the widths below it, summed
+    u16     local;              // E_LOCAL: the local's slot
+    u64     imm;                // E_CONST: the bits
+};
+
+struct Ctl {                    // a control frame
+    u8       op;                // FUNC, BLOCK, LOOP, IF, ELSE, TRY_TABLE
+    b32      unreachable;       // operand stack is polymorphic
+    b32      dead;              // translator: entered unreachable, emits nothing
+    i32      height;            // operand entries at entry
+    u16      base;              // home slot of the first param or result
+    i32      nparams, nresults;
+    ValType *params, *results;
+    Label    label;             // §6.5
+    Site     ifbranch;          // IF: the false edge, bound at else or end
+    i32      inits;             // 3.0: local-initialization undo mark
+    i32      reftop;            // 3.0: traced-temp stack at entry (§11.7)
+    i32      tryidx;            // 3.0 TRY_TABLE: its Catch entry
+    u32      stamp;             // br_table: last instruction that checked it
+};
+```
+
+The algorithm is the spec appendix's, with BV §2.3's corrections:
+- **Polymorphic stack.** Popping at a frame's height in unreachable code
+  yields `VT_BOT`, which matches anything.
+- **`br_table`.** Every target's arity must equal the default's, even in
+  unreachable code. Each target's label types are checked against the
+  popped operands by subtyping, which accepts `unreached-valid.wast`'s
+  `meet-bottom` (two targets of different types after `unreachable`).
+  A label already checked in this instruction is skipped: each `Ctl`
+  keeps a stamp, the number of the last instruction that checked it
+  (perf's 3.0 rule, used from M1).
+- **`br_if`** pops the label types and pushes them back (3.0: the label's
+  types, not the operands').
+- **`select`** without a type accepts only numeric or vector operands of
+  equal type. The typed form (0x1c) takes exactly one type.
+- **`if` without `else`** requires params = results ("type mismatch").
+- **Labels**: index `l` is valid when `l < ctl depth`, else "unknown
+  label".
+- **3.0 local initialization**: a bitset plus an undo log, restored at
+  each `end`.
+- **Unreachable code** is validated fully. Its frames are `dead`, and the
+  translator emits nothing for them (§6.5).
+
+Most opcodes are table-driven. A row in `wasmops.inc` gives the opcode,
+immediates, signature (`"ii:i"`), feature bit and IR op, and the generic
+path pops, pushes and calls `xsimple(x, irop, ...)`. Control, calls,
+locals, memory, references and prefixes have code of their own.
+
+### 5.5 Bounding work and memory
+
+| Quantity | Bound | Why |
+|---|---|---|
+| vector counts | ≤ bytes remaining | each element takes ≥ 1 byte |
+| operand stack | ≤ 65,535 slots | slot = depth, and slots are u16 |
+| control stack | ≤ body bytes | each frame consumes ≥ 1 byte |
+| locals | ≤ 50,000 with params (LIMIT) | JS API limit |
+| IR per function | ≤ 32 B per body byte + 64 | §6.12; asserted after each function in test builds |
+| scratch | the largest function's need | reset per function |
+| validation work | ≤ 16 × module bytes + 2^20 units | the work budget |
+| perm + scratch | ≤ 40 B per module byte + 1 MiB | the rows above, summed |
+
+**The work budget** closes a ~1000x amplification: a 1,000-parameter
+call, or a `br_table` whose labels each carry many values, costs O(arity)
+per byte. Each instruction charges one unit plus:
+- one per operand it pops or pushes beyond two;
+- one per `br_table` target, plus arity × distinct labels;
+- one per entry scanned for aliases (§6.4);
+- one per comparison in export sorting and type canonicalization.
+
+The check runs after *every* instruction. That fixes safe's check only at
+`end`, which let one function overrun. Exceeding the budget is `LIMIT`
+"module too complex". M1 runs a census: no suite or benchmark module may
+use more than 25% of its budget.
+
+### 5.6 Feature gating
+
+- Each feature-dependent decode point tests `m->features`.
+- A disabled feature gets the verdict of the specification without it.
+  Usually that is MALFORMED ("illegal opcode", "malformed memop flags",
+  "zero byte expected"), and sometimes INVALID ("multiple memories").
+  That is how a 2.0 mask reproduces the 29 verdicts that changed in 3.0
+  (TE §5.6).
+- **Dependencies are normalized at load**:
+  - `RELAXEDSIMD` brings `SIMD`;
+  - `FUNCREFS` and `EXCEPTIONS` bring `POSTMVP`;
+  - `return_call_ref` needs both `TAILCALL` and `FUNCREFS`.
+- **GC constructs** get `SWASHM_LIMIT` "unsupported feature: gc" when the
+  mask includes 3.0 typing (`FUNCREFS`): struct and array types, and the
+  0xFB prefix. Under a 2.0 mask they are MALFORMED, as 2.0 says.
+- With `FUNCREFS`, rec groups and declared subtypes of *function* types
+  are supported (M9), because the canonicalization machinery is the
+  same.
+
+
+## 6. Translator and IR
+
+### 6.1 Cells
+
+```cpp
+union Cell {                    // 8 bytes on every host
+    void *h;                    // linked: the handler's label address
+    u64   op;                   // unlinked: the IR op number
+    struct { u16 d, a, b, c; } r;           // slots; d is the destination
+    struct { u16 d, a; i32 i; } ri;         // two slots and an imm32
+    struct { i32 disp; u16 x, cost; } br;   // a branch: target = this cell + disp
+    struct { u32 lo, hi; } w;               // indexes, counts, wide costs
+    u64   k;                    // a 64-bit immediate, f32/f64 bits included
+    void *p;                    // a pointer after linking, e.g. Code *
+};
+static_assert(sizeof(Cell) == 8);
+```
+
+- **Cell 0 is the handler**: an op number until linking, then the label
+  address. That is direct threading with an 8-byte handler, "CG8".
+- **Every producer has its destination at `r.d`**, and `ri.d` overlays
+  it. Retargeting and fusion patch one field without knowing the format.
+- **Every branch target is a branch cell** `{disp, x, cost}`, in every
+  format and every `br_table` entry. Displacements count cells relative
+  to the branch cell itself, so patch chains, fuel sites and the
+  verifier treat all branches alike.
+- **Costs are u16.** A chain longer than 65,535 instructions is split by
+  a `FUEL` instruction (§6.6).
+- **On 32-bit hosts** a pointer occupies the cell's first four bytes and
+  is read and written only through `h` and `p`. Once a cell holds a
+  pointer, `op` and `k` are never read from it: on a big-endian 32-bit
+  host the first four bytes are the numerically *high* half of `op`.
+  The layout is otherwise identical.
+
+**Formats** (cell counts include cell 0). The verifier checks what the
+last column says:
+
+| Format | Cells | Fields | Checks |
+|---|---|---|---|
+| `N` | 1 | none | none |
+| `A` | 2 | `r.a` | slot |
+| `DA`, `DAB`, `DABC` | 2 | `r.d` destination; `r.a`, `r.b`, `r.c` sources | slots × width |
+| `DAI` | 2 | `ri.d`, `ri.a`, imm32 | slots |
+| `SAI` | 2 | `ri.d` value, `ri.a` address, imm32 offset | slots |
+| `DI` | 2 | `ri.d`, imm32 | slot |
+| `DK` | 3 | `r.d`; cell 2 = imm64 | slot |
+| `DAK` | 3 | `r.d`, `r.a`; cell 2 = imm64 | slots |
+| `DV` | 4 | `r.d`; cells 2-3 = 16 bytes | 2 slots |
+| `DX` | 2 | `ri.d`, `ri.a`, `ri.i` index | slots; index below the module's count of its kind |
+| `MOVE` | 2 | `r.d` dst, `r.a` src, `r.b` n | spans within the frame |
+| `BR` | 2 | branch cell | target; backward ⇒ cost ≥ 1 |
+| `BRC` | 3 | `r.a`, `r.b` (slot or imm16), `r.c` fall cost; branch cell | slots; target |
+| `BRM` | 3 | `r.d` dst, `r.a` src, `r.b` n; branch cell | spans; target |
+| `BRCM` | 4 | `r.d` dst, `r.a` src, `r.b` n, `r.c` cond; `w.lo` fall; branch cell | spans; target |
+| `BRTAB` | 3+k+1 | `r.a` index slot, `r.b` src, `r.c` value count; cell 2 `w.lo` = k targets; k+1 branch cells (the last is the default), each `x` = its dst | slot; a span per entry; targets |
+| `CALL` | 3 | `r.d` base; cell 2 = code index, then `Code *` | index < codes; base + max(P,R) ≤ frame |
+| `CALLX` | 2 | `ri.d` base, `ri.i` function index | index < functions; span |
+| `CALLI` | 3 | `r.d` base, `r.a` index slot; `w.lo` type, `w.hi` table | indexes; span |
+| `RET1`, `RETN` | 2 | `r.a` src, `r.b` n | span |
+| `FUEL` | 2 | `w.lo` cost | cost ≥ 1 |
+| `BULK` | 3 | `r.a`, `r.b`, `r.c` slots; `w.lo`, `w.hi` indexes | slots; indexes |
+| `MEMX` | 3 | `r.d`, `r.a`, `r.b` memory index; imm64 offset | 3.0 multi-memory and memory64 forms |
+| `TRAP` | 2 | `w.lo` trap code | a valid code |
+
+### 6.2 The X-lists
+
+```cpp
+// src/irops_int.inc (fragment)
+//  name        format  width  flags
+IR(I32ADD,      DAB,    1,     PRODUCES)
+IR(I32ADDI,     DAI,    1,     PRODUCES)
+IR(I32DIVS,     DAB,    1,     PRODUCES|TRAPS)
+IR(BRLTS,       BRC,    1,     BRANCH|CHARGES)
+IR(BRLTSI,      BRC,    1,     BRANCH|CHARGES)      // r.b is an imm16
+```
+
+One list drives the `IrOp` enum, `run()`'s label table, the verifier's
+and disassembler's length and format tables, and the flags: retargetable
+destination, trapping (offset map entry), charging (re-executable from
+its start), branch, terminator. A missing handler is a compile error: an
+undefined label in the table.
+
+`wasmops.inc` rows give a Wasm opcode's prefix, code, immediate format,
+signature, feature bit and simple IR op. It is seeded from
+`doc/research/opcodes.tsv` and `simd-ops.tsv`. Agents append rows only to
+their own fragment.
+
+### 6.3 Frames and slot = depth
+
+```
+fp[0 .. P)          parameters; results come back in fp[0 .. R)
+fp[P .. P+L)        declared locals, zeroed by the call
+fp[P+L .. frame)    operand stack: an entry's home slot is P + L + the
+                    widths of the entries below it
+```
+
+- **Slot = depth.** An operand stack entry always has the same home slot,
+  so block results and loop parameters have fixed spans, no register
+  allocation is needed, and translation stays linear.
+- **The frame** (`Code.frameslots`) is the maximum of P + L + the operand
+  stack's peak width, and, for every call site, base + max(P′, R′) of the
+  callee.
+- **Caller and callee overlap.** The arguments are the top entries,
+  materialized in their home slots. The callee's frame starts at the
+  first argument (`fp' = fp + base`), so its parameters are the caller's
+  argument slots.
+- **The frame record is not in the frame** (§4.5). No IR operand can name
+  it.
+- **Slot writes are full width.** i32 and f32 are zero-extended (I12), and
+  every read truncates again, so a dirty upper half can never become a
+  large address.
+- **v128** takes two consecutive slots holding its 16-byte little-endian
+  image, with no alignment requirement. Handlers move it with
+  `__builtin_memcpy`.
+
+### 6.4 The virtual stack: aliases, constants, retargeting
+
+Each operand entry (§5.4) is in one of three states:
+- `E_TEMP`: the value is in its home slot.
+- `E_LOCAL`: an alias, so the value is in a local's slot. `local.get`
+  pushes one and emits nothing.
+- `E_CONST`: a pending constant. `*.const` pushes one and emits nothing.
+
+The rules:
+1. **Consuming.** An operand's current location is its operand: the home
+   slot for a temp, the local's slot for an alias. A constant becomes an
+   immediate when a form exists, else it is materialized.
+   - Integer immediate forms: imm32 for i32 ops, and for i64 ops when
+     the value fits sign-extended; imm16 for compare+branch.
+   - Commutative integer ops swap operands. Compares mirror (`k < x`
+     becomes `x > k`, exact for floats too). `x - k` becomes `x + (-k)`
+     for integers.
+   - Float immediates (`DAK`, from M2) keep the full 64-bit pattern, so
+     NaN payloads survive. Float operands are never swapped: which NaN
+     payload the hardware propagates depends on operand order, and the
+     plain-mode oracle compares payloads. A constant left operand of a
+     float op is materialized.
+2. **Materializing** writes an entry into its home slot: `COPY` from a
+   local, `CONST32`/`CONST64`/`CONSTV` for a constant. It happens:
+   - when the entry becomes a call argument or a carried branch value;
+   - at block ends, for result entries;
+   - at `loop` entry, for loop parameters;
+   - when a local it aliases is about to be written;
+   - at block, loop, if and try_table entry, for every alias on the
+     stack (below).
+3. **Alias invalidation.** Before `local.set`/`local.tee` writes local x,
+   every alias of x is materialized. A per-local alias count skips the
+   scan when there are none, and scanned entries charge the work budget.
+4. **Aliases don't cross control entries.** At every `block`, `loop`,
+   `if` and `try_table`, all aliases on the virtual stack are
+   materialized. Otherwise a write inside the block would materialize on
+   only some paths, and the join would read a home slot that one path
+   never wrote. A running count of aliases skips this when there are
+   none. Constants may stay pending across control entries: they never
+   change.
+5. **Retargeting.** `local.set x` (or `tee`) rewrites the last
+   instruction's destination to x's slot when all of these hold:
+   - the popped entry is a temp produced by the last emitted instruction;
+   - no label has been bound since that instruction;
+   - x has no live aliases.
+
+   Otherwise it emits `COPY`. Handlers read every operand before writing
+   (I11), so retargeting a destination onto a source is safe:
+   `x = x + 1` becomes `I32ADDI s3, s3, 1`.
+6. **Results in place (`RETP`).** When the last producer feeds the final
+   `end` or `return` directly, under the same conditions as rule 5, and
+   R ≤ P, it is retargeted to slot 0 and the return moves nothing.
+
+### 6.5 Control flow
+
+```cpp
+struct Patch {                  // a forward branch to bind
+    Cell  *br;
+    i32    origin;              // disp = target - origin: the branch cell's
+    Patch *next;                //   own index, or 0 for a catch clause
+};
+
+struct Site {                   // a fuel field waiting for a chain's cost
+    Cell *cell;
+    u8    which;                // SITE_BR, SITE_FALL, SITE_FUEL, SITE_CODE
+    u32   base;                 // the cost accumulator when it opened
+};
+
+struct Label {
+    i32    pos;                 // cell index once bound, else -1
+    Patch *patches;             // forward displacements to fill
+    Site  *sites;               // forward edges' costs to fill (§6.6)
+    u32    base;                // accumulator at binding
+    u32    chain;               // the chain cost from here, once closed
+    b32    closed;
+};
+```
+
+| Wasm | IR |
+|---|---|
+| `block` | nothing; its label binds at `end` |
+| `loop` | binds its label here; parameters are materialized first |
+| `if` | `BRZ cond` → the else or end label (fused with a compare when the condition was just computed) |
+| `else` | `BR` → end label, then bind the else label |
+| `end` | materialize results into home slots on the live path, then bind the label if it has incoming edges |
+| `br l` | values carried to the label's base: `BR` if already in place, else `BRM dst, src, n` |
+| `br_if l` | `BRNZ`/fused compare `BRC`; with a move, `BRCM` |
+| `br_table` | `BRTABLE idx, src, n` with one entry per target, each with its own `dst` and cost |
+| `return` | `RETP`, `RET1` or `RETN` |
+| `unreachable` | `TRAP UNREACHABLE` |
+
+- **Values carried by a branch** go to the target label's base slots:
+  the block's result base, or for a loop, its parameter base. Pending
+  entries among them are materialized first. A single carried value is
+  read from wherever it is, alias or temp, without materializing.
+- **br_table is linear.** Its entries share `src` and `n`, and each names
+  its own `dst`. One handler performs the move for the chosen entry, so
+  there is no per-target move code and the IR is O(targets).
+  `br_table.wast`'s 16,150 targets take 129 KB.
+- **Unreachable code.** After an unconditional transfer the frame is
+  unreachable. A nested block entered while unreachable is `dead` and
+  emits nothing. A label with no incoming edges binds nothing, so a dead
+  region stays dead until a reachable join.
+- **Fusion and retargeting stop at labels.** Binding a label records the
+  IR position, and neither may reach across it: control can arrive there
+  from elsewhere, where the producer's output is not in that slot.
+
+### 6.6 Fuel regions and edge costs
+
+**The fuel schedule** (`SWASHM_FUELVERSION` 1, frozen):
+
+| What | Units |
+|---|---|
+| every Wasm instruction | 1 |
+| `block`, `loop`, `else`, `end`, `try_table` | 0 |
+| a call's locals zeroing | zcount / 4, folded into the callee's entry cost |
+| `memory.fill`, `memory.copy`, `memory.init` | + n / 32 bytes, before any work |
+| `table.fill`, `table.copy`, `table.init` | + n / 4 elements, before any work |
+| `memory.grow` | + 2048 per page, after the limit check and before allocating; kept if the allocation fails (§3.5) |
+| `table.grow` | + n / 4, likewise |
+| a host function | the call instruction only; the host charges more with `swashm_charge` |
+| throw (3.0) | frames passed + clauses examined, before unwinding |
+| exception object (3.0) | + bytes / 32 when one is allocated |
+| collection (3.0) | its work / 8, as debt, paid in the charge of the throw that caused it (§11.7) |
+
+The default fuel is `SWASHM_FUELMAX` (2^62), effectively unlimited.
+Divisions round down.
+
+**Regions are Wasm basic blocks.** A region is a maximal run of
+instructions entered only at its first instruction and left only at its
+last. It ends:
+- at a conditional branch (`br_if`, `if`, `br_on_*`), whose fall-through
+  starts a new region;
+- at an unconditional transfer (`br`, `br_table`, `return`,
+  `unreachable`, `throw`, `return_call*`);
+- before a label that some branch targets.
+
+Calls do not end regions. `cost(R)` is its number of non-free
+instructions, and `chain(R)` is `cost(R)` plus, when R falls into a
+targeted label without branching, the chain from that label.
+
+**Every edge into a chain carries its cost**:
+
+| Edge | Field |
+|---|---|
+| function entry | `Code.cost` |
+| taken branch | the branch cell's `cost`, one per `br_table` entry |
+| conditional fall-through | the fall cost (`r.c` in `BRC`) |
+| catch landing (3.0) | the clause's cost |
+| a split | a `FUEL` instruction |
+
+The handler that takes an edge charges it before changing anything.
+Because a chain prepays every label it falls into, a label reached by
+both fall-through and branches needs no `FUEL` dispatch; this fixes
+safe's 12.2% overhead on fib.
+
+**Consequences:**
+- **Exactness.** A call that completes consumes exactly its non-free
+  Wasm instructions plus dynamic charges. A trap, exception or stop
+  forfeits the prepaid rest of the chains it abandons.
+- **Version stability.** Regions are defined on Wasm, so fusion, imm
+  forms and the plain mode don't change any charge. Both translations of
+  a module consume identical fuel (§6.12).
+- **`need` stays small.** A chain never passes a conditional branch, so
+  even a slice of 1 makes progress. That fixes perf's livelock with
+  65,535-unit prepayments and no `need`.
+- **No refunds.** Fuel never increases inside `run()`, so nothing can
+  overflow even at `SWASHM_FUELMAX`, and the monotonicity oracle holds
+  trivially.
+
+**The translator's charge sites** (`xlat.cpp`) work as follows:
+- `acc` counts non-free instructions in translation order. `open` holds
+  the sites paying for the current chain, each with the `acc` at which it
+  opened.
+- **Each non-free instruction** increments `acc`. When `acc` minus the
+  oldest open base would reach 65,536, a `FUEL` is emitted: open sites
+  close there, and the `FUEL` cell's site opens.
+- **Closing**, after a conditional branch or an unconditional transfer:
+  each open site receives `acc - base`, and each loop label bound in this
+  chain records `chain = acc - label.base`. After a conditional branch,
+  `open` becomes the fall site alone, based at `acc`. After an
+  unconditional transfer, `open` is empty and code is dead.
+- **Binding a targeted label**: its pending forward sites join `open`,
+  based at the current `acc`, and fall-through sites stay open, which is
+  the prepayment.
+- **A backward branch** knows its cost at once: the loop label's `chain`
+  if closed, else `acc - label.base`, counting the branch itself.
+- **Function entry** opens the `Code.cost` site at `acc = 0`. Zeroing
+  cost is added when the body ends.
+
+### 6.7 Calls and returns
+
+| Wasm | IR | Notes |
+|---|---|---|
+| `call f`, f defined in the module | `CALL base, Code *` | code is shared, so the pointer is instance-independent |
+| `call f`, f imported | `CALLX base, funcidx` | through `inst->funcs`: another instance's Wasm, or a host |
+| `call_indirect t, tab` | `CALLI base, idx, t, tab` | bounds, null, then type check (EX §3.3 order) |
+| `return_call*` (3.0) | `TCALL`, `TCALLX`, `TCALLI` | reuses the frame (§11.1) |
+| `call_ref` (3.0) | `CALLR base, ref` | null check, reference check, then as `CALLX` |
+| `return`, final `end` | `RETP`, `RET1 src`, `RETN src, n` | |
+
+- **`call` is fused with function entry.** One handler checks the value
+  stack and the record stack, charges `Code.cost`, pushes the record,
+  zeroes the locals and jumps. There is no `ENTRY` instruction: the
+  callee's `Code` holds `frameslots`, `cost`, `zfrom` and `zcount`.
+- **Locals zeroing never calls `bzero` or `memset`** on the hot path.
+  Clang on Darwin and GCC turn zeroing loops into those calls (judge
+  measurement), so the linker picks a call variant by the callee's
+  `zcount`: `CALLZ0`, `CALLZ4` (four unconditional stores), or the
+  generic `CALL`, whose non-inlined `zeroslots` helper may use `memset`
+  (and `bzero` on Darwin, which the symbol gate allows there). Every
+  frame is padded so that `zfrom + 4 <= frameslots`, which makes the
+  four stores safe; they land in operand slots that are written before
+  they are read. `CALLX` and `CALLI` learn the callee at run time, so
+  their entry path tests `zcount <= 4` and uses the same two paths. All
+  of this is in M2.
+- **Results** return in the caller's `fp[base..base+R)` as temps, so slot
+  = depth holds after the call.
+- **The memory pair reloads on return only when `rec->inst != inst`.**
+  Within one instance, `run()`'s registers are already current, because
+  `memory.grow` updates them in place.
+
+### 6.8 Memory instructions
+
+| Form | Encoding | Check |
+|---|---|---|
+| memory 0, i32 address, u32 offset (LLVM's shape) | `DAI`/`SAI`, imm32 offset | `ea = (u64)(u32)addr + off; ea + N > memsize` traps; ea < 2^33, so no overflow |
+| other memory or i64 address (3.0) | `MEMX`: memory index, u64 offset | `__builtin_add_overflow(addr, off, &ea)`, then `memsize < N \|\| ea > memsize - N` traps |
+
+- **The effective address is formed in u64 and checked before any
+  pointer is formed**, so `mem + ea` is only computed when it is in
+  bounds.
+- **Never fold `i32.add k` into the offset.** The add wraps at 2^32 and
+  the offset doesn't (IN §3.7).
+- Memory 0 lives in registers. Other memories load `base` and `size` from
+  `inst->mems[k]` on each access.
+- Bulk operations check every bound before writing anything (EX §2.5),
+  and use `memmove` semantics.
+
+### 6.9 SIMD in the IR
+
+- A v128 entry takes two slots. Its operations use the same formats with
+  a width of 2.
+- `v128.const` is `DV`, or a pending constant materialized with `CONSTV`.
+  `i8x16.shuffle` is `[h][d a b][16 bytes]`, 4 cells.
+- Lane immediates go in `r.c`. Lane-indexed loads and stores use `MEMX`
+  or `DAI` plus a lane field.
+- `valid_simd.cpp` and `xlat_simd.cpp` receive the 0xFD prefix through
+  one hook each, so the generic files change by one line for SIMD.
+
+### 6.10 Superinstructions
+
+These are fused by in-place rewrite of the last instruction, under rule
+5's conditions (§6.4). The order is IN §4.11's measured priority:
+
+| # | Fusion | Milestone |
+|---|---|---|
+| 1 | compare + `br_if`/`if` (`BRC`), against a slot or an imm16 | M2 |
+| 2 | imm32 forms of integer binary ops and compares | M2 |
+| 3 | `RETP` result retargeting | M2 |
+| 4 | `eqz` + branch (`BRZ`/`BRNZ`) | M2 |
+| 5 | f32/f64 binary ops with a constant (`DAK`) | M2 |
+| 6 | call variants by callee locals (`CALLZ0`, `CALLZ4`) | M2 |
+| 7 | address fusion: `load d, [base + (idx << s) + off]` | M5 |
+| 8 | f32/f64 compare + branch | M5, if measured |
+| 9 | a frame constant pool | after M5, if measured |
+
+Rows 5 and 6 are in M2 at the judges' request: without them every float
+constant costs a dispatch, and every call with locals costs a `bzero` or
+`memset` call.
+
+Rejected: a peephole window over several instructions. It breaks the
+last-instruction soundness argument, and it would need to prove that no
+other consumer reads the intermediate value.
+
+### 6.11 IR examples
+
+Notation: `sN` is frame slot N, and numbers on the left are cell
+indexes. Fuel is shown as `taken/fall` on conditional branches.
+
+**(a) A loop summing an array.**
+
+```wasm
+(func $sum (param $p i32) (param $n i32) (result i32)
+  (local $s i32) (local $i i32)
+  block
+    local.get $n
+    i32.eqz
+    br_if 0                       ;; empty: skip the loop
+    loop
+      local.get $p
+      i32.load
+      local.get $s
+      i32.add
+      local.set $s                ;; s += *p
+      local.get $p
+      i32.const 4
+      i32.add
+      local.set $p                ;; p += 4
+      local.get $i
+      i32.const 1
+      i32.add
+      local.tee $i                ;; ++i
+      local.get $n
+      i32.ne
+      br_if 0                     ;; while (i != n)
+    end
+  end
+  local.get $s)
+```
+
+Slots: p = s0, n = s1, s = s2, i = s3, temps from s4. `Code.cost` = 3,
+for `local.get $n`, `i32.eqz` and `br_if`.
+
+```
+ 0  BRZ     s1                    fuel 1/16  → 14   ; eqz+br_if fused
+ 3  I32LOAD s4, [s0 + 0]                            ; loop label L: cell 3
+ 5  I32ADD  s2, s4, s2                              ; retargeted by local.set $s
+ 7  I32ADDI s0, s0, 4                               ; retargeted by local.set $p
+ 9  I32ADDI s3, s3, 1                               ; retargeted by local.tee $i
+11  BRNE    s3, s1                fuel 16/1  → 3    ; ne+br_if fused, backward
+14  RET1    s2                                      ; block end label: cell 14
+```
+
+- Five dispatches per iteration, for 16 Wasm instructions.
+- The backward edge charges 16 ≥ 1, as the verifier requires.
+- The fall edges prepay the chains they fall into: 16 into the loop, and
+  1 into the label at cell 14.
+- Total fuel for n iterations: 3 + 16n + 1, exactly the instructions
+  executed.
+
+**(b) `br_table` carrying a value.**
+
+```wasm
+(func $pick (param $k i32) (param $x i32) (result i32)
+  block $outer (result i32)
+    i32.const 100                 ;; pending constant at s2, below $inner
+    block $inner (result i32)
+      local.get $x
+      local.get $k
+      br_table $inner $outer $inner
+    end
+    i32.add                       ;; 100 + x on the $inner path
+  end)
+```
+
+$outer's base is s2, $inner's is s3, and the carried value is the alias
+of `$x` in s1.
+
+```
+ 0  BRTABLE idx s0, src s1, n 1
+ 2    count 2
+ 3    → 6   dst s3  fuel 1                          ; $inner
+ 4    → 8   dst s2  fuel 0                          ; $outer
+ 5    → 6   dst s3  fuel 1                          ; default: $inner
+ 6  I32ADDI s2, s3, 100                             ; the constant became an imm
+ 8  RET1    s2                                      ; $outer's label
+```
+
+- One dispatch selects the entry, copies `fp[1]` to that entry's `dst`,
+  charges its cost, and jumps.
+- The pending constant never reaches a slot: on the `$outer` path it is
+  dead, and on the `$inner` path it becomes the immediate.
+- The ADDI is not retargeted to s0 with `RETP`, because `$outer`'s label
+  was bound after it (rule 5).
+- Fuel: `Code.cost` = 4. The `$inner` edge costs 1 (`i32.add`), the
+  `$outer` edge 0 (only `end`).
+
+**(c) A call.**
+
+```wasm
+(func $sq (param $v i32) (result i32)
+  local.get $v
+  local.get $v
+  i32.mul)
+(func $sumsq (param $a i32) (param $b i32) (result i32)
+  local.get $a
+  call $sq
+  local.get $b
+  call $sq
+  i32.add)
+```
+
+```
+$sq     (P 1, R 1, frame 3, cost 3)
+ 0  I32MUL  s0, s0, s0                              ; RETP retargeting
+ 2  RETP
+
+$sumsq  (P 2, R 1, frame 4, cost 5)
+ 0  COPY    s2, s0                                  ; argument to its home slot
+ 2  CALL    base s2, $sq
+ 5  COPY    s3, s1
+ 7  CALL    base s3, $sq                            ; first result lives in s2
+10  I32ADD  s0, s2, s3                              ; RETP retargeting
+12  RETP
+```
+
+At cell 2, `CALL` runs these steps:
+1. Check `stackend - fp - 2 >= 3` and `rec != recend`.
+2. Charge 3.
+3. Push `{ret = cell 5, fp, inst}`.
+4. Set `fp += 2`, zero no locals, and jump to `$sq`.
+
+`$sq` computes `fp'[0] = v*v` in place, and `RETP` pops the record. That
+is 10 dispatches for 11 Wasm instructions, and 11 fuel units.
+
+### 6.12 Plain mode, and the IR size bound
+
+**Plain mode** is a translator flag reachable only from test builds
+(`#include` access, and the runner's `--plain` through a test hook):
+- It turns off aliases, pending constants, retargeting, fusion and
+  immediate forms. Every `local.get` emits `COPY`, every constant
+  `CONST*`, every `local.set` `COPY`, and a compare followed by `br_if`
+  emits the compare then `BRNZ`.
+- Regions and costs come from the same code, so fuel is identical by
+  construction.
+- `fuzz_run` executes every generated module in both modes and requires
+  bit-identical results, including NaN payloads on the same host, plus
+  identical traps, memory hashes, globals and remaining fuel. The whole
+  2.0 suite also runs in plain mode in CI.
+
+**IR size is at most 32 bytes per body byte, plus 64**, asserted after
+each function in test builds:
+- A one-byte instruction emits at most one 2-cell instruction of its own.
+- A materialization is charged to the push that created the entry:
+  `local.get` (2 bytes) becomes `COPY` (16), `f64.const` (9 bytes)
+  becomes `CONST64` (24).
+- A conditional branch (2 bytes) is at most 24 bytes, a `br_table`
+  target 8 bytes per byte, and a `FUEL` split 16 bytes per 65,535
+  instructions.
+
+### 6.13 The verifier and the linker
+
+The verifier is the trusted half of translation. It reads only the IR,
+the format table, the `Code` fields and the module's counts, and it
+shares no code with the translator.
+
+```cpp
+// Check the invariants run() relies on, for one function, before linking.
+static b32 verify(swashm_Module *m, Code *c, Arena scratch)
+{
+    i32 n = c->len;
+    u8 *starts = makeback<u8>(&scratch, n/8 + 1);
+    if (!starts) return 0;                          // the caller reports OOM
+    if (c->frameslots < c->pslots || c->frameslots < c->rslots ||
+        c->zfrom + c->zcount > c->frameslots) return 0;
+    b32 calls = 0;
+    for (i32 i = 0; i < n;) {                       // pass 1: decode and mark
+        if (c->ir[i].op >= IR_COUNT) return 0;
+        i32 len = irlen(c->ir + i, n - i);          // reads and bounds BRTAB counts
+        if (len < 1 || len > n - i) return 0;
+        starts[i>>3] |= (u8)(1 << (i&7));
+        if (!checkfields(m, c, i)) return 0;        // slots, spans, indexes
+        calls |= iscall(c->ir[i].op);
+        i += len;
+    }
+    for (i32 i = 0; i < n; i += irlen(c->ir + i, n - i)) {  // pass 2: targets
+        for (each branch cell j of the instruction at i) {
+            i64 t = (i64)j + c->ir[j].br.disp;
+            if (t < 0 || t >= n || !(starts[t>>3]>>(t&7) & 1)) return 0;
+            if (t <= j && c->ir[j].br.cost < 1) return 0;   // every cycle pays
+        }
+    }
+    if (calls && c->cost < 1) return 0;             // every recursion pays
+    return isterminator(lastinsn(c));
+}
+```
+
+What it guarantees, independently of the translator:
+- **I1**: every slot operand (both slots for v128) and every span lies
+  below `frameslots`.
+- **I2**: every branch, `br_table` entry and catch clause lands on an
+  instruction start in the same function.
+- **I3**: every op is known, every instruction ends inside the function,
+  and the last one is a terminator.
+- **I4**: every index immediate is below the module's count for its kind.
+- **I10**: every backward edge costs at least 1, a function containing a
+  call has an entry cost of at least 1, and every `FUEL` costs at least 1.
+
+Together these mean every cycle in the IR, through loops or recursion,
+consumes fuel. The verifier also checks the catch tables (§11.7) like
+branch cells.
+
+**A verifier failure is a swashm bug.** The module is rejected with
+`SWASHM_LIMIT` "internal error: IR verification failed", and the fuzzers
+abort on that message. The verifier is always on, with no opt-out; safe
+estimated its cost at 10-25% of load time, which M2 measures. It must
+stay below 600 lines, for review.
+
+**The linker** runs after verification, so it cannot fail:
+- it rewrites op numbers to `labels[op]`, from `run(0, &labels)`;
+- it rewrites `CALL` code indexes to `Code *`;
+- it picks the call variant by the callee's `zcount` (`CALLZ0`,
+  `CALLZ4` or `CALL`, §6.7), from M2, and later fusions' variants.
+
+### 6.14 Offset maps
+
+`Code.offmap` is a delta-LEB128 list of (cell index, byte offset) pairs,
+one per trapping instruction and per call site, sorted by cell. It costs
+about 2-3 bytes per entry, against safe's 15-25% trap-map overhead.
+Traps and backtraces decode it linearly; they are rare.
+
+**Finding a frame's function.** A frame's instance is known (`inst` for
+the running frame, the record's `inst` for its caller), and so is its
+module. Each function's IR is built in place at the front of perm, in
+function order (§3.2), so `m->codes[i].ir` increases with i, which the
+linker affirms.
+A binary search over `m->codes` then finds the function containing any
+cell. Backtraces and the 3.0 throw search (§11.7) use it.
+
+
+## 7. Interpreter
+
+### 7.1 Dispatch and `run()`
+
+Direct-threaded computed goto in one function, the same on every target.
+
+| Variant | M4 clang, ns per IR op (ALU/MEM) | i9 GCC |
+|---|---|---|
+| computed goto, direct | 0.494 / 0.496 | 0.588 / 0.592 |
+| musttail, direct | 0.495 / 0.503 | 0.593 / 0.571 |
+| switch | 0.745 / 0.669 | 0.726 / 0.680 |
+| trampoline | 0.757 / 0.833 | 1.563 / 1.451 |
+
+Computed goto ties musttail where musttail works, and it also works
+where musttail doesn't: PowerPC with clang, MIPS, ppc64le GCC without
+power10, ppc32 with `-fPIC` (IN §3). One mechanism, no fallback.
+
+```cpp
+// The interpreter. With x null, stores the label table through labels
+// and returns: label addresses exist only inside run(), and the linker
+// needs them. Otherwise runs from the registers saved in x until this
+// activation's EXIT, a trap, a stop or exhaustion.
+static i32 run(swashm_Exec *x, void *const **labels)
+{
+    static void *const table[] = {
+        #define IR(name, ...) &&L_##name,
+        #include "irops.inc"
+        #undef IR
+    };
+    if (!x) {
+        *labels = table;
+        return 0;
+    }
+
+    Cell            *ip      = x->r.ip;     // registers
+    u64             *fp      = x->r.fp;
+    Frame           *rec     = x->r.rec;
+    swashm_Instance *inst    = x->r.inst;
+    u8              *mem     = inst->mem0->base;
+    u64              memsize = inst->mem0->size;
+    i64              fuel    = 0;           // the slice, filled at the first charge
+    i64              pending = 0;           // the charge that failed
+
+    u64              t0, t1;                // handler scratch: function scope (§7.7)
+    Code            *c;
+    swashm_Func     *f;
+    swashm_Table    *tab;
+    Cell            *e;
+    i32              status;
+
+    #define OA        fp[ip[1].r.a]         // slot operands; checked against
+    #define OB        fp[ip[1].r.b]         //   frameslots in SWASHM_TEST builds
+    #define OC        fp[ip[1].r.c]
+    #define OD        fp[ip[1].r.d]
+    #define NEXT(n)   do { ip += (n); goto *ip->h; } while (0)
+    #define JUMP(b)   do { ip = (b) + (b)->br.disp; goto *ip->h; } while (0)
+    #define CHARGE(n) do { if (fuel < (n)) { pending = (n); goto refuel; } \
+                           fuel -= (n); } while (0)
+    #define TRAP(k)   do { x->trap = (k); goto trap; } while (0)
+    #define SYNC      do { x->r.ip = ip; x->r.fp = fp; x->r.rec = rec; \
+                           x->r.inst = inst; } while (0)
+
+    goto *ip->h;
+
+    #include "h_ctl.inc"
+    #include "h_int.inc"
+    #include "h_float.inc"
+    #include "h_mem.inc"
+    #include "h_ref.inc"
+    #include "h_simd.inc"
+    #include "h_fused.inc"
+
+  refuel:                       // ip: the charging instruction; nothing written
+    t0 = (u64)(x->fuel + fuel);             // the total: at most 2^62
+    if (__atomic_load_n(&x->interrupt, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&x->interrupt, 0, __ATOMIC_RELAXED);
+        x->fuel = (i64)t0;
+        status  = SWASHM_INTERRUPTED;
+        goto stop;
+    }
+    if ((i64)t0 < pending) {
+        x->fuel = (i64)t0;
+        x->need = pending;
+        status  = SWASHM_OUTOFFUEL;
+        goto stop;
+    }
+    t1 = (u64)(pending > x->slice ? pending : x->slice);
+    t1 = t1 < t0 ? t1 : t0;
+    x->fuel = (i64)(t0 - t1);
+    fuel    = (i64)t1;
+    goto *ip->h;                // run the charging handler again
+  stop:
+    SYNC;
+    return status;
+  trap:
+    SYNC;
+    x->fuel += fuel;
+    return SWASHM_TRAP;
+  exhausted:
+    SYNC;
+    x->fuel += fuel;
+    return SWASHM_EXHAUSTED;
+}
+```
+
+- **The label table is `static const` inside `run()`**, and `run(0,
+  &labels)` hands it out. That is no global state: the table is constant
+  data.
+- **`run()` returns a status, and the caller unwinds.** `swashm_call`,
+  `swashm_resume` and `instantiate` discard the activation's frames
+  (resetting `x->r.rec` and `x->r.top` to the activation's base) on anything
+  but a resumable stop.
+- **Every handler that charges is re-executable**: it decides, then
+  charges, then writes. A refuel jumps back to its start.
+
+### 7.2 Hot registers
+
+| Register | Holds | Reloaded |
+|---|---|---|
+| `ip` | current instruction | every dispatch |
+| `fp` | frame base | calls, returns |
+| `rec` | next free frame record | calls, returns |
+| `inst` | current instance | instance switches |
+| `mem`, `memsize` | memory 0's base and size, as a pair (I7) | grow, instance switch, host call, entry |
+| `fuel` | the current slice | refuel; folded into `x->fuel` at every exit |
+
+Computed goto keeps these in machine registers on every target. That is
+impossible with four-argument musttail handlers on Win64 and i386.
+
+### 7.3 Calls and frames
+
+Representative handlers:
+
+```cpp
+// h_ctl.inc
+#define ENTERWASM(ret)                                                      \
+    c = f->code;                                                            \
+    if (x->stackend - fp - ip[1].r.d < c->frameslots) goto exhausted;       \
+    if (rec == x->recend) goto exhausted;                                   \
+    CHARGE(c->cost);                                                        \
+    rec->ret = (ret);  rec->fp = fp;  rec->inst = inst;  rec++;             \
+    fp += ip[1].r.d;                                                        \
+    zeroslots(fp + c->zfrom, c->zcount);                                    \
+    if (f->inst != inst) {                  /* switch: reload the pair */   \
+        inst    = f->inst;                                                  \
+        mem     = inst->mem0->base;                                         \
+        memsize = inst->mem0->size;                                         \
+    }                                                                       \
+    ip = c->ir;                                                             \
+    goto *ip->h
+
+L_CALL:                                     // r.d base; cell 2: Code *
+    c = (Code *)ip[2].p;
+    if (x->stackend - fp - ip[1].r.d < c->frameslots) goto exhausted;
+    if (rec == x->recend) goto exhausted;
+    CHARGE(c->cost);
+    rec->ret = ip + 3;  rec->fp = fp;  rec->inst = inst;  rec++;
+    fp += ip[1].r.d;
+    zeroslots(fp + c->zfrom, c->zcount);
+    ip = c->ir;                             // same instance: no reload
+    goto *ip->h;
+
+L_CALLX:                                    // ri.d base, ri.i function index
+    f = inst->funcs[ip[1].ri.i];
+    if (f->host) { e = ip + 2; goto hostcall; }
+    ENTERWASM(ip + 2);
+
+L_CALLI:                                    // r.d base, r.a index; w type, table
+    tab = inst->tables[ip[2].w.hi];
+    t0  = (u32)OA;
+    if (t0 >= tab->size) TRAP(SWASHM_TRAP_UNDEFINED);
+    f = (swashm_Func *)(uptr)tab->elems[t0];    // tables hold checked words
+    if (!f) TRAP(SWASHM_TRAP_UNINITIALIZED);
+    if (f->type != inst->types[ip[2].w.lo]) TRAP(SWASHM_TRAP_SIGNATURE);
+    if (f->host) { e = ip + 3; goto hostcall; }
+    ENTERWASM(ip + 3);
+
+#define RETURN                                                              \
+    harden(rec > x->recs);                                                  \
+    rec--;                                                                  \
+    ip = rec->ret;                                                          \
+    fp = rec->fp;                                                           \
+    if (rec->inst != inst) {                                                \
+        inst    = rec->inst;                                                \
+        mem     = inst->mem0->base;                                         \
+        memsize = inst->mem0->size;                                         \
+    }                                                                       \
+    goto *ip->h
+
+L_RETP:                                     // results already in fp[0..R)
+    RETURN;
+L_RET1:
+    fp[0] = OA;
+    RETURN;
+L_RETN:                                     // r.a src, r.b n
+    xmov(fp, fp + ip[1].r.a, (iz)ip[1].r.b*8);
+    RETURN;
+
+L_ENTER:                                    // the stub: [ENTER r.d=0][EXIT]
+    f = x->r.target;
+    if (f->host) { e = ip + 2; goto hostcall; }
+    ENTERWASM(ip + 2);
+L_EXIT:
+    SYNC;
+    x->fuel += fuel;
+    return SWASHM_OK;
+```
+
+- **No native recursion** for Wasm-to-Wasm calls. A call rewrites `fp`,
+  `rec` and `ip`.
+- **The stack checks are integer compares** of in-range pointer
+  differences. perf's `nfp + frame > stackend` formed an out-of-range
+  pointer, which is UB.
+- **Each call kind expands its own entry path** (the `ENTERWASM` macro),
+  so each keeps its own indirect branch for prediction. Host calls share
+  one out-of-line block, since they're slow anyway.
+- **Entering from the host.** `swashm_call` writes the arguments at
+  `x->r.top`, sets `x->r.target`, `ip = x->stub` and `fp = x->r.top`, then calls
+  `run()`. `ENTER` is the ordinary call path with base 0, and its record
+  returns to the stub's `EXIT`, which returns from that activation's
+  `run()`. Every activation shares the one stub: records nest, so the
+  innermost activation always reaches `EXIT` first. A call that can't
+  pay its entry stops *at* `ENTER`, and resuming runs it again.
+- **Exhaustion.** The value stack (`stackend`), the frame records
+  (`recend`, 16,384 by default) and the store's reentry depth are
+  checked separately, and each gives `SWASHM_EXHAUSTED`. The suite's 15
+  `assert_exhaustion` commands recurse without bound and hit the record
+  limit; the deepest legitimate recursion (about 201 frames) passes.
+
+### 7.4 Host calls and reentrancy
+
+```cpp
+  hostcall:                     // f: host function, e: return ip
+    SYNC;                       // ip stays at the call: a stop reruns it
+    x->fuel += fuel;            // the host sees the whole total,
+    fuel = 0;                   //   and the next charge refills
+    status  = callhost(x, f, fp + ip[1].r.d);   // non-inlined
+    mem     = inst->mem0->base; // the host may have grown memory 0
+    memsize = inst->mem0->size; //   (fixes safe's stale memsize)
+    if (status != SWASHM_OK) goto hoststatus;
+    ip = e;
+    goto *ip->h;
+```
+
+`callhost()` does the rest:
+1. Sets `x->r.top = args + max(P, R)`, so nested calls start above
+   everything live.
+2. Builds a `swashm_Call` on the native stack and calls the function.
+3. Validates funcref results against the store (§4.7).
+4. Maps the return value.
+
+At `hoststatus`:
+- `TRAP` carries the message from `swashm_trap`.
+- `EXCEPTION` (3.0) rethrows at the call site.
+- `YIELDED`, `OUTOFFUEL` and `INTERRUPTED` stop with `ip` at the call. The
+  stop is resumable when `x->depth == 1`.
+- Any other status from a nested call passes through and ends the
+  activation.
+- A value that is not a status becomes `SWASHM_TRAP_HOST`, "host function
+  returned an invalid status".
+
+**Reentrancy.** A host function may call `swashm_call` on its own exec
+or on another exec of the same store:
+- The nested call starts at `x->r.top` and pushes its own `ENTER` record. It
+  runs a new `run()` activation, which is the only native recursion.
+- A nested call on exec x pushes `{x->r, host function}` onto
+  `x->acts` and pops it into `x->r` before returning. The outer
+  activation then finds its own state, which matters when a stop makes
+  it rerun its call instruction, `ENTER` included, on resume. Backtraces
+  (§7.6) and the 3.0 collector (§11.7) walk every activation of an exec
+  through `x->acts`, innermost first.
+- `store->depth` counts activations on the native stack. Above
+  `conf.reentry` (32 by default), the result is `SWASHM_EXHAUSTED`.
+  `x->acts` has `conf.reentry` entries, so it can't overflow.
+- The native stack is bounded by the reentry cap × (the `run()` frame +
+  `callhost()` + the host's own frames). `run()` stays at or below 512 B
+  at `-O2` and 4 KiB at `-O0` (§7.7), so the default costs at most about
+  160 KiB of native stack at `-O0`.
+
+### 7.5 Fuel at run time
+
+- **Two places hold fuel.** `x->fuel` is the reserve, and the `fuel`
+  register is the current slice. Their sum is the true total. Every exit
+  from `run()` folds the register back, so outside `run()` the reserve is
+  everything. `swashm_setfuel` clamps to [0, 2^62], so the sum cannot
+  overflow. This fixes embed's overflow after `setfuel(INT64_MAX)`.
+- **The charge pattern** is compare first: `if (fuel < c) { pending = c;
+  goto refuel; } fuel -= c;`. In a 575-handler skeleton under clang 23
+  it kept 451 of 575 indirect branches and cost 0-2% (judge measurement,
+  `-DFUELE`). perf's subtract-then-test collapsed the dispatch to 83 of
+  575 branches.
+- **Refuel** happens when the slice runs out:
+  - It checks the interrupt flag first.
+  - It stops with `OUTOFFUEL` and `need = pending` if the total can't pay.
+  - Otherwise it takes `max(pending, slice)` (capped by the total) into
+    the register and runs the charging handler again.
+- **Interrupt latency** is about one slice, 2^20 units by default.
+- **A stop is deterministic**: it happens at the first charge the total
+  can't pay, however the fuel is sliced. Interrupt stops are not
+  deterministic by nature.
+- **Resume** reloads the registers from `x` and dispatches at `x->r.ip`, the
+  charging instruction. It recharges and continues. A `need` larger than
+  the slice is taken whole.
+- **Bulk operations** charge their dynamic part in the handler, before
+  any work, with the same pattern. Their `need` can be large, and the host
+  sees it.
+
+### 7.6 Traps and unwinding
+
+- A trap sets `x->trap`, syncs the registers, folds the fuel and returns
+  `SWASHM_TRAP`. The caller of `run()` resets `x->r.rec` and `x->r.top` to the
+  activation's base, so the Wasm frames are gone in O(1), with no native
+  unwinding.
+- **Backtraces** read the records, which stay intact in the exec's
+  arrays until it runs again. The exec snapshots its registers into
+  `x->stop` and the activation depth into `x->stopdepth` at a trap,
+  exception or stop. The walk goes from there through each record, and
+  at an activation's bottom it emits the host function from
+  `x->acts[d].host` and continues from `x->acts[d].outer`. Byte offsets
+  come from offset maps (§6.14) and names from the name section.
+- **A trap in a nested activation** returns to the host function as the
+  status of its `swashm_call`. The host may pass it on (`return r.status`
+  after `swashm_trap(call, r.message)`, or the status itself) or recover.
+  Recovery is legal: the nested frames are gone, and the outer activation
+  is intact.
+
+### 7.7 Handler rules, and a usable -O0
+
+The rules keep `run()`'s frame small at every optimization level:
+1. **No named locals inside handlers.** Use the function-scope scratch
+   variables (`t0`, `t1`, `c`, `f`, `tab`, `e`, `status`) or single
+   expressions.
+   - At `-O0` every block-scoped temporary gets its own stack slot. For
+     500 handlers that measured 8.1-10.0 KiB, and function-scope
+     variables plus `always_inline` helpers 12.1-16.1 KiB. Function-scope
+     variables with macros measured 64-96 B (judge measurement,
+     `eval/o0_C.cpp`).
+2. **No `always_inline` in handlers.** Anything with state goes in a
+   `static` helper in `numeric.cpp` or `simd.cpp`: conversions, rounding,
+   v128 operations, bulk memory, host calls, unwinding. Values cross by
+   bits (u32/u64) or by slot pointers.
+3. **Read all operands before writing the destination** (I11).
+4. **Floats cross helper boundaries as bits**, never as `float` or
+   `double`. A non-inlined helper returning `float` on i686 returns
+   through x87 `st(0)`, which quiets signaling NaNs (EX §0.1).
+5. **Every slot write is 64 bits**, zero-extending i32 and f32 (I12).
+   Every read truncates (`(u32)OA`).
+6. **Mask shift and rotate counts.** clz and ctz handle 0. Division
+   checks zero first, then `INT_MIN / -1`, and `rem_s` by -1 gives 0.
+7. **`SWASHM_TEST` builds check every slot access** against the current
+   frame's size. That catches a handler reading a field its format
+   doesn't declare, which the verifier can't see, and which ASan can't
+   either, since the value stack is all addressable arena memory.
+8. **`harden` goes only where a broken invariant becomes a wild access**:
+   record pops, handle dereferences, the catch-table walk. Ten sites at
+   most.
+
+Gates, run by `tools/stackusage.cmake` with `-fstack-usage`:
+- `run()` ≤ 512 B at `-O2` and ≤ 4 KiB at `-O0`, on GCC x86-64, aarch64
+  and armhf, and on clang arm64 natively (clang's cross builds emit no
+  `.su`).
+- A nightly job runs `spec2` on an `-O0` build. Measured `-O0` speed is
+  1.5-2.3 ns per op, 3-4x slower than `-O2`. Debug builds use `-Og`,
+  which matches `-O2` speed.
+
+### 7.8 Numerics without UB
+
+The recipes are EX §1, verified there. Summary:
+
+| Operation | Rule |
+|---|---|
+| `div_s`, `div_u` | zero check first (DIVZERO), then `INT_MIN / -1` (OVERFLOW) |
+| `rem_s` | `b == -1 ? 0 : a % b`, after the zero check |
+| shifts | count masked: `a << (b & 31)` |
+| rotates | `a << (b & 31) \| a >> (-b & 31)` |
+| `clz`, `ctz` | `a ? __builtin_clz(a) : 32` |
+| `popcnt` | `__builtin_popcount` (libgcc helper allowed) |
+| `min`, `max` | NaN in either gives `a + b` (a quiet NaN); equal values give `a \| b` for min and `a & b` for max, which orders ±0 |
+| `abs`, `neg`, `copysign` | bit operations, so NaN payloads are preserved exactly |
+| `trunc`, `floor`, `ceil`, `nearest` | integer code on the bits, testing NaN first. Never libm, and never GCC's inline SSE2 trunc, which returns an sNaN unquieted. Verified on all 2^32 f32 inputs |
+| `sqrt` | `__builtin_elementwise_sqrt` (clang) or `__builtin_sqrt` with `-fno-math-errno` where `SWASHM_HWSQRT`, else the correctly rounded integer `softsqrt` |
+| float → int | range check on the bits before converting (EX §1.3.1 table); `trunc_sat` clamps |
+| u64 → f32, s64 → f32 | integer rounding with a sticky bit, avoiding double rounding through f64 (EX §1.3.3) |
+| promote, demote | hardware conversion; NaN results are quieted, which the spec allows |
+| reinterpret | bit copies |
+
+- **i686**: `-msse2 -mfpmath=sse` is mandatory (`#error`), and floats
+  cross helpers as bits, so x87 never touches a Wasm value.
+- **The FP environment** is a documented host precondition. swashm
+  neither saves nor restores MXCSR or FPCR.
+- **NaN canonicalization** is off by default. With
+  `SWASHM_LOAD_CANONNAN`, the translator emits canonicalizing variants
+  after add, sub, mul, div, sqrt, min, max, ceil, floor, trunc, nearest,
+  promote and demote, scalar and SIMD (EX §7.7). This is the
+  deterministic profile, minus relaxed SIMD's dot product (§11.5). The
+  runner mode `spec2-canon` runs the whole suite with it.
+- **The FP contraction canary.** Every load first evaluates `a*b + c`
+  through the same helpers the handlers use, on volatile inputs chosen
+  so that a fused result differs. That costs nanoseconds, and keeps the
+  library free of writable static state. If contraction happened, the
+  load fails with `SWASHM_LIMIT` "floating-point contraction is
+  enabled: build with -ffp-contract=off". It catches clang with an
+  explicit `-ffp-contract=fast`, which no macro reveals.
+
+### 7.9 SIMD and big-endian
+
+- **Representation.** Vector extensions (`typedef u32 u32x4
+  __attribute__((vector_size(16)))` and friends) are used inside
+  `simd.cpp` helpers. Slots and memory hold the little-endian image, and
+  helpers load and store it with `__builtin_memcpy`. They never
+  dereference a vector pointer into slots or memory.
+- **Big-endian** hosts swap per lane on load from and store to the image.
+  The swap is free on little-endian. Bitwise ops, moves, loads and stores
+  of whole v128s never swap (SI §4.9, option A).
+- **No UB in lanes**: unsigned lanes for arithmetic, masked shift counts,
+  clamping before `__builtin_convertvector`, Wasm min/max NaN rules per
+  lane, and `trunc_sat` clamps.
+- **Builtins.** `__builtin_shufflevector` needs GCC 12. Clang-only
+  elementwise builtins sit behind `__has_builtin` with portable
+  fallbacks.
+- **Handlers** for v128 are one line each, calling a helper with slot
+  pointers: `simd_i32x4_add(fp + d, fp + a, fp + b)`. That keeps `run()`
+  small at `-O0`. A helper may still inline at `-O2`, under the frame
+  gate.
+- **Relaxed SIMD** (3.0) uses SI §3.5's choices. Most relaxed ops alias a
+  2.0 handler (§11.5).
+
+
+## 8. Instantiation
+
+`swashm_instantiate(x, m, imports, n)` runs in four phases. The first two
+settle every failure that leaves no trace. The last two make the instance
+and its effects visible. The order is 3.0's `$instantiate` (EX §7.8),
+which is 2.0's order with globals evaluated in sequence.
+
+### 8.1 Phases
+
+```cpp
+// instance.cpp: instantiate m in x's store. Nothing changes until the
+// sizing check passes, and after it nothing can fail except by a trap.
+static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
+                                 swashm_Extern *imports, iz n)
+{
+    swashm_Store *s = x->store;
+    Plan p = plan(x, m, imports, n);        // phase 1: read-only
+    if (p.r.status) return p.r;             // BADCALL, LIMIT or LINKERR
+    if (p.bytes > s->region.end - s->region.beg) return status(SWASHM_OOM);
+    if (!hookmemories(s, m, &p)) return status(SWASHM_OOM);  // released
+    swashm_Instance *inst = build(s, m, imports, &p);        // phase 2
+    initglobals(x, inst);                   // phase 3: cannot trap
+    inittables(x, inst);
+    i32 trap = applysegments(x, inst);      // phase 4: visible effects
+    if (trap) return failed(x, inst, trap);
+    return runstart(x, inst);               // READY, FAILED or a stop
+}
+```
+
+**Phase 1: checks, with nothing changed.**
+1. **API checks**, which give `SWASHM_BADCALL`:
+   - the exec is valid and in a state that allows the call (§2.2);
+   - the module is valid, and `n` equals its import count;
+   - each extern's kind is in range, and its object has the right magic
+     and belongs to this store.
+2. **Canonical lookups.** Each of the module's rec groups is looked up in
+   the store's registry, read-only, charging the instantiation budget
+   (§4.3). Running out is `SWASHM_LIMIT` "module too complex".
+3. **Import matching**, in import order (§8.2). The first failure is
+   `SWASHM_LINKERR` with `import` set to its index: "unknown import" for
+   an extern of kind 0, else "incompatible import type".
+4. **Resource caps.** An own memory whose min exceeds `mempages`, or an
+   own table whose min exceeds `tableelems`, is `SWASHM_LIMIT` ("memory
+   size exceeds the store's limit", "table size exceeds the store's
+   limit"). Declared maxima are never a reason to fail.
+5. **The initializer stack.** Initializers run on the exec's free slots
+   (phase 3), so `m->constdepth` slots must fit between `x->r.top` and
+   `stackend`, else `SWASHM_LIMIT` "exec stack too small for
+   initializers". This needs a value stack under a few KiB to happen.
+
+**Phase 2: allocation, decided by one check.**
+1. **Sizing.** `p.bytes` is an upper bound of everything phase 2 takes:
+   the instance and its arrays, own functions (one array), tables with
+   their min elements, memories with their min pages unless hooked,
+   globals, tags, the dropped bitsets, every canonical type counted as
+   new (§3.3), growth of the traced-object lists (3.0, §11.7), and 16
+   bytes of alignment slack per allocation. One comparison with the
+   region's free space decides `SWASHM_OOM`.
+2. **Hooked memories** are requested next, through `swashm_Alloc`. If the
+   hook refuses one, the memories already obtained are released through
+   it, and the result is `SWASHM_OOM`.
+3. **Registration.** Rec groups that phase 1 did not find are inserted
+   into the registry. This comes after the last fallible step, so no
+   registry node can ever point at reclaimed memory.
+4. **Objects.** The instance, its arrays, its functions, tables (elements
+   null), memories (zeroed, or hooked), globals and tags. Every
+   allocation is `affirm`ed: the sizing made them infallible.
+
+**Phase 3: private initialization, which cannot trap.**
+- **Globals**, in order. Each initializer runs on a small evaluator over
+  the validated bytes, using the exec's slots above `x->r.top`. It sees
+  the imported globals and, with `EXTCONST`, the earlier own globals.
+  `i32`/`i64` arithmetic wraps, so nothing traps.
+- **Table initializers** (3.0) fill each own table's min elements. They
+  see only imported globals (EX §7.4; validation enforces it).
+- Nothing outside the new objects has changed yet.
+
+**Phase 4: visible effects.**
+1. **Active element segments**, in index order: evaluate the offset,
+   check `offset + count <= size` in u64 against the table's current
+   size, and write the items. A failed check is `SWASHM_TRAP_TABLE` "out
+   of bounds table access", with nothing of that segment written. Each
+   applied segment is marked dropped. Then every declarative segment is
+   marked dropped.
+2. **Active data segments**, likewise against the memory's size:
+   `SWASHM_TRAP_MEMORY` "out of bounds memory access".
+3. **The start function.** The state becomes `INITIALIZING`, and
+   `x->starting` records the instance. The start function is called
+   through the exec's stub like any `swashm_call` with no arguments:
+   metered, with every status of a call, and resumable when the exec is
+   not nested (§2.2). On return the state becomes `READY`. A module
+   without a start function becomes `READY` at once.
+
+- **A trap in phase 4** makes the instance `FAILED` and returns
+  `SWASHM_TRAP` with the instance. Writes made before it stay, as
+  `linking.wast` requires.
+- **Segment initialization is unmetered.** Its work is linear in the
+  module's segment bytes, every bounds check comes before the copy, and
+  the fuel schedule stays about Wasm instructions.
+- **Nothing is ever rewound.** A failed instance keeps all its objects.
+  Its functions may already sit in shared tables, where they stay
+  callable.
+
+### 8.2 Import matching
+
+A provided extern matches when its kind equals the import's and:
+
+| Kind | 2.0 | 3.0 |
+|---|---|---|
+| func | `f->type == inst->types[t]`: canonical identity | `f->type` is t or a declared subtype of it (the display, §4.3; M9) |
+| table | identical element types; limits match | element types equivalent; equal address types (M7) |
+| memory | limits match | equal address types (M7) |
+| global | equal mutability and identical value types | immutable: provided type is a subtype; mutable: equivalent (M9) |
+| tag | n/a | identical canonical types; identity is the `swashm_Tag` object (M10) |
+
+- **Limits match** on the object's *current* size: the provided size is at
+  least the import's min, and if the import declares a max, the object
+  has a declared max no larger. The object's declared limits are its
+  `lim` field, never the store's caps (TE §3.5: `imports.wast` links
+  `(memory 0 3)` against spectest's max of 2).
+- **A type that phase 1 found nowhere** in the registry matches no
+  provided object, since every object's type is registered.
+- **Identity, not copies.** An imported global, table, memory or tag *is*
+  the provided object. Globals are shared cells (§4.6), and an imported
+  tag catches exceptions thrown with the exporter's tag (EX §7.6).
+
+### 8.3 Segments at run time
+
+- **Dropped bits** are per instance (`elemdropped`, `datadropped`).
+  `table.init` and `memory.init` treat a dropped segment as empty, so a
+  nonzero length traps and a zero length at a valid offset succeeds.
+  `elem.drop` and `data.drop` set the bit and cannot fail.
+- **Passive element segments are lazy** (perf's design). `table.init`
+  converts the pre-decoded items (§4.4) as it copies them:
+  `ITEM_FUNC` → `inst->funcs[i]`, `ITEM_NULL` → 0, `ITEM_GLOBAL` → the
+  global's value. That equals eager evaluation, because constant
+  expressions read only immutable globals and `ref.func` always yields
+  the same object. Instances therefore keep no per-segment arrays, which
+  matters with 402 instances in one suite file. GC's `struct.new` items
+  break the equivalence, so GC evaluates eagerly (§11.8).
+- Bounds are checked before any element or byte is written (EX §2.5).
+
+### 8.4 Outcomes
+
+| Outcome | Status | `instance` | State | Effects |
+|---|---|---|---|---|
+| misuse | `BADCALL` | 0 | none | none |
+| unresolved or mismatched import | `LINKERR`, `import` set | 0 | none | none |
+| a cap, the type budget, the initializer stack | `LIMIT` | 0 | none | none |
+| region or hook refused | `OOM` | 0 | none | none |
+| segment out of bounds | `TRAP` | set | `FAILED` | earlier segments stay written |
+| start traps, throws, exhausts, runs out of memory | `TRAP`, `EXCEPTION`, `EXHAUSTED`, `OOM` | set | `FAILED` | all segments written |
+| start stops, exec not nested | `OUTOFFUEL`, `INTERRUPTED`, `YIELDED`, `resumable` | set | `INITIALIZING` | `swashm_resume` ends `READY` or `FAILED`; `swashm_abandon` makes it `FAILED` |
+| start stops in a nested exec | the same, `resumable` 0 | set | `FAILED` | |
+| success | `OK` | set | `READY` | |
+
+- `swashm_export` and `swashm_exportat` return kind 0 unless the instance
+  is `READY`, so a host cannot reach an instance the spec says does not
+  exist. `swashm_memoryof` works in every state, for host functions
+  called by the start function (§2.4).
+- An instance's own functions work in every state: through shared
+  tables, re-exports by other instances, and the start function itself.
+
+### 8.5 spectest and the runner's linker
+
+The runner builds one `spectest` per `.wast` file with the public API
+(TE §4.1), and defines it in a fresh linker under "spectest":
+- the `print*` functions (`newfunctype`, `newfunc`), printing only with
+  `-v`;
+- the globals `global_i32`, `global_i64` (666), `global_f32` (bits
+  0x4426a666) and `global_f64` (bits 0x4084d4cccccccccd);
+- `table` (funcref, 10 to 20), `table64` (3.0: i64 addresses, 10 to 20)
+  and `memory` (1 to 2 pages), each created once per file, so every
+  importer in the file shares them.
+
+Commands map to the API as follows:
+- `module`: `swashm_load`, then `swashm_resolve` into an import array,
+  then `swashm_instantiate`.
+- `register`: `swashm_defineinstance` on a `READY` instance. A failed
+  instance is never registered.
+- The linker returns whatever is defined under a name and ignores the
+  requested kind, so a mismatch surfaces as "incompatible import type"
+  from instantiation, exactly as the reference's spectest behaves (TE
+  §4.2).
+- Unknown names, including those of the registered empty module "not
+  wasm", fail in `swashm_resolve` as "unknown import".
+
+
+## 9. Testing
+
+### 9.1 Trust boundaries and invariants
+
+There are three parties:
+- **The module** is hostile.
+- **The host** is trusted, but its cheap mistakes are checked (§2.1).
+- **swashm** splits into a large, untrusted front end and a small trusted
+  computing base (TCB).
+
+| Layer | Files | Trusted for memory safety |
+|---|---|---|
+| front end: decoder, validator, translator | `reader`, `module`, `types`, `valid*`, `xlat*` | no |
+| TCB: verifier, interpreter, host boundary, store | `verify.cpp` (verifier part), `interp.cpp`, `h_*.inc`, `numeric.cpp`, `simd.cpp`, `store.cpp`, `api.cpp`, `exn.cpp` (3.0) | yes |
+
+- **A front-end bug** either produces IR the verifier rejects (a load
+  failure, "internal error: IR verification failed") or valid IR that
+  computes wrong results. It cannot reach host memory, because the
+  invariants below don't depend on the front end.
+- **A TCB bug** can be anything. So the TCB is kept small, reviewed line
+  by line, fuzzed directly (`fuzz_chaos`, `fuzz_verify`), and guarded by
+  `harden` where one broken invariant would become a wild access.
+
+| # | Invariant | Established by | Checked by |
+|---|---|---|---|
+| I1 | every slot operand and span lies below `frameslots` | translator | verifier |
+| I2 | every branch, `br_table` entry and catch clause lands on an instruction start in its function | translator | verifier |
+| I3 | every op is known, every instruction ends inside the function, the last is a terminator | translator | verifier |
+| I4 | every index immediate is below the module's count of its kind | translator | verifier |
+| I5 | every frame lies inside its exec's value stack | call handlers | integer compare at every call |
+| I6 | frame records live apart from slots; a push checks `recend`, a pop checks `recs` | call and return handlers | compares; `harden` on the pop |
+| I7 | `(mem, memsize)` is one Memory's pair at one moment (§3.5) | handlers | ASan poisoning of abandoned blocks; differential fuzzing |
+| I8 | every linear-memory and table access is bounds-checked in u64 before a pointer is formed | handlers | unit tests; `fuzz_chaos` |
+| I9 | a reference word is followed only after a check: funcrefs where they enter from slots or the API, exnref handles on every use (§4.7) | handlers, API | `fuzz_chaos`; API tests |
+| I10 | every cycle consumes fuel: backward edges cost ≥ 1, calling functions have entry cost ≥ 1, `FUEL` costs ≥ 1 | translator | verifier |
+| I11 | a handler reads all its operands before writing its destination | handlers | review; plain-vs-optimized differential |
+| I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates | handlers | `SWASHM_TEST` slot checks; differential |
+
+The bounds that hold for any input:
+
+| Resource | Bound | Mechanism | When exceeded |
+|---|---|---|---|
+| native stack | `reentry` × (`run()` + `callhost()` + host frames) | `store->depth` check; `run()` ≤ 512 B at `-O2`, 4 KiB at `-O0` | `EXHAUSTED` |
+| value stack | `ExecConfig.stack` | I5 | `EXHAUSTED` |
+| frame records | `ExecConfig.frames` | I6 | `EXHAUSTED` |
+| time in Wasm | the fuel; an interrupt within a slice | I10 and the charges | `OUTOFFUEL`, `INTERRUPTED` |
+| time and memory in load | 16 × bytes + 2^20 work units; 40 B per byte + 1 MiB | the work budget (§5.5) | `LIMIT`, `OOM` |
+| time in instantiation | linear in the module and the min sizes; 16 × type bytes + 2^16 type probes | §4.3, §8.1 | `LIMIT` |
+| memory at run time | the region or the hook; `mempages`; `tableelems` | growth returns -1 | -1 |
+| exception objects (3.0) | the region | collection first (§11.7) | `OOM` |
+
+### 9.2 The spec runner
+
+`tests/spectest.cpp` is a small program on the public API alone. It
+links `tests/json.cpp` (an arena JSON parser meeting TE §8) and one
+platform layer (`main_posix.cpp` or `main_win32.cpp`, CRT-free, in the
+house style). It handles every command of TE §3.2, including 3.0's
+`module definition`, `instance`, `assert_exception` and `either`.
+
+**Policies:**
+- **Categories are strict**, as in the reference: a decode error inside
+  `assert_invalid` fails. During M1 a MALFORMED/INVALID swap is a
+  warning, so progress stays measurable. The M1 gate requires none.
+- **A `LIMIT` or `OOM` on `assert_malformed` or `assert_invalid` is a
+  failure** (§0.4).
+- **Messages.** Trap texts map to trap codes. "out of bounds" (TE §3.4)
+  accepts either bounds code, and "uninitialized element 2" is
+  prefix-matched. Decode and validation messages are compared by prefix
+  only with `--strict-text`, which M1 reports and M4 requires.
+- **`assert_exhaustion`** passes only on `EXHAUSTED`. `OUTOFFUEL` is a
+  failure of its own kind, as is `OOM`.
+- **Values** stay bits from JSON to the API and back. Patterns:
+  `nan:canonical` and `nan:arithmetic` per lane, wabt's funcref `"0"` as
+  "any non-null", externref `"0"` as a real payload, plus the other
+  converters' null spellings (TE §7).
+- **Fuel.** Each action gets `--fuel` (default 2^34) and fails if it runs
+  out. A per-file feature table, `tests/features.inc` (TE Appendix B's
+  "needs" column, and the mask of features implemented so far), makes
+  a 3.0 file exit 77 while a feature it needs is missing.
+
+**Output and exit codes** (TE §3.7): `file:line: command: detail` per
+failure, a summary line per file, and exit 0 (all passed), 1 (any
+failure), 77 (unrunnable: a stub JSON or a missing feature) or 2 (usage
+or I/O).
+
+**Modes.** Each one replays the whole suite through another path and
+must pass everything:
+
+| Flag | CTest label | What it proves |
+|---|---|---|
+| `--plain` | `spec2-plain` | the plain translation (§6.12) agrees on every command |
+| `--chunk Q`, Q = 1, 7, 1000 | `spec2-chunk1`, `-chunk7`, `-chunk1000` | every action runs on fuel grants of max(Q, `need`), resuming until done: same results and the same total fuel as one grant |
+| `--reenter` | `spec2-reenter` | every action goes through a host function that makes a nested `swashm_call`: nesting, status and trap propagation |
+| `--alloc` | `spec2-alloc` | memories come from a reserve-and-commit hook (`mmap` or `VirtualAlloc`): the fixed-base path |
+| `--canon` | `spec2-canon` | with `SWASHM_LOAD_CANONNAN`, every NaN assertion still passes |
+| `--digest` | used by G-det | prints one hash of every outcome and of each action's fuel |
+
+The digest hashes a NaN result as its pattern class, because hardware
+NaN payloads differ between architectures. Under `--canon` it hashes
+exact bits.
+
+The runner also provides a host module named "swashm" for swashm's own
+scripts in `tests/wast/`: `fuel` (remaining fuel as i64), `yield`
+(returns `YIELDED` once, then succeeds on resume), `trap` (a host trap
+with a message) and `reenter` (calls a funcref through a nested
+`swashm_call`). Fuel accounting, yields and limits are therefore
+testable as ordinary `.wast` assertions.
+
+**CTest wiring** follows TE §6.3:
+- one test per `.wast`, converted at build time by
+  `tests/wast2json.cmake`, with `SKIP_RETURN_CODE 77` and `TIMEOUT 300`;
+- suites `spec2` (2.0 flags), `spec3` (3.0 flags; its directory defaults
+  to `ref/spec-3.0/test/core` from M6) and `wast` (swashm's scripts);
+- the mode suites reuse the converted JSON with different runner
+  arguments, so nothing converts twice;
+- `SWASHM_SPEC_EXCLUDE` defaults to `^gc/`;
+- hosts without wabt (the Windows hosts) set `SWASHM_SPEC2_JSON_DIR` or
+  `SWASHM_SPEC3_JSON_DIR` to a converted tree copied from a Unix build
+  (TE §6.5);
+- nothing of this exists under FetchContent.
+
+**Exception-handling tests** (M10). wabt cannot convert
+`exceptions/try_table.wast` or `exceptions/tag.wast` (TE §5.4), so:
+1. `tests/wastsplit.cmake` splits such a file into top-level commands,
+   converts each module together with the commands that follow it,
+   drops the groups wast2json rejects, and records each dropped command
+   as a skip. Most of `try_table.wast` is plain exception handling and
+   survives.
+2. The dropped cases are rewritten by hand in `tests/wast/eh/` as
+   `(module binary ...)` scripts. Their bytes come from smith's module
+   encoder and are reviewed against the original text with swashm's
+   disassembler.
+3. The rec-group tests (`type-canon`, `type-equivalence`, `type-rec`)
+   get the same treatment at M9 in `tests/wast/types/`, limited to
+   function types.
+4. Converting with the reference interpreter (OCaml) or `wasm-tools`
+   would cover the files exactly. Both need software installed, which
+   is the user's decision (§16).
+
+### 9.3 Unit, API and build tests
+
+| Test | What |
+|---|---|
+| `tests/unit.cpp` | white box: includes `../src/swashm.cpp`, then the per-area fragments `tests/unit_*.inc`, one owner each (§12) |
+| `unit_alloc.inc` | `make`/`makeback` edge cases, including a zero count when the free space is smaller than the alignment pad |
+| `unit_reader.inc` | LEB128 corner cases, error order and messages, UTF-8 |
+| `unit_numeric.inc` | conversions and rounding against EX §1's tables; a nightly exhaustive run over all 2^32 f32 inputs |
+| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget |
+| `unit_xlat.inc` | golden IR: §6.11's examples, disassembled and compared as text |
+| `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected |
+| `unit_fuel.inc` | charge sites, `FUEL` splits, `need`, slices, interrupts |
+| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks |
+| `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots |
+| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL` |
+| `tests/header.c` | `swashm.h` alone, as C99, C11 and C++20, with `-Wall -Wextra -Wconversion -pedantic -Werror` |
+| `tests/cconsumer/` | `project(app LANGUAGES C)` fetching swashm, linked by the C driver, running a tiny embedded module |
+| `tests/unityhost/` | the unity inclusion test (§1.3) |
+
+Sanitizer and configuration runs:
+
+| Build | Compilers | Runs | Hosts |
+|---|---|---|---|
+| Debug: `-Og`, UBSan in trap mode, `SWASHM_TRAP` | GCC, clang | everything | all |
+| ASan + UBSan, `SWASHM_TEST` | GCC, clang | unit, API, spec2, spec3, fuzz regressions | macOS, Linux VM |
+| MSan | clang | unit, spec2 | Linux VM |
+| TSan | clang | the interrupt test (another thread calls `swashm_interrupt`) | Linux VM |
+| `-O0` | GCC, clang | spec2, nightly | Linux VM |
+| UBSan on ppc32 | GCC, dynamic, under QEMU | spec2, in the background (minutes) | rat |
+
+### 9.4 Static gates
+
+| Gate | Tool | Rule |
+|---|---|---|
+| symbols | `tools/symcheck.cmake` (`nm` over `libswashm.a`) | undefined symbols: only `memcpy`, `memmove`, `memset` (plus `bzero` on Darwin) and compiler-runtime helpers from an allowlist (`__udivdi3`, `__popcountdi2`, `__aeabi_*` ...); never `__stack_chk_fail`, `___chkstk_ms`, `__cxa_*`, `_Unwind_*`, `operator new` or any libm name. Defined symbols with external linkage: only `swashm_*`. No writable data outside `SWASHM_TEST` builds |
+| frames | `tools/stackusage.cmake` | `run()` ≤ 512 B at `-O2` and ≤ 4 KiB at `-O0` (§7.7); every function ≤ 4 KiB, so Windows needs no stack probes |
+| dispatch | `tools/dispatch.cmake` | the indirect-branch count in `run()`, per compiler and target, stays within 2% of its recorded baseline. Baselines change only by review. A collapse like perf's (83 of 575 branches) fails at once |
+| harden | a CTest grep | at most 10 `harden` sites |
+| verifier size | a CTest line count | the verifier part of `verify.cpp` ≤ 600 lines |
+| warnings | CI flags | `-Wall -Wextra -Werror` for the library and tests |
+| build cost | nightly | compile time and peak memory of `swashm.cpp` at `-O2`: growth over 25% needs review |
+
+The dispatch gate replaces perf's "90% of handlers" rule, which plain
+clang fails even when no hot handler is merged (451 of 575, judge
+measurement).
+
+### 9.5 Fuzzing
+
+**Targets** (`fuzz/fuzz_*.cpp`, each a libFuzzer entry point and an AFL++
+persistent loop through `fuzz/main_fuzz.cpp`):
+
+| Target | Input | Oracle |
+|---|---|---|
+| `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error" |
+| `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed |
+| `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run; fuel never increases |
+| `fuzz_stack` | a recursion-heavy smith module | exhaustion at the same depth under any slicing; `EXHAUSTED` and `OUTOFFUEL` never stand in for each other |
+| `fuzz_oom` | any module, a failure index k, an arena size | the k-th allocation fails: always `OOM` with `*perm` restored exactly; a larger arena never fails where a smaller one succeeded |
+| `fuzz_chaos` | a smith module and a chaos stream | a test hook writes arbitrary values into live slots between instructions: any outcome but a crash or sanitizer report |
+| `fuzz_verify` | a smith module, then random IR mutations | `verify()` and an independent slow checker (`fuzz/slowverify.cpp`, sharing only the format table) agree; accepted IR runs under ASan in chaos mode without a crash |
+| `fuzz_diff` | a smith module | results equal wasm3's (2.0 without SIMD; built out of tree) and libwabt's interpreter (in process, linked from `/opt/homebrew/opt/wabt/lib`), NaNs compared by class |
+| `fuzz_json` | raw bytes | the runner's JSON parser: no crash |
+| `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized |
+
+**smith** (`fuzz/smith.cpp`, with one `fuzz/smith_*.cpp` per feature area
+so agents extend it in parallel) turns input bytes into a valid module:
+- It builds typed code on a type stack, so every module validates.
+  Loops count down from small bounds, so most runs terminate.
+- It imports host functions that trap, yield, reenter or grow memory,
+  and it exports everything.
+- **The instrumented twin** is the same module with
+  `global.set $count (i64.add (global.get $count) (k))` at the start of
+  every region, where k counts the region's original non-free
+  instructions under §6.6's rules. smith computes k from the Wasm
+  structure, sharing no code with `xlat.cpp`. For a completed call the
+  twin's counter must equal the fuel the original consumed.
+- smith also encodes modules for the hand-written binary tests (§9.2).
+
+**Infrastructure:**
+- `fuzz/corpus/<target>/`: minimized seeds, starting from the suites'
+  modules.
+- `fuzz/regress/<target>/`: every finding, replayed by CTest (label
+  `fuzz-regress`) in every build.
+- `fuzz/ledger.md`: one line per campaign: target, configuration, CPU
+  hours, executions, coverage, findings.
+- Campaigns run on the Mac and the Linux VM. A milestone's G-fuzz gate
+  requires 24 CPU-hours per relevant target since its last change, with
+  no open findings.
+
+### 9.6 The host matrix
+
+| Host | Toolchains | Role |
+|---|---|---|
+| macOS arm64 (this Mac, M4) | clang 23, GCC 16 | development, ASan, fuzzing, benchmarks |
+| Linux aarch64 (the Ubuntu VM) | GCC, clang | MSan, TSan, `-O0`, frame gates, fuzzing |
+| rat.local | GCC 15 cross, QEMU | big-endian ppc32; x86-64 Linux under QEMU |
+| Windows 11 ARM64 (the UTM VM) | w64devkit GCC 16 | mingw, CRT-free consumer |
+| biron.local, Windows 11 x86-64 | w64devkit GCC 16 | real x86, benchmarks on a pinned P-core |
+| the XP laptop, i686 | w64devkit GCC 16 | 32-bit, x87-free floats, `-lgcc` helpers, old Windows |
+
+Rules for `tools/remote/`:
+- Copy files with `scp`, and never pipe an archive into a remote shell
+  together with a script.
+- Work in each host's temporary directory.
+- Never start, stop or restart a VM; if one is down, ask the user.
+- On the XP laptop, stop only processes the scripts started, by PID.
+- The Windows hosts get pre-converted JSON (§9.2).
+
+### 9.7 Gates
+
+Each milestone's gate is a set of these (§12):
+
+| Gate | Passes when |
+|---|---|
+| G-build | every configuration builds warning-free on all six hosts; header, C consumer and unityhost tests pass |
+| G-sym, G-frame, G-dispatch | the static gates of §9.4 |
+| G-spec2 | every runnable 2.0 command passes (52,893 in 148 files), with no category swap and no `LIMIT`/`OOM` on a rejection test |
+| G-modes | the plain, chunk, reenter, alloc and canon runs pass |
+| G-det | the `--digest` of spec2 (and spec3 from M6) is identical on all six hosts |
+| G-fuzz | §9.5's campaign budget for every relevant target, no open findings |
+| G-oom | `fuzz_oom`'s sweep over the suite corpus is clean |
+| G-spec3 | the milestone's 3.0 files pass, and spec2 under `SWASHM_F_V2` still passes completely |
+| G-perf | the milestone's targets in §10.2 |
+
+
+## 10. Performance
+
+### 10.1 Benchmarks and harness
+
+- **Kernels.** `bench/kernels/` holds the ten interp-bench kernels (IN
+  §4.14): fib, sieve, matmul, crc32, sha256, mandel, heapsort, vm, nbody
+  and memops. Each exports `run(n)` returning a u32 checksum and is
+  built with `wasm32-clang -O2 -nostdlib`.
+- **Additions**, as features arrive:
+
+  | Kernel | Measures | From |
+  |---|---|---|
+  | `simd` | a `-msimd128` dot product and blur | M3 |
+  | `hostcall` | a loop calling an imported host function: call overhead into and out of the host | M4 |
+  | `big` | a 10 MB module of 20,000 functions from smith at a fixed seed: load throughput and the verifier's share | M5 |
+  | `tailcall` | mutual recursion through `return_call` | M6 |
+  | `throw` | throw/catch and throw/`catch_ref` loops | M10 |
+
+- **`bench/swashm-bench.cpp`** loads, instantiates and calls `run(n)`,
+  then prints the checksum, load time and MB/s, and run time. It takes
+  `--fuel`, `--slice` and `--plain`.
+- **`bench/run.py`**, run as `uv run --no-project python bench/run.py`,
+  takes the best of 5 CPU times for swashm and for wasm3. wasm3 is built
+  out of tree from the read-only `~/src/wasm3` with
+  `-Dd_m3GuardedMemory=0` (IN §4.14). Checksums are compared modulo
+  2^32, and the script prints a table with the geometric mean.
+- **Pinning.** Linux runs under `taskset` on one core. On biron, the
+  process pins itself to a P-core through `ProcessorAffinity`. On macOS,
+  runs need an idle machine.
+
+### 10.2 Baseline and targets
+
+wasm3 on the M4 with explicit bounds checks, from IN §1.13 (CPU seconds):
+
+| Kernel (n) | native clang -O2 | wasm3 | wasm3 / native |
+|---|---|---|---|
+| fib (35) | 0.017 | 0.17 | 10.0 |
+| sieve (30) | 0.062 | 0.31 | 5.0 |
+| matmul (20) | 0.043 | 0.24 | 5.6 |
+| crc32 (400) | 0.045 | 0.12 | 2.7 |
+| sha256 (1000) | 0.037 | 0.45 | 12.2 |
+| mandel (1000) | 0.042 | 0.18 | 4.3 |
+| heapsort (20) | 0.089 | 0.69 | 7.8 |
+| vm (30000) | 0.184 | 1.38 | 7.5 |
+| nbody (3000000) | 0.095 | 0.98 | 10.3 |
+| memops (2000000) | 0.054 | 0.08 | 1.5 |
+
+The geometric mean is 5.7x native.
+
+| When | Target |
+|---|---|
+| M2 | geomean time ≤ 1.5x wasm3 on the M4 with clang; no kernel above 2x |
+| M3 | spec2 on an `-O0` build in at most 2 minutes on the Linux VM |
+| M5 | geomean ≤ 1.0x wasm3 on the M4 with clang and with GCC, and on the i9 with GCC; no kernel above 1.25x |
+| M5 | fuel costs ≤ 3% geomean and ≤ 10% on any kernel, against a benchmark-only build that compiles charges out |
+| M5 | the default slice costs ≤ 2% against an unlimited one |
+| M5 | `-O0` within 5x of `-O2` |
+| M5 | load time linear within 2x from 1 KB to 10 MB modules; at least 10 MB/s on `big`; the verifier at most 25% of load |
+| after M5 | stretch: geomean ≥ 1.25x faster than wasm3 |
+| after M5 | no change slows any kernel by more than 5% |
+
+The benchmark-only build (`SWASHM_BENCH_NOFUEL`) exists to measure fuel.
+It is not a feature, and the library has no switch to disable metering.
+
+### 10.3 Rules and the optimization queue
+
+- **The check-elision rule.** A run-time check is removed only where the
+  verifier, reading the IR alone, can prove it redundant. Linear-memory
+  bounds checks stay on every access: no guard pages and no signal
+  handlers. Explicit checks measured free on the M4 (IN §1.13).
+- **3.0 must not slow 2.0.** New features add IR ops, handlers and
+  translation rules. Dispatch, `CALL` and memory-0 access change only
+  with G-perf evidence.
+- **Measure before fusing.** Each superinstruction after M5 needs a
+  profile showing the pair among the hottest, and a kernel that gains.
+
+After M5, in order:
+
+| # | Item | Gate |
+|---|---|---|
+| 1 | a frame constant pool for f64 constants in loops | nbody/mandel gain ≥ 5% |
+| 2 | compare + `select` fusion | profile |
+| 3 | store of an immediate | profile |
+| 4 | **CG4**: 16-byte instructions whose handler is a 4-byte offset from an anchor (perf) | the dispatch gate on both compilers, with the compare-first charge; ≥ 5% geomean gain on the M4 and the i9 |
+| 5 | profile-picked pairs (IN §4.11, priority 3) | profile |
+
+CG4 saved a third of IR bytes in perf's measurements at equal speed, but
+it merged dispatch under clang with perf's charge form, so it is an
+experiment behind the gates rather than the design.
+
+
+## 11. Wasm 3.0, and room for GC
+
+Every 3.0 feature follows these rules:
+- **One feature bit each.** With the bit clear, every verdict is 2.0's
+  (§5.6), and after each feature lands the whole 2.0 suite still passes
+  under `SWASHM_F_V2`.
+- **Done means** its 3.0 files pass, smith generates it, and `fuzz_run`,
+  `fuzz_resume` and `fuzz_diff` (where an oracle supports it) have run
+  on it.
+- **No 3.0 feature slows 2.0 code** (§10.3).
+
+| Milestone | Feature | Bit | Encodings | wg-3.0 files |
+|---|---|---|---|---|
+| M6 | tail calls | `TAILCALL` | `return_call` 0x12, `return_call_indirect` 0x13 | `return_call`, `return_call_indirect` |
+| M6 | extended constant expressions | `EXTCONST` | `i32`/`i64` `add`, `sub`, `mul` in constant expressions; `global.get` of earlier immutable globals | `global`, `data`; `elem` also needs typed references, so it waits for M9 |
+| M7 | multi-memory | `MULTIMEMORY` | memarg flag bit 6 and a memory index; memory indexes on `memory.size`, `grow`, `fill`, `copy`, `init` | `multi-memory/` (41), `simd/simd_memory-multi`, `align` |
+| M7 | memory64, table64 | `MEMORY64` | limits flags 0x04 and 0x05 with u64 bounds; i64 addresses and table indexes | `memory64/` (25) |
+| M8 | relaxed SIMD | `RELAXEDSIMD` | 0xFD 256-275 | `relaxed-simd/` (7) |
+| M9 | typed function references | `FUNCREFS` | `63`/`64` reference types; `call_ref` 0x14, `return_call_ref` 0x15, `ref.as_non_null` 0xD4, `br_on_null` 0xD5, `br_on_non_null` 0xD6; table initializers (`40 00`); rec groups and `sub` of function types | new: `call_ref`, `return_call_ref`, `br_on_null`, `br_on_non_null`, `ref_as_non_null`, `local_init`, `ref`; changed: `br_if`, `br_table`, `elem`, `func`, `linking`, `local_tee`, `ref_is_null`, `select`, `table`, `unreached-invalid`, `unreached-valid`, `bulk-memory/table-sub`; the `type-*` files by hand (§9.2) |
+| M10 | exception handling | `EXCEPTIONS` | tag section 13, extern kind 4, `throw` 0x08, `throw_ref` 0x0A, `try_table` 0x1F, `exnref` 0x69 | `exceptions/` (all four, §9.2); the tag cases of `exports`, `imports` and `instance` |
+
+### 11.1 Tail calls
+
+| Wasm | IR |
+|---|---|
+| `return_call f`, f in the module | `TCALL base, Code *` |
+| `return_call f`, f imported | `TCALLX base, funcidx`, then `RETN base, R` |
+| `return_call_indirect t, tab` | `TCALLI base, idx, t, tab`, then `RETN base, R` |
+| `return_call_ref t` (M9) | `TCALLR base, ref`, then `RETN base, R` |
+
+```cpp
+L_TCALL:                                    // r.d base; cell 2: Code *
+    c = (Code *)ip[2].p;
+    if (x->stackend - fp < c->frameslots) goto exhausted;
+    CHARGE(c->cost);
+    xmov(fp, fp + ip[1].r.d, (iz)c->pslots*8);  // arguments to the frame base
+    zeroslots(fp + c->zfrom, c->zcount);
+    ip = c->ir;                             // the same frame and record
+    goto *ip->h;
+```
+
+- **The frame is reused.** The arguments move down to `fp[0..P)`, the
+  record is untouched, and the callee returns straight to the original
+  caller. 10^6-deep tail recursion uses one record and one frame, with no
+  reliance on the C compiler's `musttail` (TE §7).
+- **Across instances**, `TCALLX`, `TCALLI` and `TCALLR` switch `inst` and
+  reload the memory pair. The record still holds the original caller's
+  instance, so the eventual return restores it.
+- **A host callee** cannot replace a frame. The handler calls it through
+  the ordinary host path with the continuation set to the following
+  `RETN`, which then returns the host's results (EX §7.1). Wasm callees
+  never reach that `RETN`.
+- **Charges and checks** are the call's: the stack check against the
+  callee's frame at `fp`, then `Code.cost`, before anything moves, so a
+  stop leaves the arguments intact.
+- **Exception handlers** of the replaced frame no longer apply: catch
+  tables are keyed by instruction ranges, and the frame now runs the
+  callee's code (`try_table.wast:236-251`). A host callee is the one
+  exception, since its caller's frame stays behind as storage for the
+  arguments and results. So the host path of `TCALLX`, `TCALLI` and
+  `TCALLR` tells the throw routine to start at the caller's frame
+  (§11.7).
+- **Validation**: the callee's results must match the caller's (3.0:
+  subtypes), then the stack is polymorphic. A tail call ends its fuel
+  region.
+- **The verifier** treats `TCALL*` as calls for I10 (a self tail call
+  pays its own entry cost, which is at least 1) and checks the argument
+  span and the trailing `RETN`.
+
+### 11.2 Extended constant expressions
+
+- `module.cpp` accepts `i32`/`i64` `add`, `sub` and `mul` in constant
+  expressions, and `global.get` of imported or earlier immutable globals
+  in global initializers (BV §3.1, §3.5). Table initializers still see
+  only imported globals, and segment offsets see every immutable
+  global.
+- The initializer evaluator (§8.1, phase 3) gains the three operations,
+  wrapping. `ConstExpr.depth` records each expression's peak slots, and
+  `m->constdepth` their maximum.
+- Nothing in the interpreter changes.
+
+### 11.3 What 2.0 already reserves
+
+| Need | Reserved now |
+|---|---|
+| typed and GC reference types | `ValType` with `VT_NULLABLE`, the abstract heap codes 0x69-0x74 and `VT_CONCRETE` with a 20-bit index (§4.1); the public `swashm_Type` with `SWASHM_NONNULL`, `SWASHM_CONCRETE` and a 32-bit index |
+| iso-recursive type identity | rec groups canonicalized in the module (`DefType.group`, `canon`) and in the store (`CanonType.group`, group-relative values, §4.3) |
+| O(1) subtype checks | `CanonType.depth` and the `supers` display, already used by `call_indirect` for non-final types |
+| struct and array types | `DT_STRUCT`, `DT_ARRAY`; GC constructs are `LIMIT` "unsupported feature: gc" (§5.6) |
+| reference values | u64 words: funcref pointers end in 00, externrefs in 10, i31 in 1, GC objects in 00 (§4.7), so converting between extern and any keeps the word |
+| precise roots | the translator knows every slot's type at every point; reference maps (§11.7) |
+| frame walking | separate records; `ip` → `Code` by binary search over `m->codes` (§6.14) |
+| a collector that lives with arenas | the exception heap's blocks, handles and marking (§11.7) |
+| null locals | locals are zeroed at entry, and zero is null for every reference type |
+
+### 11.4 Multi-memory, memory64 and table64
+
+- **Memory 0 keeps its fast path.** Accesses to memory 0 with an i32
+  address and an offset below 2^32 stay `DAI`/`SAI` (§6.8). Every other
+  access is `MEMX`, which loads `base` and `size` from `inst->mems[k]`
+  and checks with `__builtin_add_overflow` (EX §7.3). Only memory 0 is
+  cached in registers, so the reload rules of §3.5 don't change.
+- **Bulk operations** take memory indexes (`BULK` fields). `memory.copy`
+  between memories of different address types takes the narrower type
+  for the length, and `memory.init` takes i32 source and length (BV
+  §3.4).
+- **memory64.** Limits are u64. Validity allows 2^48 pages for an i64
+  memory, as `memory64.wast` requires, while the runtime cap is
+  `mempages` (262,144 pages, 16 GiB, by default). `memory.grow` returns
+  -1 as an all-ones i64. Sizes and addresses are u64 throughout, which
+  2.0 already does, so 32-bit hosts work unchanged.
+- **table64.** i64 table indexes get their own IR ops (`CALLI64`, the
+  `TABLE*64` family), which read a full 64-bit index, so the i32 paths
+  keep their `(u32)` read. `table.copy` takes the narrower length type.
+- **Data segments** name their memory, and active offsets have the
+  memory's address type.
+- SIMD memory instructions decode their memarg through the same
+  function as scalar ones, so `simd_memory-multi` needs nothing extra.
+
+### 11.5 Relaxed SIMD
+
+The choices are SI §3.5's, the same on every host:
+
+| Instruction | Behaves as |
+|---|---|
+| `i8x16.relaxed_swizzle` | `i8x16.swizzle` |
+| `i32x4.relaxed_trunc_*` (4) | the matching `trunc_sat` |
+| `f32x4`/`f64x2` `relaxed_madd`, `relaxed_nmadd` | unfused: `round(round(a*b) + c)`, with `-a` for nmadd |
+| `relaxed_laneselect` (4) | `v128.bitselect` |
+| `relaxed_min`, `relaxed_max` | `min`, `max` |
+| `i16x8.relaxed_q15mulr_s` | `q15mulr_sat_s` |
+| `i16x8.relaxed_dot_i8x16_i7x16_s` | b unsigned, saturating i16 pair sums |
+| `i32x4.relaxed_dot_i8x16_i7x16_add_s` | `extadd_pairwise_s` of the above, plus c |
+
+- The decoder maps 14 of the 20 ops (256-260, 265-273) straight to 2.0
+  IR ops. New handlers are the four madd and nmadd ops (a multiply and
+  an add, each rounded) and the two dot products.
+- **Unfused madd** needs no FMA instruction and no libm, and the
+  contraction guards (§7.8) keep the compiler from fusing it.
+- **The dot product** choice is the only one inside both the formal
+  definition and the newer testsuite (SI §3.3). It is not the
+  deterministic profile's "b signed". §16 asks the user to choose.
+- Under `SWASHM_LOAD_CANONNAN`, madd and nmadd canonicalize like add.
+- Tests: `relaxed-simd/` (7 files; `i32x4_relaxed_trunc` has no
+  assertions). The newer `ref/testsuite` probes the dot product's corner
+  case, and the chosen behavior passes it as well.
+
+### 11.6 Typed function references
+
+- **Types.** `(ref null? ht)` with `ht` abstract or a type index (§4.1).
+  Every type equality of 2.0 becomes subtyping (BV §3.3): operands,
+  labels, call results, segments against tables, imports (§8.2).
+- **Validation.**
+  - Non-defaultable locals: a bitset plus an undo log, restored at each
+    `end` (`Ctl.inits`), so each initialization is O(1).
+  - `br_on_null`, `br_on_non_null` (the label must end in a reference),
+    `call_ref`, `return_call_ref`, `ref.as_non_null`, `ref.func` typed by
+    its function, typed `select`.
+  - Element segments of kinds 0-3 are `(ref func)`, non-null.
+  - Table initializers (`40 00 tabletype expr`), required for
+    non-nullable element types.
+- **IR.**
+  - `CALLR base, ref`: null traps `SWASHM_TRAP_NULLFUNC`; then the word
+    is checked as a funcref from a slot (§4.7), then entered like
+    `CALLX`. The static type needs no run-time check: validation
+    guarantees it, and a translator bug would still only produce wrong
+    results, because the callee checks its own frame (I5).
+  - `REFASNN src`: null traps `SWASHM_TRAP_NULLREF`.
+  - `BRNULL` and `BRNONNULL`: zero tests in the `BRC`/`BRCM` formats,
+    carrying values like `br_if`.
+  - `TCALLR` (§11.1).
+- **Rec groups and declared subtypes of function types** use the
+  machinery that already canonicalizes 2.0 types (§4.2-§4.3), with
+  `final` from `sub`/`sub final`. `call_indirect` on a non-final expected
+  type adds the display test.
+- **API.** Concrete reference types cross the API as store-relative
+  indexes (`SWASHM_CONCRETE`, `swashm_reftype`), so host functions can
+  take and return `(ref $t)`. Module introspection reports
+  module-relative indexes, which `swashm_modulesig` resolves.
+- Locals start zeroed, which is null, and validation forbids reading a
+  non-nullable local before it is set, so execution needs no check.
+
+### 11.7 Exceptions
+
+**Goals** (the orchestrator's and the judges'):
+- `throw` plus `catch` allocates nothing;
+- no throw/catch loop leaks, although exnrefs escape into globals and
+  tables;
+- every unit of work is paid in fuel, collection included;
+- a stop happens only before anything changes;
+- a stale or forged exnref is rejected, never followed.
+
+**Translation.** `try_table` emits no IR. It adds a `Catch` entry to its
+function's table, and its body translates like a `block`.
+
+```cpp
+struct Catch {                  // one try_table: the IR it covers
+    i32  start, end;            // cells [start, end)
+    i32  parent;                // enclosing try_table's entry, -1 if none
+    i32  clause, nclauses;      // its clauses in Code.clauses, in order
+};
+
+enum : u8 { CL_CATCH, CL_CATCHREF, CL_CATCHALL, CL_CATCHALLREF };
+
+struct Clause {
+    u8   kind;
+    u32  tag;                   // tag index, for CL_CATCH and CL_CATCHREF
+    Cell br;                    // a branch cell outside the IR: disp is the
+};                              //   landing's cell index (origin 0), x the
+                                //   label's base slot, then the cost
+
+struct RefNode { u16 slot; i32 up; };   // a traced temp; up: the one below, or -1
+struct RefMap  { i32 cell; i32 top; };  // a frame paused at cell: temps from top down
+```
+
+- **Clauses are branch cells**, so labels patch their displacement and
+  cost like any branch (§6.5, §6.6). A landing at or before the
+  `try_table`'s start is backward, and must cost at least 1 (I10).
+- **`throw x`** is `THROW base, x`: the payload is the top entries,
+  materialized in their home slots like call arguments. **`throw_ref`**
+  is `THROWREF src`.
+- **Reference maps.** A function that ever holds an exnref gets a map at
+  each cell where one of its frames can be paused while a collection
+  runs:
+  - every charging instruction's start, where a frame stops or throws,
+    and where a host call is in progress;
+  - every call's return cell, where a caller waits.
+
+  A map lists the traced temps live at that cell. Traced locals
+  (`Code.reflocals`) are always scanned. Functions without exnrefs have
+  no maps, which is almost all of them. A return cell's map includes the
+  call's traced results. While the callee runs, those slots belong to
+  the callee's frame and may hold anything. Scanning them can only keep
+  an object alive longer, never free one early, because every candidate
+  word goes through `exnget` (below).
+- **Maps stay linear.** Traced temps form a persistent stack: each push
+  of a traced temp adds a `RefNode` pointing at the one below, and a map
+  is just the top node at its cell. To keep pushes at the top, a
+  `local.get` of an exnref local always emits `COPY` instead of an
+  alias, and a materialized `ref.null` needs no node. `else` and `end`
+  rebuild the stack from the node saved in their `Ctl`, adding nodes for
+  the traced params (`else`) or results (`end`). Nodes and maps are at
+  most 8 bytes per charging instruction or traced push, inside the IR
+  bound of §6.12.
+- **Code fields**, §4.4: `catches`, `clauses`, `refmaps`, `refnodes` and
+  `reflocals`, all built in scratch and copied to perm with the offset
+  map.
+
+**The heap.** Exception objects live in a per-store heap of 16 KiB
+blocks taken from the region. Handles name them.
+
+```cpp
+struct Exn {                    // an exception object: a 16-byte header
+    swashm_Tag *tag;            //   on every host (32-bit hosts pad it),
+    u32         slot;           //   then nslots payload slots at offset 16;
+    u32         nslots;         //   slot: its handle's index
+};
+
+struct ExnSlot {                // what a handle index names
+    u32  gen;                   // handles must carry this generation
+    i32  next;                  // the next free slot, when free
+    Exn *obj;                   // 0 when free or retired
+};
+
+struct ExnHeap {
+    ExnSlot        *slots;   i32 nslots, capslots;  i32 freeslot;
+    u32            *mark;           // per slot: 0 unmarked; else marked, and
+                                    //   the link of an intrusive gray stack
+    u8            **blocks;  i32 nblocks, capblocks;
+    u8             *class_;         // per block: size class + 1, 0 = empty
+    i32            *empty;   i32 nempty;           // reusable empty blocks
+    Exn            *free[EXN_NCLASS];              // per size class
+    i64             allocated;      // bytes since the last collection
+    i64             threshold;      // collect when allocated would pass it
+    swashm_Global **globals; i32 nglobals, capglobals;  // traced, store-wide
+    swashm_Table  **tables;  i32 ntables,  captables;
+    u64            *pins;    i32 npins,    cappins;     // host-made, §below
+};
+
+// The live exception a word names, or 0 for null, stale or forged words.
+static Exn *exnget(ExnHeap *h, u64 w)
+{
+    u32 i = (u32)w >> 2;
+    if ((w & 3) != 3 || i >= (u32)h->nslots) return 0;
+    return h->slots[i].gen == (u32)(w >> 32) ? h->slots[i].obj : 0;
+}
+```
+
+- **Handles** are `gen << 32 | index << 2 | 3` (§4.7). Freeing an object
+  increments its slot's generation. A slot whose generation would wrap
+  is retired and never reused, so no handle can ever name a later object
+  in its slot.
+- **Size classes** run from 32 B to 16 KiB in steps of about 1.25-1.5x,
+  about 20 classes, one class per block. The largest exception (1,000
+  v128 parameters: 16 + 16,000 bytes) fits one block. Sizes are the same
+  on every host.
+- **Allocation**: the class's free list, else an empty block, else a new
+  block from the region, else `SWASHM_OOM`. Before that, **a collection
+  runs when the bytes allocated since the last one would pass the
+  threshold**, and a forced one runs when the region has no block left.
+- **The threshold** after a collection is
+  `max(64 KiB, live bytes, 8 × root words scanned)`. So collection work
+  is amortized O(1) per allocated byte, even beside a 10-million-entry
+  exnref table (the judge's scenario), and the heap stays within about
+  twice its live size plus the threshold.
+- **Determinism.** The trigger depends only on the program's allocations
+  and host-independent sizes, so collections, and their fuel, happen at
+  the same points on every host. Only a forced collection, near the end
+  of the region, depends on the host.
+- Slot table, block list, mark array and traced lists grow by doubling
+  into new region space, abandoning the old copies (at most 2x, as for
+  tables).
+
+**Throwing.** `THROW`, `THROWREF` and a host function returning
+`SWASHM_EXCEPTION` all call one out-of-line routine, after `SYNC` and
+after folding the fuel register into `x->fuel`. It runs four steps, and
+only the last changes program state:
+1. **Search, read-only.** From the throwing frame outward: find the
+   frame's `Code` from its cell and instance (§6.14); find the innermost
+   `Catch` containing the frame's cell (the record's return cell minus
+   one, for callers) by binary search and `parent` links; test each
+   clause in order, then the parent's. `catch x` matches when the
+   exception's tag *is* `inst->tags[x]` in the handler's instance;
+   `catch_all` always matches. The search stops at the activation's
+   bottom record, the one returning to the stub's `EXIT`. It counts its
+   work: frames passed plus clauses examined. When a host function
+   reached through `TCALLX`, `TCALLI` or `TCALLR` throws, the search
+   starts at the caller's frame instead, because Wasm has already
+   replaced the frame that made the tail call (§11.1).
+2. **Make room.** An object is needed when the clause is a `_ref` kind,
+   or the exception is uncaught, and the exception has no object yet
+   (`throw` creates none). Allocation may collect, which changes no
+   program state and adds its work to `x->debt`. No room even then:
+   `SWASHM_OOM`.
+3. **Charge** work + the clause's cost + (an object's bytes / 32 when
+   one is needed) + `x->debt`, all at once. If the fuel can't pay, the
+   exec stops with `SWASHM_OUTOFFUEL`, `need` set, and `ip` still at the
+   throw. Resuming searches again, finds the room already made, and
+   charges the same total. A rethrow at a host call site cannot be
+   resumable, because resuming would run the host function again, so
+   there the call ends with a non-resumable `SWASHM_OUTOFFUEL`.
+4. **Commit.** Allocate the object if needed, copying the payload into
+   it. Pop the records, set `fp`, `inst` and the memory pair to the
+   handler frame's, `memmove` the payload to the clause's slots (`catch`,
+   `catch_ref`), write the handle after it (`_ref` kinds), and continue
+   at the landing. Uncaught: store the handle in `x->exn`, reset the
+   activation and return `SWASHM_EXCEPTION`.
+
+- `throw_ref` of null traps `SWASHM_TRAP_NULLEXN`, and of a word that
+  fails `exnget` traps `SWASHM_TRAP_INTERNAL`. It never allocates: the
+  object keeps its identity.
+- Traps are never caught.
+- **The work is paid**: every frame passed and every clause examined
+  costs a unit, so deep stacks and long clause chains cannot amplify
+  time per unit of fuel. That fixes safe's and embed's uncharged scans.
+
+**Collection** is a non-moving, stop-the-world mark and sweep. Its roots
+are exact:
+- every activation of every exec in the store (`store->execs`, then
+  `x->r` and each `x->acts[d].outer`), frame by frame through the
+  records: traced locals, plus the map at the frame's paused cell;
+- an activation stopped at `ENTER`, before its first frame: the
+  arguments at `x->r.top`, typed by `x->r.target`'s type;
+- `x->exn` of every exec: the exception in flight or uncaught;
+- the pins (below);
+- every traced global and table element in the store;
+- transitively, the exnref payload slots of every marked object, by its
+  tag's type.
+
+Each candidate word goes through `exnget`, so garbage in a traced slot,
+which chaos fuzzing writes on purpose, can only fail the check. A missing
+map is a bug that `affirm` catches in test builds. In release builds it
+could free a live object, after which every use of its handle fails the
+generation check and traps `SWASHM_TRAP_INTERNAL`: wrong, but never
+unsafe. That is why exnrefs are handles while funcrefs stay pointers:
+funcrefs never die.
+
+The sweep frees unmarked objects (incrementing generations), rebuilds the
+free lists, and returns blocks with no live object to the empty list.
+Collection work is counted in words examined: root slots, table
+elements, payload slots traced, objects and slots swept. Its fuel is work
+/ 8, as debt, charged by the throw that caused it (§6.6). Work is
+host-independent, so fuel stays deterministic.
+
+**The host boundary.**
+- **`swashm_newexn`** checks the tag and the typed arguments
+  (references included), allocates, and returns the handle, or 0. It
+  never collects, so it can never invalidate a word the host holds.
+  Inside a host function the object is pinned: `callhost` saves the pin
+  count and restores it when the host function returns.
+- **`swashm_throw(call, exn)`** checks the word, stores it in
+  `x->exn` and returns `SWASHM_EXCEPTION`. A bad word returns
+  `SWASHM_BADCALL`, which becomes a host trap if the host function
+  returns it.
+- **A host function returning `SWASHM_EXCEPTION`** rethrows `x->exn` at
+  its call site. After a nested call on the same exec ended uncaught,
+  `x->exn` already holds that exception, so passing the status through
+  works. An exception from a nested call on another exec is passed on
+  with `swashm_throw(call, r.exn)`. With nothing pending, it is
+  `SWASHM_TRAP_HOST` "host function returned an invalid status".
+- **Exnref results** from host functions are checked like funcrefs; a
+  bad one is `SWASHM_TRAP_HOST`.
+- **`Result.exn`** is `x->exn`, a root until the exec runs again: a call
+  or resume clears it, and so does a host function returning normally.
+- **Other host-held words** are not roots. They stay valid until Wasm
+  next runs in the store, unless Wasm can reach them (the header's
+  rule).
+
+**Why nothing leaks:**
+1. `throw` with `catch` copies the payload slot to slot and allocates
+   nothing.
+2. `throw_ref` reuses its object.
+3. Only a `_ref` landing after `throw`, or an uncaught `throw`, allocates
+   one object. Once unreachable from the exact roots, the next
+   collection frees it.
+4. Collections are triggered by allocation volume, reuse cells and
+   blocks, and keep the heap near twice its live size. A loop of throw,
+   `catch_ref` and drop therefore runs forever in constant memory
+   (`unit_exn.inc` runs 10^7 rounds with no region growth after
+   warm-up).
+5. An uncaught exception lives until its exec runs again, a host-made one
+   until its host function returns.
+
+**The verifier** (§6.13) adds: catch ranges inside the function and
+properly nested; clause targets on instruction starts, backward ones
+costing at least 1; label spans plus payload (plus the handle) within
+`frameslots`; tag indexes below the module's count; map cells sorted and
+map and local slots below `frameslots`.
+
+### 11.8 GC on the same machinery
+
+GC adds object kinds, field access and casts, but no new infrastructure:
+- **Objects** live in the exception heap's blocks, with a header
+  `{CanonType *rtt; u32 len; u32 flags}`. Large arrays take runs of
+  blocks.
+- **Roots** are the same maps, with "traced" extended to the any
+  hierarchy and concrete struct and array types.
+- **Casts** (`ref.test`, `ref.cast`, `br_on_cast*`) are null and i31
+  tests, then the display check (§4.3), O(1).
+- **Element segments** with `struct.new` items make identity
+  observable, so GC instances evaluate them eagerly, once, into rooted
+  arrays (lazy evaluation, §8.3, stays for non-GC items).
+- **Constant expressions** may allocate at instantiation, under the
+  heap's limits.
+- **Externrefs.** `any.convert_extern` and `extern.convert_any` keep the
+  word, which the reserved encoding allows (§4.7).
+- **Cost to non-GC code**: none. No write barriers (non-generational,
+  non-incremental), no tag checks in other handlers.
+- **Tests**: `gc/` and the `type-*` files, through the converter route
+  (§9.2), removing the `^gc/` exclusion.
+
+**Left open: GC references as pointers or handles.** Pointers make field
+access one load, but a missing root becomes a use after free, so the maps
+join the TCB. Handles cost a dependent load per access, and keep the
+TCB as it is. The word encoding fits either: the low-bits-00 code point
+can hold a pointer or an index. The decision belongs to the GC milestone,
+with measurements from the exception heap, and the default is handles,
+for airtightness.
+
+
+## 12. Milestones and parallel work
+
+### 12.1 Rules
+
+- **One owner per file per milestone.** Only the owner edits a file.
+  Ownership may change between milestones, as the tables below say. A
+  file with no owner in the current milestone is frozen, and the lead
+  sends any fix it needs to its last owner.
+- **The lead** owns `swashm.h`, `CMakeLists.txt`, `tests/CMakeLists.txt`,
+  `src/swashm.cpp`, `src/base.cpp`, `src/limits.inc`, `src/defs.cpp`,
+  `src/end.inc`, the X-list roots `src/irops.inc` and `src/wasmops.inc`,
+  `tests/unit.cpp`, `tests/unit_alloc.inc`, and this document.
+- **`defs.cpp` is the contract.** It holds every struct of §4-§7 and
+  every cross-file prototype of §12.3. It is frozen at the start of a
+  milestone. An agent that needs a change asks the lead, who makes it
+  and tells every owner it affects.
+- **The handler vocabulary is frozen too.** The register names and the
+  macros of §7.1 (`OA`-`OD`, `NEXT`, `JUMP`, `CHARGE`, `TRAP`, `SYNC`,
+  the exits) are defined by the lead's M0 skeleton of `interp.cpp`.
+  Handler authors use them and change none of them.
+- **Stubs from day one.** M0 gives every cross-file function a stub in
+  its owner's file, failing safely (an error status, 0, or `affirm(0)`
+  for code that can't be reached yet). The unity build links at every
+  step, and agents start in any order.
+- **Fragments instead of shared lists.** IR ops go in
+  `src/irops_<area>.inc`, Wasm opcode rows in `src/wasmops_<area>.inc`,
+  unit tests in `tests/unit_<area>.inc`, generator code in
+  `fuzz/smith_<area>.cpp`. M0 seeds the 2.0 rows of every fragment from
+  `opcodes.tsv`, `simd-ops.tsv` and §6. Adding an IR row means adding
+  its handler, or the label table fails to compile.
+- **Delivery.** Each agent works on its own branch and delivers when its
+  unit fragment and its part of the milestone gate pass. The lead
+  integrates in dependency order and runs the whole gate. A failure
+  goes back to the owner of the failing file.
+
+### 12.2 The milestones
+
+**M0: skeleton.** Lead alone.
+
+| Files | Content |
+|---|---|
+| lead-owned files (§12.1) | the header as written; every struct and prototype; seeded fragments; stubs everywhere else |
+| `src/interp.cpp` | `run()` with registers, macros, exits and the label table (§7.1); handler fragments empty but for `ENTER`, `EXIT` and `TRAP` |
+| `tests/header.c`, `tests/cconsumer/`, `tests/unityhost/` | build tests (§9.3) |
+| `tools/symcheck.cmake`, `tools/stackusage.cmake`, `tools/dispatch.cmake` | static gates (§9.4); the dispatch baseline is recorded at M2 |
+
+Gate: G-build on all six hosts, G-sym, the frame gate on the skeleton.
+
+**M1: decoder and validator.** Four agents.
+
+| Agent | Files | Provides |
+|---|---|---|
+| reader | `reader.cpp`, `types.cpp`, `module.cpp`, `api.cpp` (load and introspection only), `unit_reader.inc`, `unit_types.inc` | the Reader, sections, module-level type canonicalization (§4.2), constant expressions, limits, `swashm_load`, the module queries |
+| valid | `valid.cpp`, `wasmops_core.inc`, `wasmops_ctl.inc` | the per-function loop (§5.4) and the work budget (§5.5), calling the stub translator hooks |
+| simdv | `valid_simd.cpp`, `wasmops_simd.inc` | 0xFD validation |
+| runner | `tests/spectest.cpp`, `json.cpp`, `main_posix.cpp`, `main_win32.cpp`, `wast2json.cmake`, `features.inc`; `fuzz/main_fuzz.cpp`, `fuzz_load.cpp`, `fuzz_json.cpp` | module, `assert_malformed` and `assert_invalid` commands; the spec2 CTest wiring; the load fuzzer |
+
+Gate:
+- all 719 binary `assert_malformed` and 2,146 `assert_invalid` commands
+  of spec2 reject in the right category: zero swaps, no `LIMIT` or
+  `OOM`;
+- all 1,599 `module` commands load;
+- the `--strict-text` mismatches are counted and reported;
+- the work census: no suite module uses more than 25% of its budget;
+- `fuzz_load` and `fuzz_json` clean after 24 CPU-hours each; G-build,
+  G-sym.
+
+**M2: translator, verifier, interpreter: 2.0 without SIMD.** Eight
+agents.
+
+| Agent | Files | Provides |
+|---|---|---|
+| xlat | `xlat.cpp`, `unit_xlat.inc`, `unit_fuel.inc` | the translator hooks: virtual stack, regions and charge sites, labels, branches, calls, emitters, the plain mode (§6) |
+| verify | `verify.cpp`, `fuzz/slowverify.cpp`, `fuzz/fuzz_verify.cpp`, `unit_verify.inc` | `verify`, `irlen`, `linkcode`, the disassembler (§6.13) |
+| core | `interp.cpp`, `h_ctl.inc`, `irops_ctl.inc` | dispatch, calls, returns, `br_table`, refuel, stops, traps, host calls, reentry (§7.1-§7.6) |
+| alu | `numeric.cpp`, `h_int.inc`, `h_float.inc`, `irops_int.inc`, `irops_float.inc`, `unit_numeric.inc` | integer and float handlers, conversions, the softsqrt (§7.8) |
+| memref | `h_mem.inc`, `h_ref.inc`, `irops_mem.inc`, `irops_ref.inc` | loads, stores, bulk memory, grow, tables, globals, references, `select` |
+| embed | `store.cpp`, `instance.cpp`, `api.cpp`, `unit_store.inc`, `tests/api.c` | stores, execs, objects, growth, the hook, instantiation (§8), every remaining API function, the linker |
+| runner | `tests/spectest.cpp`, `tests/wast/` | every command kind, the `spectest` and `swashm` host modules, `--plain` |
+| smith | `fuzz/smith.cpp`, `fuzz/smith_core.cpp`, `fuzz_run.cpp`, `fuzz_resume.cpp`, `fuzz_stack.cpp`, `fuzz_oom.cpp`, `fuzz_chaos.cpp`, `fuzz_diff.cpp` | the generator, the twin, the 2.0 fuzz targets |
+
+Gate:
+- spec2's 90 non-SIMD files, 27,416 commands, plus `spec2-plain`;
+- G-sym, G-frame, and G-dispatch with its baselines recorded;
+- the verifier's share of load time measured (target ≤ 25%);
+- G-perf for M2 (§10.2).
+
+**M3: SIMD.** Three agents.
+
+| Agent | Files |
+|---|---|
+| simd | `simd.cpp`, `h_simd.inc`, `irops_simd.inc` |
+| simdx | `xlat_simd.cpp` |
+| smith | `fuzz/smith_simd.cpp` |
+
+Gate: the 58 SIMD files (25,477 commands), so G-spec2 is complete:
+52,893 commands in 148 files. Also spec2 on big-endian ppc32 under QEMU,
+and an `-O0` spec2 run within 2 minutes.
+
+**M4: hardening and embedding.** Four agents.
+
+| Agent | Files |
+|---|---|
+| runner | `tests/spectest.cpp`: `--chunk`, `--reenter`, `--alloc`, `--canon`, `--digest`, `--strict-text` |
+| fuzz | `fuzz/main_fuzz.cpp`, `fuzz/fuzz_*.cpp`, `fuzz/corpus/`, `fuzz/ledger.md`, the campaigns |
+| embed | `store.cpp`, `instance.cpp`, `api.cpp`: backtraces, interrupts, the TSan test; `tools/swashm-run.cpp`; `doc/embedding.md` |
+| remote | `tools/remote/`, the six-host runs |
+
+Gate: G-modes, G-det, G-fuzz for every 2.0 target, G-oom, zero
+`--strict-text` mismatches, every row of §9.3's sanitizer table.
+
+**M5: performance; the 2.0 release.** Two agents.
+
+| Agent | Files |
+|---|---|
+| fused | `h_fused.inc`, `irops_fused.inc`, and for M5 `xlat.cpp` (address fusion, float compare + branch, §6.10) and `verify.cpp` (formats and linker variants for the new ops) |
+| bench | `bench/` |
+
+Gate: G-perf for M5, and every earlier gate again. The user tags the
+release (§16).
+
+**M6: tail calls and extended constants.**
+
+| Agent | Files |
+|---|---|
+| tail | `valid.cpp`, `xlat.cpp`, `h_ctl.inc`, `irops_ctl.inc`, `verify.cpp`, `fuzz/smith_tail.cpp`, `bench/kernels/tailcall` |
+| const | `module.cpp`, `instance.cpp` |
+| runner | the spec3 suite, `tests/features.inc` |
+
+Gate: G-spec3 for `return_call`, `return_call_indirect`, `global` and
+`data`, and every other spec3 file whose needs (`tests/features.inc`)
+are met; 10^6-deep tail recursion in `tests/wast/`.
+
+**M7: multi-memory, memory64, table64.** Four agents.
+
+| Agent | Files |
+|---|---|
+| memv | `module.cpp`, `valid.cpp`, `valid_simd.cpp` |
+| memx | `xlat.cpp`, `xlat_simd.cpp`, `verify.cpp` |
+| memh | `h_mem.inc`, `h_ref.inc`, `irops_mem.inc`, `irops_ref.inc`, `store.cpp`, `instance.cpp`, `api.cpp` |
+| smith | `fuzz/smith_mem.cpp` |
+
+Gate: `multi-memory/` (41 files), `memory64/` (25 files),
+`simd/simd_memory-multi` and `align`; G-perf shows no 2.0 kernel slower.
+
+**M8: relaxed SIMD.** One agent owns `valid_simd.cpp`, `xlat_simd.cpp`,
+`simd.cpp`, `h_simd.inc`, `irops_simd.inc` and `fuzz/smith_simd.cpp`.
+It runs in parallel with M9, whose files it doesn't touch. Gate:
+`relaxed-simd/` (7 files), and the `--canon` mode with relaxed ops.
+
+**M9: typed function references.** Five agents.
+
+| Agent | Files |
+|---|---|
+| types | `types.cpp`, `module.cpp` |
+| valid | `valid.cpp` |
+| refx | `xlat.cpp`, `h_ctl.inc`, `h_ref.inc`, `irops_ctl.inc`, `irops_ref.inc`, `verify.cpp` |
+| embed | `store.cpp`, `instance.cpp`, `api.cpp` |
+| tests | `tests/wast/types/`, `fuzz/smith_refs.cpp` |
+
+Gate: the files of §11's table for M9, and `tests/wast/types/`.
+
+**M10: exceptions; the 3.0 release.** Four agents.
+
+| Agent | Files |
+|---|---|
+| exnfront | `valid_exn.cpp`, `xlat_exn.cpp`, `wasmops_exn.inc`, and for M10 `verify.cpp` (catch and map rules) |
+| exnheap | `exn.cpp`, `h_exn.inc`, `irops_exn.inc`, `unit_exn.inc` |
+| embed | `store.cpp`, `instance.cpp`, `api.cpp` (tags, `swashm_newexn`, `swashm_throw`, `swashm_exn*`) |
+| tests | `tests/wastsplit.cmake`, `tests/wast/eh/`, `fuzz/fuzz_eh.cpp`, `fuzz/smith_exn.cpp` |
+
+Gate:
+- spec3 complete: 234 files and 62,989 commands outside `gc/`, plus
+  the split groups of `try_table` and `tag`, `tests/wast/eh/` and
+  `tests/wast/types/`;
+- spec2 under `SWASHM_F_V2` complete;
+- `unit_exn.inc`'s leak test, and `fuzz_eh` after 24 CPU-hours;
+- G-det over spec3, and G-modes over spec3;
+- the user tags the release.
+
+### 12.3 Interfaces
+
+The cross-file prototypes in `defs.cpp`. Functions not listed are
+private to their file.
+
+```cpp
+// reader.cpp: every reader records its first error in *r->err and then
+// returns zeros, so callers check once per instruction or item.
+static u32       readu32(Reader *);
+static i32       reads32(Reader *);
+static i64       reads64(Reader *);
+static u64       readu64(Reader *);
+static u8        readbyte(Reader *);
+static Reader    readsub(Reader *, u32 len);    // a bounded sub-reader
+static swashm_Str readname(Reader *);           // strict UTF-8
+
+// types.cpp
+static b32        vtsub(swashm_Module *, ValType a, ValType b);
+static i32        typegroups(Loader *, Reader *);   // the type section, §4.2
+static CanonType *canonfind(swashm_Store *, swashm_Module *, i32 group,
+                            i64 *budget);       // read-only: 0 if absent
+static CanonType *canonadd(swashm_Store *, swashm_Module *, i32 group,
+                           CanonType **map);    // after sizing: infallible
+
+// valid.cpp → xlat.cpp: the translator hooks. Validation owns the
+// Operand and Ctl stacks inside Xlat. It checks an instruction's types,
+// then calls its hook with the operands still on the stack; the hook
+// emits IR, pops them and pushes the results, filling kind, slot and
+// imm. Simple, local, memory, call and branch hooks run only in
+// reachable code; xblock, xelse and xend run unless the frame is dead.
+// Hooks never fail: errors are sticky in x->err.
+static void xbegin(Xlat *, Code *, DefType *, ValType *locals, i32 nlocals);
+static void xsimple(Xlat *, i32 irop, i32 npop, i32 npush, ValType result);
+static void xlocal(Xlat *, i32 wasmop, u32 index);      // get, set, tee
+static void xglobal(Xlat *, i32 wasmop, u32 index);
+static void xconst(Xlat *, ValType, u64 lo, u64 hi);    // hi: v128 only
+static void xblock(Xlat *, Ctl *);       // block, loop, if, try_table
+static void xelse(Xlat *, Ctl *);
+static void xend(Xlat *, Ctl *);
+static void xbr(Xlat *, i32 wasmop, Ctl *target);       // br, br_if, br_on_*
+static void xbrtable(Xlat *, Ctl **targets, i32 n);     // the default last
+static void xreturn(Xlat *);
+static void xcall(Xlat *, i32 wasmop, u32 index, u32 table);
+static void xmem(Xlat *, i32 irop, u32 memidx, u64 offset);
+static void xmisc(Xlat *, i32 irop, u32 a, u32 b);      // bulk, tables, refs
+static void xfinish(Xlat *);             // verify, link, finish the Code
+
+// verify.cpp
+static b32  verify(swashm_Module *, Code *, Arena scratch);
+static i32  irlen(Cell *, i32 avail);   // 0 if malformed or past avail
+static void linkcode(Code *, void *const *labels);
+
+// interp.cpp
+static i32  run(swashm_Exec *, void *const **labels);   // §7.1
+static i32  callhost(swashm_Exec *, swashm_Func *, u64 *args);
+static void zeroslots(u64 *, i32 n);    // never a libc call (§7.7)
+
+// store.cpp
+static i64  memgrow(swashm_Store *, swashm_Memory *, u64 pages);  // -1 or old
+static i64  tablegrow(swashm_Store *, swashm_Table *, u64 n, u64 init);
+static b32  funcword(swashm_Store *, u64 w);    // a valid funcref word (§4.7)
+
+// instance.cpp
+static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
+                                 swashm_Extern *imports, iz nimports);
+
+// api.cpp: the one way into run() from the host side
+static i32  invoke(swashm_Exec *, swashm_Func *, u64 *args);
+
+// exn.cpp (M10)
+static Exn *exnget(ExnHeap *, u64 w);
+static i32  unwind(swashm_Exec *, i32 how);     // UW_THROW, UW_THROWREF,
+                                                //   UW_HOST, UW_HOSTTAIL
+static u64  exnnew(swashm_Store *, swashm_Tag *, u64 *payload, b32 collect);
+static i64  collect(swashm_Store *);            // returns its work
+```
+
+Between components:
+
+| From → to | Through |
+|---|---|
+| valid → xlat | the hooks above, the shared `Xlat`, `Operand`, `Ctl` |
+| xlat → verify | `verify` then `linkcode`, from `xfinish`; labels from `run(0, &labels)` |
+| xlat → interp | the IR format (§6.1), the X-lists, `Code` |
+| interp → store | `memgrow`, `tablegrow`, `funcword`; the structs of §4.5-§4.6 |
+| api → interp | `invoke`; resume reloads `x->r` and calls `run` |
+| instance → interp | `invoke`, for the start function |
+| runner, fuzzers, bench → library | `swashm.h` only (except `fuzz_verify` and `unit.cpp`, which include the unity build) |
+| smith → fuzzers | `fuzz/smith.cpp`: bytes in, a module and its twin out |
+
+### 12.4 Dependencies
+
+```
+M0 → M1 → M2 → M3 → M4 → M5 → M6 → M7 ─┬─→ M9 → M10
+                                         └─→ M8
+```
+
+- Inside M2, `xlat`, `core`, `alu`, `memref` and `embed` start
+  together against the frozen formats. `verify` starts with them and
+  must land before integration, since nothing is linked without it.
+  `runner` and `smith` start at once and test against stubs until the
+  others land.
+- M6 and M7 change `xlat.cpp` and `valid.cpp`, so they run in sequence.
+  M8 touches only the SIMD files and runs beside M9.
+- M10 needs M9's reference-type validation (`exnref` is `(ref null
+  exn)`) and M6's tail calls (`return_call` inside `try_table`).
+
+
+## 13. Decision records
+
+Each record: what was chosen, over what, and why.
+
+**Shape and build**
+1. **embed's architecture as the base, with safe's safety core and
+   perf's speed features**, over adopting one proposal whole. embed won
+   the performance and style-api judges, safe won correctness, and each
+   proposal's weaknesses sit in a different layer: safe's in the API and
+   fuel speed, embed's in the TCB and work bounds, perf's in frame
+   safety and style.
+2. **One translation unit, built STATIC**, over several objects or a
+   shared library. The house unity build gives internal linkage to all
+   but `swashm_*`, and a shared build linked libc++ (judge-verified).
+3. **Prefixes and a `SWASHM_HOSTBASE` guard** over an internal
+   namespace. The user's code has no namespaces, and the unityhost test
+   proves the inclusion works.
+4. **No `const` in the API**, over east or west const: ariel.h has none.
+   C++ callers holding const bytes cast once (§16).
+5. **Structural limits fixed at compile time** (`limits.inc`) over
+   runtime settings: validity must not depend on the host's
+   configuration. Resource caps stay runtime.
+6. **`#error` for missing required flags, pragmas and a canary for
+   contraction**, over silent fallbacks: a build that quietly uses a
+   software sqrt or fuses multiply-adds is wrong or slow, unnoticed.
+   GCC's `#pragma GCC optimize("fp-contract=off")` stays despite GCC's
+   warning against `optimize` in production. It is GCC's only in-source
+   control, and the CMake flag and the canary back it up.
+7. **One `POSTMVP` group plus `SIMD` for 2.0, a bit per 3.0 feature,
+   zero meaning everything**, over individual 2.0 bits, whose
+   combinations no suite tests.
+
+**IR and dispatch**
+8. **Direct-threaded computed goto in one `run()`** over musttail
+   handlers or a switch. It ties musttail where musttail works and also
+   works on PowerPC, MIPS and ppc32 `-fPIC`. A switch is 1.5x slower.
+9. **CG8 cells over CG4.** CG4 saves a third of IR bytes at equal speed,
+   but it merged clang's dispatch with perf's charge. CG8 holds up on
+   both compilers. CG4 waits as a gated experiment (§10.3).
+10. **A register IR with slot = depth** over a stack IR or register
+    allocation. It removes most operand traffic (IN §4), keeps
+    translation linear, and gives branches fixed spans.
+11. **Aliases, pending constants and retargeting** over emitting every
+    `local.get` and `local.set`, which are about half of all Wasm
+    instructions.
+12. **Fusion only by rewriting the last instruction**, over a peephole
+    window: soundness reduces to "no label between, one consumer".
+13. **The verifier always on**, over debug builds only. Host memory
+    safety then rests on 600 lines of checker, not on the decoder,
+    validator and translator. Its cost target is 25% of load.
+14. **Float immediates and call variants in M2**, over deferring them:
+    without them every float constant costs a dispatch and every call
+    with locals a `memset` (judge measurements).
+
+**Fuel**
+15. **Fuel always on**, over a load-time option. It measured 0-2%, and
+    one translation keeps one handler set and one test matrix.
+16. **Exact costs on edges between Wasm basic blocks**, over safe's
+    `FUEL` joins (+12.2% dispatches on fib) and perf's long prepaid
+    regions with refunds (overflow, no `need`, livelock). Stops don't
+    move when the translator changes.
+17. **Per-arm costs on conditional branches** (embed), over perf's
+    taken-edge charge with refunds. The fall-through charge is one
+    compare-first in a cell the branch has anyway, and refunds were the
+    source of perf's overflow.
+18. **The compare-first charge** over subtract-then-test: 451 versus 83
+    of 575 indirect branches kept under clang (judge measurement).
+19. **The slice in a register, the reserve in the exec**, over fuel in
+    memory: 2-4% on loops, 0.73-0.99 versus 0.51 ns per call.
+20. **Default fuel of 2^62**, over a finite default such as safe's 2^34.
+    A host that never sets fuel gets an ordinary interpreter. The runner
+    and fuzzers set their own (§16).
+21. **No refunds, and `setfuel` clamps to 2^62**, over saturating
+    arithmetic: the total can't overflow, by construction.
+22. **Interrupts per exec, seen at refuel**, over one flag per store:
+    each exec stops on its own, within one slice.
+
+**Execution**
+23. **Frame records in their own array**, over records in frames: no
+    slot bug can overwrite a return address. It costs one register and
+    one compare per call.
+24. **`call` fused with function entry**, over an `ENTRY` instruction:
+    one dispatch fewer per call.
+25. **Tail calls reuse the frame inside `run()`**, over `musttail`:
+    portable, and 10^6-deep tail recursion uses one record.
+26. **Several execs per store**, each with stacks, fuel and one
+    suspended call, over one suspended execution per store.
+27. **Host functions on raw slots, with tagged and raw calls into
+    Wasm**, over marshaled values only. Marshaling dominated small host
+    calls (perf measurement); the tagged call keeps a checked path.
+28. **The start function inside `instantiate`**, with `READY`,
+    `INITIALIZING` and `FAILED`, over a separate `swashm_start`: the
+    spec's instantiation includes start, and a forgotten call would
+    leave an uninitialized instance callable.
+
+**Memory and references**
+29. **Linear memory in the store region with a movable base, plus a
+    fixed-base hook**, over safe's reservation (4 GiB per memory, 180 GiB
+    for one suite file) and perf's growth into the caller's arena.
+30. **Old blocks abandoned, never freed**, over realloc: a missed reload
+    reads stale memory swashm still owns (I7), never freed memory.
+31. **Sized instantiation that never rewinds**, over embed's undo, which
+    freed canonical types still linked from the registry.
+32. **A sticky error, an emission sink and one check per instruction**,
+    over `longjmp` (libc; no `__builtin_setjmp` in clang on arm64) or
+    checks at every allocation.
+33. **`SWASHM_OOM` as its own status**, over folding it into
+    `EXHAUSTED`: hosts and `assert_exhaustion` must tell them apart.
+34. **funcrefs as checked `Func` pointers, exnrefs as generation-checked
+    handles**, over all pointers or all handles. Functions live as long
+    as the store, so a pointer checked on entry is safe. Exceptions are
+    collected, so a missed root must fail a check, not free memory.
+35. **Canonical types per store, rec groups from M1, an unseeded trie
+    with a probe budget**, over module-relative types or a seeded hash.
+    `call_indirect` stays a pointer compare, validity is deterministic,
+    and host functions can name `(ref $t)`.
+36. **Exports sorted, looked up by binary search**, over a hash trie: no
+    collision attack, O(n log n) charged to the work budget.
+37. **Lazy passive element segments** (perf), over eager per-instance
+    arrays that cost 8 bytes per element per instance, with up to 402
+    instances per suite file. Laziness is sound until GC (§11.8).
+
+**Validation**
+38. **The first error wins**, over decoding on after it: no second
+    decoder to keep in agreement. M1 requires zero category swaps, with
+    a table-driven skim only as a contingency.
+39. **A work budget of 16 × bytes + 2^20, checked per instruction**,
+    over none (embed) or a check at `end` (safe).
+
+**3.0**
+40. **Exceptions: read-only search charged before unwinding, a per-store
+    block heap with handles, exact maps from persistent stacks, and
+    collection paid as debt**, over safe's fixed pool with conservative
+    scanning and embed's free-at-catch with raw pointers: no leak, no
+    time amplification, no stale pointer.
+41. **A non-resumable stop for a rethrow at a host call site that can't
+    be paid**, over resuming, which would run the host function again
+    (§16).
+42. **The relaxed dot product with b unsigned and saturating**, over
+    the deterministic profile's signed b: the only choice that both the
+    formal definition and the newer testsuite accept (§16).
+43. **NaN canonicalization as a load flag**, over an exec flag: it
+    changes the translation, and it makes NaN results identical across
+    hosts.
+
+**Process**
+44. **A usable `-O0`** through handler rules (function-scope scratch,
+    macros, no `always_inline`), with `-Og` for Debug, over documenting
+    a 27 KiB frame: 64-96 B measured.
+45. **No `-mllvm` flags; a dispatch-count ratchet instead.** The
+    tail-dup flags cost 2x on calls and may vanish from LLVM.
+46. **16,384 frame records, a 1 MiB value stack, reentry 32**, over 205
+    frames or reentry 16. The `-O0` frame gate (4 KiB) bounds 32 levels
+    at about 160 KiB of native stack.
+47. **Spec tests through `wast2json` and a runner on the public API**,
+    over a text-format parser, which is out of scope.
+
+
+## 14. Implementation limits
+
+**Structural limits**, in `src/limits.inc`. Exceeding one is
+`SWASHM_LIMIT` at load:
+
+```cpp
+// src/limits.inc: structural limits, each overridable with -D.
+#ifndef SWASHM_MAXTYPES
+#  define SWASHM_MAXTYPES  1000000
+#endif
+// ... one block per limit below, then the checks that keep overrides sane:
+static_assert(SWASHM_MAXTYPES < 1<<20, "ValType holds a 20-bit index");
+static_assert(SWASHM_MAXFRAME <= 65535, "slot operands are u16");
+static_assert(SWASHM_MAXLOCALS <= SWASHM_MAXFRAME, "locals live in the frame");
+```
+
+| Limit | Value | Source, and why it's safe |
+|---|---|---|
+| `SWASHM_MAXMODULE`, module bytes | 1,073,741,824 | JS API; offsets fit in i32 |
+| `SWASHM_MAXTYPES`; rec groups; types per group | 1,000,000 each | JS API; fits `ValType`'s 20-bit index |
+| `SWASHM_MAXSUBDEPTH`, subtype depth | 63 | JS API; bounds the display |
+| `SWASHM_MAXFUNCS`, `MAXIMPORTS`, `MAXEXPORTS`, `MAXGLOBALS`, `MAXTAGS` | 1,000,000 each | JS API |
+| `SWASHM_MAXDATAS`, data segments | 100,000 | JS API |
+| `SWASHM_MAXELEMS`, element segments | 10,000,000 | swashm's choice; the JS API names none (§16) |
+| `SWASHM_MAXSEGITEMS`, items per element segment | 10,000,000 | JS API ("table initialization") |
+| `SWASHM_MAXTABLES` | 100,000 | JS API |
+| `SWASHM_MAXMEMORIES` | 100 | JS API |
+| i32 memory pages, min and max | 65,536 | the spec |
+| i64 memory pages, min and max | 2^48 | `memory64.wast` needs it; the JS API's 2^37 - 1 would fail that file |
+| `SWASHM_MAXPARAMS`, `MAXRESULTS` | 1,000 each | JS API; per function or block type |
+| `SWASHM_MAXBODY`, body bytes | 7,654,321 | JS API |
+| `SWASHM_MAXLOCALS`, including parameters | 50,000 | JS API; `LIMIT`. A total of 2^32 or more is `MALFORMED` |
+| `SWASHM_MAXFRAME`, slots per frame | 65,535 | u16 operands; the suite needs about 1,100 |
+| struct fields, `array.new_fixed` operands | 10,000 | JS API; reserved for GC |
+
+**Runtime caps**, in `swashm_Config` and `swashm_ExecConfig` (zero means
+the default):
+
+| Cap | Default | Exceeded |
+|---|---|---|
+| `mempages` | 262,144 pages (16 GiB); 16,384 on 32-bit hosts | instantiation `LIMIT`; `memory.grow` returns -1 |
+| `tableelems` | 10,000,000 | instantiation `LIMIT`; `table.grow` returns -1 |
+| `reentry` | 32 nested `run()` activations | `EXHAUSTED` |
+| `stack` | 1 MiB of value stack | `EXHAUSTED` |
+| `frames` | 16,384 frame records | `EXHAUSTED` |
+| `slice` | 2^20 units per refill | interrupt latency |
+| fuel | at most 2^62 (`SWASHM_FUELMAX`) | `setfuel` clamps |
+
+**Fixed by the design:**
+
+| Limit | Value | Why |
+|---|---|---|
+| a chain's cost in one field | 65,535 | u16 costs; longer chains get a `FUEL` split |
+| host trap message | 255 bytes, copied | `x->msg` |
+| exception payload | 2,000 slots (1,000 v128 parameters) | the largest object, 16,016 bytes, fits a 16 KiB block |
+| exception handle slots | below 2^30 | the handle's index field |
+| generations per handle slot | 2^32, then the slot retires | a handle never names a later object |
+
+**Budgets** (§5.5, §4.3, §6.12):
+
+| Budget | Value | Exceeded |
+|---|---|---|
+| validation work | 16 × module bytes + 2^20 units, checked per instruction | `LIMIT` "module too complex" |
+| type registry probes, per instantiation | 16 × type-section bytes + 2^16 | `LIMIT` "module too complex" |
+| perm + scratch | 40 bytes per module byte + 1 MiB | an `affirm` in test builds; hosts size arenas from it |
+| IR | 32 bytes per body byte + 64 per function | an `affirm` in test builds |
+
+
+## 15. The judges' flaws: fixed or rejected
+
+Every flaw the three judges raised (88), with its verdict. **Fixed**
+names the section that fixes it. **Kept** means the criticized choice
+stays, for the reason given. No flaw was found untrue, so none is
+rejected outright. One choice is kept whole (S26) and three in part
+(P11, P19, S23).
+
+### 15.1 Correctness judge
+
+| # | Flaw | Verdict |
+|---|---|---|
+| C1 | perf: the 2.0 `br_table` rule rejects `meet-bottom` | **Fixed.** Each distinct label is checked against the polymorphic stack by subtyping, with stamps skipping repeats (§5.4) |
+| C2 | perf: refunds overflow after `setfuel(INT64_MAX)` | **Fixed.** No refunds exist, and `setfuel` clamps to 2^62 (§6.6, §7.5) |
+| C3 | perf: records in frames; `call; local.set` retargets a frame; a slot bug hijacks control | **Fixed.** Records live in their own array (§4.5). Only ops flagged as producers are retargeted, never calls (§6.2, §6.4), and the verifier checks every span (§6.13) |
+| C4 | perf: memories and tables keep the caller's `Arena *` | **Fixed.** Memories live in the store region or come from the hook (§3.5); tables grow in the region (§3.6) |
+| C5 | perf: rollback guidance conflicts; rolling perm back frees shared objects | **Fixed.** Instantiation never rewinds, and nothing it links is in perm (§3.3, §8.1) |
+| C6 | perf: 65,535-unit prepayments and no `need`: livelock | **Fixed.** Chains end at conditional branches and stops report `need` (§6.6) |
+| C7 | perf: a 26.9 KiB `-O0` frame times 32 levels | **Fixed.** Handler rules and a 4 KiB `-O0` frame gate (§7.7, §9.4) |
+| C8 | perf: raw-pointer GC; a forged funcref can't be detected without a registry | **Fixed.** exnrefs are generation-checked handles (§11.7); funcref words are checked for region, alignment, magic and store (§4.7), and the residual risk is stated |
+| C9 | perf: the peephole claim ignores other consumers | **Fixed.** Fusion rewrites only the last instruction, with one consumer and no label between (§6.4, §6.10); the plain mode is the oracle (§9.2) |
+| C10 | perf: the hash seed comes from ASLR | **Fixed.** No seed; a probe budget instead (§4.3) |
+| C11 | perf: out-params, underscores, const, typedef enum | **Fixed.** `swashm.h` returns structs, uses run-together names and anonymous enums, and has no const |
+| C12 | safe: the work budget is checked only at `end` | **Fixed.** Checked after every instruction (§5.5) |
+| C13 | safe: reservation defaults (4 GiB per memory, 180 GiB worst file, Windows commit) | **Fixed.** A movable base in the region, and the hook in v1 (§3.5) |
+| C14 | safe: `memsize` reloads from saved exec fields | **Fixed.** Reloads read `inst->mem0` after host calls and at entry (§7.4) |
+| C15 | safe: a separate `swashm_start` | **Fixed.** Start runs inside instantiate, with instance states (§8.1, §8.4) |
+| C16 | safe: the FP guard tests a promise; `__builtin_sqrt` ungated | **Fixed.** Pragmas plus a canary, and `#error` without `-fno-math-errno` on hardware-sqrt targets (§1.2, §7.8) |
+| C17 | safe: `FUEL` joins add 12.2% dispatches | **Fixed.** Edge costs (§6.6) |
+| C18 | safe: no fuel-needed field | **Fixed.** `swashm_Result.need` |
+| C19 | safe: the pool traps at 1/8 free; conservative scanning; uncharged table scans | **Fixed.** The heap grows with the region, roots are exact, and every collection is charged, table scans included (§11.7) |
+| C20 | safe: the M10 counts contradict | **Agreed, resolved.** 235 files and 62,990 commands include `gc/binary-gc`; outside `gc/` it is 234 and 62,989, which is the gate (§12.2) |
+| C21 | embed: no validation work budget | **Fixed** (§5.5) |
+| C22 | embed: the rewind leaves dangling registry pointers | **Fixed.** No rewind; types are registered after the last step that can fail (§8.1) |
+| C23 | embed: raw pointers and no verifier make the whole translator the TCB | **Fixed.** The verifier (§6.13), checked funcref words and exnref handles (§4.7, §11.7) |
+| C24 | embed: realloc plus a missed reload is a use after free | **Fixed.** Old blocks are abandoned, the hook may not move a block, and ASan poisons abandoned blocks (§3.5) |
+| C25 | embed: the uncharged mark scans every exnref table | **Fixed.** Collection work is charged, and the threshold grows with the roots scanned (§11.7) |
+| C26 | embed: more than 50,000 locals is `MALFORMED` | **Fixed.** `LIMIT`; `MALFORMED` only at 2^32 (§5.3) |
+| C27 | embed: `always_inline` at `-O0` gives 14.5 KiB frames | **Fixed.** No `always_inline` in handlers (§7.7) |
+| C28 | embed: `EXHAUSTED` also means out of memory | **Fixed.** `SWASHM_OOM` is distinct (§3.4) |
+| C29 | embed: the skimming decoder | **Fixed.** The first error wins; zero swaps at M1; a skim only as a contingency (§5.1) |
+| C30 | embed: fold-back unstated; refuel overflows | **Fixed.** Every exit folds the register; the total stays at most 2^62 (§7.5) |
+| C31 | embed: the appendix algorithm's errata | **Fixed.** BV §2.3's corrections are listed (§5.4) |
+| C32 | embed: `readu32` error order; the sqrt hardware test | **Fixed.** Unused bits are checked first (§5.2); the hardware list excludes riscv `fdiv` and `__mips_hard_float` (§1.2) |
+
+### 15.2 Performance judge
+
+| # | Flaw | Verdict |
+|---|---|---|
+| P1 | perf: CG4 with subtract-then-test collapses clang's dispatch | **Fixed.** CG8 and the compare-first charge (§7.5); CG4 is a gated experiment (§10.3) |
+| P2 | perf: `-mllvm` tail-dup flags slow calls; the 90% gate fails plain clang | **Fixed.** No such flags; a ratchet on recorded counts (§1.4, §9.4) |
+| P3 | perf: `nfp + f->frame > stackend` is UB | **Fixed.** Integer compares of in-range differences (§7.3) |
+| P4 | perf: records in frames | **Fixed** (C3) |
+| P5 | perf: the `-O0` frame | **Fixed** (C7) |
+| P6 | perf: no asynchronous interrupt | **Fixed.** `swashm_interrupt`, seen at refuel (§7.5) |
+| P7 | perf: API style | **Fixed** (C11) |
+| P8 | safe: fuel in memory | **Fixed.** The slice is a register (§7.5) |
+| P9 | safe: the immutable reservation | **Fixed** (C13) |
+| P10 | safe: handles on every `call_indirect` | **Fixed.** funcrefs are pointers, and tables hold checked words, so `call_indirect` does no extra work (§4.7) |
+| P11 | safe: no float immediates until M4; 24-byte fused branches; trap map | **Fixed, one part kept.** `DAK` float immediates from M2 (§6.4); offset maps at 2-3 bytes an entry (§6.14). Fused branches stay 24 bytes: CG8 needs a cell for the fall cost and a full branch cell, and only CG4 (§10.3) would shrink them |
+| P12 | safe: no dispatch test | **Fixed.** The dispatch gate (§9.4) |
+| P13 | embed: the `-O0` plan fails its 8 KiB gate | **Fixed.** Function-scope scratch and macros: 64-96 B measured (§7.7) |
+| P14 | embed: the `-O0` estimate | **Fixed.** The target is 5x at M5, with `-Og` for Debug (§10.2, §1.4) |
+| P15 | embed: separate `CALL`/`ENTRY`; reloads on every return | **Fixed.** Fused call, and a reload only when the instance changes (§6.7, §7.3) |
+| P16 | embed: float constants always materialized | **Fixed** (P11), and a constant pool is queued (§10.3) |
+| P17 | embed: unseeded hash tries for export names and types | **Fixed.** Exports are sorted, not hashed (§4.4); type probes are budgeted (§4.3) |
+| P18 | embed: the skimmer | **Fixed** (C29) |
+| P19 | embed: `#pragma GCC optimize`; a silent softsqrt | **Fixed, one part kept.** A missing `-fno-math-errno` is now an `#error` on hardware-sqrt targets (§1.2). The pragma stays, for contraction only, backed by the CMake flag and the canary (§13, record 6) |
+| P20 | embed: marshaled 16-byte values per host call | **Fixed.** Host functions take raw slots (§2.3) |
+| P21 | all three: locals zeroing becomes `bzero`/`memset` | **Fixed.** `CALLZ0`/`CALLZ4` variants and a non-inlined helper for larger counts (§6.7) |
+
+### 15.3 Style and API judge
+
+| # | Flaw | Verdict |
+|---|---|---|
+| S1 | perf: `SwMemory` keeps the caller's `Arena *` | **Fixed** (C4) |
+| S2 | perf: exec canonical types in an instance's perm | **Fixed.** Canonical types live in the store region (§4.3) |
+| S3 | perf: `util.cpp` outside the guard breaks the unityhost test | **Fixed.** No house name outside the guard (§1.3) |
+| S4 | perf: module-relative heap types in `sw_func_new` | **Fixed.** Store-relative indexes with `SWASHM_CONCRETE` (§11.6) |
+| S5 | perf: the forged-funcref claim is overstated | **Fixed** (C8) |
+| S6 | perf: out-params and mixed return conventions | **Fixed.** Structs for every multi-part result (`swashm_Load`, `swashm_Result`, the info structs) |
+| S7 | perf: underscored names, const, `typedef enum`, `SW_HEAPTYPE`, `mutable_` | **Fixed** (C11) |
+| S8 | perf: `add_library` follows `BUILD_SHARED_LIBS` | **Fixed.** STATIC (§1.4) |
+| S9 | perf: the `-O0` frame; no `-Og` in Debug | **Fixed** (C7; §1.4) |
+| S10 | perf: the ASLR seed | **Fixed** (C10) |
+| S11 | perf: the frame record in callee slots | **Fixed** (C3) |
+| S12 | perf: exnrefs opaque to hosts, only null accepted | **Fixed.** Hosts make, throw, inspect and keep exnrefs (§11.7) |
+| S13 | safe: 4 GiB reserved per memory without a max | **Fixed** (C13) |
+| S14 | safe: the FP guard; clang `-mfma` fuses without `__FP_FAST_FMA` | **Fixed** (C16) |
+| S15 | safe: `swashm_newstore` takes the arena by value | **Fixed.** It takes `swashm_Arena *` and empties it |
+| S16 | safe: module-relative heap types | **Fixed** (S4) |
+| S17 | safe: a separate start | **Fixed** (C15) |
+| S18 | safe: memory 0 only; integer host codes; no linker | **Fixed.** `swashm_memoryof(instance, k)`, `swashm_trap` with a message, `swashm_Linker` (§2) |
+| S19 | safe: fuel and inst in memory | **Fixed** (P8) |
+| S20 | safe: exception fuel after the fact; conservative scanning | **Fixed.** One charge before the commit, exact roots (§11.7) |
+| S21 | safe: the i686 regex misses `-m32` builds | **Fixed.** 4-byte pointers with `x86_64`/`AMD64` match too (§1.4) |
+| S22 | safe: 2.0 not maskable; SIMD always on | **Fixed.** `POSTMVP` and `SIMD` bits (§0.4) |
+| S23 | safe: `t0`/`t1` with double casts; `S()` clashes with `S("...")`; `char const *` strings | **Fixed, one part kept.** Slot macros are `OA`-`OD`, and strings are a const-free `swashm_Str`. `t0`/`t1` stay: function-scope scratch is the measured `-O0` fix (64-96 B against 8-16 KiB), and `(u32)t0` is the only cast it needs |
+| S24 | embed: types registered inside the undoable step | **Fixed** (C22) |
+| S25 | embed: `tryalloc`'s `>` lets a zero count pass `end` | **Fixed.** `make` checks the pad first, and `unit_alloc.inc` covers it (§3.1) |
+| S26 | embed: two costs per conditional branch | **Kept** (§13, record 17). The fall cost shares the branch's cell, the charge is the measured compare-first, and the alternative, refunds, overflowed |
+| S27 | embed: `doreturn` reloads the memory pair on every return | **Fixed** (P15) |
+| S28 | embed: marshaled host values | **Fixed** (P20) |
+| S29 | embed: one suspended execution per store; fuel per store | **Fixed.** Several execs, fuel per exec (§4.5) |
+| S30 | embed: decoding on after an error | **Fixed** (C29) |
+| S31 | embed: free-at-catch with raw exception pointers | **Fixed.** Handles and exact collection (§11.7) |
+| S32 | embed: a conditional `-fno-stack-protector` | **Fixed.** Unconditional, and the symbol gate forbids `__stack_chk_fail` (§1.4, §9.4) |
+| S33 | embed: `EXHAUSTED` also means out of memory | **Fixed** (C28) |
+| S34 | embed: namespace, `SwashmModule`, enum version, `SWASHM_API` | **Fixed.** `swashm_` prefixes, `swashm_Module`, `#define SWASHM_VERSION`, no API macro (§1.3) |
+| S35 | embed: block-scoped handler locals; `swashm_tableget` out-param | **Fixed.** §7.7's rules; `swashm_tableget` returns a `swashm_Val` |
+
+
+## 16. Questions for the user
+
+Each has a default the design uses until the user decides.
+
+| # | Question | Default, and why |
+|---|---|---|
+| 1 | **The relaxed dot product.** The formal definition and the newer `ref/testsuite` both accept "b unsigned, saturating", which the design uses (SI §3.3). The deterministic profile's "b signed, saturating" fails two assertions of that testsuite; wg-3.0's copy doesn't probe the case. | Unsigned. If upstream settles otherwise, the change is two handlers; `ref/testsuite` is rechecked at each 3.0 milestone |
+| 2 | **Installing a converter** for the exception and rec-group tests: the OCaml reference interpreter or `wasm-tools`. Either means downloading and installing software. | Not installed: `wastsplit` plus hand-encoded binaries (§9.2). With permission, M9 and M10 would test those files exactly |
+| 3 | **The default fuel**: 2^62 (unlimited) or finite, such as 2^34. | 2^62. Hosts that care set fuel; one that forgets gets an ordinary interpreter |
+| 4 | **`const` in the API.** None, as in ariel.h, or east const for C++ callers with const buffers. | None |
+| 5 | **The fixed-base hook as the recommended mode.** The library default must stay the store region (no OS calls in the library). Should `swashm-run` and `doc/embedding.md` default to the hook on 64-bit hosts? | Yes for `swashm-run`; the runner tests both (`--alloc`) |
+| 6 | **The fuel schedule** (§6.6): bulk n/32 bytes, tables n/4, grow 2048 per page, zeroing zcount/4, exception bytes/32, collection work/8. These become frozen at M5. | As listed; changes after M5 bump `SWASHM_FUELVERSION` |
+| 7 | **Interrupts across execs.** `swashm_interrupt` stops one exec. While a host function on exec A runs a nested call on exec B, interrupting A has no effect until B returns. A store-wide interrupt would add one load per refill. | Per exec only; hosts interrupt the exec they started |
+| 8 | **The XP laptop as a gate host.** It is the only i686 and the oldest Windows, but slow and on Wi-Fi. Gate every milestone, or only M3 (the first floating-point-complete build) and releases? | Every milestone, as §9.7 says, until its link makes that impractical |
+| 9 | **The CG4 experiment** after M5 (§10.3): worth an agent? | Yes, once, behind the gates |
+| 10 | **Release tags.** A signed tag at M5 (2.0 complete) and at M10 (3.0 features). Which version numbers? | `v1.0.0` at M5, `v2.0.0` at M10; the user signs and pushes |
+| 11 | **The element segment count limit**, which the JS API doesn't name. | 10,000,000; 100,000 would match data segments |
+| 12 | **A rethrow at a host call site that can't be paid.** Non-resumable now, since resuming would rerun the host function. Making it resumable means a pending-rethrow state in the exec. | Non-resumable |
+
+**The lead's rulings (2026-12-06).** Work proceeds on these until the
+user says otherwise:
+- Questions 1, 3-7, 9, 11 and 12: the defaults above.
+- Question 8: the XP laptop gates M3, M5 and M10 only. It is a single
+  core on Wi-Fi at about 1 MB/s, so gating every milestone on it would
+  dominate wall time. The other five hosts gate every milestone.
+- Question 2 is asked when M9 starts, since only M9 and M10 need it.
+- Question 10: no tags. The project's standing rule is to commit at
+  milestones and never push or tag unless the user asks.
+
+
+## 17. The lead's review notes
+
+Additions from the review of this design, binding on implementers:
+- **Any `memory.grow` reloads `(mem, memsize)` from `inst->mem0`.**
+  Under multi-memory (M7), memory k can be the same object as memory 0
+  (one memory imported twice), so the reload is unconditional rather
+  than keyed on k == 0. It costs two loads on a rare path.
+- **Parallel agents work in their own git worktrees**, each on its own
+  branch, and the lead merges. In a unity build one agent's broken
+  file breaks every other agent's build, so a shared checkout cannot
+  work. File ownership (§12) keeps the merges trivial.
+- **Fuzz campaigns run in the background** on the Mac's twelve
+  performance cores, overlapping the next milestone's work. 24
+  CPU-hours is about two hours of wall time per target. A finding is
+  fixed before the next milestone is committed, and the release
+  milestones (M5, M10) require every relevant target's full budget,
+  clean, since its last change.
+- **Remote hosts.** A host that is down doesn't block a milestone: the
+  lead records the skip in `fuzz/ledger.md`'s host section and asks
+  the user to start it. Before M5 completes, every host must have
+  passed a full gate at least once.
+- **Commits.** Each milestone ends with one commit on master, in the
+  project's commit style. Agent branches are merged, not rebased, and
+  their worktrees are removed afterwards.

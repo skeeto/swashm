@@ -1,0 +1,692 @@
+// swashm: WebAssembly 2.0 interpreter library, fuel-metered and sandboxed
+//
+// swashm decodes, validates, translates and runs WebAssembly modules
+// without a JIT. A misbehaving module can trap, run out of fuel or exhaust
+// a configured limit, and it can never touch host memory outside what
+// swashm was given. swashm allocates only from arenas the host hands it,
+// keeps no global state, does no I/O, and needs nothing from libc but
+// memcpy, memmove and memset (and bzero on Darwin), which compilers may
+// emit. Wasm 3.0 features arrive behind feature bits (see SWASHM_F_*).
+//
+// Loading, instantiating and calling:
+//
+//     swashm_Load ld = swashm_load(&perm, scratch, wasm, 0);
+//     if (!ld.module) fail(ld.message, ld.offset);
+//     swashm_Store *s = swashm_newstore(&region, 0);    // takes all of region
+//     swashm_Exec  *x = swashm_newexec(s, 0);
+//     swashm_Result r = swashm_instantiate(x, ld.module, imports, nimports);
+//     if (r.status) fail(r.message, 0);
+//     swashm_Func  *f = swashm_export(r.instance, swashm_str("fib")).as.func;
+//     swashm_Val    a = {SWASHM_I32, {.i32 = 35}};
+//     swashm_Val    v;
+//     r = swashm_call(x, f, &a, 1, &v, 1);             // v.as.i32 on success
+//
+// Objects. A module is immutable once loaded and may be shared by any
+// number of stores, on any threads. A store owns one memory region and
+// everything created in it: instances, functions, memories, tables,
+// globals, tags, linkers and execs. An exec is an execution context: a
+// value stack, call frames, fuel, and at most one suspended call. A
+// store, and everything in it, is used by one thread at a time; the only
+// exception is swashm_interrupt.
+//
+// Lifetimes. A module must outlive every store that instantiated it, and
+// with SWASHM_LOAD_BORROW the input bytes must outlive the module. All
+// store objects live until the host discards the region; nothing is
+// freed individually. swashm_release returns memories obtained through a
+// swashm_Alloc hook. Strings returned are borrowed: module strings live
+// with the module, messages are static unless noted.
+//
+// Values cross this interface as bits: f32 and f64 travel as their IEEE
+// encodings, v128 as its 16-byte little-endian image on every host.
+//
+// Floating point environment: the calling thread must be in the default
+// IEEE mode (round to nearest even, no flush to zero, no FP exception
+// traps). swashm neither sets nor restores it.
+//
+// Host callbacks must return normally: no C++ exception or longjmp may
+// pass through swashm frames.
+//
+// This is free and unencumbered software released into the public domain.
+#ifndef SWASHM_H
+#define SWASHM_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SWASHM_VERSION      "0.1.0"
+#define SWASHM_FUELVERSION  1                       // the fuel cost schedule
+#define SWASHM_FUELMAX      0x4000000000000000LL    // 2^62, "unlimited" fuel
+
+// Signed size, as ptrdiff_t, without including a system header.
+#if defined(__PTRDIFF_TYPE__)
+typedef __PTRDIFF_TYPE__ swashm_Size;
+#else
+#  include <stddef.h>
+typedef ptrdiff_t swashm_Size;
+#endif
+
+// swashm assumes 32-bit int and 64-bit long long, as on every GCC and
+// Clang target it supports. This fails to compile otherwise.
+typedef char swashm_Assumptions[sizeof(int)==4 && sizeof(long long)==8 ? 1 : -1];
+
+// Memory the host lends: allocations take from beg upward. Temporary
+// work may also borrow from end downward, and returns it before the
+// call that borrowed it returns.
+typedef struct {
+    char *beg;
+    char *end;
+} swashm_Arena;
+
+// A counted string, not null-terminated.
+typedef struct {
+    unsigned char *data;
+    swashm_Size    len;
+} swashm_Str;
+
+// A swashm_Str for a string literal.
+#ifdef __cplusplus
+#  define swashm_str(s) (swashm_Str{(unsigned char *)(s), (swashm_Size)(sizeof(s) - 1)})
+#else
+#  define swashm_str(s) ((swashm_Str){(unsigned char *)(s), (swashm_Size)(sizeof(s) - 1)})
+#endif
+
+typedef struct swashm_Module   swashm_Module;    // decoded, validated, translated
+typedef struct swashm_Store    swashm_Store;     // owner of runtime objects
+typedef struct swashm_Exec     swashm_Exec;      // execution context
+typedef struct swashm_Instance swashm_Instance;  // an instantiated module
+typedef struct swashm_Func     swashm_Func;      // Wasm or host function
+typedef struct swashm_FuncType swashm_FuncType;  // canonical function type, per store
+typedef struct swashm_Table    swashm_Table;
+typedef struct swashm_Memory   swashm_Memory;
+typedef struct swashm_Global   swashm_Global;
+typedef struct swashm_Tag      swashm_Tag;       // exception tag (3.0)
+typedef struct swashm_Linker   swashm_Linker;    // name-based import resolution
+
+
+// Status and traps
+
+// Status of every operation that can fail. Load reports MALFORMED,
+// INVALID, LIMIT or OOM; execution reports the rest.
+enum {
+    SWASHM_OK,
+    SWASHM_MALFORMED,       // load: not a well-formed binary
+    SWASHM_INVALID,         // load: well-formed but fails validation
+    SWASHM_LIMIT,           // exceeds an implementation limit, or uses an
+                            //   unimplemented feature (GC)
+    SWASHM_OOM,             // an arena or the swashm_Alloc hook ran out
+    SWASHM_LINKERR,         // instantiate: missing or mismatched import
+    SWASHM_TRAP,            // a Wasm trap, see swashm_Result.trap
+    SWASHM_EXCEPTION,       // an uncaught Wasm exception (3.0)
+    SWASHM_EXHAUSTED,       // value stack, frame records or reentry depth
+                            //   ran out ("call stack exhausted")
+    SWASHM_OUTOFFUEL,       // stopped before a step fuel can't pay for
+    SWASHM_INTERRUPTED,     // stopped by swashm_interrupt
+    SWASHM_YIELDED,         // stopped because a host function asked
+    SWASHM_BADCALL,         // API misuse: wrong store, state, count or type
+};
+
+// Trap codes, each with the reference interpreter's message.
+enum {
+    SWASHM_TRAP_UNREACHABLE = 1,    // "unreachable"
+    SWASHM_TRAP_MEMORY,             // "out of bounds memory access"
+    SWASHM_TRAP_TABLE,              // "out of bounds table access"
+    SWASHM_TRAP_UNDEFINED,          // "undefined element"
+    SWASHM_TRAP_UNINITIALIZED,      // "uninitialized element"
+    SWASHM_TRAP_SIGNATURE,          // "indirect call type mismatch"
+    SWASHM_TRAP_DIVZERO,            // "integer divide by zero"
+    SWASHM_TRAP_OVERFLOW,           // "integer overflow"
+    SWASHM_TRAP_CONVERSION,         // "invalid conversion to integer"
+    SWASHM_TRAP_NULLFUNC,           // "null function reference" (3.0)
+    SWASHM_TRAP_NULLREF,            // "null reference" (3.0)
+    SWASHM_TRAP_NULLEXN,            // "null exception reference" (3.0)
+    SWASHM_TRAP_HOST,               // a host function trapped: its message
+    SWASHM_TRAP_INTERNAL,           // swashm caught a broken invariant of its
+                                    //   own; a bug report, never unsafety
+};
+
+// The name of a status, e.g. "out of fuel", for diagnostics.
+swashm_Str swashm_statusname(int status);
+
+
+// Value types and values
+
+// A value type. The low byte is the binary encoding's code. Reference
+// types are nullable unless SWASHM_NONNULL is set, so SWASHM_FUNCREF is
+// funcref, (ref null func). A concrete reference type (3.0) has
+// SWASHM_CONCRETE set and a type index in the upper 32 bits: relative
+// to the module in module introspection, relative to the store
+// everywhere else (see swashm_reftype).
+typedef unsigned long long swashm_Type;
+
+enum {
+    SWASHM_I32          = 0x7f,
+    SWASHM_I64          = 0x7e,
+    SWASHM_F32          = 0x7d,
+    SWASHM_F64          = 0x7c,
+    SWASHM_V128         = 0x7b,
+    SWASHM_FUNCREF      = 0x70,     // (ref null func)
+    SWASHM_EXTERNREF    = 0x6f,     // (ref null extern)
+    SWASHM_EXNREF       = 0x69,     // (ref null exn), 3.0
+    SWASHM_NULLFUNCREF  = 0x73,     // (ref null nofunc), 3.0
+    SWASHM_NULLEXTERNREF= 0x72,     // (ref null noextern), 3.0
+    SWASHM_NULLEXNREF   = 0x74,     // (ref null noexn), 3.0
+    SWASHM_ANYREF       = 0x6e,     // reserved for GC
+    SWASHM_EQREF        = 0x6d,     // reserved for GC
+    SWASHM_I31REF       = 0x6c,     // reserved for GC
+    SWASHM_STRUCTREF    = 0x6b,     // reserved for GC
+    SWASHM_ARRAYREF     = 0x6a,     // reserved for GC
+    SWASHM_NULLREF      = 0x71,     // reserved for GC: (ref null none)
+    SWASHM_NONNULL      = 0x100,    // flag: (ref ht) rather than (ref null ht)
+    SWASHM_CONCRETE     = 0x200,    // flag: concrete heap type, index above
+};
+
+// The 16-byte little-endian image of a v128, on every host.
+typedef struct {
+    unsigned char bytes[16];
+} swashm_V128;
+
+// An untagged value. Integers are sign-agnostic: i32 and i64 hold the
+// bits. f32 and f64 hold IEEE encodings. A funcref is a function or 0.
+// An externref or exnref is a reference word, 0 for null (see below).
+typedef union {
+    int                i32;
+    long long          i64;
+    unsigned           f32;
+    unsigned long long f64;
+    swashm_V128        v128;
+    swashm_Func       *func;
+    unsigned long long ref;
+} swashm_Value;
+
+// A value with its type, for the checked interfaces.
+typedef struct {
+    swashm_Type  type;
+    swashm_Value as;
+} swashm_Val;
+
+// externref words: 0 is null, and a host payload p below 2^62 is
+// (p << 2 | 2), so that payload 0 is a non-null reference. The encoding
+// leaves room for GC references.
+#define swashm_externref(p)       ((((unsigned long long)(p)) << 2) | 2)
+#define swashm_externpayload(r)   (((unsigned long long)(r)) >> 2)
+
+
+// Loading
+
+// Feature bits for swashm_LoadConfig.features. Zero selects everything
+// implemented; any other mask selects exactly its features plus their
+// dependencies, MVP always included. With a feature off, a module that
+// uses it gets the verdict the older specification gave it (usually
+// SWASHM_MALFORMED), so a 2.0 mask reproduces the 2.0 test suite.
+enum {
+    SWASHM_F_MVP         = 1<<0,    // 1.0; implied by any nonzero mask
+    SWASHM_F_POSTMVP     = 1<<1,    // 2.0 except SIMD: sign extension,
+                                    //   saturating conversions, multi-value,
+                                    //   reference types, bulk memory,
+                                    //   mutable global imports
+    SWASHM_F_SIMD        = 1<<2,    // 2.0 fixed-width SIMD
+    SWASHM_F_TAILCALL    = 1<<3,    // 3.0 tail calls
+    SWASHM_F_EXTCONST    = 1<<4,    // 3.0 extended constant expressions
+    SWASHM_F_MULTIMEMORY = 1<<5,    // 3.0 multiple memories
+    SWASHM_F_MEMORY64    = 1<<6,    // 3.0 64-bit memories and tables
+    SWASHM_F_RELAXEDSIMD = 1<<7,    // 3.0 relaxed SIMD, deterministic; needs SIMD
+    SWASHM_F_FUNCREFS    = 1<<8,    // 3.0 typed function references
+    SWASHM_F_EXCEPTIONS  = 1<<9,    // 3.0 exception handling (exnref)
+    SWASHM_F_GC          = 1<<10,   // reserved: GC modules get SWASHM_LIMIT
+    SWASHM_F_V2 = SWASHM_F_MVP | SWASHM_F_POSTMVP | SWASHM_F_SIMD,
+    SWASHM_F_V3 = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
+                  SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
+                  SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS |
+                  SWASHM_F_EXCEPTIONS,
+};
+
+// Flags for swashm_LoadConfig.flags.
+enum {
+    SWASHM_LOAD_BORROW   = 1<<0,    // point into the input bytes instead of
+                                    //   copying data segments, names and
+                                    //   custom sections
+    SWASHM_LOAD_NAMES    = 1<<1,    // decode the name section, for backtraces
+    SWASHM_LOAD_CUSTOM   = 1<<2,    // keep custom sections (swashm_customat)
+    SWASHM_LOAD_CANONNAN = 1<<3,    // deterministic floats: every NaN result
+                                    //   is the canonical NaN
+};
+
+typedef struct {                    // zero fields take the defaults shown
+    unsigned features;              // SWASHM_F_* (everything implemented)
+    unsigned flags;                 // SWASHM_LOAD_* (none)
+} swashm_LoadConfig;
+
+// The outcome of swashm_load. On failure, message is static text worded
+// like the reference interpreter's, so test runners can match prefixes.
+typedef struct {
+    swashm_Module *module;          // 0 on failure
+    int            status;          // OK, MALFORMED, INVALID, LIMIT or OOM
+    int            func;            // function index of the error, or -1
+    swashm_Size    offset;          // byte offset of the error in the input
+    swashm_Str     message;
+} swashm_Load;
+
+// Decode, validate and translate a binary module. The module and its
+// translated code are allocated from *perm; on failure *perm is left
+// exactly as it was. Temporary work comes from the end of scratch, or
+// from the end of *perm when scratch is empty. The work done is linear
+// in the input length; memory used is at most about 40 bytes per input
+// byte plus 1 MiB. A null config takes the defaults.
+swashm_Load swashm_load(swashm_Arena *perm, swashm_Arena scratch,
+                        swashm_Str wasm, swashm_LoadConfig *);
+
+
+// Module introspection
+
+enum {
+    SWASHM_EXTERN_FUNC = 1,
+    SWASHM_EXTERN_TABLE,
+    SWASHM_EXTERN_MEMORY,
+    SWASHM_EXTERN_GLOBAL,
+    SWASHM_EXTERN_TAG,              // 3.0
+};
+
+// Flags in swashm_ExternType.flags.
+enum {
+    SWASHM_HASMAX  = 1<<0,          // table or memory: max is present
+    SWASHM_ADDR64  = 1<<1,          // table or memory: 64-bit addresses (3.0)
+    SWASHM_MUTABLE = 1<<2,          // global: mutable
+    SWASHM_SHARED  = 1<<3,          // memory: shared (reserved for threads)
+};
+
+// A function or tag signature. The arrays are borrowed from the module
+// or store they came from. v128 counts once here, but takes two slots
+// in the raw interfaces.
+typedef struct {
+    swashm_Type *params;
+    swashm_Type *results;
+    int          nparams;
+    int          nresults;
+} swashm_Signature;
+
+// The type of an import, export or extern. Fields not used by the kind
+// are zero.
+typedef struct {
+    int                kind;        // SWASHM_EXTERN_*, 0 for none
+    int                flags;       // SWASHM_HASMAX, ADDR64, MUTABLE
+    swashm_Type        type;        // table: element type; global: value type
+    unsigned long long min;         // table: elements; memory: 64 KiB pages
+    unsigned long long max;         // likewise, when SWASHM_HASMAX
+    swashm_Signature   sig;         // function or tag
+} swashm_ExternType;
+
+// An import or export description.
+typedef struct {
+    swashm_Str        module;       // import's module name; empty for exports
+    swashm_Str        name;
+    swashm_ExternType type;
+} swashm_Port;
+
+// Imports in module order, which is the order swashm_instantiate takes.
+swashm_Size swashm_importcount(swashm_Module *);
+swashm_Port swashm_importinfo(swashm_Module *, swashm_Size i);
+
+// Exports in module order.
+swashm_Size swashm_exportcount(swashm_Module *);
+swashm_Port swashm_exportinfo(swashm_Module *, swashm_Size i);
+
+// The index of the export with this name, or -1.
+swashm_Size swashm_exportindex(swashm_Module *, swashm_Str name);
+
+// A function type of the module by type index, for resolving concrete
+// reference types (3.0) in introspection. Empty if out of range or not a
+// function type.
+swashm_Signature swashm_modulesig(swashm_Module *, swashm_Size typeidx);
+
+// A custom section, kept with SWASHM_LOAD_CUSTOM.
+typedef struct {
+    swashm_Str name;
+    swashm_Str data;
+} swashm_Custom;
+
+// Custom sections in module order; zero of them unless loaded with
+// SWASHM_LOAD_CUSTOM.
+swashm_Size   swashm_customcount(swashm_Module *);
+swashm_Custom swashm_customat(swashm_Module *, swashm_Size i);
+
+
+// Stores and execs
+
+// Optional linear memory allocator, shaped like lua_Alloc. With ptr
+// null: reserve room for max bytes, commit the first size bytes, and
+// return the block, or null to refuse. With ptr set and size > old:
+// commit [old, size) in place and return ptr, or null to refuse; moving
+// is not allowed. With size zero: release the block. Committed bytes
+// must read as zero. Memories made this way never move, so their
+// swashm_membytes pointers stay valid.
+typedef void *(*swashm_Alloc)(void *ctx, void *ptr, swashm_Size old,
+                              swashm_Size size, swashm_Size max);
+
+typedef struct {                    // zero fields take the defaults shown
+    unsigned long long mempages;    // cap on any memory, in pages (262144,
+                                    //   or 16384 on 32-bit hosts); i32
+                                    //   memories stop at 65536 anyway
+    unsigned long long tableelems;  // cap on any table (10000000)
+    int                reentry;     // nested runs through host functions,
+                                    //   counting the outermost (32)
+    swashm_Alloc       alloc;       // linear memory hook (memories live in
+                                    //   the store region)
+    void              *allocctx;    // passed to alloc
+} swashm_Config;
+
+// Create a store in *region, taking all of it: on success region is
+// left empty. Returns 0, region untouched, if it is too small. A null
+// config takes the defaults.
+swashm_Store *swashm_newstore(swashm_Arena *region, swashm_Config *);
+
+// Release memories obtained from the swashm_Alloc hook. The store must
+// not be used afterwards. Needed only with a hook.
+void swashm_release(swashm_Store *);
+
+typedef struct {                    // zero fields take the defaults shown
+    swashm_Size stack;              // value stack bytes (1 MiB)
+    int         frames;             // call frame records (16384)
+    long long   slice;              // fuel taken per refill, which bounds
+                                    //   interrupt latency (2^20)
+} swashm_ExecConfig;
+
+// Create an exec with fuel SWASHM_FUELMAX. Returns 0 if the store's
+// region can't hold it. A null config takes the defaults.
+swashm_Exec *swashm_newexec(swashm_Store *, swashm_ExecConfig *);
+
+// Set the exec's fuel, clamped to [0, SWASHM_FUELMAX]. A unit is about
+// one Wasm instruction; the schedule is in doc/design.md and is fixed
+// for each SWASHM_FUELVERSION. Fuel is not refunded: a trap, exception
+// or stop forfeits what was prepaid for the code it skips.
+void swashm_setfuel(swashm_Exec *, long long fuel);
+
+// The exec's remaining fuel.
+long long swashm_fuel(swashm_Exec *);
+
+// Ask the exec to stop with SWASHM_INTERRUPTED at its next fuel refill,
+// within about one slice of instructions. The one call that may come
+// from another thread. A stop clears the request.
+void swashm_interrupt(swashm_Exec *);
+
+
+// Host functions
+
+// Intern a function type in the store. Returns 0 on OOM or a bad type.
+swashm_FuncType *swashm_newfunctype(swashm_Store *,
+                                    swashm_Type *params, int nparams,
+                                    swashm_Type *results, int nresults);
+
+// The parameters and results of a function type.
+swashm_Signature swashm_signature(swashm_FuncType *);
+
+// A concrete reference type to a function type (3.0): (ref $t), or
+// (ref null $t) when nullable, relative to the type's store.
+swashm_Type swashm_reftype(swashm_FuncType *, int nullable);
+
+// A host function invocation. Arguments arrive in slots, one 64-bit
+// slot per value and two per v128, and results go back in the same
+// slots: the array holds max(nparams, nresults) slots. Slot encoding:
+//   i32, f32   low 32 bits (upper bits zero in, ignored out)
+//   i64, f64   all 64 bits
+//   v128       two slots holding the 16-byte LE image: copy with memcpy
+//   funcref    a swashm_Func pointer converted to an integer, or 0
+//   externref  an externref word (swashm_externref)
+//   exnref     an exnref word (3.0)
+typedef struct {
+    swashm_Exec        *exec;       // reentrant calls may use this exec
+    swashm_Instance    *caller;     // calling instance; 0 when the host
+                                    //   called directly
+    swashm_Func        *func;       // the function being called
+    swashm_FuncType    *type;       // its type
+    void               *user;       // the user pointer from swashm_newfunc
+    unsigned long long *slots;      // arguments in, results out
+    int                 nparams;    // argument slots
+    int                 nresults;   // result slots
+    int                 resumed;    // nonzero when called again after this
+                                    //   function returned YIELDED, OUTOFFUEL
+                                    //   or INTERRUPTED and the exec resumed
+} swashm_Call;
+
+// A host function. Returns SWASHM_OK with results in the slots, or one
+// of: swashm_trap's value; swashm_throw's value (3.0); SWASHM_YIELDED,
+// SWASHM_OUTOFFUEL or SWASHM_INTERRUPTED to stop the exec before this
+// call, which reruns it on resume (see swashm_Call.resumed). Any status
+// from a nested call may be passed through. Other values become traps.
+typedef int (*swashm_HostFunc)(swashm_Call *);
+
+// Create a host function. Returns 0 on OOM or a type from another store.
+swashm_Func *swashm_newfunc(swashm_Store *, swashm_FuncType *,
+                            swashm_HostFunc, void *user);
+
+// Record a trap message, copied (up to 255 bytes), and return
+// SWASHM_TRAP for the host function to return.
+int swashm_trap(swashm_Call *, swashm_Str message);
+
+// Consume fuel for host work. Returns SWASHM_OK, or consumes nothing and
+// returns SWASHM_OUTOFFUEL, which the host function should return at
+// once; it is called again after a refuel and resume, so it should
+// charge before doing anything with effects.
+int swashm_charge(swashm_Call *, long long fuel);
+
+
+// Host-made externs
+
+// A memory with the type's limits (min, max, flags). Returns 0 on OOM,
+// refusal by the hook, or an invalid type.
+swashm_Memory *swashm_newmemory(swashm_Store *, swashm_ExternType *);
+
+// A table with the type's element type and limits, every element init.
+swashm_Table *swashm_newtable(swashm_Store *, swashm_ExternType *,
+                              swashm_Val init);
+
+// A global of the type's value type and mutability.
+swashm_Global *swashm_newglobal(swashm_Store *, swashm_ExternType *,
+                                swashm_Val init);
+
+// An exception tag (3.0) with a function type of no results. Each call
+// makes a distinct tag.
+swashm_Tag *swashm_newtag(swashm_Store *, swashm_FuncType *);
+
+
+// Instantiation and linking
+
+// An extern: a reference to a store object of some kind.
+typedef struct {
+    int kind;                       // SWASHM_EXTERN_*, 0 for none
+    union {
+        swashm_Func   *func;
+        swashm_Table  *table;
+        swashm_Memory *memory;
+        swashm_Global *global;
+        swashm_Tag    *tag;
+        void          *ptr;
+    } as;
+} swashm_Extern;
+
+// The outcome of instantiation, calls and resumes. Fields not used by
+// the status are zero, except import, which is -1.
+typedef struct {
+    int                status;      // SWASHM_*
+    int                trap;        // SWASHM_TRAP_* for SWASHM_TRAP
+    int                resumable;   // a stop swashm_resume can continue
+    swashm_Size        import;      // SWASHM_LINKERR: import index, else -1
+    long long          need;        // SWASHM_OUTOFFUEL: fuel the stopped
+                                    //   step needs
+    swashm_Str         message;     // static, or a host's trap text that
+                                    //   lives until the exec runs again
+    swashm_Instance   *instance;    // instantiate: the instance, also when
+                                    //   it failed or its start is suspended
+    unsigned long long exn;         // SWASHM_EXCEPTION: the exception (3.0)
+} swashm_Result;
+
+// Instantiate a module in the exec's store, with imports in module
+// order. Links, allocates everything, evaluates initializers, applies
+// segments, then runs the start function on the exec. Outcomes:
+//   OK                  instance ready
+//   LINKERR, OOM, LIMIT nothing was created or changed
+//   TRAP or EXCEPTION   a segment or the start function trapped: earlier
+//                       segment writes stay, as the spec requires, and
+//                       the instance is failed (no exports)
+//   a resumable stop    the start function is suspended and the
+//                       instance initializing; swashm_resume finishes it
+swashm_Result swashm_instantiate(swashm_Exec *, swashm_Module *,
+                                 swashm_Extern *imports, swashm_Size n);
+
+// A linker: a map from (module name, field name) to externs.
+swashm_Linker *swashm_newlinker(swashm_Store *);
+
+// Define, or redefine, one name. Names are copied. Returns SWASHM_OK,
+// SWASHM_OOM, or SWASHM_BADCALL for an extern of another store.
+int swashm_define(swashm_Linker *, swashm_Str module, swashm_Str name,
+                  swashm_Extern);
+
+// Define every export of a ready instance under one module name, as the
+// spec test "register" command does.
+int swashm_defineinstance(swashm_Linker *, swashm_Str module,
+                          swashm_Instance *);
+
+// Fill imports[0..importcount) for a module from the linker. Returns OK,
+// LINKERR with the first missing import's index ("unknown import"), or
+// BADCALL when cap is too small. Types are checked by instantiate.
+swashm_Result swashm_resolve(swashm_Linker *, swashm_Module *,
+                             swashm_Extern *imports, swashm_Size cap);
+
+// Instance states.
+enum {
+    SWASHM_READY,                   // instantiated
+    SWASHM_INITIALIZING,            // start function suspended
+    SWASHM_FAILED,                  // a segment or start trapped
+};
+
+// An instance's state, SWASHM_READY etc.
+int swashm_instancestate(swashm_Instance *);
+
+// The module an instance was made from.
+swashm_Module *swashm_moduleof(swashm_Instance *);
+
+
+// Exports and object access
+
+// The export with this name, or kind 0 if there is none or the instance
+// isn't ready.
+swashm_Extern swashm_export(swashm_Instance *, swashm_Str name);
+
+// The i-th export in module order, or kind 0.
+swashm_Extern swashm_exportat(swashm_Instance *, swashm_Size i);
+
+// An instance's memory by index, in any state, for host functions that
+// work on their caller's memory. 0 if out of range.
+swashm_Memory *swashm_memoryof(swashm_Instance *, int index);
+
+// The current type of an extern: a memory's min is its size in pages, a
+// table's min its size in elements.
+swashm_ExternType swashm_externtype(swashm_Extern);
+
+// A function's canonical type.
+swashm_FuncType *swashm_functypeof(swashm_Func *);
+
+// A memory's bytes. Without a swashm_Alloc hook the base may move when
+// the memory grows, so the result is valid only until Wasm next runs in
+// the store or the memory grows.
+swashm_Str swashm_membytes(swashm_Memory *);
+
+// Grow a memory by pages. Returns the old size in pages, or -1 if a
+// limit or the allocator refuses.
+long long swashm_memgrow(swashm_Memory *, unsigned long long pages);
+
+// A global's value, typed.
+swashm_Val swashm_globalget(swashm_Global *);
+
+// Set a mutable global. Returns SWASHM_OK, or SWASHM_BADCALL when it is
+// immutable or the value's type doesn't match.
+int swashm_globalset(swashm_Global *, swashm_Val);
+
+// A table's size in elements.
+unsigned long long swashm_tablesize(swashm_Table *);
+
+// A table element, or type 0 when i is out of range.
+swashm_Val swashm_tableget(swashm_Table *, unsigned long long i);
+
+// Set a table element. Returns SWASHM_OK, or SWASHM_BADCALL when i is
+// out of range or the value's type doesn't match.
+int swashm_tableset(swashm_Table *, unsigned long long i, swashm_Val);
+
+// Grow a table by n elements set to init. Returns the old size, or -1.
+long long swashm_tablegrow(swashm_Table *, unsigned long long n,
+                           swashm_Val init);
+
+
+// Calls
+
+// Call a function on the exec with typed arguments, checked against its
+// type, and receive typed results. From a host function this is a
+// reentrant call: it nests inside the current one. On a resumable stop
+// the exec is suspended, and results is filled when a later
+// swashm_resume completes, so it must stay valid until then.
+swashm_Result swashm_call(swashm_Exec *, swashm_Func *,
+                          swashm_Val *args, int nargs,
+                          swashm_Val *results, int nresults);
+
+// As swashm_call, but with raw slots in the swashm_Call encoding:
+// arguments in, results out, at least max(param, result) slots.
+// References are still checked; other values are taken as bits.
+swashm_Result swashm_callraw(swashm_Exec *, swashm_Func *,
+                             unsigned long long *slots, int nslots);
+
+// Continue a suspended exec. The result is the suspended call's.
+swashm_Result swashm_resume(swashm_Exec *);
+
+// Discard a suspended call, leaving the exec idle. An instance whose
+// start function it was becomes failed.
+void swashm_abandon(swashm_Exec *);
+
+
+// Exceptions (3.0)
+
+// Exception references held by the host are words checked on every use.
+// One stays valid until Wasm next runs in its store, unless Wasm can
+// still reach it (a global, a table, an exception in flight); a stale
+// word is rejected, never followed. The exn in a swashm_Result stays
+// valid until its exec runs again.
+
+// A new exception with a tag and typed arguments, or 0 on OOM or a type
+// mismatch. Inside a host function it lives until that function returns.
+unsigned long long swashm_newexn(swashm_Store *, swashm_Tag *,
+                                 swashm_Val *args, int nargs);
+
+// Throw an exception from a host function: returns SWASHM_EXCEPTION for
+// the host function to return, or SWASHM_BADCALL for a null or stale
+// word.
+int swashm_throw(swashm_Call *, unsigned long long exn);
+
+// An exception's tag, or 0 for a null or stale word.
+swashm_Tag *swashm_exntag(swashm_Store *, unsigned long long exn);
+
+// Copy up to n of an exception's arguments, typed. Returns the argument
+// count, or -1 for a null or stale word.
+int swashm_exnargs(swashm_Store *, unsigned long long exn,
+                   swashm_Val *args, int n);
+
+
+// Diagnostics
+
+// One frame of a backtrace.
+typedef struct {
+    swashm_Func     *func;
+    swashm_Instance *instance;      // 0 for a host function
+    int              funcidx;       // index in its module, -1 for a host
+    swashm_Size      offset;        // byte offset of the instruction in the
+                                    //   module's binary, -1 if unknown
+    swashm_Str       name;          // from the name section, or empty
+} swashm_Frame;
+
+// Fill up to cap frames of the stack at the exec's last trap, exception
+// or stop, innermost first, and return the full count. Valid until the
+// exec runs again.
+swashm_Size swashm_backtrace(swashm_Exec *, swashm_Frame *, swashm_Size cap);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

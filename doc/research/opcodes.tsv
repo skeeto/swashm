@@ -1,0 +1,244 @@
+prefix	opcode	name	immediates	pops	pushes	feature	traps	notes
+-	0x00	unreachable	-	t1*	t2*	mvp	unreachable	stack-polymorphic: rest of block is unreachable
+-	0x01	nop	-	-	-	mvp	-	-
+-	0x02	block	blocktype	t1*	t2*	mvp	-	blocktype: 0x40 | valtype | s33>=0 typeidx (typeidx form is multi-value); body then 0x0B; label = t2*; valid: unknown type
+-	0x03	loop	blocktype	t1*	t2*	mvp	-	label = t1* (params), so br to a loop passes params; body then 0x0B
+-	0x04	if	blocktype	t1* i32	t2*	mvp	-	then-body [0x05 else-body] 0x0B; label = t2*; no else requires t1* = t2* (type mismatch)
+-	0x05	else	-	-	-	mvp	-	delimiter, not an instruction; only directly in an if frame (malformed: misplaced ELSE opcode)
+-	0x08	throw	tagidx	t1* tx*	t2*	3.0-exceptions	- (raises exception tx*; uncaught: assert_exception)	stack-polymorphic; tx* = tag params; valid: unknown tag
+-	0x0A	throw_ref	-	t1* exnref	t2*	3.0-exceptions	null exception reference (null exnref; wording from interpreter, no test)	stack-polymorphic; operand is (ref null exn)
+-	0x0B	end	-	-	-	mvp	-	delimiter: closes block/loop/if/try_table/function body/constant expr (malformed: misplaced END opcode, END opcode expected)
+-	0x0C	br	labelidx	t1* t*	t2*	mvp	-	t* = label types; stack-polymorphic; valid: unknown label
+-	0x0D	br_if	labelidx	t* i32	t*	mvp	-	pushes the label types t*, not the popped types (matters in unreachable code); valid: unknown label
+-	0x0E	br_table	vec(labelidx) labelidx	t1* t* i32	t2*	mvp	-	all targets need the default target arity, also when unreachable; 2.0: each label type must accept the operands; stack-polymorphic
+-	0x0F	return	-	t1* t*	t2*	mvp	-	t* = function results; stack-polymorphic; not constant
+-	0x10	call	funcidx	t1*	t2*	mvp	call stack exhausted (assert_exhaustion; host limit)	type of function x; valid: unknown function
+-	0x11	call_indirect	typeidx tableidx	t1* i32	t2*	mvp	undefined element (i >= table size); uninitialized element (null entry); indirect call type mismatch (2.0: functype not equal; 3.0: deftype not a subtype); call stack exhausted (assert_exhaustion; host limit)	typeidx comes first in binary; table must be funcref (type mismatch); tableidx!=0 needs ref-types (1.0 had a 0x00 byte); 3.0: i32 -> table at, table type <: (ref null func)
+-	0x12	return_call	funcidx	t1*	t2*	3.0-tail-call	-	callee results must match caller results; stack-polymorphic; frame replaced (no stack growth)
+-	0x13	return_call_indirect	typeidx tableidx	t1* i32	t2*	3.0-tail-call	undefined element (i >= table size); uninitialized element (null entry); indirect call type mismatch (2.0: functype not equal; 3.0: deftype not a subtype)	as call_indirect plus result rule of return_call
+-	0x14	call_ref	typeidx	t1* (ref null x)	t2*	3.0-typed-refs	null function reference; call stack exhausted (assert_exhaustion; host limit)	x must be a function type
+-	0x15	return_call_ref	typeidx	t1* (ref null x)	t2*	3.0-typed-refs	null function reference	needs tail calls too; callee results must match caller results; stack-polymorphic
+-	0x1A	drop	-	t	-	mvp	-	any type; in unreachable code may pop Unknown
+-	0x1B	select	-	t t i32	t	mvp	-	untyped: t numeric or vector (v128 ok in 2.0), never a reference (type mismatch); if both operands Unknown pushes Unknown
+-	0x1C	select	vec(valtype)	t t i32	t	ref-types	-	typed select; vector length must be 1 (invalid result arity); t may be a reference
+-	0x1F	try_table	blocktype vec(catch)	t1*	t2*	3.0-exceptions	-	catch: 00 tagidx labelidx | 01 tagidx labelidx (catch_ref) | 02 labelidx (catch_all) | 03 labelidx (catch_all_ref), else malformed catch clause; catch labels resolved outside the try_table; body then 0x0B
+-	0x20	local.get	localidx	-	t	mvp	-	valid: unknown local; 3.0: non-defaultable local must be set first (uninitialized local)
+-	0x21	local.set	localidx	t	-	mvp	-	3.0: marks local initialized until end of block
+-	0x22	local.tee	localidx	t	t	mvp	-	3.0: marks local initialized; pushes the local type
+-	0x23	global.get	globalidx	-	t	mvp	-	constant if global immutable; 2.0 constant exprs see imported globals only; 3.0 any earlier immutable global; valid: unknown global
+-	0x24	global.set	globalidx	t	-	mvp	-	valid: global is immutable; unknown global
+-	0x25	table.get	tableidx	i32	t	ref-types	out of bounds table access	t = table reftype; 3.0: i32 -> table at; valid: unknown table
+-	0x26	table.set	tableidx	i32 t	-	ref-types	out of bounds table access	3.0: i32 -> table at
+-	0x28	i32.load	memarg	i32	i32	mvp	out of bounds memory access (addr+offset+4 > size)	memory 0 must exist (unknown memory 0); align<=2 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x29	i64.load	memarg	i32	i64	mvp	out of bounds memory access (addr+offset+8 > size)	memory 0 must exist (unknown memory 0); align<=3 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x2A	f32.load	memarg	i32	f32	mvp	out of bounds memory access (addr+offset+4 > size)	memory 0 must exist (unknown memory 0); align<=2 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x2B	f64.load	memarg	i32	f64	mvp	out of bounds memory access (addr+offset+8 > size)	memory 0 must exist (unknown memory 0); align<=3 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x2C	i32.load8_s	memarg	i32	i32	mvp	out of bounds memory access (addr+offset+1 > size)	memory 0 must exist (unknown memory 0); align<=0 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x2D	i32.load8_u	memarg	i32	i32	mvp	out of bounds memory access (addr+offset+1 > size)	memory 0 must exist (unknown memory 0); align<=0 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x2E	i32.load16_s	memarg	i32	i32	mvp	out of bounds memory access (addr+offset+2 > size)	memory 0 must exist (unknown memory 0); align<=1 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x2F	i32.load16_u	memarg	i32	i32	mvp	out of bounds memory access (addr+offset+2 > size)	memory 0 must exist (unknown memory 0); align<=1 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x30	i64.load8_s	memarg	i32	i64	mvp	out of bounds memory access (addr+offset+1 > size)	memory 0 must exist (unknown memory 0); align<=0 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x31	i64.load8_u	memarg	i32	i64	mvp	out of bounds memory access (addr+offset+1 > size)	memory 0 must exist (unknown memory 0); align<=0 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x32	i64.load16_s	memarg	i32	i64	mvp	out of bounds memory access (addr+offset+2 > size)	memory 0 must exist (unknown memory 0); align<=1 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x33	i64.load16_u	memarg	i32	i64	mvp	out of bounds memory access (addr+offset+2 > size)	memory 0 must exist (unknown memory 0); align<=1 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x34	i64.load32_s	memarg	i32	i64	mvp	out of bounds memory access (addr+offset+4 > size)	memory 0 must exist (unknown memory 0); align<=2 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x35	i64.load32_u	memarg	i32	i64	mvp	out of bounds memory access (addr+offset+4 > size)	memory 0 must exist (unknown memory 0); align<=2 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x36	i32.store	memarg	i32 i32	-	mvp	out of bounds memory access (addr+offset+4 > size; nothing written)	memory 0 must exist (unknown memory 0); align<=2 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x37	i64.store	memarg	i32 i64	-	mvp	out of bounds memory access (addr+offset+8 > size; nothing written)	memory 0 must exist (unknown memory 0); align<=3 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x38	f32.store	memarg	i32 f32	-	mvp	out of bounds memory access (addr+offset+4 > size; nothing written)	memory 0 must exist (unknown memory 0); align<=2 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x39	f64.store	memarg	i32 f64	-	mvp	out of bounds memory access (addr+offset+8 > size; nothing written)	memory 0 must exist (unknown memory 0); align<=3 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x3A	i32.store8	memarg	i32 i32	-	mvp	out of bounds memory access (addr+offset+1 > size; nothing written)	memory 0 must exist (unknown memory 0); align<=0 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x3B	i32.store16	memarg	i32 i32	-	mvp	out of bounds memory access (addr+offset+2 > size; nothing written)	memory 0 must exist (unknown memory 0); align<=1 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x3C	i64.store8	memarg	i32 i64	-	mvp	out of bounds memory access (addr+offset+1 > size; nothing written)	memory 0 must exist (unknown memory 0); align<=0 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x3D	i64.store16	memarg	i32 i64	-	mvp	out of bounds memory access (addr+offset+2 > size; nothing written)	memory 0 must exist (unknown memory 0); align<=1 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x3E	i64.store32	memarg	i32 i64	-	mvp	out of bounds memory access (addr+offset+4 > size; nothing written)	memory 0 must exist (unknown memory 0); align<=2 (alignment must not be larger than natural); 3.0: address at, flag bit 6 adds memidx, offset u64
+-	0x3F	memory.size	0x00	-	i32	mvp	-	size in 64 KiB pages; reserved byte must be exactly 0x00 (zero byte expected); 3.0: memidx u32, pushes at
+-	0x40	memory.grow	0x00	i32	i32	mvp	-	pushes old size or -1 on failure, never traps; reserved byte exactly 0x00; 3.0: memidx u32, at -> at
+-	0x41	i32.const	i32 (s32 LEB)	-	i32	mvp	-	constant instruction
+-	0x42	i64.const	i64 (s64 LEB)	-	i64	mvp	-	constant instruction
+-	0x43	f32.const	f32 (4 raw bytes LE)	-	f32	mvp	-	constant instruction; any bit pattern incl. NaN payloads
+-	0x44	f64.const	f64 (8 raw bytes LE)	-	f64	mvp	-	constant instruction; any bit pattern incl. NaN payloads
+-	0x45	i32.eqz	-	i32	i32	mvp	-	-
+-	0x46	i32.eq	-	i32 i32	i32	mvp	-	-
+-	0x47	i32.ne	-	i32 i32	i32	mvp	-	-
+-	0x48	i32.lt_s	-	i32 i32	i32	mvp	-	-
+-	0x49	i32.lt_u	-	i32 i32	i32	mvp	-	-
+-	0x4A	i32.gt_s	-	i32 i32	i32	mvp	-	-
+-	0x4B	i32.gt_u	-	i32 i32	i32	mvp	-	-
+-	0x4C	i32.le_s	-	i32 i32	i32	mvp	-	-
+-	0x4D	i32.le_u	-	i32 i32	i32	mvp	-	-
+-	0x4E	i32.ge_s	-	i32 i32	i32	mvp	-	-
+-	0x4F	i32.ge_u	-	i32 i32	i32	mvp	-	-
+-	0x50	i64.eqz	-	i64	i32	mvp	-	-
+-	0x51	i64.eq	-	i64 i64	i32	mvp	-	-
+-	0x52	i64.ne	-	i64 i64	i32	mvp	-	-
+-	0x53	i64.lt_s	-	i64 i64	i32	mvp	-	-
+-	0x54	i64.lt_u	-	i64 i64	i32	mvp	-	-
+-	0x55	i64.gt_s	-	i64 i64	i32	mvp	-	-
+-	0x56	i64.gt_u	-	i64 i64	i32	mvp	-	-
+-	0x57	i64.le_s	-	i64 i64	i32	mvp	-	-
+-	0x58	i64.le_u	-	i64 i64	i32	mvp	-	-
+-	0x59	i64.ge_s	-	i64 i64	i32	mvp	-	-
+-	0x5A	i64.ge_u	-	i64 i64	i32	mvp	-	-
+-	0x5B	f32.eq	-	f32 f32	i32	mvp	-	NaN compares unequal (ne is true)
+-	0x5C	f32.ne	-	f32 f32	i32	mvp	-	NaN compares unequal (ne is true)
+-	0x5D	f32.lt	-	f32 f32	i32	mvp	-	false if either NaN
+-	0x5E	f32.gt	-	f32 f32	i32	mvp	-	false if either NaN
+-	0x5F	f32.le	-	f32 f32	i32	mvp	-	false if either NaN
+-	0x60	f32.ge	-	f32 f32	i32	mvp	-	false if either NaN
+-	0x61	f64.eq	-	f64 f64	i32	mvp	-	NaN compares unequal (ne is true)
+-	0x62	f64.ne	-	f64 f64	i32	mvp	-	NaN compares unequal (ne is true)
+-	0x63	f64.lt	-	f64 f64	i32	mvp	-	false if either NaN
+-	0x64	f64.gt	-	f64 f64	i32	mvp	-	false if either NaN
+-	0x65	f64.le	-	f64 f64	i32	mvp	-	false if either NaN
+-	0x66	f64.ge	-	f64 f64	i32	mvp	-	false if either NaN
+-	0x67	i32.clz	-	i32	i32	mvp	-	clz(0)=32 (builtin clz(0) is UB in C)
+-	0x68	i32.ctz	-	i32	i32	mvp	-	ctz(0)=32 (builtin ctz(0) is UB in C)
+-	0x69	i32.popcnt	-	i32	i32	mvp	-	-
+-	0x6A	i32.add	-	i32 i32	i32	mvp	-	wraps; 3.0-extended-const: constant instruction
+-	0x6B	i32.sub	-	i32 i32	i32	mvp	-	wraps; 3.0-extended-const: constant instruction
+-	0x6C	i32.mul	-	i32 i32	i32	mvp	-	wraps (use unsigned math in C); 3.0-extended-const: constant instruction
+-	0x6D	i32.div_s	-	i32 i32	i32	mvp	integer divide by zero (rhs=0); integer overflow (lhs=INT_MIN, rhs=-1)	truncates toward zero; check both traps before native division
+-	0x6E	i32.div_u	-	i32 i32	i32	mvp	integer divide by zero (rhs=0)	-
+-	0x6F	i32.rem_s	-	i32 i32	i32	mvp	integer divide by zero (rhs=0)	INT_MIN rem -1 = 0, no trap (UB/fault natively: special-case); sign follows dividend
+-	0x70	i32.rem_u	-	i32 i32	i32	mvp	integer divide by zero (rhs=0)	-
+-	0x71	i32.and	-	i32 i32	i32	mvp	-	-
+-	0x72	i32.or	-	i32 i32	i32	mvp	-	-
+-	0x73	i32.xor	-	i32 i32	i32	mvp	-	-
+-	0x74	i32.shl	-	i32 i32	i32	mvp	-	count mod 32
+-	0x75	i32.shr_s	-	i32 i32	i32	mvp	-	count mod 32; arithmetic
+-	0x76	i32.shr_u	-	i32 i32	i32	mvp	-	count mod 32; logical
+-	0x77	i32.rotl	-	i32 i32	i32	mvp	-	count mod 32
+-	0x78	i32.rotr	-	i32 i32	i32	mvp	-	count mod 32
+-	0x79	i64.clz	-	i64	i64	mvp	-	clz(0)=64 (builtin clz(0) is UB in C)
+-	0x7A	i64.ctz	-	i64	i64	mvp	-	ctz(0)=64 (builtin ctz(0) is UB in C)
+-	0x7B	i64.popcnt	-	i64	i64	mvp	-	-
+-	0x7C	i64.add	-	i64 i64	i64	mvp	-	wraps; 3.0-extended-const: constant instruction
+-	0x7D	i64.sub	-	i64 i64	i64	mvp	-	wraps; 3.0-extended-const: constant instruction
+-	0x7E	i64.mul	-	i64 i64	i64	mvp	-	wraps (use unsigned math in C); 3.0-extended-const: constant instruction
+-	0x7F	i64.div_s	-	i64 i64	i64	mvp	integer divide by zero (rhs=0); integer overflow (lhs=INT_MIN, rhs=-1)	truncates toward zero; check both traps before native division
+-	0x80	i64.div_u	-	i64 i64	i64	mvp	integer divide by zero (rhs=0)	-
+-	0x81	i64.rem_s	-	i64 i64	i64	mvp	integer divide by zero (rhs=0)	INT_MIN rem -1 = 0, no trap (UB/fault natively: special-case); sign follows dividend
+-	0x82	i64.rem_u	-	i64 i64	i64	mvp	integer divide by zero (rhs=0)	-
+-	0x83	i64.and	-	i64 i64	i64	mvp	-	-
+-	0x84	i64.or	-	i64 i64	i64	mvp	-	-
+-	0x85	i64.xor	-	i64 i64	i64	mvp	-	-
+-	0x86	i64.shl	-	i64 i64	i64	mvp	-	count mod 64
+-	0x87	i64.shr_s	-	i64 i64	i64	mvp	-	count mod 64; arithmetic
+-	0x88	i64.shr_u	-	i64 i64	i64	mvp	-	count mod 64; logical
+-	0x89	i64.rotl	-	i64 i64	i64	mvp	-	count mod 64
+-	0x8A	i64.rotr	-	i64 i64	i64	mvp	-	count mod 64
+-	0x8B	f32.abs	-	f32	f32	mvp	-	clears sign bit only; NaN payload kept
+-	0x8C	f32.neg	-	f32	f32	mvp	-	flips sign bit only; NaN payload kept
+-	0x8D	f32.ceil	-	f32	f32	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x8E	f32.floor	-	f32	f32	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x8F	f32.trunc	-	f32	f32	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x90	f32.nearest	-	f32	f32	mvp	-	round half to even; NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x91	f32.sqrt	-	f32	f32	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x92	f32.add	-	f32 f32	f32	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x93	f32.sub	-	f32 f32	f32	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x94	f32.mul	-	f32 f32	f32	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x95	f32.div	-	f32 f32	f32	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic; x/0 is inf or NaN, no trap
+-	0x96	f32.min	-	f32 f32	f32	mvp	-	NaN if either is NaN; -0 < +0 (not C fmin)
+-	0x97	f32.max	-	f32 f32	f32	mvp	-	NaN if either is NaN; -0 < +0 (not C fmax)
+-	0x98	f32.copysign	-	f32 f32	f32	mvp	-	bitwise; NaN payload kept
+-	0x99	f64.abs	-	f64	f64	mvp	-	clears sign bit only; NaN payload kept
+-	0x9A	f64.neg	-	f64	f64	mvp	-	flips sign bit only; NaN payload kept
+-	0x9B	f64.ceil	-	f64	f64	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x9C	f64.floor	-	f64	f64	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x9D	f64.trunc	-	f64	f64	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x9E	f64.nearest	-	f64	f64	mvp	-	round half to even; NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0x9F	f64.sqrt	-	f64	f64	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0xA0	f64.add	-	f64 f64	f64	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0xA1	f64.sub	-	f64 f64	f64	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0xA2	f64.mul	-	f64 f64	f64	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0xA3	f64.div	-	f64 f64	f64	mvp	-	NaN result: canonical or arithmetic NaN, payload nondeterministic; x/0 is inf or NaN, no trap
+-	0xA4	f64.min	-	f64 f64	f64	mvp	-	NaN if either is NaN; -0 < +0 (not C fmin)
+-	0xA5	f64.max	-	f64 f64	f64	mvp	-	NaN if either is NaN; -0 < +0 (not C fmax)
+-	0xA6	f64.copysign	-	f64 f64	f64	mvp	-	bitwise; NaN payload kept
+-	0xA7	i32.wrap_i64	-	i64	i32	mvp	-	low 32 bits
+-	0xA8	i32.trunc_f32_s	-	f32	i32	mvp	invalid conversion to integer (NaN); integer overflow (truncated value out of range)	range-check before converting (C cast is UB out of range)
+-	0xA9	i32.trunc_f32_u	-	f32	i32	mvp	invalid conversion to integer (NaN); integer overflow (truncated value out of range)	range-check before converting (C cast is UB out of range)
+-	0xAA	i32.trunc_f64_s	-	f64	i32	mvp	invalid conversion to integer (NaN); integer overflow (truncated value out of range)	range-check before converting (C cast is UB out of range)
+-	0xAB	i32.trunc_f64_u	-	f64	i32	mvp	invalid conversion to integer (NaN); integer overflow (truncated value out of range)	range-check before converting (C cast is UB out of range)
+-	0xAC	i64.extend_i32_s	-	i32	i64	mvp	-	-
+-	0xAD	i64.extend_i32_u	-	i32	i64	mvp	-	-
+-	0xAE	i64.trunc_f32_s	-	f32	i64	mvp	invalid conversion to integer (NaN); integer overflow (truncated value out of range)	range-check before converting (C cast is UB out of range)
+-	0xAF	i64.trunc_f32_u	-	f32	i64	mvp	invalid conversion to integer (NaN); integer overflow (truncated value out of range)	range-check before converting (C cast is UB out of range)
+-	0xB0	i64.trunc_f64_s	-	f64	i64	mvp	invalid conversion to integer (NaN); integer overflow (truncated value out of range)	range-check before converting (C cast is UB out of range)
+-	0xB1	i64.trunc_f64_u	-	f64	i64	mvp	invalid conversion to integer (NaN); integer overflow (truncated value out of range)	range-check before converting (C cast is UB out of range)
+-	0xB2	f32.convert_i32_s	-	i32	f32	mvp	-	round to nearest even
+-	0xB3	f32.convert_i32_u	-	i32	f32	mvp	-	round to nearest even
+-	0xB4	f32.convert_i64_s	-	i64	f32	mvp	-	round to nearest even; round once (not via f64)
+-	0xB5	f32.convert_i64_u	-	i64	f32	mvp	-	round to nearest even; round once (not via f64)
+-	0xB6	f32.demote_f64	-	f64	f32	mvp	-	round to nearest even; NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0xB7	f64.convert_i32_s	-	i32	f64	mvp	-	exact
+-	0xB8	f64.convert_i32_u	-	i32	f64	mvp	-	exact
+-	0xB9	f64.convert_i64_s	-	i64	f64	mvp	-	round to nearest even
+-	0xBA	f64.convert_i64_u	-	i64	f64	mvp	-	round to nearest even
+-	0xBB	f64.promote_f32	-	f32	f64	mvp	-	exact; NaN result: canonical or arithmetic NaN, payload nondeterministic
+-	0xBC	i32.reinterpret_f32	-	f32	i32	mvp	-	bit copy
+-	0xBD	i64.reinterpret_f64	-	f64	i64	mvp	-	bit copy
+-	0xBE	f32.reinterpret_i32	-	i32	f32	mvp	-	bit copy; NaN payload kept
+-	0xBF	f64.reinterpret_i64	-	i64	f64	mvp	-	bit copy; NaN payload kept
+-	0xC0	i32.extend8_s	-	i32	i32	sign-ext	-	-
+-	0xC1	i32.extend16_s	-	i32	i32	sign-ext	-	-
+-	0xC2	i64.extend8_s	-	i64	i64	sign-ext	-	-
+-	0xC3	i64.extend16_s	-	i64	i64	sign-ext	-	-
+-	0xC4	i64.extend32_s	-	i64	i64	sign-ext	-	-
+-	0xD0	ref.null	reftype	-	t	ref-types	-	2.0 immediate: one byte 0x70 or 0x6F, pushes that reftype; 3.0: heaptype ht (s33), pushes (ref null ht); constant
+-	0xD1	ref.is_null	-	t	i32	ref-types	-	t any reference type (Unknown ok)
+-	0xD2	ref.func	funcidx	-	funcref	ref-types	-	x must be declared outside function bodies (undeclared function reference); unknown function; 3.0 pushes (ref $type); constant
+-	0xD3	ref.eq	-	eqref eqref	i32	3.0-gc	-	operands (ref null eq)
+-	0xD4	ref.as_non_null	-	(ref null ht)	(ref ht)	3.0-typed-refs	null reference	-
+-	0xD5	br_on_null	labelidx	t* (ref null ht)	t* (ref ht)	3.0-typed-refs	-	branches with t* when null; label types = t*
+-	0xD6	br_on_non_null	labelidx	t* (ref null ht)	t*	3.0-typed-refs	-	branches with t* (ref ht) when non-null; label types must end in a reference
+0xFC	0	i32.trunc_sat_f32_s	-	f32	i32	sat-trunc	-	NaN -> 0; saturates; never traps
+0xFC	1	i32.trunc_sat_f32_u	-	f32	i32	sat-trunc	-	NaN -> 0; saturates; never traps
+0xFC	2	i32.trunc_sat_f64_s	-	f64	i32	sat-trunc	-	NaN -> 0; saturates; never traps
+0xFC	3	i32.trunc_sat_f64_u	-	f64	i32	sat-trunc	-	NaN -> 0; saturates; never traps
+0xFC	4	i64.trunc_sat_f32_s	-	f32	i64	sat-trunc	-	NaN -> 0; saturates; never traps
+0xFC	5	i64.trunc_sat_f32_u	-	f32	i64	sat-trunc	-	NaN -> 0; saturates; never traps
+0xFC	6	i64.trunc_sat_f64_s	-	f64	i64	sat-trunc	-	NaN -> 0; saturates; never traps
+0xFC	7	i64.trunc_sat_f64_u	-	f64	i64	sat-trunc	-	NaN -> 0; saturates; never traps
+0xFC	8	memory.init	dataidx 0x00	i32 i32 i32	-	bulk-memory	out of bounds memory access (s+n > segment length or d+n > memory size; checked before writing; dropped segment has length 0)	operands d s n; datacount section required (malformed); unknown memory 0; unknown data segment; 3.0: dataidx memidx, d is at
+0xFC	9	data.drop	dataidx	-	-	bulk-memory	-	datacount section required (malformed); unknown data segment
+0xFC	10	memory.copy	0x00 0x00	i32 i32 i32	-	bulk-memory	out of bounds memory access (s+n or d+n beyond size; checked before copying)	operands d s n; overlap-safe (memmove); unknown memory 0; 3.0: dst memidx then src memidx, at1 at2 min(at1,at2)
+0xFC	11	memory.fill	0x00	i32 i32 i32	-	bulk-memory	out of bounds memory access (d+n > size; checked before writing)	operands d val n; low byte of val; 3.0: memidx, at i32 at
+0xFC	12	table.init	elemidx tableidx	i32 i32 i32	-	bulk-memory	out of bounds table access (s+n > segment length or d+n > table size; dropped segment has length 0)	elemidx first in binary (text: table.init table elem); segment type must equal table type (type mismatch); 3.0: d is table at, subtype rule
+0xFC	13	elem.drop	elemidx	-	-	bulk-memory	-	unknown elem segment
+0xFC	14	table.copy	tableidx tableidx	i32 i32 i32	-	bulk-memory	out of bounds table access (checked before copying)	immediates dst then src; operands d s n; reftypes must be equal (3.0: src <: dst; at1 at2 min)
+0xFC	15	table.grow	tableidx	t i32	i32	ref-types	-	operands init n; pushes old size or -1, never traps; 3.0: at -> at
+0xFC	16	table.size	tableidx	-	i32	ref-types	-	3.0: pushes at
+0xFC	17	table.fill	tableidx	i32 t i32	-	ref-types	out of bounds table access (i+n > size; checked before writing)	operands i val n; 3.0: i and n are at
+0xFB	0	struct.new	typeidx	t*	(ref x)	3.0-gc	-	t* = unpacked field types; constant
+0xFB	1	struct.new_default	typeidx	-	(ref x)	3.0-gc	-	all fields defaultable; constant
+0xFB	2	struct.get	typeidx fieldidx	(ref null x)	t	3.0-gc	null structure reference	field not packed
+0xFB	3	struct.get_s	typeidx fieldidx	(ref null x)	i32	3.0-gc	null structure reference	packed field, sign-extend
+0xFB	4	struct.get_u	typeidx fieldidx	(ref null x)	i32	3.0-gc	null structure reference	packed field, zero-extend
+0xFB	5	struct.set	typeidx fieldidx	(ref null x) t	-	3.0-gc	null structure reference	field mutable
+0xFB	6	array.new	typeidx	t i32	(ref x)	3.0-gc	-	operands init n; constant
+0xFB	7	array.new_default	typeidx	i32	(ref x)	3.0-gc	-	element defaultable; constant
+0xFB	8	array.new_fixed	typeidx u32	t^n	(ref x)	3.0-gc	-	n operands; constant; JS API limit n<=10000
+0xFB	9	array.new_data	typeidx dataidx	i32 i32	(ref x)	3.0-gc	out of bounds memory access	operands s n; numeric/vector elements; datacount section required
+0xFB	10	array.new_elem	typeidx elemidx	i32 i32	(ref x)	3.0-gc	out of bounds table access	operands s n; segment type <: element type
+0xFB	11	array.get	typeidx	(ref null x) i32	t	3.0-gc	null array reference; out of bounds array access	element not packed
+0xFB	12	array.get_s	typeidx	(ref null x) i32	i32	3.0-gc	null array reference; out of bounds array access	packed element
+0xFB	13	array.get_u	typeidx	(ref null x) i32	i32	3.0-gc	null array reference; out of bounds array access	packed element
+0xFB	14	array.set	typeidx	(ref null x) i32 t	-	3.0-gc	null array reference; out of bounds array access	element mutable
+0xFB	15	array.len	-	(ref null array)	i32	3.0-gc	null array reference	-
+0xFB	16	array.fill	typeidx	(ref null x) i32 t i32	-	3.0-gc	null array reference; out of bounds array access	element mutable
+0xFB	17	array.copy	typeidx typeidx	(ref null x) i32 (ref null y) i32 i32	-	3.0-gc	null array reference; out of bounds array access	dst x mutable; src element type <: dst element type; overlap-safe
+0xFB	18	array.init_data	typeidx dataidx	(ref null x) i32 i32 i32	-	3.0-gc	null array reference; out of bounds array access; out of bounds memory access	datacount section required
+0xFB	19	array.init_elem	typeidx elemidx	(ref null x) i32 i32 i32	-	3.0-gc	null array reference; out of bounds array access; out of bounds table access	-
+0xFB	20	ref.test	heaptype	rt	i32	3.0-gc	-	tests against (ref ht); rt in the same hierarchy
+0xFB	21	ref.test	heaptype	rt	i32	3.0-gc	-	tests against (ref null ht)
+0xFB	22	ref.cast	heaptype	rt	(ref ht)	3.0-gc	cast failure	-
+0xFB	23	ref.cast	heaptype	rt	(ref null ht)	3.0-gc	cast failure	-
+0xFB	24	br_on_cast	castflags labelidx heaptype heaptype	t* rt1	t* rt1\rt2	3.0-gc	-	castflags byte: bit0 rt1 nullable, bit1 rt2 nullable, other bits malformed br_on_cast flags; branches with t* rt2 on success; rt2 <: rt1
+0xFB	25	br_on_cast_fail	castflags labelidx heaptype heaptype	t* rt1	t* rt2	3.0-gc	-	branches with t* rt1\rt2 on failure; rt2 <: rt1
+0xFB	26	any.convert_extern	-	(ref null? extern)	(ref null? any)	3.0-gc	-	nullability preserved; constant
+0xFB	27	extern.convert_any	-	(ref null? any)	(ref null? extern)	3.0-gc	-	nullability preserved; constant
+0xFB	28	ref.i31	-	i32	(ref i31)	3.0-gc	-	keeps low 31 bits; constant
+0xFB	29	i31.get_s	-	i31ref	i32	3.0-gc	null i31 reference	-
+0xFB	30	i31.get_u	-	i31ref	i32	3.0-gc	null i31 reference	-

@@ -1,0 +1,257 @@
+opcode	name	immediates	pops	pushes	shape	category	semantics	feature
+0	v128.load	memarg(a<=4)	i32	v128	v128	load	read 16 bytes at ea (ea=addr+offset, no wrap); trap if ea+16>len	2.0
+1	v128.load8x8_s	memarg(a<=3)	i32	v128	i16x8<-8x8	load	read 8 bytes at ea as 8 i8 x[k]; r[k]=sext16(x[k]); trap if ea+8>len	2.0
+2	v128.load8x8_u	memarg(a<=3)	i32	v128	i16x8<-8x8	load	read 8 bytes at ea as 8 i8 x[k]; r[k]=zext16(x[k]); trap if ea+8>len	2.0
+3	v128.load16x4_s	memarg(a<=3)	i32	v128	i32x4<-16x4	load	read 8 bytes at ea as 4 LE i16 x[k]; r[k]=sext32(x[k]); trap if ea+8>len	2.0
+4	v128.load16x4_u	memarg(a<=3)	i32	v128	i32x4<-16x4	load	read 8 bytes at ea as 4 LE i16 x[k]; r[k]=zext32(x[k]); trap if ea+8>len	2.0
+5	v128.load32x2_s	memarg(a<=3)	i32	v128	i64x2<-32x2	load	read 8 bytes at ea as 2 LE i32 x[k]; r[k]=sext64(x[k]); trap if ea+8>len	2.0
+6	v128.load32x2_u	memarg(a<=3)	i32	v128	i64x2<-32x2	load	read 8 bytes at ea as 2 LE i32 x[k]; r[k]=zext64(x[k]); trap if ea+8>len	2.0
+7	v128.load8_splat	memarg(a<=0)	i32	v128	i8x16	load	read 1 byte at ea; copy into all 16 lanes; trap if ea+1>len	2.0
+8	v128.load16_splat	memarg(a<=1)	i32	v128	i16x8	load	read 2 bytes at ea (LE); copy into all 8 lanes; trap if ea+2>len	2.0
+9	v128.load32_splat	memarg(a<=2)	i32	v128	i32x4	load	read 4 bytes at ea (LE); copy into all 4 lanes; trap if ea+4>len	2.0
+10	v128.load64_splat	memarg(a<=3)	i32	v128	i64x2	load	read 8 bytes at ea (LE); copy into all 2 lanes; trap if ea+8>len	2.0
+11	v128.store	memarg(a<=4)	i32 v128	-	v128	store	write the 16 bytes of v at ea; trap if ea+16>len, nothing written	2.0
+12	v128.const	16 bytes (i128 LE)	-	v128	v128	const	push the immediate; byte k of the immediate is byte k of the value	2.0
+13	i8x16.shuffle	16 x lane<32	v128 v128	v128	i8x16	shuffle	r[i]=l[i]<16 ? a[l[i]] : b[l[i]-16] (index into a||b)	2.0
+14	i8x16.swizzle	-	v128 v128	v128	i8x16	shuffle	r[i]=b[i]<16 ? a[b[i]] : 0 (b[i] unsigned, so 128..255 -> 0)	2.0
+15	i8x16.splat	-	i32	v128	i8x16	splat	every lane = x mod 2^8	2.0
+16	i16x8.splat	-	i32	v128	i16x8	splat	every lane = x mod 2^16	2.0
+17	i32x4.splat	-	i32	v128	i32x4	splat	every lane = x	2.0
+18	i64x2.splat	-	i64	v128	i64x2	splat	every lane = x	2.0
+19	f32x4.splat	-	f32	v128	f32x4	splat	every lane = x, bit-exact (NaN payload kept)	2.0
+20	f64x2.splat	-	f64	v128	f64x2	splat	every lane = x, bit-exact (NaN payload kept)	2.0
+21	i8x16.extract_lane_s	lane<16	v128	i32	i8x16	lane	r=sext32(a[l])	2.0
+22	i8x16.extract_lane_u	lane<16	v128	i32	i8x16	lane	r=zext32(a[l])	2.0
+23	i8x16.replace_lane	lane<16	v128 i32	v128	i8x16	lane	r=a with lane l = x mod 2^8	2.0
+24	i16x8.extract_lane_s	lane<8	v128	i32	i16x8	lane	r=sext32(a[l])	2.0
+25	i16x8.extract_lane_u	lane<8	v128	i32	i16x8	lane	r=zext32(a[l])	2.0
+26	i16x8.replace_lane	lane<8	v128 i32	v128	i16x8	lane	r=a with lane l = x mod 2^16	2.0
+27	i32x4.extract_lane	lane<4	v128	i32	i32x4	lane	r=a[l]	2.0
+28	i32x4.replace_lane	lane<4	v128 i32	v128	i32x4	lane	r=a with lane l = x	2.0
+29	i64x2.extract_lane	lane<2	v128	i64	i64x2	lane	r=a[l]	2.0
+30	i64x2.replace_lane	lane<2	v128 i64	v128	i64x2	lane	r=a with lane l = x	2.0
+31	f32x4.extract_lane	lane<4	v128	f32	f32x4	lane	r=a[l], bit-exact (NaN payload kept)	2.0
+32	f32x4.replace_lane	lane<4	v128 f32	v128	f32x4	lane	r=a with lane l = x, bit-exact (NaN payload kept)	2.0
+33	f64x2.extract_lane	lane<2	v128	f64	f64x2	lane	r=a[l], bit-exact (NaN payload kept)	2.0
+34	f64x2.replace_lane	lane<2	v128 f64	v128	f64x2	lane	r=a with lane l = x, bit-exact (NaN payload kept)	2.0
+35	i8x16.eq	-	v128 v128	v128	i8x16	compare	r[i]=all-ones if a[i] == b[i] else 0	2.0
+36	i8x16.ne	-	v128 v128	v128	i8x16	compare	r[i]=all-ones if a[i] != b[i] else 0	2.0
+37	i8x16.lt_s	-	v128 v128	v128	i8x16	compare	r[i]=all-ones if a[i] < b[i] (signed) else 0	2.0
+38	i8x16.lt_u	-	v128 v128	v128	i8x16	compare	r[i]=all-ones if a[i] < b[i] (unsigned) else 0	2.0
+39	i8x16.gt_s	-	v128 v128	v128	i8x16	compare	r[i]=all-ones if a[i] > b[i] (signed) else 0	2.0
+40	i8x16.gt_u	-	v128 v128	v128	i8x16	compare	r[i]=all-ones if a[i] > b[i] (unsigned) else 0	2.0
+41	i8x16.le_s	-	v128 v128	v128	i8x16	compare	r[i]=all-ones if a[i] <= b[i] (signed) else 0	2.0
+42	i8x16.le_u	-	v128 v128	v128	i8x16	compare	r[i]=all-ones if a[i] <= b[i] (unsigned) else 0	2.0
+43	i8x16.ge_s	-	v128 v128	v128	i8x16	compare	r[i]=all-ones if a[i] >= b[i] (signed) else 0	2.0
+44	i8x16.ge_u	-	v128 v128	v128	i8x16	compare	r[i]=all-ones if a[i] >= b[i] (unsigned) else 0	2.0
+45	i16x8.eq	-	v128 v128	v128	i16x8	compare	r[i]=all-ones if a[i] == b[i] else 0	2.0
+46	i16x8.ne	-	v128 v128	v128	i16x8	compare	r[i]=all-ones if a[i] != b[i] else 0	2.0
+47	i16x8.lt_s	-	v128 v128	v128	i16x8	compare	r[i]=all-ones if a[i] < b[i] (signed) else 0	2.0
+48	i16x8.lt_u	-	v128 v128	v128	i16x8	compare	r[i]=all-ones if a[i] < b[i] (unsigned) else 0	2.0
+49	i16x8.gt_s	-	v128 v128	v128	i16x8	compare	r[i]=all-ones if a[i] > b[i] (signed) else 0	2.0
+50	i16x8.gt_u	-	v128 v128	v128	i16x8	compare	r[i]=all-ones if a[i] > b[i] (unsigned) else 0	2.0
+51	i16x8.le_s	-	v128 v128	v128	i16x8	compare	r[i]=all-ones if a[i] <= b[i] (signed) else 0	2.0
+52	i16x8.le_u	-	v128 v128	v128	i16x8	compare	r[i]=all-ones if a[i] <= b[i] (unsigned) else 0	2.0
+53	i16x8.ge_s	-	v128 v128	v128	i16x8	compare	r[i]=all-ones if a[i] >= b[i] (signed) else 0	2.0
+54	i16x8.ge_u	-	v128 v128	v128	i16x8	compare	r[i]=all-ones if a[i] >= b[i] (unsigned) else 0	2.0
+55	i32x4.eq	-	v128 v128	v128	i32x4	compare	r[i]=all-ones if a[i] == b[i] else 0	2.0
+56	i32x4.ne	-	v128 v128	v128	i32x4	compare	r[i]=all-ones if a[i] != b[i] else 0	2.0
+57	i32x4.lt_s	-	v128 v128	v128	i32x4	compare	r[i]=all-ones if a[i] < b[i] (signed) else 0	2.0
+58	i32x4.lt_u	-	v128 v128	v128	i32x4	compare	r[i]=all-ones if a[i] < b[i] (unsigned) else 0	2.0
+59	i32x4.gt_s	-	v128 v128	v128	i32x4	compare	r[i]=all-ones if a[i] > b[i] (signed) else 0	2.0
+60	i32x4.gt_u	-	v128 v128	v128	i32x4	compare	r[i]=all-ones if a[i] > b[i] (unsigned) else 0	2.0
+61	i32x4.le_s	-	v128 v128	v128	i32x4	compare	r[i]=all-ones if a[i] <= b[i] (signed) else 0	2.0
+62	i32x4.le_u	-	v128 v128	v128	i32x4	compare	r[i]=all-ones if a[i] <= b[i] (unsigned) else 0	2.0
+63	i32x4.ge_s	-	v128 v128	v128	i32x4	compare	r[i]=all-ones if a[i] >= b[i] (signed) else 0	2.0
+64	i32x4.ge_u	-	v128 v128	v128	i32x4	compare	r[i]=all-ones if a[i] >= b[i] (unsigned) else 0	2.0
+65	f32x4.eq	-	v128 v128	v128	f32x4	compare	r[i]=all-ones if a[i] == b[i] else 0; false if either is NaN; -0 == +0	2.0
+66	f32x4.ne	-	v128 v128	v128	f32x4	compare	r[i]=all-ones if a[i] != b[i] else 0; true if either is NaN; -0 == +0	2.0
+67	f32x4.lt	-	v128 v128	v128	f32x4	compare	r[i]=all-ones if a[i] < b[i] else 0; false if either is NaN; -0 == +0	2.0
+68	f32x4.gt	-	v128 v128	v128	f32x4	compare	r[i]=all-ones if a[i] > b[i] else 0; false if either is NaN; -0 == +0	2.0
+69	f32x4.le	-	v128 v128	v128	f32x4	compare	r[i]=all-ones if a[i] <= b[i] else 0; false if either is NaN; -0 == +0	2.0
+70	f32x4.ge	-	v128 v128	v128	f32x4	compare	r[i]=all-ones if a[i] >= b[i] else 0; false if either is NaN; -0 == +0	2.0
+71	f64x2.eq	-	v128 v128	v128	f64x2	compare	r[i]=all-ones if a[i] == b[i] else 0; false if either is NaN; -0 == +0	2.0
+72	f64x2.ne	-	v128 v128	v128	f64x2	compare	r[i]=all-ones if a[i] != b[i] else 0; true if either is NaN; -0 == +0	2.0
+73	f64x2.lt	-	v128 v128	v128	f64x2	compare	r[i]=all-ones if a[i] < b[i] else 0; false if either is NaN; -0 == +0	2.0
+74	f64x2.gt	-	v128 v128	v128	f64x2	compare	r[i]=all-ones if a[i] > b[i] else 0; false if either is NaN; -0 == +0	2.0
+75	f64x2.le	-	v128 v128	v128	f64x2	compare	r[i]=all-ones if a[i] <= b[i] else 0; false if either is NaN; -0 == +0	2.0
+76	f64x2.ge	-	v128 v128	v128	f64x2	compare	r[i]=all-ones if a[i] >= b[i] else 0; false if either is NaN; -0 == +0	2.0
+77	v128.not	-	v128	v128	v128	bitwise	r=~a	2.0
+78	v128.and	-	v128 v128	v128	v128	bitwise	r=a&b	2.0
+79	v128.andnot	-	v128 v128	v128	v128	bitwise	r=a&~b (note operand order)	2.0
+80	v128.or	-	v128 v128	v128	v128	bitwise	r=a|b	2.0
+81	v128.xor	-	v128 v128	v128	v128	bitwise	r=a^b	2.0
+82	v128.bitselect	-	v128 v128 v128	v128	v128	bitwise	r=(a&c)|(b&~c): c is the mask, set bits take a	2.0
+83	v128.any_true	-	v128	i32	v128	test	1 if any of the 128 bits is set else 0	2.0
+84	v128.load8_lane	memarg(a<=0) lane<16	i32 v128	v128	i8x16	load	r=v with lane l replaced by the byte at ea; trap if ea+1>len	2.0
+85	v128.load16_lane	memarg(a<=1) lane<8	i32 v128	v128	i16x8	load	r=v with lane l replaced by the LE i16 at ea; trap if ea+2>len	2.0
+86	v128.load32_lane	memarg(a<=2) lane<4	i32 v128	v128	i32x4	load	r=v with lane l replaced by the LE i32 at ea; trap if ea+4>len	2.0
+87	v128.load64_lane	memarg(a<=3) lane<2	i32 v128	v128	i64x2	load	r=v with lane l replaced by the LE i64 at ea; trap if ea+8>len	2.0
+88	v128.store8_lane	memarg(a<=0) lane<16	i32 v128	-	i8x16	store	write lane l of v (1 byte) at ea; trap if ea+1>len, nothing written	2.0
+89	v128.store16_lane	memarg(a<=1) lane<8	i32 v128	-	i16x8	store	write lane l of v (2 bytes LE) at ea; trap if ea+2>len, nothing written	2.0
+90	v128.store32_lane	memarg(a<=2) lane<4	i32 v128	-	i32x4	store	write lane l of v (4 bytes LE) at ea; trap if ea+4>len, nothing written	2.0
+91	v128.store64_lane	memarg(a<=3) lane<2	i32 v128	-	i64x2	store	write lane l of v (8 bytes LE) at ea; trap if ea+8>len, nothing written	2.0
+92	v128.load32_zero	memarg(a<=2)	i32	v128	i32x4	load	r[0]=LE i32 at ea, all other bits 0; trap if ea+4>len	2.0
+93	v128.load64_zero	memarg(a<=3)	i32	v128	i64x2	load	r[0]=LE i64 at ea, all other bits 0; trap if ea+8>len	2.0
+94	f32x4.demote_f64x2_zero	-	v128	v128	f32x4<-f64x2	convert	r=[f32(a[0]), f32(a[1]), +0, +0], round to nearest even, overflow -> +-inf; NaN rule	2.0
+95	f64x2.promote_low_f32x4	-	v128	v128	f64x2<-f32x4	convert	r[i]=f64(a[i]) for i<2 (source lanes 0..1); exact; NaN rule	2.0
+96	i8x16.abs	-	v128	v128	i8x16	arith	r[i]=|a[i]| mod 2^8: abs(-128)=-128	2.0
+97	i8x16.neg	-	v128	v128	i8x16	arith	r[i]=-a[i] mod 2^8: neg(-128)=-128	2.0
+98	i8x16.popcnt	-	v128	v128	i8x16	arith	r[i]=number of set bits in a[i] (0..8)	2.0
+99	i8x16.all_true	-	v128	i32	i8x16	test	1 if all 16 lanes are nonzero else 0	2.0
+100	i8x16.bitmask	-	v128	i32	i8x16	misc	bit i of r = top bit of a[i] for i<16; bits 16..31 are 0	2.0
+101	i8x16.narrow_i16x8_s	-	v128 v128	v128	i8x16<-i16x8	narrow	r[i]=clamp(x, -128, 127) of a[i] for i<8, of b[i-8] for i>=8; inputs signed	2.0
+102	i8x16.narrow_i16x8_u	-	v128 v128	v128	i8x16<-i16x8	narrow	r[i]=clamp(x, 0, 255) of a[i] for i<8, of b[i-8] for i>=8; inputs read as SIGNED (negative -> 0)	2.0
+103	f32x4.ceil	-	v128	v128	f32x4	arith	round to integral toward +inf; ceil(-0.5)=-0; zeros and infinities kept; NaN rule	2.0
+104	f32x4.floor	-	v128	v128	f32x4	arith	round to integral toward -inf; floor(0.5)=+0, floor(-0.5)=-1; zeros and infinities kept; NaN rule	2.0
+105	f32x4.trunc	-	v128	v128	f32x4	arith	round to integral toward zero; trunc(-0.5)=-0; zeros and infinities kept; NaN rule	2.0
+106	f32x4.nearest	-	v128	v128	f32x4	arith	round to integral to nearest, ties to even; nearest(-0.5)=-0, nearest(2.5)=2; zeros and infinities kept; NaN rule	2.0
+107	i8x16.shl	-	v128 i32	v128	i8x16	shift	r[i]=a[i] << k, k=x mod 8	2.0
+108	i8x16.shr_s	-	v128 i32	v128	i8x16	shift	r[i]=a[i] >> k arithmetic, k=x mod 8	2.0
+109	i8x16.shr_u	-	v128 i32	v128	i8x16	shift	r[i]=a[i] >> k logical, k=x mod 8	2.0
+110	i8x16.add	-	v128 v128	v128	i8x16	arith	r[i]=a[i]+b[i] mod 2^8	2.0
+111	i8x16.add_sat_s	-	v128 v128	v128	i8x16	arith	r[i]=clamp(a[i]+b[i], -128, 127), signed	2.0
+112	i8x16.add_sat_u	-	v128 v128	v128	i8x16	arith	r[i]=clamp(a[i]+b[i], 0, 255), unsigned	2.0
+113	i8x16.sub	-	v128 v128	v128	i8x16	arith	r[i]=a[i]-b[i] mod 2^8	2.0
+114	i8x16.sub_sat_s	-	v128 v128	v128	i8x16	arith	r[i]=clamp(a[i]-b[i], -128, 127), signed	2.0
+115	i8x16.sub_sat_u	-	v128 v128	v128	i8x16	arith	r[i]=clamp(a[i]-b[i], 0, 255), unsigned	2.0
+116	f64x2.ceil	-	v128	v128	f64x2	arith	round to integral toward +inf; ceil(-0.5)=-0; zeros and infinities kept; NaN rule	2.0
+117	f64x2.floor	-	v128	v128	f64x2	arith	round to integral toward -inf; floor(0.5)=+0, floor(-0.5)=-1; zeros and infinities kept; NaN rule	2.0
+118	i8x16.min_s	-	v128 v128	v128	i8x16	minmax	r[i]=min(a[i],b[i]) signed	2.0
+119	i8x16.min_u	-	v128 v128	v128	i8x16	minmax	r[i]=min(a[i],b[i]) unsigned	2.0
+120	i8x16.max_s	-	v128 v128	v128	i8x16	minmax	r[i]=max(a[i],b[i]) signed	2.0
+121	i8x16.max_u	-	v128 v128	v128	i8x16	minmax	r[i]=max(a[i],b[i]) unsigned	2.0
+122	f64x2.trunc	-	v128	v128	f64x2	arith	round to integral toward zero; trunc(-0.5)=-0; zeros and infinities kept; NaN rule	2.0
+123	i8x16.avgr_u	-	v128 v128	v128	i8x16	arith	r[i]=(a[i]+b[i]+1)>>1 unsigned, computed in 9+ bits (no overflow)	2.0
+124	i16x8.extadd_pairwise_i8x16_s	-	v128	v128	i16x8<-i8x16	dot	r[i]=sext16(a[2i])+sext16(a[2i+1]) (exact)	2.0
+125	i16x8.extadd_pairwise_i8x16_u	-	v128	v128	i16x8<-i8x16	dot	r[i]=zext16(a[2i])+zext16(a[2i+1]) (exact)	2.0
+126	i32x4.extadd_pairwise_i16x8_s	-	v128	v128	i32x4<-i16x8	dot	r[i]=sext32(a[2i])+sext32(a[2i+1]) (exact)	2.0
+127	i32x4.extadd_pairwise_i16x8_u	-	v128	v128	i32x4<-i16x8	dot	r[i]=zext32(a[2i])+zext32(a[2i+1]) (exact)	2.0
+128	i16x8.abs	-	v128	v128	i16x8	arith	r[i]=|a[i]| mod 2^16: abs(-32768)=-32768	2.0
+129	i16x8.neg	-	v128	v128	i16x8	arith	r[i]=-a[i] mod 2^16: neg(-32768)=-32768	2.0
+130	i16x8.q15mulr_sat_s	-	v128 v128	v128	i16x8	arith	r[i]=clamp((a[i]*b[i]+0x4000)>>15, -32768, 32767), signed, arithmetic shift; only a[i]=b[i]=-32768 saturates (to 32767)	2.0
+131	i16x8.all_true	-	v128	i32	i16x8	test	1 if all 8 lanes are nonzero else 0	2.0
+132	i16x8.bitmask	-	v128	i32	i16x8	misc	bit i of r = top bit of a[i] for i<8; bits 8..31 are 0	2.0
+133	i16x8.narrow_i32x4_s	-	v128 v128	v128	i16x8<-i32x4	narrow	r[i]=clamp(x, -32768, 32767) of a[i] for i<4, of b[i-4] for i>=4; inputs signed	2.0
+134	i16x8.narrow_i32x4_u	-	v128 v128	v128	i16x8<-i32x4	narrow	r[i]=clamp(x, 0, 65535) of a[i] for i<4, of b[i-4] for i>=4; inputs read as SIGNED (negative -> 0)	2.0
+135	i16x8.extend_low_i8x16_s	-	v128	v128	i16x8<-i8x16	extend	r[i]=sext16(a[i]), i<8 (source lanes 0..7)	2.0
+136	i16x8.extend_high_i8x16_s	-	v128	v128	i16x8<-i8x16	extend	r[i]=sext16(a[i+8]), i<8 (source lanes 8..15)	2.0
+137	i16x8.extend_low_i8x16_u	-	v128	v128	i16x8<-i8x16	extend	r[i]=zext16(a[i]), i<8 (source lanes 0..7)	2.0
+138	i16x8.extend_high_i8x16_u	-	v128	v128	i16x8<-i8x16	extend	r[i]=zext16(a[i+8]), i<8 (source lanes 8..15)	2.0
+139	i16x8.shl	-	v128 i32	v128	i16x8	shift	r[i]=a[i] << k, k=x mod 16	2.0
+140	i16x8.shr_s	-	v128 i32	v128	i16x8	shift	r[i]=a[i] >> k arithmetic, k=x mod 16	2.0
+141	i16x8.shr_u	-	v128 i32	v128	i16x8	shift	r[i]=a[i] >> k logical, k=x mod 16	2.0
+142	i16x8.add	-	v128 v128	v128	i16x8	arith	r[i]=a[i]+b[i] mod 2^16	2.0
+143	i16x8.add_sat_s	-	v128 v128	v128	i16x8	arith	r[i]=clamp(a[i]+b[i], -32768, 32767), signed	2.0
+144	i16x8.add_sat_u	-	v128 v128	v128	i16x8	arith	r[i]=clamp(a[i]+b[i], 0, 65535), unsigned	2.0
+145	i16x8.sub	-	v128 v128	v128	i16x8	arith	r[i]=a[i]-b[i] mod 2^16	2.0
+146	i16x8.sub_sat_s	-	v128 v128	v128	i16x8	arith	r[i]=clamp(a[i]-b[i], -32768, 32767), signed	2.0
+147	i16x8.sub_sat_u	-	v128 v128	v128	i16x8	arith	r[i]=clamp(a[i]-b[i], 0, 65535), unsigned	2.0
+148	f64x2.nearest	-	v128	v128	f64x2	arith	round to integral to nearest, ties to even; nearest(-0.5)=-0, nearest(2.5)=2; zeros and infinities kept; NaN rule	2.0
+149	i16x8.mul	-	v128 v128	v128	i16x8	arith	r[i]=a[i]*b[i] mod 2^16 (low half of the product)	2.0
+150	i16x8.min_s	-	v128 v128	v128	i16x8	minmax	r[i]=min(a[i],b[i]) signed	2.0
+151	i16x8.min_u	-	v128 v128	v128	i16x8	minmax	r[i]=min(a[i],b[i]) unsigned	2.0
+152	i16x8.max_s	-	v128 v128	v128	i16x8	minmax	r[i]=max(a[i],b[i]) signed	2.0
+153	i16x8.max_u	-	v128 v128	v128	i16x8	minmax	r[i]=max(a[i],b[i]) unsigned	2.0
+155	i16x8.avgr_u	-	v128 v128	v128	i16x8	arith	r[i]=(a[i]+b[i]+1)>>1 unsigned, computed in 17+ bits (no overflow)	2.0
+156	i16x8.extmul_low_i8x16_s	-	v128 v128	v128	i16x8<-i8x16	extmul	r[i]=sext16(a[i])*sext16(b[i]), i<8 (source lanes 0..7); exact	2.0
+157	i16x8.extmul_high_i8x16_s	-	v128 v128	v128	i16x8<-i8x16	extmul	r[i]=sext16(a[i+8])*sext16(b[i+8]), i<8 (source lanes 8..15); exact	2.0
+158	i16x8.extmul_low_i8x16_u	-	v128 v128	v128	i16x8<-i8x16	extmul	r[i]=zext16(a[i])*zext16(b[i]), i<8 (source lanes 0..7); exact	2.0
+159	i16x8.extmul_high_i8x16_u	-	v128 v128	v128	i16x8<-i8x16	extmul	r[i]=zext16(a[i+8])*zext16(b[i+8]), i<8 (source lanes 8..15); exact	2.0
+160	i32x4.abs	-	v128	v128	i32x4	arith	r[i]=|a[i]| mod 2^32: abs(-2^31)=-2^31	2.0
+161	i32x4.neg	-	v128	v128	i32x4	arith	r[i]=-a[i] mod 2^32: neg(-2^31)=-2^31	2.0
+163	i32x4.all_true	-	v128	i32	i32x4	test	1 if all 4 lanes are nonzero else 0	2.0
+164	i32x4.bitmask	-	v128	i32	i32x4	misc	bit i of r = top bit of a[i] for i<4; bits 4..31 are 0	2.0
+167	i32x4.extend_low_i16x8_s	-	v128	v128	i32x4<-i16x8	extend	r[i]=sext32(a[i]), i<4 (source lanes 0..3)	2.0
+168	i32x4.extend_high_i16x8_s	-	v128	v128	i32x4<-i16x8	extend	r[i]=sext32(a[i+4]), i<4 (source lanes 4..7)	2.0
+169	i32x4.extend_low_i16x8_u	-	v128	v128	i32x4<-i16x8	extend	r[i]=zext32(a[i]), i<4 (source lanes 0..3)	2.0
+170	i32x4.extend_high_i16x8_u	-	v128	v128	i32x4<-i16x8	extend	r[i]=zext32(a[i+4]), i<4 (source lanes 4..7)	2.0
+171	i32x4.shl	-	v128 i32	v128	i32x4	shift	r[i]=a[i] << k, k=x mod 32	2.0
+172	i32x4.shr_s	-	v128 i32	v128	i32x4	shift	r[i]=a[i] >> k arithmetic, k=x mod 32	2.0
+173	i32x4.shr_u	-	v128 i32	v128	i32x4	shift	r[i]=a[i] >> k logical, k=x mod 32	2.0
+174	i32x4.add	-	v128 v128	v128	i32x4	arith	r[i]=a[i]+b[i] mod 2^32	2.0
+177	i32x4.sub	-	v128 v128	v128	i32x4	arith	r[i]=a[i]-b[i] mod 2^32	2.0
+181	i32x4.mul	-	v128 v128	v128	i32x4	arith	r[i]=a[i]*b[i] mod 2^32 (low half of the product)	2.0
+182	i32x4.min_s	-	v128 v128	v128	i32x4	minmax	r[i]=min(a[i],b[i]) signed	2.0
+183	i32x4.min_u	-	v128 v128	v128	i32x4	minmax	r[i]=min(a[i],b[i]) unsigned	2.0
+184	i32x4.max_s	-	v128 v128	v128	i32x4	minmax	r[i]=max(a[i],b[i]) signed	2.0
+185	i32x4.max_u	-	v128 v128	v128	i32x4	minmax	r[i]=max(a[i],b[i]) unsigned	2.0
+186	i32x4.dot_i16x8_s	-	v128 v128	v128	i32x4<-i16x8	dot	r[i]=a[2i]*b[2i]+a[2i+1]*b[2i+1], signed products, sum mod 2^32 (only all four = -32768 wraps, to -2^31)	2.0
+188	i32x4.extmul_low_i16x8_s	-	v128 v128	v128	i32x4<-i16x8	extmul	r[i]=sext32(a[i])*sext32(b[i]), i<4 (source lanes 0..3); exact	2.0
+189	i32x4.extmul_high_i16x8_s	-	v128 v128	v128	i32x4<-i16x8	extmul	r[i]=sext32(a[i+4])*sext32(b[i+4]), i<4 (source lanes 4..7); exact	2.0
+190	i32x4.extmul_low_i16x8_u	-	v128 v128	v128	i32x4<-i16x8	extmul	r[i]=zext32(a[i])*zext32(b[i]), i<4 (source lanes 0..3); exact	2.0
+191	i32x4.extmul_high_i16x8_u	-	v128 v128	v128	i32x4<-i16x8	extmul	r[i]=zext32(a[i+4])*zext32(b[i+4]), i<4 (source lanes 4..7); exact	2.0
+192	i64x2.abs	-	v128	v128	i64x2	arith	r[i]=|a[i]| mod 2^64: abs(-2^63)=-2^63	2.0
+193	i64x2.neg	-	v128	v128	i64x2	arith	r[i]=-a[i] mod 2^64: neg(-2^63)=-2^63	2.0
+195	i64x2.all_true	-	v128	i32	i64x2	test	1 if all 2 lanes are nonzero else 0	2.0
+196	i64x2.bitmask	-	v128	i32	i64x2	misc	bit i of r = top bit of a[i] for i<2; bits 2..31 are 0	2.0
+199	i64x2.extend_low_i32x4_s	-	v128	v128	i64x2<-i32x4	extend	r[i]=sext64(a[i]), i<2 (source lanes 0..1)	2.0
+200	i64x2.extend_high_i32x4_s	-	v128	v128	i64x2<-i32x4	extend	r[i]=sext64(a[i+2]), i<2 (source lanes 2..3)	2.0
+201	i64x2.extend_low_i32x4_u	-	v128	v128	i64x2<-i32x4	extend	r[i]=zext64(a[i]), i<2 (source lanes 0..1)	2.0
+202	i64x2.extend_high_i32x4_u	-	v128	v128	i64x2<-i32x4	extend	r[i]=zext64(a[i+2]), i<2 (source lanes 2..3)	2.0
+203	i64x2.shl	-	v128 i32	v128	i64x2	shift	r[i]=a[i] << k, k=x mod 64	2.0
+204	i64x2.shr_s	-	v128 i32	v128	i64x2	shift	r[i]=a[i] >> k arithmetic, k=x mod 64	2.0
+205	i64x2.shr_u	-	v128 i32	v128	i64x2	shift	r[i]=a[i] >> k logical, k=x mod 64	2.0
+206	i64x2.add	-	v128 v128	v128	i64x2	arith	r[i]=a[i]+b[i] mod 2^64	2.0
+209	i64x2.sub	-	v128 v128	v128	i64x2	arith	r[i]=a[i]-b[i] mod 2^64	2.0
+213	i64x2.mul	-	v128 v128	v128	i64x2	arith	r[i]=a[i]*b[i] mod 2^64 (low half of the product)	2.0
+214	i64x2.eq	-	v128 v128	v128	i64x2	compare	r[i]=all-ones if a[i] == b[i] else 0	2.0
+215	i64x2.ne	-	v128 v128	v128	i64x2	compare	r[i]=all-ones if a[i] != b[i] else 0	2.0
+216	i64x2.lt_s	-	v128 v128	v128	i64x2	compare	r[i]=all-ones if a[i] < b[i] (signed) else 0	2.0
+217	i64x2.gt_s	-	v128 v128	v128	i64x2	compare	r[i]=all-ones if a[i] > b[i] (signed) else 0	2.0
+218	i64x2.le_s	-	v128 v128	v128	i64x2	compare	r[i]=all-ones if a[i] <= b[i] (signed) else 0	2.0
+219	i64x2.ge_s	-	v128 v128	v128	i64x2	compare	r[i]=all-ones if a[i] >= b[i] (signed) else 0	2.0
+220	i64x2.extmul_low_i32x4_s	-	v128 v128	v128	i64x2<-i32x4	extmul	r[i]=sext64(a[i])*sext64(b[i]), i<2 (source lanes 0..1); exact	2.0
+221	i64x2.extmul_high_i32x4_s	-	v128 v128	v128	i64x2<-i32x4	extmul	r[i]=sext64(a[i+2])*sext64(b[i+2]), i<2 (source lanes 2..3); exact	2.0
+222	i64x2.extmul_low_i32x4_u	-	v128 v128	v128	i64x2<-i32x4	extmul	r[i]=zext64(a[i])*zext64(b[i]), i<2 (source lanes 0..1); exact	2.0
+223	i64x2.extmul_high_i32x4_u	-	v128 v128	v128	i64x2<-i32x4	extmul	r[i]=zext64(a[i+2])*zext64(b[i+2]), i<2 (source lanes 2..3); exact	2.0
+224	f32x4.abs	-	v128	v128	f32x4	arith	r[i]=a[i] with sign bit cleared (bit op, also for NaN)	2.0
+225	f32x4.neg	-	v128	v128	f32x4	arith	r[i]=a[i] with sign bit flipped (bit op, also for NaN)	2.0
+227	f32x4.sqrt	-	v128	v128	f32x4	arith	IEEE binary32 sqrt, round to nearest even; sqrt(-0)=-0; x<0 -> NaN; NaN rule	2.0
+228	f32x4.add	-	v128 v128	v128	f32x4	arith	r[i]=a[i]+b[i], IEEE binary32, round to nearest even, subnormals kept; NaN rule	2.0
+229	f32x4.sub	-	v128 v128	v128	f32x4	arith	r[i]=a[i]-b[i], IEEE binary32, round to nearest even, subnormals kept; NaN rule	2.0
+230	f32x4.mul	-	v128 v128	v128	f32x4	arith	r[i]=a[i]*b[i], IEEE binary32, round to nearest even, subnormals kept; NaN rule	2.0
+231	f32x4.div	-	v128 v128	v128	f32x4	arith	r[i]=a[i]/b[i], IEEE binary32, round to nearest even, subnormals kept; NaN rule	2.0
+232	f32x4.min	-	v128 v128	v128	f32x4	minmax	NaN if a[i] or b[i] is NaN (NaN rule); min(-0,+0)=-0; else the smaller	2.0
+233	f32x4.max	-	v128 v128	v128	f32x4	minmax	NaN if a[i] or b[i] is NaN (NaN rule); max(-0,+0)=+0; else the larger	2.0
+234	f32x4.pmin	-	v128 v128	v128	f32x4	minmax	r[i]=b[i]<a[i] ? b[i] : a[i]: an operand, bit-exact; a[i] if either is NaN or both are zero	2.0
+235	f32x4.pmax	-	v128 v128	v128	f32x4	minmax	r[i]=a[i]<b[i] ? b[i] : a[i]: an operand, bit-exact; a[i] if either is NaN or both are zero	2.0
+236	f64x2.abs	-	v128	v128	f64x2	arith	r[i]=a[i] with sign bit cleared (bit op, also for NaN)	2.0
+237	f64x2.neg	-	v128	v128	f64x2	arith	r[i]=a[i] with sign bit flipped (bit op, also for NaN)	2.0
+239	f64x2.sqrt	-	v128	v128	f64x2	arith	IEEE binary64 sqrt, round to nearest even; sqrt(-0)=-0; x<0 -> NaN; NaN rule	2.0
+240	f64x2.add	-	v128 v128	v128	f64x2	arith	r[i]=a[i]+b[i], IEEE binary64, round to nearest even, subnormals kept; NaN rule	2.0
+241	f64x2.sub	-	v128 v128	v128	f64x2	arith	r[i]=a[i]-b[i], IEEE binary64, round to nearest even, subnormals kept; NaN rule	2.0
+242	f64x2.mul	-	v128 v128	v128	f64x2	arith	r[i]=a[i]*b[i], IEEE binary64, round to nearest even, subnormals kept; NaN rule	2.0
+243	f64x2.div	-	v128 v128	v128	f64x2	arith	r[i]=a[i]/b[i], IEEE binary64, round to nearest even, subnormals kept; NaN rule	2.0
+244	f64x2.min	-	v128 v128	v128	f64x2	minmax	NaN if a[i] or b[i] is NaN (NaN rule); min(-0,+0)=-0; else the smaller	2.0
+245	f64x2.max	-	v128 v128	v128	f64x2	minmax	NaN if a[i] or b[i] is NaN (NaN rule); max(-0,+0)=+0; else the larger	2.0
+246	f64x2.pmin	-	v128 v128	v128	f64x2	minmax	r[i]=b[i]<a[i] ? b[i] : a[i]: an operand, bit-exact; a[i] if either is NaN or both are zero	2.0
+247	f64x2.pmax	-	v128 v128	v128	f64x2	minmax	r[i]=a[i]<b[i] ? b[i] : a[i]: an operand, bit-exact; a[i] if either is NaN or both are zero	2.0
+248	i32x4.trunc_sat_f32x4_s	-	v128	v128	i32x4<-f32x4	convert	r[i]=trunc(a[i]) clamped to [-2^31, 2^31-1]; NaN -> 0	2.0
+249	i32x4.trunc_sat_f32x4_u	-	v128	v128	i32x4<-f32x4	convert	r[i]=trunc(a[i]) clamped to [0, 2^32-1]; NaN -> 0, negatives -> 0	2.0
+250	f32x4.convert_i32x4_s	-	v128	v128	f32x4<-i32x4	convert	r[i]=f32(signed a[i]), round to nearest even	2.0
+251	f32x4.convert_i32x4_u	-	v128	v128	f32x4<-i32x4	convert	r[i]=f32(unsigned a[i]), round to nearest even	2.0
+252	i32x4.trunc_sat_f64x2_s_zero	-	v128	v128	i32x4<-f64x2	convert	r[0..1]=trunc(a[i]) clamped to [-2^31, 2^31-1]; NaN -> 0, r[2..3]=0	2.0
+253	i32x4.trunc_sat_f64x2_u_zero	-	v128	v128	i32x4<-f64x2	convert	r[0..1]=trunc(a[i]) clamped to [0, 2^32-1]; NaN -> 0, negatives -> 0, r[2..3]=0	2.0
+254	f64x2.convert_low_i32x4_s	-	v128	v128	f64x2<-i32x4	convert	r[i]=f64(signed a[i]) for i<2 (source lanes 0..1); exact	2.0
+255	f64x2.convert_low_i32x4_u	-	v128	v128	f64x2<-i32x4	convert	r[i]=f64(unsigned a[i]) for i<2 (source lanes 0..1); exact	2.0
+256	i8x16.relaxed_swizzle	-	v128 v128	v128	i8x16	relaxed	j=b[i] unsigned: j<16 -> a[j]; j>=128 -> 0; 16<=j<128 -> 0 or a[j mod 16]. Det: =i8x16.swizzle	3.0-relaxed
+257	i32x4.relaxed_trunc_f32x4_s	-	v128	v128	i32x4<-f32x4	relaxed	r[i]=trunc(a[i]) if a[i] is not NaN and trunc(a[i]) is in [-2^31, 2^31-1]; otherwise the trunc_sat value or an implementation value (3.0 leaves it open). Det: =i32x4.trunc_sat_f32x4_s	3.0-relaxed
+258	i32x4.relaxed_trunc_f32x4_u	-	v128	v128	i32x4<-f32x4	relaxed	r[i]=trunc(a[i]) if a[i] is not NaN and trunc(a[i]) is in [0, 2^32-1]; otherwise the trunc_sat value or an implementation value (3.0 leaves it open). Det: =i32x4.trunc_sat_f32x4_u	3.0-relaxed
+259	i32x4.relaxed_trunc_f64x2_s_zero	-	v128	v128	i32x4<-f64x2	relaxed	for i<2 r[i]=trunc(a[i]) if a[i] is not NaN and trunc(a[i]) is in [-2^31, 2^31-1]; otherwise the trunc_sat value or an implementation value (3.0 leaves it open); r[2..3]=0. Det: =i32x4.trunc_sat_f64x2_s_zero	3.0-relaxed
+260	i32x4.relaxed_trunc_f64x2_u_zero	-	v128	v128	i32x4<-f64x2	relaxed	for i<2 r[i]=trunc(a[i]) if a[i] is not NaN and trunc(a[i]) is in [0, 2^32-1]; otherwise the trunc_sat value or an implementation value (3.0 leaves it open); r[2..3]=0. Det: =i32x4.trunc_sat_f64x2_u_zero	3.0-relaxed
+261	f32x4.relaxed_madd	-	v128 v128 v128	v128	f32x4	relaxed	r[i]=a*b+c: either round(round(a*b)+c) or fused with one rounding; NaN rule. Det: unfused	3.0-relaxed
+262	f32x4.relaxed_nmadd	-	v128 v128 v128	v128	f32x4	relaxed	r[i]=-(a*b)+c, i.e. relaxed_madd(-a,b,c): either round(round(a*b)+c) or fused with one rounding; NaN rule. Det: unfused	3.0-relaxed
+263	f64x2.relaxed_madd	-	v128 v128 v128	v128	f64x2	relaxed	r[i]=a*b+c: either round(round(a*b)+c) or fused with one rounding; NaN rule. Det: unfused	3.0-relaxed
+264	f64x2.relaxed_nmadd	-	v128 v128 v128	v128	f64x2	relaxed	r[i]=-(a*b)+c, i.e. relaxed_madd(-a,b,c): either round(round(a*b)+c) or fused with one rounding; NaN rule. Det: unfused	3.0-relaxed
+265	i8x16.relaxed_laneselect	-	v128 v128 v128	v128	i8x16	relaxed	c is the mask: bitselect(a,b,c), or per 8-bit lane the top bit of c[i] picks a[i] (1) or b[i] (0); agree when each c[i] is all-ones or 0. Det: =v128.bitselect	3.0-relaxed
+266	i16x8.relaxed_laneselect	-	v128 v128 v128	v128	i16x8	relaxed	c is the mask: bitselect(a,b,c), or per 16-bit lane the top bit of c[i] picks a[i] (1) or b[i] (0); agree when each c[i] is all-ones or 0. Det: =v128.bitselect	3.0-relaxed
+267	i32x4.relaxed_laneselect	-	v128 v128 v128	v128	i32x4	relaxed	c is the mask: bitselect(a,b,c), or per 32-bit lane the top bit of c[i] picks a[i] (1) or b[i] (0); agree when each c[i] is all-ones or 0. Det: =v128.bitselect	3.0-relaxed
+268	i64x2.relaxed_laneselect	-	v128 v128 v128	v128	i64x2	relaxed	c is the mask: bitselect(a,b,c), or per 64-bit lane the top bit of c[i] picks a[i] (1) or b[i] (0); agree when each c[i] is all-ones or 0. Det: =v128.bitselect	3.0-relaxed
+269	f32x4.relaxed_min	-	v128 v128	v128	f32x4	relaxed	a NaN: one of {fmin(a,b), NaN(a), b, b}; else b NaN: {fmin(a,b), a, NaN(b), a}; else {a,b}={+0,-0}: {fmin(a,b), a, b, -0}; else fmin(a,b). The choice index is fixed per run. Det: =f32x4.min	3.0-relaxed
+270	f32x4.relaxed_max	-	v128 v128	v128	f32x4	relaxed	a NaN: one of {fmax(a,b), NaN(a), b, b}; else b NaN: {fmax(a,b), a, NaN(b), a}; else {a,b}={+0,-0}: {fmax(a,b), a, b, +0}; else fmax(a,b). The choice index is fixed per run. Det: =f32x4.max	3.0-relaxed
+271	f64x2.relaxed_min	-	v128 v128	v128	f64x2	relaxed	a NaN: one of {fmin(a,b), NaN(a), b, b}; else b NaN: {fmin(a,b), a, NaN(b), a}; else {a,b}={+0,-0}: {fmin(a,b), a, b, -0}; else fmin(a,b). The choice index is fixed per run. Det: =f64x2.min	3.0-relaxed
+272	f64x2.relaxed_max	-	v128 v128	v128	f64x2	relaxed	a NaN: one of {fmax(a,b), NaN(a), b, b}; else b NaN: {fmax(a,b), a, NaN(b), a}; else {a,b}={+0,-0}: {fmax(a,b), a, b, +0}; else fmax(a,b). The choice index is fixed per run. Det: =f64x2.max	3.0-relaxed
+273	i16x8.relaxed_q15mulr_s	-	v128 v128	v128	i16x8	relaxed	=i16x8.q15mulr_sat_s except a[i]=b[i]=-32768 gives 32767 or -32768. Det: 32767	3.0-relaxed
+274	i16x8.relaxed_dot_i8x16_i7x16_s	-	v128 v128	v128	i16x8<-i8x16	relaxed	r[i]=sat_s16(a[2i]*b'[2i]+a[2i+1]*b'[2i+1]); a signed; b'=b signed or b unsigned (fixed per run); exact if all b in [0,127]. Det: b signed. Spec, notes and tests disagree on the corner case: see simd.md 3.3	3.0-relaxed
+275	i32x4.relaxed_dot_i8x16_i7x16_add_s	-	v128 v128 v128	v128	i32x4<-i8x16	relaxed	d=relaxed_dot_i8x16_i7x16_s(a,b) (same b choice); r[i]=c[i]+sext32(d[2i])+sext32(d[2i+1]) mod 2^32. Det: b signed. See simd.md 3.3	3.0-relaxed
