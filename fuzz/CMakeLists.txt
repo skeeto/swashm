@@ -1,7 +1,8 @@
 # fuzz/CMakeLists.txt: the fuzz targets (§9.5), with SWASHM_FUZZ
 #
-# No targets yet: M1's runner adds fuzz_load and fuzz_json, M2's smith
-# and verify agents the rest. Each is one call:
+# Targets: fuzz_load (swashm_load's oracles) and fuzz_json (the spec
+# runner's JSON parser and command reader), from M1's runner; M2's smith
+# and verify agents add the rest. Each is one call:
 #
 #   swashm_add_fuzzer(<name> [UNITY] <source>...)
 #
@@ -15,8 +16,24 @@
 #
 # Where the compiler links libFuzzer (Homebrew clang, not Apple's), the
 # target is a libFuzzer binary. Elsewhere (GCC) fuzz/main_fuzz.cpp, the
-# AFL++ persistent loop and corpus replayer (M1), supplies main(); a
-# compiler without ASan gets trap-mode UBSan alone.
+# AFL++ persistent loop and corpus replayer, supplies main(); a compiler
+# without ASan gets trap-mode UBSan alone. For AFL++, configure with
+# afl-g++-fast as the compiler, so main_fuzz.cpp's persistent loop is the
+# driver; afl-clang-fast++ accepts -fsanitize=fuzzer and links AFL++'s
+# own libFuzzer-compatible driver instead, which works as well.
+#
+# CTests: fuzz-regress/<target> replays fuzz/regress/<target>/, every
+# finding, when it exists at configure time (label fuzz-regress); builds
+# without SWASHM_FUZZ replay it through tests/CMakeLists.txt instead.
+#
+# Seeds: the target swashm-fuzz-seeds copies the converted spec2 tree's
+# modules to seeds/fuzz_load and its scripts to seeds/fuzz_json in this
+# build directory. A campaign starts from a corpus directory of its own,
+# with the seeds as a second, read-only corpus:
+#
+#   cmake --build build/fuzz --target swashm-fuzz-seeds
+#   mkdir -p corpus/fuzz_load
+#   build/fuzz/fuzz/fuzz_load corpus/fuzz_load build/fuzz/fuzz/seeds/fuzz_load
 #
 # This is free and unencumbered software released into the public domain.
 
@@ -75,3 +92,85 @@ function(swashm_add_fuzzer name)
     target_link_libraries(${name} PRIVATE swashm-fuzzlib)
   endif()
 endfunction()
+
+swashm_add_fuzzer(fuzz_load fuzz_load.cpp)
+swashm_add_fuzzer(fuzz_json fuzz_json.cpp)
+
+foreach(t fuzz_load fuzz_json)
+  set(regress ${CMAKE_CURRENT_SOURCE_DIR}/regress/${t})
+  if(IS_DIRECTORY ${regress})
+    if(SWASHM_HAVE_LIBFUZZER)
+      add_test(NAME fuzz-regress/${t} COMMAND ${t} -runs=0 ${regress})
+    else()
+      add_test(NAME fuzz-regress/${t} COMMAND ${t} ${regress})
+    endif()
+    set_tests_properties(fuzz-regress/${t} PROPERTIES LABELS fuzz-regress)
+  endif()
+endforeach()
+
+# The seeds come from the spec2 tree the tests directory converts, or
+# from SWASHM_SPEC2_JSON_DIR; flattened, since names are unique per tree.
+if(NOT SWASHM_SPEC2_JSON_DIR STREQUAL "")
+  set(seedsrc "${SWASHM_SPEC2_JSON_DIR}")
+else()
+  set(seedsrc "${PROJECT_BINARY_DIR}/tests/spec2")
+endif()
+set(seedscript ${CMAKE_CURRENT_BINARY_DIR}/seeds.cmake)
+file(WRITE ${seedscript} [[
+file(GLOB_RECURSE wasm "${SRC}/*.wasm")
+file(GLOB_RECURSE json "${SRC}/*.json")
+file(MAKE_DIRECTORY "${DST}/fuzz_load" "${DST}/fuzz_json")
+file(COPY ${wasm} DESTINATION "${DST}/fuzz_load")
+file(COPY ${json} DESTINATION "${DST}/fuzz_json")
+]])
+add_custom_target(swashm-fuzz-seeds
+  COMMAND ${CMAKE_COMMAND} "-DSRC=${seedsrc}"
+          "-DDST=${CMAKE_CURRENT_BINARY_DIR}/seeds" -P ${seedscript}
+  COMMENT "Copying fuzz seeds from ${seedsrc}"
+  VERBATIM)
+if(TARGET swashm-spec2-json)
+  add_dependencies(swashm-fuzz-seeds swashm-spec2-json)
+endif()
+
+# fuzz_validdiff: swashm_load's verdicts against libwabt's reader and
+# validator, configured to 2.0. Off by default: it links libwabt.a (and
+# the libcrypto it needs for SHA-256) from Homebrew, or from the cache
+# variables below, and builds its one source with C++ exceptions and
+# RTTI as wabt's headers expect, with wabt's headers as system headers.
+option(SWASHM_FUZZ_WABT "Build fuzz_validdiff against libwabt" OFF)
+if(SWASHM_FUZZ_WABT)
+  find_path(SWASHM_WABT_INCLUDE wabt/validator.h
+    HINTS /opt/homebrew/opt/wabt/include /usr/local/opt/wabt/include
+    DOC "libwabt include directory")
+  find_library(SWASHM_WABT_LIB NAMES libwabt.a wabt
+    HINTS /opt/homebrew/opt/wabt/lib /usr/local/opt/wabt/lib
+    DOC "libwabt static library")
+  find_library(SWASHM_WABT_CRYPTO NAMES crypto
+    HINTS /opt/homebrew/opt/openssl/lib /opt/homebrew/opt/openssl@4/lib
+          /opt/homebrew/opt/openssl@3/lib
+    DOC "libcrypto, for libwabt's SHA-256")
+  if(NOT SWASHM_WABT_INCLUDE OR NOT SWASHM_WABT_LIB)
+    message(FATAL_ERROR "swashm: SWASHM_FUZZ_WABT needs libwabt "
+      "(set SWASHM_WABT_INCLUDE and SWASHM_WABT_LIB)")
+  endif()
+  swashm_add_fuzzer(fuzz_validdiff fuzz_validdiff.cpp)
+  target_include_directories(fuzz_validdiff SYSTEM PRIVATE
+    ${SWASHM_WABT_INCLUDE})
+  target_compile_options(fuzz_validdiff PRIVATE -fexceptions -frtti)
+  target_link_libraries(fuzz_validdiff PRIVATE ${SWASHM_WABT_LIB})
+  if(SWASHM_WABT_CRYPTO)
+    target_link_libraries(fuzz_validdiff PRIVATE ${SWASHM_WABT_CRYPTO})
+  endif()
+  set(regress ${CMAKE_CURRENT_SOURCE_DIR}/regress/fuzz_validdiff)
+  if(IS_DIRECTORY ${regress})
+    if(SWASHM_HAVE_LIBFUZZER)
+      add_test(NAME fuzz-regress/fuzz_validdiff
+               COMMAND fuzz_validdiff -runs=0 ${regress})
+    else()
+      add_test(NAME fuzz-regress/fuzz_validdiff
+               COMMAND fuzz_validdiff ${regress})
+    endif()
+    set_tests_properties(fuzz-regress/fuzz_validdiff PROPERTIES
+      LABELS fuzz-regress)
+  endif()
+endif()

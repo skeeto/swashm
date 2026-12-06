@@ -1,0 +1,66 @@
+// features.inc: the features each spec file needs, and those that work
+//
+// Data for spectest.cpp (§9.2). A file runs only if every feature it
+// needs is in SPEC_RUNS, or under --load in SPEC_LOADS; otherwise it
+// exits 77, which CTest reports as Skipped. The milestone that makes a
+// feature load or run adds its bit here.
+//
+// A file needs the union of the rows of its level that match its suite
+// path: "" matches every file, "dir/" every file in that subdirectory,
+// and "stem" or "dir/stem" one file. The suite path is the JSON file's
+// stem, prefixed with its directory when the level has a "dir/" row for
+// it (spectest.cpp: suitepath), so a tree may be converted anywhere.
+// The 3.0 rows are TE Appendix B's "needs" column; "binary" needs the
+// 3.0 binary changes, taken as all of them. Owner: M1 runner.
+//
+// This is free and unencumbered software released into the public domain.
+
+enum : u32 {
+    SPEC_LOADS = SWASHM_F_V2,       // M1: decoding and validation of 2.0
+    SPEC_RUNS  = 0,                 // M2: MVP | POSTMVP; M3: SWASHM_F_V2
+};
+
+static SpecNeed specneeds[] = {
+    // 2.0: 90 files without SIMD, and 58 SIMD files under simd/
+    {20, "",                        SWASHM_F_MVP | SWASHM_F_POSTMVP},
+    {20, "simd/",                   SWASHM_F_SIMD},
+
+    // 3.0: nothing runs until M6 lowers this row to MVP | POSTMVP
+    {30, "",                        SWASHM_F_V3},
+    {30, "bulk-memory/",            0},
+    {30, "exceptions/",             SWASHM_F_EXCEPTIONS},
+    {30, "gc/",                     SWASHM_F_GC},
+    {30, "memory64/",               SWASHM_F_MEMORY64},
+    {30, "multi-memory/",           SWASHM_F_MULTIMEMORY},
+    {30, "relaxed-simd/",           SWASHM_F_RELAXEDSIMD | SWASHM_F_SIMD},
+    {30, "simd/",                   SWASHM_F_SIMD},
+    {30, "simd/simd_memory-multi",  SWASHM_F_MULTIMEMORY},
+    {30, "align",                   SWASHM_F_MULTIMEMORY},
+    {30, "binary",                  SWASHM_F_V3},
+    {30, "br_if",                   SWASHM_F_FUNCREFS},
+    {30, "br_on_non_null",          SWASHM_F_FUNCREFS},
+    {30, "br_on_null",              SWASHM_F_FUNCREFS},
+    {30, "br_table",                SWASHM_F_FUNCREFS},
+    {30, "bulk-memory/table-sub",   SWASHM_F_FUNCREFS},
+    {30, "call_ref",                SWASHM_F_FUNCREFS},
+    {30, "data",                    SWASHM_F_EXTCONST},
+    {30, "elem",                    SWASHM_F_FUNCREFS | SWASHM_F_EXTCONST},
+    {30, "exports",                 SWASHM_F_EXCEPTIONS},
+    {30, "func",                    SWASHM_F_FUNCREFS},
+    {30, "global",                  SWASHM_F_EXTCONST},
+    {30, "imports",                 SWASHM_F_EXCEPTIONS},
+    {30, "instance",                SWASHM_F_EXCEPTIONS | SWASHM_F_MULTIMEMORY},
+    {30, "linking",                 SWASHM_F_FUNCREFS},
+    {30, "local_init",              SWASHM_F_FUNCREFS},
+    {30, "local_tee",               SWASHM_F_FUNCREFS},
+    {30, "ref",                     SWASHM_F_FUNCREFS},
+    {30, "ref_as_non_null",         SWASHM_F_FUNCREFS},
+    {30, "ref_is_null",             SWASHM_F_FUNCREFS},
+    {30, "return_call",             SWASHM_F_TAILCALL},
+    {30, "return_call_indirect",    SWASHM_F_TAILCALL},
+    {30, "return_call_ref",         SWASHM_F_TAILCALL | SWASHM_F_FUNCREFS},
+    {30, "select",                  SWASHM_F_FUNCREFS},
+    {30, "table",                   SWASHM_F_FUNCREFS},
+    {30, "unreached-invalid",       SWASHM_F_FUNCREFS},
+    {30, "unreached-valid",         SWASHM_F_FUNCREFS},
+};

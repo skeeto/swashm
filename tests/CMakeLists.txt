@@ -14,19 +14,34 @@
 #   unityhost-alone  swashm.cpp alone with -Wall -Wextra -Werror
 #   spec2/..., spec3/..., wast/...
 #                    one test per .wast, converted at build time by
-#                    wast2json.cmake (TE §6.3); exit 77 is Skipped
+#                    wast2json.cmake (TE §6.3); exit 77 is Skipped;
+#                    wast/ is tests/wast/, swashm's own scripts, run
+#                    with --strict-text --strict-swaps
 #   <suite>-<mode>/...
 #                    the same JSON through a runner mode, one suite per
 #                    entry of SWASHM_SPEC_MODES (§9.2), none by default
+#   fuzz-regress/<target>
+#                    fuzz/regress/<target>/, the findings, replayed
+#                    through the target's oracles (§9.5), when the
+#                    directory exists at configure time; with SWASHM_FUZZ
+#                    fuzz/CMakeLists.txt registers them instead
+#   fuzz-seeds/<target>
+#                    the converted spec2 tree, every module and script,
+#                    replayed the same way
 #
-# The runner is built twice: swashm-spectest on the library, and
+# The runner, spectest.cpp through main_posix.cpp or the CRT-free
+# main_win32.cpp, is built twice: swashm-spectest on the library, and
 # swashm-spectest-test on swashm-testlib, the library with SWASHM_TEST,
-# whose test hooks (swashm_test.h) the plain mode needs.
+# whose test hooks (swashm_test.h) --plain and --census need. The fuzz
+# targets are built likewise as swashm-replay-load and -json, with
+# fuzz/main_fuzz.cpp's replayer, which take files and directories.
 #
 # Cache variables: SWASHM_WAST2JSON, SWASHM_SPEC2_DIR, SWASHM_SPEC3_DIR,
 # SWASHM_SPEC_EXCLUDE (TE §6.2); SWASHM_SPEC2_JSON_DIR and
 # SWASHM_SPEC3_JSON_DIR, pre-converted trees for hosts without wabt,
-# which replace conversion for their suite (TE §6.5); SWASHM_SPEC_MODES.
+# which replace conversion for their suite (TE §6.5); SWASHM_SPEC_MODES;
+# SWASHM_SPEC_ARGS, arguments for every spec test's runner, "--load"
+# while only loading works (M1).
 #
 # This is free and unencumbered software released into the public domain.
 
@@ -123,12 +138,25 @@ target_compile_definitions(swashm-testlib PUBLIC SWASHM_TEST)
 target_include_directories(swashm-testlib PUBLIC ${PROJECT_SOURCE_DIR})
 swashm_flags(swashm-testlib)
 
-add_executable(swashm-spectest spectest.cpp)
+if(WIN32)
+  set(spectest_main main_win32.cpp)
+else()
+  set(spectest_main main_posix.cpp)
+endif()
+add_executable(swashm-spectest ${spectest_main})
 target_link_libraries(swashm-spectest PRIVATE swashm::swashm)
-swashm_flags(swashm-spectest)
-add_executable(swashm-spectest-test spectest.cpp)
+add_executable(swashm-spectest-test ${spectest_main})
 target_link_libraries(swashm-spectest-test PRIVATE swashm-testlib)
-swashm_flags(swashm-spectest-test)
+foreach(t swashm-spectest swashm-spectest-test)
+  swashm_flags(${t})
+  if(WIN32)                         # no CRT: kernel32.dll is the only import
+    target_link_options(${t} PRIVATE -nostartfiles -static-libgcc)
+    target_link_libraries(${t} PRIVATE kernel32)
+  endif()
+  if(SWASHM_HAVE_NOSTDLIBXX)
+    target_link_options(${t} PRIVATE -nostdlib++)
+  endif()
+endforeach()
 
 find_program(SWASHM_WAST2JSON NAMES wast2json DOC "wabt's wast2json")
 set(SWASHM_SPEC2_DIR "${PROJECT_SOURCE_DIR}/ref/spec-2.0/test/core"
@@ -142,7 +170,11 @@ set(SWASHM_SPEC2_JSON_DIR ""
 set(SWASHM_SPEC3_JSON_DIR ""
     CACHE PATH "Pre-converted 3.0 JSON tree, used instead of SWASHM_SPEC3_DIR")
 set(SWASHM_SPEC_MODES ""
-    CACHE STRING "Runner modes, a suite each: plain chunkN reenter alloc canon")
+    CACHE STRING
+    "Runner modes, a suite each: plain chunkN reenter alloc canon census")
+set(SWASHM_SPEC_ARGS "--load"
+    CACHE STRING "Arguments for every spec test's runner (M1: --load)")
+separate_arguments(swashm_specargs UNIX_COMMAND "${SWASHM_SPEC_ARGS}")
 
 # Flags for one feature level, from what this wast2json offers: a feature
 # that is on by default has only --disable-X, one that is off only
@@ -176,19 +208,26 @@ function(swashm_wast2json_flags level out)
   set(${out} "${flags}" PARENT_SCOPE)
 endfunction()
 
-# One converted file's tests: the suite's own, then one per mode. The
-# plain mode runs the build with the test hooks.
+# One converted file's tests: the suite's own, then one per mode, each
+# with SWASHM_SPEC_ARGS. The plain and census modes run the build with
+# the test hooks. swashm's own scripts, the wast suite, are its
+# regression tests, so a swap or a message mismatch there fails.
 function(swashm_add_spec_test suite stem level json)
+  set(specargs ${swashm_specargs})
+  if(suite STREQUAL "wast")
+    list(APPEND specargs --strict-text --strict-swaps)
+  endif()
   add_test(NAME "${suite}/${stem}"
-           COMMAND swashm-spectest --level "${level}" "${json}")
+           COMMAND swashm-spectest --level "${level}" ${specargs}
+                   "${json}")
   set_tests_properties("${suite}/${stem}" PROPERTIES
     LABELS "spec;${suite}" SKIP_RETURN_CODE 77 TIMEOUT 300)
   foreach(mode IN LISTS SWASHM_SPEC_MODES)
     set(runner swashm-spectest)
     if(mode MATCHES "^chunk([0-9]+)$")
       set(args --chunk ${CMAKE_MATCH_1})
-    elseif(mode STREQUAL "plain")
-      set(args --plain)
+    elseif(mode MATCHES "^(plain|census)$")
+      set(args --${mode})
       set(runner swashm-spectest-test)
     elseif(mode MATCHES "^(reenter|alloc|canon)$")
       set(args --${mode})
@@ -196,7 +235,8 @@ function(swashm_add_spec_test suite stem level json)
       message(FATAL_ERROR "swashm: unknown SWASHM_SPEC_MODES entry: ${mode}")
     endif()
     add_test(NAME "${suite}-${mode}/${stem}"
-             COMMAND ${runner} --level "${level}" ${args} "${json}")
+             COMMAND ${runner} --level "${level}" ${specargs} ${args}
+                     "${json}")
     set_tests_properties("${suite}-${mode}/${stem}" PROPERTIES
       LABELS "spec;${suite}-${mode}" SKIP_RETURN_CODE 77 TIMEOUT 300)
   endforeach()
@@ -274,5 +314,62 @@ else()
   endif()
   if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/wast")    # swashm's own scripts
     swashm_add_spec_suite(wast "${CMAKE_CURRENT_SOURCE_DIR}/wast" 2.0)
+    # The census fails a load over its limits: with a work limit of 0%,
+    # every load that does any work is overbound.
+    set(json "${CMAKE_CURRENT_BINARY_DIR}/wast/datacount.json")
+    add_test(NAME runner/census-overbound
+             COMMAND swashm-spectest-test --load --census --census-work 0
+                     "${json}")
+    set_tests_properties(runner/census-overbound PROPERTIES
+      LABELS runner WILL_FAIL TRUE)
+    add_test(NAME runner/census-overbound-report
+             COMMAND swashm-spectest-test --load --census --census-work 0
+                     "${json}")
+    set_tests_properties(runner/census-overbound-report PROPERTIES
+      LABELS runner
+      PASS_REGULAR_EXPRESSION ": census: loads [0-9]+ .* overbound [1-9]")
   endif()
 endif()
+
+
+# Fuzz replays (§9.5), in every build: each fuzz target on swashm-testlib
+# with fuzz/main_fuzz.cpp's replayer, under the build's own flags.
+
+set(fuzzdir ${PROJECT_SOURCE_DIR}/fuzz)
+if(NOT SWASHM_SPEC2_JSON_DIR STREQUAL "")
+  set(seeddir "${SWASHM_SPEC2_JSON_DIR}")
+elseif(SWASHM_WAST2JSON AND IS_DIRECTORY "${SWASHM_SPEC2_DIR}")
+  set(seeddir "${CMAKE_CURRENT_BINARY_DIR}/spec2")
+else()
+  set(seeddir "")
+endif()
+foreach(t load json)
+  add_executable(swashm-replay-${t}
+    ${fuzzdir}/fuzz_${t}.cpp ${fuzzdir}/main_fuzz.cpp)
+  target_link_libraries(swashm-replay-${t} PRIVATE swashm-testlib)
+  swashm_flags(swashm-replay-${t})
+  set(regress ${fuzzdir}/regress/fuzz_${t})
+  if(NOT SWASHM_FUZZ AND IS_DIRECTORY ${regress})
+    add_test(NAME fuzz-regress/fuzz_${t}
+             COMMAND swashm-replay-${t} ${regress})
+    set_tests_properties(fuzz-regress/fuzz_${t} PROPERTIES
+      LABELS fuzz-regress)
+  endif()
+  if(NOT seeddir STREQUAL "")
+    add_test(NAME fuzz-seeds/fuzz_${t} COMMAND swashm-replay-${t} ${seeddir})
+    set_tests_properties(fuzz-seeds/fuzz_${t} PROPERTIES
+      LABELS fuzz-seeds TIMEOUT 600)
+  endif()
+endforeach()
+
+# A replay that finds no input fails, rather than passing untested (as
+# 32-bit glibc's non-LFS readdir once made it).
+set(emptydir "${CMAKE_CURRENT_BINARY_DIR}/fuzz-empty")
+file(MAKE_DIRECTORY "${emptydir}")
+add_test(NAME runner/replay-empty COMMAND swashm-replay-load "${emptydir}")
+set_tests_properties(runner/replay-empty PROPERTIES
+  LABELS runner WILL_FAIL TRUE)
+add_test(NAME runner/replay-empty-report
+         COMMAND swashm-replay-load "${emptydir}")
+set_tests_properties(runner/replay-empty-report PROPERTIES
+  LABELS runner PASS_REGULAR_EXPRESSION "main_fuzz: no inputs in ")

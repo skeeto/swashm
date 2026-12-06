@@ -275,11 +275,20 @@ typedef struct {
 // translated code are allocated from *perm; on failure *perm is left
 // exactly as it was. Temporary work comes from the end of scratch, or
 // from the end of *perm when scratch is empty. Work and memory are
-// linear in the input length: perm takes at most 48 bytes per input
-// byte plus 64 KiB, and scratch at most 96 bytes per byte of the
-// largest function body plus 4 MiB. A null config takes the defaults.
+// linear in the input length: perm takes at most PERM_PER_BYTE bytes
+// per input byte plus PERM_FIXED, and scratch at most SCRATCH_PER_BYTE
+// bytes per byte of the largest function body plus SCRATCH_FIXED. A
+// null config takes the defaults.
 swashm_Load swashm_load(swashm_Arena *perm, swashm_Arena scratch,
                         swashm_Str wasm, swashm_LoadConfig *);
+
+// swashm_load's memory bounds, for sizing arenas.
+enum {
+    SWASHM_LOAD_PERM_PER_BYTE    = 64,
+    SWASHM_LOAD_PERM_FIXED       = 1<<16,
+    SWASHM_LOAD_SCRATCH_PER_BYTE = 96,
+    SWASHM_LOAD_SCRATCH_FIXED    = 4<<20,
+};
 
 
 // Module introspection

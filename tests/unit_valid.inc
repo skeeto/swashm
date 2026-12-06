@@ -3,10 +3,885 @@
 // the frame bound, error order and messages (§5.4, §5.5, §9.3)
 //
 // Included by unit.cpp, which provides expect and has included the whole
-// unity build. Empty until M1 valid. Owner: M1 valid.
+// unity build. Bodies are hand-encoded code section entries (the locals,
+// then the expression), validated against a hand-built module through
+// vfunc, validfunc with the Vstate exposed, whose test-build trace says
+// which hooks ran (M0's null translator does nothing else visible). Many
+// cases are the spec suite's, named by file and line. They need a real
+// reader: with M0's stub only the stub's own failure is checked. Owner:
+// M1 valid.
 //
 // This is free and unencumbered software released into the public domain.
 
+alignas(16) static byte unit_vmem[24<<20];  // perm, then scratch
+static u8 unit_vbody[1<<18];                // the module: a body, a tail
+
+struct VT {                     // a module, a loader, one body's results
+    swashm_Module m;
+    DefType       types[12];
+    ValType       vals[12][8];
+    ValType       wide[1000];   // type 10: [] -> [1000 x i32];
+    ValType       widev[1000];  //   type 11: [] -> [1000 x v128]
+    u32           functypes[5];
+    TableDef      tables[2];
+    GlobalDef     globals[4];
+    ElemSeg       elems[2];
+    u8            refs[1];
+    i32           func;         // the body's function index
+    i32           datacount;
+    i64           work;         // the budget, 0 for the usual
+    iz            scratchcap;
+    i64           used;         // work the body took
+    Code          code;
+    Loader        ld;
+    Arena         perm, scratch;
+    Vstate        v;
+};
+
+static ValType unit_vletter(char c)
+{
+    switch (c) {
+    case 'i': return VT_I32;
+    case 'I': return VT_I64;
+    case 'f': return VT_F32;
+    case 'F': return VT_F64;
+    case 'v': return VT_V128;
+    case 'r': return VT_FUNCREF;
+    case 'e': return VT_EXTERNREF;
+    }
+    return VT_BOT;
+}
+
+// Type i from "params:results" in unit_vletter's letters.
+static void unit_vtype(VT *t, i32 i, char const *sig)
+{
+    DefType *d = t->types + i;
+    *d = DefType{};
+    d->kind = DT_FUNC;
+    d->vals = t->vals[i];
+    i32 n = 0;
+    for (; *sig != ':'; sig++) {
+        d->vals[n++] = unit_vletter(*sig);
+    }
+    d->nparams = n;
+    for (sig++; *sig; sig++) {
+        d->vals[n++] = unit_vletter(*sig);
+    }
+    d->nresults = n - d->nparams;
+}
+
+// The module: types 0-11; function 0 imported (type 2), 1 the body
+// (type 0 unless changed), 2 (type 1), 3 (type 10), 4 (type 11); table 0
+// funcref, 1 externref; one memory; global 0 const i32, 1 mut i64, 2 mut
+// funcref, 3 mut v128; elem 0 funcref, 1 externref; 2 data segments;
+// only function 2 declared for ref.func.
+static void unit_vinit(VT *t)
+{
+    *t = VT{};
+    unit_vtype(t, 0, ":");
+    unit_vtype(t, 1, "i:i");
+    unit_vtype(t, 2, "iI:f");
+    unit_vtype(t, 3, ":iI");
+    unit_vtype(t, 4, "ii:ii");
+    unit_vtype(t, 5, "v:v");
+    unit_vtype(t, 6, ":i");
+    unit_vtype(t, 7, "i:");
+    unit_vtype(t, 8, ":v");
+    unit_vtype(t, 9, "if:I");
+    for (i32 i = 0; i < 1000; i++) {
+        t->wide[i]  = VT_I32;
+        t->widev[i] = VT_V128;
+    }
+    t->types[10] = DefType{};
+    t->types[10].vals     = t->wide;
+    t->types[10].nresults = 1000;
+    t->types[11] = DefType{};
+    t->types[11].vals     = t->widev;
+    t->types[11].nresults = 1000;
+
+    swashm_Module *m = &t->m;
+    m->features     = SWASHM_F_V2;
+    m->ntypes       = 12;
+    m->types        = t->types;
+    t->functypes[0] = 2;
+    t->functypes[1] = 0;
+    t->functypes[2] = 1;
+    t->functypes[3] = 10;
+    t->functypes[4] = 11;
+    m->functypes    = t->functypes;
+    m->nfuncs       = 5;
+    m->nfuncimports = 1;
+    t->tables[0].type = VT_FUNCREF;
+    t->tables[1].type = VT_EXTERNREF;
+    m->tables       = t->tables;
+    m->ntables      = 2;
+    m->nmems        = 1;
+    t->globals[0].type = VT_I32;
+    t->globals[1].type = VT_I64;
+    t->globals[1].mut  = 1;
+    t->globals[2].type = VT_FUNCREF;
+    t->globals[2].mut  = 1;
+    t->globals[3].type = VT_V128;
+    t->globals[3].mut  = 1;
+    m->globals      = t->globals;
+    m->nglobals     = 4;
+    t->elems[0].type = VT_FUNCREF;
+    t->elems[1].type = VT_EXTERNREF;
+    m->elems        = t->elems;
+    m->nelems       = 2;
+    m->ndatas       = 2;
+    t->refs[0]      = 1<<2;
+    t->func         = 1;
+    t->datacount    = 2;
+    t->scratchcap   = 16<<20;
+}
+
+// Validate unit_vbody[0, len) as function t->func's entry, in a module
+// of modlen bytes: the bytes past len are what follows the entry.
+static Err unit_vgo(VT *t, iz len, iz modlen)
+{
+    t->perm    = Arena{unit_vmem, unit_vmem + (1<<20)};
+    t->scratch = Arena{unit_vmem + (1<<20), unit_vmem + (1<<20) + t->scratchcap};
+    t->code    = Code{};
+    t->v       = Vstate{};
+    Loader *ld = &t->ld;
+    *ld = Loader{};
+    ld->m         = &t->m;
+    ld->perm      = &t->perm;
+    ld->scratch   = &t->scratch;
+    ld->base      = unit_vbody;
+    ld->len       = modlen;
+    ld->work      = t->work ? t->work : 16*modlen + (1<<20);
+    ld->features  = t->m.features;
+    ld->refs      = t->refs;
+    ld->datacount = t->datacount;
+    i64    budget = ld->work;
+    byte  *end    = t->scratch.end;
+    Reader r      = {unit_vbody, unit_vbody+len, unit_vbody, &ld->err};
+    vfunc(ld, t->func, &r, &t->code, &t->v);
+    expect(t->scratch.end == end);          // scratch restored
+    t->used = budget - ld->work;
+    return ld->err;
+}
+
+static b32 unit_vcase(VT *t, i32 line, i32 status, char const *msg, u8 *body,
+                      iz len)
+{
+    xcpy(unit_vbody, body, len);
+    Err e  = unit_vgo(t, len, len);
+    b32 ok = e.status==status && (!msg || streq(e.message, cstr(msg)));
+    if (!ok) {
+        fprintf(stderr, "unit_valid.inc:%d: got %d \"%.*s\"\n", line,
+                e.status, (int)e.message.len, (char *)e.message.data);
+    }
+    expect(ok);
+    return ok;
+}
+
+// A body and its outcome: status, and the message unless 0.
+#define VCASE(t, status, msg, ...)                                      \
+    do {                                                                \
+        u8 b_[] = {__VA_ARGS__};                                        \
+        unit_vcase(t, __LINE__, status, msg, b_, countof(b_));          \
+    } while (0)
+#define VOK(t, ...)       VCASE(t, SWASHM_OK, 0, __VA_ARGS__)
+#define VBAD(t, msg, ...) VCASE(t, SWASHM_INVALID, msg, __VA_ARGS__)
+#define VMAL(t, msg, ...) VCASE(t, SWASHM_MALFORMED, msg, __VA_ARGS__)
+
+// The hooks the last body ran, by wop: -1 xbegin, -2 xfinish.
+static b32 unit_vtrace(VT *t, i32 *wops, i32 n)
+{
+    b32 ok = t->v.nhooks == n;
+    for (i32 i = 0; ok && i<n; i++) {
+        ok = t->v.trace[i].wop == wops[i];
+    }
+    return ok;
+}
+
+#define VTRACE(t, ...)                                                  \
+    do {                                                                \
+        i32 w_[] = {__VA_ARGS__};                                       \
+        expect(unit_vtrace(t, w_, countof(w_)));                        \
+    } while (0)
+
+// Whether the reader is real: M0's stub fails every read.
+static b32 unit_vreader()
+{
+    u8     b[1] = {};
+    Err    e    = {};
+    Reader r    = {b, b+1, b, &e};
+    readu32(&r);
+    return !e.status;
+}
+
+// Instruction classes, each valid, then each context check that fails.
+static void unit_vclasses(VT *t)
+{
+    // SIMPLE, CONST, PARAM
+    VOK(t, 0x00, 0x41,0x01, 0x41,0x02, 0x6a, 0x45, 0x1a,
+           0x42,0x05, 0x50, 0x1a,
+           0x43,0x00,0x00,0x80,0x3f, 0x8b, 0x1a,
+           0x44,0,0,0,0,0,0,0xf0,0x3f, 0x9a, 0xbd, 0xa7, 0x1a,
+           0x01, 0x0b);
+    VOK(t, 0x00, 0x42,0x01, 0x42,0x02, 0x41,0x01, 0x1b, 0x1a,
+           0xd0,0x70, 0xd0,0x70, 0x41,0x00, 0x1c,0x01,0x70, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x43,0,0,0,0, 0xfc,0x00, 0x41,0x01, 0xc0, 0x6a, 0x1a, 0x0b);
+
+    // LOCAL, GLOBAL: locals 2 x i32, 1 x i64
+    VOK(t, 0x02, 0x02,0x7f, 0x01,0x7e, 0x20,0x02, 0x50, 0x21,0x01,
+           0x20,0x00, 0x22,0x01, 0x1a, 0x0b);
+    VBAD(t, "unknown local 3", 0x02, 0x02,0x7f, 0x01,0x7e, 0x20,0x03, 0x0b);
+    VBAD(t, "type mismatch", 0x01, 0x01,0x7e, 0x41,0x00, 0x21,0x00, 0x0b);
+    VOK(t, 0x00, 0x23,0x00, 0x1a, 0x23,0x01, 0x24,0x01, 0x23,0x03,
+           0x24,0x03, 0x0b);
+    VBAD(t, "unknown global 4", 0x00, 0x23,0x04, 0x1a, 0x0b);
+    VBAD(t, "global is immutable", 0x00, 0x41,0x01, 0x24,0x00, 0x0b);
+    VBAD(t, "global is immutable", 0x00, 0x42,0x01, 0x24,0x00, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x24,0x01, 0x0b);
+
+    // MEMORY
+    VOK(t, 0x00, 0x41,0x00, 0x28,0x02,0x00, 0x1a,
+           0x41,0x00, 0x29,0x03,0x08, 0x1a,
+           0x41,0x00, 0x30,0x00,0x00, 0x1a,
+           0x41,0x00, 0x41,0x01, 0x36,0x02,0x80,0x80,0x04,
+           0x41,0x00, 0x43,0,0,0,0, 0x38,0x00,0x00,
+           0x3f,0x00, 0x40,0x00, 0x1a, 0x0b);
+    VBAD(t, "alignment must not be larger than natural",
+         0x00, 0x41,0x00, 0x28,0x03,0x00, 0x1a, 0x0b);
+    VBAD(t, "alignment must not be larger than natural",
+         0x00, 0x41,0x00, 0x2c,0x01,0x00, 0x1a, 0x0b);
+    VBAD(t, "alignment must not be larger than natural",       // align 31
+         0x00, 0x41,0x00, 0x28,0x1f,0x00, 0x1a, 0x0b);
+    VMAL(t, "malformed memop flags", 0x00, 0x41,0x00, 0x28,0x20,0x00, 0x0b);
+    VMAL(t, "zero byte expected", 0x00, 0x3f,0x01, 0x1a, 0x0b);
+    VMAL(t, "zero byte expected", 0x00, 0x3f,0x80,0x00, 0x1a, 0x0b);
+    VMAL(t, "zero byte expected", 0x00, 0x41,0x00, 0x40,0x01, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x42,0x00, 0x28,0x02,0x00, 0x1a, 0x0b);
+    t->m.nmems = 0;
+    VBAD(t, "unknown memory 0", 0x00, 0x41,0x00, 0x28,0x02,0x00, 0x1a, 0x0b);
+    VBAD(t, "unknown memory 0", 0x00, 0x3f,0x00, 0x1a, 0x0b);
+    VBAD(t, "unknown memory 0",         // the memory before the alignment
+         0x00, 0x41,0x00, 0x28,0x05,0x00, 0x1a, 0x0b);
+    VMAL(t, "malformed memop flags",    // decoding before the memory
+         0x00, 0x41,0x00, 0x28,0x21,0x00, 0x1a, 0x0b);
+    t->m.nmems = 1;
+
+    // TABLE
+    VOK(t, 0x00, 0x41,0x00, 0x25,0x00, 0x1a,
+           0x41,0x00, 0xd0,0x6f, 0x26,0x01,
+           0xfc,0x10,0x01, 0x1a,
+           0xd0,0x70, 0x41,0x01, 0xfc,0x0f,0x00, 0x1a,
+           0x41,0x00, 0xd0,0x70, 0x41,0x01, 0xfc,0x11,0x00, 0x0b);
+    VBAD(t, "unknown table 2", 0x00, 0x41,0x00, 0x25,0x02, 0x1a, 0x0b);
+    VBAD(t, "unknown table 2", 0x00, 0xfc,0x10,0x02, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x00, 0xd0,0x70, 0x26,0x01, 0x0b);
+
+    // BULK
+    VOK(t, 0x00, 0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x08,0x01,0x00,
+           0xfc,0x09,0x01,
+           0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0a,0x00,0x00,
+           0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0b,0x00,
+           0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0c,0x01,0x01,
+           0xfc,0x0d,0x00,
+           0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0e,0x01,0x01, 0x0b);
+    VBAD(t, "unknown data segment 2", 0x00, 0xfc,0x09,0x02, 0x0b);
+    VBAD(t, "unknown elem segment 2", 0x00, 0xfc,0x0d,0x02, 0x0b);
+    VBAD(t, "type mismatch",            // externref segment, funcref table
+         0x00, 0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0c,0x01,0x00, 0x0b);
+    VBAD(t, "type mismatch",
+         0x00, 0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0e,0x00,0x01, 0x0b);
+    VMAL(t, "zero byte expected",
+         0x00, 0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0a,0x00,0x01, 0x0b);
+    t->datacount = -1;
+    VMAL(t, "data count section required", 0x00, 0xfc,0x09,0x00, 0x0b);
+    t->m.nmems = 0;
+    VMAL(t, "data count section required",      // binary.wast
+         0x00, 0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x08,0x00,0x00, 0x0b);
+    t->datacount = 2;
+    VBAD(t, "unknown memory 0",                 // memory_init.wast 227
+         0x00, 0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x08,0x05,0x00, 0x0b);
+    t->m.nmems = 1;
+
+    // REF
+    VOK(t, 0x00, 0xd0,0x6f, 0xd1, 0x1a, 0xd2,0x02, 0xd1, 0x1a, 0x0b);
+    VBAD(t, "undeclared function reference 1", 0x00, 0xd2,0x01, 0x1a, 0x0b);
+    VBAD(t, "unknown function 5", 0x00, 0xd2,0x05, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x00, 0xd1, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd1, 0x1a, 0x0b);
+    VMAL(t, "malformed reference type", 0x00, 0xd0,0x7f, 0x1a, 0x0b);
+    VMAL(t, "integer representation too long", 0x00, 0xd0,0xf0, 0x1a, 0x0b);
+
+    // CALL
+    VOK(t, 0x00, 0x41,0x01, 0x42,0x02, 0x10,0x00, 0x1a,
+           0x41,0x01, 0x42,0x02, 0x41,0x00, 0x11,0x02,0x00, 0x1a,
+           0x41,0x01, 0x10,0x02, 0x1a, 0x0b);
+    VBAD(t, "unknown function 5", 0x00, 0x10,0x05, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x42,0x02, 0x41,0x01, 0x10,0x00, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x00, 0x11,0x00,0x01, 0x0b);
+    VBAD(t, "unknown type", 0x00, 0x41,0x00, 0x11,0x0c,0x00, 0x0b);
+    VBAD(t, "unknown table 5",          // the table before the type
+         0x00, 0x41,0x00, 0x11,0x0c,0x05, 0x0b);
+    VBAD(t, "type mismatch",            // the index on top
+         0x00, 0x41,0x01, 0x42,0x02, 0x11,0x02,0x00, 0x1a, 0x0b);
+
+    // Unknown opcodes, and an index past the numbered messages
+    VMAL(t, "illegal opcode", 0x00, 0x06, 0x0b);
+    VMAL(t, "illegal opcode", 0x00, 0x27, 0x0b);
+    VMAL(t, "illegal opcode", 0x00, 0xff, 0x0b);
+    VMAL(t, "illegal opcode", 0x00, 0xfc,0x12, 0x0b);
+    VMAL(t, "illegal opcode", 0x00, 0xfc,0x92,0x80,0x00, 0x0b);  // 18, padded
+    VBAD(t, "unknown local", 0x00, 0x20,0x0a, 0x1a, 0x0b);
+    VBAD(t, "unknown local 9", 0x00, 0x20,0x09, 0x1a, 0x0b);
+}
+
+// Blocks, branches and unreachable code (block, br_table, if,
+// unreached-valid, unreached-invalid, select).
+static void unit_vcontrol(VT *t)
+{
+    // Results and params: block, loop, if, else
+    VOK(t, 0x00, 0x02,0x7f, 0x41,0x01, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x02,0x7f, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x02,0x7f, 0x42,0x01, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch",
+         0x00, 0x02,0x7f, 0x41,0x01, 0x41,0x01, 0x0b, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x41,0x01, 0x41,0x02, 0x02,0x04, 0x0b, 0x1a, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x02,0x04, 0x0b, 0x1a, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x02,0x03, 0x41,0x01, 0x42,0x02, 0x0b, 0x1a, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x41,0x01, 0x03,0x01, 0x0c,0x00, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch",            // a loop's label is its params
+         0x00, 0x41,0x01, 0x03,0x01, 0x1a, 0x0c,0x00, 0x0b, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x41,0x01, 0x04,0x7f, 0x41,0x01, 0x05, 0x41,0x02, 0x0b,
+           0x1a, 0x0b);
+    VBAD(t, "type mismatch",
+         0x00, 0x41,0x01, 0x04,0x7f, 0x42,0x01, 0x05, 0x41,0x02, 0x0b,
+         0x1a, 0x0b);
+    VBAD(t, "type mismatch",            // if.wast $type-no-else-vs-num
+         0x00, 0x41,0x01, 0x04,0x7f, 0x41,0x01, 0x0b, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x41,0x01, 0x41,0x02, 0x41,0x01, 0x04,0x04, 0x0b,
+           0x1a, 0x1a, 0x0b);            // params = results without else
+    VBAD(t, "type mismatch", 0x00, 0x04,0x40, 0x0b, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x42,0x00, 0x04,0x40, 0x0b, 0x0b);
+    VBAD(t, "unknown type", 0x00, 0x02,0x0c, 0x0b, 0x0b);  // 10 and up
+    VOK(t, 0x00, 0x02,0x80,0x00, 0x0b, 0x0b);   // type 0, padded
+    VMAL(t, "malformed reference type", 0x00, 0x02,0x50, 0x0b, 0x0b);
+    VMAL(t, "integer representation too long", 0x00, 0x02,0xff,0x7f, 0x0b,
+         0x0b);
+    // The reference wraps an s33 type index to i32: 2^31 and up is
+    // negative, so its value_type fallback fails on the first byte
+    VMAL(t, "integer representation too long",
+         0x00, 0x02,0x80,0x80,0x80,0x80,0x08, 0x0b, 0x0b);
+    expect(t->ld.err.offset == 3);
+    VMAL(t, "integer representation too long",
+         0x00, 0x02,0xff,0xff,0xff,0xff,0x0f, 0x0b, 0x0b);
+    expect(t->ld.err.offset == 3);
+    VBAD(t, "unknown type",             // 2^31-1 is a type index
+         0x00, 0x02,0xff,0xff,0xff,0xff,0x07, 0x0b, 0x0b);
+
+    // Branches and their arity
+    VOK(t, 0x00, 0x02,0x7f, 0x41,0x01, 0x0c,0x00, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x02,0x7f, 0x0c,0x00, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "unknown label 1", 0x00, 0x0c,0x01, 0x0b);
+    VBAD(t, "unknown label 2", 0x00, 0x02,0x40, 0x0d,0x02, 0x0b, 0x0b);
+    VOK(t, 0x00, 0x02,0x7f, 0x41,0x01, 0x41,0x01, 0x0d,0x00, 0x0b,
+           0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x02,0x40, 0x42,0x00, 0x0d,0x00, 0x0b,
+         0x0b);
+    VOK(t, 0x00, 0x02,0x40, 0x41,0x00, 0x0e,0x02,0x00,0x01,0x00, 0x0b, 0x0b);
+    VBAD(t, "unknown label 3",
+         0x00, 0x02,0x40, 0x41,0x00, 0x0e,0x02,0x00,0x01,0x03, 0x0b, 0x0b);
+    VBAD(t, "unknown label 5",          // in order: target 5 first
+         0x00, 0x02,0x7f, 0x41,0x00, 0x0e,0x02,0x05,0x01,0x00, 0x0b, 0x1a,
+         0x0b);
+    VBAD(t, "type mismatch",            // target 1 before the unknown 5
+         0x00, 0x02,0x7f, 0x41,0x01, 0x41,0x00, 0x0e,0x02,0x01,0x05,0x00,
+         0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch",            // br_table arity differs
+         0x00, 0x02,0x7f, 0x02,0x40, 0x41,0x00, 0x41,0x00,
+         0x0e,0x01,0x00,0x01, 0x0b, 0x0b, 0x1a, 0x0b);
+    VMAL(t, 0, 0x00, 0x02,0x40, 0x41,0x00, 0x0e,0x05,0x00, 0x0b, 0x0b);
+    VOK(t, 0x00, 0x41,0x01, 0x0f, 0x0b);
+    t->functypes[1] = 6;
+    VOK(t, 0x00, 0x41,0x01, 0x0f, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x0f, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x42,0x01, 0x0f, 0x0b);
+    VOK(t, 0x00, 0x41,0x01, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x41,0x01, 0x0b);
+    t->functypes[1] = 0;
+
+    // Unreachable code: polymorphic, but known types still clash
+    VOK(t, 0x00, 0x00, 0x6a, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x00, 0x0b);
+    VOK(t, 0x00, 0x0c,0x00, 0x6a, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x02,0x7f, 0x00, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x00, 0x42,0x00, 0x6a, 0x1a, 0x0b);
+    VBAD(t, "type mismatch",            // unreached-invalid type-unconsumed
+         0x00, 0x02,0x40, 0x00, 0x41,0x01, 0x0b, 0x0b);
+    VOK(t, 0x00, 0x00, 0x1b, 0x1a, 0x0b);        // select of nothing
+    VOK(t, 0x00, 0x00, 0x41,0x00, 0x1b, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x00, 0x42,0x00, 0x41,0x00, 0x1b, 0x50, 0x1a, 0x0b);
+    t->functypes[1] = 6;
+    VBAD(t, "type mismatch",            // BV 2.3: the i64 survives select
+         0x00, 0x00, 0x42,0x00, 0x41,0x00, 0x1b, 0x0b);
+    t->functypes[1] = 0;
+    VOK(t, 0x00, 0x02,0x7f, 0x00, 0x41,0x00, 0x0d,0x00, 0x0b, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x00, 0x02,0x7f, 0x41,0x01, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch",            // a dead block still checks
+         0x00, 0x00, 0x02,0x7f, 0x0b, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x00, 0x02,0x04, 0x0b, 0x6a, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x00, 0x04,0x7f, 0x41,0x01, 0x05, 0x00, 0x0b, 0x1a, 0x0b);
+
+    // unreached-valid meet-bottom; then the same with a known i32
+    VOK(t, 0x00, 0x02,0x7c, 0x02,0x7d, 0x00, 0x41,0x01,
+           0x0e,0x02,0x00,0x01,0x01, 0x0b, 0x1a,
+           0x44,0,0,0,0,0,0,0,0, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch",
+         0x00, 0x02,0x7c, 0x02,0x7d, 0x41,0x00, 0x41,0x01,
+         0x0e,0x02,0x00,0x01,0x01, 0x0b, 0x1a,
+         0x44,0,0,0,0,0,0,0,0, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch",            // arity differs, unreachable or not
+         0x00, 0x02,0x7f, 0x02,0x40, 0x00, 0x0e,0x01,0x00,0x01, 0x0b,
+         0x41,0x00, 0x0b, 0x1a, 0x0b);
+
+    // select: numeric or vector only, typed takes exactly one type
+    VBAD(t, "type mismatch",            // select.wast $type-externref-implicit
+         0x00, 0xd0,0x6f, 0xd0,0x6f, 0x41,0x01, 0x1b, 0x1a, 0x0b);
+    VOK(t, 0x00, 0xd0,0x6f, 0xd0,0x6f, 0x41,0x01, 0x1c,0x01,0x6f, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x42,0x01, 0x41,0x01, 0x1b,
+         0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x41,0x01, 0x42,0x01, 0x1b,
+         0x1a, 0x0b);
+    VBAD(t, "invalid result arity",
+         0x00, 0x41,0x01, 0x41,0x01, 0x41,0x01, 0x1c,0x00, 0x1a, 0x0b);
+    VBAD(t, "invalid result arity",
+         0x00, 0x41,0x01, 0x41,0x01, 0x41,0x01, 0x1c,0x02,0x7f,0x7f, 0x1a, 0x0b);
+    VMAL(t, "malformed reference type",
+         0x00, 0x41,0x01, 0x41,0x01, 0x41,0x01, 0x1c,0x02,0x7f,0x40, 0x1a, 0x0b);
+}
+
+// Structure and decoding: else and end, truncation, locals, features.
+static void unit_vdecode(VT *t)
+{
+    VMAL(t, "END opcode expected", 0x00, 0x05, 0x0b);
+    VMAL(t, "END opcode expected", 0x00, 0x02,0x40, 0x05, 0x0b, 0x0b);
+    VMAL(t, "END opcode expected", 0x00, 0x41,0x01, 0x04,0x40, 0x05, 0x05,
+         0x0b, 0x0b);
+    VMAL(t, "section size mismatch", 0x00, 0x0b, 0x01);
+    VMAL(t, "unexpected end of section or function", 0x00, 0x02,0x40, 0x0b);
+    VMAL(t, 0, 0x00, 0x41);                     // the reader's own end
+
+    // A missing end where the module goes on: the reference reads on
+    u8 trunc[] = {0x00, 0x41,0x01, 0x1a, 0x0b};
+    xcpy(unit_vbody, trunc, countof(trunc));
+    Err e = unit_vgo(t, 4, 5);
+    expect(e.status==SWASHM_MALFORMED && e.offset==4);
+    expect(streq(e.message, cstr("section size mismatch")));
+    unit_vbody[4] = 0x01;
+    e = unit_vgo(t, 4, 5);
+    expect(e.status==SWASHM_MALFORMED);
+    expect(streq(e.message, cstr("END opcode expected")));
+    u8 trunc2[] = {0x00, 0x02,0x40, 0x0b};      // two frames open
+    xcpy(unit_vbody, trunc2, countof(trunc2));
+    e = unit_vgo(t, 3, 4);
+    expect(streq(e.message, cstr("END opcode expected")));
+
+    // Locals: 2^32 or more is malformed, beyond 50,000 a limit
+    VMAL(t, "too many locals",          // binary.wast
+         0x02, 0xff,0xff,0xff,0xff,0x0f,0x7f, 0x02,0x7f, 0x0b);
+    VMAL(t, "too many locals",
+         0x04, 0x80,0x80,0x80,0x80,0x04,0x7f, 0x80,0x80,0x80,0x80,0x04,0x7e,
+               0x80,0x80,0x80,0x80,0x04,0x7d, 0x80,0x80,0x80,0x80,0x04,0x7c,
+         0x0b);
+    VCASE(t, SWASHM_LIMIT, "too many locals", 0x01, 0xd1,0x86,0x03,0x7f, 0x0b);
+    VOK(t, 0x01, 0xd0,0x86,0x03,0x7f, 0x0b);
+    t->functypes[1] = 1;                // a parameter counts too
+    VCASE(t, SWASHM_LIMIT, "too many locals", 0x01, 0xd0,0x86,0x03,0x7f,
+          0x20,0x00, 0x0b);
+    t->functypes[1] = 0;
+    VMAL(t, "length out of bounds", 0x05, 0x0b);
+    VMAL(t, "malformed reference type", 0x01, 0x01,0x40, 0x0b);
+    VMAL(t, "integer representation too long", 0x01, 0x01,0x80, 0x0b);
+    VMAL(t, 0, 0x01, 0x80,0x80,0x80,0x80,0x10,0x7f, 0x0b);
+    VOK(t, 0x03, 0x00,0x7f, 0x01,0x7b, 0x02,0x70, 0x20,0x00, 0x1a, 0x0b);
+
+    // Features: a 1.0 mask, then no SIMD
+    t->m.features = SWASHM_F_MVP;
+    VMAL(t, "illegal opcode", 0x00, 0x41,0x01, 0xc0, 0x1a, 0x0b);
+    VMAL(t, "illegal opcode", 0x00, 0xfc,0x00, 0x0b);
+    VMAL(t, "illegal opcode", 0x00, 0xd0,0x70, 0x0b);
+    VMAL(t, "illegal opcode", 0x00, 0x41,0x01, 0x41,0x01, 0x41,0x01,
+         0x1c,0x01,0x7f, 0x0b);
+    VMAL(t, "malformed reference type", 0x00, 0x02,0x00, 0x0b, 0x0b);
+    VMAL(t, "malformed reference type", 0x01, 0x01,0x70, 0x0b);
+    VMAL(t, "zero byte expected", 0x00, 0x41,0x00, 0x11,0x00,0x01, 0x0b);
+    VOK(t, 0x00, 0x41,0x01, 0x42,0x02, 0x41,0x00, 0x11,0x02,0x00, 0x1a, 0x0b);
+    t->m.features = SWASHM_F_MVP | SWASHM_F_POSTMVP;
+    VMAL(t, "illegal opcode", 0x00, 0xfd,0x0c, 0x0b);
+    VMAL(t, "malformed reference type", 0x01, 0x01,0x7b, 0x0b);
+    VMAL(t, "malformed reference type", 0x00, 0x02,0x7b, 0x0b, 0x0b);
+    t->m.features = SWASHM_F_V2;
+}
+
+// Error offsets, and the order of checks within one instruction.
+static void unit_vorder(VT *t)
+{
+    u8 add[] = {0x00, 0x42,0x01, 0x41,0x01, 0x6a, 0x0b};
+    xcpy(unit_vbody, add, countof(add));
+    Err e = unit_vgo(t, countof(add), countof(add));
+    expect(e.status==SWASHM_INVALID && e.offset==5);
+    u8 memop[] = {0x00, 0x41,0x00, 0x28,0x80,0x20,0x00, 0x0b};
+    xcpy(unit_vbody, memop, countof(memop));
+    e = unit_vgo(t, countof(memop), countof(memop));
+    expect(e.status==SWASHM_MALFORMED && e.offset==5);
+    u8 trail[] = {0x00, 0x0b, 0x0b};
+    xcpy(unit_vbody, trail, countof(trail));
+    e = unit_vgo(t, countof(trail), countof(trail));
+    expect(e.status==SWASHM_MALFORMED && e.offset==2);
+
+    // Immediates decode before any context check, and contexts before
+    // operands: an empty stack doesn't matter
+    VMAL(t, 0, 0x00, 0x20,0x80,0x80,0x80,0x80,0x10, 0x0b);
+    VBAD(t, "unknown global 7", 0x00, 0x24,0x07, 0x0b);
+    VBAD(t, "unknown table 3", 0x00, 0xfc,0x0c,0x07,0x03, 0x0b);
+    VBAD(t, "unknown elem segment 7", 0x00, 0xfc,0x0c,0x07,0x00, 0x0b);
+    VBAD(t, "unknown table 3", 0x00, 0xfc,0x0e,0x03,0x04, 0x0b);
+    VBAD(t, "unknown table 4", 0x00, 0xfc,0x0e,0x00,0x04, 0x0b);
+    VBAD(t, "unknown label 1", 0x00, 0x0d,0x01, 0x0b);
+    VBAD(t, "unknown function 9", 0x00, 0x10,0x09, 0x0b);
+    VMAL(t, "zero byte expected", 0x00, 0xfc,0x08,0x09,0x01, 0x0b);
+}
+
+// The work budget: one unit an instruction, more for wide ones.
+static void unit_vwork(VT *t)
+{
+    VOK(t, 0x00, 0x41,0x01, 0x1a, 0x0b);
+    expect(t->used == 3);
+    VOK(t, 0x00, 0x41,0x01, 0x42,0x02, 0x10,0x00, 0x1a, 0x0b);
+    expect(t->used == 6);               // the call moves 3 operands
+    VOK(t, 0x00, 0x02,0x40, 0x41,0x00, 0x0e,0x02,0x00,0x00,0x00, 0x0b, 0x0b);
+    expect(t->used == 8);               // br_table: 1 + 3 targets
+    VOK(t, 0x01, 0x0a,0x7f, 0x0b);
+    expect(t->used == 11);              // 10 locals expanded
+    VOK(t, 0x00, 0x10,0x03, 0x00, 0x0b);
+    expect(t->used == 1 + 998 + 1 + 1);
+    VCASE(t, SWASHM_INVALID, "type mismatch",   // dead blocks scan results
+          0x00, 0x00, 0x02,0x0a, 0x02,0x0a, 0x02,0x40, 0x0b, 0x0b);
+    expect(t->used == 1 + 2*(1 + 998) + 1 + 1 + (1 + 998));  // 1000-wide end
+
+    t->work = 2;
+    VCASE(t, SWASHM_LIMIT, "module too complex",
+          0x00, 0x41,0x01, 0x1a, 0x41,0x01, 0x1a, 0x0b);
+    expect(t->ld.err.offset == 4);
+    t->work = 10;
+    VCASE(t, SWASHM_LIMIT, "module too complex", 0x01, 0x0b,0x7f, 0x0b);
+    t->work = 0;
+}
+
+// The frame bound, and scratch within §5.5's 96 B a body byte + 4 MiB.
+static void unit_vframe(VT *t)
+{
+    VCASE(t, SWASHM_LIMIT, "function frame too large",
+          0x01, 0xe8,0x81,0x02,0x7b, 0x0b);
+    VCASE(t, SWASHM_LIMIT, "function frame too large",
+          0x01, 0xb8,0xf8,0x01,0x7b, 0x02,0x0b, 0x0b, 0x0b);
+
+    // 65,535 slots of operands fit, one more doesn't
+    i32 n = 0;
+    unit_vbody[n++] = 0x00;
+    for (i32 i = 0; i < 65535; i++) {
+        unit_vbody[n++] = 0x41;
+        unit_vbody[n++] = 0x00;
+    }
+    i32 full = n;
+    for (i32 i = 0; i < 65535; i++) {
+        unit_vbody[n++] = 0x1a;
+    }
+    unit_vbody[n++] = 0x0b;
+    t->scratchcap = 96*n + (4<<20);
+    Err e = unit_vgo(t, n, n);
+    expect(e.status == SWASHM_OK);
+    unit_vbody[full]   = 0x41;
+    unit_vbody[full+1] = 0x00;
+    e = unit_vgo(t, n, n);
+    expect(e.status==SWASHM_LIMIT && e.offset==full);
+    expect(streq(e.message, cstr("function frame too large")));
+
+    // 1000-result calls (§5.5's 1.2 KB module) reach it from few bytes
+    n = 0;
+    unit_vbody[n++] = 0x00;
+    for (i32 i = 0; i < 66; i++) {
+        unit_vbody[n++] = 0x10;
+        unit_vbody[n++] = 0x03;
+    }
+    unit_vbody[n++] = 0x0b;
+    t->scratchcap = 96*n + (4<<20);
+    e = unit_vgo(t, n, n);
+    expect(e.status==SWASHM_LIMIT && e.offset==1+2*65);
+    n = 0;
+    unit_vbody[n++] = 0x00;
+    for (i32 i = 0; i < 33; i++) {      // v128 results, half as many fit
+        unit_vbody[n++] = 0x10;
+        unit_vbody[n++] = 0x04;
+    }
+    unit_vbody[n++] = 0x0b;
+    e = unit_vgo(t, n, n);
+    expect(e.status==SWASHM_LIMIT && e.offset==1+2*32);
+
+    // Deep nesting: a frame for every two bytes
+    n = 0;
+    unit_vbody[n++] = 0x00;
+    for (i32 i = 0; i < 40000; i++) {
+        unit_vbody[n++] = 0x02;
+        unit_vbody[n++] = 0x40;
+    }
+    for (i32 i = 0; i < 40001; i++) {
+        unit_vbody[n++] = 0x0b;
+    }
+    t->scratchcap = 96*n + (4<<20);
+    e = unit_vgo(t, n, n);
+    expect(e.status == SWASHM_OK);
+
+    // Results that can't fit fail at the block, before its body
+    n = 0;
+    unit_vbody[n++] = 0x00;
+    for (i32 i = 0; i < 65000; i++) {
+        unit_vbody[n++] = 0x41;
+        unit_vbody[n++] = 0x00;
+    }
+    i32 at = n;
+    unit_vbody[n++] = 0x02;
+    unit_vbody[n++] = 0x0a;
+    unit_vbody[n++] = 0x00;
+    unit_vbody[n++] = 0x0b;
+    unit_vbody[n++] = 0x0b;
+    t->scratchcap = 16<<20;
+    e = unit_vgo(t, n, n);
+    expect(e.status==SWASHM_LIMIT && e.offset==at);
+}
+
+// Hooks run once per live instruction, with the operands on top; xelse
+// and xend run in unreachable frames, nothing in dead ones.
+static void unit_vhooks(VT *t)
+{
+    VOK(t, 0x00, 0x0b);
+    VTRACE(t, -1, WOP_END, -2);
+    expect(t->code.ir!=0 && t->code.len==2);    // the null translator's
+    expect(t->code.funcidx==1 && t->code.typeidx==0);
+
+    VOK(t, 0x00, 0x41,0x01, 0x41,0x02, 0x6a, 0x1a, 0x0b);
+    VTRACE(t, -1, WOP_I32CONST, WOP_I32CONST, WOP_I32ADD, WOP_DROP, WOP_END,
+           -2);
+    Vtrace *tr = t->v.trace;
+    expect(tr[3].nopd==2 && tr[3].top==2 && tr[4].nopd==1 && tr[5].nopd==0);
+
+    VOK(t, 0x00, 0x00, 0x41,0x01, 0x1a, 0x0b);
+    VTRACE(t, -1, WOP_UNREACHABLE, WOP_END, -2);
+    VOK(t, 0x00, 0x00, 0x02,0x40, 0x41,0x01, 0x1a, 0x0b, 0x0b);
+    VTRACE(t, -1, WOP_UNREACHABLE, WOP_END, -2);
+
+    VOK(t, 0x00, 0x41,0x01, 0x04,0x40, 0x00, 0x05, 0x01, 0x0b, 0x0b);
+    VTRACE(t, -1, WOP_I32CONST, WOP_IF, WOP_UNREACHABLE, WOP_ELSE, WOP_NOP,
+           WOP_END, WOP_END, -2);
+    expect(tr[2].nopd==1 && tr[2].nctl==2);     // xblock: frame, condition
+    expect(tr[6].nctl==2 && tr[7].nctl==1);
+
+    VOK(t, 0x00, 0x02,0x7f, 0x41,0x05, 0x41,0x01, 0x0d,0x00, 0x0b, 0x1a, 0x0b);
+    VTRACE(t, -1, WOP_BLOCK, WOP_I32CONST, WOP_I32CONST, WOP_BRIF, WOP_END,
+           WOP_DROP, WOP_END, -2);
+    expect(tr[4].nopd == 2);                    // value and condition
+
+    VOK(t, 0x00, 0x41,0x01, 0x42,0x02, 0x41,0x00, 0x11,0x02,0x00, 0x1a, 0x0b);
+    expect(t->v.nhooks==8 && tr[4].wop==WOP_CALLINDIRECT && tr[4].nopd==3);
+
+    VOK(t, 0x00, 0x02,0x40, 0x41,0x00, 0x0e,0x01,0x00,0x01, 0x0b, 0x0b);
+    VTRACE(t, -1, WOP_BLOCK, WOP_I32CONST, WOP_BRTABLE, WOP_END, WOP_END, -2);
+
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x0b);
+    VTRACE(t, -1, WOP_I32CONST);                // no xend, no xfinish
+}
+
+// Slots, heights and bases, stepping by hand; then vbegin, vdone and
+// vmemarg as valid_simd.cpp calls them.
+static void unit_vslots(VT *t)
+{
+    // (param v128) (local i32): stackbase 3
+    t->functypes[1] = 5;
+    u8 body[] = {0x01, 0x01,0x7f, 0x20,0x00, 0x20,0x01, 0x41,0x01,
+                 0x02,0x04, 0x41,0x00, 0x04,0x40, 0x0b, 0x0b, 0x0b};
+    xcpy(unit_vbody, body, countof(body));
+    unit_vgo(t, 0, 0);                  // just to set up the arenas
+    Loader *ld = &t->ld;
+    *ld = Loader{};
+    ld->m        = &t->m;
+    ld->perm     = &t->perm;
+    ld->scratch  = &t->scratch;
+    ld->base     = unit_vbody;
+    ld->len      = countof(body);
+    ld->work     = 1<<20;
+    ld->refs     = t->refs;
+    ld->datacount = 2;
+    byte  *mark = t->scratch.end;
+    Reader r    = {unit_vbody, unit_vbody+countof(body), unit_vbody, &ld->err};
+    Xlat   x    = {};
+    Vstate v    = {};
+    expect(vstart(&x, ld, 1, &r, &t->code, &v));
+    expect(x.nlocals==2 && x.locals[0]==VT_V128 && x.locals[1]==VT_I32);
+    expect(x.stackbase==3 && x.top==3 && x.at==3 && x.nctl==1);
+    Ctl *c = x.ctl;
+    expect(c->op==CTL_FUNC && c->bt==BT_TYPE && c->type==5);
+    expect(c->nparams==0 && c->nresults==1 && c->height==0 && c->base==3);
+    expect(c->xframe==0 && !c->dead && !c->unreachable);
+
+    vstep(&x, &r);                      // local.get 0: v128
+    vstep(&x, &r);                      // local.get 1: i32
+    expect(x.nopd==2 && x.top==6);
+    expect(x.opd[0].type==VT_V128 && x.opd[0].slot==3);
+    expect(x.opd[1].type==VT_I32 && x.opd[1].slot==5);
+    expect(x.opd[1].kind == E_TEMP);
+    vstep(&x, &r);                      // i32.const 1
+    expect(x.opd[2].slot==6 && x.top==7);
+    vstep(&x, &r);                      // block (type 4): two i32 params
+    expect(!ld->err.status && x.nctl==2 && x.nopd==3);
+    c = x.ctl + 1;
+    expect(c->op==CTL_BLOCK && c->bt==BT_TYPE && c->type==4);
+    expect(c->nparams==2 && c->nresults==2 && c->height==1 && c->base==5);
+    vstep(&x, &r);                      // i32.const 0
+    vstep(&x, &r);                      // if: pops the condition
+    expect(!ld->err.status && x.nctl==3 && x.nopd==3 && x.top==7);
+    c = x.ctl + 2;
+    expect(c->op==CTL_IF && c->bt==BT_EMPTY && c->height==3 && c->base==7);
+    vstep(&x, &r);                      // end of the if
+    expect(x.nctl==2 && x.nopd==3 && x.top==7);
+    vstep(&x, &r);                      // end of the block: two results
+    expect(x.nctl==1 && x.nopd==3 && x.top==7);
+    expect(x.opd[1].slot==5 && x.opd[2].slot==6 && x.opd[2].type==VT_I32);
+
+    // vbegin and vdone, as for a fixed-signature 0xFD row
+    x.at = 99;
+    expect(vbegin(&x, WOP_I32ADD));
+    expect(x.wop==WOP_I32ADD && x.out.kind==E_TEMP && x.at==99);
+    x.out.kind = E_CONST;
+    x.out.imm  = 42;
+    vdone(&x, WOP_I32ADD);
+    expect(x.nopd==2 && x.top==6 && x.opd[1].slot==5);
+    expect(x.opd[1].kind==E_CONST && x.opd[1].imm==42);
+    expect(!vbegin(&x, WOP_I64ADD));    // i32 operands: a type error
+    expect(ld->err.status==SWASHM_INVALID && ld->err.offset==99);
+    vdone(&x, WOP_I64ADD);              // nothing once an error is set
+    expect(x.nopd == 2);
+    ld->err = Err{};
+    vunreachable(&x);
+    expect(x.nopd==0 && x.top==3);
+    expect(!vbegin(&x, WOP_F32ADD) && !ld->err.status);
+    vdone(&x, WOP_F32ADD);              // pushes the result, E_TEMP
+    expect(x.nopd==1 && x.opd[0].type==VT_F32 && x.opd[0].kind==E_TEMP);
+    expect(x.top == 4);
+    x.ctl->unreachable = 0;
+    expect(!vbegin(&x, WOP_I32ADD) && ld->err.status==SWASHM_INVALID);
+    ld->err = Err{};
+
+    // vmemarg: alignment exponents, offsets, the memory
+    u8 ma[] = {0x02, 0x90,0x01, 0x03, 0x00, 0x20, 0x00};
+    Reader mr = {ma, ma+countof(ma), ma, &ld->err};
+    Memarg m = vmemarg(&x, &mr, 2);
+    expect(!ld->err.status && m.offset==144 && m.mem==0 && mr.beg==ma+3);
+    m = vmemarg(&x, &mr, 2);
+    expect(ld->err.status==SWASHM_INVALID && m.offset==0);
+    expect(streq(ld->err.message,
+                 cstr("alignment must not be larger than natural")));
+    ld->err = Err{};
+    m = vmemarg(&x, &mr, 4);
+    expect(ld->err.status==SWASHM_MALFORMED && ld->err.offset==5);
+    expect(streq(ld->err.message, cstr("malformed memop flags")));
+    ld->err = Err{};
+    t->m.nmems = 0;
+    mr = Reader{ma, ma+countof(ma), ma, &ld->err};
+    m = vmemarg(&x, &mr, 4);
+    expect(streq(ld->err.message, cstr("unknown memory 0")));
+    t->m.nmems = 1;
+    ld->err = Err{};
+    t->scratch.end = mark;
+    t->functypes[1] = 0;
+}
+
+// Out of scratch or perm at every allocation in turn: OOM each time,
+// with scratch restored, until the body fits.
+static void unit_voom(VT *t)
+{
+    u8 body[] = {0x01, 0x01,0x7f, 0x02,0x40, 0x41,0x01, 0x0e,0x01,0x00,0x00,
+                 0x0b, 0x0b};
+    xcpy(unit_vbody, body, countof(body));
+    i32 n = 1;
+    for (; n < 32; n++) {
+        swashm_Test hooks = {};
+        hooks.failafter = n;
+        swashm_testset(&hooks);
+        Err e = unit_vgo(t, countof(body), countof(body));
+        swashm_testset(0);
+        if (!e.status) {
+            break;
+        }
+        expect(e.status == SWASHM_OOM);
+        expect(streq(e.message, cstr("out of memory")));
+    }
+    expect(n>4 && n<32);                // locals, ctl, opd, targets, IR
+}
+
+// §5.5's locals charge, through swashm_load: n functions of a shared
+// (i32 x 1000)->() type, each body `02 00 0b`, cost 1000 units apiece.
+static swashm_Load unit_vbigparams(i32 n)
+{
+    UnitMod b = {unitbuf, 0, countof(unitbuf), 0};
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&b, (u8)WASMHDR[i]);
+    }
+    umbegin(&b, 1);
+    umu32(&b, 1);
+    umbyte(&b, 0x60);
+    umu32(&b, 1000);
+    for (i32 i = 0; i < 1000; i++) {
+        umbyte(&b, 0x7f);
+    }
+    umbyte(&b, 0);
+    umend(&b);
+    umvec(&b, 3, n, "\x00", 1);
+    umvec(&b, 10, n, "\x02\x00\x0b", 3);
+    expect(b.len < b.cap);
+    return unitload((char *)b.buf, b.len);
+}
+
+static void unit_vlocalscharge()
+{
+    OK(unit_vbigparams(1000));
+    swashm_TestWork w = swashm_testwork();
+    expect(w.used >= 1000*1000);
+    expect(w.used < w.budget);
+    LIM(unit_vbigparams(2000), "module too complex");
+    w = swashm_testwork();
+    expect(w.used > w.budget);
+}
+
 static void unit_valid()
 {
+    static VT fixture;
+    VT *t = &fixture;
+    unit_vinit(t);
+
+    if (!unit_vreader()) {
+        // M0's stub reader: the body fails at its first read, and the
+        // validator gives back its scratch
+        VCASE(t, SWASHM_LIMIT, "not implemented", 0x00, 0x0b);
+        return;
+    }
+    unit_vclasses(t);
+    unit_vcontrol(t);
+    unit_vdecode(t);
+    unit_vorder(t);
+    unit_vwork(t);
+    unit_vlocalscharge();
+    unit_vframe(t);
+    unit_vinit(t);
+    unit_vhooks(t);
+    unit_vslots(t);
+    unit_voom(t);
 }

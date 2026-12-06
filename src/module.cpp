@@ -3,21 +3,1858 @@
 //
 // loadmodule is the whole of swashm_load past argument checks: it
 // decodes every section into a swashm_Module in *perm, runs validfunc
-// on each body, links every Code with linkcode once the code section is
-// done, and runs the FP canary. On failure *perm is left unchanged.
-// m->ndatas comes from the data count section, set before the code
-// section so verify can bound data indexes; the data section must then
-// match it. In SWASHM_TEST builds Loader.plain is testhooks.plain, and
-// every load, failed or not, records its work in testwork. M0 stub:
-// always SWASHM_LIMIT "not implemented". Owner: M1 reader.
+// on each body as the code section is read, links every Code with
+// linkcode once all is done, and runs the FP canary. On failure *perm is
+// left unchanged. m->ndatas comes from the data count section, set
+// before the code section so verify can bound data indexes; the data
+// section must then match it. In SWASHM_TEST builds Loader.plain is
+// testhooks.plain, and every load, failed or not, records its work in
+// testwork.
+//
+// Decoding follows the reference's decode.ml (BV §1): one stream over
+// the whole module, so a section's contents are read with a reader that
+// ends at the module's end, and only then compared with the section's
+// size ("section size mismatch"). Vector counts are checked against the
+// bytes left in the module ("length out of bounds"), and arrays are
+// sized by what the section can hold; elements beyond that, which can
+// only belong to a malformed module, are read into a spare.
+//
+// The reference decodes the whole module before validating it, so a
+// decoding error anywhere beats every validation error. Module-level
+// validation errors therefore wait in pending slots, one per phase of
+// the reference's check_module, and decoding goes on. A body's INVALID
+// is remembered and the next body validated, in case a later one, or a
+// later section, is malformed. The verdict is then: the first MALFORMED
+// (or LIMIT or OOM), else the first pending error of imports (the last
+// import's: they are checked right to left), function types, types,
+// globals, tables, memories, element and data segments, else the first
+// body's, else start, exports and the memory count. An unknown type in
+// the imports or the function section leaves no body validated, since a
+// body's type must exist, but each is still decoded (skimbody), as are
+// the bodies of a module that can't be valid for its framing, and an
+// INVALID body's bytes past its error. Owner: M1 reader.
 //
 // This is free and unencumbered software released into the public domain.
 
-static swashm_Load loadmodule(Arena *, Arena, swashm_Str, swashm_LoadConfig)
+enum {                          // pending validation errors, in verdict order
+    P_IMPORT, P_FUNC, P_TYPE, P_GLOBAL, P_TABLE, P_MEMORY, P_ELEM, P_DATA,
+    P_EARLY,                    // the bodies' errors come here
+    P_START = P_EARLY, P_EXPORT, P_TABCOUNT, P_MEMCOUNT,
+    P_COUNT
+};
+
+struct Pend {                   // a validation error waiting for its turn
+    iz          offset;
+    char const *msg;            // static; 0 for none
+};
+
+enum {                          // index kinds, for unknownmsg
+    MK_TYPE, MK_FUNC, MK_TABLE, MK_MEMORY, MK_GLOBAL,
+};
+
+// The reference's "unknown <kind> <index>" messages must be static, so
+// indexes below 10 have their own, as in valid.cpp, and larger ones get
+// the bare prefix.
+#define MNUMBERED(s) {s, s " 0", s " 1", s " 2", s " 3", s " 4", \
+                      s " 5", s " 6", s " 7", s " 8", s " 9"}
+static char const *const munknowns[][11] = {
+    MNUMBERED("unknown type"),
+    MNUMBERED("unknown function"),
+    MNUMBERED("unknown table"),
+    MNUMBERED("unknown memory"),
+    MNUMBERED("unknown global"),
+};
+#undef MNUMBERED
+
+static char const *unknownmsg(i32 kind, u64 index)
 {
+    return munknowns[kind][index<10 ? index+1 : 0];
+}
+
+struct Sec {                    // a section's contents, found by the skim
+    u8 *beg;
+    iz  len;                    // may run past the module's end
+    b32 seen;
+};
+
+struct Decode {                 // one load: the Loader, and module.cpp's own
+    Loader     ld;
+    Sec        secs[13];        // by section id
+    i32        capcustoms;      // custom sections the skim saw
+    Pend       pend[P_COUNT];
+    Err        bodyerr;         // the first body's INVALID
+    iz         secend;          // the current section's end offset
+    b32        typeerror;       // an unknown function type: no bodies
+    b32        kinds;           // allockinds has run
+    i32        nimp[5];         // imports by SWASHM_EXTERN_* kind
+    i32        cap[5];          // defined entries the arrays hold, by kind
+    i32        ndefined;        // the function section's count
+    i32        ncodes;          // the code section's count
+    i32        ndatasec;        // the data section's count
+    b32        hasdatacount;
+    u32        datacount;
+    i32        nrefs;           // bits in ld.refs
+    swashm_Str namesec;         // the first "name" section's payload
+};
+
+struct Const {                  // what constant found
+    ConstExpr expr;
+    Pend      err;              // its first validation error
+    ElemItem  item;             // a valid one-instruction item
+};
+
+
+// Helpers
+
+static u8 *inputend(Decode *d)
+{
+    return d->ld.base + d->ld.len;
+}
+
+// Bytes of the current section left after r's position, never negative.
+static iz remaining(Decode *d, Reader *r)
+{
+    iz end  = d->secend<d->ld.len ? d->secend : d->ld.len;
+    iz left = end - (r->beg - d->ld.base);
+    return left>0 ? left : 0;
+}
+
+// Charge work units: LIMIT "module too complex" once the budget is spent.
+static b32 charge(Decode *d, Reader *r, u8 *at, i64 n)
+{
+    d->ld.work -= n;
+    if (d->ld.work < 0) {
+        failat(r, at, SWASHM_LIMIT, "module too complex");
+        return 0;
+    }
+    return 1;
+}
+
+// Zeroed perm space for n elements, 0 for none; out of memory is OOM.
+template<typename T>
+static T *alloc(Decode *d, iz n)
+{
+    if (n <= 0) {
+        return 0;
+    }
+    T *p = make<T>(d->ld.perm, n);
+    if (!p) {
+        fail(&d->ld.err, SWASHM_OOM, "out of memory");
+    }
+    return p;
+}
+
+// Input bytes the module keeps: copied to perm, or borrowed.
+static swashm_Str keep(Decode *d, u8 *p, iz len)
+{
+    swashm_Str s = {(u8 *)"", 0};
+    if (!len) {
+        return s;
+    } else if (d->ld.flags & SWASHM_LOAD_BORROW) {
+        s.data = p;
+        s.len  = len;
+        return s;
+    }
+    byte *copy = makebytes(d->ld.perm, len, 1);
+    if (!copy) {
+        fail(&d->ld.err, SWASHM_OOM, "out of memory");
+        return s;
+    }
+    xcpy(copy, p, len);
+    s.data = (u8 *)copy;
+    s.len  = len;
+    return s;
+}
+
+// Record a pending error, the first only.
+static void note(Pend *p, iz offset, char const *msg)
+{
+    if (!p->msg) {
+        p->offset = offset;
+        p->msg    = msg;
+    }
+}
+
+static iz inputoff(Decode *d, u8 *at)
+{
+    return at - d->ld.base;
+}
+
+struct VecCount {
+    u32 n;                      // the count as read
+    i32 cap;                    // how many the section can hold
+};
+
+// A vector count, as the reference's len32: at most the bytes left in
+// the module from the count's first byte. Its cap is how many elements
+// the section can hold, each at least minsize bytes, so arrays stay
+// linear in the input.
+static VecCount veccount(Decode *d, Reader *r, i32 minsize)
+{
+    VecCount v  = {};
+    u8      *at = r->beg;
+    v.n = readu32(r);
+    if (r->err->status) {
+        return v;
+    }
+    if (v.n > (uz)(r->end - at)) {
+        failat(r, at, SWASHM_MALFORMED, "length out of bounds");
+        return v;
+    }
+    iz cap = remaining(d, r) / minsize;
+    v.cap = (i32)((iz)v.n<cap ? (iz)v.n : cap);
+    return v;
+}
+
+// LIMIT for a count beyond max, but only when the section could hold
+// it: otherwise the module is malformed, which the reference reports.
+static b32 overlimit(Reader *r, u8 *at, u32 n, i32 cap, i64 max,
+                     char const *msg)
+{
+    if (n==(u32)cap && n>max) {
+        failat(r, at, SWASHM_LIMIT, msg);
+        return 1;
+    }
+    return 0;
+}
+
+static void setref(Decode *d, u32 func)
+{
+    if (func < (u32)d->nrefs) {
+        d->ld.refs[func>>3] |= (u8)(1u << (func & 7));
+    }
+}
+
+
+// Types, limits and immediates (BV §1.5)
+
+// A value type as the reference reads one, as types.cpp's typeval.
+static ValType valtype(Decode *d, Reader *r)
+{
+    u8 *at = r->beg;
+    u32 b  = readbyte(r);
+    if (r->err->status) {
+        return 0;
+    }
+    if (b & 0x80) {
+        return failat(r, at+1, SWASHM_MALFORMED,
+                      "integer representation too long");
+    }
+    switch (b) {
+    case VT_I32:
+    case VT_I64:
+    case VT_F32:
+    case VT_F64:
+        return b;
+    case VT_V128:
+        if (d->ld.features & SWASHM_F_SIMD) {
+            return b;
+        }
+        break;
+    case HT_FUNC:
+    case HT_EXTERN:
+        if (d->ld.features & SWASHM_F_POSTMVP) {
+            return b | VT_NULLABLE;
+        }
+        break;
+    }
+    return failat(r, at, SWASHM_MALFORMED,
+                  d->ld.features & SWASHM_F_POSTMVP ? "malformed reference type"
+                                                    : "malformed value type");
+}
+
+// A reference type: funcref, or externref with reference types.
+static ValType reftype(Decode *d, Reader *r)
+{
+    u8 *at = r->beg;
+    u32 b  = readbyte(r);
+    if (r->err->status) {
+        return 0;
+    }
+    if (b & 0x80) {
+        return failat(r, at+1, SWASHM_MALFORMED,
+                      "integer representation too long");
+    }
+    if (b==HT_FUNC || (b==HT_EXTERN && (d->ld.features & SWASHM_F_POSTMVP))) {
+        return b | VT_NULLABLE;
+    }
+    return failat(r, at, SWASHM_MALFORMED, "malformed reference type");
+}
+
+// Limits: the flag is a u1 LEB128, as in the reference.
+static Limits limits(Reader *r)
+{
+    Limits lim  = {};
+    u8    *at   = r->beg;
+    u32    flag = readbyte(r);
+    if (r->err->status) {
+        return lim;
+    } else if ((flag & 0x7f) >= 2) {
+        failat(r, at, SWASHM_MALFORMED, "integer too large");
+        return lim;
+    } else if (flag & 0x80) {
+        failat(r, at+1, SWASHM_MALFORMED, "integer representation too long");
+        return lim;
+    }
+    lim.min = readu32(r);
+    if (flag) {
+        lim.max   = readu32(r);
+        lim.flags = SWASHM_HASMAX;
+    }
+    return lim;
+}
+
+// The reference's check_limits: the first message that applies, or 0.
+static char const *checklimits(Limits lim, u64 range, char const *msg)
+{
+    if (lim.min > range) {
+        return msg;
+    } else if ((lim.flags & SWASHM_HASMAX) && lim.max>range) {
+        return msg;
+    } else if ((lim.flags & SWASHM_HASMAX) && lim.min>lim.max) {
+        return "size minimum must not be greater than maximum";
+    }
+    return 0;
+}
+
+static char const *checktable(Limits lim)
+{
+    return checklimits(lim, 0xffffffff, "table size must be at most 2^32-1");
+}
+
+static char const *checkmemory(Limits lim)
+{
+    return checklimits(lim, SWASHM_MAXPAGES32,
+                       "memory size must be at most 65536 pages (4GiB)");
+}
+
+static b32 mutability(Reader *r)
+{
+    u8 *at = r->beg;
+    u32 b  = readbyte(r);
+    if (!r->err->status && b>1) {
+        failat(r, at, SWASHM_MALFORMED, "malformed mutability");
+    }
+    return b == 1;
+}
+
+static void zerobyte(Reader *r)
+{
+    u8 *at = r->beg;
+    u32 b  = readbyte(r);
+    if (!r->err->status && b) {
+        failat(r, at, SWASHM_MALFORMED, "zero byte expected");
+    }
+}
+
+static void memop(Reader *r)
+{
+    u32 align = readu32(r);
+    if (!r->err->status && align>=32) {
+        failat(r, r->beg-1, SWASHM_MALFORMED, "malformed memop flags");
+    }
+    readu32(r);
+}
+
+// A block type, the reference's three alternatives in turn: a type
+// index (a non-negative s33, multi-value being POSTMVP), 0x40, then a
+// value type, whose error is the one reported.
+static void blocktype(Decode *d, Reader *r)
+{
+    Err    e = {};
+    Reader t = {r->beg, r->end, r->base, &e};
+    i64    x = reads33(&t);
+    if (!e.status && x>=0 && (d->ld.features & SWASHM_F_POSTMVP)) {
+        r->beg = t.beg;
+    } else if (r->beg<r->end && *r->beg==0x40) {
+        r->beg++;
+    } else {
+        valtype(d, r);
+    }
+}
+
+// A vector of value types (select t).
+static void valtypes(Decode *d, Reader *r)
+{
+    u8 *at = r->beg;
+    u32 n  = readu32(r);
+    if (r->err->status) {
+        return;
+    }
+    if (n > (uz)(r->end - at)) {
+        failat(r, at, SWASHM_MALFORMED, "length out of bounds");
+        return;
+    }
+    for (u32 i = 0; i<n && !r->err->status; i++) {
+        valtype(d, r);
+    }
+}
+
+// An instruction's immediates, decoded as the reference does. Returns
+// the first index, or a reference type, for the constant instructions.
+static u64 immediates(Decode *d, Reader *r, u8 imm)
+{
+    switch (imm) {
+    case IMM_NONE:
+        return 0;
+    case IMM_BLOCKTYPE:
+        blocktype(d, r);
+        return 0;
+    case IMM_LABEL:
+    case IMM_FUNC:
+    case IMM_LOCAL:
+    case IMM_GLOBAL:
+    case IMM_TABLE:
+    case IMM_DATA:
+    case IMM_ELEM:
+        return readu32(r);
+    case IMM_BRTABLE: {
+        u8 *at = r->beg;
+        u32 n  = readu32(r);
+        if (r->err->status) {
+            return 0;
+        } else if (n > (uz)(r->end - at)) {
+            failat(r, at, SWASHM_MALFORMED, "length out of bounds");
+            return 0;
+        } else if (!charge(d, r, at, n)) {
+            return 0;
+        }
+        for (u32 i = 0; i<n && !r->err->status; i++) {
+            readu32(r);
+        }
+        return readu32(r);
+    }
+    case IMM_CALLI:
+        readu32(r);
+        if (d->ld.features & SWASHM_F_POSTMVP) {
+            readu32(r);
+        } else {
+            zerobyte(r);                // 1.0's reserved byte
+        }
+        return 0;
+    case IMM_TABLEINIT:
+    case IMM_TABLECOPY:
+        readu32(r);
+        readu32(r);
+        return 0;
+    case IMM_SELECTT:
+        valtypes(d, r);
+        return 0;
+    case IMM_MEMARG0:
+    case IMM_MEMARG1:
+    case IMM_MEMARG2:
+    case IMM_MEMARG3:
+    case IMM_MEMARG4:
+        memop(r);
+        return 0;
+    case IMM_MEMIDX:
+    case IMM_MEMFILL:
+        zerobyte(r);
+        return 0;
+    case IMM_I32:
+        reads32(r);
+        return 0;
+    case IMM_I64:
+        reads64(r);
+        return 0;
+    case IMM_F32:
+        readbytes(r, 4);
+        return 0;
+    case IMM_F64:
+        readbytes(r, 8);
+        return 0;
+    case IMM_REFTYPE:
+        return reftype(d, r);
+    case IMM_MEMINIT:
+        readu32(r);
+        zerobyte(r);
+        return 0;
+    case IMM_MEMCOPY:
+        zerobyte(r);
+        zerobyte(r);
+        return 0;
+    case IMM_V128:
+    case IMM_SHUFFLE:
+        readbytes(r, 16);
+        return 0;
+    case IMM_LANE16:
+    case IMM_LANE8:
+    case IMM_LANE4:
+    case IMM_LANE2:
+        readbyte(r);
+        return 0;
+    case IMM_MEMLANE0:
+    case IMM_MEMLANE1:
+    case IMM_MEMLANE2:
+    case IMM_MEMLANE3:
+        memop(r);
+        readbyte(r);
+        return 0;
+    }
+    affirm(0);
+    return 0;
+}
+
+
+// Constant expressions (BV §2.5)
+
+struct Nesting {                // per open block: may an else come?
+    u64   bits;                 // the first 64 levels
+    u8   *more;                 // the rest, transient at perm's front
+    iz    nmore;                // bytes there
+};
+
+static b32 nestget(Nesting *n, i32 level)
+{
+    if (level < 64) {
+        return n->bits>>level & 1;
+    }
+    level -= 64;
+    return n->more[level>>3]>>(level & 7) & 1;
+}
+
+static b32 nestset(Decode *d, Reader *r, Nesting *n, i32 level, b32 v)
+{
+    if (level < 64) {
+        n->bits = (n->bits & ~(1ull<<level)) | (u64)v<<level;
+        return 1;
+    }
+    level -= 64;
+    if (!n->more) {
+        // Each level takes at least two bytes, an opcode and a block type
+        n->nmore = (r->end - r->beg)/16 + 1;
+        n->more  = (u8 *)makebytes(d->ld.perm, n->nmore, 1);
+        if (!n->more) {
+            fail(&d->ld.err, SWASHM_OOM, "out of memory");
+            r->beg = r->end;
+            return 0;
+        }
+    }
+    affirm(level>>3 < n->nmore);
+    u8 bit = (u8)(1u << (level & 7));
+    n->more[level>>3] = (u8)(v ? n->more[level>>3] | bit
+                               : n->more[level>>3] & ~bit);
+    return 1;
+}
+
+struct Walk {                   // instructions being decoded
+    Nesting nest;
+    i32     depth;              // blocks open within the outermost
+};
+
+struct Instr {                  // one instruction walkstep decoded
+    u8 *at;
+    i32 row;                    // in wasmops, -1 for else or an end
+    i32 depth;                  // blocks open around it
+    u64 x;                      // what immediates returned
+    b32 last;                   // the outermost end, or an error
+};
+
+// Decode one instruction, as the reference's instr_block, block and
+// end_ do, tracking which open blocks may take an else. Nesting bits
+// may go at perm's front, which the caller restores.
+static Instr walkstep(Decode *d, Reader *r, Walk *w)
+{
+    Instr in = {};
+    in.at   = r->beg;
+    in.row  = -1;
+    in.last = 1;
+    u32 op  = readbyte(r);
+    if (r->err->status) {
+        return in;
+    }
+
+    if (op==0x0b || op==0x05) {
+        if (!w->depth) {
+            if (op == 0x05) {
+                failat(r, in.at, SWASHM_MALFORMED, "END opcode expected");
+            }
+            return in;
+        } else if (op == 0x0b) {
+            w->depth--;
+        } else if (!nestget(&w->nest, w->depth-1)) {
+            failat(r, in.at, SWASHM_MALFORMED, "END opcode expected");
+            return in;
+        } else {
+            nestset(d, r, &w->nest, w->depth-1, 0);
+        }
+        in.last = 0;
+        return in;
+    }
+
+    i32 row = -1;
+    if (op==0xfc || op==0xfd) {
+        u32 feature = op==0xfc ? SWASHM_F_POSTMVP : SWASHM_F_SIMD;
+        if (d->ld.features & feature) {
+            u32 sub = readu32(r);
+            if (r->err->status) {
+                return in;
+            }
+            row = wasmoprow(op, sub);
+        }
+    } else {
+        row = wasmoprow(0, op);
+    }
+    if (row<0 || !(d->ld.features & wasmops[row].feature)) {
+        failat(r, in.at, SWASHM_MALFORMED, "illegal opcode");
+        return in;
+    }
+    in.x = immediates(d, r, wasmops[row].imm);
+    if (r->err->status) {
+        return in;
+    }
+    in.depth = w->depth;
+    if (op>=0x02 && op<=0x04) {
+        if (!nestset(d, r, &w->nest, w->depth, op==0x04)) {
+            return in;
+        }
+        w->depth++;
+    }
+    in.row  = row;
+    in.last = 0;
+    return in;
+}
+
+// A constant expression up to its end, decoded as the reference's
+// instr_block and end_, then validated as its check_const: constness
+// over the top-level instructions in order, against the imported
+// globals (C′), then typing, which must leave exactly a want.
+static Const constant(Decode *d, Reader *r, ValType want)
+{
+    Const          c    = {};
+    swashm_Module *m    = d->ld.m;
+    byte          *mark = d->ld.perm->beg;
+    u8            *beg  = r->beg;
+    Pend           consterr = {};
+    Pend           typeerr  = {};
+    i32            ninstr   = 0;
+    i32            nvals    = 0;
+    ValType        top      = 0;
+    i32            slots    = 0;
+    Walk           w        = {};
+
+    for (;;) {
+        Instr in = walkstep(d, r, &w);
+        if (r->err->status || !charge(d, r, in.at, 1) || in.last) {
+            break;
+        } else if (in.row < 0) {
+            continue;                   // else, or a nested end
+        }
+
+        u8 *at  = in.at;
+        i32 row = in.row;
+        u64 x   = in.x;
+        if (in.depth) {
+            // nested: decoded only
+        } else if (consterr.msg) {
+            ninstr++;
+        } else {
+            ninstr++;
+            ValType t = 0;
+            switch (row) {
+            case WOP_I32CONST:  t = VT_I32;   break;
+            case WOP_I64CONST:  t = VT_I64;   break;
+            case WOP_F32CONST:  t = VT_F32;   break;
+            case WOP_F64CONST:  t = VT_F64;   break;
+            case WOP_V128CONST: t = VT_V128;  break;
+            case WOP_REFNULL:
+                t = (ValType)x;
+                c.item.op = ITEM_NULL;
+                break;
+            case WOP_REFFUNC:
+                t = VT_FUNCREF;
+                if (x >= (u64)m->nfuncs) {
+                    note(&typeerr, inputoff(d, at),
+                         unknownmsg(MK_FUNC, x));
+                } else {
+                    setref(d, (u32)x);
+                }
+                c.item.op    = ITEM_FUNC;
+                c.item.index = (u32)x;
+                break;
+            case WOP_GLOBALGET:
+                if (x >= (u64)m->nglobalimports) {
+                    note(&consterr, inputoff(d, at),
+                         unknownmsg(MK_GLOBAL, x));
+                } else if (m->globals[x].mut) {
+                    note(&consterr, inputoff(d, at),
+                         "constant expression required");
+                } else {
+                    t = m->globals[x].type;
+                }
+                c.item.op    = ITEM_GLOBAL;
+                c.item.index = (u32)x;
+                break;
+            default:
+                note(&consterr, inputoff(d, at),
+                     "constant expression required");
+            }
+            if (t) {
+                nvals++;
+                top    = t;
+                slots += vtwidth(t);
+            }
+        }
+    }
+    d->ld.perm->beg = mark;             // the nesting bits
+    if (d->ld.err.status) {
+        return c;
+    }
+
+    if (consterr.msg) {
+        c.err = consterr;
+    } else if (typeerr.msg) {
+        c.err = typeerr;
+    } else if (nvals!=1 || !vtsub(m, top, want)) {
+        note(&c.err, inputoff(d, beg), "type mismatch");
+    }
+    if (ninstr != 1) {
+        c.item = {};
+    }
+    swashm_Str kept = keep(d, beg, r->beg - beg);
+    c.expr.beg   = kept.data;
+    c.expr.len   = (i32)kept.len;
+    c.expr.depth = slots;
+    m->constdepth = slots>m->constdepth ? slots : m->constdepth;
+    return c;
+}
+
+
+// A function body decoded only, for one that can't be validated, or
+// after its INVALID: the reference decodes every body before it
+// validates any (§5.1). Its decoding errors are validfunc's for the
+// same bytes, down to its "too many locals" and its messages for a body
+// that runs out (vtruncated) or has bytes after its end (vfinish), but
+// no LIMIT applies. Allocates nothing that outlives it, and scratch not
+// at all, so a body beyond the scratch bound costs nothing.
+static void skimbody(Decode *d, Reader *r)
+{
+    u8 *at    = r->beg;
+    u32 nruns = readu32(r);
+    if (!r->err->status && nruns>(uz)(inputend(d) - r->beg)) {
+        failat(r, at, SWASHM_MALFORMED, "length out of bounds");
+    }
+    u64 total = 0;
+    for (u32 i = 0; i<nruns && !r->err->status; i++) {
+        total += readu32(r);
+        valtype(d, r);
+    }
+    if (r->err->status) {
+        return;
+    } else if (total >= 1ull<<32) {
+        failat(r, at, SWASHM_MALFORMED, "too many locals");
+        return;
+    }
+
+    byte *mark = d->ld.perm->beg;
+    Walk  w    = {};
+    for (;;) {
+        if (r->beg == r->end) {
+            char const *msg = "END opcode expected";
+            if (r->end == inputend(d)) {
+                msg = "unexpected end of section or function";
+            } else if (*r->end==0x0b && !w.depth) {
+                msg = "section size mismatch";
+            }
+            failat(r, r->end, SWASHM_MALFORMED, msg);
+            break;
+        }
+        Instr in = walkstep(d, r, &w);
+        if (r->err->status || in.last) {
+            break;
+        } else if ((in.row==WOP_MEMORYINIT || in.row==WOP_DATADROP) &&
+                   d->ld.datacount<0) {
+            failat(r, in.at, SWASHM_MALFORMED, "data count section required");
+            break;
+        }
+    }
+    d->ld.perm->beg = mark;             // the nesting bits
+    if (!r->err->status && r->beg!=r->end) {
+        failat(r, r->beg, SWASHM_MALFORMED, "section size mismatch");
+    }
+}
+
+
+// The skim and the per-kind arrays
+
+// A section id's place in the order: custom 0, then 1-13 (tag 6, 3.0).
+static i32 sectionrank(u32 id)
+{
+    static u8 const ranks[13] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11};
+    return id<13 ? ranks[id] : -1;
+}
+
+// Section headers up to the first framing or order problem, which the
+// decoder will find again: where each section is, for allocation.
+static void skim(Decode *d)
+{
+    u8 *p    = d->ld.base + 8;
+    u8 *end  = inputend(d);
+    i32 last = 0;
+    while (p < end) {
+        u32 id = *p;
+        if (id > 12) {
+            return;
+        }
+        i32 rank = sectionrank(id);
+        if (id && rank<=last) {
+            return;
+        }
+        Err    e    = {};
+        Reader r    = {p+1, end, d->ld.base, &e};
+        u32    size = readu32(&r);
+        if (e.status || size>(uz)(end - r.beg)) {
+            return;
+        }
+        if (id) {
+            last = rank;
+            d->secs[id].beg  = r.beg;
+            d->secs[id].len  = size;
+            d->secs[id].seen = 1;
+        } else {
+            d->capcustoms++;
+        }
+        p = r.beg + size;
+    }
+}
+
+// How many elements of at least minsize bytes a skimmed section's
+// vector may hold.
+static i32 veccap(Decode *d, i32 id, i32 minsize)
+{
+    Sec *s = d->secs + id;
+    if (!s->seen) {
+        return 0;
+    }
+    Err    e = {};
+    Reader r = {s->beg, inputend(d), d->ld.base, &e};
+    u32    n = readu32(&r);
+    iz     end  = (s->beg - d->ld.base) + s->len;
+    iz     left = (end<d->ld.len ? end : d->ld.len) - (r.beg - d->ld.base);
+    if (e.status || left<=0) {
+        return 0;
+    }
+    left /= minsize;
+    return (i32)(n<(uz)left ? (iz)n : left);    // left > 0
+}
+
+// The arrays indexed by function, table, memory and global index,
+// imports first, once the imports are counted: before the first section
+// past the import section.
+static void allockinds(Decode *d)
+{
+    if (d->kinds) {
+        return;
+    }
+    d->kinds = 1;
+    swashm_Module *m = d->ld.m;
+    d->cap[SWASHM_EXTERN_FUNC]   = veccap(d, 3, 1);
+    d->cap[SWASHM_EXTERN_TABLE]  = veccap(d, 4, 3);
+    d->cap[SWASHM_EXTERN_MEMORY] = veccap(d, 5, 2);
+    d->cap[SWASHM_EXTERN_GLOBAL] = veccap(d, 6, 3);
+
+    i32 nf = d->nimp[SWASHM_EXTERN_FUNC];
+    i32 nt = d->nimp[SWASHM_EXTERN_TABLE];
+    i32 nm = d->nimp[SWASHM_EXTERN_MEMORY];
+    i32 ng = d->nimp[SWASHM_EXTERN_GLOBAL];
+    m->nfuncs   = m->nfuncimports   = nf;
+    m->ntables  = m->ntableimports  = nt;
+    m->nmems    = m->nmemimports    = nm;
+    m->nglobals = m->nglobalimports = ng;
+    m->functypes = alloc<u32>(d, nf + d->cap[SWASHM_EXTERN_FUNC]);
+    m->tables    = alloc<TableDef>(d, nt + d->cap[SWASHM_EXTERN_TABLE]);
+    m->mems      = alloc<Limits>(d, nm + d->cap[SWASHM_EXTERN_MEMORY]);
+    m->globals   = alloc<GlobalDef>(d, ng + d->cap[SWASHM_EXTERN_GLOBAL]);
+    d->nrefs     = nf + d->cap[SWASHM_EXTERN_FUNC];
+    d->ld.refs   = alloc<u8>(d, (d->nrefs + 7)/8);
+}
+
+
+// Sections (BV §1.7)
+
+// The import section, twice: pass 0 decodes, validates and counts each
+// kind; pass 1, after allockinds, stores. Imports are validated right
+// to left, so the last bad one's error is the one pending.
+static void importsection(Decode *d, Reader *r, i32 pass)
+{
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
+    VecCount       vc  = veccount(d, r, 4);
+    u32            n   = vc.n;
+    i32            cap = vc.cap;
+    if (r->err->status) {
+        return;
+    }
+    if (!pass) {
+        if (overlimit(r, at, n, cap, SWASHM_MAXIMPORTS, "too many imports")) {
+            return;
+        }
+        m->nimports = (i32)n;
+    } else {
+        m->imports = alloc<Import>(d, cap);
+    }
+
+    i32 next[5] = {};               // pass 1: the next entry of each kind
+    for (u32 i = 0; i < n; i++) {
+        u8        *iat  = r->beg;
+        swashm_Str mod  = readname(r);
+        swashm_Str name = readname(r);
+        u8        *kat  = r->beg;
+        u32        kind = readbyte(r);
+        if (r->err->status) {
+            return;
+        }
+
+        Import    imp = {};
+        TableDef  tab = {};
+        Limits    mem = {};
+        GlobalDef glo = {};
+        Pend      p   = {};
+        switch (kind) {
+        case 0: {
+            u8 *xat = r->beg;
+            imp.index = readu32(r);
+            if (imp.index >= (u32)m->ntypes) {
+                note(&p, inputoff(d, xat), unknownmsg(MK_TYPE, imp.index));
+            }
+        } break;
+        case 1:
+            tab.type = reftype(d, r);
+            tab.lim  = limits(r);
+            note(&p, inputoff(d, iat), checktable(tab.lim));
+            break;
+        case 2:
+            mem = limits(r);
+            note(&p, inputoff(d, iat), checkmemory(mem));
+            break;
+        case 3:
+            glo.type = valtype(d, r);
+            glo.mut  = mutability(r);
+            if (glo.mut && !(d->ld.features & SWASHM_F_POSTMVP)) {
+                note(&p, inputoff(d, iat),
+                     "mutable globals cannot be imported");
+            }
+            break;
+        default:
+            failat(r, kat, SWASHM_MALFORMED, "malformed import kind");
+            return;
+        }
+        if (r->err->status) {
+            return;
+        }
+        imp.kind = (u8)(kind + 1);
+
+        if (!pass) {
+            d->nimp[imp.kind]++;
+            if (p.msg) {
+                d->pend[P_IMPORT] = p;      // the last bad import's
+                d->typeerror |= !kind;
+            }
+            if (!charge(d, r, iat, 1)) {
+                return;
+            }
+            continue;
+        }
+
+        if ((i32)i >= cap) {
+            continue;
+        }
+        i32 entry = next[imp.kind]++;
+        switch (imp.kind) {
+        case SWASHM_EXTERN_FUNC:   m->functypes[entry] = imp.index;  break;
+        case SWASHM_EXTERN_TABLE:  m->tables[entry]    = tab;        break;
+        case SWASHM_EXTERN_MEMORY: m->mems[entry]      = mem;        break;
+        case SWASHM_EXTERN_GLOBAL: m->globals[entry]   = glo;        break;
+        }
+        if (imp.kind != SWASHM_EXTERN_FUNC) {
+            imp.index = (u32)entry;
+        }
+        imp.module = keep(d, mod.data, mod.len);
+        imp.name   = keep(d, name.data, name.len);
+        m->imports[i] = imp;
+    }
+
+    if (!pass && d->nimp[SWASHM_EXTERN_TABLE]>SWASHM_MAXTABLES) {
+        failat(r, at, SWASHM_LIMIT, "too many tables");
+    }
+}
+
+static void functionsection(Decode *d, Reader *r)
+{
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
+    u32            n  = veccount(d, r, 1).n;
+    i32 cap = d->cap[SWASHM_EXTERN_FUNC];
+    if (r->err->status || overlimit(r, at, n, n<=(u32)cap ? (i32)n : -1,
+                                    SWASHM_MAXFUNCS - m->nfuncimports,
+                                    "too many functions")) {
+        return;
+    }
+    m->nfuncs   = m->nfuncimports + (i32)(n<=(u32)cap ? n : (u32)cap);
+    d->ndefined = (i32)n;
+    for (u32 i = 0; i < n; i++) {
+        u8 *xat = r->beg;
+        u32 x   = readu32(r);
+        if (r->err->status || !charge(d, r, xat, 1)) {
+            return;
+        }
+        if (x >= (u32)m->ntypes) {
+            note(&d->pend[P_FUNC], inputoff(d, xat), unknownmsg(MK_TYPE, x));
+            d->typeerror = 1;
+        }
+        if (i < (u32)cap) {
+            m->functypes[m->nfuncimports+i] = x;
+        }
+    }
+}
+
+static void tablesection(Decode *d, Reader *r)
+{
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
+    u32            n  = veccount(d, r, 3).n;
+    i32 cap = d->cap[SWASHM_EXTERN_TABLE];
+    if (r->err->status || overlimit(r, at, n, n<=(u32)cap ? (i32)n : -1,
+                                    SWASHM_MAXTABLES - m->ntableimports,
+                                    "too many tables")) {
+        return;
+    }
+    m->ntables = m->ntableimports + (i32)(n<=(u32)cap ? n : (u32)cap);
+    for (u32 i = 0; i < n; i++) {
+        u8      *tat = r->beg;
+        TableDef t   = {};
+        t.type = reftype(d, r);
+        t.lim  = limits(r);
+        if (r->err->status || !charge(d, r, tat, 1)) {
+            return;
+        }
+        char const *msg = checktable(t.lim);
+        if (msg) {
+            note(&d->pend[P_TABLE], inputoff(d, tat), msg);
+        }
+        if (i < (u32)cap) {
+            m->tables[m->ntableimports+i] = t;
+        }
+    }
+}
+
+static void memorysection(Decode *d, Reader *r)
+{
+    swashm_Module *m = d->ld.m;
+    u32            n  = veccount(d, r, 2).n;
+    i32 cap = d->cap[SWASHM_EXTERN_MEMORY];
+    if (r->err->status) {
+        return;
+    }
+    m->nmems = m->nmemimports + (i32)(n<=(u32)cap ? n : (u32)cap);
+    for (u32 i = 0; i < n; i++) {
+        u8    *mat = r->beg;
+        Limits lim = limits(r);
+        if (r->err->status || !charge(d, r, mat, 1)) {
+            return;
+        }
+        char const *msg = checkmemory(lim);
+        if (msg) {
+            note(&d->pend[P_MEMORY], inputoff(d, mat), msg);
+        }
+        if (i < (u32)cap) {
+            m->mems[m->nmemimports+i] = lim;
+        }
+    }
+}
+
+static void globalsection(Decode *d, Reader *r)
+{
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
+    u32            n  = veccount(d, r, 3).n;
+    i32 cap = d->cap[SWASHM_EXTERN_GLOBAL];
+    if (r->err->status || overlimit(r, at, n, n<=(u32)cap ? (i32)n : -1,
+                                    SWASHM_MAXGLOBALS - m->nglobalimports,
+                                    "too many globals")) {
+        return;
+    }
+    m->nglobals = m->nglobalimports + (i32)(n<=(u32)cap ? n : (u32)cap);
+    for (u32 i = 0; i < n; i++) {
+        u8       *gat = r->beg;
+        GlobalDef g   = {};
+        g.type = valtype(d, r);
+        g.mut  = mutability(r);
+        if (r->err->status) {
+            return;
+        }
+        Const c = constant(d, r, g.type);
+        if (r->err->status || !charge(d, r, gat, 1)) {
+            return;
+        }
+        g.init = c.expr;
+        if (c.err.msg) {
+            note(&d->pend[P_GLOBAL], c.err.offset, c.err.msg);
+        }
+        if (i < (u32)cap) {
+            m->globals[m->nglobalimports+i] = g;
+        }
+    }
+}
+
+struct ExportKey {              // export sorting, transient
+    swashm_Str name;
+    i32        index;
+};
+
+static b32 exportbefore(ExportKey *a, ExportKey *b)
+{
+    return strorder(a->name, b->name) < 0;
+}
+
+// Exports: each index must exist, then each name must be new, in module
+// order, as the reference folds over them. byname sorts by name.
+static void exportsection(Decode *d, Reader *r)
+{
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
+    VecCount       vc  = veccount(d, r, 3);
+    u32            n   = vc.n;
+    i32            cap = vc.cap;
+    if (r->err->status ||
+        overlimit(r, at, n, cap, SWASHM_MAXEXPORTS, "too many exports")) {
+        return;
+    }
+    m->exports  = alloc<Export>(d, cap);
+    m->byname   = alloc<i32>(d, cap);
+    m->nexports = (i32)n;
+    if (d->ld.err.status) {
+        return;
+    }
+
+    i32 unknown = -1;               // the first export with a bad index
+    iz  unknownat = 0;
+    char const *badmsg = 0;
+    for (u32 i = 0; i < n; i++) {
+        u8        *eat  = r->beg;
+        swashm_Str name = readname(r);
+        u8        *kat  = r->beg;
+        u32        kind = readbyte(r);
+        u32        x    = 0;
+        if (!r->err->status) {
+            if (kind > 3) {
+                failat(r, kat, SWASHM_MALFORMED, "malformed export kind");
+            }
+            x = readu32(r);
+        }
+        if (r->err->status || !charge(d, r, eat, 1)) {
+            return;
+        }
+
+        char const *msg = 0;
+        switch (kind) {
+        case 0:
+            if (x >= (u32)m->nfuncs) {
+                msg = unknownmsg(MK_FUNC, x);
+            } else {
+                setref(d, x);
+            }
+            break;
+        case 1:
+            msg = x>=(u32)m->ntables ? unknownmsg(MK_TABLE, x) : 0;
+            break;
+        case 2:
+            msg = x>=(u32)m->nmems ? unknownmsg(MK_MEMORY, x) : 0;
+            break;
+        case 3:
+            if (x >= (u32)m->nglobals) {
+                msg = unknownmsg(MK_GLOBAL, x);
+            } else if (m->globals[x].mut &&
+                       !(d->ld.features & SWASHM_F_POSTMVP)) {
+                msg = "mutable globals cannot be exported";
+            }
+            break;
+        }
+        if (msg && unknown<0) {
+            unknown    = (i32)i;
+            unknownat  = inputoff(d, eat);
+            badmsg     = msg;
+        }
+        if (i < (u32)cap) {
+            Export *e = m->exports + i;
+            e->name  = keep(d, name.data, name.len);
+            e->kind  = (u8)(kind + 1);
+            e->index = x;
+        }
+    }
+    if (d->ld.err.status || (u32)cap!=n || !n) {
+        return;                     // more than fit: a size mismatch
+    }
+
+    // Sort the names, briefly at perm's front
+    byte      *mark = d->ld.perm->beg;
+    ExportKey *keys = make<ExportKey>(d->ld.perm, 2*(iz)n);
+    if (!keys) {
+        fail(&d->ld.err, SWASHM_OOM, "out of memory");
+        return;
+    }
+    for (u32 i = 0; i < n; i++) {
+        keys[i].name  = m->exports[i].name;
+        keys[i].index = (i32)i;
+    }
+    if (!charge(d, r, at, msort(keys, keys+n, (iz)n, exportbefore))) {
+        d->ld.perm->beg = mark;
+        return;
+    }
+    i32 dup = -1;                   // the first export with an old name
+    for (u32 i = 0; i < n; i++) {
+        m->byname[i] = keys[i].index;
+        if (i && streq(keys[i-1].name, keys[i].name) &&
+            (dup<0 || keys[i].index<dup)) {
+            dup = keys[i].index;
+        }
+    }
+#ifdef SWASHM_TEST
+    affirm(d->ld.perm->beg - (byte *)m <= (iz)SWASHM_LOAD_PERM_PER_BYTE*d->ld.len + SWASHM_LOAD_PERM_FIXED);
+#endif
+    d->ld.perm->beg = mark;
+
+    if (unknown>=0 && (dup<0 || unknown<=dup)) {
+        note(&d->pend[P_EXPORT], unknownat, badmsg);
+    } else if (dup >= 0) {
+        // The export's own offset isn't kept: the section's will do
+        note(&d->pend[P_EXPORT], inputoff(d, at), "duplicate export name");
+    }
+}
+
+static void startsection(Decode *d, Reader *r)
+{
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
+    u32            x  = readu32(r);
+    if (r->err->status) {
+        return;
+    }
+    if (x >= (u32)m->nfuncs) {
+        note(&d->pend[P_START], inputoff(d, at), unknownmsg(MK_FUNC, x));
+        return;
+    }
+    m->start = (i32)x;
+    if (!d->typeerror) {
+        DefType *t = m->types + m->functypes[x];
+        if (t->nparams || t->nresults) {
+            note(&d->pend[P_START], inputoff(d, at),
+                 "start function must not have parameters or results");
+        }
+    }
+}
+
+// One element segment (BV §1.8): items are checked first, then the
+// table, its type and the offset, as the reference's check_elem.
+static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
+{
+    swashm_Module *m   = d->ld.m;
+    u8            *sat = r->beg;
+    u32            flag = readu32(r);
+    if (r->err->status) {
+        return;
+    } else if (flag>7 || (flag && !(d->ld.features & SWASHM_F_POSTMVP))) {
+        failat(r, sat, SWASHM_MALFORMED, "malformed elements segment kind");
+        return;
+    }
+    b32 exprs = flag & 4;
+    s->mode = !(flag & 1) ? SEG_ACTIVE
+            : (flag & 2)  ? SEG_DECLARATIVE
+            :               SEG_PASSIVE;
+    s->type = VT_FUNCREF;
+
+    Pend tableerr = {};
+    Pend offseterr = {};
+    if (s->mode == SEG_ACTIVE) {
+        u8 *tat = r->beg;
+        if (flag & 2) {
+            s->table = readu32(r);
+        }
+        Const c = constant(d, r, VT_I32);
+        s->offset = c.expr;
+        offseterr = c.err;
+        if (s->table >= (u32)m->ntables) {
+            note(&tableerr, inputoff(d, tat),
+                 unknownmsg(MK_TABLE, s->table));
+        }
+    }
+    if (flag & 3) {
+        if (exprs) {
+            s->type = reftype(d, r);
+        } else {
+            u8 *kat = r->beg;
+            u32 k   = readbyte(r);
+            if (!r->err->status && k) {
+                failat(r, kat, SWASHM_MALFORMED, "malformed element kind");
+            }
+        }
+    }
+    if (r->err->status) {
+        return;
+    }
+    if (s->mode==SEG_ACTIVE && !tableerr.msg &&
+        !vtsub(m, s->type, m->tables[s->table].type)) {
+        note(&tableerr, inputoff(d, sat), "type mismatch");
+    }
+
+    u8 *nat = r->beg;
+    VecCount vc  = veccount(d, r, 1);
+    u32 n   = vc.n;
+    i32 cap = vc.cap;
+    if (!kept) {
+        cap = 0;
+    }
+    if (r->err->status || overlimit(r, nat, n, n<=(u32)cap ? (i32)n : -1,
+                                    SWASHM_MAXSEGITEMS,
+                                    "too many element segment items")) {
+        return;
+    }
+    s->items = alloc<ElemItem>(d, cap);
+    s->count = (i32)n;
+    Pend     itemerr = {};
+    ElemItem spare   = {};
+    for (u32 i = 0; i<n && !r->err->status; i++) {
+        u8       *iat = r->beg;
+        ElemItem *it  = i<(u32)cap ? s->items+i : &spare;
+        if (exprs) {
+            Const c = constant(d, r, s->type);
+            if (c.err.msg) {
+                note(&itemerr, c.err.offset, c.err.msg);
+            }
+            *it = c.item;
+        } else {
+            it->op    = ITEM_FUNC;
+            it->index = readu32(r);
+            if (r->err->status) {
+                return;
+            } else if (it->index >= (u32)m->nfuncs) {
+                note(&itemerr, inputoff(d, iat),
+                     unknownmsg(MK_FUNC, it->index));
+            } else {
+                setref(d, it->index);
+            }
+        }
+        charge(d, r, iat, 1);
+    }
+    if (r->err->status) {
+        return;
+    }
+
+    Pend *p = itemerr.msg ? &itemerr : tableerr.msg ? &tableerr : &offseterr;
+    if (p->msg) {
+        note(&d->pend[P_ELEM], p->offset, p->msg);
+    }
+}
+
+static void elemsection(Decode *d, Reader *r)
+{
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
+    VecCount       vc  = veccount(d, r, 3);
+    u32            n   = vc.n;
+    i32            cap = vc.cap;
+    if (r->err->status || overlimit(r, at, n, cap, SWASHM_MAXELEMS,
+                                    "too many element segments")) {
+        return;
+    }
+    m->elems  = alloc<ElemSeg>(d, cap);
+    m->nelems = (i32)n;
+    ElemSeg spare;
+    for (u32 i = 0; i<n && !r->err->status; i++) {
+        u8      *sat = r->beg;
+        b32      kept = i < (u32)cap;
+        ElemSeg *s   = kept ? m->elems+i : &spare;
+        *s = {};
+        elemsegment(d, r, s, kept);
+        charge(d, r, sat, 1);
+    }
+}
+
+// The data count. No limit here: the data section's own count must
+// match it, and that is held to SWASHM_MAXDATAS when the section could
+// hold so many, else the module is malformed, which the reference
+// reports. Until then a larger count is clamped, so the module is
+// rejected whatever the bodies make of it.
+static void datacountsection(Decode *d, Reader *r)
+{
+    u32 n = readu32(r);
+    if (r->err->status) {
+        return;
+    }
+    i32 clamped = n<SWASHM_MAXDATAS ? (i32)n : SWASHM_MAXDATAS;
+    d->hasdatacount = 1;
+    d->datacount    = n;
+    d->ld.datacount = clamped;
+    d->ld.m->ndatas = clamped;
+}
+
+// The code section: each entry is framed, then its body validated and
+// translated in place, while the module is being decoded (§5.1). Once
+// the module can't be valid whatever the bodies hold, they are only
+// decoded, as the reference decodes them all first: after an unknown
+// function type, past what the section holds (so past the bodies the
+// function section declares, or after an entry too short to be a body),
+// and from the first body that runs past the section's end. Such a body
+// can't count toward the scratch bound, which is by bodies cut at the
+// section's end.
+static void codesection(Decode *d, Reader *r)
+{
+    Loader        *ld   = &d->ld;
+    swashm_Module *m    = ld->m;
+    u8            *end  = inputend(d);
+    u8            *send = ld->base + d->secend;
+    send = send<end ? send : end;
+    VecCount       vc   = veccount(d, r, 3);
+    u32            n    = vc.n;
+    i32            cap  = vc.cap;
+    if (r->err->status) {
+        return;
+    }
+    cap = cap<d->ndefined ? cap : d->ndefined;
+    m->codes  = alloc<Code>(d, cap);
+    d->ncodes = (i32)n;
+    if (ld->err.status) {
+        return;
+    }
+
+    b32 skimonly = d->typeerror;
+    for (u32 i = 0; i < n; i++) {
+        u8 *sat  = r->beg;
+        u32 size = readu32(r);
+        if (r->err->status || !charge(d, r, sat, 1)) {
+            return;
+        } else if (size > (uz)(end - sat)) {
+            failat(r, sat, SWASHM_MALFORMED, "length out of bounds");
+            return;
+        }
+
+        // The body as the reference reads it, up to the module's end
+        u8    *b    = r->beg;
+        iz     blen = (iz)size<end-b ? (iz)size : end-b;
+        i32    func = m->nfuncimports + (i32)i;
+        Reader body = {b, b+blen, ld->base, &ld->err};
+        skimonly |= (iz)size > send-b;
+        if (skimonly || (iz)i>=cap) {
+            ld->err.func = (iz)i<d->ndefined ? func : -1;
+            skimbody(d, &body);
+            if (ld->err.status) {
+                return;
+            }
+            ld->err.func = -1;
+            if (blen < (iz)size) {
+                failat(r, b, SWASHM_MALFORMED, "section size mismatch");
+                return;
+            }
+            r->beg = b + blen;
+            continue;
+        } else if (size > SWASHM_MAXBODY) {
+            failat(r, sat, SWASHM_LIMIT, "function body too large");
+            return;
+        }
+
+        byte *pmark = ld->perm->beg;
+        byte *smark = ld->scratch->end;
+        ld->err.func = func;
+        validfunc(ld, func, &body, m->codes+i);
+        ld->scratch->end = smark;
+        if (ld->err.status == SWASHM_INVALID) {
+            // Malformed bytes after the INVALID one still come first
+            Err    e     = ld->err;
+            Reader again = {b, b+blen, ld->base, &ld->err};
+            ld->err = {};
+            ld->perm->beg = pmark;
+            m->codes[i]   = {};
+            ld->err.func  = func;
+            skimbody(d, &again);
+            if (ld->err.status) {
+                return;
+            }
+            if (!d->bodyerr.status) {
+                d->bodyerr = e;
+            }
+        } else if (ld->err.status) {
+            return;
+        }
+        ld->err.func = -1;
+        r->beg = b + blen;
+    }
+}
+
+static void datasection(Decode *d, Reader *r)
+{
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
+    VecCount       vc  = veccount(d, r, 2);
+    u32            n   = vc.n;
+    i32            cap = vc.cap;
+    if (r->err->status || overlimit(r, at, n, cap, SWASHM_MAXDATAS,
+                                    "too many data segments")) {
+        return;
+    }
+    m->datas    = alloc<DataSeg>(d, cap);
+    d->ndatasec = (i32)n;
+    DataSeg spare;
+    for (u32 i = 0; i<n && !d->ld.err.status; i++) {
+        u8      *sat  = r->beg;
+        DataSeg *s    = i<(u32)cap ? m->datas+i : &spare;
+        u32      flag = readu32(r);
+        *s = {};
+        if (r->err->status) {
+            return;
+        } else if (flag>2 || (flag && !(d->ld.features & SWASHM_F_POSTMVP))) {
+            failat(r, sat, SWASHM_MALFORMED, "malformed data segment kind");
+            return;
+        }
+
+        Pend err = {};
+        s->mode = flag==1 ? SEG_PASSIVE : SEG_ACTIVE;
+        if (s->mode == SEG_ACTIVE) {
+            u8 *mat = r->beg;
+            if (flag == 2) {
+                s->memory = readu32(r);
+            }
+            if (!r->err->status && s->memory>=(u32)m->nmems) {
+                note(&err, inputoff(d, mat),
+                     unknownmsg(MK_MEMORY, s->memory));
+            }
+            Const c = constant(d, r, VT_I32);
+            s->offset = c.expr;
+            if (c.err.msg) {
+                note(&err, c.err.offset, c.err.msg);
+            }
+        }
+
+        u8 *lat = r->beg;
+        u32 len = readu32(r);
+        if (r->err->status) {
+            return;
+        } else if (len > (uz)(r->end - lat)) {
+            failat(r, lat, SWASHM_MALFORMED, "length out of bounds");
+            return;
+        }
+        u8 *bytes = readbytes(r, (i32)len);
+        if (!bytes || !charge(d, r, sat, 1)) {
+            return;
+        }
+        if (s != &spare) {
+            s->bytes = keep(d, bytes, len);
+        }
+        if (err.msg) {
+            note(&d->pend[P_DATA], err.offset, err.msg);
+        }
+    }
+}
+
+// A custom section: a name that must fit, then bytes the module keeps
+// with SWASHM_LOAD_CUSTOM. The first "name" section is remembered.
+static void customsection(Decode *d, Reader *r, u8 *beg, u32 size)
+{
+    swashm_Module *m    = d->ld.m;
+    swashm_Str     name = readname(r);
+    if (r->err->status) {
+        return;
+    }
+    iz used = r->beg - beg;
+    if (used>(iz)size || (iz)size>inputend(d)-beg) {
+        failat(r, inputend(d), SWASHM_MALFORMED,
+               "unexpected end of section or function");
+        return;
+    }
+    swashm_Str data = {r->beg, (iz)size - used};
+    r->beg = beg + size;
+
+    if (!d->namesec.data && streq(name, cstr("name"))) {
+        d->namesec = data;              // data is never null: found
+    }
+    if ((d->ld.flags & SWASHM_LOAD_CUSTOM) && m->ncustoms<d->capcustoms) {
+        swashm_Custom *c = m->customs + m->ncustoms++;
+        c->name = keep(d, name.data, name.len);
+        c->data = keep(d, data.data, data.len);
+    }
+}
+
+// Every section in order, each decoded with a reader running to the
+// module's end, then checked against its size.
+static void sections(Decode *d)
+{
+    Loader *ld   = &d->ld;
+    u8     *p    = ld->base + 8;
+    u8     *end  = inputend(d);
+    i32     last = 0;
+    while (p<end && !ld->err.status) {
+        u32 id = *p;
+        if (id > 12) {
+            failat(&ld->err, p - ld->base, SWASHM_MALFORMED,
+                   "malformed section id");
+            return;
+        }
+        i32 rank = sectionrank(id);
+        if (id && rank<=last) {
+            failat(&ld->err, p - ld->base, SWASHM_MALFORMED,
+                   "unexpected content after last section");
+            return;
+        }
+        if (id) {
+            last = rank;
+        }
+        if (rank > sectionrank(2)) {
+            allockinds(d);
+        }
+
+        Reader r    = {p+1, end, ld->base, &ld->err};
+        u8    *sat  = r.beg;
+        u32    size = readu32(&r);
+        if (r.err->status || !charge(d, &r, p, 1)) {
+            return;
+        } else if (size > (uz)(end - sat)) {
+            failat(&r, sat, SWASHM_MALFORMED, "length out of bounds");
+            return;
+        }
+        u8 *beg = r.beg;
+        d->secend = (beg - ld->base) + size;
+
+        switch (id) {
+        case 0:  customsection(d, &r, beg, size);  break;
+        case 1:  typegroups(ld, &r);               break;
+        case 2:  importsection(d, &r, 0);          break;
+        case 3:  functionsection(d, &r);           break;
+        case 4:  tablesection(d, &r);              break;
+        case 5:  memorysection(d, &r);             break;
+        case 6:  globalsection(d, &r);             break;
+        case 7:  exportsection(d, &r);             break;
+        case 8:  startsection(d, &r);              break;
+        case 9:  elemsection(d, &r);               break;
+        case 10: codesection(d, &r);               break;
+        case 11: datasection(d, &r);               break;
+        case 12: datacountsection(d, &r);          break;
+        }
+        if (ld->err.status) {
+            return;
+        }
+        if (r.beg-beg != (iz)size) {
+            failat(&r, beg, SWASHM_MALFORMED, "section size mismatch");
+            return;
+        }
+        if (id == 1) {
+            swashm_Module *m = ld->m;
+            for (i32 i = 0; i < m->ntypes; i++) {
+                if (m->types[i].nresults>1 &&
+                    !(ld->features & SWASHM_F_POSTMVP)) {
+                    note(&d->pend[P_TYPE], inputoff(d, beg),
+                         "invalid result arity");
+                }
+            }
+        } else if (id == 2) {
+            Reader again = {beg, end, ld->base, &ld->err};
+            allockinds(d);
+            importsection(d, &again, 1);
+        }
+        p = beg + size;
+    }
+}
+
+// The function names of the first name section, for backtraces. Its
+// contents never fail a load (custom.wast): parsing just stops.
+static void names(Decode *d)
+{
+    swashm_Module *m = d->ld.m;
+    Err            e = {};
+    Reader         r = {d->namesec.data, d->namesec.data + d->namesec.len,
+                        d->ld.base, &e};
+    while (r.beg<r.end && !e.status) {
+        u32    id   = readbyte(&r);
+        u32    size = readu32(&r);
+        Reader sub  = readsub(&r, size);
+        if (e.status) {
+            return;
+        } else if (id != 1) {
+            continue;
+        }
+        u8 *at = sub.beg;
+        u32 n  = readu32(&sub);
+        if (e.status || n>(uz)(sub.end - at) || !m->nfuncs) {
+            return;
+        }
+        m->funcnames = alloc<swashm_Str>(d, m->nfuncs);
+        for (u32 i = 0; i<n && m->funcnames; i++) {
+            u32        x    = readu32(&sub);
+            swashm_Str name = readname(&sub);
+            if (e.status || d->ld.err.status) {
+                return;
+            } else if (x < (u32)m->nfuncs) {
+                m->funcnames[x] = keep(d, name.data, name.len);
+            }
+        }
+        return;
+    }
+}
+
+// The magic and version, raw bytes (BV §1.6).
+static void header(Decode *d)
+{
+    static u8 const magic[4]   = {0x00, 0x61, 0x73, 0x6d};
+    static u8 const version[4] = {0x01, 0x00, 0x00, 0x00};
+    Reader r = {d->ld.base, inputend(d), d->ld.base, &d->ld.err};
+    u8    *p = readbytes(&r, 4);
+    if (p && !streq(swashm_Str{p, 4}, swashm_Str{(u8 *)magic, 4})) {
+        failat(&r, p, SWASHM_MALFORMED, "magic header not detected");
+    }
+    p = readbytes(&r, 4);
+    if (p && !streq(swashm_Str{p, 4}, swashm_Str{(u8 *)version, 4})) {
+        failat(&r, p, SWASHM_MALFORMED, "unknown binary version");
+    }
+}
+
+// The reference's checks after the last section (BV §1.8, §1.9).
+static void endchecks(Decode *d)
+{
+    Err *err = &d->ld.err;
+    if (d->ndefined != d->ncodes) {
+        failat(err, d->ld.len, SWASHM_MALFORMED,
+               "function and code section have inconsistent lengths");
+    } else if (d->hasdatacount && d->datacount!=(u32)d->ndatasec) {
+        failat(err, d->ld.len, SWASHM_MALFORMED,
+               "data count and data section have inconsistent lengths");
+    }
+    swashm_Module *m = d->ld.m;
+    if (!d->hasdatacount) {
+        m->ndatas = d->ndatasec;
+    }
+    if (m->ntables>1 && !(d->ld.features & SWASHM_F_POSTMVP)) {
+        note(&d->pend[P_TABCOUNT], 0, "multiple tables are not allowed (yet)");
+    }
+    if (m->nmems > 1) {
+        note(&d->pend[P_MEMCOUNT], 0,
+             "multiple memories are not allowed (yet)");
+    }
+}
+
+// The first error by the reference's order (see the top).
+static Err verdict(Decode *d)
+{
+    if (d->ld.err.status) {
+        return d->ld.err;
+    }
+    Err e = {};
+    e.status = SWASHM_INVALID;
+    e.func   = -1;
+    for (i32 k = 0; k < P_COUNT; k++) {
+        if (k==P_EARLY && d->bodyerr.status) {
+            return d->bodyerr;
+        }
+        if (d->pend[k].msg) {
+            e.offset  = d->pend[k].offset;
+            e.message = msgstr(d->pend[k].msg);
+            return e;
+        }
+    }
+    return Err{};
+}
+
+// Feature dependencies (§5.6), within what is implemented: 2.0.
+static u32 features(u32 f)
+{
+    if (!f) {
+        return SWASHM_F_V2;
+    }
+    f |= SWASHM_F_MVP;
+    if (f & SWASHM_F_RELAXEDSIMD) {
+        f |= SWASHM_F_SIMD;
+    }
+    if (f & (SWASHM_F_FUNCREFS | SWASHM_F_EXCEPTIONS)) {
+        f |= SWASHM_F_POSTMVP;
+    }
+    return f & SWASHM_F_V2;
+}
+
+static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
+                              swashm_LoadConfig conf)
+{
+    Arena   saved = *perm;
+    Decode  d     = {};
+    Loader *ld    = &d.ld;
+    ld->perm      = perm;
+    ld->scratch   = scratch.beg<scratch.end ? &scratch : perm;
+    ld->err.func  = -1;
+    ld->base      = wasm.data;
+    ld->len       = wasm.len;
+    ld->work      = 16*(i64)wasm.len + (1<<20);
+    ld->features  = features(conf.features);
+    ld->flags     = conf.flags;
+    ld->datacount = -1;
+    #ifdef SWASHM_TEST
+    ld->plain     = testhooks.plain;
+    #endif
+    i64          budget = ld->work;
+    void *const *labels = 0;
+    run(0, &labels);
+    ld->labels = labels;
+
+    if (wasm.len > SWASHM_MAXMODULE) {
+        fail(&ld->err, SWASHM_LIMIT, "module too large");
+    } else {
+        header(&d);
+    }
+    swashm_Module *m = 0;
+    if (!ld->err.status) {
+        m = make<swashm_Module>(perm);
+        if (!m) {
+            fail(&ld->err, SWASHM_OOM, "out of memory");
+        }
+    }
+    if (!ld->err.status) {
+        ld->m       = m;
+        m->features = ld->features;
+        m->flags    = ld->flags;
+        m->start    = -1;
+        skim(&d);
+        if (ld->flags & SWASHM_LOAD_CUSTOM) {
+            m->customs = alloc<swashm_Custom>(&d, d.capcustoms);
+        }
+        sections(&d);
+    }
+    if (!ld->err.status) {
+        allockinds(&d);
+        endchecks(&d);
+    }
+
+    Err e = verdict(&d);
+    if (!e.status && (ld->flags & SWASHM_LOAD_NAMES) && d.namesec.data) {
+        names(&d);
+        e = ld->err;
+    }
+    if (!e.status && fpcontracts()) {
+        fail(&e, SWASHM_LIMIT,
+             "floating-point contraction is enabled: "
+             "build with -ffp-contract=off");
+    }
+    if (!e.status) {
+        for (i32 i = 0; i < d.ndefined; i++) {
+            linkcode(m, m->codes+i, ld->labels);
+        }
+        #ifdef SWASHM_TEST
+        affirm(perm->beg - (byte *)m <= (iz)SWASHM_LOAD_PERM_PER_BYTE*wasm.len + SWASHM_LOAD_PERM_FIXED);
+        #endif
+    }
+
+    #ifdef SWASHM_TEST
+    testwork.used   = budget - ld->work;
+    testwork.budget = budget;
+    #endif
+    (void)budget;
+
     swashm_Load r = {};
-    r.status  = SWASHM_LIMIT;
-    r.func    = -1;
-    r.message = cstr("not implemented");
+    r.func = -1;
+    if (e.status) {
+        *perm     = saved;
+        r.status  = e.status;
+        r.func    = e.func;
+        r.offset  = e.offset;
+        r.message = e.message;
+    } else {
+        perm->end = saved.end;
+        m->magic  = M_MODULE;
+        r.module  = m;
+    }
     return r;
 }

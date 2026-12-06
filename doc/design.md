@@ -714,7 +714,7 @@ scratch (its back, or the back of *perm when the scratch arena is empty):
 - **Failure restores `*perm`** (and the shared scratch end) exactly. Only
   the failed load's own allocations are discarded, and nothing outside
   them points into them.
-- **Bounds**: perm takes at most 48 bytes per input byte plus 64 KiB,
+- **Bounds**: perm takes at most 64 bytes per input byte plus 64 KiB,
   and scratch at most 96 bytes per byte of the largest function body
   plus 4 MiB (§5.5). Hosts loading untrusted modules size their
   arenas from that.
@@ -1447,9 +1447,9 @@ locals, memory, references and prefixes have code of their own.
 | locals | ≤ 50,000 with params (LIMIT) | JS API limit |
 | IR per function | ≤ 32 B per body byte + 64 | §6.12; asserted after each function in test builds |
 | validation work | ≤ 16 × module bytes + 2^20 units | the work budget |
-| perm | ≤ 48 B per module byte + 64 KiB | the module's structures, the IR, the offset maps |
+| perm | ≤ 64 B per module byte + 64 KiB | the module's structures, the IR, the offset maps |
 | scratch | ≤ 96 B per byte of the largest body + 4 MiB | reset per function: the stacks and the translator's working state |
-| perm + scratch | ≤ 144 B per module byte + 4 MiB + 64 KiB | one shared arena (an empty scratch) |
+| perm + scratch | ≤ 160 B per module byte + 4 MiB + 64 KiB | one shared arena (an empty scratch) |
 
 **The memory bound** was restated at M0 (§17): the draft's 40 B per byte
 plus 1 MiB undercounted. Each row is checked by an `affirm` in test
@@ -1465,6 +1465,12 @@ it, measured against these shapes:
   at least 2 input bytes (`block 0x40`), so the Ctl (28 B) and the
   translator's per-frame state together take at most 96 B per 2 bytes,
   garbage from growth included; patches and sites are per branch.
+The tiny-function shape sets the perm row: at M1 a 4-byte function
+costs 172 B of perm (Code 136 B, stub IR 16 B, its type 4 B, its name
+16 B), so 64 B per byte leaves M2 84 B per such function for its entry
+and return IR and offset map entries. M2 xlat measures that shape
+first. The constants are public (`SWASHM_LOAD_PERM_PER_BYTE` and
+friends in swashm.h) and every check uses them.
 M1 valid owns the validator's stacks, M2 xlat the translator's state;
 an owner that cannot fit asks the lead, who either loosens the row or
 caps a quantity with `LIMIT`.
@@ -1476,6 +1482,13 @@ per byte. Each instruction charges one unit plus:
 - one per `br_table` target, plus arity × distinct labels;
 - one per entry scanned for aliases (§6.4);
 - one per comparison in export sorting and type canonicalization.
+
+Each function body also charges one unit per local, parameters
+included, when it expands them, before its first instruction. Functions
+that share a type with many parameters would otherwise cost O(params)
+each for a few bytes. Valid modules can therefore reach the `LIMIT`. One
+example is 2,000 functions of type (i32 × 1000) → () with 2-byte bodies
+(9 KB): those expansions alone cost 2 M units against a 1.19 M budget.
 
 The check runs after *every* instruction. That fixes safe's check only at
 `end`, which let one function overrun. Exceeding the budget is `LIMIT`
@@ -2790,7 +2803,7 @@ The bounds that hold for any input:
 | value stack | `ExecConfig.stack` | I5 | `EXHAUSTED` |
 | frame records | `ExecConfig.frames` | I6 | `EXHAUSTED` |
 | time in Wasm | the fuel; an interrupt within a slice | I10 and the charges | `OUTOFFUEL`, `INTERRUPTED` |
-| time and memory in load | 16 × bytes + 2^20 work units; perm 48 B per byte + 64 KiB, scratch 96 B per body byte + 4 MiB | the work budget (§5.5) | `LIMIT`, `OOM` |
+| time and memory in load | 16 × bytes + 2^20 work units; perm 64 B per byte + 64 KiB, scratch 96 B per body byte + 4 MiB | the work budget (§5.5) | `LIMIT`, `OOM` |
 | time in instantiation | linear in the module and the min sizes; 16 × type bytes + 2^16 type probes | §4.3, §8.1 | `LIMIT` |
 | memory at run time | the region or the hook; `mempages`; `tableelems` | growth returns -1 | -1 |
 | exception objects (3.0) | the region | collection first (§11.7) | `OOM` |
@@ -4089,7 +4102,7 @@ the default):
 |---|---|---|
 | validation work | 16 × module bytes + 2^20 units, checked per instruction | `LIMIT` "module too complex" |
 | type registry probes, per instantiation | 16 × type-section bytes + 2^16 | `LIMIT` "module too complex" |
-| perm | 48 bytes per module byte + 64 KiB | an `affirm` in test builds; hosts size arenas from it |
+| perm | 64 bytes per module byte + 64 KiB | an `affirm` in test builds; hosts size arenas from it |
 | scratch | 96 bytes per byte of the largest body + 4 MiB | an `affirm` in test builds; hosts size arenas from it |
 | IR | 32 bytes per body byte + 64 per function | an `affirm` in test builds |
 
@@ -4267,12 +4280,14 @@ Additions from the review of this design, binding on implementers:
   working tree without committing (`git merge --squash`, or `git
   cherry-pick -n` per commit), so the milestone stays one commit; the
   branches and their worktrees are deleted afterwards.
-- **The load memory bound is restated** (§5.5): perm at most 48 B per
+- **The load memory bound is restated** (§5.5): perm at most 64 B per
   module byte plus 64 KiB, scratch at most 96 B per byte of the largest
   body plus 4 MiB. The draft's 40 B per byte plus 1 MiB missed the
   operand stack (65,535 entries of 24 B from a 1.2 KB module), the
   control frames with the translator's state behind them, and a
-  module of tiny functions, each a whole Code per 4 input bytes.
+  module of tiny functions, each a whole Code per 4 input bytes. M1's
+  review measured that shape at 43 B per byte before any IR, so the
+  M0 restatement's 48 B became 64 B at M1.
 - **M0 skeleton:** where the skeleton departs from the sections above.
   The code and `defs.cpp` govern these until the text is revised.
   - Build (§1.4, §1.5, §9.3). CMake 3.21 (ariel's minimum), with

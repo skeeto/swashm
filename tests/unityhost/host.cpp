@@ -48,7 +48,7 @@ int main()
     }
     swashm_Arena p  = {perm.beg, perm.end};
     swashm_Load  ld = swashm_load(&p, swashm_Arena{}, swashm_Str{}, 0);
-    if (ld.module || ld.status!=SWASHM_LIMIT || p.beg!=perm.beg) {
+    if (ld.module || ld.status!=SWASHM_MALFORMED || p.beg!=perm.beg) {
         return 2;
     }
 

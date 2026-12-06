@@ -5,8 +5,9 @@
 // (§12.3). M0: swashm_statusname is complete; every other function is a
 // stub that fails safely: SWASHM_LIMIT "not implemented" for statuses
 // and results, 0 for objects and counts, -1 for indexes and growth, a
-// zero kind or type for values. Owners: M1 reader (loading and module
-// introspection), M2 embed (the rest).
+// zero kind or type for values. M1 adds loading and module
+// introspection. Owners: M1 reader (loading and module introspection),
+// M2 embed (the rest).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -61,59 +62,161 @@ swashm_Load swashm_load(swashm_Arena *perm, swashm_Arena scratch,
     if (config) {
         conf = *config;
     }
-    Arena p = {};                   // a null perm is an empty arena
-    if (perm) {
+    Arena p = {};                   // a null or inverted perm is empty
+    if (perm && perm->beg && perm->beg<=perm->end) {
         p = Arena{perm->beg, perm->end};
     }
-    swashm_Load r = loadmodule(&p, Arena{scratch.beg, scratch.end}, wasm, conf);
+    Arena s = {};                   // likewise scratch, which then comes
+    if (scratch.beg && scratch.beg<scratch.end) {   // from perm's back
+        s = Arena{scratch.beg, scratch.end};
+    }
+    if (wasm.len<0 || (!wasm.data && wasm.len)) {
+        wasm = swashm_Str{};        // no input: "unexpected end"
+    }
+    swashm_Load r = loadmodule(&p, s, wasm, conf);
     if (perm && r.status==SWASHM_OK) {
         perm->beg = p.beg;          // so a failed load leaves *perm as it
-        perm->end = p.end;          //   was by construction
-    }
+    }                               //   was by construction
     return r;
 }
 
 
 // Module introspection (M1 reader)
 
-swashm_Size swashm_importcount(swashm_Module *)
+static b32 ismodule(swashm_Module *m)
 {
-    return 0;
+    return m && m->magic==M_MODULE;
 }
 
-swashm_Port swashm_importinfo(swashm_Module *, swashm_Size)
+// A module's value type in the public encoding, concrete indexes
+// module-relative.
+static swashm_Type porttype(ValType t)
 {
-    return swashm_Port{};
+    return cvpublic((u64)vtindex(t)<<CV_INDEX | (t & (0xff | VT_NULLABLE)));
 }
 
-swashm_Size swashm_exportcount(swashm_Module *)
+// A function type's signature, lent from its DefType.
+static swashm_Signature typesig(swashm_Module *m, u64 typeidx)
 {
-    return 0;
+    swashm_Signature s = {};
+    if (typeidx < (u64)m->ntypes && m->types[typeidx].kind==DT_FUNC) {
+        DefType *t = m->types + typeidx;
+        s.nparams  = t->nparams;
+        s.nresults = t->nresults;
+        s.params   = t->nparams  ? t->sig : 0;
+        s.results  = t->nresults ? t->sig+t->nparams : 0;
+    }
+    return s;
 }
 
-swashm_Port swashm_exportinfo(swashm_Module *, swashm_Size)
+// The type of an extern of the module: for a function its type index,
+// otherwise its index among the tables, memories or globals.
+static swashm_ExternType externof(swashm_Module *m, i32 kind, u32 index)
 {
-    return swashm_Port{};
+    swashm_ExternType t = {};
+    t.kind = kind;
+    switch (kind) {
+    case SWASHM_EXTERN_FUNC:
+        t.sig = typesig(m, index);
+        break;
+    case SWASHM_EXTERN_TABLE: {
+        TableDef *tab = m->tables + index;
+        t.type  = porttype(tab->type);
+        t.flags = (i32)(tab->lim.flags & (SWASHM_HASMAX | SWASHM_ADDR64));
+        t.min   = tab->lim.min;
+        t.max   = tab->lim.max;
+    } break;
+    case SWASHM_EXTERN_MEMORY: {
+        Limits *lim = m->mems + index;
+        t.flags = (i32)(lim->flags & (SWASHM_HASMAX | SWASHM_ADDR64));
+        t.min   = lim->min;
+        t.max   = lim->max;
+    } break;
+    case SWASHM_EXTERN_GLOBAL: {
+        GlobalDef *g = m->globals + index;
+        t.type  = porttype(g->type);
+        t.flags = g->mut ? SWASHM_MUTABLE : 0;
+    } break;
+    }
+    return t;
 }
 
-swashm_Size swashm_exportindex(swashm_Module *, swashm_Str)
+swashm_Size swashm_importcount(swashm_Module *m)
 {
+    return ismodule(m) ? m->nimports : 0;
+}
+
+swashm_Port swashm_importinfo(swashm_Module *m, swashm_Size i)
+{
+    swashm_Port p = {};
+    if (ismodule(m) && i>=0 && i<m->nimports) {
+        Import *imp = m->imports + i;
+        p.module = imp->module;
+        p.name   = imp->name;
+        p.type   = externof(m, imp->kind, imp->index);
+    }
+    return p;
+}
+
+swashm_Size swashm_exportcount(swashm_Module *m)
+{
+    return ismodule(m) ? m->nexports : 0;
+}
+
+swashm_Port swashm_exportinfo(swashm_Module *m, swashm_Size i)
+{
+    swashm_Port p = {};
+    if (ismodule(m) && i>=0 && i<m->nexports) {
+        Export *e = m->exports + i;
+        u32     x = e->index;
+        p.name = e->name;
+        p.type = externof(m, e->kind,
+                          e->kind==SWASHM_EXTERN_FUNC ? m->functypes[x] : x);
+    }
+    return p;
+}
+
+swashm_Size swashm_exportindex(swashm_Module *m, swashm_Str name)
+{
+    if (!ismodule(m) || name.len<0 || (!name.data && name.len)) {
+        return -1;
+    }
+    i32 lo = 0;
+    i32 hi = m->nexports;
+    while (lo < hi) {
+        i32 mid = lo + (hi - lo)/2;
+        i32 x   = m->byname[mid];
+        i32 c   = strorder(m->exports[x].name, name);
+        if (!c) {
+            return x;
+        } else if (c < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
     return -1;
 }
 
-swashm_Signature swashm_modulesig(swashm_Module *, swashm_Size)
+swashm_Signature swashm_modulesig(swashm_Module *m, swashm_Size typeidx)
 {
-    return swashm_Signature{};
+    if (!ismodule(m) || typeidx<0) {
+        return swashm_Signature{};
+    }
+    return typesig(m, (u64)typeidx);
 }
 
-swashm_Size swashm_customcount(swashm_Module *)
+swashm_Size swashm_customcount(swashm_Module *m)
 {
-    return 0;
+    return ismodule(m) ? m->ncustoms : 0;
 }
 
-swashm_Custom swashm_customat(swashm_Module *, swashm_Size)
+swashm_Custom swashm_customat(swashm_Module *m, swashm_Size i)
 {
-    return swashm_Custom{};
+    if (!ismodule(m) || i<0 || i>=m->ncustoms) {
+        return swashm_Custom{};
+    }
+    return m->customs[i];
 }
 
 

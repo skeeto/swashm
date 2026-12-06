@@ -384,16 +384,24 @@ static void unit_skeleton()
     expect(cell==x.sink && cell[0].op==IR_I32X4SPLAT && cell[1].k==0);
     xtick(&x);
 
-    // vmemarg returns its memarg, here the stub's zeros and an error
+    // vmemarg decodes its memarg, then, with no memory, returns zeros
+    // and INVALID at the instruction
+    swashm_Module nomem = {};
     Err    verr = {};
     Reader vr   = {input, input+4, input, &verr};
-    Memarg ma   = vmemarg(&x, &vr, 3);
-    expect(ma.offset==0 && ma.mem==0 && verr.status==SWASHM_LIMIT);
+    x.m   = &nomem;
+    x.err = &verr;
+    x.at  = 1;
+    Memarg ma = vmemarg(&x, &vr, 3);
+    expect(ma.offset==0 && ma.mem==0 && verr.status==SWASHM_INVALID);
+    expect(verr.offset==1 && vr.beg==input+2);
+    x.m   = 0;
+    x.err = &xerr;
 
-    // The registry and conversion stubs refuse
+    // The registry refuses without a store; numeric types convert as is
     expect(!canonbytes(0, 0) && !canonhost(0, 0, 0, 0, 0));
-    expect(!cvpublic(VT_I32) && !cvcheck(0, SWASHM_I32));
-    expect(!cvfromvt(VT_I32, 0));
+    expect(cvpublic(VT_I32)==SWASHM_I32 && cvcheck(0, SWASHM_I32)==VT_I32);
+    expect(cvfromvt(VT_I32, 0) == VT_I32);
 
     // The API's stubs fail safely
     expect(streq(swashm_statusname(SWASHM_OUTOFFUEL), cstr("out of fuel")));
@@ -407,11 +415,11 @@ static void unit_skeleton()
     char pm[64];
     swashm_Arena p  = {pm, pm + countof(pm)};
     swashm_Load  ld = swashm_load(&p, swashm_Arena{}, swashm_Str{}, 0);
-    expect(!ld.module && ld.status==SWASHM_LIMIT && ld.func==-1);
-    expect(streq(ld.message, cstr("not implemented")));
+    expect(!ld.module && ld.status==SWASHM_MALFORMED && ld.func==-1);
+    expect(streq(ld.message, cstr("unexpected end of section or function")));
     expect(p.beg==pm && p.end==pm+countof(pm));
     ld = swashm_load(0, swashm_Arena{}, swashm_Str{}, 0);
-    expect(ld.status == SWASHM_LIMIT);
+    expect(ld.status == SWASHM_MALFORMED);
     swashm_Result res = swashm_instantiate(0, 0, 0, 0);
     expect(res.status==SWASHM_LIMIT && res.import==-1 && !res.instance);
     expect(!swashm_newstore(0, 0) && !swashm_newexec(0, 0));
