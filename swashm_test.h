@@ -1,0 +1,42 @@
+// swashm_test.h: test hooks for the runner and the fuzzers
+//
+// The runner, fuzzers and benchmarks reach the library through swashm.h
+// alone (design §12.3). Their oracles need a little more: the plain
+// translation (§6.12), OOM injection (§9.5), the chaos hook (§9.5) and
+// each load's work (§5.5). These functions exist only in a library built
+// with SWASHM_TEST (CMake's swashm-testlib), which, unlike a normal
+// build, keeps this process-wide state. Owner: the lead.
+//
+// This is free and unencumbered software released into the public domain.
+#ifndef SWASHM_TEST_H
+#define SWASHM_TEST_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    int    plain;           // nonzero: later loads translate plainly
+    int    failafter;       // n > 0: the nth allocation from now fails,
+                            //   once, in any arena (OOM injection)
+    void (*chaos)(void *ctx, unsigned long long *slots, int nslots);
+                            // nonzero: called between instructions with
+                            //   the current frame's slots, to scribble on
+    void  *chaosctx;
+} swashm_Test;
+
+// Replace every hook; a null pointer clears them all. Not thread-safe.
+void swashm_testset(swashm_Test *);
+
+typedef struct {
+    long long used;         // validation work units charged
+    long long budget;       // 16 x module bytes + 2^20
+} swashm_TestWork;
+
+// The work of the latest swashm_load, whatever its status.
+swashm_TestWork swashm_testwork(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

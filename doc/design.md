@@ -198,8 +198,8 @@ tests/CMakeLists.txt    unit, API, header, consumer, unityhost, spec suites
 tests/unit.cpp          white-box tests: #include "../src/swashm.cpp", then
                         the fragments below
 tests/unit_*.inc        one fragment per area and owner (§9.3): alloc,
-                        reader, numeric, types, xlat, verify, fuel, store,
-                        exn
+                        reader, valid, simdv, numeric, types, xlat,
+                        verify, fuel, store, exn
 tests/api.c             every API function, C99 -pedantic
 tests/header.c          #include "../swashm.h", compiled as C99, C11, C++20
 tests/cconsumer/        project(LANGUAGES C) consuming swashm via FetchContent
@@ -714,8 +714,9 @@ scratch (its back, or the back of *perm when the scratch arena is empty):
 - **Failure restores `*perm`** (and the shared scratch end) exactly. Only
   the failed load's own allocations are discarded, and nothing outside
   them points into them.
-- **Bounds**: perm plus scratch peak at no more than 40 bytes per input
-  byte plus 1 MiB (§5.5). Hosts loading untrusted modules size their
+- **Bounds**: perm takes at most 48 bytes per input byte plus 64 KiB,
+  and scratch at most 96 bytes per byte of the largest function body
+  plus 4 MiB (§5.5). Hosts loading untrusted modules size their
   arenas from that.
 
 Two arguments rather than safe's single two-ended arena, because the
@@ -1442,12 +1443,31 @@ locals, memory, references and prefixes have code of their own.
 |---|---|---|
 | vector counts | ≤ bytes remaining | each element takes ≥ 1 byte |
 | operand stack | ≤ 65,535 slots | slot = depth, and slots are u16 |
-| control stack | ≤ body bytes | each frame consumes ≥ 1 byte |
+| control stack | ≤ body bytes / 2 | each frame consumes ≥ 2 bytes (`block 0x40`) |
 | locals | ≤ 50,000 with params (LIMIT) | JS API limit |
 | IR per function | ≤ 32 B per body byte + 64 | §6.12; asserted after each function in test builds |
-| scratch | the largest function's need | reset per function |
 | validation work | ≤ 16 × module bytes + 2^20 units | the work budget |
-| perm + scratch | ≤ 40 B per module byte + 1 MiB | the rows above, summed |
+| perm | ≤ 48 B per module byte + 64 KiB | the module's structures, the IR, the offset maps |
+| scratch | ≤ 96 B per byte of the largest body + 4 MiB | reset per function: the stacks and the translator's working state |
+| perm + scratch | ≤ 144 B per module byte + 4 MiB + 64 KiB | one shared arena (an empty scratch) |
+
+**The memory bound** was restated at M0 (§17): the draft's 40 B per byte
+plus 1 MiB undercounted. Each row is checked by an `affirm` in test
+builds and by `fuzz_load`, and each owner keeps its structures within
+it, measured against these shapes:
+- *perm*: many tiny functions (4 input bytes each: one function section
+  byte, a 3-byte body, so a whole Code per 4 bytes), 3-byte table, type
+  and passive element entries, 2-byte passive data segments, exports with
+  the shortest unique names, the names and custom sections when loaded;
+- *scratch*: the operand stack is at most 65,535 entries of 24 B, which
+  growth by doubling leaves at most twice that, and a 1.2 KB module with
+  1000-result calls reaches it: hence the 4 MiB. Each control frame costs
+  at least 2 input bytes (`block 0x40`), so the Ctl (28 B) and the
+  translator's per-frame state together take at most 96 B per 2 bytes,
+  garbage from growth included; patches and sites are per branch.
+M1 valid owns the validator's stacks, M2 xlat the translator's state;
+an owner that cannot fit asks the lead, who either loosens the row or
+caps a quantity with `LIMIT`.
 
 **The work budget** closes a ~1000x amplification: a 1,000-parameter
 call, or a `br_table` whose labels each carry many values, costs O(arity)
@@ -2770,7 +2790,7 @@ The bounds that hold for any input:
 | value stack | `ExecConfig.stack` | I5 | `EXHAUSTED` |
 | frame records | `ExecConfig.frames` | I6 | `EXHAUSTED` |
 | time in Wasm | the fuel; an interrupt within a slice | I10 and the charges | `OUTOFFUEL`, `INTERRUPTED` |
-| time and memory in load | 16 × bytes + 2^20 work units; 40 B per byte + 1 MiB | the work budget (§5.5) | `LIMIT`, `OOM` |
+| time and memory in load | 16 × bytes + 2^20 work units; perm 48 B per byte + 64 KiB, scratch 96 B per body byte + 4 MiB | the work budget (§5.5) | `LIMIT`, `OOM` |
 | time in instantiation | linear in the module and the min sizes; 16 × type bytes + 2^16 type probes | §4.3, §8.1 | `LIMIT` |
 | memory at run time | the region or the hook; `mempages`; `tableelems` | growth returns -1 | -1 |
 | exception objects (3.0) | the region | collection first (§11.7) | `OOM` |
@@ -3550,7 +3570,12 @@ for airtightness.
 - **The lead** owns `swashm.h`, `CMakeLists.txt`, `tests/CMakeLists.txt`,
   `src/swashm.cpp`, `src/base.cpp`, `src/limits.inc`, `src/defs.cpp`,
   `src/end.inc`, the X-list roots `src/irops.inc` and `src/wasmops.inc`,
-  `tests/unit.cpp`, `tests/unit_alloc.inc`, and this document.
+  `tests/unit.cpp`, `tests/unit_alloc.inc`, and this document. Since M0
+  also `swashm_test.h` (the test hooks), the gates
+  (`tools/CMakeLists.txt`, `tools/*.cmake`, `tools/symfixture.cpp`),
+  `fuzz/CMakeLists.txt` and `bench/CMakeLists.txt`; an agent that needs a
+  target there asks the lead. `src/bulk.cpp`, the bulk memory and table
+  helpers, belongs to M2 memref, then M7 memh.
 - **`defs.cpp` is the contract.** It holds every struct of §4-§7 and
   every cross-file prototype of §12.3. It is frozen at the start of a
   milestone. An agent that needs a change asks the lead, who makes it
@@ -3592,9 +3617,9 @@ Gate: G-build on all six hosts, G-sym, the frame gate on the skeleton.
 | Agent | Files | Provides |
 |---|---|---|
 | reader | `reader.cpp`, `types.cpp`, `module.cpp`, `api.cpp` (load and introspection only), `unit_reader.inc`, `unit_types.inc` | the Reader, sections, module-level type canonicalization (§4.2), constant expressions, limits, `swashm_load`, the module queries |
-| valid | `valid.cpp`, `wasmops_core.inc`, `wasmops_ctl.inc` | the per-function loop (§5.4) and the work budget (§5.5), calling the stub translator hooks |
-| simdv | `valid_simd.cpp`, `wasmops_simd.inc` | 0xFD validation |
-| runner | `tests/spectest.cpp`, `json.cpp`, `main_posix.cpp`, `main_win32.cpp`, `wast2json.cmake`, `features.inc`; `fuzz/main_fuzz.cpp`, `fuzz_load.cpp`, `fuzz_json.cpp` | module, `assert_malformed` and `assert_invalid` commands; the spec2 CTest wiring; the load fuzzer |
+| valid | `valid.cpp`, `wasmops_core.inc`, `wasmops_ctl.inc`, `unit_valid.inc` | the per-function loop (§5.4) and the work budget (§5.5), calling the stub translator hooks |
+| simdv | `valid_simd.cpp`, `wasmops_simd.inc`, `unit_simdv.inc` | 0xFD validation |
+| runner | `tests/spectest.cpp`, `json.cpp`, `main_posix.cpp`, `main_win32.cpp`, `wast2json.cmake`, `features.inc`; `fuzz/main_fuzz.cpp`, `fuzz_load.cpp`, `fuzz_json.cpp`; for M1 also `tests/CMakeLists.txt` and `fuzz/CMakeLists.txt` | module, `assert_malformed` and `assert_invalid` commands; the spec2 CTest wiring; the load fuzzer |
 
 Gate:
 - all 719 binary `assert_malformed` and 2,146 `assert_invalid` commands
@@ -3743,13 +3768,28 @@ static CanonType *canonfind(swashm_Store *, swashm_Module *, i32 group,
 static CanonType *canonadd(swashm_Store *, swashm_Module *, i32 group,
                            CanonType **map);    // after sizing: infallible
 
-// valid.cpp → xlat.cpp: the translator hooks. Validation owns the
-// Operand and Ctl stacks inside Xlat. It checks an instruction's types,
-// then calls its hook with the operands still on the stack; the hook
-// emits IR, pops them and pushes the results, filling kind, slot and
-// imm. Simple, local, memory, call and branch hooks run only in
-// reachable code; xblock, xelse and xend run unless the frame is dead.
-// Hooks never fail: errors are sticky in x->err.
+// valid.cpp → xlat.cpp: the translator hooks. (Revised by the lead's
+// review, §17: the validator owns types, the translator owns locations.)
+// - The validator owns the Operand and Ctl stacks inside Xlat. It checks
+//   types, pops operands, pushes results, and sets every entry's type
+//   and home slot (slot = depth). It does all of this in unreachable
+//   code too, where no hook runs and every pushed entry is E_TEMP.
+// - The translator owns the location fields (kind, local, imm) and the
+//   Ctl's translation fields (label, ifbranch, ...). It may rewrite the
+//   location of any entry, for example to materialize aliases.
+// - In reachable code, each hook runs after the instruction's operand
+//   types are checked and before the validator pops them, so the hook
+//   reads its operands where they are. A hook producing one result
+//   states its location in x->out (E_TEMP unless set to E_LOCAL or
+//   E_CONST); the validator copies x->out into the entry it pushes.
+//   Results of calls and blocks are always E_TEMP in their home slots.
+// - xblock runs once the Ctl is pushed (for `if`, with the condition
+//   still on the stack), xelse before the validator resets the operand
+//   stack to the frame's parameters, xend before it pops the Ctl. They
+//   run unless the frame is dead.
+// - Hooks never fail: errors are sticky in x->err.
+// The M0 skeleton states each hook's exact timing in defs.cpp, and
+// M0's null translator obeys it, so M1 validates against it unchanged.
 static void xbegin(Xlat *, Code *, DefType *, ValType *locals, i32 nlocals);
 static void xsimple(Xlat *, i32 irop, i32 npop, i32 npush, ValType result);
 static void xlocal(Xlat *, i32 wasmop, u32 index);      // get, set, tee
@@ -4049,7 +4089,8 @@ the default):
 |---|---|---|
 | validation work | 16 × module bytes + 2^20 units, checked per instruction | `LIMIT` "module too complex" |
 | type registry probes, per instantiation | 16 × type-section bytes + 2^16 | `LIMIT` "module too complex" |
-| perm + scratch | 40 bytes per module byte + 1 MiB | an `affirm` in test builds; hosts size arenas from it |
+| perm | 48 bytes per module byte + 64 KiB | an `affirm` in test builds; hosts size arenas from it |
+| scratch | 96 bytes per byte of the largest body + 4 MiB | an `affirm` in test builds; hosts size arenas from it |
 | IR | 32 bytes per body byte + 64 per function | an `affirm` in test builds |
 
 
@@ -4198,6 +4239,11 @@ user says otherwise:
 ## 17. The lead's review notes
 
 Additions from the review of this design, binding on implementers:
+- **The validator owns types, the translator owns locations** (§12.3,
+  revised). The hooks no longer pop and push. In unreachable code no
+  hook runs and the validator must keep the type stack anyway, so
+  letting hooks pop and push too would duplicate every instruction's
+  type rule in two files owned by different agents.
 - **Any `memory.grow` reloads `(mem, memsize)` from `inst->mem0`.**
   Under multi-memory (M7), memory k can be the same object as memory 0
   (one memory imported twice), so the reload is unconditional rather
@@ -4217,5 +4263,130 @@ Additions from the review of this design, binding on implementers:
   the user to start it. Before M5 completes, every host must have
   passed a full gate at least once.
 - **Commits.** Each milestone ends with one commit on master, in the
-  project's commit style. Agent branches are merged, not rebased, and
-  their worktrees are removed afterwards.
+  project's commit style. Agent branches are applied to master's
+  working tree without committing (`git merge --squash`, or `git
+  cherry-pick -n` per commit), so the milestone stays one commit; the
+  branches and their worktrees are deleted afterwards.
+- **The load memory bound is restated** (§5.5): perm at most 48 B per
+  module byte plus 64 KiB, scratch at most 96 B per byte of the largest
+  body plus 4 MiB. The draft's 40 B per byte plus 1 MiB missed the
+  operand stack (65,535 entries of 24 B from a 1.2 KB module), the
+  control frames with the translator's state behind them, and a
+  module of tiny functions, each a whole Code per 4 input bytes.
+- **M0 skeleton:** where the skeleton departs from the sections above.
+  The code and `defs.cpp` govern these until the text is revised.
+  - Build (§1.4, §1.5, §9.3). CMake 3.21 (ariel's minimum), with
+    `PROJECT_IS_TOP_LEVEL` used directly. `swashm_flags(target)` gives
+    the library, the unit tests and the runners C++20 without
+    extensions, the base flags, `-Wall -Wextra -Wconversion
+    -Wno-sign-conversion -Wvla`, and the Debug flags; `SWASHM_WERROR`,
+    on at top level, adds `-Werror`. Release is the top-level default,
+    compiled at `-O2`. The Debug macro is `SWASHM_CHECKED`, since
+    `SWASHM_TRAP` is a status constant in `swashm.h`. Without
+    `-fsanitize-trap` (GCC 12), Debug uses `-fsanitize=undefined
+    -fsanitize-undefined-trap-on-error`, and failing that configure
+    warns. `SWASHM_I686` asks the compiler (`__i386__`), not
+    `CMAKE_SYSTEM_PROCESSOR`, which names the host in cross and `-m32`
+    builds. `tools/` is added under `SWASHM_TOOLS` or `SWASHM_TESTS`:
+    the gates are CTests and need only the latter. x86 compilers that
+    default to `-fcf-protection` keep it; it puts an `endbr64` at every
+    handler label, which the dispatch gate counts, so M2's baselines
+    record `__CET__`.
+  - The unity root (§1.2, §1.3). `swashm.cpp` also rejects
+    `__ASSOCIATIVE_MATH__`, `__RECIPROCAL_MATH__` and
+    `__NO_SIGNED_ZEROS__` (GCC's unsafe-math modes without
+    `__FAST_MATH__`), and clang gets `#pragma float_control(precise,
+    on)`, since its fast modes define none of these. It goes in exactly
+    one TU of a program; the others include `swashm.h`. `end.inc` also
+    undefines `SWASHM_HWSQRT`, and `unit.cpp` defines `countof` again
+    after the unity build.
+  - New files (§1.1, §12). `src/bulk.cpp`, included after `simd.cpp`:
+    the stateful bulk memory and table helpers, which §7.7 rule 2 put
+    in `numeric.cpp` or `simd.cpp`, files memref doesn't own. M2 memref
+    owns it, then M7 memh. `swashm_test.h`, the lead's: test hooks
+    beside §12.3's "`swashm.h` only" for the runner and fuzzers.
+    `swashm_testset` sets plain translation, the failing allocation and
+    the chaos hook, and `swashm_testwork` reads the latest load's work.
+    They exist only in `SWASHM_TEST` builds (CMake's `swashm-testlib`,
+    which the runner links as `swashm-spectest-test` for the plain
+    mode), whose statics are now three, not §3.1's one.
+    `tools/symfixture.cpp` and `tools/symselftest.cmake` test the
+    symbol gate.
+  - Types (§4.1-§4.3). `DefType.sig` and `CanonType.sig` hold params
+    then results in the public encoding: the arrays the module queries
+    and `swashm_signature` lend. `canonbytes` sizes `canonadd` for
+    instantiate's one-shot check (§8.1), and `canonhost` interns host
+    types under `canonfind`'s identity. A canonical value type has the
+    code and `VT_NULLABLE` in bits 0-8, `CV_REC` in bit 9, and the id
+    or group position in bits 32-63; `cvpublic`, `cvcheck` and
+    `cvfromvt` convert. `VT_INDEX` is 12.
+  - IR (§6.1, §6.9, §6.14, §7.8). Formats `BRCI`, `SEL`, `SPLAT`,
+    `TEST`, `SHIFT`, `LANEGET`, `LANESET`, `SHUF`, `LANEMEM` (`vsvl`:
+    the lane in `r.c`, masked as LANEGET's is) and `D` (ENTER); BULK's
+    `r.d` is the result of PRODUCES ops. A format's roles string is what
+    verify checks, and a field an op doesn't use holds 0. Each BRTAB
+    branch cell's `x` is a span of `r.c` slots. CALL's P and R come from
+    `m->functypes`, since a forward callee's Code is empty when its
+    caller is verified. `XK_FTABLE`: CALLI's table must have a function
+    reference element type, which verify checks, so table import
+    matching (§8.2) joins the TCB; TABLECOPY and TABLEINIT compare
+    element type families at run time and trap INTERNAL. TRAPS means
+    "may trap", and every TRAPS, CHARGES and CALLS op gets an offset
+    map entry, so stops have offsets too. `m->ndatas` comes from the
+    data count section, before the code section, so verify can bound
+    XK_DATA. NaN canonicalization uses `CANON*` ops after the producer.
+    v128 copies and returns use MOVE and RETN with n = 2. MEMX waits for
+    M7.
+  - Validation and translation (§5.4-§5.5, §6.5-§6.6, §12.3). `Ctl` is
+    at most 32 B: byte flags, the block type as `bt` and `type`, u16
+    counts, and `xframe`, an index to the translator's state for the
+    frame: the Label and Site that §5.4 embedded, and §12.3's
+    translation fields. Its `base` is the home slot of entry `height`.
+    The validator records LIMIT "function frame too large" whenever a
+    push would pass `SWASHM_MAXFRAME`, and the translator checks the
+    slots it adds. Patches and Sites stay out of the growable stacks,
+    `Site.next` chains a label's sites, and each SITE_* kind names its
+    field (BRCM's u32 fall cost is SITE_FUEL).
+    Hooks record errors with `failat(x->err, x->at, ...)`. `xtick`,
+    `xread` and `xemit` are the `xlat.cpp` internals that
+    `xlat_simd.cpp` calls. `vmemarg` returns a `Memarg`.
+    `linkcode(m, c, labels)` runs from `module.cpp` once every body is
+    done, not from `xfinish`, since call variants depend on the callee's
+    locals. The added prototypes (`reads33`, `readbytes`, `validfunc`,
+    `vbegin`, `vdone`, `validsimd`, `xsimd`, `loadmodule`,
+    `fpcontracts`), like every cross-file prototype, are
+    `[[maybe_unused]]` until their callers exist. ref.is_null
+    translates to I64EQZ.
+  - Run time (§3.1, §4.5-§4.7, §6.6-§6.7, §7.1-§7.3). ENTERWASM's
+    parameter is `cont`. `zeroslots` never calls libc, as §12.3 says
+    over §6.7's "may use `memset`". `make` and `makeback` affirm
+    `r || !count`, which also quiets a false GCC `-Warray-bounds`.
+    `swashm_Func` is `alignas(8)`, so funcword's alignment check holds
+    on 32-bit hosts. `swashm_Store.hostinst` (no module, `mem0` the
+    empty memory) is `x->r.inst` while a host function called at depth
+    0 runs, and callhost reports caller 0 for it.
+    `swashm_Exec.resumehost` and `resumeip` carry
+    `swashm_Call.resumed`. MEMGROW and TABLEGROW check the limits,
+    charge, then call `memgrow` and `tablegrow`, which only allocate.
+    `codeat(m, ip)` finds the Code holding ip (§6.14), for offsets and
+    the `SWASHM_TEST` slot checks. In `SWASHM_TEST` builds NEXT and
+    JUMP call the chaos hook. `run()` is `gnu::noinline, gnu::used`, so
+    the gates find it before anything calls it; it has M0's exits
+    (hostcall, hoststatus, unimplemented) and voids `mem`, `memsize` and
+    `tab` until M2. `swashm_load` writes `*perm` back only on success.
+  - Tests and gates (§1.3, §1.6, §7.7, §9.2-§9.4). `run()` stays within
+    512 B at `-O2`, and every function, `run()` at `-O0` included,
+    within 3840 B rather than 4 KiB: mingw GCC probes frames from
+    4000 B, and Win64 adds 32 B of shadow space. `gate-symbols-O0`
+    checks the `-O0` object, where vague linkage shows, and
+    `gate-symbols-selftest` the fixture. The symbol gate also accepts
+    the placement-new instantiations `_ZnwI*` and i686 PIC's
+    `__x86.get_pc_thunk.*`. The gates compile their own object
+    libraries at `-O2` and `-O0`, and the dispatch gate reads
+    `objdump -t`. Header tests cover C99, C11, C++11 and C++20. The
+    unity hosts are build targets, which their CTests run.
+    `SWASHM_SPEC_MODES` adds per-mode suites, and
+    `SWASHM_SPEC2_JSON_DIR` and `SWASHM_SPEC3_JSON_DIR` take
+    pre-converted trees. The cconsumer forwards the toolchain file,
+    flags and emulator, and until M2 accepts "not implemented". Unit
+    checks use `expect`, which prints to stderr.

@@ -1,0 +1,1186 @@
+// defs.cpp: internal structs, tables and cross-file prototypes
+//
+// The frozen interface between the files, and so between the agents that
+// own them (§12.1): every struct of §4-§7 and §11.7, the tables generated
+// from the X-lists, and a prototype for every function one file calls in
+// another. Changes go through the lead. Public object types are defined
+// under their public names (swashm_Module); internal ones have short
+// names. Fields marked 3.0 are reserved until their milestone.
+//
+// Cross-file functions are declared [[maybe_unused]]: stubs and partial
+// implementations come and go between milestones, and a declared
+// function never trips -Wunused-function.
+//
+// This is free and unencumbered software released into the public domain.
+
+struct Catch;
+struct Clause;
+struct Code;
+struct Ctl;
+struct Loader;
+struct RefMap;
+struct RefNode;
+struct Vstate;                  // the validator's own state, in valid.cpp
+struct Xlat;
+struct Xstate;                  // the translator's own state, in xlat.cpp
+
+
+// Value types (§4.1)
+
+// A value type as the module states it. The low byte is the binary
+// code, so numeric types are small constants.
+//   bits 0-7    code: 0x7f i32 ... 0x7b v128; abstract heap types
+//               0x69-0x74; VT_CONCRETE; VT_BOT, the validator's unknown
+//   bit 8       VT_NULLABLE, for references
+//   bits 12-31  module type index when VT_CONCRETE (20 bits hold the
+//               1,000,000-type limit)
+typedef u32 ValType;
+
+enum : u32 {
+    VT_BOT       = 0x00,
+    VT_CONCRETE  = 0x01,
+    VT_I32       = 0x7f,  VT_I64 = 0x7e,  VT_F32 = 0x7d,  VT_F64 = 0x7c,
+    VT_V128      = 0x7b,
+    HT_FUNC      = 0x70,  HT_EXTERN   = 0x6f,  HT_EXN      = 0x69,
+    HT_NOFUNC    = 0x73,  HT_NOEXTERN = 0x72,  HT_NOEXN    = 0x74,
+    HT_ANY       = 0x6e,  HT_EQ       = 0x6d,  HT_I31      = 0x6c,
+    HT_STRUCT    = 0x6b,  HT_ARRAY    = 0x6a,  HT_NONE     = 0x71,
+    VT_NULLABLE  = 1u<<8,
+    VT_FUNCREF   = HT_FUNC   | VT_NULLABLE,
+    VT_EXTERNREF = HT_EXTERN | VT_NULLABLE,
+    VT_EXNREF    = HT_EXN    | VT_NULLABLE,
+    VT_INDEX     = 12,          // shift of a concrete type's index
+};
+
+// Slots a value takes: two for a v128, one for everything else.
+[[maybe_unused]] static i32 vtwidth(ValType t)
+{
+    return (t & 0xff) == VT_V128 ? 2 : 1;
+}
+
+// A reference type, abstract or concrete, nullable or not.
+[[maybe_unused]] static b32 vtisref(ValType t)
+{
+    u32 code = t & 0xff;
+    return code==VT_CONCRETE || (code>=HT_EXN && code<=HT_NOEXN);
+}
+
+// The module type index of a concrete reference type.
+[[maybe_unused]] static i32 vtindex(ValType t)
+{
+    return (i32)(t >> VT_INDEX);
+}
+
+
+// Cells and IR ops (§6.1, §6.2)
+
+union Cell {                    // 8 bytes on every host
+    void *h;                    // linked: the handler's label address
+    u64   op;                   // unlinked: the IR op number
+    struct { u16 d, a, b, c; } r;           // slots; d is the destination
+    struct { u16 d, a; i32 i; } ri;         // two slots and an imm32
+    struct { i32 disp; u16 x, cost; } br;   // target: this cell + disp
+    struct { u32 lo, hi; } w;               // indexes, counts, wide costs
+    u64   k;                    // a 64-bit immediate, f32/f64 bits included
+    void *p;                    // a pointer after linking, e.g. Code *
+};
+static_assert(sizeof(Cell) == 8);
+
+// Cell 0 of an instruction is its handler: an op number until linking,
+// then a label address. On 32-bit hosts a pointer fills the cell's first
+// four bytes and is read and written only through h and p; once a cell
+// holds a pointer, op and k are never read from it.
+
+enum IrOp : i32 {
+    #define IR(name, ...) IR_##name,
+    #include "irops.inc"
+    #undef IR
+    IR_COUNT,
+    IR_NONE   = -1,             // wasmops rows: no IR op, or the hook picks
+    IR_RETYPE = -2,             // wasmops rows: a reinterpretation, no IR
+};
+
+// IR formats (§6.1, extended). cells counts cell 0; BRTAB is 3 fixed
+// cells, then cell 2's w.lo + 1 branch cells. branch is the first branch
+// cell, 0 for none. roles says what cell 1's r.d, r.a, r.b and r.c hold,
+// which is what the verifier checks:
+//   .  nothing a slot check applies to (unused, or overlaid by ri.i/w)
+//   v  a value slot: the op's WIDTH slots from it lie in the frame
+//   s  a scalar slot: one slot in the frame
+//   d  the first slot of a span whose length is the n field
+//   n  a span length
+//   b  a call base: base + max(P, R) lies in the frame, where P and R
+//      are the callee's parameter and result slots, from its type: for
+//      CALL m->types[m->functypes[m->nfuncimports + code index]], since
+//      a forward callee's Code is not filled in yet; for CALLX the
+//      function's type; for CALLI cell 2's type
+//   c  a cost, u16
+//   i  an imm16, sign-extended to the compared width, for unsigned
+//      relations too
+//   l  a lane index, which the handler masks to the shape's lane count
+// A field an op doesn't use holds 0, which passes any of these checks,
+// since every frame has at least 4 slots (§6.7): DATADROP's ri.d and
+// ri.a, MEMSIZE's ri.a, BRZ's r.b, BULK's r.d for ops that produce
+// nothing, a lane store's r.d. Each BRTAB branch cell's x is a 'd' span
+// of r.c slots, checked like r.b's. Immediates beyond cell 1 are listed
+// per format. Index immediates (X1, X2) are bounded by the module's
+// count of the kind the op's flags name.
+#define SWASHM_FORMATS                                                      \
+    F(N,       1, 0, "....")    /* nothing */                               \
+    F(A,       2, 0, ".v..")    /* RET1 */                                  \
+    F(D,       2, 0, "b...")    /* ENTER only: r.d = 0, the stub's base */  \
+    F(DA,      2, 0, "vv..")                                                \
+    F(DAB,     2, 0, "vvv.")                                                \
+    F(DABC,    2, 0, "vvvv")                                                \
+    F(DAI,     2, 0, "vs..")    /* ri.i imm32: ALU operand, or offset */    \
+    F(SAI,     2, 0, "vs..")    /* ri.d the stored value, ri.a address,  */ \
+                                /*   ri.i offset */                         \
+    F(DI,      2, 0, "v...")    /* ri.i imm32 */                            \
+    F(DK,      3, 0, "v...")    /* cell 2: k imm64 */                       \
+    F(DAK,     3, 0, "vv..")    /* cell 2: k imm64 */                       \
+    F(DV,      4, 0, "v...")    /* cells 2-3: 16 bytes, LE image */         \
+    F(DX,      2, 0, "vs..")    /* ri.i index (X1) */                       \
+    F(MOVE,    2, 0, "ddn.")    /* r.d dst, r.a src, r.b n */               \
+    F(BR,      2, 1, "....")                                                \
+    F(BRC,     3, 2, ".ssc")    /* r.a, r.b slots; r.c fall cost */         \
+    F(BRCI,    3, 2, ".sic")    /* r.a slot, r.b imm16; r.c fall cost */    \
+    F(BRM,     3, 2, "ddn.")    /* r.d dst, r.a src, r.b n */               \
+    F(BRCM,    4, 3, "ddns")    /* r.c cond; cell 2: w.lo fall cost */      \
+    F(BRTAB,   3, 3, ".sdn")    /* r.a index, r.b src, r.c n; cell 2: */    \
+                                /*   w.lo = k; k+1 branch cells, the    */  \
+                                /*   last the default, each x its dst   */  \
+    F(CALL,    3, 0, "b...")    /* cell 2: w.lo code index (X1), then  */   \
+                                /*   p = Code * once linked */              \
+    F(CALLX,   2, 0, "b...")    /* ri.i function index (X1) */              \
+    F(CALLI,   3, 0, "bs..")    /* r.a index slot; cell 2: w.lo type    */  \
+                                /*   (X1), w.hi table (X2) */               \
+    F(RETN,    2, 0, ".dn.")    /* r.a src, r.b n */                        \
+    F(FUEL,    2, 0, "....")    /* w.lo cost >= 1 */                        \
+    F(BULK,    3, 0, "ssss")    /* r.d result (PRODUCES ops); cell 2:   */  \
+                                /*   w.lo (X1), w.hi (X2) */                \
+    F(TRAP,    2, 0, "....")    /* w.lo trap code */                        \
+    F(SEL,     2, 0, "vvvs")    /* r.c the i32 condition */                 \
+    F(SPLAT,   2, 0, "vs..")                                                \
+    F(TEST,    2, 0, "sv..")    /* an i32 result from a v128 */             \
+    F(SHIFT,   2, 0, "vvs.")    /* r.b the i32 count */                     \
+    F(LANEGET, 2, 0, "sv.l")                                                \
+    F(LANESET, 2, 0, "vvsl")                                                \
+    F(SHUF,    4, 0, "vvv.")    /* cells 2-3: 16 lane indexes, masked */    \
+    F(LANEMEM, 3, 0, "vsvl")    /* r.d loaded v128, r.a address, r.b   */   \
+                                /*   v128 in, r.c lane; cell 2: w.lo    */  \
+                                /*   offset, w.hi 0 */
+
+enum IrFormat : u8 {
+    #define F(name, ...) FMT_##name,
+    SWASHM_FORMATS
+    #undef F
+    FMT_COUNT
+};
+
+struct IrFormatInfo {
+    u8   cells;
+    u8   branch;
+    char roles[5];
+};
+
+[[maybe_unused]] static IrFormatInfo const irformats[] = {
+    #define F(name, cells, branch, roles) {cells, branch, roles},
+    SWASHM_FORMATS
+    #undef F
+};
+static_assert(countof(irformats) == FMT_COUNT);
+#undef SWASHM_FORMATS
+
+// Index immediate kinds, for X1 and X2. Each is bounded by the module's
+// count, imports included. XK_FTABLE is a table whose declared element
+// type, m->tables[i].type, is a function reference type: CALLI follows
+// its words unchecked (§4.7), so import matching (§8.2) is in the TCB.
+// XK_DATA is bounded by m->ndatas, which module.cpp sets from the data
+// count section before the code section, so verify can check bodies.
+enum : u8 {
+    XK_NONE, XK_FUNC, XK_CODE, XK_TYPE, XK_TABLE, XK_FTABLE, XK_MEM,
+    XK_GLOBAL, XK_ELEM, XK_DATA, XK_TAG,
+};
+
+// The FLAGS column of irops.inc.
+enum : u32 {
+    PRODUCES    = 1u<<0,        // writes r.d (ri.d), which retargeting and
+                                //   fusion may rewrite (§6.4)
+    TRAPS       = 1u<<1,        // may trap. TRAPS, CHARGES and CALLS ops
+                                //   get offset map entries (§6.14): every
+                                //   trap and stop is at one of them
+    CHARGES     = 1u<<2,        // charges fuel: it decides, charges, then
+                                //   writes, so a refuel reruns it whole
+    BRANCH      = 1u<<3,        // has branch cells
+    TERMINATOR  = 1u<<4,        // never falls through
+    CALLS       = 1u<<5,        // a call: an offset map entry, and its
+                                //   function's entry cost must be >= 1
+    STUB        = 1u<<6,        // only in the exec stub, never module code
+    X1FUNC   = XK_FUNC<<16,   X1CODE   = XK_CODE<<16,   X1TYPE = XK_TYPE<<16,
+    X1TABLE  = XK_TABLE<<16,  X1FTABLE = XK_FTABLE<<16, X1MEM  = XK_MEM<<16,
+    X1GLOBAL = XK_GLOBAL<<16, X1ELEM   = XK_ELEM<<16,   X1DATA = XK_DATA<<16,
+    X1TAG    = XK_TAG<<16,
+    X2FUNC   = XK_FUNC<<20,   X2CODE   = XK_CODE<<20,   X2TYPE = XK_TYPE<<20,
+    X2TABLE  = XK_TABLE<<20,  X2FTABLE = XK_FTABLE<<20, X2MEM  = XK_MEM<<20,
+    X2GLOBAL = XK_GLOBAL<<20, X2ELEM   = XK_ELEM<<20,   X2DATA = XK_DATA<<20,
+    X2TAG    = XK_TAG<<20,
+};
+static_assert(XK_TAG < 16, "index kinds are 4-bit fields");
+
+// The kinds of an op's first index (ri.i, or cell 2's w.lo) and second
+// index (cell 2's w.hi), XK_NONE if it has none.
+[[maybe_unused]] static i32 irx1(u32 flags)
+{
+    return flags>>16 & 15;
+}
+
+[[maybe_unused]] static i32 irx2(u32 flags)
+{
+    return flags>>20 & 15;
+}
+
+struct IrInfo {
+    u8  format;                 // FMT_*
+    u8  width;                  // slots per 'v' field: 1, or 2 for v128
+    u32 flags;
+};
+
+[[maybe_unused]] static IrInfo const irinfo[] = {
+    #define IR(name, format, width, flags) {FMT_##format, width, flags},
+    #include "irops.inc"
+    #undef IR
+};
+static_assert(countof(irinfo) == IR_COUNT);
+
+#ifdef SWASHM_TEST
+[[maybe_unused]] static char const *const irnames[] = {   // the disassembler's
+    #define IR(name, ...) #name,
+    #include "irops.inc"
+    #undef IR
+};
+static_assert(countof(irnames) == IR_COUNT);
+#endif
+
+
+// Wasm opcodes (§5.4)
+
+enum : u8 {                     // how an opcode's immediates decode
+    IMM_NONE,
+    IMM_BLOCKTYPE,              // s33 block type
+    IMM_LABEL,                  // label index
+    IMM_BRTABLE,                // vec(label) label
+    IMM_FUNC,                   // function index
+    IMM_CALLI,                  // type index, table index
+    IMM_SELECTT,                // vec(valtype), exactly one
+    IMM_LOCAL, IMM_GLOBAL, IMM_TABLE,
+    IMM_MEMARG0, IMM_MEMARG1, IMM_MEMARG2, IMM_MEMARG3, IMM_MEMARG4,
+    IMM_MEMIDX,                 // memory.size, memory.grow: 0x00 in 2.0
+    IMM_I32, IMM_I64,           // s32, s64 LEB128
+    IMM_F32, IMM_F64,           // 4 or 8 raw bytes, LE
+    IMM_REFTYPE,                // ref.null's heap type
+    IMM_MEMINIT,                // data index, memory (0x00 in 2.0)
+    IMM_DATA,                   // data index
+    IMM_MEMCOPY,                // memory, memory (0x00 0x00 in 2.0)
+    IMM_MEMFILL,                // memory (0x00 in 2.0)
+    IMM_TABLEINIT,              // element index, table index
+    IMM_ELEM,                   // element index
+    IMM_TABLECOPY,              // table index, table index
+    IMM_V128,                   // 16 raw bytes
+    IMM_SHUFFLE,                // 16 lane bytes, each below 32
+    IMM_LANE16, IMM_LANE8, IMM_LANE4, IMM_LANE2,    // a lane byte below N
+    IMM_MEMLANE0, IMM_MEMLANE1, IMM_MEMLANE2, IMM_MEMLANE3, // memarg, lane
+};
+
+enum : u8 {                     // which code validates an opcode (§5.4)
+    WC_SIMPLE,                  // fixed SIG: xsimple, or xsimd under 0xFD
+    WC_CONST,                   // xconst
+    WC_CONTROL,                 // unreachable, block ... return
+    WC_CALL,                    // call, call_indirect: xcall
+    WC_PARAM,                   // drop, select: xsimple
+    WC_LOCAL,                   // xlocal
+    WC_GLOBAL,                  // xglobal
+    WC_MEMORY,                  // memarg loads and stores: xmem (xsimd under
+                                //   0xFD); memory.size and grow: xmisc
+    WC_TABLE,                   // table.get ... table.fill: xmisc
+    WC_BULK,                    // init, copy, fill, drop: xmisc
+    WC_REF,                     // ref.null, ref.is_null, ref.func
+    WC_LANE,                    // 0xFD lane immediates: xsimd
+};
+
+struct WasmOp {
+    char const *text;           // the mnemonic
+    char const *sig;            // "params:results" (wasmops.inc), or ""
+    u32         code;           // the opcode after the prefix
+    u32         feature;        // SWASHM_F_*
+    i16         irop;           // IR_*, IR_NONE or IR_RETYPE
+    i16         immop;          // the constant-operand variant, or IR_NONE
+    u8          prefix;         // 0, 0xfc or 0xfd
+    u8          imm;            // IMM_*
+    u8          cls;            // WC_*
+};
+
+enum WasmOpIndex : i32 {
+    #define WASMOP(name, ...) WOP_##name,
+    #include "wasmops.inc"
+    #undef WASMOP
+    WOP_COUNT
+};
+
+[[maybe_unused]] static WasmOp const wasmops[] = {
+    #define WASMOP(name, prefix, code, text, imm, sig, feat, irop, immop, cls) \
+        {text, sig, code, SWASHM_F_##feat, IR_##irop, IR_##immop,             \
+         prefix, IMM_##imm, WC_##cls},
+    #include "wasmops.inc"
+    #undef WASMOP
+};
+static_assert(countof(wasmops) == WOP_COUNT);
+
+// The wasmops row of an opcode, or -1 for none. The prefix is 0 for a
+// one-byte opcode.
+[[maybe_unused]] static i32 wasmoprow(u32 prefix, u32 code)
+{
+    if (code > 0xffff) {
+        return -1;
+    }
+    switch (prefix<<16 | code) {
+    #define WASMOP(name, p, c, ...) case (u32)(p)<<16 | (c): return WOP_##name;
+    #include "wasmops.inc"
+    #undef WASMOP
+    }
+    return -1;
+}
+
+
+// Errors and the reader (§5.1, §5.2)
+
+struct Err {                    // a load's first error, sticky
+    i32        status;          // SWASHM_OK until the first failure
+    i32        func;            // the loader keeps the index of the body
+                                //   being validated here, -1 elsewhere; it
+                                //   stays as it was at the first failure
+    iz         offset;          // byte offset in the input, -1 if none
+    swashm_Str message;         // static, worded like the reference's
+};
+
+struct Reader {                 // a bounded view of the input
+    u8  *beg, *end;
+    u8  *base;                  // start of the module, for offsets
+    Err *err;                   // sticky: only the first error is kept
+};
+
+
+// Modules and code (§4.2, §4.4, §11.7)
+
+enum : u8 { DT_FUNC, DT_STRUCT, DT_ARRAY };     // STRUCT, ARRAY: GC, reserved
+
+struct DefType {                // a type section entry
+    u8           kind;
+    u8           final;         // every 2.0 type is final
+    i32          group;         // index of its rec group's first type
+    i32          ngroup;        // types in that group
+    i32          super;         // declared supertype index, -1 if none (3.0)
+    i32          canon;         // module-canonical id: equal iff equivalent
+    i32          nparams;
+    i32          nresults;
+    ValType     *vals;          // params, then results
+    swashm_Type *sig;           // the same in the public encoding, concrete
+};                              //   indexes module-relative: the arrays of
+                                //   swashm_modulesig, importinfo, exportinfo
+
+struct Limits    { u64 min, max; u32 flags; };      // SWASHM_HASMAX, ADDR64
+struct ConstExpr { u8 *beg; i32 len; i32 depth; };  // validated; peak slots
+struct Import    { swashm_Str module, name; u8 kind; u32 index; };
+                                // kind: SWASHM_EXTERN_*; index: the type
+                                //   index (functions, tags), or the entry in
+                                //   tables, mems or globals of the module
+struct TableDef  { ValType type; Limits lim; ConstExpr init; };
+                                // init: len 0 when absent (null elements)
+struct GlobalDef { ValType type; b32 mut; ConstExpr init; };
+                                // init: len 0 for an imported global
+struct Export    { swashm_Str name; u8 kind; u32 index; };  // SWASHM_EXTERN_*
+
+enum : u8 { ITEM_NULL, ITEM_FUNC, ITEM_GLOBAL };
+struct ElemItem  { u8 op; u32 index; };             // every 2.0/3.0 item form
+enum : u8 { SEG_ACTIVE, SEG_PASSIVE, SEG_DECLARATIVE };
+struct ElemSeg   { u8 mode; ValType type; u32 table; ConstExpr offset;
+                   i32 count; ElemItem *items; };
+struct DataSeg   { u8 mode; u32 memory; ConstExpr offset; swashm_Str bytes; };
+
+struct Catch {                  // 3.0: one try_table, the IR it covers
+    i32  start, end;            // cells [start, end)
+    i32  parent;                // enclosing try_table's entry, -1 if none
+    i32  clause, nclauses;      // its clauses in Code.clauses, in order
+};
+
+enum : u8 { CL_CATCH, CL_CATCHREF, CL_CATCHALL, CL_CATCHALLREF };
+
+struct Clause {                 // 3.0
+    u8   kind;                  // CL_*
+    u32  tag;                   // tag index, for CL_CATCH and CL_CATCHREF
+    Cell br;                    // a branch cell outside the IR: disp is the
+};                              //   landing's cell index (origin 0), x the
+                                //   label's base slot, then the cost
+
+// 3.0: RefNode is a traced temp, up the one below it or -1. RefMap is a
+// frame paused at cell, its temps from top down.
+struct RefNode { u16 slot; i32 up; };
+struct RefMap  { i32 cell; i32 top; };
+
+struct Code {                   // one translated function, shared by instances
+    Cell    *ir;                // linked IR
+    i32      len;               // cells
+    u32      cost;              // entry chain cost + zeroing, paid by each call
+    u16      pslots, rslots;    // parameter and result slots
+    u16      frameslots;        // the whole frame (§6.3), >= zfrom + 4
+    u16      zfrom, zcount;     // declared locals to zero at entry
+    u32      typeidx, funcidx;
+    u8      *offmap;            // delta-LEB (cell, byte offset) pairs at
+    i32      noffmap;           //   every TRAPS, CHARGES and CALLS op
+    Catch   *catches;   i32 ncatches;   // 3.0 (§11.7): try_table ranges
+    Clause  *clauses;   i32 nclauses;
+    RefMap  *refmaps;   i32 nrefmaps;   // 3.0 (§11.7): sorted by cell
+    RefNode *refnodes;  i32 nrefnodes;  //   traced-temp stacks maps point into
+    u16     *reflocals; i32 nreflocals; //   traced locals, always scanned
+};
+
+struct swashm_Module {
+    u32         magic;          // M_MODULE
+    u32         features;       // normalized SWASHM_F_* mask
+    u32         flags;          // SWASHM_LOAD_*
+    i32         ntypes;     DefType   *types;
+    i32         nimports;   Import    *imports;
+    i32         nfuncs,     nfuncimports;     u32       *functypes;
+    Code       *codes;                        // [nfuncs - nfuncimports]
+    i32         ntables,    ntableimports;    TableDef  *tables;
+    i32         nmems,      nmemimports;      Limits    *mems;
+    i32         nglobals,   nglobalimports;   GlobalDef *globals;
+    i32         ntags,      ntagimports;      u32       *tagtypes;
+    i32         nexports;   Export    *exports;    // module order
+    i32        *byname;                            // export indexes by name
+    i32         nelems;     ElemSeg   *elems;
+    i32         ndatas;     DataSeg   *datas;     // ndatas: from the data
+                                                   //   count section, set
+                                                   //   before the code
+    i32         start;                             // -1 if none
+    i32         constdepth;                        // peak slots, any ConstExpr
+    swashm_Str *funcnames;                         // SWASHM_LOAD_NAMES
+    i32         ncustoms;   swashm_Custom *customs;
+};
+
+// The Code whose IR holds ip, or 0 (the exec stub, or no module). Each
+// body's IR is built at perm->beg in turn, so codes[i].ir increases with
+// i (§6.14). For offsets and backtraces, and run()'s SWASHM_TEST checks.
+[[maybe_unused]] static Code *codeat(swashm_Module *m, Cell *ip)
+{
+    if (!m) {
+        return 0;
+    }
+    i32 lo = 0;
+    i32 hi = m->nfuncs - m->nfuncimports;
+    while (lo < hi) {                       // the first code past ip
+        i32 mid = lo + (hi - lo)/2;
+        if ((uptr)m->codes[mid].ir <= (uptr)ip) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (!lo) {
+        return 0;
+    }
+    Code *c = m->codes + lo - 1;
+    uptr off = (uptr)ip - (uptr)c->ir;
+    return off < (uptr)c->len*sizeof(Cell) ? c : 0;
+}
+
+
+// Stores, execs and runtime objects (§4.3, §4.5, §4.6, §11.7)
+
+enum : u32 {                    // object magic: "s" and three letters, LE
+    M_MODULE   = 0x444f4d73,    // "sMOD"
+    M_STORE    = 0x4f545373,    // "sSTO"
+    M_EXEC     = 0x45584573,    // "sEXE"
+    M_INSTANCE = 0x534e4973,    // "sINS"
+    M_FUNC     = 0x4e554673,    // "sFUN"
+    M_TABLE    = 0x42415473,    // "sTAB"
+    M_MEM      = 0x4d454d73,    // "sMEM"
+    M_GLOBAL   = 0x4f4c4773,    // "sGLO"
+    M_TAG      = 0x47415473,    // "sTAG"
+    M_TYPE     = 0x50595473,    // "sTYP"
+    M_LINKER   = 0x4b4e4c73,    // "sLNK"
+};
+
+// A canonical value type (§4.3) is a u64, in CanonType.vals and the
+// type fields of swashm_Table and swashm_Global:
+//   bits 0-8    the ValType's code and VT_NULLABLE (not the public
+//               SWASHM_NONNULL polarity)
+//   bit 9       CV_REC: the index is a position in the rec group (only
+//               inside CanonType.vals)
+//   bits 32-63  for a concrete reference, the referenced type's
+//               canonical id, or with CV_REC its position in the group
+// It never mixes with swashm_Type, whose bit 9 is SWASHM_CONCRETE:
+// convert with cvpublic, cvcheck and cvfromvt (types.cpp).
+enum : u32 { CV_REC = 1u<<9, CV_INDEX = 32 };
+
+struct CanonType {              // one canonical defined type, per store
+    u32           magic;        // M_TYPE
+    u32           id;           // store-relative: the public concrete index
+    u8            kind;         // DT_FUNC
+    u8            final;
+    u16           depth;        // length of its supertype chain
+    CanonType   **supers;       // supers[d] is the ancestor at depth d:
+                                //   the display for O(1) subtype checks
+    CanonType    *group;        // first type of its rec group
+    i32           ingroup;      // position within the group
+    i32           nparams, nresults;
+    i32           pslots, rslots;   // slot counts, v128 counted twice
+    u64          *vals;         // canonical value types, params then results
+    swashm_Type  *sig;          // the same in the public encoding, ids
+                                //   store-relative: swashm_signature's
+    u64           hash;         // of the whole rec group
+    CanonType    *child[4];     // registry hash trie
+    swashm_Store *store;
+};
+
+struct Frame {                  // one per active Wasm call: 24 B, 12 on 32-bit
+    Cell            *ret;       // where the caller continues
+    u64             *fp;        // the caller's frame
+    swashm_Instance *inst;      // the caller's instance
+};
+
+enum : i32 { EXEC_IDLE, EXEC_RUNNING, EXEC_SUSPENDED };
+
+struct Regs {                   // an activation's saved state
+    Cell            *ip;
+    u64             *fp;
+    Frame           *rec;
+    swashm_Instance *inst;
+    u64             *top;       // first free slot, where a nested call starts
+    swashm_Func     *target;    // ENTER's callee
+    swashm_Val      *results;   // the call's result arrays, for resume
+    u64             *rawslots;
+    i32              nresults;
+};
+
+struct Activation {             // one nested run() activation
+    Regs             outer;     // the outer activation at its host call
+    swashm_Func     *host;      // the host function in between
+};
+
+struct Exn {                    // 3.0: an exception object: a 16-byte header
+    swashm_Tag *tag;            //   on every host (32-bit hosts pad it),
+    u32         slot;           //   then nslots payload slots at offset 16;
+    u32         nslots;         //   slot: its handle's index
+};
+
+struct ExnSlot {                // 3.0: what a handle index names
+    u32  gen;                   // handles must carry this generation
+    i32  next;                  // the next free slot, when free
+    Exn *obj;                   // 0 when free or retired
+};
+
+enum : i32 { EXN_NCLASS = 20 }; // 3.0: size classes, 32 B to 16 KiB
+
+struct ExnHeap {                // 3.0: the store's exception heap (§11.7)
+    ExnSlot        *slots;   i32 nslots, capslots;  i32 freeslot;
+    u32            *mark;           // per slot: 0 unmarked; else marked, and
+                                    //   the link of an intrusive gray stack
+    u8            **blocks;  i32 nblocks, capblocks;
+    u8             *class_;         // per block: size class + 1, 0 = empty
+    i32            *empty;   i32 nempty;           // reusable empty blocks
+    Exn            *free[EXN_NCLASS];              // per size class
+    i64             allocated;      // bytes since the last collection
+    i64             threshold;      // collect when allocated would pass it
+    swashm_Global **globals; i32 nglobals, capglobals;  // traced, store-wide
+    swashm_Table  **tables;  i32 ntables,  captables;
+    u64            *pins;    i32 npins,    cappins;     // host-made
+};
+
+enum : u32 { MEM_HOOKED = 1u<<8 };  // swashm_Memory.flags: from the hook
+
+struct swashm_Memory {
+    u32              magic;     // M_MEM
+    u32              flags;     // SWASHM_ADDR64, SWASHM_HASMAX, MEM_HOOKED
+    u8              *base;      // never null: a size-0 memory has a sentinel
+    u64              size;      // bytes, a multiple of 64 KiB; never shrinks
+    u64              cap;       // bytes allocated or committed
+    u64              max;       // bytes: min(declared max, type limit,
+                                //   mempages)
+    Limits           lim;       // declared limits, for import matching
+    swashm_Store    *store;
+    swashm_Memory   *next;      // hooked list
+};
+
+struct swashm_Table {
+    u32              magic;     // M_TABLE
+    u32              flags;     // SWASHM_ADDR64, SWASHM_HASMAX
+    u64             *elems;     // reference words; moves on growth
+    u64              size, cap, max;
+    u64              type;      // canonical element type
+    Limits           lim;
+    swashm_Store    *store;
+};
+
+struct swashm_Global {
+    u64              val[2];    // v128 uses both
+    u64              type;      // canonical value type
+    b32              mut;
+    u32              magic;     // M_GLOBAL
+    swashm_Store    *store;
+};
+
+struct swashm_Tag {             // the object is the identity; imports share it
+    u32              magic;     // M_TAG
+    CanonType       *type;
+    swashm_Store    *store;
+};
+
+struct alignas(8) swashm_Func { // 8-aligned on every host: funcword checks
+    u32              magic;     // M_FUNC
+    b32              host;
+    CanonType       *type;
+    swashm_Store    *store;
+    swashm_Instance *inst;      // Wasm: the owning instance
+    Code            *code;      // Wasm: shared code
+    swashm_HostFunc  fn;        // host
+    void            *user;      // host
+};
+static_assert(alignof(swashm_Func) >= 8);
+
+struct swashm_Instance {
+    u32              magic;     // M_INSTANCE
+    i32              state;     // SWASHM_READY, INITIALIZING, FAILED
+    swashm_Module   *module;
+    swashm_Store    *store;
+    CanonType      **types;     // per module type index
+    swashm_Func    **funcs;     // every function index, imports included
+    swashm_Table   **tables;
+    swashm_Memory  **mems;
+    swashm_Memory   *mem0;      // mems[0], or &store->empty
+    swashm_Global  **globals;
+    swashm_Tag     **tags;
+    u8              *elemdropped;   // one bit per segment
+    u8              *datadropped;
+};
+
+struct swashm_Exec {
+    u32              magic;     // M_EXEC
+    i32              state;     // EXEC_*
+    swashm_Store    *store;
+    u64             *stack, *stackend;  // value stack
+    Frame           *recs, *recend;     // frame records, separate from slots
+    Activation      *acts;      // conf.reentry entries: acts[0..depth)
+    i32              depth;     // run() activations on this exec
+    i64              fuel;      // the reserve; outside run() all the fuel
+    i64              slice;
+    i64              need;      // the last stop's
+    i32              interrupt; // set by swashm_interrupt, atomically
+    Regs             r;         // valid when suspended, stopped, or in a
+                                //   host call
+    Cell             stub[3];   // ENTER (2 cells), EXIT: under every
+                                //   activation
+    // swashm_Call.resumed: hoststatus records the host function whose
+    // YIELDED, OUTOFFUEL or INTERRUPTED stopped the exec, and its call
+    // instruction. The next callhost reports resumed if both match, then
+    // clears them, as do invoke and swashm_abandon.
+    swashm_Func     *resumehost;
+    Cell            *resumeip;
+    swashm_Instance *starting;  // instance whose start function runs here
+    i32              trap;
+    i32              msglen;
+    u8               msg[256];  // a host trap's text
+    Regs             stop;      // backtrace snapshot of the last trap or stop
+    i32              stopdepth;
+    u64              exn;       // 3.0: exception in flight or uncaught
+    i64              debt;      // 3.0: collector work not yet charged
+    swashm_Exec     *next;      // the store's list
+};
+
+struct swashm_Store {
+    u32             magic;      // M_STORE
+    Arena           region;     // objects from the front, temporary work
+                                //   from the back
+    uptr            lo, span;   // region bounds at creation, to check
+                                //   references
+    swashm_Config   conf;       // with defaults filled in
+    CanonType      *registry;   // canonical rec groups (trie root)
+    CanonType     **byid;       // public type index → CanonType
+    i32             ntypes, captypes;
+    i32             depth;      // run() activations on the native stack
+    swashm_Memory   empty;      // memory 0 of instances without one
+    swashm_Instance hostinst;   // x->r.inst while a host function runs at
+                                //   depth 0: magic, store, mem0 = &empty,
+                                //   no module; callhost reports caller 0
+    swashm_Memory  *hooked;     // memories from the hook, for release
+    swashm_Exec    *execs;
+    ExnHeap         exns;       // 3.0 (§11.7)
+};
+
+struct LinkEntry {              // one (module, name) definition: a hash trie
+    swashm_Str     module;      //   keyed by both names (M2 may revise)
+    swashm_Str     name;
+    swashm_Extern  ext;
+    LinkEntry     *child[4];
+};
+
+struct swashm_Linker {
+    u32            magic;       // M_LINKER
+    swashm_Store  *store;
+    LinkEntry     *root;
+};
+
+
+// Loading and translation (§3.2, §5.4, §6.4, §6.5)
+
+struct Loader {                 // one swashm_load
+    swashm_Module *m;           // the module, built in *perm
+    Arena         *perm;        // the caller's: everything the module keeps,
+                                //   and the IR, built in place (§3.2)
+    Arena         *scratch;     // temporary work, from its back: the
+                                //   caller's scratch, or perm when empty;
+                                //   restored after every body
+    Err            err;         // the first error
+    u8            *base;        // the input
+    iz             len;
+    i64            work;        // validation budget left (§5.5), from 16 ×
+                                //   len + 2^20: LIMIT "module too complex"
+                                //   once negative; checked per instruction.
+                                //   Test builds record its use in testwork
+    u32            features;    // normalized SWASHM_F_* mask
+    u32            flags;       // SWASHM_LOAD_*
+    b32            plain;       // plain translation (§6.12): test builds
+                                //   take it from testhooks.plain
+    u8            *refs;        // C.refs, one bit per function (§5.3)
+    i32            datacount;   // the data count section's count, or -1;
+                                //   m->ndatas takes it at once (XK_DATA)
+    void *const   *labels;      // run()'s label table, for linkcode
+};
+
+enum : u8 { E_TEMP, E_LOCAL, E_CONST };
+
+struct Operand {                // one operand stack entry
+    ValType type;               // validator: the entry's type
+    u8      kind;               // translator: E_TEMP (in its home slot),
+                                //   E_LOCAL (an alias) or E_CONST (pending)
+    u16     slot;               // validator: home slot, stackbase plus the
+                                //   widths of the entries below it
+    u16     local;              // E_LOCAL: the aliased local's slot
+    u64     imm;                // E_CONST: the slot bits (i32 and f32
+                                //   zero-extended); a v128 constant's is a
+                                //   handle the translator gives meaning to
+};
+
+// Patches and Sites linked into a chain must not move until they are
+// filled, so the translator keeps them out of the growable stacks.
+
+struct Patch {                  // a forward branch to bind
+    Cell  *br;
+    i32    origin;              // disp = target - origin: the branch cell's
+    Patch *next;                //   own index, or 0 for a catch clause
+};
+
+// The field a Site fills once its chain's cost is known (§6.6):
+//   SITE_BR    cell->br.cost, a branch cell's
+//   SITE_FALL  cell->r.c, the fall cost in cell 1 of BRC and BRCI
+//   SITE_FUEL  cell->w.lo: a FUEL's cell 1, or BRCM's cell 2 (its fall
+//              cost, a u32)
+//   SITE_CODE  the Code's cost, the entry chain; cell is unused
+enum : u8 { SITE_BR, SITE_FALL, SITE_FUEL, SITE_CODE };
+
+struct Site {                   // a fuel field waiting for a chain's cost
+    Cell *cell;
+    u8    which;                // SITE_*
+    u32   base;                 // the cost accumulator when it opened
+    Site *next;                 // the label's next pending site
+};
+
+struct Label {
+    i32    pos;                 // cell index once bound, else -1
+    Patch *patches;             // forward displacements to fill
+    Site  *sites;               // forward edges' costs to fill (§6.6)
+    u32    base;                // accumulator at binding
+    u32    chain;               // the chain cost from here, once closed
+    b32    closed;
+};
+
+enum : u8 { CTL_FUNC, CTL_BLOCK, CTL_LOOP, CTL_IF, CTL_ELSE, CTL_TRY };
+enum : u8 { BT_EMPTY, BT_VAL, BT_TYPE };
+
+// A control frame: the validator's, but for xframe. It stays small since
+// a frame costs only two input bytes (`block 0x40`) and §5.5 bounds
+// scratch per input byte. Heights and slots fit a u16 by the frame bound
+// (see the hook contract).
+struct Ctl {
+    u8   op;                    // CTL_*
+    u8   unreachable;           // operand stack is polymorphic
+    u8   dead;                  // at push: entered while the parent was
+                                //   unreachable or dead; xblock may also
+                                //   set it. No hook runs inside
+    u8   bt;                    // block type: BT_EMPTY none; BT_VAL one
+                                //   result, of ValType `type`; BT_TYPE the
+                                //   params and results of m->types[type]
+    u16  height;                // operand entries below the frame's params
+    u16  base;                  // home slot of entry `height`: the first
+                                //   param or result (for an `if` without
+                                //   params, the condition's slot)
+    u16  nparams, nresults;     // ctl[0]: BT_TYPE, the function's type,
+                                //   nparams 0 (its params are locals)
+    u32  type;                  // BT_VAL: a ValType; BT_TYPE: a type index
+    u32  stamp;                 // br_table: last instruction that checked it
+    i32  inits;                 // 3.0: local-initialization undo mark
+    i32  xframe;                // translator: index of its own state for
+                                //   the frame (label, if-site, 3.0 reftop
+                                //   and Catch entry), 0 for none yet
+};
+static_assert(sizeof(Ctl) <= 32);
+static_assert(SWASHM_MAXPARAMS<=65535 && SWASHM_MAXRESULTS<=65535,
+              "Ctl counts are u16");
+
+struct Xlat {                   // one function body, validator and translator
+    Loader        *ld;
+    swashm_Module *m;
+    Err           *err;         // &ld->err
+    Arena         *perm;        // ld->perm: the IR grows at perm->beg
+    Arena         *scratch;     // ld->scratch: stacks and working state
+    Code          *code;        // the function being translated
+
+    // Set by the validator; the translator reads them, and may rewrite
+    // only the location fields of opd entries and the xframe of ctl
+    // entries (and dead, in xblock). Growth may move both stacks between
+    // hooks.
+    Operand       *opd;   i32 nopd, capopd;     // operand stack
+    Ctl           *ctl;   i32 nctl, capctl;     // control stack, ctl[0] the
+                                                //   function's frame
+    ValType       *locals;      // parameters, then declared locals
+    i32            nlocals;
+    i32            stackbase;   // first operand slot: after the parameter
+                                //   and local slots
+    i32            top;         // home slot of the next push
+    i32            wop;         // the instruction's WOP_ row
+    i32            at;          // byte offset of its first byte in the input
+    Operand        out;         // a hook's result location (see below)
+    b32            plain;       // ld->plain
+
+    // The translator's
+    Cell           sink[8];     // emission target once perm is full (§3.4)
+    Xstate        *t;           // the translator's own state
+    Vstate        *v;           // the validator's own state
+};
+
+
+// Cross-file prototypes (§12.3). Functions not declared here are private
+// to their file. Each lives in the file its comment names.
+
+// reader.cpp: every reader records its first error in *r->err and then
+// returns zeros, so callers check once per instruction or item. fail and
+// failat record the first error only: at r->beg, at `at`, at a byte
+// offset into the input, or for a bare Err at offset -1. Given a Reader
+// they set r->beg = r->end so every loop ends. They return 0, so a
+// reader can `return fail(...)`.
+[[maybe_unused]] static i32 fail(Reader *, i32 status, char const *msg);
+[[maybe_unused]] static i32 failat(Reader *, u8 *at, i32 status,
+                                   char const *msg);
+[[maybe_unused]] static i32 fail(Err *, i32 status, char const *msg);
+[[maybe_unused]] static i32 failat(Err *, iz offset, i32 status,
+                                   char const *msg);
+[[maybe_unused]] static u32        readu32(Reader *);
+[[maybe_unused]] static i32        reads32(Reader *);
+[[maybe_unused]] static i64        reads33(Reader *);      // block types
+[[maybe_unused]] static i64        reads64(Reader *);
+[[maybe_unused]] static u64        readu64(Reader *);
+[[maybe_unused]] static u8         readbyte(Reader *);
+[[maybe_unused]] static u8        *readbytes(Reader *, i32 len);   // 0 if short
+[[maybe_unused]] static Reader     readsub(Reader *, u32 len);     // bounded
+[[maybe_unused]] static swashm_Str readname(Reader *);         // strict UTF-8
+
+// types.cpp (M1 reader; M9 types adds concrete types). typegroups reads
+// the type section (§4.2), filling each DefType's vals and sig, and
+// returns 1, or 0 on error. canonfind is read-only, 0 if absent.
+// canonbytes bounds the region bytes canonadd takes for all of a
+// module's groups, each counted as new: the CanonTypes, displays, vals,
+// sig, byid growth and alignment. canonadd runs after that sizing (§8.1)
+// and cannot fail. canonhost interns a host type as a singleton final
+// group, found exactly as canonfind finds a module's; it returns 0, with
+// nothing changed, for a bad type, a full region, or 2^16 probes spent.
+// Canonical value types (CV_*) convert: cvpublic to swashm_Type with
+// store-relative ids, from one without CV_REC; cvcheck from a host's
+// swashm_Type, 0 if it is not valid in the store; cvfromvt from a
+// module's ValType, through inst->types.
+[[maybe_unused]] static b32 vtsub(swashm_Module *, ValType a, ValType b);
+[[maybe_unused]] static i32 typegroups(Loader *, Reader *);
+[[maybe_unused]] static CanonType *canonfind(swashm_Store *, swashm_Module *,
+                                             i32 group, i64 *budget);
+[[maybe_unused]] static iz canonbytes(swashm_Store *, swashm_Module *);
+[[maybe_unused]] static CanonType *canonadd(swashm_Store *, swashm_Module *,
+                                            i32 group, CanonType **map);
+[[maybe_unused]] static CanonType *canonhost(swashm_Store *,
+                                             swashm_Type *params, i32 np,
+                                             swashm_Type *results, i32 nr);
+[[maybe_unused]] static swashm_Type cvpublic(u64 cv);
+[[maybe_unused]] static u64         cvcheck(swashm_Store *, swashm_Type);
+[[maybe_unused]] static u64         cvfromvt(ValType, CanonType **types);
+
+// module.cpp: the whole of swashm_load past argument checks: on failure
+// *perm is unchanged. It sets m->ndatas from the data count section,
+// before the code section; runs the FP canary; and calls linkcode for
+// every Code after the code section. In SWASHM_TEST builds it takes
+// Loader.plain from testhooks.plain and records every load's work in
+// testwork (swashm_test.h).
+[[maybe_unused]]
+static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
+                              swashm_LoadConfig);
+
+// valid.cpp: one code section entry, after its size: decodes the locals,
+// then validates and translates the body through the hooks below.
+// Errors are in ld->err.
+[[maybe_unused]] static void validfunc(Loader *, i32 funcidx, Reader *body,
+                                       Code *);
+
+// valid.cpp → valid_simd.cpp. vbegin checks a fixed-signature row's
+// operand types against the stack top (recording a type error), and sets
+// x->wop, x->at and x->out for a hook; it returns whether a hook may run.
+// vdone then pops the row's operands and pushes its result, located at
+// x->out. vmemarg reads a memarg whose alignment exponent may be at most
+// maxalign, and checks the memory.
+struct Memarg { u64 offset; u32 mem; };
+[[maybe_unused]] static b32    vbegin(Xlat *, i32 wop);
+[[maybe_unused]] static void   vdone(Xlat *, i32 wop);
+[[maybe_unused]] static Memarg vmemarg(Xlat *, Reader *, i32 maxalign);
+
+// valid_simd.cpp: one 0xFD instruction, after its u32 opcode; valid.cpp
+// calls it only when SWASHM_F_SIMD is enabled.
+[[maybe_unused]] static void validsimd(Xlat *, Reader *, u32 code);
+
+// valid.cpp → xlat.cpp: the translator hooks, revised by the lead's
+// review (§12.3, §17): the validator owns types, the translator owns
+// locations. M0's null translator obeys this contract, so M1 validates
+// against it unchanged.
+//
+// Ownership
+// - The validator owns the operand and control stacks in Xlat. It checks
+//   types, pops operands, pushes results, and sets every entry's type and
+//   home slot (slot = depth, §6.3), in unreachable code too.
+// - The translator owns locations: Operand.kind, local and imm, and
+//   Ctl.xframe, which indexes the translator's own state for the frame
+//   (label, if-site, reftop, Catch entry); xblock may also set its
+//   frame's dead. At any hook it may rewrite the location of any entry,
+//   for example when it materializes aliases, but never a type, a slot
+//   or a stack height.
+// - The frame bound: the validator records LIMIT "function frame too
+//   large" when a push would take top past SWASHM_MAXFRAME, live or not,
+//   so every slot, base and height fits a u16. The translator checks the
+//   slots it adds beyond the pushes, such as frame padding, the same way.
+//
+// When hooks run
+// - Only in live code: no error is pending, the innermost frame is
+//   neither unreachable nor dead, and the instruction passed every check
+//   (immediates, indexes, labels, operand types). In unreachable or dead
+//   code no hook runs, and every entry the validator pushes is E_TEMP.
+// - Exceptions: xelse and xend run whenever their frame is not dead, even
+//   when it became unreachable, since its label may still be a target.
+//   They must not read operands then (ctl->unreachable). xbegin runs once
+//   before the body, and xfinish once after it unless an error is set.
+// - Exactly one hook per instruction in live code, so the translator
+//   counts fuel per hook (§6.6): block, loop, else, end and try_table are
+//   free; every other instruction costs 1, `if` included.
+// - Hooks may run in code the translator knows is dead though the
+//   validator does not (after a label no edge reaches). It emits nothing
+//   there; E_TEMP results are always acceptable.
+//
+// Timing
+// - Before each hook the validator sets x->wop, x->at, and x->out to
+//   {kind E_TEMP, local 0, imm 0}.
+// - A hook runs after the instruction's operand types are checked and
+//   before the validator pops them, so its operands are the top entries,
+//   where it reads their locations. The validator then pops them and
+//   pushes the results with their types and home slots.
+// - A single result takes its location from x->out: E_TEMP when the
+//   translator emitted code writing the home slot, E_LOCAL with out.local
+//   for an alias, E_CONST with out.imm for a pending constant. The
+//   validator copies kind, local and imm. Results of calls and blocks,
+//   and multiple results, are always E_TEMP.
+//
+// Which hook each instruction calls
+//   nop                    xsimple(x, IR_NONE, 0, 0, VT_BOT)
+//   drop                   xsimple(x, IR_NONE, 1, 0, VT_BOT)
+//   select, select t       xsimple(x, IR_SELECT, or IR_SELECTV for v128,
+//                            3, 1, t)
+//   SIMPLE rows            xsimple(x, row irop, npop, npush, result type,
+//                            VT_BOT when none); IR_RETYPE for the
+//                            reinterpretations, whose result may keep the
+//                            operand's location
+//   ref.is_null            xsimple(x, IR_I64EQZ, 1, 1, VT_I32)
+//   *.const                xconst(x, type, lo, hi): lo the slot bits (i32
+//                            and f32 zero-extended); a v128's 16 LE bytes
+//                            are lo (bytes 0-7) and hi (8-15)
+//   ref.null               xconst(x, reference type, 0, 0)
+//   local.get, set, tee    xlocal(x, WOP_LOCALGET/SET/TEE, index); tee's
+//                            result may be E_LOCAL or E_TEMP
+//   global.get, set        xglobal(x, WOP_GLOBALGET/SET, index)
+//   memarg loads, stores   xmem(x, row irop, memidx, offset)
+//   memory.size, grow      xmisc(x, IR_MEMSIZE or IR_MEMGROW, memidx, 0)
+//   table.get ... fill     xmisc(x, row irop, table, 0)
+//   memory.init            xmisc(x, IR_MEMINIT, data, memidx)
+//   memory.copy            xmisc(x, IR_MEMCOPY, dst memidx, src memidx)
+//   memory.fill            xmisc(x, IR_MEMFILL, memidx, 0)
+//   table.init             xmisc(x, IR_TABLEINIT, elem, table)
+//   table.copy             xmisc(x, IR_TABLECOPY, dst table, src table)
+//   data.drop, elem.drop   xmisc(x, IR_DATADROP or IR_ELEMDROP, index, 0)
+//   ref.func               xmisc(x, IR_REFFUNC, funcidx, 0)
+//   unreachable            xmisc(x, IR_TRAP, SWASHM_TRAP_UNREACHABLE, 0),
+//                            then the frame becomes unreachable
+//   call                   xcall(x, WOP_CALL, funcidx, 0): the arguments
+//                            on top; results E_TEMP from the first
+//                            argument's slot
+//   call_indirect          xcall(x, WOP_CALLINDIRECT, typeidx, table): the
+//                            arguments, then the i32 index on top
+//   block, loop, if        xblock(x, ctl), below
+//   else                   xelse(x, ctl), below
+//   end                    xend(x, ctl), below
+//   br, br_if              xbr(x, WOP_BR or WOP_BRIF, target)
+//   br_table               xbrtable(x, targets, n)
+//   return                 xreturn(x)
+//   0xFD, but v128.const   xsimd(x, row irop, imm, memidx, offset), as
+//                            xsimple: imm points at the lane byte or the
+//                            16 shuffle bytes, else 0
+//
+// Control
+// - block, loop, if: the validator checks the params (and the i32
+//   condition of `if`), retypes the params in place to the block type's
+//   params, keeping their locations, and pushes the Ctl: zeroed, then op,
+//   bt, type, nparams, nresults, height (the entries below the params),
+//   base (the home slot of entry height: the first param's, or for an
+//   `if` without params the condition's), and dead (the parent is
+//   unreachable or dead). Unless dead it calls xblock, with the condition
+//   of `if` still on top; then it pops the condition. For CTL_IF the
+//   translator must leave every param E_TEMP, since the else arm
+//   restarts from the params as temps.
+// - else: the validator checks the results against the stack, calls
+//   xelse unless the frame is dead (the results on top when reachable),
+//   pops down to the height, pushes the params as E_TEMP in their home
+//   slots, and sets op = CTL_ELSE and unreachable = 0.
+// - end: the validator checks the results, calls xend unless the frame is
+//   dead (the results on top when reachable), pops the results and the
+//   Ctl, and pushes the results as E_TEMP from base. An IF frame without
+//   else needs params = results; its false edge carries the params at
+//   base. The function's final end calls xend on ctl[0], CTL_FUNC.
+// - br: xbr with the label's values on top (a loop's params, else the
+//   results); then the frame becomes unreachable.
+// - br_if: xbr with the condition on top, the values below; then the
+//   validator pops the condition. The values stay, retyped to the label's
+//   types, keeping their locations.
+// - br_table: xbrtable with targets[0 .. n), the default last, repeats
+//   allowed, and the i32 index on top; then the frame becomes unreachable.
+// - return: xreturn with the function's results on top; then unreachable.
+// - Pointers into the stacks (Ctl *, targets, x->opd, x->ctl) are valid
+//   only during the hook: identify frames by index (ctl - x->ctl).
+// - The validator zeroes each Ctl at push; the translator sets xframe in
+//   xblock when it keeps state for the frame. Dead frames have no xblock,
+//   and no hook sees them.
+// - Before xbegin the validator sets x->code, c->funcidx, c->typeidx,
+//   x->locals, x->nlocals, x->stackbase, x->top and x->at (the body's
+//   first byte), and pushes ctl[0]: CTL_FUNC, BT_TYPE with the function's
+//   type index, nparams 0, the function's nresults, height 0 and base
+//   stackbase. xbegin sets the Code's slot fields (pslots, rslots, zfrom,
+//   zcount) and ctl[0]'s xframe.
+// - xfinish runs after the final end, unless an error is set: it
+//   verifies the IR and finishes the Code (ir, len, cost, frameslots,
+//   offmap). Linking waits until every body is done, since call variants
+//   depend on callees' locals: module.cpp then calls linkcode per Code.
+//
+// Errors and budgets
+// - Hooks never fail: they record errors with failat(x->err, x->at, ...),
+//   which keeps only the first, and return. The validator checks x->err
+//   once per instruction.
+// - The translator charges its alias scans to x->ld->work (§5.5), which
+//   the validator checks after every instruction.
+// - x->plain selects plain translation (§6.12).
+// - In 3.0, xblock also serves try_table, and xbr the br_on_* family.
+[[maybe_unused]] static void xbegin(Xlat *, Code *, DefType *,
+                                    ValType *locals, i32 nlocals);
+[[maybe_unused]] static void xsimple(Xlat *, i32 irop, i32 npop, i32 npush,
+                                     ValType result);
+[[maybe_unused]] static void xlocal(Xlat *, i32 wasmop, u32 index);
+[[maybe_unused]] static void xglobal(Xlat *, i32 wasmop, u32 index);
+[[maybe_unused]] static void xconst(Xlat *, ValType, u64 lo, u64 hi);
+[[maybe_unused]] static void xblock(Xlat *, Ctl *);
+[[maybe_unused]] static void xelse(Xlat *, Ctl *);
+[[maybe_unused]] static void xend(Xlat *, Ctl *);
+[[maybe_unused]] static void xbr(Xlat *, i32 wasmop, Ctl *target);
+[[maybe_unused]] static void xbrtable(Xlat *, Ctl **targets, i32 n);
+[[maybe_unused]] static void xreturn(Xlat *);
+[[maybe_unused]] static void xcall(Xlat *, i32 wasmop, u32 index, u32 table);
+[[maybe_unused]] static void xmem(Xlat *, i32 irop, u32 memidx, u64 offset);
+[[maybe_unused]] static void xmisc(Xlat *, i32 irop, u32 a, u32 b);
+[[maybe_unused]] static void xfinish(Xlat *);
+
+// xlat_simd.cpp: the hook for every 0xFD instruction but v128.const.
+[[maybe_unused]] static void xsimd(Xlat *, i32 irop, u8 *imm, u32 memidx,
+                                   u64 offset);
+
+// xlat.cpp → xlat_simd.cpp: the translator internals xsimd uses (M2 xlat
+// writes them, M3 simdx calls them). xtick counts one non-free
+// instruction (§6.6); xsimd, being the hook, calls it once. xread
+// returns the slot to read operand k from (0 the top), materializing a
+// pending constant into its home slot, v128 handles included; an alias
+// reads its local. xemit appends an instruction of irop's format, its
+// cells zeroed but cell 0, and returns cell 0, handling a full perm (the
+// sink), the offset map and the retarget candidate. xsimd writes a
+// single result to its home slot, the deepest popped operand's or x->top
+// if it pops none, and leaves x->out E_TEMP.
+[[maybe_unused]] static void  xtick(Xlat *);
+[[maybe_unused]] static u16   xread(Xlat *, i32 k);
+[[maybe_unused]] static Cell *xemit(Xlat *, i32 irop);
+
+// verify.cpp: verify checks one function before linking (§6.13); irlen
+// is an instruction's length in cells, 0 if malformed or past avail;
+// linkcode rewrites op numbers to labels[op], CALL code indexes to
+// Code *, and picks call variants (CALLZ0, CALLZ4) by the callee.
+[[maybe_unused]] static b32  verify(swashm_Module *, Code *, Arena scratch);
+[[maybe_unused]] static i32  irlen(Cell *, i32 avail);
+[[maybe_unused]] static void linkcode(swashm_Module *, Code *,
+                                      void *const *labels);
+
+// numeric.cpp: the FP contraction canary (§7.8): nonzero if a*b + c
+// fused in the helpers the handlers use.
+[[maybe_unused]] static b32  fpcontracts();
+
+// interp.cpp. run() must stay one out-of-line function, emitted even
+// before anything calls it: the frame and dispatch gates read it.
+// callhost runs a host function for run(), with x->r synced: caller is
+// 0 when inst is &store->hostinst, and resumed comes from x->resumehost
+// and x->resumeip.
+[[gnu::noinline, gnu::used]]
+static i32  run(swashm_Exec *, void *const **labels);  // §7.1
+[[gnu::noinline]]
+static i32  callhost(swashm_Exec *, swashm_Func *, u64 *args);
+[[gnu::noinline]]
+static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
+
+// store.cpp: memgrow and tablegrow return the old size, or -1. They only
+// allocate, repeating the limit check as a backstop, and never charge:
+// the MEMGROW and TABLEGROW handlers check the limits (the maximum, the
+// conf caps) first, then charge (§6.6), then call them. funcword says
+// whether w is a valid funcref word (§4.7).
+[[maybe_unused]] static i64 memgrow(swashm_Store *, swashm_Memory *, u64 pages);
+[[maybe_unused]] static i64 tablegrow(swashm_Store *, swashm_Table *, u64 n,
+                                      u64 init);
+[[maybe_unused]] static b32 funcword(swashm_Store *, u64 w);
+
+// instance.cpp
+[[maybe_unused]]
+static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
+                                 swashm_Extern *imports, iz nimports);
+
+// api.cpp: the one way into run() from the host side. x->r.inst starts
+// as f->inst for a Wasm function, &store->hostinst for a host function.
+[[maybe_unused]] static i32  invoke(swashm_Exec *, swashm_Func *, u64 *args);
+
+// exn.cpp (M10), declared when it arrives, since an undefined static
+// function warns:
+//   static Exn *exnget(ExnHeap *, u64 w);
+//   static i32  unwind(swashm_Exec *, i32 how);    // UW_THROW, UW_THROWREF,
+//                                                  //   UW_HOST, UW_HOSTTAIL
+//   static u64  exnnew(swashm_Store *, swashm_Tag *, u64 *payload,
+//                      b32 collect);
+//   static i64  collect(swashm_Store *);           // returns its work

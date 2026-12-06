@@ -1,0 +1,76 @@
+// swashm: WebAssembly interpreter library, unity build root
+//
+// $ c++ -std=c++20 -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics
+//       -ffp-contract=off -fno-math-errno -c src/swashm.cpp
+//
+// Include this file in exactly one translation unit of a program; every
+// other TU includes swashm.h.
+//
+// This is free and unencumbered software released into the public domain.
+#include "../swashm.h"
+#ifdef SWASHM_TEST
+#  include "../swashm_test.h"
+#endif
+
+#if !defined(__GNUC__)
+#  error "swashm: GCC or Clang required"
+#endif
+#if defined(__clang__) ? __clang_major__ < 17 : __GNUC__ < 12
+#  error "swashm: GCC 12 or Clang 17 required"
+#endif
+#if __cplusplus < 202002L
+#  error "swashm: C++20 required"
+#endif
+#if defined(__FAST_MATH__) || __FINITE_MATH_ONLY__
+#  error "swashm: -ffast-math breaks Wasm floating point"
+#endif
+#if defined(__ASSOCIATIVE_MATH__) || defined(__RECIPROCAL_MATH__) || \
+    defined(__NO_SIGNED_ZEROS__)
+#  error "swashm: unsafe math optimizations break Wasm floating point"
+#endif
+#if defined(__i386__) && !defined(__SSE2_MATH__)
+#  error "swashm: i686 needs -msse2 -mfpmath=sse"
+#endif
+
+// Targets known to compile sqrt to one instruction. Others use the
+// integer softsqrt: clang for ppc32 and riscv32, and GCC for ppc32
+// without fsqrt, all emit a libm call (SI §4.4; embed appendix A).
+#if defined(__SSE2_MATH__) || defined(__aarch64__) || \
+    defined(__powerpc64__) || defined(_ARCH_PPCSQ) || \
+    (defined(__arm__) && defined(__ARM_FP) && (__ARM_FP & 8))
+#  define SWASHM_HWSQRT 1
+#  if !__has_builtin(__builtin_elementwise_sqrt) && !defined(__NO_MATH_ERRNO__)
+#    error "swashm: build with -fno-math-errno"
+#  endif
+#endif
+
+#if defined(__clang__)
+#  pragma float_control(push)
+#  pragma float_control(precise, on)     // clang's unsafe math defines no
+#  pragma clang fp contract(off)         //   macro the checks above see
+#else
+#  pragma GCC push_options
+#  pragma GCC optimize("fp-contract=off")
+#endif
+#pragma push_macro("countof")
+#undef countof
+
+#include "base.cpp"
+#include "limits.inc"
+#include "defs.cpp"
+#include "numeric.cpp"
+#include "simd.cpp"
+#include "bulk.cpp"
+#include "reader.cpp"
+#include "types.cpp"
+#include "module.cpp"
+#include "xlat.cpp"
+#include "xlat_simd.cpp"
+#include "valid.cpp"
+#include "valid_simd.cpp"
+#include "verify.cpp"
+#include "interp.cpp"
+#include "store.cpp"
+#include "instance.cpp"
+#include "api.cpp"
+#include "end.inc"

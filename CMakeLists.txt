@@ -1,0 +1,123 @@
+# swashm: WebAssembly 2.0 interpreter library, fuel-metered and sandboxed.
+# Builds on its own or inside another project (add_subdirectory or
+# FetchContent):
+#
+#   target: swashm (alias swashm::swashm), a STATIC library of the unity
+#           build src/swashm.cpp; consumers include swashm.h
+#   SWASHM_TESTS:  unit, header, consumer, unityhost and spec tests, and
+#                  the static gates as CTests (top level: ON)
+#   SWASHM_TOOLS:  swashm-run, once it exists (M4); the gates need only
+#                  SWASHM_TESTS (top level: ON)
+#   SWASHM_FUZZ:   fuzz targets (OFF)
+#   SWASHM_BENCH:  benchmarks (OFF)
+#   SWASHM_WERROR: warnings are errors in swashm's own targets (top
+#                  level: ON)
+#
+# Under FetchContent nothing test-related is configured, and the library
+# links into a C-only project with the C driver: it references no C++
+# runtime (§1.6). Never SHARED: that would link a C++ runtime.
+#
+# This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
+project(swashm VERSION 0.1.0 LANGUAGES CXX)
+
+option(SWASHM_TESTS  "Build tests and spec suites" ${PROJECT_IS_TOP_LEVEL})
+option(SWASHM_TOOLS  "Build swashm-run" ${PROJECT_IS_TOP_LEVEL})
+option(SWASHM_FUZZ   "Build fuzz targets" OFF)
+option(SWASHM_BENCH  "Build benchmarks" OFF)
+option(SWASHM_WERROR "Treat warnings as errors" ${PROJECT_IS_TOP_LEVEL})
+
+if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# i686, as the compiler targets it: w64devkit, -m32 builds and cross
+# compilers without a toolchain file report the host's processor. Cached
+# by the check, so -DSWASHM_I686=ON or OFF overrides it.
+include(CheckCXXSourceCompiles)
+set(swashm_trytype "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+check_cxx_source_compiles("
+#ifndef __i386__
+#  error not i686
+#endif
+int swashm_i686;" SWASHM_I686)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE "${swashm_trytype}")
+
+# Every translation unit that compiles swashm.cpp needs these (§1.5): no
+# C++ runtime references, no stack protector, and Wasm float semantics.
+set(SWASHM_BASEFLAGS
+  -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-stack-protector
+  -ffp-contract=off -fno-math-errno)
+if(SWASHM_I686)
+  list(APPEND SWASHM_BASEFLAGS -msse2 -mfpmath=sse)
+endif()
+
+set(SWASHM_WARNINGS -Wall -Wextra -Wconversion -Wno-sign-conversion -Wvla)
+if(SWASHM_WERROR)
+  list(APPEND SWASHM_WARNINGS -Werror)
+endif()
+
+# Debug builds optimize a little (-Og runs at -O2 speed), trap on
+# undefined behavior with no sanitizer runtime, and make affirm trap
+# (SWASHM_CHECKED). GCC 12 lacks -fsanitize-trap, so the older spelling
+# stands in. i686 drops the alignment check: 8-byte fields are 4-aligned
+# in its structs.
+set(SWASHM_DEBUG "")
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-fsanitize-trap=undefined SWASHM_HAVE_UBTRAP)
+if(SWASHM_HAVE_UBTRAP)
+  set(SWASHM_DEBUG -fsanitize=undefined -fsanitize-trap=undefined)
+else()
+  check_cxx_compiler_flag(-fsanitize-undefined-trap-on-error
+                          SWASHM_HAVE_UBTRAP2)
+  if(SWASHM_HAVE_UBTRAP2)
+    set(SWASHM_DEBUG -fsanitize=undefined -fsanitize-undefined-trap-on-error)
+  else()
+    message(WARNING "swashm: Debug builds without UBSan")
+  endif()
+endif()
+if(SWASHM_DEBUG AND SWASHM_I686)
+  list(APPEND SWASHM_DEBUG -fno-sanitize=alignment)
+endif()
+
+# Flags for swashm's own targets that compile swashm.cpp or its pieces:
+# the library, the unit tests, the unity hosts. Release is -O2 rather
+# than CMake's -O3, the level the frame and dispatch gates and the
+# benchmarks measure; with no build type at all, -O2 too, never -O0 by
+# accident.
+function(swashm_flags target)
+  set_target_properties(${target} PROPERTIES
+    CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  target_compile_options(${target} PRIVATE
+    ${SWASHM_BASEFLAGS} ${SWASHM_WARNINGS}
+    "$<$<CONFIG:Debug>:-Og;-g3;${SWASHM_DEBUG}>"
+    "$<$<CONFIG:Release>:-O2>")
+  target_compile_definitions(${target} PRIVATE
+    "$<$<CONFIG:Debug>:SWASHM_CHECKED>")
+  target_link_options(${target} PRIVATE
+    "$<$<CONFIG:Debug>:${SWASHM_DEBUG}>")
+  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    target_compile_options(${target} PRIVATE -O2)
+  endif()
+endfunction()
+
+add_library(swashm STATIC src/swashm.cpp)
+add_library(swashm::swashm ALIAS swashm)
+target_include_directories(swashm PUBLIC
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>)
+swashm_flags(swashm)
+
+if(SWASHM_TESTS)
+  enable_testing()                  # never include(CTest) in a library
+  add_subdirectory(tests)
+endif()
+if(SWASHM_TOOLS OR SWASHM_TESTS)    # the gates are tests
+  add_subdirectory(tools)
+endif()
+if(SWASHM_FUZZ)
+  add_subdirectory(fuzz)
+endif()
+if(SWASHM_BENCH)
+  add_subdirectory(bench)
+endif()

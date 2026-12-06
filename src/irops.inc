@@ -1,0 +1,58 @@
+// irops.inc: the IR op X-list (§6.2), one row per op, in fragments
+//
+// A row is IR(NAME, FORMAT, WIDTH, FLAGS):
+//   NAME    the op: IR_NAME in defs.cpp's IrOp enum, L_NAME its handler
+//           label in run()
+//   FORMAT  the cell layout: FMT_FORMAT in defs.cpp's format table, which
+//           also says which fields are slots, spans, costs or immediates
+//   WIDTH   slots per value field (the format's 'v' roles): 1, or 2 for
+//           a v128; scalar ('s') fields are always one slot
+//   FLAGS   0, or an | of PRODUCES, TRAPS, CHARGES, BRANCH, TERMINATOR,
+//           CALLS, STUB, and the kinds of the index immediates, X1<kind>
+//           and X2<kind> (defs.cpp)
+//
+// Names. An op that implements one Wasm instruction takes its mnemonic,
+// uppercased, with '.' and '_' removed: i32.add is I32ADD, and
+// i32.trunc_sat_f32_s is I32TRUNCSATF32S. Suffixes mark variants:
+//   ...I    the right operand is an imm32 (DAI): I32ADDI, I64LTSI
+//   ...K    the right operand is a float's imm64 bits (DAK): F64MULK
+//   ...V    the v128 form of a width-1 op: GLOBALGETV, SELECTV. COPY
+//           and RET1 have none: a v128 copies with MOVE and returns with
+//           RETN, n = 2
+// Compare+branch ops are BR<relation>[64][I]: BRLTS compares two i32
+// slots, BRLTS64 two i64 slots, and BRLTSI and BRLTS64I a slot against
+// the imm16 in r.b (sign-extended). BRZ, BRNZ, BRZ64 and BRNZ64 test one
+// slot against zero. There is no SUBI: x - k is ADDI with -k. Ops with
+// no single Wasm counterpart have descriptive names: MEMSIZE, MEMGROW,
+// MEMFILL, MEMCOPY, MEMINIT, DATADROP, TABLE*, CONST32, CONST64, CONSTV,
+// COPY, MOVE, FUEL, ENTER, EXIT, CANON*, and the call variants.
+//
+// One op serves several Wasm instructions when their bits agree, and the
+// wasmops rows name the op each one uses:
+//   I32WRAPI64     also i64.extend_i32_u (both zero-extend the low half)
+//   I32LOAD        also f32.load and i64.load32_u
+//   I64LOAD        also f64.load
+//   I32LOAD8U      also i64.load8_u; likewise I32LOAD16U
+//   I32STORE       also f32.store and i64.store32
+//   I64STORE       also f64.store
+//   I32STORE8      also i64.store8; likewise I32STORE16
+//   I64EQZ         also ref.is_null (null is the word 0)
+//   CONSTV         also v128.const, once materialized
+//   I32X4SPLAT     also f32x4.splat; I64X2SPLAT also f64x2.splat
+//   I32X4EXTRACTLANE, I32X4REPLACELANE, I64X2EXTRACTLANE and
+//   I64X2REPLACELANE also their f32x4 and f64x2 forms
+// Reinterpretations need no op at all: their wasmops rows say IR_RETYPE.
+//
+// Each fragment has one owner per milestone (§12). Adding a row means
+// adding its handler L_NAME to the matching h_*.inc, or the label table
+// in run() fails to compile. The order of rows is the op numbering, which
+// nothing outside one build depends on.
+//
+// This is free and unencumbered software released into the public domain.
+#include "irops_ctl.inc"
+#include "irops_int.inc"
+#include "irops_float.inc"
+#include "irops_mem.inc"
+#include "irops_ref.inc"
+#include "irops_simd.inc"
+#include "irops_fused.inc"

@@ -1,0 +1,226 @@
+// base.cpp: foundation: types, assertions, arena allocation, strings, sort
+//
+// The guarded block is the house base. A host that includes swashm.cpp
+// into its own unity build defines SWASHM_HOSTBASE and provides those
+// names itself (§1.3). Nothing else here uses a name from the house base:
+// allocation is make/makeback/makebytes, which return null on failure
+// instead of calling a host's os_oom, and strings are swashm_Str.
+//
+// This is free and unencumbered software released into the public domain.
+
+#ifndef SWASHM_HOSTBASE
+using u8   = unsigned char;
+using b32  = decltype(0);
+using i32  = decltype(0);
+using u32  = decltype(0u);
+using i64  = decltype(0ll);
+using u64  = decltype(0ull);
+using iz   = decltype((u8 *)0 - (u8 *)0);
+using uz   = decltype(sizeof(0));
+using byte = decltype('0');
+template<typename T> void *operator new(uz, T *p) noexcept { return p; }
+struct Arena { byte *beg = {}; byte *end = {}; };
+#endif
+using i8   = signed char;           // identical redeclarations are legal
+using u16  = unsigned short;        // C++, so these need no guard
+using i16  = short;
+using f32  = float;
+using f64  = double;
+using uptr = decltype((uz)0);
+
+// affirm traps in test builds and in SWASHM_CHECKED builds (CMake's
+// Debug). The design calls the latter SWASHM_TRAP, which is also the
+// public status constant: defining it as a macro breaks swashm.h.
+#ifndef affirm
+#  define SWASHM_AFFIRM 1
+#  if defined(SWASHM_TEST) || defined(SWASHM_CHECKED)
+#    define affirm(c)  while (!(c)) __builtin_trap()
+#  else
+#    define affirm(c)  while (!(c)) __builtin_unreachable()
+#  endif
+#endif
+#define harden(c)    while (!(c)) __builtin_trap()
+#define countof(a)   (iz)(sizeof(a) / sizeof(*(a)))
+
+
+// Allocation
+
+// Test hooks (swashm_test.h). In SWASHM_TEST builds, and only there,
+// the library keeps static state: the hooks, the latest load's work, and
+// the OOM injection countdown (§9.5), where a positive count makes the
+// allocation that brings it to zero fail, once.
+#ifdef SWASHM_TEST
+static swashm_Test     testhooks;
+static swashm_TestWork testwork;    // set by loadmodule at every load
+static i32             failcountdown;
+
+static b32 failpoint()
+{
+    return failcountdown>0 && !--failcountdown;
+}
+
+void swashm_testset(swashm_Test *t)
+{
+    testhooks = t ? *t : swashm_Test{};
+    failcountdown = testhooks.failafter;
+}
+
+swashm_TestWork swashm_testwork()
+{
+    return testwork;
+}
+#else
+static b32 failpoint()
+{
+    return 0;
+}
+#endif
+
+// Front allocation, zeroed, for objects that live as long as the arena.
+// Returns null instead of aborting; the caller reports SWASHM_OOM.
+template<typename T>
+static T *make(Arena *a, iz count = 1)
+{
+    iz size  = sizeof(T);
+    iz pad   = -(uptr)a->beg & (alignof(T) - 1);
+    iz avail = a->end - a->beg;
+    if (count<0 || pad>avail || count>(avail - pad)/size || failpoint()) {
+        return 0;                   // pad is checked first: a zero count
+    }                               // must not move beg past end
+    T *r = (T *)(a->beg + pad);
+    affirm(r || !count);            // no arena holds address zero; GCC's
+    a->beg += pad + count*size;     // -Warray-bounds needs telling
+    for (iz i = 0; i < count; i++) {
+        new (r+i) T();              // becomes memset for trivial types
+    }
+    return r;
+}
+
+// Back allocation, zeroed, for temporary work. Released by restoring
+// a->end to a value saved before.
+template<typename T>
+static T *makeback(Arena *a, iz count = 1)
+{
+    iz size  = sizeof(T);
+    iz avail = a->end - a->beg;
+    if (count<0 || count>avail/size || failpoint()) {
+        return 0;
+    }
+    iz off = avail - count*size;                // offsets, never stray pointers
+    off -= (uptr)(a->beg + off) & (alignof(T) - 1);
+    if (off < 0) {
+        return 0;
+    }
+    a->end = a->beg + off;
+    T *r = (T *)a->end;
+    affirm(r || !count);                        // as in make
+    for (iz i = 0; i < count; i++) {
+        new (r+i) T();
+    }
+    return r;
+}
+
+// Uninitialized front allocation, for linear memory and IR. The
+// alignment is a power of two. Returns null on failure.
+[[maybe_unused]] static byte *makebytes(Arena *a, iz len, iz align)
+{
+    iz pad   = -(uptr)a->beg & (uptr)(align - 1);
+    iz avail = a->end - a->beg;
+    if (len<0 || pad>avail || len>avail-pad || failpoint()) {
+        return 0;
+    }
+    byte *r = a->beg + pad;
+    a->beg += pad + len;
+    return r;
+}
+
+// The mem* builtins, skipping zero lengths: a null pointer with length
+// zero is undefined behavior in the libc functions they may become.
+[[maybe_unused]] static void xcpy(void *dst, void *src, iz len)
+{
+    if (len) __builtin_memcpy(dst, src, (uz)len);
+}
+
+[[maybe_unused]] static void xmov(void *dst, void *src, iz len)
+{
+    if (len) __builtin_memmove(dst, src, (uz)len);
+}
+
+[[maybe_unused]] static void xset(void *dst, i32 c, iz len)
+{
+    if (len) __builtin_memset(dst, c, (uz)len);
+}
+
+
+// Strings: swashm_Str, never the house Str
+
+// A null-terminated string, such as a static message, as a swashm_Str.
+[[maybe_unused]] static swashm_Str cstr(char const *s)
+{
+    swashm_Str r = {(u8 *)s, 0};
+    if (s) {
+        for (; s[r.len]; r.len++) {}
+    }
+    return r;
+}
+
+[[maybe_unused]] static b32 streq(swashm_Str a, swashm_Str b)
+{
+    if (a.len != b.len) {
+        return 0;
+    }
+    for (iz i = 0; i < a.len; i++) {
+        if (a.data[i] != b.data[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Byte-wise order, for sorting and binary search: negative, 0 or positive.
+[[maybe_unused]] static i32 strorder(swashm_Str a, swashm_Str b)
+{
+    iz len = a.len<b.len ? a.len : b.len;
+    for (iz i = 0; i < len; i++) {
+        i32 d = a.data[i] - b.data[i];
+        if (d) {
+            return d;
+        }
+    }
+    return a.len<b.len ? -1 : a.len>b.len;
+}
+
+
+// Sorting
+
+// Stable bottom-up merge sort of n elements, where before(x, y) means *x
+// goes strictly before *y. The scratch array tmp holds n elements, and
+// the result ends up in a. Returns the number of comparisons, which
+// callers charge to a work budget (§5.5). Elements are copied as bytes.
+template<typename T>
+static iz msort(T *a, T *tmp, iz n, b32 (*before)(T *, T *))
+{
+    iz work = 0;
+    T *src  = a;
+    T *dst  = tmp;
+    for (iz w = 1; w < n; w *= 2) {
+        for (iz lo = 0; lo < n; lo += 2*w) {
+            iz mid = n-lo > w   ? lo + w   : n;
+            iz hi  = n-lo > 2*w ? lo + 2*w : n;
+            iz i = lo, j = mid, k = lo;
+            while (i<mid && j<hi) {
+                work++;
+                dst[k++] = before(src+j, src+i) ? src[j++] : src[i++];
+            }
+            while (i < mid) dst[k++] = src[i++];
+            while (j < hi)  dst[k++] = src[j++];
+        }
+        T *t = src;
+        src  = dst;
+        dst  = t;
+    }
+    if (src != a) {
+        xcpy(a, src, n*(iz)sizeof(T));
+    }
+    return work;
+}

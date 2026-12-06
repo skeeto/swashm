@@ -1,0 +1,70 @@
+// header.c: the public headers alone, compiled as C99, C11, C++11 and
+// C++20 (§9.3)
+//
+// The header-* CTests compile this with -fsyntax-only and -Wall -Wextra
+// -Wconversion -pedantic -Werror. It includes nothing else, and
+// swashm_test.h includes nothing, so each header must stand alone. It
+// touches every macro and the structs a host fills in, so each must be
+// valid in all four languages.
+//
+// This is free and unencumbered software released into the public domain.
+#include "../swashm_test.h"
+#include "../swashm.h"
+
+static void chaos(void *ctx, unsigned long long *slots, int nslots)
+{
+    if (nslots > 0) {
+        slots[0] = ctx ? 1u : 0u;
+    }
+}
+
+int header_testhooks(void);
+int header_testhooks(void)
+{
+    swashm_Test     hooks = {1, 0, chaos, 0};
+    swashm_TestWork work;
+    swashm_testset(&hooks);
+    work = swashm_testwork();
+    swashm_testset(0);
+    return (int)(work.used <= work.budget);
+}
+
+static int host(swashm_Call *call)
+{
+    unsigned long long payload = swashm_externpayload(call->slots[0]);
+    call->slots[0] = swashm_externref(payload + 1);
+    if (!call->resumed) {
+        return swashm_charge(call, 1);
+    }
+    return swashm_trap(call, swashm_str("host trap"));
+}
+
+int header_check(swashm_Arena *, swashm_Arena, swashm_Arena *);
+int header_check(swashm_Arena *perm, swashm_Arena scratch, swashm_Arena *region)
+{
+    static unsigned char wasm[8] = {0, 'a', 's', 'm', 1, 0, 0, 0};
+    swashm_Str        bytes = {wasm, (swashm_Size)sizeof(wasm)};
+    swashm_LoadConfig conf  = {SWASHM_F_V2, SWASHM_LOAD_NAMES};
+    swashm_Load       ld    = swashm_load(perm, scratch, bytes, &conf);
+    swashm_Config     sconf = {0, 0, 0, 0, 0};
+    swashm_Store     *store = swashm_newstore(region, &sconf);
+    swashm_Exec      *exec  = swashm_newexec(store, 0);
+    swashm_Type       params[2] = {SWASHM_I32, SWASHM_FUNCREF | SWASHM_NONNULL};
+    swashm_FuncType  *type  = swashm_newfunctype(store, params, 2, params, 1);
+    swashm_Func      *func  = swashm_newfunc(store, type, host, 0);
+    swashm_Extern     imports[1];
+    swashm_Val        arg;
+    swashm_Val        result;
+    swashm_Result     r;
+
+    imports[0].kind    = SWASHM_EXTERN_FUNC;
+    imports[0].as.func = func;
+    r = swashm_instantiate(exec, ld.module, imports, 1);
+    arg.type   = SWASHM_I32;
+    arg.as.i32 = 35;
+    r = swashm_call(exec, func, &arg, 1, &result, 1);
+    swashm_setfuel(exec, SWASHM_FUELMAX);
+    return r.status + ld.status + (int)sizeof(swashm_Assumptions) +
+           (int)swashm_statusname(SWASHM_OK).len + (SWASHM_VERSION[0] == '0') +
+           SWASHM_FUELVERSION;
+}

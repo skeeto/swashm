@@ -68,7 +68,8 @@ typedef ptrdiff_t swashm_Size;
 
 // swashm assumes 32-bit int and 64-bit long long, as on every GCC and
 // Clang target it supports. This fails to compile otherwise.
-typedef char swashm_Assumptions[sizeof(int)==4 && sizeof(long long)==8 ? 1 : -1];
+typedef char swashm_Assumptions[
+    sizeof(int)==4 && sizeof(long long)==8 ? 1 : -1];
 
 // Memory the host lends: allocations take from beg upward. Temporary
 // work may also borrow from end downward, and returns it before the
@@ -86,17 +87,19 @@ typedef struct {
 
 // A swashm_Str for a string literal.
 #ifdef __cplusplus
-#  define swashm_str(s) (swashm_Str{(unsigned char *)(s), (swashm_Size)(sizeof(s) - 1)})
+#  define swashm_str(s) \
+    (swashm_Str{(unsigned char *)(s), (swashm_Size)(sizeof(s) - 1)})
 #else
-#  define swashm_str(s) ((swashm_Str){(unsigned char *)(s), (swashm_Size)(sizeof(s) - 1)})
+#  define swashm_str(s) \
+    ((swashm_Str){(unsigned char *)(s), (swashm_Size)(sizeof(s) - 1)})
 #endif
 
-typedef struct swashm_Module   swashm_Module;    // decoded, validated, translated
+typedef struct swashm_Module   swashm_Module;    // validated and translated
 typedef struct swashm_Store    swashm_Store;     // owner of runtime objects
 typedef struct swashm_Exec     swashm_Exec;      // execution context
 typedef struct swashm_Instance swashm_Instance;  // an instantiated module
 typedef struct swashm_Func     swashm_Func;      // Wasm or host function
-typedef struct swashm_FuncType swashm_FuncType;  // canonical function type, per store
+typedef struct swashm_FuncType swashm_FuncType;  // a store's function type
 typedef struct swashm_Table    swashm_Table;
 typedef struct swashm_Memory   swashm_Memory;
 typedef struct swashm_Global   swashm_Global;
@@ -160,24 +163,24 @@ swashm_Str swashm_statusname(int status);
 typedef unsigned long long swashm_Type;
 
 enum {
-    SWASHM_I32          = 0x7f,
-    SWASHM_I64          = 0x7e,
-    SWASHM_F32          = 0x7d,
-    SWASHM_F64          = 0x7c,
-    SWASHM_V128         = 0x7b,
-    SWASHM_FUNCREF      = 0x70,     // (ref null func)
-    SWASHM_EXTERNREF    = 0x6f,     // (ref null extern)
-    SWASHM_EXNREF       = 0x69,     // (ref null exn), 3.0
-    SWASHM_NULLFUNCREF  = 0x73,     // (ref null nofunc), 3.0
-    SWASHM_NULLEXTERNREF= 0x72,     // (ref null noextern), 3.0
-    SWASHM_NULLEXNREF   = 0x74,     // (ref null noexn), 3.0
-    SWASHM_ANYREF       = 0x6e,     // reserved for GC
-    SWASHM_EQREF        = 0x6d,     // reserved for GC
-    SWASHM_I31REF       = 0x6c,     // reserved for GC
-    SWASHM_STRUCTREF    = 0x6b,     // reserved for GC
-    SWASHM_ARRAYREF     = 0x6a,     // reserved for GC
-    SWASHM_NULLREF      = 0x71,     // reserved for GC: (ref null none)
-    SWASHM_NONNULL      = 0x100,    // flag: (ref ht) rather than (ref null ht)
+    SWASHM_I32           = 0x7f,
+    SWASHM_I64           = 0x7e,
+    SWASHM_F32           = 0x7d,
+    SWASHM_F64           = 0x7c,
+    SWASHM_V128          = 0x7b,
+    SWASHM_FUNCREF       = 0x70,     // (ref null func)
+    SWASHM_EXTERNREF     = 0x6f,     // (ref null extern)
+    SWASHM_EXNREF        = 0x69,     // (ref null exn), 3.0
+    SWASHM_NULLFUNCREF   = 0x73,     // (ref null nofunc), 3.0
+    SWASHM_NULLEXTERNREF = 0x72,     // (ref null noextern), 3.0
+    SWASHM_NULLEXNREF    = 0x74,     // (ref null noexn), 3.0
+    SWASHM_ANYREF        = 0x6e,     // reserved for GC
+    SWASHM_EQREF         = 0x6d,     // reserved for GC
+    SWASHM_I31REF        = 0x6c,     // reserved for GC
+    SWASHM_STRUCTREF     = 0x6b,     // reserved for GC
+    SWASHM_ARRAYREF      = 0x6a,     // reserved for GC
+    SWASHM_NULLREF       = 0x71,     // reserved for GC: (ref null none)
+    SWASHM_NONNULL       = 0x100,    // flag: (ref ht), not (ref null ht)
     SWASHM_CONCRETE     = 0x200,    // flag: concrete heap type, index above
 };
 
@@ -230,7 +233,8 @@ enum {
     SWASHM_F_EXTCONST    = 1<<4,    // 3.0 extended constant expressions
     SWASHM_F_MULTIMEMORY = 1<<5,    // 3.0 multiple memories
     SWASHM_F_MEMORY64    = 1<<6,    // 3.0 64-bit memories and tables
-    SWASHM_F_RELAXEDSIMD = 1<<7,    // 3.0 relaxed SIMD, deterministic; needs SIMD
+    SWASHM_F_RELAXEDSIMD = 1<<7,    // 3.0 relaxed SIMD, deterministic;
+                                    //   needs SWASHM_F_SIMD
     SWASHM_F_FUNCREFS    = 1<<8,    // 3.0 typed function references
     SWASHM_F_EXCEPTIONS  = 1<<9,    // 3.0 exception handling (exnref)
     SWASHM_F_GC          = 1<<10,   // reserved: GC modules get SWASHM_LIMIT
@@ -270,9 +274,10 @@ typedef struct {
 // Decode, validate and translate a binary module. The module and its
 // translated code are allocated from *perm; on failure *perm is left
 // exactly as it was. Temporary work comes from the end of scratch, or
-// from the end of *perm when scratch is empty. The work done is linear
-// in the input length; memory used is at most about 40 bytes per input
-// byte plus 1 MiB. A null config takes the defaults.
+// from the end of *perm when scratch is empty. Work and memory are
+// linear in the input length: perm takes at most 48 bytes per input
+// byte plus 64 KiB, and scratch at most 96 bytes per byte of the
+// largest function body plus 4 MiB. A null config takes the defaults.
 swashm_Load swashm_load(swashm_Arena *perm, swashm_Arena scratch,
                         swashm_Str wasm, swashm_LoadConfig *);
 

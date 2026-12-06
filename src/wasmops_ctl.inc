@@ -1,0 +1,20 @@
+// wasmops_ctl.inc: Wasm opcodes: control and calls
+//
+// Rows WASMOP(NAME, PREFIX, CODE, TEXT, IMM, SIG, FEATURE, IROP, IMMOP,
+// CLASS); wasmops.inc explains the columns. Owner: M1 valid.
+//
+// This is free and unencumbered software released into the public domain.
+//     name          prefix code  text             imm        sig  feature irop  immop class
+WASMOP(UNREACHABLE,  0,     0x00, "unreachable",   NONE,      "",  MVP,    TRAP, NONE, CONTROL)
+WASMOP(NOP,          0,     0x01, "nop",           NONE,      ":", MVP,    NONE, NONE, SIMPLE)
+WASMOP(BLOCK,        0,     0x02, "block",         BLOCKTYPE, "",  MVP,    NONE, NONE, CONTROL)
+WASMOP(LOOP,         0,     0x03, "loop",          BLOCKTYPE, "",  MVP,    NONE, NONE, CONTROL)
+WASMOP(IF,           0,     0x04, "if",            BLOCKTYPE, "",  MVP,    NONE, NONE, CONTROL)
+WASMOP(ELSE,         0,     0x05, "else",          NONE,      "",  MVP,    NONE, NONE, CONTROL)
+WASMOP(END,          0,     0x0b, "end",           NONE,      "",  MVP,    NONE, NONE, CONTROL)
+WASMOP(BR,           0,     0x0c, "br",            LABEL,     "",  MVP,    NONE, NONE, CONTROL)
+WASMOP(BRIF,         0,     0x0d, "br_if",         LABEL,     "",  MVP,    NONE, NONE, CONTROL)
+WASMOP(BRTABLE,      0,     0x0e, "br_table",      BRTABLE,   "",  MVP,    NONE, NONE, CONTROL)
+WASMOP(RETURN,       0,     0x0f, "return",        NONE,      "",  MVP,    NONE, NONE, CONTROL)
+WASMOP(CALL,         0,     0x10, "call",          FUNC,      "",  MVP,    NONE, NONE, CALL)
+WASMOP(CALLINDIRECT, 0,     0x11, "call_indirect", CALLI,     "",  MVP,    NONE, NONE, CALL)
