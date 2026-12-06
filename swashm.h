@@ -373,7 +373,9 @@ swashm_Custom swashm_customat(swashm_Module *, swashm_Size i);
 // commit [old, size) in place and return ptr, or null to refuse; moving
 // is not allowed. With size zero: release the block. Committed bytes
 // must read as zero. Memories made this way never move, so their
-// swashm_membytes pointers stay valid.
+// swashm_membytes pointers stay valid. The hook must not call into its
+// store: calls, instantiation and constructors on it are SWASHM_BADCALL
+// or 0 while the hook runs.
 typedef void *(*swashm_Alloc)(void *ctx, void *ptr, swashm_Size old,
                               swashm_Size size, swashm_Size max);
 

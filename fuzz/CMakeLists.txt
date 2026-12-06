@@ -24,7 +24,9 @@
 #
 # CTests: fuzz-regress/<target> replays fuzz/regress/<target>/, every
 # finding, when it exists at configure time (label fuzz-regress); builds
-# without SWASHM_FUZZ replay it through tests/CMakeLists.txt instead.
+# without SWASHM_FUZZ replay it through tests/CMakeLists.txt instead,
+# every target but fuzz_validdiff, which needs libwabt. A new target
+# joins both lists.
 #
 # Seeds: the target swashm-fuzz-seeds copies the converted spec2 tree's
 # modules to seeds/fuzz_load and its scripts to seeds/fuzz_json in this
@@ -95,8 +97,34 @@ endfunction()
 
 swashm_add_fuzzer(fuzz_load fuzz_load.cpp)
 swashm_add_fuzzer(fuzz_json fuzz_json.cpp)
+swashm_add_fuzzer(fuzz_verify UNITY fuzz_verify.cpp)
 
-foreach(t fuzz_load fuzz_json)
+# M2 smith: the targets on smith's modules, each including fuzz/smith.cpp
+swashm_add_fuzzer(fuzz_run fuzz_run.cpp)
+swashm_add_fuzzer(fuzz_resume fuzz_resume.cpp)
+swashm_add_fuzzer(fuzz_stack fuzz_stack.cpp)
+swashm_add_fuzzer(fuzz_oom fuzz_oom.cpp)
+swashm_add_fuzzer(fuzz_chaos fuzz_chaos.cpp)
+swashm_add_fuzzer(fuzz_diff fuzz_diff.cpp)
+
+# fuzz_diff against wasm3: off by default; libm3.a built out of tree
+# from a wasm3 checkout with -Dd_m3GuardedMemory=0 (fuzz/fuzz_diff.cpp).
+option(SWASHM_FUZZ_WASM3 "Build fuzz_diff against wasm3" OFF)
+if(SWASHM_FUZZ_WASM3)
+  set(SWASHM_WASM3_INCLUDE "" CACHE PATH "wasm3 source directory (wasm3.h)")
+  set(SWASHM_WASM3_LIB "" CACHE FILEPATH "wasm3 static library (libm3.a)")
+  if(NOT EXISTS "${SWASHM_WASM3_INCLUDE}/wasm3.h" OR
+     NOT EXISTS "${SWASHM_WASM3_LIB}")
+    message(FATAL_ERROR "swashm: SWASHM_FUZZ_WASM3 needs "
+      "SWASHM_WASM3_INCLUDE and SWASHM_WASM3_LIB")
+  endif()
+  target_compile_definitions(fuzz_diff PRIVATE SWASHM_DIFF_WASM3)
+  target_include_directories(fuzz_diff SYSTEM PRIVATE ${SWASHM_WASM3_INCLUDE})
+  target_link_libraries(fuzz_diff PRIVATE ${SWASHM_WASM3_LIB})
+endif()
+
+foreach(t fuzz_load fuzz_json fuzz_verify fuzz_run fuzz_resume fuzz_stack
+          fuzz_oom fuzz_chaos fuzz_diff)
   set(regress ${CMAKE_CURRENT_SOURCE_DIR}/regress/${t})
   if(IS_DIRECTORY ${regress})
     if(SWASHM_HAVE_LIBFUZZER)
@@ -160,6 +188,14 @@ if(SWASHM_FUZZ_WABT)
   target_link_libraries(fuzz_validdiff PRIVATE ${SWASHM_WABT_LIB})
   if(SWASHM_WABT_CRYPTO)
     target_link_libraries(fuzz_validdiff PRIVATE ${SWASHM_WABT_CRYPTO})
+  endif()
+  # fuzz_diff against libwabt's interpreter, under the same option
+  target_compile_definitions(fuzz_diff PRIVATE SWASHM_DIFF_WABT)
+  target_include_directories(fuzz_diff SYSTEM PRIVATE ${SWASHM_WABT_INCLUDE})
+  target_compile_options(fuzz_diff PRIVATE -fexceptions -frtti)
+  target_link_libraries(fuzz_diff PRIVATE ${SWASHM_WABT_LIB})
+  if(SWASHM_WABT_CRYPTO)
+    target_link_libraries(fuzz_diff PRIVATE ${SWASHM_WABT_CRYPTO})
   endif()
   set(regress ${CMAKE_CURRENT_SOURCE_DIR}/regress/fuzz_validdiff)
   if(IS_DIRECTORY ${regress})

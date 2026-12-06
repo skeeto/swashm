@@ -1,0 +1,43 @@
+# specfiles.cmake: the spec suites' file helpers (tests/CMakeLists.txt)
+#
+# No targets or tests here, so specfiles_test.cmake can run these in
+# script mode (CTest runner/specfiles).
+#
+# This is free and unencumbered software released into the public domain.
+
+# The files under dir ending in ext (".wast", ".json"), relative to dir
+# and sorted, leaving out every path with a component that starts with a
+# dot: macOS tar adds an AppleDouble ._X.json beside each file with
+# extended attributes, which would become a failing test and change
+# spec2's count of 90.
+function(swashm_spec_files dir ext out)
+  set(depends CONFIGURE_DEPENDS)
+  if(CMAKE_SCRIPT_MODE_FILE)
+    set(depends "")
+  endif()
+  file(GLOB_RECURSE all ${depends} RELATIVE "${dir}" "${dir}/*${ext}")
+  set(files "")
+  foreach(rel IN LISTS all)
+    if(NOT rel MATCHES "(^|/)\\.")
+      list(APPEND files "${rel}")
+    endif()
+  endforeach()
+  list(SORT files)
+  set(${out} "${files}" PARENT_SCOPE)
+endfunction()
+
+# The runner arguments a script of swashm's own asks for, such as --fuel,
+# with lines ";; runner: ARGS". The JSON does not carry them, so a
+# pre-converted tree reads them from the .wast beside tests/wast.
+function(swashm_runner_args wast out)
+  set(extra "")
+  if(EXISTS "${wast}")
+    file(STRINGS "${wast}" lines REGEX "^;; runner: ")
+    foreach(line IN LISTS lines)
+      string(REGEX REPLACE "^;; runner: " "" line "${line}")
+      separate_arguments(args UNIX_COMMAND "${line}")
+      list(APPEND extra ${args})
+    endforeach()
+  endif()
+  set(${out} "${extra}" PARENT_SCOPE)
+endfunction()

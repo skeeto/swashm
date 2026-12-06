@@ -1,32 +1,102 @@
 // api.cpp: the extern "C" functions of swashm.h: argument checks, results
 //
-// Each public function checks its arguments, then calls into the files
-// that do the work. invoke is the one way into run() from the host side
-// (§12.3). M0: swashm_statusname is complete; every other function is a
-// stub that fails safely: SWASHM_LIMIT "not implemented" for statuses
-// and results, 0 for objects and counts, -1 for indexes and growth, a
-// zero kind or type for values. M1 adds loading and module
-// introspection. Owners: M1 reader (loading and module introspection),
-// M2 embed (the rest).
+// Each public function checks its arguments (§2.1: magic words, the
+// owning store, counts, types, the exec's state, reference words), then
+// calls into the files that do the work. store.cpp holds the store,
+// exec and object constructors; this file the calls, the linker, object
+// access and backtraces. Misuse is SWASHM_BADCALL, or 0, -1 or a zero
+// kind or type where a function returns no status.
+//
+// invoke is the one way into run() from the host side (§12.3). A call
+// writes its arguments at x->r.top and runs an activation from the
+// exec's stub (§7.3). From a host function the call is nested: the
+// outer activation's registers go to x->acts and come back when the
+// nested one ends, whatever its outcome (§7.4). Only a stop in the
+// bottom activation suspends the exec, for swashm_resume; every other
+// outcome discards the activation's frames by restoring the registers.
+// The exec's stop snapshot, for backtraces, is taken at every outcome
+// but OK, except that a host function failing after a failed nested
+// call keeps the nested call's (§7.6). Calls into a store from its
+// swashm_Alloc hook are misuse (store.cpp's hookcall). Owners: M1
+// reader (loading and module introspection), M2 embed (the rest).
 //
 // This is free and unencumbered software released into the public domain.
 
-// The status every stub result carries.
-static swashm_Result stubresult()
+static b32 isstop(i32 st)
 {
-    swashm_Result r = {};
-    r.status  = SWASHM_LIMIT;
-    r.import  = -1;
-    r.message = cstr("not implemented");
-    return r;
+    return st==SWASHM_OUTOFFUEL || st==SWASHM_INTERRUPTED ||
+           st==SWASHM_YIELDED;
+}
+
+// Run activation d of x from x->r, then settle it. A stop in the bottom
+// activation suspends the exec with x->r as run() left it. Anything else
+// ends the activation: back to the outer activation's registers, or to
+// the idle base, which discards the frames.
+//
+// The stop snapshot: when a host function's status ends the activation
+// (hoststatus sets x->resumehost), the snapshot's target is that host
+// function, the innermost frame. If it failed after a nested call that
+// failed, callhost left that call's deeper snapshot, which stays: the
+// stack the failure came from (§7.6). A nested activation's stop can
+// never be resumed, so its resume marker goes with it.
+static i32 enter(swashm_Exec *x, i32 d)
+{
+    swashm_Store *s = x->store;
+    x->state = EXEC_RUNNING;
+    x->depth = d + 1;
+    s->depth++;
+    i32 st = run(x, 0);
+    s->depth--;
+    swashm_Func *from = x->resumehost;
+    if (st!=SWASHM_OK && (!from || x->stopdepth<=d+1)) {
+        x->stop        = x->r;
+        x->stop.target = from ? from : x->r.target;
+        x->stopdepth   = d + 1;
+    }
+    if (!d && isstop(st)) {
+        x->state = EXEC_SUSPENDED;
+        x->depth = 0;
+    } else if (d) {
+        x->r          = x->acts[d-1].outer;
+        x->depth      = d;
+        x->resumehost = 0;
+        x->resumeip   = 0;
+    } else {
+        execreset(x);
+        x->state = EXEC_IDLE;
+    }
+    return st;
 }
 
 // Call f on x with arguments in args, which also receives the results
-// (the swashm_Call slot encoding). x->r.inst starts as f->inst, or for a
-// host function &store->hostinst. M0 stub.
-static i32 invoke(swashm_Exec *, swashm_Func *, u64 *)
+// (the swashm_Call slot encoding). args is x->r.top, with room for the
+// arguments and results. x->r.inst starts as f->inst, or for a host
+// function &store->hostinst.
+static i32 invoke(swashm_Exec *x, swashm_Func *f, u64 *args)
 {
-    return SWASHM_LIMIT;
+    swashm_Store *s = x->store;
+    if (s->depth >= s->conf.reentry) {
+        return SWASHM_EXHAUSTED;
+    }
+    i32 d = x->depth;
+    if (d) {
+        x->acts[d-1].outer = x->r;
+        x->acts[d-1].host  = x->r.target;   // callhost's f (§7.4)
+    }
+    x->r.ip       = x->stub;
+    x->r.fp       = args;
+    x->r.inst     = f->host ? &s->hostinst : f->inst;
+    x->r.top      = args;
+    x->r.target   = f;
+    x->r.results  = 0;
+    x->r.rawslots = 0;
+    x->r.nresults = 0;
+    x->resumehost = 0;
+    x->resumeip   = 0;
+    x->trap       = 0;
+    x->msglen     = 0;
+    x->need       = 0;
+    return enter(x, d);
 }
 
 
@@ -220,94 +290,6 @@ swashm_Custom swashm_customat(swashm_Module *m, swashm_Size i)
 }
 
 
-// Stores and execs (M2 embed)
-
-swashm_Store *swashm_newstore(swashm_Arena *, swashm_Config *)
-{
-    return 0;
-}
-
-void swashm_release(swashm_Store *)
-{
-}
-
-swashm_Exec *swashm_newexec(swashm_Store *, swashm_ExecConfig *)
-{
-    return 0;
-}
-
-void swashm_setfuel(swashm_Exec *, long long)
-{
-}
-
-long long swashm_fuel(swashm_Exec *)
-{
-    return 0;
-}
-
-void swashm_interrupt(swashm_Exec *)
-{
-}
-
-
-// Host functions (M2 embed)
-
-swashm_FuncType *swashm_newfunctype(swashm_Store *, swashm_Type *, int,
-                                    swashm_Type *, int)
-{
-    return 0;
-}
-
-swashm_Signature swashm_signature(swashm_FuncType *)
-{
-    return swashm_Signature{};
-}
-
-swashm_Type swashm_reftype(swashm_FuncType *, int)
-{
-    return 0;
-}
-
-swashm_Func *swashm_newfunc(swashm_Store *, swashm_FuncType *,
-                            swashm_HostFunc, void *)
-{
-    return 0;
-}
-
-int swashm_trap(swashm_Call *, swashm_Str)
-{
-    return SWASHM_TRAP;
-}
-
-int swashm_charge(swashm_Call *, long long)
-{
-    return SWASHM_LIMIT;
-}
-
-
-// Host-made externs (M2 embed)
-
-swashm_Memory *swashm_newmemory(swashm_Store *, swashm_ExternType *)
-{
-    return 0;
-}
-
-swashm_Table *swashm_newtable(swashm_Store *, swashm_ExternType *, swashm_Val)
-{
-    return 0;
-}
-
-swashm_Global *swashm_newglobal(swashm_Store *, swashm_ExternType *, swashm_Val)
-{
-    return 0;
-}
-
-swashm_Tag *swashm_newtag(swashm_Store *, swashm_FuncType *)
-{
-    return 0;
-}
-
-
 // Instantiation and linking (M2 embed)
 
 swashm_Result swashm_instantiate(swashm_Exec *x, swashm_Module *m,
@@ -316,127 +298,438 @@ swashm_Result swashm_instantiate(swashm_Exec *x, swashm_Module *m,
     return instantiate(x, m, imports, n);
 }
 
-swashm_Linker *swashm_newlinker(swashm_Store *)
+static b32 islinker(swashm_Linker *l)
 {
-    return 0;
+    return l && l->magic==M_LINKER && isstore(l->store);
 }
 
-int swashm_define(swashm_Linker *, swashm_Str, swashm_Str, swashm_Extern)
+static u64 linkhash(swashm_Str module, swashm_Str name)
 {
-    return SWASHM_LIMIT;
+    u64 h = 0x100;
+    for (iz i = 0; i < module.len; i++) {
+        h = (h ^ module.data[i]) * 1111111111111111111u;
+    }
+    h = (h ^ (u64)module.len) * 1111111111111111111u;
+    for (iz i = 0; i < name.len; i++) {
+        h = (h ^ name.data[i]) * 1111111111111111111u;
+    }
+    return h;
 }
 
-int swashm_defineinstance(swashm_Linker *, swashm_Str, swashm_Instance *)
+// The trie slot of (module, name): its entry, or the null child where
+// it would go.
+static LinkEntry **linkslot(swashm_Linker *l, swashm_Str module,
+                            swashm_Str name)
 {
-    return SWASHM_LIMIT;
+    LinkEntry **e = &l->root;
+    for (u64 h = linkhash(module, name); *e; h <<= 2) {
+        if (streq((*e)->module, module) && streq((*e)->name, name)) {
+            return e;
+        }
+        e = (*e)->child + (h>>62);
+    }
+    return e;
 }
 
-swashm_Result swashm_resolve(swashm_Linker *, swashm_Module *,
-                             swashm_Extern *, swashm_Size)
+swashm_Linker *swashm_newlinker(swashm_Store *s)
 {
-    return stubresult();
+    if (!isstore(s)) {
+        return 0;
+    }
+    swashm_Linker *l = make<swashm_Linker>(&s->region);
+    if (l) {
+        l->magic = M_LINKER;
+        l->store = s;
+    }
+    return l;
 }
 
-int swashm_instancestate(swashm_Instance *)
+int swashm_define(swashm_Linker *l, swashm_Str module, swashm_Str name,
+                  swashm_Extern e)
 {
-    return SWASHM_FAILED;
+    if (!islinker(l) || !strok(module) || !strok(name) ||
+        !externok(l->store, e)) {
+        return SWASHM_BADCALL;
+    }
+    LinkEntry **slot = linkslot(l, module, name);
+    if (*slot) {
+        (*slot)->ext = e;
+        return SWASHM_OK;
+    }
+
+    Arena     *a    = &l->store->region;      // nothing links in until
+    byte      *mark = a->beg;                 //   the end, so a failure
+    LinkEntry *n    = make<LinkEntry>(a);     //   gives the space back
+    Clone      mod  = n ? clone(a, module) : Clone{};
+    Clone      nam  = mod.ok ? clone(a, name) : Clone{};
+    if (!nam.ok) {
+        a->beg = mark;
+        return SWASHM_OOM;
+    }
+    n->module = mod.s;
+    n->name   = nam.s;
+    n->ext    = e;
+    *slot = n;
+    return SWASHM_OK;
 }
 
-swashm_Module *swashm_moduleof(swashm_Instance *)
+// Export i of an instance as an extern.
+static swashm_Extern exportext(swashm_Instance *inst, iz i)
 {
-    return 0;
+    Export       *x = inst->module->exports + i;
+    swashm_Extern e = {};
+    e.kind = x->kind;
+    switch (x->kind) {
+    case SWASHM_EXTERN_FUNC:   e.as.func   = inst->funcs[x->index];    break;
+    case SWASHM_EXTERN_TABLE:  e.as.table  = inst->tables[x->index];   break;
+    case SWASHM_EXTERN_MEMORY: e.as.memory = inst->mems[x->index];     break;
+    case SWASHM_EXTERN_GLOBAL: e.as.global = inst->globals[x->index];  break;
+    case SWASHM_EXTERN_TAG:    e.as.tag    = inst->tags[x->index];     break;
+    default:                   e.kind      = 0;
+    }
+    return e;
+}
+
+int swashm_defineinstance(swashm_Linker *l, swashm_Str module,
+                          swashm_Instance *inst)
+{
+    if (!islinker(l) || !strok(module) || !isinstance(inst) ||
+        inst->store!=l->store || inst->state!=SWASHM_READY) {
+        return SWASHM_BADCALL;
+    }
+    swashm_Module *m = inst->module;
+    for (i32 i = 0; i < m->nexports; i++) {
+        i32 st = swashm_define(l, module, m->exports[i].name,
+                               exportext(inst, i));
+        if (st) {
+            return st;
+        }
+    }
+    return SWASHM_OK;
+}
+
+swashm_Result swashm_resolve(swashm_Linker *l, swashm_Module *m,
+                             swashm_Extern *imports, swashm_Size cap)
+{
+    if (!islinker(l) || !ismodule(m) || cap<m->nimports ||
+        (m->nimports && !imports)) {
+        return badcall();
+    }
+    swashm_Result r = outcome(SWASHM_OK);
+    r.message = swashm_Str{};
+    for (i32 i = 0; i < m->nimports; i++) {
+        Import     *imp  = m->imports + i;
+        LinkEntry **slot = linkslot(l, imp->module, imp->name);
+        imports[i] = *slot ? (*slot)->ext : swashm_Extern{};
+        if (!*slot && !r.status) {
+            r = outcome(SWASHM_LINKERR, swashm_str("unknown import"));
+            r.import = i;
+        }
+    }
+    return r;
+}
+
+int swashm_instancestate(swashm_Instance *inst)
+{
+    return isinstance(inst) ? inst->state : SWASHM_FAILED;
+}
+
+swashm_Module *swashm_moduleof(swashm_Instance *inst)
+{
+    return isinstance(inst) ? inst->module : 0;
 }
 
 
 // Exports and object access (M2 embed)
 
-swashm_Extern swashm_export(swashm_Instance *, swashm_Str)
+swashm_Extern swashm_export(swashm_Instance *inst, swashm_Str name)
 {
-    return swashm_Extern{};
+    if (!isinstance(inst) || inst->state!=SWASHM_READY) {
+        return swashm_Extern{};
+    }
+    iz i = swashm_exportindex(inst->module, name);
+    return i<0 ? swashm_Extern{} : exportext(inst, i);
 }
 
-swashm_Extern swashm_exportat(swashm_Instance *, swashm_Size)
+swashm_Extern swashm_exportat(swashm_Instance *inst, swashm_Size i)
 {
-    return swashm_Extern{};
+    if (!isinstance(inst) || inst->state!=SWASHM_READY ||
+        i<0 || i>=inst->module->nexports) {
+        return swashm_Extern{};
+    }
+    return exportext(inst, i);
 }
 
-swashm_Memory *swashm_memoryof(swashm_Instance *, int)
+swashm_Memory *swashm_memoryof(swashm_Instance *inst, int index)
 {
-    return 0;
+    if (!isinstance(inst) || index<0 || index>=inst->module->nmems) {
+        return 0;
+    }
+    return inst->mems[index];
 }
 
-swashm_ExternType swashm_externtype(swashm_Extern)
+swashm_ExternType swashm_externtype(swashm_Extern e)
 {
-    return swashm_ExternType{};
+    swashm_ExternType t = {};
+    if (!externok(0, e)) {
+        return t;
+    }
+    t.kind = e.kind;
+    switch (e.kind) {
+    case SWASHM_EXTERN_FUNC:
+        t.sig = swashm_signature((swashm_FuncType *)e.as.func->type);
+        break;
+    case SWASHM_EXTERN_TABLE: {
+        swashm_Table *tab = e.as.table;
+        t.type  = cvpublic(tab->type);
+        t.flags = (i32)(tab->flags & (SWASHM_HASMAX | SWASHM_ADDR64));
+        t.min   = tab->size;
+        t.max   = tab->lim.max;
+    } break;
+    case SWASHM_EXTERN_MEMORY: {
+        swashm_Memory *m = e.as.memory;
+        t.flags = (i32)(m->flags & (SWASHM_HASMAX | SWASHM_ADDR64));
+        t.min   = m->size / PAGE;
+        t.max   = m->lim.max;
+    } break;
+    case SWASHM_EXTERN_GLOBAL:
+        t.type  = cvpublic(e.as.global->type);
+        t.flags = e.as.global->mut ? SWASHM_MUTABLE : 0;
+        break;
+    case SWASHM_EXTERN_TAG:
+        t.sig = swashm_signature((swashm_FuncType *)e.as.tag->type);
+        break;
+    }
+    return t;
 }
 
-swashm_FuncType *swashm_functypeof(swashm_Func *)
+swashm_FuncType *swashm_functypeof(swashm_Func *f)
 {
-    return 0;
+    return isfunc(f, 0) ? (swashm_FuncType *)f->type : 0;
 }
 
-swashm_Str swashm_membytes(swashm_Memory *)
+swashm_Str swashm_membytes(swashm_Memory *m)
 {
-    return swashm_Str{};
+    if (!ismemory(m, 0)) {
+        return swashm_Str{};
+    }
+    return swashm_Str{m->base, (iz)m->size};
 }
 
-long long swashm_memgrow(swashm_Memory *, unsigned long long)
+long long swashm_memgrow(swashm_Memory *m, unsigned long long pages)
 {
-    return -1;
+    if (!ismemory(m, 0) || !isstore(m->store)) {
+        return -1;
+    }
+    return memgrow(m->store, m, pages);
 }
 
-swashm_Val swashm_globalget(swashm_Global *)
+swashm_Val swashm_globalget(swashm_Global *g)
 {
-    return swashm_Val{};
+    if (!isglobal(g, 0)) {
+        return swashm_Val{};
+    }
+    return fromslots(cvpublic(g->type), g->val);
 }
 
-int swashm_globalset(swashm_Global *, swashm_Val)
+int swashm_globalset(swashm_Global *g, swashm_Val v)
 {
-    return SWASHM_LIMIT;
+    u64 val[2] = {};
+    if (!isglobal(g, 0) || !g->mut ||
+        !toslots(g->store, cvpublic(g->type), v, val)) {
+        return SWASHM_BADCALL;
+    }
+    g->val[0] = val[0];
+    g->val[1] = val[1];
+    return SWASHM_OK;
 }
 
-unsigned long long swashm_tablesize(swashm_Table *)
+unsigned long long swashm_tablesize(swashm_Table *t)
 {
-    return 0;
+    return istable(t, 0) ? t->size : 0;
 }
 
-swashm_Val swashm_tableget(swashm_Table *, unsigned long long)
+swashm_Val swashm_tableget(swashm_Table *t, unsigned long long i)
 {
-    return swashm_Val{};
+    if (!istable(t, 0) || i>=t->size) {
+        return swashm_Val{};
+    }
+    return fromslots(cvpublic(t->type), t->elems+i);
 }
 
-int swashm_tableset(swashm_Table *, unsigned long long, swashm_Val)
+int swashm_tableset(swashm_Table *t, unsigned long long i, swashm_Val v)
 {
-    return SWASHM_LIMIT;
+    if (!istable(t, 0) || i>=t->size) {
+        return SWASHM_BADCALL;
+    }
+    RefWord w = refword(t->store, cvpublic(t->type), v);
+    if (!w.ok) {
+        return SWASHM_BADCALL;
+    }
+    t->elems[i] = w.word;
+    return SWASHM_OK;
 }
 
-long long swashm_tablegrow(swashm_Table *, unsigned long long, swashm_Val)
+long long swashm_tablegrow(swashm_Table *t, unsigned long long n,
+                           swashm_Val init)
 {
-    return -1;
+    if (!istable(t, 0) || !isstore(t->store)) {
+        return -1;
+    }
+    RefWord w = refword(t->store, cvpublic(t->type), init);
+    if (!w.ok) {
+        return -1;
+    }
+    return tablegrow(t->store, t, n, w.word);
 }
 
 
 // Calls (M2 embed)
 
-swashm_Result swashm_call(swashm_Exec *, swashm_Func *, swashm_Val *, int,
-                          swashm_Val *, int)
+// Slots a call of type t needs at the top of the stack.
+static i32 callslots(CanonType *t)
 {
-    return stubresult();
+    return t->pslots>t->rslots ? t->pslots : t->rslots;
 }
 
-swashm_Result swashm_callraw(swashm_Exec *, swashm_Func *,
-                             unsigned long long *, int)
+// Results of type t from slots into an array of values.
+static void putresults(CanonType *t, u64 *slots, swashm_Val *results)
 {
-    return stubresult();
+    for (i32 i = 0; i < t->nresults; i++) {
+        swashm_Type rt = t->sig[t->nparams+i];
+        results[i] = fromslots(rt, slots);
+        slots += typewidth(rt);
+    }
 }
 
-swashm_Result swashm_resume(swashm_Exec *)
+swashm_Result swashm_call(swashm_Exec *x, swashm_Func *f,
+                          swashm_Val *args, int nargs,
+                          swashm_Val *results, int nresults)
 {
-    return stubresult();
+    if (!isexec(x) || !isstore(x->store) || x->state==EXEC_SUSPENDED ||
+        !isfunc(f, x->store)) {
+        return badcall();
+    }
+    CanonType *t = f->type;
+    if (nargs!=t->nparams || nresults!=t->nresults ||
+        (nargs && !args) || (nresults && !results)) {
+        return badcall();
+    }
+    swashm_Store *s    = x->store;
+    u64          *base = x->r.top;
+    if (x->stackend-base < callslots(t)) {
+        return outcome(SWASHM_EXHAUSTED);
+    }
+    u64 *slot = base;
+    for (i32 i = 0; i < nargs; i++) {
+        if (!toslots(s, t->sig[i], args[i], slot)) {
+            return badcall();
+        }
+        slot += typewidth(t->sig[i]);
+    }
+
+    i32 st = invoke(x, f, base);
+    if (st == SWASHM_OK) {
+        putresults(t, base, results);
+    } else if (x->state == EXEC_SUSPENDED) {
+        x->r.results  = results;            // for swashm_resume
+        x->r.nresults = nresults;
+    }
+    return runresult(x, st);
 }
 
-void swashm_abandon(swashm_Exec *)
+swashm_Result swashm_callraw(swashm_Exec *x, swashm_Func *f,
+                             unsigned long long *slots, int nslots)
 {
+    if (!isexec(x) || !isstore(x->store) || x->state==EXEC_SUSPENDED ||
+        !isfunc(f, x->store)) {
+        return badcall();
+    }
+    CanonType *t    = f->type;
+    i32        need = callslots(t);
+    if (nslots<need || (need && !slots)) {
+        return badcall();
+    }
+    swashm_Store *s = x->store;
+    for (i32 i = 0, k = 0; i < t->nparams; i++) {
+        if (!slotok(s, t->sig[i], slots[k])) {
+            return badcall();
+        }
+        k += typewidth(t->sig[i]);
+    }
+    u64 *base = x->r.top;
+    if (x->stackend-base < need) {
+        return outcome(SWASHM_EXHAUSTED);
+    }
+
+    xmov(base, slots, t->pslots*(iz)sizeof(u64));   // slots may be a host
+    for (i32 i = 0, k = 0; i < t->nparams; i++) {   //   function's own
+        swashm_Type v = t->sig[i];                  // "upper bits ignored":
+        if (v==SWASHM_I32 || v==SWASHM_F32) {       //   zero them (I12)
+            base[k] = (u32)base[k];
+        }
+        k += typewidth(t->sig[i]);
+    }
+    i32 st = invoke(x, f, base);
+    if (st == SWASHM_OK) {
+        xmov(slots, base, t->rslots*(iz)sizeof(u64));
+    } else if (x->state == EXEC_SUSPENDED) {
+        x->r.rawslots = slots;              // for swashm_resume
+        x->r.nresults = t->nresults;
+    }
+    return runresult(x, st);
+}
+
+swashm_Result swashm_resume(swashm_Exec *x)
+{
+    if (!isexec(x) || !isstore(x->store) || x->state!=EXEC_SUSPENDED) {
+        return badcall();
+    }
+    swashm_Store *s = x->store;
+    if (s->depth >= s->conf.reentry) {
+        return outcome(SWASHM_EXHAUSTED);    // still suspended
+    }
+    CanonType  *t       = x->r.target->type;
+    swashm_Val *results = x->r.results;
+    u64        *raw     = x->r.rawslots;
+    x->trap   = 0;
+    x->msglen = 0;
+    x->need   = 0;
+
+    i32 st = enter(x, 0);                   // a bottom activation's frame
+    if (st == SWASHM_OK) {                  //   is the stack's base
+        if (results) {
+            putresults(t, x->stack, results);
+        }
+        if (raw) {
+            xmov(raw, x->stack, t->rslots*(iz)sizeof(u64));
+        }
+    }
+    swashm_Result r = runresult(x, st);
+    swashm_Instance *inst = x->starting;
+    if (inst) {
+        r.instance = inst;
+        if (x->state != EXEC_SUSPENDED) {
+            inst->state = st==SWASHM_OK ? SWASHM_READY : SWASHM_FAILED;
+            x->starting = 0;
+        }
+    }
+    return r;
+}
+
+void swashm_abandon(swashm_Exec *x)
+{
+    if (!isexec(x) || !isstore(x->store) || x->state!=EXEC_SUSPENDED) {
+        return;
+    }
+    execreset(x);
+    x->state      = EXEC_IDLE;
+    x->resumehost = 0;
+    x->resumeip   = 0;
+    if (x->starting) {
+        x->starting->state = SWASHM_FAILED;
+        x->starting = 0;
+    }
 }
 
 
@@ -466,7 +759,109 @@ int swashm_exnargs(swashm_Store *, unsigned long long, swashm_Val *, int)
 
 // Diagnostics (M2 embed)
 
-swashm_Size swashm_backtrace(swashm_Exec *, swashm_Frame *, swashm_Size)
+struct Trace {
+    swashm_Frame *frames;
+    iz            cap;
+    iz            n;
+};
+
+static void traceput(Trace *t, swashm_Frame f)
 {
-    return 0;
+    if (t->n < t->cap) {
+        t->frames[t->n] = f;
+    }
+    t->n++;
+}
+
+static void tracehost(Trace *t, swashm_Func *f)
+{
+    swashm_Frame fr = {};
+    fr.func    = f;
+    fr.funcidx = -1;
+    fr.offset  = -1;
+    traceput(t, fr);
+}
+
+// The byte offset of the instruction holding cell index `cell` of c:
+// the last offset map entry at or before it, or -1. The map is pairs of
+// unsigned LEB128 deltas, (cell, byte offset), noffmap bytes in all.
+static iz offsetat(Code *c, i64 cell)
+{
+    Err    err  = {};
+    Reader r    = {c->offmap, c->offmap+c->noffmap, c->offmap, &err};
+    i64    at   = 0;
+    i64    off  = 0;
+    iz     best = -1;
+    while (c->offmap && r.beg<r.end) {
+        at  += readu32(&r);
+        off += readu32(&r);
+        if (err.status || at>cell) {
+            break;
+        }
+        best = (iz)off;
+    }
+    return best;
+}
+
+// The frame of the Wasm function of inst holding ip, or, with ret set,
+// the call instruction just before ip. Returns 0 if ip is in no
+// function of inst's module.
+static b32 tracewasm(Trace *t, swashm_Instance *inst, Cell *ip, b32 ret)
+{
+    Cell          *at = ret ? ip-1 : ip;
+    swashm_Module *m  = inst ? inst->module : 0;
+    Code          *c  = codeat(m, at);
+    if (!c) {
+        return 0;
+    }
+    u32          i  = c->funcidx;
+    swashm_Frame fr = {};
+    fr.func     = i<(u32)m->nfuncs ? inst->funcs[i] : 0;
+    fr.instance = inst;
+    fr.funcidx  = (i32)i;
+    fr.offset   = offsetat(c, at - c->ir);
+    if (m->funcnames && i<(u32)m->nfuncs) {
+        fr.name = m->funcnames[i];
+    }
+    traceput(t, fr);
+    return 1;
+}
+
+swashm_Size swashm_backtrace(swashm_Exec *x, swashm_Frame *frames,
+                             swashm_Size cap)
+{
+    if (!isexec(x) || cap<0 || (cap && !frames)) {
+        return 0;
+    }
+    Trace t = {frames, cap, 0};
+    Regs  r = x->stop;
+    for (i32 k = x->stopdepth; k > 0;) {
+        // The host function whose status ended the innermost activation,
+        // called from the stub or from Wasm; then the activation's
+        // innermost frame, then its records down to the one its ENTER
+        // pushed, which returns to the stub's EXIT
+        if (k==x->stopdepth && r.target && r.target->host) {
+            tracehost(&t, r.target);
+        }
+        if (r.ip != x->stub) {
+            tracewasm(&t, r.inst, r.ip, 0);
+            for (Frame *rec = r.rec; rec > x->recs;) {
+                rec--;
+                if (rec->ret == x->stub+2) {
+                    break;
+                }
+                tracewasm(&t, rec->inst, rec->ret, 1);
+            }
+        }
+
+        // The host function below, and the outer activation's state
+        if (--k) {
+            Activation *act = x->acts + k - 1;
+            if (act->host) {
+                tracehost(&t, act->host);
+            }
+            r = act->outer;
+        }
+    }
+    return t.n;
 }

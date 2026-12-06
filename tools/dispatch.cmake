@@ -1,6 +1,7 @@
 # dispatch.cmake: the dispatch gate (§9.4): indirect branches in run()
 #
-#   cmake -DOBJDUMP=objdump -DOBJ=swashm.cpp.o -P dispatch.cmake
+#   cmake -DOBJDUMP=objdump -DOBJ=swashm.cpp.o [-DCOMPILER=Clang-23]
+#         [-DBASELINES=dispatch-baselines.txt] -P dispatch.cmake
 #
 # Counts the indirect branches in run() in the -O2 gate object and prints
 # the count: each handler should keep its own dispatch branch, and a
@@ -8,12 +9,29 @@
 # records per-compiler baselines, and from then on the gate fails beyond
 # 2% of its baseline. It also fails if zeroslots() calls anything, such
 # as memset or bzero (§12.3). Reads GNU objdump or llvm-objdump output;
-# counts arm64 br, x86 jmp *, ppc bctr, arm bx/ldr pc/mov pc, riscv jr.
-# x86 compilers that default to -fcf-protection (CET) put an endbr64 at
-# every handler label, which grows run() without changing dispatch; the
-# count of those is printed too, for the baselines to record.
+# counts arm64 br, x86 jmp *, ppc bctr, arm bx/ldr pc/mov pc, riscv jr,
+# s390x br. x86 compilers that default to -fcf-protection (CET) put an
+# endbr64 at every handler label, which grows run() without changing
+# dispatch; the count of those is printed too, for the baselines to
+# record.
+# Baselines (M2): BASELINES holds lines of "COUNT KEY", where KEY is
+# "COMPILER FORMAT cet=N": the compiler's id and major version, the
+# object's file format as GNU objdump names it (llvm-objdump's coff-*
+# reads as pe-*), and whether endbr appear (__CET__). A count more than
+# 2% from its key's baseline fails; a key with no baseline prints the
+# line to add, and passes. Whatever the baselines, fewer than 1000
+# instructions or 64 indirect branches fails: that is the wrong code
+# (once GCC's 2-byte run.cold stub) or a collapse, never a baseline.
 # The symbols come from objdump -t, not nm: llvm-nm omits the static
-# functions of COFF objects.
+# functions of COFF objects. Only the exact names count, so a GCC clone
+# (.cold, .part, .isra) never stands in for the function. Where objdump
+# -t gives a section and a size (ELF), the function is disassembled as
+# that address range of its section: riscv objects keep local .L labels
+# inside run(), where --disassemble-symbols stops, and a ppc64 ELFv1
+# symbol names its .opd descriptor, whose relocation gives the code's
+# section and offset. Mach-O and COFF list no size, so those disassemble
+# by symbol. OBJDUMP may be a list, a command with its arguments, as
+# dispatchselftest.cmake's canned objdump is.
 #
 # This is free and unencumbered software released into the public domain.
 
@@ -22,28 +40,20 @@ if(NOT OBJDUMP OR NOT OBJ)
     "usage: cmake -DOBJDUMP=objdump -DOBJ=x.o -P dispatch.cmake")
 endif()
 
-# The functions' symbols, with any platform underscore or clone suffix.
-# Every objdump -t format (ELF, Mach-O, COFF) ends a line with the name.
-execute_process(COMMAND "${OBJDUMP}" -t "${OBJ}" RESULT_VARIABLE rc
-                OUTPUT_VARIABLE syms ERROR_VARIABLE err)
-if(NOT rc EQUAL 0)
-  message(FATAL_ERROR "dispatch: ${OBJDUMP} -t failed on ${OBJ}: ${err}")
-endif()
-set(runsym "")
-set(zerosym "")
-string(REPLACE "\n" ";" syms "${syms}")
-foreach(line IN LISTS syms)
-  if(line MATCHES "[ \t](_?_ZL3runP11swashm_Exec[A-Za-z0-9_.]*)$")
-    set(runsym "${CMAKE_MATCH_1}")
-  elseif(line MATCHES "[ \t](_?_ZL9zeroslots[A-Za-z0-9_.]*)$")
-    set(zerosym "${CMAKE_MATCH_1}")
+# objdump's output, as a list of lines
+function(objdump out)
+  execute_process(COMMAND ${OBJDUMP} ${ARGN} "${OBJ}" RESULT_VARIABLE rc
+                  OUTPUT_VARIABLE text ERROR_VARIABLE err)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "dispatch: ${OBJDUMP} ${ARGN} failed on ${OBJ}: ${err}")
   endif()
-endforeach()
-if(runsym STREQUAL "" OR zerosym STREQUAL "")
-  message(FATAL_ERROR "dispatch: run() or zeroslots() missing from ${OBJ}")
-endif()
+  string(REPLACE ";" "\;" text "${text}")
+  string(REPLACE "\n" ";" text "${text}")
+  set(${out} "${text}" PARENT_SCOPE)
+endfunction()
 
-execute_process(COMMAND "${OBJDUMP}" --version
+objdump(syms -t)
+execute_process(COMMAND ${OBJDUMP} --version
                 OUTPUT_VARIABLE version ERROR_QUIET)
 if(version MATCHES "LLVM")
   set(select --disassemble-symbols=)
@@ -51,20 +61,89 @@ else()
   set(select --disassemble=)
 endif()
 
-# One function's disassembly, with relocations, as a list of lines
-function(disassemble sym out)
-  execute_process(
-    COMMAND "${OBJDUMP}" -d -r --no-show-raw-insn "${select}${sym}" "${OBJ}"
-    RESULT_VARIABLE rc OUTPUT_VARIABLE text ERROR_VARIABLE err)
-  if(NOT rc EQUAL 0)
-    message(FATAL_ERROR "dispatch: ${OBJDUMP} failed on ${OBJ}: ${err}")
+# Where a function's code is, by the regex of its name, which never
+# matches a dot (with any platform underscore): ${out}_SYM, and for ELF
+# ${out}_SEC, ${out}_START and ${out}_STOP, the range to disassemble.
+# Every objdump -t format (ELF, Mach-O, COFF) ends a line with the name;
+# ELF's has "SECTION<tab>SIZE", then perhaps st_other ("0x60",
+# ".hidden"), before it.
+function(locate name out)
+  set(sym "")
+  foreach(line IN LISTS syms)
+    if(line MATCHES "[ \t](_?${name})$")
+      set(sym "${CMAKE_MATCH_1}")
+      if(line MATCHES
+         "^([0-9a-fA-F]+) .*[ \t]([^ \t]+)\t([0-9a-fA-F]+)( [^ \t]+)?[ \t]+_?${name}$")
+        set(addr "0x${CMAKE_MATCH_1}")
+        set(sec "${CMAKE_MATCH_2}")
+        set(size "0x${CMAKE_MATCH_3}")
+      endif()
+      break()
+    endif()
+  endforeach()
+  if(sym STREQUAL "")
+    message(FATAL_ERROR "dispatch: ${name} missing from ${OBJ}")
   endif()
-  string(REPLACE ";" "\;" text "${text}")
-  string(REPLACE "\n" ";" text "${text}")
+  set(${out}_SYM "${sym}" PARENT_SCOPE)
+  set(${out}_SEC "" PARENT_SCOPE)
+  if(NOT DEFINED sec)
+    return()
+  endif()
+  if(sec STREQUAL ".opd")
+    # ppc64 ELFv1: the descriptor's first word is relocated to the code.
+    objdump(relocs -r)
+    math(EXPR want "${addr}")
+    set(inopd FALSE)
+    set(code "")
+    foreach(line IN LISTS relocs)
+      if(line MATCHES "RELOCATION RECORDS FOR \\[(.*)\\]")
+        set(inopd FALSE)
+        if(CMAKE_MATCH_1 STREQUAL ".opd")
+          set(inopd TRUE)
+        endif()
+      elseif(inopd AND line MATCHES
+             "^([0-9a-fA-F]+)[ \t]+[A-Z0-9_]+[ \t]+([^ \t+]+)(\\+0x([0-9a-fA-F]+))?[ \t]*$")
+        set(rsec "${CMAKE_MATCH_2}")
+        set(radd "${CMAKE_MATCH_4}")
+        math(EXPR off "0x${CMAKE_MATCH_1}")
+        if(off EQUAL want)
+          set(code "${rsec}")
+          set(addr "0x0")
+          if(NOT radd STREQUAL "")
+            set(addr "0x${radd}")
+          endif()
+          break()
+        endif()
+      endif()
+    endforeach()
+    if(code STREQUAL "")
+      message(FATAL_ERROR "dispatch: no .opd relocation for ${sym}")
+    endif()
+    set(sec "${code}")
+  endif()
+  math(EXPR start "${addr}" OUTPUT_FORMAT HEXADECIMAL)
+  math(EXPR stop "${addr} + ${size}" OUTPUT_FORMAT HEXADECIMAL)
+  set(${out}_SEC "${sec}" PARENT_SCOPE)
+  set(${out}_START "${start}" PARENT_SCOPE)
+  set(${out}_STOP "${stop}" PARENT_SCOPE)
+endfunction()
+
+locate("_ZL3runP11swashm_ExecPPKPv" run)
+locate("_ZL9zeroslotsP[A-Za-z0-9_]*" zero)
+
+# One located function's disassembly, with relocations
+function(disassemble fn out)
+  if(${fn}_SEC STREQUAL "")
+    set(how "${select}${${fn}_SYM}")
+  else()
+    set(how -j "${${fn}_SEC}" "--start-address=${${fn}_START}"
+            "--stop-address=${${fn}_STOP}")
+  endif()
+  objdump(text -d -r --no-show-raw-insn ${how})
   set(${out} "${text}" PARENT_SCOPE)
 endfunction()
 
-disassemble("${runsym}" lines)
+disassemble(run lines)
 set(count 0)
 set(ninsns 0)
 set(nendbr 0)
@@ -79,30 +158,83 @@ foreach(line IN LISTS lines)
      line MATCHES "[ \t]bx[ \t]+r[0-9]+" OR
      line MATCHES "[ \t](ldr|mov)[ \t]+pc," OR
      (line MATCHES "[ \t]jr[ \t]+[a-z][a-z0-9]*$" AND
-      NOT line MATCHES "[ \t]jr[ \t]+ra$"))
+      NOT line MATCHES "[ \t]jr[ \t]+ra$") OR
+     (line MATCHES "[ \t]br[ \t]+%r[0-9]+$" AND
+      NOT line MATCHES "[ \t]br[ \t]+%r14$"))
     math(EXPR count "${count} + 1")
   elseif(line MATCHES "[ \t]endbr(32|64)")
     math(EXPR nendbr "${nendbr} + 1")
   endif()
 endforeach()
-if(ninsns EQUAL 0)
-  message(FATAL_ERROR "dispatch: no instructions in ${runsym}")
-endif()
 message(STATUS
   "dispatch: run(): ${count} indirect branches in ${ninsns} instructions")
 if(nendbr GREATER 0)
   message(STATUS "dispatch: run(): ${nendbr} endbr (CET, -fcf-protection)")
 endif()
+if(ninsns LESS 1000 OR count LESS 64)
+  message(FATAL_ERROR "dispatch: run() (${run_SYM}) has ${ninsns} "
+    "instructions and ${count} indirect branches: the wrong code, an "
+    "ISA this script cannot read, or a collapsed dispatch")
+endif()
 
-disassemble("${zerosym}" lines)
+if(BASELINES)
+  set(format "unknown")
+  foreach(line IN LISTS lines)
+    if(line MATCHES "file format (.*)$")
+      string(STRIP "${CMAKE_MATCH_1}" format)
+      break()
+    endif()
+  endforeach()
+  # llvm-objdump says coff-x86-64 and coff-i386 where GNU says pe-*.
+  string(REGEX REPLACE "^coff-" "pe-" format "${format}")
+  set(cet 0)
+  if(nendbr GREATER 0)
+    set(cet 1)
+  endif()
+  set(key "${COMPILER} ${format} cet=${cet}")
+  set(baseline "")
+  if(EXISTS "${BASELINES}")
+    file(STRINGS "${BASELINES}" entries)
+    foreach(entry IN LISTS entries)
+      if(entry MATCHES "^([0-9]+) (.*)$" AND CMAKE_MATCH_2 STREQUAL key)
+        set(baseline "${CMAKE_MATCH_1}")
+      endif()
+    endforeach()
+  endif()
+  if(baseline STREQUAL "")
+    message(STATUS "dispatch: no baseline for \"${key}\"; to record it:")
+    message(STATUS "  ${count} ${key}")
+  else()
+    math(EXPR diff "${count} - ${baseline}")
+    if(diff LESS 0)
+      math(EXPR diff "0 - ${diff}")
+    endif()
+    math(EXPR scaled "${diff} * 50")
+    if(scaled GREATER baseline)
+      message(FATAL_ERROR "dispatch: run(): ${count} indirect branches, "
+        "beyond 2% of the baseline ${baseline} for \"${key}\"")
+    endif()
+    message(STATUS
+      "dispatch: within 2% of the baseline ${baseline} for \"${key}\"")
+  endif()
+endif()
+
+disassemble(zero lines)
 set(bad "")
+set(nzero 0)
 foreach(line IN LISTS lines)
+  if(line MATCHES "^ *[0-9a-f]+:")
+    math(EXPR nzero "${nzero} + 1")
+  endif()
   if(line MATCHES "memset|memcpy|memmove|bzero" OR
      (line MATCHES "^ *[0-9a-f]+:" AND
-      line MATCHES "[ \t](bl|blr|blx|call[lq]?|bctrl|jal|jalr)[ \t]"))
+      line MATCHES "[ \t](bl|blr|blx|call[lq]?|bctrl|jal|jalr|brasl|basr)[ \t]"))
     list(APPEND bad "${line}")
   endif()
 endforeach()
+if(nzero EQUAL 0)
+  message(FATAL_ERROR "dispatch: no instructions in ${zero_SYM}")
+endif()
 if(bad)
   list(JOIN bad "\n  " bad)
   message(FATAL_ERROR "dispatch: zeroslots() calls out:\n  ${bad}")

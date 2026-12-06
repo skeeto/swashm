@@ -22,7 +22,13 @@
 // Compare+branch ops are BR<relation>[64][I]: BRLTS compares two i32
 // slots, BRLTS64 two i64 slots, and BRLTSI and BRLTS64I a slot against
 // the imm16 in r.b (sign-extended). BRZ, BRNZ, BRZ64 and BRNZ64 test one
-// slot against zero. There is no SUBI: x - k is ADDI with -k. Ops with
+// slot against zero. Float compare+branch ops are BRF32<rel> and
+// BRF64<rel>, K against a constant, with N<rel> the NaN-correct
+// negations; BR<rel>IW compares with an imm32. Other superinstructions
+// (irops_fused.inc) join their two ops' names: I32XORSHLI, F64MULADD (R:
+// the temp on the right), BRADDNEI, and the address forms <mem>A (after
+// an i32.add k) and <mem>X (after an i32.shl k): I32LOAD8UA, I64LOADX.
+// There is no SUBI: x - k is ADDI with -k. Ops with
 // no single Wasm counterpart have descriptive names: MEMSIZE, MEMGROW,
 // MEMFILL, MEMCOPY, MEMINIT, DATADROP, TABLE*, CONST32, CONST64, CONSTV,
 // COPY, MOVE, FUEL, ENTER, EXIT, CANON*, and the call variants.

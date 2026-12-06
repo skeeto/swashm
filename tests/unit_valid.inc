@@ -665,7 +665,7 @@ static void unit_vhooks(VT *t)
 {
     VOK(t, 0x00, 0x0b);
     VTRACE(t, -1, WOP_END, -2);
-    expect(t->code.ir!=0 && t->code.len==2);    // the null translator's
+    expect(t->code.ir!=0 && t->code.len==1);    // a lone RETP
     expect(t->code.funcidx==1 && t->code.typeidx==0);
 
     VOK(t, 0x00, 0x41,0x01, 0x41,0x02, 0x6a, 0x1a, 0x0b);
@@ -730,14 +730,14 @@ static void unit_vslots(VT *t)
     Ctl *c = x.ctl;
     expect(c->op==CTL_FUNC && c->bt==BT_TYPE && c->type==5);
     expect(c->nparams==0 && c->nresults==1 && c->height==0 && c->base==3);
-    expect(c->xframe==0 && !c->dead && !c->unreachable);
+    expect(!c->dead && !c->unreachable);
 
     vstep(&x, &r);                      // local.get 0: v128
     vstep(&x, &r);                      // local.get 1: i32
     expect(x.nopd==2 && x.top==6);
     expect(x.opd[0].type==VT_V128 && x.opd[0].slot==3);
     expect(x.opd[1].type==VT_I32 && x.opd[1].slot==5);
-    expect(x.opd[1].kind == E_TEMP);
+    expect(x.opd[1].kind == E_LOCAL);       // an alias of local 1
     vstep(&x, &r);                      // i32.const 1
     expect(x.opd[2].slot==6 && x.top==7);
     vstep(&x, &r);                      // block (type 4): two i32 params

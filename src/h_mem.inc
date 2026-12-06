@@ -1,32 +1,132 @@
 // h_mem.inc: memory handlers
 //
 // Included by run() in interp.cpp. Handlers use run()'s registers, its
-// scratch variables and its macros only, and follow §7.7. A label left
-// at `goto unimplemented` traps with SWASHM_TRAP_INTERNAL. Owner: M2
+// scratch variables and its macros only, and follow §7.7. Owner: M2
 // memref, whose helpers for the bulk ops go in bulk.cpp.
+//
+// Memory 0 lives in the mem and memsize registers (§7.2). A load or store
+// forms its effective address in t0 as u64, the u32 address plus the u32
+// offset in ri.i, which cannot overflow (ea < 2^33), and checks it
+// against memsize before it forms a pointer (§6.8). Bulk ops check every
+// bound, then charge their dynamic part (§6.6), then write: a trap
+// writes nothing, and a refuel reruns them from the start (§7.5).
 //
 // MEMGROW checks the limits first, then charges, then calls memgrow,
 // which only allocates (§6.6): a grow that the limits refuse costs only
-// the instruction.
+// the instruction. Any grow, failed or not, reloads the pair (§17).
 //
 // This is free and unencumbered software released into the public domain.
 
-L_I32LOAD: goto unimplemented;
-L_I64LOAD: goto unimplemented;
-L_I32LOAD8S: goto unimplemented;
-L_I32LOAD8U: goto unimplemented;
-L_I32LOAD16S: goto unimplemented;
-L_I32LOAD16U: goto unimplemented;
-L_I64LOAD8S: goto unimplemented;
-L_I64LOAD16S: goto unimplemented;
-L_I64LOAD32S: goto unimplemented;
-L_I32STORE: goto unimplemented;
-L_I64STORE: goto unimplemented;
-L_I32STORE8: goto unimplemented;
-L_I32STORE16: goto unimplemented;
-L_MEMSIZE: goto unimplemented;
-L_MEMGROW: goto unimplemented;
-L_MEMFILL: goto unimplemented;
-L_MEMCOPY: goto unimplemented;
-L_MEMINIT: goto unimplemented;
-L_DATADROP: goto unimplemented;
+// t0 = the effective address of an n-byte access; trap if out of bounds.
+// One 64-bit operation, and memout's compare, keep -O0 frames small (§7.7)
+#define MEMADDR(n)                                                          \
+    t0 = (u32)OA;                                                           \
+    t1 = (u32)ip[1].ri.i;                                                   \
+    t0 += t1;                                                               \
+    if (memout(t0, n, memsize)) TRAP(SWASHM_TRAP_MEMORY)
+
+L_I32LOAD:                                  // also f32.load, i64.load32_u
+    MEMADDR(4);
+    OD = load32(mem + (uptr)t0);
+    NEXT(2);
+L_I64LOAD:                                  // also f64.load
+    MEMADDR(8);
+    OD = load64(mem + (uptr)t0);
+    NEXT(2);
+L_I32LOAD8S:
+    MEMADDR(1);
+    OD = (u32)(i32)(i8)mem[(uptr)t0];
+    NEXT(2);
+L_I32LOAD8U:                                // also i64.load8_u
+    MEMADDR(1);
+    OD = mem[(uptr)t0];
+    NEXT(2);
+L_I32LOAD16S:
+    MEMADDR(2);
+    OD = (u32)(i32)(i16)load16(mem + (uptr)t0);
+    NEXT(2);
+L_I32LOAD16U:                               // also i64.load16_u
+    MEMADDR(2);
+    OD = load16(mem + (uptr)t0);
+    NEXT(2);
+L_I64LOAD8S:
+    MEMADDR(1);
+    OD = (u64)(i64)(i8)mem[(uptr)t0];
+    NEXT(2);
+L_I64LOAD16S:
+    MEMADDR(2);
+    OD = (u64)(i64)(i16)load16(mem + (uptr)t0);
+    NEXT(2);
+L_I64LOAD32S:
+    MEMADDR(4);
+    OD = (u64)(i64)(i32)load32(mem + (uptr)t0);
+    NEXT(2);
+
+L_I32STORE:                                 // also f32.store, i64.store32
+    MEMADDR(4);
+    store32(mem + (uptr)t0, (u32)OD);
+    NEXT(2);
+L_I64STORE:                                 // also f64.store
+    MEMADDR(8);
+    store64(mem + (uptr)t0, OD);
+    NEXT(2);
+L_I32STORE8:                                // also i64.store8
+    MEMADDR(1);
+    mem[(uptr)t0] = (u8)OD;
+    NEXT(2);
+L_I32STORE16:                               // also i64.store16
+    MEMADDR(2);
+    store16(mem + (uptr)t0, (u16)OD);
+    NEXT(2);
+
+L_MEMSIZE:                                  // ri.d pages
+    OD = memsize >> 16;
+    NEXT(2);
+L_MEMGROW:                                  // ri.d old pages or -1, ri.a n
+    t0 = (u32)OA;
+    t1 = inst->mem0->size >> 16;            // the object's, for the limits
+    if (t1+t0 > 65536 || t1+t0 > inst->store->conf.mempages ||
+        t0 > (inst->mem0->max - inst->mem0->size) >> 16) {
+        OD = 0xffffffff;                    // refused: no charge
+        NEXT(2);
+    }
+    CHARGE((i64)(t0 * 2048));               // at most 2^27
+    if (t0) {
+        t1 = (u64)memgrow(inst->store, inst->mem0, t0);
+    }
+    mem     = inst->mem0->base;             // always, failed or not (§17)
+    memsize = inst->mem0->size;
+    OD = (u32)t1;                           // -1 becomes 0xffffffff
+    NEXT(2);
+
+L_MEMFILL:                                  // r.a d, r.b value, r.c n
+    t0 = (u32)OA;
+    t1 = (u32)OC;
+    if (t0 + t1 > memsize) TRAP(SWASHM_TRAP_MEMORY);
+    CHARGE((i64)(t1 / 32));
+    xset(mem + (uptr)t0, (u8)OB, (iz)t1);
+    NEXT(3);
+L_MEMCOPY:                                  // r.a d, r.b s, r.c n
+    t0 = (u32)OA;
+    t1 = (u32)OC;
+    if (t0+t1 > memsize || (u64)(u32)OB + t1 > memsize) {
+        TRAP(SWASHM_TRAP_MEMORY);
+    }
+    CHARGE((i64)(t1 / 32));
+    xmov(mem + (uptr)t0, mem + (uptr)(u32)OB, (iz)t1);
+    NEXT(3);
+L_MEMINIT:                                  // r.a d, r.b s, r.c n; w.lo data
+    t0 = (u32)OB;
+    t1 = (u32)OC;
+    if (t0+t1 > datalen(inst, ip[2].w.lo) || (u64)(u32)OA + t1 > memsize) {
+        TRAP(SWASHM_TRAP_MEMORY);
+    }
+    CHARGE((i64)(t1 / 32));
+    xcpy(mem + (uptr)(u32)OA,
+         inst->module->datas[ip[2].w.lo].bytes.data + (uptr)t0, (iz)t1);
+    NEXT(3);
+L_DATADROP:                                 // ri.i data
+    segdrop(inst->datadropped, (u32)ip[1].ri.i);
+    NEXT(2);
+
+#undef MEMADDR

@@ -3,10 +3,11 @@
 // Includes the runner and supplies its platform API with hand-declared
 // kernel32 functions: no windows.h, no C runtime, and kernel32.dll the
 // only import. tests/CMakeLists.txt links it with -nostartfiles. Memory
-// is one committed VirtualAlloc block: 512 MiB on 64-bit hosts, 256 MiB
-// on 32-bit. Arguments are the command line split as CommandLineToArgvW
-// would, as UTF-8. Paths are UTF-8 with either separator, made absolute
-// and extended-length (\\?\) before use, so MAX_PATH never applies.
+// is one committed VirtualAlloc block of 512 MiB, half of it the
+// per-file store region (spectest.cpp). Arguments are the command line
+// split as CommandLineToArgvW would, as UTF-8. Paths are UTF-8 with
+// either separator, made absolute and extended-length (\\?\) before
+// use, so MAX_PATH never applies.
 // Owner: M1 runner.
 //
 // This is free and unencumbered software released into the public domain.
@@ -421,7 +422,7 @@ static b32 os_write(Os *, i32 fd, Str s)
 
 ENTRY void mainCRTStartup()
 {
-    iz    cap = sizeof(void *)==8 ? (iz)1<<29 : (iz)1<<28;
+    iz    cap = (iz)1<<29;
     byte *mem = VirtualAlloc(0, cap, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);
     if (!mem) {
         writeall(GetStdHandle(STD_ERROR_HANDLE),

@@ -1,0 +1,217 @@
+# dispatchselftest.cmake: dispatch.cmake against canned objdump output
+#
+#   cmake -DDISPATCH=dispatch.cmake -DWORK=dir -P dispatchselftest.cmake
+#
+# Writes one directory of canned objdump output per case under WORK and
+# runs dispatch.cmake with this script as its objdump (FAKE mode below),
+# so the gate's reading of each toolchain's output is tested on any host:
+#   gnu-cold    GCC x86-64 ELF, where run.cold follows run() in objdump -t
+#               (the gate once measured the 2-byte stub and passed); CET
+#   collapse    a run() with 10 indirect branches and no baseline fails
+#   llvm-coff   llvm-objdump's coff-x86-64 reads as GNU's pe-x86-64
+#   ppc64-opd   an ELFv1 symbol names its .opd descriptor
+#   s390x       br %r1 counts, br %r14 (return) does not; brasl is a call
+#
+# This is free and unencumbered software released into the public domain.
+
+if(FAKE)
+  # The canned objdump: the arguments follow the script on the command line.
+  set(args "")
+  set(after FALSE)
+  math(EXPR last "${CMAKE_ARGC} - 1")
+  foreach(i RANGE ${last})
+    if(after)
+      list(APPEND args "${CMAKE_ARGV${i}}")
+    elseif(CMAKE_ARGV${i} STREQUAL "-P")
+      set(after TRUE)
+    endif()
+  endforeach()
+  list(REMOVE_AT args 0)                       # the script itself
+  set(file "")
+  if("--version" IN_LIST args)
+    set(file version.txt)
+  elseif("-t" IN_LIST args)
+    set(file syms.txt)
+  elseif("-d" IN_LIST args)
+    list(FIND args -j j)
+    if(j GREATER -1)
+      math(EXPR j "${j} + 1")
+      list(GET args ${j} sec)
+      foreach(a IN LISTS args)
+        if(a MATCHES "^--start-address=(.*)$")
+          set(file "dis${sec}@${CMAKE_MATCH_1}.txt")
+        endif()
+      endforeach()
+    else()
+      foreach(a IN LISTS args)
+        if(a MATCHES "^--disassemble(-symbols)?=(.*)$")
+          set(file "dis-${CMAKE_MATCH_2}.txt")
+        endif()
+      endforeach()
+    endif()
+  elseif("-r" IN_LIST args)
+    set(file relocs.txt)
+  endif()
+  if(NOT file STREQUAL "" AND EXISTS "${FAKE}/${file}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E cat "${FAKE}/${file}")
+  endif()
+  return()
+endif()
+
+if(NOT DISPATCH OR NOT WORK)
+  message(FATAL_ERROR
+    "usage: cmake -DDISPATCH=dispatch.cmake -DWORK=dir -P dispatchselftest.cmake")
+endif()
+
+set(run _ZL3runP11swashm_ExecPPKPv)
+set(gnu "GNU objdump (GNU Binutils) 2.45\n")
+set(llvm "LLVM (http://llvm.org/):\n  LLVM version 23.0.0\n")
+
+# A disassembly of n handlers, each of the given instructions, with
+# every line in GNU's or llvm's "  ADDR:\tINSN" shape
+function(body out format n)
+  set(handler "")
+  foreach(insn IN LISTS ARGN)
+    string(APPEND handler "    10a0:\t${insn}\n")
+  endforeach()
+  string(REPEAT "${handler}" ${n} text)
+  set(${out} "\nx.o:     file format ${format}\n\n\nDisassembly of section .text:\n\n${text}" PARENT_SCOPE)
+endfunction()
+
+# One case: its files from name/value pairs, then dispatch.cmake on it
+function(runcase name)
+  set(dir "${WORK}/dispatch-${name}")
+  file(REMOVE_RECURSE "${dir}")
+  file(MAKE_DIRECTORY "${dir}")
+  set(pairs ${ARGN})
+  list(LENGTH pairs n)
+  math(EXPR n "${n} / 2 - 1")
+  foreach(i RANGE ${n})
+    math(EXPR k "${i} * 2")
+    math(EXPR v "${k} + 1")
+    list(GET pairs ${k} f)
+    list(GET pairs ${v} text)
+    file(WRITE "${dir}/${f}" "${text}")
+  endforeach()
+  file(WRITE "${dir}/baselines.txt" "${baselines}")
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" "-DOBJDUMP=${CMAKE_COMMAND};-DFAKE=${dir};-P;${CMAKE_CURRENT_LIST_FILE}"
+            -DOBJ=x.o "-DCOMPILER=${compiler}"
+            "-DBASELINES=${dir}/baselines.txt" -P "${DISPATCH}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  set(rc "${rc}" PARENT_SCOPE)
+  set(out "${out}${err}" PARENT_SCOPE)
+endfunction()
+
+set(failed 0)
+function(expect name okrc)
+  set(good TRUE)
+  if(okrc AND NOT rc EQUAL 0)
+    set(good FALSE)
+  elseif(NOT okrc AND rc EQUAL 0)
+    set(good FALSE)
+  endif()
+  foreach(re IN ITEMS ${ARGN})
+    if(NOT out MATCHES "${re}")
+      set(good FALSE)
+    endif()
+  endforeach()
+  if(good)
+    message(STATUS "dispatchselftest: ${name}: ok")
+  else()
+    message(STATUS "dispatchselftest: ${name}: FAILED (rc ${rc})\n${out}")
+    math(EXPR failed "${failed} + 1")
+    set(failed "${failed}" PARENT_SCOPE)
+  endif()
+endfunction()
+
+set(zero "\nx.o:     file format elf64-x86-64\n\n    4e30:\tmov    %rdi,%rax\n    4e33:\tret\n")
+
+# gnu-cold: the .cold clone, listed after run(), must not stand in for it.
+body(hot elf64-x86-64 300 endbr64 "mov    (%rbx),%rax" "add    $0x8,%rbx"
+     "jmp    *%rax")
+set(compiler GNU-16)
+set(baselines "300 GNU-16 elf64-x86-64 cet=1\n")
+runcase(gnu-cold
+  version.txt "${gnu}"
+  syms.txt "0000000000000000 l     F .text\t0000000000004e27 ${run}
+0000000000004e30 l     F .text\t0000000000000021 _ZL9zeroslotsPyi
+0000000000000000 l     F .text.unlikely\t0000000000000002 ${run}.cold
+"
+  "dis.text@0x0.txt" "${hot}"
+  "dis.text@0x4e30.txt" "${zero}"
+  "dis.text.unlikely@0x0.txt" "${zero}")
+expect(gnu-cold TRUE "300 indirect branches in 1200 instructions"
+       "300 endbr" "within 2% of the baseline 300 for \"GNU-16 elf64-x86-64 cet=1\"")
+
+# collapse: no baseline, yet too few indirect branches fails.
+body(flat elf64-x86-64 120 "mov    (%rbx),%rax" "add    $0x8,%rbx"
+     "mov    %rax,%rcx" "jmp    0x10a0" "nop" "nop" "nop" "nop" "nop" "nop")
+string(APPEND flat "    10a0:\tjmp    *%rax\n")
+set(baselines "")
+runcase(collapse
+  version.txt "${gnu}"
+  syms.txt "0000000000000000 l     F .text\t0000000000004e27 ${run}
+0000000000004e30 l     F .text\t0000000000000021 _ZL9zeroslotsPyi
+"
+  "dis.text@0x0.txt" "${flat}"
+  "dis.text@0x4e30.txt" "${zero}")
+expect(collapse FALSE "1 indirect branches in 1201 instructions"
+       "collapsed dispatch")
+
+# llvm-coff: COFF has no sizes, so by symbol; the format reads as pe-.
+body(coff coff-x86-64 300 "movq   (%rbx), %rax" "addq   $0x8, %rbx"
+     "nop" "jmpq   *%rax")
+set(compiler Clang-23)
+set(baselines "300 Clang-23 pe-x86-64 cet=0\n")
+runcase(llvm-coff
+  version.txt "${llvm}"
+  syms.txt "[17](sec  1)(fl 0x00)(ty  20)(scl   3) (nx 0) 0x00000000 ${run}
+[19](sec  1)(fl 0x00)(ty  20)(scl   3) (nx 0) 0x00004b20 _ZL9zeroslotsPyi
+"
+  "dis-${run}.txt" "${coff}"
+  "dis-_ZL9zeroslotsPyi.txt" "${zero}")
+expect(llvm-coff TRUE "300 indirect branches in 1200 instructions"
+       "within 2% of the baseline 300 for \"Clang-23 pe-x86-64 cet=0\"")
+
+# ppc64-opd: the descriptors at .opd 0x18 and 0x30 point into .text.
+body(ppc elf64-powerpc 300 "ld 3, 0(4)" "mtctr 3" "addi 4, 4, 8" "bctr")
+set(baselines "")
+runcase(ppc64-opd
+  version.txt "${llvm}"
+  syms.txt "0000000000000018 l     F .opd\t0000000000005c70 ${run}
+0000000000000030 l     F .opd\t0000000000000034 _ZL9zeroslotsPyi
+"
+  relocs.txt "
+RELOCATION RECORDS FOR [.text]:
+OFFSET           TYPE                     VALUE
+0000000000000018 R_PPC64_REL24            memcpy
+
+RELOCATION RECORDS FOR [.opd]:
+OFFSET           TYPE                     VALUE
+0000000000000000 R_PPC64_ADDR64           .text
+0000000000000018 R_PPC64_ADDR64           .text+0x100
+0000000000000020 R_PPC64_TOC              *ABS*
+0000000000000030 R_PPC64_ADDR64           .text+0x6000
+"
+  "dis.text@0x100.txt" "${ppc}"
+  "dis.text@0x6000.txt" "${zero}")
+expect(ppc64-opd TRUE "300 indirect branches in 1200 instructions"
+       "no baseline for \"Clang-23 elf64-powerpc cet=0\"")
+
+# s390x: br %r1 dispatches, br %r14 returns; a brasl in zeroslots fails.
+body(s390 elf64-s390 300 "lg %r1, 0(%r2)" "la %r2, 8(%r2)" "nopr" "br %r1")
+string(APPEND s390 "    10a0:\tbr %r14\n")
+runcase(s390x
+  version.txt "${llvm}"
+  syms.txt "0000000000000000 l     F .text\t0000000000006f5c ${run}
+0000000000006f60 l     F .text\t0000000000000026 _ZL9zeroslotsPyi
+"
+  "dis.text@0x0.txt" "${s390}"
+  "dis.text@0x6f60.txt" "\nx.o:     file format elf64-s390\n\n    6f60:\tbrasl %r14, 0x6f60\n    6f66:\tR_390_PLT32DBL memset+0x2\n")
+expect(s390x FALSE "300 indirect branches in 1201 instructions"
+       "zeroslots\\(\\) calls out")
+
+if(failed GREATER 0)
+  message(FATAL_ERROR "dispatchselftest: ${failed} case(s) failed")
+endif()

@@ -1,0 +1,1919 @@
+// smith.cpp: valid Wasm 2.0 modules, and their fuel twins, from bytes (§9.5)
+//
+// smith(arena, bytes, config) turns any input into a module that
+// validates under the 2.0 feature set without SIMD, and into its
+// instrumented twin. Each input byte is a choice, and an exhausted input
+// chooses 0, which always means the smallest option: fewer items, a leaf
+// instead of an expression, the end of a block. The module:
+//   - imports host functions from "host" (unless config.diff): trap,
+//     yield, reenter, grow, charge, mix and refs, implemented by the host
+//     side below on swashm.h;
+//   - defines 1-10 functions, 0-3 tables, 0-1 memory, globals, element
+//     and data segments of every mode, and maybe a start function;
+//   - builds every body on a type stack, so the module validates: typed
+//     expressions, blocks of any block type, br, br_if, br_table,
+//     return, calls direct and indirect, memory, table, bulk and
+//     reference instructions (smith_core.cpp);
+//   - bounds every loop: a loop's back edges are br_ifs guarded by its
+//     own counter local, which only the guard writes; a call budget
+//     global ("budget", reset by the harness before each call) bounds
+//     the call tree; with config.recurse instead, every function first
+//     calls another, recursing until the stack runs out, and counts its
+//     entries in "entries";
+//   - with config.diff, for comparison with other engines: no imports,
+//     every memory and table with a max (so growth limits agree), a
+//     smaller call budget (so their stacks suffice), and the NaN of
+//     every float operation whose NaN payload the specification leaves
+//     open made canonical (so results and memory agree bit for bit);
+//   - with config.wasm3 too, for fuzz_diff against wasm3, around its
+//     bugs: no br_if out of a block or if with more than one result
+//     (when not taken, wasm3 loses the first value), and the NaN of
+//     every f32 abs, neg, copysign and select made canonical (wasm3
+//     quiets a signaling NaN there);
+//   - exports everything: functions "f0".. (defined functions only),
+//     globals "g0".., tables "t0"..; "mem"; "budget" or "entries".
+// The twin is the same module plus one global, exported as "count",
+// and one i32 local per function. At the start of every region (§6.6)
+// it adds the region's cost k to count:
+//     global.set $count (i64.add (global.get $count) (i64.const k))
+// where k counts the original non-free instructions of the region (the
+// entry region also the locals zeroing, zcount/4), computed from the Wasm
+// structure alone: regions end at if, br_if, br, br_table, return,
+// unreachable and else, and start at function entry, after if, br_if
+// and else, at a loop's start when some branch targets it, and after the
+// end of a block or if when some branch targets it. Before each bulk
+// operation and each grow, the twin adds the dynamic charge from the
+// operand on the stack: n/32 for memory.fill, copy and init; n/4 for
+// table.fill, copy and init; 2048 per page for memory.grow and n/4 for
+// table.grow when the new size is within the limit (the declared max,
+// the type's limit, and SMITH_MEMPAGES or SMITH_TABLEELEMS, which the
+// harness configures). For a completed call, the change in count, plus
+// the host's swashm_charge totals, equals the fuel the call consumed.
+//
+// The harness (below the generator) instantiates smith modules on
+// swashm, with the host functions, a side exec for reentry, and helpers
+// the fuzz targets share: calling every export with arguments from a
+// stream, recording outcomes, hashing memories, globals and tables.
+//
+// Built alone, smith writes modules for checking with other tools:
+//   $ c++ -std=c++20 -DSMITH_MAIN -o smith fuzz/smith.cpp
+//   $ ./smith [-t] [-r] [-d] [-3] <input >module.wasm     one input
+//   $ ./smith [-r] [-d] [-3] -n 5000 DIR       DIR/N.wasm, DIR/N.twin.wasm
+//   $ flags="--disable-exceptions --disable-tail-call --disable-memory64"
+//   $ flags="$flags --disable-multi-memory --disable-extended-const"
+//   $ flags="$flags --disable-relaxed-simd"
+//   $ for f in DIR/*.wasm; do wasm-validate $flags $f || echo $f; done
+// where -t writes the twin, -r, -d and -3 select config.recurse,
+// config.diff and config.wasm3, and -n makes N modules from
+// pseudo-random inputs.
+//
+// The targets on smith's modules, each documented in its own header:
+//   fuzz_run     plain, optimized and twin agree; fuel matches the twin
+//   fuzz_resume  sliced fuel, yields and interrupts change nothing
+//   fuzz_stack   exhaustion is deterministic, fuel to it exact
+//   fuzz_oom     allocation failures and small arenas fail cleanly
+//   fuzz_chaos   scribbled frame slots never break the sandbox
+//   fuzz_diff    swashm, wasm3 and wabt's interpreter agree
+// Configure with -DSWASHM_FUZZ=ON (fuzz_diff's engines: SWASHM_FUZZ_WASM3
+// with SWASHM_WASM3_INCLUDE and SWASHM_WASM3_LIB, SWASHM_FUZZ_WABT), then
+// run a target on a corpus directory of its own:
+//   $ cmake -B build/fuzz -DSWASHM_FUZZ=ON && cmake --build build/fuzz
+//   $ mkdir -p corpus/fuzz_run
+//   $ build/fuzz/fuzz/fuzz_run -max_len=8192 corpus/fuzz_run
+// Seeds are any bytes, so an empty corpus is a fine start (fuzz_oom also
+// takes the suites' .wasm files behind a leading odd byte). Without
+// libFuzzer (GCC), fuzz/main_fuzz.cpp replays files and directories, and
+// AFL++ drives the same binaries. With wabt in fuzz_diff, run under
+// ASAN_OPTIONS=detect_container_overflow=0.
+// Owner: M2 smith. SIMD arrives in smith_simd.cpp (M3).
+//
+// This is free and unencumbered software released into the public domain.
+
+using u8  = unsigned char;
+using b32 = decltype(0);
+using i32 = decltype(0);
+using u32 = decltype(0u);
+using i64 = decltype(0ll);
+using u64 = decltype(0ull);
+using iz  = decltype((u8 *)0 - (u8 *)0);
+using uz  = decltype(sizeof(0));
+
+#define countof(a)  (iz)(sizeof(a) / sizeof(*(a)))
+#define affirm(c)   while (!(c)) __builtin_trap()
+
+enum : u8 {
+    T_I32       = 0x7f,
+    T_I64       = 0x7e,
+    T_F32       = 0x7d,
+    T_F64       = 0x7c,
+    T_FUNCREF   = 0x70,
+    T_EXTERNREF = 0x6f,
+};
+
+enum : i64 {
+    SMITH_MEMPAGES   = 64,          // the harness's swashm_Config.mempages
+    SMITH_TABLEELEMS = 4096,        //   and tableelems
+    SMITH_BUDGET     = 512,         // function entries per call
+    DIFF_BUDGET      = 48,          //   with config.diff
+};
+
+enum {
+    MAXPARAMS  = 5,
+    MAXRESULTS = 4,
+    MAXTYPES   = 40,
+    MAXFUNCS   = 10,                // defined functions
+    MAXGLOBALS = 10,                // the module's own, before budget
+    MAXTABLES  = 3,
+    MAXELEMS   = 5,
+    MAXELEMLEN = 8,
+    MAXDATAS   = 4,
+    MAXDATALEN = 32,
+    MAXLOCALS  = 10,                // declared, besides the counters
+    MAXLOOPS   = 3,                 // counted loops open at once
+    MAXDEPTH   = 12,                // control frames
+    MAXSTACK   = 256,
+    MAXINS     = 4096,              // per function, pseudo-ops included
+    MAXLABELS  = 1024,              // br_table entries per function
+    MAXBUDGET  = 1200,              // instructions generated per function
+    MAXOUT     = 1<<20,             // encoded module bytes
+};
+
+// Pseudo-ops in the instruction lists.
+enum {
+    OP_MARK = -1,                   // a region may start here: a = mark id
+    OP_DYN  = -2,                   // the twin's dynamic charge: a = DYN_*
+};
+
+enum {
+    DYN_BULK,                       // n/32, n on top
+    DYN_TABLE,                      // n/4, n on top
+    DYN_MEMGROW,                    // 2048 per page within k pages
+    DYN_TABGROW,                    // n/4 within k elements of table b
+};
+
+
+// Memory
+
+struct Arena {
+    u8 *beg;
+    u8 *end;
+};
+
+// Zeroed allocation. smith bounds every size, so running out is a bug.
+template<typename T>
+static T *alloc(Arena *a, iz count = 1)
+{
+    iz size = (iz)sizeof(T);
+    iz pad  = (iz)(-(uz)a->beg & (alignof(T) - 1));
+    affirm(count>=0 && count<(a->end - a->beg - pad)/size);
+    T *r = (T *)(a->beg + pad);
+    a->beg += pad + count*size;
+    __builtin_memset(r, 0, (uz)(count*size));
+    return r;
+}
+
+struct Buf {
+    u8 *data;
+    iz  len;
+    iz  cap;
+};
+
+static Buf newbuf(Arena *a, iz cap)
+{
+    Buf b  = {};
+    b.data = alloc<u8>(a, cap);
+    b.cap  = cap;
+    return b;
+}
+
+static void putbyte(Buf *b, i64 c)
+{
+    affirm(b->len < b->cap);
+    b->data[b->len++] = (u8)c;
+}
+
+static void putbytes(Buf *b, u8 *p, iz len)
+{
+    affirm(len <= b->cap - b->len);
+    if (len) __builtin_memcpy(b->data+b->len, p, (uz)len);
+    b->len += len;
+}
+
+static void putuleb(Buf *b, u64 v)
+{
+    do {
+        u8 c = v & 0x7f;
+        v >>= 7;
+        putbyte(b, c | (v ? 0x80 : 0));
+    } while (v);
+}
+
+static void putsleb(Buf *b, i64 v)
+{
+    for (;;) {
+        u8  c = v & 0x7f;
+        v >>= 7;                    // arithmetic
+        if ((!v && !(c&0x40)) || (v==-1 && (c&0x40))) {
+            putbyte(b, c);
+            return;
+        }
+        putbyte(b, c | 0x80);
+    }
+}
+
+// A name: the prefix, then the decimal index unless it is negative.
+static void putname(Buf *b, char const *prefix, i32 index)
+{
+    u8  tmp[32];
+    i32 len = 0;
+    for (; prefix[len]; len++) {
+        tmp[len] = (u8)prefix[len];
+    }
+    if (index >= 0) {
+        u8  digits[12];
+        i32 n = 0;
+        do {
+            digits[n++] = (u8)('0' + index%10);
+        } while (index /= 10);
+        while (n) {
+            tmp[len++] = digits[--n];
+        }
+    }
+    putuleb(b, (u64)len);
+    putbytes(b, tmp, len);
+}
+
+// Append a section: id, size, contents.
+static void putsection(Buf *out, i32 id, Buf *sec)
+{
+    putbyte(out, id);
+    putuleb(out, (u64)sec->len);
+    putbytes(out, sec->data, sec->len);
+    sec->len = 0;
+}
+
+
+// Choices
+
+struct Src {
+    u8 *data;
+    iz  len;
+    iz  used;
+};
+
+// A choice in [0, n), n <= 65536, from one or two input bytes; 0 once
+// the input is exhausted.
+static i32 choose(Src *s, i32 n)
+{
+    if (n <= 1) {
+        return 0;
+    }
+    u32 v = 0;
+    for (i32 i = n>256 ? 2 : 1; i > 0; i--) {
+        v = v<<8 | (s->used<s->len ? s->data[s->used++] : 0);
+    }
+    return (i32)(v % (u32)n);
+}
+
+// True with about pct percent probability; false once exhausted.
+static b32 chance(Src *s, i32 pct)
+{
+    return choose(s, 100) >= 100-pct;
+}
+
+static u64 takebits(Src *s, i32 nbytes)
+{
+    u64 v = 0;
+    for (i32 i = 0; i < nbytes; i++) {
+        v = v<<8 | (u64)(s->used<s->len ? s->data[s->used++] : 0);
+    }
+    return v;
+}
+
+
+// The module model
+
+struct Type {
+    u8  p[MAXPARAMS];
+    u8  r[MAXRESULTS];
+    i32 np;
+    i32 nr;
+};
+
+struct Ins {
+    i32 op;                         // a byte, 0xfc00|sub, or OP_*
+    i32 a;
+    i32 b;
+    i64 k;
+};
+
+struct Func {
+    i32  type;
+    u8   locals[MAXLOCALS+MAXLOOPS+2];  // declared, then the counters,
+    i32  nlocals;                       //   then diff's NaN scratch
+    i32  nuser;                         // declared before the counters
+    Ins *code;
+    i32  len;
+    i32 *labels;                    // br_table entries
+    i32  nlabels;
+    u8  *active;                    // per mark: a region starts there
+    i32  nmarks;
+};
+
+struct Global {
+    u8  type;
+    b32 mut;
+    i32 initop;                     // 0x41-0x44, 0xd0 or 0xd2
+    i64 initk;
+};
+
+struct Table {
+    u8  type;
+    b32 hasmax;
+    u32 min;
+    u32 max;
+};
+
+enum { SEG_ACTIVE, SEG_PASSIVE, SEG_DECLARATIVE };
+
+struct Elem {
+    i32 mode;
+    i32 table;
+    u32 offset;
+    u8  type;
+    b32 exprs;                      // expressions rather than indexes
+    i32 n;
+    i32 items[MAXELEMLEN];          // function indexes, -1 for ref.null
+};
+
+struct Data {
+    i32 mode;
+    u32 offset;
+    i32 len;
+    u8  bytes[MAXDATALEN];
+};
+
+struct SmithConfig {
+    b32 diff;                       // for other engines (above)
+    b32 recurse;                    // unbounded recursion, "entries"
+    b32 wasm3;                      // around wasm3's bugs (above)
+};
+
+// The host functions a module may import from "host".
+struct HostSpec {
+    char const *name;
+    u8          p[MAXPARAMS];
+    i32         np;
+    u8          r[MAXRESULTS];
+    i32         nr;
+};
+
+enum { H_TRAP, H_YIELD, H_REENTER, H_GROW, H_CHARGE, H_MIX, H_REFS, NHOSTS };
+
+static HostSpec hostspecs[NHOSTS] = {
+    {"trap",    {T_I32},                     1, {},                       0},
+    {"yield",   {},                          0, {},                       0},
+    {"reenter", {T_I32},                     1, {T_I32},                  1},
+    {"grow",    {T_I32},                     1, {T_I32},                  1},
+    {"charge",  {T_I32},                     1, {},                       0},
+    {"mix",     {T_I64, T_F64, T_F32, T_I32}, 4, {T_F64, T_I32, T_I64},    3},
+    {"refs",    {T_EXTERNREF, T_FUNCREF},    2, {T_FUNCREF, T_EXTERNREF}, 2},
+};
+
+struct Module {
+    SmithConfig cfg;
+    Type        types[MAXTYPES];
+    i32         ntypes;
+    i32         hosts[NHOSTS];      // catalog index, in import order
+    i32         hosttype[NHOSTS];
+    i32         nhosts;
+    Func        funcs[MAXFUNCS];
+    i32         nfuncs;
+    Global      globals[MAXGLOBALS+1];
+    i32         nglobals;           // budget or entries included
+    i32         nusergl;            // the module's own globals
+    i32         special;            // budget or entries global index
+    Table       tables[MAXTABLES];
+    i32         ntables;
+    b32         hasmem;
+    b32         memhasmax;
+    u32         memmin;
+    u32         memmax;
+    Elem        elems[MAXELEMS];
+    i32         nelems;
+    Data        datas[MAXDATAS];
+    i32         ndatas;
+    i32         start;              // function index, or -1
+};
+
+static b32 sametype(Type *a, Type *b)
+{
+    if (a->np!=b->np || a->nr!=b->nr) {
+        return 0;
+    }
+    for (i32 i = 0; i < a->np; i++) {
+        if (a->p[i] != b->p[i]) return 0;
+    }
+    for (i32 i = 0; i < a->nr; i++) {
+        if (a->r[i] != b->r[i]) return 0;
+    }
+    return 1;
+}
+
+// The index of the type, added if new, or -1 when the table is full.
+static i32 addtype(Module *m, Type t)
+{
+    for (i32 i = 0; i < m->ntypes; i++) {
+        if (sametype(m->types+i, &t)) return i;
+    }
+    if (m->ntypes == MAXTYPES) {
+        return -1;
+    }
+    m->types[m->ntypes] = t;
+    return m->ntypes++;
+}
+
+static Type *functype(Module *m, i32 funcidx)
+{
+    if (funcidx < m->nhosts) {
+        return m->types + m->hosttype[funcidx];
+    }
+    return m->types + m->funcs[funcidx - m->nhosts].type;
+}
+
+static i32 nallfuncs(Module *m)
+{
+    return m->nhosts + m->nfuncs;
+}
+
+static u8 valtype(Src *s)
+{
+    static u8 types[] = {T_I32, T_I64, T_F32, T_F64, T_FUNCREF, T_EXTERNREF};
+    i32 i = choose(s, 10);
+    return types[i<6 ? i : i-6];    // numbers twice as likely
+}
+
+static b32 isref(u8 t)
+{
+    return t==T_FUNCREF || t==T_EXTERNREF;
+}
+
+static u64 memcap(Module *m)
+{
+    u64 max = m->memhasmax ? m->memmax : 65536;
+    return max<(u64)SMITH_MEMPAGES ? max : (u64)SMITH_MEMPAGES;
+}
+
+static u64 tablecap(Table *t)
+{
+    u64 max = t->hasmax ? t->max : 0xffffffffu;
+    return max<(u64)SMITH_TABLEELEMS ? max : (u64)SMITH_TABLEELEMS;
+}
+
+#include "smith_core.cpp"
+
+
+// Module generation
+
+static Type randtype(Src *s, i32 maxp, i32 maxr)
+{
+    Type t = {};
+    t.np = choose(s, maxp+1);
+    for (i32 i = 0; i < t.np; i++) {
+        t.p[i] = valtype(s);
+    }
+    t.nr = choose(s, maxr+1);
+    for (i32 i = 0; i < t.nr; i++) {
+        t.r[i] = valtype(s);
+    }
+    return t;
+}
+
+static void genconstinit(Src *s, Module *m, Global *g)
+{
+    switch (g->type) {
+    case T_I32: g->initop = 0x41; g->initk = (i32)takebits(s, 4);  break;
+    case T_I64: g->initop = 0x42; g->initk = (i64)takebits(s, 8);  break;
+    case T_F32: g->initop = 0x43; g->initk = (i64)takebits(s, 4);  break;
+    case T_F64: g->initop = 0x44; g->initk = (i64)takebits(s, 8);  break;
+    case T_FUNCREF:
+        if (chance(s, 50)) {
+            g->initop = 0xd2;
+            g->initk  = choose(s, nallfuncs(m));
+            break;
+        }
+        g->initop = 0xd0;
+        g->initk  = T_FUNCREF;
+        break;
+    default:
+        g->initop = 0xd0;
+        g->initk  = g->type;
+    }
+}
+
+static void genmodule(Module *m, Src *s, Arena *a)
+{
+    if (!m->cfg.diff) {
+        for (i32 i = 0; i < NHOSTS; i++) {
+            if (chance(s, 45)) {
+                HostSpec *h = hostspecs + i;
+                Type      t = {};
+                t.np = h->np;
+                t.nr = h->nr;
+                __builtin_memcpy(t.p, h->p, sizeof(t.p));
+                __builtin_memcpy(t.r, h->r, sizeof(t.r));
+                m->hosts[m->nhosts]    = i;
+                m->hosttype[m->nhosts] = addtype(m, t);
+                m->nhosts++;
+            }
+        }
+    }
+
+    m->hasmem = !chance(s, 10);
+    if (m->hasmem) {
+        m->memmin    = chance(s, 10) ? 0 : 1 + (u32)choose(s, 3);
+        m->memhasmax = m->cfg.diff || chance(s, 50);
+        m->memmax    = m->memmin + (u32)choose(s, 5);
+    }
+
+    m->ntables = choose(s, MAXTABLES+1);
+    for (i32 i = 0; i < m->ntables; i++) {
+        Table *t  = m->tables + i;
+        t->type   = chance(s, 30) ? T_EXTERNREF : T_FUNCREF;
+        t->min    = (u32)choose(s, 17);
+        t->hasmax = m->cfg.diff || chance(s, 50);
+        t->max    = t->min + (u32)choose(s, 9);
+        if (m->cfg.diff && !t->max) {
+            t->max = 1;             // wasm3 reads a max of 0 as none
+        }
+    }
+
+    m->nfuncs = 1 + choose(s, MAXFUNCS);
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        i32 type = addtype(m, randtype(s, MAXPARAMS, MAXRESULTS));
+        m->funcs[i].type = type<0 ? 0 : type;
+    }
+
+    m->nusergl = choose(s, MAXGLOBALS+1);
+    for (i32 i = 0; i < m->nusergl; i++) {
+        Global *g = m->globals + i;
+        g->type = valtype(s);
+        g->mut  = chance(s, 60);
+        genconstinit(s, m, g);
+    }
+    m->special = m->nusergl;
+    m->globals[m->special].type   = T_I32;
+    m->globals[m->special].mut    = 1;
+    m->globals[m->special].initop = 0x41;
+    m->globals[m->special].initk  = m->cfg.recurse ? 0
+                                  : m->cfg.diff ? (i64)DIFF_BUDGET
+                                  : (i64)SMITH_BUDGET;
+    m->nglobals = m->nusergl + 1;
+
+    m->nelems = choose(s, MAXELEMS+1);
+    for (i32 i = 0; i < m->nelems; i++) {
+        Elem *e = m->elems + i;
+        e->mode = choose(s, 3);
+        if (e->mode==SEG_ACTIVE && !m->ntables) {
+            e->mode = SEG_PASSIVE;
+        }
+        if (e->mode == SEG_ACTIVE) {
+            e->table = choose(s, m->ntables);
+            e->type  = m->tables[e->table].type;
+        } else {
+            e->type  = chance(s, 30) ? T_EXTERNREF : T_FUNCREF;
+        }
+        e->exprs = e->type==T_EXTERNREF || chance(s, 40);
+        e->n     = choose(s, MAXELEMLEN+1);
+        if (e->mode == SEG_ACTIVE) {
+            u32 min = m->tables[e->table].min;
+            e->n      = (u32)e->n<=min ? e->n : (i32)min;
+            e->offset = (u32)choose(s, (i32)(min - (u32)e->n) + 1);
+        }
+        for (i32 k = 0; k < e->n; k++) {
+            b32 null = e->type==T_EXTERNREF || (e->exprs && chance(s, 25));
+            e->items[k] = null ? -1 : choose(s, nallfuncs(m));
+        }
+    }
+
+    m->ndatas = m->hasmem ? choose(s, MAXDATAS+1) : 0;
+    for (i32 i = 0; i < m->ndatas; i++) {
+        Data *d  = m->datas + i;
+        d->mode  = chance(s, 50) ? SEG_PASSIVE : SEG_ACTIVE;
+        d->len   = choose(s, MAXDATALEN+1);
+        for (i32 k = 0; k < d->len; k++) {
+            d->bytes[k] = (u8)takebits(s, 1);
+        }
+        if (d->mode == SEG_ACTIVE) {
+            i64 room = (i64)m->memmin*65536;
+            d->len    = d->len<=room ? d->len : (i32)room;
+            room     -= d->len;
+            d->offset = (u32)choose(s, (i32)(room<65535 ? room : 65535) + 1);
+        }
+    }
+
+    m->start = -1;
+    if (chance(s, 20)) {
+        i32 i = choose(s, m->nfuncs);
+        Type *t = m->types + m->funcs[i].type;
+        if (!t->np && !t->nr) {
+            m->start = m->nhosts + i;
+        }
+    }
+
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        Func *f = m->funcs + i;
+        i32 nuser = choose(s, MAXLOCALS+1);
+        for (i32 k = 0; k < nuser; k++) {
+            f->locals[k] = valtype(s);
+        }
+        for (i32 k = 0; k < MAXLOOPS; k++) {
+            f->locals[nuser+k] = T_I32;
+        }
+        f->nuser   = nuser;
+        f->nlocals = nuser + MAXLOOPS;
+        if (m->cfg.diff) {
+            f->locals[f->nlocals++] = T_F32;
+            f->locals[f->nlocals++] = T_F64;
+        }
+        f->code    = alloc<Ins>(a, MAXINS);
+        f->labels  = alloc<i32>(a, MAXLABELS);
+        f->active  = alloc<u8>(a, MAXINS);
+        genfunc(m, s, i);
+    }
+}
+
+
+// Encoding
+
+static void putlimits(Buf *b, b32 hasmax, u32 min, u32 max)
+{
+    putbyte(b, hasmax ? 1 : 0);
+    putuleb(b, min);
+    if (hasmax) putuleb(b, max);
+}
+
+static void putblocktype(Buf *b, i64 k)
+{
+    putsleb(b, k);
+}
+
+static void putconst(Buf *b, i32 op, i64 k)
+{
+    putbyte(b, op);
+    switch (op) {
+    case 0x41: putsleb(b, (i32)k);  break;
+    case 0x42: putsleb(b, k);       break;
+    case 0x43:
+        for (i32 i = 0; i < 4; i++) putbyte(b, (u64)k >> (8*i) & 0xff);
+        break;
+    case 0x44:
+        for (i32 i = 0; i < 8; i++) putbyte(b, (u64)k >> (8*i) & 0xff);
+        break;
+    }
+}
+
+// Encode one instruction, pseudo-ops excluded.
+static void putins(Buf *b, Func *f, Ins *in)
+{
+    i32 op = in->op;
+    if (op >= 0xfc00) {
+        i32 sub = op - 0xfc00;
+        putbyte(b, 0xfc);
+        putuleb(b, (u64)sub);
+        switch (sub) {
+        case  8: putuleb(b, (u32)in->a); putbyte(b, 0);       break;
+        case  9: putuleb(b, (u32)in->a);                     break;
+        case 10: putbyte(b, 0); putbyte(b, 0);               break;
+        case 11: putbyte(b, 0);                              break;
+        case 12: putuleb(b, (u32)in->a); putuleb(b, (u32)in->b); break;
+        case 13: putuleb(b, (u32)in->a);                     break;
+        case 14: putuleb(b, (u32)in->a); putuleb(b, (u32)in->b); break;
+        case 15: case 16: case 17: putuleb(b, (u32)in->a);   break;
+        }
+        return;
+    }
+    switch (op) {
+    case 0x02: case 0x03: case 0x04:
+        putbyte(b, op);
+        putblocktype(b, in->k);
+        return;
+    case 0x0c: case 0x0d: case 0x10: case 0x20: case 0x21: case 0x22:
+    case 0x23: case 0x24: case 0x25: case 0x26: case 0xd2:
+        putbyte(b, op);
+        putuleb(b, (u32)in->a);
+        return;
+    case 0x0e:
+        putbyte(b, op);
+        putuleb(b, (u32)in->a);
+        for (i32 i = 0; i <= in->a; i++) {
+            putuleb(b, (u32)f->labels[in->k + i]);
+        }
+        return;
+    case 0x11:
+        putbyte(b, op);
+        putuleb(b, (u32)in->a);
+        putuleb(b, (u32)in->b);
+        return;
+    case 0x1c:
+        putbyte(b, op);
+        putbyte(b, 1);
+        putbyte(b, in->a);
+        return;
+    case 0x3f: case 0x40:
+        putbyte(b, op);
+        putbyte(b, 0);
+        return;
+    case 0x41: case 0x42: case 0x43: case 0x44:
+        putconst(b, op, in->k);
+        return;
+    case 0xd0:
+        putbyte(b, op);
+        putbyte(b, in->a);
+        return;
+    }
+    if (op>=0x28 && op<=0x3e) {
+        putbyte(b, op);
+        putuleb(b, (u32)in->a);
+        putuleb(b, (u32)in->k);
+        return;
+    }
+    putbyte(b, op);
+}
+
+// Whether the instruction costs fuel: every one but block, loop, else,
+// end and the pseudo-ops (§6.6).
+static b32 nonfree(i32 op)
+{
+    return op>=0 && op!=0x02 && op!=0x03 && op!=0x05 && op!=0x0b;
+}
+
+// Whether the instruction ends a region (§6.6).
+static b32 endsregion(i32 op)
+{
+    switch (op) {
+    case 0x00: case 0x04: case 0x05: case 0x0c: case 0x0d: case 0x0e:
+    case 0x0f:
+        return 1;
+    }
+    return 0;
+}
+
+// The cost of the region starting at each active mark: its non-free
+// instructions up to the end of the region or the next active mark.
+static i64 *regioncosts(Func *f, Arena *a)
+{
+    i64 *cost = alloc<i64>(a, f->nmarks + 1);
+    i32  open = -1;
+    for (i32 i = 0; i < f->len; i++) {
+        Ins *in = f->code + i;
+        if (in->op == OP_MARK) {
+            if (f->active[in->a]) {
+                open = in->a;
+            }
+        } else if (nonfree(in->op)) {
+            if (open >= 0) {
+                cost[open]++;
+            }
+            if (endsregion(in->op)) {
+                open = -1;
+            }
+        }
+    }
+    return cost;
+}
+
+static void putcount(Buf *b, i32 count, i64 k)
+{
+    putbyte(b, 0x23);  putuleb(b, (u32)count);
+    putconst(b, 0x42, k);
+    putbyte(b, 0x7c);                           // i64.add
+    putbyte(b, 0x24);  putuleb(b, (u32)count);
+}
+
+// The twin's code for a dynamic charge, with n on top of the stack and
+// the temporary local tmp: count += charge(n), leaving n in place.
+static void putdyn(Buf *b, Ins *in, i32 count, i32 tmp)
+{
+    putbyte(b, 0x21);  putuleb(b, (u32)tmp);    // local.set tmp
+    putbyte(b, 0x23);  putuleb(b, (u32)count);
+    putbyte(b, 0x20);  putuleb(b, (u32)tmp);
+    putbyte(b, 0xad);                           // i64.extend_i32_u
+    switch (in->a) {
+    case DYN_BULK:
+        putconst(b, 0x42, 5);
+        putbyte(b, 0x88);                       // i64.shr_u
+        break;
+    case DYN_TABLE:
+        putconst(b, 0x42, 2);
+        putbyte(b, 0x88);
+        break;
+    case DYN_MEMGROW:
+    case DYN_TABGROW:
+        if (in->a == DYN_MEMGROW) {
+            putconst(b, 0x42, 11);
+            putbyte(b, 0x86);                   // i64.shl: 2048 per page
+            putconst(b, 0x42, 0);
+            putbyte(b, 0x3f);  putbyte(b, 0);   // memory.size
+        } else {
+            putconst(b, 0x42, 2);
+            putbyte(b, 0x88);
+            putconst(b, 0x42, 0);
+            putbyte(b, 0xfc);  putuleb(b, 16);  putuleb(b, (u32)in->b);
+        }
+        putbyte(b, 0xad);
+        putbyte(b, 0x20);  putuleb(b, (u32)tmp);
+        putbyte(b, 0xad);
+        putbyte(b, 0x7c);                       // size + n
+        putconst(b, 0x42, in->k);
+        putbyte(b, 0x58);                       // i64.le_u
+        putbyte(b, 0x1b);                       // select
+        break;
+    }
+    putbyte(b, 0x7c);
+    putbyte(b, 0x24);  putuleb(b, (u32)count);
+    putbyte(b, 0x20);  putuleb(b, (u32)tmp);
+}
+
+static void putbody(Buf *out, Module *m, Func *f, b32 twin, Arena scratch)
+{
+    Buf body = newbuf(&scratch, MAXOUT/2);
+
+    // Locals, in runs of one type; the twin's temporary last
+    i32 runs = 0;
+    for (i32 i = 0; i < f->nlocals; i++) {
+        runs += !i || f->locals[i]!=f->locals[i-1];
+    }
+    putuleb(&body, (u64)(runs + (twin ? 1 : 0)));
+    for (i32 i = 0; i < f->nlocals;) {
+        i32 n = 1;
+        for (; i+n<f->nlocals && f->locals[i+n]==f->locals[i]; n++) {}
+        putuleb(&body, (u64)n);
+        putbyte(&body, f->locals[i]);
+        i += n;
+    }
+    Type *t     = m->types + f->type;
+    i32   tmp   = t->np + f->nlocals;
+    i32   count = m->nglobals;
+    if (twin) {
+        putuleb(&body, 1);
+        putbyte(&body, T_I32);
+    }
+
+    i64 *cost = twin ? regioncosts(f, &scratch) : 0;
+    for (i32 i = 0; i < f->len; i++) {
+        Ins *in = f->code + i;
+        if (in->op == OP_MARK) {
+            if (twin && f->active[in->a]) {
+                i64 k = cost[in->a];
+                if (!in->a) {
+                    k += f->nlocals / 4;        // locals zeroing, at entry
+                }
+                putcount(&body, count, k);
+            }
+        } else if (in->op == OP_DYN) {
+            if (twin) {
+                putdyn(&body, in, count, tmp);
+            }
+        } else {
+            putins(&body, f, in);
+        }
+    }
+    putuleb(out, (u64)body.len);
+    putbytes(out, body.data, body.len);
+}
+
+static void putinit(Buf *b, i32 op, i64 k)
+{
+    if (op == 0xd0) {
+        putbyte(b, 0xd0);
+        putbyte(b, (u8)k);
+    } else if (op == 0xd2) {
+        putbyte(b, 0xd2);
+        putuleb(b, (u64)k);
+    } else {
+        putconst(b, op, k);
+    }
+    putbyte(b, 0x0b);
+}
+
+static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
+{
+    Buf out = {dst, 0, MAXOUT};
+    Buf sec = newbuf(&scratch, MAXOUT);
+    static u8 header[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
+    putbytes(&out, header, countof(header));
+
+    putuleb(&sec, (u64)m->ntypes);
+    for (i32 i = 0; i < m->ntypes; i++) {
+        Type *t = m->types + i;
+        putbyte(&sec, 0x60);
+        putuleb(&sec, (u64)t->np);
+        putbytes(&sec, t->p, t->np);
+        putuleb(&sec, (u64)t->nr);
+        putbytes(&sec, t->r, t->nr);
+    }
+    putsection(&out, 1, &sec);
+
+    if (m->nhosts) {
+        putuleb(&sec, (u64)m->nhosts);
+        for (i32 i = 0; i < m->nhosts; i++) {
+            putname(&sec, "host", -1);
+            putname(&sec, hostspecs[m->hosts[i]].name, -1);
+            putbyte(&sec, 0);
+            putuleb(&sec, (u64)m->hosttype[i]);
+        }
+        putsection(&out, 2, &sec);
+    }
+
+    putuleb(&sec, (u64)m->nfuncs);
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        putuleb(&sec, (u64)m->funcs[i].type);
+    }
+    putsection(&out, 3, &sec);
+
+    if (m->ntables) {
+        putuleb(&sec, (u64)m->ntables);
+        for (i32 i = 0; i < m->ntables; i++) {
+            Table *t = m->tables + i;
+            putbyte(&sec, t->type);
+            putlimits(&sec, t->hasmax, t->min, t->max);
+        }
+        putsection(&out, 4, &sec);
+    }
+
+    if (m->hasmem) {
+        putuleb(&sec, 1);
+        putlimits(&sec, m->memhasmax, m->memmin, m->memmax);
+        putsection(&out, 5, &sec);
+    }
+
+    putuleb(&sec, (u64)(m->nglobals + (twin ? 1 : 0)));
+    for (i32 i = 0; i < m->nglobals; i++) {
+        Global *g = m->globals + i;
+        putbyte(&sec, g->type);
+        putbyte(&sec, g->mut ? 1 : 0);
+        putinit(&sec, g->initop, g->initk);
+    }
+    if (twin) {
+        putbyte(&sec, T_I64);
+        putbyte(&sec, 1);
+        putinit(&sec, 0x42, 0);
+    }
+    putsection(&out, 6, &sec);
+
+    i32 nexports = m->nfuncs + m->nglobals + m->ntables + m->hasmem + twin;
+    putuleb(&sec, (u64)nexports);
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        putname(&sec, "f", i);
+        putbyte(&sec, 0);
+        putuleb(&sec, (u64)(m->nhosts + i));
+    }
+    for (i32 i = 0; i < m->nglobals; i++) {
+        if (i == m->special) {
+            putname(&sec, m->cfg.recurse ? "entries" : "budget", -1);
+        } else {
+            putname(&sec, "g", i);
+        }
+        putbyte(&sec, 3);
+        putuleb(&sec, (u64)i);
+    }
+    for (i32 i = 0; i < m->ntables; i++) {
+        putname(&sec, "t", i);
+        putbyte(&sec, 1);
+        putuleb(&sec, (u64)i);
+    }
+    if (m->hasmem) {
+        putname(&sec, "mem", -1);
+        putbyte(&sec, 2);
+        putuleb(&sec, 0);
+    }
+    if (twin) {
+        putname(&sec, "count", -1);
+        putbyte(&sec, 3);
+        putuleb(&sec, (u64)m->nglobals);
+    }
+    putsection(&out, 7, &sec);
+
+    if (m->start >= 0) {
+        putuleb(&sec, (u64)m->start);
+        putsection(&out, 8, &sec);
+    }
+
+    if (m->nelems) {
+        putuleb(&sec, (u64)m->nelems);
+        for (i32 i = 0; i < m->nelems; i++) {
+            Elem *e = m->elems + i;
+            // flags: bit 0 passive or declarative, bit 1 explicit table
+            // (active) or declarative, bit 2 expressions
+            // (table 0 is implicit only for funcref)
+            b32 named = e->table || e->type!=T_FUNCREF;
+            i32 flags     = e->exprs ? 4 : 0;
+            switch (e->mode) {
+            case SEG_ACTIVE:      flags |= named ? 2 : 0;  break;
+            case SEG_PASSIVE:     flags |= 1;                 break;
+            case SEG_DECLARATIVE: flags |= 3;                 break;
+            }
+            putbyte(&sec, flags);
+            if (e->mode == SEG_ACTIVE) {
+                if (named) putuleb(&sec, (u64)e->table);
+                putinit(&sec, 0x41, e->offset);
+            }
+            if (e->mode!=SEG_ACTIVE || named) {
+                putbyte(&sec, e->exprs ? e->type : 0);   // elemkind 0
+            }
+            putuleb(&sec, (u64)e->n);
+            for (i32 k = 0; k < e->n; k++) {
+                if (!e->exprs) {
+                    putuleb(&sec, (u64)e->items[k]);
+                } else if (e->items[k] < 0) {
+                    putinit(&sec, 0xd0, e->type);
+                } else {
+                    putinit(&sec, 0xd2, e->items[k]);
+                }
+            }
+        }
+        putsection(&out, 9, &sec);
+    }
+
+    if (m->ndatas) {
+        putuleb(&sec, (u64)m->ndatas);
+        putsection(&out, 12, &sec);
+    }
+
+    putuleb(&sec, (u64)m->nfuncs);
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        putbody(&sec, m, m->funcs+i, twin, scratch);
+    }
+    putsection(&out, 10, &sec);
+
+    if (m->ndatas) {
+        putuleb(&sec, (u64)m->ndatas);
+        for (i32 i = 0; i < m->ndatas; i++) {
+            Data *d = m->datas + i;
+            putbyte(&sec, d->mode==SEG_PASSIVE ? 1 : 0);
+            if (d->mode != SEG_PASSIVE) {
+                putinit(&sec, 0x41, d->offset);
+            }
+            putuleb(&sec, (u64)d->len);
+            putbytes(&sec, d->bytes, d->len);
+        }
+        putsection(&out, 11, &sec);
+    }
+    return out.len;
+}
+
+
+// The interface
+
+struct Smith {
+    u8 *wasm;
+    iz  len;
+    u8 *twin;
+    iz  twinlen;
+    iz  used;                       // input bytes consumed
+};
+
+// The arena needs about 4 MiB per call; results live there.
+static Smith smith(Arena *a, u8 *data, iz len, SmithConfig cfg)
+{
+    Smith   r = {};
+    Src     s = {data, len, 0};
+    Module *m = alloc<Module>(a);
+    m->cfg = cfg;
+    genmodule(m, &s, a);
+    r.used    = s.used;
+    r.wasm    = alloc<u8>(a, MAXOUT);
+    r.len     = encode(r.wasm, m, 0, *a);
+    r.twin    = alloc<u8>(a, MAXOUT);
+    r.twinlen = encode(r.twin, m, 1, *a);
+    return r;
+}
+
+
+#ifdef SWASHM_H
+// The harness: smith modules on swashm, for the fuzz targets. Included
+// when swashm.h was, along with libc's stdio.h, stdlib.h and string.h.
+
+enum : i64 {
+    REGION    = 48<<20,             // store region bytes
+    CALLFUEL  = 1<<20,              // fuel per export call
+    SIDEFUEL  = 1<<20,              // the side exec's fuel per call
+    TWINSCALE = 8,                  // the twin's fuel, relative
+    MAXCALLS  = 16,                 // export calls per input
+    MAXEXPORTS = MAXFUNCS + MAXGLOBALS + MAXTABLES + 4,
+};
+
+static char const *fuzzname    = "smith";
+static i32         budgetvalue = SMITH_BUDGET;     // the reset value
+
+[[maybe_unused]]
+static void check(b32 ok, char const *what)
+{
+    if (!ok) {
+        fprintf(stderr, "%s: %s\n", fuzzname, what);
+        __builtin_trap();
+    }
+}
+
+[[maybe_unused]]
+static b32 samestr(swashm_Str a, char const *s)
+{
+    iz len = (iz)strlen(s);
+    return a.len==len && (!len || !memcmp(a.data, s, (uz)len));
+}
+
+[[maybe_unused]]
+static u64 mix64(u64 h, u64 v)
+{
+    h ^= v;
+    h *= 1111111111111111111u;
+    return h ^ h>>31;
+}
+
+// The harness's own choices: the input smith left over, then a PRNG
+// seeded from all of the input.
+struct Stream {
+    u8 *data;
+    iz  len;
+    u64 rng;
+};
+
+[[maybe_unused]]
+static Stream newstream(u8 *data, iz len, iz used)
+{
+    Stream s = {};
+    s.rng = 0x100;
+    for (iz i = 0; i < len; i++) {
+        s.rng = mix64(s.rng, data[i]);
+    }
+    s.data = data + used;
+    s.len  = len - used;
+    return s;
+}
+
+[[maybe_unused]]
+static u64 drawbits(Stream *s, i32 nbytes)
+{
+    u64 v = 0;
+    for (i32 i = 0; i < nbytes; i++) {
+        u8 b = 0;
+        if (s->len) {
+            b = *s->data++;
+            s->len--;
+        } else {
+            s->rng = s->rng*0x3243f6a8885a308d + 1111111111111111111u;
+            b = (u8)(s->rng >> 56);
+        }
+        v = v<<8 | b;
+    }
+    return v;
+}
+
+[[maybe_unused]]
+static i32 below(Stream *s, i32 n)
+{
+    return n<=1 ? 0 : (i32)(drawbits(s, n>256 ? 2 : 1) % (u32)n);
+}
+
+
+// Host functions
+
+struct Host {
+    swashm_Exec *main;
+    swashm_Exec *side;              // reentry target unless sameexec
+    b32          sameexec;
+    b32          yields;            // yield stops at depth 0
+    i32          depth;             // reentrant calls in progress
+    i64          charged;           // fuel the host charged
+    i64          sidefuel;          // fuel the side exec consumed
+    i32          sidedepth;         // side exec calls in progress
+    b32          nestedstop;        // a nested call stopped
+    Stream      *interrupts;        // nonzero: interrupt main at random
+};
+
+[[maybe_unused]]
+static void maybeinterrupt(Host *h)
+{
+    if (h->interrupts && !below(h->interrupts, 4)) {
+        swashm_interrupt(h->main);
+    }
+}
+
+[[maybe_unused]]
+static int hosttrap(swashm_Call *c)
+{
+    maybeinterrupt((Host *)c->user);
+    if (c->slots[0] & 1) {
+        return swashm_trap(c, swashm_str("host trap"));
+    }
+    return SWASHM_OK;
+}
+
+[[maybe_unused]]
+static int hostyield(swashm_Call *c)
+{
+    Host *h = (Host *)c->user;
+    maybeinterrupt(h);
+    return h->yields && !h->depth && !c->resumed ? SWASHM_YIELDED : SWASHM_OK;
+}
+
+[[maybe_unused]]
+static b32 isstop(i32 status)
+{
+    return status==SWASHM_OUTOFFUEL || status==SWASHM_INTERRUPTED ||
+           status==SWASHM_YIELDED;
+}
+
+[[maybe_unused]]
+static u64 valbits(swashm_Val v)
+{
+    switch (v.type) {
+    case SWASHM_I32: case SWASHM_F32: return (u32)v.as.i32;
+    case SWASHM_FUNCREF:              return !!v.as.func;
+    }
+    return (u64)v.as.i64;
+}
+
+// Call the export picked by the argument, on the side exec or the
+// caller's, with arguments made from it; return a hash of the results.
+// A nested stop on the side exec, which can't resume, becomes a trap;
+// other failures pass through.
+[[maybe_unused]]
+static int hostreenter(swashm_Call *c)
+{
+    Host *h   = (Host *)c->user;
+    u32   arg = (u32)c->slots[0];
+    c->slots[0] = 0xffffffff;
+    swashm_Instance *inst = c->caller;
+    if (!inst || swashm_instancestate(inst)!=SWASHM_READY) {
+        return SWASHM_OK;
+    }
+    swashm_Module *m  = swashm_moduleof(inst);
+    swashm_Size    ne = swashm_exportcount(m);
+    i32            nf = 0;
+    for (swashm_Size i = 0; i < ne; i++) {
+        nf += swashm_exportinfo(m, i).type.kind == SWASHM_EXTERN_FUNC;
+    }
+    if (!nf) {
+        return SWASHM_OK;
+    }
+    i32 k = (i32)(arg % (u32)nf);
+    swashm_Func *f = 0;
+    for (swashm_Size i = 0; i<ne && !f; i++) {
+        if (swashm_exportinfo(m, i).type.kind==SWASHM_EXTERN_FUNC && !k--) {
+            f = swashm_exportat(inst, i).as.func;
+        }
+    }
+    swashm_Signature sig = swashm_signature(swashm_functypeof(f));
+    swashm_Val args[MAXPARAMS]    = {};
+    swashm_Val results[MAXRESULTS] = {};
+    for (i32 i = 0; i < sig.nparams; i++) {
+        args[i].type = sig.params[i];
+        switch (sig.params[i]) {
+        case SWASHM_I32: case SWASHM_F32:
+            args[i].as.i32 = (i32)(arg + (u32)i);
+            break;
+        case SWASHM_I64: case SWASHM_F64:
+            args[i].as.i64 = (i64)(arg * 0x9e3779b97f4a7c15u);
+            break;
+        }
+    }
+    swashm_Exec *x      = h->sameexec ? c->exec : h->side;
+    i64          before = swashm_fuel(x);
+    h->depth++;
+    h->sidedepth += x == h->side;
+    swashm_Result r = swashm_call(x, f, args, sig.nparams,
+                                  results, sig.nresults);
+    h->depth--;
+    h->sidedepth -= x == h->side;
+    if (x==h->side && !h->sidedepth) {      // the outermost counts all
+        h->sidefuel += before - swashm_fuel(x);
+    }
+    if (r.status != SWASHM_OK) {
+        if (isstop(r.status)) {
+            h->nestedstop = 1;
+            if (x == h->side) {
+                return swashm_trap(c, swashm_str("nested stop"));
+            }
+        }
+        return r.status;
+    }
+    u64 hash = 0x100;
+    for (i32 i = 0; i < sig.nresults; i++) {
+        hash = mix64(hash, valbits(results[i]));
+    }
+    c->slots[0] = (u32)hash;
+    return SWASHM_OK;
+}
+
+[[maybe_unused]]
+static int hostgrow(swashm_Call *c)
+{
+    maybeinterrupt((Host *)c->user);
+    swashm_Memory *mem = c->caller ? swashm_memoryof(c->caller, 0) : 0;
+    i64 r = mem ? swashm_memgrow(mem, c->slots[0] & 3) : -1;
+    c->slots[0] = (u32)r;
+    return SWASHM_OK;
+}
+
+[[maybe_unused]]
+static int hostcharge(swashm_Call *c)
+{
+    Host *h = (Host *)c->user;
+    maybeinterrupt(h);
+    i64 n = (i64)(c->slots[0] & 255);
+    i32 s = swashm_charge(c, n);
+    if (s == SWASHM_OK) {
+        h->charged += n;
+    }
+    return s;
+}
+
+[[maybe_unused]]
+static int hostmix(swashm_Call *c)
+{
+    u64 a  = c->slots[0];
+    u64 b  = c->slots[1];
+    u32 f  = (u32)c->slots[2];
+    u32 i  = (u32)c->slots[3];
+    c->slots[0] = b + a;
+    c->slots[1] = f ^ i;
+    c->slots[2] = a + i;
+    return SWASHM_OK;
+}
+
+[[maybe_unused]]
+static int hostrefs(swashm_Call *c)
+{
+    u64 ext  = c->slots[0];
+    c->slots[0] = c->slots[1];
+    c->slots[1] = ext;
+    return SWASHM_OK;
+}
+
+static swashm_HostFunc hostfuncs[NHOSTS] = {
+    hosttrap, hostyield, hostreenter, hostgrow, hostcharge, hostmix, hostrefs,
+};
+
+
+// Runs
+
+struct Run {
+    swashm_Store    *store;
+    swashm_Exec     *x;
+    swashm_Exec     *side;
+    swashm_Instance *inst;
+    swashm_Module   *module;
+    swashm_Result    init;          // instantiate's
+    Host             host;
+    swashm_Func     *imports[NHOSTS];
+    i32              nimports;
+    swashm_Func     *funcs[MAXEXPORTS];     // by export index, or 0
+    i64              initfuel;      // consumed by instantiate
+};
+
+enum { SETUP_OK, SETUP_FAIL };
+
+struct RunConfig {
+    swashm_ExecConfig exec;
+    b32               sameexec;
+    b32               yields;
+    i64               fuel;         // for the start function
+    i64               sidefuel;
+    i64               region;       // bytes, or REGION
+};
+
+[[maybe_unused]]
+static void findfuncs(Run *r)
+{
+    swashm_Size ne = swashm_exportcount(r->module);
+    for (swashm_Size i = 0; i<ne && i<MAXEXPORTS; i++) {
+        swashm_Extern e = swashm_exportat(r->inst, i);
+        r->funcs[i] = e.kind==SWASHM_EXTERN_FUNC ? e.as.func : 0;
+    }
+}
+
+// Set up a store in the block and instantiate the module, the start
+// function under rc->fuel. SETUP_FAIL means a store, exec or host
+// function didn't fit (or an injected allocation failed): with the full
+// REGION and no injection, only an exec configuration can fail.
+[[maybe_unused]]
+static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
+{
+    *r = {};
+    r->module = m;
+    iz size = (iz)(rc->region ? rc->region : REGION);
+    swashm_Arena  region = {(char *)block, (char *)block + size};
+    swashm_Config conf   = {};
+    conf.mempages   = SMITH_MEMPAGES;
+    conf.tableelems = SMITH_TABLEELEMS;
+    r->store = swashm_newstore(&region, &conf);
+    if (!r->store) {
+        return SETUP_FAIL;
+    }
+    r->x    = swashm_newexec(r->store, &rc->exec);
+    r->side = swashm_newexec(r->store, 0);
+    if (!r->x || !r->side) {
+        return SETUP_FAIL;
+    }
+    r->host.main     = r->x;
+    r->host.side     = r->side;
+    r->host.sameexec = rc->sameexec;
+    r->host.yields   = rc->yields;
+
+    swashm_Extern imports[NHOSTS] = {};
+    swashm_Size   n = swashm_importcount(m);
+    check(n <= NHOSTS, "too many imports");
+    for (swashm_Size i = 0; i < n; i++) {
+        swashm_Port p = swashm_importinfo(m, i);
+        i32 h = 0;
+        for (; h<NHOSTS && !samestr(p.name, hostspecs[h].name); h++) {}
+        check(h<NHOSTS && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
+        swashm_Signature s  = p.type.sig;
+        swashm_FuncType *ft = swashm_newfunctype(r->store, s.params, s.nparams,
+                                                 s.results, s.nresults);
+        swashm_Func *f = ft ? swashm_newfunc(r->store, ft, hostfuncs[h],
+                                             &r->host) : 0;
+        if (!f) {
+            return SETUP_FAIL;
+        }
+        imports[i].kind    = SWASHM_EXTERN_FUNC;
+        imports[i].as.func = f;
+        r->imports[i]      = f;
+    }
+    r->nimports = (i32)n;
+
+    swashm_setfuel(r->x, rc->fuel);
+    swashm_setfuel(r->side, rc->sidefuel);
+    r->init = swashm_instantiate(r->x, m, imports, n);
+    r->inst = r->init.instance;
+    return SETUP_OK;
+}
+
+// Finish setup once instantiate is done, resumed or not: the exports.
+[[maybe_unused]]
+static void ready(Run *r)
+{
+    if (r->inst && swashm_instancestate(r->inst)==SWASHM_READY) {
+        findfuncs(r);
+    }
+}
+
+// A function's identity across runs: -1 for null, its export index,
+// 1000 + its import index, or -2 when unknown.
+[[maybe_unused]]
+static i64 funcid(Run *r, swashm_Func *f)
+{
+    if (!f) {
+        return -1;
+    }
+    for (i32 i = 0; i < MAXEXPORTS; i++) {
+        if (r->funcs[i] == f) return i;
+    }
+    for (i32 i = 0; i < r->nimports; i++) {
+        if (r->imports[i] == f) return 1000 + i;
+    }
+    return -2;
+}
+
+[[maybe_unused]]
+static u64 valkey(Run *r, swashm_Val v)
+{
+    switch (v.type) {
+    case SWASHM_I32: case SWASHM_F32: return (u32)v.as.i32;
+    case SWASHM_FUNCREF:              return (u64)funcid(r, v.as.func);
+    }
+    return (u64)v.as.i64;
+}
+
+// Export indexes of the module's functions, in export order.
+struct Exports {
+    i32              index[MAXEXPORTS];
+    swashm_Signature sig[MAXEXPORTS];
+    i32              n;
+    i32              budget;        // export index, or -1
+    i32              entries;
+    i32              count;         // the twin's
+    i32              mem;
+};
+
+[[maybe_unused]]
+static Exports exportsof(swashm_Module *m)
+{
+    Exports e = {};
+    e.budget = e.entries = e.count = e.mem = -1;
+    swashm_Size ne = swashm_exportcount(m);
+    for (swashm_Size i = 0; i<ne && i<MAXEXPORTS; i++) {
+        swashm_Port p = swashm_exportinfo(m, i);
+        if (p.type.kind == SWASHM_EXTERN_FUNC) {
+            e.sig[e.n]     = p.type.sig;
+            e.index[e.n++] = (i32)i;
+        } else if (samestr(p.name, "budget")) {
+            e.budget = (i32)i;
+        } else if (samestr(p.name, "entries")) {
+            e.entries = (i32)i;
+        } else if (samestr(p.name, "count")) {
+            e.count = (i32)i;
+        } else if (samestr(p.name, "mem")) {
+            e.mem = (i32)i;
+        }
+    }
+    return e;
+}
+
+// Arguments for one call, with funcrefs as export indexes so that each
+// run resolves its own.
+struct Args {
+    swashm_Val v[MAXPARAMS];
+    i32        ref[MAXPARAMS];      // funcref: export index, or -1
+    i32        n;
+    i32        func;                // into Exports
+};
+
+[[maybe_unused]]
+static Args genargs(Stream *s, Exports *e)
+{
+    static u32 i32s[] = {0, 1, 0xffffffff, 0x80000000, 0x7fffffff, 2, 100};
+    static u64 f64s[] = {
+        0, 0x8000000000000000, 0x7ff8000000000000, 0x7ff4000000000001,
+        0xfff8000000000123, 0x7ff0000000000000, 0x3ff0000000000000,
+    };
+    static u32 f32s[] = {
+        0, 0x80000000, 0x7fc00000, 0x7fa00001, 0xffc00123, 0x7f800000,
+        0x3f800000,
+    };
+    Args a = {};
+    a.func = below(s, e->n);
+    swashm_Signature sig = e->sig[a.func];
+    a.n = sig.nparams<MAXPARAMS ? sig.nparams : MAXPARAMS;
+    for (i32 i = 0; i < a.n; i++) {
+        swashm_Val *v = a.v + i;
+        i32         k = below(s, 10);
+        v->type   = sig.params[i];
+        a.ref[i]  = -1;
+        switch (v->type) {
+        case SWASHM_I32:
+            v->as.i32 = (i32)(k<7 ? i32s[k] : (u32)drawbits(s, 4));
+            break;
+        case SWASHM_I64:
+            v->as.i64 = k<7 ? (i64)(i32)i32s[k] : (i64)drawbits(s, 8);
+            break;
+        case SWASHM_F32:
+            v->as.f32 = k<7 ? f32s[k] : (u32)drawbits(s, 4);
+            break;
+        case SWASHM_F64:
+            v->as.f64 = k<7 ? f64s[k] : drawbits(s, 8);
+            break;
+        case SWASHM_FUNCREF: {
+            i32 j = below(s, e->n + 1) - 1;
+            a.ref[i] = j<0 ? -1 : e->index[j];
+        } break;
+        case SWASHM_EXTERNREF:
+            v->as.ref = k<3 ? 0 : swashm_externref(k);
+            break;
+        }
+    }
+    return a;
+}
+
+struct Outcome {
+    i32 status;
+    i32 trap;
+    i32 resumable;
+    i64 need;
+    i64 fuel;                       // remaining
+    u64 results[MAXRESULTS];
+    i32 nresults;
+};
+
+[[maybe_unused]]
+static b32 sameoutcome(Outcome *a, Outcome *b)
+{
+    if (a->status!=b->status || a->trap!=b->trap ||
+        a->resumable!=b->resumable || a->need!=b->need ||
+        a->nresults!=b->nresults) {
+        return 0;
+    }
+    for (i32 i = 0; i < a->nresults; i++) {
+        if (a->results[i] != b->results[i]) return 0;
+    }
+    return 1;
+}
+
+[[maybe_unused]]
+static void sayoutcome(char const *name, Outcome *o)
+{
+    fprintf(stderr, "  %s: status %d trap %d resumable %d need %lld"
+            " fuel %lld results", name, o->status, o->trap, o->resumable,
+            (long long)o->need, (long long)o->fuel);
+    for (i32 i = 0; i < o->nresults; i++) {
+        fprintf(stderr, " %llx", (unsigned long long)o->results[i]);
+    }
+    fputs("\n", stderr);
+}
+
+// Prepare a run for a call: the budget back to full, the side exec's
+// fuel, the main exec's fuel.
+[[maybe_unused]]
+static void arm(Run *r, Exports *e, i64 fuel, i64 sidefuel)
+{
+    if (e->budget >= 0) {
+        swashm_Val v = {SWASHM_I32, {}};
+        v.as.i32 = budgetvalue;
+        swashm_Global *g = swashm_exportat(r->inst, e->budget).as.global;
+        check(swashm_globalset(g, v) == SWASHM_OK, "cannot reset budget");
+    }
+    if (e->entries >= 0) {
+        swashm_Val v = {SWASHM_I32, {}};
+        swashm_Global *g = swashm_exportat(r->inst, e->entries).as.global;
+        check(swashm_globalset(g, v) == SWASHM_OK, "cannot reset entries");
+    }
+    swashm_setfuel(r->side, sidefuel);
+    swashm_setfuel(r->x, fuel);
+}
+
+// Start a call; results land in res when it completes, now or later.
+[[maybe_unused]]
+static swashm_Result startcall(Run *r, Exports *e, Args *a, swashm_Val *res)
+{
+    swashm_Val args[MAXPARAMS];
+    for (i32 i = 0; i < a->n; i++) {
+        args[i] = a->v[i];
+        if (args[i].type == SWASHM_FUNCREF) {
+            args[i].as.func = a->ref[i]<0 ? 0 : r->funcs[a->ref[i]];
+        }
+    }
+    swashm_Func *f = r->funcs[e->index[a->func]];
+    check(!!f, "an exported function is missing");
+    swashm_Signature sig = e->sig[a->func];
+    return swashm_call(r->x, f, args, a->n, res, sig.nresults);
+}
+
+[[maybe_unused]]
+static Outcome outcome(Run *r, swashm_Result res, swashm_Val *vals, i32 n)
+{
+    Outcome o   = {};
+    o.status    = res.status;
+    o.trap      = res.trap;
+    o.resumable = res.resumable;
+    o.need      = res.need;
+    o.fuel      = swashm_fuel(r->x);
+    if (res.status == SWASHM_OK) {
+        o.nresults = n;
+        for (i32 i = 0; i < n; i++) {
+            o.results[i] = valkey(r, vals[i]);
+        }
+    }
+    return o;
+}
+
+// A global's value as a key, or 0 for none.
+[[maybe_unused]]
+static u64 globalkey(Run *r, swashm_Size i)
+{
+    swashm_Extern e = swashm_exportat(r->inst, i);
+    if (e.kind != SWASHM_EXTERN_GLOBAL) {
+        return 0;
+    }
+    return valkey(r, swashm_globalget(e.as.global));
+}
+
+// The observable state: memory, globals and tables, hashed.
+[[maybe_unused]]
+static u64 statehash(Run *r)
+{
+    u64 h = mix64(0x100, (u64)swashm_instancestate(r->inst));
+    swashm_Size ne = swashm_exportcount(r->module);
+    for (swashm_Size i = 0; i < ne; i++) {
+        swashm_Port   p = swashm_exportinfo(r->module, i);
+        swashm_Extern e = swashm_exportat(r->inst, i);
+        if (samestr(p.name, "count")) {
+            continue;               // the twin's alone
+        }
+        switch (e.kind) {
+        case SWASHM_EXTERN_GLOBAL:
+            h = mix64(h, globalkey(r, i));
+            break;
+        case SWASHM_EXTERN_MEMORY: {
+            swashm_Str b = swashm_membytes(e.as.memory);
+            h = mix64(h, (u64)b.len);
+            for (iz k = 0; k < b.len; k += 8) {
+                u64 w = 0;
+                memcpy(&w, b.data+k, (uz)(b.len-k<8 ? b.len-k : 8));
+                h = mix64(h, w);
+            }
+        } break;
+        case SWASHM_EXTERN_TABLE: {
+            u64 size = swashm_tablesize(e.as.table);
+            h = mix64(h, size);
+            for (u64 k = 0; k<size && k<SMITH_TABLEELEMS; k++) {
+                h = mix64(h, valkey(r, swashm_tableget(e.as.table, k)));
+            }
+        } break;
+        }
+    }
+    return h;
+}
+
+// A region block, kept between inputs; up to four.
+[[maybe_unused]]
+static u8 *regionblock(i32 i)
+{
+    static u8 *blocks[4];
+    if (!blocks[i]) {
+        blocks[i] = (u8 *)malloc((uz)REGION);
+        check(!!blocks[i], "out of memory");
+    }
+    return blocks[i];
+}
+
+// The arena for smith and the loads, reset for each input.
+[[maybe_unused]]
+static Arena inputarena()
+{
+    static u8 *mem;
+    iz cap = 96<<20;
+    if (!mem) {
+        mem = (u8 *)malloc((uz)cap);
+        check(!!mem, "out of memory");
+    }
+    return Arena{mem, mem+cap};
+}
+
+// Load a smith module, plainly or not; smith's modules always load.
+[[maybe_unused]]
+static swashm_Module *loadsmith(Arena *a, u8 *wasm, iz len, b32 plain)
+{
+    swashm_Test t = {};
+    t.plain = plain;
+    swashm_testset(&t);
+    iz           cap  = 16<<20;
+    u8          *mem  = alloc<u8>(a, cap);
+    swashm_Arena perm = {(char *)mem, (char *)mem + cap};
+    swashm_Load  ld   = swashm_load(&perm, swashm_Arena{}, {wasm, len}, 0);
+    swashm_testset(0);
+    if (!ld.module) {
+        fprintf(stderr, "%s: smith module rejected: status %d, offset "
+                "%lld: %.*s\n", fuzzname, ld.status, (long long)ld.offset,
+                (int)ld.message.len, (char *)ld.message.data);
+        __builtin_trap();
+    }
+    return ld.module;
+}
+
+// Resume yields until the call or instantiation ends otherwise.
+[[maybe_unused]]
+static swashm_Result settle(Run *r, swashm_Result res)
+{
+    while (res.status==SWASHM_YIELDED && res.resumable) {
+        res = swashm_resume(r->x);
+    }
+    return res;
+}
+
+// Fuel handed out in pieces, with interrupts: the sliced side of the
+// resume oracles. given counts the fuel set so far, of budget.
+struct Slicer {
+    Stream *s;
+    i64     budget;
+    i64     given;
+    i64     last;                   // the fuel after the latest setfuel
+    i32     interruptpct;
+};
+
+[[maybe_unused]]
+static i64 chunk(Stream *s)
+{
+    switch (below(s, 6)) {
+    case 0:  return 1 + below(s, 4);
+    case 1:  return 1 + below(s, 64);
+    case 2:  return 1 + below(s, 4096);
+    case 3:  return 1 + (i64)(drawbits(s, 3) & 0xfffff);
+    case 4:  return 1<<16;
+    }
+    return 1<<20;
+}
+
+[[maybe_unused]]
+static void startslices(Slicer *sl, Run *r)
+{
+    sl->given = chunk(sl->s);
+    sl->given = sl->given<sl->budget ? sl->given : sl->budget;
+    sl->last  = sl->given;
+    swashm_setfuel(r->x, sl->given);
+    if (below(sl->s, 100) < sl->interruptpct) {
+        swashm_interrupt(r->x);
+    }
+}
+
+// Drive a sliced call or instantiation to its end: refuel OUTOFFUEL
+// stops in pieces until the budget is spent, resume the other stops.
+// Checks that fuel never increases and that a stop could not pay.
+[[maybe_unused]]
+static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
+{
+    while (res.resumable) {
+        i64 fuel = swashm_fuel(r->x);
+        check(fuel <= sl->last, "fuel increased");
+        if (res.status == SWASHM_OUTOFFUEL) {
+            check(res.need>0 && fuel<res.need, "a stop that fuel could pay");
+            if (sl->given == sl->budget) {
+                break;
+            }
+            i64 g = chunk(sl->s);
+            g = g<sl->budget-sl->given ? g : sl->budget-sl->given;
+            sl->given += g;
+            sl->last   = fuel + g;
+            swashm_setfuel(r->x, sl->last);
+        } else {
+            check(res.status==SWASHM_INTERRUPTED ||
+                  res.status==SWASHM_YIELDED, "a resumable non-stop");
+        }
+        if (below(sl->s, 100) < sl->interruptpct) {
+            swashm_interrupt(r->x);
+        }
+        res = swashm_resume(r->x);
+    }
+    check(swashm_fuel(r->x) <= sl->last, "fuel increased");
+    return res;
+}
+
+[[maybe_unused]]
+static u64 twincount(Run *r, Exports *e)
+{
+    return e->count<0 ? 0 : globalkey(r, e->count);
+}
+#endif
+
+
+#ifdef SMITH_MAIN
+// Standalone: write modules for other tools to check.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void writefile(char const *path, u8 *p, iz len)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(p, 1, (uz)len, f)!=(uz)len || fclose(f)) {
+        fprintf(stderr, "smith: cannot write %s\n", path);
+        exit(1);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    SmithConfig cfg  = {};
+    b32         twin = 0;
+    i32         n    = 0;
+    char       *dir  = 0;
+    for (i32 i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-t")) {
+            twin = 1;
+        } else if (!strcmp(argv[i], "-r")) {
+            cfg.recurse = 1;
+        } else if (!strcmp(argv[i], "-d")) {
+            cfg.diff = 1;
+        } else if (!strcmp(argv[i], "-3")) {
+            cfg.wasm3 = 1;
+        } else if (!strcmp(argv[i], "-n") && i+2 < argc) {
+            n   = atoi(argv[++i]);
+            dir = argv[++i];
+        } else {
+            fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] [-n N DIR]\n");
+            return 1;
+        }
+    }
+
+    iz    cap  = 64<<20;
+    u8   *mem  = (u8 *)malloc((uz)cap);
+    Arena perm = {mem, mem+cap};
+    if (!dir) {
+        static u8 input[1<<20];
+        iz len = (iz)fread(input, 1, sizeof(input), stdin);
+        Smith r = smith(&perm, input, len, cfg);
+        fwrite(twin ? r.twin : r.wasm, 1, (uz)(twin ? r.twinlen : r.len),
+               stdout);
+        return fflush(stdout) || ferror(stdout);
+    }
+
+    u64 rng = 1;
+    for (i32 i = 0; i < n; i++) {
+        Arena a   = perm;
+        iz    len = 64 + (i32)(i % 4096);
+        u8   *in  = alloc<u8>(&a, len);
+        for (iz k = 0; k < len; k++) {
+            rng = rng*0x3243f6a8885a308d + 1;
+            in[k] = (u8)(rng >> 56);
+        }
+        Smith r = smith(&a, in, len, cfg);
+        char  path[4096];
+        snprintf(path, sizeof(path), "%s/%d.wasm", dir, i);
+        writefile(path, r.wasm, r.len);
+        snprintf(path, sizeof(path), "%s/%d.twin.wasm", dir, i);
+        writefile(path, r.twin, r.twinlen);
+    }
+    return 0;
+}
+#endif

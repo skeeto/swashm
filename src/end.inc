@@ -34,7 +34,10 @@
 // swashm.cpp
 #undef SWASHM_HWSQRT
 #if defined(__clang__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wignored-pragmas"
 #  pragma float_control(pop)
+#  pragma clang diagnostic pop
 #else
 #  pragma GCC pop_options
 #endif

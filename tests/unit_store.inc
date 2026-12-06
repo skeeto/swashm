@@ -1,11 +1,1300 @@
-// unit_store.inc: unit tests for store.cpp: growth, abandoned blocks, the
-// hook contract, reference checks (§9.3)
+// unit_store.inc: unit tests for store.cpp, instance.cpp and api.cpp:
+// stores and execs, growth, abandoned blocks, the hook contract,
+// reference checks, instantiation, the linker, calls and stops (§9.3)
 //
 // Included by unit.cpp, which provides expect and has included the whole
-// unity build. Empty until M2 embed. Owner: M2 embed.
+// unity build. The modules come from wat2wasm with the 2.0 flags. Code
+// can't run before the translator and the linker exist (M2 xlat and
+// verify), so the call tests overwrite the start of a function's IR with
+// linked EXIT or TRAP cells (storepatch): that exercises invoke, stops,
+// resume, nesting and the start function on run()'s M0 handlers alone.
+// Owner: M2 embed.
 //
 // This is free and unencumbered software released into the public domain.
 
+static u8 wimports[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x02, 0x30, 0x05, 0x03, 0x65, 0x6e, 0x76, 0x01,
+    0x66, 0x00, 0x00, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x74, 0x01, 0x70, 0x00,
+    0x02, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x6d, 0x02, 0x01, 0x01, 0x02, 0x03,
+    0x65, 0x6e, 0x76, 0x01, 0x67, 0x03, 0x7f, 0x00, 0x03, 0x65, 0x6e, 0x76,
+    0x02, 0x6d, 0x67, 0x03, 0x7e, 0x01, 0x03, 0x02, 0x01, 0x00, 0x07, 0x19,
+    0x05, 0x05, 0x63, 0x61, 0x6c, 0x6c, 0x66, 0x00, 0x01, 0x01, 0x66, 0x00,
+    0x00, 0x01, 0x74, 0x01, 0x00, 0x01, 0x6d, 0x02, 0x00, 0x01, 0x67, 0x03,
+    0x00, 0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0b,
+};
+
+static u8 wglobals[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x02, 0x0a, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x67,
+    0x03, 0x7f, 0x00, 0x03, 0x02, 0x01, 0x00, 0x06, 0x43, 0x08, 0x7f, 0x00,
+    0x41, 0x2a, 0x0b, 0x7e, 0x01, 0x42, 0x7f, 0x0b, 0x7d, 0x00, 0x43, 0x00,
+    0x00, 0xc0, 0x3f, 0x0b, 0x7c, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x02, 0xc0, 0x0b, 0x70, 0x00, 0xd2, 0x00, 0x0b, 0x6f, 0x01, 0xd0,
+    0x6f, 0x0b, 0x7f, 0x00, 0x23, 0x00, 0x0b, 0x7b, 0x00, 0xfd, 0x0c, 0x01,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04,
+    0x00, 0x00, 0x00, 0x0b, 0x07, 0x39, 0x09, 0x03, 0x69, 0x33, 0x32, 0x03,
+    0x01, 0x03, 0x69, 0x36, 0x34, 0x03, 0x02, 0x03, 0x66, 0x33, 0x32, 0x03,
+    0x03, 0x03, 0x66, 0x36, 0x34, 0x03, 0x04, 0x04, 0x66, 0x72, 0x65, 0x66,
+    0x03, 0x05, 0x04, 0x65, 0x72, 0x65, 0x66, 0x03, 0x06, 0x04, 0x63, 0x6f,
+    0x70, 0x79, 0x03, 0x07, 0x04, 0x76, 0x31, 0x32, 0x38, 0x03, 0x08, 0x01,
+    0x68, 0x00, 0x00, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x07, 0x0b,
+};
+
+static u8 wsegments[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x03, 0x03, 0x02, 0x00, 0x00, 0x04, 0x04, 0x01, 0x70,
+    0x00, 0x04, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x11, 0x04, 0x01, 0x74,
+    0x01, 0x00, 0x01, 0x6d, 0x02, 0x00, 0x01, 0x61, 0x00, 0x00, 0x01, 0x62,
+    0x00, 0x01, 0x09, 0x10, 0x03, 0x00, 0x41, 0x01, 0x0b, 0x02, 0x00, 0x01,
+    0x01, 0x00, 0x01, 0x00, 0x03, 0x00, 0x01, 0x01, 0x0a, 0x0b, 0x02, 0x04,
+    0x00, 0x41, 0x01, 0x0b, 0x04, 0x00, 0x41, 0x02, 0x0b, 0x0b, 0x14, 0x02,
+    0x00, 0x41, 0x08, 0x0b, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x01, 0x07,
+    0x70, 0x61, 0x73, 0x73, 0x69, 0x76, 0x65,
+};
+
+static u8 welemoob[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+    0x00, 0x00, 0x02, 0x14, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x74, 0x01,
+    0x70, 0x00, 0x03, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x6d, 0x02, 0x00, 0x01,
+    0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00, 0x09,
+    0x0e, 0x02, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00, 0x00, 0x41, 0x02, 0x0b,
+    0x02, 0x00, 0x00, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, 0x0b, 0x07, 0x01,
+    0x00, 0x41, 0x00, 0x0b, 0x01, 0x78,
+};
+
+static u8 wdataoob[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x02, 0x0a, 0x01, 0x03,
+    0x65, 0x6e, 0x76, 0x01, 0x6d, 0x02, 0x00, 0x01, 0x0b, 0x12, 0x02, 0x00,
+    0x41, 0x00, 0x0b, 0x02, 0x61, 0x62, 0x00, 0x41, 0xff, 0xff, 0x03, 0x0b,
+    0x03, 0x78, 0x79, 0x7a,
+};
+
+static u8 wadd[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x03, 0x60,
+    0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00,
+    0x00, 0x03, 0x07, 0x06, 0x00, 0x01, 0x02, 0x02, 0x02, 0x01, 0x05, 0x03,
+    0x01, 0x00, 0x01, 0x07, 0x2c, 0x07, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+    0x03, 0x66, 0x69, 0x62, 0x00, 0x01, 0x04, 0x6c, 0x6f, 0x6f, 0x70, 0x00,
+    0x02, 0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x03, 0x03, 0x72, 0x65, 0x63,
+    0x00, 0x04, 0x01, 0x6d, 0x02, 0x00, 0x04, 0x67, 0x72, 0x6f, 0x77, 0x00,
+    0x05, 0x0a, 0x3e, 0x06, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+    0x1c, 0x00, 0x20, 0x00, 0x41, 0x02, 0x49, 0x04, 0x7f, 0x20, 0x00, 0x05,
+    0x20, 0x00, 0x41, 0x01, 0x6b, 0x10, 0x01, 0x20, 0x00, 0x41, 0x02, 0x6b,
+    0x10, 0x01, 0x6a, 0x0b, 0x0b, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b,
+    0x0b, 0x03, 0x00, 0x00, 0x0b, 0x04, 0x00, 0x10, 0x04, 0x0b, 0x06, 0x00,
+    0x20, 0x00, 0x40, 0x00, 0x0b,
+};
+
+static u8 wstart[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+    0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07,
+    0x05, 0x01, 0x01, 0x6d, 0x02, 0x00, 0x08, 0x01, 0x00, 0x0a, 0x0c, 0x01,
+    0x0a, 0x00, 0x41, 0x03, 0x41, 0xe3, 0x00, 0x3a, 0x00, 0x00, 0x0b,
+};
+
+static u8 whoststart[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+    0x00, 0x00, 0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x68, 0x00,
+    0x00, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x05, 0x01, 0x01, 0x6d, 0x02,
+    0x00, 0x08, 0x01, 0x00,
+};
+
+static u8 whost[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x03, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x00, 0x60, 0x00, 0x01, 0x7f, 0x02,
+    0x11, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x68, 0x00, 0x00, 0x03, 0x65,
+    0x6e, 0x76, 0x01, 0x79, 0x00, 0x01, 0x03, 0x04, 0x03, 0x00, 0x02, 0x01,
+    0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x1c, 0x04, 0x01, 0x6d, 0x02, 0x00,
+    0x05, 0x63, 0x61, 0x6c, 0x6c, 0x68, 0x00, 0x02, 0x05, 0x63, 0x61, 0x6c,
+    0x6c, 0x79, 0x00, 0x03, 0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x04, 0x0a,
+    0x13, 0x03, 0x06, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0b, 0x06, 0x00, 0x10,
+    0x01, 0x41, 0x05, 0x0b, 0x03, 0x00, 0x00, 0x0b,
+};
+
+static u8 wlimits[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x04, 0x04, 0x01, 0x70,
+    0x00, 0x05, 0x05, 0x03, 0x01, 0x00, 0x02,
+};
+
+static u8 wreexport[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60,
+    0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x02, 0x10, 0x02, 0x01, 0x61, 0x03, 0x61,
+    0x64, 0x64, 0x00, 0x00, 0x01, 0x61, 0x01, 0x6d, 0x02, 0x00, 0x01, 0x07,
+    0x08, 0x01, 0x04, 0x61, 0x64, 0x64, 0x32, 0x00, 0x00,
+};
+
+
+
+// Regions and modules for the tests: regions from one static pool,
+// modules loaded into one perm.
+
+static byte  unit_storepool[64<<20];
+static iz    unit_storeused;
+static byte  unit_storeperm[2<<20];
+static Arena unit_storepermarena;
+
+static swashm_Arena storeregion(iz len)
+{
+    if (len > countof(unit_storepool) - unit_storeused) {
+        __builtin_trap();
+    }
+    swashm_Arena r = {};
+    r.beg = (char *)unit_storepool + unit_storeused;
+    r.end = r.beg + len;
+    unit_storeused += len;
+    return r;
+}
+
+static swashm_Module *storeload(u8 *wasm, iz len)
+{
+    if (!unit_storepermarena.beg) {
+        unit_storepermarena.beg = unit_storeperm;
+        unit_storepermarena.end = unit_storeperm + countof(unit_storeperm);
+    }
+    swashm_Arena p  = {unit_storepermarena.beg, unit_storepermarena.end};
+    swashm_Load  ld = swashm_load(&p, swashm_Arena{}, swashm_Str{wasm, len}, 0);
+    expect(ld.module != 0);
+    unit_storepermarena.beg = p.beg;
+    return ld.module;
+}
+
+#define LOADW(w) storeload(w, countof(w))
+
+static swashm_ExternType memtype(u64 min, u64 max, b32 hasmax)
+{
+    swashm_ExternType t = {};
+    t.kind  = SWASHM_EXTERN_MEMORY;
+    t.flags = hasmax ? SWASHM_HASMAX : 0;
+    t.min   = min;
+    t.max   = max;
+    return t;
+}
+
+static swashm_ExternType tabletype(swashm_Type type, u64 min, u64 max,
+                                   b32 hasmax)
+{
+    swashm_ExternType t = memtype(min, max, hasmax);
+    t.kind = SWASHM_EXTERN_TABLE;
+    t.type = type;
+    return t;
+}
+
+static swashm_ExternType globaltype(swashm_Type type, b32 mut)
+{
+    swashm_ExternType t = {};
+    t.kind  = SWASHM_EXTERN_GLOBAL;
+    t.type  = type;
+    t.flags = mut ? SWASHM_MUTABLE : 0;
+    return t;
+}
+
+static swashm_Val vali32(i32 v)
+{
+    swashm_Val r = {};
+    r.type   = SWASHM_I32;
+    r.as.i32 = v;
+    return r;
+}
+
+static swashm_Val valtyped(swashm_Type t)
+{
+    swashm_Val r = {};
+    r.type = t;
+    return r;
+}
+
+static swashm_Extern extfunc(swashm_Func *f)
+{
+    swashm_Extern e = {};
+    e.kind    = SWASHM_EXTERN_FUNC;
+    e.as.func = f;
+    return e;
+}
+
+static swashm_Extern exttable(swashm_Table *t)
+{
+    swashm_Extern e = {};
+    e.kind     = SWASHM_EXTERN_TABLE;
+    e.as.table = t;
+    return e;
+}
+
+static swashm_Extern extmemory(swashm_Memory *m)
+{
+    swashm_Extern e = {};
+    e.kind      = SWASHM_EXTERN_MEMORY;
+    e.as.memory = m;
+    return e;
+}
+
+static swashm_Extern extglobal(swashm_Global *g)
+{
+    swashm_Extern e = {};
+    e.kind      = SWASHM_EXTERN_GLOBAL;
+    e.as.global = g;
+    return e;
+}
+
+static i32 unit_hostcalls;
+
+static int unit_hostnop(swashm_Call *)
+{
+    unit_hostcalls++;
+    return SWASHM_OK;
+}
+
+// A host function type from one-letter codes: i I f F v, ':' between
+// the params and results.
+static swashm_FuncType *storetype(swashm_Store *s, char const *sig)
+{
+    swashm_Type p[8];
+    swashm_Type r[8];
+    i32 np = 0, nr = 0;
+    b32 results = 0;
+    for (; *sig; sig++) {
+        swashm_Type t = 0;
+        switch (*sig) {
+        case ':': results = 1;  continue;
+        case 'i': t = SWASHM_I32;      break;
+        case 'I': t = SWASHM_I64;      break;
+        case 'f': t = SWASHM_F32;      break;
+        case 'F': t = SWASHM_F64;      break;
+        case 'v': t = SWASHM_V128;     break;
+        case 'r': t = SWASHM_FUNCREF;  break;
+        }
+        if (results) {
+            r[nr++] = t;
+        } else {
+            p[np++] = t;
+        }
+    }
+    return swashm_newfunctype(s, p, np, r, nr);
+}
+
+// Overwrite the start of a Code's IR with linked cells, for running it
+// before the translator and the linker exist: EXIT returns from run()
+// with the arguments in place as results; TRAP traps.
+static void storepatch(Code *c, i32 op, u32 arg, u32 cost)
+{
+    void *const *labels = 0;
+    run(0, &labels);
+    c->ir[0].h    = labels[op];
+    c->ir[1].w.lo = arg;
+    c->cost       = cost;
+    c->zcount     = 0;
+    c->noffmap    = 0;          // the patched cells have no offsets
+}
+
+
+// Stores, execs, fuel
+
+static void unit_storenew()
+{
+    // Too small: nothing changes
+    swashm_Arena tiny = storeregion(64);
+    swashm_Arena keep = tiny;
+    expect(!swashm_newstore(&tiny, 0));
+    expect(tiny.beg==keep.beg && tiny.end==keep.end);
+    swashm_Arena bad = {keep.end, keep.beg};
+    expect(!swashm_newstore(&bad, 0));
+    swashm_Config neg = {};
+    neg.reentry = -1;
+    swashm_Arena r0 = storeregion(1<<16);
+    expect(!swashm_newstore(&r0, &neg));
+
+    // Defaults, the empty memory and the host instance
+    swashm_Arena  region = storeregion(4<<20);
+    char         *lo     = region.beg;
+    swashm_Store *s      = swashm_newstore(&region, 0);
+    expect(s && region.beg==region.end);
+    if (!s) {
+        return;
+    }
+    expect(s->lo==(uptr)lo && s->span==(uptr)(4<<20));
+    expect(s->conf.mempages == SWASHM_DEFMEMPAGES);
+    expect(s->conf.tableelems == SWASHM_DEFTABLEELEMS);
+    expect(s->conf.reentry == SWASHM_DEFREENTRY);
+    expect(s->empty.magic==M_MEM && s->empty.base && !s->empty.size);
+    expect(!s->empty.max && s->empty.store==s);
+    expect(s->hostinst.magic==M_INSTANCE && s->hostinst.mem0==&s->empty);
+    expect(!s->hostinst.module && s->hostinst.store==s);
+    expect(!swashm_memoryof(&s->hostinst, 0));
+
+    // An exec with the defaults
+    swashm_Exec *x = swashm_newexec(s, 0);
+    expect(x != 0);
+    if (!x) {
+        return;
+    }
+    void *const *labels = 0;
+    run(0, &labels);
+    expect(x->stackend-x->stack == SWASHM_DEFSTACK/8);
+    expect(x->recend-x->recs == SWASHM_DEFFRAMES);
+    expect(x->fuel==SWASHM_FUELMAX && x->slice==SWASHM_DEFSLICE);
+    expect(x->stub[0].h==labels[IR_ENTER] && x->stub[2].h==labels[IR_EXIT]);
+    expect(x->stub[1].r.d == 0);
+    expect(x->state==EXEC_IDLE && !x->depth && x->r.top==x->stack);
+    expect(x->r.ip==x->stub && x->r.inst==&s->hostinst);
+    expect(s->execs == x);
+
+    // Fuel clamps; an interrupt is a flag
+    swashm_setfuel(x, -5);
+    expect(swashm_fuel(x) == 0);
+    swashm_setfuel(x, 0x7fffffffffffffffLL);
+    expect(swashm_fuel(x) == SWASHM_FUELMAX);
+    swashm_setfuel(x, 1234);
+    expect(swashm_fuel(x) == 1234);
+    swashm_interrupt(x);
+    expect(x->interrupt == 1);
+    x->interrupt = 0;
+    swashm_setfuel(0, 1);
+    expect(swashm_fuel(0) == 0);
+
+    // A second exec that doesn't fit leaves the region as it was
+    byte *beg = s->region.beg;
+    swashm_ExecConfig big = {};
+    big.stack = 8<<20;
+    expect(!swashm_newexec(s, &big));
+    expect(s->region.beg == beg);
+    swashm_ExecConfig negc = {};
+    negc.frames = -1;
+    expect(!swashm_newexec(s, &negc));
+    expect(!swashm_newexec(0, 0));
+
+    // Function types are interned; signatures and reference types
+    swashm_FuncType *t1 = storetype(s, "iI:f");
+    swashm_FuncType *t2 = storetype(s, "iI:f");
+    swashm_FuncType *t3 = storetype(s, "i:");
+    expect(t1 && t1==t2 && t3 && t3!=t1);
+    swashm_Signature sig = swashm_signature(t1);
+    expect(sig.nparams==2 && sig.nresults==1);
+    expect(sig.params[0]==SWASHM_I32 && sig.params[1]==SWASHM_I64);
+    expect(sig.results[0] == SWASHM_F32);
+    swashm_Type rt = swashm_reftype(t1, 1);
+    expect(rt & SWASHM_CONCRETE && !(rt & SWASHM_NONNULL));
+    expect((rt>>32) == ((CanonType *)t1)->id);
+    expect(swashm_reftype(t1, 0) & SWASHM_NONNULL);
+    expect(!swashm_signature(0).nparams && !swashm_reftype(0, 1));
+    swashm_Type badt = 0x55;
+    expect(!swashm_newfunctype(s, &badt, 1, 0, 0));
+
+    // Host functions and tags
+    swashm_Func *f = swashm_newfunc(s, t1, unit_hostnop, &unit_hostcalls);
+    expect(f && f->host && f->type==(CanonType *)t1 && f->store==s);
+    expect(swashm_functypeof(f) == t1);
+    expect(!swashm_newfunc(s, t1, 0, 0));
+    expect(!swashm_newfunc(s, 0, unit_hostnop, 0));
+    expect(swashm_newtag(s, t3) && !swashm_newtag(s, t1));
+}
+
+// Memories in the region: growth in place, in a new block, failures.
+static void unit_storemem()
+{
+    swashm_Arena  region = storeregion(1<<20);
+    swashm_Config conf   = {};
+    conf.mempages = 6;
+    swashm_Store *s = swashm_newstore(&region, &conf);
+    expect(s != 0);
+    if (!s) {
+        return;
+    }
+
+    swashm_ExternType mt = memtype(1, 4, 1);
+    swashm_Memory *m = swashm_newmemory(s, &mt);
+    expect(m && m->size==PAGE && m->cap==PAGE && m->max==4*PAGE);
+    if (!m) {
+        return;
+    }
+    expect(!((uptr)m->base & 15));
+    m->base[100] = 7;
+    u8 *base = m->base;
+
+    // The newest block grows in place, and new pages read zero
+    expect(swashm_memgrow(m, 1) == 1);
+    expect(m->base==base && m->size==2*PAGE && m->cap==2*PAGE);
+    expect(m->base[PAGE] == 0 && m->base[100] == 7);
+
+    // Once something follows it, a new block of double the capacity,
+    // capped by the max; the old block stays intact
+    swashm_ExternType gt = globaltype(SWASHM_I32, 0);
+    expect(swashm_newglobal(s, &gt, vali32(1)) != 0);
+    expect(swashm_memgrow(m, 1) == 2);
+    expect(m->base!=base && m->size==3*PAGE && m->cap==4*PAGE);
+    expect(m->base[100] == 7);
+    #ifndef SWASHM_ASAN
+    expect(base[100] == 7);                 // abandoned: ASan poisons it
+    #endif
+    expect(m->base[2*PAGE] == 0);
+    m->base[3*PAGE] = 9;                    // capacity past the size
+    expect(swashm_memgrow(m, 1) == 3);      // within the capacity: zeroed
+    expect(m->base[3*PAGE] == 0 && m->size==4*PAGE);
+    expect(swashm_memgrow(m, 1) == -1);     // the declared max
+    expect(swashm_memgrow(m, 0) == 4);
+    swashm_Str bytes = swashm_membytes(m);
+    expect(bytes.data==m->base && bytes.len==(iz)(4*PAGE));
+
+    // The store's cap stands in for a missing max
+    swashm_ExternType nomax = memtype(0, 0, 0);
+    swashm_Memory *m2 = swashm_newmemory(s, &nomax);
+    expect(m2 && m2->base && !m2->size && m2->max==6*PAGE);
+    if (m2) {
+        expect(swashm_memgrow(m2, 7) == -1);
+        expect(m2->size == 0);
+        expect(swashm_memgrow(m2, 1) == 0);
+        expect(m2->size==PAGE && m2->base[PAGE-1]==0);
+    }
+
+    // Too big for what is left of the region: -1, nothing changed
+    swashm_Arena  small = storeregion(100<<10);
+    swashm_Store *ss    = swashm_newstore(&small, 0);
+    swashm_Memory *m3   = swashm_newmemory(ss, &nomax);
+    expect(m3 != 0);
+    if (m3) {
+        byte *beg = ss->region.beg;
+        expect(swashm_memgrow(m3, 2) == -1);
+        expect(!m3->size && ss->region.beg==beg);
+        expect(swashm_memgrow(m3, 1)==0 && m3->size==PAGE);
+    }
+
+    // Bad types and caps
+    swashm_ExternType t = memtype(2, 1, 1);
+    expect(!swashm_newmemory(s, &t));
+    t = memtype(7, 0, 0);
+    expect(!swashm_newmemory(s, &t));
+    t = memtype(1, 70000, 1);
+    expect(!swashm_newmemory(s, &t));
+    t = memtype(1, 2, 1);
+    t.flags |= SWASHM_ADDR64;
+    expect(!swashm_newmemory(s, &t));
+    expect(!swashm_newmemory(s, 0) && !swashm_newmemory(0, &mt));
+    expect(swashm_memgrow(0, 1) == -1);
+
+    // The type reports the current size
+    swashm_ExternType et = swashm_externtype(extmemory(m));
+    expect(et.kind==SWASHM_EXTERN_MEMORY && et.min==4 && et.max==4);
+    expect(et.flags == SWASHM_HASMAX);
+}
+
+// A fake swashm_Alloc: one reservation in a static buffer at a time.
+struct FakeHook {
+    byte  buf[4<<16];
+    i32   reserved;
+    i32   frees;
+    i32   refuse;
+    iz    committed;
+};
+static FakeHook unit_fakehook;
+
+static void *fakealloc(void *ctx, void *ptr, iz old, iz size, iz max)
+{
+    FakeHook *h = (FakeHook *)ctx;
+    if (!ptr) {
+        if (h->refuse || h->reserved || size>countof(h->buf) || size>max) {
+            return 0;
+        }
+        h->reserved  = 1;
+        h->committed = size;
+        xset(h->buf, 0, size);
+        return h->buf;
+    } else if (!size) {
+        expect(ptr == h->buf);
+        h->reserved = 0;
+        h->frees++;
+        return 0;
+    }
+    expect(ptr==h->buf && old==h->committed && size>old && size<=max);
+    if (size > countof(h->buf)) {
+        return 0;
+    }
+    xset(h->buf+old, 0, size-old);
+    h->committed = size;
+    return ptr;
+}
+
+static void unit_storehook()
+{
+    FakeHook     *h      = &unit_fakehook;
+    swashm_Arena  region = storeregion(4<<20);
+    swashm_Config conf   = {};
+    conf.alloc    = fakealloc;
+    conf.allocctx = h;
+    swashm_Store *s = swashm_newstore(&region, &conf);
+    expect(s != 0);
+    if (!s) {
+        return;
+    }
+
+    swashm_ExternType mt = memtype(1, 2, 1);
+    swashm_Memory *m = swashm_newmemory(s, &mt);
+    expect(m && m->base==(u8 *)h->buf && m->flags&MEM_HOOKED);
+    expect(s->hooked==m && h->committed==(iz)PAGE);
+    expect(swashm_memgrow(m, 1)==1 && m->base==(u8 *)h->buf);
+    expect(h->committed==(iz)(2*PAGE) && m->size==2*PAGE);
+    expect(swashm_memgrow(m, 1) == -1);
+
+    // A refusal is 0, with nothing taken from the region
+    byte *beg = s->region.beg;
+    expect(!swashm_newmemory(s, &mt));      // the fake holds one
+    expect(s->region.beg == beg);
+
+    // Instantiation asks the hook too, and a refusal is OOM, unchanged
+    swashm_Module *add = LOADW(wadd);
+    swashm_Exec   *x   = swashm_newexec(s, 0);
+    beg = s->region.beg;
+    i32 ntypes = s->ntypes;
+    swashm_Result r = swashm_instantiate(x, add, 0, 0);
+    expect(r.status==SWASHM_OOM && r.import==-1 && !r.instance);
+    expect(s->region.beg==beg && s->ntypes==ntypes);
+
+    swashm_release(s);
+    expect(h->frees==1 && !h->reserved && !s->hooked);
+    expect(!swashm_newexec(s, 0));          // released: unusable
+
+    // Now the hook has room: the instance's memory is hooked
+    swashm_Arena  region2 = storeregion(4<<20);
+    swashm_Store *s2      = swashm_newstore(&region2, &conf);
+    swashm_Exec  *x2      = swashm_newexec(s2, 0);
+    r = swashm_instantiate(x2, add, 0, 0);
+    expect(r.status==SWASHM_OK && r.instance);
+    if (r.instance) {
+        swashm_Memory *im = r.instance->mems[0];
+        expect(im->flags&MEM_HOOKED && im->base==(u8 *)h->buf);
+        u64 cap = SWASHM_DEFMEMPAGES<SWASHM_MAXPAGES32 ?    // 32-bit hosts
+                  SWASHM_DEFMEMPAGES : SWASHM_MAXPAGES32;   //   cap lower
+        expect(im->max == cap*PAGE);                        // no declared max
+    }
+    swashm_release(s2);
+    expect(h->frees == 2);
+}
+
+static void unit_storetable()
+{
+    swashm_Arena  region = storeregion(1<<20);
+    swashm_Config conf   = {};
+    conf.tableelems = 100;
+    swashm_Store *s = swashm_newstore(&region, &conf);
+    swashm_FuncType *ft = storetype(s, ":");
+    swashm_Func     *f  = swashm_newfunc(s, ft, unit_hostnop, 0);
+
+    swashm_Val fv = valtyped(SWASHM_FUNCREF);
+    fv.as.func = f;
+    swashm_ExternType tt = tabletype(SWASHM_FUNCREF, 2, 10, 1);
+    swashm_Table *t = swashm_newtable(s, &tt, fv);
+    expect(t && t->size==2 && t->max==10 && t->type==VT_FUNCREF);
+    if (!t) {
+        return;
+    }
+    expect(t->elems[0]==(u64)(uptr)f && t->elems[1]==(u64)(uptr)f);
+    u64 *elems = t->elems;
+
+    // In place, then a new block, then the max
+    expect(swashm_tablegrow(t, 1, valtyped(SWASHM_FUNCREF)) == 2);
+    expect(t->elems==elems && t->size==3 && !t->elems[2]);
+    swashm_ExternType gt = globaltype(SWASHM_I32, 0);
+    swashm_newglobal(s, &gt, vali32(0));
+    expect(tablegrow(s, t, 2, (u64)(uptr)f) == 3);
+    expect(t->elems!=elems && t->size==5 && t->cap==6);
+    expect(t->elems[0]==(u64)(uptr)f && t->elems[4]==(u64)(uptr)f);
+    #ifndef SWASHM_ASAN
+    expect(elems[0] == (u64)(uptr)f);       // abandoned, intact
+    #endif
+    expect(swashm_tablegrow(t, 6, fv) == -1);
+    expect(swashm_tablegrow(t, 5, fv) == 5 && t->size==10);
+    expect(swashm_tablesize(t) == 10);
+
+    // Access, checked
+    swashm_Val v = swashm_tableget(t, 9);
+    expect(v.type==SWASHM_FUNCREF && v.as.func==f);
+    expect(!swashm_tableget(t, 10).type);
+    expect(swashm_tableset(t, 0, valtyped(SWASHM_FUNCREF)) == SWASHM_OK);
+    expect(!t->elems[0]);
+    expect(swashm_tableset(t, 10, fv) == SWASHM_BADCALL);
+    expect(swashm_tableset(t, 0, vali32(1)) == SWASHM_BADCALL);
+    swashm_Val ext = valtyped(SWASHM_EXTERNREF);
+    ext.as.ref = swashm_externref(5);
+    expect(swashm_tableset(t, 0, ext) == SWASHM_BADCALL);
+
+    // A forged funcref is refused
+    swashm_Func fake = *f;                  // right magic, outside region
+    swashm_Val  forged = fv;
+    forged.as.func = &fake;
+    expect(swashm_tableset(t, 0, forged) == SWASHM_BADCALL);
+    forged.as.func = (swashm_Func *)((byte *)f + 8);
+    expect(swashm_tableset(t, 0, forged) == SWASHM_BADCALL);
+    forged.as.func = (swashm_Func *)((byte *)f + 4);
+    expect(swashm_tableset(t, 0, forged) == SWASHM_BADCALL);
+
+    // externref tables take tagged words
+    swashm_ExternType et = tabletype(SWASHM_EXTERNREF, 1, 0, 0);
+    swashm_Table *te = swashm_newtable(s, &et, ext);
+    expect(te && te->elems[0]==swashm_externref(5) && te->max==100);
+    swashm_Val untagged = ext;
+    untagged.as.ref = 4;
+    expect(te && swashm_tableset(te, 0, untagged)==SWASHM_BADCALL);
+    expect(!swashm_newtable(s, &et, fv));
+
+    // Bad types and caps
+    swashm_ExternType bt = tabletype(SWASHM_I32, 1, 0, 0);
+    expect(!swashm_newtable(s, &bt, vali32(0)));
+    bt = tabletype(SWASHM_FUNCREF, 101, 0, 0);
+    expect(!swashm_newtable(s, &bt, valtyped(SWASHM_FUNCREF)));
+    bt = tabletype(SWASHM_FUNCREF, 3, 2, 1);
+    expect(!swashm_newtable(s, &bt, valtyped(SWASHM_FUNCREF)));
+
+    swashm_ExternType xt = swashm_externtype(exttable(t));
+    expect(xt.kind==SWASHM_EXTERN_TABLE && xt.type==SWASHM_FUNCREF);
+    expect(xt.min==10 && xt.max==10 && xt.flags==SWASHM_HASMAX);
+}
+
+static void unit_storerefs()
+{
+    swashm_Arena  r1 = storeregion(1<<18);
+    swashm_Arena  r2 = storeregion(1<<18);
+    swashm_Store *s1 = swashm_newstore(&r1, 0);
+    swashm_Store *s2 = swashm_newstore(&r2, 0);
+    swashm_Func  *f1 = swashm_newfunc(s1, storetype(s1, ":"), unit_hostnop, 0);
+    swashm_Func  *f2 = swashm_newfunc(s2, storetype(s2, ":"), unit_hostnop, 0);
+    expect(f1 && f2);
+    if (!f1 || !f2) {
+        return;
+    }
+    expect(funcword(s1, 0));
+    expect(funcword(s1, (u64)(uptr)f1));
+    expect(!funcword(s1, (u64)(uptr)f2));
+    expect(!funcword(s1, (u64)(uptr)f1 + 8));
+    expect(!funcword(s1, (u64)(uptr)f1 + 1));
+    expect(!funcword(s1, (u64)s1->lo + s1->span));
+    expect(!funcword(s1, (u64)s1->lo + s1->span - 8));
+    expect(!funcword(s1, (u64)(uptr)f1 | 1ull<<63));
+    swashm_ExternType gt = globaltype(SWASHM_FUNCREF, 1);
+    swashm_Val v = valtyped(SWASHM_FUNCREF);
+    v.as.func = f2;
+    expect(!swashm_newglobal(s1, &gt, v));
+    v.as.func = f1;
+    swashm_Global *g = swashm_newglobal(s1, &gt, v);
+    expect(g && g->val[0]==(u64)(uptr)f1 && g->mut);
+
+    // Globals: typed access, mutability
+    expect(swashm_globalget(g).as.func == f1);
+    v.as.func = f2;
+    expect(swashm_globalset(g, v) == SWASHM_BADCALL);
+    v.as.func = 0;
+    expect(swashm_globalset(g, v)==SWASHM_OK && !g->val[0]);
+    swashm_ExternType it = globaltype(SWASHM_I64, 0);
+    swashm_Val iv = valtyped(SWASHM_I64);
+    iv.as.i64 = -3;
+    swashm_Global *gi = swashm_newglobal(s1, &it, iv);
+    expect(gi && swashm_globalget(gi).as.i64==-3);
+    expect(swashm_globalset(gi, iv) == SWASHM_BADCALL);
+    expect(!swashm_newglobal(s1, &it, vali32(1)));
+    swashm_ExternType vt = globaltype(SWASHM_V128, 1);
+    swashm_Val vv = valtyped(SWASHM_V128);
+    for (i32 i = 0; i < 16; i++) {
+        vv.as.v128.bytes[i] = (u8)i;
+    }
+    swashm_Global *gv = swashm_newglobal(s1, &vt, vv);
+    expect(gv && swashm_globalget(gv).as.v128.bytes[15]==15);
+    swashm_ExternType xt = swashm_externtype(extglobal(gi));
+    expect(xt.kind==SWASHM_EXTERN_GLOBAL && xt.type==SWASHM_I64 && !xt.flags);
+    xt = swashm_externtype(extglobal(g));
+    expect(xt.type==SWASHM_FUNCREF && xt.flags==SWASHM_MUTABLE);
+    xt = swashm_externtype(extfunc(f1));
+    expect(xt.kind==SWASHM_EXTERN_FUNC && !xt.sig.nparams && !xt.sig.nresults);
+    expect(!swashm_externtype(swashm_Extern{}).kind);
+}
+
+
+// Instantiation
+
+static void unit_storelink()
+{
+    swashm_Arena   region = storeregion(4<<20);
+    swashm_Store  *s      = swashm_newstore(&region, 0);
+    swashm_Exec   *x      = swashm_newexec(s, 0);
+    swashm_Module *m      = LOADW(wimports);
+    if (!s || !x || !m) {
+        return;
+    }
+    swashm_Func *f = swashm_newfunc(s, storetype(s, "i:i"), unit_hostnop, 0);
+    swashm_ExternType tt = tabletype(SWASHM_FUNCREF, 2, 0, 0);
+    swashm_Table *t = swashm_newtable(s, &tt, valtyped(SWASHM_FUNCREF));
+    swashm_ExternType mt = memtype(1, 2, 1);
+    swashm_Memory *mem = swashm_newmemory(s, &mt);
+    swashm_ExternType gt = globaltype(SWASHM_I32, 0);
+    swashm_Global *g = swashm_newglobal(s, &gt, vali32(666));
+    swashm_ExternType mgt = globaltype(SWASHM_I64, 1);
+    swashm_Global *mg = swashm_newglobal(s, &mgt, valtyped(SWASHM_I64));
+    swashm_Extern imports[5] = {
+        extfunc(f), exttable(t), extmemory(mem), extglobal(g), extglobal(mg)
+    };
+
+    // Each failure is LINKERR at its import, with nothing changed
+    struct {
+        i32           index;
+        swashm_Extern ext;
+        char const   *msg;
+    } cases[16] = {};
+    i32 ncases = 0;
+    swashm_Func *fbad = swashm_newfunc(s, storetype(s, "I:i"), unit_hostnop, 0);
+    swashm_ExternType t1 = tabletype(SWASHM_FUNCREF, 1, 0, 0);
+    swashm_ExternType t2 = tabletype(SWASHM_EXTERNREF, 2, 0, 0);
+    swashm_ExternType m1 = memtype(1, 0, 0);
+    swashm_ExternType m2 = memtype(1, 3, 1);
+    swashm_ExternType m3 = memtype(0, 2, 1);
+    swashm_ExternType g1 = globaltype(SWASHM_I64, 0);
+    swashm_ExternType g2 = globaltype(SWASHM_I32, 1);
+    swashm_ExternType g3 = globaltype(SWASHM_I64, 0);
+    swashm_Val i64v = valtyped(SWASHM_I64);
+    swashm_Extern xt1 = exttable(swashm_newtable(s, &t1,
+                                                 valtyped(SWASHM_FUNCREF)));
+    swashm_Extern xt2 = exttable(swashm_newtable(s, &t2,
+                                                 valtyped(SWASHM_EXTERNREF)));
+    swashm_Extern xm1 = extmemory(swashm_newmemory(s, &m1));
+    swashm_Extern xm2 = extmemory(swashm_newmemory(s, &m2));
+    swashm_Extern xm3 = extmemory(swashm_newmemory(s, &m3));
+    swashm_Extern xg1 = extglobal(swashm_newglobal(s, &g1, i64v));
+    swashm_Extern xg2 = extglobal(swashm_newglobal(s, &g2, vali32(0)));
+    swashm_Extern xg3 = extglobal(swashm_newglobal(s, &g3, i64v));
+    char const   *bad = "incompatible import type";
+    cases[ncases++] = {2, swashm_Extern{}, "unknown import"};
+    cases[ncases++] = {0, extmemory(mem), bad};
+    cases[ncases++] = {0, extfunc(fbad),  bad};
+    cases[ncases++] = {1, xt1,            bad};
+    cases[ncases++] = {1, xt2,            bad};
+    cases[ncases++] = {2, xm1,            bad};
+    cases[ncases++] = {2, xm2,            bad};
+    cases[ncases++] = {2, xm3,            bad};
+    cases[ncases++] = {3, xg1,            bad};
+    cases[ncases++] = {3, xg2,            bad};
+    cases[ncases++] = {4, xg3,            bad};
+    cases[ncases++] = {4, extfunc(f),     bad};
+    for (i32 c = 0; c < ncases; c++) {
+        swashm_Extern trial[5];
+        for (i32 i = 0; i < 5; i++) {
+            trial[i] = imports[i];
+        }
+        trial[cases[c].index] = cases[c].ext;
+        byte *beg = s->region.beg;
+        byte *end = s->region.end;
+        i32   nt  = s->ntypes;
+        swashm_Result r = swashm_instantiate(x, m, trial, 5);
+        expect(r.status == SWASHM_LINKERR);
+        expect(r.import == cases[c].index);
+        expect(streq(r.message, cstr(cases[c].msg)));
+        expect(!r.instance);
+        expect(s->region.beg==beg && s->region.end==end && s->ntypes==nt);
+    }
+
+    // Misuse
+    expect(swashm_instantiate(x, m, imports, 4).status == SWASHM_BADCALL);
+    expect(swashm_instantiate(x, m, 0, 5).status == SWASHM_BADCALL);
+    expect(swashm_instantiate(x, 0, 0, 0).status == SWASHM_BADCALL);
+    swashm_Arena  r2 = storeregion(1<<18);
+    swashm_Store *s2 = swashm_newstore(&r2, 0);
+    swashm_Func  *fo = swashm_newfunc(s2, storetype(s2, "i:i"),
+                                      unit_hostnop, 0);
+    swashm_Extern other[5] = {
+        extfunc(fo), exttable(t), extmemory(mem), extglobal(g), extglobal(mg)
+    };
+    expect(swashm_instantiate(x, m, other, 5).status == SWASHM_BADCALL);
+    swashm_Extern badkind[5] = {
+        extfunc(f), exttable(t), extmemory(mem), extglobal(g), extglobal(mg)
+    };
+    badkind[0].kind = 9;
+    expect(swashm_instantiate(x, m, badkind, 5).status == SWASHM_BADCALL);
+
+    // Success: imports are the provided objects themselves
+    swashm_Result r = swashm_instantiate(x, m, imports, 5);
+    expect(r.status==SWASHM_OK && r.instance && r.import==-1);
+    swashm_Instance *inst = r.instance;
+    if (!inst) {
+        return;
+    }
+    expect(swashm_instancestate(inst)==SWASHM_READY);
+    expect(swashm_moduleof(inst) == m);
+    expect(inst->funcs[0]==f && inst->tables[0]==t && inst->mems[0]==mem);
+    expect(inst->mem0==mem && inst->globals[0]==g && inst->globals[1]==mg);
+    expect(inst->funcs[1]->inst==inst && inst->funcs[1]->code==m->codes);
+    expect(inst->funcs[1]->type == (CanonType *)storetype(s, "i:i"));
+    expect(swashm_export(inst, swashm_str("f")).as.func == f);
+    expect(swashm_export(inst, swashm_str("t")).as.table == t);
+    expect(swashm_export(inst, swashm_str("m")).as.memory == mem);
+    expect(swashm_export(inst, swashm_str("g")).as.global == g);
+    expect(swashm_export(inst, swashm_str("callf")).kind == SWASHM_EXTERN_FUNC);
+    expect(!swashm_export(inst, swashm_str("nope")).kind);
+    expect(swashm_exportat(inst, 0).kind == SWASHM_EXTERN_FUNC);
+    expect(!swashm_exportat(inst, 5).kind && !swashm_exportat(inst, -1).kind);
+    expect(swashm_memoryof(inst, 0)==mem && !swashm_memoryof(inst, 1));
+
+    // A grown memory links where its first size didn't
+    swashm_ExternType m0 = memtype(0, 2, 1);
+    swashm_Memory *grown = swashm_newmemory(s, &m0);
+    imports[2] = extmemory(grown);
+    expect(swashm_instantiate(x, m, imports, 5).import == 2);
+    expect(swashm_memgrow(grown, 1) == 0);
+    expect(swashm_instantiate(x, m, imports, 5).status == SWASHM_OK);
+
+    // The linker: resolve by name, ignoring kinds
+    swashm_Linker *l = swashm_newlinker(s);
+    expect(l != 0);
+    if (!l) {
+        return;
+    }
+    swashm_Str env = swashm_str("env");
+    expect(swashm_define(l, env, swashm_str("f"), extfunc(f)) == SWASHM_OK);
+    expect(swashm_define(l, env, swashm_str("t"), exttable(t)) == SWASHM_OK);
+    expect(swashm_define(l, env, swashm_str("m"), extfunc(f)) == SWASHM_OK);
+    expect(swashm_define(l, env, swashm_str("g"), extglobal(g)) == SWASHM_OK);
+    swashm_Str xn = swashm_str("x");
+    expect(swashm_define(l, env, xn, extfunc(fo)) == SWASHM_BADCALL);
+    expect(swashm_define(l, env, xn, swashm_Extern{}) == SWASHM_BADCALL);
+    swashm_Extern got[5] = {};
+    r = swashm_resolve(l, m, got, 5);
+    expect(r.status==SWASHM_LINKERR && r.import==4);
+    expect(streq(r.message, cstr("unknown import")));
+    expect(got[0].as.func==f && got[1].as.table==t && !got[4].kind);
+    expect(swashm_resolve(l, m, got, 4).status == SWASHM_BADCALL);
+    expect(swashm_define(l, env, swashm_str("mg"), extglobal(mg)) == SWASHM_OK);
+    r = swashm_resolve(l, m, got, 5);
+    expect(r.status==SWASHM_OK && got[4].as.global==mg);
+    r = swashm_instantiate(x, m, got, 5);   // "m" is a function
+    expect(r.status==SWASHM_LINKERR && r.import==2);
+    expect(streq(r.message, cstr("incompatible import type")));
+    expect(swashm_define(l, env, swashm_str("m"), extmemory(mem)) == SWASHM_OK);
+    swashm_resolve(l, m, got, 5);
+    expect(got[2].as.memory == mem);
+    r = swashm_instantiate(x, m, got, 5);
+    expect(r.status == SWASHM_OK);
+
+    // Registering an instance's exports
+    expect(swashm_defineinstance(l, swashm_str("i"), r.instance) == SWASHM_OK);
+    swashm_Module *re = LOADW(wreexport);
+    swashm_Extern  reimports[2] = {};
+    expect(swashm_resolve(l, re, reimports, 2).import == 0);
+    swashm_Module *add = LOADW(wadd);
+    swashm_Result  ra  = swashm_instantiate(x, add, 0, 0);
+    expect(ra.status == SWASHM_OK);
+    expect(swashm_defineinstance(l, swashm_str("a"), ra.instance) == SWASHM_OK);
+    r = swashm_resolve(l, re, reimports, 2);
+    expect(r.status == SWASHM_OK);
+    swashm_Extern radd = swashm_export(ra.instance, swashm_str("add"));
+    expect(reimports[0].as.func == radd.as.func);
+    r = swashm_instantiate(x, re, reimports, 2);
+    expect(r.status == SWASHM_OK);
+    if (r.instance) {
+        expect(swashm_export(r.instance, swashm_str("add2")).as.func ==
+               reimports[0].as.func);
+    }
+}
+
+static void unit_storeinit()
+{
+    swashm_Arena   region = storeregion(4<<20);
+    swashm_Store  *s      = swashm_newstore(&region, 0);
+    swashm_Exec   *x      = swashm_newexec(s, 0);
+    if (!s || !x) {
+        return;
+    }
+
+    // Globals: every constant form, and an imported global's value
+    swashm_Module *gm = LOADW(wglobals);
+    swashm_ExternType gt = globaltype(SWASHM_I32, 0);
+    swashm_Extern gimp = extglobal(swashm_newglobal(s, &gt, vali32(666)));
+    swashm_Result r = swashm_instantiate(x, gm, &gimp, 1);
+    expect(r.status == SWASHM_OK);
+    swashm_Instance *inst = r.instance;
+    if (inst) {
+        swashm_Extern gi = swashm_export(inst, swashm_str("i32"));
+        swashm_Val    v  = swashm_globalget(gi.as.global);
+        expect(v.type==SWASHM_I32 && v.as.i32==42);
+        v = swashm_globalget(swashm_export(inst, swashm_str("i64")).as.global);
+        expect(v.type==SWASHM_I64 && v.as.i64==-1);
+        v = swashm_globalget(swashm_export(inst, swashm_str("f32")).as.global);
+        expect(v.type==SWASHM_F32 && v.as.f32==0x3fc00000);
+        v = swashm_globalget(swashm_export(inst, swashm_str("f64")).as.global);
+        expect(v.type==SWASHM_F64 && v.as.f64==0xc002000000000000ull);
+        v = swashm_globalget(swashm_export(inst, swashm_str("fref")).as.global);
+        expect(v.type==SWASHM_FUNCREF);
+        expect(v.as.func==swashm_export(inst, swashm_str("h")).as.func);
+        v = swashm_globalget(swashm_export(inst, swashm_str("eref")).as.global);
+        expect(v.type==SWASHM_EXTERNREF && !v.as.ref);
+        v = swashm_globalget(swashm_export(inst, swashm_str("copy")).as.global);
+        expect(v.as.i32 == 666);
+        v = swashm_globalget(swashm_export(inst, swashm_str("v128")).as.global);
+        expect(v.type==SWASHM_V128);
+        expect(v.as.v128.bytes[0]==1 && v.as.v128.bytes[4]==2);
+        expect(v.as.v128.bytes[12]==4 && v.as.v128.bytes[13]==0);
+        swashm_Global *e = swashm_export(inst, swashm_str("eref")).as.global;
+        swashm_Val ev = valtyped(SWASHM_EXTERNREF);
+        ev.as.ref = swashm_externref(0);
+        expect(swashm_globalset(e, ev)==SWASHM_OK && e->val[0]==2);
+    }
+
+    // Too small an exec stack for the initializers: LIMIT
+    swashm_ExecConfig small = {};
+    small.stack = 8;
+    swashm_Exec *xs = swashm_newexec(s, &small);
+    r = swashm_instantiate(xs, gm, &gimp, 1);
+    expect(r.status == SWASHM_LIMIT);
+    expect(streq(r.message, cstr("exec stack too small for initializers")));
+
+    // Segments: elements, data, dropped bits
+    swashm_Module *sm = LOADW(wsegments);
+    r = swashm_instantiate(x, sm, 0, 0);
+    expect(r.status == SWASHM_OK);
+    inst = r.instance;
+    if (inst) {
+        swashm_Table *t = swashm_export(inst, swashm_str("t")).as.table;
+        swashm_Func  *a = swashm_export(inst, swashm_str("a")).as.func;
+        swashm_Func  *b = swashm_export(inst, swashm_str("b")).as.func;
+        expect(!t->elems[0] && !t->elems[3]);
+        expect(t->elems[1]==(u64)(uptr)a && t->elems[2]==(u64)(uptr)b);
+        swashm_Extern mx    = swashm_export(inst, swashm_str("m"));
+        swashm_Str    bytes = swashm_membytes(mx.as.memory);
+        expect(bytes.len==(iz)PAGE && !bytes.data[7] && bytes.data[8]=='h');
+        expect(bytes.data[12]=='o' && !bytes.data[13]);
+        expect(inst->elemdropped[0] == 5);  // active and declarative
+        expect(inst->datadropped[0] == 1);
+        expect(inst->mem0 == inst->mems[0]);
+    }
+
+    // An element segment out of bounds: FAILED, earlier writes stay,
+    // no data written
+    swashm_Module *eo = LOADW(welemoob);
+    swashm_ExternType tt = tabletype(SWASHM_FUNCREF, 3, 0, 0);
+    swashm_Table *t = swashm_newtable(s, &tt, valtyped(SWASHM_FUNCREF));
+    swashm_ExternType mt = memtype(1, 0, 0);
+    swashm_Memory *mem = swashm_newmemory(s, &mt);
+    swashm_Extern eimp[2] = {exttable(t), extmemory(mem)};
+    r = swashm_instantiate(x, eo, eimp, 2);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_TABLE);
+    expect(streq(r.message, cstr("out of bounds table access")));
+    expect(r.instance && swashm_instancestate(r.instance)==SWASHM_FAILED);
+    if (r.instance) {
+        expect(t->elems[0] == (u64)(uptr)r.instance->funcs[0]);
+        expect(!t->elems[2] && !mem->base[0]);
+        expect(!swashm_export(r.instance, swashm_str("f")).kind);
+        expect(swashm_memoryof(r.instance, 0) == mem);
+    }
+
+    // A data segment out of bounds: the earlier one stays
+    swashm_Module *dm = LOADW(wdataoob);
+    swashm_Extern dimp = extmemory(mem);
+    r = swashm_instantiate(x, dm, &dimp, 1);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_MEMORY);
+    expect(streq(r.message, cstr("out of bounds memory access")));
+    expect(mem->base[0]=='a' && mem->base[1]=='b' && !mem->base[65535]);
+    expect(swashm_instancestate(r.instance) == SWASHM_FAILED);
+
+    // An instance without a memory has the empty one
+    swashm_Result rg = swashm_instantiate(x, gm, &gimp, 1);
+    expect(rg.instance && rg.instance->mem0==&s->empty);
+
+    // The store's caps
+    swashm_Module *lm = LOADW(wlimits);
+    swashm_Arena  rl = storeregion(4<<20);
+    swashm_Config cl = {};
+    cl.mempages = 1;
+    swashm_Store *sl = swashm_newstore(&rl, &cl);
+    swashm_Exec  *xl = swashm_newexec(sl, 0);
+    r = swashm_instantiate(xl, lm, 0, 0);
+    expect(r.status == SWASHM_LIMIT);
+    expect(streq(r.message, cstr("memory size exceeds the store's limit")));
+    swashm_Arena  rl2 = storeregion(4<<20);
+    cl.mempages   = 0;
+    cl.tableelems = 4;
+    swashm_Store *sl2 = swashm_newstore(&rl2, &cl);
+    swashm_Exec  *xl2 = swashm_newexec(sl2, 0);
+    r = swashm_instantiate(xl2, lm, 0, 0);
+    expect(r.status == SWASHM_LIMIT);
+    expect(streq(r.message, cstr("table size exceeds the store's limit")));
+}
+
+// Out of memory: one comparison decides, and nothing changes. OOM
+// injection fails each fallible step in turn.
+static void unit_storeoom()
+{
+    swashm_Module    *add  = LOADW(wadd);
+    swashm_Arena      reg  = storeregion(160<<10);
+    swashm_Store     *s    = swashm_newstore(&reg, 0);
+    swashm_ExecConfig ec   = {};
+    ec.stack  = 4096;
+    ec.frames = 16;
+    swashm_Exec      *x    = swashm_newexec(s, &ec);
+    swashm_ExternType mt   = memtype(1, 0, 0);
+    expect(swashm_newmemory(s, &mt) && swashm_newmemory(s, &mt));
+    byte *beg = s->region.beg;
+    byte *end = s->region.end;
+    i32   nt  = s->ntypes;
+    swashm_Result r = swashm_instantiate(x, add, 0, 0);
+    expect(r.status==SWASHM_OOM && !r.instance);
+    expect(s->region.beg==beg && s->region.end==end && s->ntypes==nt);
+
+    swashm_Arena  reg2 = storeregion(4<<20);
+    swashm_Store *s2   = swashm_newstore(&reg2, 0);
+    swashm_Exec  *x2   = swashm_newexec(s2, 0);
+    swashm_Module *gm  = LOADW(wglobals);
+    swashm_ExternType gt = globaltype(SWASHM_I32, 0);
+    swashm_Extern gimp = extglobal(swashm_newglobal(s2, &gt, vali32(1)));
+    i32 n = 1;
+    for (; n < 20; n++) {
+        swashm_Test hooks = {};
+        hooks.failafter = n;
+        beg = s2->region.beg;
+        end = s2->region.end;
+        nt  = s2->ntypes;
+        swashm_testset(&hooks);
+        r = swashm_instantiate(x2, gm, &gimp, 1);
+        swashm_testset(0);
+        if (r.status == SWASHM_OK) {
+            break;
+        }
+        expect(r.status==SWASHM_OOM && !r.instance);
+        expect(s2->region.beg==beg && s2->region.end==end);
+        expect(s2->ntypes == nt);
+    }
+    expect(n>1 && n<20);
+}
+
+
+// Calls, stops, nesting, on patched IR
+
+static void unit_storecall()
+{
+    swashm_Arena   region = storeregion(4<<20);
+    swashm_Store  *s      = swashm_newstore(&region, 0);
+    swashm_Exec   *x      = swashm_newexec(s, 0);
+    swashm_Module *m      = LOADW(wadd);
+    if (!s || !x || !m) {
+        return;
+    }
+    storepatch(m->codes+0, IR_EXIT, 0, 3);  // add: results = arguments
+    storepatch(m->codes+3, IR_TRAP, SWASHM_TRAP_UNREACHABLE, 1);
+    swashm_Result r = swashm_instantiate(x, m, 0, 0);
+    expect(r.status == SWASHM_OK);
+    swashm_Instance *inst = r.instance;
+    if (!inst) {
+        return;
+    }
+    swashm_Func *add  = swashm_export(inst, swashm_str("add")).as.func;
+    swashm_Func *trap = swashm_export(inst, swashm_str("trap")).as.func;
+    swashm_Val   args[2] = {vali32(2), vali32(3)};
+    swashm_Val   res = {};
+
+    // A completed call: results, fuel, an idle exec at its base
+    swashm_setfuel(x, 10);
+    r = swashm_call(x, add, args, 2, &res, 1);
+    expect(r.status==SWASHM_OK && !r.message.len && r.import==-1);
+    expect(res.type==SWASHM_I32 && res.as.i32==2);
+    expect(swashm_fuel(x) == 7);
+    expect(x->state==EXEC_IDLE && x->r.top==x->stack && x->r.rec==x->recs);
+    expect(s->depth==0 && x->depth==0);
+
+    // Misuse
+    expect(swashm_call(x, add, args, 1, &res, 1).status == SWASHM_BADCALL);
+    expect(swashm_call(x, add, args, 2, &res, 0).status == SWASHM_BADCALL);
+    swashm_Val wrong[2] = {vali32(1), valtyped(SWASHM_I64)};
+    expect(swashm_call(x, add, wrong, 2, &res, 1).status == SWASHM_BADCALL);
+    expect(swashm_call(0, add, args, 2, &res, 1).status == SWASHM_BADCALL);
+    expect(swashm_call(x, 0, args, 2, &res, 1).status == SWASHM_BADCALL);
+
+    // Out of fuel at entry: suspended, resumable, need; then resumed
+    swashm_setfuel(x, 2);
+    res = {};
+    r = swashm_call(x, add, args, 2, &res, 1);
+    expect(r.status==SWASHM_OUTOFFUEL && r.resumable && r.need==3);
+    expect(x->state==EXEC_SUSPENDED && swashm_fuel(x)==2);
+    expect(swashm_call(x, add, args, 2, &res, 1).status == SWASHM_BADCALL);
+    expect(swashm_instantiate(x, m, 0, 0).status == SWASHM_BADCALL);
+    r = swashm_resume(x);
+    expect(r.status==SWASHM_OUTOFFUEL && r.resumable);
+    swashm_setfuel(x, 10);
+    r = swashm_resume(x);
+    expect(r.status==SWASHM_OK && res.as.i32==2 && swashm_fuel(x)==7);
+    expect(x->state == EXEC_IDLE);
+    expect(swashm_resume(x).status == SWASHM_BADCALL);
+
+    // The raw interface, also across a stop
+    u64 slots[2] = {20, 30};
+    r = swashm_callraw(x, add, slots, 2);
+    expect(r.status==SWASHM_OK && slots[0]==20);
+    expect(swashm_callraw(x, add, slots, 1).status == SWASHM_BADCALL);
+    swashm_setfuel(x, 0);
+    slots[0] = 21;
+    r = swashm_callraw(x, add, slots, 2);
+    expect(r.status==SWASHM_OUTOFFUEL && r.resumable);
+    slots[0] = 0;
+    swashm_setfuel(x, 3);
+    r = swashm_resume(x);
+    expect(r.status==SWASHM_OK && slots[0]==21 && !swashm_fuel(x));
+
+    // An interrupt stops at the next refuel and is cleared
+    swashm_setfuel(x, 100);
+    swashm_interrupt(x);
+    r = swashm_call(x, add, args, 2, &res, 1);
+    expect(r.status==SWASHM_INTERRUPTED && r.resumable && !x->interrupt);
+    r = swashm_resume(x);
+    expect(r.status == SWASHM_OK);
+
+    // Abandoning a stopped call
+    swashm_setfuel(x, 0);
+    r = swashm_call(x, add, args, 2, &res, 1);
+    expect(r.status == SWASHM_OUTOFFUEL);
+    swashm_abandon(x);
+    expect(x->state==EXEC_IDLE && x->r.top==x->stack);
+    expect(swashm_resume(x).status == SWASHM_BADCALL);
+    swashm_setfuel(x, 100);
+
+    // A trap: its code and message, the frames gone, a backtrace
+    r = swashm_call(x, trap, 0, 0, 0, 0);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_UNREACHABLE);
+    expect(streq(r.message, cstr("unreachable")) && !r.resumable);
+    expect(x->state==EXEC_IDLE && x->r.rec==x->recs);
+    swashm_Frame frames[4] = {};
+    expect(swashm_backtrace(x, frames, 4) == 1);
+    expect(frames[0].func==trap && frames[0].instance==inst);
+    expect(frames[0].funcidx==3 && frames[0].offset==-1);
+    expect(swashm_backtrace(x, frames, 0) == 1);
+
+    // Exhaustion: a frame larger than the stack
+    swashm_ExecConfig small = {};
+    small.stack = 16;
+    swashm_Exec *xs = swashm_newexec(s, &small);
+    r = swashm_call(xs, add, args, 2, &res, 1);
+    expect(r.status==SWASHM_EXHAUSTED && !r.resumable);
+    expect(streq(r.message, cstr("call stack exhausted")));
+    small.stack = 8;
+    swashm_Exec *xt = swashm_newexec(s, &small);
+    r = swashm_call(xt, add, args, 2, &res, 1);  // no room for arguments
+    expect(r.status == SWASHM_EXHAUSTED);
+
+    // The store's reentry depth
+    s->depth = s->conf.reentry;
+    r = swashm_call(x, add, args, 2, &res, 1);
+    expect(r.status==SWASHM_EXHAUSTED && x->state==EXEC_IDLE);
+    s->depth = 0;
+
+    // A nested call, as from a host function called from the stub:
+    // the outer registers come back whatever the outcome
+    swashm_Func *hf = swashm_newfunc(s, storetype(s, ":"), unit_hostnop, 0);
+    Regs outer = {};
+    outer.ip     = x->stub;
+    outer.fp     = x->stack;
+    outer.rec    = x->recs;
+    outer.inst   = &s->hostinst;
+    outer.top    = x->stack + 4;
+    outer.target = hf;
+    x->r     = outer;
+    x->state = EXEC_RUNNING;
+    x->depth = 1;
+    s->depth = 1;
+    r = swashm_call(x, add, args, 2, &res, 1);
+    expect(r.status==SWASHM_OK && res.as.i32==2);
+    expect(x->state==EXEC_RUNNING && x->depth==1 && s->depth==1);
+    expect(x->r.top==outer.top && x->r.ip==outer.ip && x->r.target==hf);
+    expect(x->stack[4] == 2);              // the nested frame's base
+    expect(x->acts[0].host == hf);
+    swashm_setfuel(x, 0);
+    r = swashm_call(x, add, args, 2, &res, 1);
+    expect(r.status==SWASHM_OUTOFFUEL && !r.resumable);
+    expect(x->state==EXEC_RUNNING && x->r.top==outer.top && x->depth==1);
+    swashm_setfuel(x, 100);
+    r = swashm_call(x, trap, 0, 0, 0, 0);
+    expect(r.status==SWASHM_TRAP && x->r.rec==outer.rec);
+    expect(swashm_backtrace(x, frames, 4) == 2);
+    expect(frames[0].func==trap && frames[1].func==hf);
+    expect(frames[1].funcidx==-1 && !frames[1].instance);
+    x->depth = 0;
+    s->depth = 0;
+    x->state = EXEC_IDLE;
+    execreset(x);
+
+    // A start function runs at instantiation, through the stub
+    swashm_setfuel(x, 100);
+    swashm_Module *sm = LOADW(wstart);
+    storepatch(sm->codes+0, IR_EXIT, 0, 1);
+    r = swashm_instantiate(x, sm, 0, 0);
+    expect(r.status==SWASHM_OK && r.instance);
+    expect(swashm_instancestate(r.instance) == SWASHM_READY);
+    expect(swashm_fuel(x) == 99);
+
+    // A stopped start leaves the instance initializing until resumed
+    swashm_setfuel(x, 0);
+    r = swashm_instantiate(x, sm, 0, 0);
+    expect(r.status==SWASHM_OUTOFFUEL && r.resumable && r.instance);
+    swashm_Instance *si = r.instance;
+    expect(swashm_instancestate(si)==SWASHM_INITIALIZING);
+    expect(x->starting==si && !swashm_export(si, swashm_str("m")).kind);
+    expect(swashm_memoryof(si, 0) != 0);
+    swashm_setfuel(x, 5);
+    r = swashm_resume(x);
+    expect(r.status==SWASHM_OK && r.instance==si && !x->starting);
+    expect(swashm_instancestate(si)==SWASHM_READY);
+    expect(swashm_export(si, swashm_str("m")).kind == SWASHM_EXTERN_MEMORY);
+
+    // or abandoned, which fails it
+    swashm_setfuel(x, 0);
+    r = swashm_instantiate(x, sm, 0, 0);
+    swashm_abandon(x);
+    expect(swashm_instancestate(r.instance)==SWASHM_FAILED && !x->starting);
+
+    // A trapping start fails the instance
+    swashm_setfuel(x, 100);
+    storepatch(sm->codes+0, IR_TRAP, SWASHM_TRAP_UNREACHABLE, 1);
+    r = swashm_instantiate(x, sm, 0, 0);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_UNREACHABLE);
+    expect(r.instance && swashm_instancestate(r.instance)==SWASHM_FAILED);
+    expect(x->state==EXEC_IDLE && !x->starting);
+
+    // A host function as start, through callhost
+    swashm_Module *hm  = LOADW(whoststart);
+    swashm_Extern  him = extfunc(hf);
+    unit_hostcalls = 0;
+    r = swashm_instantiate(x, hm, &him, 1);
+    expect(r.status==SWASHM_OK && unit_hostcalls==1);
+    expect(r.instance && swashm_instancestate(r.instance)==SWASHM_READY);
+
+    // Host imports match by canonical type, in import order
+    swashm_Module *hw = LOADW(whost);
+    swashm_Func   *ii = swashm_newfunc(s, storetype(s, "i:i"), unit_hostnop, 0);
+    swashm_Extern  hims[2] = {extfunc(hf), extfunc(hf)};
+    r = swashm_instantiate(x, hw, hims, 2);
+    expect(r.status==SWASHM_LINKERR && r.import==0 && !r.instance);
+    expect(streq(r.message, cstr("incompatible import type")));
+    hims[0] = extfunc(ii);
+    r = swashm_instantiate(x, hw, hims, 2);
+    expect(r.status==SWASHM_OK && r.instance);
+    expect(swashm_instancestate(r.instance) == SWASHM_READY);
+    expect(r.instance->funcs[0]==ii && r.instance->funcs[1]==hf);
+
+    // Host-side trap text and fuel, through a swashm_Call
+    swashm_Call call = {};
+    call.exec = x;
+    expect(swashm_trap(&call, swashm_str("boom")) == SWASHM_TRAP);
+    expect(x->trap==SWASHM_TRAP_HOST && x->msglen==4);
+    swashm_Result tr = runresult(x, SWASHM_TRAP);
+    expect(tr.trap==SWASHM_TRAP_HOST && streq(tr.message, cstr("boom")));
+    swashm_setfuel(x, 10);
+    expect(swashm_charge(&call, 4)==SWASHM_OK && swashm_fuel(x)==6);
+    expect(swashm_charge(&call, 7)==SWASHM_OUTOFFUEL && x->need==7);
+    expect(swashm_fuel(x)==6 && swashm_charge(&call, -1)==SWASHM_BADCALL);
+    static u8 longmsg[300];
+    expect(swashm_trap(&call, swashm_Str{longmsg, 300}) == SWASHM_TRAP);
+    expect(x->msglen == 255);
+}
+
 static void unit_store()
 {
+    unit_storenew();
+    unit_storemem();
+    unit_storehook();
+    unit_storetable();
+    unit_storerefs();
+    unit_storelink();
+    unit_storeinit();
+    unit_storeoom();
+    unit_storecall();
 }
+
+#undef LOADW

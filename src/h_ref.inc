@@ -1,38 +1,144 @@
 // h_ref.inc: table, reference, global, select and copy handlers
 //
 // Included by run() in interp.cpp. Handlers use run()'s registers, its
-// scratch variables and its macros only, and follow §7.7. A label left
-// at `goto unimplemented` traps with SWASHM_TRAP_INTERNAL. Owner: M2
+// scratch variables and its macros only, and follow §7.7. Owner: M2
 // memref, whose helpers for the bulk ops go in bulk.cpp.
 //
 // Tables hold only checked words (§4.7), so CALLI follows them unchecked
 // in tables the verifier knows are funcref tables (XK_FTABLE). To keep
 // it so: TABLESET, TABLEFILL and TABLEGROW check words with funcword when
-// the table's element type is in the func family; TABLECOPY and
+// the table's element type is in the func family (badref); TABLECOPY and
 // TABLEINIT compare the element type families (func, extern, exn) of
 // their two sides and trap SWASHM_TRAP_INTERNAL on a mismatch, which only
 // a translator bug can cause. TABLEGROW checks the limits, charges, then
-// calls tablegrow, as MEMGROW does.
+// calls tablegrow, as MEMGROW does. Handlers read t->elems and t->size on
+// each access, since growth moves them (§3.6). Bulk ops check bounds,
+// charge, then write, as in h_mem.inc.
+//
+// Globals are fixed cells: val[0], and val[1] for a v128, whose two slots
+// and two words hold the same 16-byte little-endian image. ref.null is
+// CONST64 0 (or the translator's pending constant) and ref.is_null is
+// I64EQZ, so neither has a handler here.
 //
 // This is free and unencumbered software released into the public domain.
 
-L_TABLEGET: goto unimplemented;
-L_TABLESET: goto unimplemented;
-L_TABLESIZE: goto unimplemented;
-L_TABLEGROW: goto unimplemented;
-L_TABLEFILL: goto unimplemented;
-L_TABLECOPY: goto unimplemented;
-L_TABLEINIT: goto unimplemented;
-L_ELEMDROP: goto unimplemented;
-L_REFFUNC: goto unimplemented;
-L_GLOBALGET: goto unimplemented;
-L_GLOBALSET: goto unimplemented;
-L_GLOBALGETV: goto unimplemented;
-L_GLOBALSETV: goto unimplemented;
-L_SELECT: goto unimplemented;
-L_SELECTV: goto unimplemented;
-L_CONST32: goto unimplemented;
-L_CONST64: goto unimplemented;
-L_CONSTV: goto unimplemented;
-L_COPY: goto unimplemented;
-L_MOVE: goto unimplemented;
+L_TABLEGET:                                 // ri.d value, ri.a i; ri.i table
+    tab = inst->tables[ip[1].ri.i];
+    t0  = (u32)OA;
+    if (t0 >= tab->size) TRAP(SWASHM_TRAP_TABLE);
+    OD = tab->elems[(uptr)t0];
+    NEXT(2);
+L_TABLESET:                                 // ri.d value, ri.a i; ri.i table
+    tab = inst->tables[ip[1].ri.i];
+    t0  = (u32)OA;
+    if (t0 >= tab->size) TRAP(SWASHM_TRAP_TABLE);
+    if (badref(inst->store, tab, OD)) TRAP(SWASHM_TRAP_INTERNAL);
+    tab->elems[(uptr)t0] = OD;
+    NEXT(2);
+L_TABLESIZE:                                // ri.d size; ri.i table
+    OD = (u32)inst->tables[ip[1].ri.i]->size;
+    NEXT(2);
+L_TABLEGROW:                                // r.d old size or -1, r.a init,
+    tab = inst->tables[ip[2].w.lo];         //   r.b n; w.lo table
+    if (badref(inst->store, tab, OA)) TRAP(SWASHM_TRAP_INTERNAL);
+    t0 = (u32)OB;
+    t1 = tab->size;
+    if (t1+t0 > 0xffffffff || t1+t0 > inst->store->conf.tableelems ||
+        t0 > tab->max - t1) {
+        OD = 0xffffffff;                    // refused: no charge
+        NEXT(3);
+    }
+    CHARGE((i64)(t0 / 4));
+    if (t0) {
+        t1 = (u64)tablegrow(inst->store, tab, t0, OA);
+    }
+    OD = (u32)t1;                           // -1 becomes 0xffffffff
+    NEXT(3);
+L_TABLEFILL:                                // r.a i, r.b value, r.c n;
+    tab = inst->tables[ip[2].w.lo];         //   w.lo table
+    t0  = (u32)OA;
+    t1  = (u32)OC;
+    if (t0 + t1 > tab->size) TRAP(SWASHM_TRAP_TABLE);
+    if (badref(inst->store, tab, OB)) TRAP(SWASHM_TRAP_INTERNAL);
+    CHARGE((i64)(t1 / 4));
+    tablefill(tab, t0, OB, t1);
+    NEXT(3);
+L_TABLECOPY:                                // r.a d, r.b s, r.c n;
+    tab = inst->tables[ip[2].w.lo];         //   w.lo dst, w.hi src
+    if (reffamily(tab->type) != reffamily(inst->tables[ip[2].w.hi]->type)) {
+        TRAP(SWASHM_TRAP_INTERNAL);
+    }
+    t0 = (u32)OA;
+    t1 = (u32)OC;
+    if (t0+t1 > tab->size ||
+        (u64)(u32)OB + t1 > inst->tables[ip[2].w.hi]->size) {
+        TRAP(SWASHM_TRAP_TABLE);
+    }
+    CHARGE((i64)(t1 / 4));
+    tablecopy(tab, t0, inst->tables[ip[2].w.hi], (u32)OB, t1);
+    NEXT(3);
+L_TABLEINIT:                                // r.a d, r.b s, r.c n;
+    tab = inst->tables[ip[2].w.hi];         //   w.lo elem, w.hi table
+    if (reffamily(tab->type) !=
+        reffamily(inst->module->elems[ip[2].w.lo].type)) {
+        TRAP(SWASHM_TRAP_INTERNAL);
+    }
+    t0 = (u32)OB;
+    t1 = (u32)OC;
+    if (t0+t1 > elemlen(inst, ip[2].w.lo) || (u64)(u32)OA + t1 > tab->size) {
+        TRAP(SWASHM_TRAP_TABLE);
+    }
+    CHARGE((i64)(t1 / 4));
+    if (!tableinitseg(inst, tab, (u32)OA, inst->module->elems+ip[2].w.lo,
+                      t0, t1)) {
+        TRAP(SWASHM_TRAP_INTERNAL);
+    }
+    NEXT(3);
+L_ELEMDROP:                                 // ri.i elem
+    segdrop(inst->elemdropped, (u32)ip[1].ri.i);
+    NEXT(2);
+L_REFFUNC:                                  // ri.d; ri.i function
+    OD = (u64)(uptr)inst->funcs[ip[1].ri.i];
+    NEXT(2);
+
+L_GLOBALGET:                                // ri.d; ri.i global
+    OD = inst->globals[ip[1].ri.i]->val[0];
+    NEXT(2);
+L_GLOBALSET:                                // ri.d value; ri.i global
+    inst->globals[ip[1].ri.i]->val[0] = OD;
+    NEXT(2);
+L_GLOBALGETV:
+    fp[ip[1].ri.d]   = inst->globals[ip[1].ri.i]->val[0];
+    fp[ip[1].ri.d+1] = inst->globals[ip[1].ri.i]->val[1];
+    NEXT(2);
+L_GLOBALSETV:
+    inst->globals[ip[1].ri.i]->val[0] = fp[ip[1].ri.d];
+    inst->globals[ip[1].ri.i]->val[1] = fp[ip[1].ri.d+1];
+    NEXT(2);
+
+L_SELECT:                                   // r.c != 0 ? r.a : r.b
+    OD = (u32)OC ? OA : OB;
+    NEXT(2);
+L_SELECTV:                                  // both halves read, then written
+    t0 = (u32)OC ? OA : OB;
+    t1 = (u32)OC ? fp[ip[1].r.a+1] : fp[ip[1].r.b+1];
+    OD = t0;
+    fp[ip[1].r.d+1] = t1;
+    NEXT(2);
+
+L_CONST32:                                  // ri.i, zero-extended
+    OD = (u32)ip[1].ri.i;
+    NEXT(2);
+L_CONST64:                                  // cell 2: k
+    OD = ip[2].k;
+    NEXT(3);
+L_CONSTV:                                   // cells 2-3: the LE image
+    OD = ip[2].k;
+    fp[ip[1].r.d+1] = ip[3].k;
+    NEXT(4);
+L_COPY:
+    OD = OA;
+    NEXT(2);
+L_MOVE:                                     // r.b slots from r.a to r.d
+    xmov(fp + ip[1].r.d, fp + ip[1].r.a, ip[1].r.b*(iz)sizeof(u64));
+    NEXT(2);

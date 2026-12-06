@@ -12,14 +12,33 @@
 #   unityhost        ssg's base.cpp, then SWASHM_HOSTBASE and swashm.cpp,
 #                    in one TU with ssg's flags and -Werror (§1.3)
 #   unityhost-alone  swashm.cpp alone with -Wall -Wextra -Werror
+#   cross-syntax/<target>
+#                    clang only: swashm.cpp for armv7a and mips with
+#                    -Werror -fsyntax-only (no ignored pragma warns)
 #   spec2/..., spec3/..., wast/...
 #                    one test per .wast, converted at build time by
 #                    wast2json.cmake (TE §6.3); exit 77 is Skipped;
 #                    wast/ is tests/wast/, swashm's own scripts, run
-#                    with --strict-text --strict-swaps
+#                    with --strict-text --strict-swaps, plus the
+#                    arguments of a script's ";; runner: ARGS" lines
 #   <suite>-<mode>/...
 #                    the same JSON through a runner mode, one suite per
-#                    entry of SWASHM_SPEC_MODES (§9.2), none by default
+#                    entry of SWASHM_SPEC_MODES (§9.2): spec2-plain and
+#                    wast-plain by default
+#   spec2-count, spec2-total
+#                    spec2's 90 files outside simd/ in one run: under
+#                    --load, the runnable commands must be the M2 gate's
+#                    27,416 (TE Appendix A's "run"); then, executed,
+#                    every one of them must pass (the M2 gate itself);
+#                    an --expect miss fails even when every file skips
+#   runner/selftest, runner/selftest-test
+#                    swashm-spectest --self-test, both builds
+#   runner/expect-unrunnable
+#                    an --expect miss on a run whose files were all
+#                    unrunnable exits 1, not 77 (Skipped)
+#   runner/specfiles specfiles.cmake's file and runner-line helpers
+#   runner/census-overbound, runner/census-overbound-report
+#                    the census fails and reports an overbound load
 #   fuzz-regress/<target>
 #                    fuzz/regress/<target>/, the findings, replayed
 #                    through the target's oracles (§9.5), when the
@@ -39,9 +58,12 @@
 # Cache variables: SWASHM_WAST2JSON, SWASHM_SPEC2_DIR, SWASHM_SPEC3_DIR,
 # SWASHM_SPEC_EXCLUDE (TE §6.2); SWASHM_SPEC2_JSON_DIR and
 # SWASHM_SPEC3_JSON_DIR, pre-converted trees for hosts without wabt,
-# which replace conversion for their suite (TE §6.5); SWASHM_SPEC_MODES;
-# SWASHM_SPEC_ARGS, arguments for every spec test's runner, "--load"
-# while only loading works (M1).
+# which replace conversion for their suite (TE §6.5), and likewise
+# SWASHM_WAST_JSON_DIR for tests/wast (a copy of a build's tests/wast/
+# JSON; the scripts' runner lines are read from tests/wast); a file or
+# directory whose name starts with a dot is never a test; SWASHM_SPEC_MODES;
+# SWASHM_SPEC_ARGS, arguments for every spec test's runner: empty since
+# M2, "--load" for M1's decode-and-validate runs.
 #
 # This is free and unencumbered software released into the public domain.
 
@@ -53,6 +75,21 @@ enable_language(C)
 add_executable(swashm-unit unit.cpp)
 swashm_flags(swashm-unit)
 add_test(NAME unit COMMAND swashm-unit)
+
+# The public API from C (embed's tests/api.c), on the library itself,
+# as strict C99 (§9.3). api-c99 checks the same flags on their own, so
+# the rule holds whatever the target's properties become.
+set(apiflags -Wall -Wextra -pedantic -Werror)
+add_executable(swashm-api api.c)
+set_target_properties(swashm-api PROPERTIES
+  C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_compile_options(swashm-api PRIVATE ${apiflags})
+target_link_libraries(swashm-api PRIVATE swashm::swashm)
+add_test(NAME api COMMAND swashm-api)
+add_test(NAME api-c99
+  COMMAND ${CMAKE_C_COMPILER} -std=c99 ${apiflags} -fsyntax-only
+          -I${PROJECT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/api.c)
+set_tests_properties(api-c99 PROPERTIES LABELS build)
 
 
 # The headers alone, as C99, C11, C++11 and C++20
@@ -130,6 +167,22 @@ add_test(NAME unityhost COMMAND swashm-unityhost)
 add_test(NAME unityhost-alone COMMAND swashm-unityalone)
 set_tests_properties(unityhost unityhost-alone PROPERTIES LABELS build)
 
+# clang warns of pragmas it ignores per target, such as float_control on
+# ARM32 and MIPS: swashm.cpp must compile warning-free for those targets
+# too, so -Werror builds there work. A clang without the target skips.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  foreach(target armv7a-linux-gnueabihf mips-linux-gnu)
+    add_test(NAME cross-syntax/${target}
+      COMMAND ${CMAKE_CXX_COMPILER} --target=${target} -std=c++20
+              -fno-exceptions -fno-rtti -fno-threadsafe-statics
+              -fno-stack-protector -ffp-contract=off -fno-math-errno
+              -Wall -Wextra -Wconversion -Wno-sign-conversion -Wvla -Werror
+              -fsyntax-only ${PROJECT_SOURCE_DIR}/src/swashm.cpp)
+    set_tests_properties(cross-syntax/${target} PROPERTIES LABELS build
+      SKIP_REGULAR_EXPRESSION "unable to create target|No available targets")
+  endforeach()
+endif()
+
 
 # Spec suites (TE §6.3, §9.2)
 
@@ -157,7 +210,12 @@ foreach(t swashm-spectest swashm-spectest-test)
     target_link_options(${t} PRIVATE -nostdlib++)
   endif()
 endforeach()
+add_test(NAME runner/selftest COMMAND swashm-spectest --self-test)
+add_test(NAME runner/selftest-test COMMAND swashm-spectest-test --self-test)
+set_tests_properties(runner/selftest runner/selftest-test PROPERTIES
+  LABELS runner)
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/specfiles.cmake)
 find_program(SWASHM_WAST2JSON NAMES wast2json DOC "wabt's wast2json")
 set(SWASHM_SPEC2_DIR "${PROJECT_SOURCE_DIR}/ref/spec-2.0/test/core"
     CACHE PATH "Wasm 2.0 .wast tree (empty: no 2.0 spec tests)")
@@ -169,10 +227,12 @@ set(SWASHM_SPEC2_JSON_DIR ""
     CACHE PATH "Pre-converted 2.0 JSON tree, used instead of SWASHM_SPEC2_DIR")
 set(SWASHM_SPEC3_JSON_DIR ""
     CACHE PATH "Pre-converted 3.0 JSON tree, used instead of SWASHM_SPEC3_DIR")
-set(SWASHM_SPEC_MODES ""
+set(SWASHM_WAST_JSON_DIR ""
+    CACHE PATH "Pre-converted tests/wast JSON tree, used instead of converting")
+set(SWASHM_SPEC_MODES "plain"
     CACHE STRING
     "Runner modes, a suite each: plain chunkN reenter alloc canon census")
-set(SWASHM_SPEC_ARGS "--load"
+set(SWASHM_SPEC_ARGS ""
     CACHE STRING "Arguments for every spec test's runner (M1: --load)")
 separate_arguments(swashm_specargs UNIX_COMMAND "${SWASHM_SPEC_ARGS}")
 
@@ -211,12 +271,14 @@ endfunction()
 # One converted file's tests: the suite's own, then one per mode, each
 # with SWASHM_SPEC_ARGS. The plain and census modes run the build with
 # the test hooks. swashm's own scripts, the wast suite, are its
-# regression tests, so a swap or a message mismatch there fails.
+# regression tests, so a swap or a message mismatch there fails. Extra
+# arguments go to the runner after SWASHM_SPEC_ARGS.
 function(swashm_add_spec_test suite stem level json)
   set(specargs ${swashm_specargs})
   if(suite STREQUAL "wast")
     list(APPEND specargs --strict-text --strict-swaps)
   endif()
+  list(APPEND specargs ${ARGN})
   add_test(NAME "${suite}/${stem}"
            COMMAND swashm-spectest --level "${level}" ${specargs}
                    "${json}")
@@ -242,6 +304,37 @@ function(swashm_add_spec_test suite stem level json)
   endforeach()
 endfunction()
 
+# The M2 gate's count (§12.2): spec2's 90 files outside simd/, 27,416
+# commands, in one runner process. spec2-count checks under --load that
+# the converted tree asks for exactly that many, which holds before
+# execution exists; spec2-total runs them, and every one must pass. A
+# suite without exactly those 90 files, such as a newer tree, gets
+# neither, with a warning: the gate tests should never vanish unseen.
+# top lists the JSON files at the top of the suite's tree.
+function(swashm_add_spec_count name level top)
+  if(NOT name STREQUAL "spec2")
+    return()
+  endif()
+  list(LENGTH top n)
+  if(NOT n EQUAL 90)
+    message(WARNING "swashm: ${name}: ${n} files outside simd/, not 90: "
+                    "no spec2-count or spec2-total (the M2 gate)")
+    return()
+  endif()
+  add_test(NAME spec2-count
+           COMMAND swashm-spectest --level "${level}" --load
+                   --expect-commands 27416 ${top})
+  set_tests_properties(spec2-count PROPERTIES
+    LABELS "spec;spec2-count" SKIP_RETURN_CODE 77 TIMEOUT 600)
+  if(NOT "--load" IN_LIST swashm_specargs)
+    add_test(NAME spec2-total
+             COMMAND swashm-spectest --level "${level}" ${swashm_specargs}
+                     --expect-commands 27416 --expect-passed 27416 ${top})
+    set_tests_properties(spec2-total PROPERTIES
+      LABELS "spec;spec2-total" SKIP_RETURN_CODE 77 TIMEOUT 600)
+  endif()
+endfunction()
+
 function(swashm_add_spec_suite name dir level)
   if(dir STREQUAL "")
     return()
@@ -251,9 +344,9 @@ function(swashm_add_spec_suite name dir level)
   endif()
   swashm_wast2json_flags("${level}" flags)
   message(STATUS "swashm: ${name}: wast2json ${flags}")
-  file(GLOB_RECURSE wasts CONFIGURE_DEPENDS RELATIVE "${dir}" "${dir}/*.wast")
-  list(SORT wasts)
+  swashm_spec_files("${dir}" .wast wasts)
   set(jsons "")
+  set(top "")
   foreach(rel IN LISTS wasts)
     if(NOT SWASHM_SPEC_EXCLUDE STREQUAL "" AND
        rel MATCHES "${SWASHM_SPEC_EXCLUDE}")
@@ -273,29 +366,89 @@ function(swashm_add_spec_suite name dir level)
       COMMENT "wast2json ${name}/${rel}"
       VERBATIM)
     list(APPEND jsons "${json}")
-    swashm_add_spec_test(${name} "${stem}" "${level}" "${json}")
+    if(NOT rel MATCHES "/")
+      list(APPEND top "${json}")
+    endif()
+    # A script of swashm's own may ask for runner arguments, such as
+    # --fuel, with lines ";; runner: ARGS"; editing them reconfigures.
+    set(extra "")
+    if(name STREQUAL "wast")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                   "${dir}/${rel}")
+      swashm_runner_args("${dir}/${rel}" extra)
+    endif()
+    swashm_add_spec_test(${name} "${stem}" "${level}" "${json}" ${extra})
   endforeach()
   add_custom_target(swashm-${name}-json ALL DEPENDS ${jsons})
+  swashm_add_spec_count(${name} "${level}" "${top}")
 endfunction()
 
 # A tree converted elsewhere: each .json is one .wast's commands, and its
-# modules' paths are relative to it, so the tree may move (TE §6.5).
+# modules' paths are relative to it, so the tree may move (TE §6.5). The
+# wast suite's runner arguments come from tests/wast's scripts, which
+# the source tree always has.
 function(swashm_add_json_suite name dir level)
   if(NOT IS_DIRECTORY "${dir}")
     message(STATUS "swashm: ${name}: ${dir} not found, skipping")
     return()
   endif()
-  file(GLOB_RECURSE jsons CONFIGURE_DEPENDS RELATIVE "${dir}" "${dir}/*.json")
-  list(SORT jsons)
+  swashm_spec_files("${dir}" .json jsons)
+  set(top "")
   foreach(rel IN LISTS jsons)
     if(NOT SWASHM_SPEC_EXCLUDE STREQUAL "" AND
        rel MATCHES "${SWASHM_SPEC_EXCLUDE}")
       continue()
     endif()
     string(REGEX REPLACE "\\.json$" "" stem "${rel}")
-    swashm_add_spec_test(${name} "${stem}" "${level}" "${dir}/${rel}")
+    set(extra "")
+    if(name STREQUAL "wast")
+      set(wast "${CMAKE_CURRENT_SOURCE_DIR}/wast/${stem}.wast")
+      if(EXISTS "${wast}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                     "${wast}")
+      endif()
+      swashm_runner_args("${wast}" extra)
+    endif()
+    swashm_add_spec_test(${name} "${stem}" "${level}" "${dir}/${rel}"
+                         ${extra})
+    if(NOT rel MATCHES "/")
+      list(APPEND top "${dir}/${rel}")
+    endif()
   endforeach()
+  swashm_add_spec_count(${name} "${level}" "${top}")
 endfunction()
+
+# The runner's own tests on swashm's converted scripts, in jsondir.
+function(swashm_add_wast_runner_tests jsondir)
+  # The census fails a load over its limits: with a work limit of 0%,
+  # every load that does any work is overbound.
+  set(json "${jsondir}/datacount.json")
+  add_test(NAME runner/census-overbound
+           COMMAND swashm-spectest-test --load --census --census-work 0
+                   "${json}")
+  set_tests_properties(runner/census-overbound PROPERTIES
+    LABELS runner WILL_FAIL TRUE)
+  add_test(NAME runner/census-overbound-report
+           COMMAND swashm-spectest-test --load --census --census-work 0
+                   "${json}")
+  set_tests_properties(runner/census-overbound-report PROPERTIES
+    LABELS runner
+    PASS_REGULAR_EXPRESSION ": census: loads [0-9]+ .* overbound [1-9]")
+  # Every file unrunnable (an unimplemented mode), so 0 commands: the
+  # --expect miss must fail the run (exit 1). A 77 would be Skipped,
+  # which ctest does not count as a pass under WILL_FAIL.
+  add_test(NAME runner/expect-unrunnable
+           COMMAND swashm-spectest --chunk 1 --expect-commands 1
+                   "${jsondir}/host.json")
+  set_tests_properties(runner/expect-unrunnable PROPERTIES
+    LABELS runner WILL_FAIL TRUE SKIP_RETURN_CODE 77)
+endfunction()
+
+# specfiles.cmake's helpers themselves
+add_test(NAME runner/specfiles
+         COMMAND ${CMAKE_COMMAND} "-DWORK=${CMAKE_CURRENT_BINARY_DIR}"
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/specfiles_test.cmake)
+set_tests_properties(runner/specfiles PROPERTIES LABELS runner)
 
 if(NOT SWASHM_SPEC2_JSON_DIR STREQUAL "")
   swashm_add_json_suite(spec2 "${SWASHM_SPEC2_JSON_DIR}" 2.0)
@@ -303,8 +456,16 @@ endif()
 if(NOT SWASHM_SPEC3_JSON_DIR STREQUAL "")
   swashm_add_json_suite(spec3 "${SWASHM_SPEC3_JSON_DIR}" 3.0)
 endif()
+if(NOT SWASHM_WAST_JSON_DIR STREQUAL "")     # swashm's own, converted
+  swashm_add_json_suite(wast "${SWASHM_WAST_JSON_DIR}" 2.0)
+  swashm_add_wast_runner_tests("${SWASHM_WAST_JSON_DIR}")
+endif()
 if(NOT SWASHM_WAST2JSON)
   message(STATUS "swashm: wast2json not found, spec conversion disabled")
+  if(SWASHM_WAST_JSON_DIR STREQUAL "")
+    message(WARNING "swashm: no wast2json and no SWASHM_WAST_JSON_DIR: "
+                    "tests/wast's scripts (fuel, host calls) will not run")
+  endif()
 else()
   if(SWASHM_SPEC2_JSON_DIR STREQUAL "")
     swashm_add_spec_suite(spec2 "${SWASHM_SPEC2_DIR}" 2.0)
@@ -312,28 +473,20 @@ else()
   if(SWASHM_SPEC3_JSON_DIR STREQUAL "")
     swashm_add_spec_suite(spec3 "${SWASHM_SPEC3_DIR}" 3.0)
   endif()
-  if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/wast")    # swashm's own scripts
+  if(SWASHM_WAST_JSON_DIR STREQUAL "")       # swashm's own scripts
     swashm_add_spec_suite(wast "${CMAKE_CURRENT_SOURCE_DIR}/wast" 2.0)
-    # The census fails a load over its limits: with a work limit of 0%,
-    # every load that does any work is overbound.
-    set(json "${CMAKE_CURRENT_BINARY_DIR}/wast/datacount.json")
-    add_test(NAME runner/census-overbound
-             COMMAND swashm-spectest-test --load --census --census-work 0
-                     "${json}")
-    set_tests_properties(runner/census-overbound PROPERTIES
-      LABELS runner WILL_FAIL TRUE)
-    add_test(NAME runner/census-overbound-report
-             COMMAND swashm-spectest-test --load --census --census-work 0
-                     "${json}")
-    set_tests_properties(runner/census-overbound-report PROPERTIES
-      LABELS runner
-      PASS_REGULAR_EXPRESSION ": census: loads [0-9]+ .* overbound [1-9]")
+    swashm_add_wast_runner_tests("${CMAKE_CURRENT_BINARY_DIR}/wast")
   endif()
 endif()
 
 
-# Fuzz replays (§9.5), in every build: each fuzz target on swashm-testlib
-# with fuzz/main_fuzz.cpp's replayer, under the build's own flags.
+# Fuzz replays (§9.5), in every build: each fuzz target with
+# fuzz/main_fuzz.cpp's replayer, under the build's own flags; on
+# swashm-testlib, except fuzz_verify, which includes swashm.cpp itself.
+# A target's fuzz-regress test exists when fuzz/regress/<target>/ does,
+# here without SWASHM_FUZZ and in fuzz/CMakeLists.txt with it. Only
+# fuzz_validdiff, which needs libwabt, replays in SWASHM_FUZZ_WABT
+# builds alone.
 
 set(fuzzdir ${PROJECT_SOURCE_DIR}/fuzz)
 if(NOT SWASHM_SPEC2_JSON_DIR STREQUAL "")
@@ -343,10 +496,16 @@ elseif(SWASHM_WAST2JSON AND IS_DIRECTORY "${SWASHM_SPEC2_DIR}")
 else()
   set(seeddir "")
 endif()
-foreach(t load json)
+foreach(t load json verify run resume stack oom chaos diff)
   add_executable(swashm-replay-${t}
     ${fuzzdir}/fuzz_${t}.cpp ${fuzzdir}/main_fuzz.cpp)
-  target_link_libraries(swashm-replay-${t} PRIVATE swashm-testlib)
+  if(t STREQUAL "verify")
+    target_compile_definitions(swashm-replay-${t} PRIVATE SWASHM_TEST)
+    target_include_directories(swashm-replay-${t} PRIVATE
+      ${PROJECT_SOURCE_DIR})
+  else()
+    target_link_libraries(swashm-replay-${t} PRIVATE swashm-testlib)
+  endif()
   swashm_flags(swashm-replay-${t})
   set(regress ${fuzzdir}/regress/fuzz_${t})
   if(NOT SWASHM_FUZZ AND IS_DIRECTORY ${regress})
@@ -355,7 +514,7 @@ foreach(t load json)
     set_tests_properties(fuzz-regress/fuzz_${t} PROPERTIES
       LABELS fuzz-regress)
   endif()
-  if(NOT seeddir STREQUAL "")
+  if(t MATCHES "^(load|json)$" AND NOT seeddir STREQUAL "")
     add_test(NAME fuzz-seeds/fuzz_${t} COMMAND swashm-replay-${t} ${seeddir})
     set_tests_properties(fuzz-seeds/fuzz_${t} PROPERTIES
       LABELS fuzz-seeds TIMEOUT 600)

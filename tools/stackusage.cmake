@@ -8,8 +8,9 @@
 # or any frame is unbounded (alloca, VLAs). Prints run()'s frame. Lines:
 #   clang: file:line:mangled-name<TAB>bytes<TAB>static
 #   GCC:   file:line:column:signature<TAB>bytes<TAB>static
-# Without a .su file, as from clang's cross builds, the gate is skipped:
-# it prints "stackusage: skipped", which the CTest maps to Skipped.
+# Without a .su file, from a compiler that writes none, the gate is
+# skipped: it prints "stackusage: skipped", which the CTest maps to
+# Skipped.
 #
 # This is free and unencumbered software released into the public domain.
 

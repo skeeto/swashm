@@ -1,32 +1,831 @@
 // xlat.cpp: the translator: virtual stack, regions and costs, labels and
 // patch chains, branches, calls, emitters (§6)
 //
-// M0's null translator. It obeys the hook contract in defs.cpp, so M1
-// validates against it unchanged, but it emits nothing per instruction:
-// every function translates to [TRAP SWASHM_TRAP_INTERNAL], with a valid
-// frame and no fuel cost. It leaves every result E_TEMP and never reads
-// an operand. xtick, xread and xemit, for xlat_simd.cpp, are stubs too.
+// The validator calls one hook per instruction of live code, with the
+// timing defs.cpp states. Each hook emits its instruction's IR at
+// perm->beg and states its result's location in x->out. The virtual
+// stack keeps local.get as an alias and constants pending until an
+// instruction needs them in a slot (§6.4). Immediate forms, retargeting
+// of the last producer and compare+branch fusion (§6.10) rewrite only
+// the last instruction, and never across a bound label. Plain mode
+// (x->plain) turns all of that off and charges the same fuel (§6.12).
+//
+// Fuel (§6.6). acc counts non-free instructions in translation order,
+// one per ticking hook. The open sites pay for the current chain: each
+// receives acc - base when the chain closes, at a conditional branch or
+// an unconditional transfer, or at a FUEL split when the chain would
+// pass 65,535. A loop label bound while the open chain is that full
+// splits first, so its chain, and so every backward edge, costs at
+// least 1.
+//
+// Translator-dead code: after an unconditional transfer, until a label
+// that some edge reaches binds, hooks emit nothing, and xblock marks the
+// frames entered there dead, so no hook runs inside them. No alias is
+// ever on the stack then: aliases exist only above the innermost frame's
+// height, since every control entry materializes them all.
+//
+// The offset map (§6.14) has one entry per TRAPS, CHARGES or CALLS op:
+// two unsigned LEB128 deltas from the previous entry (the first from 0,
+// 0), the op's cell index, then the module byte offset of its Wasm
+// instruction. noffmap counts its bytes. A fused compare+branch takes
+// the br_if's or if's offset.
+//
 // Owner: M2 xlat.
 //
 // This is free and unencumbered software released into the public domain.
 
-// Slots taken by n values, v128 counted twice.
-static i32 xslots(ValType *types, i32 n)
+struct Xframe {                 // the translator's state for a Ctl
+    Label   label;              // the branch target: a loop's start, else
+                                //   its end
+    Label   els;                // IF: the false edge's, the else arm
+    Xframe *nextloop;           // loops bound in the current chain
+};
+
+struct Xstate {
+    Cell     *ir;               // the body's first cell, at perm->beg
+    i32       cand;             // the last instruction's cell if it
+                                //   produces and no label bound since,
+                                //   else -1: the retarget candidate
+    i32       eqzof;            // the latest I32EQZ's operand producer
+                                //   if it was the candidate, else -1
+    i32       last, prev;       // the last two instructions' cells, -1
+                                //   if a label bound after them
+    b32       dead;             // translator-dead: emit nothing
+    u32       acc;              // non-free instructions so far (§6.6)
+    Site     *open;             // the sites paying for the current chain
+    u32       openbase;         // their oldest base
+    Xframe   *loops;            // loop labels bound in the current chain
+    u32       entry;            // the entry chain's cost, once closed
+    i32       nfuel;            // FUEL splits, for the IR bound
+    i32       peak;             // frame slots the IR touches
+    i32       first;            // the first instruction's offset
+    Site     *freesites;
+    Patch    *freepatches;
+    Xframe  **frames;           // by control depth: Ctl.xframe - 1
+    i32       capframes;
+    u16      *lslot;            // each local's slot, 0 when all are i
+    u16      *aliases;          // per local slot: aliases on the stack
+    i32       naliases;
+    u8       *map;              // the offset map, in scratch
+    i32       nmap, capmap;
+    i32       mapcell, mapat;   // its last entry
+};
+
+
+// Emission
+
+// Cells emitted so far.
+static i32 xhere(Xlat *x)
 {
-    i32 r = 0;
-    for (i32 i = 0; i < n; i++) {
-        r += vtwidth(types[i]);
-    }
-    return r;
+    return (i32)((Cell *)x->perm->beg - x->t->ir);
 }
 
+// Space for n zeroed cells at the IR end. Once perm is full it records
+// OOM and returns the sink, which absorbs the writes until the load
+// fails at the instruction's end (§3.4). Dead code writes to the sink.
+static Cell *xcells(Xlat *x, i32 n)
+{
+    affirm(n>0 && n<=countof(x->sink));
+    Arena *a = x->perm;
+    Cell  *c = x->sink;
+    if (x->t->dead || x->err->status) {
+        // the sink
+    } else if (n > (a->end - a->beg)/(iz)sizeof(Cell)) {
+        fail(x->err, SWASHM_OOM, "out of memory");
+    } else {
+        c = (Cell *)a->beg;
+        a->beg += n*(iz)sizeof(Cell);
+    }
+    xset(c, 0, n*(iz)sizeof(*c));
+    return c;
+}
+
+static void xuleb(Xstate *t, u32 v)
+{
+    do {
+        u8 b = v & 0x7f;
+        v >>= 7;
+        t->map[t->nmap++] = (u8)(b | (v ? 0x80 : 0));
+    } while (v);
+}
+
+// An offset map entry for the instruction at cell, at x->at.
+static void xmapadd(Xlat *x, i32 cell)
+{
+    Xstate *t = x->t;
+    affirm(cell>=t->mapcell && x->at>=t->mapat);
+    if (t->capmap - t->nmap < 10) {
+        i32 cap = t->capmap ? 2*t->capmap : 256;
+        u8 *map = makeback<u8>(x->scratch, cap);
+        if (!map) {
+            fail(x->err, SWASHM_OOM, "out of memory");
+            return;
+        }
+        xcpy(map, t->map, t->nmap);
+        t->map    = map;
+        t->capmap = cap;
+    }
+    xuleb(t, (u32)(cell - t->mapcell));
+    xuleb(t, (u32)(x->at - t->mapat));
+    t->mapcell = cell;
+    t->mapat   = x->at;
+}
+
+// Append an instruction of irop's format, its cells zeroed but cell 0,
+// and return cell 0. It gets an offset map entry if it may trap, charge
+// or call, and becomes the retarget candidate if it produces.
+static Cell *xemit(Xlat *x, i32 irop)
+{
+    Xstate *t    = x->t;
+    IrInfo  info = irinfo[irop];
+    Cell   *c    = xcells(x, irformats[info.format].cells);
+    c[0].op = (u64)irop;
+    t->cand = -1;
+    t->prev = t->last;
+    t->last = -1;
+    if (c != x->sink) {
+        i32 at = (i32)(c - t->ir);
+        t->last = at;
+        if (info.flags & (TRAPS|CHARGES|CALLS)) {
+            xmapadd(x, at);
+        }
+        t->cand = info.flags&PRODUCES ? at : -1;
+    }
+    return c;
+}
+
+static void xcopy(Xlat *x, i32 dst, i32 src, i32 width)
+{
+    if (width == 1) {
+        Cell *c = xemit(x, IR_COPY);
+        c[1].r.d = (u16)dst;
+        c[1].r.a = (u16)src;
+    } else {
+        Cell *c = xemit(x, IR_MOVE);
+        c[1].r.d = (u16)dst;
+        c[1].r.a = (u16)src;
+        c[1].r.b = (u16)width;
+    }
+}
+
+// Write a scalar constant's slot bits to dst.
+static void xconstto(Xlat *x, i32 dst, u64 imm)
+{
+    if (imm <= 0xffffffffu) {
+        Cell *c = xemit(x, IR_CONST32);
+        c[1].ri.d = (u16)dst;
+        c[1].ri.i = (i32)(u32)imm;
+    } else {
+        Cell *c = xemit(x, IR_CONST64);
+        c[1].r.d = (u16)dst;
+        c[2].k   = imm;
+    }
+}
+
+static void xpeak(Xlat *x, i32 slots)
+{
+    Xstate *t = x->t;
+    t->peak = slots>t->peak ? slots : t->peak;
+}
+
+
+// Fuel sites and labels (§6.5, §6.6)
+
+static Site *xsite(Xlat *x, Cell *cell, u8 which)
+{
+    Xstate *t = x->t;
+    Site   *s = t->freesites;
+    if (s) {
+        t->freesites = s->next;
+    } else if (!(s = makeback<Site>(x->scratch))) {
+        fail(x->err, SWASHM_OOM, "out of memory");
+        return 0;
+    }
+    *s = Site{};
+    s->cell  = cell;
+    s->which = which;
+    return s;
+}
+
+static Patch *xpatch(Xlat *x)
+{
+    Xstate *t = x->t;
+    Patch  *p = t->freepatches;
+    if (p) {
+        t->freepatches = p->next;
+    } else if (!(p = makeback<Patch>(x->scratch))) {
+        fail(x->err, SWASHM_OOM, "out of memory");
+        return 0;
+    }
+    *p = Patch{};
+    return p;
+}
+
+// Site s pays for the current chain from here on.
+static void xopen(Xlat *x, Site *s)
+{
+    Xstate *t = x->t;
+    if (!s) {
+        return;
+    }
+    if (!t->open) {
+        t->openbase = t->acc;
+    }
+    s->base = t->acc;
+    s->next = t->open;
+    t->open = s;
+}
+
+static void xfill(Xlat *x, Site *s, u32 cost)
+{
+    affirm(cost <= 65535);
+    switch (s->which) {
+    case SITE_BR:   s->cell->br.cost = (u16)cost;  break;
+    case SITE_FALL: s->cell->r.c     = (u16)cost;  break;
+    case SITE_FUEL: s->cell->w.lo    = cost;       break;
+    case SITE_CODE: x->t->entry      = cost;       break;
+    }
+}
+
+// The chain ends here: each open site gets its cost, and so does each
+// loop label bound in it.
+static void xclose(Xlat *x)
+{
+    Xstate *t = x->t;
+    for (Site *s = t->open; s;) {
+        Site *next = s->next;
+        xfill(x, s, t->acc - s->base);
+        s->next = t->freesites;
+        t->freesites = s;
+        s = next;
+    }
+    t->open = 0;
+    for (Xframe *f = t->loops; f; f = f->nextloop) {
+        f->label.chain  = t->acc - f->label.base;
+        f->label.closed = 1;
+    }
+    t->loops = 0;
+}
+
+// After an unconditional transfer: nothing follows until a label binds.
+static void xtransfer(Xlat *x)
+{
+    xclose(x);
+    x->t->dead = 1;
+}
+
+// Split the chain with a FUEL instruction, which pays for the rest.
+static void xsplit(Xlat *x)
+{
+    xclose(x);
+    x->t->nfuel++;
+    Cell *c = xemit(x, IR_FUEL);
+    xopen(x, xsite(x, c+1, SITE_FUEL));
+}
+
+// Count one non-free instruction (§6.6), splitting the chain first if
+// it would pass the u16 costs.
+static void xtick(Xlat *x)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    if (t->acc+1 - t->openbase > 65535) {
+        xsplit(x);
+    }
+    t->acc++;
+}
+
+// Bind a forward label here if some edge targets it: its patches get
+// their displacements and its sites join the open chain, which they
+// prepay from here. A label without edges binds nothing. Returns
+// whether it bound.
+static b32 xbind(Xlat *x, Label *l)
+{
+    Xstate *t = x->t;
+    if (!l->patches) {
+        return 0;
+    }
+    i32 here = xhere(x);
+    for (Patch *p = l->patches; p;) {
+        Patch *next = p->next;
+        p->br->br.disp = here - p->origin;
+        p->next = t->freepatches;
+        t->freepatches = p;
+        p = next;
+    }
+    for (Site *s = l->sites; s;) {
+        Site *next = s->next;
+        xopen(x, s);
+        s = next;
+    }
+    l->patches = 0;
+    l->sites   = 0;
+    l->pos     = here;
+    l->base    = t->acc;
+    t->cand    = -1;
+    t->last    = -1;
+    t->prev    = -1;
+    t->dead    = 0;
+    return 1;
+}
+
+// Bind a loop's label at its start.
+static void xbindloop(Xlat *x, Xframe *f)
+{
+    Xstate *t = x->t;
+    if (t->acc+1 - t->openbase > 65535) {
+        xsplit(x);
+    }
+    f->label.pos    = xhere(x);
+    f->label.base   = t->acc;
+    f->label.chain  = 0;
+    f->label.closed = 0;
+    f->nextloop     = t->loops;
+    t->loops        = f;
+    t->cand         = -1;
+    t->last         = -1;
+    t->prev         = -1;
+}
+
+// Point branch cell br at label l: backward to a bound loop label, with
+// its cost now, else a forward patch and a site waiting for the cost.
+static void xedgeto(Xlat *x, Cell *br, Label *l, b32 backward)
+{
+    Xstate *t = x->t;
+    if (x->err->status || t->dead) {
+        return;
+    }
+    i32 at = (i32)(br - t->ir);
+    if (backward) {
+        u32 cost = l->closed ? l->chain : t->acc - l->base;
+        affirm(cost>=1 && cost<=65535);
+        br->br.disp = l->pos - at;
+        br->br.cost = (u16)cost;
+        return;
+    }
+    Patch *p = xpatch(x);
+    Site  *s = xsite(x, br, SITE_BR);
+    if (!p || !s) {
+        return;
+    }
+    p->br      = br;
+    p->origin  = at;
+    p->next    = l->patches;
+    l->patches = p;
+    s->next    = l->sites;
+    l->sites   = s;
+}
+
+static Xframe *xframeof(Xlat *x, Ctl *c)
+{
+    affirm(c->xframe>0 && c->xframe<=x->t->capframes);
+    return x->t->frames[c->xframe-1];
+}
+
+static void xedge(Xlat *x, Cell *br, Ctl *c)
+{
+    xedgeto(x, br, &xframeof(x, c)->label, c->op==CTL_LOOP);
+}
+
+// Fresh state for frame c, kept per control depth and reused.
+static Xframe *xframenew(Xlat *x, Ctl *c)
+{
+    Xstate *t     = x->t;
+    i32     depth = (i32)(c - x->ctl);
+    if (depth >= t->capframes) {
+        i32      cap    = t->capframes ? 2*t->capframes : 16;
+        cap = cap>depth ? cap : depth+1;
+        Xframe **frames = makeback<Xframe *>(x->scratch, cap);
+        if (!frames) {
+            fail(x->err, SWASHM_OOM, "out of memory");
+            return 0;
+        }
+        xcpy(frames, t->frames, t->capframes*(iz)sizeof(*frames));
+        t->frames    = frames;
+        t->capframes = cap;
+    }
+    Xframe *f = t->frames[depth];
+    if (!f && !(f = makeback<Xframe>(x->scratch))) {
+        fail(x->err, SWASHM_OOM, "out of memory");
+        return 0;
+    }
+    *f = Xframe{};
+    f->label.pos = -1;
+    f->els.pos   = -1;
+    t->frames[depth] = f;
+    c->xframe = depth + 1;
+    return f;
+}
+
+
+// The virtual stack (§6.4)
+
+// Operand k, 0 the top.
+static Operand *xopd(Xlat *x, i32 k)
+{
+    return x->opd + x->nopd - 1 - k;
+}
+
+// The innermost frame's operands leave: their aliases go.
+static void xrelease(Xlat *x, Operand *e)
+{
+    Xstate *t = x->t;
+    if (e->kind == E_LOCAL) {
+        t->aliases[e->local]--;
+        t->naliases--;
+        e->kind = E_TEMP;
+    }
+}
+
+// The result is an alias of the local at slot l.
+static void xalias(Xlat *x, i32 l)
+{
+    Xstate *t = x->t;
+    x->out.kind  = E_LOCAL;
+    x->out.local = (u16)l;
+    t->aliases[l]++;
+    t->naliases++;
+}
+
+// Write an alias or a pending constant into its home slot.
+static void xmat(Xlat *x, Operand *e)
+{
+    switch (e->kind) {
+    case E_LOCAL:
+        xcopy(x, e->slot, e->local, vtwidth(e->type));
+        xrelease(x, e);
+        break;
+    case E_CONST:
+        xconstto(x, e->slot, e->imm);
+        e->kind = E_TEMP;
+        break;
+    }
+}
+
+// The slot to read e from: its local for an alias, else its home slot,
+// where a pending constant is materialized first.
+static u16 xloc(Xlat *x, Operand *e)
+{
+    if (e->kind == E_CONST) {
+        xmat(x, e);
+    }
+    return e->kind==E_LOCAL ? e->local : e->slot;
+}
+
+// Before the local at slot l is written, materialize its aliases. The
+// scan stops at the last one and charges the work budget (§5.5).
+static void xinvalidate(Xlat *x, i32 l)
+{
+    Xstate *t = x->t;
+    for (i32 k = 0; t->aliases[l] && k<x->nopd; k++) {
+        Operand *e = xopd(x, k);
+        x->ld->work--;
+        if (e->kind==E_LOCAL && e->local==l) {
+            xmat(x, e);
+        }
+    }
+}
+
+// At a control entry, materialize every alias on the stack.
+static void xunalias(Xlat *x)
+{
+    Xstate *t = x->t;
+    for (i32 k = 0; t->naliases && k<x->nopd; k++) {
+        Operand *e = xopd(x, k);
+        x->ld->work--;
+        if (e->kind == E_LOCAL) {
+            xmat(x, e);
+        }
+    }
+}
+
+// The innermost frame's entries are discarded (br, br_table, return,
+// unreachable): release their aliases.
+static void xdiscard(Xlat *x)
+{
+    Xstate *t = x->t;
+    i32     h = x->ctl[x->nctl-1].height;
+    for (i32 i = x->nopd-1; t->naliases && i>=h; i--) {
+        xrelease(x, x->opd + i);
+    }
+}
+
+// Rewrite the last instruction to write slot instead of e's home slot,
+// if it produced e: e is a temp in the slot it wrote, and no label was
+// bound since (§6.4 rule 5). The caller checks for aliases of slot.
+static b32 xretarget(Xlat *x, Operand *e, i32 slot)
+{
+    Xstate *t = x->t;
+    if (x->plain || x->err->status || t->cand<0 || e->kind!=E_TEMP) {
+        return 0;
+    }
+    Cell *c = t->ir + t->cand;
+    if (c[1].r.d != e->slot) {
+        return 0;
+    }
+    c[1].r.d = (u16)slot;
+    t->cand  = -1;
+    return 1;
+}
+
+
+// Branches (§6.5)
+
+struct Xmove {                  // the values a branch carries
+    u16 dst, src, n;            // slots
+};
+
+// Where a branch to c finds its values, the top entries above skip
+// others (the condition or index): a single value wherever it is, more
+// than one materialized into their home slots, contiguous.
+static Xmove xcarry(Xlat *x, Ctl *c, i32 skip)
+{
+    Xmove mv = {};
+    i32   n  = c->op==CTL_LOOP ? c->nparams : c->nresults;
+    mv.dst = c->base;
+    if (!n) {
+        return mv;
+    }
+    i32 slots = 0;
+    for (i32 k = 0; k < n; k++) {
+        Operand *e = xopd(x, skip+k);
+        slots += vtwidth(e->type);
+        if (n > 1) {
+            xmat(x, e);
+        }
+    }
+    mv.src = xloc(x, xopd(x, skip+n-1));
+    mv.n   = (u16)slots;
+    return mv;
+}
+
+// Relations of the compare and compare+branch ops, in the X-list order
+// eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u, and their negations.
+static_assert(IR_I32GEU-IR_I32EQ==9 && IR_I32LEU-IR_I32EQ==7, "i32 rels");
+static_assert(IR_I32GEUI-IR_I32EQI==9 && IR_I32LEUI-IR_I32EQI==7, "i32 rels");
+static_assert(IR_I64GEU-IR_I64EQ==9 && IR_I64LEU-IR_I64EQ==7, "i64 rels");
+static_assert(IR_I64GEUI-IR_I64EQI==9 && IR_I64LEUI-IR_I64EQI==7, "i64 rels");
+static_assert(IR_BRGEU-IR_BREQ==9 && IR_BRLEU-IR_BREQ==7, "br rels");
+static_assert(IR_BRGEUI-IR_BREQI==9 && IR_BRLEUI-IR_BREQI==7, "br rels");
+static_assert(IR_BRGEU64-IR_BREQ64==9 && IR_BRLEU64-IR_BREQ64==7, "br rels");
+static_assert(IR_BRGEU64I-IR_BREQ64I==9 && IR_BRLEU64I-IR_BREQ64I==7, "rels");
+static_assert(IR_BRGEUIW-IR_BREQIW==9 && IR_BRLEUIW-IR_BREQIW==7, "rels");
+static i8 const xrelnot[10] = {1, 0, 8, 9, 6, 7, 4, 5, 2, 3};
+
+// Float relations, eq ne lt gt le ge, and their negations among the
+// fused branches' eq ne lt gt le ge nlt ngt nle nge: eq and ne negate
+// each other exactly, but with a NaN operand every ordered relation is
+// false, so !(a < b) is nlt, never ge (irops_fused.inc).
+static_assert(IR_F32GE-IR_F32EQ==5 && IR_F64GE-IR_F64EQ==5, "f rels");
+static_assert(IR_F32GEK-IR_F32EQK==5 && IR_F64GEK-IR_F64EQK==5, "f rels");
+static_assert(IR_BRF32NGE-IR_BRF32EQ==9 && IR_BRF64NGE-IR_BRF64EQ==9, "rels");
+static_assert(IR_BRF32NGEK-IR_BRF32EQK==9 && IR_BRF64NGEK-IR_BRF64EQK==9,
+              "rels");
+static i8 const xfrelnot[6] = {1, 0, 6, 7, 8, 9};
+
+// The compare+branch op taking the branch when compare op is true, or
+// false if invert, or -1 if it has none. imm: a DAI compare's imm32,
+// which picks the imm16 form when it fits, else for i32 the BRCK form.
+static i32 xfuse(i32 op, i32 imm, b32 invert)
+{
+    i32 base = -1;
+    i32 rel  = 0;
+    b32 i16k = imm == (i16)imm;
+    switch (op) {
+    case IR_I32EQZ: return invert ? IR_BRNZ   : IR_BRZ;
+    case IR_I64EQZ: return invert ? IR_BRNZ64 : IR_BRZ64;
+    }
+    if (op>=IR_F32EQ && op<=IR_F32GE) {
+        rel = op - IR_F32EQ;
+        return IR_BRF32EQ + (invert ? xfrelnot[rel] : rel);
+    } else if (op>=IR_F64EQ && op<=IR_F64GE) {
+        rel = op - IR_F64EQ;
+        return IR_BRF64EQ + (invert ? xfrelnot[rel] : rel);
+    } else if (op>=IR_F32EQK && op<=IR_F32GEK) {
+        rel = op - IR_F32EQK;
+        return IR_BRF32EQK + (invert ? xfrelnot[rel] : rel);
+    } else if (op>=IR_F64EQK && op<=IR_F64GEK) {
+        rel = op - IR_F64EQK;
+        return IR_BRF64EQK + (invert ? xfrelnot[rel] : rel);
+    }
+    if (op>=IR_I32EQ && op<=IR_I32GEU) {
+        base = IR_BREQ;     rel = op - IR_I32EQ;
+    } else if (op>=IR_I32EQI && op<=IR_I32GEUI) {
+        base = i16k ? IR_BREQI : IR_BREQIW;
+        rel  = op - IR_I32EQI;
+    } else if (op>=IR_I64EQ && op<=IR_I64GEU) {
+        base = IR_BREQ64;   rel = op - IR_I64EQ;
+    } else if (op>=IR_I64EQI && op<=IR_I64GEUI && i16k) {
+        base = IR_BREQ64I;  rel = op - IR_I64EQI;
+    } else {
+        return -1;
+    }
+    return base + (invert ? xrelnot[rel] : rel);
+}
+
+struct XmapAt {                 // the offset map's end, to undo an entry
+    i32 nmap, cell, at;
+};
+
+// Fuse branch br, the last instruction, BRNZ, BRNEI or BRNE on the slot
+// an i32.add k just before it wrote, into BRADDNEI or BRADDNE: an add
+// and a branch on its result, which a loop counter's tee and br_if make
+// (§6.10). The branch's offset map entry, added since m, moves to the
+// add's cell. Returns the branch, wherever it now is.
+static Cell *xaddbr(Xlat *x, Cell *br, XmapAt m)
+{
+    Xstate *t = x->t;
+    if (x->plain || x->err->status || br==x->sink || t->prev<0 ||
+        t->last!=(i32)(br - t->ir) || t->prev+2!=t->last) {
+        return br;
+    }
+    Cell *c  = t->ir + t->prev;
+    i32   op = (i32)br[0].op;
+    u16   d  = c[1].ri.d;
+    u16   a  = br[1].r.a;
+    u16   b  = br[1].r.b;
+    i32   fo = -1;
+    if (c[0].op != IR_I32ADDI) {
+        return br;
+    }
+    if (op==IR_BRNZ || op==IR_BRNEI) {
+        fo = a==d ? IR_BRADDNEI : -1;
+        b  = op==IR_BRNZ ? 0 : b;
+    } else if (op == IR_BRNE) {
+        fo = (a==d) != (b==d) ? IR_BRADDNE : -1;
+        b  = a==d ? b : a;
+    }
+    if (fo < 0) {
+        return br;
+    }
+    u16 src = c[1].ri.a;
+    u32 k   = (u32)c[1].ri.i;
+    x->perm->beg = (byte *)(c + 4);         // 2 + 3 cells become 4
+    xset(c, 0, 4*(iz)sizeof(Cell));
+    c[0].op   = (u64)fo;
+    c[1].r.d  = d;
+    c[1].r.a  = src;
+    c[1].r.b  = b;
+    c[2].w.lo = k;
+    t->nmap    = m.nmap;
+    t->mapcell = m.cell;
+    t->mapat   = m.at;
+    xmapadd(x, t->prev);
+    t->last = t->prev;
+    t->prev = -1;
+    t->cand = -1;
+    return c;
+}
+
+// Cells of the last instruction, the retarget candidate, or 0 if it is
+// not the last any more: fusion rewrites only the last instruction.
+static i32 xcandlen(Xlat *x)
+{
+    Xstate *t = x->t;
+    if (x->plain || x->err->status || t->cand<0) {
+        return 0;
+    }
+    i32 n = irformats[irinfo[t->ir[t->cand].op].format].cells;
+    return xhere(x)==t->cand+n ? n : 0;
+}
+
+// A conditional branch on the i32 cond, taken when it is nonzero, or
+// when zero if invert. A compare or eqz that just produced cond fuses
+// into it (§6.10 rows 1, 4 and 8): DA, DAB and DAI compares become BRC
+// or BRCI, i32 compares against a wide imm and float compares against
+// a constant (DAK) become BRCK. Either way cell 1's r.c is the fall
+// cost; xbrcell finds the branch cell.
+static Cell *xcondbr(Xlat *x, Operand *cond, b32 invert)
+{
+    Xstate *t = x->t;
+    XmapAt  m = {t->nmap, t->mapcell, t->mapat};
+    i32     n = xcandlen(x);
+    if (n && cond->kind==E_TEMP && t->ir[t->cand+1].r.d==cond->slot &&
+        t->ir[t->cand].op==IR_I32EQZ && t->eqzof>=0) {
+        // eqz of a compare that just produced its operand: drop the eqz
+        // and fuse the compare, inverted, which is exact for floats too
+        // since the fused negations are NaN-correct
+        i32 p  = t->eqzof;
+        i32 pn = irformats[irinfo[t->ir[p].op].format].cells;
+        if (p+pn==t->cand && xfuse((i32)t->ir[p].op, t->ir[p+1].ri.i, 0)>=0) {
+            x->perm->beg = (byte *)(t->ir + t->cand);    // the same slot
+            t->cand = p;
+            t->last = p;
+            t->prev = -1;
+            n       = pn;
+            invert  = !invert;
+        }
+    }
+    if (n && cond->kind==E_TEMP && t->ir[t->cand+1].r.d==cond->slot) {
+        Cell *c  = t->ir + t->cand;
+        i32   op = (i32)c[0].op;
+        i32   br = xfuse(op, c[1].ri.i, invert);
+        if (br >= 0) {
+            i32 k    = c[1].ri.i;           // DAI: the imm, over r.b, r.c
+            i32 grow = irformats[irinfo[br].format].cells - n;
+            affirm(grow==1 || grow==2);
+            if (xcells(x, grow) == x->sink) {
+                return x->sink;             // out of memory
+            }
+            c[0].op  = (u64)br;
+            c[1].r.d = 0;
+            if (irinfo[op].format == FMT_DAI) {
+                c[1].r.b = irinfo[br].format==FMT_BRCI ? (u16)k : 0;
+                c[1].r.c = 0;
+                if (irinfo[br].format == FMT_BRCK) {
+                    c[2].k = (u32)k;
+                }
+            }
+            xmapadd(x, t->cand);
+            t->cand = -1;
+            return xaddbr(x, c, m);
+        }
+    }
+    u16   s = xloc(x, cond);
+    Cell *c = xemit(x, invert ? IR_BRZ : IR_BRNZ);
+    c[1].r.a = s;
+    return xaddbr(x, c, m);
+}
+
+// The branch cell of a conditional branch from xcondbr.
+static Cell *xbrcell(Xlat *x, Cell *c)
+{
+    if (c == x->sink) {
+        return c + 2;
+    }
+    return c + irformats[irinfo[c[0].op].format].branch;
+}
+
+// Return n slots from src.
+static void xret(Xlat *x, i32 src, i32 n)
+{
+    if (!n || !src) {
+        xemit(x, IR_RETP);
+    } else if (n == 1) {
+        xemit(x, IR_RET1)[1].r.a = (u16)src;
+    } else {
+        Cell *c = xemit(x, IR_RETN);
+        c[1].r.a = (u16)src;
+        c[1].r.b = (u16)n;
+    }
+}
+
+// Return the function's results, the top entries. A single result's
+// producer writes slot 0 directly when R <= P (RETP, §6.4 rule 6).
+static void xreturnop(Xlat *x)
+{
+    Code *code = x->code;
+    i32   n    = x->ctl->nresults;
+    if (n == 1) {
+        Operand *e = xopd(x, 0);
+        i32      w = vtwidth(e->type);
+        if (e->kind == E_LOCAL) {
+            xret(x, e->local, w);
+        } else {
+            xmat(x, e);
+            if (code->rslots<=code->pslots && xretarget(x, e, 0)) {
+                xemit(x, IR_RETP);
+            } else {
+                xret(x, e->slot, w);
+            }
+        }
+    } else {
+        for (i32 k = 0; k < n; k++) {
+            xmat(x, xopd(x, k));
+        }
+        xret(x, n ? xopd(x, n-1)->slot : 0, code->rslots);
+    }
+    xdiscard(x);
+    xtransfer(x);
+}
+
+
+// Hooks
+
+// Set the Code's slot fields and ctl[0]'s state, and open the entry
+// chain. The IR starts at perm->beg.
 static void xbegin(Xlat *x, Code *c, DefType *type, ValType *locals,
                    i32 nlocals)
 {
     affirm(nlocals >= type->nparams);
-    i32 p = xslots(type->vals, type->nparams);
-    i32 r = xslots(type->vals + type->nparams, type->nresults);
-    i32 l = xslots(locals + type->nparams, nlocals - type->nparams);
+    i32 p = 0;
+    i32 r = 0;
+    i32 l = 0;
+    b32 wide = 0;
+    for (i32 i = 0; i < type->nresults; i++) {
+        r += vtwidth(type->vals[type->nparams+i]);
+    }
+    for (i32 i = 0; i < nlocals; i++) {
+        i32 w = vtwidth(locals[i]);
+        wide |= w > 1;
+        if (i < type->nparams) {
+            p += w;
+        } else {
+            l += w;
+        }
+    }
     if (p + (l>4 ? l : 4) > SWASHM_MAXFRAME || r > SWASHM_MAXFRAME) {
         failat(x->err, x->at, SWASHM_LIMIT, "function frame too large");
         return;
@@ -35,55 +834,813 @@ static void xbegin(Xlat *x, Code *c, DefType *type, ValType *locals,
     c->rslots = (u16)r;
     c->zfrom  = (u16)p;
     c->zcount = (u16)l;
-}
 
-static void xsimple(Xlat *, i32, i32, i32, ValType) {}
-static void xlocal(Xlat *, i32, u32) {}
-static void xglobal(Xlat *, i32, u32) {}
-static void xconst(Xlat *, ValType, u64, u64) {}
-static void xblock(Xlat *, Ctl *) {}
-static void xelse(Xlat *, Ctl *) {}
-static void xend(Xlat *, Ctl *) {}
-static void xbr(Xlat *, i32, Ctl *) {}
-static void xbrtable(Xlat *, Ctl **, i32) {}
-static void xreturn(Xlat *) {}
-static void xcall(Xlat *, i32, u32, u32) {}
-static void xmem(Xlat *, i32, u32, u64) {}
-static void xmisc(Xlat *, i32, u32, u32) {}
-
-// For xlat_simd.cpp: count one instruction, the operand slot to read,
-// and a new instruction to fill in. The stubs emit into the sink.
-static void xtick(Xlat *) {}
-
-static u16 xread(Xlat *x, i32 k)
-{
-    return x->opd[x->nopd-1-k].slot;
-}
-
-static Cell *xemit(Xlat *x, i32 irop)
-{
-    xset(x->sink, 0, (iz)sizeof(x->sink));
-    x->sink[0].op = (u64)irop;
-    return x->sink;
-}
-
-// Emit the body, [TRAP INTERNAL], at the front of perm, and finish the
-// Code. The frame covers the parameters, the results and the locals,
-// padded so that zfrom + 4 <= frameslots (§6.7).
-static void xfinish(Xlat *x)
-{
-    Code *c  = x->code;
-    Cell *ir = make<Cell>(x->perm, 2);
-    if (!ir) {
+    Xstate *t = makeback<Xstate>(x->scratch);
+    u16    *a = makeback<u16>(x->scratch, p+l);
+    u16    *s = wide ? makeback<u16>(x->scratch, nlocals) : 0;
+    if (!t || !a || (wide && !s) || !makebytes(x->perm, 0, alignof(Cell))) {
         fail(x->err, SWASHM_OOM, "out of memory");
         return;
     }
-    ir[0].op   = IR_TRAP;
-    ir[1].w.lo = SWASHM_TRAP_INTERNAL;
+    x->t = t;
+    t->ir      = (Cell *)x->perm->beg;
+    t->cand    = -1;
+    t->eqzof   = -1;
+    t->last    = -1;
+    t->prev    = -1;
+    t->first   = x->at;
+    t->aliases = a;
+    t->lslot   = s;
+    for (i32 i = 0, slot = 0; wide && i<nlocals; i++) {
+        s[i] = (u16)slot;
+        slot += vtwidth(locals[i]);
+    }
+    if (xframenew(x, x->ctl)) {
+        xopen(x, xsite(x, 0, SITE_CODE));
+    }
+}
+
+// nop, drop, select, the fixed-signature rows, ref.is_null.
+static void xbinary(Xlat *x, i32 irop, i32 home);
+
+static void xsimple(Xlat *x, i32 irop, i32 npop, i32, ValType result)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    xpeak(x, x->top);
+    xtick(x);
+    if (irop == IR_NONE) {                  // nop, drop
+        if (npop) {
+            xrelease(x, xopd(x, 0));
+            t->cand = -1;
+        }
+        return;
+    }
+    if (irop == IR_RETYPE) {                // the same bits, where they are
+        Operand *e = xopd(x, 0);
+        x->out.kind  = e->kind;
+        x->out.local = e->local;
+        x->out.imm   = e->imm;
+        return;
+    }
+
+    affirm(npop>=1 && npop<=3);
+    i32 home = xopd(x, npop-1)->slot;
+    xpeak(x, home + vtwidth(result));
+    if (npop == 1) {
+        Operand *e    = xopd(x, 0);
+        u16      a    = xloc(x, e);
+        b32      prod = xcandlen(x) && e->kind==E_TEMP &&
+                        t->ir[t->cand+1].r.d==e->slot;
+        i32      from = prod ? t->cand : -1;
+        Cell    *c    = xemit(x, irop);
+        c[1].r.d = (u16)home;
+        c[1].r.a = a;
+        if (irop == IR_I32EQZ) {
+            t->eqzof = from;
+        }
+    } else if (npop == 2) {
+        xbinary(x, irop, home);
+    } else {                                // select
+        u16   a = xloc(x, xopd(x, 2));
+        u16   b = xloc(x, xopd(x, 1));
+        u16   s = xloc(x, xopd(x, 0));
+        Cell *c = xemit(x, irop);
+        c[1].r.d = (u16)home;
+        c[1].r.a = a;
+        c[1].r.b = b;
+        c[1].r.c = s;
+    }
+    for (i32 k = 0; k < npop; k++) {
+        xrelease(x, xopd(x, k));
+    }
+
+    // NaN canonicalization (§7.8): the result again, in place
+    i32 canon = -1;
+    switch (irop) {
+    case IR_F32ADD:   case IR_F32SUB:   case IR_F32MUL:   case IR_F32DIV:
+    case IR_F32MIN:   case IR_F32MAX:   case IR_F32SQRT:  case IR_F32CEIL:
+    case IR_F32FLOOR: case IR_F32TRUNC: case IR_F32NEAREST:
+    case IR_F32DEMOTEF64:
+        canon = IR_CANONF32;
+        break;
+    case IR_F64ADD:   case IR_F64SUB:   case IR_F64MUL:   case IR_F64DIV:
+    case IR_F64MIN:   case IR_F64MAX:   case IR_F64SQRT:  case IR_F64CEIL:
+    case IR_F64FLOOR: case IR_F64TRUNC: case IR_F64NEAREST:
+    case IR_F64PROMOTEF32:
+        canon = IR_CANONF64;
+        break;
+    }
+    if (canon>=0 && (x->m->flags & SWASHM_LOAD_CANONNAN)) {
+        Cell *c = xemit(x, canon);
+        c[1].r.d = (u16)home;
+        c[1].r.a = (u16)home;
+    }
+}
+
+// The row computing the same with its operands swapped, or -1:
+// commutative integer ops, and compares mirrored (k < x is x > k, exact
+// for floats too). Float arithmetic never swaps, since which NaN payload
+// propagates depends on the order (§6.4).
+static i32 xmirror(i32 wop)
+{
+    static u8 const pairs[][2] = {
+        {0x48, 0x4a}, {0x49, 0x4b}, {0x4c, 0x4e}, {0x4d, 0x4f},    // i32
+        {0x53, 0x55}, {0x54, 0x56}, {0x57, 0x59}, {0x58, 0x5a},    // i64
+        {0x5d, 0x5e}, {0x5f, 0x60}, {0x63, 0x64}, {0x65, 0x66},    // f32, f64
+    };
+    WasmOp op = wasmops[wop];
+    if (op.prefix) {
+        return -1;
+    }
+    switch (op.code) {
+    case 0x46: case 0x47: case 0x51: case 0x52:             // eq, ne
+    case 0x5b: case 0x5c: case 0x61: case 0x62:
+    case 0x6a: case 0x6c: case 0x71: case 0x72: case 0x73:  // add mul and
+    case 0x7c: case 0x7e: case 0x83: case 0x84: case 0x85:  //   or xor
+        return wop;
+    }
+    for (i32 i = 0; i < countof(pairs); i++) {
+        if (op.code == pairs[i][0]) return wasmoprow(0, pairs[i][1]);
+        if (op.code == pairs[i][1]) return wasmoprow(0, pairs[i][0]);
+    }
+    return -1;
+}
+
+// The integer shift-then-ALU op (irops_fused.inc) for shift producer
+// sop and consumer op, and the count: a rotr is a rotl by -k. -1 if none.
+static_assert(IR_I32XORROTLI-IR_I32ADDSHLI==15, "shift-alu order");
+static_assert(IR_I64ADDSHLI-IR_I32ADDSHLI==16, "shift-alu order");
+static i32 xshiftop(i32 sop, i32 op, i32 *k)
+{
+    u32 n  = (u32)*k;
+    i32 sh = 0;                             // the shift's column
+    b32 wide = 0;
+    switch (sop) {
+    case IR_I32SHLI:  sh = 0;                       break;
+    case IR_I32SHRSI: sh = 1;                       break;
+    case IR_I32SHRUI: sh = 2;                       break;
+    case IR_I32ROTLI: sh = 3;                       break;
+    case IR_I32ROTRI: sh = 3;  n = 0 - n;           break;
+    case IR_I64SHLI:  sh = 0;  wide = 1;            break;
+    case IR_I64SHRSI: sh = 1;  wide = 1;            break;
+    case IR_I64SHRUI: sh = 2;  wide = 1;            break;
+    case IR_I64ROTLI: sh = 3;  wide = 1;            break;
+    case IR_I64ROTRI: sh = 3;  wide = 1;  n = 0 - n; break;
+    default:          return -1;
+    }
+    i32 row = -1;                           // the op's row of four
+    switch (op) {
+    case IR_I32ADD: row = wide ? -1 : 0;    break;
+    case IR_I32AND: row = wide ? -1 : 1;    break;
+    case IR_I32OR:  row = wide ? -1 : 2;    break;
+    case IR_I32XOR: row = wide ? -1 : 3;    break;
+    case IR_I64ADD: row = wide ?  0 : -1;   break;
+    case IR_I64AND: row = wide ?  1 : -1;   break;
+    case IR_I64OR:  row = wide ?  2 : -1;   break;
+    case IR_I64XOR: row = wide ?  3 : -1;   break;
+    }
+    if (row < 0) {
+        return -1;
+    }
+    *k = (i32)(n & (wide ? 63 : 31));
+    return IR_I32ADDSHLI + 16*wide + 4*row + sh;
+}
+
+// Fuse the last instruction, the producer of temp operand l or r, into
+// binary op irop reading slots a and b (§6.10): an integer shift by a
+// constant into an add, and, or or xor (DABI), commutative, so the
+// count's operand goes in r.a; an f64 add, sub or mul into another
+// (DABC), keeping the operand order. Returns whether it did.
+static_assert(IR_F64SUB-IR_F64ADD==1 && IR_F64MUL-IR_F64ADD==2, "f64 ops");
+static_assert(IR_F64MULMULR-IR_F64ADDADD==17, "f64 chain order");
+static b32 xfusebinary(Xlat *x, i32 irop, i32 home, Operand *l, Operand *r,
+                       u16 a, u16 b)
+{
+    Xstate *t = x->t;
+    if (!xcandlen(x)) {
+        return 0;
+    }
+    Cell *c    = t->ir + t->cand;
+    i32   cop  = (i32)c[0].op;
+    u16   cd   = c[1].r.d;
+    b32   left = l->kind==E_TEMP && l->slot==cd;
+    b32   rite = r->kind==E_TEMP && r->slot==cd;
+    if (!left && !rite) {
+        return 0;
+    }
+    u16 other = left ? b : a;
+    if (irinfo[cop].format == FMT_DAI) {
+        i32 k  = c[1].ri.i;
+        i32 op = xshiftop(cop, irop, &k);
+        if (op < 0) {
+            return 0;
+        }
+        c[0].op  = (u64)op;
+        c[1].r.d = (u16)home;               // r.a, the shifted, stays
+        c[1].r.b = other;
+        c[1].r.c = (u16)k;
+        return 1;
+    }
+    b32 f1 = cop>=IR_F64ADD && cop<=IR_F64MUL;
+    b32 f2 = irop>=IR_F64ADD && irop<=IR_F64MUL;
+    if (!f1 || !f2 || irinfo[cop].format!=FMT_DAB) {
+        return 0;
+    }
+    i32 op = IR_F64ADDADD + 3*(cop - IR_F64ADD) + (irop - IR_F64ADD);
+    c[0].op  = (u64)(op + (left ? 0 : 9));
+    c[1].r.d = (u16)home;                   // r.a and r.b stay
+    c[1].r.c = other;
+    return 1;
+}
+
+// A binary op, with a constant operand as an immediate where a form
+// exists (§6.4 rule 1): imm32 for integers when it fits, imm64 bits for
+// floats; x - k is x + -k. Else it may fuse with its producer.
+static void xbinary(Xlat *x, i32 irop, i32 home)
+{
+    Operand *l   = xopd(x, 1);
+    Operand *r   = xopd(x, 0);
+    i32      wop = x->wop;
+    if (!x->plain && l->kind==E_CONST && r->kind!=E_CONST) {
+        i32 m = xmirror(wop);
+        if (m >= 0) {
+            Operand *e = l;
+            l   = r;
+            r   = e;
+            wop = m;
+        }
+    }
+    if (!x->plain && r->kind==E_CONST) {
+        i32     immop = wasmops[wop].immop;
+        u64     k     = r->imm;
+        ValType type  = r->type;
+        if (wop == WOP_I32SUB) {
+            immop = IR_I32ADDI;
+            k     = (u32)(0u - (u32)k);
+        } else if (wop == WOP_I64SUB) {
+            immop = IR_I64ADDI;
+            k     = 0 - k;
+        }
+        b32 fits = type==VT_I32 || type==VT_F32 || type==VT_F64 ||
+                   (type==VT_I64 && (i64)(i32)k==(i64)k);
+        if (immop>=0 && fits) {
+            u16   a = xloc(x, l);
+            Cell *c = xemit(x, immop);
+            c[1].r.d = (u16)home;
+            c[1].r.a = a;
+            if (irinfo[immop].format == FMT_DAK) {
+                c[2].k = k;
+            } else {
+                c[1].ri.i = (i32)(u32)k;
+            }
+            return;
+        }
+    }
+    l = xopd(x, 1);                         // no imm form: irop's order
+    r = xopd(x, 0);
+    u16 a = xloc(x, l);
+    u16 b = xloc(x, r);
+    if (xfusebinary(x, irop, home, l, r, a, b)) {
+        return;                             // still the candidate
+    }
+    Cell *c = xemit(x, irop);
+    c[1].r.d = (u16)home;
+    c[1].r.a = a;
+    c[1].r.b = b;
+}
+
+static void xlocal(Xlat *x, i32 wasmop, u32 index)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    xpeak(x, x->top);
+    xtick(x);
+    i32 l = t->lslot ? t->lslot[index] : (i32)index;
+    i32 w = vtwidth(x->locals[index]);
+    if (wasmop == WOP_LOCALGET) {
+        xpeak(x, x->top + w);
+        if (x->plain) {
+            xcopy(x, x->top, l, w);
+        } else {
+            xalias(x, l);
+        }
+        return;
+    }
+
+    // set, tee: the value goes to the local, after its aliases go home
+    Operand *e = xopd(x, 0);
+    if (e->kind==E_LOCAL && e->local==l) {
+        xrelease(x, e);                     // it is there already
+    } else {
+        u8  kind = e->kind;
+        i32 src  = kind==E_LOCAL ? e->local : e->slot;
+        u64 imm  = e->imm;
+        xrelease(x, e);
+        xinvalidate(x, l);
+        if (kind == E_CONST) {
+            xconstto(x, l, imm);
+        } else if (kind==E_LOCAL || !xretarget(x, e, l)) {
+            xcopy(x, l, src, w);
+        }
+    }
+    if (wasmop==WOP_LOCALTEE && !x->plain) {
+        xalias(x, l);                       // plain: still in its home slot
+    }
+}
+
+static void xglobal(Xlat *x, i32 wasmop, u32 index)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    xpeak(x, x->top);
+    xtick(x);
+    i32 w = vtwidth(x->m->globals[index].type);
+    if (wasmop == WOP_GLOBALGET) {
+        Cell *c = xemit(x, w==2 ? IR_GLOBALGETV : IR_GLOBALGET);
+        c[1].ri.d = (u16)x->top;
+        c[1].ri.i = (i32)index;
+        xpeak(x, x->top + w);
+    } else {
+        Operand *e = xopd(x, 0);
+        u16      s = xloc(x, e);
+        Cell    *c = xemit(x, w==2 ? IR_GLOBALSETV : IR_GLOBALSET);
+        c[1].ri.d = s;
+        c[1].ri.i = (i32)index;
+        xrelease(x, e);
+    }
+}
+
+// A constant stays pending (§6.4), but for plain mode and v128.
+static void xconst(Xlat *x, ValType type, u64 lo, u64 hi)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    xpeak(x, x->top);
+    xtick(x);
+    i32 home = x->top;
+    xpeak(x, home + vtwidth(type));
+    if (vtwidth(type) == 2) {
+        Cell *c = xemit(x, IR_CONSTV);
+        c[1].r.d = (u16)home;
+        for (i32 i = 0; i < 8; i++) {       // the LE image on any host
+            ((u8 *)(c+2))[i] = (u8)(lo >> 8*i);
+            ((u8 *)(c+3))[i] = (u8)(hi >> 8*i);
+        }
+    } else if (x->plain) {
+        xconstto(x, home, lo);
+    } else {
+        x->out.kind = E_CONST;
+        x->out.imm  = lo;
+    }
+}
+
+// block, loop, if: aliases go home, loop and if params too, and a loop
+// binds its label here. if branches to its else arm on a false condition.
+static void xblock(Xlat *x, Ctl *c)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        c->dead = 1;
+        return;
+    }
+    xpeak(x, x->top);
+    Xframe *f = xframenew(x, c);
+    if (!f) {
+        return;
+    }
+    switch (c->op) {
+    case CTL_BLOCK:
+        xunalias(x);
+        return;
+    case CTL_LOOP:
+        xunalias(x);
+        for (i32 k = 0; k < c->nparams; k++) {
+            xmat(x, xopd(x, k));
+        }
+        xbindloop(x, f);
+        return;
+    }
+
+    affirm(c->op == CTL_IF);
+    xtick(x);
+    Operand *cond = xopd(x, 0);
+    Cell    *br   = 0;
+    if (cond->kind == E_LOCAL) {            // read where it is
+        i32 l = cond->local;
+        xrelease(x, cond);
+        xunalias(x);
+        for (i32 k = 1; k <= c->nparams; k++) {
+            xmat(x, xopd(x, k));
+        }
+        br = xemit(x, IR_BRZ);
+        br[1].r.a = (u16)l;
+    } else {
+        xunalias(x);
+        for (i32 k = 1; k <= c->nparams; k++) {
+            xmat(x, xopd(x, k));
+        }
+        br = xcondbr(x, cond, 1);
+    }
+    xedgeto(x, xbrcell(x, br), &f->els, 0);
+    xclose(x);
+    xopen(x, xsite(x, br+1, SITE_FALL));
+}
+
+// The then arm ends: its results go home and jump to the end, and the
+// else arm starts at the false edge.
+static void xelse(Xlat *x, Ctl *c)
+{
+    Xstate *t = x->t;
+    Xframe *f = xframeof(x, c);
+    xpeak(x, x->top);
+    if (!t->dead) {
+        for (i32 k = 0; k < c->nresults; k++) {
+            xmat(x, xopd(x, k));
+        }
+        Cell *br = xemit(x, IR_BR);
+        xedgeto(x, br+1, &f->label, 0);
+        xtransfer(x);
+    }
+    xbind(x, &f->els);
+}
+
+// Results go home on the live path, then the frame's labels bind. The
+// function's end returns, on the live path and from the function's
+// label, where branches left the results in their home slots.
+static void xend(Xlat *x, Ctl *c)
+{
+    Xstate *t = x->t;
+    Xframe *f = xframeof(x, c);
+    xpeak(x, x->top);
+    if (c->op == CTL_FUNC) {
+        if (!t->dead) {
+            xreturnop(x);
+        }
+        if (xbind(x, &f->label)) {
+            xret(x, c->base, x->code->rslots);
+            xtransfer(x);
+        }
+        return;
+    }
+    if (!t->dead) {
+        for (i32 k = 0; k < c->nresults; k++) {
+            xmat(x, xopd(x, k));
+        }
+    }
+    if (c->op == CTL_IF) {                  // no else: the false edge
+        xbind(x, &f->els);
+    }
+    if (c->op == CTL_LOOP) {
+        if (t->loops == f) {                // no branch can target it now
+            t->loops = f->nextloop;
+        }
+        affirm(f->label.closed || t->loops!=f);
+    } else {
+        xbind(x, &f->label);
+    }
+}
+
+static void xbr(Xlat *x, i32 wasmop, Ctl *target)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    xpeak(x, x->top);
+    xtick(x);
+    if (wasmop == WOP_BR) {
+        if (target == x->ctl) {             // the function's label: return
+            xreturnop(x);
+            return;
+        }
+        Xmove mv = xcarry(x, target, 0);
+        if (mv.n && mv.src!=mv.dst) {
+            Cell *c = xemit(x, IR_BRM);
+            c[1].r.d = mv.dst;
+            c[1].r.a = mv.src;
+            c[1].r.b = mv.n;
+            xedge(x, c+2, target);
+        } else {
+            xedge(x, xemit(x, IR_BR)+1, target);
+        }
+        xdiscard(x);
+        xtransfer(x);
+        return;
+    }
+
+    // br_if: the values stay where they are on the fall path
+    Operand *cond = xopd(x, 0);
+    Xmove    mv   = xcarry(x, target, 1);
+    Site    *fall = 0;
+    if (mv.n && mv.src!=mv.dst) {
+        u16   s = xloc(x, cond);
+        Cell *c = xemit(x, IR_BRCM);
+        c[1].r.d = mv.dst;
+        c[1].r.a = mv.src;
+        c[1].r.b = mv.n;
+        c[1].r.c = s;
+        xedge(x, c+3, target);
+        fall = xsite(x, c+2, SITE_FUEL);
+    } else {
+        Cell *c = xcondbr(x, cond, 0);
+        xedge(x, xbrcell(x, c), target);
+        fall = xsite(x, c+1, SITE_FALL);
+    }
+    xrelease(x, cond);
+    xclose(x);
+    xopen(x, fall);
+}
+
+// One BRTABLE: the values move from one span to each entry's dst.
+static void xbrtable(Xlat *x, Ctl **targets, i32 n)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    xpeak(x, x->top);
+    xtick(x);
+    Xmove    mv  = xcarry(x, targets[n-1], 1);
+    Operand *idx = xopd(x, 0);
+    u16      s   = xloc(x, idx);
+    Cell    *c   = xemit(x, IR_BRTABLE);
+    c[1].r.a  = s;
+    c[1].r.b  = mv.src;
+    c[1].r.c  = mv.n;
+    c[2].w.lo = (u32)(n - 1);
+    for (i32 i = 0; i < n; i++) {
+        Cell *b = xcells(x, 1);
+        b->br.x = targets[i]->base;
+        xedge(x, b, targets[i]);
+    }
+    xrelease(x, idx);
+    xdiscard(x);
+    xtransfer(x);
+}
+
+static void xreturn(Xlat *x)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    xpeak(x, x->top);
+    xtick(x);
+    xreturnop(x);
+}
+
+// The callee's frame starts at the first argument, materialized in its
+// home slot with the rest (§6.7).
+static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    xpeak(x, x->top);
+    xtick(x);
+    swashm_Module *m        = x->m;
+    i32            indirect = wasmop == WOP_CALLINDIRECT;
+    u32            typeidx  = indirect ? index : m->functypes[index];
+    DefType       *d        = m->types + typeidx;
+    i32            np       = d->nparams;
+    i32            base     = np       ? xopd(x, indirect+np-1)->slot :
+                              indirect ? xopd(x, 0)->slot : x->top;
+    for (i32 k = 0; k < np; k++) {
+        xmat(x, xopd(x, indirect+k));
+    }
+    if (indirect) {
+        Operand *e = xopd(x, 0);
+        u16      s = xloc(x, e);
+        Cell    *c = xemit(x, IR_CALLI);
+        c[1].r.d  = (u16)base;
+        c[1].r.a  = s;
+        c[2].w.lo = typeidx;
+        c[2].w.hi = table;
+        xrelease(x, e);
+    } else if (index < (u32)m->nfuncimports) {
+        Cell *c = xemit(x, IR_CALLX);
+        c[1].ri.d = (u16)base;
+        c[1].ri.i = (i32)index;
+    } else {
+        Cell *c = xemit(x, IR_CALL);
+        c[1].r.d  = (u16)base;
+        c[2].w.lo = index - (u32)m->nfuncimports;
+    }
+    i32 ps = 0;
+    i32 rs = 0;
+    for (i32 i = 0; i < d->nparams; i++) {
+        ps += vtwidth(d->vals[i]);
+    }
+    for (i32 i = 0; i < d->nresults; i++) {
+        rs += vtwidth(d->vals[d->nparams+i]);
+    }
+    xpeak(x, base + (ps>rs ? ps : rs));
+}
+
+// Fuse the last instruction, the producer of address temp a, into load
+// or store irop of value slot v (the loaded or the stored): i32.add k
+// with offset 0 into the A form, i32.shl k into the X form (§6.10 row 7,
+// irops_fused.inc). Returns whether it did.
+static_assert(IR_I32STORE16-IR_I32LOAD==12, "memory op order");
+static_assert(IR_I32STORE16A-IR_I32LOADA==12, "memory op order");
+static_assert(IR_I32STORE16X-IR_I32LOADX==12, "memory op order");
+static b32 xfusemem(Xlat *x, i32 irop, Operand *a, u16 v, u64 offset)
+{
+    Xstate *t = x->t;
+    if (!xcandlen(x) || irop<IR_I32LOAD || irop>IR_I32STORE16) {
+        return 0;
+    }
+    Cell *c   = t->ir + t->cand;
+    i32   cop = (i32)c[0].op;
+    if (a->kind!=E_TEMP || a->slot!=c[1].ri.d) {
+        return 0;
+    }
+    b32 produces = (irinfo[irop].flags & PRODUCES) != 0;
+    if (cop==IR_I32ADDI && !offset) {
+        c[0].op   = (u64)(IR_I32LOADA + (irop - IR_I32LOAD));
+        c[1].ri.d = v;                      // ri.a and the add's k stay
+    } else if (cop == IR_I32SHLI) {
+        i32 k = c[1].ri.i & 31;
+        if (xcells(x, 1) == x->sink) {
+            return 1;                       // out of memory
+        }
+        c[0].op   = (u64)(IR_I32LOADX + (irop - IR_I32LOAD));
+        c[1].r.d  = v;                      // r.a, the shifted, stays
+        c[1].r.b  = (u16)k;
+        c[1].r.c  = 0;
+        c[2].w.lo = (u32)offset;
+    } else {
+        return 0;
+    }
+    xmapadd(x, t->cand);
+    t->cand = produces ? t->cand : -1;
+    return 1;
+}
+
+// Loads (DAI) and stores (SAI), memory 0 with a u32 offset (§6.8).
+static void xmem(Xlat *x, i32 irop, u32 memidx, u64 offset)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    xpeak(x, x->top);
+    xtick(x);
+    if (memidx || offset>0xffffffffu) {
+        failat(x->err, x->at, SWASHM_LIMIT, "not implemented: memory form");
+        return;
+    }
+    if (irinfo[irop].format == FMT_SAI) {
+        Operand *a  = xopd(x, 1);
+        Operand *v  = xopd(x, 0);
+        u16      as = xloc(x, a);
+        u16      vs = xloc(x, v);
+        if (!xfusemem(x, irop, a, vs, offset)) {
+            Cell *c = xemit(x, irop);
+            c[1].ri.d = vs;
+            c[1].ri.a = as;
+            c[1].ri.i = (i32)(u32)offset;
+        }
+        xrelease(x, a);
+        xrelease(x, v);
+    } else {
+        Operand *a    = xopd(x, 0);
+        i32      home = a->slot;
+        u16      as   = xloc(x, a);
+        if (!xfusemem(x, irop, a, (u16)home, offset)) {
+            Cell *c = xemit(x, irop);
+            c[1].ri.d = (u16)home;
+            c[1].ri.a = as;
+            c[1].ri.i = (i32)(u32)offset;
+        }
+        xrelease(x, a);
+        xpeak(x, home + 1);
+    }
+}
+
+// Memory size and growth, tables, bulk operations, references, and
+// unreachable: DX, BULK and TRAP ops, operands deepest first.
+static void xmisc(Xlat *x, i32 irop, u32 a, u32 b)
+{
+    Xstate *t = x->t;
+    if (t->dead) {
+        return;
+    }
+    xpeak(x, x->top);
+    xtick(x);
+    if (irop == IR_TRAP) {
+        xemit(x, IR_TRAP)[1].w.lo = a;
+        xdiscard(x);
+        xtransfer(x);
+        return;
+    }
+
+    i32 npop = 0;
+    switch (irop) {
+    case IR_MEMSIZE:   case IR_TABLESIZE: case IR_DATADROP:
+    case IR_ELEMDROP:  case IR_REFFUNC:
+        npop = 0;
+        break;
+    case IR_MEMGROW:   case IR_TABLEGET:
+        npop = 1;
+        break;
+    case IR_TABLESET:  case IR_TABLEGROW:
+        npop = 2;
+        break;
+    case IR_TABLEFILL: case IR_MEMINIT:   case IR_MEMCOPY:
+    case IR_MEMFILL:   case IR_TABLEINIT: case IR_TABLECOPY:
+        npop = 3;
+        break;
+    default:
+        affirm(0);
+    }
+    u16 s[3] = {};
+    for (i32 k = 0; k < npop; k++) {
+        s[k] = xloc(x, xopd(x, npop-1-k));
+    }
+    IrInfo info = irinfo[irop];
+    i32    home = npop ? xopd(x, npop-1)->slot : x->top;
+    i32    d    = info.flags&PRODUCES ? home : 0;
+    Cell  *c    = xemit(x, irop);
+    if (info.format == FMT_DX) {
+        c[1].ri.d = (u16)(irop==IR_TABLESET ? s[1] : d);
+        c[1].ri.a = s[0];
+        c[1].ri.i = (i32)a;
+    } else {
+        affirm(info.format == FMT_BULK);
+        c[1].r.d  = (u16)d;
+        c[1].r.a  = s[0];
+        c[1].r.b  = s[1];
+        c[1].r.c  = s[2];
+        c[2].w.lo = a;
+        c[2].w.hi = b;
+    }
+    for (i32 k = 0; k < npop; k++) {
+        xrelease(x, xopd(x, k));
+    }
+    if (info.flags & PRODUCES) {
+        xpeak(x, home + 1);
+    }
+}
+
+// For xlat_simd.cpp: the slot to read operand k from (0 the top), a
+// pending constant materialized first.
+static u16 xread(Xlat *x, i32 k)
+{
+    return xloc(x, xopd(x, k));
+}
+
+// Finish the Code: the frame covers every slot the IR touches, the
+// locals padded to zfrom + 4 (§6.7), and the results; the entry cost
+// adds the zeroing (§6.6); the offset map follows the IR in perm. Then
+// the verifier, which must accept it (§6.13).
+static iz vfneed(i32);                  // verify.cpp
+
+static void xfinish(Xlat *x)
+{
+    Xstate *t = x->t;
+    Code   *c = x->code;
+    affirm(!t->open && !t->naliases);
     i32 frame = c->zfrom + (c->zcount>4 ? c->zcount : 4);
+    frame = frame>t->peak ? frame : t->peak;
     frame = frame>c->rslots ? frame : c->rslots;
-    c->ir         = ir;
-    c->len        = 2;
-    c->cost       = 0;
+    c->ir         = t->ir;
+    c->len        = xhere(x);
+    c->cost       = t->entry + c->zcount/4u;
     c->frameslots = (u16)frame;
+
+    #ifdef SWASHM_TEST
+    // §6.12's bound, measured on the instructions, plus FUEL splits
+    i64 bytes = (i64)x->at + 1 - t->first;
+    affirm((i64)c->len*8 <= 32*bytes + 64 + 16*(i64)t->nfuel);
+    #endif
+
+    if (t->nmap) {
+        u8 *map = (u8 *)makebytes(x->perm, t->nmap, 1);
+        if (!map) {
+            fail(x->err, SWASHM_OOM, "out of memory");
+            return;
+        }
+        xcpy(map, t->map, t->nmap);
+        c->offmap  = map;
+        c->noffmap = t->nmap;
+    }
+    if (vfneed(c->len) > x->scratch->end-x->scratch->beg) {
+        fail(x->err, SWASHM_OOM, "out of memory");  // verify's bitmaps
+        return;
+    }
+    if (!verify(x->m, c, *x->scratch)) {
+        failat(x->err, x->at, SWASHM_LIMIT,
+               "internal error: IR verification failed");
+    }
 }

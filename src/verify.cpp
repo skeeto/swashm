@@ -1,27 +1,883 @@
 // verify.cpp: the IR verifier, the linker, the disassembler (§6.13)
 //
 // The verifier is the trusted half of translation: it reads only the IR,
-// the format table, the Code fields and the module's counts. M0 stubs:
-// verify rejects everything, irlen knows no instruction, and linkcode
-// does nothing, which is safe while nothing runs module code (until
-// M2). Owner: M2 verify.
+// the format table, the Code fields and the module's counts and types,
+// and shares no code with the translator. What it accepts, run() can
+// execute without touching memory outside the frame, the function or the
+// module's objects, and with fuel paid on every cycle (I1-I4, I10).
+//
+// Readings of the contract (defs.cpp) that the format table leaves open:
+// - A field whose role is '.' holds 0, unless the format overlays it:
+//   ri.i over r.b and r.c (DAI, SAI, DI, DX, CALLX), w or a branch cell
+//   over all of cell 1 (FUEL, TRAP, BR). A word of cell 2 that holds no
+//   index, count, cost or offset holds 0 too, as does every branch
+//   cell's x but BRTAB's, and BULK's r.d when the op produces nothing.
+// - u32 costs (FUEL, BRCM's fall, Code.cost) stay below 2^31, so no
+//   handler's arithmetic on them can overflow or turn negative.
+// - Code.offmap is noffmap bytes of pairs, each two unsigned LEB128s of
+//   at most 10 bytes: the cell's delta from the previous pair's (from 0
+//   for the first), then the byte offset's, which verify only skips.
+//   Cells never decrease and stay below len. Every TRAPS, CHARGES and
+//   CALLS instruction has a pair at its first cell; other pairs are
+//   allowed.
+// - The Code's pslots and rslots equal its type's slot counts, its
+//   funcidx is a defined function's whose type is typeidx, and zfrom + 4
+//   <= frameslots, for CALLZ4's four stores. 3.0's tables (catches,
+//   clauses, ref maps) must be empty until M10 checks them.
+//
+// verify's bitmaps of instruction starts and branch targets, one bit
+// per cell each, are on the stack for up to VF_SMALL cells, else at the
+// back of scratch, carved without a failpoint, so an injected OOM never
+// fails verification. vfneed(len) bytes of scratch always hold them. If
+// scratch is shorter verify returns 0: its caller (xfinish) checks the
+// space first and reports SWASHM_OOM instead, so a failure is always a
+// bug. Work is linear in len.
 //
 // This is free and unencumbered software released into the public domain.
 
-// Check the invariants run() relies on, for one function, before linking.
-static b32 verify(swashm_Module *, Code *, Arena)
+
+// The verifier
+
+enum : i32 {
+    VF_MAXCOST = 0x7fffffff,        // u32 costs stay below 2^31
+    VF_SMALL   = 2048,              // cells whose bitmaps fit the stack
+};
+
+struct VfSlots {                    // a function type's slot counts
+    i32 p, r;
+    b32 ok;                         // 0 if not a function type
+};
+
+// The slots taken by type t's parameters and its results.
+static VfSlots vfslots(swashm_Module *m, u64 t)
 {
-    return 0;
+    VfSlots r = {};
+    if (t>=(u64)m->ntypes || m->types[t].kind!=DT_FUNC) {
+        return r;
+    }
+    DefType *d = m->types + t;
+    for (i32 i = 0; i < d->nparams; i++) {
+        r.p += vtwidth(d->vals[i]);
+    }
+    for (i32 i = 0; i < d->nresults; i++) {
+        r.r += vtwidth(d->vals[d->nparams+i]);
+    }
+    r.ok = 1;
+    return r;
 }
 
-// An instruction's length in cells, 0 if malformed or past avail.
-static i32 irlen(Cell *, i32)
+struct Vf {                         // one function's pass 1
+    swashm_Module *m;
+    Code          *c;
+    u64           *tgt;             // branch targets in [0, hi)
+    i32            hi;
+    u64            type;            // vfcallspan's memo: the last type
+    i32            span;            //   asked for and its answer
+};
+
+// What a call base needs above it: max(P, R) of type t, or -1.
+static i32 vfcallspan(Vf *v, u64 t)
 {
-    return 0;
+    if (t != v->type) {
+        VfSlots s = vfslots(v->m, t);
+        v->type = t;
+        v->span = !s.ok ? -1 : s.p>s.r ? s.p : s.r;
+    }
+    return v->span;
 }
+
+// Whether i is a valid index of kind k. A table for CALLI (XK_FTABLE)
+// must also hold function references, whose words CALLI follows.
+static b32 vfindex(swashm_Module *m, i32 k, u32 i)
+{
+    i64 count = -1;
+    switch (k) {
+    case XK_FUNC:   count = m->nfuncs;                      break;
+    case XK_CODE:   count = m->nfuncs - m->nfuncimports;    break;
+    case XK_TYPE:   count = m->ntypes;                      break;
+    case XK_TABLE:
+    case XK_FTABLE: count = m->ntables;                     break;
+    case XK_MEM:    count = m->nmems;                       break;
+    case XK_GLOBAL: count = m->nglobals;                    break;
+    case XK_ELEM:   count = m->nelems;                      break;
+    case XK_DATA:   count = m->ndatas;                      break;
+    case XK_TAG:    count = m->ntags;                       break;
+    }
+    if ((i64)i >= count) {
+        return 0;
+    }
+    if (k == XK_FTABLE) {
+        ValType t    = m->tables[i].type;
+        u32     code = t & 0xff;
+        if (code == VT_CONCRETE) {
+            u32 ti = (u32)vtindex(t);
+            return ti<(u32)m->ntypes && m->types[ti].kind==DT_FUNC;
+        }
+        return code==HT_FUNC || code==HT_NOFUNC;
+    }
+    return 1;
+}
+
+// An index word of kind k: valid, or 0 when the op has none.
+static b32 vfword(swashm_Module *m, i32 k, u32 i)
+{
+    return k ? vfindex(m, k, i) : i==0;
+}
+
+enum : i32 {                        // classes of the roles letters
+    VR_ZERO, VR_V, VR_S, VR_D, VR_N, VR_B, VR_ANY, VR_BAD,
+};
+
+// The class of a roles letter, branch-free: (r*9>>3) & 15 is a perfect
+// hash of the nine letters, and the letter in its slot confirms a match.
+static i32 vfrole(char r)
+{
+    i32 h = (u8)r*9>>3 & 15;
+    return "ds?.v?i??l?n??bc"[h]==r ? (i32)(0x6577476776710723u>>4*h & 15)
+                                    : VR_BAD;
+}
+
+enum : u32 {
+    VP_N       = 4*4,               // bits 16-18: the 'n' field, 4 if none
+    VP_SPECIAL = 1u<<19,            // more to check than cell 1 and x == 0
+    VP_READY   = 1u<<20,            // never 0 once computed
+};
+
+#define VF_BIT(f)   ((u64)1 << FMT_##f)
+static_assert(FMT_COUNT <= 64);
+
+// A format's checks, packed: cell 1's four field classes, 4 bits each,
+// fields the format overlays counted VR_ANY; where its span length is;
+// whether it needs vfinsn's per-format cases. verify calls it the first
+// time each function uses the format.
+static u32 vfpack(i32 f)
+{
+    u64 bit  = (u64)1 << f;
+    u64 none = VF_BIT(N) | VF_BIT(BR) | VF_BIT(FUEL) | VF_BIT(TRAP);
+    u64 two  = VF_BIT(DAI) | VF_BIT(SAI) | VF_BIT(DI) | VF_BIT(DX) |
+               VF_BIT(CALLX);
+    u64 more = VF_BIT(N) | VF_BIT(FUEL) | VF_BIT(TRAP) | VF_BIT(DX) |
+               VF_BIT(CALLX) | VF_BIT(CALL) | VF_BIT(CALLI) |
+               VF_BIT(BULK) | VF_BIT(BRCM) | VF_BIT(BRTAB) |
+               VF_BIT(LANEMEM) | VF_BIT(DASI) | VF_BIT(BRAI) |
+               VF_BIT(BRAS);
+    i32 nf = bit&none ? 0 : bit&two ? 2 : 4;    // fields roles describe
+    u32 r  = VP_READY | (bit&more ? (u32)VP_SPECIAL : 0u);
+    i32 n  = 4;
+    for (i32 k = 0; k < 4; k++) {
+        i32 cls = k<nf ? vfrole(irformats[f].roles[k]) : VR_ANY;
+        r |= (u32)cls << 4*k;
+        n  = cls==VR_N ? k : n;
+    }
+    return r | (u32)n<<VP_N;
+}
+#undef VF_BIT
+
+// Check the instruction at cell i, len cells, against its format: slots
+// and spans in the frame, indexes, costs, zeros in unused fields, and
+// branch cells landing in the function, backward ones costing at least
+// 1. Each target below v->hi is marked in v->tgt, for the caller to
+// check against the instruction starts. pk is the format's vfpack.
+static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
+{
+    swashm_Module *m     = v->m;
+    Code          *c     = v->c;
+    Cell          *ip    = c->ir + i;
+    IrInfo         info  = irinfo[ip->op];
+    i32            f     = info.format;
+    i32            frame = c->frameslots;
+    i32            x     = info.flags>>16 & 0xff;   // X1 | X2<<4
+    i32            base  = -1;      // what a 'b' field needs above it
+    b32            ok    = !x;
+
+    // Indexes (X1 in ri.i or cell 2's w.lo, X2 in cell 2's w.hi) and the
+    // layouts beyond cell 1's four u16 fields
+    if (pk & VP_SPECIAL) {
+        switch (f) {
+        case FMT_N:
+            return ok;
+        case FMT_FUEL:
+            ok &= ip[1].w.lo-1u<(u32)VF_MAXCOST && !ip[1].w.hi;
+            break;
+        case FMT_TRAP:
+            ok &= ip[1].w.lo>=SWASHM_TRAP_UNREACHABLE &&
+                  ip[1].w.lo<=SWASHM_TRAP_INTERNAL && !ip[1].w.hi;
+            break;
+        case FMT_DX:
+            ok = x && x<16 && vfindex(m, x, (u32)ip[1].ri.i);
+            break;
+        case FMT_CALLX:
+            ok   = x==XK_FUNC && vfindex(m, x, (u32)ip[1].ri.i);
+            base = ok ? vfcallspan(v, m->functypes[ip[1].ri.i]) : -1;
+            break;
+        case FMT_CALL:
+            ok   = x==XK_CODE && vfindex(m, x, ip[2].w.lo) && !ip[2].w.hi;
+            base = ok ? vfcallspan(v, m->functypes[m->nfuncimports +
+                                                   ip[2].w.lo]) : -1;
+            break;
+        case FMT_CALLI:
+            ok   = (x&15)==XK_TYPE && vfindex(m, XK_TYPE, ip[2].w.lo) &&
+                   vfword(m, x>>4, ip[2].w.hi);
+            base = ok ? vfcallspan(v, ip[2].w.lo) : -1;
+            break;
+        case FMT_BULK:
+            ok = vfword(m, x&15, ip[2].w.lo) &&
+                 vfword(m, x>>4, ip[2].w.hi) &&
+                 ((info.flags & PRODUCES) || !ip[1].r.d);
+            break;
+        case FMT_BRCM:
+            ok &= ip[2].w.lo<=(u32)VF_MAXCOST && !ip[2].w.hi;
+            break;
+        case FMT_BRTAB:
+        case FMT_LANEMEM:
+        case FMT_DASI:
+        case FMT_BRAI:
+        case FMT_BRAS:
+            ok &= !ip[2].w.hi;
+            break;
+        }
+    }
+
+    // Cell 1 by roles, branch-free: each field against its class's
+    // limit; n is the span length of the 'd' fields
+    i32 r[8] = {ip[1].r.d, ip[1].r.a, ip[1].r.b, ip[1].r.c};
+    i32 n    = r[pk>>VP_N & 7];
+    i32 lim[8] = {
+        0, frame-info.width, frame-1, frame-n, frame,
+        base<0 ? -1 : frame-base, 0xffff, -1,
+    };
+    for (i32 k = 0; k < 4; k++) {
+        ok &= r[k] <= lim[pk>>4*k & 7];
+    }
+
+    // Branch cells: BRTAB's x is a span of n slots, every other x is 0
+    for (i32 j = irformats[f].branch; j && j<len; j++) {
+        Cell b = ip[j];
+        i64  t = (i64)i + j + b.br.disp;
+        ok &= t>=0 && t<c->len && (t>i+j || b.br.cost>=1);
+        ok &= f==FMT_BRTAB ? b.br.x<=frame-n : b.br.x==0;
+        if (ok && t<v->hi) {
+            v->tgt[t>>6] |= (u64)1 << (t&63);
+        }
+    }
+    return ok;
+}
+
+struct VfMap {                      // a cursor over Code.offmap
+    u8 *beg, *end;
+    i64 cell;                       // the current pair's, -1 before any
+    b32 bad;                        // malformed: no more pairs
+};
+
+// One unsigned LEB128 of at most 10 bytes, -1 if malformed or truncated.
+// Values past 2^62 saturate, which no valid cell reaches.
+static i64 vfleb(VfMap *p)
+{
+    u64 r = 0;
+    for (i32 shift = 0; shift < 70; shift += 7) {
+        if (p->beg == p->end) {
+            return -1;
+        }
+        u8 b = *p->beg++;
+        if (shift < 62) {
+            r |= (u64)(b & 0x7f) << shift;
+        } else if (b & 0x7f) {
+            r = (u64)1 << 62;
+        }
+        if (!(b & 0x80)) {
+            return r<((u64)1<<62) ? (i64)r : (i64)1<<62;
+        }
+    }
+    return -1;
+}
+
+// Advance to the next pair, below n. Returns 0 at the end or on a
+// malformed pair, which also marks the map bad.
+static b32 vfnext(VfMap *p, i32 n)
+{
+    if (p->bad || p->beg==p->end) {
+        return 0;
+    }
+    i64 delta = -1;
+    if (p->end-p->beg>=2 && !((p->beg[0]|p->beg[1]) & 0x80)) {
+        delta   = p->beg[0];            // the usual one-byte pair
+        p->beg += 2;
+    } else if ((delta = vfleb(p))>=0 && vfleb(p)<0) {
+        delta = -1;
+    }
+    if (delta<0 || delta>=(i64)n - (p->cell<0 ? 0 : p->cell)) {
+        p->bad = 1;
+        return 0;
+    }
+    p->cell = (p->cell<0 ? 0 : p->cell) + delta;
+    return 1;
+}
+
+// Whether the map has a pair at cell i, the cells asked for increasing.
+static b32 vfmapped(VfMap *p, i32 i, i32 n)
+{
+    while (p->cell < i) {
+        if (!vfnext(p, n)) {
+            return 0;
+        }
+    }
+    return p->cell == i;
+}
+
+// Whether every marked target in w cells is a marked start.
+static b32 vfcover(u64 *starts, u64 *tgt, i32 w)
+{
+    u64 stray = 0;
+    for (i32 k = 0; k < (w+63)/64; k++) {
+        stray |= tgt[k] & ~starts[k];
+    }
+    return !stray;
+}
+
+// The bytes of scratch that always hold verify's two bitmaps for n
+// cells, at any alignment of scratch.end.
+static iz vfneed(i32 n)
+{
+    return 16*(((iz)n + 63)/64) + 7;
+}
+
+// Check the invariants run() relies on, for one function, before linking.
+static b32 verify(swashm_Module *m, Code *c, Arena scratch)
+{
+    i32 n     = c->len;
+    i32 frame = c->frameslots;
+    if (!m || n<1 || !c->ir) {
+        return 0;
+    }
+    if (c->ncatches || c->nclauses || c->nrefmaps || c->nrefnodes ||
+        c->nreflocals) {
+        return 0;                           // 3.0: checked from M10
+    }
+    if (c->zfrom>frame-4 || c->zcount>frame-c->zfrom ||
+        c->cost>VF_MAXCOST) {
+        return 0;
+    }
+    if (c->funcidx<(u32)m->nfuncimports || c->funcidx>=(u32)m->nfuncs ||
+        m->functypes[c->funcidx]!=c->typeidx) {
+        return 0;
+    }
+    VfSlots s = vfslots(m, c->typeidx);
+    if (!s.ok || s.p!=c->pslots || s.r!=c->rslots || s.p>frame ||
+        s.r>frame) {
+        return 0;
+    }
+    if (c->noffmap<0 || (c->noffmap && !c->offmap)) {
+        return 0;
+    }
+
+    // Bitmaps of instruction starts and of branch targets. Not makeback,
+    // whose failpoint an OOM test may trip: xfinish has checked that
+    // scratch holds them.
+    u64  small[2*VF_SMALL/64];
+    u64 *starts = small;
+    iz   words  = ((iz)n + 63)/64;
+    if (n > VF_SMALL) {
+        uptr end = (uptr)scratch.end & ~(uptr)7;
+        if (end<(uptr)scratch.beg || (iz)(end-(uptr)scratch.beg)<16*words) {
+            return 0;                           // xfinish reports OOM
+        }
+        starts = (u64 *)(end - (uptr)(16*words));   // at the back, as
+    }                                               //   makeback would
+    u64 *tgt = starts + words;
+    if (words == 1) {
+        starts[0] = tgt[0] = 0;
+    } else {
+        xset(starts, 0, 16*words);
+    }
+
+    // Pass 1: decode, check fields and the offset map, mark starts
+    VfMap map   = {c->offmap, c->offmap+c->noffmap, -1, 0};
+    b32   calls = 0;
+    i32   last  = 0;
+    u32   pks[FMT_COUNT] = {};          // vfpack's, computed as needed
+    Vf    v     = {m, c, tgt, n, ~(u64)0, -1};
+    for (i32 i = 0, len; i < n; i += len) {
+        Cell *ip = c->ir + i;
+        if (ip->op >= (u64)IR_COUNT) {
+            return 0;
+        }
+        u32 flags = irinfo[ip->op].flags;
+        i32 f     = irinfo[ip->op].format;
+        len = irformats[f].cells;
+        if (len > n-i) {
+            return 0;
+        }
+        if (f == FMT_BRTAB) {
+            i64 full = len + (i64)ip[2].w.lo + 1;
+            if (full > n-i) {
+                return 0;
+            }
+            len = (i32)full;
+        }
+        u32 pk = pks[f] ? pks[f] : (pks[f] = vfpack(f));
+        if ((flags & STUB) || !vfinsn(&v, i, len, pk)) {
+            return 0;
+        }
+        if ((flags & (TRAPS|CHARGES|CALLS)) && !vfmapped(&map, i, n)) {
+            return 0;
+        }
+        calls |= (flags & CALLS) != 0;
+        last   = i;
+        starts[i>>6] |= (u64)1 << (i&63);
+    }
+    while (vfnext(&map, n)) {}              // the rest must be well formed
+    if (map.bad || !(irinfo[c->ir[last].op].flags & TERMINATOR)) {
+        return 0;
+    }
+    if (calls && c->cost<1) {
+        return 0;                           // every recursion pays
+    }
+
+    // Every target is an instruction start
+    return vfcover(starts, tgt, n);
+}
+
+// An instruction's length in cells, 0 if malformed or past avail. Reads
+// unlinked IR: cell 0's op number, and BRTAB's count in cell 2.
+static i32 irlen(Cell *ir, i32 avail)
+{
+    if (avail<1 || ir->op>=(u64)IR_COUNT) {
+        return 0;
+    }
+    i32 f   = irinfo[ir->op].format;
+    i64 len = irformats[f].cells;
+    if (len > avail) {
+        return 0;
+    }
+    if (f == FMT_BRTAB) {
+        len += (i64)ir[2].w.lo + 1;
+    }
+    return len>avail ? 0 : (i32)len;
+}
+
+
+// The linker
 
 // Rewrite op numbers to handler labels and CALL code indexes to Code *,
-// and pick call variants by the callee. Cannot fail.
-static void linkcode(swashm_Module *, Code *, void *const *)
+// and pick call variants by the callee's locals (§6.7). Runs on verified
+// IR once every body is translated, so it cannot fail.
+static void linkcode(swashm_Module *m, Code *c, void *const *labels)
 {
+    i32  ncodes = m->nfuncs - m->nfuncimports;
+    uptr at     = (uptr)c;
+    uptr first  = (uptr)m->codes;
+    if (c->ir && at>first && at<first+(uptr)ncodes*sizeof(Code) &&
+        c[-1].ir) {
+        affirm((uptr)c[-1].ir < (uptr)c->ir);  // codeat's binary search
+    }
+    for (i32 i = 0, len; i < c->len; i += len) {
+        Cell *ip = c->ir + i;
+        i32   op = (i32)ip->op;
+        len = irlen(ip, c->len-i);
+        affirm(len);
+        if (op==IR_CALL || op==IR_CALLZ0 || op==IR_CALLZ4) {
+            Code *callee = m->codes + ip[2].w.lo;
+            op = callee->zcount==0 ? IR_CALLZ0 :
+                 callee->zcount<=4 ? IR_CALLZ4 : IR_CALL;
+            ip[2]   = Cell{};
+            ip[2].p = callee;
+        }
+        ip[0]   = Cell{};
+        ip[0].h = labels[op];
+    }
 }
+
+
+// The disassembler (§6.13), for tests and fuzzers
+
+#ifdef SWASHM_TEST
+struct DisBuf {
+    u8 *buf;
+    iz  len, cap;
+    iz  line;                       // where the current line starts
+    b32 err;                        // sticky: out of room
+};
+
+static void disbyte(DisBuf *b, u8 c)
+{
+    if (b->len == b->cap) {
+        b->err = 1;
+        return;
+    }
+    b->buf[b->len++] = c;
+}
+
+static void disstr(DisBuf *b, char const *s)
+{
+    for (; *s; s++) {
+        disbyte(b, (u8)*s);
+    }
+}
+
+static void disnum(DisBuf *b, i64 v)
+{
+    u8  tmp[24];
+    i32 n = 0;
+    u64 u = v<0 ? -(u64)v : (u64)v;
+    do {
+        tmp[n++] = (u8)('0' + u%10);
+    } while (u /= 10);
+    if (v < 0) {
+        disbyte(b, '-');
+    }
+    while (n) {
+        disbyte(b, tmp[--n]);
+    }
+}
+
+static void dishex(DisBuf *b, u64 v, i32 digits)
+{
+    for (i32 i = digits-1; i >= 0; i--) {
+        disbyte(b, (u8)"0123456789abcdef"[v>>(4*i) & 15]);
+    }
+}
+
+// Pad the current line with spaces to column col.
+static void discol(DisBuf *b, iz col)
+{
+    while (b->len-b->line < col && !b->err) {
+        disbyte(b, ' ');
+    }
+}
+
+// End the line, without the padding of an operand list left empty.
+static void disnewline(DisBuf *b)
+{
+    while (b->len>b->line && b->buf[b->len-1]==' ') {
+        b->len--;
+    }
+    disbyte(b, '\n');
+    b->line = b->len;
+}
+
+// A cell index, right-aligned in two columns as in §6.11.
+static void discell(DisBuf *b, i64 i)
+{
+    if (i < 10) {
+        disbyte(b, ' ');
+    }
+    disnum(b, i);
+}
+
+// The op in cell 0, linked or not: the label it holds, else its op
+// number. -1 if neither. Ops sharing a handler resolve to the first.
+static i32 disop(Cell *ip, void *const *labels)
+{
+    for (i32 op = 0; labels && op < IR_COUNT; op++) {
+        if (ip->h == labels[op]) {
+            return op;
+        }
+    }
+    return ip->op<(u64)IR_COUNT ? (i32)ip->op : -1;
+}
+
+static char const *disxname(i32 kind)
+{
+    switch (kind) {
+    case XK_FUNC:   return "func ";
+    case XK_CODE:   return "code ";
+    case XK_TYPE:   return "type ";
+    case XK_TABLE:
+    case XK_FTABLE: return "table ";
+    case XK_MEM:    return "mem ";
+    case XK_GLOBAL: return "global ";
+    case XK_ELEM:   return "elem ";
+    case XK_DATA:   return "data ";
+    case XK_TAG:    return "tag ";
+    }
+    return "? ";
+}
+
+// A function as $name from the name section, else $index.
+static void disfunc(DisBuf *b, swashm_Module *m, i64 func)
+{
+    disbyte(b, '$');
+    if (m && m->funcnames && func>=0 && func<m->nfuncs &&
+        m->funcnames[func].len) {
+        swashm_Str s = m->funcnames[func];
+        for (iz i = 0; i < s.len; i++) {
+            disbyte(b, s.data[i]);
+        }
+    } else {
+        disnum(b, func);
+    }
+}
+
+// Whether op is a memory access, whose DAI/SAI immediate is an offset.
+static b32 dismemop(i32 op)
+{
+    for (i32 w = 0; w < WOP_COUNT; w++) {
+        if (wasmops[w].irop==op && wasmops[w].cls==WC_MEMORY) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void dissep(DisBuf *b, b32 *first)
+{
+    if (!*first) {
+        disstr(b, ", ");
+    }
+    *first = 0;
+}
+
+// The fuel and target of a single branch cell, after padding.
+static void disbranch(DisBuf *b, Cell *ip, i32 j, b32 hasfall, u32 fall,
+                      i64 at)
+{
+    discol(b, 34);
+    iz start = b->len;
+    disstr(b, "fuel ");
+    disnum(b, ip[j].br.cost);
+    if (hasfall) {
+        disbyte(b, '/');
+        disnum(b, fall);
+    }
+    discol(b, 34 + (b->len - start > 10 ? b->len - start + 1 : 11));
+    disstr(b, "→ ");
+    disnum(b, at + j + ip[j].br.disp);
+}
+
+// One instruction at cell i of len cells, on one line or more (BRTAB).
+static void disinsn(DisBuf *b, swashm_Module *m, Code *c, i32 i, i32 op,
+                    b32 linked)
+{
+    Cell        *ip    = c->ir + i;
+    IrInfo       info  = irinfo[op];
+    i32          f     = info.format;
+    IrFormatInfo fmt   = irformats[f];
+    b32          first = 1;
+    b32          mem   = f==FMT_LANEMEM || dismemop(op);
+    i32          v[4]  = {ip[1].r.d, ip[1].r.a, ip[1].r.b, ip[1].r.c};
+
+    discell(b, i);
+    disstr(b, "  ");
+    disstr(b, irnames[op]);
+    disbyte(b, ' ');
+    discol(b, 12);
+
+    i32 nf = 4;
+    switch (f) {
+    case FMT_N: case FMT_BR: case FMT_FUEL: case FMT_TRAP:
+        nf = 0;
+        break;
+    case FMT_DAI: case FMT_SAI: case FMT_DI: case FMT_DX: case FMT_CALLX:
+        nf = 2;
+        break;
+    case FMT_BRC:
+        if (op==IR_BRZ || op==IR_BRNZ || op==IR_BRZ64 || op==IR_BRNZ64) {
+            nf = v[2] ? 3 : 2;          // r.b unused, shown if not 0
+        }
+        break;
+    case FMT_BRTAB:
+        disstr(b, "idx s");
+        disnum(b, v[1]);
+        disstr(b, ", src s");
+        disnum(b, v[2]);
+        disstr(b, ", n ");
+        disnum(b, v[3]);
+        nf    = 1;                      // r.d, unused, shown if not 0
+        first = 0;
+        break;
+    }
+    if (mem && f==FMT_SAI) {
+        disstr(b, "[s");
+        disnum(b, v[1]);
+        disstr(b, " + ");
+        disnum(b, (u32)ip[1].ri.i);
+        disstr(b, "], s");
+        disnum(b, v[0]);
+        nf    = 0;
+        first = 0;
+    }
+    for (i32 k = 0; k < nf; k++) {
+        char role = fmt.roles[k];
+        if (role=='c' || (role=='.' && !v[k])) {
+            continue;                   // an unused field shows if not 0
+        }
+        dissep(b, &first);
+        if (mem && k==1) {
+            disstr(b, "[s");
+            disnum(b, v[k]);
+            disstr(b, " + ");
+            disnum(b, f==FMT_LANEMEM ? ip[2].w.lo : (u32)ip[1].ri.i);
+            disbyte(b, ']');
+            continue;
+        }
+        switch (role) {
+        case 'b': disstr(b, "base s"); disnum(b, v[k]); break;
+        case 'n': disstr(b, "n ");     disnum(b, v[k]); break;
+        case 'i': disnum(b, (i16)v[k]);                 break;
+        case 'l': disnum(b, v[k]);                      break;
+        case '.': disbyte(b, '!');     disnum(b, v[k]); break;
+        default:  disbyte(b, 's');     disnum(b, v[k]); break;
+        }
+    }
+
+    switch (f) {
+    case FMT_DAI:
+    case FMT_SAI:
+        if (!mem) {
+            dissep(b, &first);
+            disnum(b, ip[1].ri.i);
+        }
+        break;
+    case FMT_DASI:
+        dissep(b, &first);
+        disstr(b, "+ ");
+        disnum(b, ip[2].w.lo);
+        break;
+    case FMT_DI:
+        dissep(b, &first);
+        disnum(b, ip[1].ri.i);
+        break;
+    case FMT_DK:
+    case FMT_DAK:
+        dissep(b, &first);
+        disstr(b, "0x");
+        dishex(b, ip[2].k, 16);
+        break;
+    case FMT_DV:
+    case FMT_SHUF:
+        dissep(b, &first);
+        disstr(b, "0x");
+        dishex(b, ip[3].k, 16);
+        dishex(b, ip[2].k, 16);
+        break;
+    case FMT_DX:
+        dissep(b, &first);
+        disstr(b, disxname(irx1(info.flags)));
+        disnum(b, ip[1].ri.i);
+        break;
+    case FMT_CALLX:
+        dissep(b, &first);
+        disfunc(b, m, ip[1].ri.i);
+        break;
+    case FMT_CALL:
+        dissep(b, &first);
+        if (linked) {
+            disfunc(b, m, m->nfuncimports + ((Code *)ip[2].p - m->codes));
+        } else {
+            disfunc(b, m, (i64)m->nfuncimports + ip[2].w.lo);
+        }
+        break;
+    case FMT_CALLI:
+    case FMT_BULK:
+        if (irx1(info.flags)) {
+            dissep(b, &first);
+            disstr(b, disxname(irx1(info.flags)));
+            disnum(b, ip[2].w.lo);
+        }
+        if (irx2(info.flags)) {
+            dissep(b, &first);
+            disstr(b, disxname(irx2(info.flags)));
+            disnum(b, ip[2].w.hi);
+        }
+        break;
+    case FMT_LANEMEM:
+        break;
+    case FMT_FUEL:
+    case FMT_TRAP:
+        disnum(b, ip[1].w.lo);
+        break;
+    case FMT_BR:
+        disbranch(b, ip, 1, 0, 0, i);
+        break;
+    case FMT_BRC:
+    case FMT_BRCI:
+        disbranch(b, ip, 2, 1, ip[1].r.c, i);
+        break;
+    case FMT_BRAI:
+    case FMT_BRAS:
+        dissep(b, &first);
+        disnum(b, (i32)ip[2].w.lo);
+        disbranch(b, ip, 3, 1, ip[1].r.c, i);
+        break;
+    case FMT_BRCK:
+        dissep(b, &first);
+        disstr(b, "0x");
+        dishex(b, ip[2].k, 16);
+        disbranch(b, ip, 3, 1, ip[1].r.c, i);
+        break;
+    case FMT_BRM:
+        disbranch(b, ip, 2, 0, 0, i);
+        break;
+    case FMT_BRCM:
+        disbranch(b, ip, 3, 1, ip[2].w.lo, i);
+        break;
+    case FMT_BRTAB:
+        disnewline(b);
+        discell(b, i+2);
+        disstr(b, "    count ");
+        disnum(b, ip[2].w.lo);
+        for (i64 j = 3; j < 4 + (i64)ip[2].w.lo; j++) {
+            disnewline(b);
+            discell(b, i+j);
+            disstr(b, "    → ");
+            iz col = b->len - b->line;
+            disnum(b, i + j + ip[j].br.disp);
+            iz w = b->len - b->line - col;
+            discol(b, col + (w<4 ? 4 : w+1));
+            disstr(b, "dst s");
+            disnum(b, ip[j].br.x);
+            disstr(b, "  fuel ");
+            disnum(b, ip[j].br.cost);
+        }
+        break;
+    }
+    disnewline(b);
+}
+
+// Disassemble c's IR, linked or not, one instruction per line in §6.11's
+// notation, into a string allocated in perm: the cell, the op, its
+// operands, and for branches "fuel taken/fall" and the target cell.
+// Linked IR is read through labels, from run(0, &labels); 0 reads op
+// numbers only. A cell that is not an op ends the listing with "?".
+// Returns an empty string if perm can't hold the text.
+[[maybe_unused]]
+static swashm_Str disasm(Arena *perm, swashm_Module *m, Code *c,
+                         void *const *labels)
+{
+    swashm_Str r = {};
+    DisBuf     b = {};
+    b.cap = 96*((iz)c->len + 1);
+    b.buf = (u8 *)makebytes(perm, b.cap, 1);
+    if (!b.buf) {
+        return r;
+    }
+    for (i32 i = 0, len; i < c->len && !b.err; i += len) {
+        Cell *ip     = c->ir + i;
+        i32   op     = disop(ip, labels);
+        b32   linked = op>=0 && labels && ip->h==labels[op];
+        len = 0;
+        if (op >= 0) {
+            i64 cells = irformats[irinfo[op].format].cells;
+            if (irinfo[op].format==FMT_BRTAB && cells<=c->len-i) {
+                cells += (i64)ip[2].w.lo + 1;
+            }
+            len = cells<=c->len-i ? (i32)cells : 0;
+        }
+        if (!len) {
+            discell(&b, i);
+            disstr(&b, "  ?");
+            disnewline(&b);
+            break;
+        }
+        disinsn(&b, m, c, i, op, linked);
+    }
+    if (b.err) {
+        perm->beg = (byte *)b.buf;
+        return r;
+    }
+    perm->beg = (byte *)b.buf + b.len;      // give back the unused room
+    r.data = b.buf;
+    r.len  = b.len;
+    return r;
+}
+#endif

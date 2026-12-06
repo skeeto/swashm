@@ -7,9 +7,9 @@
 // its line to stderr, unbuffered, so a later trap can't lose it. main()
 // prints the totals and fails if any check failed.
 //
-// This file's own tests cover the M0 skeleton: the generated tables,
-// run()'s exits and stops on hand-linked IR, the null translator, the
-// error helpers and the API stubs.
+// This file's own tests cover what M0 laid down: the generated tables,
+// run()'s exits and stops on hand-linked IR, the error and value-type
+// helpers, and the API's status names and failure paths.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -41,7 +41,9 @@ static i32 unit_failures;
 #include "unit_verify.inc"
 #include "unit_fuel.inc"
 #include "unit_store.inc"
+#include "unit_memref.inc"
 #include "unit_exn.inc"
+#include "unit_core.inc"
 
 
 // The X-list tables and the format table agree with each other.
@@ -255,7 +257,7 @@ static void unit_run()
 
     // A handler not written yet traps with TRAP_INTERNAL
     Cell add[2] = {};
-    add[0].h = labels[IR_I32ADD];
+    add[0].h = labels[IR_I32X4ADD];     // SIMD execution is M3
     runenv(&env, labels, add, 2);
     expect(run(&env.x, 0) == SWASHM_TRAP);
     expect(env.x.trap == SWASHM_TRAP_INTERNAL);
@@ -276,7 +278,8 @@ static void unit_run()
     env.code.frameslots = (u16)countof(env.stack);
     expect(run(&env.x, 0) == SWASHM_TRAP);
 
-    // A host target goes through callhost, an M0 stub that traps
+    // A host target goes through callhost: this one has no fn and no
+    // type, so it traps INTERNAL
     runenv(&env, labels, trap, 2);
     env.func.host = 1;
     expect(run(&env.x, 0) == SWASHM_TRAP);
@@ -285,8 +288,8 @@ static void unit_run()
     expect(env.x.fuel == 100);
 }
 
-// The pieces of M0 that later milestones build on: the error helpers,
-// the null translator and the API stubs.
+// The pieces of M0 that later milestones build on: the error and
+// value-type helpers, xbegin's frame limit, and the API's failure paths.
 static void unit_skeleton()
 {
     // fail and failat keep the first error and end the reader
@@ -321,47 +324,17 @@ static void unit_skeleton()
     expect(vtsub(0, VT_BOT, VT_I32) && vtsub(0, VT_I32, VT_I32));
     expect(!vtsub(0, VT_I32, VT_I64));
 
-    // The null translator: (i32 v128) -> (i64) with locals f32 v128 i32
-    ValType vals[3]   = {VT_I32, VT_V128, VT_I64};
-    ValType locals[5] = {VT_I32, VT_V128, VT_F32, VT_V128, VT_I32};
+    // A frame beyond u16 slots: LIMIT, at the offset the validator set,
+    // before xbegin touches anything else (M2: unit_xlat tests the rest)
+    ValType vals[3] = {VT_I32, VT_V128, VT_I64};
     DefType type = {};
     type.nparams  = 2;
     type.nresults = 1;
     type.vals     = vals;
-    alignas(8) byte mem[64];
-    Arena perm = {mem, mem + countof(mem)};
     Err   xerr = {};
     Code  code = {};
     Xlat  x    = {};
-    x.err  = &xerr;
-    x.perm = &perm;
-    x.code = &code;
-    xbegin(&x, &code, &type, locals, 5);
-    expect(!xerr.status);
-    expect(code.pslots==3 && code.rslots==1);
-    expect(code.zfrom==3 && code.zcount==4);
-    xfinish(&x);
-    expect(!xerr.status);
-    expect(code.ir == (Cell *)mem);
-    expect(code.len==2 && code.cost==0);
-    expect(code.ir[0].op==IR_TRAP && code.ir[1].w.lo==SWASHM_TRAP_INTERNAL);
-    expect(code.frameslots == 7);
-    expect(perm.beg == mem+16);
-
-    // No declared locals: the frame is padded to zfrom + 4
-    code = {};
-    xbegin(&x, &code, &type, locals, 2);
-    xfinish(&x);
-    expect(!xerr.status && code.zcount==0 && code.frameslots==7);
-
-    // Out of perm: OOM, and nothing emitted
-    perm = {mem, mem + 15};
-    code = {};
-    xbegin(&x, &code, &type, locals, 2);
-    xfinish(&x);
-    expect(xerr.status==SWASHM_OOM && !code.ir && perm.beg==mem);
-
-    // A frame beyond u16 slots: LIMIT, at the offset the validator set
+    x.err = &xerr;
     static ValType big[33000];
     for (i32 i = 0; i < countof(big); i++) {
         big[i] = VT_V128;
@@ -371,18 +344,6 @@ static void unit_skeleton()
     x.at = 42;
     xbegin(&x, &code, &type, big, countof(big));
     expect(xerr.status==SWASHM_LIMIT && xerr.offset==42);
-
-    // The stubs of xlat.cpp's internals for xlat_simd.cpp
-    Operand opd[2] = {};
-    opd[0].slot = 5;
-    opd[1].slot = 7;
-    x.opd  = opd;
-    x.nopd = 2;
-    expect(xread(&x, 0)==7 && xread(&x, 1)==5);
-    x.sink[1].k = ~0ull;
-    Cell *cell = xemit(&x, IR_I32X4SPLAT);
-    expect(cell==x.sink && cell[0].op==IR_I32X4SPLAT && cell[1].k==0);
-    xtick(&x);
 
     // vmemarg decodes its memarg, then, with no memory, returns zeros
     // and INVALID at the instruction
@@ -403,7 +364,7 @@ static void unit_skeleton()
     expect(cvpublic(VT_I32)==SWASHM_I32 && cvcheck(0, SWASHM_I32)==VT_I32);
     expect(cvfromvt(VT_I32, 0) == VT_I32);
 
-    // The API's stubs fail safely
+    // Status names, and a failed load leaves the arenas as they were
     expect(streq(swashm_statusname(SWASHM_OUTOFFUEL), cstr("out of fuel")));
     swashm_Str exhausted = cstr("call stack exhausted");
     expect(streq(swashm_statusname(SWASHM_EXHAUSTED), exhausted));
@@ -421,7 +382,7 @@ static void unit_skeleton()
     ld = swashm_load(0, swashm_Arena{}, swashm_Str{}, 0);
     expect(ld.status == SWASHM_MALFORMED);
     swashm_Result res = swashm_instantiate(0, 0, 0, 0);
-    expect(res.status==SWASHM_LIMIT && res.import==-1 && !res.instance);
+    expect(res.status==SWASHM_BADCALL && res.import==-1 && !res.instance);
     expect(!swashm_newstore(0, 0) && !swashm_newexec(0, 0));
     expect(swashm_exportindex(0, swashm_Str{}) == -1);
     expect(swashm_memgrow(0, 1) == -1);
@@ -512,7 +473,9 @@ int main()
     unit_verify();
     unit_fuel();
     unit_store();
+    unit_memref();
     unit_exn();
+    unit_core();
     printf("unit: %d checks, %d failed\n", unit_checks, unit_failures);
     return unit_failures != 0;
 }

@@ -289,12 +289,16 @@ Why this split:
 #  endif
 #endif
 
-#if defined(__clang__)
+#if defined(__clang__)                  // ARM32, MIPS: float_control ignored
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wignored-pragmas"
 #  pragma float_control(push)
+#  pragma float_control(precise, on)
+#  pragma clang diagnostic pop
 #  pragma clang fp contract(off)
 #else
-#  pragma GCC push_options
-#  pragma GCC optimize("fp-contract=off")
+#  pragma GCC push_options                // no SLP: see interp.cpp's run()
+#  pragma GCC optimize("fp-contract=off", "no-tree-slp-vectorize")
 #endif
 #pragma push_macro("countof")
 #undef countof
@@ -361,7 +365,14 @@ using uptr = decltype((uz)0);
 - **`harden`** is a fail-stop check kept in release builds. It goes only
   where a broken internal invariant would otherwise become a wild host
   access: handle dereferences, frame-record pops, the catch-table walk.
-  A CI grep caps it at 10 sites.
+  A CTest, `gate-harden`, caps it at 10 sites (§9.4).
+- **No SLP vectorizing on GCC.** GCC's SLP vectorizer merges the
+  handlers' dispatch branches into one (2 of 26 left with GCC 16 on
+  aarch64), which the dispatch gate catches. It is off in the unity
+  pragma, for the whole library, not in an attribute on `run()`: GCC
+  never inlines across a mismatch of optimize attributes, and the
+  pragma gives every function one, so with the attribute `run()` called
+  every float op, compare and unaligned load.
 - `uptr` is `uz` because every supported target has `size_t` as wide as
   a pointer.
 
@@ -1050,7 +1061,7 @@ struct Code {                   // one translated function, shared by instances
     u16      zfrom, zcount;     // declared locals to zero at entry
     u32      typeidx, funcidx;
     u8      *offmap;            // delta-LEB (cell, byte offset) pairs at
-    i32      noffmap;           //   trapping instructions and call sites
+    i32      noffmap;           //   TRAPS, CHARGES and CALLS ops; bytes
     Catch   *catches;   i32 ncatches;   // 3.0 (§11.7): try_table ranges
     Clause  *clauses;   i32 nclauses;
     RefMap  *refmaps;   i32 nrefmaps;   // 3.0 (§11.7): sorted by cell
@@ -1578,6 +1589,13 @@ last column says:
 | `BULK` | 3 | `r.a`, `r.b`, `r.c` slots; `w.lo`, `w.hi` indexes | slots; indexes |
 | `MEMX` | 3 | `r.d`, `r.a`, `r.b` memory index; imm64 offset | 3.0 multi-memory and memory64 forms |
 | `TRAP` | 2 | `w.lo` trap code | a valid code |
+| `BRCK` | 4 | `r.a` slot, `r.c` fall cost; cell 2 = imm64 k; branch cell | slot; target |
+| `BRAI`, `BRAS` | 4 | `r.d` = `r.a` + cell 2's `w.lo`, then compared with the imm16 or slot `r.b`; `r.c` fall cost; branch cell | slots; `w.hi` = 0; target |
+| `DABI` | 2 | `r.d`, `r.a`, `r.b` slots; `r.c` a shift count | slots |
+| `DASI` | 3 | `r.d` value, `r.a` index, `r.b` a shift count; cell 2 `w.lo` offset | slots; `w.hi` = 0 |
+
+The last four came with M2's superinstructions (§6.10). A shift count
+uses role `i`, and the handler masks it to the operand width.
 
 ### 6.2 The X-lists
 
@@ -1746,8 +1764,8 @@ struct Label {
 | every Wasm instruction | 1 |
 | `block`, `loop`, `else`, `end`, `try_table` | 0 |
 | a call's locals zeroing | zcount / 4, folded into the callee's entry cost |
-| `memory.fill`, `memory.copy`, `memory.init` | + n / 32 bytes, before any work |
-| `table.fill`, `table.copy`, `table.init` | + n / 4 elements, before any work |
+| `memory.fill`, `memory.copy`, `memory.init` | + n / 32 bytes, after the bounds checks and before any work |
+| `table.fill`, `table.copy`, `table.init` | + n / 4 elements, after the bounds checks and before any work |
 | `memory.grow` | + 2048 per page, after the limit check and before allocating; kept if the allocation fails (§3.5) |
 | `table.grow` | + n / 4, likewise |
 | a host function | the call instruction only; the host charges more with `swashm_charge` |
@@ -1893,13 +1911,42 @@ These are fused by in-place rewrite of the last instruction, under rule
 | 4 | `eqz` + branch (`BRZ`/`BRNZ`) | M2 |
 | 5 | f32/f64 binary ops with a constant (`DAK`) | M2 |
 | 6 | call variants by callee locals (`CALLZ0`, `CALLZ4`) | M2 |
-| 7 | address fusion: `load d, [base + (idx << s) + off]` | M5 |
-| 8 | f32/f64 compare + branch | M5, if measured |
+| 7 | address fusion: a load or store of `i32.add k` (offset 0: `<mem>A`, the add wrapping) or of `i32.shl k` (any offset: `<mem>X`, `DASI`) | M2 (G-perf) |
+| 8 | f32/f64 compare + branch: `BRF32<rel>`, `BRF64<rel>` (`BRC`), their `K` forms (`BRCK`), with NaN-correct negations `N<rel>` | M2 (G-perf) |
+| 8a | i32 compare against an imm32 + branch (`BR<rel>IW`, `BRCK`) | M2 (G-perf) |
+| 8b | `eqz` of a compare + branch: the compare fuses, inverted, and the `eqz` goes | M2 (G-perf) |
+| 8c | integer shift by a constant + `add`/`and`/`or`/`xor` (`I32XORSHLI` etc., `DABI`) | M2 (G-perf) |
+| 8d | f64 `add`/`sub`/`mul` + another, temp on either side (`F64MULADD`, `F64MULADDR` etc., `DABC`), each step rounded | M2 (G-perf) |
+| 8e | `i32.add k` + `local.tee` + `br_if` on it, a loop counter (`BRADDNEI`, `BRADDNE`; `BRAI`, `BRAS`) | M2 (G-perf) |
 | 9 | a frame constant pool | after M5, if measured |
 
 Rows 5 and 6 are in M2 at the judges' request: without them every float
 constant costs a dispatch, and every call with locals costs a `bzero` or
-`memset` call.
+`memset` call. Rows 7 to 8e are in M2 for G-perf (§10.2), from dynamic
+op-pair profiles of the kernels (§10.3). Each still rewrites only the last
+instruction, a producer whose temp its consumer pops, except 8b, which
+also drops the `eqz` between them, and 8e, which merges a branch with
+the `i32.add` just before it, whose result the branch reads from the
+local it was retargeted to. Neither reaches across a bound label.
+
+Rows 7 to 8e's ops are in `irops_fused.inc`, with handlers in
+`h_fused.inc`:
+- 40 float compare+branches, each relation's negation its own op:
+  `BRF64NLTK` is !(a < k), taken on NaN, never a >= k;
+- 10 `BR<rel>IW`, for constants that don't fit the imm16;
+- 32 shift-then-ALU ops, `I32XORSHLI` and the like;
+- 13 `<mem>A` and 13 `<mem>X` loads and stores;
+- 18 f64 chains, `F64MULADD` and `F64MULADDR` (the temp on the right)
+  and the like;
+- `BRADDNEI` and `BRADDNE`.
+
+Plain mode emits none of them, and none changes a region, so fuel is
+unchanged. `tests/wast/fused.wast` checks every one against the spec in
+both modes: the float branches with NaN, -0 and infinities in both
+branch senses, and loop fuel. The translator still rewrites only the
+last instruction (`xcandlen`). For 8b it also drops the `eqz` it
+recorded in `eqzof`. For 8e it tracks the last two instructions, and
+moves the branch's offset map entry to the merged instruction.
 
 Rejected: a peephole window over several instructions. It breaks the
 last-instruction soundness argument, and it would need to prove that no
@@ -1908,7 +1955,11 @@ other consumer reads the intermediate value.
 ### 6.11 IR examples
 
 Notation: `sN` is frame slot N, and numbers on the left are cell
-indexes. Fuel is shown as `taken/fall` on conditional branches.
+indexes. Fuel is shown as `taken/fall` on conditional branches. Each
+function's header gives its `Code` fields, as M2's translator builds
+them: `unit_xlat.inc` checks every listing here. A frame is never
+smaller than `zfrom + 4` (§6.7), so all three examples' frames come
+from their locals, not their temps.
 
 **(a) A loop summing an array.**
 
@@ -1945,19 +1996,21 @@ Slots: p = s0, n = s1, s = s2, i = s3, temps from s4. `Code.cost` = 3,
 for `local.get $n`, `i32.eqz` and `br_if`.
 
 ```
- 0  BRZ     s1                    fuel 1/16  → 14   ; eqz+br_if fused
+$sum    (P 2, R 1, frame 6, cost 3, len 15)
+ 0  BRZ     s1                    fuel 1/16  → 13   ; eqz+br_if fused
  3  I32LOAD s4, [s0 + 0]                            ; loop label L: cell 3
  5  I32ADD  s2, s4, s2                              ; retargeted by local.set $s
  7  I32ADDI s0, s0, 4                               ; retargeted by local.set $p
- 9  I32ADDI s3, s3, 1                               ; retargeted by local.tee $i
-11  BRNE    s3, s1                fuel 16/1  → 3    ; ne+br_if fused, backward
-14  RET1    s2                                      ; block end label: cell 14
+ 9  BRADDNE s3, s3, s1, 1         fuel 16/1  → 3    ; ++i, ne+br_if, backward
+13  RET1    s2                                      ; block end label: cell 13
 ```
 
-- Five dispatches per iteration, for 16 Wasm instructions.
+- Four dispatches per iteration, for 16 Wasm instructions: the add
+  retargeted by `local.tee $i` fuses with the compare+branch that
+  reads `$i` (§6.10 row 8e).
 - The backward edge charges 16 ≥ 1, as the verifier requires.
 - The fall edges prepay the chains they fall into: 16 into the loop, and
-  1 into the label at cell 14.
+  1 into the label at cell 13.
 - Total fuel for n iterations: 3 + 16n + 1, exactly the instructions
   executed.
 
@@ -1980,6 +2033,7 @@ $outer's base is s2, $inner's is s3, and the carried value is the alias
 of `$x` in s1.
 
 ```
+$pick   (P 2, R 1, frame 6, cost 4, len 10)
  0  BRTABLE idx s0, src s1, n 1
  2    count 2
  3    → 6   dst s3  fuel 1                          ; $inner
@@ -2014,11 +2068,11 @@ of `$x` in s1.
 ```
 
 ```
-$sq     (P 1, R 1, frame 3, cost 3)
+$sq     (P 1, R 1, frame 5, cost 3, len 3)
  0  I32MUL  s0, s0, s0                              ; RETP retargeting
  2  RETP
 
-$sumsq  (P 2, R 1, frame 4, cost 5)
+$sumsq  (P 2, R 1, frame 6, cost 5, len 13)
  0  COPY    s2, s0                                  ; argument to its home slot
  2  CALL    base s2, $sq
  5  COPY    s3, s1
@@ -2028,13 +2082,16 @@ $sumsq  (P 2, R 1, frame 4, cost 5)
 ```
 
 At cell 2, `CALL` runs these steps:
-1. Check `stackend - fp - 2 >= 3` and `rec != recend`.
+1. Check `stackend - fp - 2 >= 5` and `rec != recend`.
 2. Charge 3.
 3. Push `{ret = cell 5, fp, inst}`.
 4. Set `fp += 2`, zero no locals, and jump to `$sq`.
 
 `$sq` computes `fp'[0] = v*v` in place, and `RETP` pops the record. That
 is 10 dispatches for 11 Wasm instructions, and 11 fuel units.
+Each frame is at least `zfrom + 4` slots, though `$sq` has no locals
+(`zfrom` = 1): a caller may enter through `CALLZ4`, which stores four
+slots unconditionally, and the verifier checks it (§6.13).
 
 ### 6.12 Plain mode, and the IR size bound
 
@@ -2064,73 +2121,149 @@ each function in test builds:
 ### 6.13 The verifier and the linker
 
 The verifier is the trusted half of translation. It reads only the IR,
-the format table, the `Code` fields and the module's counts, and it
-shares no code with the translator.
+the format table, the `Code` fields and the module's counts and types,
+and it shares no code with the translator.
 
 ```cpp
 // Check the invariants run() relies on, for one function, before linking.
 static b32 verify(swashm_Module *m, Code *c, Arena scratch)
 {
     i32 n = c->len;
-    u8 *starts = makeback<u8>(&scratch, n/8 + 1);
-    if (!starts) return 0;                          // the caller reports OOM
-    if (c->frameslots < c->pslots || c->frameslots < c->rslots ||
-        c->zfrom + c->zcount > c->frameslots) return 0;
+    if (!fieldsok(m, c)) return 0;      // frame, zeroing, type, funcidx
+    u64  small[2*VF_SMALL/64];          // VF_SMALL = 2048 cells: 512 B
+    u64 *starts = small;
+    iz   words  = (n + 63)/64;
+    if (n > VF_SMALL) {
+        if (room(scratch) < 16*words) return 0;     // xfinish said OOM
+        starts = backof(scratch, 2*words);          // not makeback
+    }
+    u64 *tgt = starts + words;
+    zero(starts, 2*words);
+    u32 pks[FMT_COUNT] = {};            // vfpack(f), on first use
     b32 calls = 0;
-    for (i32 i = 0; i < n;) {                       // pass 1: decode and mark
-        if (c->ir[i].op >= IR_COUNT) return 0;
-        i32 len = irlen(c->ir + i, n - i);          // reads and bounds BRTAB counts
-        if (len < 1 || len > n - i) return 0;
-        starts[i>>3] |= (u8)(1 << (i&7));
-        if (!checkfields(m, c, i)) return 0;        // slots, spans, indexes
+    i32 last  = 0;
+    for (i32 i = 0, len; i < n; i += len) {         // the one pass
+        len = cells(c, i);              // 0: bad op, stub, or past n
+        if (!len) return 0;
+        i32 f  = format(c->ir[i].op);
+        u32 pk = pks[f] ? pks[f] : (pks[f] = vfpack(f));
+        if (!vfinsn(c, i, len, pk, tgt)) return 0;  // marks its targets
+        if (mayfault(c->ir[i].op) && !mapped(c, i)) return 0;   // offmap
         calls |= iscall(c->ir[i].op);
-        i += len;
+        last   = i;
+        starts[i>>6] |= (u64)1 << (i&63);
     }
-    for (i32 i = 0; i < n; i += irlen(c->ir + i, n - i)) {  // pass 2: targets
-        for (each branch cell j of the instruction at i) {
-            i64 t = (i64)j + c->ir[j].br.disp;
-            if (t < 0 || t >= n || !(starts[t>>3]>>(t&7) & 1)) return 0;
-            if (t <= j && c->ir[j].br.cost < 1) return 0;   // every cycle pays
-        }
-    }
+    if (!offmapok(c) || !isterminator(c->ir[last].op)) return 0;
     if (calls && c->cost < 1) return 0;             // every recursion pays
-    return isterminator(lastinsn(c));
+    u64 stray = 0;
+    for (iz k = 0; k < words; k++) {
+        stray |= tgt[k] & ~starts[k];               // a target mid-insn
+    }
+    return !stray;
 }
 ```
+
+`vfinsn` checks one instruction against its format:
+- **Cell 1 by roles.** `vfpack(f)` packs what the format's roles string
+  asks of cell 1's four u16 fields: a class for each (unused and so 0, a
+  value slot of the op's width, a scalar slot, a span's start or length,
+  a call base, or any u16 for a cost, imm16 or lane), which field holds
+  the span length, and whether the format has more to check. verify
+  computes it the first time each function uses a format. Each field is
+  then compared with its class's limit from a small table, without
+  branching on the roles.
+- **The rest of the format**, only where the pack says so: index words
+  below their kind's count, `FUEL` and `TRAP` operands, call bases with
+  room for the callee's `max(P, R)`, and the cell 2 words that must be
+  0.
+- **Branch cells.** Each target lies in the function, and a backward one
+  costs at least 1. Its bit goes into the target bitmap.
+
+After the pass, one word-wise AND-NOT over the two bitmaps finds any
+target that is not an instruction start. The work is linear in n.
+
+**Memory.** The two bitmaps, one bit per cell each, are on the stack for
+up to `VF_SMALL` = 2048 cells, 512 bytes. A longer function puts them at
+the back of scratch, 8-aligned, carved directly rather than by
+`makeback`, whose failpoint an injected test OOM could trip. If scratch
+is too short there, verify returns 0, and its caller makes sure that
+never happens. Before calling verify, `xfinish` compares scratch's free
+space with `vfneed(len)` bytes:
+
+    vfneed(len) = 16*ceil(len/64) + 7
+
+That is both bitmaps, plus the worst alignment of `scratch.end`. When
+scratch is shorter, `xfinish` reports `SWASHM_OOM` "out of memory" and
+doesn't call verify. It checks every function, small ones too, so a
+load's outcome never depends on the stack path. So any 0 from `verify`
+is a bug, which `xfinish` reports as below. There is no fallback for
+short scratch: an earlier draft's 2048-cell windows re-scanned the whole
+function per window, quadratic work outside the budget of §5.5.
 
 What it guarantees, independently of the translator:
 - **I1**: every slot operand (both slots for v128) and every span lies
   below `frameslots`.
 - **I2**: every branch, `br_table` entry and catch clause lands on an
   instruction start in the same function.
-- **I3**: every op is known, every instruction ends inside the function,
-  and the last one is a terminator.
+- **I3**: every op is known and no stub, every instruction ends inside
+  the function, and the last one is a terminator.
 - **I4**: every index immediate is below the module's count for its kind.
 - **I10**: every backward edge costs at least 1, a function containing a
   call has an entry cost of at least 1, and every `FUEL` costs at least 1.
 
 Together these mean every cycle in the IR, through loops or recursion,
-consumes fuel. The verifier also checks the catch tables (§11.7) like
-branch cells.
+consumes fuel. From M10 the verifier also checks the catch tables
+(§11.7) like branch cells; until then it requires them empty.
+
+It also checks the contract's details, which `verify.cpp`'s header
+lists:
+- **The `Code` fields** (`fieldsok`): `pslots` and `rslots` equal the
+  type's slot counts; `funcidx` is a defined function's, and
+  `m->functypes[funcidx] == typeidx`; `zfrom + 4 <= frameslots`, for
+  `CALLZ4`'s four stores; `zcount` fits the frame. 3.0's tables
+  (catches, clauses, ref maps) stay empty until M10 checks them.
+- **Costs.** The u32 costs (`FUEL`, `BRCM`'s fall, `Code.cost`) stay
+  below 2^31, so no handler's arithmetic on them overflows.
+- **Zeros.** A field a format leaves unused holds 0, as does a branch
+  cell's `x` everywhere but `BRTAB`, cell 2's `w.hi` in `BRTAB`,
+  `LANEMEM`, `DASI`, `BRAI` and `BRAS`, and `BULK`'s `r.d` when the op
+  produces nothing.
+- **Tables.** `CALLI`'s table holds function references (`XK_FTABLE`).
+- **The offset map**, as §6.14 says: pairs well formed, cells increasing
+  and below `len`, and a pair at every `TRAPS`, `CHARGES` and `CALLS`
+  instruction.
 
 **A verifier failure is a swashm bug.** The module is rejected with
 `SWASHM_LIMIT` "internal error: IR verification failed", and the fuzzers
 abort on that message. The verifier is always on, with no opt-out; safe
-estimated its cost at 10-25% of load time, which M2 measures. It must
-stay below 600 lines, for review.
+estimated its cost at 10-25% of load time. M2 measured it with
+`bench/vshare.py`, which times loads with and without verify: 6.4% to
+21.7% on 40 modules (the kernels, the largest spec2 modules, and the
+generated `big.wasm` and `bigfn.wasm`), 1.4 to 6.6 ns per cell on the
+M4. Its part of `verify.cpp`, from the heading "The verifier" to "The
+linker", stays within 600 lines, for review, which a gate checks (§9.4).
 
 **The linker** runs after verification, so it cannot fail:
 - it rewrites op numbers to `labels[op]`, from `run(0, &labels)`;
 - it rewrites `CALL` code indexes to `Code *`;
-- it picks the call variant by the callee's `zcount` (`CALLZ0`,
-  `CALLZ4` or `CALL`, §6.7), from M2, and later fusions' variants.
+- it picks the call variant by the callee's `zcount` (`CALLZ0` for none,
+  `CALLZ4` up to four, else `CALL`, §6.7).
+
+It runs from `module.cpp` once every body is translated, not from
+`xfinish`, since a call variant depends on a callee that may come later.
 
 ### 6.14 Offset maps
 
-`Code.offmap` is a delta-LEB128 list of (cell index, byte offset) pairs,
-one per trapping instruction and per call site, sorted by cell. It costs
-about 2-3 bytes per entry, against safe's 15-25% trap-map overhead.
-Traps and backtraces decode it linearly; they are rare.
+`Code.offmap` is `noffmap` bytes of pairs, each two unsigned LEB128s: the
+cell index's delta from the previous pair's, then the module byte
+offset's, both from (0, 0) for the first pair, so neither decreases.
+There is a pair at the first cell of every instruction that may trap,
+charge or call (TRAPS, CHARGES, CALLS: stops have offsets too), and the
+verifier checks that, the cells below `len` and each LEB128 at most 10
+bytes; it only skips the offsets. A fused compare+branch takes the
+`br_if`'s offset. It costs about 2-3 bytes per entry, against safe's
+15-25% trap-map overhead. Traps and backtraces decode it linearly; they
+are rare.
 
 **Finding a frame's function.** A frame's instance is known (`inst` for
 the running frame, the record's `inst` for its caller), and so is its
@@ -2417,7 +2550,7 @@ or on another exec of the same store:
   `x->acts` has `conf.reentry` entries, so it can't overflow.
 - The native stack is bounded by the reentry cap × (the `run()` frame +
   `callhost()` + the host's own frames). `run()` stays at or below 512 B
-  at `-O2` and 4 KiB at `-O0` (§7.7), so the default costs at most about
+  at `-O2` and 3840 B at `-O0` (§7.7), so the default costs at most about
   160 KiB of native stack at `-O0`.
 
 ### 7.5 Fuel at run time
@@ -2444,8 +2577,10 @@ or on another exec of the same store:
 - **Resume** reloads the registers from `x` and dispatches at `x->r.ip`, the
   charging instruction. It recharges and continues. A `need` larger than
   the slice is taken whole.
-- **Bulk operations** charge their dynamic part in the handler, before
-  any work, with the same pattern. Their `need` can be large, and the host
+- **Bulk operations** charge their dynamic part in the handler, after
+  their bounds checks and before any work, with the same pattern: an
+  out-of-bounds op traps without the n-based charge, so with too little
+  fuel it is TRAP, not OUTOFFUEL. Their `need` can be large, and the host
   sees it.
 
 ### 7.6 Traps and unwinding
@@ -2499,9 +2634,20 @@ The rules keep `run()`'s frame small at every optimization level:
    most.
 
 Gates, run by `tools/stackusage.cmake` with `-fstack-usage`:
-- `run()` ≤ 512 B at `-O2` and ≤ 4 KiB at `-O0`, on GCC x86-64, aarch64
-  and armhf, and on clang arm64 natively (clang's cross builds emit no
-  `.su`).
+- `run()` ≤ 512 B at `-O2` and ≤ 3840 B at `-O0`, on each gate host's
+  native and cross compilers (§9.6), and in clang builds also at `-O0`
+  for powerpc-linux-gnu and i686-linux-gnu, cross-compiled
+  (`gate-frames-ppc32-O0`, `gate-frames-i686-O0`). 3840 B rather than
+  4 KiB, because mingw GCC probes frames from 4000 B and Win64 adds
+  32 B of shadow space (§9.4). armhf GCC 15 misses the `-O0` limit
+  (§17, M2) and no gate host builds it.
+- At `-O0` on 32-bit targets each 64-bit temporary costs stack: GCC on
+  ppc32 gives each 64-bit arithmetic result, and each zero-extension
+  stored through a pointer, its own 8 B slot, and clang on ppc32 spills
+  the blocks of each 64-bit compare (about 40 B). So CHARGE subtracts
+  through `fuelleft()`, the bounds checks compare through `memout()`
+  (static helpers that inline at `-O2` to the same code), and the
+  effective address takes one 64-bit add.
 - A nightly job runs `spec2` on an `-O0` build. Measured `-O0` speed is
   1.5-2.3 ns per op, 3-4x slower than `-O2`. Debug builds use `-Og`,
   which matches `-O2` speed.
@@ -2875,7 +3021,10 @@ testable as ordinary `.wast` assertions.
 - `SWASHM_SPEC_EXCLUDE` defaults to `^gc/`;
 - hosts without wabt (the Windows hosts) set `SWASHM_SPEC2_JSON_DIR` or
   `SWASHM_SPEC3_JSON_DIR` to a converted tree copied from a Unix build
-  (TE §6.5);
+  (TE §6.5), and `SWASHM_WAST_JSON_DIR` to a copy of a build's
+  `tests/wast/` JSON, whose `;; runner:` arguments come from the
+  scripts in the source tree; a path with a component starting with a
+  dot (macOS tar's `._X.json`) is never a test;
 - nothing of this exists under FetchContent.
 
 **Exception-handling tests** (M10). wabt cannot convert
@@ -2928,19 +3077,64 @@ Sanitizer and configuration runs:
 
 ### 9.4 Static gates
 
+The gates are CTests labeled `gate`, in `tools/`. They compile their own
+objects of `swashm.cpp`, at `-O2` and at `-O0`, with the mandatory flags
+and `-fstack-usage` alone, whatever the build type. clang builds also
+compile `-O0` objects with `--target=powerpc-linux-gnu` and
+`--target=i686-linux-gnu` (compile only, so no sysroot), as custom
+commands, since CMake on Apple adds `-arch`, which a foreign target
+refuses, and frame-check them as `gate-frames-ppc32-O0` and
+`gate-frames-i686-O0`; a clang without the target gets no test.
+
 | Gate | Tool | Rule |
 |---|---|---|
-| symbols | `tools/symcheck.cmake` (`nm` over `libswashm.a`) | undefined symbols: only `memcpy`, `memmove`, `memset` (plus `bzero` on Darwin) and compiler-runtime helpers from an allowlist (`__udivdi3`, `__popcountdi2`, `__aeabi_*` ...); never `__stack_chk_fail`, `___chkstk_ms`, `__cxa_*`, `_Unwind_*`, `operator new` or any libm name. Defined symbols with external linkage: only `swashm_*`. No writable data outside `SWASHM_TEST` builds |
-| frames | `tools/stackusage.cmake` | `run()` ≤ 512 B at `-O2` and ≤ 4 KiB at `-O0` (§7.7); every function ≤ 4 KiB, so Windows needs no stack probes |
-| dispatch | `tools/dispatch.cmake` | the indirect-branch count in `run()`, per compiler and target, stays within 2% of its recorded baseline. Baselines change only by review. A collapse like perf's (83 of 575 branches) fails at once |
-| harden | a CTest grep | at most 10 `harden` sites |
-| verifier size | a CTest line count | the verifier part of `verify.cpp` ≤ 600 lines |
+| symbols | `tools/symcheck.cmake` (`nm` over `libswashm.a`, and over the `-O0` object, where vague linkage shows) | undefined symbols: only `memcpy`, `memmove`, `memset` (plus `bzero` on Darwin) and compiler-runtime helpers from an allowlist (`__udivdi3`, `__popcountdi2`, `__aeabi_*` ...); never `__stack_chk_fail`, `___chkstk_ms`, `__cxa_*`, `_Unwind_*`, `operator new` or any libm name. Defined symbols with external linkage: only `swashm_*`, plus the placement-new instantiations `_ZnwI*` and i686 PIC's `__x86.get_pc_thunk.*`. No writable data outside `SWASHM_TEST` builds. A self-test runs it on `tools/symfixture.cpp`, which holds one of each violation |
+| frames | `tools/stackusage.cmake` | `run()` ≤ 512 B at `-O2` and ≤ 3840 B at `-O0` (§7.7); every function ≤ 3840 B at either level, so Windows needs no stack probes |
+| dispatch | `tools/dispatch.cmake` (`objdump`) | the indirect-branch count in `run()` at `-O2` stays within 2% of its baseline in `tools/dispatch-baselines.txt`, and `zeroslots()` calls nothing |
+| harden | `tools/harden.cmake` | at most 10 uses of `harden(` in `src/*.cpp` and `src/*.inc`, comments included |
+| verifier size | `tools/verifiersize.cmake` | the verifier part of `verify.cpp`, from the line `// The verifier` to `// The linker`, ≤ 600 lines; a missing heading fails |
+| self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden and verifier size fail one past their limits, on fixtures; the dispatch gate reads canned `objdump` output of each toolchain right |
 | warnings | CI flags | `-Wall -Wextra -Werror` for the library and tests |
 | build cost | nightly | compile time and peak memory of `swashm.cpp` at `-O2`: growth over 25% needs review |
 
+**Dispatch baselines.** Each line of `tools/dispatch-baselines.txt` is
+`COUNT COMPILER FORMAT cet=N`:
+- COMPILER is CMake's compiler id and major version: `Clang-23`,
+  `GNU-16`.
+- FORMAT is the object's file format as GNU objdump names it, such as
+  `mach-o arm64`, `elf64-x86-64` or `pe-i386`. llvm-objdump's `coff-*`
+  reads as GNU's `pe-*`.
+- `cet=1` when the object has `endbr` instructions. x86 compilers that
+  default to `-fcf-protection` put an `endbr64` at every handler label,
+  which grows `run()` without changing its dispatch.
+
+A key with no baseline prints the line to add and passes. Baselines
+change only by review. Whatever the baselines, fewer than 1000
+instructions or 64 indirect branches in `run()` fails: that is the
+wrong code or a collapse. The symbols come from `objdump -t`, since
+llvm-nm omits COFF's static functions, and only the exact names count,
+so a GCC clone such as `run.cold` never stands in for `run()`. ELF
+functions are disassembled as their section's address range, ppc64
+ELFv1 symbols through their `.opd` descriptors, and Mach-O and COFF by
+symbol. The gate counts arm64 `br`, x86 `jmp *`, ppc `bctr`,
+the ARM forms, riscv `jr` and s390x `br`.
+
+M2's baselines, after its superinstructions grew `run()`: arm64 376
+(clang 23) and 595 (GCC 16); x86 from clang 23 cross builds, 378
+(`elf64-x86-64`, with and without CET), 366 (`elf32-i386`) and 376
+(`pe-x86-64`); and from the hosts, 579 (GCC 15 `elf64-x86-64` with CET,
+rat), 583 (GCC 16 `pe-x86-64`, biron) and 538 (GCC 16 `pe-i386`, the XP
+laptop).
+
+The gates measure plain code. In a tree built with sanitizer flags in
+`CMAKE_CXX_FLAGS`, the gate objects are instrumented too, and symbols,
+frames and dispatch fail (dispatch sees one branch in 65,331
+instructions under ASan). The gate is judged in the plain trees.
+
 The dispatch gate replaces perf's "90% of handlers" rule, which plain
 clang fails even when no hot handler is merged (451 of 575, judge
-measurement).
+measurement). A collapse like perf's (83 of 575 branches) fails at
+once.
 
 ### 9.5 Fuzzing
 
@@ -3047,6 +3241,12 @@ Each milestone's gate is a set of these (§12):
   out of tree from the read-only `~/src/wasm3` with
   `-Dd_m3GuardedMemory=0` (IN §4.14). Checksums are compared modulo
   2^32, and the script prints a table with the geometric mean.
+- **`bench/vshare.py`** measures the verifier's share of load time
+  (§6.13). It builds `bench/vshare.cpp`, a load timer, on the sources
+  and on a copy whose `xfinish` skips verify, alternates the two, and
+  prints each module's share against the 25% target. Its default set is
+  the largest spec2 modules, the kernels, and `big.wasm` and
+  `bigfn.wasm`, generated with wabt.
 - **Pinning.** Linux runs under `taskset` on one core. On biron, the
   process pins itself to a P-core through `ProcessorAffinity`. On macOS,
   runs need an idle machine.
@@ -3082,6 +3282,14 @@ The geometric mean is 5.7x native.
 | after M5 | stretch: geomean ≥ 1.25x faster than wasm3 |
 | after M5 | no change slows any kernel by more than 5% |
 
+**M2's result**, `bench/run.py --reps 9` on the M4 with the fuzz
+campaign running (load average 11 to 14): clang 23 geomean 1.14x
+wasm3, worst memops 1.59x; GCC 16 geomean 1.07x, worst memops 1.65x.
+`bench/baseline.md` has the tables. The first gate missed (mandel 2.05x,
+crc32 1.87x, memops 1.75x with clang): dispatch counts, and on GCC one
+build problem (§1.2), which the superinstructions of §6.10's rows 7 to
+8e fixed.
+
 The benchmark-only build (`SWASHM_BENCH_NOFUEL`) exists to measure fuel.
 It is not a feature, and the library has no switch to disable metering.
 
@@ -3094,8 +3302,11 @@ It is not a feature, and the library has no switch to disable metering.
 - **3.0 must not slow 2.0.** New features add IR ops, handlers and
   translation rules. Dispatch, `CALL` and memory-0 access change only
   with G-perf evidence.
-- **Measure before fusing.** Each superinstruction after M5 needs a
-  profile showing the pair among the hottest, and a kernel that gains.
+- **Measure before fusing.** Each superinstruction needs a profile
+  showing the pair among the hottest, and a kernel that gains. M2's
+  G-perf work worked this way: dynamic op-pair profiles of the ten
+  kernels picked §6.10's rows 7 to 8e, so IN §4.11's address fusion and
+  float compare+branch, planned for M5, came early.
 
 After M5, in order:
 
@@ -3105,7 +3316,11 @@ After M5, in order:
 | 2 | compare + `select` fusion | profile |
 | 3 | store of an immediate | profile |
 | 4 | **CG4**: 16-byte instructions whose handler is a 4-byte offset from an anchor (perf) | the dispatch gate on both compilers, with the compare-first charge; ≥ 5% geomean gain on the M4 and the i9 |
-| 5 | profile-picked pairs (IN §4.11, priority 3) | profile |
+| 5 | more profile-picked pairs (IN §4.11, priority 3), beyond M2's | profile |
+
+Rejected at M2: unmerging clang's shared taken and fall-through blocks
+of the compare+branch handlers, with an `asm` per dispatch. It gave 392
+indirect branches and no measurable gain on the M4.
 
 CG4 saved a third of IR bytes in perf's measurements at equal speed, but
 it merged dispatch under clang with perf's charge form, so it is an
@@ -3589,6 +3804,15 @@ for airtightness.
   `fuzz/CMakeLists.txt` and `bench/CMakeLists.txt`; an agent that needs a
   target there asks the lead. `src/bulk.cpp`, the bulk memory and table
   helpers, belongs to M2 memref, then M7 memh.
+- **Registration lines** (from M2, §17). An agent may add its own
+  fragment's `#include "unit_<area>.inc"` and `unit_<area>()` call to
+  `tests/unit.cpp`, and its own targets and tests to
+  `tests/CMakeLists.txt`, `fuzz/CMakeLists.txt` and
+  `bench/CMakeLists.txt`, and nothing else in those files; the lead
+  resolves conflicts at merge. Any other edit to a lead-owned or frozen
+  file goes through the lead. At integration the lead may make small
+  fixes in owners' files to pass the gate, and records each, with its
+  owner, in the gate notes; anything larger goes back to the owner.
 - **`defs.cpp` is the contract.** It holds every struct of §4-§7 and
   every cross-file prototype of §12.3. It is frozen at the start of a
   milestone. An agent that needs a change asks the lead, who makes it
@@ -3644,25 +3868,46 @@ Gate:
 - `fuzz_load` and `fuzz_json` clean after 24 CPU-hours each; G-build,
   G-sym.
 
-**M2: translator, verifier, interpreter: 2.0 without SIMD.** Eight
+**M2: translator, verifier, interpreter: 2.0 without SIMD.** Nine
 agents.
 
 | Agent | Files | Provides |
 |---|---|---|
 | xlat | `xlat.cpp`, `unit_xlat.inc`, `unit_fuel.inc` | the translator hooks: virtual stack, regions and charge sites, labels, branches, calls, emitters, the plain mode (§6) |
 | verify | `verify.cpp`, `fuzz/slowverify.cpp`, `fuzz/fuzz_verify.cpp`, `unit_verify.inc` | `verify`, `irlen`, `linkcode`, the disassembler (§6.13) |
-| core | `interp.cpp`, `h_ctl.inc`, `irops_ctl.inc` | dispatch, calls, returns, `br_table`, refuel, stops, traps, host calls, reentry (§7.1-§7.6) |
+| core | `interp.cpp`, `h_ctl.inc`, `irops_ctl.inc`, `unit_core.inc` | dispatch, calls, returns, `br_table`, refuel, stops, traps, host calls, reentry (§7.1-§7.6) |
 | alu | `numeric.cpp`, `h_int.inc`, `h_float.inc`, `irops_int.inc`, `irops_float.inc`, `unit_numeric.inc` | integer and float handlers, conversions, the softsqrt (§7.8) |
-| memref | `h_mem.inc`, `h_ref.inc`, `irops_mem.inc`, `irops_ref.inc` | loads, stores, bulk memory, grow, tables, globals, references, `select` |
+| memref | `h_mem.inc`, `h_ref.inc`, `irops_mem.inc`, `irops_ref.inc`, `bulk.cpp`, `unit_memref.inc` | loads, stores, bulk memory, grow, tables, globals, references, `select` |
 | embed | `store.cpp`, `instance.cpp`, `api.cpp`, `unit_store.inc`, `tests/api.c` | stores, execs, objects, growth, the hook, instantiation (§8), every remaining API function, the linker |
 | runner | `tests/spectest.cpp`, `tests/wast/` | every command kind, the `spectest` and `swashm` host modules, `--plain` |
 | smith | `fuzz/smith.cpp`, `fuzz/smith_core.cpp`, `fuzz_run.cpp`, `fuzz_resume.cpp`, `fuzz_stack.cpp`, `fuzz_oom.cpp`, `fuzz_chaos.cpp`, `fuzz_diff.cpp` | the generator, the twin, the 2.0 fuzz targets |
+| bench | `bench/` but `bench/CMakeLists.txt` | the kernels, `swashm-bench`, `run.py`, `baseline.md`, the `bench/<kernel>` smoke CTests; G-perf's measurements (§10.2) |
+
+The review round sent fixes back to these owners, and added two
+branches:
+- **perf**, for G-perf: `h_fused.inc` and `irops_fused.inc` (M5
+  fused's files, pulled forward), with the fused ops' cases in
+  `xlat.cpp`, `verify.cpp`, `fuzz/slowverify.cpp`, `defs.cpp` (the
+  lead's) and `tests/wast/fused.wast` (§6.10);
+- **vspeed**, for the verifier's share: `verify.cpp`'s one-pass design
+  (§6.13), and `bench/vshare.cpp` and `bench/vshare.py`.
+
+Edits outside the rows, accepted by the lead at merge: alu, memref,
+core and xlat edited `tests/unit.cpp`; verify and smith
+`fuzz/CMakeLists.txt` (the one merge conflict), bench
+`bench/CMakeLists.txt`, and runner `tests/CMakeLists.txt`, as §12.1's
+registration lines now allow. Runner also touched M1's
+`tests/features.inc`, `main_posix.cpp` and `main_win32.cpp`, embed the
+M0 build test `tests/cconsumer/main.c`, and xlat M3 simdx's
+`src/xlat_simd.cpp` (a stub that traps). From M3 on, such edits go
+through the lead.
 
 Gate:
 - spec2's 90 non-SIMD files, 27,416 commands, plus `spec2-plain`;
-- G-sym, G-frame, and G-dispatch with its baselines recorded;
-- the verifier's share of load time measured (target ≤ 25%);
-- G-perf for M2 (§10.2).
+- G-sym, G-frame, and G-dispatch with its baselines recorded (§9.4);
+- the verifier's share of load time measured (target ≤ 25%): at most
+  21.7% on 40 modules (§6.13);
+- G-perf for M2 (§10.2): passed after the perf branch.
 
 **M3: SIMD.** Three agents.
 
@@ -3692,7 +3937,7 @@ Gate: G-modes, G-det, G-fuzz for every 2.0 target, G-oom, zero
 
 | Agent | Files |
 |---|---|
-| fused | `h_fused.inc`, `irops_fused.inc`, and for M5 `xlat.cpp` (address fusion, float compare + branch, §6.10) and `verify.cpp` (formats and linker variants for the new ops) |
+| fused | `h_fused.inc`, `irops_fused.inc`, and for M5 `xlat.cpp` and `verify.cpp`: the fusions M5's profiles pick, beyond M2's rows 7 to 8e of §6.10, with their formats and linker variants |
 | bench | `bench/` |
 
 Gate: G-perf for M5, and every earlier gate again. The user tags the
@@ -4389,19 +4634,89 @@ Additions from the review of this design, binding on implementers:
     the gates find it before anything calls it; it has M0's exits
     (hostcall, hoststatus, unimplemented) and voids `mem`, `memsize` and
     `tab` until M2. `swashm_load` writes `*perm` back only on success.
-  - Tests and gates (§1.3, §1.6, §7.7, §9.2-§9.4). `run()` stays within
-    512 B at `-O2`, and every function, `run()` at `-O0` included,
-    within 3840 B rather than 4 KiB: mingw GCC probes frames from
-    4000 B, and Win64 adds 32 B of shadow space. `gate-symbols-O0`
-    checks the `-O0` object, where vague linkage shows, and
-    `gate-symbols-selftest` the fixture. The symbol gate also accepts
-    the placement-new instantiations `_ZnwI*` and i686 PIC's
-    `__x86.get_pc_thunk.*`. The gates compile their own object
-    libraries at `-O2` and `-O0`, and the dispatch gate reads
-    `objdump -t`. Header tests cover C99, C11, C++11 and C++20. The
-    unity hosts are build targets, which their CTests run.
-    `SWASHM_SPEC_MODES` adds per-mode suites, and
-    `SWASHM_SPEC2_JSON_DIR` and `SWASHM_SPEC3_JSON_DIR` take
-    pre-converted trees. The cconsumer forwards the toolchain file,
+  - Tests and gates (§1.3, §1.6, §9.2-§9.3). The 3840 B frame limit
+    and the symbol gate's details are now in §7.7 and §9.4. Header
+    tests cover C99, C11, C++11 and C++20. The unity hosts are build
+    targets, which their CTests run. `SWASHM_SPEC_MODES` adds per-mode
+    suites, and `SWASHM_SPEC2_JSON_DIR` and `SWASHM_SPEC3_JSON_DIR`
+    take pre-converted trees. The cconsumer forwards the toolchain file,
     flags and emulator, and until M2 accepts "not implemented". Unit
     checks use `expect`, which prints to stderr.
+- **M2:** where M2 departs from or settles the sections above. The code
+  and `defs.cpp` govern these until the text is revised.
+  - Ownership (§12.1, §12.2). M2 had nine agents, then the perf and
+    vspeed branches; §12.2 lists them, and the edits outside the rows
+    that the lead accepted. The integration commit also fixed
+    `verify.cpp`, `store.cpp`, `api.c`, `unit_store.inc`,
+    `unit_memref.inc` and `unit_valid.inc` (gate notes).
+  - Translation (§6.5-§6.14). Until M3, `xsimd` translates every SIMD
+    instruction to `TRAP SWASHM_TRAP_INTERNAL`, so SIMD bodies load and
+    trap if run. In test builds `xfinish` affirms §6.12's IR bound on
+    the bytes translated, plus 16 bytes per `FUEL` split:
+    `c->len*8 <= 32*bytes + 64 + 16*nfuel`. The offset map (§6.14) and
+    the `zfrom + 4` frame floor (§6.11, §6.13) are now in the text.
+  - The verifier. §6.13 now describes the merged design: vspeed's one
+    pass with a target bitmap and `vfpack`, verify-r1's policy of no
+    windows (bitmaps on the stack up to `VF_SMALL`, else at the back of
+    scratch, else 0), and `xfinish`'s `vfneed` check, which reports
+    OOM. It also lists the checks beyond I1-I10.
+  - Run time (§6.6, §6.7, §7.1-§7.5). `ENTERWASM` zeroes with
+    `ZEROANY` (the generic `ZEROSLOTS` above four locals, else
+    `ZEROFOUR`'s four stores), and `ENTER` with `ZEROSLOTS`, exactly the
+    declared locals. A bulk op checks every bound, then charges its
+    n-based part, then writes (§6.6, §7.5): with too little fuel an
+    out-of-bounds op is TRAP, not OUTOFFUEL. A grow by 0, and a grow
+    the limits refuse, charge nothing beyond the instruction.
+    `callhost` traps INTERNAL for a function with no `fn` or no type
+    (not a host function from the API). A host function called
+    directly at depth 0 sees `caller` 0, and its memory argument may be
+    0. GCC's SLP vectorizing is off for the whole library (§1.2), not
+    just in `run()`. `run()` no longer voids `mem` and `memsize`.
+  - Test builds (§7.7, §9.5). `SLOT(s)` traps on a slot at or above
+    `tframe`, the running function's `frameslots`, which `TESTFRAME`
+    sets at every call (from the callee's Code) and after every return
+    and at entry (from `codeat`). The chaos hook runs after calls and
+    returns as well as in NEXT and JUMP.
+  - Store and instances (§8). A dropped segment is bit `i & 7` of byte
+    `i >> 3` of the instance's `elemdropped` or `datadropped`. A memory
+    or table type with `SWASHM_ADDR64` is refused until M7.
+    `swashm_instantiate` with an import count other than the module's
+    (or with a null module) is BADCALL. `swashm_newstore` unpoisons its
+    region under ASan, since a host may reuse one region for many
+    stores.
+  - Tests and gates (§9.2, §9.4). `tests/api.c` is CTest `api`.
+    `SWASHM_SPEC_MODES` defaults to `plain`. `spec2-total` runs the 90
+    files in one process and needs all 27,416 commands to pass;
+    `spec2-count` checks the count under `--load`; a tree without
+    exactly 90 files gets neither, with a configure warning. A script in
+    `tests/wast/` asks for runner arguments with `;; runner: ARGS`
+    lines. A runner that cannot create a store fails (exit 1), and an
+    `--expect` miss fails even a run whose files were all unrunnable.
+    `SWASHM_WAST_JSON_DIR` runs `tests/wast` from pre-converted JSON
+    (§9.2), and dotfiles are never tests. The dispatch baselines, the
+    harden and verifier-size gates and the self-tests are in §9.4.
+    clang ignores `float_control` on ARM32 and MIPS, so `swashm.cpp`
+    silences `-Wignored-pragmas` around it; there `fp contract(off)`
+    and the canaries remain, and `cross-syntax/<target>` keeps those
+    targets warning-free.
+- **M2 G-perf** (§6.10, §10.2, §10.3). The gate's misses (mandel 2.05x,
+  crc32 1.87x, memops 1.75x wasm3) came from dispatch counts and, on
+  GCC, from one build problem. The text now has the result: the formats
+  in §6.1, the fusions and their ops in §6.10, the GCC pragma in §1.2,
+  the baselines in §9.4, the rejected `asm` unmerging in §10.3, and the
+  measurements in §10.2.
+  - Fixed on the way, found by fuzz_run: `xbinary` swapped a constant
+    left operand to the right for an imm form and kept the swap when
+    the constant had none (an i64 outside the i32 range), with the
+    unmirrored op, so `i64.ge_u (2^32, x)` ran as `x >= 2^32`;
+    `tests/wast/operands.wast` covers it.
+  - G-frame, failed at M2's gate and then fixed: the fused handlers grew
+    `run()`'s `-O0` frame on ppc32 from 3488 B to 5408 B with GCC 15,
+    and to 4512 B with clang 23, over §7.7's 3840 B, so
+    `gate-frames-O0` failed on rat. `fuelleft()`, `memout()` and the
+    one-add effective address (§7.7) brought them to 2992 B and 2944 B;
+    clang's `-O2` code is instruction-identical and every `-O2` frame
+    unchanged. clang builds now cross-check ppc32 and i686 at `-O0`
+    (§9.4). Still open: armhf GCC 15 spills even zero-extensions into
+    locals, and its `-O0` `run()` is 5216 B (4344 B before M2's
+    superinstructions); no gate host builds armhf (§9.6). Owner: core.

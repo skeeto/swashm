@@ -13,7 +13,8 @@
 //     wabt's reader reports a validation error itself (wabtreadinvalid);
 //   - swashm LIMIT is no verdict and skips the comparison.
 // Skipped, each with its reason:
-//   - known wabt deviations from the 2.0 specification (wabtwrong);
+//   - known wabt deviations from the 2.0 specification (wabtwrong),
+//     such as its cap on local counts;
 //   - swashm INVALID where wabt's malformation lies later inside a body
 //     swashm decoded: §5.1's "first error wins";
 //   - with -DVALIDDIFF_KNOWN, known swashm defects (swashmwrong), so a
@@ -294,6 +295,53 @@ static b32 inbody(u8 const *w, iz len, i64 off, i64 slack)
     return 0;
 }
 
+// The total local count of the code section body holding off (wabt's
+// offset, up to 5 bytes of slack), when its locals vector decodes
+// within the body; else -1.
+static i64 bodylocals(u8 const *w, iz len, i64 off)
+{
+    for (iz i = 8; i < len;) {
+        u8  id   = w[i++];
+        Leb size = readleb(w, len, i);
+        if (!size.len) {
+            return -1;
+        }
+        i += size.len;
+        iz end = size.value<len-i ? i+(iz)size.value : len;
+        if (id != 10) {
+            i = end;
+            continue;
+        }
+        Leb n  = readleb(w, end, i);
+        iz  at = i + n.len;
+        for (i64 k = 0; n.len && k<n.value && at<end; k++) {
+            Leb body = readleb(w, end, at);
+            if (!body.len || body.value>end-at-body.len) {
+                return -1;
+            }
+            at += body.len;
+            iz bend = at + (iz)body.value;
+            if (off>at && off<=bend+5) {
+                Leb groups = readleb(w, bend, at);
+                iz  p      = at + groups.len;
+                i64 total  = 0;
+                for (i64 g = 0; groups.len && g<groups.value; g++) {
+                    Leb c = readleb(w, bend, p);
+                    if (!c.len || p+c.len>=bend) {
+                        return -1;      // no room for the type
+                    }
+                    p += c.len + 1;
+                    total += c.value;
+                }
+                return groups.len ? total : -1;
+            }
+            at = bend;
+        }
+        return -1;
+    }
+    return -1;
+}
+
 // The type codes wabt decodes with their features off: exnref and the
 // GC and typed-reference codes, never 2.0's.
 static b32 wabtrefcode(u8 c)
@@ -374,6 +422,18 @@ static char const *wabtwrong(swashm_Load *s, Verdict *w, u8 const *data,
     if (s->status==SWASHM_MALFORMED && w->status!=WABT_READ &&
         equals(s->message, "malformed data segment kind")) {
         return "wabt accepts data segment kinds 3 to 7";
+    }
+
+    // wabt caps a body's local count below 0x10000000 and fails a read
+    // on more; the binary format allows any total under 2^32 (the
+    // reference fails "too many locals" only at 2^32), leaving the rest
+    // to implementation limits. So the module's other errors decide.
+    if (s->status!=SWASHM_MALFORMED && w->status==WABT_READ &&
+        contains(w->message, "local count")) {
+        i64 total = bodylocals(data, len, w->offset);
+        if (total>=0 && total<((i64)1<<32)) {
+            return "wabt limits local counts";
+        }
     }
 
     // wabt decodes wide arithmetic (0xfc 19 to 22) with the feature off,

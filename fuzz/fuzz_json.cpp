@@ -34,6 +34,9 @@ enum : i64 {
 static_assert(192*MAXLEN + (9<<20) <= (i64)((uz)-1 >> 1),
               "fuzz_json's arena sizes overflow iz");
 
+// Every module file the script names reads as the empty module.
+static u8 emptymodule[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
+
 static Str os_read(Os *, Arena *a, Str path)
 {
     if (!endswith(path, ".wasm")) {
@@ -237,7 +240,6 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     r.level   = 20;
     r.load    = 1;
     r.verbose = 1;
-    r.noprobe = 1;
     r.fuel    = 1<<20;
     boundedrun(&r, src);
     free(mem3);

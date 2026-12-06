@@ -1,0 +1,14 @@
+# dispatch-baselines.txt: gate-dispatch baselines (tools/dispatch.cmake)
+# "COUNT COMPILER FORMAT cet=N"; changed only by review (design §9.4)
+# arm64: the Mac. x86 (2026-12): Clang-23 cross-compiled on the Mac with
+# the gate flags; GNU-15 ELF on rat (x86_64-linux-gnu-g++, its default
+# -fcf-protection); GNU-16 pe-x86-64 on biron, pe-i386 on the XP laptop.
+376 Clang-23 mach-o arm64 cet=0
+595 GNU-16 mach-o arm64 cet=0
+378 Clang-23 elf64-x86-64 cet=0
+378 Clang-23 elf64-x86-64 cet=1
+366 Clang-23 elf32-i386 cet=0
+376 Clang-23 pe-x86-64 cet=0
+579 GNU-15 elf64-x86-64 cet=1
+583 GNU-16 pe-x86-64 cet=0
+538 GNU-16 pe-i386 cet=0

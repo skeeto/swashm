@@ -2,10 +2,1120 @@
 // with a corrupted IR that must be rejected (§9.3)
 //
 // Included by unit.cpp, which provides expect and has included the whole
-// unity build. Empty until M2 verify. Owner: M2 verify.
+// unity build. Functions are hand-built IR in a hand-built module. Every
+// verdict is checked twice, against verify and against the independent
+// slow checker (fuzz/slowverify.cpp), which must agree; a random mutation
+// loop at the end compares the two on thousands more. Also irlen,
+// linkcode's variants, and the disassembler on §6.11's examples.
+// Owner: M2 verify.
 //
 // This is free and unencumbered software released into the public domain.
 
+#include "../fuzz/slowverify.cpp"
+
+// The module: function 0 imported, 1 the function under test (type 0
+// unless changed), 2-5 defined with codes; tables of every element
+// type the FTABLE rule tells apart; one memory, two globals, two
+// element segments, one data segment.
+struct UvMod {
+    swashm_Module m;
+    DefType       types[10];
+    ValType       vals[10][8];
+    u32           functypes[6];
+    TableDef      tables[6];
+    Code          codes[5];
+};
+
+static UvMod uvmod;
+
+static void uvtype(i32 i, char const *sig)
+{
+    DefType *d = uvmod.types + i;
+    *d = DefType{};
+    d->kind = DT_FUNC;
+    d->vals = uvmod.vals[i];
+    i32 n = 0;
+    b32 results = 0;
+    for (; *sig; sig++) {
+        ValType t = VT_BOT;
+        switch (*sig) {
+        case ':': results = 1;  continue;
+        case 'i': t = VT_I32;   break;
+        case 'I': t = VT_I64;   break;
+        case 'f': t = VT_F32;   break;
+        case 'v': t = VT_V128;  break;
+        }
+        d->vals[n++] = t;
+        if (results) {
+            d->nresults++;
+        } else {
+            d->nparams++;
+        }
+    }
+}
+
+static void uvinit()
+{
+    uvmod = UvMod{};
+    uvtype(0, ":");
+    uvtype(1, "i:i");
+    uvtype(2, "iI:f");
+    uvtype(3, "vvv:i");             // P = 6
+    uvtype(4, ":iiiiiii");          // R = 7
+    uvtype(5, "i:");
+    uvtype(6, ":");
+    uvmod.types[6].kind = DT_STRUCT;
+    uvtype(7, "ii:i");              // §6.11 (a) and (b)
+    uvtype(8, "v:v");
+    uvtype(9, "i:i");
+
+    swashm_Module *m = &uvmod.m;
+    m->ntypes       = 10;
+    m->types        = uvmod.types;
+    u32 functypes[] = {1, 0, 3, 4, 1, 2};
+    for (i32 i = 0; i < 6; i++) {
+        uvmod.functypes[i] = functypes[i];
+    }
+    m->functypes    = uvmod.functypes;
+    m->nfuncs       = 6;
+    m->nfuncimports = 1;
+    m->codes        = uvmod.codes;
+    uvmod.codes[1].zcount = 0;      // function 2: CALLZ0
+    uvmod.codes[2].zcount = 3;      // function 3: CALLZ4
+    uvmod.codes[3].zcount = 4;      // function 4: CALLZ4
+    uvmod.codes[4].zcount = 9;      // function 5: CALL
+
+    ValType tables[] = {
+        VT_FUNCREF,
+        VT_EXTERNREF,
+        HT_NOFUNC | VT_NULLABLE,
+        VT_CONCRETE | VT_NULLABLE | 1u<<VT_INDEX,   // a function type
+        VT_CONCRETE | VT_NULLABLE | 6u<<VT_INDEX,   // not a function type
+        VT_CONCRETE | 99u<<VT_INDEX,                // no such type
+    };
+    for (i32 i = 0; i < 6; i++) {
+        uvmod.tables[i].type = tables[i];
+    }
+    m->tables   = uvmod.tables;
+    m->ntables  = 6;
+    m->nmems    = 1;
+    m->nglobals = 2;
+    m->nelems   = 2;
+    m->ndatas   = 1;
+}
+
+struct UvFn {                       // a function under construction
+    Cell ir[8192];
+    i32  len;
+    u8   map[16384];
+    b32  ownmap;                    // keep map as set, don't rebuild it
+    Code code;
+};
+
+static UvFn uvfn;
+alignas(16) static byte uvscratch[1<<20];
+
+// Start function 1 afresh: type 0, frame slots, four locals to zero,
+// entry cost 1.
+static UvFn *uvbegin(i32 frame)
+{
+    UvFn *f = &uvfn;
+    f->len    = 0;
+    f->ownmap = 0;
+    f->code   = Code{};
+    f->code.ir         = f->ir;
+    f->code.frameslots = (u16)frame;
+    f->code.zcount     = 4;
+    f->code.cost       = 1;
+    f->code.funcidx    = 1;
+    f->code.typeidx    = 0;
+    return f;
+}
+
+// Append an instruction of op's format, zeroed; BRTAB with k entries
+// before the default.
+static Cell *uvemitk(UvFn *f, i32 op, i32 k)
+{
+    i32 cells = irformats[irinfo[op].format].cells;
+    if (irinfo[op].format == FMT_BRTAB) {
+        cells += k + 1;
+    }
+    Cell *ip = f->ir + f->len;
+    for (i32 i = 0; i < cells; i++) {
+        ip[i] = Cell{};
+    }
+    ip[0].op = (u64)op;
+    if (irinfo[op].format == FMT_BRTAB) {
+        ip[2].w.lo = (u32)k;
+    }
+    f->len += cells;
+    return ip;
+}
+
+static Cell *uvemit(UvFn *f, i32 op)
+{
+    return uvemitk(f, op, 0);
+}
+
+// Point branch cell br at cell target.
+static void uvto(UvFn *f, Cell *br, i32 target)
+{
+    br->br.disp = target - (i32)(br - f->ir);
+}
+
+// One unsigned LEB128.
+static i32 uvleb(u8 *p, u64 v)
+{
+    i32 n = 0;
+    do {
+        u8 b = v & 0x7f;
+        v >>= 7;
+        p[n++] = (u8)(b | (v ? 0x80 : 0));
+    } while (v);
+    return n;
+}
+
+// Set the length, and build the offset map every TRAPS, CHARGES and
+// CALLS instruction needs.
+static void uvseal(UvFn *f)
+{
+    f->code.len = f->len;
+    i32 n    = 0;
+    i32 prev = 0;
+    for (i32 i = 0; i < f->len;) {
+        i32 len = irlen(f->ir+i, f->len-i);
+        if (!len) {
+            break;                  // malformed: leave the map as it is
+        }
+        if (irinfo[f->ir[i].op].flags & (TRAPS|CHARGES|CALLS)) {
+            n += uvleb(f->map+n, (u64)(i - prev));
+            n += uvleb(f->map+n, 7);
+            prev = i;
+        }
+        i += len;
+    }
+    f->code.offmap  = n ? f->map : 0;
+    f->code.noffmap = n;
+}
+
+// Verify f with both checkers, which must agree; returns the verdict.
+// Unless f keeps its own map, the length and map are rebuilt first.
+static b32 uvrun(UvFn *f)
+{
+    if (!f->ownmap) {
+        uvseal(f);
+    }
+    Arena a = {uvscratch, uvscratch + countof(uvscratch)};
+    b32 fast = verify(&uvmod.m, &f->code, a);
+    b32 slow = slowverify(&uvmod.m, &f->code, a);
+    expect(fast == slow);
+    return fast;
+}
+
+// A function of one instruction, then RETP, branches landing on RETP.
+static Cell *uvone(i32 op, i32 k = 0)
+{
+    UvFn *f  = uvbegin(16);
+    Cell *ip = uvemitk(f, op, k);
+    i32   at = f->len;
+    uvemit(f, IR_RETP);
+    i32 len = irlen(ip, f->len - (i32)(ip - f->ir));
+    for (i32 j = irformats[irinfo[op].format].branch; j && j<len; j++) {
+        uvto(f, ip+j, at);
+    }
+    return ip;
+}
+
+#define UVOK   expect(uvrun(&uvfn))
+#define UVBAD  expect(!uvrun(&uvfn))
+
+static void unit_verify_code()
+{
+    UvFn *f = uvbegin(16);
+    uvemit(f, IR_RETP);
+    UVOK;
+    f->ownmap = 1;
+    Code good = f->code;
+    f->code.len = 0;                            UVBAD; f->code = good;
+    f->code.frameslots = 3;                     UVBAD; f->code = good;
+    f->code.frameslots = 4;                     UVOK;  f->code = good;
+    f->code.zfrom = 12;  f->code.zcount = 0;    UVOK;  f->code = good;
+    f->code.zfrom = 13;  f->code.zcount = 0;    UVBAD; f->code = good;
+    f->code.zcount = 16;                        UVOK;  f->code = good;
+    f->code.zcount = 17;                        UVBAD; f->code = good;
+    f->code.zfrom = 2;   f->code.zcount = 14;   UVOK;  f->code = good;
+    f->code.zfrom = 2;   f->code.zcount = 15;   UVBAD; f->code = good;
+    f->code.cost = 0x7fffffff;                  UVOK;  f->code = good;
+    f->code.cost = 0x80000000;                  UVBAD; f->code = good;
+    f->code.cost = 0xffffffff;                  UVBAD; f->code = good;
+    f->code.cost = 0;                           UVOK;  f->code = good;
+    f->code.funcidx = 0;                        UVBAD; f->code = good;
+    f->code.funcidx = 6;                        UVBAD; f->code = good;
+    f->code.funcidx = 0xffffffff;               UVBAD; f->code = good;
+    f->code.typeidx = 1;                        UVBAD; f->code = good;
+    f->code.pslots = 1;                         UVBAD; f->code = good;
+    f->code.rslots = 1;                         UVBAD; f->code = good;
+    f->code.ncatches = 1;                       UVBAD; f->code = good;
+    f->code.nclauses = 1;                       UVBAD; f->code = good;
+    f->code.nrefmaps = 1;                       UVBAD; f->code = good;
+    f->code.nreflocals = 1;                     UVBAD; f->code = good;
+
+    // Its type decides pslots and rslots: function 4, (i32) -> (i32)
+    f->code.funcidx = 4;
+    f->code.typeidx = 1;                        UVBAD;
+    f->code.pslots = f->code.rslots = 1;        UVOK;
+    uvmod.functypes[4] = 6;                     // not a function type
+    f->code.typeidx = 6;                        UVBAD;
+    uvmod.functypes[4] = 99;
+    f->code.typeidx = 99;                       UVBAD;
+    uvmod.functypes[4] = 1;
+    f->code = good;
+    // v128 parameters count twice: function 2, P = 6, R = 1
+    f->code.funcidx = 2;
+    f->code.typeidx = 3;
+    f->code.pslots  = 6;
+    f->code.rslots  = 1;                        UVOK;
+    f->code.frameslots = 5;                     UVBAD;  // P > frame
+    f->code.pslots = 3;                         UVBAD;
+    f->code = good;
+
+    expect(!verify(0, &f->code, Arena{}));
+    f->ir[0].op = IR_COUNT;                     UVBAD;
+    f->ir[0].op = (u64)1<<40;                   UVBAD;
+    f->ir[0].op = ~(u64)0;                      UVBAD;
+    f->ir[0].op = IR_ENTER;                     UVBAD;  // STUB ops
+    f->ir[0].op = IR_EXIT;                      UVBAD;
+    f->ir[0].op = IR_RETP;                      UVOK;
+    f->code.ir = 0;                             UVBAD;
+
+    // Terminators: the last instruction never falls through
+    f = uvbegin(16);
+    Cell *ip = uvemit(f, IR_I32ADD);            UVBAD;
+    uvemit(f, IR_RETP);                         UVOK;
+    ip = uvemit(f, IR_BRZ);
+    uvto(f, ip+2, 0);
+    ip[2].br.cost = 1;                          UVBAD;  // falls off the end
+    f = uvbegin(16);
+    ip = uvemit(f, IR_TRAP);
+    ip[1].w.lo = SWASHM_TRAP_UNREACHABLE;       UVOK;
+    f = uvbegin(16);
+    ip = uvemit(f, IR_BR);
+    uvto(f, ip+1, 0);
+    ip[1].br.cost = 1;                          UVOK;   // an infinite loop
+    f = uvbegin(16);
+    uvemit(f, IR_RETP);
+    uvemit(f, IR_I32EQZ);                       UVBAD;
+
+    // An instruction past the end
+    f = uvbegin(16);
+    uvemit(f, IR_RETP);
+    uvemit(f, IR_CONST64);
+    f->len--;                                   UVBAD;
+    f->len--;                                   UVBAD;
+}
+
+static void unit_verify_slots()
+{
+    // A: RET1's r.a; r.d, r.b, r.c unused
+    Cell *ip = uvone(IR_RET1);
+    ip[1].r.a = 15;                             UVOK;
+    ip[1].r.a = 16;                             UVBAD;
+    ip[1].r.a = 0xffff;                         UVBAD;
+    ip[1].r.a = 3;
+    ip[1].r.d = 1;                              UVBAD;
+    ip[1].r.d = 0;  ip[1].r.b = 1;              UVBAD;
+    ip[1].r.b = 0;  ip[1].r.c = 1;              UVBAD;
+
+    // DA, DAB, DABC, by width
+    ip = uvone(IR_I32EQZ);
+    ip[1].r = {15, 15, 0, 0};                   UVOK;
+    ip[1].r = {16, 0, 0, 0};                    UVBAD;
+    ip[1].r = {0, 16, 0, 0};                    UVBAD;
+    ip[1].r = {0, 0, 1, 0};                     UVBAD;
+    ip[1].r = {0, 0, 0, 1};                     UVBAD;
+    ip = uvone(IR_I32ADD);
+    ip[1].r = {15, 14, 13, 0};                  UVOK;
+    ip[1].r = {15, 14, 16, 0};                  UVBAD;
+    ip[1].r = {15, 14, 13, 1};                  UVBAD;
+    ip = uvone(IR_V128BITSELECT);
+    ip[1].r = {14, 14, 14, 14};                 UVOK;
+    ip[1].r = {15, 14, 14, 14};                 UVBAD;
+    ip[1].r = {14, 14, 14, 15};                 UVBAD;
+
+    // DAI and SAI: two slots, the imm32 anything
+    ip = uvone(IR_I32ADDI);
+    ip[1].ri = {15, 15, -1};                    UVOK;
+    ip[1].ri = {15, 15, (i32)0x80000000};       UVOK;
+    ip[1].ri = {16, 15, 1};                     UVBAD;
+    ip[1].ri = {15, 16, 1};                     UVBAD;
+    ip = uvone(IR_I32LOAD);
+    ip[1].ri = {15, 15, -1};                    UVOK;
+    ip = uvone(IR_I32STORE);
+    ip[1].ri = {15, 15, 0x7fffffff};            UVOK;
+    ip[1].ri = {16, 15, 0};                     UVBAD;
+    ip = uvone(IR_V128STORE);
+    ip[1].ri = {14, 15, 0};                     UVOK;
+    ip[1].ri = {15, 15, 0};                     UVBAD;
+    ip = uvone(IR_V128LOAD);
+    ip[1].ri = {14, 15, 0};                     UVOK;
+    ip[1].ri = {14, 16, 0};                     UVBAD;
+
+    // DI: ri.a unused; DK and DAK: cell 2 anything; DV: two slots
+    ip = uvone(IR_CONST32);
+    ip[1].ri = {15, 0, -7};                     UVOK;
+    ip[1].ri = {15, 1, -7};                     UVBAD;
+    ip[1].ri = {16, 0, -7};                     UVBAD;
+    ip = uvone(IR_CONST64);
+    ip[1].r = {15, 0, 0, 0};
+    ip[2].k = ~(u64)0;                          UVOK;
+    ip[1].r = {15, 1, 0, 0};                    UVBAD;
+    ip[1].r = {15, 0, 0, 1};                    UVBAD;
+    ip = uvone(IR_F32ADDK);
+    ip[1].r = {15, 15, 0, 0};
+    ip[2].k = 0x7fc00001;                       UVOK;
+    ip[1].r = {15, 16, 0, 0};                   UVBAD;
+    ip[1].r = {15, 15, 1, 0};                   UVBAD;
+    ip = uvone(IR_CONSTV);
+    ip[1].r.d = 14;
+    ip[2].k = ip[3].k = ~(u64)0;                UVOK;
+    ip[1].r.d = 15;                             UVBAD;
+
+    // MOVE: two spans of n
+    ip = uvone(IR_MOVE);
+    ip[1].r = {0, 0, 16, 0};                    UVOK;
+    ip[1].r = {0, 0, 17, 0};                    UVBAD;
+    ip[1].r = {8, 4, 8, 0};                     UVOK;
+    ip[1].r = {9, 4, 8, 0};                     UVBAD;
+    ip[1].r = {4, 9, 8, 0};                     UVBAD;
+    ip[1].r = {16, 16, 0, 0};                   UVOK;   // empty spans
+    ip[1].r = {17, 0, 0, 0};                    UVBAD;
+    ip[1].r = {4, 4, 4, 1};                     UVBAD;
+    ip[1].r = {0xffff, 0, 0xffff, 0};           UVBAD;
+
+    // RETN: a span of n from r.a
+    ip = uvone(IR_RETN);
+    ip[1].r = {0, 10, 6, 0};                    UVOK;
+    ip[1].r = {0, 10, 7, 0};                    UVBAD;
+    ip[1].r = {1, 10, 6, 0};                    UVBAD;
+    ip[1].r = {0, 10, 6, 1};                    UVBAD;
+
+    // SEL, and the SIMD formats
+    ip = uvone(IR_SELECT);
+    ip[1].r = {15, 15, 15, 15};                 UVOK;
+    ip[1].r = {15, 15, 15, 16};                 UVBAD;
+    ip = uvone(IR_SELECTV);
+    ip[1].r = {14, 14, 14, 15};                 UVOK;
+    ip[1].r = {14, 15, 14, 15};                 UVBAD;
+    ip = uvone(IR_I8X16SPLAT);
+    ip[1].r = {14, 15, 0, 0};                   UVOK;
+    ip[1].r = {15, 15, 0, 0};                   UVBAD;
+    ip[1].r = {14, 15, 1, 0};                   UVBAD;
+    ip = uvone(IR_V128ANYTRUE);
+    ip[1].r = {15, 14, 0, 0};                   UVOK;
+    ip[1].r = {15, 15, 0, 0};                   UVBAD;
+    ip[1].r = {15, 14, 0, 1};                   UVBAD;
+    ip = uvone(IR_I8X16SHL);
+    ip[1].r = {14, 14, 15, 0};                  UVOK;
+    ip[1].r = {14, 14, 16, 0};                  UVBAD;
+    ip[1].r = {14, 14, 15, 1};                  UVBAD;
+    ip = uvone(IR_I8X16EXTRACTLANES);
+    ip[1].r = {15, 14, 0, 0xffff};              UVOK;   // lanes are masked
+    ip[1].r = {15, 15, 0, 3};                   UVBAD;
+    ip[1].r = {15, 14, 1, 3};                   UVBAD;
+    ip = uvone(IR_I8X16REPLACELANE);
+    ip[1].r = {14, 14, 15, 99};                 UVOK;
+    ip[1].r = {14, 14, 16, 99};                 UVBAD;
+    ip = uvone(IR_I8X16SHUFFLE);
+    ip[1].r = {14, 14, 14, 0};
+    ip[2].k = ip[3].k = ~(u64)0;                UVOK;
+    ip[1].r = {14, 14, 14, 1};                  UVBAD;
+    ip[1].r = {14, 15, 14, 0};                  UVBAD;
+    ip = uvone(IR_V128LOAD8LANE);
+    ip[1].r = {14, 15, 14, 77};
+    ip[2].w.lo = 0xffffffff;                    UVOK;
+    ip[2].w.hi = 1;                             UVBAD;
+    ip[2].w.hi = 0;
+    ip[1].r = {14, 16, 14, 77};                 UVBAD;
+    ip[1].r = {14, 15, 15, 77};                 UVBAD;
+    ip = uvone(IR_V128STORE8LANE);              // r.d unused, so 0
+    ip[1].r = {0, 15, 14, 0};                   UVOK;
+}
+
+static void unit_verify_indexes()
+{
+    // DX: one index of the op's kind in ri.i
+    Cell *ip = uvone(IR_GLOBALGET);
+    ip[1].ri = {15, 0, 1};                      UVOK;
+    ip[1].ri = {15, 0, 2};                      UVBAD;
+    ip[1].ri = {15, 0, -1};                     UVBAD;
+    ip[1].ri = {16, 0, 0};                      UVBAD;
+    ip = uvone(IR_GLOBALGETV);
+    ip[1].ri = {14, 0, 0};                      UVOK;
+    ip[1].ri = {15, 0, 0};                      UVBAD;
+    ip = uvone(IR_MEMSIZE);
+    ip[1].ri = {3, 0, 0};                       UVOK;
+    ip[1].ri = {3, 0, 1};                       UVBAD;
+    ip = uvone(IR_DATADROP);
+    ip[1].ri = {0, 0, 0};                       UVOK;
+    ip[1].ri = {0, 0, 1};                       UVBAD;
+    ip = uvone(IR_ELEMDROP);
+    ip[1].ri = {0, 0, 1};                       UVOK;
+    ip[1].ri = {0, 0, 2};                       UVBAD;
+    ip = uvone(IR_REFFUNC);
+    ip[1].ri = {2, 0, 5};                       UVOK;
+    ip[1].ri = {2, 0, 6};                       UVBAD;
+    ip = uvone(IR_TABLEGET);
+    ip[1].ri = {2, 15, 5};                      UVOK;
+    ip[1].ri = {2, 16, 5};                      UVBAD;
+    ip[1].ri = {2, 15, 6};                      UVBAD;
+
+    // BULK: X1 in w.lo, X2 in w.hi, 0 where the op has none; r.d only
+    // for producers
+    ip = uvone(IR_MEMFILL);
+    ip[1].r = {0, 15, 15, 15};                  UVOK;
+    ip[2].w.hi = 1;                             UVBAD;
+    ip[2].w.hi = 0;  ip[2].w.lo = 1;            UVBAD;
+    ip[2].w.lo = 0;  ip[1].r.d = 1;             UVBAD;
+    ip[1].r = {0, 15, 16, 15};                  UVBAD;
+    ip = uvone(IR_MEMINIT);
+    ip[2].w = {0, 0};                           UVOK;
+    ip[2].w = {1, 0};                           UVBAD;
+    ip[2].w = {0, 1};                           UVBAD;
+    ip = uvone(IR_MEMCOPY);
+    ip[2].w = {0, 0};                           UVOK;
+    ip[2].w = {0, 1};                           UVBAD;
+    ip = uvone(IR_TABLEGROW);
+    ip[1].r = {15, 14, 13, 0};
+    ip[2].w = {5, 0};                           UVOK;
+    ip[2].w = {6, 0};                           UVBAD;
+    ip[2].w = {5, 1};                           UVBAD;
+    ip = uvone(IR_TABLECOPY);
+    ip[2].w = {5, 4};                           UVOK;   // any element type
+    ip[2].w = {5, 6};                           UVBAD;
+    ip = uvone(IR_TABLEINIT);
+    ip[2].w = {1, 5};                           UVOK;
+    ip[2].w = {2, 5};                           UVBAD;
+
+    // TRAP: a code; FUEL: a cost in [1, 2^31)
+    ip = uvone(IR_TRAP);
+    ip[1].w = {SWASHM_TRAP_UNREACHABLE, 0};     UVOK;
+    ip[1].w = {SWASHM_TRAP_INTERNAL, 0};        UVOK;
+    ip[1].w = {0, 0};                           UVBAD;
+    ip[1].w = {SWASHM_TRAP_INTERNAL+1, 0};      UVBAD;
+    ip[1].w = {SWASHM_TRAP_UNREACHABLE, 1};     UVBAD;
+    ip = uvone(IR_FUEL);
+    ip[1].w = {1, 0};                           UVOK;
+    ip[1].w = {0x7fffffff, 0};                  UVOK;
+    ip[1].w = {0, 0};                           UVBAD;
+    ip[1].w = {0x80000000, 0};                  UVBAD;
+    ip[1].w = {1, 1};                           UVBAD;
+}
+
+static void unit_verify_calls()
+{
+    // CALL: a code index; base + max(P, R) in the frame, P and R from
+    // the callee's type; calls need an entry cost
+    Cell *ip = uvone(IR_CALL);
+    ip[1].r.d  = 10;
+    ip[2].w.lo = 1;                             UVOK;   // function 2, P = 6
+    ip[1].r.d  = 11;                            UVBAD;
+    ip[1].r.d  = 9;
+    ip[2].w.lo = 2;                             UVOK;   // function 3, R = 7
+    ip[1].r.d  = 10;                            UVBAD;
+    ip[2].w.lo = 4;                             UVOK;   // function 5
+    ip[2].w.lo = 5;                             UVBAD;  // no code 5
+    ip[2].w.lo = 0xffffffff;                    UVBAD;
+    ip[1].r.d  = 0;  ip[2].w.lo = 0;            UVOK;   // itself
+    ip[2].w.hi = 1;                             UVBAD;
+    ip[2].w.hi = 0;  ip[1].r.a = 1;             UVBAD;
+    ip[1].r.a  = 0;  uvfn.code.cost = 0;        UVBAD;
+    uvfn.code.cost = 1;
+    ip[0].op = IR_CALLZ0;                       UVOK;
+    ip[0].op = IR_CALLZ4;                       UVOK;
+    ip[2].w.lo = 1;
+    uvmod.functypes[2] = 99;                    UVBAD;  // a bad module
+    uvmod.functypes[2] = 3;                     UVOK;
+
+    // CALLX: a function index in ri.i
+    ip = uvone(IR_CALLX);
+    ip[1].ri = {15, 0, 0};                      UVOK;   // the import, 1:1
+    ip[1].ri = {16, 0, 0};                      UVBAD;
+    ip[1].ri = {10, 0, 2};                      UVOK;
+    ip[1].ri = {11, 0, 2};                      UVBAD;
+    ip[1].ri = {0, 0, 6};                       UVBAD;
+    ip[1].ri = {0, 0, -1};                      UVBAD;
+    ip[1].ri = {0, 1, 0};                       UVBAD;  // ri.a unused
+
+    // CALLI: a function type, a table of function references
+    ip = uvone(IR_CALLI);
+    ip[1].r = {15, 15, 0, 0};
+    ip[2].w = {1, 0};                           UVOK;
+    ip[2].w = {1, 1};                           UVBAD;  // externref
+    ip[2].w = {1, 2};                           UVOK;   // nullfuncref
+    ip[2].w = {1, 3};                           UVOK;   // (ref null $1)
+    ip[2].w = {1, 4};                           UVBAD;  // a struct type
+    ip[2].w = {1, 5};                           UVBAD;  // no such type
+    ip[2].w = {1, 6};                           UVBAD;
+    ip[2].w = {6, 0};                           UVBAD;  // not a function
+    ip[2].w = {10, 0};                          UVBAD;
+    ip[2].w = {3, 0};                           UVBAD;  // P = 6 at 15
+    ip[1].r = {10, 15, 0, 0};                   UVOK;
+    ip[1].r = {10, 16, 0, 0};                   UVBAD;
+    ip[1].r = {10, 15, 1, 0};                   UVBAD;
+    ip[1].r = {10, 15, 0, 0};
+    uvfn.code.cost = 0;                         UVBAD;
+}
+
+static void unit_verify_branches()
+{
+    // BR: a target at an instruction start, in the function
+    UvFn *f  = uvbegin(16);
+    Cell *br = uvemit(f, IR_BR);                // 0
+    uvemit(f, IR_CONST64);                      // 2
+    uvemit(f, IR_RETP);                         // 5
+    uvto(f, br+1, 5);                           UVOK;
+    uvto(f, br+1, 2);                           UVOK;
+    uvto(f, br+1, 3);                           UVBAD;  // inside CONST64
+    uvto(f, br+1, 4);                           UVBAD;
+    uvto(f, br+1, 6);                           UVBAD;  // past the end
+    uvto(f, br+1, -1);                          UVBAD;
+    br[1].br.disp = 0x7fffffff;                 UVBAD;
+    br[1].br.disp = (i32)0x80000000;            UVBAD;
+    uvto(f, br+1, 0);                           UVBAD;  // backward, free
+    br[1].br.cost = 1;                          UVOK;
+    br[1].br.cost = 0xffff;                     UVOK;
+    br[1].br.x    = 1;                          UVBAD;
+    br[1].br.x    = 0;
+    uvto(f, br+1, 5);
+    br[1].br.cost = 0;                          UVOK;   // forward, free
+
+    // Conditional: backward to an earlier start, or to itself
+    f = uvbegin(16);
+    uvemit(f, IR_CONST64);                      // 0
+    Cell *bz = uvemit(f, IR_BRZ);               // 3
+    uvemit(f, IR_RETP);                         // 6
+    uvto(f, bz+2, 0);                           UVBAD;
+    bz[2].br.cost = 1;                          UVOK;
+    uvto(f, bz+2, 1);                           UVBAD;
+    uvto(f, bz+2, 3);                           UVOK;   // to itself
+    bz[2].br.cost = 0;                          UVBAD;
+    bz[2].br.cost = 1;
+    bz[1].r.a = 16;                             UVBAD;
+    bz[1].r.a = 15;                             UVOK;
+    bz[1].r.d = 1;                              UVBAD;
+    bz[1].r.d = 0;   bz[1].r.c = 0xffff;        UVOK;   // fall cost
+    bz[1].r.b = 15;                             UVOK;   // r.b: a slot
+    bz[1].r.b = 16;                             UVBAD;
+    bz[1].r.b = 0;   bz[2].br.x = 3;            UVBAD;
+
+    Cell *ip = uvone(IR_BREQ);
+    ip[1].r = {0, 15, 15, 9};                   UVOK;
+    ip[1].r = {0, 15, 16, 9};                   UVBAD;
+    ip = uvone(IR_BRLTSI);
+    ip[1].r = {0, 15, 0xffff, 9};               UVOK;   // imm16
+    ip[1].r = {0, 16, 0xffff, 9};               UVBAD;
+    ip[1].r = {1, 15, 0xffff, 9};               UVBAD;
+
+    // BRM: spans; BRCM: spans, a condition slot, a u32 fall cost
+    ip = uvone(IR_BRM);
+    ip[1].r = {8, 0, 8, 0};                     UVOK;
+    ip[1].r = {9, 0, 8, 0};                     UVBAD;
+    ip[1].r = {8, 0, 8, 1};                     UVBAD;
+    ip = uvone(IR_BRCM);
+    ip[1].r = {8, 0, 8, 15};
+    ip[2].w = {0x7fffffff, 0};                  UVOK;
+    ip[2].w = {0x80000000, 0};                  UVBAD;
+    ip[2].w = {0, 1};                           UVBAD;
+    ip[2].w = {0, 0};                           UVOK;
+    ip[1].r = {8, 0, 8, 16};                    UVBAD;
+    ip[1].r = {8, 9, 8, 0};                     UVBAD;
+    ip[1].r = {8, 0, 8, 0};
+    ip[3].br.x = 1;                             UVBAD;
+
+    // BRTABLE: k + 1 branch cells, each x a span of r.c slots
+    ip = uvone(IR_BRTABLE, 2);                  // cells 0-5, RETP at 6
+    ip[1].r = {0, 15, 12, 4};
+    ip[3].br.x = 12;  ip[4].br.x = 0;  ip[5].br.x = 5;
+    UVOK;
+    ip[4].br.x = 13;                            UVBAD;
+    ip[4].br.x = 0;   ip[1].r.b = 13;           UVBAD;
+    ip[1].r.b = 12;   ip[1].r.a = 16;           UVBAD;
+    ip[1].r.a = 15;   ip[1].r.d = 1;            UVBAD;
+    ip[1].r.d = 0;    ip[2].w.hi = 1;           UVBAD;
+    ip[2].w.hi = 0;   uvto(&uvfn, ip+4, 2);     UVBAD;  // the count cell
+    uvto(&uvfn, ip+4, 0);                       UVBAD;  // backward, free
+    ip[4].br.cost = 1;                          UVOK;
+    ip[2].w.lo = 3;                             UVBAD;  // RETP as an entry
+    ip[2].w.lo = 0xffffffff;                    UVBAD;
+    ip[2].w.lo = 0x7ffffffe;                    UVBAD;
+    ip[2].w.lo = 2;
+    ip[1].r.c = 0;
+    ip[3].br.x = ip[4].br.x = ip[5].br.x = 16;  UVOK;   // empty spans
+    ip = uvone(IR_BRTABLE, 0);                  // only the default
+    UVOK;
+}
+
+static void unit_verify_offmap()
+{
+    // A pair at every TRAPS, CHARGES and CALLS instruction
+    UvFn *f = uvbegin(16);
+    uvemit(f, IR_I32ADD);                       // 0: no pair needed
+    Cell *dv = uvemit(f, IR_I32DIVS);           // 2: TRAPS
+    Cell *fu = uvemit(f, IR_FUEL);              // 4: CHARGES
+    fu[1].w.lo = 1;
+    uvemit(f, IR_RETP);                         // 6
+    (void)dv;
+    UVOK;
+    f->ownmap = 1;
+    u8 cases[][24] = {                          // length, then bytes
+        {4, 2, 7, 2, 7},                        // as uvseal builds it
+        {6, 0, 0, 2, 0, 2, 0},                  // an extra pair at 0
+        {6, 2, 0, 2, 0, 1, 0},                  // an extra at 5
+        {6, 2, 0, 0, 0, 2, 0},                  // a duplicate at 2
+        {5, 0x82, 0x00, 7, 2, 7},               // an overlong delta
+        {13, 2, 0xff, 0xff, 0xff, 0xff, 0xff,   // a 10-byte offset
+         0xff, 0xff, 0xff, 0xff, 0x01, 2, 7},
+    };
+    for (i32 i = 0; i < countof(cases); i++) {
+        f->code.offmap  = cases[i] + 1;
+        f->code.noffmap = cases[i][0];
+        UVOK;
+    }
+    u8 bad[][24] = {
+        {2, 2, 7},                              // FUEL missing
+        {2, 4, 7},                              // DIVS missing
+        {4, 3, 7, 1, 7},                        // at 3, not 2
+        {4, 2, 7, 2, 0x87},                     // truncated
+        {5, 2, 7, 2, 7, 3},                     // a trailing half pair
+        {6, 2, 7, 2, 7, 9, 7},                  // a pair past the end
+        {6, 2, 7, 2, 7, 3, 7},                  // a pair at 7 = len
+        {14, 2, 0xff, 0xff, 0xff, 0xff, 0xff,   // an 11-byte offset
+         0xff, 0xff, 0xff, 0xff, 0x81, 0x01, 2, 7},
+        {13, 0xff, 0xff, 0xff, 0xff, 0xff,      // a 2^63 delta
+         0xff, 0xff, 0xff, 0xff, 0x7f, 7, 2, 7},
+        {12, 0x82, 0x80, 0x80, 0x80, 0x80,      // 2 + 2^35
+         0x01, 7, 2, 7, 0, 0, 0},
+    };
+    for (i32 i = 0; i < countof(bad); i++) {
+        f->code.offmap  = bad[i] + 1;
+        f->code.noffmap = bad[i][0];
+        UVBAD;
+    }
+    f->code.offmap  = 0;
+    f->code.noffmap = 4;                        UVBAD;
+    f->code.offmap  = cases[0] + 1;
+    f->code.noffmap = -1;                       UVBAD;
+
+    // No instruction needs a pair: none, or any well-formed ones
+    f = uvbegin(16);
+    uvemit(f, IR_RETP);
+    uvseal(f);
+    f->ownmap = 1;
+    f->code.offmap  = 0;
+    f->code.noffmap = 0;                        UVOK;
+    f->code.offmap  = cases[1] + 1;
+    f->code.noffmap = 2;                        UVOK;
+}
+
+// Functions longer than the stack bitmap: the same verdicts with any
+// scratch that holds the bitmap, and rejected with less (xfinish reports
+// OOM before that can happen).
+static void unit_verify_windows()
+{
+    // A loop over 3000 cells, branches across 2048 both ways
+    UvFn *f = uvbegin(16);
+    for (i32 i = 0; i < 1000; i++) {
+        Cell *ip = uvemit(f, i%3 ? IR_I32ADD : IR_CONST64);
+        ip[1].r.d = 1;
+    }
+    i32   mid = f->len;
+    Cell *bz  = uvemit(f, IR_BRZ);
+    for (i32 i = 0; i < 1000; i++) {
+        uvemit(f, i%2 ? IR_I32EQZ : IR_CONSTV);
+    }
+    Cell *br = uvemit(f, IR_BR);
+    i32   end = f->len;
+    uvemit(f, IR_RETP);
+    uvto(f, bz+2, end);
+    uvto(f, br+1, 0);
+    br[1].br.cost = 1;
+    expect(f->len > 3*VF_SMALL/2);
+    uvseal(f);
+
+    Arena none = {};
+    Arena some = {uvscratch, uvscratch + countof(uvscratch)};
+    Arena tiny = {uvscratch, uvscratch + vfneed(f->len)};
+    Arena less = {uvscratch, uvscratch + 16*((f->len+63)/64) - 1};
+    expect(verify(&uvmod.m, &f->code, some));
+    expect(verify(&uvmod.m, &f->code, tiny));
+    expect(!verify(&uvmod.m, &f->code, less));
+    expect(!verify(&uvmod.m, &f->code, none));
+    expect(slowverify(&uvmod.m, &f->code, some));
+
+    // Scratch just big enough for both bitmaps, or a little short, at
+    // every alignment of its end: accepted when they fit at the back,
+    // with vfneed always enough, and nothing written below scratch.beg
+    iz words = (f->len + 63)/64;
+    for (iz size = 16*words-16; size <= vfneed(f->len)+16; size++) {
+        for (iz skew = 0; skew < 8; skew++) {
+            byte *beg = uvscratch + 64 + skew;
+            xset(uvscratch, 0x5a, 64+skew);
+            Arena edge = {beg, beg + size};
+            uptr  end  = (uptr)edge.end & ~(uptr)7;
+            b32   fits = (iz)(end - (uptr)beg) >= 16*words;
+            expect(verify(&uvmod.m, &f->code, edge) == fits);
+            expect(fits || size<vfneed(f->len));
+            b32 kept = 1;
+            for (iz k = 0; k < 64+skew; k++) {
+                kept &= uvscratch[k] == 0x5a;
+            }
+            expect(kept);
+        }
+    }
+
+    i32 targets[] = {mid, end, 1, mid-1, VF_SMALL, VF_SMALL+1, end+1};
+    for (i32 k = 0; k < countof(targets); k++) {
+        i32 t = targets[k];
+        b32 start = t==mid || t==end || t==0;
+        for (i32 i = 0; i < mid; i += irlen(f->ir+i, f->len-i)) {
+            start |= i == t;
+        }
+        for (i32 i = mid+3; i < end; i += irlen(f->ir+i, f->len-i)) {
+            start |= i == t;
+        }
+        uvto(f, bz+2, t);
+        bz[2].br.cost = 1;
+        b32 want = start && t<f->len;
+        expect(verify(&uvmod.m, &f->code, some) == want);
+        expect(verify(&uvmod.m, &f->code, tiny) == want);
+        expect(slowverify(&uvmod.m, &f->code, some) == want);
+    }
+}
+
+// A long flat body loaded with too little scratch for verify's bitmap
+// fails with SWASHM_OOM, never slowly: verify once fell back to stack
+// windows, each a pass over the whole IR, quadratic in the body.
+alignas(16) static u8   uvbigwasm[1<<18];
+alignas(16) static byte uvbigperm[1<<24];
+
+static swashm_Load uvbigload(iz wasmlen, iz nscratch)
+{
+    swashm_Arena perm = {uvbigperm, uvbigperm + countof(uvbigperm)};
+    swashm_Arena scr  = {uvscratch, uvscratch + nscratch};
+    return swashm_load(&perm, scr, swashm_Str{uvbigwasm, wasmlen}, 0);
+}
+
+static void unit_verify_bigbody()
+{
+    // (func (local i32) {local.get 0 local.get 0 i32.add local.set 0}*)
+    i32  reps = 30000;
+    iz   blen = 3 + 7*(iz)reps + 1;     // locals, code, end
+    u8  *p    = uvbigwasm;
+    u8   head[] = {0,'a','s','m', 1,0,0,0, 1,4,1,0x60,0,0, 3,2,1,0, 10};
+    xcpy(p, head, countof(head));
+    p += countof(head);
+    iz   lens[] = {1 + 3 + blen, blen}; // section, then body, 3-byte LEBs
+    for (i32 k = 0; k < 2; k++) {
+        *p++ = (u8)((lens[k]&0x7f) | 0x80);
+        *p++ = (u8)(((lens[k]>>7)&0x7f) | 0x80);
+        *p++ = (u8)(lens[k]>>14);
+        if (!k) {
+            *p++ = 1;                   // one body
+        }
+    }
+    *p++ = 1;  *p++ = 1;  *p++ = 0x7f;
+    for (i32 i = 0; i < reps; i++) {
+        u8 rep[] = {0x20,0, 0x20,0, 0x6a, 0x21,0};
+        xcpy(p, rep, countof(rep));
+        p += countof(rep);
+    }
+    *p++ = 0x0b;
+    iz wasmlen = p - uvbigwasm;
+    expect(wasmlen <= countof(uvbigwasm));
+
+    swashm_Load r = uvbigload(wasmlen, countof(uvscratch));
+    expect(r.status == SWASHM_OK);
+    i32 n    = r.module->codes[0].len;
+    iz  need = vfneed(n);
+    expect(n > VF_SMALL);
+
+    // Some scratch above the bitmap's suffices, and less is OOM
+    b32 ok = 0;
+    for (iz s = need; !ok && s<countof(uvscratch); s += 64) {
+        r  = uvbigload(wasmlen, s);
+        ok = r.status == SWASHM_OK;
+        expect(ok || r.status==SWASHM_OOM);
+    }
+    expect(ok);
+    iz less[] = {need-1, need/2, 4096, 64};
+    for (i32 k = 0; k < countof(less); k++) {
+        r = uvbigload(wasmlen, less[k]);
+        expect(r.status == SWASHM_OOM);
+    }
+}
+
+static void unit_verify_irlen()
+{
+    Cell ir[8] = {};
+    ir[0].op = IR_RETP;
+    expect(irlen(ir, 0) == 0);
+    expect(irlen(ir, 1) == 1);
+    expect(irlen(ir, 8) == 1);
+    ir[0].op = IR_CONST64;
+    expect(irlen(ir, 2) == 0);
+    expect(irlen(ir, 3) == 3);
+    ir[0].op = IR_CONSTV;
+    expect(irlen(ir, 3)==0 && irlen(ir, 4)==4);
+    ir[0].op = IR_COUNT;
+    expect(irlen(ir, 8) == 0);
+    ir[0].op = (u64)IR_RETP | (u64)1<<32;
+    expect(irlen(ir, 8) == 0);
+    ir[0].op   = IR_BRTABLE;
+    ir[2].w.lo = 0;
+    expect(irlen(ir, 2)==0 && irlen(ir, 3)==0 && irlen(ir, 4)==4);
+    ir[2].w.lo = 4;
+    expect(irlen(ir, 7)==0 && irlen(ir, 8)==8);
+    ir[2].w.lo = 0xffffffff;
+    expect(irlen(ir, 8) == 0);
+    expect(irlen(ir, 0x7fffffff) == 0);
+    ir[2].w.lo = 0x7ffffffb;
+    expect(irlen(ir, 0x7fffffff) == 0x7fffffff);
+    for (i32 op = 0; op < IR_COUNT; op++) {
+        ir[0].op   = (u64)op;
+        ir[2].w.lo = 1;
+        i32 want = irformats[irinfo[op].format].cells;
+        want += irinfo[op].format==FMT_BRTAB ? 2 : 0;
+        expect(irlen(ir, 8) == want);
+    }
+}
+
+static void unit_verify_link()
+{
+    // Labels from run(), which may share addresses while handlers are
+    // stubs, then distinct stand-ins, so the disassembler can tell them
+    // apart
+    static byte   fake[IR_COUNT];
+    static void  *fakelabels[IR_COUNT];
+    void *const  *real = 0;
+    run(0, &real);
+    for (i32 op = 0; op < IR_COUNT; op++) {
+        fakelabels[op] = fake + op;
+    }
+
+    for (i32 pass = 0; pass < 2; pass++) {
+        void *const *labels = pass ? fakelabels : real;
+
+        // Calls to codes with 0, 3, 4 and 9 locals to zero, the last
+        // emitted as a variant the linker picks again, and the rest
+        UvFn *f = uvbegin(16);
+        Cell *calls[5];
+        for (i32 i = 0; i < 5; i++) {
+            calls[i] = uvemit(f, i==4 ? IR_CALLZ0 : IR_CALL);
+            calls[i][2].w.lo = (u32)(i<4 ? i+1 : 4);
+        }
+        Cell *k = uvemit(f, IR_CONST64);
+        k[2].k  = 0x1234;
+        uvemit(f, IR_RETP);
+        expect(uvrun(f));
+        linkcode(&uvmod.m, &f->code, labels);
+        i32 want[] = {IR_CALLZ0, IR_CALLZ4, IR_CALLZ4, IR_CALL, IR_CALL};
+        for (i32 i = 0; i < 5; i++) {
+            expect(calls[i][0].h == labels[want[i]]);
+            expect(calls[i][2].p == uvmod.codes + (i<4 ? i+1 : 4));
+        }
+        expect(k[0].h==labels[IR_CONST64] && k[2].k==0x1234);
+        expect(f->ir[f->len-1].h == labels[IR_RETP]);
+        if (!pass) {
+            continue;
+        }
+
+        // The disassembler reads linked IR through the labels
+        Arena a = {uvscratch, uvscratch + countof(uvscratch)};
+        swashm_Str s = disasm(&a, &uvmod.m, &f->code, labels);
+        expect(streq(s, cstr(
+            " 0  CALLZ0  base s0, $2\n"
+            " 3  CALLZ4  base s0, $3\n"
+            " 6  CALLZ4  base s0, $4\n"
+            " 9  CALL    base s0, $5\n"
+            "12  CALL    base s0, $5\n"
+            "15  CONST64 s0, 0x0000000000001234\n"
+            "18  RETP\n")));
+    }
+}
+
+// §6.11's examples, disassembled from the IR the text shows.
+static void unit_verify_disasm()
+{
+    // (a) the loop summing an array: (i32 i32) -> i32, locals at s2, s3
+    UvFn *f = uvbegin(6);
+    f->code.funcidx = 1;
+    f->code.typeidx = 7;
+    uvmod.functypes[1] = 7;
+    f->code.pslots = 2;
+    f->code.rslots = 1;
+    f->code.zfrom  = 2;
+    f->code.zcount = 2;
+    f->code.cost   = 3;
+    Cell *ip = uvemit(f, IR_BRZ);
+    ip[1].r = {0, 1, 0, 16};
+    ip[2].br.cost = 1;
+    uvto(f, ip+2, 14);
+    ip = uvemit(f, IR_I32LOAD);
+    ip[1].ri = {4, 0, 0};
+    ip = uvemit(f, IR_I32ADD);
+    ip[1].r = {2, 4, 2, 0};
+    ip = uvemit(f, IR_I32ADDI);
+    ip[1].ri = {0, 0, 4};
+    ip = uvemit(f, IR_I32ADDI);
+    ip[1].ri = {3, 3, 1};
+    ip = uvemit(f, IR_BRNE);
+    ip[1].r = {0, 3, 1, 1};
+    ip[2].br.cost = 16;
+    uvto(f, ip+2, 3);
+    ip = uvemit(f, IR_RET1);
+    ip[1].r.a = 2;
+    expect(uvrun(f));
+    Arena a = {uvscratch, uvscratch + countof(uvscratch)};
+    swashm_Str s = disasm(&a, &uvmod.m, &f->code, 0);
+    expect(streq(s, cstr(
+        " 0  BRZ     s1                    fuel 1/16  → 14\n"
+        " 3  I32LOAD s4, [s0 + 0]\n"
+        " 5  I32ADD  s2, s4, s2\n"
+        " 7  I32ADDI s0, s0, 4\n"
+        " 9  I32ADDI s3, s3, 1\n"
+        "11  BRNE    s3, s1                fuel 16/1  → 3\n"
+        "14  RET1    s2\n")));
+
+    // (b) br_table carrying a value
+    f = uvbegin(4);
+    f->code.typeidx = 7;
+    f->code.pslots  = 2;
+    f->code.rslots  = 1;
+    f->code.zfrom   = 0;
+    f->code.zcount  = 0;
+    f->code.cost    = 4;
+    ip = uvemitk(f, IR_BRTABLE, 2);
+    ip[1].r = {0, 0, 1, 1};
+    i32 to[] = {6, 8, 6};
+    for (i32 j = 0; j < 3; j++) {
+        uvto(f, ip+3+j, to[j]);
+        ip[3+j].br.x    = (u16)(to[j]==6 ? 3 : 2);
+        ip[3+j].br.cost = (u16)(to[j]==6 ? 1 : 0);
+    }
+    ip = uvemit(f, IR_I32ADDI);
+    ip[1].ri = {2, 3, 100};
+    ip = uvemit(f, IR_RET1);
+    ip[1].r.a = 2;
+    expect(uvrun(f));
+    s = disasm(&a, &uvmod.m, &f->code, 0);
+    expect(streq(s, cstr(
+        " 0  BRTABLE idx s0, src s1, n 1\n"
+        " 2    count 2\n"
+        " 3    → 6   dst s3  fuel 1\n"
+        " 4    → 8   dst s2  fuel 0\n"
+        " 5    → 6   dst s3  fuel 1\n"
+        " 6  I32ADDI s2, s3, 100\n"
+        " 8  RET1    s2\n")));
+    uvmod.functypes[1] = 0;
+
+    // Every other format, and what isn't an op
+    f = uvbegin(16);
+    ip = uvemit(f, IR_I32STORE);   ip[1].ri = {5, 6, 8};
+    ip = uvemit(f, IR_CONST32);    ip[1].ri = {5, 0, -3};
+    ip = uvemit(f, IR_GLOBALSET);  ip[1].ri = {5, 0, 1};
+    ip = uvemit(f, IR_MOVE);       ip[1].r  = {1, 2, 3, 0};
+    ip = uvemit(f, IR_CALLI);      ip[1].r  = {4, 7, 0, 0};
+    ip[2].w = {1, 2};
+    ip = uvemit(f, IR_MEMINIT);    ip[1].r  = {0, 1, 2, 3};
+    ip = uvemit(f, IR_BRLTSI);     ip[1].r  = {0, 4, 0xfffe, 2};
+    ip[2].br.cost = 5;
+    uvto(f, ip+2, 0);
+    ip = uvemit(f, IR_FUEL);       ip[1].w  = {9, 0};
+    ip = uvemit(f, IR_RETN);       ip[1].r  = {0, 4, 2, 0};
+    expect(uvrun(f));
+    s = disasm(&a, &uvmod.m, &f->code, 0);
+    expect(streq(s, cstr(
+        " 0  I32STORE [s6 + 8], s5\n"
+        " 2  CONST32 s5, -3\n"
+        " 4  GLOBALSET s5, s0, global 1\n"
+        " 6  MOVE    s1, s2, n 3\n"
+        " 8  CALLI   base s4, s7, type 1, table 2\n"
+        "11  MEMINIT s0, s1, s2, s3, data 0, mem 0\n"
+        "14  BRLTSI  s4, -2                fuel 5/2   → 0\n"
+        "17  FUEL    9\n"
+        "19  RETN    s4, n 2\n")));
+    f->ir[2].op = IR_COUNT;
+    s = disasm(&a, &uvmod.m, &f->code, 0);
+    expect(streq(s, cstr(" 0  I32STORE [s6 + 8], s5\n 2  ?\n")));
+}
+
+// Random corruptions of valid functions: both checkers must agree on
+// every one, whatever it is.
+static void unit_verify_mutations()
+{
+    u64 rng = 0x9e3779b97f4a7c15;
+    i32 accepted = 0;
+    for (i32 round = 0; round < 3000; round++) {
+        UvFn *f = uvbegin(12);
+        Cell *bz = uvemit(f, IR_BRZ);
+        bz[1].r.a = 3;
+        Cell *ld = uvemit(f, IR_I32LOAD);
+        ld[1].ri = {4, 0, 8};
+        Cell *call = uvemit(f, IR_CALLI);
+        call[1].r = {5, 4, 0, 0};
+        call[2].w = {1, 0};
+        Cell *bt = uvemitk(f, IR_BRTABLE, 2);
+        bt[1].r = {0, 4, 5, 1};
+        Cell *mv = uvemit(f, IR_MOVE);
+        mv[1].r = {6, 5, 2, 0};
+        Cell *br = uvemit(f, IR_BR);
+        i32 end = f->len;
+        uvemit(f, IR_RETP);
+        uvto(f, bz+2, end);
+        for (i32 j = 3; j < 6; j++) {
+            uvto(f, bt+j, (i32)(mv - f->ir));
+            bt[j].br.x = 9;
+        }
+        uvto(f, br+1, 0);
+        br[1].br.cost = 2;
+        uvseal(f);
+        f->ownmap = round & 1;      // half keep the map as it was
+
+        i32 nmut = 1 + (i32)(rng>>62);
+        for (i32 k = 0; k < nmut; k++) {
+            rng = rng*0x3243f6a8885a308d + 1;
+            u64 r    = rng >> 16;
+            i32 cell = (i32)(r % (u64)f->len);
+            switch (r>>40 & 7) {
+            case 0:  f->ir[cell].k ^= (u64)1 << (r>>32 & 63);       break;
+            case 1:  f->ir[cell].r.d = (u16)(r>>24);                break;
+            case 2:  f->ir[cell].r.c = (u16)(r>>20 & 15);           break;
+            case 3:  f->ir[cell].op  = (r>>24) % (IR_COUNT + 2);    break;
+            case 4:  f->ir[cell].br.disp += (i32)(r>>24 & 7) - 3;   break;
+            case 5:  f->code.frameslots = (u16)(r>>24 & 15);        break;
+            case 6:  f->len = f->code.len -= (i32)(r>>24 & 3);      break;
+            case 7:  f->map[r>>24 & 7] ^= (u8)(1 << (r>>28 & 7));   break;
+            }
+        }
+        accepted += uvrun(f);
+    }
+    expect(accepted > 0);
+    expect(accepted < 3000);
+}
+
 static void unit_verify()
 {
+    uvinit();
+    unit_verify_code();
+    unit_verify_slots();
+    unit_verify_indexes();
+    unit_verify_calls();
+    unit_verify_branches();
+    unit_verify_offmap();
+    unit_verify_windows();
+    unit_verify_bigbody();
+    unit_verify_irlen();
+    unit_verify_link();
+    unit_verify_disasm();
+    unit_verify_mutations();
 }

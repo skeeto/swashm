@@ -116,7 +116,8 @@ enum IrOp : i32 {
 //      function's type; for CALLI cell 2's type
 //   c  a cost, u16
 //   i  an imm16, sign-extended to the compared width, for unsigned
-//      relations too
+//      relations too; in DABI and DASI a shift or rotate count, which
+//      the handler masks to the operand width
 //   l  a lane index, which the handler masks to the shape's lane count
 // A field an op doesn't use holds 0, which passes any of these checks,
 // since every frame has at least 4 slots (§6.7): DATADROP's ri.d and
@@ -144,6 +145,12 @@ enum IrOp : i32 {
     F(BR,      2, 1, "....")                                                \
     F(BRC,     3, 2, ".ssc")    /* r.a, r.b slots; r.c fall cost */         \
     F(BRCI,    3, 2, ".sic")    /* r.a slot, r.b imm16; r.c fall cost */    \
+    F(BRCK,    4, 3, ".s.c")    /* r.a slot, r.c fall cost; cell 2: k   */  \
+                                /*   imm64, the compared bits           */  \
+    F(BRAI,    4, 3, "vsic")    /* r.d = r.a + cell 2's w.lo, then     */   \
+                                /*   compared with the imm16 r.b; r.c  */   \
+                                /*   fall cost; cell 2: w.hi 0         */   \
+    F(BRAS,    4, 3, "vssc")    /* likewise, compared with slot r.b    */   \
     F(BRM,     3, 2, "ddn.")    /* r.d dst, r.a src, r.b n */               \
     F(BRCM,    4, 3, "ddns")    /* r.c cond; cell 2: w.lo fall cost */      \
     F(BRTAB,   3, 3, ".sdn")    /* r.a index, r.b src, r.c n; cell 2: */    \
@@ -160,6 +167,10 @@ enum IrOp : i32 {
                                 /*   w.lo (X1), w.hi (X2) */                \
     F(TRAP,    2, 0, "....")    /* w.lo trap code */                        \
     F(SEL,     2, 0, "vvvs")    /* r.c the i32 condition */                 \
+    F(DABI,    2, 0, "vvvi")    /* r.c imm16: a shift or rotate count  */   \
+    F(DASI,    3, 0, "vsi.")    /* r.d loaded or stored value, r.a     */   \
+                                /*   index, r.b shift count; cell 2:    */  \
+                                /*   w.lo offset, w.hi 0                */  \
     F(SPLAT,   2, 0, "vs..")                                                \
     F(TEST,    2, 0, "sv..")    /* an i32 result from a v128 */             \
     F(SHIFT,   2, 0, "vvs.")    /* r.b the i32 count */                     \
@@ -556,7 +567,7 @@ struct Regs {                   // an activation's saved state
     Frame           *rec;
     swashm_Instance *inst;
     u64             *top;       // first free slot, where a nested call starts
-    swashm_Func     *target;    // ENTER's callee
+    swashm_Func     *target;    // ENTER's callee; callhost's f while it runs
     swashm_Val      *results;   // the call's result arrays, for resume
     u64             *rawslots;
     i32              nresults;
@@ -680,9 +691,10 @@ struct swashm_Exec {
     Cell             stub[3];   // ENTER (2 cells), EXIT: under every
                                 //   activation
     // swashm_Call.resumed: hoststatus records the host function whose
-    // YIELDED, OUTOFFUEL or INTERRUPTED stopped the exec, and its call
-    // instruction. The next callhost reports resumed if both match, then
-    // clears them, as do invoke and swashm_abandon.
+    // status ended or stopped the activation, and its call instruction.
+    // The next callhost reports resumed if both match, then clears them,
+    // as do invoke, a nested activation's end and swashm_abandon. enter
+    // reads it first, for the backtrace's host frame.
     swashm_Func     *resumehost;
     Cell            *resumeip;
     swashm_Instance *starting;  // instance whose start function runs here
@@ -781,7 +793,8 @@ struct Patch {                  // a forward branch to bind
 
 // The field a Site fills once its chain's cost is known (§6.6):
 //   SITE_BR    cell->br.cost, a branch cell's
-//   SITE_FALL  cell->r.c, the fall cost in cell 1 of BRC and BRCI
+//   SITE_FALL  cell->r.c, the fall cost in cell 1 of BRC, BRCI, BRCK,
+//              BRAI and BRAS
 //   SITE_FUEL  cell->w.lo: a FUEL's cell 1, or BRCM's cell 2 (its fall
 //              cost, a u32)
 //   SITE_CODE  the Code's cost, the entry chain; cell is unused

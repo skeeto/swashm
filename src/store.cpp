@@ -1,27 +1,934 @@
 // store.cpp: stores, execs, functions, memories, tables, globals, tags;
 // growth and host reference checks (§3.3, §3.5, §3.6, §4.7)
 //
-// M0 stubs: growth refuses and no word is a valid funcref. Owner: M2
-// embed.
+// A store takes its whole region (§3.3): the Store at the front, then
+// every object, front to back, never freed. Host-made objects come from
+// the front through make, so they fail with 0 and OOM injection reaches
+// them. instantiate sizes everything first and then takes space with
+// take and takebytes, which cannot fail (§8.1).
+//
+// Linear memory lives in the region with a movable base, or with a fixed
+// base through the swashm_Alloc hook (§3.5). Growth finds room in the
+// capacity, in place when the block is the region's newest allocation,
+// or in a new block, abandoning the old one, which stays owned by swashm
+// so a stale (base, size) pair stays in bounds (I7). Tables grow the
+// same way. memgrow and tablegrow only allocate: their callers check the
+// limits and charge fuel first (§6.6).
+//
+// Values cross the API as swashm_Val or as slots (the swashm_Call
+// encoding). toslots and slotok check a host's reference words: a
+// funcref must be a function of this store (funcword), an externref a
+// tagged word (§4.7). Owner: M2 embed.
 //
 // This is free and unencumbered software released into the public domain.
+
+#if defined(__SANITIZE_ADDRESS__)
+#  define SWASHM_ASAN 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define SWASHM_ASAN 1
+#  endif
+#endif
+#ifdef SWASHM_ASAN
+extern "C" void __asan_poison_memory_region(void const volatile *, uz);
+extern "C" void __asan_unpoison_memory_region(void const volatile *, uz);
+extern "C" void *__asan_region_is_poisoned(void *, uz);
+#endif
+
+enum : u64 { PAGE = 65536 };
+
+static iz maxsize()
+{
+    return (iz)((uz)-1 >> 1);
+}
+
+// Object checks: the magic word, and the store when one is given.
+
+static b32 isstore(swashm_Store *s)
+{
+    return s && s->magic==M_STORE;
+}
+
+static b32 isexec(swashm_Exec *x)
+{
+    return x && x->magic==M_EXEC;
+}
+
+static b32 isinstance(swashm_Instance *i)
+{
+    return i && i->magic==M_INSTANCE && i->module;
+}
+
+static b32 isfunc(swashm_Func *f, swashm_Store *s)
+{
+    return f && f->magic==M_FUNC && (!s || f->store==s);
+}
+
+static b32 istype(swashm_FuncType *t, swashm_Store *s)
+{
+    CanonType *c = (CanonType *)t;
+    return c && c->magic==M_TYPE && c->kind==DT_FUNC && (!s || c->store==s);
+}
+
+static b32 istable(swashm_Table *t, swashm_Store *s)
+{
+    return t && t->magic==M_TABLE && (!s || t->store==s);
+}
+
+static b32 ismemory(swashm_Memory *m, swashm_Store *s)
+{
+    return m && m->magic==M_MEM && (!s || m->store==s);
+}
+
+static b32 isglobal(swashm_Global *g, swashm_Store *s)
+{
+    return g && g->magic==M_GLOBAL && (!s || g->store==s);
+}
+
+static b32 istag(swashm_Tag *t, swashm_Store *s)
+{
+    return t && t->magic==M_TAG && (!s || t->store==s);
+}
+
+// Is e a proper extern of store s: a known kind, and an object of that
+// kind in s? Kind 0, none, is not.
+static b32 externok(swashm_Store *s, swashm_Extern e)
+{
+    switch (e.kind) {
+    case SWASHM_EXTERN_FUNC:   return isfunc(e.as.func, s);
+    case SWASHM_EXTERN_TABLE:  return istable(e.as.table, s);
+    case SWASHM_EXTERN_MEMORY: return ismemory(e.as.memory, s);
+    case SWASHM_EXTERN_GLOBAL: return isglobal(e.as.global, s);
+    case SWASHM_EXTERN_TAG:    return istag(e.as.tag, s);
+    }
+    return 0;
+}
+
+static b32 strok(swashm_Str s)
+{
+    return s.len>=0 && (s.data || !s.len);
+}
+
+
+// Region space
+
+// Region space after instantiate's sizing check, zeroed: it cannot fail,
+// and OOM injection never reaches it.
+template<typename T>
+static T *take(Arena *a, iz count)
+{
+    iz pad   = -(uptr)a->beg & (alignof(T) - 1);
+    iz avail = a->end - a->beg;
+    affirm(count>=0 && pad<=avail && count<=(avail - pad)/(iz)sizeof(T));
+    T *r = (T *)(a->beg + pad);
+    a->beg += pad + count*(iz)sizeof(T);
+    for (iz i = 0; i < count; i++) {
+        new (r+i) T();
+    }
+    return r;
+}
+
+// Bytes for linear memory, 16-aligned and zeroed, or null if they don't
+// fit (or OOM injection fails them, unless sized). Zero bytes give a
+// valid, never dereferenced, sentinel.
+static u8 *takebytes(Arena *a, u64 len, b32 sized)
+{
+    iz pad   = -(uptr)a->beg & 15;
+    iz avail = a->end - a->beg;
+    if (pad>avail || len>(u64)(avail - pad) || (!sized && failpoint())) {
+        affirm(!sized);
+        return 0;
+    }
+    u8 *r = (u8 *)a->beg + pad;
+    a->beg += pad + (iz)len;
+    xset(r, 0, (iz)len);
+    return r;
+}
+
+// A copy of s in the region, or a null string with ok 0.
+struct Clone {
+    swashm_Str s;
+    b32        ok;
+};
+
+static Clone clone(Arena *a, swashm_Str s)
+{
+    Clone r = {};
+    byte *p = makebytes(a, s.len, 1);
+    if (!p) {
+        return r;
+    }
+    xcpy(p, s.data, s.len);
+    r.s  = swashm_Str{(u8 *)p, s.len};
+    r.ok = 1;
+    return r;
+}
+
+// Give an abandoned block back to nobody: ASan builds make any stale
+// access a report (§3.5).
+static void abandon(void *p, u64 len)
+{
+    #ifdef SWASHM_ASAN
+    __asan_poison_memory_region(p, (uz)len);
+    #else
+    (void)p;
+    (void)len;
+    #endif
+}
+
+// Call the swashm_Alloc hook. While it runs the store is unavailable:
+// its magic word is cleared, so a call into the store from the hook is
+// misuse, BADCALL or 0, rather than a reentrant call over frames run()
+// has not synced or into space instantiate has planned (§3.5).
+static void *hookcall(swashm_Store *s, void *p, iz old, iz size, iz max)
+{
+    s->magic = 0;
+    void *r = s->conf.alloc(s->conf.allocctx, p, old, size, max);
+    s->magic = M_STORE;
+    return r;
+}
+
+
+// Values and references (§4.7)
+
+// Is w a valid funcref word in this store? Null, 0, is one. Otherwise
+// it must lie inside the region, be 8-aligned, and point at a function
+// of this store. The region also holds the memory and table blocks that
+// growth abandoned, which ASan builds poison (§3.5): a word into one is
+// no function, and is rejected before it is read.
+static b32 funcword(swashm_Store *s, u64 w)
+{
+    if (!w) {
+        return 1;
+    }
+    uptr p = (uptr)w;
+    if (p!=w || p&7) {
+        return 0;
+    }
+    uptr off = p - s->lo;
+    if (off>=s->span || s->span-off<sizeof(swashm_Func)) {
+        return 0;
+    }
+    #ifdef SWASHM_ASAN
+    if (__asan_region_is_poisoned((void *)p, sizeof(swashm_Func))) {
+        return 0;
+    }
+    #endif
+    swashm_Func *f = (swashm_Func *)p;
+    return f->magic==M_FUNC && f->store==s;
+}
+
+// Is w a valid word of reference type t (public encoding) in store s?
+static b32 refok(swashm_Store *s, swashm_Type t, u64 w)
+{
+    if (!w) {
+        return !(t & SWASHM_NONNULL);
+    }
+    switch (t & 0xff) {
+    case SWASHM_FUNCREF:   return funcword(s, w);
+    case SWASHM_EXTERNREF: return (w & 3) == 2;
+    }
+    return 0;
+}
+
+static b32 typeisref(swashm_Type t)
+{
+    return vtisref((u32)t & 0xff);
+}
+
+static i32 typewidth(swashm_Type t)
+{
+    return t==SWASHM_V128 ? 2 : 1;
+}
+
+struct RefWord {
+    u64 word;
+    b32 ok;
+};
+
+// The word of v, a reference of type t, checked: ok is 0 unless t is a
+// reference type and the word is valid for it.
+static RefWord refword(swashm_Store *s, swashm_Type t, swashm_Val v)
+{
+    RefWord r = {};
+    u64     w = (t & 0xff)==SWASHM_FUNCREF ? (u64)(uptr)v.as.func : v.as.ref;
+    if (v.type==t && typeisref(t) && refok(s, t, w)) {
+        r.word = w;
+        r.ok   = 1;
+    }
+    return r;
+}
+
+// Write v, which must be of type t, to slots in the swashm_Call
+// encoding, checking reference words. Returns 0 for a mismatch.
+static b32 toslots(swashm_Store *s, swashm_Type t, swashm_Val v, u64 *slots)
+{
+    if (v.type != t) {
+        return 0;
+    }
+    switch (t) {
+    case SWASHM_I32:  slots[0] = (u32)v.as.i32;  return 1;
+    case SWASHM_I64:  slots[0] = (u64)v.as.i64;  return 1;
+    case SWASHM_F32:  slots[0] = v.as.f32;       return 1;
+    case SWASHM_F64:  slots[0] = v.as.f64;       return 1;
+    case SWASHM_V128: xcpy(slots, v.as.v128.bytes, 16);  return 1;
+    }
+    RefWord r = refword(s, t, v);
+    slots[0] = r.word;
+    return r.ok;
+}
+
+// The value of type t in slots.
+static swashm_Val fromslots(swashm_Type t, u64 *slots)
+{
+    swashm_Val v = {};
+    v.type = t;
+    switch (t) {
+    case SWASHM_I32:  v.as.i32 = (i32)(u32)slots[0];  return v;
+    case SWASHM_I64:  v.as.i64 = (i64)slots[0];       return v;
+    case SWASHM_F32:  v.as.f32 = (u32)slots[0];       return v;
+    case SWASHM_F64:  v.as.f64 = slots[0];            return v;
+    case SWASHM_V128: xcpy(v.as.v128.bytes, slots, 16);  return v;
+    }
+    if ((t & 0xff) == SWASHM_FUNCREF) {
+        v.as.func = (swashm_Func *)(uptr)slots[0];
+    } else {
+        v.as.ref = slots[0];
+    }
+    return v;
+}
+
+// Is a raw slot a valid value of type t? Only references are checked;
+// other values are bits.
+static b32 slotok(swashm_Store *s, swashm_Type t, u64 w)
+{
+    return !typeisref(t) || refok(s, t, w);
+}
+
+
+// Stores and execs (§3.3, §4.5)
+
+swashm_Store *swashm_newstore(swashm_Arena *region, swashm_Config *config)
+{
+    if (!region || !region->beg || region->beg>region->end) {
+        return 0;
+    }
+    swashm_Config c = {};
+    if (config) {
+        c = *config;
+    }
+    if (c.reentry < 0) {
+        return 0;
+    }
+    c.mempages   = c.mempages   ? c.mempages   : SWASHM_DEFMEMPAGES;
+    c.tableelems = c.tableelems ? c.tableelems : SWASHM_DEFTABLEELEMS;
+    c.reentry    = c.reentry    ? c.reentry    : SWASHM_DEFREENTRY;
+    if (!c.alloc) {
+        c.allocctx = 0;
+    }
+
+    // The region is the caller's again: an earlier store's abandoned
+    // blocks in it are no longer stale
+    #ifdef SWASHM_ASAN
+    __asan_unpoison_memory_region(region->beg,
+                                  (uz)(region->end - region->beg));
+    #endif
+
+    // Zeroed bytes rather than make: Arena's member initializers give
+    // swashm_Store a constructor, which unoptimized builds would emit
+    // as an external definition (gate-symbols-O0)
+    Arena         a = {region->beg, region->end};
+    swashm_Store *s = (swashm_Store *)makebytes(&a, sizeof(swashm_Store),
+                                                alignof(swashm_Store));
+    if (!s) {
+        return 0;
+    }
+    xset(s, 0, sizeof(*s));
+    s->magic  = M_STORE;
+    s->region = a;
+    s->lo     = (uptr)region->beg;
+    s->span   = (uptr)(region->end - region->beg);
+    s->conf   = c;
+
+    swashm_Memory *e = &s->empty;           // memory 0 of instances
+    e->magic = M_MEM;                       //   without one: size 0,
+    e->base  = (u8 *)e;                     //   never dereferenced
+    e->store = s;
+
+    swashm_Instance *h = &s->hostinst;      // x->r.inst under a host
+    h->magic = M_INSTANCE;                  //   function called at
+    h->state = SWASHM_READY;                //   depth 0
+    h->store = s;
+    h->mem0  = e;
+
+    region->beg = region->end;
+    return s;
+}
+
+void swashm_release(swashm_Store *s)
+{
+    if (!isstore(s)) {
+        return;
+    }
+    for (swashm_Memory *m = s->hooked; m; m = m->next) {
+        u64 max = m->max<(u64)maxsize() ? m->max : (u64)maxsize();
+        hookcall(s, m->base, (iz)m->cap, 0, (iz)max);
+        m->base = (u8 *)m;
+        m->size = m->cap = m->max = 0;
+    }
+    s->hooked = 0;
+    s->magic  = 0;
+}
+
+// Return an idle exec to its base: no frames, nothing running.
+static void execreset(swashm_Exec *x)
+{
+    x->r        = Regs{};
+    x->r.ip     = x->stub;
+    x->r.fp     = x->stack;
+    x->r.rec    = x->recs;
+    x->r.inst   = &x->store->hostinst;
+    x->r.top    = x->stack;
+    x->depth    = 0;
+}
+
+swashm_Exec *swashm_newexec(swashm_Store *s, swashm_ExecConfig *config)
+{
+    if (!isstore(s)) {
+        return 0;
+    }
+    swashm_ExecConfig c = {};
+    if (config) {
+        c = *config;
+    }
+    if (c.stack<0 || c.frames<0 || c.slice<0) {
+        return 0;
+    }
+    iz  stack  = c.stack  ? c.stack  : SWASHM_DEFSTACK;
+    i32 frames = c.frames ? c.frames : SWASHM_DEFFRAMES;
+    i64 slice  = c.slice  ? c.slice  : SWASHM_DEFSLICE;
+    if (stack < (iz)sizeof(u64)) {
+        return 0;
+    }
+
+    // Nothing points into these until the exec is linked in, so a
+    // failure gives the space back
+    Arena       *a    = &s->region;
+    byte        *mark = a->beg;
+    swashm_Exec *x    = make<swashm_Exec>(a);
+    u64         *slots = x ? make<u64>(a, stack/(iz)sizeof(u64)) : 0;
+    Frame       *recs  = slots ? make<Frame>(a, frames) : 0;
+    Activation  *acts  = recs ? make<Activation>(a, s->conf.reentry) : 0;
+    if (!acts) {
+        a->beg = mark;
+        return 0;
+    }
+
+    void *const *labels = 0;
+    run(0, &labels);
+    x->magic     = M_EXEC;
+    x->state     = EXEC_IDLE;
+    x->store     = s;
+    x->stack     = slots;
+    x->stackend  = slots + stack/(iz)sizeof(u64);
+    x->recs      = recs;
+    x->recend    = recs + frames;
+    x->acts      = acts;
+    x->fuel      = SWASHM_FUELMAX;
+    x->slice     = slice<SWASHM_FUELMAX ? slice : SWASHM_FUELMAX;
+    x->stub[0].h = labels[IR_ENTER];
+    x->stub[1].r = {};                      // r.d = 0: the callee's frame
+    x->stub[2].h = labels[IR_EXIT];         //   at the arguments
+    execreset(x);
+    x->stop      = x->r;
+    x->next      = s->execs;
+    s->execs     = x;
+    return x;
+}
+
+void swashm_setfuel(swashm_Exec *x, long long fuel)
+{
+    if (isexec(x)) {
+        x->fuel = fuel<0 ? 0 : fuel>SWASHM_FUELMAX ? SWASHM_FUELMAX : fuel;
+    }
+}
+
+long long swashm_fuel(swashm_Exec *x)
+{
+    return isexec(x) ? x->fuel : 0;
+}
+
+void swashm_interrupt(swashm_Exec *x)
+{
+    if (x) {
+        __atomic_store_n(&x->interrupt, 1, __ATOMIC_RELAXED);
+    }
+}
+
+
+// Function types and host functions (§2.3, §4.3)
+
+swashm_FuncType *swashm_newfunctype(swashm_Store *s,
+                                    swashm_Type *params, int nparams,
+                                    swashm_Type *results, int nresults)
+{
+    return (swashm_FuncType *)canonhost(s, params, nparams, results, nresults);
+}
+
+swashm_Signature swashm_signature(swashm_FuncType *ft)
+{
+    swashm_Signature r = {};
+    if (istype(ft, 0)) {
+        CanonType *t = (CanonType *)ft;
+        r.nparams  = t->nparams;
+        r.nresults = t->nresults;
+        r.params   = t->nparams  ? t->sig : 0;
+        r.results  = t->nresults ? t->sig+t->nparams : 0;
+    }
+    return r;
+}
+
+swashm_Type swashm_reftype(swashm_FuncType *ft, int nullable)
+{
+    if (!istype(ft, 0)) {
+        return 0;
+    }
+    CanonType *t  = (CanonType *)ft;
+    u64        cv = VT_CONCRETE | (u64)t->id<<CV_INDEX;
+    return cvpublic(nullable ? cv|VT_NULLABLE : cv);
+}
+
+swashm_Func *swashm_newfunc(swashm_Store *s, swashm_FuncType *ft,
+                            swashm_HostFunc fn, void *user)
+{
+    if (!isstore(s) || !istype(ft, s) || !fn) {
+        return 0;
+    }
+    swashm_Func *f = make<swashm_Func>(&s->region);
+    if (!f) {
+        return 0;
+    }
+    f->magic = M_FUNC;
+    f->host  = 1;
+    f->type  = (CanonType *)ft;
+    f->store = s;
+    f->fn    = fn;
+    f->user  = user;
+    return f;
+}
+
+int swashm_trap(swashm_Call *call, swashm_Str message)
+{
+    if (!call || !isexec(call->exec)) {
+        return SWASHM_TRAP;
+    }
+    swashm_Exec *x = call->exec;
+    iz len = strok(message) ? message.len : 0;
+    len = len<(iz)sizeof(x->msg)-1 ? len : (iz)sizeof(x->msg)-1;
+    xcpy(x->msg, message.data, len);
+    x->msglen = (i32)len;
+    x->trap   = SWASHM_TRAP_HOST;
+    return SWASHM_TRAP;
+}
+
+int swashm_charge(swashm_Call *call, long long fuel)
+{
+    if (!call || !isexec(call->exec) || fuel<0) {
+        return SWASHM_BADCALL;
+    }
+    swashm_Exec *x = call->exec;            // outside run() x->fuel is
+    if (fuel > x->fuel) {                   //   all of it (§7.5)
+        x->need = fuel;
+        return SWASHM_OUTOFFUEL;
+    }
+    x->fuel -= fuel;
+    return SWASHM_OK;
+}
+
+
+// Memories (§3.5)
+
+// A memory's byte limit: the least of its declared max, the type's
+// limit, and the store's cap. Limits were validated: min <= max.
+static u64 memmax(swashm_Store *s, Limits lim)
+{
+    u64 pages = lim.flags&SWASHM_HASMAX ? lim.max : SWASHM_MAXPAGES32;
+    pages = pages<SWASHM_MAXPAGES32 ? pages : SWASHM_MAXPAGES32;
+    pages = pages<s->conf.mempages ? pages : s->conf.mempages;
+    return pages * PAGE;
+}
+
+// Fill in a memory of lim's min pages, its block at base.
+static void meminit(swashm_Store *s, swashm_Memory *m, Limits lim, u8 *base,
+                    b32 hooked)
+{
+    m->magic = M_MEM;
+    m->flags = lim.flags & (SWASHM_HASMAX | SWASHM_ADDR64);
+    m->base  = base;
+    m->size  = lim.min * PAGE;
+    m->cap   = m->size;
+    m->max   = memmax(s, lim);
+    m->lim   = lim;
+    m->store = s;
+    if (hooked) {
+        m->flags |= MEM_HOOKED;
+        m->next   = s->hooked;
+        s->hooked = m;
+    }
+}
+
+// Ask the hook for a fresh block of lim's min pages, or null. The
+// caller checked that the sizes fit an iz.
+static u8 *hooknew(swashm_Store *s, Limits lim)
+{
+    u64 min = lim.min * PAGE;
+    u64 max = memmax(s, lim);
+    max = max<(u64)maxsize() ? max : (u64)maxsize();
+    return (u8 *)hookcall(s, 0, 0, (iz)min, (iz)max);
+}
+
+// Give a block back to the hook.
+static void hookfree(swashm_Store *s, u8 *base, Limits lim)
+{
+    u64 max = memmax(s, lim);
+    max = max<(u64)maxsize() ? max : (u64)maxsize();
+    hookcall(s, base, (iz)(lim.min*PAGE), 0, (iz)max);
+}
+
+// Is a memory type acceptable to this store: valid 2.0 limits within
+// the cap, and a min size that fits an iz?
+static b32 memtypeok(swashm_Store *s, Limits lim)
+{
+    if (lim.flags & ~(u32)SWASHM_HASMAX) {
+        return 0;                           // ADDR64 waits for M7
+    }
+    b32 hasmax = lim.flags & SWASHM_HASMAX;
+    return lim.min<=SWASHM_MAXPAGES32 && lim.min<=s->conf.mempages &&
+           (!hasmax || (lim.max>=lim.min && lim.max<=SWASHM_MAXPAGES32)) &&
+           lim.min <= (u64)maxsize()/PAGE;
+}
+
+swashm_Memory *swashm_newmemory(swashm_Store *s, swashm_ExternType *type)
+{
+    if (!isstore(s) || !type) {
+        return 0;
+    }
+    Limits lim = {type->min, type->max, (u32)type->flags & SWASHM_HASMAX};
+    if (type->flags & ~SWASHM_HASMAX || !memtypeok(s, lim)) {
+        return 0;
+    }
+    if (!(lim.flags & SWASHM_HASMAX)) {
+        lim.max = 0;
+    }
+
+    Arena         *a    = &s->region;
+    byte          *mark = a->beg;
+    swashm_Memory *m    = make<swashm_Memory>(a);
+    if (!m) {
+        return 0;
+    }
+    if (s->conf.alloc) {
+        u8 *base = hooknew(s, lim);
+        if (!base) {
+            a->beg = mark;
+            return 0;
+        }
+        meminit(s, m, lim, base, 1);
+    } else {
+        u8 *base = takebytes(a, lim.min*PAGE, 0);
+        if (!base) {
+            a->beg = mark;
+            return 0;
+        }
+        meminit(s, m, lim, base, 0);
+    }
+    return m;
+}
 
 // Grow a memory by pages: the old size in pages, or -1. Allocation only:
 // the MEMGROW handler has checked the limits and charged (§6.6), so this
 // repeats the check as a backstop and never charges. Likewise tablegrow.
-static i64 memgrow(swashm_Store *, swashm_Memory *, u64)
+static i64 memgrow(swashm_Store *s, swashm_Memory *m, u64 pages)
 {
-    return -1;
+    u64 old = m->size;
+    if (old>m->max || pages>(m->max - old)/PAGE) {
+        return -1;
+    }
+    u64 size = old + pages*PAGE;
+
+    if (m->flags & MEM_HOOKED) {
+        if (size > m->cap) {
+            u64   max = m->max<(u64)maxsize() ? m->max : (u64)maxsize();
+            void *p   = hookcall(s, m->base, (iz)m->cap, (iz)size,
+                                  (iz)max);
+            if (!p) {
+                return -1;
+            }
+            harden(p == m->base);           // moving breaks the contract
+            m->cap = size;
+        }
+        m->size = size;                     // committed bytes read as zero
+        return (i64)(old / PAGE);
+    }
+
+    if (size > m->cap) {
+        Arena *a     = &s->region;
+        u64    avail = (u64)(a->end - a->beg);
+        if ((uptr)m->base+m->cap==(uptr)a->beg && size-m->cap<=avail) {
+            a->beg += size - m->cap;        // in place: the newest block
+            m->cap  = size;
+        } else {
+            u64 want = 2*m->cap>size ? 2*m->cap : size;
+            want = want<m->max ? want : m->max;
+            u8 *p = takebytes(a, want, 0);
+            if (!p) {
+                want = size;
+                p    = takebytes(a, want, 0);
+            }
+            if (!p) {
+                return -1;
+            }
+            xcpy(p, m->base, (iz)old);
+            abandon(m->base, m->cap);       // never freed, never reused
+            m->base = p;
+            m->cap  = want;
+        }
+    }
+    xset(m->base+old, 0, (iz)(size - old));
+    m->size = size;
+    return (i64)(old / PAGE);
+}
+
+
+// Tables (§3.6)
+
+// A table's element limit: the least of its declared max, the i32 index
+// range, and the store's cap.
+static u64 tablemax(swashm_Store *s, Limits lim)
+{
+    u64 max = lim.flags&SWASHM_HASMAX ? lim.max : 0xffffffff;
+    max = max<0xffffffff ? max : 0xffffffff;
+    return max<s->conf.tableelems ? max : s->conf.tableelems;
+}
+
+// Fill in a table of lim's min elements, every one init.
+static void tableinit(swashm_Store *s, swashm_Table *t, u64 type, Limits lim,
+                      u64 *elems, u64 init)
+{
+    t->magic = M_TABLE;
+    t->flags = lim.flags & (SWASHM_HASMAX | SWASHM_ADDR64);
+    t->elems = elems;
+    t->size  = lim.min;
+    t->cap   = lim.min;
+    t->max   = tablemax(s, lim);
+    t->type  = type;
+    t->lim   = lim;
+    t->store = s;
+    for (u64 i = 0; i < lim.min; i++) {
+        elems[i] = init;
+    }
+}
+
+swashm_Table *swashm_newtable(swashm_Store *s, swashm_ExternType *type,
+                              swashm_Val init)
+{
+    if (!isstore(s) || !type || type->flags&~SWASHM_HASMAX) {
+        return 0;
+    }
+    u64 cv = cvcheck(s, type->type);
+    Limits lim = {type->min, type->max, (u32)type->flags & SWASHM_HASMAX};
+    b32 hasmax = lim.flags & SWASHM_HASMAX;
+    if (!cv || !typeisref(type->type) || lim.min>0xffffffff ||
+        lim.min>s->conf.tableelems ||
+        (hasmax && (lim.max<lim.min || lim.max>0xffffffff))) {
+        return 0;
+    }
+    if (!hasmax) {
+        lim.max = 0;
+    }
+    RefWord w = refword(s, type->type, init);
+    if (!w.ok) {
+        return 0;
+    }
+
+    Arena        *a    = &s->region;
+    byte         *mark = a->beg;
+    swashm_Table *t    = make<swashm_Table>(a);
+    u64          *e    = t ? make<u64>(a, (iz)lim.min) : 0;
+    if (!e) {
+        a->beg = mark;
+        return 0;
+    }
+    tableinit(s, t, cv, lim, e, w.word);
+    return t;
 }
 
 // Grow a table by n elements set to init: the old size, or -1.
-static i64 tablegrow(swashm_Store *, swashm_Table *, u64, u64)
+static i64 tablegrow(swashm_Store *s, swashm_Table *t, u64 n, u64 init)
 {
-    return -1;
+    u64 old = t->size;
+    if (old>t->max || n>t->max-old) {
+        return -1;
+    }
+    u64 size = old + n;
+
+    if (size > t->cap) {
+        Arena *a     = &s->region;
+        u64    avail = (u64)(a->end - a->beg);
+        uptr   end   = (uptr)(t->elems + t->cap);
+        if (t->elems && end==(uptr)a->beg && !(end & 7) &&
+            size-t->cap<=avail/8) {
+            a->beg += (size - t->cap)*8;    // in place: the newest block
+            t->cap  = size;
+        } else {
+            u64 want = 2*t->cap>size ? 2*t->cap : size;
+            want = want<t->max ? want : t->max;
+            byte *p = want<=avail/8 ? makebytes(a, (iz)(want*8), 8) : 0;
+            if (!p) {
+                want = size;
+                p    = want<=avail/8 ? makebytes(a, (iz)(want*8), 8) : 0;
+            }
+            if (!p) {
+                return -1;
+            }
+            xcpy(p, t->elems, (iz)(old*8));
+            abandon(t->elems, t->cap*8);
+            t->elems = (u64 *)p;
+            t->cap   = want;
+        }
+    }
+    for (u64 i = old; i < size; i++) {
+        t->elems[i] = init;
+    }
+    t->size = size;
+    return (i64)old;
 }
 
-// Is w a valid funcref word in this store (§4.7)?
-static b32 funcword(swashm_Store *, u64)
+
+// Globals and tags
+
+swashm_Global *swashm_newglobal(swashm_Store *s, swashm_ExternType *type,
+                                swashm_Val init)
 {
-    return 0;
+    if (!isstore(s) || !type || type->flags&~SWASHM_MUTABLE) {
+        return 0;
+    }
+    u64 cv = cvcheck(s, type->type);
+    u64 val[2] = {};
+    if (!cv || !toslots(s, type->type, init, val)) {
+        return 0;
+    }
+    swashm_Global *g = make<swashm_Global>(&s->region);
+    if (!g) {
+        return 0;
+    }
+    g->val[0] = val[0];
+    g->val[1] = val[1];
+    g->type   = cv;
+    g->mut    = !!(type->flags & SWASHM_MUTABLE);
+    g->magic  = M_GLOBAL;
+    g->store  = s;
+    return g;
+}
+
+swashm_Tag *swashm_newtag(swashm_Store *s, swashm_FuncType *ft)
+{
+    if (!isstore(s) || !istype(ft, s) || ((CanonType *)ft)->nresults) {
+        return 0;
+    }
+    swashm_Tag *t = make<swashm_Tag>(&s->region);
+    if (!t) {
+        return 0;
+    }
+    t->magic = M_TAG;
+    t->type  = (CanonType *)ft;
+    t->store = s;
+    return t;
+}
+
+
+// Results
+
+// A result with a status and a static message, by default the status
+// name, import -1. Messages are swashm_str literals: GCC turns cstr's
+// loop into a strlen call, which the library may not make.
+static swashm_Result outcome(i32 st, swashm_Str msg = {})
+{
+    swashm_Result r = {};
+    r.status  = st;
+    r.import  = -1;
+    r.message = msg.data ? msg : swashm_statusname(st);
+    return r;
+}
+
+static swashm_Result badcall()
+{
+    return outcome(SWASHM_BADCALL);
+}
+
+static swashm_Str trapmsg(i32 trap)
+{
+    switch (trap) {
+    case SWASHM_TRAP_UNREACHABLE:
+        return swashm_str("unreachable");
+    case SWASHM_TRAP_MEMORY:
+        return swashm_str("out of bounds memory access");
+    case SWASHM_TRAP_TABLE:
+        return swashm_str("out of bounds table access");
+    case SWASHM_TRAP_UNDEFINED:
+        return swashm_str("undefined element");
+    case SWASHM_TRAP_UNINITIALIZED:
+        return swashm_str("uninitialized element");
+    case SWASHM_TRAP_SIGNATURE:
+        return swashm_str("indirect call type mismatch");
+    case SWASHM_TRAP_DIVZERO:
+        return swashm_str("integer divide by zero");
+    case SWASHM_TRAP_OVERFLOW:
+        return swashm_str("integer overflow");
+    case SWASHM_TRAP_CONVERSION:
+        return swashm_str("invalid conversion to integer");
+    case SWASHM_TRAP_NULLFUNC:
+        return swashm_str("null function reference");
+    case SWASHM_TRAP_NULLREF:
+        return swashm_str("null reference");
+    case SWASHM_TRAP_NULLEXN:
+        return swashm_str("null exception reference");
+    case SWASHM_TRAP_HOST:
+        return swashm_str("host function trapped");
+    }
+    return swashm_str("internal error");
+}
+
+// The result of a run on x that ended with st: for a trap its code and
+// message (a host's text lives in the exec), for a stop need and
+// whether it is resumable.
+static swashm_Result runresult(swashm_Exec *x, i32 st)
+{
+    swashm_Result r = outcome(st);
+    switch (st) {
+    case SWASHM_OK:
+        r.message = swashm_Str{};
+        break;
+    case SWASHM_TRAP:
+        r.trap = x->trap;
+        if (r.trap<SWASHM_TRAP_UNREACHABLE || r.trap>SWASHM_TRAP_INTERNAL) {
+            r.trap = x->trap = SWASHM_TRAP_HOST;
+        }
+        r.message = trapmsg(r.trap);
+        if (r.trap==SWASHM_TRAP_HOST && x->msglen) {
+            r.message = swashm_Str{x->msg, x->msglen};
+        }
+        break;
+    case SWASHM_OUTOFFUEL:
+        r.need = x->need;
+        [[fallthrough]];
+    case SWASHM_INTERRUPTED:
+    case SWASHM_YIELDED:
+        r.resumable = x->state == EXEC_SUSPENDED;
+        break;
+    case SWASHM_EXCEPTION:
+        r.exn = x->exn;
+        break;
+    }
+    return r;
 }

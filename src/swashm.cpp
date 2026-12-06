@@ -44,13 +44,20 @@
 #  endif
 #endif
 
+// clang's unsafe math defines no macro the checks above see, so
+// float_control(precise) guards it. clang ignores float_control on ARM32
+// and MIPS, with a -Wignored-pragmas warning that -Werror builds must not
+// see; there fp contract(off) and the float canaries remain (§17).
 #if defined(__clang__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wignored-pragmas"
 #  pragma float_control(push)
-#  pragma float_control(precise, on)     // clang's unsafe math defines no
-#  pragma clang fp contract(off)         //   macro the checks above see
+#  pragma float_control(precise, on)
+#  pragma clang diagnostic pop
+#  pragma clang fp contract(off)
 #else
-#  pragma GCC push_options
-#  pragma GCC optimize("fp-contract=off")
+#  pragma GCC push_options                // no SLP: see interp.cpp's run()
+#  pragma GCC optimize("fp-contract=off", "no-tree-slp-vectorize")
 #endif
 #pragma push_macro("countof")
 #undef countof

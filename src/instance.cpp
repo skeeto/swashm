@@ -1,16 +1,567 @@
 // instance.cpp: linking, instantiation, segments, start (§8)
 //
-// M0 stub: SWASHM_LIMIT "not implemented", with nothing created or
-// changed. Owner: M2 embed.
+// instantiate runs in four phases (§8.1). Phase 1 checks everything
+// that can fail without a trace: the arguments (BADCALL), the module's
+// types in the store's registry (LIMIT "module too complex"), the
+// imports in order (LINKERR), the store's caps and the initializer
+// stack (LIMIT). Phase 2 sizes every byte it will take, decides OOM in
+// one comparison, asks the hook for memories, registers the types and
+// builds the objects, none of which can fail by then. Phase 3 evaluates
+// the globals; phase 4 applies the active segments, which may trap and
+// leave the instance FAILED with its writes in place, then runs the
+// start function through invoke like any call.
+//
+// Temporary work (the type map, the hooked bases) borrows the region's
+// back and gives it back before returning; the front is never rewound.
+// Dropped segments are one bit each, segment i at bit i&7 of byte i>>3.
+// Owner: M2 embed.
 //
 // This is free and unencumbered software released into the public domain.
 
-static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
-                                 swashm_Extern *, iz)
+struct Plan {
+    swashm_Result r;            // phase 1's failure, status 0 if none
+    CanonType   **map;          // per module type index: phase 1's lookups,
+                                //   then the registered types
+    u8          **bases;        // per own memory: its hooked block
+    u64           bytes;        // an upper bound of phase 2's region use
+};
+
+static i32 groupend(swashm_Module *m, i32 g)
 {
-    swashm_Result r = {};
-    r.status  = SWASHM_LIMIT;
-    r.import  = -1;
-    r.message = cstr("not implemented");
+    return g + m->types[g].ngroup;
+}
+
+// Phase 1's lookup budget (§4.3): 16 per byte of the type section, which
+// the module does not keep, so its types stand in for it, plus 2^16.
+static i64 typebudget(swashm_Module *m)
+{
+    i64 bytes = 0;
+    for (i32 i = 0; i < m->ntypes; i++) {
+        bytes += 3 + m->types[i].nparams + m->types[i].nresults;
+    }
+    return 16*bytes + (1<<16);
+}
+
+// Does the canonical value type of a module ValType match cv? A concrete
+// type phase 1 did not find matches nothing.
+static b32 cvmatch(ValType t, CanonType **map, u64 cv)
+{
+    if ((t & 0xff)==VT_CONCRETE && !map[vtindex(t)]) {
+        return 0;
+    }
+    return cvfromvt(t, map) == cv;
+}
+
+// Do an object's current size and declared max match an import's
+// limits (§8.2)?
+static b32 limitsmatch(u64 size, Limits have, Limits want)
+{
+    if ((have.flags^want.flags) & SWASHM_ADDR64) {
+        return 0;
+    } else if (size < want.min) {
+        return 0;
+    } else if (!(want.flags & SWASHM_HASMAX)) {
+        return 1;
+    }
+    return have.flags&SWASHM_HASMAX && have.max<=want.max;
+}
+
+// Does extern e match import imp of m (§8.2)? The kinds are equal.
+static b32 importmatch(swashm_Module *m, Import *imp, swashm_Extern e,
+                       CanonType **map)
+{
+    switch (imp->kind) {
+    case SWASHM_EXTERN_FUNC:
+        return map[imp->index] && e.as.func->type==map[imp->index];
+    case SWASHM_EXTERN_TABLE: {
+        TableDef     *d = m->tables + imp->index;
+        swashm_Table *t = e.as.table;
+        return cvmatch(d->type, map, t->type) &&
+               limitsmatch(t->size, t->lim, d->lim);
+    }
+    case SWASHM_EXTERN_MEMORY: {
+        swashm_Memory *mem = e.as.memory;
+        return limitsmatch(mem->size/PAGE, mem->lim, m->mems[imp->index]);
+    }
+    case SWASHM_EXTERN_GLOBAL: {
+        GlobalDef     *d = m->globals + imp->index;
+        swashm_Global *g = e.as.global;
+        return !d->mut==!g->mut && cvmatch(d->type, map, g->type);
+    }
+    case SWASHM_EXTERN_TAG:
+        return map[imp->index] && e.as.tag->type==map[imp->index];
+    }
+    return 0;
+}
+
+// Bytes for n objects of size each, with alignment slack.
+static u64 sizeof_(u64 n, u64 size)
+{
+    return n*size + 16;
+}
+
+// An upper bound of the region bytes phase 2 takes, the hooked bases
+// excepted (§8.1).
+static u64 planbytes(swashm_Store *s, swashm_Module *m)
+{
+    i32 ownfuncs  = m->nfuncs   - m->nfuncimports;
+    i32 owntables = m->ntables  - m->ntableimports;
+    i32 ownmems   = m->nmems    - m->nmemimports;
+    i32 ownglobs  = m->nglobals - m->nglobalimports;
+    i32 owntags   = m->ntags    - m->ntagimports;
+    u64 b = 0;
+    b += sizeof_(1,           sizeof(swashm_Instance));
+    b += sizeof_(m->ntypes,   sizeof(CanonType *));
+    b += sizeof_(m->nfuncs,   sizeof(swashm_Func *));
+    b += sizeof_(ownfuncs,    sizeof(swashm_Func));
+    b += sizeof_(m->ntables,  sizeof(swashm_Table *));
+    b += sizeof_(owntables,   sizeof(swashm_Table));
+    b += sizeof_(m->nmems,    sizeof(swashm_Memory *));
+    b += sizeof_(ownmems,     sizeof(swashm_Memory));
+    b += sizeof_(m->nglobals, sizeof(swashm_Global *));
+    b += sizeof_(ownglobs,    sizeof(swashm_Global));
+    b += sizeof_(m->ntags,    sizeof(swashm_Tag *));
+    b += sizeof_(owntags,     sizeof(swashm_Tag));
+    b += sizeof_((u64)(m->nelems + 7)/8, 1);
+    b += sizeof_((u64)(m->ndatas + 7)/8, 1);
+    for (i32 i = m->ntableimports; i < m->ntables; i++) {
+        b += sizeof_(m->tables[i].lim.min, sizeof(u64));
+    }
+    if (!s->conf.alloc) {
+        for (i32 i = m->nmemimports; i < m->nmems; i++) {
+            b += sizeof_(m->mems[i].min, PAGE);
+        }
+    }
+    return b + (u64)canonbytes(s, m);
+}
+
+// Phase 1: every check that needs no change, and the temporary arrays
+// at the region's back, which the caller releases.
+static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
+                 iz n)
+{
+    Plan p = {};
+    if (!isexec(x) || x->state==EXEC_SUSPENDED || !isstore(x->store) ||
+        !m || m->magic!=M_MODULE || n!=m->nimports || (n && !imports)) {
+        p.r = badcall();
+        return p;
+    }
+    swashm_Store *s = x->store;
+    for (iz i = 0; i < n; i++) {
+        if (imports[i].kind && !externok(s, imports[i])) {
+            p.r = badcall();
+            return p;
+        }
+    }
+
+    // The module's types, as the store has them so far
+    Arena *a = &s->region;
+    p.map = makeback<CanonType *>(a, m->ntypes);
+    if (!p.map) {
+        p.r = outcome(SWASHM_OOM);
+        return p;
+    }
+    i64 budget = typebudget(m);
+    for (i32 g = 0; g < m->ntypes; g = groupend(m, g)) {
+        CanonType *c = canonfind(s, m, g, &budget);
+        if (budget < 0) {
+            p.r = outcome(SWASHM_LIMIT, swashm_str("module too complex"));
+            return p;
+        }
+        for (i32 k = 0; c && g+k<groupend(m, g); k++) {
+            p.map[g+k] = s->byid[c->id+(u32)k];
+        }
+    }
+
+    for (iz i = 0; i < n; i++) {
+        Import       *imp = m->imports + i;
+        swashm_Extern e   = imports[i];
+        swashm_Str    msg = {};
+        if (!e.kind) {
+            msg = swashm_str("unknown import");
+        } else if (e.kind!=imp->kind || !importmatch(m, imp, e, p.map)) {
+            msg = swashm_str("incompatible import type");
+        }
+        if (msg.data) {
+            p.r = outcome(SWASHM_LINKERR, msg);
+            p.r.import = i;
+            return p;
+        }
+    }
+
+    for (i32 i = m->nmemimports; i < m->nmems; i++) {
+        if (m->mems[i].min > s->conf.mempages) {
+            p.r = outcome(SWASHM_LIMIT,
+                          swashm_str("memory size exceeds the store's limit"));
+            return p;
+        } else if (m->mems[i].min > (u64)maxsize()/PAGE) {
+            p.r = outcome(SWASHM_OOM);
+            return p;
+        }
+    }
+    for (i32 i = m->ntableimports; i < m->ntables; i++) {
+        if (m->tables[i].lim.min > s->conf.tableelems) {
+            p.r = outcome(SWASHM_LIMIT,
+                          swashm_str("table size exceeds the store's limit"));
+            return p;
+        }
+    }
+    if (x->stackend-x->r.top < m->constdepth) {
+        p.r = outcome(SWASHM_LIMIT,
+                      swashm_str("exec stack too small for initializers"));
+        return p;
+    }
+
+    i32 ownmems = m->nmems - m->nmemimports;
+    if (s->conf.alloc) {
+        p.bases = makeback<u8 *>(a, ownmems);
+        if (!p.bases) {
+            p.r = outcome(SWASHM_OOM);
+            return p;
+        }
+    }
+    p.bytes = planbytes(s, m);
+    return p;
+}
+
+// Phase 2, after the sizing check and the hook: register the types and
+// build the instance and its objects. Nothing here can fail.
+static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
+                              swashm_Extern *imports, Plan *p)
+{
+    Arena *a = &s->region;
+    for (i32 g = 0; g < m->ntypes; g = groupend(m, g)) {
+        canonadd(s, m, g, p->map);
+    }
+
+    swashm_Instance *inst = take<swashm_Instance>(a, 1);
+    inst->magic   = M_INSTANCE;
+    inst->state   = SWASHM_INITIALIZING;
+    inst->module  = m;
+    inst->store   = s;
+    inst->types   = take<CanonType *>(a, m->ntypes);
+    inst->funcs   = take<swashm_Func *>(a, m->nfuncs);
+    inst->tables  = take<swashm_Table *>(a, m->ntables);
+    inst->mems    = take<swashm_Memory *>(a, m->nmems);
+    inst->globals = take<swashm_Global *>(a, m->nglobals);
+    inst->tags    = take<swashm_Tag *>(a, m->ntags);
+    inst->elemdropped = take<u8>(a, (m->nelems + 7)/8);
+    inst->datadropped = take<u8>(a, (m->ndatas + 7)/8);
+    for (i32 i = 0; i < m->ntypes; i++) {
+        inst->types[i] = p->map[i];
+    }
+
+    i32 nf = 0, nt = 0, nm = 0, ng = 0, ntag = 0;
+    for (i32 i = 0; i < m->nimports; i++) {
+        swashm_Extern e = imports[i];
+        switch (e.kind) {
+        case SWASHM_EXTERN_FUNC:   inst->funcs[nf++]   = e.as.func;    break;
+        case SWASHM_EXTERN_TABLE:  inst->tables[nt++]  = e.as.table;   break;
+        case SWASHM_EXTERN_MEMORY: inst->mems[nm++]    = e.as.memory;  break;
+        case SWASHM_EXTERN_GLOBAL: inst->globals[ng++] = e.as.global;  break;
+        case SWASHM_EXTERN_TAG:    inst->tags[ntag++]  = e.as.tag;     break;
+        }
+    }
+    affirm(nf==m->nfuncimports && nt==m->ntableimports &&
+           nm==m->nmemimports && ng==m->nglobalimports &&
+           ntag==m->ntagimports);
+
+    swashm_Func *funcs = take<swashm_Func>(a, m->nfuncs - nf);
+    for (i32 i = nf; i < m->nfuncs; i++) {
+        swashm_Func *f = funcs + (i - nf);
+        f->magic = M_FUNC;
+        f->type  = inst->types[m->functypes[i]];
+        f->store = s;
+        f->inst  = inst;
+        f->code  = m->codes + (i - nf);
+        inst->funcs[i] = f;
+    }
+
+    swashm_Table *tables = take<swashm_Table>(a, m->ntables - nt);
+    for (i32 i = nt; i < m->ntables; i++) {
+        TableDef     *d = m->tables + i;
+        swashm_Table *t = tables + (i - nt);
+        u64          *e = take<u64>(a, (iz)d->lim.min);
+        tableinit(s, t, cvfromvt(d->type, inst->types), d->lim, e, 0);
+        inst->tables[i] = t;
+    }
+
+    swashm_Memory *mems = take<swashm_Memory>(a, m->nmems - nm);
+    for (i32 i = nm; i < m->nmems; i++) {
+        swashm_Memory *mem = mems + (i - nm);
+        if (p->bases) {
+            meminit(s, mem, m->mems[i], p->bases[i-nm], 1);
+        } else {
+            u8 *base = takebytes(a, m->mems[i].min*PAGE, 1);
+            meminit(s, mem, m->mems[i], base, 0);
+        }
+        inst->mems[i] = mem;
+    }
+    inst->mem0 = m->nmems ? inst->mems[0] : &s->empty;
+
+    swashm_Global *globals = take<swashm_Global>(a, m->nglobals - ng);
+    for (i32 i = ng; i < m->nglobals; i++) {
+        swashm_Global *g = globals + (i - ng);
+        g->type  = cvfromvt(m->globals[i].type, inst->types);
+        g->mut   = m->globals[i].mut;
+        g->magic = M_GLOBAL;
+        g->store = s;
+        inst->globals[i] = g;
+    }
+
+    swashm_Tag *tags = take<swashm_Tag>(a, m->ntags - ntag);
+    for (i32 i = ntag; i < m->ntags; i++) {
+        swashm_Tag *t = tags + (i - ntag);
+        t->magic = M_TAG;
+        t->type  = inst->types[m->tagtypes[i]];
+        t->store = s;
+        inst->tags[i] = t;
+    }
+    return inst;
+}
+
+
+// Constant expressions (§4.4)
+
+// Evaluate a validated constant expression on the slots at sp, at most
+// cap of them: the value is left in sp[0], and sp[1] for a v128. Returns
+// the slots the value takes, or 0 if evaluation stopped rather than pass
+// cap or follow a bad index. Integer arithmetic (3.0 extended constants)
+// wraps, so nothing traps.
+static iz evalconst(swashm_Instance *inst, ConstExpr e, u64 *sp, iz cap)
+{
+    swashm_Module *m   = inst->module;
+    Err            err = {};
+    Reader         r   = {e.beg, e.beg+e.len, e.beg, &err};
+    iz             n   = 0;
+    while (!err.status && r.beg<r.end) {
+        u8 op   = readbyte(&r);
+        iz room = cap - n;
+        u64 v   = 0;
+        switch (op) {
+        case 0x0b:                          // end
+            return n;
+        case 0x41:                          // i32.const
+        case 0x42:                          // i64.const
+            if (room < 1) return 0;
+            sp[n++] = op==0x41 ? (u32)reads32(&r) : (u64)reads64(&r);
+            break;
+        case 0x43:                          // f32.const
+        case 0x44: {                        // f64.const
+            i32 len = op==0x43 ? 4 : 8;
+            u8 *b   = readbytes(&r, len);
+            if (room<1 || !b) return 0;
+            for (i32 i = len-1; i >= 0; i--) {
+                v = v<<8 | b[i];
+            }
+            sp[n++] = v;
+        } break;
+        case 0xd0:                          // ref.null
+            reads33(&r);
+            if (room < 1) return 0;
+            sp[n++] = 0;
+            break;
+        case 0xd2: {                        // ref.func
+            u32 i = readu32(&r);
+            if (room<1 || i>=(u32)m->nfuncs) return 0;
+            sp[n++] = (u64)(uptr)inst->funcs[i];
+        } break;
+        case 0x23: {                        // global.get
+            u32 i = readu32(&r);
+            if (i >= (u32)m->nglobals) return 0;
+            swashm_Global *g = inst->globals[i];
+            b32 wide = (g->type & 0xff) == VT_V128;
+            if (room < 1+wide) return 0;
+            sp[n++] = g->val[0];
+            if (wide) {
+                sp[n++] = g->val[1];
+            }
+        } break;
+        case 0x6a: case 0x6b: case 0x6c:    // i32.add, sub, mul
+        case 0x7c: case 0x7d: case 0x7e: {  // i64.add, sub, mul
+            if (n < 2) return 0;
+            u64 a = sp[n-2];
+            u64 b = sp[n-1];
+            switch (op) {
+            case 0x6a: case 0x7c: v = a + b;  break;
+            case 0x6b: case 0x7d: v = a - b;  break;
+            default:              v = a * b;  break;
+            }
+            sp[n-2] = op<0x7c ? (u32)v : v;
+            n--;
+        } break;
+        case 0xfd: {                        // v128.const
+            u8 *b = readu32(&r)==12 ? readbytes(&r, 16) : 0;
+            if (room<2 || !b) return 0;
+            xcpy(sp+n, b, 16);              // the LE image, as in slots
+            n += 2;
+        } break;
+        default:
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// The word an element segment item stands for (§8.3).
+static u64 itemword(swashm_Instance *inst, ElemItem it)
+{
+    swashm_Module *m = inst->module;
+    switch (it.op) {
+    case ITEM_FUNC:
+        return it.index<(u32)m->nfuncs ? (u64)(uptr)inst->funcs[it.index] : 0;
+    case ITEM_GLOBAL:
+        return it.index<(u32)m->nglobals ? inst->globals[it.index]->val[0] : 0;
+    }
+    return 0;
+}
+
+static void dropbit(u8 *bits, i32 i)
+{
+    bits[i>>3] |= (u8)(1 << (i&7));
+}
+
+
+// Phases 3 and 4
+
+// Phase 3: the globals, in order, each seeing those before it. Then the
+// table initializers (3.0), seeing the globals.
+static void initglobals(swashm_Exec *x, swashm_Instance *inst)
+{
+    swashm_Module *m   = inst->module;
+    u64           *sp  = x->r.top;
+    iz             cap = x->stackend - sp;
+    for (i32 i = m->nglobalimports; i < m->nglobals; i++) {
+        swashm_Global *g = inst->globals[i];
+        iz             k = evalconst(inst, m->globals[i].init, sp, cap);
+        g->val[0] = k>=1 ? sp[0] : 0;
+        g->val[1] = k>=2 ? sp[1] : 0;
+    }
+    for (i32 i = m->ntableimports; i < m->ntables; i++) {
+        TableDef *d = m->tables + i;
+        if (d->init.len) {
+            swashm_Table *t = inst->tables[i];
+            u64           w = evalconst(inst, d->init, sp, cap) ? sp[0] : 0;
+            for (u64 k = 0; k < t->size; k++) {
+                t->elems[k] = w;
+            }
+        }
+    }
+}
+
+// Phase 4's segments: the active element segments in order, then the
+// declarative ones are dropped, then the active data segments. Returns
+// a trap code, or 0, with everything before a trap written.
+static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
+{
+    swashm_Module *m   = inst->module;
+    u64           *sp  = x->r.top;
+    iz             cap = x->stackend - sp;
+    for (i32 i = 0; i < m->nelems; i++) {
+        ElemSeg *e = m->elems + i;
+        if (e->mode != SEG_ACTIVE) {
+            continue;
+        }
+        u64 off = evalconst(inst, e->offset, sp, cap) ? (u32)sp[0] : 0;
+        swashm_Table *t   = inst->tables[e->table];
+        if ((u64)e->count > t->size || off > t->size-(u64)e->count) {
+            return SWASHM_TRAP_TABLE;
+        }
+        for (i32 k = 0; k < e->count; k++) {
+            t->elems[off+(u64)k] = itemword(inst, e->items[k]);
+        }
+        dropbit(inst->elemdropped, i);
+    }
+    for (i32 i = 0; i < m->nelems; i++) {
+        if (m->elems[i].mode == SEG_DECLARATIVE) {
+            dropbit(inst->elemdropped, i);
+        }
+    }
+
+    for (i32 i = 0; i < m->ndatas; i++) {
+        DataSeg *d = m->datas + i;
+        if (d->mode != SEG_ACTIVE) {
+            continue;
+        }
+        u64 off = evalconst(inst, d->offset, sp, cap) ? (u32)sp[0] : 0;
+        u64            len = (u64)d->bytes.len;
+        swashm_Memory *mem = inst->mems[d->memory];
+        if (len>mem->size || off>mem->size-len) {
+            return SWASHM_TRAP_MEMORY;
+        }
+        xcpy(mem->base+off, d->bytes.data, (iz)len);
+        dropbit(inst->datadropped, i);
+    }
+    return 0;
+}
+
+// Phase 4's start function, called through the exec's stub like any
+// call with no arguments. A resumable stop leaves the instance
+// INITIALIZING in x->starting for swashm_resume or swashm_abandon.
+static swashm_Result runstart(swashm_Exec *x, swashm_Instance *inst)
+{
+    swashm_Module *m = inst->module;
+    if (m->start < 0) {
+        inst->state = SWASHM_READY;
+        swashm_Result r = outcome(SWASHM_OK);
+        r.message  = swashm_Str{};
+        r.instance = inst;
+        return r;
+    }
+    swashm_Instance *outer = x->starting;
+    x->starting = inst;
+    i32 st = invoke(x, inst->funcs[m->start], x->r.top);
+    swashm_Result r = runresult(x, st);
+    r.instance = inst;
+    if (x->state != EXEC_SUSPENDED) {
+        x->starting = outer;
+        inst->state = st==SWASHM_OK ? SWASHM_READY : SWASHM_FAILED;
+    }
     return r;
+}
+
+static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
+                                 swashm_Extern *imports, iz n)
+{
+    if (!isexec(x) || !isstore(x->store)) {
+        return badcall();
+    }
+    swashm_Store *s   = x->store;
+    Arena        *a   = &s->region;
+    byte         *end = a->end;             // plan borrows the back
+    Plan p = plan(x, m, imports, n);        // phase 1: read-only
+    if (p.r.status) {
+        a->end = end;
+        return p.r;
+    }
+
+    // Phase 2: one check decides OOM, then the hook, then the objects
+    u64 avail = (u64)(a->end - a->beg);
+    if (p.bytes>avail || failpoint()) {
+        a->end = end;
+        return outcome(SWASHM_OOM);
+    }
+    for (i32 i = m->nmemimports; p.bases && i < m->nmems; i++) {
+        p.bases[i-m->nmemimports] = hooknew(s, m->mems[i]);
+        if (!p.bases[i-m->nmemimports]) {
+            for (i32 k = m->nmemimports; k < i; k++) {
+                hookfree(s, p.bases[k-m->nmemimports], m->mems[k]);
+            }
+            a->end = end;
+            return outcome(SWASHM_OOM);
+        }
+    }
+    swashm_Instance *inst = build(s, m, imports, &p);
+    a->end = end;
+
+    initglobals(x, inst);                   // phase 3: cannot trap
+    i32 trap = applysegments(x, inst);      // phase 4: visible effects
+    if (trap) {
+        inst->state = SWASHM_FAILED;
+        swashm_Result r = outcome(SWASHM_TRAP, trapmsg(trap));
+        r.trap     = trap;
+        r.instance = inst;
+        return r;
+    }
+    return runstart(x, inst);
 }

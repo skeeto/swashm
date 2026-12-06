@@ -1,7 +1,9 @@
 // main_posix.cpp: the spec runner's POSIX platform layer (macOS, Linux)
 //
 // Includes the runner and supplies its platform API. Memory is one
-// lazily committed mmap block: 1 GiB on 64-bit hosts, 256 MiB on 32-bit.
+// lazily committed mmap block: 1 GiB on 64-bit hosts, 512 MiB on 32-bit.
+// Half of it is the per-file store region (spectest.cpp), so it must
+// hold memory_grow.wast's largest memories.
 // tests/CMakeLists.txt builds it as swashm-spectest (the library) and
 // swashm-spectest-test (swashm-testlib). Owner: M1 runner.
 //
@@ -79,7 +81,7 @@ static b32 os_write(Os *, i32 fd, Str s)
 
 int main(int argc, char **argv)
 {
-    iz    cap = sizeof(void *)==8 ? (iz)1<<30 : (iz)1<<28;
+    iz    cap = sizeof(void *)==8 ? (iz)1<<30 : (iz)1<<29;
     byte *mem = (byte *)mmap(0, (uz)cap, PROT_READ|PROT_WRITE,
                              MAP_PRIVATE|MAP_ANON, -1, 0);
     if (mem == MAP_FAILED) {

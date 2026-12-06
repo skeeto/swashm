@@ -1,10 +1,9 @@
 // main.c: a C program on swashm: load, instantiate and call a module
 //
 // The module is (func (export "add") (param i32 i32) (result i32)), and
-// add(2, 3) must return 5. Until loading works (M1) and code runs (M2),
-// SWASHM_LIMIT "not implemented" at any step, or the stubs' null store
-// and exec, counts as a pass: the test is then about linking a C
-// program with the C driver.
+// add(2, 3) must return 5. Every step must succeed: the test is about
+// linking a C program with the C driver, and about the library working
+// once linked that way.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -21,21 +20,10 @@ static unsigned char addwasm[] = {
 static char permmem[1<<20];
 static char storemem[1<<23];
 
-// Is this outcome an unimplemented step, which passes until M2?
-static int pending(int status, swashm_Str message)
+static int failed(char const *step, swashm_Str message)
 {
-    swashm_Str want = swashm_str("not implemented");
-    if (status != SWASHM_LIMIT || message.len != want.len) {
-        return 0;
-    }
-    for (swashm_Size i = 0; i < want.len; i++) {
-        if (message.data[i] != want.data[i]) {
-            return 0;
-        }
-    }
-    swashm_Str name = swashm_statusname(status);
-    printf("cconsumer: %.*s: not implemented yet\n",
-           (int)name.len, (char *)name.data);
+    printf("cconsumer: %s: %.*s\n", step, (int)message.len,
+           (char *)message.data);
     return 1;
 }
 
@@ -46,29 +34,18 @@ int main(void)
     swashm_Str   wasm    = {addwasm, (swashm_Size)sizeof(addwasm)};
     swashm_Load  ld      = swashm_load(&perm, scratch, wasm, 0);
     if (!ld.module) {
-        if (pending(ld.status, ld.message)) {
-            return perm.beg != permmem;     // perm must be untouched
-        }
-        printf("cconsumer: load: %.*s\n", (int)ld.message.len, ld.message.data);
-        return 1;
+        return failed("load", ld.message);
     }
 
     swashm_Arena  region = {storemem, storemem + sizeof(storemem)};
     swashm_Store *store  = swashm_newstore(&region, 0);
     swashm_Exec  *exec   = store ? swashm_newexec(store, 0) : 0;
     if (!exec) {
-        // The M0 stubs return null; from M2 on this is a failure
-        printf("cconsumer: no store or exec: not implemented yet\n");
-        return 0;
+        return failed("newstore", swashm_str("no store or exec"));
     }
     swashm_Result r = swashm_instantiate(exec, ld.module, 0, 0);
     if (r.status) {
-        if (pending(r.status, r.message)) {
-            return 0;
-        }
-        printf("cconsumer: instantiate: %.*s\n",
-               (int)r.message.len, r.message.data);
-        return 1;
+        return failed("instantiate", r.message);
     }
 
     swashm_Func *add  = swashm_export(r.instance, swashm_str("add")).as.func;
@@ -80,11 +57,7 @@ int main(void)
     args[1].as.i32 = 3;
     r = swashm_call(exec, add, args, 2, &result, 1);
     if (r.status) {
-        if (pending(r.status, r.message)) {
-            return 0;
-        }
-        printf("cconsumer: call: %.*s\n", (int)r.message.len, r.message.data);
-        return 1;
+        return failed("call", r.message);
     }
     printf("cconsumer: add(2, 3) = %d\n", result.as.i32);
     return result.as.i32 != 5;

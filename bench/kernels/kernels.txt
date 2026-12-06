@@ -1,0 +1,15 @@
+# bench/kernels/kernels.txt: written by bench/run.py --build-kernels
+# .wasm built by: Homebrew clang version 23.1.6
+# Native checksums (unsigned) at the benchmark n and at the smoke n,
+# from native.c with -O2 -ffp-contract=off.
+# kernel  n        checksum    smoke  checksum
+fib       35       9227465     20     6765
+sieve     30       2460750     1      82025
+matmul    20       9170        2      533
+crc32     400      1109322086  2      2376751139
+sha256    1000     3651932672  4      1192156106
+mandel    1000     26973299    50     1369157
+heapsort  20       4285969129  1      2151090945
+vm        30000    1594675976  100    661547094
+nbody     3000000  60000686    1000   50978
+memops    2000000  255579573   10000  1262199
