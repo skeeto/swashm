@@ -58,13 +58,71 @@ static b32 f64isnan(u64 x)
 
 // Arithmetic: one IEEE operation each. NaN results follow the hardware,
 // which quiets an input NaN or makes a canonical one, as the spec's NaN
-// propagation rule allows (EX §1.2).
+// propagation rule allows (EX §1.2). Given two NaNs it returns the first
+// (x86 SSE, ppc; aarch64 too unless only the second is signaling), so
+// operand order decides the payload, and plain and optimized
+// translations must agree on it (§6.4 rule 1). But C compilers treat a
+// float add or multiply as commutative, and do swap operands: clang put
+// the temp first in F64MULADDR, GCC -O2 swaps even F64ADD. On AArch64
+// and x86 SSE, add and mul are therefore one asm instruction, whose
+// operands the compiler cannot reorder, with a first. Elsewhere they
+// replace b with a when a is a NaN: a NaN first operand then meets
+// itself, and either order gives the same bits. That select costs a
+// compare on the critical path of every add and mul (mandel 17%, §10.2),
+// which is why the main targets pin the order instead.
+//
+// FOP(r, op, x, y) sets r = x op y, x first, for op add or mul and
+// f32 or f64 operands. FOPASM says which way it went.
+#if defined(__aarch64__)
+enum : b32 { FOPASM = 1 };
+#  define FOP(r, op, x, y)                                              \
+    do {                                                                \
+        if constexpr (sizeof(r) == 4) {                                 \
+            asm("f" #op " %s0, %s1, %s2" : "=w"(r) : "w"(x), "w"(y));   \
+        } else {                                                        \
+            asm("f" #op " %d0, %d1, %d2" : "=w"(r) : "w"(x), "w"(y));   \
+        }                                                               \
+    } while (0)
+#elif defined(__SSE2_MATH__) && defined(__AVX__)
+enum : b32 { FOPASM = 1 };
+#  define FOP(r, op, x, y)                                              \
+    do {                                                                \
+        if constexpr (sizeof(r) == 4) {                                 \
+            asm("v" #op "ss {%2, %1, %0|%0, %1, %2}"                    \
+                : "=x"(r) : "x"(x), "x"(y));                            \
+        } else {                                                        \
+            asm("v" #op "sd {%2, %1, %0|%0, %1, %2}"                    \
+                : "=x"(r) : "x"(x), "x"(y));                            \
+        }                                                               \
+    } while (0)
+#elif defined(__SSE2_MATH__)
+enum : b32 { FOPASM = 1 };
+#  define FOP(r, op, x, y)                                              \
+    do {                                                                \
+        if constexpr (sizeof(r) == 4) {                                 \
+            asm(#op "ss {%2, %0|%0, %2}" : "=x"(r) : "0"(x), "x"(y));   \
+        } else {                                                        \
+            asm(#op "sd {%2, %0|%0, %2}" : "=x"(r) : "0"(x), "x"(y));   \
+        }                                                               \
+    } while (0)
+#else
+enum : b32 { FOPASM = 0 };
+#  define FOP(r, op, x, y)                                              \
+    do {                                                                \
+        __typeof__(y) fop_y = x!=x ? x : y;                             \
+        r = FOP_##op(x, fop_y);                                         \
+    } while (0)
+#  define FOP_add(x, y) ((x) + (y))
+#  define FOP_mul(x, y) ((x) * (y))
+#endif
 
 static u32 f32add(u32 a, u32 b)
 {
     f32 x = __builtin_bit_cast(f32, a);
     f32 y = __builtin_bit_cast(f32, b);
-    return __builtin_bit_cast(u32, x + y);
+    f32 r;
+    FOP(r, add, x, y);
+    return __builtin_bit_cast(u32, r);
 }
 
 static u32 f32sub(u32 a, u32 b)
@@ -78,7 +136,9 @@ static u32 f32mul(u32 a, u32 b)
 {
     f32 x = __builtin_bit_cast(f32, a);
     f32 y = __builtin_bit_cast(f32, b);
-    return __builtin_bit_cast(u32, x * y);
+    f32 r;
+    FOP(r, mul, x, y);
+    return __builtin_bit_cast(u32, r);
 }
 
 static u32 f32div(u32 a, u32 b)
@@ -92,7 +152,9 @@ static u64 f64add(u64 a, u64 b)
 {
     f64 x = __builtin_bit_cast(f64, a);
     f64 y = __builtin_bit_cast(f64, b);
-    return __builtin_bit_cast(u64, x + y);
+    f64 r;
+    FOP(r, add, x, y);
+    return __builtin_bit_cast(u64, r);
 }
 
 static u64 f64sub(u64 a, u64 b)
@@ -106,7 +168,9 @@ static u64 f64mul(u64 a, u64 b)
 {
     f64 x = __builtin_bit_cast(f64, a);
     f64 y = __builtin_bit_cast(f64, b);
-    return __builtin_bit_cast(u64, x * y);
+    f64 r;
+    FOP(r, mul, x, y);
+    return __builtin_bit_cast(u64, r);
 }
 
 static u64 f64div(u64 a, u64 b)
@@ -117,14 +181,15 @@ static u64 f64div(u64 a, u64 b)
 }
 
 // min and max (EX §1.2.2): a NaN operand gives the sum, a NaN by the
-// propagation rule; equal operands differ at most as ±0, where OR picks
-// -0 for min and AND picks +0 for max.
+// propagation rule (the first of two NaNs, as above); equal operands
+// differ at most as ±0, where OR picks -0 for min and AND picks +0 for
+// max.
 static u32 f32min(u32 a, u32 b)
 {
     f32 x = __builtin_bit_cast(f32, a);
     f32 y = __builtin_bit_cast(f32, b);
     if (x!=x || y!=y) {
-        return __builtin_bit_cast(u32, x + y);
+        return f32add(a, b);
     }
     if (x == y) {
         return a | b;
@@ -137,7 +202,7 @@ static u32 f32max(u32 a, u32 b)
     f32 x = __builtin_bit_cast(f32, a);
     f32 y = __builtin_bit_cast(f32, b);
     if (x!=x || y!=y) {
-        return __builtin_bit_cast(u32, x + y);
+        return f32add(a, b);
     }
     if (x == y) {
         return a & b;
@@ -150,7 +215,7 @@ static u64 f64min(u64 a, u64 b)
     f64 x = __builtin_bit_cast(f64, a);
     f64 y = __builtin_bit_cast(f64, b);
     if (x!=x || y!=y) {
-        return __builtin_bit_cast(u64, x + y);
+        return f64add(a, b);
     }
     if (x == y) {
         return a | b;
@@ -163,7 +228,7 @@ static u64 f64max(u64 a, u64 b)
     f64 x = __builtin_bit_cast(f64, a);
     f64 y = __builtin_bit_cast(f64, b);
     if (x!=x || y!=y) {
-        return __builtin_bit_cast(u64, x + y);
+        return f64add(a, b);
     }
     if (x == y) {
         return a & b;

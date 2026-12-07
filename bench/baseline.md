@@ -110,6 +110,69 @@ came within 3% of 2x, so no reruns were needed. memops and crc32 are
 furthest from M5's targets (§10.2: geomean at most 1.0x, no kernel
 above 1.25x).
 
+## The simd kernel (M3)
+
+`bench/kernels/simd.c`, design §10.1's "-msimd128 dot product and
+blur": an i16 and an f32 dot product, a 3x3 binomial blur of a 256x128
+8-bit image with a sum of absolute differences, and a 3-tap f32 blur,
+in plain C. Built with `-msimd128` (2.0 SIMD, never relaxed), clang
+vectorizes it: 2,807 bytes using 29 distinct SIMD opcodes
+(`v128.load` and `store`, the load-extend, load-zero, load-splat and
+store-lane forms, `i8x16.shuffle`, extends and narrows, `i16x8` and
+`i32x4` arithmetic and shifts, `i32x4.abs`, `f32x4.mul` and `add`,
+splats, lane extracts and replaces). `run.py --build-kernels` refuses
+a SIMD kernel that validates without SIMD, so a compiler that stops
+vectorizing cannot slip a scalar build in. The native build is the same
+source with the same flags, vectorized for NEON: 0.04 s at n 4000, and
+0.15 s with `-fno-vectorize -fno-slp-vectorize`.
+
+The checksum doesn't depend on the vector width: integer arithmetic,
+and float arithmetic in an order the source fixes (the f32 dot product
+keeps eight explicit lanes; nothing reassociates without fast-math).
+At n 4000 it is 3290008608 from clang 23 vectorized and scalar, GCC 16
+at -O2 and -O3, Apple clang for x86-64 (SSE, under Rosetta), and wabt's
+`wasm-interp` on the `.wasm` (24 s); UBSan is clean natively.
+
+**wasm3 has no SIMD**, so it cannot run this kernel (wasm3 0.9.2 at
+28ecb9a rejects it while loading, "Error: unknown type"): `run.py`
+doesn't try. The kernel is marked `simd*`, its wasm3 and swashm /
+wasm3 cells read `n/a`, and it reports swashm against native only (the
+`sw/nat` column, which every kernel now has). It is outside every
+geomean and the G-perf target, which stay over the ten kernels above,
+so the tables here remain comparable. Its n, 4000, is sized by native
+time (0.04 s, inside the others' 0.02-0.2 s) since wasm3 cannot time
+it; wabt's `wasm-interp` takes 24 s on it, against about 37 s on nbody.
+
+Since M3 swashm executes SIMD, and `simd` is out of
+`swashm_bench_pending` in `bench/CMakeLists.txt` (now empty), so an
+internal trap on it fails both `run.py` (exit status 1) and the
+`bench/simd` smoke CTest (n 4, checksum checked, no timing).
+
+## swashm on the simd kernel at M3
+
+Measured with `run.py --reps 9 simd` on the same machine at m3 97ff61e,
+2026-12-06, best of 9 CPU times, at niceness 0, with the fuzz campaign
+at niceness 19 and the load average about 65, so take the absolute times
+as high, as at M2 integration. The checksum matched. The scalar native
+column is the same source and flags plus `-fno-vectorize
+-fno-slp-vectorize` (clang 23), best of 9, timed by hand since `run.py`
+builds only the vectorized one.
+
+| kernel | n | native | scalar native | swashm clang 23 | sw/nat | sw/scalar | swashm GCC 16 | sw/nat | sw/scalar |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| simd | 4000 | 0.041 | 0.14 | 1.413 | 34.6x | 10.1x | 1.792 | 43.9x | 12.8x |
+
+The integration gate's own run (load 27) gave 1.418 s, 34.4x, and an
+earlier run under load 40 gave 28.5x. Native runs each 128-bit op as one
+NEON instruction, where swashm dispatches a handler (often calling an
+out-of-line helper), so sw/nat is not comparable with the other kernels'
+column; against the scalar native build, 10.1x is in line with theirs
+(2.5x to 13.5x at the M2 gate, clang). There is no §10.2 target for
+simd: it stays outside G-perf and its geomeans. This row is the baseline
+for later comparisons: re-measure it, on an idle machine, at each
+milestone that touches SIMD execution, and a kernel more than 5% slower
+than here is a regression to explain.
+
 ## Notes
 
 - **Kernel checksums are native ones, verified on Wasm.** nbody first

@@ -9,14 +9,22 @@
 # benchmark n, takes the best of --reps CPU times (user+sys of the child
 # process, so load and process start count for both engines), checks
 # every checksum modulo 2^32 against the native one recorded in
-# kernels.txt, and prints a table with geometric means and the swashm /
-# wasm3 ratio, then the verdict on the M2 target (geomean <= 1.5x, no
-# kernel above 2x; --target picks M5's).
+# kernels.txt, and prints a table with the swashm / wasm3 and swashm /
+# native ratios and geometric means, then the verdict on the M2 target
+# (geomean <= 1.5x, no kernel above 2x; --target picks M5's).
+#
+# SIMD kernels (simd, marked "*" in the table) are built with -msimd128.
+# wasm3 has no SIMD, so they run on swashm and natively only: their
+# wasm3 cells read "n/a", and they are left out of every geomean and of
+# the target, which stay over the kernels wasm3 runs (the G-perf set),
+# comparable with baseline.md. Since M3 swashm runs them, and a
+# failure on one counts like any other.
 #
 #   --build-kernels   rebuild bench/kernels/*.wasm and kernels.txt (needs
 #                     a wasm32 clang and wasm-ld) instead of timing; with
 #                     wabt installed, wasm-validate checks each for 2.0
-#                     and wasm-interp checks its smoke checksum
+#                     (without SIMD, or for a SIMD kernel that it does
+#                     use SIMD) and wasm-interp checks its smoke checksum
 #   --wasm-cc CC      the wasm32 clang (Homebrew clang when present)
 #   --reps N          best of N runs per engine and kernel (5)
 #   --cc, --cxx       compilers for wasm3 and the natives, and for
@@ -56,7 +64,11 @@ ROOT = os.path.dirname(HERE)
 KDIR = os.path.join(HERE, "kernels")
 
 # Kernel, benchmark n (0.08-1.4 s under wasm3 on the M4, IN §1.13), and
-# smoke n (milliseconds, for the bench/<kernel> CTests).
+# smoke n (milliseconds, for the bench/<kernel> CTests). simd, which
+# wasm3 cannot run, is sized by its native time instead, 0.04 s, inside
+# the others' native range (0.02-0.2 s). wabt's wasm-interp takes 24 s
+# on it, against about 37 s on nbody, so an interpreter's time should
+# land in the others' range too.
 KERNELS = [
     ("fib",      35,      20),
     ("sieve",    30,      1),
@@ -68,9 +80,15 @@ KERNELS = [
     ("vm",       30000,   100),
     ("nbody",    3000000, 1000),
     ("memops",   2000000, 10000),
+    ("simd",     4000,    4),
 ]
 
-# Wasm 2.0 without SIMD: the MVP plus exactly 2.0's other features. No
+# Kernels that use SIMD (design §10.1's simd: a -msimd128 dot product and
+# blur). wasm3 has no SIMD; see the header.
+SIMD_KERNELS = {"simd"}
+
+# Wasm 2.0 without SIMD: the MVP plus exactly 2.0's other features
+# (SIMD_KERNELS add -msimd128, never -mrelaxed-simd). No
 # FP contraction, as for the natives: Wasm has no FMA, but clang folds
 # llvm.fmuladd fused when unrolling makes its operands constant, which
 # changed nbody's checksum.
@@ -136,6 +154,14 @@ def build_swashm(build, cxx):
         "SWASHM_TOOLS": "OFF",
     }, ["swashm-bench"])
     return os.path.join(build, "bench", "swashm-bench")
+
+
+def is_simd(kernel):
+    return kernel in SIMD_KERNELS
+
+
+def label(kernel):
+    return kernel + "*" if is_simd(kernel) else kernel
 
 
 def build_native(build, cc, kernel):
@@ -222,9 +248,19 @@ def build_kernels(args):
     for k, n, sn in KERNELS:
         src = os.path.join(KDIR, f"{k}.c")
         out = os.path.join(KDIR, f"{k}.wasm")
-        check([wasm_cc] + WASM_FLAGS + ["-o", out, src])
-        if validate:
+        simd = ["-msimd128"] if is_simd(k) else []
+        check([wasm_cc] + WASM_FLAGS + simd + ["-o", out, src])
+        if validate and not simd:
             check([validate] + WABT_V2 + ["--disable-simd", out])
+        elif validate:
+            # 2.0 with SIMD, and it must use SIMD: the compiler did
+            # vectorize it.
+            check([validate] + WABT_V2 + [out])
+            r = subprocess.run([validate] + WABT_V2 + ["--disable-simd", out],
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            if not r.returncode:
+                die(f"{k}: no SIMD instructions in {out}")
         exe = build_native(os.path.join(args.build_dir, "native"),
                            args.cc, k)
         sums = []
@@ -234,7 +270,8 @@ def build_kernels(args):
                 die(f"{k}: native: {c}")
             sums.append(c)
         if interp:
-            r = subprocess.run([interp, out, "-r", "run", "-a", f"i32:{sn}"],
+            r = subprocess.run([interp] + WABT_V2 +
+                               [out, "-r", "run", "-a", f"i32:{sn}"],
                                stdout=subprocess.PIPE, text=True)
             want = f"=> i32:{sums[1]}"
             if want not in r.stdout:
@@ -325,51 +362,77 @@ def main():
               "for the CPU")
 
     if args.markdown:
-        print("| kernel | n | native | wasm3 | swashm | swashm / wasm3 |")
-        print("|---|---:|---:|---:|---:|---:|")
+        print("| kernel | n | native | wasm3 | swashm | swashm / wasm3 | "
+              "swashm / native |")
+        print("|---|---:|---:|---:|---:|---:|---:|")
     else:
         print(f"{'kernel':<9} {'n':>8} {'native':>7} {'wasm3':>7} "
-              f"{'swashm':>7} {'sw/w3':>7}  checksum")
+              f"{'swashm':>7} {'sw/w3':>7} {'sw/nat':>7}  checksum")
+
+    def ratio(a, b):
+        return a / b if a and b else None
+
+    def rfmt(r):
+        return "-" if r is None else f"{r:.2f}x"
 
     ok = True
+    gset = [k for k in names if not is_simd(k)]     # the G-perf set
     times = {e: [] for e in ("native", "wasm3", "swashm")}
     ratios = []
+    natratios = []
     errors = []
     for k in names:
         n, want = table[k][0], table[k][1]
-        best = measure(cmds, k, n, want, args.reps, errors)
+        kcmds = {e: c for e, c in cmds.items()
+                 if not (e == "wasm3" and is_simd(k))}
+        best = measure(kcmds, k, n, want, args.reps, errors)
         row = {}
+        cell = {}
         for e in ("native", "wasm3", "swashm"):
             row[e] = best.get(e)
-            if row[e] is not None:
-                times[e].append(row[e])
-            elif e in cmds:
+            cell[e] = fmt(row[e])
+            if e == "wasm3" and is_simd(k):
+                cell[e] = "n/a"
+            elif row[e] is not None:
+                if not is_simd(k):
+                    times[e].append(row[e])
+            elif e in kcmds:
                 ok = False
-        ratio = None
-        if row["wasm3"] and row["swashm"]:
-            ratio = row["swashm"] / row["wasm3"]
-            ratios.append(ratio)
-        rs = "-" if ratio is None else f"{ratio:.2f}x"
+        r3 = ratio(row["swashm"], row["wasm3"])
+        rn = ratio(row["swashm"], row["native"])
+        if not is_simd(k):
+            if r3 is not None:
+                ratios.append(r3)
+            if rn is not None:
+                natratios.append(rn)
+        rs = "n/a" if is_simd(k) else rfmt(r3)
         if args.markdown:
-            print(f"| {k} | {n} | {fmt(row['native'])} | "
-                  f"{fmt(row['wasm3'])} | {fmt(row['swashm'])} | {rs} |")
+            print(f"| {label(k)} | {n} | {cell['native']} | "
+                  f"{cell['wasm3']} | {cell['swashm']} | {rs} | "
+                  f"{rfmt(rn)} |")
         else:
-            print(f"{k:<9} {n:>8} {fmt(row['native']):>7} "
-                  f"{fmt(row['wasm3']):>7} {fmt(row['swashm']):>7} "
-                  f"{rs:>7}  {want}", flush=True)
+            print(f"{label(k):<9} {n:>8} {cell['native']:>7} "
+                  f"{cell['wasm3']:>7} {cell['swashm']:>7} {rs:>7} "
+                  f"{rfmt(rn):>7}  {want}", flush=True)
 
-    full = len(names)
-    g = {e: geomean(ts) if len(ts) == full else None
+    # Geomeans over the G-perf set alone, and only when it is complete.
+    full = len(gset)
+    g = {e: geomean(ts) if full and len(ts) == full else None
          for e, ts in times.items()}
-    gr = geomean(ratios) if len(ratios) == full else None
-    gs = "-" if gr is None else f"{gr:.2f}x"
+    gr = geomean(ratios) if full and len(ratios) == full else None
+    gn = geomean(natratios) if full and len(natratios) == full else None
     if args.markdown:
         print(f"| geomean | | {fmt(g['native'])} | {fmt(g['wasm3'])} | "
-              f"{fmt(g['swashm'])} | {gs} |")
+              f"{fmt(g['swashm'])} | {rfmt(gr)} | {rfmt(gn)} |")
     else:
         print(f"{'geomean':<9} {'':>8} {fmt(g['native']):>7} "
-              f"{fmt(g['wasm3']):>7} {fmt(g['swashm']):>7} {gs:>7}")
+              f"{fmt(g['wasm3']):>7} {fmt(g['swashm']):>7} {rfmt(gr):>7} "
+              f"{rfmt(gn):>7}")
 
+    if len(gset) < len(names):
+        print("# * SIMD kernel: wasm3 has no SIMD, so swashm against "
+              "native only; not in the\n#   geomeans or the target, "
+              "which cover the kernels wasm3 runs")
     for err in errors:
         print(f"run.py: {err}", file=sys.stderr)
     if gr is not None:

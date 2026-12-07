@@ -1,5 +1,6 @@
 // api.c: a C test of swashm.h: stores, host objects, linking,
-// instantiation, segments, globals, tables, the memory hook, calls
+// instantiation, segments, globals, tables, the memory hook, calls,
+// v128 through host function slots and raw calls
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags. The
@@ -165,6 +166,29 @@ static unsigned char nestwasm[] = {
     0x20, 0x00, 0x41, 0x00, 0x6d, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x10, 0x00,
     0x0b, 0x06, 0x00, 0x20, 0x00, 0x40, 0x00, 0x0b, 0x0c, 0x00, 0x41, 0x01,
     0x10, 0x05, 0x1a, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+};
+
+// v128wasm, from wat2wasm with the 2.0 flags:
+//   (module
+//     (import "env" "h" (func $h (param v128 i32 v128) (result i32 v128)))
+//     (func (export "f") (param v128 i32 v128) (result v128 i32)
+//       (local $r v128) (local $i i32)
+//       local.get 0 local.get 1 local.get 2 call $h
+//       local.set $r local.set $i
+//       local.get $r local.get 0 i32x4.add
+//       local.get $i i32.const 1 i32.add)
+//     (func (export "g") (param v128 v128) (result v128)
+//       local.get 0 local.get 1 i8x16.add))
+static unsigned char v128wasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x17, 0x03, 0x60,
+    0x03, 0x7b, 0x7f, 0x7b, 0x02, 0x7f, 0x7b, 0x60, 0x03, 0x7b, 0x7f, 0x7b,
+    0x02, 0x7b, 0x7f, 0x60, 0x02, 0x7b, 0x7b, 0x01, 0x7b, 0x02, 0x09, 0x01,
+    0x03, 0x65, 0x6e, 0x76, 0x01, 0x68, 0x00, 0x00, 0x03, 0x03, 0x02, 0x01,
+    0x02, 0x07, 0x09, 0x02, 0x01, 0x66, 0x00, 0x01, 0x01, 0x67, 0x00, 0x02,
+    0x0a, 0x29, 0x02, 0x1e, 0x02, 0x01, 0x7b, 0x01, 0x7f, 0x20, 0x00, 0x20,
+    0x01, 0x20, 0x02, 0x10, 0x00, 0x21, 0x03, 0x21, 0x04, 0x20, 0x03, 0x20,
+    0x00, 0xfd, 0xae, 0x01, 0x20, 0x04, 0x41, 0x01, 0x6a, 0x0b, 0x08, 0x00,
+    0x20, 0x00, 0x20, 0x01, 0xfd, 0x6e, 0x0b,
 };
 
 // Two custom sections, "a" holding "xy" and "b" empty, and nothing else
@@ -779,6 +803,133 @@ static void test_exec(void)
 }
 
 
+// v128 through host function slots and the raw interface: two slots
+// per v128 holding its 16-byte little-endian image, in either byte
+// order of the host
+
+static int v128calls;
+static int v128bad;
+
+// (v128 i32 v128) -> (i32 v128): arguments a, i, b in slots 0-1, 2,
+// 3-4; results i*10 in slot 0 and a+b bytewise in slots 1-2
+static int v128host(swashm_Call *call)
+{
+    unsigned char a[16], b[16], r[16];
+    v128calls++;
+    if (call->nparams!=5 || call->nresults!=3) {
+        v128bad++;
+        return SWASHM_OK;
+    }
+    memcpy(a, call->slots+0, 16);
+    unsigned i = (unsigned)call->slots[2];
+    memcpy(b, call->slots+3, 16);
+    for (int k = 0; k < 16; k++) {
+        v128bad += a[k]!=k || b[k]!=100+k;
+        r[k] = (unsigned char)(a[k] + b[k]);
+    }
+    v128bad += i != 7;
+    call->slots[0] = i * 10;
+    memcpy(call->slots+1, r, 16);
+    return SWASHM_OK;
+}
+
+static void test_v128(void)
+{
+    swashm_Arena   r = region(4<<20);
+    swashm_Store  *s = swashm_newstore(&r, 0);
+    swashm_Exec   *x = swashm_newexec(s, 0);
+    swashm_Type    p[3] = {SWASHM_V128, SWASHM_I32, SWASHM_V128};
+    swashm_Type    q[2] = {SWASHM_I32, SWASHM_V128};
+    swashm_Func   *h = swashm_newfunc(s, swashm_newfunctype(s, p, 3, q, 2),
+                                      v128host, 0);
+    swashm_Extern  himp = ext(SWASHM_EXTERN_FUNC, h);
+    swashm_Module *m = LOAD(v128wasm);
+    swashm_Result  res = swashm_instantiate(x, m, &himp, 1);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Instance *inst = res.instance;
+    if (!inst) {
+        return;
+    }
+
+    swashm_Val args[3] = {typed(SWASHM_V128), i32v(7), typed(SWASHM_V128)};
+    for (int k = 0; k < 16; k++) {
+        args[0].as.v128.bytes[k] = (unsigned char)k;
+        args[2].as.v128.bytes[k] = (unsigned char)(100 + k);
+    }
+
+    // Wasm to host and back: f returns (a+b) + a as i32x4, with no
+    // carries between bytes, and i*10 + 1
+    swashm_Val out[2];
+    memset(out, 0, sizeof(out));
+    res = swashm_call(x, exportfunc(inst, "f"), args, 3, out, 2);
+    EXPECT(res.status == SWASHM_OK);
+    EXPECT(v128calls==1 && !v128bad);
+    EXPECT(out[0].type==SWASHM_V128 && out[1].type==SWASHM_I32);
+    EXPECT(out[1].as.i32 == 71);
+    int ok = 1;
+    for (int k = 0; k < 16; k++) {
+        ok &= out[0].as.v128.bytes[k] == 100 + 3*k;
+    }
+    EXPECT(ok);
+
+    // The host function called directly, through Vals and raw slots
+    memset(out, 0, sizeof(out));
+    res = swashm_call(x, h, args, 3, out, 2);
+    EXPECT(res.status==SWASHM_OK && v128calls==2 && !v128bad);
+    EXPECT(out[0].type==SWASHM_I32 && out[0].as.i32==70);
+    EXPECT(out[1].type == SWASHM_V128);
+    ok = 1;
+    for (int k = 0; k < 16; k++) {
+        ok &= out[1].as.v128.bytes[k] == 100 + 2*k;
+    }
+    EXPECT(ok);
+
+    unsigned long long slots[5];
+    memcpy(slots+0, args[0].as.v128.bytes, 16);
+    slots[2] = 7;
+    memcpy(slots+3, args[2].as.v128.bytes, 16);
+    EXPECT(swashm_callraw(x, h, slots, 4).status == SWASHM_BADCALL);
+    EXPECT(v128calls == 2);
+    res = swashm_callraw(x, h, slots, 5);
+    EXPECT(res.status==SWASHM_OK && v128calls==3 && !v128bad);
+    EXPECT((unsigned)slots[0] == 70);
+    unsigned char bytes[16];
+    memcpy(bytes, slots+1, 16);
+    ok = 1;
+    for (int k = 0; k < 16; k++) {
+        ok &= bytes[k] == 100 + 2*k;
+    }
+    EXPECT(ok);
+
+    // Raw calls into Wasm: g's four argument slots and two result slots
+    swashm_Func *g = exportfunc(inst, "g");
+    memcpy(slots+0, args[0].as.v128.bytes, 16);
+    memcpy(slots+2, args[2].as.v128.bytes, 16);
+    EXPECT(swashm_callraw(x, g, slots, 3).status == SWASHM_BADCALL);
+    res = swashm_callraw(x, g, slots, 4);
+    EXPECT(res.status == SWASHM_OK);
+    memcpy(bytes, slots, 16);
+    ok = 1;
+    for (int k = 0; k < 16; k++) {
+        ok &= bytes[k] == 100 + 2*k;
+    }
+    EXPECT(ok);
+
+    // f raw: five argument slots, three result slots, through the host
+    memcpy(slots+0, args[0].as.v128.bytes, 16);
+    slots[2] = 7;
+    memcpy(slots+3, args[2].as.v128.bytes, 16);
+    res = swashm_callraw(x, exportfunc(inst, "f"), slots, 5);
+    EXPECT(res.status==SWASHM_OK && v128calls==4 && !v128bad);
+    memcpy(bytes, slots, 16);
+    ok = 1;
+    for (int k = 0; k < 16; k++) {
+        ok &= bytes[k] == 100 + 3*k;
+    }
+    EXPECT(ok && (unsigned)slots[2]==71);
+}
+
+
 // Nested calls whose failure the host ignores, passes on, or follows
 // with its own; backtraces through host functions; calls into a store
 // from its memory hook; stale reference words
@@ -1162,6 +1313,7 @@ int main(void)
     test_hook();
     #if SWASHM_API_EXEC
     test_exec();
+    test_v128();
     test_nest();
     test_reenter();
     test_stale();

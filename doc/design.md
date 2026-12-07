@@ -1669,7 +1669,9 @@ The rules:
      NaN payloads survive. Float operands are never swapped: which NaN
      payload the hardware propagates depends on operand order, and the
      plain-mode oracle compares payloads. A constant left operand of a
-     float op is materialized.
+     float op is materialized. The compiler may still swap the operands
+     of a C float add or multiply, so those helpers make the order moot
+     (§7.8).
 2. **Materializing** writes an entry into its home slot: `COPY` from a
    local, `CONST32`/`CONST64`/`CONSTV` for a constant. It happens:
    - when the entry becomes a call argument or a carried branch value;
@@ -1891,10 +1893,20 @@ safe's 12.2% overhead on fib.
 
 - A v128 entry takes two slots. Its operations use the same formats with
   a width of 2.
-- `v128.const` is `DV`, or a pending constant materialized with `CONSTV`.
-  `i8x16.shuffle` is `[h][d a b][16 bytes]`, 4 cells.
-- Lane immediates go in `r.c`. Lane-indexed loads and stores use `MEMX`
-  or `DAI` plus a lane field.
+- `v128.const` is always `CONSTV`, emitted at once by `xconst`; v128
+  constants are never pending. `i8x16.shuffle` is `SHUF`,
+  `[h][d a b][16 bytes]`, 4 cells: the lane bytes in memory order,
+  unmasked (handlers mask with 31).
+- Lane immediates go in `r.c`, masked by the handlers, so the verifier's
+  any-u16 check suffices. `LANEGET`, 2 cells, writes the scalar to r.d
+  (a signed extract's i32 zero-extended in its slot, as every i32 is);
+  `LANESET` takes it in r.b.
+- Lane-indexed loads and stores use `LANEMEM`, 3 cells: r.d the loaded
+  v128 (0 for a store), r.a the address, r.b the v128 operand, r.c the
+  lane, cell 2's `w.lo` the offset. Other v128 loads are `DAI` and
+  `v128.store` is `SAI`; `MEMX` waits for M7.
+- f32x4 and f64x2 splat, extract and replace use the i32x4 and i64x2 IR
+  ops. `irops_simd.inc`'s header has every format's fields.
 - `valid_simd.cpp` and `xlat_simd.cpp` receive the 0xFD prefix through
   one hook each, so the generic files change by one line for SIMD.
 
@@ -2664,7 +2676,8 @@ The recipes are EX §1, verified there. Summary:
 | rotates | `a << (b & 31) \| a >> (-b & 31)` |
 | `clz`, `ctz` | `a ? __builtin_clz(a) : 32` |
 | `popcnt` | `__builtin_popcount` (libgcc helper allowed) |
-| `min`, `max` | NaN in either gives `a + b` (a quiet NaN); equal values give `a \| b` for min and `a & b` for max, which orders ±0 |
+| `add`, `mul` | hardware, with the operand order pinned: given two NaNs the hardware returns the first (aarch64: unless only the second is signaling), and C compilers swap the operands of these ops (clang in `F64MULADDR`, GCC -O2 even in `F64ADD`). On aarch64 and x86 SSE each is one asm instruction, which the compiler cannot reorder; elsewhere `a op a` when `a` is a NaN, so a NaN first operand meets itself. Not that select everywhere: it put a compare on every add and mul's critical path and cost mandel 17% (§10.2). `tests/wast/nanorder.wast` checks every form, `unit_numeric.inc` each host's bits |
+| `min`, `max` | NaN in either gives `a + b` (a quiet NaN, by the add rule); equal values give `a \| b` for min and `a & b` for max, which orders ±0 |
 | `abs`, `neg`, `copysign` | bit operations, so NaN payloads are preserved exactly |
 | `trunc`, `floor`, `ceil`, `nearest` | integer code on the bits, testing NaN first. Never libm, and never GCC's inline SSE2 trunc, which returns an sNaN unquieted. Verified on all 2^32 f32 inputs |
 | `sqrt` | `__builtin_elementwise_sqrt` (clang) or `__builtin_sqrt` with `-fno-math-errno` where `SWASHM_HWSQRT`, else the correctly rounded integer `softsqrt` |
@@ -2702,15 +2715,17 @@ The recipes are EX §1, verified there. Summary:
   The swap is free on little-endian. Bitwise ops, moves, loads and stores
   of whole v128s never swap (SI §4.9, option A).
 - **No UB in lanes**: unsigned lanes for arithmetic, masked shift counts,
-  clamping before `__builtin_convertvector`, Wasm min/max NaN rules per
-  lane, and `trunc_sat` clamps.
+  Wasm min/max NaN rules per lane, and `trunc_sat` clamps. Conversions
+  go lane by lane through `numeric.cpp`'s scalar helpers, never
+  `__builtin_convertvector`.
 - **Builtins.** `__builtin_shufflevector` needs GCC 12. Clang-only
   elementwise builtins sit behind `__has_builtin` with portable
   fallbacks.
 - **Handlers** for v128 are one line each, calling a helper with slot
-  pointers: `simd_i32x4_add(fp + d, fp + a, fp + b)`. That keeps `run()`
-  small at `-O0`. A helper may still inline at `-O2`, under the frame
-  gate.
+  pointers: `i32x4add(fp + d, fp + a, fp + b)`. That keeps `run()`
+  small at `-O0`. Every helper is out of line (`OUTLINE`,
+  `[[gnu::noinline]]`) at every level: inlined, they collapsed mingw
+  GCC's dispatch and grew ppc32 GCC's `-O2` frame (§17, M3).
 - **Relaxed SIMD** (3.0) uses SI §3.5's choices. Most relaxed ops alias a
   2.0 handler (§11.5).
 
@@ -3093,9 +3108,10 @@ refuses, and frame-check them as `gate-frames-ppc32-O0` and
 | dispatch | `tools/dispatch.cmake` (`objdump`) | the indirect-branch count in `run()` at `-O2` stays within 2% of its baseline in `tools/dispatch-baselines.txt`, and `zeroslots()` calls nothing |
 | harden | `tools/harden.cmake` | at most 10 uses of `harden(` in `src/*.cpp` and `src/*.inc`, comments included |
 | verifier size | `tools/verifiersize.cmake` | the verifier part of `verify.cpp`, from the line `// The verifier` to `// The linker`, ≤ 600 lines; a missing heading fails |
-| self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden and verifier size fail one past their limits, on fixtures; the dispatch gate reads canned `objdump` output of each toolchain right |
+| interfaces | `tools/interfaces.cmake` | every cross-file prototype in `defs.cpp` is named in §12.3's code block |
+| self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden, verifier size and interfaces fail on fixtures past their limits; the dispatch gate reads canned `objdump` output of each toolchain right |
 | warnings | CI flags | `-Wall -Wextra -Werror` for the library and tests |
-| build cost | nightly | compile time and peak memory of `swashm.cpp` at `-O2`: growth over 25% needs review |
+| build cost | nightly | compile time and peak memory of `swashm.cpp` at `-O2`: growth over 25% needs review, against the baseline last accepted in §17 (M3's) |
 
 **Dispatch baselines.** Each line of `tools/dispatch-baselines.txt` is
 `COUNT COMPILER FORMAT cet=N`:
@@ -3909,17 +3925,27 @@ Gate:
   21.7% on 40 modules (§6.13);
 - G-perf for M2 (§10.2): passed after the perf branch.
 
-**M3: SIMD.** Three agents.
+**M3: SIMD.** Four agents.
 
 | Agent | Files |
 |---|---|
-| simd | `simd.cpp`, `h_simd.inc`, `irops_simd.inc` |
-| simdx | `xlat_simd.cpp` |
-| smith | `fuzz/smith_simd.cpp` |
+| simd | `simd.cpp`, `h_simd.inc`, `irops_simd.inc`, `tests/unit_simd.inc` |
+| simdx | `xlat_simd.cpp`, `tests/unit_xlat_simd.inc` |
+| smith | `fuzz/smith_simd.cpp`; SIMD in `smith.cpp`, `smith_core.cpp`, the twin and `fuzz_diff.cpp`; regress inputs |
+| bench | the `simd` kernel (§10.1), `run.py`'s `sw/nat` column |
+
+Edits outside the rows, accepted at review (§17): `defs.cpp` prototypes
+`xrelease` and `xpeak`; `unit.cpp` calls the two new fragments;
+`features.inc` runs `SWASHM_F_V2`; new frame and dispatch gates in
+`tools/`.
 
 Gate: the 58 SIMD files (25,477 commands), so G-spec2 is complete:
 52,893 commands in 148 files. Also spec2 on big-endian ppc32 under QEMU,
-and an `-O0` spec2 run within 2 minutes.
+and an `-O0` spec2 run within 2 minutes. Result: 52,893/52,893,
+optimized and `--plain`, in four trees plus ASan and on ppc32 under
+QEMU; `-O0` spec2 in 0.3 s; G-frame, G-dispatch (re-recorded, plus the
+`pe64`/`pe32` gates) and G-perf (geomean 1.11x wasm3, no kernel over 5%
+slower than M2) pass.
 
 **M4: hardening and embedding.** Four agents.
 
@@ -4004,17 +4030,26 @@ Gate:
 
 ### 12.3 Interfaces
 
-The cross-file prototypes in `defs.cpp`. Functions not listed are
-private to their file.
+The cross-file prototypes in `defs.cpp`, whose comments state each
+one's exact contract. Functions not listed are private to their file.
+`gate-interfaces` (§9.4) fails if a `defs.cpp` prototype is missing
+here.
 
 ```cpp
 // reader.cpp: every reader records its first error in *r->err and then
-// returns zeros, so callers check once per instruction or item.
+// returns zeros, so callers check once per instruction or item. fail and
+// failat record the first error only and return 0.
+static i32       fail(Reader *, i32 status, char const *msg);
+static i32       failat(Reader *, u8 *at, i32 status, char const *msg);
+static i32       fail(Err *, i32 status, char const *msg);
+static i32       failat(Err *, iz offset, i32 status, char const *msg);
 static u32       readu32(Reader *);
 static i32       reads32(Reader *);
+static i64       reads33(Reader *);             // block types
 static i64       reads64(Reader *);
 static u64       readu64(Reader *);
 static u8        readbyte(Reader *);
+static u8       *readbytes(Reader *, i32 len);  // 0 if short
 static Reader    readsub(Reader *, u32 len);    // a bounded sub-reader
 static swashm_Str readname(Reader *);           // strict UTF-8
 
@@ -4023,8 +4058,30 @@ static b32        vtsub(swashm_Module *, ValType a, ValType b);
 static i32        typegroups(Loader *, Reader *);   // the type section, §4.2
 static CanonType *canonfind(swashm_Store *, swashm_Module *, i32 group,
                             i64 *budget);       // read-only: 0 if absent
+static iz         canonbytes(swashm_Store *, swashm_Module *); // sizing
 static CanonType *canonadd(swashm_Store *, swashm_Module *, i32 group,
                            CanonType **map);    // after sizing: infallible
+static CanonType *canonhost(swashm_Store *, swashm_Type *params, i32 np,
+                            swashm_Type *results, i32 nr);
+static swashm_Type cvpublic(u64 cv);            // canonical value types
+static u64        cvcheck(swashm_Store *, swashm_Type);
+static u64        cvfromvt(ValType, CanonType **types);
+
+// module.cpp: the whole of swashm_load past argument checks
+static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
+                              swashm_LoadConfig);
+
+// valid.cpp: one code section entry, after its size
+static void   validfunc(Loader *, i32 funcidx, Reader *body, Code *);
+
+// valid.cpp → valid_simd.cpp: a fixed-signature row's checks before
+// (vbegin) and after (vdone) its hook, and a memarg
+static b32    vbegin(Xlat *, i32 wop);
+static void   vdone(Xlat *, i32 wop);
+static Memarg vmemarg(Xlat *, Reader *, i32 maxalign);
+
+// valid_simd.cpp: one 0xFD instruction, after its u32 opcode
+static void   validsimd(Xlat *, Reader *, u32 code);
 
 // valid.cpp → xlat.cpp: the translator hooks. (Revised by the lead's
 // review, §17: the validator owns types, the translator owns locations.)
@@ -4062,12 +4119,28 @@ static void xreturn(Xlat *);
 static void xcall(Xlat *, i32 wasmop, u32 index, u32 table);
 static void xmem(Xlat *, i32 irop, u32 memidx, u64 offset);
 static void xmisc(Xlat *, i32 irop, u32 a, u32 b);      // bulk, tables, refs
-static void xfinish(Xlat *);             // verify, link, finish the Code
+static void xfinish(Xlat *);             // verify, finish the Code
+
+// xlat_simd.cpp: the hook for every 0xFD instruction but v128.const
+static void xsimd(Xlat *, i32 irop, u8 *imm, u32 memidx, u64 offset);
+
+// xlat.cpp → xlat_simd.cpp: translator internals xsimd uses (§17, M2
+// and M3). xtick counts the instruction, xread gives operand k's slot
+// (materializing constants), xemit appends an instruction, xrelease drops
+// a consumed alias, xpeak records slots touched past x->top.
+static void  xtick(Xlat *);
+static u16   xread(Xlat *, i32 k);
+static Cell *xemit(Xlat *, i32 irop);
+static void  xrelease(Xlat *, Operand *e);
+static void  xpeak(Xlat *, i32 n);
 
 // verify.cpp
 static b32  verify(swashm_Module *, Code *, Arena scratch);
 static i32  irlen(Cell *, i32 avail);   // 0 if malformed or past avail
-static void linkcode(Code *, void *const *labels);
+static void linkcode(swashm_Module *, Code *, void *const *labels);
+
+// numeric.cpp: the FP contraction canary (§7.8)
+static b32  fpcontracts();
 
 // interp.cpp
 static i32  run(swashm_Exec *, void *const **labels);   // §7.1
@@ -4099,7 +4172,8 @@ Between components:
 | From → to | Through |
 |---|---|
 | valid → xlat | the hooks above, the shared `Xlat`, `Operand`, `Ctl` |
-| xlat → verify | `verify` then `linkcode`, from `xfinish`; labels from `run(0, &labels)` |
+| valid → valid_simd, xlat_simd | `validsimd` and `xsimd`, one hook each; `vbegin`, `vdone`, `vmemarg`, and `xlat.cpp`'s internals above |
+| xlat → verify | `verify`, from `xfinish`; `linkcode` from `module.cpp` once every body is done; labels from `run(0, &labels)` |
 | xlat → interp | the IR format (§6.1), the X-lists, `Code` |
 | interp → store | `memgrow`, `tablegrow`, `funcword`; the structs of §4.5-§4.6 |
 | api → interp | `invoke`; resume reloads `x->r` and calls `run` |
@@ -4720,3 +4794,110 @@ Additions from the review of this design, binding on implementers:
     (§9.4). Still open: armhf GCC 15 spills even zero-extensions into
     locals, and its `-O0` `run()` is 5216 B (4344 B before M2's
     superinstructions); no gate host builds armhf (§9.6). Owner: core.
+- **M3:** SIMD execution for 2.0 (the 236 `0xFD` opcodes; relaxed SIMD
+  stays at M8, §11.5). Four agents: simd (`simd.cpp`, `h_simd.inc`,
+  `unit_simd.inc`), simdx (`xlat_simd.cpp`, `unit_xlat_simd.inc`),
+  smith (`fuzz/smith_simd.cpp`, the twin, `fuzz_diff`, regress inputs)
+  and bench (the `simd` kernel of §10.1, `run.py`'s `sw/nat` column).
+  §6.9, §7.9 and §12.2 now have the result.
+  - Field layouts (§6.9). `SHUF`'s cells 2-3 hold the 16 lane bytes in
+    memory order, unmasked (handlers mask with 31). `LANEMEM` is r.d
+    the result (0 for a store), r.a the address, r.b the v128, r.c the
+    lane, cell 2's `w.lo` the offset. `LANEGET` writes a zero-extended
+    i32 for signed extracts. f32x4 splat, extract and replace use the
+    i32x4 IR ops. v128 handlers read every operand byte before writing
+    r.d: plain mode and `local.set` redirection make r.d overlap r.a or
+    r.b exactly or by one slot. With `SWASHM_LOAD_CANONNAN`,
+    `CANONF32X4`/`CANONF64X2` follow, in place, the float ops whose NaN
+    the spec leaves open; abs, neg, pmin and pmax get none.
+  - Accepted contract changes: `defs.cpp` prototypes `xrelease` and
+    `xpeak` (both already in `xlat.cpp`) so `xsimd` releases consumed
+    aliases and records slots past `x->top`; `interp.cpp`'s
+    `unimplemented:` label is kept, marked unused (no handler jumps to
+    it since M3); `simd.cpp` silences GCC's `-Wpsabi` (ppc32 vector
+    returns; every helper is static); `unit.cpp` includes and calls
+    `unit_xlat_simd.inc` and `unit_simd.inc`, and the M2 tests of the
+    stubs' `TRAP INTERNAL` are gone (from `unit.cpp` and
+    `unit_xlat.inc`); smith's additions to `smith.cpp`,
+    `smith_core.cpp` and `fuzz_diff.cpp`, with every existing regress
+    input of the smith targets migrated behind a 0 byte (the first
+    choice is now "may this module use SIMD"), and the twin's zeroing
+    cost counting frame slots (two per v128), as `xlat` does.
+  - Integration: `features.inc` runs `SWASHM_F_V2`; bench's
+    `swashm_bench_pending` is empty and `run.py` counts an internal
+    trap on a SIMD kernel as a failure (`swashm-bench --skip-internal`
+    stays for future feature-gated kernels). The dispatch baselines
+    (§9.4) were re-recorded for the SIMD handlers.
+  - `fuzz_diff` compares v128 exactly: under `config.diff` smith fixes
+    up each NaN lane in the module where the spec leaves the payload
+    open. Most such operations are strict (round 1): their operands'
+    NaN lanes are made canonical first, so any result NaN but
+    +-canonical differs, the spec's canonical rule. The rest are
+    loose, operands keeping their payloads and each arithmetic NaN
+    lane made canonical, which checks the arithmetic rule only.
+    wasm3 sits out modules that use v128. The `smith-census` tests
+    hold every 0xfd opcode to 8 appearances in 1500 modules.
+  - Helpers stay out of line (round 1, overrides §7.9's "may still
+    inline at `-O2`"): every helper `h_simd.inc` calls is
+    `[[gnu::noinline]]`. Inlined, their v128 constants made mingw GCC
+    16 collapse `run()`'s dispatch to one indirect branch on PE, and
+    their temporaries pushed ppc32 GCC 15's `-O2` `run()` frame to
+    528 B. The cost is about 5-8% on the `simd` kernel. New gates:
+    `gate-frames-{ppc32,i686}-O2` (clang cross) and
+    `gate-dispatch-{pe64,pe32}` (when mingw GCC is installed); the
+    dispatch baselines were re-recorded again.
+  - Build cost (§9.4), reviewed and accepted at M3 as the new baseline.
+    `swashm.cpp` at `-O2` with the mandatory flags, `-c`, user time and
+    peak RSS, best of three interleaved runs on the Mac (loaded): clang
+    23 1.74 s and 174 MB at M2, 3.04 s and 222 MB at M3 (+75%, +28%);
+    GCC 16 6.05 s and 628 MB, 7.86 s and 758-827 MB (+30%, +20-32%).
+    `tests/unit.cpp` at `-O2`: clang 4.1 s to 4.9 s, GCC 14.3 s to
+    19.3 s and 925 MB to 1331 MB. On rat (ppc32 GCC 15, timings swing
+    with its load): the library TU took 260 s in round 0, 44 s at M2;
+    the round 1 builder measured 100 s with the helpers inline and 78 s
+    out of line. Its `SWASHM_TEST` TUs took over 40 minutes each in
+    round 0 (`unit.cpp` 102 s at M2) and were not re-measured. The
+    growth is SIMD's: 236 handlers and 231 helpers, each helper its own
+    function by design (§7.9). No reduction is planned; the next
+    milestone's growth is measured against these numbers. The first
+    lever, if needed, is fewer and more generic `simd.cpp` helpers
+    (shared lane maps over function pointers, as sqrt does). Owner:
+    simd.
+  - Vector float ops (add, sub, mul, div, compares) are written
+    with vector extensions, so they assume the host's vector unit is
+    IEEE, with subnormals. That holds on aarch64, x86 SSE2 and ppc32
+    (scalar-lowered). ARMv7 NEON flushes subnormals to zero, and clang
+    targeting armv7 with NEON uses it for 4 x f32 vector arithmetic, so
+    there f32x4 results on subnormals are wrong; no gate host builds
+    armhf (§9.6). Fixed in round 1: under `F32LANES` (`__arm__` and
+    `__ARM_NEON`) f32x4 arithmetic, compares, min/max and pmin/pmax go
+    lane by lane through out-of-line scalar helpers; tested by
+    `unit_simd_subnormal`, `tests/wast/simdsubnormal.wast` and
+    `cross-neonf32`. Owner: simd.
+  - The `simd` kernel (§10.1) runs at 34.4x native (1.418 s against
+    0.041 s, native auto-vectorized for NEON, clang, Mac at load 27);
+    28.5x in round 0 under heavier load, before the helpers went out of
+    line. §10.2 sets no target for it, and none is set now.
+  - Speed (round 2, overrides round 1's all-noinline). Optimized
+    translation fuses, in place, as M2 does for scalars (§6.10); plain
+    mode emits none, and fuel stays one tick per Wasm instruction.
+    Superinstructions in `irops_simd.inc`: shifts by a constant count
+    (`*SHLI`/`SHRSI`/`SHRUI`, `DABI`, count in r.c); `*A` loads that
+    take an `i32.add` address (`DAI`, r.a + `ri.i` wrapped to 32 bits,
+    then the memarg offset of 0); the extend pair `I32X4EXTENDLOW
+    I8X16{S,U}`, and `V128LOAD8X4{S,U}[A]`, a `v128.load32_zero` feeding
+    it; integer and bitwise ops with a `v128.const` operand (`*K`, the
+    `SHUF` layout with b in cells 2-3). Float ops get no `K` form: GCC
+    commutes the operands of each inlined copy differently, so the NaN
+    payload of an optimized `f32x4.add` with a constant would differ
+    from plain mode's (§6.4). Helpers cheap enough to fit a register
+    (loads, stores, bitwise, integer add/sub/mul16, abs, shifts,
+    extends, f32x4/f64x2 add/sub/mul) are `CHEAP`: always inline at
+    `-O2` where SSE2 or AArch64 holds a v128, out of line elsewhere
+    (ppc32, i686 without SSE2, `-O0`). The mingw collapse did not
+    recur (pe64 852, pe32 809 indirect branches), and frames are as
+    before except pe32 160 to 192 B. On little-endian AArch64, shuffle
+    and swizzle use `tbl`/`tbx` inline asm; other targets keep the
+    byte loop. `tests/wast/fused_simd.wast` covers every fused form in
+    both modes. The dispatch baselines were re-recorded (+30 to +41).
+    The `simd` kernel went from 1.41 s to 0.76 s (native 0.046 s).

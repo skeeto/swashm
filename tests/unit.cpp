@@ -38,10 +38,12 @@ static i32 unit_failures;
 #include "unit_numeric.inc"
 #include "unit_types.inc"
 #include "unit_xlat.inc"
+#include "unit_xlat_simd.inc"
 #include "unit_verify.inc"
 #include "unit_fuel.inc"
 #include "unit_store.inc"
 #include "unit_memref.inc"
+#include "unit_simd.inc"
 #include "unit_exn.inc"
 #include "unit_core.inc"
 
@@ -255,15 +257,6 @@ static void unit_run()
     expect(run(&env.x, 0)==SWASHM_TRAP && env.x.fuel==100);
     expect(env.x.interrupt == 1);
 
-    // A handler not written yet traps with TRAP_INTERNAL
-    Cell add[2] = {};
-    add[0].h = labels[IR_I32X4ADD];     // SIMD execution is M3
-    runenv(&env, labels, add, 2);
-    expect(run(&env.x, 0) == SWASHM_TRAP);
-    expect(env.x.trap == SWASHM_TRAP_INTERNAL);
-    expect(env.x.r.ip == add);
-    expect(env.x.fuel == 97);
-
     // Exhaustion: no frame record left, or a frame past the stack's end,
     // found before the charge
     runenv(&env, labels, trap, 2);
@@ -470,10 +463,12 @@ int main()
     unit_numeric();
     unit_types();
     unit_xlat();
+    unit_xlatsimd();
     unit_verify();
     unit_fuel();
     unit_store();
     unit_memref();
+    unit_simd();
     unit_exn();
     unit_core();
     printf("unit: %d checks, %d failed\n", unit_checks, unit_failures);

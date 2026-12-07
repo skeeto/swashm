@@ -17,6 +17,11 @@
 //   --pin CPU    Windows only: pin the process to one logical processor
 //   --region B   the store region in bytes (256 MiB, or half of what
 //                is left of the process arena if less)
+//   --skip-internal
+//                exit 77, CTest's skip, if the call stops on
+//                SWASHM_TRAP_INTERNAL: for the smoke CTest of a kernel
+//                whose instructions translate to that trap until their
+//                milestone lands (simd until M3's simd and simdx)
 //
 // Output, on standard output, one "key: value" line each:
 //
@@ -37,7 +42,7 @@
 // Exit status: 0 on success; 1 if loading, instantiation or the call
 // fails, or the checksum differs from --expect; 2 for a usage or I/O
 // error. A store region too small for swashm_newstore (--region) is a
-// failure, 1.
+// failure, 1. 77 with --skip-internal, as above.
 //
 // bench/CMakeLists.txt builds swashm-bench on swashm::swashm and, with
 // SWASHM_TESTS, swashm-bench-test on swashm-testlib. bench/run.py is the
@@ -288,6 +293,7 @@ struct Config {
     iz  region;                     // 0 for the default
     i64 expect;                     // -1 for none
     b32 plain;
+    b32 skipinternal;
     b32 ok;
 };
 
@@ -302,7 +308,8 @@ static void usage(Output *e)
         "  --func NAME  the (i32) -> i32 export to call (run)\n"
         "  --expect C   fail unless the checksum is C, modulo 2^32\n"
         "  --pin CPU    pin to one logical processor (Windows only)\n"
-        "  --region B   store region bytes (min(256 MiB, half of free))\n");
+        "  --region B   store region bytes (min(256 MiB, half of free))\n"
+        "  --skip-internal  exit 77 on an internal trap (pending features)\n");
 }
 
 static Config parseargs(Output *e, Str *args, i32 nargs)
@@ -321,6 +328,8 @@ static Config parseargs(Output *e, Str *args, i32 nargs)
         b32 hasval = i+1 < nargs;
         if (a == "--plain") {
             r.plain = 1;
+        } else if (a == "--skip-internal") {
+            r.skipinternal = 1;
         } else if (a=="--fuel" && hasval) {
             ParsedInt v = parseint(args[++i], 0, SWASHM_FUELMAX);
             if (!v.ok) {
@@ -401,6 +410,7 @@ enum : i32 {
     EXIT_OK      = 0,
     EXIT_FAIL    = 1,
     EXIT_USAGE   = 2,
+    EXIT_SKIP    = 77,              // CTest's SKIP_RETURN_CODE
 };
 
 // "swashm-bench: WHAT: STATUS[: MESSAGE]" on standard error.
@@ -493,6 +503,12 @@ static Rep onerep(Os *os, Output *e, Config *c, swashm_Module *m,
     i64 t3 = os_now(os);
     if (res.status) {
         printfail(e, "run", res.status, res.message);
+        if (c->skipinternal && res.status==SWASHM_TRAP &&
+                res.trap==SWASHM_TRAP_INTERNAL) {
+            print(e, "swashm-bench: skipped: the kernel needs a feature "
+                     "this build does not execute yet\n");
+            r.exit = EXIT_SKIP;
+        }
         if (res.status == SWASHM_OUTOFFUEL) {
             print(e, "swashm-bench: the stopped step needs ");
             print(e, res.need);

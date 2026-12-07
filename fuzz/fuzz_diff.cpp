@@ -8,17 +8,25 @@
 // reference engine built in:
 //   wasm3     with -DSWASHM_DIFF_WASM3 (CMake SWASHM_FUZZ_WASM3), 2.0
 //             without SIMD, linked from an out-of-tree libm3.a built
-//             with -Dd_m3GuardedMemory=0;
+//             with -Dd_m3GuardedMemory=0; it sits out every module that
+//             uses v128 (Smith.simd);
 //   wabt      with -DSWASHM_DIFF_WABT (CMake SWASHM_FUZZ_WABT), libwabt's
-//             interpreter in process, its features cut back to 2.0.
+//             interpreter in process, its features cut back to 2.0, SIMD
+//             included.
 // Each instantiates (the start function included), then makes the same
 // export calls, each with the budget reset. Oracles, each a trap after
 // both outcomes on stderr:
 //   - every engine instantiates, or traps, as swashm does;
 //   - every call completes or traps as in swashm, and a completed call
 //     has the same results: integers exactly, floats exactly or both
-//     NaN, references by nullness;
-//   - after each call, memory and the numeric globals are the same.
+//     NaN, references by nullness, v128 exactly (where the payload is
+//     open smith fixed up each NaN lane in the module, and the rest is
+//     deterministic: in strict operations, canonical operands make any
+//     result NaN but +-canonical a difference, the specification's
+//     canonical rule; in loose ones, payload-carrying operands, only a
+//     non-arithmetic NaN differs, the arithmetic rule);
+//   - after each call, memory and the numeric globals (v128 exactly)
+//     are the same.
 // Comparison stops for the input, without a verdict, once any engine
 // runs out of resources: swashm OUTOFFUEL or EXHAUSTED, wasm3 "stack
 // overflow" or an error that is no trap, wabt "call stack exhausted",
@@ -30,7 +38,7 @@
 // wrong (config.wasm3: br_if out of a multi-value block, not taken).
 // Seeds: any bytes. Run with
 // ASAN_OPTIONS=detect_container_overflow=0 when wabt is in, since
-// libwabt.a is not instrumented. Owner: M2 smith.
+// libwabt.a is not instrumented. Owner: M2 smith; SIMD, M3 smith.
 //
 // The swashm side keeps house style; the engines' sides are written as
 // their APIs demand.
@@ -60,9 +68,11 @@ enum {
 };
 
 // One engine's outcome of a call or instantiation, in swashm's types.
+// A v128 is its image's low half in vals, its high half in hi.
 struct Res {
     i32         status;             // R_*
     u64         vals[MAXRESULTS];
+    u64         hi[MAXRESULTS];
     swashm_Type types[MAXRESULTS];
     i32         n;
     char        message[96];
@@ -93,11 +103,21 @@ static b32 isnan64(u64 v)
            (v & 0x000fffffffffffff);
 }
 
-static b32 sameval(swashm_Type t, u64 a, u64 b)
+// Whether results agree. A v128 agrees bit for bit: where the payload is
+// open smith fixed up each NaN lane of the result in the module, and
+// every other lane is deterministic. A strict operation (smith_simd.cpp)
+// had its NaN operand lanes made canonical, so the specification allows
+// only +-canonical NaN lanes, which smith made +canonical; any other NaN
+// differs. A loose one had each arithmetic NaN lane made canonical, so
+// exactness checks the arithmetic rule alone: a non-arithmetic NaN
+// differs, a non-canonical arithmetic one where nan:canonical is due
+// does not.
+static b32 sameval(swashm_Type t, u64 a, u64 b, u64 ahi, u64 bhi)
 {
     switch (t) {
-    case SWASHM_F32: return a==b || (isnan32(a) && isnan32(b));
-    case SWASHM_F64: return a==b || (isnan64(a) && isnan64(b));
+    case SWASHM_F32:  return a==b || (isnan32(a) && isnan32(b));
+    case SWASHM_F64:  return a==b || (isnan64(a) && isnan64(b));
+    case SWASHM_V128: return a==b && ahi==bhi;
     }
     return a == b;
 }
@@ -106,7 +126,12 @@ static void sayres(char const *name, Res *r)
 {
     fprintf(stderr, "  %-6s status %d", name, r->status);
     for (i32 i = 0; i < r->n; i++) {
-        fprintf(stderr, " %llx", (unsigned long long)r->vals[i]);
+        if (r->types[i] == SWASHM_V128) {
+            fprintf(stderr, " %016llx:%016llx", (unsigned long long)r->hi[i],
+                    (unsigned long long)r->vals[i]);
+        } else {
+            fprintf(stderr, " %llx", (unsigned long long)r->vals[i]);
+        }
     }
     fprintf(stderr, "%s%s\n", r->message[0] ? " " : "", r->message);
 }
@@ -118,7 +143,8 @@ static void compare(char const *base, char const *engine, Res *s, Res *o,
     if (same && s->status==R_OK) {
         same = s->n == o->n;
         for (i32 i = 0; same && i < s->n; i++) {
-            same = sameval(s->types[i], s->vals[i], o->vals[i]);
+            same = sameval(s->types[i], s->vals[i], o->vals[i],
+                           s->hi[i], o->hi[i]);
         }
     }
     if (!same) {
@@ -153,16 +179,31 @@ static u64 hashbytes(u8 *p, iz len)
     return h;
 }
 
-// A global for the state hash: NaNs by class, references by nullness.
-static u64 globalword(swashm_Type t, u64 v)
+// A global for the state hash: NaNs by class, references by nullness,
+// v128 exactly (both halves, hi for its high one).
+static u64 globalword(swashm_Type t, u64 v, u64 hi)
 {
     switch (t) {
     case SWASHM_F32:       return isnan32(v) ? 0x7fc00000 : v;
     case SWASHM_F64:       return isnan64(v) ? 0x7ff8000000000000 : v;
+    case SWASHM_V128:      return mix64(v, hi);
     case SWASHM_FUNCREF:
     case SWASHM_EXTERNREF: return !!v;
     }
     return v;
+}
+
+struct Halves {
+    u64 lo;
+    u64 hi;
+};
+
+static Halves halves(u8 *image)
+{
+    Halves h = {};
+    memcpy(&h.lo, image, 8);
+    memcpy(&h.hi, image+8, 8);
+    return h;
 }
 
 // The exports smith made, by name, for the engines that look up names.
@@ -219,6 +260,11 @@ static Res swashmres(Run *r, swashm_Result res, swashm_Val *vals, i32 n)
             o.vals[i]  = vals[i].type==SWASHM_FUNCREF ? !!vals[i].as.func
                        : vals[i].type==SWASHM_EXTERNREF ? !!vals[i].as.ref
                        : valbits(vals[i]);
+            if (vals[i].type == SWASHM_V128) {
+                Halves h  = halves(vals[i].as.v128.bytes);
+                o.vals[i] = h.lo;
+                o.hi[i]   = h.hi;
+            }
         }
         break;
     case SWASHM_TRAP:
@@ -249,8 +295,12 @@ static DiffState swashmstate(Run *r)
             s.mem = hashbytes(b.data, b.len);
         } else if (e.kind == SWASHM_EXTERN_GLOBAL) {
             swashm_Val v = swashm_globalget(e.as.global);
+            Halves     h = halves(v.as.v128.bytes);
+            if (v.type != SWASHM_V128) {
+                h.lo = valbits(v);
+            }
             if (!isreftype(v.type)) {
-                s.globals = mix64(s.globals, globalword(v.type, valbits(v)));
+                s.globals = mix64(s.globals, globalword(v.type, h.lo, h.hi));
             }
         }
     }
@@ -408,7 +458,7 @@ static DiffState w3state(W3 *w, Names *n)
         case SWASHM_F64: memcpy(&x, &v.value.f64, 8);              break;
         default:         x = !!v.value.ref;
         }
-        s.globals = mix64(s.globals, globalword(t, x));
+        s.globals = mix64(s.globals, globalword(t, x, 0));
     }
     return s;
 }
@@ -502,23 +552,29 @@ static swashm_Type wbtype(wabt::Type t)
     case wabt::Type::I64:       return SWASHM_I64;
     case wabt::Type::F32:       return SWASHM_F32;
     case wabt::Type::F64:       return SWASHM_F64;
+    case wabt::Type::V128:      return SWASHM_V128;
     case wabt::Type::FuncRef:   return SWASHM_FUNCREF;
     case wabt::Type::ExternRef: return SWASHM_EXTERNREF;
     default:                    return 0;
     }
 }
 
-static u64 wbbits(swashm_Type t, wi::Value v)
+// The value's bits, a v128's in two halves of its image (wabt keeps the
+// little-endian image, on little-endian hosts like ours).
+static Halves wbbits(swashm_Type t, wi::Value v)
 {
+    Halves h = {};
     switch (t) {
-    case SWASHM_I32: return v.Get<u32>();
-    case SWASHM_I64: return v.Get<u64>();
+    case SWASHM_I32: h.lo = v.Get<u32>();  break;
+    case SWASHM_I64: h.lo = v.Get<u64>();  break;
     case SWASHM_F32: { float x = v.Get<float>(); u32 b; memcpy(&b, &x, 4);
-                       return b; }
-    case SWASHM_F64: { double x = v.Get<double>(); u64 b; memcpy(&b, &x, 8);
-                       return b; }
+                       h.lo = b; } break;
+    case SWASHM_F64: { double x = v.Get<double>(); memcpy(&h.lo, &x, 8); }
+                     break;
+    case SWASHM_V128: { ::v128 x = v.Get<::v128>(); h = halves(x.v); } break;
+    default: h.lo = v.Get<wi::Ref>() != wi::Ref::Null;
     }
-    return v.Get<wi::Ref>() != wi::Ref::Null;
+    return h;
 }
 
 // The export's Ref by name and kind.
@@ -561,6 +617,10 @@ static Res wbcall(Wb *w, char const *name, Args *a)
             double x; memcpy(&x, &v.as.f64, 8);
             params.push_back(wi::Value::Make(x));
         } break;
+        case SWASHM_V128: {
+            ::v128 x; memcpy(x.v, v.as.v128.bytes, 16);
+            params.push_back(wi::Value::Make(x));
+        } break;
         default:
             params.push_back(wi::Value::Make(wi::Ref::Null));
         }
@@ -575,8 +635,10 @@ static Res wbcall(Wb *w, char const *name, Args *a)
     r.n = (i32)rt.size();
     check(r.n <= MAXRESULTS, "wabt: too many results");
     for (i32 i = 0; i < r.n; i++) {
+        Halves h   = wbbits(wbtype(rt[(uz)i]), results[(uz)i]);
         r.types[i] = wbtype(rt[(uz)i]);
-        r.vals[i]  = wbbits(r.types[i], results[(uz)i]);
+        r.vals[i]  = h.lo;
+        r.hi[i]    = h.hi;
     }
     return r;
 }
@@ -595,7 +657,8 @@ static DiffState wbstate(Wb *w, Names *n)
         check(ref != wi::Ref::Null, "wabt: a global is missing");
         auto        g = w->store->UnsafeGet<wi::Global>(ref);
         swashm_Type t = wbtype(g->type().type);
-        s.globals = mix64(s.globals, globalword(t, wbbits(t, g->Get())));
+        Halves      h = wbbits(t, g->Get());
+        s.globals = mix64(s.globals, globalword(t, h.lo, h.hi));
     }
     return s;
 }
@@ -684,7 +747,11 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     #endif
     #ifdef SWASHM_DIFF_WASM3
     W3  w3  = {};
-    Res r3  = w3open(&w3, sm.wasm, sm.len);
+    Res r3  = {};
+    r3.status = R_SKIP;             // no SIMD in wasm3: it sits out
+    if (!sm.simd) {
+        r3 = w3open(&w3, sm.wasm, sm.len);
+    }
     b32 sw3 = r3.status != R_SKIP;
     if (sw3) against(&en, "wasm3", &r3, none, 0, -1);
     #endif

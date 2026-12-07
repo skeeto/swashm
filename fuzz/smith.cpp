@@ -1,10 +1,13 @@
 // smith.cpp: valid Wasm 2.0 modules, and their fuel twins, from bytes (§9.5)
 //
 // smith(arena, bytes, config) turns any input into a module that
-// validates under the 2.0 feature set without SIMD, and into its
-// instrumented twin. Each input byte is a choice, and an exhausted input
-// chooses 0, which always means the smallest option: fewer items, a leaf
-// instead of an expression, the end of a block. The module:
+// validates under the 2.0 feature set, and into its instrumented twin.
+// Each input byte is a choice, and an exhausted input chooses 0, which
+// always means the smallest option: fewer items, a leaf instead of an
+// expression, the end of a block. The first choice is whether the module
+// may use SIMD (smith_simd.cpp); without it, every later choice means
+// what it meant before SIMD, so a 0 byte in front of an older input
+// gives that input's module. The module:
 //   - imports host functions from "host" (unless config.diff): trap,
 //     yield, reenter, grow, charge, mix and refs, implemented by the host
 //     side below on swashm.h;
@@ -13,7 +16,9 @@
 //   - builds every body on a type stack, so the module validates: typed
 //     expressions, blocks of any block type, br, br_if, br_table,
 //     return, calls direct and indirect, memory, table, bulk and
-//     reference instructions (smith_core.cpp);
+//     reference instructions (smith_core.cpp), and with SIMD, v128
+//     values everywhere a type goes and every 2.0 SIMD instruction
+//     (smith_simd.cpp);
 //   - bounds every loop: a loop's back edges are br_ifs guarded by its
 //     own counter local, which only the guard writes; a call budget
 //     global ("budget", reset by the harness before each call) bounds
@@ -24,12 +29,15 @@
 //     every memory and table with a max (so growth limits agree), a
 //     smaller call budget (so their stacks suffice), and the NaN of
 //     every float operation whose NaN payload the specification leaves
-//     open made canonical (so results and memory agree bit for bit);
+//     open made canonical (so results and memory agree bit for bit),
+//     per lane for SIMD (keeping a non-arithmetic NaN, which no engine
+//     may produce there, as it is);
 //   - with config.wasm3 too, for fuzz_diff against wasm3, around its
 //     bugs: no br_if out of a block or if with more than one result
 //     (when not taken, wasm3 loses the first value), and the NaN of
 //     every f32 abs, neg, copysign and select made canonical (wasm3
-//     quiets a signaling NaN there);
+//     quiets a signaling NaN there); SIMD in half the modules rather
+//     than three quarters, since wasm3 has none (Smith.simd tells);
 //   - exports everything: functions "f0".. (defined functions only),
 //     globals "g0".., tables "t0"..; "mem"; "budget" or "entries".
 // The twin is the same module plus one global, exported as "count",
@@ -37,7 +45,8 @@
 // it adds the region's cost k to count:
 //     global.set $count (i64.add (global.get $count) (i64.const k))
 // where k counts the original non-free instructions of the region (the
-// entry region also the locals zeroing, zcount/4), computed from the Wasm
+// entry region also the locals zeroing, zcount/4, where zcount counts
+// slots: two per v128 local), computed from the Wasm
 // structure alone: regions end at if, br_if, br, br_table, return,
 // unreachable and else, and start at function entry, after if, br_if
 // and else, at a loop's start when some branch targets it, and after the
@@ -59,13 +68,15 @@
 //   $ c++ -std=c++20 -DSMITH_MAIN -o smith fuzz/smith.cpp
 //   $ ./smith [-t] [-r] [-d] [-3] <input >module.wasm     one input
 //   $ ./smith [-r] [-d] [-3] -n 5000 DIR       DIR/N.wasm, DIR/N.twin.wasm
+//   $ ./smith [-r] [-d] [-3] -c 8 1500         every SIMD opcode 8+ times
 //   $ flags="--disable-exceptions --disable-tail-call --disable-memory64"
 //   $ flags="$flags --disable-multi-memory --disable-extended-const"
 //   $ flags="$flags --disable-relaxed-simd"
 //   $ for f in DIR/*.wasm; do wasm-validate $flags $f || echo $f; done
 // where -t writes the twin, -r, -d and -3 select config.recurse,
-// config.diff and config.wasm3, and -n makes N modules from
-// pseudo-random inputs.
+// config.diff and config.wasm3, -n makes N modules from pseudo-random
+// inputs, and -c counts the SIMD opcodes in the same N modules (the
+// smith-census test), failing when any appears fewer than MIN times.
 //
 // The targets on smith's modules, each documented in its own header:
 //   fuzz_run     plain, optimized and twin agree; fuel matches the twin
@@ -85,7 +96,7 @@
 // libFuzzer (GCC), fuzz/main_fuzz.cpp replays files and directories, and
 // AFL++ drives the same binaries. With wabt in fuzz_diff, run under
 // ASAN_OPTIONS=detect_container_overflow=0.
-// Owner: M2 smith. SIMD arrives in smith_simd.cpp (M3).
+// Owner: M2 smith; SIMD (smith_simd.cpp), M3 smith.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -106,6 +117,7 @@ enum : u8 {
     T_I64       = 0x7e,
     T_F32       = 0x7d,
     T_F64       = 0x7c,
+    T_V128      = 0x7b,
     T_FUNCREF   = 0x70,
     T_EXTERNREF = 0x6f,
 };
@@ -136,12 +148,14 @@ enum {
     MAXLABELS  = 1024,              // br_table entries per function
     MAXBUDGET  = 1200,              // instructions generated per function
     MAXOUT     = 1<<20,             // encoded module bytes
+    MAXVPOOL   = 16*MAXINS,         // v128.const and shuffle bytes
 };
 
-// Pseudo-ops in the instruction lists.
+// Pseudo-ops in the instruction lists, and the 0xfd prefix.
 enum {
     OP_MARK = -1,                   // a region may start here: a = mark id
     OP_DYN  = -2,                   // the twin's dynamic charge: a = DYN_*
+    OP_SIMD = 0x10000,              // OP_SIMD + sub (smith_simd.cpp)
 };
 
 enum {
@@ -309,7 +323,7 @@ struct Ins {
 
 struct Func {
     i32  type;
-    u8   locals[MAXLOCALS+MAXLOOPS+2];  // declared, then the counters,
+    u8   locals[MAXLOCALS+MAXLOOPS+3];  // declared, then the counters,
     i32  nlocals;                       //   then diff's NaN scratch
     i32  nuser;                         // declared before the counters
     Ins *code;
@@ -318,6 +332,9 @@ struct Func {
     i32  nlabels;
     u8  *active;                    // per mark: a region starts there
     i32  nmarks;
+    u8  *vpool;                     // v128.const and shuffle bytes
+    i32  nvpool;
+    b32  vscratch;                  // diff's v128 NaN scratch is used
 };
 
 struct Global {
@@ -325,6 +342,7 @@ struct Global {
     b32 mut;
     i32 initop;                     // 0x41-0x44, 0xd0 or 0xd2
     i64 initk;
+    u8  v128[16];                   // T_V128's v128.const
 };
 
 struct Table {
@@ -382,6 +400,7 @@ static HostSpec hostspecs[NHOSTS] = {
 
 struct Module {
     SmithConfig cfg;
+    b32         simd;               // v128 and SIMD instructions allowed
     Type        types[MAXTYPES];
     i32         ntypes;
     i32         hosts[NHOSTS];      // catalog index, in import order
@@ -446,11 +465,22 @@ static i32 nallfuncs(Module *m)
     return m->nhosts + m->nfuncs;
 }
 
-static u8 valtype(Src *s)
+// Numbers twice as likely as references, and v128 when SIMD is allowed,
+// as often as a number (its 236 opcodes share the one type); without
+// SIMD, the same choice as before.
+static u8 valtype(Module *m, Src *s)
 {
-    static u8 types[] = {T_I32, T_I64, T_F32, T_F64, T_FUNCREF, T_EXTERNREF};
-    i32 i = choose(s, 10);
-    return types[i<6 ? i : i-6];    // numbers twice as likely
+    static u8 types[] = {
+        T_I32, T_I64, T_F32, T_F64, T_FUNCREF, T_EXTERNREF,
+        T_I32, T_I64, T_F32, T_F64, T_V128, T_V128,
+    };
+    return types[choose(s, countof(types) - 2*!m->simd)];
+}
+
+// The slots a local of type t takes in a frame.
+static i32 slots(u8 t)
+{
+    return t==T_V128 ? 2 : 1;
 }
 
 static b32 isref(u8 t)
@@ -471,20 +501,21 @@ static u64 tablecap(Table *t)
 }
 
 #include "smith_core.cpp"
+#include "smith_simd.cpp"
 
 
 // Module generation
 
-static Type randtype(Src *s, i32 maxp, i32 maxr)
+static Type randtype(Module *m, Src *s, i32 maxp, i32 maxr)
 {
     Type t = {};
     t.np = choose(s, maxp+1);
     for (i32 i = 0; i < t.np; i++) {
-        t.p[i] = valtype(s);
+        t.p[i] = valtype(m, s);
     }
     t.nr = choose(s, maxr+1);
     for (i32 i = 0; i < t.nr; i++) {
-        t.r[i] = valtype(s);
+        t.r[i] = valtype(m, s);
     }
     return t;
 }
@@ -496,6 +527,7 @@ static void genconstinit(Src *s, Module *m, Global *g)
     case T_I64: g->initop = 0x42; g->initk = (i64)takebits(s, 8);  break;
     case T_F32: g->initop = 0x43; g->initk = (i64)takebits(s, 4);  break;
     case T_F64: g->initop = 0x44; g->initk = (i64)takebits(s, 8);  break;
+    case T_V128: genvbytes(s, g->v128);                            break;
     case T_FUNCREF:
         if (chance(s, 50)) {
             g->initop = 0xd2;
@@ -513,6 +545,8 @@ static void genconstinit(Src *s, Module *m, Global *g)
 
 static void genmodule(Module *m, Src *s, Arena *a)
 {
+    m->simd = chance(s, m->cfg.wasm3 ? 50 : 75);
+
     if (!m->cfg.diff) {
         for (i32 i = 0; i < NHOSTS; i++) {
             if (chance(s, 45)) {
@@ -550,14 +584,14 @@ static void genmodule(Module *m, Src *s, Arena *a)
 
     m->nfuncs = 1 + choose(s, MAXFUNCS);
     for (i32 i = 0; i < m->nfuncs; i++) {
-        i32 type = addtype(m, randtype(s, MAXPARAMS, MAXRESULTS));
+        i32 type = addtype(m, randtype(m, s, MAXPARAMS, MAXRESULTS));
         m->funcs[i].type = type<0 ? 0 : type;
     }
 
     m->nusergl = choose(s, MAXGLOBALS+1);
     for (i32 i = 0; i < m->nusergl; i++) {
         Global *g = m->globals + i;
-        g->type = valtype(s);
+        g->type = valtype(m, s);
         g->mut  = chance(s, 60);
         genconstinit(s, m, g);
     }
@@ -625,7 +659,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
         Func *f = m->funcs + i;
         i32 nuser = choose(s, MAXLOCALS+1);
         for (i32 k = 0; k < nuser; k++) {
-            f->locals[k] = valtype(s);
+            f->locals[k] = valtype(m, s);
         }
         for (i32 k = 0; k < MAXLOOPS; k++) {
             f->locals[nuser+k] = T_I32;
@@ -639,7 +673,11 @@ static void genmodule(Module *m, Src *s, Arena *a)
         f->code    = alloc<Ins>(a, MAXINS);
         f->labels  = alloc<i32>(a, MAXLABELS);
         f->active  = alloc<u8>(a, MAXINS);
+        f->vpool   = m->simd ? alloc<u8>(a, MAXVPOOL) : 0;
         genfunc(m, s, i);
+        if (f->vscratch) {
+            f->locals[f->nlocals++] = T_V128;   // after diff's f32, f64
+        }
     }
 }
 
@@ -677,7 +715,10 @@ static void putconst(Buf *b, i32 op, i64 k)
 static void putins(Buf *b, Func *f, Ins *in)
 {
     i32 op = in->op;
-    if (op >= 0xfc00) {
+    if (op >= OP_SIMD) {
+        putsimd(b, f, in);
+        return;
+    } else if (op >= 0xfc00) {
         i32 sub = op - 0xfc00;
         putbyte(b, 0xfc);
         putuleb(b, (u64)sub);
@@ -860,6 +901,10 @@ static void putbody(Buf *out, Module *m, Func *f, b32 twin, Arena scratch)
         putbyte(&body, T_I32);
     }
 
+    i32 zcount = 0;
+    for (i32 i = 0; i < f->nlocals; i++) {
+        zcount += slots(f->locals[i]);
+    }
     i64 *cost = twin ? regioncosts(f, &scratch) : 0;
     for (i32 i = 0; i < f->len; i++) {
         Ins *in = f->code + i;
@@ -867,7 +912,7 @@ static void putbody(Buf *out, Module *m, Func *f, b32 twin, Arena scratch)
             if (twin && f->active[in->a]) {
                 i64 k = cost[in->a];
                 if (!in->a) {
-                    k += f->nlocals / 4;        // locals zeroing, at entry
+                    k += zcount / 4;            // locals zeroing, at entry
                 }
                 putcount(&body, count, k);
             }
@@ -953,7 +998,11 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
         Global *g = m->globals + i;
         putbyte(&sec, g->type);
         putbyte(&sec, g->mut ? 1 : 0);
-        putinit(&sec, g->initop, g->initk);
+        if (g->type == T_V128) {
+            putvinit(&sec, g->v128);
+        } else {
+            putinit(&sec, g->initop, g->initk);
+        }
     }
     if (twin) {
         putbyte(&sec, T_I64);
@@ -1072,9 +1121,10 @@ struct Smith {
     u8 *twin;
     iz  twinlen;
     iz  used;                       // input bytes consumed
+    b32 simd;                       // the module uses v128 or SIMD
 };
 
-// The arena needs about 4 MiB per call; results live there.
+// The arena needs about 5 MiB per call; results live there.
 static Smith smith(Arena *a, u8 *data, iz len, SmithConfig cfg)
 {
     Smith   r = {};
@@ -1083,6 +1133,7 @@ static Smith smith(Arena *a, u8 *data, iz len, SmithConfig cfg)
     m->cfg = cfg;
     genmodule(m, &s, a);
     r.used    = s.used;
+    r.simd    = usessimd(m);
     r.wasm    = alloc<u8>(a, MAXOUT);
     r.len     = encode(r.wasm, m, 0, *a);
     r.twin    = alloc<u8>(a, MAXOUT);
@@ -1132,7 +1183,9 @@ static u64 mix64(u64 h, u64 v)
 }
 
 // The harness's own choices: the input smith left over, then a PRNG
-// seeded from all of the input.
+// seeded from all of the input but its first byte, smith's SIMD choice
+// in most targets, so that an input from before SIMD, behind a 0 byte,
+// makes the same choices as it did then.
 struct Stream {
     u8 *data;
     iz  len;
@@ -1144,7 +1197,7 @@ static Stream newstream(u8 *data, iz len, iz used)
 {
     Stream s = {};
     s.rng = 0x100;
-    for (iz i = 0; i < len; i++) {
+    for (iz i = 1; i < len; i++) {
         s.rng = mix64(s.rng, data[i]);
     }
     s.data = data + used;
@@ -1225,11 +1278,22 @@ static b32 isstop(i32 status)
            status==SWASHM_YIELDED;
 }
 
+// A v128 as one word: both halves of its image, mixed.
+[[maybe_unused]]
+static u64 v128key(swashm_V128 v)
+{
+    u64 lo, hi;
+    memcpy(&lo, v.bytes, 8);
+    memcpy(&hi, v.bytes+8, 8);
+    return mix64(mix64(0x128, lo), hi);
+}
+
 [[maybe_unused]]
 static u64 valbits(swashm_Val v)
 {
     switch (v.type) {
     case SWASHM_I32: case SWASHM_F32: return (u32)v.as.i32;
+    case SWASHM_V128:                 return v128key(v.as.v128);
     case SWASHM_FUNCREF:              return !!v.as.func;
     }
     return (u64)v.as.i64;
@@ -1482,6 +1546,7 @@ static u64 valkey(Run *r, swashm_Val v)
 {
     switch (v.type) {
     case SWASHM_I32: case SWASHM_F32: return (u32)v.as.i32;
+    case SWASHM_V128:                 return v128key(v.as.v128);
     case SWASHM_FUNCREF:              return (u64)funcid(r, v.as.func);
     }
     return (u64)v.as.i64;
@@ -1564,6 +1629,15 @@ static Args genargs(Stream *s, Exports *e)
             break;
         case SWASHM_F64:
             v->as.f64 = k<7 ? f64s[k] : drawbits(s, 8);
+            break;
+        case SWASHM_V128:           // lanes: f32 edges, i32 edges, any
+            for (i32 l = 0; l < 4; l++) {
+                i32 j = below(s, 16);
+                u32 w = j<7 ? f32s[j] : j<14 ? i32s[j-7] : (u32)drawbits(s, 4);
+                for (i32 b = 0; b < 4; b++) {
+                    v->as.v128.bytes[4*l+b] = (u8)(w >> (8*b));
+                }
+            }
             break;
         case SWASHM_FUNCREF: {
             i32 j = below(s, e->n + 1) - 1;
@@ -1862,11 +1936,50 @@ static void writefile(char const *path, u8 *p, iz len)
     }
 }
 
+// The census (-c): how often each SIMD opcode appears in the modules,
+// before encoding; reports and fails on every one below min.
+static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
+{
+    static i64 counts[256];
+    u64 rng = 1;
+    for (i32 i = 0; i < n; i++) {
+        Arena a   = perm;
+        iz    len = 64 + (i32)(i % 4096);
+        u8   *in  = alloc<u8>(&a, len);
+        for (iz k = 0; k < len; k++) {
+            rng = rng*0x3243f6a8885a308d + 1;
+            in[k] = (u8)(rng >> 56);
+        }
+        Src     s = {in, len, 0};
+        Module *m = alloc<Module>(&a);
+        m->cfg = cfg;
+        genmodule(m, &s, &a);
+        for (i32 f = 0; f < m->nfuncs; f++) {
+            for (i32 k = 0; k < m->funcs[f].len; k++) {
+                i32 op = m->funcs[f].code[k].op;
+                if (op>=OP_SIMD && op<OP_SIMD+256) counts[op-OP_SIMD]++;
+            }
+        }
+    }
+    i32 low = 0;
+    for (i32 i = 0; i < countof(vops); i++) {
+        for (i32 sub = vops[i].first; sub <= vops[i].last; sub++) {
+            if (counts[sub] < min) {
+                printf("smith: 0xfd %d appears %lld times, below %d\n", sub,
+                       (long long)counts[sub], min);
+                low++;
+            }
+        }
+    }
+    return low ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     SmithConfig cfg  = {};
     b32         twin = 0;
     i32         n    = 0;
+    i32         min  = -1;
     char       *dir  = 0;
     for (i32 i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t")) {
@@ -1880,8 +1993,12 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "-n") && i+2 < argc) {
             n   = atoi(argv[++i]);
             dir = argv[++i];
+        } else if (!strcmp(argv[i], "-c") && i+2 < argc) {
+            min = atoi(argv[++i]);
+            n   = atoi(argv[++i]);
         } else {
-            fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] [-n N DIR]\n");
+            fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] "
+                    "[-n N DIR | -c MIN N]\n");
             return 1;
         }
     }
@@ -1889,6 +2006,9 @@ int main(int argc, char **argv)
     iz    cap  = 64<<20;
     u8   *mem  = (u8 *)malloc((uz)cap);
     Arena perm = {mem, mem+cap};
+    if (min >= 0) {
+        return census(perm, cfg, n, min);
+    }
     if (!dir) {
         static u8 input[1<<20];
         iz len = (iz)fread(input, 1, sizeof(input), stdin);

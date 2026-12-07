@@ -3,12 +3,29 @@
 # arm64: the Mac. x86 (2026-12): Clang-23 cross-compiled on the Mac with
 # the gate flags; GNU-15 ELF on rat (x86_64-linux-gnu-g++, its default
 # -fcf-protection); GNU-16 pe-x86-64 on biron, pe-i386 on the XP laptop.
-376 Clang-23 mach-o arm64 cet=0
-595 GNU-16 mach-o arm64 cet=0
-378 Clang-23 elf64-x86-64 cet=0
-378 Clang-23 elf64-x86-64 cet=1
-366 Clang-23 elf32-i386 cet=0
-376 Clang-23 pe-x86-64 cet=0
-579 GNU-15 elf64-x86-64 cet=1
-583 GNU-16 pe-x86-64 cet=0
-538 GNU-16 pe-i386 cet=0
+# M3 fix (simd r1): the SIMD helpers stay out of line, which ended mingw
+# GCC 16's collapsed PE dispatch (one indirect branch) and dropped the
+# helpers' own jump tables from run(). Re-recorded on the Mac (both
+# mingw rows cross-compiled there; pe-x86-64 also 812 on biron) and
+# GNU-15 on rat.
+# M3 perf: 40 SIMD superinstruction handlers (irops_simd.inc) and the
+# CHEAP helpers inlined; re-recorded the same way (mingw rows and Clang
+# x86 rows cross-compiled on the Mac, GNU-15 on rat): GCC rows +40,
+# Clang rows +30 to +41, none collapsed.
+# GNU-16 arm64 595 -> 610 (2026-12, m2-runfix): the NaN-order guard in
+# the float add and mul helpers (numeric.cpp) is a branch under GCC, and
+# GCC gives its NaN side a dispatch of its own; the Clang counts and
+# GNU-15 x86 stay as they were, and so does GNU-16 pe-x86-64 (583,
+# measured with GCC 16.2 on the Windows ARM64 VM; pe-i386 not measured).
+# Merged into m3 on top of M3 perf (M3 gate, 2026-12): re-measured the
+# same way: GNU-16 arm64 +14 (the runfix guard), Clang arm64 and x86-64
+# rows +2 to +4; i386, the mingw rows and GNU-15 x86 are unchanged.
+665 Clang-23 mach-o arm64 cet=0
+867 GNU-16 mach-o arm64 cet=0
+664 Clang-23 elf64-x86-64 cet=0
+664 Clang-23 elf64-x86-64 cet=1
+650 Clang-23 elf32-i386 cet=0
+666 Clang-23 pe-x86-64 cet=0
+848 GNU-15 elf64-x86-64 cet=1
+852 GNU-16 pe-x86-64 cet=0
+809 GNU-16 pe-i386 cet=0

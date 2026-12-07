@@ -1284,6 +1284,82 @@ static void unit_storecall()
     expect(x->msglen == 255);
 }
 
+// v128 through host function slots: two slots per v128 holding its
+// 16-byte little-endian image, in either byte order of the host
+
+static i32 unit_v128bad;
+
+// (v128 i32 v128) -> (i32 v128): a, i, b in slots 0-1, 2, 3-4; results
+// i+1 in slot 0 and b-a bytewise in slots 1-2
+static int unit_hostv128(swashm_Call *call)
+{
+    unit_hostcalls++;
+    if (call->nparams!=5 || call->nresults!=3) {
+        unit_v128bad++;
+        return SWASHM_OK;
+    }
+    u8 a[16], b[16], d[16];
+    __builtin_memcpy(a, call->slots+0, 16);
+    u32 i = (u32)call->slots[2];
+    __builtin_memcpy(b, call->slots+3, 16);
+    for (i32 k = 0; k < 16; k++) {
+        unit_v128bad += a[k]!=k+1 || b[k]!=0xf0+k;
+        d[k] = (u8)(b[k] - a[k]);
+    }
+    call->slots[0] = i + 1;
+    __builtin_memcpy(call->slots+1, d, 16);
+    return SWASHM_OK;
+}
+
+static void unit_storev128()
+{
+    swashm_Arena   region = storeregion(1<<20);
+    swashm_Store  *s      = swashm_newstore(&region, 0);
+    swashm_Exec   *x      = swashm_newexec(s, 0);
+    if (!s || !x) {
+        return;
+    }
+    swashm_Func *h = swashm_newfunc(s, storetype(s, "viv:iv"),
+                                    unit_hostv128, 0);
+    expect(h != 0);
+
+    swashm_Val args[3] = {valtyped(SWASHM_V128), vali32(41),
+                          valtyped(SWASHM_V128)};
+    for (i32 k = 0; k < 16; k++) {
+        args[0].as.v128.bytes[k] = (u8)(k + 1);
+        args[2].as.v128.bytes[k] = (u8)(0xf0 + k);
+    }
+    swashm_Val out[2] = {};
+    unit_hostcalls = unit_v128bad = 0;
+    swashm_Result r = swashm_call(x, h, args, 3, out, 2);
+    expect(r.status==SWASHM_OK && unit_hostcalls==1 && !unit_v128bad);
+    expect(out[0].type==SWASHM_I32 && out[0].as.i32==42);
+    expect(out[1].type == SWASHM_V128);
+    b32 ok = 1;
+    for (i32 k = 0; k < 16; k++) {
+        ok &= out[1].as.v128.bytes[k] == 0xef;
+    }
+    expect(ok);
+
+    // The raw interface: max(5, 3) slots, no fewer
+    u64 slots[5] = {};
+    __builtin_memcpy(slots+0, args[0].as.v128.bytes, 16);
+    slots[2] = 9;
+    __builtin_memcpy(slots+3, args[2].as.v128.bytes, 16);
+    expect(swashm_callraw(x, h, slots, 4).status == SWASHM_BADCALL);
+    expect(unit_hostcalls == 1);
+    r = swashm_callraw(x, h, slots, 5);
+    expect(r.status==SWASHM_OK && unit_hostcalls==2 && !unit_v128bad);
+    expect(slots[0] == 10);
+    u8 d[16];
+    __builtin_memcpy(d, slots+1, 16);
+    ok = 1;
+    for (i32 k = 0; k < 16; k++) {
+        ok &= d[k] == 0xef;
+    }
+    expect(ok);
+}
+
 static void unit_store()
 {
     unit_storenew();
@@ -1295,6 +1371,7 @@ static void unit_store()
     unit_storeinit();
     unit_storeoom();
     unit_storecall();
+    unit_storev128();
 }
 
 #undef LOADW

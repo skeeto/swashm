@@ -1,6 +1,8 @@
-// smith_core.cpp: smith's function bodies, the 2.0 core without SIMD
+// smith_core.cpp: smith's function bodies, the 2.0 core
 //
-// Included by smith.cpp. genfunc fills a Func with an instruction list
+// Included by smith.cpp, before smith_simd.cpp, which supplies the SIMD
+// expressions and statements this file calls where a module allows
+// SIMD (Module.simd). genfunc fills a Func with an instruction list
 // that validates by construction: every instruction is emitted against
 // a type stack and a control stack that mirror the validator's (§5.4),
 // and the list carries marks for the twin's regions (smith.cpp).
@@ -25,6 +27,15 @@
 // This is free and unencumbered software released into the public domain.
 
 enum { K_FUNC, K_BLOCK, K_LOOP, K_IF };
+
+struct Gen;
+
+// SIMD, from smith_simd.cpp
+static void genvconst(Gen *, b32 zero);     // v128.const
+static void gensimd(Gen *, u8 t, i32 d);    // a SIMD operation yielding t
+static void genvload(Gen *, i32 d);         // a v128 load
+static void genvusetop(Gen *, i32 d);       // combine the v128 on top
+static void genvstore(Gen *, i32 d);        // a v128 store
 
 struct Frame {
     Type bt;                        // a function's params are locals
@@ -285,6 +296,9 @@ static void genconst(Gen *g, u8 t)
         emit(g, 0x44, 0, 0, i<countof(f64pool) ? (i64)f64pool[i]
                             : (i64)takebits(s, 8));
         break;
+    case T_V128:
+        genvconst(g, 0);
+        return;
     case T_FUNCREF:
         if (chance(s, 50)) {          // a defined function: those are
             Module *m = g->m;           //   exported, so declared
@@ -302,11 +316,12 @@ static void genconst(Gen *g, u8 t)
 static void genzero(Gen *g, u8 t)
 {
     switch (t) {
-    case T_I32: emit(g, 0x41);  break;
-    case T_I64: emit(g, 0x42);  break;
-    case T_F32: emit(g, 0x43);  break;
-    case T_F64: emit(g, 0x44);  break;
-    default:    emit(g, 0xd0, t);
+    case T_I32:  emit(g, 0x41);     break;
+    case T_I64:  emit(g, 0x42);     break;
+    case T_F32:  emit(g, 0x43);     break;
+    case T_F64:  emit(g, 0x44);     break;
+    case T_V128: genvconst(g, 1);   return;     // pushes
+    default:     emit(g, 0xd0, t);
     }
     push(g, t);
 }
@@ -570,6 +585,7 @@ static void gencalli(Gen *g, u8 t, i32 d)
 enum {
     X_LEAF, X_NUM, X_TEE, X_SELECT, X_BLOCK, X_LOOP, X_IF, X_CALL, X_CALLI,
     X_LOAD, X_MEMSIZE, X_MEMGROW, X_TABSIZE, X_TABGROW, X_ISNULL, X_TABGET,
+    X_SIMD,
 };
 
 static void genexpr(Gen *g, u8 t, i32 d)
@@ -586,6 +602,10 @@ static void genexpr(Gen *g, u8 t, i32 d)
     opts[n++] = X_LEAF;
     if (!isref(t)) {
         for (i32 i = 0; i < 5; i++) opts[n++] = X_NUM;
+    }
+    if (t == T_V128) {
+        // 236 opcodes share the one type: give them more of the picks
+        for (i32 i = 0; i < 7; i++) opts[n++] = X_NUM;
     }
     opts[n++] = X_TEE;
     opts[n++] = X_SELECT;
@@ -615,6 +635,9 @@ static void genexpr(Gen *g, u8 t, i32 d)
         opts[n++] = X_TABGET;
         opts[n++] = X_TABGET;
     }
+    if (m->simd && !isref(t) && t!=T_V128) {
+        opts[n++] = X_SIMD;         // lanes and tests (v128 has X_NUM)
+    }
 
     Type bt = {};
     bt.nr   = 1;
@@ -624,7 +647,14 @@ static void genexpr(Gen *g, u8 t, i32 d)
         genleaf(g, t);
         return;
     case X_NUM:
-        gennum(g, t, d);
+        if (t == T_V128) {
+            gensimd(g, t, d);
+        } else {
+            gennum(g, t, d);
+        }
+        return;
+    case X_SIMD:
+        gensimd(g, t, d);
         return;
     case X_TEE: {
         i32 l = picklocal(g, t);
@@ -664,7 +694,11 @@ static void genexpr(Gen *g, u8 t, i32 d)
         gencalli(g, t, d);
         return;
     case X_LOAD:
-        genload(g, t, d);
+        if (t == T_V128) {
+            genvload(g, d);
+        } else {
+            genload(g, t, d);
+        }
         return;
     case X_MEMSIZE:
         emit(g, 0x3f);
@@ -848,16 +882,16 @@ static Type genbt(Gen *g)
         break;
     case 1:
         bt.nr   = 1;
-        bt.r[0] = valtype(g->s);
+        bt.r[0] = valtype(g->m, g->s);
         break;
     default:
         bt.np = choose(g->s, 3);
         for (i32 i = 0; i < bt.np; i++) {
-            bt.p[i] = valtype(g->s);
+            bt.p[i] = valtype(g->m, g->s);
         }
         bt.nr = choose(g->s, 4);
         for (i32 i = 0; i < bt.nr; i++) {
-            bt.r[i] = valtype(g->s);
+            bt.r[i] = valtype(g->m, g->s);
         }
         if (addtype(g->m, bt) < 0) {
             bt = {};
@@ -992,7 +1026,7 @@ enum {
     S_DROP, S_SET, S_GSET, S_NOP, S_USETOP, S_STORE, S_MEMFILL, S_MEMCOPY,
     S_MEMINIT, S_DATADROP, S_TABSET, S_TABFILL, S_TABCOPY, S_TABINIT,
     S_ELEMDROP, S_BLOCK, S_LOOP, S_IF, S_BR, S_BRIF, S_BRTABLE, S_RETURN,
-    S_UNREACHABLE, S_CALL, S_CALLI,
+    S_UNREACHABLE, S_CALL, S_CALLI, S_VSTORE,
 };
 
 static void dropresults(Gen *g, Type *t)
@@ -1010,7 +1044,12 @@ static void dropresults(Gen *g, Type *t)
 static void genusetop(Gen *g, i32 d)
 {
     u8 t = g->stack[g->sp-1];
-    if (!isref(t) && chance(g->s, 60)) {
+    if (t == T_V128) {
+        if (chance(g->s, 60)) {
+            genvusetop(g, d);
+            return;
+        }
+    } else if (!isref(t) && chance(g->s, 60)) {
         i32 n = 0;
         for (i32 i = 0; i < countof(opranges); i++) {
             OpRange *r = opranges + i;
@@ -1067,6 +1106,9 @@ static void genstmt(Gen *g, i32 d)
             opts[n++] = S_MEMINIT;
             opts[n++] = S_DATADROP;
         }
+        if (m->simd) {
+            opts[n++] = S_VSTORE;
+        }
     }
     if (m->ntables) {
         opts[n++] = S_TABSET;
@@ -1099,7 +1141,7 @@ static void genstmt(Gen *g, i32 d)
     i32 opt = opts[choose(s, n)];
     switch (opt) {
     case S_DROP: {
-        u8 t = valtype(s);
+        u8 t = valtype(m, s);
         genexpr(g, t, d);
         emit(g, 0x1a);
         pop(g, t);
@@ -1276,6 +1318,9 @@ static void genstmt(Gen *g, i32 d)
         pushresults(g, ft);
         dropresults(g, ft);
     } break;
+    case S_VSTORE:
+        genvstore(g, d);
+        break;
     }
 }
 

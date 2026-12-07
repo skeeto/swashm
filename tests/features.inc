@@ -17,7 +17,7 @@
 
 enum : u32 {
     SPEC_LOADS = SWASHM_F_V2,       // M1: decoding and validation of 2.0
-    SPEC_RUNS  = SWASHM_F_MVP | SWASHM_F_POSTMVP,  // M2; M3: SWASHM_F_V2
+    SPEC_RUNS  = SWASHM_F_V2,       // M2: MVP | POSTMVP; M3: SIMD
 };
 
 static SpecNeed specneeds[] = {

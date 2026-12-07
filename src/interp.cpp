@@ -16,8 +16,9 @@
 // hoststatus fold the fuel register into x->fuel, sync the registers
 // into x->r, and return a status. The caller of run() unwinds: on
 // anything but a resumable stop it resets x->r.rec and x->r.top to the
-// activation's base. unimplemented traps with SWASHM_TRAP_INTERNAL, for
-// a handler not written yet.
+// activation's base. unimplemented is a reserved exit that traps with
+// SWASHM_TRAP_INTERNAL; no handler reaches it since M3, and it is kept
+// (§17) for future feature-gated ops.
 //
 // Host calls (§7.4) leave through hostcall with ip still at the call
 // instruction, so a stop reruns the call on resume. callhost runs the
@@ -173,8 +174,8 @@ static i32 run(swashm_Exec *x, void *const **labels)
         goto trap;              //   ends the activation. Backtraces
     }                           //   show f (§7.6)
     goto stop;                  // EXCEPTION (3.0) rethrows here at M10
-  unimplemented:                // a handler not written yet
-    TRAP(SWASHM_TRAP_INTERNAL);
+  unimplemented: __attribute((unused)); // reserved: no handler jumps
+    TRAP(SWASHM_TRAP_INTERNAL);         //   here since M3 (§17)
 
   refuel:                       // ip: the charging instruction; nothing written
     t0 = (u64)(x->fuel + fuel);             // the total: at most 2^62

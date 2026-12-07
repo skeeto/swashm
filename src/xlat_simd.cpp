@@ -1,16 +1,299 @@
 // xlat_simd.cpp: translation of the 0xFD prefix (§6.9)
 //
-// The xsimd hook, timed like xsimple (defs.cpp). Until M3, each 0xFD
-// instruction but v128.const translates to TRAP SWASHM_TRAP_INTERNAL,
-// counted as one instruction, so a module using SIMD loads and traps
-// only where it reaches one. Like unreachable, the TRAP ends the chain
-// and what follows it is dead until a label binds; its operands' aliases
-// go with it: the stub is xmisc's unreachable path, so it uses only the
-// defs.cpp contract. Owner: M3 simdx (this M2 stub: M2 xlat).
+// The xsimd hook, timed like xsimple (defs.cpp), for every 0xFD
+// instruction but v128.const, which xconst emits at once as CONSTV. The
+// row's SIG gives the operand count and the result's width; its IR op's
+// format alone places the operands, deepest first (irops_simd.inc):
+//
+//   DA, DAB, DABC   r.d; r.a, r.b, r.c (bitselect's mask is r.c)
+//   SPLAT, TEST     r.d; r.a
+//   SHIFT           r.d; r.a the v128, r.b the i32 count
+//   LANEGET         r.d the scalar; r.a the v128; r.c the lane
+//   LANESET         r.d; r.a the v128, r.b the scalar; r.c the lane
+//   SHUF            r.d; r.a, r.b; cells 2-3 the 16 lane bytes, in order
+//   DAI             loads: ri.d; ri.a the address; ri.i the u32 offset
+//   SAI             v128.store: ri.d the value; ri.a the address; ri.i
+//   LANEMEM         r.d the loaded v128, 0 for a store; r.a the address,
+//                   r.b the v128; r.c the lane; cell 2 w.lo the offset
+//
+// Operands are read where they are (xread): an alias reads its local's
+// slots, and a pending scalar constant is materialized into its home
+// slot. The result goes to the deepest operand's home slot, and as the
+// last producer a local.set may retarget it onto a local (§6.4).
+// Optimized translation also emits irops_simd.inc's superinstructions
+// (§6.10): a shift by a pending constant takes it as an immediate, and
+// the last instruction, when it produced the operand, fuses by in-place
+// rewrite: i32.add k into an A load (offset 0), i16x8 extend_low into
+// the i32x4 one, v128.const operand b into an integer K op; the extend
+// pair after a v128.load32_zero instead drops its first half and
+// rewrites the load. Plain mode emits none. Each Wasm instruction is
+// ticked once in both modes, fused or not (§6.6, §6.12). Under
+// SWASHM_LOAD_CANONNAN the float ops of §7.8 are followed by CANONF32X4
+// or CANONF64X2 in place.
+//
+// The IR bound (§6.12): an 0xFD instruction takes at least 2 input
+// bytes, so 64 bytes of IR. The most it emits is 32: a SHUF (18 input
+// bytes), or an op and its CANON. A lane memory op is 24 bytes for at
+// least 5 input bytes. Materialized operands are charged to their
+// pushes, as in xlat.cpp.
+//
+// Translator-dead code needs no test of its own: xtick counts nothing
+// there, xemit writes to the sink, and no operand is an alias.
+//
+// Owner: M3 simdx.
 //
 // This is free and unencumbered software released into the public domain.
 
-static void xsimd(Xlat *x, i32, u8 *, u32, u64)
+// The CANON op following irop under SWASHM_LOAD_CANONNAN, or -1: the
+// ops that may make a NaN, not abs, neg, pmin, pmax or conversions from
+// integers (§7.8).
+static i32 xsimdcanon(i32 irop)
 {
-    xmisc(x, IR_TRAP, SWASHM_TRAP_INTERNAL, 0);
+    switch (irop) {
+    case IR_F32X4ADD:   case IR_F32X4SUB:   case IR_F32X4MUL:
+    case IR_F32X4DIV:   case IR_F32X4MIN:   case IR_F32X4MAX:
+    case IR_F32X4SQRT:  case IR_F32X4CEIL:  case IR_F32X4FLOOR:
+    case IR_F32X4TRUNC: case IR_F32X4NEAREST:
+    case IR_F32X4DEMOTEF64X2ZERO:
+        return IR_CANONF32X4;
+    case IR_F64X2ADD:   case IR_F64X2SUB:   case IR_F64X2MUL:
+    case IR_F64X2DIV:   case IR_F64X2MIN:   case IR_F64X2MAX:
+    case IR_F64X2SQRT:  case IR_F64X2CEIL:  case IR_F64X2FLOOR:
+    case IR_F64X2TRUNC: case IR_F64X2NEAREST:
+    case IR_F64X2PROMOTELOWF32X4:
+        return IR_CANONF64X2;
+    }
+    return -1;
+}
+
+// NaN canonicalization (§7.8): after float op irop, its result at home
+// again, in place.
+static void xsimdcanonat(Xlat *x, i32 irop, u16 home)
+{
+    i32 canon = xsimdcanon(irop);
+    if (canon>=0 && (x->m->flags & SWASHM_LOAD_CANONNAN)) {
+        Cell *c = xemit(x, canon);
+        c[1].r.d = home;
+        c[1].r.a = home;
+    }
+}
+
+// The superinstruction (irops_simd.inc) for irop: the shift by a
+// constant, the A load, the extend pair's second half, or the K op. -1
+// if it has none.
+static i32 xsimdfused(i32 irop)
+{
+    switch (irop) {
+    case IR_I8X16SHL:       return IR_I8X16SHLI;
+    case IR_I8X16SHRS:      return IR_I8X16SHRSI;
+    case IR_I8X16SHRU:      return IR_I8X16SHRUI;
+    case IR_I16X8SHL:       return IR_I16X8SHLI;
+    case IR_I16X8SHRS:      return IR_I16X8SHRSI;
+    case IR_I16X8SHRU:      return IR_I16X8SHRUI;
+    case IR_I32X4SHL:       return IR_I32X4SHLI;
+    case IR_I32X4SHRS:      return IR_I32X4SHRSI;
+    case IR_I32X4SHRU:      return IR_I32X4SHRUI;
+    case IR_I64X2SHL:       return IR_I64X2SHLI;
+    case IR_I64X2SHRS:      return IR_I64X2SHRSI;
+    case IR_I64X2SHRU:      return IR_I64X2SHRUI;
+    case IR_V128LOAD:       return IR_V128LOADA;
+    case IR_V128LOAD8X8S:   return IR_V128LOAD8X8SA;
+    case IR_V128LOAD8X8U:   return IR_V128LOAD8X8UA;
+    case IR_V128LOAD16X4S:  return IR_V128LOAD16X4SA;
+    case IR_V128LOAD16X4U:  return IR_V128LOAD16X4UA;
+    case IR_V128LOAD32X2S:  return IR_V128LOAD32X2SA;
+    case IR_V128LOAD32X2U:  return IR_V128LOAD32X2UA;
+    case IR_V128LOAD8SPLAT: return IR_V128LOAD8SPLATA;
+    case IR_V128LOAD16SPLAT:return IR_V128LOAD16SPLATA;
+    case IR_V128LOAD32SPLAT:return IR_V128LOAD32SPLATA;
+    case IR_V128LOAD64SPLAT:return IR_V128LOAD64SPLATA;
+    case IR_V128LOAD32ZERO: return IR_V128LOAD32ZEROA;
+    case IR_V128LOAD64ZERO: return IR_V128LOAD64ZEROA;
+    case IR_I32X4EXTENDLOWI16X8S: return IR_I32X4EXTENDLOWI8X16S;
+    case IR_I32X4EXTENDLOWI16X8U: return IR_I32X4EXTENDLOWI8X16U;
+    case IR_V128AND:        return IR_V128ANDK;
+    case IR_V128OR:         return IR_V128ORK;
+    case IR_V128XOR:        return IR_V128XORK;
+    case IR_I8X16ADD:       return IR_I8X16ADDK;
+    case IR_I16X8ADD:       return IR_I16X8ADDK;
+    case IR_I32X4ADD:       return IR_I32X4ADDK;
+    case IR_I64X2ADD:       return IR_I64X2ADDK;
+    case IR_I16X8MUL:       return IR_I16X8MULK;
+    case IR_I32X4MUL:       return IR_I32X4MULK;
+    }
+    return -1;
+}
+
+// The extend pair's second half irop, when the instruction before the
+// last, its first half, is a v128.load32_zero (or A form) producing the
+// first half's operand in place: drop the first half, and rewrite the
+// load into V128LOAD8X4S or U (or A form), which writes home. The load
+// keeps its offset map entry, and stays the retarget candidate.
+static b32 xsimdload8x4(Xlat *x, i32 irop, u16 home)
+{
+    Xstate *t = x->t;
+    if (t->prev<0 || t->prev+2!=t->cand) {
+        return 0;
+    }
+    Cell *l    = t->ir + t->prev;
+    Cell *c    = t->ir + t->cand;
+    i32   lop  = (i32)l[0].op;
+    b32   sign = irop == IR_I32X4EXTENDLOWI16X8S;
+    i32   fop  = -1;
+    if (lop == IR_V128LOAD32ZERO) {
+        fop = sign ? IR_V128LOAD8X4S : IR_V128LOAD8X4U;
+    } else if (lop == IR_V128LOAD32ZEROA) {
+        fop = sign ? IR_V128LOAD8X4SA : IR_V128LOAD8X4UA;
+    }
+    if (fop<0 || l[1].ri.d!=c[1].r.a || c[1].r.a!=c[1].r.d) {
+        return 0;
+    }
+    x->perm->beg = (byte *)c;               // drop the first half
+    l[0].op   = (u64)fop;
+    l[1].ri.d = home;                       // ri.a and ri.i stay
+    t->cand = t->prev;
+    t->last = t->prev;
+    t->prev = -1;
+    return 1;
+}
+
+// Fuse the last instruction, the producer of a temp operand of irop,
+// into fused op fop (§6.10, irops_simd.inc), which writes home; s holds
+// the operands' slots. An i32.add k with offset 0 into an A load, which
+// gets the load's offset map entry; an i16x8 extend_low into the i32x4
+// one of the same sign; a v128.const operand b into a K op. Returns
+// whether it did; the instruction stays the retarget candidate.
+static b32 xsimdfuse(Xlat *x, i32 irop, i32 fop, u16 home, u16 *s,
+                     u64 offset)
+{
+    Xstate *t = x->t;
+    if (fop<0 || !xcandlen(x)) {
+        return 0;
+    }
+    Cell    *c   = t->ir + t->cand;
+    i32      cop = (i32)c[0].op;
+    u8       f   = irinfo[irop].format;
+    Operand *e   = xopd(x, 0);                  // a, or b for a K op
+    if (e->kind!=E_TEMP || e->slot!=c[1].r.d) {
+        return 0;
+    }
+    b32 ext = (irop==IR_I32X4EXTENDLOWI16X8S && cop==IR_I16X8EXTENDLOWI8X16S) ||
+              (irop==IR_I32X4EXTENDLOWI16X8U && cop==IR_I16X8EXTENDLOWI8X16U);
+    if (f==FMT_DAI && cop==IR_I32ADDI && !offset) {
+        c[0].op   = (u64)fop;
+        c[1].ri.d = home;                       // ri.a and the add's k stay
+        xmapadd(x, t->cand);
+    } else if (f==FMT_DA && ext && xsimdload8x4(x, irop, home)) {
+        // the pair and the v128.load32_zero before it: one load
+    } else if (f==FMT_DA && ext) {
+        c[0].op  = (u64)fop;
+        c[1].r.d = home;                        // r.a stays
+    } else if (f==FMT_DAB && cop==IR_CONSTV) {
+        c[0].op  = (u64)fop;
+        c[1].r.d = home;                        // cells 2-3 stay
+        c[1].r.a = s[0];
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+// imm: the lane byte or the 16 shuffle bytes, else 0. memidx, offset:
+// a memory op's memarg.
+static void xsimd(Xlat *x, i32 irop, u8 *imm, u32 memidx, u64 offset)
+{
+    char const *sig  = wasmops[x->wop].sig;
+    i32         npop = 0;
+    for (; sig[npop] != ':'; npop++) {}
+    char        r    = sig[npop+1];
+    i32         rw   = r=='v' ? 2 : r ? 1 : 0;      // the result's slots
+    IrInfo      info = irinfo[irop];
+    u8          f    = info.format;
+    affirm(npop>=1 && npop<=3 && info.width==2);
+
+    xpeak(x, x->top);
+    xtick(x);
+    if ((f==FMT_DAI || f==FMT_SAI || f==FMT_LANEMEM) &&
+        (memidx || offset>0xffffffffu)) {
+        failat(x->err, x->at, SWASHM_LIMIT, "not implemented: memory form");
+        return;                             // multi-memory, memory64: M7
+    }
+
+    Operand *deep = x->opd + x->nopd - npop;
+    u16      home = deep->slot;
+    i32      fop  = x->plain ? -1 : xsimdfused(irop);
+    if (f==FMT_SHIFT && fop>=0 && xopd(x, 0)->kind==E_CONST) {
+        u16   a = xread(x, 1);              // a constant count: no slot
+        Cell *c = xemit(x, fop);
+        c[1].r.d = home;
+        c[1].r.a = a;
+        c[1].r.c = (u16)(xopd(x, 0)->imm & 63);
+        xrelease(x, deep);
+        xpeak(x, home + 2);
+        return;
+    }
+
+    u16 s[3] = {};
+    for (i32 k = 0; k < npop; k++) {
+        s[k] = xread(x, npop-1-k);
+    }
+    if (xsimdfuse(x, irop, fop, home, s, offset)) {
+        for (i32 k = 0; k < npop; k++) {
+            xrelease(x, x->opd + x->nopd - 1 - k);
+        }
+        xpeak(x, home + rw);
+        xsimdcanonat(x, irop, home);
+        return;
+    }
+    Cell *c = xemit(x, irop);
+    switch (f) {
+    case FMT_DAI:
+        c[1].ri.d = home;
+        c[1].ri.a = s[0];
+        c[1].ri.i = (i32)(u32)offset;
+        break;
+    case FMT_SAI:
+        c[1].ri.d = s[1];
+        c[1].ri.a = s[0];
+        c[1].ri.i = (i32)(u32)offset;
+        break;
+    case FMT_LANEMEM:
+        affirm(imm);
+        c[1].r.d  = info.flags&PRODUCES ? home : 0;
+        c[1].r.a  = s[0];
+        c[1].r.b  = s[1];
+        c[1].r.c  = imm[0];
+        c[2].w.lo = (u32)offset;
+        break;
+    case FMT_LANEGET: case FMT_LANESET:
+        affirm(imm);
+        c[1].r.d = home;
+        c[1].r.a = s[0];
+        c[1].r.b = s[1];
+        c[1].r.c = imm[0];
+        break;
+    case FMT_SHUF:
+        affirm(imm);
+        c[1].r.d = home;
+        c[1].r.a = s[0];
+        c[1].r.b = s[1];
+        for (i32 i = 0; i < 16; i++) {      // bytes, the same on any host
+            ((u8 *)(c+2))[i] = imm[i];
+        }
+        break;
+    case FMT_DA:    case FMT_DAB:  case FMT_DABC:
+    case FMT_SPLAT: case FMT_TEST: case FMT_SHIFT:
+        c[1].r.d = home;
+        c[1].r.a = s[0];
+        c[1].r.b = s[1];
+        c[1].r.c = s[2];
+        break;
+    default:
+        affirm(0);
+    }
+    for (i32 k = 0; k < npop; k++) {
+        xrelease(x, x->opd + x->nopd - 1 - k);
+    }
+    xpeak(x, home + rw);
+    xsimdcanonat(x, irop, home);
 }

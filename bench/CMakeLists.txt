@@ -7,7 +7,10 @@
 #                      for --plain
 #   bench/<kernel>     with SWASHM_TESTS, a CTest per kernel: the smoke
 #                      n of bench/kernels/kernels.txt, checked against
-#                      its native checksum
+#                      its native checksum. A kernel named in
+#                      swashm_bench_pending runs with --skip-internal,
+#                      so that the internal trap its pending feature
+#                      translates to is a skip (77), not a failure
 #   bench/nostore      with SWASHM_TESTS, a store region too small for
 #                      swashm_newstore must fail with status 1 (once 77,
 #                      a skip, while execution was a stub)
@@ -33,17 +36,26 @@ foreach(t IN LISTS swashm_bench_targets)
 endforeach()
 
 if(SWASHM_TESTS)
+  # Empty since M3 merged simd and simdx: an internal trap on a kernel
+  # is a failure. A later feature-gated kernel goes here until it runs.
+  set(swashm_bench_pending)
   file(STRINGS kernels/kernels.txt swashm_kernels REGEX "^[a-z]")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               kernels/kernels.txt)
   foreach(line IN LISTS swashm_kernels)
     string(REGEX REPLACE "[ \t]+" ";" fields "${line}")
     list(GET fields 0 kernel)
     list(GET fields 3 n)
     list(GET fields 4 checksum)
+    set(skip)
+    if(kernel IN_LIST swashm_bench_pending)
+      set(skip --skip-internal)
+    endif()
     add_test(NAME bench/${kernel}
-             COMMAND swashm-bench --expect ${checksum}
+             COMMAND swashm-bench ${skip} --expect ${checksum}
                      ${CMAKE_CURRENT_SOURCE_DIR}/kernels/${kernel}.wasm ${n})
     set_tests_properties(bench/${kernel} PROPERTIES
-      LABELS bench TIMEOUT 60)
+      LABELS bench TIMEOUT 60 SKIP_RETURN_CODE 77)
   endforeach()
   add_test(NAME bench/nostore
            COMMAND ${CMAKE_COMMAND} -DEXPECT=1

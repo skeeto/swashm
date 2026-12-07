@@ -3,6 +3,20 @@
 // Rows IR(NAME, FORMAT, WIDTH, FLAGS); irops.inc explains the columns
 // and the names. Owner: M3 simd.
 //
+// Fields, as h_simd.inc reads them. A v128 field ('v', width 2) is the
+// first of its two slots; scalars are one slot. DAI loads: ri.d result,
+// ri.a address, ri.i u32 offset; SAI v128.store: ri.d the value. DA,
+// DAB, DABC: r.d, then the operands in Wasm order. SPLAT: r.a the
+// scalar. TEST: r.d the i32 result. SHIFT: r.b the i32 count. LANEGET:
+// r.d the scalar result, r.c the lane; LANESET: r.b the scalar, r.c
+// the lane. SHUF: cells 2-3 the 16 lane bytes in memory order, byte i
+// result lane i's index into a then b. LANEMEM: r.a address, r.b the
+// v128 operand, r.c the lane, cell 2 w.lo the offset; loads write r.d,
+// stores leave it 0. Lanes and shuffle bytes are masked by the
+// handlers, so the verifier's any-u16 check suffices. Only memory ops
+// trap; none charges. f32x4 and f64x2 splat, extract_lane and
+// replace_lane use the I32X4 and I64X2 rows (irops.inc).
+//
 // This is free and unencumbered software released into the public domain.
 //  name                       format   width flags
 IR(V128LOAD,                  DAI,     2, PRODUCES|TRAPS)
@@ -236,3 +250,68 @@ IR(F64X2CONVERTLOWI32X4S,     DA,      2, PRODUCES)
 IR(F64X2CONVERTLOWI32X4U,     DA,      2, PRODUCES)
 IR(CANONF32X4,                DA,      2, PRODUCES)        // SWASHM_LOAD_CANONNAN, per lane
 IR(CANONF64X2,                DA,      2, PRODUCES)
+
+// Superinstructions (§6.10), emitted by optimized translation only, so
+// plain mode never has one; each replaces two plain ops by the in-place
+// rewrite of the producer, as irops_fused.inc's do, and takes its
+// fields from the formats above.
+//
+// Shift by a constant: <shape><shift>I is the SHIFT op with the count a
+// constant, in r.c (DABI: r.b unused, 0), masked by the handler.
+//
+// Address fusion: <load>A, after i32.add k with memarg offset 0: the
+// address is (u32)(ri.a + k), k in ri.i (DAI), as for I32LOADA. The add
+// wraps at 2^32, so k never joins the offset (§6.8).
+//
+// I32X4EXTENDLOWI8X16S and U: the i16x8 extend_low of the same sign
+// into the i32x4 one, which is lanes 0-3 widened from 8 to 32 bits.
+// V128LOAD8X4S and U, and their A forms: v128.load32_zero (or its A
+// form) followed by that pair, 4 bytes widened to 32 bits, with the
+// load's bounds check (4 bytes), so its trap.
+//
+// Constant operand: <op>K is integer op with operand b a v128.const,
+// whose CONSTV is rewritten in place: SHUF's layout, r.d and r.a as for
+// DAB, r.b unused (0), cells 2-3 b's image, as CONSTV left them. Float
+// ops have none: a second inlined copy of a float op may get its
+// operands commuted by the compiler (GCC does), which changes the NaN
+// payload the hardware propagates, and plain mode must agree (§6.4).
+IR(I8X16SHLI,                 DABI,    2, PRODUCES)
+IR(I8X16SHRSI,                DABI,    2, PRODUCES)
+IR(I8X16SHRUI,                DABI,    2, PRODUCES)
+IR(I16X8SHLI,                 DABI,    2, PRODUCES)
+IR(I16X8SHRSI,                DABI,    2, PRODUCES)
+IR(I16X8SHRUI,                DABI,    2, PRODUCES)
+IR(I32X4SHLI,                 DABI,    2, PRODUCES)
+IR(I32X4SHRSI,                DABI,    2, PRODUCES)
+IR(I32X4SHRUI,                DABI,    2, PRODUCES)
+IR(I64X2SHLI,                 DABI,    2, PRODUCES)
+IR(I64X2SHRSI,                DABI,    2, PRODUCES)
+IR(I64X2SHRUI,                DABI,    2, PRODUCES)
+IR(V128LOADA,                 DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD8X8SA,             DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD8X8UA,             DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD16X4SA,            DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD16X4UA,            DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD32X2SA,            DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD32X2UA,            DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD8SPLATA,           DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD16SPLATA,          DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD32SPLATA,          DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD64SPLATA,          DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD32ZEROA,           DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD64ZEROA,           DAI,     2, PRODUCES|TRAPS)
+IR(I32X4EXTENDLOWI8X16S,      DA,      2, PRODUCES)
+IR(I32X4EXTENDLOWI8X16U,      DA,      2, PRODUCES)
+IR(V128LOAD8X4S,              DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD8X4U,              DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD8X4SA,             DAI,     2, PRODUCES|TRAPS)
+IR(V128LOAD8X4UA,             DAI,     2, PRODUCES|TRAPS)
+IR(V128ANDK,                  SHUF,    2, PRODUCES)
+IR(V128ORK,                   SHUF,    2, PRODUCES)
+IR(V128XORK,                  SHUF,    2, PRODUCES)
+IR(I8X16ADDK,                 SHUF,    2, PRODUCES)
+IR(I16X8ADDK,                 SHUF,    2, PRODUCES)
+IR(I32X4ADDK,                 SHUF,    2, PRODUCES)
+IR(I64X2ADDK,                 SHUF,    2, PRODUCES)
+IR(I16X8MULK,                 SHUF,    2, PRODUCES)
+IR(I32X4MULK,                 SHUF,    2, PRODUCES)

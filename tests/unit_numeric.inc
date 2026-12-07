@@ -429,6 +429,56 @@ static void unit_numeric_helpers()
     expect(f64min(F64ONE, F64SIGN|F64ONE) == (F64SIGN|F64ONE));
     expect(f64max(F64ONE, F64SIGN|F64ONE) == F64ONE);
 
+    // add and mul with two NaNs give the first, quieted, whatever order
+    // the compiler would pick, also as an R chain composes them. On
+    // AArch64 and x86 SSE the order is pinned by an asm instruction, not
+    // by a select on the critical path (mandel lost 17% to that, §10.2).
+    // AArch64 prefers a signaling second operand over a quiet first.
+    // Windows on ARM's i686 emulation does too (x86-64's does not), so
+    // either passes there (sfirst = -1). QEMU user-mode x86 (10.2)
+    // returns the larger payload for SSE, unlike the hardware, Rosetta
+    // and Windows' x86-64 emulation, so this and nanorder.wast fail there.
+#if defined(__aarch64__)
+    i32 pinned = 1, sfirst = 0;
+#elif defined(__SSE2_MATH__) && defined(__i386__)
+    i32 pinned = 1, sfirst = -1;
+#elif defined(__SSE2_MATH__)
+    i32 pinned = 1, sfirst = 1;
+#else
+    i32 pinned = 0, sfirst = 1;
+#endif
+    expect(FOPASM == pinned);
+    {
+        u32 qa = 0x7fc00001, qb = 0xffc00002, sa = 0x7f800003;
+        u32 sb = 0xff800004;
+        expect(f32add(qa, qb) == qa && f32add(qb, qa) == qb);
+        expect(f32mul(qa, qb) == qa && f32mul(qb, qa) == qb);
+        expect(f32add(sa, qb) == (sa|F32QUIET));
+        expect(f32mul(sb, qa) == (sb|F32QUIET));
+        expect(f32add(qa, 0x3f800000) == qa);
+        expect(f32mul(0x3f800000, qb) == qb);
+        u32 qs = sfirst ? qa : sb|F32QUIET;
+        u32 qt = sfirst<0 ? sb|F32QUIET : qs;
+        u32 ra = f32add(qa, sb), rm = f32mul(qa, sb);
+        expect((ra == qs || ra == qt) && (rm == qs || rm == qt));
+    }
+    {
+        u64 qa = 0x7ff8000000000001, qb = 0xfff8000000000002;
+        u64 qc = 0x7ff8000000000003, sa = 0x7ff0000000000004;
+        u64 sb = 0xfff0000000000005;
+        expect(f64add(qa, qb) == qa && f64add(qb, qa) == qb);
+        expect(f64mul(qa, qb) == qa && f64mul(qb, qa) == qb);
+        expect(f64add(sa, qb) == (sa|F64QUIET));
+        expect(f64mul(sb, qa) == (sb|F64QUIET));
+        expect(f64mul(qc, f64add(qa, qb)) == qc);   // F64ADDMULR
+        expect(f64add(qc, f64mul(qa, F64ONE)) == qc);   // F64MULADDR
+        expect(f64add(f64mul(qa, F64ONE), qc) == qa);   // F64MULADD
+        u64 qs = sfirst ? qa : sb|F64QUIET;
+        u64 qt = sfirst<0 ? sb|F64QUIET : qs;
+        u64 ra = f64add(qa, sb), rm = f64mul(qa, sb);
+        expect((ra == qs || ra == qt) && (rm == qs || rm == qt));
+    }
+
     // Canonicalization
     expect(f32canon(0xffa00001) == F32CANON && f32canon(F32SIGN) == F32SIGN);
     expect(f64canon(0xfff0000000000001) == F64CANON);

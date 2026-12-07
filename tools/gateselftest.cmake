@@ -1,10 +1,14 @@
-# gateselftest.cmake: the harden and verifier size gates' self-test
+# gateselftest.cmake: the harden, verifier size and interfaces gates'
+# self-test
 #
 #   cmake -DDIR=scratch -DTOOLS=tools -P gateselftest.cmake
 #
-# Writes fixtures under DIR and runs harden.cmake and verifiersize.cmake
-# on them, failing unless each gate passes at its limit, fails one past
-# it with the right count, and fails a verify.cpp without its headings.
+# Writes fixtures under DIR and runs harden.cmake, verifiersize.cmake and
+# interfaces.cmake on them, failing unless each gate passes at its limit,
+# fails one past it with the right count, and fails a verify.cpp without
+# its headings. interfaces.cmake must pass a design naming every
+# prototype, ignoring definitions and comments, and fail one missing a
+# prototype, a design without §12.3, and a defs.cpp with no prototypes.
 # The harden fixture also holds what must not count: the #define, an
 # identifier ending in harden, and a .h file outside the glob.
 #
@@ -75,7 +79,36 @@ file(WRITE "${DIR}/noheading.cpp" "${renamed}")
 expect(verifiersize.cmake "no verifier section"
        "-DFILE=${DIR}/noheading.cpp" -DMAX=600)
 
+# interfaces: 20 prototypes, one split over two lines, plus definitions
+# and a commented-out prototype that must not count
+set(idefs "[[maybe_unused]] static i32 vtwidth(ValType t)\n{\n    return 1;\n}\n")
+foreach(i RANGE 1 19)
+  string(APPEND idefs "[[maybe_unused]] static void proto${i}(Xlat *);\n")
+endforeach()
+string(APPEND idefs "[[maybe_unused]]\nstatic swashm_Load *split(Arena *perm,\n"
+       "                            i32 n);   // two lines\n"
+       "//   static Exn *exnget(ExnHeap *, u64 w);\n"
+       "[[maybe_unused]] static Code *codeat(Cell *ip)\n{ return 0; }\n")
+file(WRITE "${DIR}/defs.cpp" "${idefs}")
+set(isec "")
+foreach(i RANGE 1 19)
+  string(APPEND isec "static void proto${i}(Xlat *);\n")
+endforeach()
+set(ihead "# d\n\n### 12.3 Interfaces\n\n```cpp\n")
+set(itail "```\n\n### 12.4 Dependencies\n\nsplit(\n")
+file(WRITE "${DIR}/ok.md" "${ihead}${isec}static Load *split(Arena *);\n${itail}")
+file(WRITE "${DIR}/short.md" "${ihead}${isec}${itail}")
+string(REPLACE "### 12.3 Interfaces" "### 12.3 Interface" nosec "${ihead}")
+file(WRITE "${DIR}/nosec.md" "${nosec}${isec}static Load *split(Arena *);\n${itail}")
+expect(interfaces.cmake pass "-DDEFS=${DIR}/defs.cpp" "-DDESIGN=${DIR}/ok.md")
+expect(interfaces.cmake "missing from design .*12.3: split"
+       "-DDEFS=${DIR}/defs.cpp" "-DDESIGN=${DIR}/short.md")
+expect(interfaces.cmake "no .*12.3 in"
+       "-DDEFS=${DIR}/defs.cpp" "-DDESIGN=${DIR}/nosec.md")
+expect(interfaces.cmake "only 0 prototypes"
+       "-DDEFS=${DIR}/ok.md" "-DDESIGN=${DIR}/ok.md")
+
 if(failures)
   message(FATAL_ERROR "gateselftest:${failures}")
 endif()
-message(STATUS "gateselftest: both gates hold their limits")
+message(STATUS "gateselftest: the three gates hold their limits")

@@ -1145,6 +1145,14 @@ struct Memarg { u64 offset; u32 mem; };
 [[maybe_unused]] static u16   xread(Xlat *, i32 k);
 [[maybe_unused]] static Cell *xemit(Xlat *, i32 irop);
 
+// Also for xsimd (M3 simdx, additive): xrelease drops operand e's alias,
+// if it is one, once the instruction consuming it is emitted, since the
+// validator pops it after the hook; xpeak records that the IR touches
+// the slots below n, for frameslots: xsimd calls it with x->top before
+// reading, then with its result's end.
+[[maybe_unused]] static void  xrelease(Xlat *, Operand *e);
+[[maybe_unused]] static void  xpeak(Xlat *, i32 n);
+
 // verify.cpp: verify checks one function before linking (§6.13); irlen
 // is an instruction's length in cells, 0 if malformed or past avail;
 // linkcode rewrites op numbers to labels[op], CALL code indexes to

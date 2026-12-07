@@ -43,6 +43,7 @@ coverage, findings.
 | 2026-12-06 | fuzz_oom | M2 gate smoke rerun (db82de4), as above | 0.25 | 207k | cov 4313, ft 22755, corpus 4693 | none |
 | 2026-12-06 | fuzz_chaos | M2 gate smoke rerun (db82de4), as above | 0.25 | 256k | cov 4239, ft 24505, corpus 4862 | none |
 | 2026-12-06 | fuzz_diff | M2 gate smoke rerun (db82de4), as above, against wabt | 0.25 | 145k | cov 4251, ft 23206, corpus 3934 | none |
+| 2026-12-06 | fuzz_run | M2 NaN-order fix (m2-runfix), Mac, clang fuzz tree (ASan+UBSan, wabt), -fork=4, 1216 s, fresh corpus seeded from regress/fuzz_run | 1.4 | 181k | cov 4258 | none after the fix, which was for an earlier fuzz_run finding: plain and optimized NaN payloads differed in F64ADDMULR, the compiler having swapped the operands of a C float add or mul (numeric.cpp guard; tests/wast/nanorder.wast; regress/fuzz_run/f64-chain-r-nan-order and f64-muladdr-nan-order-min) |
 
 The M2 rows are short runs: the review's, the fix branches', and the
 gate's 300-second smoke per target. None counts toward G-fuzz's 24
@@ -86,3 +87,4 @@ M5).
 | M2 gate | XP laptop | only compiled the -O2 gate object for the pe-i386 dispatch baseline (538) |
 | M2 check (84fc498, after G-frame) | Mac, clang 23 and GCC 16 | fresh Debug and Release trees, 0 warnings: ctest 368/368 (clang, with gate-frames-ppc32-O0 run() 2944 B and gate-frames-i686-O0 1228 B), 364/364 (GCC); run() clang 144/336 B; dispatch clang 378; verifier 420 lines, 2 harden sites; spec2 non-SIMD 27,416/27,416 optimized and --plain in all four trees; bench --reps 5, clang: geomean 1.16x of wasm3, worst crc32 1.62x (machine busy) |
 | M2 check (f5a4d7a; unit again at 84fc498) | rat.local: ppc32 big-endian, GCC 15, QEMU | Release and Debug, 0 warnings: ctest 353/353, gate-frames-O0 run() 2992 B (589 functions within 3840 B); unit and api pass; spec2 27,416/27,416 optimized and --plain |
+| M2 NaN-order fix (m2-runfix) | Windows 11 ARM64 VM, x86-64 mingw GCC 16.2 (emulated) | Release only: gate-dispatch 583 (baseline 583), tests/wast 18/18 both modes with JSON from the Mac (nanorder fails 2/18 on master); the rest of ctest passes |

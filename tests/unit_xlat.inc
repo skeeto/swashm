@@ -1389,30 +1389,6 @@ static void unit_xmirror64()
     }
 }
 
-// Until M3, xsimd translates an 0xFD instruction to TRAP INTERNAL,
-// counted as one instruction, and what follows is dead.
-static void unit_xsimd()
-{
-    XT *x = &unit_xt;
-    unit_xinit(x);
-    unit_vtype(&x->t, 0, "i:i");
-    XFUNC(x, 1,
-        0x00,
-        0x20, 0x00, 0xfd, 0x11,         // local.get 0 i32x4.splat
-        0x1a,                           // dead: drop
-        0x41, 0x07,                     // dead: i32.const 7
-        0x20, 0x00, 0x6a,               // dead: local.get 0 i32.add
-        0x0b);
-    expect(unit_xok(unit_xload(x)));
-    Code *c = x->codes + 1;
-    expect(c->ir[0].op==IR_TRAP && c->ir[1].w.lo==SWASHM_TRAP_INTERNAL);
-    expect(unit_xcount(c, IR_TRAP)==1 && unit_xcount(c, IR_CONST32)==0);
-    expect(unit_xcount(c, IR_I32ADDI)==0 && unit_xcount(c, IR_I32ADD)==0);
-    expect(c->len==2 && c->cost==2);
-    u64 a[1] = {3};
-    unit_xboth(x, 1, a, 1, SWASHM_TRAP_INTERNAL, 0, 0, 2);
-}
-
 // xread, for xlat_simd.cpp (defs.cpp), driven through vstart and the
 // hooks as the validator calls them: an alias reads its local, and a
 // pending constant is materialized into its home slot once.
@@ -1476,6 +1452,5 @@ static void unit_xlat()
     unit_xplain();
     unit_xmisc();
     unit_xmirror64();
-    unit_xsimd();
     unit_xread();
 }

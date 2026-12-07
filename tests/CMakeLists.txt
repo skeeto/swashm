@@ -15,6 +15,8 @@
 #   cross-syntax/<target>
 #                    clang only: swashm.cpp for armv7a and mips with
 #                    -Werror -fsyntax-only (no ignored pragma warns)
+#   cross-neonf32    clang only: swashm.cpp for armv7a (NEON) at -O2 and
+#                    -O3 has no f32 NEON instruction (neonf32.cmake)
 #   spec2/..., spec3/..., wast/...
 #                    one test per .wast, converted at build time by
 #                    wast2json.cmake (TE §6.3); exit 77 is Skipped;
@@ -44,6 +46,9 @@
 #                    through the target's oracles (§9.5), when the
 #                    directory exists at configure time; with SWASHM_FUZZ
 #                    fuzz/CMakeLists.txt registers them instead
+#   smith-census, smith-census-diff
+#                    every SIMD opcode in smith's modules at least 8
+#                    times in 1500, plain and with config.diff
 #   fuzz-seeds/<target>
 #                    the converted spec2 tree, every module and script,
 #                    replayed the same way
@@ -181,6 +186,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set_tests_properties(cross-syntax/${target} PROPERTIES LABELS build
       SKIP_REGULAR_EXPRESSION "unable to create target|No available targets")
   endforeach()
+  add_test(NAME cross-neonf32
+    COMMAND ${CMAKE_COMMAND} -DCXX=${CMAKE_CXX_COMPILER}
+            -DSRC=${PROJECT_SOURCE_DIR}/src/swashm.cpp
+            -DOUT=${CMAKE_CURRENT_BINARY_DIR}/neonf32
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/neonf32.cmake)
+  set_tests_properties(cross-neonf32 PROPERTIES LABELS build
+    SKIP_REGULAR_EXPRESSION "unable to create target|No available targets")
 endif()
 
 
@@ -520,6 +532,17 @@ foreach(t load json verify run resume stack oom chaos diff)
       LABELS fuzz-seeds TIMEOUT 600)
   endif()
 endforeach()
+
+# smith's SIMD census (owner smith): in the 1500 modules of smith -n
+# 1500, plain and with config.diff, every 0xfd opcode at least 8 times,
+# so no SIMD operation is starved of the oracles (M3 round 1).
+add_executable(swashm-smith ${fuzzdir}/smith.cpp)
+target_compile_definitions(swashm-smith PRIVATE SMITH_MAIN)
+swashm_flags(swashm-smith)
+add_test(NAME smith-census COMMAND swashm-smith -c 8 1500)
+add_test(NAME smith-census-diff COMMAND swashm-smith -d -c 8 1500)
+set_tests_properties(smith-census smith-census-diff PROPERTIES
+  LABELS fuzz-regress)
 
 # A replay that finds no input fails, rather than passing untested (as
 # 32-bit glibc's non-LFS readdir once made it).
