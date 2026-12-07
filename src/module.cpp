@@ -144,15 +144,14 @@ static T *alloc(Decode *d, iz n)
     return p;
 }
 
-// Input bytes the module keeps: copied to perm, or borrowed.
-static swashm_Str keep(Decode *d, u8 *p, iz len)
+// Input bytes the module keeps, copied to perm. Constant expressions
+// always are: instantiate decodes them again, trusting what load
+// validated, and a borrowed input the host changed since could forge a
+// reference.
+static swashm_Str keepcopy(Decode *d, u8 *p, iz len)
 {
     swashm_Str s = {(u8 *)"", 0};
     if (!len) {
-        return s;
-    } else if (d->ld.flags & SWASHM_LOAD_BORROW) {
-        s.data = p;
-        s.len  = len;
         return s;
     }
     byte *copy = makebytes(d->ld.perm, len, 1);
@@ -164,6 +163,15 @@ static swashm_Str keep(Decode *d, u8 *p, iz len)
     s.data = (u8 *)copy;
     s.len  = len;
     return s;
+}
+
+// Input bytes the module keeps: copied to perm, or borrowed.
+static swashm_Str keep(Decode *d, u8 *p, iz len)
+{
+    if (len && d->ld.flags&SWASHM_LOAD_BORROW) {
+        return swashm_Str{p, len};
+    }
+    return keepcopy(d, p, len);
 }
 
 // Record a pending error, the first only.
@@ -711,7 +719,7 @@ static Const constant(Decode *d, Reader *r, ValType want)
     if (ninstr != 1) {
         c.item = {};
     }
-    swashm_Str kept = keep(d, beg, r->beg - beg);
+    swashm_Str kept = keepcopy(d, beg, r->beg - beg);
     c.expr.beg   = kept.data;
     c.expr.len   = (i32)kept.len;
     c.expr.depth = slots;

@@ -458,9 +458,11 @@ long long swashm_fuel(swashm_Exec *x)
     return isexec(x) ? x->fuel : 0;
 }
 
+// Reading the magic word races with nothing: it is written once, before
+// the exec is handed out, so the check is safe from any thread.
 void swashm_interrupt(swashm_Exec *x)
 {
-    if (x) {
+    if (isexec(x)) {
         __atomic_store_n(&x->interrupt, 1, __ATOMIC_RELAXED);
     }
 }

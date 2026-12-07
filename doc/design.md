@@ -199,8 +199,10 @@ tests/unit.cpp          white-box tests: #include "../src/swashm.cpp", then
                         the fragments below
 tests/unit_*.inc        one fragment per area and owner (§9.3): alloc,
                         reader, valid, simdv, numeric, types, xlat,
-                        verify, fuel, store, exn
+                        xlat_simd, verify, fuel, store, memref, simd,
+                        core, exn
 tests/api.c             every API function, C99 -pedantic
+tests/interrupt.c       swashm_interrupt from another thread (TSan, M4)
 tests/header.c          #include "../swashm.h", compiled as C99, C11, C++20
 tests/cconsumer/        project(LANGUAGES C) consuming swashm via FetchContent
 tests/unityhost/        house base.cpp, then swashm.cpp, in one TU
@@ -209,6 +211,13 @@ tests/json.cpp          arena JSON parser for wast2json output
 tests/main_posix.cpp    runner platform layer (files, memory, threads)
 tests/main_win32.cpp    the same for Windows, CRT-free
 tests/wast2json.cmake   converter wrapper (TE §6.3)
+tests/specfiles.cmake   the spec suites' file and runner-line helpers
+tests/specfiles_test.cmake
+                        their test on a scratch tree (M4)
+tests/digest.cmake      one spec run's --digest lines, compared (M4)
+tests/embedding.cmake   compiles doc/embedding.md's C blocks (M4)
+tests/embedding_main.c  runs the extracted blocks (doc-embedding-run, M4)
+tests/neonf32.cmake     no f32 NEON instruction in an armv7a build (§7.9)
 tests/features.inc      per-file feature needs for the spec runner
 tests/wastsplit.cmake   splits unconvertible .wast files by command (M10)
 tests/wast/*.wast       swashm's own scripts: fuel, limits, API behavior
@@ -218,12 +227,13 @@ tests/wast/types/       hand-encoded rec-group tests (M9)
 fuzz/smith.cpp          generator of valid modules, with fuel twin;
 fuzz/smith_*.cpp          per-area fragments (core, simd, tail, mem,
                           refs, exn)
-fuzz/fuzz_*.cpp         targets (§9.5); fuzz/main_fuzz.cpp drives AFL++
-                        and corpus replay
+fuzz/fuzz_*.cpp         targets (§9.5), fuzz_validdiff included;
+                        fuzz/main_fuzz.cpp drives AFL++ and corpus replay
 fuzz/slowverify.cpp     independent IR checker for fuzz_verify
 fuzz/corpus/            minimized seeds per target
 fuzz/regress/           every finding, replayed by CTest
 fuzz/ledger.md          one line per fuzzing campaign
+fuzz/campaign.sh        runs a campaign's CPU-hour budget per target (M4)
 bench/kernels/          the interp-bench kernels (IN §4.14), plus simd,
                         hostcall, big, tailcall and throw (§10.1)
 bench/swashm-bench.cpp  load, instantiate, run(n), print checksum and time
@@ -231,7 +241,11 @@ bench/run.py            harness, run with `uv run`
 tools/symcheck.cmake    undefined-symbol allowlist gate
 tools/stackusage.cmake  run() frame-size gate
 tools/dispatch.cmake    indirect-branch count gate
+tools/*.cmake           the other static gates and self-tests (§9.4)
+tools/symfixture.cpp    the symbol gate's fixture, one of each violation
 tools/swashm-run.cpp    CLI: run an export with fuel and limits
+tools/swashm-run-test.wat
+                        the module the run/* CTests run (M4)
 tools/remote/           scripts for the remote host matrix (§9.6)
 doc/design.md           this document
 doc/embedding.md        host guide: arenas, the hook recipes, fuel (M4)
@@ -860,7 +874,7 @@ reservation up front (a 7.6 MB body would need about 245 MB of headroom).
 **Optional: fixed base through `swashm_Alloc`.**
 - `instantiate` and `newmemory` call
   `alloc(ctx, 0, 0, min, max)` with
-  `max = min(declared max, mempages) × 64 KiB`.
+  `max = min(declared max, type limit, mempages) × 64 KiB`.
 - Growth calls `alloc(ctx, base, old, new, max)`. The hook commits in
   place and returns `base`, or returns 0 for -1. Any other pointer breaks
   the contract: the host may already have freed the block, so swashm
@@ -1152,6 +1166,7 @@ struct swashm_Exec {
     u8               msg[256];  // a host trap's text
     Regs             stop;      // backtrace snapshot of the last trap or stop
     i32              stopdepth;
+    i32              stopstatus;    // the status the snapshot was taken for
     u64              exn;       // 3.0: exception in flight or uncaught
     i64              debt;      // 3.0: collector work not yet charged
     swashm_Exec     *next;      // the store's list
@@ -3004,16 +3019,19 @@ failure), 77 (unrunnable: a stub JSON or a missing feature) or 2 (usage
 or I/O).
 
 **Modes.** Each one replays the whole suite through another path and
-must pass everything:
+must pass everything. Each mode of `SWASHM_SPEC_MODES` gets one suite
+per converted suite, `spec2-MODE/...` and `wast-MODE/...` (a script in
+`tests/wast/` leaves a mode out with `;; runner skips: MODE`):
 
 | Flag | CTest label | What it proves |
 |---|---|---|
-| `--plain` | `spec2-plain` | the plain translation (§6.12) agrees on every command |
-| `--chunk Q`, Q = 1, 7, 1000 | `spec2-chunk1`, `-chunk7`, `-chunk1000` | every action runs on fuel grants of max(Q, `need`), resuming until done: same results and the same total fuel as one grant |
-| `--reenter` | `spec2-reenter` | every action goes through a host function that makes a nested `swashm_call`: nesting, status and trap propagation |
-| `--alloc` | `spec2-alloc` | memories come from a reserve-and-commit hook (`mmap` or `VirtualAlloc`): the fixed-base path |
-| `--canon` | `spec2-canon` | with `SWASHM_LOAD_CANONNAN`, every NaN assertion still passes |
-| `--digest` | used by G-det | prints one hash of every outcome and of each action's fuel |
+| `--plain` | `spec2-plain`, `wast-plain` | the plain translation (§6.12) agrees on every command |
+| `--chunk Q`, Q = 1, 7, 1000 | `spec2-chunk1`, `-chunk7`, `-chunk1000`, and `wast-` likewise | every action runs on fuel grants of max(Q, `need`), resuming until done: same results and the same total fuel as one grant |
+| `--reenter` | `spec2-reenter`, `wast-reenter` | every action goes through a host function that makes a nested `swashm_call`: nesting, status and trap propagation |
+| `--alloc` | `spec2-alloc`, `wast-alloc` | memories come from a reserve-and-commit hook (`mmap` or `VirtualAlloc`): the fixed-base path |
+| `--canon` | `spec2-canon`, `wast-canon` | with `SWASHM_LOAD_CANONNAN`, every NaN assertion still passes |
+| `--strict-text` | `spec2-strict-text`; `spec2/` and `wast/` run with it and `--strict-swaps` | decode and validation messages match the reference's by prefix (M4) |
+| `--digest` | `spec2-digest`, `spec2-digest-MODE`, `spec2-canon-digest`, `spec2-canon-digest-plain` | prints one hash of every outcome and of each action's fuel; every mode but canon reproduces `spec2-digest`'s, compared by `tests/digest.cmake`, and G-det compares it between hosts |
 
 The digest hashes a NaN result as its pattern class, because hardware
 NaN payloads differ between architectures. Under `--canon` it hashes
@@ -3067,17 +3085,34 @@ testable as ordinary `.wast` assertions.
 | `tests/unit.cpp` | white box: includes `../src/swashm.cpp`, then the per-area fragments `tests/unit_*.inc`, one owner each (§12) |
 | `unit_alloc.inc` | `make`/`makeback` edge cases, including a zero count when the free space is smaller than the alignment pad |
 | `unit_reader.inc` | LEB128 corner cases, error order and messages, UTF-8 |
+| `unit_valid.inc` | every instruction class, control frames and unreachable code, branch typing, the work budget, the frame bound, error order and messages |
+| `unit_simdv.inc` | the 0xFD prefix's immediates, lane indexes, memargs and operand types |
 | `unit_numeric.inc` | conversions and rounding against EX §1's tables; a nightly exhaustive run over all 2^32 f32 inputs |
 | `unit_types.inc` | canonicalization, rec groups, the display, the registry budget |
 | `unit_xlat.inc` | golden IR: §6.11's examples, disassembled and compared as text |
+| `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected |
 | `unit_fuel.inc` | charge sites, `FUEL` splits, `need`, slices, interrupts |
 | `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks |
+| `unit_memref.inc` | the memory, table, reference, global, select and copy handlers, and `bulk.cpp`, on hand-linked IR |
+| `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
+| `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
 | `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots |
-| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL` |
+| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
+| `tests/interrupt.c` | CTest `interrupt` (M4, POSIX threads): `swashm_interrupt` from another thread, the TSan row below |
+| `doc-embedding`, `doc-embedding-win32` | `tests/embedding.cmake` compiles `doc/embedding.md`'s C blocks, the Win32 ones with a MinGW cross compiler when there is one (M4) |
+| `doc-embedding-run` | `tests/embedding_main.c` links the extracted blocks and runs them: `runonce`, the sandbox, `runquanta`, the host functions, the hook recipes, `report` (M4) |
+| `run/*` | `swashm-run` on `tools/swashm-run-test.wat` (M4) |
 | `tests/header.c` | `swashm.h` alone, as C99, C11 and C++20, with `-Wall -Wextra -Wconversion -pedantic -Werror` |
 | `tests/cconsumer/` | `project(app LANGUAGES C)` fetching swashm, linked by the C driver, running a tiny embedded module |
 | `tests/unityhost/` | the unity inclusion test (§1.3) |
+| `cross-syntax/*`, `cross-neonf32` | clang only: `swashm.cpp` for armv7a and mips with `-fsyntax-only`; no f32 NEON instruction for armv7a (§7.9) |
+| `runner/*` | the runner's self-tests, `tests/specfiles.cmake`'s helpers, and the failure paths of `--expect`, the census and an empty replay |
+| `smith-census`, `smith-census-diff` | every SIMD opcode at least 8 times in smith's 1500 modules, plain and with `config.diff` |
+| `gate-oom/spec2`, `gate-oom/wast` | G-oom (§9.7, M4): `fuzz_oom`'s sweep over the converted spec2 tree and `tests/wast`; not under a cross-compiling emulator |
+
+The spec suites and their modes are §9.2's, the fuzz replays §9.5's,
+and the static gates §9.4's.
 
 Sanitizer and configuration runs:
 
@@ -3109,7 +3144,8 @@ refuses, and frame-check them as `gate-frames-ppc32-O0` and
 | harden | `tools/harden.cmake` | at most 10 uses of `harden(` in `src/*.cpp` and `src/*.inc`, comments included |
 | verifier size | `tools/verifiersize.cmake` | the verifier part of `verify.cpp`, from the line `// The verifier` to `// The linker`, ≤ 600 lines; a missing heading fails |
 | interfaces | `tools/interfaces.cmake` | every cross-file prototype in `defs.cpp` is named in §12.3's code block |
-| self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden, verifier size and interfaces fail on fixtures past their limits; the dispatch gate reads canned `objdump` output of each toolchain right |
+| design files | `tools/designfiles.cmake` (`gate-design`, M4) | §1.1 names every `tests/*.{c,cpp,cmake}`, `fuzz/*.{cpp,sh}` and `tools/*.{cpp,cmake,wat}` (by path or glob) and every unit fragment's area; §9.3 every `unit_*.inc`; §9.5 every `fuzz_*` target; §17 `spectest.cpp`'s digest constants |
+| self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden, verifier size, interfaces and design files fail on fixtures past their limits; the dispatch gate reads canned `objdump` output of each toolchain right |
 | warnings | CI flags | `-Wall -Wextra -Werror` for the library and tests |
 | build cost | nightly | compile time and peak memory of `swashm.cpp` at `-O2`: growth over 25% needs review, against the baseline last accepted in §17 (M3's) |
 
@@ -3168,6 +3204,8 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_verify` | a smith module, then random IR mutations | `verify()` and an independent slow checker (`fuzz/slowverify.cpp`, sharing only the format table) agree; accepted IR runs under ASan in chaos mode without a crash |
 | `fuzz_diff` | a smith module | results equal wasm3's (2.0 without SIMD; built out of tree) and libwabt's interpreter (in process, linked from `/opt/homebrew/opt/wabt/lib`), NaNs compared by class |
 | `fuzz_json` | raw bytes | the runner's JSON parser: no crash |
+| `fuzz_validdiff` (M1) | raw bytes | `swashm_load`'s verdict and category (malformed or invalid) equal libwabt's reader and validator cut back to 2.0; built only with `SWASHM_FUZZ_WABT` |
+| `fuzz_api` (M4) | a smith module and an API script | a region store and a hooked store driven through the linker and `swashm_callraw` agree; misuse gets its documented status, never a crash |
 | `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized |
 
 **smith** (`fuzz/smith.cpp`, with one `fuzz/smith_*.cpp` per feature area
@@ -3188,12 +3226,17 @@ so agents extend it in parallel) turns input bytes into a valid module:
 - `fuzz/corpus/<target>/`: minimized seeds, starting from the suites'
   modules.
 - `fuzz/regress/<target>/`: every finding, replayed by CTest (label
-  `fuzz-regress`) in every build.
+  `fuzz-regress`, test `fuzz-regress/<target>`) in every build, through
+  `fuzz/main_fuzz.cpp`'s replayer where libFuzzer is absent. A target
+  gets the test once its directory exists (`fuzz_api` has none yet);
+  `fuzz_validdiff`'s runs only in `SWASHM_FUZZ_WABT` builds.
 - `fuzz/ledger.md`: one line per campaign: target, configuration, CPU
   hours, executions, coverage, findings.
 - Campaigns run on the Mac and the Linux VM. A milestone's G-fuzz gate
-  requires 24 CPU-hours per relevant target since its last change, with
-  no open findings.
+  requires 2 CPU-hours per relevant target since its last change, with
+  no open findings. Longer campaigns (24 CPU-hours or more) run later,
+  when the Mac is otherwise idle; their findings are fixed like any
+  other.
 
 ### 9.6 The host matrix
 
@@ -3956,8 +3999,34 @@ slower than M2) pass.
 | embed | `store.cpp`, `instance.cpp`, `api.cpp`: backtraces, interrupts, the TSan test; `tools/swashm-run.cpp`; `doc/embedding.md` |
 | remote | `tools/remote/`, the six-host runs |
 
+Edits outside the rows, accepted at review (§17), and owned by the
+agent named until a later milestone reassigns them:
+- runner: `tests/main_posix.cpp` and `tests/main_win32.cpp`
+  (`os_reserve`, `os_commit`, `os_unreserve` for `--alloc`),
+  `tests/digest.cmake`, `tests/specfiles.cmake`,
+  `tests/specfiles_test.cmake`, and the `;; runner skips: canon` lines
+  of `tests/wast/nanorder.wast` and `tests/wast/spectest.wast`;
+- embed: `tests/api.c` (with `api-plain`), `tests/interrupt.c` (the
+  TSan test), `tests/embedding.cmake`, `tests/embedding_main.c`,
+  `tools/swashm-run-test.wat`, `tools/runtest.cmake`, and
+  `swashm-run`'s target and `run/*` tests in the lead's
+  `tools/CMakeLists.txt`; `store.cpp` needed no change;
+- fuzz: `fuzz/campaign.sh` (the campaigns);
+- the lead, as an integration fix: `fuzz/smith.cpp`'s static arena
+  pointer, since M3 smith's file is otherwise frozen.
+
 Gate: G-modes, G-det, G-fuzz for every 2.0 target, G-oom, zero
 `--strict-text` mismatches, every row of §9.3's sanitizer table.
+Result (gate round 0, §17): spec2 52,893/52,893 optimized and
+`--plain` in four trees plus ASan; every mode of §9.2 over spec2 and
+`tests/wast`, with the digest of every non-canon mode equal to the
+default's over spec2 (from round 1 over `tests/wast` too, and spec2's
+pinned in `tests/spec2.digest`); zero `--strict-text` mismatches; G-oom clean over spec2
+and `tests/wast`; every sanitizer row; G-det (spec2 digest
+`eb48a03ae5d0b094`) identical on the Mac, the Ubuntu VM, the Windows
+ARM64 VM and ppc32, with biron and the XP laptop unreachable; G-perf
+geomean 1.11x wasm3, no kernel over 5% slower than M3. G-fuzz's 2
+CPU-hours per target run after the review.
 
 **M5: performance; the 2.0 release.** Two agents.
 
@@ -4024,7 +4093,7 @@ Gate:
   the split groups of `try_table` and `tag`, `tests/wast/eh/` and
   `tests/wast/types/`;
 - spec2 under `SWASHM_F_V2` complete;
-- `unit_exn.inc`'s leak test, and `fuzz_eh` after 24 CPU-hours;
+- `unit_exn.inc`'s leak test, and `fuzz_eh` after 2 CPU-hours;
 - G-det over spec3, and G-modes over spec3;
 - the user tags the release.
 
@@ -4585,11 +4654,13 @@ Additions from the review of this design, binding on implementers:
   file breaks every other agent's build, so a shared checkout cannot
   work. File ownership (§12) keeps the merges trivial.
 - **Fuzz campaigns run in the background** on the Mac's twelve
-  performance cores, overlapping the next milestone's work. 24
-  CPU-hours is about two hours of wall time per target. A finding is
-  fixed before the next milestone is committed, and the release
-  milestones (M5, M10) require every relevant target's full budget,
-  clean, since its last change.
+  performance cores, overlapping the next milestone's work. The budget
+  is 2 CPU-hours per target (the user's decision on 2026-12-07; it was
+  24), so a campaign of every target at -fork=2 takes about an hour of
+  wall time. A finding is fixed before the next milestone is
+  committed, and the release milestones (M5, M10) require every
+  relevant target's full budget, clean, since its last change. Longer
+  campaigns wait for idle time on the Mac.
 - **Remote hosts.** A host that is down doesn't block a milestone: the
   lead records the skip in `fuzz/ledger.md`'s host section and asks
   the user to start it. Before M5 completes, every host must have
@@ -4901,3 +4972,214 @@ Additions from the review of this design, binding on implementers:
     byte loop. `tests/wast/fused_simd.wast` covers every fused form in
     both modes. The dispatch baselines were re-recorded (+30 to +41).
     The `simd` kernel went from 1.41 s to 0.76 s (native 0.046 s).
+- **M4:** hardening and embedding. Four agents: runner
+  (`tests/spectest.cpp`'s modes), fuzz (G-oom, oracles, seeds, the
+  campaign script), embed (backtraces, interrupts, `swashm-run`,
+  `doc/embedding.md`) and remote (`tools/remote/`). §12.2 has the
+  result and the edits outside the rows. Review round 1 folded these
+  notes into §1.1's files, §9.2's modes, §9.3's tests and §9.5's
+  targets; the gate `gate-design` (`tools/designfiles.cmake`) keeps
+  §1.1, §9.3 and §9.5 naming every file and target, and this note's
+  digest constants equal to `spectest.cpp`'s.
+  - Runner modes (§9.2). `--chunk Q` grants max(Q, `need`) and resumes;
+    a resume that makes no progress fails the file. `--reenter` runs
+    every action through a host trampoline (one per function type)
+    making a nested `swashm_callraw`, with `swashm_Config.reentry` 33
+    (the default 32 plus the trampoline's level); the nested outcome
+    must pass through unchanged, and a yield inside the trampoline's
+    nested call, which cannot resume, returns OK at once, as if
+    resumed, so effects and fuel are the default's (round 1; it was
+    retried, which ran the call's effects twice).
+    `--alloc` is a reserve-and-commit `swashm_Alloc` hook on real pages
+    that checks every call against the hook contract and requires
+    `swashm_release` to return every block; the platform layers gain
+    `os_reserve`, `os_commit` and `os_unreserve` under
+    `SPECTEST_PAGES`. On 32-bit hosts a memory reserves at most 64 MiB,
+    and a file's live memories at most 512 MiB in all (they stay live
+    until the file ends): once that budget is spent, a memory reserves
+    only its initial size (round 2; `simd_align.wast`'s 46 memories at
+    64 MiB each exhausted the XP laptop's 2 GiB). Reservations halve
+    when refused, and `memory.grow` past one returns -1 (the hook
+    contract allows it; no spec2 test needs more). `--alloc32` applies
+    that policy on any host, and on 64-bit hosts also refuses to
+    reserve past 1 GiB in all, as a 32-bit address space would;
+    `spec2-digest-alloc32` must reproduce `spec2.digest`. Fault injection
+    stays with `fuzz_oom`. `--canon` also requires `nan:arithmetic`
+    results to be canonical; `tests/wast/nanorder.wast` and
+    `spectest.wast`, which check bit patterns outside arithmetic, skip
+    it with `;; runner skips: canon`. `--digest` prints a per-file
+    digest line and a total (format 1, documented in `spectest.cpp`):
+    an FNV-1a-style 64-bit hash, though not FNV's constants (h starts
+    at 0x100, and each byte b makes h = (h ^ b) * 1111111111111111111),
+    over little-endian integers and length-prefixed strings, NaN
+    classes, and the index of a matched `either` alternative.
+  - Accepted registration changes: `swashm_add_spec_test` takes `ARGS`
+    and `SKIP`; `swashm_add_spec_digests` adds `spec2-strict-text`,
+    `spec2-digest` (writing `spec2.digest`), `spec2-digest-{plain,
+    chunk1,chunk7,chunk1000,reenter,alloc,reenter-chunk7}` and
+    `spec2-canon-digest[-plain]`, compared by `tests/digest.cmake`;
+    round 1 adds `spec2-digest-ref` and `spec2-canon-digest-ref`,
+    against the committed `tests/spec2.digest` and
+    `tests/spec2-canon.digest` (`SWASHM_SPEC2_DIGESTS`), and the same
+    mode digests over `tests/wast` (`wast-digest[-MODE]`, and
+    `wast-fuelout-digest[-MODE]` for its `--fuel`); under `--reenter`
+    only start functions run chunked, so `reenter-chunk7` checks those
+    beside the trampoline's actions;
+    spec2 runs with `--strict-text --strict-swaps`;
+    `SWASHM_SPEC_MODES` defaults to `plain;chunk1;chunk7;chunk1000;
+    reenter;alloc;canon` (old caches keep their value until
+    reconfigured with `-U SWASHM_SPEC_MODES`);
+    `runner/expect-unrunnable[-report]` runs a `swashm_skip` stub and
+    checks the miss's report (round 1; it was `host.json` at
+    `--level 3.0`); `gate-oom/spec2` and `gate-oom/wast`
+    (label `gate-oom`); `fuzz_api` and its replay; `api-plain`,
+    `interrupt` (POSIX threads, not WIN32), `doc-embedding` and
+    `doc-embedding-win32` (`tests/embedding.cmake` compiles the guide's
+    C blocks); `swashm-run` and its `run/*` tests in
+    `tools/CMakeLists.txt`.
+  - Embedding. Backtraces come from the offset maps, exact in both
+    translations, through host frames and reentry. A successful call,
+    a new top-level call and a resume clear the stop snapshot (so
+    success leaves 0 frames); a trapping data or element segment gives
+    an empty backtrace; `LINKERR` and `BADCALL` leave the previous one
+    (`doc/embedding.md` §8). `swashm_interrupt` uses `__atomic`
+    builtins. `swashm-run` picks memories with `-H` (the hook, the
+    default on 64-bit hosts, §16 question 5) or `-r` (the region).
+    Review round 1 (embed): any activation that ends OK drops the
+    snapshot, and a host function keeps its nested call's snapshot
+    only when it returns that call's status (`stopstatus`, a new
+    `swashm_Exec` field), so a swallowed failure never shows; a stop
+    at the stub's `ENTER` shows the callee with offset -1; a start
+    function's host function passing on `BADCALL`, `LINKERR`, `OOM`,
+    `LIMIT` or a load status makes the start trap (`TRAP_HOST`);
+    `swashm_interrupt` checks the magic word; constant expressions are
+    copied even under `SWASHM_LOAD_BORROW`. `swashm.h` changes only
+    in comments. The guide's blocks also run (`doc-embedding-run`,
+    `tests/embedding_main.c`), and `run/*` checks exit statuses and
+    whole outputs (`tools/runtest.cmake`).
+  - Fuzzing. `fuzz_oom` sweeps load, instantiate (imports matched to
+    the module's types) and zero-argument export calls, failing each
+    allocation in turn, every one up to k = 4096 per phase and every
+    k/1024-th beyond. New target `fuzz_api` (§9.5's table): a
+    region store against a hooked linker/callraw store, plus API
+    misuse; `fuzz/regress/fuzz_api` holds seeds that catch a callraw
+    result-slot mutant. `fuzz_run` also compares backtraces.
+    `fuzz/corpus/` seeds every target, and `fuzz/campaign.sh` runs a
+    CPU-hour budget per target at nice 19, in rounds of CPU time.
+  - Remote (§9.6). `tools/remote/matrix.sh` packs one tarball (`git
+    archive` plus spec2 and `tests/wast` JSON converted by the tree's
+    own rules), runs `host.sh` on each host and reports. Its G-det
+    digest is the SHA-256 of `swashm-spectest --digest` over the
+    `LC_ALL=C`-sorted files, which holds the per-file lines and the
+    total. The XP profile copies the CMake flags by hand (`xpconfig`),
+    so it changes with them.
+  - Integration fixes: `fuzz/smith.cpp` keeps its arena pointer static,
+    since LeakSanitizer on Linux failed `smith-census` in the GCC ASan
+    tree; `gate-oom/*` are not registered under
+    `CMAKE_CROSSCOMPILING_EMULATOR` (rat's ppc32 Debug sweep timed out
+    at 1800 s under QEMU; Release passed in 1209 s and 472 s); spacing
+    and a comment column in `api.cpp`; CMake comments.
+  - Gate round 0 (b4bb4ce; rat's matrix at e1d6f57, which differs only
+    in whitespace and smith's static): the Mac's four trees, 0
+    warnings, ctest 1369/1369 (clang) and 1362/1362 (GCC), static
+    gates included; ASan+UBSan 1364/1369 (the five static gates on
+    instrumented code); fuzz tree 1358/1358. spec2 total digest
+    `eb48a03ae5d0b094` (canon `89ef23981d16b0e7`), and matrix digest
+    `b4eb7053...` identical on the Mac (clang, GCC, Debug, Release),
+    the Ubuntu VM (GCC 15, clang 21), the Windows ARM64 VM (Debug and
+    Release) and ppc32 under QEMU (Debug and Release); every host built
+    warning-free and passed ctest, header, consumer and unityhost
+    tests included, but for rat's two `gate-oom` timeouts above. Sanitizer rows on the Ubuntu VM: MSan unit, api and
+    spec2 both ways; TSan the interrupt test five times and api; `-O0`
+    spec2 in 0.42-0.56 s; ASan+UBSan GCC and clang unit, api,
+    fuzz-regress and spec2. ppc32 UBSan (GCC 15 dynamic, QEMU) spec2
+    52,893/52,893 both ways. A five-minute ASan+UBSan smoke of all 11
+    targets found nothing. G-perf: geomean 1.11x wasm3 (worst crc32
+    1.59x, load 39-45); A/B against M3, best of three alternating
+    rounds, every kernel within -7.8% to +1.1%. biron.local did not
+    resolve and the XP laptop timed out: both are owed a full gate
+    before M5 (§17's remote-host rule).
+  - Review round 1 (five fix branches, merged at 6013ef8..cff56de).
+    Fixed: runner, pinned reference digests (`tests/spec2.digest`,
+    `tests/spec2-canon.digest`), mode digests over `tests/wast`,
+    `tests/wast/fuelbulk.wast` and `yield.wast`, a `--reenter` yield
+    that returns OK at once instead of retrying, and a non-vacuous
+    `runner/expect-unrunnable`; embed, the stale and swallowed
+    backtrace snapshots (`stopstatus`), `swashm_interrupt`'s magic
+    check, the 1-frame backtrace at `ENTER`, a start function passing
+    on a status traps, `SWASHM_LOAD_BORROW` copies constant
+    expressions, `swashm-run`'s `-f 0`, `-s` and Win32 UTF-8 paths, and
+    the guide's runnable blocks; fuzz, G-oom oracles that compare calls
+    with an uninjected reference and catch region leaks, sweep seeds
+    for names, nesting and grow fallbacks, a `fuzz_api` corpus and
+    regress directory, and `campaign.sh`'s CPU-time rounds and exit
+    status; remote, PIDs from `host.sh`, the poll's status line, a
+    deadline for held starts, a strict `report.sh` and
+    `tools/remote/selftest.sh` (CTest `remote/selftest`); design, the
+    tables of §1.1 and §9.2-§9.5 and the gate `gate-design`. Contract
+    changes: `swashm_Exec` gains `i32 stopstatus` (`src/defs.cpp`);
+    `callhost` keeps a nested snapshot only for the status it was
+    taken for; `swashm.h` changes in comments only; `fuzz_oom`'s
+    one-case input takes load flags from mode bits 1-3; any new test,
+    tool or fuzz source must be named here or `gate-design` fails.
+    Integration fixes: `tests/embedding_main.c` named in §1.1; `run/unicode`
+    makes its non-ASCII copy at test time (a build rule naming it failed
+    on Windows, where Ninja runs commands through cmd.exe in the ANSI
+    code page); `designfiles.cmake` prints ASCII labels (the console
+    code page garbled the section sign, failing `gate-static-selftest`
+    on both Windows hosts); `smith.cpp`'s arena pointer is volatile
+    (clang dropped the never-read static store, and LeakSanitizer
+    failed `smith-census` on the Ubuntu VM's clang ASan tree).
+  - Gate round 1 (86e4c6b, then f04140b; the library is unchanged since
+    b152e21): the Mac's four trees, 0 warnings, ctest 1403/1403 (clang)
+    and 1396/1396 (GCC); ASan+UBSan 1398/1403 (the five static gates);
+    fuzz tree 1404/1404; spec2 52,893/52,893 optimized and `--plain`
+    with no text mismatch in all five; every mode's digest equals the
+    default's over spec2 (`eb48a03ae5d0b094`, canon `89ef23981d16b0e7`)
+    and `tests/wast` (`7bba3f87190ab149`); G-oom clean. Matrix digest
+    `b4eb7053...` identical on the Mac, the Ubuntu VM, the Windows
+    ARM64 VM, biron.local, rat ppc32 and the XP laptop (16
+    configurations), each host's full profile passing, except the XP
+    laptop's `--alloc` mode: on i686 Windows, with 2 GiB of address
+    space, `allochook` reserves 64 MiB for each memory and a file's
+    memories all stay live, so `simd/simd_align.json`'s 46 modules run
+    out (10 instantiations fail; runner, open). Ubuntu VM: ASan+UBSan
+    GCC 1361/1361 and clang, MSan (Release) unit, api, api-plain,
+    interrupt and spec2 both ways, TSan the interrupt test five times
+    and api, `-O0` spec2 both ways in 0.56-0.64 s. MSan in a Debug
+    tree (with the trap-mode UBSan of Debug) reports
+    uninitialized reads in `run()` at round 0's commit as well, so the
+    row is measured in Release. G-perf: 1.13x wasm3 (worst memops
+    1.60x, load 9); against M3 every kernel within -2.0% to +2.2%. A
+    five-minute ASan+UBSan smoke of all 11 targets found nothing.
+  - Review round 2 (one fix branch, merged at c6c8b1d). Fixed: runner,
+    `--alloc` on 32-bit hosts, where a file's live reservations now
+    share a 512 MiB budget (64 MiB at most each, then each memory's
+    initial size), so `simd/simd_align.json`'s 46 memories fit the XP
+    laptop's 2 GiB of address space. Contract changes: the runner's
+    `--alloc32`, the 32-bit policy on any host (on 64-bit hosts also
+    refusing reservations past 1 GiB in all), and its digest tests
+    `spec2-digest-alloc32`, `wast-digest-alloc32` and
+    `wast-<group>-digest-alloc32`; `tools/remote/host.sh` is unchanged,
+    since `--alloc` picks the budget up by itself on 32-bit hosts. The
+    library is unchanged since b152e21.
+  - Gate round 2 (c6c8b1d): passed. The Mac's four trees, 0 warnings,
+    ctest 1406/1406 (clang) and 1399/1399 (GCC); ASan+UBSan 1401/1406
+    (the five static gates); fuzz tree 1407/1407, `fuzz-regress`
+    included; spec2 52,893/52,893 optimized and `--plain`, no text
+    mismatch, in all six; every mode's digest, `--alloc32` included,
+    equals the default's over spec2 (`eb48a03ae5d0b094`, canon
+    `89ef23981d16b0e7`) and `tests/wast` (`7bba3f87190ab149`, fuelout
+    `e8e80fac0163d770`); G-oom clean. Matrix digest `b4eb7053...`
+    identical on the Mac, the Ubuntu VM, the Windows ARM64 VM,
+    biron.local, rat ppc32 and the XP laptop (16 configurations), each
+    host's full profile passing; the XP laptop's modes step, `--alloc`
+    included, now passes in Debug and Release. Ubuntu VM: ASan+UBSan
+    GCC 1364/1364 and clang 1367/1367, spec2 both ways; MSan (Release)
+    unit, api, api-plain, interrupt and spec2 both ways; TSan the
+    interrupt test five times (20.4k-22.3k random stops, no reports)
+    and api; `-O0` spec2 both ways in 0.76-0.86 s. G-perf: 1.11x wasm3
+    (worst memops 1.56x, load 35-49 from the campaigns); against M3
+    every kernel within -1.6% to +2.6% (three alternating rounds,
+    best-of). A five-minute ASan+UBSan smoke of all 11 targets found
+    nothing (16k to 4.7M executions).

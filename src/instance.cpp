@@ -495,6 +495,29 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
     return 0;
 }
 
+// A status that ended the start function, as instantiate may report it.
+// A host function may pass on any status of a nested call (§7.4), but
+// LINKERR, OOM and LIMIT mean nothing was created, and the others are
+// no outcome of instantiation: the start failed, so they become a host
+// trap. Also for swashm_resume of a start function.
+static i32 startstatus(swashm_Exec *x, i32 st)
+{
+    switch (st) {
+    case SWASHM_MALFORMED:
+    case SWASHM_INVALID:
+    case SWASHM_LIMIT:
+    case SWASHM_OOM:
+    case SWASHM_LINKERR:
+    case SWASHM_BADCALL:
+        x->trap       = SWASHM_TRAP_HOST;
+        x->stopstatus = SWASHM_TRAP;    // so a host passing it on keeps it
+        hostmsg(x, cstr("host function passed on a status in a start "
+                        "function"));
+        return SWASHM_TRAP;
+    }
+    return st;
+}
+
 // Phase 4's start function, called through the exec's stub like any
 // call with no arguments. A resumable stop leaves the instance
 // INITIALIZING in x->starting for swashm_resume or swashm_abandon.
@@ -510,7 +533,7 @@ static swashm_Result runstart(swashm_Exec *x, swashm_Instance *inst)
     }
     swashm_Instance *outer = x->starting;
     x->starting = inst;
-    i32 st = invoke(x, inst->funcs[m->start], x->r.top);
+    i32 st = startstatus(x, invoke(x, inst->funcs[m->start], x->r.top));
     swashm_Result r = runresult(x, st);
     r.instance = inst;
     if (x->state != EXEC_SUSPENDED) {
@@ -557,7 +580,8 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
     initglobals(x, inst);                   // phase 3: cannot trap
     i32 trap = applysegments(x, inst);      // phase 4: visible effects
     if (trap) {
-        inst->state = SWASHM_FAILED;
+        x->stopdepth = 0;                   // no frames: an empty backtrace
+        inst->state  = SWASHM_FAILED;
         swashm_Result r = outcome(SWASHM_TRAP, trapmsg(trap));
         r.trap     = trap;
         r.instance = inst;

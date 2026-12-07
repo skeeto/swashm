@@ -63,6 +63,9 @@
 // swashm, with the host functions, a side exec for reentry, and helpers
 // the fuzz targets share: calling every export with arguments from a
 // stream, recording outcomes, hashing memories, globals and tables.
+// Every result the harness gets checks against §2.2: never BADCALL, and
+// resumable exactly for a stop in an exec's bottom activation (checktop
+// at the top level, hostreenter for reentrant calls).
 //
 // Built alone, smith writes modules for checking with other tools:
 //   $ c++ -std=c++20 -DSMITH_MAIN -o smith fuzz/smith.cpp
@@ -1240,6 +1243,7 @@ struct Host {
     i32          depth;             // reentrant calls in progress
     i64          charged;           // fuel the host charged
     i64          sidefuel;          // fuel the side exec consumed
+    i64          sidescale;         // the run's side fuel per SIDEFUEL
     i32          sidedepth;         // side exec calls in progress
     b32          nestedstop;        // a nested call stopped
     Stream      *interrupts;        // nonzero: interrupt main at random
@@ -1301,11 +1305,19 @@ static u64 valbits(swashm_Val v)
 
 // Call the export picked by the argument, on the side exec or the
 // caller's, with arguments made from it; return a hash of the results.
-// A nested stop on the side exec, which can't resume, becomes a trap;
-// other failures pass through.
+// §2.2: a stop suspends an exec only in its bottom activation, so the
+// stop is resumable exactly when this is the side's outermost call (no
+// side call already in progress beneath it); on the caller's exec, or
+// nested on the side, it is not. A resumable stop is resumed from here,
+// with more fuel, up to RESUMES times when a bit of the argument says
+// so (swashm_resume while the caller's exec runs, §2.2). Any other
+// stop on the side becomes a trap, the side abandoned first when
+// suspended, or every later reentry on it would be BADCALL; other
+// failures pass through.
 [[maybe_unused]]
 static int hostreenter(swashm_Call *c)
 {
+    enum { RESUMES = 2, REFUEL = SIDEFUEL/4 };
     Host *h   = (Host *)c->user;
     u32   arg = (u32)c->slots[0];
     c->slots[0] = 0xffffffff;
@@ -1343,24 +1355,60 @@ static int hostreenter(swashm_Call *c)
             break;
         }
     }
-    swashm_Exec *x      = h->sameexec ? c->exec : h->side;
-    i64          before = swashm_fuel(x);
+    // Bits of the argument, the same in every run a target compares:
+    // whether to resume the side's stop, and whether to starve the
+    // side's outermost call of fuel so that it stops at all (SIDEFUEL
+    // is seldom spent). Starving is 1 in 4: any side stop ends
+    // fuzz_run's twin tracking for the rest of the input. Fuel held back returns after the call, and
+    // every amount scales with the run's side fuel, so the twin, with
+    // TWINSCALE times as much, stops no sooner than its original.
+    swashm_Exec *x       = h->sameexec ? c->exec : h->side;
+    b32          outer   = x==h->side && !h->sidedepth;
+    u32          bits    = arg * 0x9e3779b9u;
+    b32          resume  = bits >> 31;
+    b32          starve  = outer && (bits>>29 & 3)==3;
+    i64          scale   = h->sidescale>1 ? h->sidescale : 1;
+    i64          given   = swashm_fuel(x);
+    i64          held    = 0;
+    b32          stopped = 0;
+    if (starve) {
+        i64 cap = scale * (i64)(bits>>16 & 1023);
+        held  = given>cap ? given-cap : 0;
+        given -= held;
+        swashm_setfuel(x, given);
+    }
     h->depth++;
     h->sidedepth += x == h->side;
     swashm_Result r = swashm_call(x, f, args, sig.nparams,
                                   results, sig.nresults);
+    for (i32 n = 0;; n++) {
+        check(r.status>=SWASHM_OK && r.status<SWASHM_BADCALL,
+              "a reentrant call's status is unknown or BADCALL");
+        check(r.resumable == (isstop(r.status) && outer),
+              "a reentrant stop's resumability breaks §2.2");
+        stopped |= isstop(r.status);
+        if (!r.resumable || !resume || n==RESUMES) {
+            break;
+        }
+        i64 fuel = swashm_fuel(x);
+        swashm_setfuel(x, fuel + scale*REFUEL);
+        given += swashm_fuel(x) - fuel;
+        r = swashm_resume(x);
+    }
     h->depth--;
     h->sidedepth -= x == h->side;
-    if (x==h->side && !h->sidedepth) {      // the outermost counts all
-        h->sidefuel += before - swashm_fuel(x);
+    if (outer) {                            // the outermost counts all
+        h->sidefuel += given - swashm_fuel(x);
+        swashm_setfuel(x, swashm_fuel(x) + held);
+    }
+    h->nestedstop |= stopped;
+    if (isstop(r.status) && x==h->side) {
+        if (outer) {
+            swashm_abandon(x);  // the side's outermost call suspended it
+        }
+        return swashm_trap(c, swashm_str("nested stop"));
     }
     if (r.status != SWASHM_OK) {
-        if (isstop(r.status)) {
-            h->nestedstop = 1;
-            if (x == h->side) {
-                return swashm_trap(c, swashm_str("nested stop"));
-            }
-        }
         return r.status;
     }
     u64 hash = 0x100;
@@ -1481,10 +1529,11 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     if (!r->x || !r->side) {
         return SETUP_FAIL;
     }
-    r->host.main     = r->x;
-    r->host.side     = r->side;
-    r->host.sameexec = rc->sameexec;
-    r->host.yields   = rc->yields;
+    r->host.main      = r->x;
+    r->host.side      = r->side;
+    r->host.sameexec  = rc->sameexec;
+    r->host.yields    = rc->yields;
+    r->host.sidescale = rc->sidefuel / SIDEFUEL;
 
     swashm_Extern imports[NHOSTS] = {};
     swashm_Size   n = swashm_importcount(m);
@@ -1724,9 +1773,24 @@ static swashm_Result startcall(Run *r, Exports *e, Args *a, swashm_Val *res)
     return swashm_call(r->x, f, args, a->n, res, sig.nresults);
 }
 
+// Check the result of a call, resume or instantiation the harness made
+// at the top level, correctly: a known status, never BADCALL (which
+// only misuse earns, such as a call on an exec left suspended), and
+// resumable exactly for a stop, since a stop at the top level is in the
+// exec's bottom activation (§2.2).
+[[maybe_unused]]
+static void checktop(swashm_Result res)
+{
+    check(res.status>=SWASHM_OK && res.status<SWASHM_BADCALL,
+          "a top-level status is unknown or BADCALL");
+    check(res.resumable == isstop(res.status),
+          "a top-level stop isn't resumable, or a non-stop is");
+}
+
 [[maybe_unused]]
 static Outcome outcome(Run *r, swashm_Result res, swashm_Val *vals, i32 n)
 {
+    checktop(res);
     Outcome o   = {};
     o.status    = res.status;
     o.trap      = res.trap;
@@ -1840,8 +1904,10 @@ static swashm_Module *loadsmith(Arena *a, u8 *wasm, iz len, b32 plain)
 [[maybe_unused]]
 static swashm_Result settle(Run *r, swashm_Result res)
 {
+    checktop(res);
     while (res.status==SWASHM_YIELDED && res.resumable) {
         res = swashm_resume(r->x);
+        checktop(res);
     }
     return res;
 }
@@ -1887,6 +1953,7 @@ static void startslices(Slicer *sl, Run *r)
 [[maybe_unused]]
 static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
 {
+    checktop(res);
     while (res.resumable) {
         i64 fuel = swashm_fuel(r->x);
         check(fuel <= sl->last, "fuel increased");
@@ -1908,6 +1975,7 @@ static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
             swashm_interrupt(r->x);
         }
         res = swashm_resume(r->x);
+        checktop(res);
     }
     check(swashm_fuel(r->x) <= sl->last, "fuel increased");
     return res;
@@ -2003,8 +2071,11 @@ int main(int argc, char **argv)
         }
     }
 
+    // Static and volatile: still reachable at exit, so LeakSanitizer
+    // stays quiet. Without volatile, clang drops the never-read store.
+    static u8 *volatile mem;
     iz    cap  = 64<<20;
-    u8   *mem  = (u8 *)malloc((uz)cap);
+    mem        = (u8 *)malloc((uz)cap);
     Arena perm = {mem, mem+cap};
     if (min >= 0) {
         return census(perm, cfg, n, min);

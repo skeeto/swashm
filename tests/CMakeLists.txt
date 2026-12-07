@@ -21,12 +21,26 @@
 #                    one test per .wast, converted at build time by
 #                    wast2json.cmake (TE §6.3); exit 77 is Skipped;
 #                    wast/ is tests/wast/, swashm's own scripts, run
-#                    with --strict-text --strict-swaps, plus the
-#                    arguments of a script's ";; runner: ARGS" lines
+#                    with the arguments of a script's ";; runner: ARGS"
+#                    lines; wast/ and spec2/ with --strict-text
+#                    --strict-swaps
 #   <suite>-<mode>/...
 #                    the same JSON through a runner mode, one suite per
-#                    entry of SWASHM_SPEC_MODES (§9.2): spec2-plain and
-#                    wast-plain by default
+#                    entry of SWASHM_SPEC_MODES (§9.2): by default plain,
+#                    chunk1, chunk7, chunk1000, reenter, alloc and canon;
+#                    a wast script leaves modes out with ";; runner
+#                    skips: MODE..." lines
+#   spec2-strict-text, spec2-digest, spec2-digest-<mode>,
+#   spec2-canon-digest, spec2-canon-digest-plain
+#                    G-modes and G-det over all of spec2 in one process
+#                    each (swashm_add_spec_digests, digest.cmake):
+#                    spec2-digest writes spec2.digest, which every mode
+#                    but canon must reproduce
+#   spec2-digest-ref, spec2-canon-digest-ref
+#                    spec2.digest and spec2-canon.digest against the
+#                    committed tests/spec2.digest and spec2-canon.digest
+#   wast-digest, wast-digest-<mode>, wast-fuelout-digest[-<mode>]
+#                    the same mode digests over tests/wast's scripts
 #   spec2-count, spec2-total
 #                    spec2's 90 files outside simd/ in one run: under
 #                    --load, the runnable commands must be the M2 gate's
@@ -35,9 +49,10 @@
 #                    an --expect miss fails even when every file skips
 #   runner/selftest, runner/selftest-test
 #                    swashm-spectest --self-test, both builds
-#   runner/expect-unrunnable
+#   runner/expect-unrunnable, runner/expect-unrunnable-report
 #                    an --expect miss on a run whose files were all
-#                    unrunnable exits 1, not 77 (Skipped)
+#                    unrunnable (a swashm_skip stub) exits 1, not 77
+#                    (Skipped), and reports the miss
 #   runner/specfiles specfiles.cmake's file and runner-line helpers
 #   runner/census-overbound, runner/census-overbound-report
 #                    the census fails and reports an overbound load
@@ -227,6 +242,83 @@ add_test(NAME runner/selftest-test COMMAND swashm-spectest-test --self-test)
 set_tests_properties(runner/selftest runner/selftest-test PROPERTIES
   LABELS runner)
 
+# api.c again with plain translation, on the SWASHM_TEST library: the
+# same results, fuel and backtrace offsets (M4 embed)
+add_executable(swashm-api-plain api.c)
+set_target_properties(swashm-api-plain PROPERTIES
+  C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_compile_options(swashm-api-plain PRIVATE ${apiflags})
+target_compile_definitions(swashm-api-plain PRIVATE SWASHM_API_PLAIN=1)
+target_link_libraries(swashm-api-plain PRIVATE swashm-testlib)
+add_test(NAME api-plain COMMAND swashm-api-plain)
+
+# swashm_interrupt from another thread (interrupt.c, M4 embed): POSIX
+# threads, so not on Windows. §9.3 runs it under TSan on Linux, in a
+# tree configured with -fsanitize=thread in CMAKE_C_FLAGS and
+# CMAKE_CXX_FLAGS.
+if(NOT WIN32)
+  find_package(Threads)
+  if(Threads_FOUND)
+    add_executable(swashm-interrupt interrupt.c)
+    set_target_properties(swashm-interrupt PROPERTIES
+      C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_compile_options(swashm-interrupt PRIVATE ${apiflags})
+    target_link_libraries(swashm-interrupt PRIVATE swashm::swashm
+                                                   Threads::Threads)
+    add_test(NAME interrupt COMMAND swashm-interrupt)
+    set_tests_properties(interrupt PROPERTIES TIMEOUT 300)
+  endif()
+endif()
+
+# The C blocks of doc/embedding.md compile (embedding.cmake, M4 embed):
+# with this build's C compiler, and the Win32 blocks with a MinGW cross
+# compiler when one is on PATH
+set(docargs -DDOC=${PROJECT_SOURCE_DIR}/doc/embedding.md
+            -DINC=${PROJECT_SOURCE_DIR})
+add_test(NAME doc-embedding
+  COMMAND ${CMAKE_COMMAND} ${docargs} -DCC=${CMAKE_C_COMPILER}
+          -DOUT=${CMAKE_CURRENT_BINARY_DIR}/doc-embedding
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/embedding.cmake)
+set_tests_properties(doc-embedding PROPERTIES LABELS build)
+if(NOT WIN32)
+  find_program(SWASHM_MINGW_CC NAMES x86_64-w64-mingw32-gcc
+               DOC "MinGW cross compiler for doc-embedding-win32")
+  if(SWASHM_MINGW_CC)
+    add_test(NAME doc-embedding-win32
+      COMMAND ${CMAKE_COMMAND} ${docargs} -DCC=${SWASHM_MINGW_CC}
+              -DOUT=${CMAKE_CURRENT_BINARY_DIR}/doc-embedding-win32
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/embedding.cmake)
+    set_tests_properties(doc-embedding-win32 PROPERTIES LABELS build)
+  endif()
+endif()
+
+# ...and run: embedding_main.c includes the blocks, extracted at build
+# time, and runs each recipe (doc-embedding-run, M4 embed). The POSIX
+# blocks need threads.
+set(docrun ${CMAKE_CURRENT_BINARY_DIR}/doc-embedding-run)
+add_custom_command(OUTPUT ${docrun}/embedding.c
+  COMMAND ${CMAKE_COMMAND} -DDOC=${PROJECT_SOURCE_DIR}/doc/embedding.md
+          -DOUT=${docrun} -P ${CMAKE_CURRENT_SOURCE_DIR}/embedding.cmake
+  DEPENDS ${PROJECT_SOURCE_DIR}/doc/embedding.md
+          ${CMAKE_CURRENT_SOURCE_DIR}/embedding.cmake VERBATIM)
+set_source_files_properties(${docrun}/embedding.c PROPERTIES
+  HEADER_FILE_ONLY ON)
+if(NOT WIN32)
+  find_package(Threads)
+endif()
+if(WIN32 OR Threads_FOUND)
+  add_executable(swashm-embedding embedding_main.c ${docrun}/embedding.c)
+  set_target_properties(swashm-embedding PROPERTIES
+    C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS ON)
+  target_include_directories(swashm-embedding PRIVATE ${docrun})
+  target_compile_options(swashm-embedding PRIVATE ${apiflags})
+  target_link_libraries(swashm-embedding PRIVATE swashm::swashm)
+  if(NOT WIN32)
+    target_link_libraries(swashm-embedding PRIVATE Threads::Threads)
+  endif()
+  add_test(NAME doc-embedding-run COMMAND swashm-embedding)
+endif()
+
 include(${CMAKE_CURRENT_SOURCE_DIR}/specfiles.cmake)
 find_program(SWASHM_WAST2JSON NAMES wast2json DOC "wabt's wast2json")
 set(SWASHM_SPEC2_DIR "${PROJECT_SOURCE_DIR}/ref/spec-2.0/test/core"
@@ -241,7 +333,9 @@ set(SWASHM_SPEC3_JSON_DIR ""
     CACHE PATH "Pre-converted 3.0 JSON tree, used instead of SWASHM_SPEC3_DIR")
 set(SWASHM_WAST_JSON_DIR ""
     CACHE PATH "Pre-converted tests/wast JSON tree, used instead of converting")
-set(SWASHM_SPEC_MODES "plain"
+set(SWASHM_SPEC2_DIGESTS "${CMAKE_CURRENT_SOURCE_DIR}"
+    CACHE PATH "Directory of spec2's reference digests (empty: none)")
+set(SWASHM_SPEC_MODES "plain;chunk1;chunk7;chunk1000;reenter;alloc;canon"
     CACHE STRING
     "Runner modes, a suite each: plain chunkN reenter alloc canon census")
 set(SWASHM_SPEC_ARGS ""
@@ -283,20 +377,26 @@ endfunction()
 # One converted file's tests: the suite's own, then one per mode, each
 # with SWASHM_SPEC_ARGS. The plain and census modes run the build with
 # the test hooks. swashm's own scripts, the wast suite, are its
-# regression tests, so a swap or a message mismatch there fails. Extra
-# arguments go to the runner after SWASHM_SPEC_ARGS.
+# regression tests, and spec2 passes completely since M3, so in both a
+# swap or a message mismatch fails (M4: zero --strict-text mismatches).
+# Arguments after ARGS go to the runner after SWASHM_SPEC_ARGS; modes
+# after SKIP get no test (a script's ";; runner skips:" lines).
 function(swashm_add_spec_test suite stem level json)
+  cmake_parse_arguments(PARSE_ARGV 4 opt "" "" "ARGS;SKIP")
   set(specargs ${swashm_specargs})
-  if(suite STREQUAL "wast")
+  if(suite MATCHES "^(wast|spec2)$")
     list(APPEND specargs --strict-text --strict-swaps)
   endif()
-  list(APPEND specargs ${ARGN})
+  list(APPEND specargs ${opt_ARGS})
   add_test(NAME "${suite}/${stem}"
            COMMAND swashm-spectest --level "${level}" ${specargs}
                    "${json}")
   set_tests_properties("${suite}/${stem}" PROPERTIES
     LABELS "spec;${suite}" SKIP_RETURN_CODE 77 TIMEOUT 300)
   foreach(mode IN LISTS SWASHM_SPEC_MODES)
+    if(mode IN_LIST opt_SKIP)
+      continue()
+    endif()
     set(runner swashm-spectest)
     if(mode MATCHES "^chunk([0-9]+)$")
       set(args --chunk ${CMAKE_MATCH_1})
@@ -347,6 +447,211 @@ function(swashm_add_spec_count name level top)
   endif()
 endfunction()
 
+# The G-modes and G-det tests (§9.2, §9.7) over a whole suite, each one
+# runner process over every file given, with --strict-text and
+# --strict-swaps (M4: zero mismatches): spec2, until spec3 runs, and
+# tests/wast in groups of the same runner lines (swashm_wast_digests).
+# For spec2, when the tree has its 148 files, the M3 count too, 52,893
+# commands, all passed.
+#   spec2-strict-text     the plain run (wast's are its per-file tests)
+#   NAME-digest           --digest, writing NAME.digest in the build
+#                         tree: spec2.digest is the file G-det compares
+#                         between hosts
+#   NAME-digest-MODE      the same digest from --plain, --chunk 1, 7 and
+#                         1000, --reenter, --alloc, --alloc32 (--alloc
+#                         reserving as on 32-bit hosts) and --reenter
+#                         --chunk 7, which must change nothing observable, fuel
+#                         included (digest.cmake); every action starts in
+#                         --reenter's trampoline, which grants the whole
+#                         budget before its nested call, so reenter-chunk7
+#                         runs only start functions chunked (spectest.cpp)
+#   spec2-canon-digest    --canon's, spec2-canon.digest, and
+#   spec2-canon-digest-plain
+#                         --canon --plain's, which must equal it: under
+#                         CANONNAN the NaN bits are exact too
+#   spec2-digest-ref, spec2-canon-digest-ref
+#                         spec2.digest and spec2-canon.digest against the
+#                         committed ones in SWASHM_SPEC2_DIGESTS (tests/),
+#                         so that a change in the fuel schedule, in a
+#                         trap message or in a NaN's bits fails even when
+#                         every mode and host agree; only for the 148
+#                         files, and when converting, only with the
+#                         wast2json version the reference names (a
+#                         pre-converted tree is taken to be from it, as
+#                         tools/remote/pack.sh makes on the same machine)
+# Arguments after ARGS go to every run (a wast script's runner lines);
+# CONVERTER is "wast2json VERSION" when this build converts the suite.
+function(swashm_add_spec_digests name level jsons)
+  cmake_parse_arguments(PARSE_ARGV 3 opt "" "CONVERTER" "ARGS")
+  if(NOT name MATCHES "^(spec2|wast)(-|$)")
+    return()                        # spec3: not until its files all run
+  endif()
+  list(LENGTH jsons n)
+  set(strict --level "${level}" ${swashm_specargs} --strict-text
+             --strict-swaps ${opt_ARGS})
+  set(spec2 0)
+  if(name STREQUAL "spec2")
+    set(spec2 1)
+    if(n EQUAL 148)
+      list(APPEND strict --expect-commands 52893 --expect-passed 52893)
+    else()
+      message(WARNING "swashm: ${name}: ${n} files, not 148: the digest "
+                      "and strict-text tests run without the M3 count")
+    endif()
+  endif()
+  if("--load" IN_LIST swashm_specargs OR n EQUAL 0)
+    return()
+  endif()
+  list(JOIN jsons "\n" text)
+  set(list "${CMAKE_CURRENT_BINARY_DIR}/${name}.files")
+  file(WRITE "${list}" "${text}\n")
+  list(JOIN strict " " args)
+
+  if(spec2)
+    add_test(NAME ${name}-strict-text
+             COMMAND swashm-spectest ${strict} ${jsons})
+    set_tests_properties(${name}-strict-text PROPERTIES
+      LABELS "spec;${name}-strict-text" TIMEOUT 600)
+  endif()
+
+  set(script ${CMAKE_CURRENT_SOURCE_DIR}/digest.cmake)
+  set(out ${CMAKE_CURRENT_BINARY_DIR}/${name})
+  add_test(NAME ${name}-digest
+    COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:swashm-spectest>
+            "-DARGS=${args}" -DFILES=${list} -DOUT=${out}.digest
+            -P ${script})
+  set_tests_properties(${name}-digest PROPERTIES
+    LABELS "spec;${name}-digest" TIMEOUT 600
+    FIXTURES_SETUP ${name}-digest)
+
+  set(modes plain chunk1 chunk7 chunk1000 reenter alloc alloc32
+            reenter-chunk7)
+  set(margs "--plain" "--chunk 1" "--chunk 7" "--chunk 1000" "--reenter"
+            "--alloc" "--alloc32" "--reenter --chunk 7")
+  foreach(mode IN LISTS modes)
+    list(FIND modes ${mode} i)
+    list(GET margs ${i} marg)
+    set(runner swashm-spectest)
+    if(mode STREQUAL "plain")
+      set(runner swashm-spectest-test)
+    endif()
+    add_test(NAME ${name}-digest-${mode}
+      COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:${runner}>
+              "-DARGS=${args} ${marg}" -DFILES=${list}
+              -DOUT=${out}-${mode}.digest -DREF=${out}.digest
+              -P ${script})
+    set_tests_properties(${name}-digest-${mode} PROPERTIES
+      LABELS "spec;${name}-${mode};${name}-digest" TIMEOUT 600
+      FIXTURES_REQUIRED ${name}-digest)
+  endforeach()
+  if(NOT spec2)
+    return()
+  endif()
+
+  add_test(NAME ${name}-canon-digest
+    COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:swashm-spectest>
+            "-DARGS=${args} --canon" -DFILES=${list}
+            -DOUT=${out}-canon.digest -P ${script})
+  set_tests_properties(${name}-canon-digest PROPERTIES
+    LABELS "spec;${name}-canon;${name}-digest" TIMEOUT 600
+    FIXTURES_SETUP ${name}-canon-digest)
+  add_test(NAME ${name}-canon-digest-plain
+    COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:swashm-spectest-test>
+            "-DARGS=${args} --canon --plain" -DFILES=${list}
+            -DOUT=${out}-canon-plain.digest -DREF=${out}-canon.digest
+            -P ${script})
+  set_tests_properties(${name}-canon-digest-plain PROPERTIES
+    LABELS "spec;${name}-canon;${name}-plain;${name}-digest" TIMEOUT 600
+    FIXTURES_REQUIRED ${name}-canon-digest)
+
+  # The committed references, made by the converter their comments name
+  if(SWASHM_SPEC2_DIGESTS STREQUAL "")
+    return()
+  elseif(NOT n EQUAL 148)
+    message(STATUS "swashm: ${name}: ${n} files, not 148: no reference "
+                   "digest tests")
+    return()
+  endif()
+  foreach(kind digest canon-digest)
+    string(REPLACE "-digest" "" stem "${name}-${kind}")
+    set(ref "${SWASHM_SPEC2_DIGESTS}/${stem}.digest")
+    if(NOT EXISTS "${ref}")
+      message(WARNING "swashm: ${ref} not found: no ${name}-${kind}-ref")
+      continue()
+    endif()
+    file(STRINGS "${ref}" made REGEX "^#.* wast2json [0-9.]+")
+    string(REGEX MATCH "wast2json [0-9.]+" made "${made}")
+    if(NOT opt_CONVERTER STREQUAL "" AND NOT opt_CONVERTER STREQUAL made)
+      message(STATUS "swashm: ${name}: converted by ${opt_CONVERTER}, "
+                     "not ${made}: no ${name}-${kind}-ref")
+      continue()
+    endif()
+    add_test(NAME ${name}-${kind}-ref
+      COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/${stem}.digest
+              -DREF=${ref} -P ${script})
+    set_tests_properties(${name}-${kind}-ref PROPERTIES
+      LABELS "spec;${name}-digest" FIXTURES_REQUIRED ${name}-${kind})
+  endforeach()
+endfunction()
+
+# The wast suite's digest groups (swashm_add_spec_digests): the scripts
+# without runner arguments as "wast", and each with them as wast-STEM,
+# leaving out any script that skips one of the digests' modes. files
+# holds four entries a script (swashm_wast_entry): its stem, its JSON
+# path, and its runner arguments and skipped modes, each ","-joined, or
+# "-" for none.
+macro(swashm_wast_entry var stem json extra skips)
+  set(_e "${extra}")
+  set(_s "${skips}")
+  string(REPLACE ";" "," _e "${_e}")
+  string(REPLACE ";" "," _s "${_s}")
+  if(_e STREQUAL "")
+    set(_e -)
+  endif()
+  if(_s STREQUAL "")
+    set(_s -)
+  endif()
+  list(APPEND ${var} "${stem}" "${json}" "${_e}" "${_s}")
+endmacro()
+
+function(swashm_wast_digests level files converter)
+  set(plain "")
+  set(dmodes plain chunk1 chunk7 chunk1000 reenter alloc)
+  list(LENGTH files n)
+  set(i 0)
+  while(i LESS n)
+    math(EXPR j "${i}+1")
+    math(EXPR k "${i}+2")
+    math(EXPR l "${i}+3")
+    list(GET files ${i} stem)
+    list(GET files ${j} json)
+    list(GET files ${k} extra)
+    list(GET files ${l} skips)
+    math(EXPR i "${i}+4")
+    string(REPLACE "," ";" extra "${extra}")
+    string(REPLACE "," ";" skips "${skips}")
+    list(REMOVE_ITEM extra -)
+    list(REMOVE_ITEM skips -)
+    set(out 0)
+    foreach(m IN LISTS skips)
+      if(m IN_LIST dmodes)
+        set(out 1)
+      endif()
+    endforeach()
+    if(out)
+      continue()
+    elseif(extra STREQUAL "")
+      list(APPEND plain "${json}")
+    else()
+      string(REPLACE "/" "-" group "wast-${stem}")
+      swashm_add_spec_digests(${group} "${level}" "${json}"
+                              CONVERTER "${converter}" ARGS ${extra})
+    endif()
+  endwhile()
+  swashm_add_spec_digests(wast "${level}" "${plain}"
+                          CONVERTER "${converter}")
+endfunction()
+
 function(swashm_add_spec_suite name dir level)
   if(dir STREQUAL "")
     return()
@@ -356,9 +661,13 @@ function(swashm_add_spec_suite name dir level)
   endif()
   swashm_wast2json_flags("${level}" flags)
   message(STATUS "swashm: ${name}: wast2json ${flags}")
+  execute_process(COMMAND "${SWASHM_WAST2JSON}" --version
+                  OUTPUT_VARIABLE version OUTPUT_STRIP_TRAILING_WHITESPACE
+                  ERROR_QUIET)
   swashm_spec_files("${dir}" .wast wasts)
   set(jsons "")
   set(top "")
+  set(wastfiles "")
   foreach(rel IN LISTS wasts)
     if(NOT SWASHM_SPEC_EXCLUDE STREQUAL "" AND
        rel MATCHES "${SWASHM_SPEC_EXCLUDE}")
@@ -384,15 +693,25 @@ function(swashm_add_spec_suite name dir level)
     # A script of swashm's own may ask for runner arguments, such as
     # --fuel, with lines ";; runner: ARGS"; editing them reconfigures.
     set(extra "")
+    set(skips "")
     if(name STREQUAL "wast")
       set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                    "${dir}/${rel}")
       swashm_runner_args("${dir}/${rel}" extra)
+      swashm_runner_skips("${dir}/${rel}" skips)
+      swashm_wast_entry(wastfiles "${stem}" "${json}" "${extra}" "${skips}")
     endif()
-    swashm_add_spec_test(${name} "${stem}" "${level}" "${json}" ${extra})
+    swashm_add_spec_test(${name} "${stem}" "${level}" "${json}"
+                         ARGS ${extra} SKIP ${skips})
   endforeach()
   add_custom_target(swashm-${name}-json ALL DEPENDS ${jsons})
   swashm_add_spec_count(${name} "${level}" "${top}")
+  if(name STREQUAL "wast")
+    swashm_wast_digests("${level}" "${wastfiles}" "wast2json ${version}")
+  else()
+    swashm_add_spec_digests(${name} "${level}" "${jsons}"
+                            CONVERTER "wast2json ${version}")
+  endif()
 endfunction()
 
 # A tree converted elsewhere: each .json is one .wast's commands, and its
@@ -406,6 +725,8 @@ function(swashm_add_json_suite name dir level)
   endif()
   swashm_spec_files("${dir}" .json jsons)
   set(top "")
+  set(all "")
+  set(wastfiles "")
   foreach(rel IN LISTS jsons)
     if(NOT SWASHM_SPEC_EXCLUDE STREQUAL "" AND
        rel MATCHES "${SWASHM_SPEC_EXCLUDE}")
@@ -413,6 +734,7 @@ function(swashm_add_json_suite name dir level)
     endif()
     string(REGEX REPLACE "\\.json$" "" stem "${rel}")
     set(extra "")
+    set(skips "")
     if(name STREQUAL "wast")
       set(wast "${CMAKE_CURRENT_SOURCE_DIR}/wast/${stem}.wast")
       if(EXISTS "${wast}")
@@ -420,14 +742,23 @@ function(swashm_add_json_suite name dir level)
                      "${wast}")
       endif()
       swashm_runner_args("${wast}" extra)
+      swashm_runner_skips("${wast}" skips)
+      swashm_wast_entry(wastfiles "${stem}" "${dir}/${rel}" "${extra}"
+                        "${skips}")
     endif()
     swashm_add_spec_test(${name} "${stem}" "${level}" "${dir}/${rel}"
-                         ${extra})
+                         ARGS ${extra} SKIP ${skips})
+    list(APPEND all "${dir}/${rel}")
     if(NOT rel MATCHES "/")
       list(APPEND top "${dir}/${rel}")
     endif()
   endforeach()
   swashm_add_spec_count(${name} "${level}" "${top}")
+  if(name STREQUAL "wast")
+    swashm_wast_digests("${level}" "${wastfiles}" "")
+  else()
+    swashm_add_spec_digests(${name} "${level}" "${all}")
+  endif()
 endfunction()
 
 # The runner's own tests on swashm's converted scripts, in jsondir.
@@ -446,15 +777,27 @@ function(swashm_add_wast_runner_tests jsondir)
   set_tests_properties(runner/census-overbound-report PROPERTIES
     LABELS runner
     PASS_REGULAR_EXPRESSION ": census: loads [0-9]+ .* overbound [1-9]")
-  # Every file unrunnable (an unimplemented mode), so 0 commands: the
-  # --expect miss must fail the run (exit 1). A 77 would be Skipped,
-  # which ctest does not count as a pass under WILL_FAIL.
-  add_test(NAME runner/expect-unrunnable
-           COMMAND swashm-spectest --chunk 1 --expect-commands 1
-                   "${jsondir}/host.json")
-  set_tests_properties(runner/expect-unrunnable PROPERTIES
-    LABELS runner WILL_FAIL TRUE SKIP_RETURN_CODE 77)
 endfunction()
+
+# Every file unrunnable, a swashm_skip stub (wast2json.cmake's), so 0
+# commands: the --expect miss must fail the run (exit 1). A 77 would be
+# Skipped, which ctest does not count as a pass under WILL_FAIL; the
+# report checks that the failure is the miss, not a usage or I/O error
+# (exit 2), which WILL_FAIL alone would also pass.
+set(stub "${CMAKE_CURRENT_BINARY_DIR}/unrunnable.json")
+file(WRITE "${stub}" "{\"source_filename\": \"unrunnable.wast\", "
+                     "\"commands\": [], \"swashm_skip\": \"a stub\"}\n")
+add_test(NAME runner/expect-unrunnable
+         COMMAND swashm-spectest --expect-commands 1 "${stub}")
+set_tests_properties(runner/expect-unrunnable PROPERTIES
+  LABELS runner WILL_FAIL TRUE SKIP_RETURN_CODE 77)
+add_test(NAME runner/expect-unrunnable-report
+         COMMAND swashm-spectest --expect-commands 1 "${stub}")
+set_tests_properties(runner/expect-unrunnable-report PROPERTIES
+  LABELS runner
+  PASS_REGULAR_EXPRESSION
+    "unrunnable 1 errors 0 [^\n]*\ntotal: expected 1 commands, got 0\n"
+  FAIL_REGULAR_EXPRESSION "error:|usage:")
 
 # specfiles.cmake's helpers themselves
 add_test(NAME runner/specfiles
@@ -508,7 +851,7 @@ elseif(SWASHM_WAST2JSON AND IS_DIRECTORY "${SWASHM_SPEC2_DIR}")
 else()
   set(seeddir "")
 endif()
-foreach(t load json verify run resume stack oom chaos diff)
+foreach(t load json verify run resume stack oom chaos diff api)
   add_executable(swashm-replay-${t}
     ${fuzzdir}/fuzz_${t}.cpp ${fuzzdir}/main_fuzz.cpp)
   if(t STREQUAL "verify")
@@ -533,6 +876,29 @@ foreach(t load json verify run resume stack oom chaos diff)
   endif()
 endforeach()
 
+# G-oom (§9.7, owner fuzz): fuzz_oom sweeps every module of the
+# converted spec2 tree and of tests/wast, failing each allocation of
+# load, instantiate and calls in turn (fuzz/fuzz_oom.cpp). Not under an
+# emulator: the sweep takes over 30 minutes per suite in QEMU (rat's
+# ppc32, M4 gate), and G-oom is judged on native trees.
+if(NOT seeddir STREQUAL "" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_test(NAME gate-oom/spec2 COMMAND swashm-replay-oom ${seeddir})
+  set_tests_properties(gate-oom/spec2 PROPERTIES
+    LABELS gate-oom TIMEOUT 1800)
+endif()
+if(NOT SWASHM_WAST_JSON_DIR STREQUAL "")
+  set(oomwast "${SWASHM_WAST_JSON_DIR}")
+elseif(SWASHM_WAST2JSON)
+  set(oomwast "${CMAKE_CURRENT_BINARY_DIR}/wast")
+else()
+  set(oomwast "")
+endif()
+if(NOT oomwast STREQUAL "" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_test(NAME gate-oom/wast COMMAND swashm-replay-oom ${oomwast})
+  set_tests_properties(gate-oom/wast PROPERTIES
+    LABELS gate-oom TIMEOUT 1800)
+endif()
+
 # smith's SIMD census (owner smith): in the 1500 modules of smith -n
 # 1500, plain and with config.diff, every 0xfd opcode at least 8 times,
 # so no SIMD operation is starved of the oracles (M3 round 1).
@@ -555,3 +921,14 @@ add_test(NAME runner/replay-empty-report
          COMMAND swashm-replay-load "${emptydir}")
 set_tests_properties(runner/replay-empty-report PROPERTIES
   LABELS runner PASS_REGULAR_EXPRESSION "main_fuzz: no inputs in ")
+
+# The remote matrix scripts' own tests (owner remote): matrix.sh,
+# stop.sh and report.sh against a stub host.sh on this machine. A POSIX
+# sh and ps are needed, so not on Windows.
+if(NOT WIN32)
+  add_test(NAME remote/selftest
+           COMMAND sh ${PROJECT_SOURCE_DIR}/tools/remote/selftest.sh
+                   ${CMAKE_CURRENT_BINARY_DIR}/remote-selftest)
+  set_tests_properties(remote/selftest PROPERTIES
+    LABELS remote TIMEOUT 600)
+endif()

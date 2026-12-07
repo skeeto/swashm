@@ -7,6 +7,11 @@
 ;; of TE §2.4: externref payload 0, null references, NaN patterns and
 ;; signaling NaN bits. wabt's spectest-interp passes all of it.
 ;;
+;; The NaN patterns are checked on bits that pass through a global, not
+;; on arithmetic, so --canon, which requires every NaN pattern to match a
+;; canonical NaN, does not apply (tests/CMakeLists.txt reads this line):
+;; runner skips: canon
+;;
 ;; This is free and unencumbered software released into the public domain.
 
 ;; The globals: 666, and 666.6 rounded to f32 and f64

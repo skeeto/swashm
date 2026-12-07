@@ -301,9 +301,11 @@ static i32 callhost(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->trap       = 0;          // so a bare SWASHM_TRAP is told apart
     x->msglen     = 0;
 
-    // A nested call that fails takes a fresh stop snapshot. If f fails
-    // after it, the snapshot stays, as where its failure came from; if f
-    // fails alone, stopdepth 0 has enter() take one at the call (§7.6)
+    // A nested call that fails takes a fresh stop snapshot, and one that
+    // succeeds drops it. If f passes the failure on, returning the same
+    // status, the snapshot stays, as where its failure came from. If f
+    // fails alone, or with another status (it swallowed a trap, then
+    // yields), stopdepth 0 has enter() take one at the call (§7.6).
     i32 stopdepth = x->stopdepth;
     x->stopdepth  = 0;
     swashm_Func *target = x->r.target;
@@ -312,6 +314,8 @@ static i32 callhost(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->r.target = target;
     if (status==SWASHM_OK && !x->stopdepth) {
         x->stopdepth = stopdepth;
+    } else if (status!=SWASHM_OK && status!=x->stopstatus) {
+        x->stopdepth = 0;
     }
     switch (status) {
     case SWASHM_OK:

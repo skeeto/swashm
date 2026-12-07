@@ -1,12 +1,15 @@
 // api.c: a C test of swashm.h: stores, host objects, linking,
 // instantiation, segments, globals, tables, the memory hook, calls,
-// v128 through host function slots and raw calls
+// v128 through host function slots and raw calls, backtraces, and every
+// function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags. The
 // execution tests (test_exec) need the translator, the linker and the
 // interpreter; -DSWASHM_API_EXEC=0 leaves them out, for a library whose
-// M2 parts have not all landed.
+// M2 parts have not all landed. -DSWASHM_API_PLAIN=1, linked with the
+// SWASHM_TEST library, runs everything with plain translation (§6.12)
+// through swashm_test.h: results, fuel and backtraces must not differ.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -16,6 +19,12 @@
 
 #ifndef SWASHM_API_EXEC
 #  define SWASHM_API_EXEC 1
+#endif
+#ifndef SWASHM_API_PLAIN
+#  define SWASHM_API_PLAIN 0
+#endif
+#if SWASHM_API_PLAIN
+#  include "swashm_test.h"
 #endif
 
 static unsigned char importswasm[] = {
@@ -191,6 +200,90 @@ static unsigned char v128wasm[] = {
     0x20, 0x00, 0x20, 0x01, 0xfd, 0x6e, 0x0b,
 };
 
+// btwasm, from wat2wasm --debug-names with the 2.0 flags. The byte
+// offsets backtraces must report are wasm-objdump's, in the comments:
+//   (module
+//     (import "env" "h" (func $h (param i32) (result i32)))
+//     (type $ii (func (param i32) (result i32)))
+//     (memory 1)
+//     (table 2 funcref)
+//     (elem (i32.const 0) $leaf $mid)
+//     (func $leaf (export "leaf") (param i32) (result i32)
+//       local.get 0 i32.eqz
+//       if unreachable end                          ;; 0x56
+//       local.get 0 i32.const 1 i32.eq
+//       if i32.const 1 local.get 0 i32.const 1 i32.sub
+//          i32.div_s drop end                       ;; 0x66
+//       local.get 0 i32.const 2 i32.eq
+//       if local.get 0 i32.const 65534 i32.add
+//          i32.load offset=4 drop end               ;; 0x77
+//       local.get 0 i32.const 3 i32.eq
+//       if local.get 0 local.get 0
+//          call_indirect (type $ii) drop end        ;; 0x87
+//       local.get 0 i32.const 4 i32.eq
+//       if loop br 0 end end                        ;; br 0x95
+//       local.get 0 i32.const 5 i32.ge_u
+//       if local.get 0 call $h                      ;; 0xa2
+//          local.tee 0 i32.const 4 i32.eq
+//          if loop br 0 end end                     ;; br 0xad
+//          local.get 0 return end
+//       local.get 0)
+//     (func $mid (export "mid") (param i32) (result i32)
+//       local.get 0 call $leaf)                     ;; 0xbc
+//     (func $top (export "top") (param i32) (result i32)
+//       local.get 0 i32.const 1
+//       call_indirect (type $ii)))                  ;; 0xc5
+static unsigned char btwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01,
+    0x68, 0x00, 0x00, 0x03, 0x04, 0x03, 0x00, 0x00, 0x00, 0x04, 0x04, 0x01,
+    0x70, 0x00, 0x02, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x14, 0x03, 0x04,
+    0x6c, 0x65, 0x61, 0x66, 0x00, 0x01, 0x03, 0x6d, 0x69, 0x64, 0x00, 0x02,
+    0x03, 0x74, 0x6f, 0x70, 0x00, 0x03, 0x09, 0x08, 0x01, 0x00, 0x41, 0x00,
+    0x0b, 0x02, 0x01, 0x02, 0x0a, 0x7b, 0x03, 0x68, 0x00, 0x20, 0x00, 0x45,
+    0x04, 0x40, 0x00, 0x0b, 0x20, 0x00, 0x41, 0x01, 0x46, 0x04, 0x40, 0x41,
+    0x01, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x6d, 0x1a, 0x0b, 0x20, 0x00, 0x41,
+    0x02, 0x46, 0x04, 0x40, 0x20, 0x00, 0x41, 0xfe, 0xff, 0x03, 0x6a, 0x28,
+    0x02, 0x04, 0x1a, 0x0b, 0x20, 0x00, 0x41, 0x03, 0x46, 0x04, 0x40, 0x20,
+    0x00, 0x20, 0x00, 0x11, 0x00, 0x00, 0x1a, 0x0b, 0x20, 0x00, 0x41, 0x04,
+    0x46, 0x04, 0x40, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x00, 0x41,
+    0x05, 0x4f, 0x04, 0x40, 0x20, 0x00, 0x10, 0x00, 0x22, 0x00, 0x41, 0x04,
+    0x46, 0x04, 0x40, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x00, 0x0f,
+    0x0b, 0x20, 0x00, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x10, 0x01, 0x0b, 0x09,
+    0x00, 0x20, 0x00, 0x41, 0x01, 0x11, 0x00, 0x00, 0x0b, 0x00, 0x2d, 0x04,
+    0x6e, 0x61, 0x6d, 0x65, 0x01, 0x14, 0x04, 0x00, 0x01, 0x68, 0x01, 0x04,
+    0x6c, 0x65, 0x61, 0x66, 0x02, 0x03, 0x6d, 0x69, 0x64, 0x03, 0x03, 0x74,
+    0x6f, 0x70, 0x02, 0x09, 0x04, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03,
+    0x00, 0x04, 0x05, 0x01, 0x00, 0x02, 0x69, 0x69,
+};
+
+// (func $k (result i32) i32.const 7) (global $g funcref (ref.func $k))
+// (func (export "get") (result funcref) global.get $g): the global's
+// initializer, d2 00 0b, is at byte 29
+static unsigned char borrowwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x02, 0x60,
+    0x00, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x70, 0x03, 0x03, 0x02, 0x00, 0x01,
+    0x06, 0x06, 0x01, 0x70, 0x00, 0xd2, 0x00, 0x0b, 0x07, 0x07, 0x01, 0x03,
+    0x67, 0x65, 0x74, 0x00, 0x01, 0x0a, 0x0b, 0x02, 0x04, 0x00, 0x41, 0x07,
+    0x0b, 0x04, 0x00, 0x23, 0x00, 0x0b,
+};
+
+// No imports, an active segment out of bounds: (table 1 funcref)
+// (memory 1) (func) (elem (i32.const 1) func 0 0)
+static unsigned char elemoob2wasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+    0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x01,
+    0x05, 0x03, 0x01, 0x00, 0x01, 0x09, 0x08, 0x01, 0x00, 0x41, 0x01, 0x0b,
+    0x02, 0x00, 0x00, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
+};
+
+// (memory 1) (data (i32.const 65535) "ab")
+static unsigned char dataoob2wasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x03, 0x01, 0x00,
+    0x01, 0x0b, 0x0a, 0x01, 0x00, 0x41, 0xff, 0xff, 0x03, 0x0b, 0x02, 0x61,
+    0x62,
+};
+
 // Two custom sections, "a" holding "xy" and "b" empty, and nothing else
 static unsigned char customwasm[] = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x01, 0x61,
@@ -213,7 +306,7 @@ static int failures;
 #define COUNT(a)  ((swashm_Size)(sizeof(a) / sizeof(*(a))))
 
 static char permmem[1<<21];
-static char poolmem[48<<20];
+static char poolmem[72<<20];
 static swashm_Size poolused;
 
 static swashm_Arena region(swashm_Size len)
@@ -1303,10 +1396,767 @@ static void test_misc(void)
     EXPECT(swashm_exntag(s, 0) == 0);
     EXPECT(swashm_exnargs(s, 0, 0, 0) == -1);
 }
+
+
+// SWASHM_LOAD_BORROW input changed after loading: the constant
+// expressions are the module's own copies, so a funcref global holds
+// the function load validated, never a word the new bytes make up
+static void test_borrow(void)
+{
+    static unsigned char input[sizeof(borrowwasm)];
+    memcpy(input, borrowwasm, sizeof(input));
+    swashm_Arena      scratch = {0, 0};
+    swashm_Str        in      = {input, COUNT(input)};
+    swashm_LoadConfig lc;
+    memset(&lc, 0, sizeof(lc));
+    lc.flags = SWASHM_LOAD_BORROW;
+    swashm_Load ld = swashm_load(&perm, scratch, in, &lc);
+    EXPECT(ld.module && input[29]==0xd2);
+    input[29] = 0x41;                       // i32.const -1
+    input[30] = 0x7f;
+    swashm_Arena  r = region(2<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = swashm_newexec(s, 0);
+    swashm_Result res = swashm_instantiate(x, ld.module, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    if (!res.instance) {
+        return;
+    }
+    swashm_Val ref;
+    swashm_Val out;
+    res = swashm_call(x, exportfunc(res.instance, "get"), 0, 0, &ref, 1);
+    EXPECT(res.status==SWASHM_OK && ref.type==SWASHM_FUNCREF && ref.as.func);
+    res = swashm_call(x, ref.as.func, 0, 0, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==7);
+}
+
+// A start function's host function passing on a status instantiation
+// can't report (LINKERR and OOM mean nothing was created): it becomes a
+// host trap, the instance failed, both from instantiate and resume
+static int startpass;
+
+static int startpasser(swashm_Call *call)
+{
+    if (startpass<0 && !call->resumed) {
+        return SWASHM_YIELDED;
+    }
+    return startpass<0 ? -startpass : startpass;
+}
+
+static void test_startstatus(void)
+{
+    swashm_Arena     r  = region(4<<20);
+    swashm_Store    *s  = swashm_newstore(&r, 0);
+    swashm_Exec     *x  = swashm_newexec(s, 0);
+    swashm_FuncType *vv = swashm_newfunctype(s, 0, 0, 0, 0);
+    swashm_Module   *hs = LOAD(hoststartwasm);
+    swashm_Func     *hf = swashm_newfunc(s, vv, startpasser, 0);
+    swashm_Extern    imp = ext(SWASHM_EXTERN_FUNC, hf);
+    static int passed[] = {
+        SWASHM_OOM, SWASHM_LINKERR, SWASHM_LIMIT, SWASHM_BADCALL,
+        SWASHM_MALFORMED, SWASHM_INVALID,
+    };
+    for (int i = 0; i < (int)COUNT(passed); i++) {
+        for (int resumed = 0; resumed < 2; resumed++) {
+            startpass = resumed ? -passed[i] : passed[i];
+            swashm_Result res = swashm_instantiate(x, hs, &imp, 1);
+            if (resumed) {
+                EXPECT(res.status==SWASHM_YIELDED && res.resumable);
+                res = swashm_resume(x);
+            }
+            EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+            EXPECT(res.import==-1 && res.instance);
+            EXPECT(swashm_instancestate(res.instance) == SWASHM_FAILED);
+            swashm_Frame fr[2];
+            EXPECT(swashm_backtrace(x, fr, 2)==1 && fr[0].func==hf);
+        }
+    }
+    startpass = SWASHM_EXHAUSTED;           // a status it can report
+    swashm_Result res = swashm_instantiate(x, hs, &imp, 1);
+    EXPECT(res.status==SWASHM_EXHAUSTED && res.instance);
+}
+
+
+// Backtraces (§7.6): byte offsets from the offset maps, exact in either
+// translation (api-plain runs this whole file with the plain one), and
+// through host functions and nested calls
+
+static swashm_Func *bttop;
+
+// h(v): 5 traps; 6 yields once; 7 interrupts its own exec and returns
+// 4, so that leaf spins; 10 + k (k < 30) calls top(k) on its exec and
+// passes a failure on; 40 + k calls top(k), which traps, swallows the
+// trap and returns v; 60 calls top(40), which succeeds after the trap
+// its h swallowed, then traps, and 61 yields once instead; 62 calls
+// top(0), swallows its trap and yields once; anything else returns v
+static int bthost(swashm_Call *call)
+{
+    int v = (int)(unsigned)call->slots[0];
+    if (v >= 40) {
+        swashm_Val    arg = i32v(v>=60 && v<=61 ? 40 : v>=60 ? 0 : v - 40);
+        swashm_Val    res;
+        swashm_Result r   = swashm_call(call->exec, bttop, &arg, 1, &res, 1);
+        EXPECT(r.status == (arg.as.i32==40 ? SWASHM_OK : SWASHM_TRAP));
+        if (v == 60) {
+            return swashm_trap(call, S("bt host"));
+        } else if (v>=61 && !call->resumed) {
+            return SWASHM_YIELDED;
+        }
+    } else if (v >= 10) {
+        swashm_Val    arg = i32v(v - 10);
+        swashm_Val    res;
+        swashm_Result r   = swashm_call(call->exec, bttop, &arg, 1, &res, 1);
+        if (r.status) {
+            EXPECT(!r.resumable);
+            return r.status;
+        }
+        v = res.as.i32;
+    } else if (v == 5) {
+        return swashm_trap(call, S("bt host"));
+    } else if (v==6 && !call->resumed) {
+        return SWASHM_YIELDED;
+    } else if (v == 7) {
+        swashm_interrupt(call->exec);
+        v = 4;
+    }
+    call->slots[0] = (unsigned)v;
+    return SWASHM_OK;
+}
+
+enum { BT_HOST = -1, BT_LEAF = 1, BT_MID, BT_TOP };
+
+typedef struct {
+    int         funcidx;            // BT_*
+    swashm_Size offset;
+} BtWant;
+
+static swashm_Instance *btinst;
+static swashm_Func     *bth;
+
+// Do the first n frames of a backtrace match want? Wasm frames name
+// their function, instance and name section entry; host frames only
+// their function.
+static int btframes(swashm_Frame *fr, BtWant *want, int n)
+{
+    static char const *names[] = {"h", "leaf", "mid", "top"};
+    int ok = 1;
+    for (int i = 0; i < n; i++) {
+        swashm_Frame f = fr[i];
+        int          k = want[i].funcidx;
+        if (k == BT_HOST) {
+            ok &= f.func==bth && !f.instance && f.funcidx==-1;
+            ok &= f.offset==-1 && !f.name.len;
+        } else {
+            ok &= f.func == swashm_export(btinst, S(names[k])).as.func;
+            ok &= f.instance==btinst && f.funcidx==k;
+            ok &= f.offset==want[i].offset && streq(f.name, names[k]);
+        }
+        if (!ok) {
+            fprintf(stderr, "api: frame %d: func %d offset %ld, want "
+                    "%d %ld\n", i, f.funcidx, (long)f.offset, k,
+                    (long)want[i].offset);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Is the exec's backtrace exactly want: the full count, all n frames,
+// and the same count with the first frame alone at cap 1?
+static int btis(swashm_Exec *x, BtWant *want, int n)
+{
+    swashm_Frame fr[16];
+    swashm_Size  got = swashm_backtrace(x, fr, 16);
+    if (got != n) {
+        fprintf(stderr, "api: %ld frames, want %d\n", (long)got, n);
+        return 0;
+    }
+    swashm_Frame one[2];
+    memset(one, 0, sizeof(one));
+    return btframes(fr, want, n) && swashm_backtrace(x, one, 1)==n &&
+           (!n || btframes(one, want, 1)) && !one[1].func;
+}
+
+static void test_backtrace(void)
+{
+    swashm_Arena  r = region(4<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = swashm_newexec(s, 0);
+    swashm_Type   i32 = SWASHM_I32;
+    bth = swashm_newfunc(s, swashm_newfunctype(s, &i32, 1, &i32, 1),
+                         bthost, 0);
+
+    swashm_Arena      scratch = {0, 0};
+    swashm_Str        input   = {btwasm, COUNT(btwasm)};
+    swashm_LoadConfig lc;
+    memset(&lc, 0, sizeof(lc));
+    lc.flags = SWASHM_LOAD_NAMES;
+    swashm_Load   ld  = swashm_load(&perm, scratch, input, &lc);
+    swashm_Extern imp = ext(SWASHM_EXTERN_FUNC, bth);
+    EXPECT(ld.module != 0);
+    swashm_Result res = swashm_instantiate(x, ld.module, &imp, 1);
+    EXPECT(res.status == SWASHM_OK);
+    if (!res.instance) {
+        return;
+    }
+    btinst = res.instance;
+    bttop  = exportfunc(btinst, "top");
+
+    // Each trap at its instruction, under the call and call_indirect
+    // that led to it; then the same below a host function's nested call
+    static int traps[4] = {
+        SWASHM_TRAP_UNREACHABLE, SWASHM_TRAP_DIVZERO,
+        SWASHM_TRAP_MEMORY,      SWASHM_TRAP_UNDEFINED,
+    };
+    static swashm_Size at[4] = {0x56, 0x66, 0x77, 0x87};
+    BtWant want[16] = {
+        {BT_LEAF, 0},    {BT_MID, 0xbc},  {BT_TOP, 0xc5},
+        {BT_HOST, -1},   {BT_LEAF, 0xa2}, {BT_MID, 0xbc}, {BT_TOP, 0xc5},
+        {BT_HOST, -1},   {BT_LEAF, 0xa2}, {BT_MID, 0xbc}, {BT_TOP, 0xc5},
+    };
+    swashm_Val arg;
+    swashm_Val out;
+    for (int k = 0; k < 4; k++) {
+        want[0].offset = at[k];
+        for (int depth = 0; depth < 3; depth++) {
+            arg = i32v(10*depth + k);
+            res = swashm_call(x, bttop, &arg, 1, &out, 1);
+            EXPECT(res.status==SWASHM_TRAP && res.trap==traps[k]);
+            EXPECT(btis(x, want, 3 + 4*depth));
+        }
+    }
+
+    // A host trap, two activations deep: each host function, then its
+    // caller at the call; and a host function called directly
+    arg = i32v(15);
+    res = swashm_call(x, bttop, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+    EXPECT(streq(res.message, "bt host"));
+    EXPECT(btis(x, want+3, 8));
+    arg = i32v(5);
+    res = swashm_call(x, bth, &arg, 1, &out, 1);
+    EXPECT(res.status == SWASHM_TRAP);
+    EXPECT(btis(x, want+3, 1));
+
+    // A success leaves no backtrace, even after a swallowed failure
+    arg = i32v(9);
+    res = swashm_call(x, bttop, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==9);
+    EXPECT(btis(x, want, 0));
+    arg = i32v(40);
+    res = swashm_call(x, bttop, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==40);
+    EXPECT(btis(x, want, 0));
+
+    // A host function that fails after a nested call that succeeded, or
+    // after swallowing a nested trap, is the innermost frame: no stack a
+    // swallowed trap left behind, deeper or as deep
+    arg = i32v(60);
+    res = swashm_call(x, bttop, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+    EXPECT(btis(x, want+3, 4));
+    for (int v = 61; v <= 62; v++) {
+        arg = i32v(v);
+        res = swashm_call(x, bttop, &arg, 1, &out, 1);
+        EXPECT(res.status==SWASHM_YIELDED && res.resumable);
+        EXPECT(btis(x, want+3, 4));
+        res = swashm_resume(x);
+        EXPECT(res.status==SWASHM_OK && out.as.i32==v);
+        EXPECT(btis(x, want, 0));
+    }
+
+    // A trapping segment leaves an empty backtrace, not the last one
+    swashm_Module *segs[2] = {LOAD(elemoob2wasm), LOAD(dataoob2wasm)};
+    static int segtraps[2] = {SWASHM_TRAP_TABLE, SWASHM_TRAP_MEMORY};
+    for (int i = 0; i < 2; i++) {
+        arg = i32v(0);
+        res = swashm_call(x, bttop, &arg, 1, &out, 1);
+        EXPECT(res.status==SWASHM_TRAP && swashm_backtrace(x, 0, 0)==3);
+        res = swashm_instantiate(x, segs[i], 0, 0);
+        EXPECT(res.status==SWASHM_TRAP && res.trap==segtraps[i]);
+        EXPECT(res.instance && btis(x, want, 0));
+    }
+
+    // A stop before the callee's first instruction, its entry unpaid or
+    // an interrupt pending, shows the callee, where the resume goes on,
+    // at no instruction yet: offset -1
+    BtWant entry = {BT_TOP, -1};
+    arg = i32v(9);
+    swashm_setfuel(x, 1);
+    res = swashm_call(x, bttop, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable && res.need>1);
+    EXPECT(btis(x, &entry, 1));
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==9);
+    swashm_interrupt(x);
+    res = swashm_call(x, bttop, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_INTERRUPTED && res.resumable);
+    EXPECT(btis(x, &entry, 1));
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==9);
+
+    // Stops: out of fuel at the loop's branch, resumable and again at
+    // the same place; nested, the stack the stop came from
+    want[0].offset = 0x95;
+    arg = i32v(4);
+    swashm_setfuel(x, 1000);
+    res = swashm_call(x, bttop, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+    EXPECT(btis(x, want, 3));
+    swashm_setfuel(x, 1000);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+    EXPECT(btis(x, want, 3));
+    swashm_abandon(x);
+    arg = i32v(14);
+    swashm_setfuel(x, 1000);
+    res = swashm_call(x, bttop, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+    EXPECT(btis(x, want, 7));
+    swashm_abandon(x);
+
+    // A yield stops at the host function; the resume completes
+    arg = i32v(6);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    res = swashm_call(x, bttop, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_YIELDED && res.resumable);
+    EXPECT(btis(x, want+3, 4));
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==6);
+    EXPECT(btis(x, want, 0));
+
+    // An interrupt from a host function lands at the next fuel check
+    // after it returns, the if, resumable: then the spin runs
+    arg = i32v(7);
+    res = swashm_call(x, bttop, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_INTERRUPTED && res.resumable);
+    want[0].offset = 0xa9;
+    EXPECT(btis(x, want, 3));
+    want[0].offset = 0xad;
+    swashm_setfuel(x, 1000);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+    EXPECT(btis(x, want, 3));
+    swashm_abandon(x);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+
+    // Misuse
+    swashm_Frame fr[1];
+    EXPECT(swashm_backtrace(0, fr, 1) == 0);
+    EXPECT(swashm_backtrace(x, fr, -1) == 0);
+    EXPECT(swashm_backtrace(x, 0, 1) == 0);
+}
+
+
+// Every function's documented misuse (§2.1, §2.6) not checked above:
+// null and foreign objects, bad counts and types, wrong exec states,
+// and stores that were released. Each is refused, never followed.
+
+static int longtrap(swashm_Call *call)
+{
+    char msg[400];
+    memset(msg, 'x', sizeof(msg));
+    swashm_Str s = {(unsigned char *)msg, (swashm_Size)sizeof(msg)};
+    return swashm_trap(call, s);
+}
+
+static swashm_Exec *otherexec;
+static swashm_Func *otherfunc;
+static int          othercalls;
+
+// A host function that calls into another exec of its store, and then
+// misuses its own exec while it is running
+static int callother(swashm_Call *call)
+{
+    swashm_Val    arg = i32v(3);
+    swashm_Val    out;
+    swashm_Result r   = swashm_call(otherexec, otherfunc, &arg, 1, &out, 1);
+    othercalls++;
+    EXPECT(r.status==SWASHM_OK && out.as.i32==2);
+    EXPECT(swashm_resume(call->exec).status == SWASHM_BADCALL);
+    swashm_abandon(call->exec);             // no effect: not suspended
+    call->slots[0] = (unsigned)out.as.i32;
+    return SWASHM_OK;
+}
+
+static void test_misuse(void)
+{
+    swashm_Arena   r1 = region(4<<20);
+    swashm_Arena   r2 = region(4<<20);
+    swashm_Store  *s  = swashm_newstore(&r1, 0);
+    swashm_Store  *s2 = swashm_newstore(&r2, 0);
+    swashm_Exec   *x  = swashm_newexec(s, 0);
+    swashm_Exec   *x2 = swashm_newexec(s2, 0);
+    swashm_Type    i32 = SWASHM_I32;
+    swashm_Type    bad = 0x55;
+    swashm_FuncType *ii  = swashm_newfunctype(s, &i32, 1, &i32, 1);
+    swashm_FuncType *ii2 = swashm_newfunctype(s2, &i32, 1, &i32, 1);
+    swashm_Func   *f  = swashm_newfunc(s, ii, nop, 0);
+    swashm_Func   *f2 = swashm_newfunc(s2, ii2, nop, 0);
+    swashm_Val     arg = i32v(1);
+    swashm_Val     out;
+    swashm_Result  res;
+    EXPECT(s && s2 && x && x2 && ii && ii2 && f && f2);
+
+    // Status names
+    EXPECT(streq(swashm_statusname(SWASHM_OK), "ok"));
+    EXPECT(streq(swashm_statusname(SWASHM_BADCALL), "bad call"));
+    EXPECT(streq(swashm_statusname(-1), "unknown status"));
+    EXPECT(streq(swashm_statusname(1000), "unknown status"));
+
+    // Loading: no perm, a bad input length, a null input
+    swashm_Arena scratch = {0, 0};
+    swashm_Str   input   = {addwasm, COUNT(addwasm)};
+    swashm_Load  ld      = swashm_load(0, scratch, input, 0);
+    EXPECT(!ld.module && ld.status==SWASHM_OOM);
+    input.len = -1;
+    ld = swashm_load(&perm, scratch, input, 0);
+    EXPECT(!ld.module && ld.status==SWASHM_MALFORMED);
+    input.data = 0;
+    input.len  = 8;
+    ld = swashm_load(&perm, scratch, input, 0);
+    EXPECT(!ld.module && ld.status==SWASHM_MALFORMED);
+
+    // Module queries on no module
+    EXPECT(swashm_importcount(0) == 0);
+    EXPECT(swashm_importinfo(0, 0).type.kind == 0);
+    swashm_Module *hm = LOAD(hostwasm);
+    EXPECT(swashm_importinfo(hm, -1).type.kind == 0);
+    EXPECT(swashm_importinfo(hm, 2).type.kind == 0);
+    swashm_Str nullname = {0, 3};
+    EXPECT(swashm_exportindex(hm, nullname) == -1);
+
+    // Stores and execs
+    swashm_Arena  r3 = region(1<<20);
+    swashm_Config c;
+    memset(&c, 0, sizeof(c));
+    c.reentry = -1;
+    EXPECT(!swashm_newstore(&r3, &c));
+    swashm_Arena inverted = {r3.end, r3.beg};
+    EXPECT(!swashm_newstore(&inverted, 0));
+    swashm_ExecConfig ec;
+    memset(&ec, 0, sizeof(ec));
+    ec.stack = 4;
+    EXPECT(!swashm_newexec(s, &ec));
+    ec.stack  = 0;
+    ec.frames = -1;
+    EXPECT(!swashm_newexec(s, &ec));
+    ec.frames = 0;
+    ec.slice  = -1;
+    EXPECT(!swashm_newexec(s, &ec));
+    EXPECT(!swashm_newexec(0, 0));
+    swashm_setfuel(0, 5);
+    EXPECT(swashm_fuel(0) == 0);
+    swashm_interrupt(0);
+    swashm_interrupt((swashm_Exec *)s);     // refused, writing nothing
+    swashm_interrupt((swashm_Exec *)f);
+    swashm_Type      jf[2] = {SWASHM_I64, SWASHM_F32};
+    swashm_FuncType *jfty  = swashm_newfunctype(s, jf, 2, 0, 0);
+    EXPECT(jfty && swashm_signature(jfty).nparams==2);
+    res = swashm_call(x, f, &arg, 1, &out, 1);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_release(0);
+
+    // Function types and host functions
+    EXPECT(!swashm_newfunctype(0, &i32, 1, &i32, 1));
+    EXPECT(!swashm_newfunctype(s, &bad, 1, 0, 0));
+    EXPECT(!swashm_newfunctype(s, 0, 0, &bad, 1));
+    EXPECT(!swashm_newfunctype(s, &i32, -1, 0, 0));
+    EXPECT(!swashm_newfunctype(s, 0, 1, 0, 0));
+    EXPECT(swashm_signature(0).nparams == 0);
+    EXPECT(!swashm_newfunc(s, ii, 0, 0));
+    EXPECT(!swashm_newfunc(s, ii2, nop, 0));      // another store's type
+    EXPECT(!swashm_newfunc(0, ii, nop, 0));
+    EXPECT(swashm_trap(0, S("x")) == SWASHM_TRAP);
+    EXPECT(!swashm_functypeof(0));
+
+    // A host trap's text is cut to 255 bytes
+    swashm_FuncType *vv = swashm_newfunctype(s, 0, 0, 0, 0);
+    res = swashm_call(x, swashm_newfunc(s, vv, longtrap, 0), 0, 0, 0, 0);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+    EXPECT(res.message.len==255 && res.message.data[254]=='x');
+
+    // Host externs with bad types
+    swashm_ExternType t = limits(SWASHM_EXTERN_MEMORY, 0, 2, 1, SWASHM_HASMAX);
+    EXPECT(!swashm_newmemory(s, &t));             // min above max
+    t = limits(SWASHM_EXTERN_MEMORY, 0, 1, 0, SWASHM_ADDR64);
+    EXPECT(!swashm_newmemory(s, &t));
+    t = limits(SWASHM_EXTERN_MEMORY, 0, 70000, 0, 0);
+    EXPECT(!swashm_newmemory(s, &t));
+    EXPECT(!swashm_newmemory(s, 0) && !swashm_newmemory(0, &t));
+    t = limits(SWASHM_EXTERN_TABLE, SWASHM_I32, 1, 0, 0);
+    EXPECT(!swashm_newtable(s, &t, i32v(0)));      // not a reference type
+    t = limits(SWASHM_EXTERN_TABLE, SWASHM_FUNCREF, 1, 0, 0);
+    EXPECT(!swashm_newtable(s, &t, typed(SWASHM_EXTERNREF)));
+    swashm_Val fv = typed(SWASHM_FUNCREF);
+    fv.as.func = f2;
+    EXPECT(!swashm_newtable(s, &t, fv));           // another store's function
+    t = limits(SWASHM_EXTERN_TABLE, SWASHM_FUNCREF, 3, 2, SWASHM_HASMAX);
+    EXPECT(!swashm_newtable(s, &t, typed(SWASHM_FUNCREF)));
+    t = limits(SWASHM_EXTERN_GLOBAL, SWASHM_I32, 0, 0, 0);
+    EXPECT(!swashm_newglobal(s, &t, typed(SWASHM_I64)));
+    t.flags = SWASHM_HASMAX;
+    EXPECT(!swashm_newglobal(s, &t, i32v(0)));
+    t = limits(SWASHM_EXTERN_GLOBAL, bad, 0, 0, 0);
+    EXPECT(!swashm_newglobal(s, &t, typed(bad)));
+    EXPECT(!swashm_newtag(s, ii2));
+
+    // Linking: another store's externs and instances, unready instances
+    swashm_Linker *l = swashm_newlinker(s);
+    EXPECT(!swashm_newlinker(0));
+    EXPECT(swashm_define(l, S("m"), S("f"), ext(SWASHM_EXTERN_FUNC, f2))
+           == SWASHM_BADCALL);
+    EXPECT(swashm_define(l, S("m"), S("f"), ext(0, f)) == SWASHM_BADCALL);
+    EXPECT(swashm_define(l, nullname, S("f"), ext(SWASHM_EXTERN_FUNC, f))
+           == SWASHM_BADCALL);
+    EXPECT(swashm_define(0, S("m"), S("f"), ext(SWASHM_EXTERN_FUNC, f))
+           == SWASHM_BADCALL);
+    EXPECT(swashm_define(l, S("m"), S("f"), ext(SWASHM_EXTERN_FUNC, f))
+           == SWASHM_OK);
+    EXPECT(swashm_resolve(0, hm, 0, 0).status == SWASHM_BADCALL);
+    EXPECT(swashm_resolve(l, 0, 0, 0).status == SWASHM_BADCALL);
+    swashm_Module *am = LOAD(addwasm);
+    res = swashm_instantiate(x2, am, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Instance *ai2 = res.instance;
+    EXPECT(swashm_defineinstance(l, S("a"), ai2) == SWASHM_BADCALL);
+    EXPECT(swashm_defineinstance(l, S("a"), 0) == SWASHM_BADCALL);
+    EXPECT(swashm_defineinstance(0, S("a"), ai2) == SWASHM_BADCALL);
+
+    // Instantiation: no exec, no module, another store's imports
+    EXPECT(swashm_instantiate(0, am, 0, 0).status == SWASHM_BADCALL);
+    EXPECT(swashm_instantiate(x, 0, 0, 0).status == SWASHM_BADCALL);
+    swashm_Extern himp[2] = {
+        ext(SWASHM_EXTERN_FUNC, f2), ext(SWASHM_EXTERN_FUNC, f2)
+    };
+    res = swashm_instantiate(x, hm, himp, 2);
+    EXPECT(res.status==SWASHM_BADCALL && !res.instance);
+    EXPECT(swashm_instantiate(x, hm, 0, 2).status == SWASHM_BADCALL);
+
+    // Object access on nothing, out of range, or of the wrong kind
+    EXPECT(swashm_export(0, S("add")).kind == 0);
+    EXPECT(swashm_exportat(ai2, -1).kind == 0);
+    EXPECT(swashm_exportat(ai2, 100).kind == 0);
+    EXPECT(swashm_exportat(ai2, 0).kind == SWASHM_EXTERN_FUNC);
+    EXPECT(swashm_memoryof(ai2, 1) == 0 && swashm_memoryof(ai2, -1) == 0);
+    EXPECT(swashm_memoryof(ai2, 0) != 0);
+    EXPECT(swashm_externtype(ext(0, f)).kind == 0);
+    EXPECT(swashm_externtype(ext(SWASHM_EXTERN_TABLE, f)).kind == 0);
+    EXPECT(swashm_externtype(ext(SWASHM_EXTERN_FUNC, 0)).kind == 0);
+    EXPECT(!swashm_membytes(0).data && swashm_memgrow(0, 1)==-1);
+    EXPECT(swashm_globalget(0).type == 0);
+    EXPECT(swashm_globalset(0, i32v(0)) == SWASHM_BADCALL);
+    EXPECT(swashm_tablesize(0) == 0 && swashm_tableget(0, 0).type == 0);
+    EXPECT(swashm_tableset(0, 0, fv) == SWASHM_BADCALL);
+    EXPECT(swashm_tablegrow(0, 1, fv) == -1);
+    t = limits(SWASHM_EXTERN_TABLE, SWASHM_FUNCREF, 1, 2, SWASHM_HASMAX);
+    swashm_Table *tab = swashm_newtable(s, &t, typed(SWASHM_FUNCREF));
+    EXPECT(swashm_tableset(tab, 1, typed(SWASHM_FUNCREF)) == SWASHM_BADCALL);
+    EXPECT(swashm_tableset(tab, 0, fv) == SWASHM_BADCALL);
+    EXPECT(swashm_tableset(tab, 0, typed(SWASHM_EXTERNREF)) ==
+           SWASHM_BADCALL);
+    EXPECT(swashm_tablegrow(tab, 2, typed(SWASHM_FUNCREF)) == -1);
+    EXPECT(swashm_tablegrow(tab, 1, fv) == -1);
+    EXPECT(swashm_tablegrow(tab, 1, typed(SWASHM_FUNCREF)) == 1);
+    EXPECT(swashm_tablesize(tab) == 2);
+
+    // Calls: another store's exec or function, a foreign funcref slot,
+    // every interface while suspended
+    EXPECT(swashm_call(x2, f, &arg, 1, &out, 1).status == SWASHM_BADCALL);
+    EXPECT(swashm_call(x, f2, &arg, 1, &out, 1).status == SWASHM_BADCALL);
+    EXPECT(swashm_call(x, f, 0, 1, &out, 1).status == SWASHM_BADCALL);
+    EXPECT(swashm_call(x, f, &arg, 1, 0, 1).status == SWASHM_BADCALL);
+    unsigned long long slots[2] = {1, 0};
+    EXPECT(swashm_callraw(0, f, slots, 1).status == SWASHM_BADCALL);
+    EXPECT(swashm_callraw(x, f2, slots, 1).status == SWASHM_BADCALL);
+    EXPECT(swashm_callraw(x, f, 0, 1).status == SWASHM_BADCALL);
+    swashm_Type      fr  = SWASHM_FUNCREF;
+    swashm_FuncType *rv  = swashm_newfunctype(s, &fr, 1, 0, 0);
+    swashm_Func     *rf  = swashm_newfunc(s, rv, nop, 0);
+    slots[0] = (unsigned long long)(size_t)f2;
+    EXPECT(swashm_callraw(x, rf, slots, 1).status == SWASHM_BADCALL);
+    slots[0] = (unsigned long long)(size_t)f;
+    nopcalls = 0;
+    EXPECT(swashm_callraw(x, rf, slots, 1).status == SWASHM_OK);
+    EXPECT(nopcalls == 1);
+
+    swashm_Func *yf = swashm_newfunc(s, vv, yielder, 0);
+    res = swashm_call(x, yf, 0, 0, 0, 0);
+    EXPECT(res.status==SWASHM_YIELDED && res.resumable);
+    EXPECT(swashm_call(x, f, &arg, 1, &out, 1).status == SWASHM_BADCALL);
+    EXPECT(swashm_callraw(x, f, slots, 1).status == SWASHM_BADCALL);
+    EXPECT(swashm_instantiate(x, am, 0, 0).status == SWASHM_BADCALL);
+    EXPECT(swashm_resume(x).status == SWASHM_OK);
+    EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
+    EXPECT(swashm_resume(0).status == SWASHM_BADCALL);
+    swashm_abandon(0);
+
+    // A host function may call another exec of its store; its own exec,
+    // running, can't be resumed or abandoned
+    otherexec = swashm_newexec(s, 0);
+    swashm_Instance *ai = swashm_instantiate(x, am, 0, 0).instance;
+    otherfunc = exportfunc(ai, "fib");
+    res = swashm_call(x, swashm_newfunc(s, ii, callother, 0), &arg, 1, &out,
+                      1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==2 && othercalls==1);
+
+    swashm_release(s2);                     // no hook: nothing to release
+}
+
+// A host function's call onto another, idle exec of its store is that
+// exec's outermost call (§2.2): a stop there is resumable and suspends
+// that exec, which refuses calls until resumed, from inside the host
+// function or later, or abandoned. A stop in a call nested on a running
+// exec, the caller's own or the other one under a call of its own in
+// progress, is not resumable and suspends nothing.
+static swashm_Exec *susexec;
+static swashm_Func *susfib;
+static swashm_Func *susyield;
+static swashm_Func *suscallf;
+static int          susmode;
+
+static int susyielder(swashm_Call *call)
+{
+    return call->resumed ? SWASHM_OK : SWASHM_YIELDED;
+}
+
+static int suspender(swashm_Call *call)
+{
+    swashm_Val    arg = i32v(20);
+    swashm_Val    out, out2;
+    swashm_Result r;
+    switch (susmode) {
+    case 0:                                 // out of fuel, resumed here
+        swashm_setfuel(susexec, 100);
+        r = swashm_call(susexec, susfib, &arg, 1, &out, 1);
+        EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable && r.need>0);
+        EXPECT(swashm_call(susexec, susfib, &arg, 1, &out2, 1).status ==
+               SWASHM_BADCALL);
+        swashm_setfuel(susexec, SWASHM_FUELMAX);
+        r = swashm_resume(susexec);
+        EXPECT(r.status==SWASHM_OK && !r.resumable && out.as.i32==6765);
+        EXPECT(swashm_resume(susexec).status == SWASHM_BADCALL);
+        break;
+    case 1:                                 // a yield, abandoned here
+        r = swashm_call(susexec, susyield, 0, 0, 0, 0);
+        EXPECT(r.status==SWASHM_YIELDED && r.resumable);
+        EXPECT(swashm_call(susexec, susfib, &arg, 1, &out2, 1).status ==
+               SWASHM_BADCALL);
+        swashm_abandon(susexec);
+        r = swashm_call(susexec, susfib, &arg, 1, &out, 1);
+        EXPECT(r.status==SWASHM_OK && out.as.i32==6765);
+        break;
+    case 2:                                 // a yield, resumed here
+        r = swashm_call(susexec, susyield, 0, 0, 0, 0);
+        EXPECT(r.status==SWASHM_YIELDED && r.resumable);
+        r = swashm_resume(susexec);
+        EXPECT(r.status==SWASHM_OK && !r.resumable);
+        break;
+    case 3:                                 // a yield, left suspended
+        r = swashm_call(susexec, susyield, 0, 0, 0, 0);
+        EXPECT(r.status==SWASHM_YIELDED && r.resumable);
+        break;
+    case 4:                                 // nested on the caller's exec
+        swashm_setfuel(call->exec, 100);
+        r = swashm_call(call->exec, susfib, &arg, 1, &out, 1);
+        EXPECT(r.status==SWASHM_OUTOFFUEL && !r.resumable);
+        swashm_setfuel(call->exec, SWASHM_FUELMAX);
+        r = swashm_call(call->exec, susyield, 0, 0, 0, 0);
+        EXPECT(r.status==SWASHM_YIELDED && !r.resumable);
+        EXPECT(swashm_resume(call->exec).status == SWASHM_BADCALL);
+        arg = i32v(3);
+        r = swashm_call(call->exec, susfib, &arg, 1, &out, 1);
+        EXPECT(r.status==SWASHM_OK && out.as.i32==2);
+        break;
+    case 5:                                 // onto the other exec, which
+        susmode = 6;                        //   comes back here, mode 6
+        r = swashm_call(susexec, suscallf, &arg, 1, &out, 1);
+        EXPECT(r.status==SWASHM_TRAP && !r.resumable);
+        EXPECT(swashm_resume(susexec).status == SWASHM_BADCALL);
+        r = swashm_call(susexec, susfib, &arg, 1, &out, 1);
+        EXPECT(r.status==SWASHM_OK && out.as.i32==6765);
+        susmode = 5;
+        break;
+    case 6:                                 // nested on the other exec
+        EXPECT(call->exec == susexec);
+        swashm_setfuel(susexec, 100);
+        r = swashm_call(susexec, susfib, &arg, 1, &out, 1);
+        EXPECT(r.status==SWASHM_OUTOFFUEL && !r.resumable);
+        swashm_setfuel(susexec, SWASHM_FUELMAX);
+        r = swashm_call(susexec, susyield, 0, 0, 0, 0);
+        EXPECT(r.status==SWASHM_YIELDED && !r.resumable);
+        EXPECT(swashm_resume(susexec).status == SWASHM_BADCALL);
+        return swashm_trap(call, S("nested stop"));
+    }
+    call->slots[0] = 1;
+    return SWASHM_OK;
+}
+
+static void test_suspendother(void)
+{
+    swashm_Arena   r = region(4<<20);
+    swashm_Store  *s = swashm_newstore(&r, 0);
+    swashm_Exec   *x = swashm_newexec(s, 0);
+    susexec = swashm_newexec(s, 0);
+    swashm_Type      i32 = SWASHM_I32;
+    swashm_FuncType *ii  = swashm_newfunctype(s, &i32, 1, &i32, 1);
+    swashm_FuncType *vv  = swashm_newfunctype(s, 0, 0, 0, 0);
+    swashm_Func     *hf  = swashm_newfunc(s, ii, suspender, 0);
+    susyield = swashm_newfunc(s, vv, susyielder, 0);
+    EXPECT(s && x && susexec && hf && susyield);
+    swashm_Result res = swashm_instantiate(x, LOAD(addwasm), 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Extern imp[2];
+    imp[0] = ext(SWASHM_EXTERN_FUNC, hf);
+    imp[1] = ext(SWASHM_EXTERN_FUNC, susyield);
+    swashm_Result nres = swashm_instantiate(x, LOAD(nestwasm), imp, 2);
+    EXPECT(nres.status == SWASHM_OK);
+    if (!res.instance || !nres.instance) {
+        return;
+    }
+    susfib   = exportfunc(res.instance, "fib");
+    suscallf = exportfunc(nres.instance, "callf");
+
+    swashm_Val arg = i32v(0);
+    swashm_Val out;
+    for (susmode = 0; susmode < 6; susmode++) {
+        res = swashm_call(x, hf, &arg, 1, &out, 1);
+        EXPECT(res.status==SWASHM_OK && out.as.i32==1);
+        if (susmode == 3) {
+            // Still suspended after the host function returned: refused
+            // until resumed from the top level, then ready again
+            arg = i32v(20);
+            EXPECT(swashm_call(susexec, susfib, &arg, 1, &out, 1).status ==
+                   SWASHM_BADCALL);
+            res = swashm_resume(susexec);
+            EXPECT(res.status==SWASHM_OK && !res.resumable);
+            res = swashm_call(susexec, susfib, &arg, 1, &out, 1);
+            EXPECT(res.status==SWASHM_OK && out.as.i32==6765);
+            arg = i32v(0);
+        }
+        EXPECT(swashm_resume(susexec).status == SWASHM_BADCALL);
+    }
+
+    // The same from Wasm: callf calls the host function, which calls
+    // onto the other exec (mode 0) or nests on its own (mode 4)
+    susmode = 0;
+    res = swashm_call(x, suscallf, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1);
+    susmode = 4;
+    res = swashm_call(x, suscallf, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1);
+}
 #endif
 
 int main(void)
 {
+    #if SWASHM_API_PLAIN
+    swashm_Test t;
+    memset(&t, 0, sizeof(t));
+    t.plain = 1;
+    swashm_testset(&t);
+    #endif
     test_store();
     test_link();
     test_init();
@@ -1318,7 +2168,13 @@ int main(void)
     test_reenter();
     test_stale();
     test_misc();
+    test_borrow();
+    test_startstatus();
+    test_backtrace();
+    test_misuse();
+    test_suspendother();
     #endif
-    printf("api: %d checks, %d failed\n", checks, failures);
+    printf("api%s: %d checks, %d failed\n", SWASHM_API_PLAIN ? "-plain" : "",
+           checks, failures);
     return failures != 0;
 }

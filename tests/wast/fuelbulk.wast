@@ -1,0 +1,108 @@
+;; fuelbulk.wast: every bulk operation's dynamic charge (§6.6,
+;; SWASHM_FUELVERSION 1)
+;;
+;; As in fuel.wast, each export measures one callee by two swashm.fuel
+;; reads around it. A callee is its instructions, 4: three operands and
+;; the operation (table.grow: two, the operation and a drop), plus
+;; the dynamic charge: n/32 for memory.fill, memory.copy and memory.init,
+;; n/4 for table.fill, table.copy, table.init and table.grow, rounded
+;; down. Each n just below and at a multiple, and one not a multiple
+;; past it, so that a changed divisor or rounding shows; n = 0 costs the
+;; instructions alone. Every charge here also moves spec2's digest
+;; (tests/spec2.digest), but only the bulk tests' own sizes.
+;;
+;; This is free and unencumbered software released into the public domain.
+
+(module
+  (import "swashm" "fuel" (func $fuel (result i64)))
+  (memory 1)
+  (table $t 64 funcref)
+  (data $d "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+  (elem $e func $f $f $f $f $f $f $f $f $f $f $f $f $f $f $f $f
+                $f $f $f $f $f $f $f $f $f $f $f $f $f $f $f $f)
+  (func $f)
+
+  (func $memfill (param i32)
+    (memory.fill (i32.const 0) (i32.const 0) (local.get 0)))
+  (func $memcopy (param i32)
+    (memory.copy (i32.const 0) (i32.const 1000) (local.get 0)))
+  (func $meminit (param i32)
+    (memory.init $d (i32.const 0) (i32.const 0) (local.get 0)))
+  (func $tablefill (param i32)
+    (table.fill $t (i32.const 0) (ref.null func) (local.get 0)))
+  (func $tablecopy (param i32)
+    (table.copy $t $t (i32.const 0) (i32.const 32) (local.get 0)))
+  (func $tableinit (param i32)
+    (table.init $t $e (i32.const 0) (i32.const 0) (local.get 0)))
+  (func $tablegrow (param i32)
+    (drop (table.grow $t (ref.null func) (local.get 0))))
+
+  (func (export "memfill") (param i32) (result i64)
+    (local i64)
+    (local.set 1 (call $fuel))
+    (call $memfill (local.get 0))
+    (i64.sub (local.get 1) (call $fuel)))
+  (func (export "memcopy") (param i32) (result i64)
+    (local i64)
+    (local.set 1 (call $fuel))
+    (call $memcopy (local.get 0))
+    (i64.sub (local.get 1) (call $fuel)))
+  (func (export "meminit") (param i32) (result i64)
+    (local i64)
+    (local.set 1 (call $fuel))
+    (call $meminit (local.get 0))
+    (i64.sub (local.get 1) (call $fuel)))
+  (func (export "tablefill") (param i32) (result i64)
+    (local i64)
+    (local.set 1 (call $fuel))
+    (call $tablefill (local.get 0))
+    (i64.sub (local.get 1) (call $fuel)))
+  (func (export "tablecopy") (param i32) (result i64)
+    (local i64)
+    (local.set 1 (call $fuel))
+    (call $tablecopy (local.get 0))
+    (i64.sub (local.get 1) (call $fuel)))
+  (func (export "tableinit") (param i32) (result i64)
+    (local i64)
+    (local.set 1 (call $fuel))
+    (call $tableinit (local.get 0))
+    (i64.sub (local.get 1) (call $fuel)))
+  (func (export "tablegrow") (param i32) (result i64)
+    (local i64)
+    (local.set 1 (call $fuel))
+    (call $tablegrow (local.get 0))
+    (i64.sub (local.get 1) (call $fuel))))
+
+(assert_return (invoke "memfill" (i32.const 0)) (i64.const 4))
+(assert_return (invoke "memfill" (i32.const 63)) (i64.const 5))
+(assert_return (invoke "memfill" (i32.const 64)) (i64.const 6))
+(assert_return (invoke "memfill" (i32.const 95)) (i64.const 6))
+(assert_return (invoke "memcopy" (i32.const 0)) (i64.const 4))
+(assert_return (invoke "memcopy" (i32.const 63)) (i64.const 5))
+(assert_return (invoke "memcopy" (i32.const 64)) (i64.const 6))
+(assert_return (invoke "memcopy" (i32.const 95)) (i64.const 6))
+(assert_return (invoke "meminit" (i32.const 0)) (i64.const 4))
+(assert_return (invoke "meminit" (i32.const 31)) (i64.const 4))
+(assert_return (invoke "meminit" (i32.const 32)) (i64.const 5))
+(assert_return (invoke "meminit" (i32.const 95)) (i64.const 6))
+(assert_return (invoke "meminit" (i32.const 128)) (i64.const 8))
+(assert_return (invoke "tablefill" (i32.const 0)) (i64.const 4))
+(assert_return (invoke "tablefill" (i32.const 7)) (i64.const 5))
+(assert_return (invoke "tablefill" (i32.const 8)) (i64.const 6))
+(assert_return (invoke "tablefill" (i32.const 31)) (i64.const 11))
+(assert_return (invoke "tablecopy" (i32.const 0)) (i64.const 4))
+(assert_return (invoke "tablecopy" (i32.const 3)) (i64.const 4))
+(assert_return (invoke "tablecopy" (i32.const 4)) (i64.const 5))
+(assert_return (invoke "tablecopy" (i32.const 7)) (i64.const 5))
+(assert_return (invoke "tablecopy" (i32.const 8)) (i64.const 6))
+(assert_return (invoke "tablecopy" (i32.const 31)) (i64.const 11))
+(assert_return (invoke "tableinit" (i32.const 0)) (i64.const 4))
+(assert_return (invoke "tableinit" (i32.const 3)) (i64.const 4))
+(assert_return (invoke "tableinit" (i32.const 4)) (i64.const 5))
+(assert_return (invoke "tableinit" (i32.const 7)) (i64.const 5))
+(assert_return (invoke "tableinit" (i32.const 8)) (i64.const 6))
+(assert_return (invoke "tableinit" (i32.const 31)) (i64.const 11))
+(assert_return (invoke "tablegrow" (i32.const 0)) (i64.const 4))
+(assert_return (invoke "tablegrow" (i32.const 7)) (i64.const 5))
+(assert_return (invoke "tablegrow" (i32.const 8)) (i64.const 6))

@@ -7,10 +7,12 @@
 // per-file store region (spectest.cpp). Arguments are the command line
 // split as CommandLineToArgvW would, as UTF-8. Paths are UTF-8 with
 // either separator, made absolute and extended-length (\\?\) before
-// use, so MAX_PATH never applies.
-// Owner: M1 runner.
+// use, so MAX_PATH never applies. --alloc's pages are VirtualAlloc
+// reservations, committed as they grow.
+// Owner: M1 runner, then M4.
 //
 // This is free and unencumbered software released into the public domain.
+#define SPECTEST_PAGES
 #include "spectest.cpp"
 
 using c16 = decltype(u'0');
@@ -21,8 +23,10 @@ enum : i32 {
     FILE_TYPE_DISK        = 1,
     GENERIC_READ          = (i32)0x80000000,
     MEM_COMMIT            = 0x1000,
+    MEM_RELEASE           = 0x8000,
     MEM_RESERVE           = 0x2000,
     OPEN_EXISTING         = 3,
+    PAGE_NOACCESS         = 1,
     PAGE_READWRITE        = 4,
     STD_ERROR_HANDLE      = -12,
 };
@@ -43,6 +47,7 @@ W32(i32,    GetFullPathNameW(c16 *, i32, c16 *, c16 **));
 W32(uz,     GetStdHandle(i32));
 W32(b32,    ReadFile(uz, u8 *, i32, i32 *, uz));
 W32(byte *, VirtualAlloc(uz, iz, i32, i32));
+W32(b32,    VirtualFree(uz, iz, i32));
 W32(b32,    WriteConsoleW(uz, c16 *, i32, i32 *, uz));
 W32(b32,    WriteFile(uz, u8 *, i32, i32 *, uz));
 
@@ -404,6 +409,21 @@ static b32 os_write(Os *, i32 fd, Str s)
         }
     }
     return 1;
+}
+
+static byte *os_reserve(Os *, iz len)
+{
+    return VirtualAlloc(0, len, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+static b32 os_commit(Os *, byte *beg, iz len)
+{
+    return VirtualAlloc((uz)beg, len, MEM_COMMIT, PAGE_READWRITE) != 0;
+}
+
+static void os_unreserve(Os *, byte *base, iz)
+{
+    VirtualFree((uz)base, 0, MEM_RELEASE);
 }
 
 [[noreturn]] static void os_oom()

@@ -1,0 +1,946 @@
+# Embedding swashm
+
+This guide is for hosts: programs that load WebAssembly modules with
+swashm and run them. `swashm.h` is the reference for every function;
+this guide shows how the pieces fit, with code to copy. For the reasons
+behind the design, see `doc/design.md`.
+
+`tools/swashm-run.cpp` is a complete host built on the public API alone:
+loading with sized arenas, both memory hooks, host functions, a linker,
+fuel, Ctrl-C interrupts and backtraces. Read it beside this guide.
+
+Every C block in this guide compiles. The `doc-embedding` CTest extracts
+them into one file and builds it with `-Wall -Wextra -pedantic -Werror`:
+blocks headed `// POSIX` on POSIX hosts, blocks headed `// Win32` with a
+MinGW cross compiler when one is found, the rest on both. The blocks
+share these headers:
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "swashm.h"
+```
+
+Contents:
+1. Building
+2. Objects and lifetimes
+3. Arenas and sizing
+4. The memory hook
+5. Fuel and slices
+6. Interrupts
+7. Host functions and reentrancy
+8. Traps and backtraces
+9. Threading rules
+
+
+## 1. Building
+
+swashm is one C++20 translation unit, `src/swashm.cpp`, with a C
+interface, `swashm.h`. The host can be C or C++. The library uses no C++
+runtime, so a C project links it with the C driver.
+
+With CMake, through FetchContent or `add_subdirectory`:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(swashm
+  GIT_REPOSITORY https://example.com/swashm.git   # or URL, or SOURCE_DIR
+  GIT_TAG        v0.1.0)
+FetchContent_MakeAvailable(swashm)
+
+add_executable(app main.c)
+target_link_libraries(app PRIVATE swashm::swashm)
+```
+
+The project that fetches swashm needs a C++20 compiler (GCC 12 or Clang
+17) even when it is written in C. Under FetchContent swashm configures
+no tests or tools, and its warnings are not errors. The target is always
+a static library, `swashm` with the alias `swashm::swashm`. The CTest
+`cconsumer` (`tests/cconsumer/`) is a C-only project built this way.
+
+Without CMake, compile the unity file with the flags it requires, then
+link the object into the host:
+
+    c++ -std=c++20 -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+        -fno-stack-protector -ffp-contract=off -fno-math-errno \
+        -c src/swashm.cpp
+
+On i686 add `-msse2 -mfpmath=sse`. Never use `-ffast-math`. A host in the
+house style can include `src/swashm.cpp` into its own unity build
+(`doc/design.md` §1.3).
+
+The calling thread must be in the default floating point mode: round to
+nearest even, no flush to zero, no FP exception traps. Host functions
+must return normally: no C++ exception or `longjmp` may cross swashm.
+
+
+## 2. Objects and lifetimes
+
+| Object | Lives in | Valid until |
+|---|---|---|
+| module | the host's perm arena | the host discards perm |
+| store, and everything in it | the store region | the host discards the region |
+| hooked memories | the hook's blocks | `swashm_release` |
+| `swashm_membytes` data | the region, or the hook | Wasm next runs or the memory grows; with a hook, the store's life |
+| `swashm_Result.message` | static, or the exec | a host's trap text: the exec runs again |
+| backtrace frames | the exec | the exec runs again |
+
+A module is immutable once loaded and may be instantiated in any number
+of stores, on any threads; it must outlive them all. A store owns its
+instances, functions, memories, tables, globals, linkers and execs, and
+frees nothing individually: the host discards the whole region at once.
+An exec is an execution context, a value stack and call frames with its
+own fuel, and runs one call at a time.
+
+The life of a host, in brief:
+
+```c
+// Load a module, instantiate it in a fresh store, call one export.
+// Returns the status: OK, a load status, BADCALL, TRAP, a stop...
+int runonce(swashm_Arena *perm, swashm_Arena scratch, swashm_Str wasm,
+            swashm_Arena *region, char const *name, int arg)
+{
+    swashm_Load ld = swashm_load(perm, scratch, wasm, 0);
+    if (!ld.module) {
+        fprintf(stderr, "load: %.*s at byte %ld\n", (int)ld.message.len,
+                (char *)ld.message.data, (long)ld.offset);
+        return ld.status;
+    }
+
+    swashm_Store *s = swashm_newstore(region, 0);   // takes all of region
+    swashm_Exec  *x = s ? swashm_newexec(s, 0) : 0;
+    if (!x) {
+        return SWASHM_OOM;
+    }
+
+    swashm_Result r = swashm_instantiate(x, ld.module, 0, 0);
+    if (r.status) {
+        return r.status;                // e.g. BADCALL: it has imports
+    }
+
+    swashm_Str    sname = {(unsigned char *)name, (swashm_Size)strlen(name)};
+    swashm_Extern e     = swashm_export(r.instance, sname);
+    if (e.kind != SWASHM_EXTERN_FUNC) {
+        return SWASHM_BADCALL;
+    }
+    swashm_Val a = {SWASHM_I32, {0}};
+    swashm_Val v;
+    a.as.i32 = arg;
+    r = swashm_call(x, e.as.func, &a, 1, &v, 1);    // types are checked
+    if (r.status == SWASHM_OK) {
+        printf("%d\n", v.as.i32);
+    }
+    return r.status;
+}
+```
+
+
+## 3. Arenas and sizing
+
+swashm never allocates on its own. It takes memory from arenas the host
+lends, `{beg, end}` pairs, and either succeeds or leaves them as they
+were with `SWASHM_OOM`. Three kinds of memory are involved.
+
+**Perm**, for modules. `swashm_load` allocates the module, its
+translated code and its strings from the front of `*perm`, and moves
+`perm->beg` past them. Many modules can share one perm arena.
+
+**Scratch**, for loading. Temporary work comes from the end of the
+scratch arena, which is free again when `swashm_load` returns. An empty
+scratch arena (`{0, 0}`) makes it borrow from the end of perm instead.
+
+Both are bounded by the input, with the constants in `swashm.h`:
+
+    perm    <= SWASHM_LOAD_PERM_FIXED + PERM_PER_BYTE * input bytes
+    scratch <= SWASHM_LOAD_SCRATCH_FIXED
+               + SCRATCH_PER_BYTE * bytes of the largest function body
+
+So a host can size both arenas before it reads a module, and a load
+can't fail with `OOM` when they are that large. The input length bounds
+the largest function body:
+
+```c
+typedef struct {
+    swashm_Module *module;
+    char          *mem;         // perm, to free with the module
+} Loaded;
+
+// Load a module into exactly the memory its bounds need, with the name
+// section kept for backtraces. The scratch half is free afterwards.
+Loaded loadsized(swashm_Str wasm)
+{
+    Loaded       r    = {0, 0};
+    swashm_Size  per  = SWASHM_LOAD_PERM_PER_BYTE +
+                        SWASHM_LOAD_SCRATCH_PER_BYTE;
+    swashm_Size  fix  = SWASHM_LOAD_PERM_FIXED + SWASHM_LOAD_SCRATCH_FIXED;
+    if (wasm.len<0 || wasm.len>(PTRDIFF_MAX - fix)/per) {
+        return r;                       // too large to size
+    }
+    swashm_Size permlen    = SWASHM_LOAD_PERM_FIXED +
+                             SWASHM_LOAD_PERM_PER_BYTE*wasm.len;
+    swashm_Size scratchlen = SWASHM_LOAD_SCRATCH_FIXED +
+                             SWASHM_LOAD_SCRATCH_PER_BYTE*wasm.len;
+    char *mem = malloc((size_t)(permlen + scratchlen));
+    if (!mem) {
+        return r;
+    }
+
+    swashm_Arena      perm    = {mem, mem + permlen};
+    swashm_Arena      scratch = {mem + permlen, mem + permlen + scratchlen};
+    swashm_LoadConfig conf    = {0, SWASHM_LOAD_NAMES};
+    swashm_Load       ld      = swashm_load(&perm, scratch, wasm, &conf);
+    if (!ld.module) {
+        fprintf(stderr, "load: %.*s (byte %ld)\n", (int)ld.message.len,
+                (char *)ld.message.data, (long)ld.offset);
+        free(mem);
+        return r;
+    }
+    r.module = ld.module;
+    r.mem    = mem;
+    return r;
+}
+```
+
+The bounds are worst cases; a typical module uses a fraction of perm.
+A host that loads many modules can load into a large shared arena
+instead, with scratch from a buffer it reuses.
+
+By default the module copies its data segments, names and custom
+sections. `SWASHM_LOAD_BORROW` points into the input bytes instead,
+which saves perm, but then the input must outlive the module, and
+changes to it show in those borrowed bytes. Everything else, such as
+the code and the constant expressions of globals and segments, is
+always the module's own.
+
+**The store region**, for everything at run time. `swashm_newstore`
+takes all of the region it is given and leaves `*region` empty. Out of
+it come:
+
+- each exec: its value stack (1 MiB by default), its frame records
+  (16384 of 24 bytes, 12 on 32-bit hosts) and room for `reentry` nested
+  runs: about 1.4 MiB with the defaults, or less with a smaller
+  `swashm_ExecConfig`;
+- each instance: its functions, globals and tables, in proportion to
+  what the module declares;
+- tables, which grow by doubling and abandon their old storage;
+- memories, unless a hook provides them (§4). A memory in the region
+  grows geometrically and abandons its old blocks, so it uses up to 3
+  times its final size of region.
+
+Running out of region is never unsafe: instantiation, growth or a host
+constructor fails with `OOM`, and `memory.grow` or `table.grow`
+returns -1. Size the region as the sum of the execs, the instances, and
+3 times the memory the modules may use, cap memories and tables in
+`swashm_Config` to match, and let the caps refuse the rest:
+
+```c
+typedef struct {
+    char         *mem;          // the region, for the host to free
+    swashm_Store *store;
+} Sandbox;
+
+// A store with its memories and tables capped, in a region from malloc.
+Sandbox newsandbox(swashm_Size regionlen, unsigned long long mempages)
+{
+    Sandbox       sb   = {0, 0};
+    swashm_Config conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.mempages   = mempages;         // e.g. 1024 pages, 64 MiB
+    conf.tableelems = 1<<20;
+
+    sb.mem = malloc((size_t)regionlen);
+    if (sb.mem) {
+        swashm_Arena region = {sb.mem, sb.mem + regionlen};
+        sb.store = swashm_newstore(&region, &conf);
+        if (!sb.store) {
+            free(sb.mem);               // too small for the store itself
+            sb.mem = 0;
+        }
+    }
+    return sb;
+}
+
+void freesandbox(Sandbox *sb)
+{
+    swashm_release(sb->store);          // hooked memories, if any
+    free(sb->mem);                      // everything else at once
+    sb->mem   = 0;
+    sb->store = 0;
+}
+```
+
+Discarding a region discards the store and everything in it. Nothing in
+swashm keeps a pointer to a store elsewhere, so this is the whole
+teardown, plus `swashm_release` when there is a hook.
+
+`swashm-run` uses one fixed-size region (`-R`, in MiB), takes the store
+from it, and reports a store region too small for its setup.
+
+
+## 4. The memory hook
+
+Without a hook, linear memories live in the store region and move when
+they grow, which also means `swashm_membytes` pointers go stale. A
+`swashm_Alloc` hook in `swashm_Config` gives each memory a block of its
+own that never moves. The contract:
+
+| Call | Meaning | Return |
+|---|---|---|
+| `alloc(ctx, 0, 0, size, max)` | reserve room for `max` bytes, commit the first `size` | the block, or null to refuse |
+| `alloc(ctx, ptr, old, size, max)`, `size > old` | commit `[old, size)` in place | `ptr`, or null to refuse |
+| `alloc(ctx, ptr, size, 0, max)` | release the block (from `swashm_release`) | ignored |
+
+- `max` is the memory's declared maximum, capped by the type's limit
+  (65536 pages for an i32 memory) and by `mempages`, in bytes; the
+  same `max` comes with every call for one block, so a hook can
+  recompute its reservation instead of storing it.
+- Committed bytes must read as zero.
+- Growth must not move the block. Returning any pointer but `ptr`
+  breaks the contract, and swashm stops the program.
+- Refusing is always allowed: the memory then can't be created
+  (`OOM`), or `memory.grow` returns -1.
+- The hook must not call into its store.
+- Sizes are multiples of 64 KiB. `max` may be zero.
+
+`max` can be large: a memory with no declared maximum gets the type's
+limit, 4 GiB for an i32 memory, or `mempages` × 64 KiB if that is less
+(1 GiB by default on 32-bit hosts). Reserving address space is cheap on
+64-bit hosts, but a host may still reserve less and refuse growth
+beyond it. On 32-bit hosts it must: 1 GiB is more than a process can
+reserve more than once. The recipes below reserve `min(max, 256 MiB)`
+on 32-bit hosts, and `min(max, 8 GiB)` on 64-bit ones, a cap that
+matters only for memory64 (3.0), whose limit is `mempages`, 16 GiB by
+default:
+
+```c
+// The address space a hook reserves for a block with this max. A
+// memory never grows beyond it, so it is part of the sandbox's limits.
+size_t hookreserve(swashm_Size max)
+{
+    size_t cap = sizeof(void *)==8 ? (size_t)1<<33 : (size_t)1<<28;
+    size_t r   = (size_t)max<cap ? (size_t)max : cap;
+    return r ? r : 1;                   // a max of 0 still needs a block
+}
+```
+
+### POSIX: mmap and mprotect
+
+Reserve with `PROT_NONE`, then make pages accessible as they are
+committed. Fresh anonymous pages read as zero. `MAP_NORESERVE` keeps
+Linux from counting the reservation against overcommit limits.
+
+```c
+// POSIX
+#include <sys/mman.h>
+
+void *mmaphook(void *ctx, void *ptr, swashm_Size old, swashm_Size size,
+               swashm_Size max)
+{
+    size_t reserve = hookreserve(max);
+    (void)ctx;
+    if (!ptr) {
+        if ((size_t)size > reserve) {
+            return 0;
+        }
+        int flags = MAP_PRIVATE | MAP_ANON;
+        #ifdef MAP_NORESERVE
+        flags |= MAP_NORESERVE;
+        #endif
+        void *p = mmap(0, reserve, PROT_NONE, flags, -1, 0);
+        if (p == MAP_FAILED) {
+            return 0;
+        }
+        if (size && mprotect(p, (size_t)size, PROT_READ|PROT_WRITE)) {
+            munmap(p, reserve);
+            return 0;
+        }
+        return p;
+
+    } else if (!size) {
+        munmap(ptr, reserve);
+        return 0;
+    }
+
+    if ((size_t)size > reserve ||
+        mprotect((char *)ptr+old, (size_t)(size-old), PROT_READ|PROT_WRITE)) {
+        return 0;
+    }
+    return ptr;
+}
+```
+
+### Win32: VirtualAlloc reserve and commit
+
+`MEM_RESERVE` takes address space, `MEM_COMMIT` backs it with zeroed
+pages that count against the commit limit. Release frees the whole
+reservation at once.
+
+```c
+// Win32
+#include <windows.h>
+
+void *virtualhook(void *ctx, void *ptr, swashm_Size old, swashm_Size size,
+                  swashm_Size max)
+{
+    size_t reserve = hookreserve(max);
+    (void)ctx;
+    if (!ptr) {
+        if ((size_t)size > reserve) {
+            return 0;
+        }
+        char *p = VirtualAlloc(0, reserve, MEM_RESERVE, PAGE_NOACCESS);
+        if (p && size && !VirtualAlloc(p, (size_t)size, MEM_COMMIT,
+                                       PAGE_READWRITE)) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            return 0;
+        }
+        return p;
+
+    } else if (!size) {
+        VirtualFree(ptr, 0, MEM_RELEASE);
+        return 0;
+    }
+
+    if ((size_t)size > reserve ||
+        !VirtualAlloc((char *)ptr+old, (size_t)(size-old), MEM_COMMIT,
+                      PAGE_READWRITE)) {
+        return 0;
+    }
+    return ptr;
+}
+```
+
+### Fixed buffers
+
+Without virtual memory, or to put a hard number on everything, give
+each memory a buffer from a fixed pool. Buffers are reused, so the hook
+zeroes what it commits.
+
+```c
+// One fixed buffer per memory, from a pool the host sets up
+typedef struct {
+    char        *bufs;          // count buffers of bufsize bytes, aligned
+    unsigned char *used;        // count flags
+    int          count;
+    swashm_Size  bufsize;       // a multiple of 65536
+} BufferPool;
+
+void *poolhook(void *ctx, void *ptr, swashm_Size old, swashm_Size size,
+               swashm_Size max)
+{
+    BufferPool *p = ctx;
+    (void)max;
+    if (!ptr) {
+        for (int i = 0; size<=p->bufsize && i<p->count; i++) {
+            if (!p->used[i]) {
+                p->used[i] = 1;
+                char *b = p->bufs + i*p->bufsize;
+                memset(b, 0, (size_t)size);
+                return b;
+            }
+        }
+        return 0;                       // out of buffers, or too large
+
+    } else if (!size) {
+        p->used[((char *)ptr - p->bufs)/p->bufsize] = 0;
+        return 0;
+    }
+
+    if (size > p->bufsize) {
+        return 0;                       // memory.grow returns -1
+    }
+    memset((char *)ptr+old, 0, (size_t)(size-old));
+    return ptr;
+}
+
+// A store whose memories come from the pool
+swashm_Store *newpoolstore(swashm_Arena *region, BufferPool *pool)
+{
+    swashm_Config conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.alloc    = poolhook;
+    conf.allocctx = pool;
+    return swashm_newstore(region, &conf);
+}
+```
+
+A store with a hook must be released, `swashm_release(store)`, before
+its region is discarded, or the blocks leak. `swashm-run` uses the
+reserve-and-commit hook by default on 64-bit hosts (`-H`) and the
+region on 32-bit hosts (`-r`); its tests run both.
+
+
+## 5. Fuel and slices
+
+Every exec has fuel, which Wasm spends at about one unit per
+instruction, by a fixed schedule (`SWASHM_FUELVERSION`): the same module
+and inputs always spend the same fuel, on every host. A new exec has
+`SWASHM_FUELMAX`, 2^62, which is unlimited in practice.
+
+When the fuel can't pay for the next step, the call stops with
+`SWASHM_OUTOFFUEL` before that step, and `need` says what the step
+costs. Nothing is lost: if the stop is `resumable`, the exec is
+suspended, and the host adds fuel and continues with `swashm_resume`, or
+gives up with `swashm_abandon`. While an exec is suspended,
+`swashm_call`, `swashm_callraw` and `swashm_instantiate` on it are
+`BADCALL`; `swashm_setfuel`, `swashm_fuel`, `swashm_interrupt` and
+`swashm_backtrace` still work.
+
+The exception is a stop inside a host function's nested call (§7): the
+nested progress is lost, and the resume runs the host function again
+from the start. Its nested work must fit in the fuel of one resume, or
+it never finishes.
+
+That makes cooperative scheduling straightforward: run each guest for a
+quantum of fuel, then switch. A step may need more than a quantum (a
+bulk memory operation needs fuel in proportion to its length), so the
+budget counts the fuel actually granted:
+
+```c
+// Run a call in quanta of fuel, granting at most budget in all. Between
+// quanta a scheduler could run other work. Returns the final status; a
+// stop the rest of the budget can't pay for abandons the call. Quanta
+// must cover any one host function's nested work (see above).
+int runquanta(swashm_Exec *x, swashm_Func *f, swashm_Val *args, int nargs,
+              swashm_Val *results, int nresults, long long quantum,
+              long long budget)
+{
+    long long fuel = quantum<budget ? quantum : budget;
+    long long left = budget - fuel;
+    swashm_setfuel(x, fuel);
+    swashm_Result r = swashm_call(x, f, args, nargs, results, nresults);
+    while (r.status==SWASHM_OUTOFFUEL && r.resumable) {
+        fuel = quantum>r.need ? quantum : r.need;   // at least the step's
+        fuel = fuel<left ? fuel : left;
+        if (fuel < r.need) {
+            swashm_abandon(x);          // the exec is idle again
+            break;
+        }
+        // ... other work ...
+        left -= fuel;
+        swashm_setfuel(x, fuel);        // replaces the last grant's rest
+        r = swashm_resume(x);           // results are filled on success
+    }
+    return r.status;
+}
+```
+
+A host function pays for its own work with `swashm_charge`, which takes
+fuel or returns `SWASHM_OUTOFFUEL` for the host function to return at
+once (§7).
+
+Fuel is prepaid per basic block and not refunded: a trap or stop
+forfeits what was paid for the code it skipped. A stop lands at the
+instruction that could not be paid for, which the backtrace shows (§8).
+
+**Slices.** The fuel counter the interpreter decrements is not the
+exec's whole balance: it takes the fuel in slices
+(`swashm_ExecConfig.slice`, 2^20 by default) and refills between them.
+The refill is where interrupts are checked (§6), so the slice bounds
+the interrupt latency, at a small cost per refill. Slices don't change
+the fuel spent or where a stop lands; `swashm_fuel` reports the exact
+balance at any time.
+
+
+## 6. Interrupts
+
+`swashm_interrupt(exec)` asks a running exec to stop. The request is
+one atomic store, so it may come from any thread, or from a signal
+handler, at any time while the store's region exists. The exec checks
+it at the next slice refill and stops with `SWASHM_INTERRUPTED`, within
+about one slice of instructions.
+
+An interrupt is a stop like running out of fuel: when `resumable`, the
+exec is suspended and `swashm_resume` continues it as if nothing had
+happened, spending exactly the fuel an uninterrupted run would. The
+interrupt stop clears the request; no other stop does. A request still
+pending when the exec stops for another reason (a yield, or out of
+fuel) or returns, or made while the exec is idle, stays pending and
+stops the next resume or call at its first refill, so a host that
+interrupts by timer, and can't be sure the call is still running,
+should expect a stale request and resume through it:
+
+```c
+// POSIX
+#include <pthread.h>
+#include <time.h>
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t  cond;
+    swashm_Exec    *exec;
+    struct timespec deadline;
+    int             done;       // the call returned: stand down
+    int             fired;      // the deadline passed: interrupted
+} Watchdog;
+
+static void *watchdog(void *arg)
+{
+    Watchdog *w = arg;
+    pthread_mutex_lock(&w->lock);
+    while (!w->done && !w->fired) {
+        if (pthread_cond_timedwait(&w->cond, &w->lock, &w->deadline)) {
+            w->fired = 1;               // timed out
+            swashm_interrupt(w->exec);
+        }
+    }
+    pthread_mutex_unlock(&w->lock);
+    return 0;
+}
+
+static int fired(Watchdog *w)
+{
+    pthread_mutex_lock(&w->lock);
+    int r = w->fired;
+    pthread_mutex_unlock(&w->lock);
+    return r;
+}
+
+// Call with a wall-clock limit. A stop from an earlier call's watchdog
+// is resumed through; this call's own interrupt abandons it.
+swashm_Result calltimed(swashm_Exec *x, swashm_Func *f,
+                        swashm_Val *args, int nargs,
+                        swashm_Val *results, int nresults, int seconds)
+{
+    Watchdog w;
+    memset(&w, 0, sizeof(w));
+    pthread_mutex_init(&w.lock, 0);
+    pthread_cond_init(&w.cond, 0);
+    w.exec = x;
+    clock_gettime(CLOCK_REALTIME, &w.deadline);
+    w.deadline.tv_sec += seconds;
+
+    pthread_t thread;
+    int       started = !pthread_create(&thread, 0, watchdog, &w);
+    swashm_Result r = swashm_call(x, f, args, nargs, results, nresults);
+    while (r.status==SWASHM_INTERRUPTED && r.resumable && !fired(&w)) {
+        r = swashm_resume(x);           // a stale request
+    }
+    if (r.status==SWASHM_INTERRUPTED && r.resumable) {
+        swashm_abandon(x);              // out of time
+    }
+
+    if (started) {
+        pthread_mutex_lock(&w.lock);
+        w.done = 1;
+        pthread_cond_signal(&w.cond);
+        pthread_mutex_unlock(&w.lock);
+        pthread_join(thread, 0);
+    }
+    pthread_cond_destroy(&w.cond);
+    pthread_mutex_destroy(&w.lock);
+    return r;
+}
+```
+
+For a deadline in Wasm work rather than wall time, use fuel: it is
+deterministic and needs no thread.
+
+Ctrl-C is the other common source. On POSIX, from a signal handler:
+
+```c
+// POSIX
+#include <signal.h>
+
+static swashm_Exec *volatile sigexec;
+
+static void onsigint(int sig)
+{
+    (void)sig;
+    swashm_interrupt(sigexec);          // async-signal-safe
+}
+
+void interruptonsigint(swashm_Exec *x)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = onsigint;
+    sa.sa_flags   = SA_RESETHAND;       // a second Ctrl-C kills
+    sigexec = x;
+    sigaction(SIGINT, &sa, 0);
+}
+```
+
+On Windows the console runs its control handler on a thread of its own,
+which is also fine:
+
+```c
+// Win32
+static swashm_Exec *volatile ctrlexec;
+
+static BOOL WINAPI onctrl(DWORD type)
+{
+    if (type==CTRL_C_EVENT && ctrlexec) {
+        swashm_interrupt(ctrlexec);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void interruptonctrlc(swashm_Exec *x)
+{
+    ctrlexec = x;
+    SetConsoleCtrlHandler(onctrl, TRUE);
+}
+```
+
+`swashm_interrupt(0)` does nothing, as does a pointer to anything but
+an exec. A host function that interrupts its own exec stops it at the
+exec's next refill: the first fuel check after the host function
+returns, unless the host function first makes a nested call on the
+exec, which then stops with `SWASHM_INTERRUPTED`, not resumable (§7).
+
+
+## 7. Host functions and reentrancy
+
+A host function receives a `swashm_Call` and works in place on the
+value stack: arguments arrive in `slots`, one 64-bit slot per value (two
+for a v128), and results go back in the same slots. The encoding is in
+`swashm.h` at `swashm_Call`: i32 and f32 in the low 32 bits, i64 and
+f64 in all 64, functions as pointers, externrefs as
+`swashm_externref` words.
+
+A host function reaches its caller's memory through the caller's
+instance. Treat every address from Wasm as untrusted, and check it
+against the memory's current size:
+
+```c
+// env.print(ptr: i32, len: i32): write caller memory to stdout
+int hostprint(swashm_Call *call)
+{
+    unsigned long long ptr = (unsigned)call->slots[0];
+    unsigned long long len = (unsigned)call->slots[1];
+    swashm_Str mem = swashm_membytes(swashm_memoryof(call->caller, 0));
+    if (ptr>(unsigned long long)mem.len ||
+        len>(unsigned long long)mem.len-ptr) {
+        return swashm_trap(call, swashm_str("print: out of bounds"));
+    }
+
+    // Pay before any effect: on OUTOFFUEL the call is retried later
+    int status = swashm_charge(call, 1 + (long long)len/16);
+    if (status) {
+        return status;
+    }
+    fwrite(mem.data+ptr, 1, (size_t)len, stdout);
+    return SWASHM_OK;
+}
+```
+
+A host function returns `SWASHM_OK`, a trap from `swashm_trap` (its
+message is copied, up to 255 bytes), or a stop: `SWASHM_YIELDED`,
+`SWASHM_OUTOFFUEL` or `SWASHM_INTERRUPTED`. A stop suspends the exec
+*before* the host call. On `swashm_resume` the host function runs again
+from the start, with `call->resumed` set, so it must not repeat effects
+it already had. It may also pass on any status from a nested call (see
+below), such as `SWASHM_EXHAUSTED` or `SWASHM_OOM`, which ends the
+outer call with that status; in a start function, one instantiation
+can't report becomes a trap. A value that is not a status becomes a
+trap.
+
+Host functions are made per store and provided as imports, in module
+order to `swashm_instantiate`, or by name through a linker:
+
+```c
+// Define env.print in a linker, then instantiate a module with it
+swashm_Result instantiatewithprint(swashm_Exec *x, swashm_Store *s,
+                                   swashm_Module *m, swashm_Extern *imports,
+                                   swashm_Size cap)
+{
+    swashm_Result    r;
+    swashm_Type      params[2] = {SWASHM_I32, SWASHM_I32};
+    swashm_FuncType *type      = swashm_newfunctype(s, params, 2, 0, 0);
+    swashm_Func     *print     = type ? swashm_newfunc(s, type, hostprint, 0)
+                                      : 0;
+    swashm_Linker   *l         = print ? swashm_newlinker(s) : 0;
+    memset(&r, 0, sizeof(r));
+    r.import = -1;
+    r.status = SWASHM_OOM;
+    if (!l) {
+        return r;
+    }
+
+    swashm_Extern e;
+    e.kind    = SWASHM_EXTERN_FUNC;
+    e.as.func = print;
+    r.status  = swashm_define(l, swashm_str("env"), swashm_str("print"), e);
+    if (r.status) {
+        return r;
+    }
+    r = swashm_resolve(l, m, imports, cap);   // LINKERR names the import
+    if (r.status) {
+        return r;
+    }
+    return swashm_instantiate(x, m, imports, swashm_importcount(m));
+}
+```
+
+`user` in `swashm_newfunc` is passed back as `call->user`, for host
+state. Without a hook, the pointer from `swashm_membytes` is valid only
+until Wasm runs again or the memory grows; fetch it again after a
+reentrant call.
+
+**Reentrancy.** A host function may call Wasm: on `call->exec`, which
+nests the call inside the current one, or on any other exec of the same
+store. Nesting is limited by `swashm_Config.reentry` (32 runs, counting
+the outermost) and by the exec's stack and frames; beyond them a call
+fails with `SWASHM_EXHAUSTED`. Each nested run also takes native stack:
+about 600 bytes of swashm's at `-O2` (up to 4 KiB at `-O0`), plus the
+host function's own frames. Nothing checks it, so size `reentry` to
+the stack of the thread that makes the calls; the default needs well
+under 200 KiB.
+
+A stop inside a nested call can't be resumed there: the nested call
+returns the stop with `resumable` 0 and its frames are gone. (A call on
+another, idle exec is that exec's outermost: its stop suspends it as
+usual, `resumable` 1, until resumed or abandoned.) The host
+function decides what that means. Returning the same status stops the
+outer call before the host call, resumably, and resuming runs the host
+function again with `resumed` set:
+
+```c
+// env.foreach(n: i32): call the caller's export "visit" for 0..n-1.
+// A stop or trap in a visit passes through; after a resume the loop
+// starts over, so visits must be idempotent (or progress kept in user
+// state), and a resume must bring fuel for all n visits: with less,
+// as from runquanta (§5) with a small quantum, it stops again forever.
+int hostforeach(swashm_Call *call)
+{
+    swashm_Extern visit = swashm_export(call->caller, swashm_str("visit"));
+    if (visit.kind != SWASHM_EXTERN_FUNC) {
+        return swashm_trap(call, swashm_str("foreach: no visit export"));
+    }
+    int n = (int)(unsigned)call->slots[0];
+    for (int i = 0; i < n; i++) {
+        swashm_Val    arg = {SWASHM_I32, {0}};
+        arg.as.i32 = i;
+        swashm_Result r = swashm_call(call->exec, visit.as.func, &arg, 1, 0, 0);
+        if (r.status) {
+            return r.status;            // trap, exhaustion, or a stop
+        }
+    }
+    return SWASHM_OK;
+}
+```
+
+While a host function runs, its exec is running: `swashm_resume` and
+`swashm_abandon` on it are `BADCALL` and no-ops, and the memory hook may
+not call into the store at all.
+
+
+## 8. Traps and backtraces
+
+Every call, resume and instantiation returns a `swashm_Result`.
+`status` is `SWASHM_OK` or what went wrong; `swashm_statusname` gives
+its text. For a trap, `trap` holds the code (`SWASHM_TRAP_*`) and
+`message` the reference interpreter's wording ("integer divide by
+zero"), or a host function's text. A trap, `EXHAUSTED` or `OOM` ends
+the call and leaves the exec idle, except that `swashm_resume` refused
+for the reentry cap returns `EXHAUSTED` and leaves it suspended. A
+trapping start function leaves its instance `SWASHM_FAILED`, with no
+exports; earlier segment writes stay, as the specification requires.
+
+`swashm_backtrace` describes where the exec's last trap, exception or
+stop happened, innermost first, valid until the exec runs again. Each
+frame has the function, its instance and index in the module, the byte
+offset in the module's binary of the instruction, and its name, when
+the module was loaded with `SWASHM_LOAD_NAMES` and has a name section.
+Host functions appear as frames with instance 0 and index -1, so a
+trap in Wasm called back from a host function shows both levels:
+
+```c
+// Report a failed call on stderr, with its backtrace. A stop's message
+// is its status name, so it isn't repeated.
+void report(swashm_Exec *x, swashm_Result r)
+{
+    swashm_Str s = swashm_statusname(r.status);
+    fprintf(stderr, "%.*s", (int)s.len, (char *)s.data);
+    if (r.message.len && (r.message.len!=s.len ||
+                          memcmp(r.message.data, s.data, (size_t)s.len))) {
+        fprintf(stderr, ": %.*s", (int)r.message.len, (char *)r.message.data);
+    }
+    if (r.status == SWASHM_OUTOFFUEL) {
+        fprintf(stderr, " (the next step needs %lld)", r.need);
+    }
+    fputc('\n', stderr);
+
+    swashm_Frame frames[16];
+    swashm_Size  n = swashm_backtrace(x, frames, 16);
+    for (swashm_Size i = 0; i < n && i < 16; i++) {
+        swashm_Frame *f = frames + i;
+        if (!f->instance) {
+            fprintf(stderr, "  #%ld host function\n", (long)i);
+            continue;
+        }
+        fprintf(stderr, "  #%ld func %d", (long)i, f->funcidx);
+        if (f->name.len) {
+            fprintf(stderr, " \"%.*s\"", (int)f->name.len,
+                    (char *)f->name.data);
+        }
+        if (f->offset >= 0) {
+            fprintf(stderr, " at offset 0x%lx", (unsigned long)f->offset);
+        }
+        fputc('\n', stderr);
+    }
+    if (n > 16) {
+        fprintf(stderr, "  ... %ld more\n", (long)(n - 16));
+    }
+}
+```
+
+Offsets match `wasm-objdump -d`, so a frame maps straight back to the
+disassembly. The innermost frame of a trap is the trapping instruction;
+outer frames are their call instructions. After a stop the innermost
+frame is where the resume goes on: the instruction that runs next, or a
+host function that stopped, which runs again. A stop before the called
+function's first instruction (its entry can't be paid for, or an
+interrupt request was pending) shows that function with offset -1. A
+host function that returns the status of its last nested call, which
+failed, passing it on, keeps that call's frames above its own: the
+stack the failure came from. A host function that fails any other way,
+such as after swallowing a nested trap, is itself the innermost frame.
+A successful call or a trapping segment leaves an empty backtrace.
+Failures that run nothing, `LINKERR` and `BADCALL`, leave the previous
+one as it was.
+
+`swashm-run` prints exactly this for a failed export:
+
+    $ swashm-run tools/swashm-run-test.wasm callsdiv 0
+    swashm-run: trap: integer divide by zero
+      #0 func 7 "div" at offset 0x...
+      #1 func 8 "callsdiv" at offset 0x...
+
+**Misuse.** A call with the wrong store, state, count or type returns
+`SWASHM_BADCALL` (or 0, or -1, as each function documents) and changes
+nothing: a null object, an extern or function of another store, a type
+that doesn't match, a call while the exec is suspended. Misuse is always
+refused, never followed; but objects of a discarded or released store
+are not detected and must not be used.
+
+
+## 9. Threading rules
+
+swashm has no global state and takes no locks. The rules:
+
+- **Modules** are immutable after `swashm_load`. Any number of threads
+  may instantiate and introspect one module at once. Its perm arena must
+  stay untouched as long as any store uses it.
+- **A store and everything in it**, execs, instances, memories, linkers,
+  is used by one thread at a time. Host functions and the memory hook
+  run on the thread that called into the store. A store may move to
+  another thread between calls, or while an exec is suspended, with the
+  host's own synchronization at the handoff (a mutex, a queue).
+- **Separate stores** are independent: one per thread runs in parallel
+  with no coordination. A host function may not reach into another
+  store.
+- **`swashm_interrupt`** is the one exception: it may be called from
+  any thread or a signal handler while the store region exists. It has
+  no other effect, and an exec that is not running keeps the request
+  for its next call (§6).
+- The floating point environment is per thread, so each thread that
+  calls into swashm must be in the default mode.
+
+The `interrupt` CTest runs a spinning guest on one thread and
+interrupts it from another, in rounds, at random times, and during a
+nested call; ThreadSanitizer runs it in the Linux test matrix.

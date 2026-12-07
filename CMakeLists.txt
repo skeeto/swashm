@@ -6,8 +6,8 @@
 #           build src/swashm.cpp; consumers include swashm.h
 #   SWASHM_TESTS:  unit, header, consumer, unityhost and spec tests, and
 #                  the static gates as CTests (top level: ON)
-#   SWASHM_TOOLS:  swashm-run, once it exists (M4); the gates need only
-#                  SWASHM_TESTS (top level: ON)
+#   SWASHM_TOOLS:  swashm-run, the command-line runner (tools/,
+#                  M4); the gates need only SWASHM_TESTS (top level: ON)
 #   SWASHM_FUZZ:   fuzz targets (OFF)
 #   SWASHM_BENCH:  benchmarks (OFF)
 #   SWASHM_WERROR: warnings are errors in swashm's own targets (top

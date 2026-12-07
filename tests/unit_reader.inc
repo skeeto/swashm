@@ -681,7 +681,9 @@ static void unit_segments()
         expect(streq(ds[0].bytes, cstr("ab")) && ds[1].mode==SEG_PASSIVE);
         expect(streq(ds[1].bytes, cstr("c")));
         expect(ds[0].bytes.data>=unitbuf && ds[0].bytes.data<unitbuf+256);
-        expect(ds[0].offset.beg>=unitbuf && ds[0].offset.beg<unitbuf+256);
+        // Constant expressions are always copied: instantiate decodes
+        // them again, and changed input must not forge a reference
+        expect(ds[0].offset.beg<unitbuf || ds[0].offset.beg>=unitbuf+256);
     }
     r = MOD(SEGS, SEC(11, "\x01\x02\x00\x41\x00\x0b\x02" "ab"));
     expect(unitverdict(r, SWASHM_OK, ""));

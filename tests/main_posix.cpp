@@ -3,9 +3,10 @@
 // Includes the runner and supplies its platform API. Memory is one
 // lazily committed mmap block: 1 GiB on 64-bit hosts, 512 MiB on 32-bit.
 // Half of it is the per-file store region (spectest.cpp), so it must
-// hold memory_grow.wast's largest memories.
+// hold memory_grow.wast's largest memories. --alloc's pages are mmap
+// reservations without access, made readable and writable by mprotect.
 // tests/CMakeLists.txt builds it as swashm-spectest (the library) and
-// swashm-spectest-test (swashm-testlib). Owner: M1 runner.
+// swashm-spectest-test (swashm-testlib). Owner: M1 runner, then M4.
 //
 // This is free and unencumbered software released into the public domain.
 #include <errno.h>
@@ -13,9 +14,31 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#define SPECTEST_PAGES
 #include "spectest.cpp"
 
+#ifndef MAP_NORESERVE
+#  define MAP_NORESERVE 0
+#endif
+
 struct Os {};
+
+static byte *os_reserve(Os *, iz len)
+{
+    void *p = mmap(0, (uz)len, PROT_NONE,
+                   MAP_PRIVATE|MAP_ANON|MAP_NORESERVE, -1, 0);
+    return p==MAP_FAILED ? 0 : (byte *)p;
+}
+
+static b32 os_commit(Os *, byte *beg, iz len)
+{
+    return !mprotect(beg, (uz)len, PROT_READ|PROT_WRITE);
+}
+
+static void os_unreserve(Os *, byte *base, iz len)
+{
+    munmap(base, (uz)len);
+}
 
 static char *cpath(Arena *a, Str s)
 {

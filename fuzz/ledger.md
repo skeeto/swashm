@@ -44,11 +44,193 @@ coverage, findings.
 | 2026-12-06 | fuzz_chaos | M2 gate smoke rerun (db82de4), as above | 0.25 | 256k | cov 4239, ft 24505, corpus 4862 | none |
 | 2026-12-06 | fuzz_diff | M2 gate smoke rerun (db82de4), as above, against wabt | 0.25 | 145k | cov 4251, ft 23206, corpus 3934 | none |
 | 2026-12-06 | fuzz_run | M2 NaN-order fix (m2-runfix), Mac, clang fuzz tree (ASan+UBSan, wabt), -fork=4, 1216 s, fresh corpus seeded from regress/fuzz_run | 1.4 | 181k | cov 4258 | none after the fix, which was for an earlier fuzz_run finding: plain and optimized NaN payloads differed in F64ADDMULR, the compiler having swapped the operands of a C float add or mul (numeric.cpp guard; tests/wast/nanorder.wast; regress/fuzz_run/f64-chain-r-nan-order and f64-muladdr-nan-order-min) |
+| 2026-12-07 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.11 | 1584233 | cov 2996, ft 12468, corpus 2310 | none |
+| 2026-12-07 | fuzz_json | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.11 | 2222059 | cov 759, ft 4132, corpus 743 | none |
+| 2026-12-07 | fuzz_validdiff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.11 | 6355689 | cov 3130, ft 15055, corpus 2949 | none |
+| 2026-12-07 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.12 | 191224 | cov 6063, ft 32304, corpus 6108 | none |
+| 2026-12-07 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.12 | 40124 | cov 5813, ft 28463, corpus 3485 | none |
+| 2026-12-07 | fuzz_resume | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.11 | 58718 | cov 5871, ft 30049, corpus 4233 | none |
+| 2026-12-07 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.13 | 68128 | cov 3729, ft 19262, corpus 2038 | none |
+| 2026-12-07 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.13 | 78977 | cov 6862, ft 35520, corpus 5195 | none |
+| 2026-12-07 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.13 | 77856 | cov 5880, ft 34324, corpus 4874 | none |
+| 2026-12-07 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.13 | 70503 | cov 5853, ft 31876, corpus 4646 | none |
+| 2026-12-07 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 6621df9+dirty, exit 0, M4 10-minute smoke | 0.13 | 15327 | cov 1681, ft 4113, corpus 164 | none |
+| 2026-12-07 | fuzz_verify | M2 G-fuzz (M2 sources, build/fuzz-m2: clang 23, SWASHM_FUZZ, ASan+UBSan), Mac, -fork=2, nice 19, -timeout=25 -rss_limit_mb=4096, seeds fuzz_load and regress; 41,205 s, then 2,011 s from its corpus after the Mac rebooted | 24.0 | 57M | cov 5051, ft 27824, corpus 9121 | none |
+| 2026-12-07 | fuzz_resume | M2 G-fuzz, as above; 41,309 + 2,029 s | 24.1 | 12.1M | cov 4380, ft 25887, corpus 6141 | none |
+| 2026-12-07 | fuzz_stack | M2 G-fuzz, as above; 41,247 + 2,005 s | 24.0 | 11.4M | cov 3092, ft 17861, corpus 2631 | none |
+| 2026-12-07 | fuzz_oom | M2 G-fuzz, as above; 41,329 + 2,032 s | 24.1 | 16.1M | cov 4976, ft 29661, corpus 9667 | none |
+| 2026-12-07 | fuzz_chaos | M2 G-fuzz, as above; 41,197 + 2,035 s | 24.0 | 16.1M | cov 4370, ft 28099, corpus 7659 | none |
+| 2026-12-07 | fuzz_diff | M2 G-fuzz, as above, plain vs optimized (no wabt); 41,323 + 2,001 s | 24.1 | 11.4M | cov 4314, ft 25794, corpus 5899 | none |
+| 2026-12-07 | fuzz_run | M2 G-fuzz, as above: 1,389 s until its finding; then the m2-runfix build, -fork=2 for 24,047 s (stopped by the Mac's reboot) and -fork=3 for 2,915 s (stopped when the budget became 2 CPU-hours) | 16.6 | 4.4M | cov 4442, ft 27406, corpus 4990 | 1: plain and optimized NaN payloads differed for commuted f32/f64 add and mul (the compiler swapped operands); fixed in m2-runfix (operand order pinned), regress/fuzz_run f64-chain-r-nan-order and f64-muladdr-nan-order-min, tests/wast/nanorder.wast |
+| 2026-12-07 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 3 rounds, M3+M4 G-fuzz at bbeb5fa | 2.00 | 25818896 | cov 3055, ft 14586, corpus 3039 | none |
+| 2026-12-07 | fuzz_json | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 3 rounds, M3+M4 G-fuzz at bbeb5fa | 2.00 | 47075034 | cov 821, ft 4965, corpus 775 | none |
+| 2026-12-07 | fuzz_validdiff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 3 rounds, M3+M4 G-fuzz at bbeb5fa | 2.00 | 70477963 | cov 3156, ft 16801, corpus 3308 | none |
+| 2026-12-07 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 3 rounds, M3+M4 G-fuzz at bbeb5fa | 1.99 | 3264844 | cov 6093, ft 33924, corpus 6194 | none |
+| 2026-12-07 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 3 rounds, M3+M4 G-fuzz at bbeb5fa | 1.98 | 700695 | cov 5979, ft 35573, corpus 5546 | none |
+| 2026-12-07 | fuzz_resume | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 3 rounds, M3+M4 G-fuzz at bbeb5fa | 1.98 | 1142064 | cov 5966, ft 33919, corpus 5477 | none |
+| 2026-12-07 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 3 rounds, M3+M4 G-fuzz at bbeb5fa | 1.99 | 1082719 | cov 3745, ft 21186, corpus 2595 | none |
+| 2026-12-07 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 1 rounds, M3+M4 G-fuzz at bbeb5fa | 0.92 | 686937 | cov 7116, ft 44454, corpus 8273 | 1, harness: smith's hostreenter left the side exec suspended after its outermost stop (§2.2: resumable), so later reentries were BADCALL; fixed in 78e1af4 (abandon it), hardened in 3a4b6e8 (every result checked against §2.2); regress/fuzz_oom/side-stop-suspends |
+| 2026-12-07 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 1 rounds, M3+M4 G-fuzz at bbeb5fa | 1.99 | 1718249 | cov 5947, ft 38389, corpus 7972 | none |
+| 2026-12-07 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 1 rounds, M3+M4 G-fuzz at bbeb5fa | 2.01 | 1713149 | cov 5910, ft 35900, corpus 7093 | none |
+| 2026-12-07 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, bbeb5fa, exit 0, 1 rounds, M3+M4 G-fuzz at bbeb5fa | 0.54 | 99345 | cov 6300, ft 34248, corpus 4615 | 1, harness: P's memories live in its never-freed region, Q's come from the hook, so a dozen re-instantiations ran P alone out of memory; fixed in e91e7c3 (at most 3 instances per input, sized to fit); regress/fuzz_api/instantiate-region-full |
+| 2026-12-07 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 725848f, exit 0, 1 rounds, M3+M4 G-fuzz after the harness fixes, at 725848f | 1.99 | 895319 | cov 6017, ft 36996, corpus 6440 | none |
+| 2026-12-07 | fuzz_resume | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 725848f, exit 0, 1 rounds, M3+M4 G-fuzz after the harness fixes, at 725848f | 2.02 | 1443782 | cov 6005, ft 35343, corpus 6202 | none |
+| 2026-12-07 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 725848f, exit 0, 1 rounds, M3+M4 G-fuzz after the harness fixes, at 725848f | 2.00 | 1369738 | cov 3763, ft 21587, corpus 2821 | none |
+| 2026-12-07 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 725848f, exit 0, 1 rounds, M3+M4 G-fuzz after the harness fixes, at 725848f | 1.98 | 1532657 | cov 7182, ft 46723, corpus 8947 | none |
+| 2026-12-07 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 725848f, exit 0, 1 rounds, M3+M4 G-fuzz after the harness fixes, at 725848f | 1.98 | 1667581 | cov 5982, ft 39254, corpus 6779 | none |
+| 2026-12-07 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 725848f, exit 0, 1 rounds, M3+M4 G-fuzz after the harness fixes, at 725848f | 2.01 | 1674934 | cov 5914, ft 36367, corpus 5887 | none |
+| 2026-12-07 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 725848f, exit 0, 1 rounds, M3+M4 G-fuzz after the harness fixes, at 725848f | 1.99 | 425954 | cov 6441, ft 38894, corpus 6506 | none |
 
-The M2 rows are short runs: the review's, the fix branches', and the
-gate's 300-second smoke per target. None counts toward G-fuzz's 24
-CPU-hours (§9.5), which M4 requires for every 2.0 target. fuzz-regress
+The M2 G-fuzz rows are the full M2 campaign, which passes G-fuzz for
+every M2 target (2 CPU-hours each; most ran the old 24). Its one
+finding is fixed and in fuzz-regress.
+
+The M3+M4 G-fuzz rows at bbeb5fa pass for fuzz_load, fuzz_json,
+fuzz_validdiff and fuzz_verify, which haven't changed since. Its two
+findings were harness bugs, not library bugs; their fixes and the
+hardening after them changed smith and every target on it, so those
+seven targets ran their budget again, in the rows after these.
+
+The other M2 rows are short runs: the review's, the fix branches', and the
+gate's 300-second smoke per target. None counts toward G-fuzz's budget
+(§9.5: 2 CPU-hours per target since 2026-12-07, 24 before), which M4
+requires for every 2.0 target. fuzz-regress
 replays every finding in every build.
+
+The M4 10-minute rows are the smoke of every target, M4's fuzz_api
+included, through fuzz/campaign.sh (-j 1 -p 6, 0.1667 CPU-hours, so
+600 s each, six at a time beside the M2 campaign at nice 19, load
+average about 33), seeded from fuzz/corpus and fuzz/regress. Their
+CPU hours are /usr/bin/time's user + sys. None counts toward G-fuzz.
+
+### M4 fuzz: G-oom, oracles, seeds and the campaign script
+
+- G-oom (§9.7). fuzz_oom now sweeps every input that is a module
+  ("\0asm..."): a reference load, then a load failing allocation k for
+  k = 1, 2, ... until one completes, each injected failure proven to
+  fire (swashm_newstore probes) and to end in SWASHM_OOM or the
+  reference's own failure, and a retry in the same arena required to
+  match the reference; then the same over instantiate, with imports
+  matched to the module's types, and over a zero-argument call of
+  every export. Above k = 4096 the sweep strides by k/1024 (a 0.1%
+  sample of the deeper allocations): br_table.0.wasm makes 33,588
+  allocations in its load, and the full sweep, quadratic, took 42 s
+  in Release and about 9 minutes under ASan; strided, 6,250 runs.
+  CTests gate-oom/spec2 and gate-oom/wast (label gate-oom) replay the
+  converted spec2 tree and tests/wast through swashm-replay-oom: 5,820
+  spec2 inputs in about 13 s (Release). Under ASan+UBSan (build/fuzz,
+  libFuzzer -runs=0) all 5,885 spec2 and wast modules swept clean:
+  283 s wall, 187 s user, slowest unit 103 s. Sweep depths: loads up to
+  33,588 allocations, instantiation 3, calls 2.
+- fuzz_oom's other inputs (mode byte, k, then smith bytes or a raw
+  module) now judge by whether the failure fired: unfired, the result
+  equals the uninjected one; fired, it is SWASHM_OOM (and a second
+  instantiation succeeds as the reference did) or, with a start
+  function, the start's own outcome. Before, raw modules with imports
+  always trapped "unknown import" in setup, so the raw mode tested
+  almost nothing.
+- Oracle review of the 2.0 targets. fuzz_load, fuzz_resume,
+  fuzz_stack and fuzz_chaos: strong (exact differential or invariant
+  oracles), no change. fuzz_run now also compares the plain and
+  optimized backtraces of every call that doesn't complete (same
+  frames, function indexes and offsets) and checks each frame (a
+  function, host frames exactly those without an instance, offsets in
+  the module). The gap: no target touched swashm_backtrace, callraw,
+  define, defineinstance, resolve, externtype, tablegrow, tableset,
+  release or the swashm_Alloc hook. New target fuzz_api covers them:
+  one smith module in a region store (swashm_call) and in a hooked
+  store (linker imports, swashm_callraw), operations drawn from the
+  input (calls, resumes, abandons, fuel, interrupts, global, table and
+  memory reads and writes, growth, externs, re-instantiation) with
+  both stores required to agree on results, backtraces, fuel and
+  state hashes; misuse (wrong-kind and foreign objects, bad raw calls,
+  short resolve buffers) must answer BADCALL, 0 or -1 and change
+  nothing; a hooked store's memory never moves, grows zeroed, and
+  swashm_release returns every byte to the hook.
+- Harness bugs found on the way, all in M4's own files: fuzz_oom's
+  imported zero values left the upper bytes of the swashm_Val union
+  uninitialized (`{type, {}}` sets only .i32), so newglobal sometimes
+  failed at random; fuzz_api picked wrong-kind pointers that were
+  sometimes the real object, and early misuse raw calls could run;
+  fuzz_run's first frame check used the module's length for the twin's
+  frames. No swashm bugs.
+- Seeds (fuzz/corpus/TARGET, 11 targets, about 11,000 files, 4.3 MB).
+  Candidates: spec2 and tests/wast modules (for fuzz_oom also behind a
+  raw-mode header), fuzz/regress, and build/campaign-m2's corpora, each
+  as-is and behind a 0 byte; -merge=1, then -set_cover_merge=1 of
+  files no larger than 768 B (smith targets), 1 KiB (oom), 1.5 KiB
+  (verify) or 32 KiB (json), keeping 85-98% of each full merge's
+  edges. The set cover kept none of the as-is modules for fuzz_oom
+  (round 1 adds them; see below). fuzz_api's 89 seeds were the set
+  cover of its smoke corpus (round 1 replaces them).
+- fuzz/campaign.sh builds build/fuzz if needed and runs every target
+  for a CPU-hour budget (-fork=J, -max_total_time = budget / J, nice
+  19, /usr/bin/time -p), collecting artifacts in DIR/art/TARGET and
+  appending one ledger row per target. It never signals any process.
+
+### M4 review, fuzz round 1 (m4b-fix-fuzz-r1)
+
+- G-oom's call oracle was status-only: a grow that reported success
+  after an injected OOM without growing passed every ctest. The sweep
+  (and the one-case mode's step 6) now runs the calls uninjected in a
+  fresh store first and compares each call's computed outcome (status,
+  trap, fuel, results, exported globals, memory 0's bytes) and the
+  sizes it left (memory 0, exported memories and tables): equal when
+  the failure didn't fire; when it did, equal up to the first call that
+  computed differently, and never the same computation with different
+  sizes. A retried instantiation after an OOM must put its instance and
+  memory at the reference's region offsets, so an OOM that consumes
+  region space fails (it passed before; only unit_store caught it).
+- fuzz/regress/fuzz_oom gains sweep modules for load and call sites no
+  suite module reached: sweep-names (wat2wasm --debug-names),
+  sweep-names-odd (duplicate and out-of-range indexes, a second name
+  section), sweep-names-custom, sweep-nest-valid and -invalid (80
+  nested blocks, past the 64 Nesting bits), sweep-grow-relocate, and
+  sweep-grow-table and sweep-grow-memory, which fill the 48 MiB
+  region so that a grow can't double but fits at its size, the only
+  way the fallback allocations (store.cpp memgrow and tablegrow) are
+  reached under injection. Mutants each of these now catch, all of
+  which passed every ctest before: names dropped on OOM (module.cpp),
+  memory.grow and table.grow claiming success on a refused first or
+  fallback allocation, an instantiate OOM leaking region space.
+  sweep-grow-table, in WAT (sweep-grow-memory is alike, with 4 memory
+  steps of 31 pages, the newer grow, 14 grows of table g by 250,000,
+  then memory.grow 1):
+
+      (module
+        (table $a (export "a") 0 funcref)
+        (table $f (export "f") 0 funcref)
+        (func $step (result i32)
+          (table.grow $a (ref.null func) (i32.const 250000)))
+        (func $f (result i32) (table.grow $f (ref.null func) (i32.const 1)))
+        (func $one (result i32) (table.grow $a (ref.null func) (i32.const 1)))
+        (func $size (result i32) (table.size $a))
+        ;; exports step0..step9 of $step, then newer, one, size
+      )
+
+- fuzz_oom's one-case mode takes the NAMES, CUSTOM and CANONNAN load
+  flags from mode bits 1-3, so libFuzzer reaches the flagged paths.
+- Seeds: fuzz/corpus/fuzz_oom adds 437 as-is modules (spec2 and
+  tests/wast modules under 1 KiB plus the sweep modules, set-cover
+  merged against the existing corpus), so a campaign starts in the
+  sweep mode. fuzz/corpus/fuzz_api is now the set cover of the old
+  seeds with fuzz_run's and fuzz_resume's corpora through fuzz_api
+  (800 seeds, median 471 B): the old 1-4 byte seeds all made the same
+  one-function module, and a callraw mutant that dropped a result slot
+  survived a 4-minute run from them (review); it fails at once on the new ones.
+  fuzz/regress/fuzz_api (20 of them, 4 that catch that mutant) gives
+  fuzz_api a fuzz-regress test. The 5 JSON scripts misfiled in
+  fuzz_load are gone, and the fuzz_json seeds' source_filename paths
+  are relative.
+- campaign.sh: a target's result comes from its artifacts (any crash-,
+  timeout-, oom- or leak- file fails the campaign), since libFuzzer
+  with -fork exits with a child's raw wait status, truncated to 0; the
+  budget is CPU time, in rounds that resume the corpus until 99% of it
+  is spent (before, -max_total_time was the whole wall-clock budget,
+  and the M4 smoke rows above got 66-78% of theirs); the ledger row
+  names the commit built, not the checkout's HEAD at the end; fuzz_oom
+  runs with -timeout=600 (sweeping an 8 KiB module takes over a minute
+  under ASan on a busy machine), fuzz_api with -len_control=0.
 
 ## Hosts
 
@@ -88,3 +270,25 @@ M5).
 | M2 check (84fc498, after G-frame) | Mac, clang 23 and GCC 16 | fresh Debug and Release trees, 0 warnings: ctest 368/368 (clang, with gate-frames-ppc32-O0 run() 2944 B and gate-frames-i686-O0 1228 B), 364/364 (GCC); run() clang 144/336 B; dispatch clang 378; verifier 420 lines, 2 harden sites; spec2 non-SIMD 27,416/27,416 optimized and --plain in all four trees; bench --reps 5, clang: geomean 1.16x of wasm3, worst crc32 1.62x (machine busy) |
 | M2 check (f5a4d7a; unit again at 84fc498) | rat.local: ppc32 big-endian, GCC 15, QEMU | Release and Debug, 0 warnings: ctest 353/353, gate-frames-O0 run() 2992 B (589 functions within 3840 B); unit and api pass; spec2 27,416/27,416 optimized and --plain |
 | M2 NaN-order fix (m2-runfix) | Windows 11 ARM64 VM, x86-64 mingw GCC 16.2 (emulated) | Release only: gate-dispatch 583 (baseline 583), tests/wast 18/18 both modes with JSON from the Mac (nanorder fails 2/18 on master); the rest of ctest passes |
+| M4 fuzz (m4-fuzz) | Mac, clang 23 and GCC 16 | Debug and Release from fresh trees, 0 warnings: ctest 373/373 (clang), 366/366 (GCC), gate-oom/spec2 and gate-oom/wast passing in all four (11-30 s for spec2); build/fuzz (clang, wabt) fuzz-regress 10/10 |
+| M4 fuzz | Ubuntu VM, Windows VMs, rat.local, biron.local, XP laptop | not run by the fuzz agent: the M4 fuzz changes are harness, test registration and script files only; the gate hosts run at the M4 gate |
+| M4 gate round 0 (b4bb4ce) | Mac, clang 23 and GCC 16 | Debug and Release, 0 warnings: ctest 1369/1369 (clang), 1362/1362 (GCC), static gates included; ASan+UBSan 1364/1369 (the five static gates); fuzz tree 1358/1358; spec2 52,893/52,893 optimized and --plain, --strict-text, in all five; every §9.2 mode; G-oom clean; digest eb48a03ae5d0b094; G-perf geomean 1.11x wasm3; 5-minute ASan+UBSan smoke of 11 targets clean |
+| M4 gate round 0 (b4bb4ce) | Ubuntu VM, GCC 15 and clang 21 | matrix Debug and Release, 0 warnings: ctest 1344/1344 (GCC), 1351/1351 (clang); spec2 both modes; digest as on the Mac. MSan unit, api, spec2; TSan interrupt x5 and api; -O0 spec2 in 0.42-0.56 s; ASan+UBSan GCC and clang unit, api, fuzz-regress (GCC after the smith LeakSanitizer fix), spec2 |
+| M4 gate round 0 (b4bb4ce) | Windows 11 ARM64 VM, x86-64 w64devkit GCC 16 (emulated) | matrix Debug and Release, 0 warnings: ctest 1343/1343; spec2 both modes; digest as on the Mac |
+| M4 gate round 0 (e1d6f57) | rat.local: ppc32 big-endian, GCC 15, static, QEMU | matrix Debug and Release, 0 warnings: Release ctest 1350/1350 (gate-oom 1209 s and 472 s), Debug 1348/1350 (gate-oom timed out at 1800 s; no longer registered under an emulator, 0895703); spec2 both modes; digest as on the Mac. UBSan with its runtime, GCC dynamic (b4bb4ce): spec2 52,893/52,893 both modes |
+| M4 gate round 0 | biron.local, XP laptop | skipped: biron's name didn't resolve, the XP laptop's port 22 timed out; both owe a full gate before M5 |
+| M4 round 1 (c30b9b7: m4's library, remote fixes) | biron.local, GCC 16 | tools/remote matrix Debug and Release, 0 warnings: ctest 1360/1360 in both (modes included); spec2 52,893/52,893 optimized and --plain; matrix digest `b4eb7053...` as on the other four hosts |
+| M4 round 1 (c30b9b7) | XP laptop, i686 GCC 16 (no CMake; xpconfig) | matrix Debug and Release, 0 warnings, runners -nostdlib++: unit 395,850/395,850, api and api-plain 511/511, --self-test 180/180; spec2 52,893/52,893 optimized and --plain; matrix digest `b4eb7053...`; --strict-text --strict-swaps, --plain, --chunk 1, 7 and 1000, --reenter and --reenter --chunk 7 digest eb48a03ae5d0b094, --canon and --canon --plain 89ef23981d16b0e7. --alloc fails in both: simd_align.wast, 10 of its 46 modules out of memory at instantiation (18 commands), the hook's 64 MiB reservation per memory having used up XP's 2 GiB of address space; open, owner runner. The M3 and M4 gate otherwise passes on both hosts |
+| M4 gate round 1 (86e4c6b, f04140b) | Mac, clang 23 and GCC 16 | Debug and Release, 0 warnings: ctest 1403/1403 (clang), 1396/1396 (GCC); ASan+UBSan 1398/1403 (the five static gates); fuzz tree 1404/1404, fuzz-regress 11/11; spec2 52,893/52,893 optimized and --plain, text 0; mode digests equal over spec2 and tests/wast; matrix digest `b4eb7053...`. Smoke: 11 targets, 300 s each, -fork=1, ASan+UBSan, 0 findings (6k to 5.5M executions) |
+| M4 gate round 1 (b152e21) | Ubuntu VM, GCC 15 and clang 21 | matrix Debug and Release, 0 warnings: ctest 1381/1381 (GCC), 1388/1388 (clang); digest as on the Mac. ASan+UBSan GCC 1361/1361, clang passing after f04140b (smith-census leaked without the volatile pointer); MSan Release unit, api, api-plain, interrupt, spec2 both ways; TSan interrupt x5 and api; -O0 spec2 both ways 0.56-0.64 s |
+| M4 gate round 1 (86e4c6b) | Windows 11 ARM64 VM, x86-64 w64devkit GCC 16 (emulated) | matrix Debug and Release, 0 warnings: ctest 1379/1379; spec2 both ways; digest as on the Mac (at b152e21 gate-static-selftest failed on the console code page, fixed in 86e4c6b) |
+| M4 gate round 1 (86e4c6b) | biron.local, GCC 16 | matrix Debug and Release, 0 warnings: ctest 1403/1403; spec2 both ways; digest as on the Mac (at b152e21 the build failed on the non-ASCII run/unicode copy, fixed in 4b3ca10) |
+| M4 gate round 1 (b152e21) | rat.local: ppc32 big-endian, GCC 15, static, QEMU | matrix Debug and Release, 0 warnings: ctest 1392/1392; spec2 both ways; digest as on the Mac |
+| M4 gate round 1 (b152e21) | XP laptop, i686 GCC 16 (xpconfig) | matrix Debug and Release, 0 warnings: unit 395,850/0, api and api-plain 609/609, --self-test 182/182, spec2 52,893/52,893 both ways, digest as on the Mac; modes FAIL: --alloc runs simd/simd_align.json out of address space (10 instantiations OOM, 18 commands fail), every other mode's digest equal; open, runner |
+| M4 gate round 2 (c6c8b1d) | Mac, clang 23 and GCC 16 | Debug and Release, 0 warnings: ctest 1406/1406 (clang), 1399/1399 (GCC); ASan+UBSan 1401/1406 (the five static gates); fuzz tree 1407/1407, fuzz-regress included; spec2 52,893/52,893 optimized and --plain, text 0; mode digests (--alloc32 included) equal over spec2 and tests/wast; matrix digest `b4eb7053...`. Smoke: 11 targets, 300 s each, -fork=1, ASan+UBSan, 0 findings (16k to 4.7M executions) |
+| M4 gate round 2 (c6c8b1d) | Ubuntu VM, GCC 15 and clang 21 | matrix Debug and Release, 0 warnings: ctest 1384/1384 (GCC), 1391/1391 (clang); digest as on the Mac. ASan+UBSan GCC 1364/1364, clang 1367/1367, spec2 both ways; MSan Release unit, api, api-plain, interrupt, spec2 both ways; TSan interrupt x5 and api; -O0 spec2 both ways 0.76-0.86 s |
+| M4 gate round 2 (c6c8b1d) | Windows 11 ARM64 VM, x86-64 w64devkit GCC 16 (emulated) | matrix Debug and Release, 0 warnings: ctest 1382/1382; spec2 both ways; digest as on the Mac |
+| M4 gate round 2 (c6c8b1d) | biron.local, GCC 16 | matrix Debug and Release, 0 warnings: ctest 1406/1406; spec2 both ways; digest as on the Mac |
+| M4 gate round 2 (c6c8b1d) | rat.local: ppc32 big-endian, GCC 15, static, QEMU | matrix Debug and Release, 0 warnings: ctest 1395/1395; spec2 both ways; digest as on the Mac |
+| M4 gate round 2 (c6c8b1d) | XP laptop, i686 GCC 16 (xpconfig) | matrix Debug and Release, 0 warnings: unit 395,850/0, api and api-plain 609/609, --self-test 186/186, spec2 52,893/52,893 both ways, digest as on the Mac; modes pass, --alloc included (the 512 MiB per-file budget): digest eb48a03ae5d0b094, canon 89ef23981d16b0e7. The M3 and M4 gate passes on both hosts |
+| M4 tip (a1ef0ad), after the G-fuzz fixes | biron.local, rat.local, XP laptop | library unchanged since the gate; tests/api.c gains test_suspendother (pool 72 MiB): biron ctest 1406/1406, rat 1395/1395 both builds, XP api and api-plain 662/662, unit 395,850/0, modes pass; one digest b4eb7053… over all six configurations. Mac clang and GCC debug: api, api-plain, api-c99 pass |

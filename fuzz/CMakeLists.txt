@@ -2,7 +2,8 @@
 #
 # Targets: fuzz_load (swashm_load's oracles) and fuzz_json (the spec
 # runner's JSON parser and command reader), from M1's runner; M2's smith
-# and verify agents add the rest. Each is one call:
+# and verify agents add the rest, and M4's fuzz agent fuzz_api (the
+# embedding API two ways, and its misuse). Each is one call:
 #
 #   swashm_add_fuzzer(<name> [UNITY] <source>...)
 #
@@ -107,6 +108,9 @@ swashm_add_fuzzer(fuzz_oom fuzz_oom.cpp)
 swashm_add_fuzzer(fuzz_chaos fuzz_chaos.cpp)
 swashm_add_fuzzer(fuzz_diff fuzz_diff.cpp)
 
+# M4 fuzz: the embedding API two ways, and its misuse
+swashm_add_fuzzer(fuzz_api fuzz_api.cpp)
+
 # fuzz_diff against wasm3: off by default; libm3.a built out of tree
 # from a wasm3 checkout with -Dd_m3GuardedMemory=0 (fuzz/fuzz_diff.cpp).
 option(SWASHM_FUZZ_WASM3 "Build fuzz_diff against wasm3" OFF)
@@ -124,7 +128,7 @@ if(SWASHM_FUZZ_WASM3)
 endif()
 
 foreach(t fuzz_load fuzz_json fuzz_verify fuzz_run fuzz_resume fuzz_stack
-          fuzz_oom fuzz_chaos fuzz_diff)
+          fuzz_oom fuzz_chaos fuzz_diff fuzz_api)
   set(regress ${CMAKE_CURRENT_SOURCE_DIR}/regress/${t})
   if(IS_DIRECTORY ${regress})
     if(SWASHM_HAVE_LIBFUZZER)

@@ -11,8 +11,9 @@
 // all go wild. Instantiation runs under CALLFUEL, then up to MAXCALLS
 // export calls, each under CALLFUEL, abandoning resumable stops.
 // Oracles: no crash or sanitizer report (§9.1: the TCB checks what it
-// follows), every status a known one, every trap code a known one, and
-// fuel never above what was set. Seeds: any bytes. Owner: M2 smith.
+// follows), every status a known one but BADCALL (the harness misuses
+// nothing), resumable exactly for a stop, every trap code a known one,
+// and fuel never above what was set. Seeds: any bytes. Owner: M2 smith.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -52,7 +53,7 @@ static void scribble(void *ctx, unsigned long long *slots, int n)
 
 static void checkresult(swashm_Result r, i64 fuel, Run *run)
 {
-    check(r.status>=SWASHM_OK && r.status<=SWASHM_BADCALL, "unknown status");
+    checktop(r);                    // a known status, never BADCALL
     if (r.status == SWASHM_TRAP) {
         check(r.trap>=SWASHM_TRAP_UNREACHABLE &&
               r.trap<=SWASHM_TRAP_INTERNAL, "unknown trap code");

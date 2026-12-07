@@ -41,3 +41,20 @@ function(swashm_runner_args wast out)
   endif()
   set(${out} "${extra}" PARENT_SCOPE)
 endfunction()
+
+# The runner modes (SWASHM_SPEC_MODES entries) a script of swashm's own
+# leaves out, with lines ";; runner skips: MODE...": a script that
+# checks NaN bits that only some operations canonicalize has no
+# --canon run, for instance.
+function(swashm_runner_skips wast out)
+  set(skips "")
+  if(EXISTS "${wast}")
+    file(STRINGS "${wast}" lines REGEX "^;; runner skips: ")
+    foreach(line IN LISTS lines)
+      string(REGEX REPLACE "^;; runner skips: " "" line "${line}")
+      separate_arguments(modes UNIX_COMMAND "${line}")
+      list(APPEND skips ${modes})
+    endforeach()
+  endif()
+  set(${out} "${skips}" PARENT_SCOPE)
+endfunction()

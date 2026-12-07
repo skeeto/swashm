@@ -1,8 +1,8 @@
-# tools/CMakeLists.txt: the static gates (§9.4); swashm-run later (M4)
+# tools/CMakeLists.txt: the static gates (§9.4) and swashm-run (M4)
 #
 # Added when SWASHM_TOOLS or SWASHM_TESTS is on. The gates are CTests,
 # labeled "gate", so they exist with SWASHM_TESTS, whatever SWASHM_TOOLS
-# says; swashm-run (M4) goes after them under SWASHM_TOOLS alone. The
+# says; swashm-run follows them under SWASHM_TOOLS alone. The
 # gate objects compile swashm.cpp at -O2 and at -O0 with the mandatory
 # flags alone (no sanitizer, no -Og, no SWASHM_CHECKED) and -fstack-usage,
 # whatever the build type:
@@ -30,7 +30,11 @@
 #                          "// The linker", at most 600 lines (§6.13)
 #   gate-interfaces        interfaces.cmake: every cross-file prototype
 #                          in defs.cpp is named in design §12.3
-#   gate-static-selftest   gateselftest.cmake: those three fail on
+#   gate-design            designfiles.cmake: design §1.1, §9.3 and §9.5
+#                          name every test, gate and fuzz source, unit
+#                          fragment and fuzz target, and the design
+#                          gives spectest.cpp's digest constants
+#   gate-static-selftest   gateselftest.cmake: those four fail on
 #                          fixtures past their limits
 #   gate-dispatch-selftest dispatchselftest.cmake: dispatch.cmake reads
 #                          canned objdump output of each toolchain right
@@ -141,12 +145,16 @@ if(SWASHM_TESTS)
     COMMAND ${CMAKE_COMMAND} "-DDEFS=${PROJECT_SOURCE_DIR}/src/defs.cpp"
             "-DDESIGN=${PROJECT_SOURCE_DIR}/doc/design.md"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/interfaces.cmake)
+  add_test(NAME gate-design
+    COMMAND ${CMAKE_COMMAND} "-DROOT=${PROJECT_SOURCE_DIR}"
+            "-DDESIGN=${PROJECT_SOURCE_DIR}/doc/design.md"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/designfiles.cmake)
   add_test(NAME gate-static-selftest
     COMMAND ${CMAKE_COMMAND} "-DDIR=${CMAKE_CURRENT_BINARY_DIR}/gatefixtures"
             "-DTOOLS=${CMAKE_CURRENT_SOURCE_DIR}"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/gateselftest.cmake)
   set_tests_properties(gate-harden gate-verifier-size gate-interfaces
-                       gate-static-selftest
+                       gate-design gate-static-selftest
                        PROPERTIES LABELS gate)
 
   add_test(NAME gate-dispatch-selftest
@@ -202,4 +210,90 @@ if(SWASHM_TESTS)
               -P ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.cmake)
     set_tests_properties(gate-dispatch-${name} PROPERTIES LABELS gate)
   endforeach()
+endif()
+
+# swashm-run (M4 embed), under SWASHM_TOOLS: the command-line runner and
+# embedding example. With SWASHM_TESTS and wabt's wat2wasm, run/* CTests
+# (label "tool") run it on swashm-run-test.wat: results, host imports,
+# traps with backtraces, fuel, both memory modes, arguments, misuse.
+
+if(SWASHM_TOOLS)
+  add_executable(swashm-run swashm-run.cpp)
+  swashm_flags(swashm-run)
+  target_link_libraries(swashm-run PRIVATE swashm::swashm)
+  if(WIN32)
+    target_link_libraries(swashm-run PRIVATE kernel32 shell32)
+  endif()
+endif()
+
+find_program(SWASHM_WAT2WASM NAMES wat2wasm DOC "wabt's wat2wasm")
+if(SWASHM_TOOLS AND SWASHM_TESTS AND SWASHM_WAT2WASM)
+  # The module, and a copy named outside any one ANSI code page, which
+  # run/unicode makes itself: a build rule naming it fails on Windows,
+  # where Ninja runs commands through cmd.exe in the ANSI code page.
+  set(runwasm ${CMAKE_CURRENT_BINARY_DIR}/swashm-run-test.wasm)
+  set(uniwasm ${CMAKE_CURRENT_BINARY_DIR}/tëst-тест.wasm)
+  add_custom_command(OUTPUT ${runwasm}
+    COMMAND ${SWASHM_WAT2WASM} --debug-names
+            ${CMAKE_CURRENT_SOURCE_DIR}/swashm-run-test.wat -o ${runwasm}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/swashm-run-test.wat VERBATIM)
+  add_custom_target(swashm-run-test-wasm ALL DEPENDS ${runwasm})
+
+  # run/NAME: swashm-run with ARGS must exit with STATUS (0 success, 1 a
+  # failed module, 2 usage) and print exactly what REGEX matches, stdout
+  # and stderr together (runtest.cmake anchors it at both ends). Each
+  # case goes to a file, so no command line carries the regex.
+  function(swashm_runtest name status regex)
+    set(case ${CMAKE_CURRENT_BINARY_DIR}/run/${name}.cmake)
+    set(args "")
+    foreach(a IN LISTS ARGN)
+      string(APPEND args " [==[${a}]==]")
+    endforeach()
+    file(WRITE ${case} "set(STATUS ${status})\nset(REGEX [==[${regex}]==])\n"
+                       "set(ARGS${args})\n")
+    add_test(NAME run/${name}
+      COMMAND ${CMAKE_COMMAND} -DRUN=$<TARGET_FILE:swashm-run> -DCASE=${case}
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/runtest.cmake)
+    set_tests_properties(run/${name} PROPERTIES LABELS tool)
+  endfunction()
+  set(w ${runwasm})
+  set(at "at offset 0x[0-9a-f]+")
+  set(usage "usage: swashm-run [^\n]*\n(  [^\n]*\n)+")
+  swashm_runtest(add 0 "i32 -3\n" ${w} add 2 -5)
+  swashm_runtest(add-hex 0 "i32 -1\n" ${w} add 0xffffffff 0)
+  swashm_runtest(unicode 0 "i32 3\n" ${uniwasm} add 1 2)
+  file(APPEND ${CMAKE_CURRENT_BINARY_DIR}/run/unicode.cmake
+       "set(COPY [==[${runwasm}]==] [==[${uniwasm}]==])\n")
+  swashm_runtest(unicode-export 2 "swashm-run: no exported function \"\\\\xd1\\\\x82\"\n"
+                 ${w} т)
+  swashm_runtest(hello 0 "hello, world\n" ${w} hello)
+  swashm_runtest(trap 1 "swashm-run: trap: integer divide by zero\n  #0 func 7 \"div\" ${at}\n  #1 func 8 \"callsdiv\" ${at}\n"
+                 ${w} callsdiv 0)
+  swashm_runtest(hosttrap 1 "swashm-run: trap: boom\n  #0 host function\n  #1 func 9 \"boom\" ${at}\n"
+                 ${w} boom)
+  swashm_runtest(fuel 1 "swashm-run: out of fuel [(]the next step needs [0-9]+[)]\n  #0 func 6 \"spin\" ${at}\n"
+                 -f 1000 ${w} spin)
+  swashm_runtest(fuel-zero 1 "swashm-run: out of fuel [(]the next step needs [0-9]+[)]\n  #0 func 4 \"add\"\n"
+                 -f 0 ${w} add 1 2)
+  swashm_runtest(fuel-negative 2 "${usage}" -f -1 ${w} add 1 2)
+  swashm_runtest(hostfuel 0 "i64 99[0-9][0-9]\ni64 99[0-9][0-9]\n"
+                 -f 10000 ${w} fuel)
+  swashm_runtest(floats 0 "f64 3.1415926535897931 0x400921fb54442d18\nf32 1.5 0x3fc00000\n"
+                 ${w} swap 1.5 0x400921fb54442d18)
+  swashm_runtest(v128 0 "v128 0x000102030405060708090a0b0c0d0e0f\n"
+                 ${w} id128 0x000102030405060708090a0b0c0d0e0f)
+  swashm_runtest(grow-hook 0 "i32 1\n" -H ${w} grow)
+  swashm_runtest(grow-region 0 "i32 1\n" -r ${w} grow)
+  swashm_runtest(grow-cap 0 "i32 -1\n" -p 1 ${w} grow)
+  swashm_runtest(list 0 "(import \"host\" \"[a-z_0-9]+\" func [^\n]*\n)+(export \"[a-z_0-9]+\" [^\n]*\n)*export \"add\" func [[]i32 i32[]] -> [[]i32[]]\n(export \"[a-z_0-9]+\" [^\n]*\n)+"
+                 -l ${w})
+  swashm_runtest(badarg 2 "swashm-run: argument \"x\" is not i32\n" ${w} add x 1)
+  swashm_runtest(badcount 2 "swashm-run: \"add\" takes [[]i32 i32[]] -> [[]i32[]]\n" ${w} add 1)
+  swashm_runtest(noexport 2 "swashm-run: no exported function \"nope\"\n" ${w} nope)
+  swashm_runtest(noinput 2 "swashm-run: cannot read \"[^\n]*nonexistent.wasm\"\n"
+                 ${CMAKE_CURRENT_BINARY_DIR}/nonexistent.wasm)
+  swashm_runtest(usage 2 "${usage}" -f)
+  swashm_runtest(stack-small 2 "${usage}" -s 7 ${w} add 1 2)
+  swashm_runtest(stack-region 2 "swashm-run: store region too small for the stack [(]-R, -s[)]\n"
+                 -R 4 -s 0x10000000 ${w} add 1 2)
 endif()

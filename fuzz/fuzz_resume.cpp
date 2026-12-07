@@ -3,7 +3,7 @@
 // Input: smith's bytes (fuzz/smith.cpp), then the harness's: the exec's
 // slice, the pieces fuel comes in, how often to interrupt, and the
 // calls. The module loads once, optimized, and runs twice, each in its
-// own store, reentering on a side exec (whose stops can't resume):
+// own store, reentering on a side exec (whose stops become traps):
 //   A  the reference: yields don't stop, no interrupts, and each of
 //      instantiation and the calls gets CALLFUEL at once;
 //   B  the slice from the input (1 to 2^16 or the default), yields that

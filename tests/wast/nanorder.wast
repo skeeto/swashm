@@ -19,6 +19,8 @@
 ;; same script with fusion off. Under --canon every NaN here would be
 ;; canonical: this script is not for that mode.
 ;;
+;; runner skips: canon
+;;
 ;; This is free and unencumbered software released into the public domain.
 
 (module

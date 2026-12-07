@@ -30,8 +30,10 @@
 // exception is swashm_interrupt.
 //
 // Lifetimes. A module must outlive every store that instantiated it, and
-// with SWASHM_LOAD_BORROW the input bytes must outlive the module. All
-// store objects live until the host discards the region; nothing is
+// with SWASHM_LOAD_BORROW the input bytes must outlive the module. Bytes
+// changed after loading change only the borrowed data segments, names
+// and custom sections, which are read from them as they are. All store
+// objects live until the host discards the region; nothing is
 // freed individually. swashm_release returns memories obtained through a
 // swashm_Alloc hook. Strings returned are borrowed: module strings live
 // with the module, messages are static unless noted.
@@ -385,7 +387,10 @@ typedef struct {                    // zero fields take the defaults shown
                                     //   memories stop at 65536 anyway
     unsigned long long tableelems;  // cap on any table (10000000)
     int                reentry;     // nested runs through host functions,
-                                    //   counting the outermost (32)
+                                    //   counting the outermost (32); each
+                                    //   takes native stack, about 600 B at
+                                    //   -O2 plus the host function's own
+                                    //   frames: size it to the thread's
     swashm_Alloc       alloc;       // linear memory hook (memories live in
                                     //   the store region)
     void              *allocctx;    // passed to alloc
@@ -422,7 +427,9 @@ long long swashm_fuel(swashm_Exec *);
 
 // Ask the exec to stop with SWASHM_INTERRUPTED at its next fuel refill,
 // within about one slice of instructions. The one call that may come
-// from another thread. A stop clears the request.
+// from another thread. Only that stop clears the request: one still
+// pending at another stop, or when a call returns, stops a later resume
+// or call at its first refill. Anything but an exec is ignored.
 void swashm_interrupt(swashm_Exec *);
 
 
@@ -540,10 +547,15 @@ typedef struct {
 // order. Links, allocates everything, evaluates initializers, applies
 // segments, then runs the start function on the exec. Outcomes:
 //   OK                  instance ready
+//   BADCALL             misuse, such as n not the module's import count
 //   LINKERR, OOM, LIMIT nothing was created or changed
 //   TRAP or EXCEPTION   a segment or the start function trapped: earlier
 //                       segment writes stay, as the spec requires, and
-//                       the instance is failed (no exports)
+//                       the instance is failed (no exports); so is a
+//                       host function in it passing on a nested call's
+//                       BADCALL, LINKERR, OOM, LIMIT or load status
+//   EXHAUSTED, or a     the start function ended so, as a trap would
+//   stop not resumable    (a stop in a nested call)
 //   a resumable stop    the start function is suspended and the
 //                       instance initializing; swashm_resume finishes it
 swashm_Result swashm_instantiate(swashm_Exec *, swashm_Module *,

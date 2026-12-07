@@ -13,7 +13,9 @@
 // Oracles, each a trap after a message on stderr:
 //   - P and O agree on every outcome: status, trap code, resumability,
 //     need, results (bits, NaN payloads included; funcrefs by export),
-//     the remaining fuel, the side exec's fuel and the host's charges;
+//     the remaining fuel, the side exec's fuel and the host's charges,
+//     and, for a call that doesn't complete, the backtrace: the same
+//     frames, functions and byte offsets, each frame well-formed;
 //     on every global after each call; and on the hash of memory,
 //     globals and tables at the end;
 //   - W agrees with O on every outcome and on the final state while it
@@ -22,7 +24,8 @@
 //   - the twin's counter: for every completed instantiation and call
 //     while W tracks, the change in W's "count" equals O's fuel
 //     consumed, main and side exec, less the host's swashm_charge total.
-// Seeds: any bytes; smith maps every input to a valid module. Owner: M2 smith.
+// Seeds: any bytes; smith maps every input to a valid module. Owner: M2
+// smith; backtraces, M4 fuzz.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -32,12 +35,63 @@
 #include "../swashm_test.h"
 #include "smith.cpp"
 
-struct Delta {
-    i64 consumed;                   // main and side, less the charges
-    i64 side;
-    i64 charged;
-    b32 nestedstop;
+enum {
+    MAXTRACE = 32,
 };
+
+struct Trace {
+    i64 n;
+    i32 funcidx[MAXTRACE];
+    i64 offset[MAXTRACE];
+};
+
+struct Delta {
+    i64   consumed;                 // main and side, less the charges
+    i64   side;
+    i64   charged;
+    b32   nestedstop;
+    Trace trace;                    // when the call didn't complete
+};
+
+static iz wasmlen;                  // the larger module's, for offsets
+
+// The backtrace of the exec's last trap or stop, each frame checked.
+static Trace traceof(Run *r)
+{
+    Trace        t = {};
+    swashm_Frame f[MAXTRACE];
+    t.n = swashm_backtrace(r->x, f, MAXTRACE);
+    check(t.n>=0 && t.n==swashm_backtrace(r->x, 0, 0), "backtrace count");
+    for (i64 i = 0; i<t.n && i<MAXTRACE; i++) {
+        check(!!f[i].func, "a frame without a function");
+        check(!f[i].instance == (f[i].funcidx<0), "a host frame mismatch");
+        check(f[i].offset>=-1 && f[i].offset<wasmlen, "a frame's offset");
+        t.funcidx[i] = f[i].funcidx;
+        t.offset[i]  = f[i].offset;
+    }
+    return t;
+}
+
+static void sametrace(Trace *a, Trace *b, i32 call)
+{
+    b32 same = a->n == b->n;
+    for (i64 i = 0; same && i<a->n && i<MAXTRACE; i++) {
+        same = a->funcidx[i]==b->funcidx[i] && a->offset[i]==b->offset[i];
+    }
+    if (!same) {
+        fprintf(stderr, "fuzz_run: backtraces differ at call %d\n", call);
+        for (i32 k = 0; k < 2; k++) {
+            Trace *t = k ? b : a;
+            fprintf(stderr, "  %s:", k ? "second" : "first ");
+            for (i64 i = 0; i<t->n && i<MAXTRACE; i++) {
+                fprintf(stderr, " f%d@%lld", t->funcidx[i],
+                        (long long)t->offset[i]);
+            }
+            fputs("\n", stderr);
+        }
+        __builtin_trap();
+    }
+}
 
 static Outcome docall(Run *r, Exports *e, Args *a, i64 fuel, Delta *d)
 {
@@ -48,6 +102,9 @@ static Outcome docall(Run *r, Exports *e, Args *a, i64 fuel, Delta *d)
     swashm_Val    vals[MAXRESULTS] = {};
     swashm_Result res = settle(r, startcall(r, e, a, vals));
     Outcome       o   = outcome(r, res, vals, e->sig[a->func].nresults);
+    if (res.status != SWASHM_OK) {
+        d->trace = traceof(r);
+    }
     if (res.resumable) {
         swashm_abandon(r->x);
     }
@@ -102,6 +159,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     Smith  sm = smith(&a, input, len, SmithConfig{});
     Stream st = newstream(input, len, sm.used);
+    wasmlen = sm.len>sm.twinlen ? sm.len : sm.twinlen;  // W's frames too
     swashm_Module *mp = loadsmith(&a, sm.wasm, sm.len, 1);
     swashm_Module *mo = loadsmith(&a, sm.wasm, sm.len, 0);
     swashm_Module *mw = loadsmith(&a, sm.twin, sm.twinlen, 0);
@@ -152,6 +210,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         Outcome rp = docall(&p, &e, &args, CALLFUEL, &dp);
         Outcome ro = docall(&o, &e, &args, CALLFUEL, &dop);
         compare("plain and optimized calls", &rp, &ro, call);
+        sametrace(&dp.trace, &dop.trace, call);
         check(dp.side==dop.side && dp.charged==dop.charged &&
               dp.nestedstop==dop.nestedstop,
               "plain and optimized host effects differ");

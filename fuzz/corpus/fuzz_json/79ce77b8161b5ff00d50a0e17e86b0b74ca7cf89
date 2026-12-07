@@ -1,0 +1,16 @@
+{"source_filename": "tests/wast/fuelout.wast",
+ "commands": [
+  {"type": "module", "line": 14, "filename": "fuelout.0.wasm"}, 
+  {"type": "assert_return", "line": 41, "action": {"type": "invoke", "field": "nop50", "args": []}, "expected": []}, 
+  {"type": "assert_trap", "line": 42, "action": {"type": "invoke", "field": "nop51", "args": []}, "text": "out of fuel", "expected": []}, 
+  {"type": "assert_return", "line": 43, "action": {"type": "invoke", "field": "countdown", "args": [{"type": "i32", "value": "10"}]}, "expected": []}, 
+  {"type": "assert_trap", "line": 44, "action": {"type": "invoke", "field": "countdown", "args": [{"type": "i32", "value": "11"}]}, "text": "out of fuel", "expected": []}, 
+  {"type": "assert_return", "line": 45, "action": {"type": "invoke", "field": "fill", "args": [{"type": "i32", "value": "1503"}]}, "expected": []}, 
+  {"type": "assert_trap", "line": 46, "action": {"type": "invoke", "field": "fill", "args": [{"type": "i32", "value": "1504"}]}, "text": "out of fuel", "expected": []}, 
+  {"type": "assert_return", "line": 47, "action": {"type": "invoke", "field": "grow", "args": [{"type": "i32", "value": "1"}]}, "expected": [{"type": "i32", "value": "4294967295"}]}, 
+  {"type": "assert_trap", "line": 48, "action": {"type": "invoke", "field": "spin", "args": []}, "text": "out of fuel", "expected": []}, 
+  {"type": "assert_exhaustion", "line": 49, "action": {"type": "invoke", "field": "rec", "args": []}, "text": "out of fuel", "expected": []}, 
+  {"type": "assert_return", "line": 50, "action": {"type": "invoke", "field": "nop50", "args": []}, "expected": []}, 
+  {"type": "module", "line": 52, "filename": "fuelout.1.wasm"}, 
+  {"type": "assert_trap", "line": 56, "action": {"type": "invoke", "field": "grow", "args": [{"type": "i32", "value": "1"}]}, "text": "out of fuel", "expected": [{"type": "i32"}]}, 
+  {"type": "assert_return", "line": 57, "action": {"type": "invoke", "field": "grow", "args": [{"type": "i32", "value": "0"}]}, "expected": [{"type": "i32", "value": "1"}]}]}

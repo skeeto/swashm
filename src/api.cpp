@@ -15,10 +15,11 @@
 // bottom activation suspends the exec, for swashm_resume; every other
 // outcome discards the activation's frames by restoring the registers.
 // The exec's stop snapshot, for backtraces, is taken at every outcome
-// but OK, except that a host function failing after a failed nested
-// call keeps the nested call's (§7.6). Calls into a store from its
-// swashm_Alloc hook are misuse (store.cpp's hookcall). Owners: M1
-// reader (loading and module introspection), M2 embed (the rest).
+// but OK, except that a host function passing on the status of its last
+// nested call, which failed, keeps the nested call's (§7.6). Calls into
+// a store from its swashm_Alloc hook are misuse (store.cpp's hookcall).
+// Owners: M1 reader (loading and module introspection), M2 embed (the
+// rest).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -35,10 +36,12 @@ static b32 isstop(i32 st)
 //
 // The stop snapshot: when a host function's status ends the activation
 // (hoststatus sets x->resumehost), the snapshot's target is that host
-// function, the innermost frame. If it failed after a nested call that
-// failed, callhost left that call's deeper snapshot, which stays: the
-// stack the failure came from (§7.6). A nested activation's stop can
-// never be resumed, so its resume marker goes with it.
+// function, the innermost frame. If it passed on the status of its last
+// nested call, which failed, callhost left that call's deeper snapshot,
+// which stays: the stack the failure came from (§7.6). Any activation
+// that ends OK drops the snapshot, so a failure a host function swallowed
+// never shows under a later one. A nested activation's stop can never be
+// resumed, so its resume marker goes with it.
 static i32 enter(swashm_Exec *x, i32 d)
 {
     swashm_Store *s = x->store;
@@ -52,6 +55,10 @@ static i32 enter(swashm_Exec *x, i32 d)
         x->stop        = x->r;
         x->stop.target = from ? from : x->r.target;
         x->stopdepth   = d + 1;
+        x->stopstatus  = st;
+    }
+    if (st == SWASHM_OK) {
+        x->stopdepth = 0;           // a nested failure some host swallowed
     }
     if (!d && isstop(st)) {
         x->state = EXEC_SUSPENDED;
@@ -96,6 +103,7 @@ static i32 invoke(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->trap       = 0;
     x->msglen     = 0;
     x->need       = 0;
+    x->stopdepth  = 0;              // the last failure is this call's
     return enter(x, d);
 }
 
@@ -692,12 +700,16 @@ swashm_Result swashm_resume(swashm_Exec *x)
     CanonType  *t       = x->r.target->type;
     swashm_Val *results = x->r.results;
     u64        *raw     = x->r.rawslots;
-    x->trap   = 0;
-    x->msglen = 0;
-    x->need   = 0;
+    x->trap      = 0;
+    x->msglen    = 0;
+    x->need      = 0;
+    x->stopdepth = 0;
 
-    i32 st = enter(x, 0);                   // a bottom activation's frame
-    if (st == SWASHM_OK) {                  //   is the stack's base
+    i32 st = enter(x, 0);
+    if (x->starting) {
+        st = startstatus(x, st);
+    }
+    if (st == SWASHM_OK) {      // the bottom frame is the stack's base
         if (results) {
             putresults(t, x->stack, results);
         }
@@ -840,8 +852,14 @@ swashm_Size swashm_backtrace(swashm_Exec *x, swashm_Frame *frames,
         // called from the stub or from Wasm; then the activation's
         // innermost frame, then its records down to the one its ENTER
         // pushed, which returns to the stub's EXIT
+        // A stop or failure at the stub's ENTER, before the callee's first
+        // instruction (its entry can't be paid, an interrupt request was
+        // pending), shows the callee, where the resume continues, with
+        // offset -1: no instruction of it has run
         if (k==x->stopdepth && r.target && r.target->host) {
             tracehost(&t, r.target);
+        } else if (r.ip==x->stub && r.target && r.target->code) {
+            tracewasm(&t, r.target->inst, r.target->code->ir, 0);
         }
         if (r.ip != x->stub) {
             tracewasm(&t, r.inst, r.ip, 0);

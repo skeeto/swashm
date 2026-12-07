@@ -703,6 +703,7 @@ struct swashm_Exec {
     u8               msg[256];  // a host trap's text
     Regs             stop;      // backtrace snapshot of the last trap or stop
     i32              stopdepth;
+    i32              stopstatus;    // the status the snapshot was taken for
     u64              exn;       // 3.0: exception in flight or uncaught
     i64              debt;      // 3.0: collector work not yet charged
     swashm_Exec     *next;      // the store's list

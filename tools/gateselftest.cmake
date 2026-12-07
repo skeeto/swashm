@@ -1,14 +1,17 @@
-# gateselftest.cmake: the harden, verifier size and interfaces gates'
-# self-test
+# gateselftest.cmake: the harden, verifier size, interfaces and design
+# files gates' self-test
 #
 #   cmake -DDIR=scratch -DTOOLS=tools -P gateselftest.cmake
 #
-# Writes fixtures under DIR and runs harden.cmake, verifiersize.cmake and
-# interfaces.cmake on them, failing unless each gate passes at its limit,
-# fails one past it with the right count, and fails a verify.cpp without
-# its headings. interfaces.cmake must pass a design naming every
-# prototype, ignoring definitions and comments, and fail one missing a
-# prototype, a design without §12.3, and a defs.cpp with no prototypes.
+# Writes fixtures under DIR and runs harden.cmake, verifiersize.cmake,
+# interfaces.cmake and designfiles.cmake on them, failing unless each
+# gate passes at its limit, fails one past it with the right count, and
+# fails a verify.cpp without its headings. interfaces.cmake must pass a
+# design naming every prototype, ignoring definitions and comments, and
+# fail one missing a prototype, a design without §12.3, and a defs.cpp
+# with no prototypes. designfiles.cmake must pass a design naming a
+# tree's files, areas and targets, and fail one losing any of them, the
+# digest constants or §9.5, and a tree with no unit fragment.
 # The harden fixture also holds what must not count: the #define, an
 # identifier ending in harden, and a .h file outside the glob.
 #
@@ -108,7 +111,55 @@ expect(interfaces.cmake "no .*12.3 in"
 expect(interfaces.cmake "only 0 prototypes"
        "-DDEFS=${DIR}/ok.md" "-DDESIGN=${DIR}/ok.md")
 
+# designfiles: a tree of two unit fragments, two fuzz targets (one under
+# §1.1's glob), a test source and the digest constants, against a design
+# naming them all, then designs that each lose one
+set(droot "${DIR}/designtree")
+file(REMOVE_RECURSE "${droot}")
+file(WRITE "${droot}/tests/unit_a.inc" "")
+file(WRITE "${droot}/tests/unit_a_b.inc" "")
+file(WRITE "${droot}/tests/x.c" "")
+file(WRITE "${droot}/fuzz/fuzz_t.cpp" "")
+file(WRITE "${droot}/fuzz/fuzz_u.cpp" "")
+file(WRITE "${droot}/tests/spectest.cpp"
+  "enum {\n    DIGEST_INIT = 0x2a,\n};\n\n"
+  "static u64 digbyte(u64 h, u8 b)\n{\n    return (h ^ b) * 987654321u;\n}\n")
+string(CONCAT d11 "# d\n\n### 1.1 Files\n\n```\ntests/x.c    a test\n"
+        "tests/spectest.cpp the runner\n"
+        "tests/unit_*.inc   fragments: a,\n                   a_b\n"
+        "fuzz/fuzz_*.cpp    targets\n```\n\n")
+set(d93 "### 9.3 Tests\n\n| `unit_a.inc` | a |\n| `unit_a_b.inc` | b |\n\n")
+set(d95 "### 9.5 Fuzzing\n\n| `fuzz_t` | t |\n| `fuzz_u` | u |\n\n")
+set(dig "### 17 Notes\n\nh starts at 0x2a, times 987654321.\n")
+file(WRITE "${DIR}/dok.md" "${d11}${d93}${d95}${dig}")
+string(REPLACE "tests/x.c " "tests/y.c " nox "${d11}")
+file(WRITE "${DIR}/dnox.md" "${nox}${d93}${d95}${dig}")
+string(REPLACE "a,\n" "\n" noarea "${d11}")
+file(WRITE "${DIR}/dnoarea.md" "${noarea}${d93}${d95}${dig}")
+string(REPLACE "| `unit_a_b.inc` | b |\n" "" no93 "${d93}")
+file(WRITE "${DIR}/dno93.md" "${d11}${no93}${d95}${dig}")
+string(REPLACE "| `fuzz_u` | u |\n" "| `fuzz_uu` | u |\n" no95 "${d95}")
+file(WRITE "${DIR}/dno95.md" "${d11}${d93}${no95}${dig}")
+string(REPLACE " 0x2a," " 0x2b," wrongdig "${dig}")
+file(WRITE "${DIR}/ddig.md" "${d11}${d93}${d95}${wrongdig}")
+file(WRITE "${DIR}/dnosec.md" "${d11}${d93}${dig}")
+set(dargs "-DROOT=${droot}")
+expect(designfiles.cmake pass ${dargs} "-DDESIGN=${DIR}/dok.md")
+expect(designfiles.cmake "missing from the design: 1.1:tests/x.c\n"
+       ${dargs} "-DDESIGN=${DIR}/dnox.md")
+expect(designfiles.cmake "missing from the design: 1.1:a\n"
+       ${dargs} "-DDESIGN=${DIR}/dnoarea.md")
+expect(designfiles.cmake "missing from the design: 9.3:unit_a_b.inc\n"
+       ${dargs} "-DDESIGN=${DIR}/dno93.md")
+expect(designfiles.cmake "missing from the design: 9.5:fuzz_u\n"
+       ${dargs} "-DDESIGN=${DIR}/dno95.md")
+expect(designfiles.cmake "missing from the design: digest:0x2a,987654321"
+       ${dargs} "-DDESIGN=${DIR}/ddig.md")
+expect(designfiles.cmake "no section 9.5 in" ${dargs} "-DDESIGN=${DIR}/dnosec.md")
+expect(designfiles.cmake "no tests/unit_.*inc under"
+       "-DROOT=${DIR}/nonesuch" "-DDESIGN=${DIR}/dok.md")
+
 if(failures)
   message(FATAL_ERROR "gateselftest:${failures}")
 endif()
-message(STATUS "gateselftest: the three gates hold their limits")
+message(STATUS "gateselftest: the four gates hold their limits")

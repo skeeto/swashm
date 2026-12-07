@@ -1,0 +1,364 @@
+// embedding_main.c: run the C blocks of doc/embedding.md, not only
+// compile them (the doc-embedding-run CTest)
+//
+// embedding.cmake extracts the guide's blocks into embedding.c, which
+// this file includes. Each recipe then runs on a small module, built
+// with wat2wasm and the 2.0 flags from the wat beside its bytes:
+// runonce, loadsized and the sandbox, runquanta against a bulk
+// operation larger than its budget, hostprint and report, hostforeach,
+// the memory hooks (mmap or VirtualAlloc, and the buffer pool), and on
+// POSIX calltimed. Prints what the recipes print, then a count of the
+// checks; exits nonzero if any failed.
+//
+// This is free and unencumbered software released into the public domain.
+#include "embedding.c"
+
+static int checks;
+static int failures;
+
+#define EXPECT(c)                                                           \
+    do {                                                                    \
+        checks++;                                                           \
+        if (!(c)) {                                                         \
+            failures++;                                                     \
+            fprintf(stderr, "%s:%d: EXPECT(%s)\n", __FILE__, __LINE__, #c); \
+        }                                                                   \
+    } while (0)
+
+// (func (export "f") (param i32) (result i32) local.get 0 local.get 0
+//   i32.mul)
+static unsigned char squarewasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01,
+    0x66, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x00,
+    0x6c, 0x0b, 0x00, 0x0a, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x02, 0x03, 0x01,
+    0x00, 0x00,
+};
+
+// (import "env" "print" (func (param i32 i32)))
+// (func (export "f") (param i32) (result i32) local.get 0)
+static unsigned char needswasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0b, 0x02, 0x60,
+    0x02, 0x7f, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x02, 0x0d, 0x01,
+    0x03, 0x65, 0x6e, 0x76, 0x05, 0x70, 0x72, 0x69, 0x6e, 0x74, 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x01, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x01, 0x0a,
+    0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b, 0x00, 0x0c, 0x04, 0x6e, 0x61,
+    0x6d, 0x65, 0x02, 0x05, 0x02, 0x00, 0x00, 0x01, 0x00,
+};
+
+// (memory 256) (func (export "f") (param i32) (result i32)
+//   (memory.fill (i32.const 0) (i32.const 1) (i32.const 16777216))
+//   local.get 0): one step that needs 2^19 fuel
+static unsigned char fillwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x05, 0x04, 0x01, 0x00,
+    0x80, 0x02, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00, 0x0a, 0x12, 0x01,
+    0x10, 0x00, 0x41, 0x00, 0x41, 0x01, 0x41, 0x80, 0x80, 0x80, 0x08, 0xfc,
+    0x0b, 0x00, 0x20, 0x00, 0x0b, 0x00, 0x0a, 0x04, 0x6e, 0x61, 0x6d, 0x65,
+    0x02, 0x03, 0x01, 0x00, 0x00,
+};
+
+// (import "env" "print" (func $p (param i32 i32)))
+// (memory 1) (data (i32.const 0) "hi\n")
+// (func (export "hello") (param i32) (result i32)
+//   i32.const 0 i32.const 3 call $p local.get 0)
+// (func $bad (export "bad") (param i32) (result i32)
+//   i32.const 0 i32.const 100000 call $p local.get 0)
+// (func (export "spin") (param i32) (result i32) (loop br 0) local.get 0)
+static unsigned char printwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0b, 0x02, 0x60,
+    0x02, 0x7f, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x02, 0x0d, 0x01,
+    0x03, 0x65, 0x6e, 0x76, 0x05, 0x70, 0x72, 0x69, 0x6e, 0x74, 0x00, 0x00,
+    0x03, 0x04, 0x03, 0x01, 0x01, 0x01, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07,
+    0x16, 0x03, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x00, 0x01, 0x03, 0x62,
+    0x61, 0x64, 0x00, 0x02, 0x04, 0x73, 0x70, 0x69, 0x6e, 0x00, 0x03, 0x0a,
+    0x23, 0x03, 0x0a, 0x00, 0x41, 0x00, 0x41, 0x03, 0x10, 0x00, 0x20, 0x00,
+    0x0b, 0x0c, 0x00, 0x41, 0x00, 0x41, 0xa0, 0x8d, 0x06, 0x10, 0x00, 0x20,
+    0x00, 0x0b, 0x09, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x20, 0x00, 0x0b,
+    0x0b, 0x09, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x03, 0x68, 0x69, 0x0a, 0x00,
+    0x1b, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01, 0x09, 0x02, 0x00, 0x01, 0x70,
+    0x02, 0x03, 0x62, 0x61, 0x64, 0x02, 0x09, 0x04, 0x00, 0x00, 0x01, 0x00,
+    0x02, 0x00, 0x03, 0x00,
+};
+
+// (import "env" "foreach" (func $fe (param i32)))
+// (global $sum (mut i32) (i32.const 0))
+// (func (export "visit") (param i32)
+//   global.get $sum local.get 0 i32.add global.set $sum)
+// (func (export "run") (param i32) (result i32)
+//   i32.const 0 global.set $sum local.get 0 call $fe global.get $sum)
+static unsigned char foreachwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x60,
+    0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x02, 0x0f, 0x01, 0x03,
+    0x65, 0x6e, 0x76, 0x07, 0x66, 0x6f, 0x72, 0x65, 0x61, 0x63, 0x68, 0x00,
+    0x00, 0x03, 0x03, 0x02, 0x00, 0x01, 0x06, 0x06, 0x01, 0x7f, 0x01, 0x41,
+    0x00, 0x0b, 0x07, 0x0f, 0x02, 0x05, 0x76, 0x69, 0x73, 0x69, 0x74, 0x00,
+    0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x02, 0x0a, 0x18, 0x02, 0x09, 0x00,
+    0x23, 0x00, 0x20, 0x00, 0x6a, 0x24, 0x00, 0x0b, 0x0c, 0x00, 0x41, 0x00,
+    0x24, 0x00, 0x20, 0x00, 0x10, 0x00, 0x23, 0x00, 0x0b, 0x00, 0x1d, 0x04,
+    0x6e, 0x61, 0x6d, 0x65, 0x01, 0x05, 0x01, 0x00, 0x02, 0x66, 0x65, 0x02,
+    0x07, 0x03, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x07, 0x06, 0x01, 0x00,
+    0x03, 0x73, 0x75, 0x6d,
+};
+
+// (memory (export "m") 1 100)
+// (func (export "f") (param i32) (result i32) local.get 0 memory.grow)
+static unsigned char growwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x05, 0x04, 0x01, 0x01,
+    0x01, 0x64, 0x07, 0x09, 0x02, 0x01, 0x6d, 0x02, 0x00, 0x01, 0x66, 0x00,
+    0x00, 0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0x40, 0x00, 0x0b, 0x00,
+    0x0a, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x02, 0x03, 0x01, 0x00, 0x00,
+};
+
+#define WASM(a) wasmstr(a, sizeof(a))
+
+static swashm_Str wasmstr(unsigned char *data, size_t len)
+{
+    swashm_Str s = {data, (swashm_Size)len};
+    return s;
+}
+
+static swashm_Func *exportfn(swashm_Instance *inst, char const *name)
+{
+    swashm_Str    s = {(unsigned char *)name, (swashm_Size)strlen(name)};
+    swashm_Extern e = swashm_export(inst, s);
+    return e.kind==SWASHM_EXTERN_FUNC ? e.as.func : 0;
+}
+
+static swashm_Val i32val(int v)
+{
+    swashm_Val r;
+    memset(&r, 0, sizeof(r));
+    r.type   = SWASHM_I32;
+    r.as.i32 = v;
+    return r;
+}
+
+// runonce with a module of its own, and one with imports it can't give
+static void testrunonce(void)
+{
+    static char  permmem[1<<20];
+    swashm_Arena perm    = {permmem, permmem + sizeof(permmem)};
+    swashm_Arena scratch = {0, 0};
+    swashm_Size  len     = 8<<20;
+    char        *mem     = malloc((size_t)len);
+    swashm_Arena region  = {mem, mem + len};
+    EXPECT(mem);
+    if (!mem) {
+        return;
+    }
+    EXPECT(runonce(&perm, scratch, WASM(squarewasm), &region, "f", 7) == 0);
+    region.beg = mem;
+    region.end = mem + len;
+    EXPECT(runonce(&perm, scratch, WASM(needswasm), &region, "f", 7) ==
+           SWASHM_BADCALL);
+    free(mem);
+}
+
+// runquanta keeps to its budget even when one step needs more than a
+// quantum, and finishes the call when the budget allows
+static void testrunquanta(void)
+{
+    Loaded  ld = loadsized(WASM(fillwasm));
+    Sandbox sb = newsandbox(80<<20, 1024);
+    EXPECT(ld.module && sb.store);
+    if (!ld.module || !sb.store) {
+        return;
+    }
+    swashm_Exec  *x = swashm_newexec(sb.store, 0);
+    swashm_Result r = swashm_instantiate(x, ld.module, 0, 0);
+    EXPECT(r.status == SWASHM_OK);
+    if (!r.instance) {
+        return;
+    }
+    swashm_Func *f   = exportfn(r.instance, "f");
+    swashm_Str   mem = swashm_membytes(swashm_memoryof(r.instance, 0));
+    swashm_Val   a   = i32val(5);
+    swashm_Val   v;
+    EXPECT(runquanta(x, f, &a, 1, &v, 1, 1000, 10000) == SWASHM_OUTOFFUEL);
+    EXPECT(mem.data[0] == 0);           // the fill was never paid for
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    swashm_Result idle = swashm_call(x, exportfn(r.instance, "f"), &a, 1,
+                                     &v, 1);
+    EXPECT(idle.status==SWASHM_OK && v.as.i32==5);  // abandoned: idle
+    mem.data[0] = 0;
+    v = i32val(0);
+    EXPECT(runquanta(x, f, &a, 1, &v, 1, 1000, 1<<20) == SWASHM_OK);
+    EXPECT(v.as.i32==5 && mem.data[0]==1 && mem.data[(1<<24)-1]==1);
+    freesandbox(&sb);
+    free(ld.mem);
+}
+
+// hostprint through instantiatewithprint, report after a trap and a
+// stop, and hostforeach under runquanta
+static void testhost(void)
+{
+    Loaded  lp = loadsized(WASM(printwasm));
+    Loaded  lf = loadsized(WASM(foreachwasm));
+    Sandbox sb = newsandbox(16<<20, 16);
+    EXPECT(lp.module && lf.module && sb.store);
+    if (!lp.module || !lf.module || !sb.store) {
+        return;
+    }
+    swashm_Exec   *x = swashm_newexec(sb.store, 0);
+    swashm_Extern  imports[1];
+    swashm_Result  r = instantiatewithprint(x, sb.store, lp.module,
+                                            imports, 1);
+    EXPECT(r.status == SWASHM_OK);
+    if (!r.instance) {
+        return;
+    }
+    swashm_Instance *inst = r.instance;
+    swashm_Val       a    = i32val(7);
+    swashm_Val       v;
+    r = swashm_call(x, exportfn(inst, "hello"), &a, 1, &v, 1);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==7);
+    r = swashm_call(x, exportfn(inst, "bad"), &a, 1, &v, 1);
+    EXPECT(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST);
+    EXPECT(swashm_backtrace(x, 0, 0) == 2);
+    report(x, r);
+    swashm_setfuel(x, 0);
+    r = swashm_call(x, exportfn(inst, "spin"), &a, 1, &v, 1);
+    EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable);
+    EXPECT(swashm_backtrace(x, 0, 0) == 1);
+    report(x, r);
+    swashm_abandon(x);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+
+    // foreach: done when a quantum covers all the visits, and abandoned
+    // within budget when it can't, as §5 warns
+    swashm_Type      i32  = SWASHM_I32;
+    swashm_FuncType *t    = swashm_newfunctype(sb.store, &i32, 1, 0, 0);
+    swashm_Extern    fe;
+    fe.kind    = SWASHM_EXTERN_FUNC;
+    fe.as.func = swashm_newfunc(sb.store, t, hostforeach, 0);
+    r = swashm_instantiate(x, lf.module, &fe, 1);
+    EXPECT(r.status == SWASHM_OK);
+    if (!r.instance) {
+        return;
+    }
+    swashm_Func *run = exportfn(r.instance, "run");
+    a = i32val(10);
+    EXPECT(runquanta(x, run, &a, 1, &v, 1, 1<<16, 1<<20) == SWASHM_OK);
+    EXPECT(v.as.i32 == 45);
+    EXPECT(runquanta(x, run, &a, 1, &v, 1, 30, 100000) == SWASHM_OUTOFFUEL);
+    freesandbox(&sb);
+    free(lp.mem);
+    free(lf.mem);
+}
+
+// A memory from a hook grows in place to its max, and no further
+static void testhook(swashm_Store *s, swashm_Module *m, int max)
+{
+    swashm_Exec  *x = swashm_newexec(s, 0);
+    swashm_Result r = swashm_instantiate(x, m, 0, 0);
+    EXPECT(r.status == SWASHM_OK);
+    if (!r.instance) {
+        return;
+    }
+    swashm_Memory *m0   = swashm_memoryof(r.instance, 0);
+    swashm_Func   *grow = exportfn(r.instance, "f");
+    swashm_Str     mem  = swashm_membytes(m0);
+    swashm_Val     a    = i32val(max - 1);
+    swashm_Val     v;
+    r = swashm_call(x, grow, &a, 1, &v, 1);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==1);
+    swashm_Str grown = swashm_membytes(m0);
+    EXPECT(grown.data==mem.data && grown.len==(swashm_Size)max<<16);
+    EXPECT(grown.data[grown.len-1] == 0);
+    grown.data[grown.len-1] = 1;
+    a = i32val(1);
+    r = swashm_call(x, grow, &a, 1, &v, 1);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==-1);
+}
+
+static void testhooks(void)
+{
+    Loaded ld = loadsized(WASM(growwasm));
+    EXPECT(ld.module != 0);
+    if (!ld.module) {
+        return;
+    }
+
+    swashm_Config conf;
+    memset(&conf, 0, sizeof(conf));
+    #ifdef _WIN32
+    conf.alloc = virtualhook;
+    #else
+    conf.alloc = mmaphook;
+    #endif
+    swashm_Size   len    = 8<<20;      // three execs
+    char         *mem    = malloc((size_t)len);
+    swashm_Arena  region = {mem, mem + len};
+    swashm_Store *s      = mem ? swashm_newstore(&region, &conf) : 0;
+    EXPECT(s != 0);
+    if (s) {
+        testhook(s, ld.module, 100);
+        swashm_release(s);
+    }
+
+    // Two buffers of 4 pages: two memories, then OOM
+    static char   bufs[2<<18];
+    unsigned char used[2] = {0, 0};
+    BufferPool    pool    = {bufs, used, 2, 4<<16};
+    region.beg = mem;
+    region.end = mem + len;
+    s = mem ? newpoolstore(&region, &pool) : 0;
+    EXPECT(s != 0);
+    if (s) {
+        testhook(s, ld.module, 4);
+        testhook(s, ld.module, 4);
+        swashm_Exec *x = swashm_newexec(s, 0);
+        EXPECT(swashm_instantiate(x, ld.module, 0, 0).status == SWASHM_OOM);
+        swashm_release(s);
+        EXPECT(!used[0] && !used[1]);
+    }
+    free(mem);
+    free(ld.mem);
+}
+
+#ifndef _WIN32
+// calltimed resumes through a stale interrupt, and stops a spin
+static void testcalltimed(void)
+{
+    Loaded  ld = loadsized(WASM(printwasm));
+    Sandbox sb = newsandbox(16<<20, 16);
+    EXPECT(ld.module && sb.store);
+    if (!ld.module || !sb.store) {
+        return;
+    }
+    swashm_Exec  *x = swashm_newexec(sb.store, 0);
+    swashm_Extern imports[1];
+    swashm_Result r = instantiatewithprint(x, sb.store, ld.module, imports, 1);
+    EXPECT(r.status == SWASHM_OK);
+    if (!r.instance) {
+        return;
+    }
+    swashm_Instance *inst = r.instance;
+    swashm_Val       a    = i32val(3);
+    swashm_Val       v;
+    swashm_interrupt(x);                // stale: no watchdog fired
+    r = calltimed(x, exportfn(inst, "hello"), &a, 1, &v, 1, 60);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==3);
+    r = calltimed(x, exportfn(inst, "spin"), &a, 1, &v, 1, 1);
+    EXPECT(r.status == SWASHM_INTERRUPTED);
+    r = swashm_call(x, exportfn(inst, "hello"), &a, 1, &v, 1);
+    EXPECT(r.status == SWASHM_OK);      // abandoned: idle
+    freesandbox(&sb);
+    free(ld.mem);
+}
+#endif
+
+int main(void)
+{
+    testrunonce();
+    testrunquanta();
+    testhost();
+    testhooks();
+    #ifndef _WIN32
+    testcalltimed();
+    #endif
+    printf("embedding: %d checks, %d failed\n", checks, failures);
+    return failures != 0;
+}

@@ -29,21 +29,50 @@
 //                     its work budget (§5.5's census) fails the file
 //   --census-work P   the census's work limit, P% of the budget (25)
 //   --plain           test build only: plain translation (§6.12)
-//   --canon           load with SWASHM_LOAD_CANONNAN
+//   --canon           load with SWASHM_LOAD_CANONNAN; every NaN result
+//                     must then be canonical, so nan:arithmetic expects
+//                     a canonical NaN too
+//   --chunk Q         run every action and start function on fuel grants
+//                     of max(Q, need), resuming after each OUTOFFUEL stop
+//                     until the --fuel budget is spent: the results and
+//                     the fuel used must be those of one grant (§7.5)
+//   --reenter         call every action's function through a host
+//                     function, a trampoline of its type, that calls it
+//                     again with swashm_callraw, nested (§7.4); the
+//                     nested outcome must come back as §7.4 says (a trap
+//                     as a host trap with its message, any other status
+//                     as itself), and is then judged as usual. The store
+//                     allows one more reentry, the trampoline's
+//   --alloc           POSIX and Win32 only: memories come from the
+//                     store's swashm_Alloc hook, a reserve-and-commit
+//                     hook on the platform's pages (§3.5's fixed base);
+//                     the hook checks swashm's calls, and every memory
+//                     must be released by swashm_release at the file's
+//                     end, or the file fails
+//   --digest          print each file's digest, and the run's (below)
 //   --fuel N          fuel for each action and for each instantiation's
-//                     start function (2^34)
+//                     start function (2^34, at most 2^62)
 //   --line N          stop before the first command after line N
 //   --expect-commands N, --expect-passed N
 //                     after the last file, fail (exit 1) unless the
 //                     total commands, or the total passed, equal N; the
 //                     M2 gate is 27,416 for spec2's 90 files outside
-//                     simd/ (tests/CMakeLists.txt: spec2-count, -total)
+//                     simd/ (tests/CMakeLists.txt: spec2-count, -total),
+//                     the M3 gate 52,893 for all 148
 //   --self-test       check the runner's own parsing, value matching,
-//                     trap texts and host modules, then exit
+//                     trap texts, fuel grants, digests, the alloc hook,
+//                     host modules and modes, then exit
 //   -v                print every command's outcome, the fuel each
 //                     action used, and the spectest print* calls
-//   --chunk Q, --reenter, --alloc, --digest
-//                     modes not implemented yet: every file exits 77
+//
+// The modes combine. --chunk with --reenter: a nested call cannot resume
+// (§2.2), so before one (the trampoline's, swashm.reenter's) the exec
+// gets the whole rest of the budget, and the action runs unchunked from
+// there. Every action starts in the trampoline, so with --reenter only
+// start functions run chunked; the actions check that the first grant's
+// rest moves to the exec before the nested call. The fuel swashm.fuel
+// reports is the budget's rest, granted or not, so it reads the same in
+// every mode.
 //
 // Commands (TE §3.2). A module is loaded, its imports resolved through
 // the file's linker (swashm_resolve), and instantiated; a failed one
@@ -51,7 +80,8 @@
 // without running. A module definition (3.0) is only loaded. register
 // defines a ready instance's exports under a name, and is not counted
 // unless it fails. Every action gets --fuel; a YIELDED stop (the swashm
-// module's yield) is resumed, any other resumable stop abandoned.
+// module's yield) is resumed, under --chunk an OUTOFFUEL stop too while
+// the budget lasts, and any other resumable stop abandoned.
 // assert_return compares bits, with NaN patterns per lane and wabt's
 // reference spellings (TE §2.5, §7); assert_trap needs a trap whose
 // code matches the text's (TE §3.4: "out of bounds" takes either bounds
@@ -70,8 +100,10 @@
 //             and global_f64 (0x4084d4cccccccccd), immutable; table
 //             (funcref, 10 to 20) and memory (1 to 2 pages), one each
 //             per file; under 3.0 also table64 if swashm makes one
-//   swashm    fuel: [] -> [i64], the exec's remaining fuel
-//             yield: [] -> [], YIELDED once, then OK when resumed
+//   swashm    fuel: [] -> [i64], the action's remaining fuel
+//             yield: [] -> [], YIELDED once, then OK when resumed;
+//               inside --reenter's trampoline, whose nested call
+//               cannot resume, OK at once, as if resumed
 //             trap: [i32 addr, i32 len] -> [], a host trap whose
 //               message is those bytes of the caller's memory 0, or
 //               "host trap" if they are out of range
@@ -128,6 +160,16 @@
 //       the maximum of each percentage and the line of the load that
 //       reached it (0 for none), and the number of overbound loads.
 //
+//   SUITEPATH: digest: HEX commands C
+//       --digest, per file that ran: its digest, 16 hex digits, and its
+//       commands. SUITEPATH is the file's path in its suite, as
+//       features.inc names it ("address", "simd/simd_address"), so the
+//       line is the same on every host and in every build tree.
+//
+//   FILE: alloc: WHAT          --alloc: swashm broke the hook's contract,
+//                              or left a hooked memory unreleased:
+//                              counted under failed
+//
 //   FILE: skipped: REASON      the file is unrunnable: it exits 77
 //   FILE: error: REASON        it can't be read or parsed: it exits 2
 //   FILE: setup failed: WHAT   the store or a host module could not be
@@ -143,17 +185,60 @@
 //   total: expected N commands|passed, got M
 //       An --expect option that did not hold.
 //
+//   total: digest HEX files R
+//       --digest, after the last file: the run's digest over the R files
+//       that ran, whatever their order.
+//
+// Digests (--digest), the G-det gate's measure (§9.7): one hash of
+// everything a file's commands observably did, so that hosts, builds and
+// modes compare by one line per file. Format 1:
+//   - The hash is 64 bits: h starts at 0x100, and each byte b makes
+//     h = (h ^ b) * 1111111111111111111 mod 2^64. Integers go in as 8
+//     bytes, little-endian, whatever the host; a string as its length,
+//     then its bytes.
+//   - Each command adds, in order: 'c', its kind (CMD_*, the order of
+//     cmdnames; 12 for unknown), its line, and its outcome (1 passed, 2
+//     failed, 3 swap, 4 text, 5 skipped), for every command reported.
+//     Each load adds 'l', status, offset, function (-1 as 2^64-1) and
+//     message. Each instantiation adds 'i', status, trap, import,
+//     message and the fuel its start function used. Each action adds
+//     'a', then either 'e' and why it could not run, or status, trap
+//     code, message, the fuel used and the result count, followed, for
+//     an assert_return that returned, by each result: its type, then
+//     its value as below, read as the expected value says. With
+//     "either", the index of the first alternative matched (-1 for
+//     none) comes before the one result, read as that alternative.
+//     The file ends with 'z' and its commands.
+//   - Values: i32 bits zero-extended, i64 bits. A float is 0 and its
+//     bits (zero-extended), except that one whose expected value is a
+//     NaN pattern hashes 3 for nan:canonical and 4 for nan:arithmetic,
+//     and a NaN whose payload or sign the hardware may choose hashes
+//     its class, 1 for any canonical NaN and 2 for any other quiet NaN,
+//     each then 0; under --canon every float is 0 and its bits. A v128
+//     hashes lane by lane, in the expected value's lane type (else as
+//     16 bytes), float lanes as floats. An externref hashes its word, a
+//     funcref or exnref one byte, 1 if non-null, else 0.
+//   - The run's digest is the sum mod 2^64, over the files that ran, of
+//     the hash of the bytes of SUITEPATH then the file's digest.
+// The fuel used is part of every action's outcome, so a digest checks
+// fuel exactly. --plain, --chunk, --reenter and --alloc change nothing
+// observable, so their digests equal the default's; --canon's differ,
+// and --canon --plain's equals --canon's (tests/CMakeLists.txt). Over
+// time, spec2's digests in both must equal tests/spec2.digest and
+// tests/spec2-canon.digest, made by this runner: a change in the fuel
+// schedule, a trap message or a canonical NaN's bits shows there.
+//
 // Exit status: 0 when every file passed (skips allowed); 1 if a command
 // failed, under --strict-swaps one swapped, under --census a load was
 // overbound, or an --expect option did not hold; 77 if every file was
-// unrunnable (a swashm_skip stub, a feature features.inc says is
-// missing, or a mode not implemented); 2 for a usage, I/O or JSON
-// error. Several files take the worst, in the order 2, 1, 0, 77, except
-// that an --expect option that did not hold fails even a run in which
-// every file was unrunnable. A file whose store cannot be made (from
-// M2 on, never a skip) fails, as do its commands.
+// unrunnable (a swashm_skip stub, or a feature features.inc says is
+// missing); 2 for a usage, I/O or JSON error. Several files take the
+// worst, in the order 2, 1, 0, 77, except that an --expect option that
+// did not hold fails even a run in which every file was unrunnable. A
+// file whose store cannot be made (from M2 on, never a skip) fails, as
+// do its commands.
 //
-// Owner: M1 runner, then M2 runner.
+// Owner: M1 runner, then M2 and M4 runner.
 //
 // This is free and unencumbered software released into the public domain.
 #include "../swashm.h"
@@ -340,6 +425,18 @@ static Str os_read(Os *, Arena *, Str path);
 
 // Write all of s to fd 1 (stdout) or 2 (stderr). Returns 0 on error.
 static b32 os_write(Os *, i32 fd, Str s);
+
+// Pages for --alloc, in layers that define SPECTEST_PAGES (POSIX and
+// Win32, not fuzz_json). Lengths and offsets are multiples of 64 KiB.
+#ifdef SPECTEST_PAGES
+// Reserve len bytes of address space, inaccessible, or return 0.
+static byte *os_reserve(Os *, iz len);
+// Make [beg, beg+len) of a reservation readable and writable, reading
+// as zero. Returns 0 if the system refuses.
+static b32 os_commit(Os *, byte *beg, iz len);
+// Return a whole reservation of len bytes.
+static void os_unreserve(Os *, byte *base, iz len);
+#endif
 
 
 // Output: buffered, with a sticky error flag
@@ -940,12 +1037,15 @@ static b32 isarithnan(u64 bits, i32 width)
 }
 
 // Do the float bits got, of width 32 or 64, match the pattern, or else
-// want exactly? Both are zero-extended to 64 bits.
-static b32 matchfloat(u8 pat, u64 want, u64 got, i32 width)
+// want exactly? Both are zero-extended to 64 bits. Under canon
+// (SWASHM_LOAD_CANONNAN) every NaN result is canonical, so an arithmetic
+// NaN must be one too.
+static b32 matchfloat(u8 pat, u64 want, u64 got, i32 width, b32 canon)
 {
     switch (pat) {
     case PAT_CANON: return iscanonnan(got, width);
-    case PAT_ARITH: return isarithnan(got, width);
+    case PAT_ARITH: return canon ? iscanonnan(got, width)
+                                 : isarithnan(got, width);
     }
     return want == got;
 }
@@ -995,8 +1095,9 @@ static i32 reffamily(swashm_Type t)
 // bits, or a NaN of the pattern, per lane in a v128. A reference needs
 // the same hierarchy, so that a concrete result type (3.0) matches
 // "funcref", and SWASHM_NULLREF, the other converters' "refnull",
-// matches a null of any hierarchy (TE §2.5, §7).
-static b32 matchval(Val *want, swashm_Val got)
+// matches a null of any hierarchy (TE §2.5, §7). Under canon, NaN
+// patterns are as matchfloat says.
+static b32 matchval(Val *want, swashm_Val got, b32 canon = 0)
 {
     i32 wfam = reffamily(want->type);
     if (wfam) {
@@ -1019,16 +1120,16 @@ static b32 matchval(Val *want, swashm_Val got)
     switch (want->type) {
     case SWASHM_I32:
     case SWASHM_F32:
-        return matchfloat(want->pat[0], want->as.f32, got.as.f32, 32);
+        return matchfloat(want->pat[0], want->as.f32, got.as.f32, 32, canon);
     case SWASHM_I64:
     case SWASHM_F64:
-        return matchfloat(want->pat[0], want->as.f64, got.as.f64, 64);
+        return matchfloat(want->pat[0], want->as.f64, got.as.f64, 64, canon);
     case SWASHM_V128: {
         i32 width = lanebytes[want->lane];
         for (i32 i = 0; i < 16/width; i++) {
             u64 w = lanebits(&want->as.v128, width, i);
             u64 g = lanebits(&got.as.v128, width, i);
-            if (!matchfloat(want->pat[i], w, g, 8*width)) {
+            if (!matchfloat(want->pat[i], w, g, 8*width, canon)) {
                 return 0;
             }
         }
@@ -1210,6 +1311,137 @@ static void printresult(Output *o, swashm_Result r)
 }
 
 
+// Digests (--digest): format 1, as the header describes
+
+enum : u64 {
+    DIGEST_INIT = 0x100,
+};
+
+enum : u8 {
+    DIG_CMD    = 'c',
+    DIG_LOAD   = 'l',
+    DIG_INST   = 'i',
+    DIG_ACTION = 'a',
+    DIG_ERROR  = 'e',
+    DIG_END    = 'z',
+};
+
+enum : u8 {
+    OUT_PASSED = 1,
+    OUT_FAILED,
+    OUT_SWAP,
+    OUT_TEXT,
+    OUT_SKIPPED,
+};
+
+enum : u8 {
+    NAN_EXACT,                      // not a NaN, or a NaN hashed exactly
+    NAN_CANON,                      // any canonical NaN
+    NAN_QUIET,                      // any other quiet NaN
+    NAN_PATTERN,                    // expected nan:canonical, then
+                                    //   nan:arithmetic (PAT_* - 1)
+};
+
+static u64 digbyte(u64 h, u8 b)
+{
+    return (h ^ b) * 1111111111111111111u;
+}
+
+static u64 digu64(u64 h, u64 x)
+{
+    for (i32 i = 0; i < 8; i++) {
+        h = digbyte(h, (u8)(x >> (8*i)));
+    }
+    return h;
+}
+
+static u64 digstr(u64 h, Str s)
+{
+    h = digu64(h, (u64)s.len);
+    for (iz i = 0; i < s.len; i++) {
+        h = digbyte(h, s[i]);
+    }
+    return h;
+}
+
+// The class of float bits of width 32 or 64: a NaN whose sign and
+// payload the hardware may choose is hashed as its class (§9.2), unless
+// exact, when CANONNAN made every NaN deterministic.
+static u8 nanclass(u64 bits, i32 width, b32 exact)
+{
+    if (exact || !isarithnan(bits, width)) {
+        return NAN_EXACT;           // signaling NaNs too: no op makes one
+    }
+    return iscanonnan(bits, width) ? NAN_CANON : NAN_QUIET;
+}
+
+// Float bits, or where the expected value is a NaN pattern (PAT_*),
+// that pattern, which the command's outcome says they matched.
+static u64 digfloat(u64 h, u64 bits, i32 width, b32 exact, u8 pat)
+{
+    u8 c = pat && !exact ? (u8)(NAN_PATTERN + pat - 1)
+                         : nanclass(bits, width, exact);
+    h = digbyte(h, c);
+    return digu64(h, c==NAN_EXACT ? bits : 0);
+}
+
+// A value, read as the expected value want (or null) says: a v128 in
+// its lanes, else as bytes, and floats as digfloat says.
+static u64 digval(u64 h, swashm_Val v, Val *want, b32 exact)
+{
+    u8  none[16] = {};
+    u8 *pat      = want ? want->pat : none;
+    u8  lane     = want && want->type==SWASHM_V128 ? want->lane : (u8)LANE_I8;
+    h = digu64(h, v.type);
+    i32 fam = reffamily(v.type);
+    if (fam == FAM_EXTERN) {
+        return digu64(h, v.as.ref);
+    } else if (fam == FAM_FUNC) {
+        return digbyte(h, v.as.func != 0);
+    } else if (fam) {
+        return digbyte(h, v.as.ref != 0);
+    }
+    switch (v.type) {
+    case SWASHM_I32: return digu64(h, v.as.f32);
+    case SWASHM_I64: return digu64(h, v.as.f64);
+    case SWASHM_F32: return digfloat(h, v.as.f32, 32, exact, pat[0]);
+    case SWASHM_F64: return digfloat(h, v.as.f64, 64, exact, pat[0]);
+    case SWASHM_V128: {
+        i32 width = lanebytes[lane];
+        for (i32 i = 0; i < 16/width; i++) {
+            u64 bits = lanebits(&v.as.v128, width, i);
+            if (lane >= LANE_F32) {
+                h = digfloat(h, bits, 8*width, exact, pat[i]);
+            } else {
+                h = digu64(h, bits);
+            }
+        }
+        return h;
+    }
+    }
+    return h;
+}
+
+// What a run's digest adds for one file.
+static u64 digfile(Str spath, u64 digest)
+{
+    u64 h = DIGEST_INIT;
+    for (iz i = 0; i < spath.len; i++) {
+        h = digbyte(h, spath[i]);
+    }
+    return digu64(h, digest);
+}
+
+static void printdigest(Output *o, u64 h)
+{
+    u8 buf[16];
+    for (i32 i = 0; i < 16; i++) {
+        buf[i] = hexdigits[h >> (60 - 4*i) & 15];
+    }
+    print(o, {buf, countof(buf)});
+}
+
+
 // Running files
 
 struct Counts {
@@ -1268,11 +1500,20 @@ struct Runner {
     i64     censuswork;             // census: work limit, percent
     b32     plain;
     b32     canon;
+    i64     chunk;                  // --chunk Q, or 0 for one grant
+    b32     reenter;
+    b32     alloc;
+    b32     alloc32;                // --alloc's 32-bit reservation policy
+    b32     digest;
     b32     verbose;
     i64     fuel;
     i64     line;                   // stop after this line, or 0
-    Str     mode;                   // an unimplemented mode, or null
     Counts  total;                  // summed over the files that ran
+    u64     digestsum;              // the run's digest
+};
+
+enum : i32 {
+    REENTRY = 32,                   // swashm_Config.reentry's default
 };
 
 struct Census {
@@ -1287,6 +1528,22 @@ struct Inst {
     Str              why;           // when it failed: for later commands
 };
 
+// --reenter: a file's trampoline for one function type.
+struct Tramp {
+    Tramp           *next;
+    swashm_FuncType *type;
+    swashm_Func     *func;
+};
+
+// --alloc: a reservation the hook made.
+struct Block {
+    Block *next;
+    byte  *base;
+    iz     reserved;                // bytes of address space
+    iz     committed;               // bytes readable and writable
+    b32    released;
+};
+
 struct File {
     Runner *r;
     Output *out;
@@ -1294,6 +1551,7 @@ struct File {
     Str     path;                   // the JSON file
     Str     dir;                    // its directory, with separator
     Str     src;                    // source_filename, or path
+    Str     spath;                  // its path in the suite (suitepath)
     u32     features;               // swashm_LoadConfig.features
     Counts  n;
     i64     loads;                  // census
@@ -1308,6 +1566,27 @@ struct File {
     swashm_Module        *lastdef;  // the latest, for an unnamed instance
     Map<Inst *>          *insts;    // instances by $id
     Inst                 *current;  // the latest instance, or null
+    u64                   digest;
+    i64                   stalls;   // --chunk: resumes without progress
+    i64                   grants;   // --chunk: grants after the first
+
+    // The running action's (or start function's) fuel
+    i64 budget;                     // --fuel
+    i64 unpaid;                     // --chunk: not yet granted to the exec
+
+    // --reenter
+    b32           intramp;          // in the trampoline's nested call
+    Tramp        *tramps;
+    swashm_Func  *target;           // the trampoline's callee
+    i32           ncalls;           // trampoline calls this action
+    swashm_Result inner;            // the latest nested call's outcome
+    Arena        *tmp;              // the action's temporaries
+
+    // --alloc
+    Block *blocks;
+    i64    live;                    // blocks not yet released
+    iz     reserved;                // their bytes of address space
+    Str    hookerr;                 // the first broken contract, or null
 };
 
 // Start a command's outcome line, "SRC:LINE: CMD: OUTCOME", for the
@@ -1329,8 +1608,18 @@ static Output *report(File *f, Cmd *c, Str outcome)
     return o;
 }
 
+// A command's outcome, OUT_*, into the file's digest.
+static void digcmd(File *f, Cmd *c, u8 outcome)
+{
+    u64 h = digbyte(f->digest, DIG_CMD);
+    h = digbyte(h, (u8)c->kind);
+    h = digu64(h, (u64)c->line);
+    f->digest = digbyte(h, outcome);
+}
+
 static void passed(File *f, Cmd *c)
 {
+    digcmd(f, c, OUT_PASSED);
     f->n.passed[c->kind]++;
     f->n.total[c->kind]++;
     if (f->r->verbose) {
@@ -1341,6 +1630,7 @@ static void passed(File *f, Cmd *c)
 // An action passed: with -v, also the fuel it used.
 static void passedfuel(File *f, Cmd *c, i64 fuel)
 {
+    digcmd(f, c, OUT_PASSED);
     f->n.passed[c->kind]++;
     f->n.total[c->kind]++;
     if (f->r->verbose) {
@@ -1355,6 +1645,7 @@ static void passedfuel(File *f, Cmd *c, i64 fuel)
 // counts as failed.
 static Output *failed(File *f, Cmd *c)
 {
+    digcmd(f, c, OUT_FAILED);
     if (c->kind<CMD_NKINDS && c->kind!=CMD_REGISTER) {
         f->n.total[c->kind]++;
     }
@@ -1364,6 +1655,7 @@ static Output *failed(File *f, Cmd *c)
 
 static void skipped(File *f, Cmd *c, Str why, Str what, b32 warn)
 {
+    digcmd(f, c, OUT_SKIPPED);
     f->n.skipped++;
     if (warn || f->r->verbose) {
         Output *o = report(f, c, "skipped");
@@ -1563,6 +1855,11 @@ static Loaded loadbytes(File *f, Cmd *c, Arena *perm, Arena *tmp, Loaded r)
         __builtin_memset(s.beg, PATTERN, (uz)scratchneed);
     }
     r.ld = swashm_load(&p, s, toswashm(r.wasm), &conf);
+    u64 h = digbyte(f->digest, DIG_LOAD);
+    h = digu64(h, (u64)r.ld.status);
+    h = digu64(h, (u64)r.ld.offset);
+    h = digu64(h, (u64)(i64)r.ld.func);
+    f->digest = digstr(h, fromswashm(r.ld.message));
 
     #ifdef SWASHM_TEST
     if (f->r->census) {
@@ -1627,6 +1924,63 @@ static b32 loaded(File *f, Cmd *c, Loaded *ld)
 }
 
 
+// Fuel: one budget per action or start function, granted whole, or
+// under --chunk in grants of max(Q, need) (§7.5). The exec holds what
+// was granted and not used; the rest of the budget is unpaid.
+
+struct Grant {
+    i64 fuel;                       // the exec's new fuel
+    i64 unpaid;                     // the budget still not granted
+    b32 ok;                         // 0: the budget can't pay the step
+};
+
+// After a stop needing need, with rem left in the exec: grant max(q,
+// need) more, within what is unpaid, if that pays the step. A step the
+// whole budget can't pay is a real OUTOFFUEL, as without --chunk.
+static Grant regrant(i64 q, i64 rem, i64 unpaid, i64 need)
+{
+    Grant g  = {rem, unpaid, 0};
+    i64 more = need>q ? need : q;
+    more     = more<unpaid ? more : unpaid;
+    if (more<=0 || need>rem+more) {
+        return g;
+    }
+    g.fuel   = rem + more;
+    g.unpaid = unpaid - more;
+    g.ok     = 1;
+    return g;
+}
+
+// Start a budget of --fuel: all of it, or the first grant.
+static void meterstart(File *f)
+{
+    i64 q     = f->r->chunk;
+    i64 first = q && q<f->r->fuel ? q : f->r->fuel;
+    f->budget = f->r->fuel;
+    f->unpaid = f->r->fuel - first;
+    swashm_setfuel(f->exec, first);
+}
+
+// The budget's fuel used so far.
+static i64 spent(File *f)
+{
+    return f->budget - f->unpaid - swashm_fuel(f->exec);
+}
+
+// The budget's rest, granted or not: what one grant would have left.
+static i64 fuelleft(File *f)
+{
+    return f->unpaid + swashm_fuel(f->exec);
+}
+
+// Grant all the rest, before a nested call, which cannot resume.
+static void unpool(File *f, swashm_Exec *x)
+{
+    swashm_setfuel(x, swashm_fuel(x) + f->unpaid);
+    f->unpaid = 0;
+}
+
+
 // Host modules (§8.5, §9.2)
 
 // A value from host function slots, advancing *i past it.
@@ -1675,17 +2029,30 @@ static i32 hostprint(swashm_Call *call)
     return SWASHM_OK;
 }
 
-// swashm.fuel: [] -> [i64], the exec's remaining fuel.
+// swashm.fuel: [] -> [i64], the action's remaining fuel. The runner's
+// own exec holds part of it under --chunk; another exec, all of its own.
 static i32 hostfuel(swashm_Call *call)
 {
-    call->slots[0] = (u64)swashm_fuel(call->exec);
+    File *f = (File *)call->user;
+    i64   n = swashm_fuel(call->exec);
+    if (call->exec == f->exec) {
+        n = fuelleft(f);
+    }
+    call->slots[0] = (u64)n;
     return SWASHM_OK;
 }
 
-// swashm.yield: [] -> [], a yield, then success once resumed.
+// swashm.yield: [] -> [], a yield, then success once resumed. Inside
+// --reenter's trampoline, whose nested call can't resume, it returns OK
+// at once: the yield that the default mode resumes, without the stop,
+// so the action's effects and fuel are the default's.
 static i32 hostyield(swashm_Call *call)
 {
-    return call->resumed ? SWASHM_OK : SWASHM_YIELDED;
+    File *f = (File *)call->user;
+    if (call->resumed || f->intramp) {
+        return SWASHM_OK;
+    }
+    return SWASHM_YIELDED;
 }
 
 // swashm.trap: [i32 addr, i32 len] -> [], a host trap with the message
@@ -1709,15 +2076,22 @@ static i32 hosttrap(swashm_Call *call)
 // trap with its message, any other status as itself (§7.4, §7.6).
 static i32 hostreenter(swashm_Call *call)
 {
+    File        *f  = (File *)call->user;
     swashm_Func *fn = (swashm_Func *)(uz)call->slots[0];
     if (!fn) {
         return swashm_trap(call, swashm_str("null function reference"));
+    }
+    if (call->exec == f->exec) {
+        unpool(f, call->exec);
     }
     swashm_Val arg = {};
     arg.type   = SWASHM_I32;
     arg.as.i32 = (i32)call->slots[1];
     swashm_Val res = {};
+    b32 intramp = f->intramp;       // its yields are the default mode's
+    f->intramp  = 0;
     swashm_Result r = swashm_call(call->exec, fn, &arg, 1, &res, 1);
+    f->intramp  = intramp;
     switch (r.status) {
     case SWASHM_OK:
         call->slots[0] = (u32)res.as.i32;
@@ -1726,6 +2100,74 @@ static i32 hostreenter(swashm_Call *call)
         return swashm_trap(call, r.message);
     }
     return r.status;
+}
+
+// --reenter's trampoline, of the callee's type: calls f->target nested,
+// through swashm_callraw on its own slots, records the outcome, and
+// passes it on as §7.4 says. A nested stop can't resume, so the yields
+// it reaches return OK at once (hostyield), and before the call the exec
+// gets the whole budget (--chunk).
+static i32 hosttramp(swashm_Call *call)
+{
+    File *f = (File *)call->user;
+    f->ncalls++;
+    unpool(f, call->exec);
+    i32 n = call->nparams>call->nresults ? call->nparams : call->nresults;
+    f->intramp = 1;
+    swashm_Result r = swashm_callraw(call->exec, f->target, call->slots, n);
+    f->intramp = 0;
+    r.message = toswashm(concat(f->tmp, fromswashm(r.message), {}));
+    f->inner  = r;
+    switch (r.status) {
+    case SWASHM_OK:
+        return SWASHM_OK;
+    case SWASHM_TRAP:
+        return swashm_trap(call, r.message);
+    }
+    return r.status;
+}
+
+// The trampoline of a function's type, made once per file, or null.
+static swashm_Func *trampoline(File *f, swashm_Func *fn)
+{
+    swashm_FuncType *t = swashm_functypeof(fn);
+    for (Tramp *p = f->tramps; p; p = p->next) {
+        if (p->type == t) {
+            return p->func;
+        }
+    }
+    swashm_Func *tf = t ? swashm_newfunc(f->store, t, hosttramp, f) : 0;
+    if (tf) {
+        Tramp *p  = alloc<Tramp>(f->perm);
+        p->next   = f->tramps;
+        p->type   = t;
+        p->func   = tf;
+        f->tramps = p;
+    }
+    return tf;
+}
+
+// --reenter: from the outer outcome of the trampoline, the nested call's,
+// once checked that the trampoline passed it on as §7.4 says. Returns a
+// null Str, or why it was not passed on.
+static Str passedon(swashm_Result outer, swashm_Result inner, i32 ncalls)
+{
+    if (!ncalls) {
+        return {};                  // refused before the trampoline ran
+    } else if (inner.resumable) {
+        return "--reenter: a nested call is resumable";
+    } else if (inner.status == SWASHM_TRAP) {
+        Str got  = fromswashm(outer.message);
+        Str want = fromswashm(inner.message);
+        want = takehead(want, want.len<255 ? want.len : 255);
+        if (outer.status!=SWASHM_TRAP || outer.trap!=SWASHM_TRAP_HOST ||
+                !(got == want)) {
+            return "--reenter: a nested trap was not passed on";
+        }
+    } else if (outer.status != inner.status) {
+        return "--reenter: a nested status was not passed on";
+    }
+    return {};
 }
 
 struct HostFunc {
@@ -1787,6 +2229,109 @@ struct Setup {
     Str what;                       // unless SETUP_OK: what failed
 };
 
+// --alloc's memory hook (§3.5)
+
+enum : iz {
+    HOOKPAGE   = (iz)1 << 16,
+    HOOKSMALL  = (iz)1 << 26,       // 32-bit: a memory's reservation cap
+    HOOKBUDGET = (iz)1 << 29,       // 32-bit: a file's live reservations
+    HOOKSPACE  = (iz)1 << 30,       // --alloc32: the address space left
+};
+
+#ifdef SPECTEST_PAGES
+static void hookerror(File *f, Str why)
+{
+    if (!f->hookerr.data) {
+        f->hookerr = why;
+    }
+}
+
+// swashm_Alloc on the platform's pages: a memory reserves max bytes, at
+// least a page, and commits as it grows. A 32-bit address space can't
+// hold a file's memories at max (4 GiB each), and they all stay live
+// until the file ends (simd_align.wast has 46), so there (alloc32) a
+// memory reserves at most HOOKSMALL, and no more than what remains of
+// the file's HOOKBUDGET, but always at least size: the first memories
+// get HOOKSMALL, enough for spec2's growth, and once the budget is
+// spent the rest get only what they start with. Where max won't fit, it
+// reserves the largest halving that holds size, and refuses growth past
+// the reservation, as a hook may: memory.grow returns -1. Every call is
+// checked against the contract swashm keeps: growth of a live block,
+// from its committed size, within max; release once. --alloc32 picks
+// the 32-bit policy on any host, and on 64-bit hosts also refuses to
+// reserve past HOOKSPACE, about what a 2 GiB address space has left
+// beside the runner's arena, so the policy's failures show there too.
+static void *allochook(void *ctx, void *ptr, swashm_Size old,
+                       swashm_Size size, swashm_Size max)
+{
+    File *f  = (File *)ctx;
+    Os   *os = f->r->os;
+    if (!ptr) {
+        if (old || size<0 || size%HOOKPAGE || max<size) {
+            hookerror(f, "a bad reservation request");
+            return 0;
+        }
+        iz    floor = size>HOOKPAGE ? size : HOOKPAGE;
+        iz    want  = max>floor ? max : floor;
+        if (f->r->alloc32) {
+            iz room = HOOKBUDGET - f->reserved;
+            room = room<HOOKSMALL ? room/HOOKPAGE*HOOKPAGE : HOOKSMALL;
+            room = room>floor ? room : floor;
+            want = want<room ? want : room;
+        }
+        byte *base  = 0;
+        for (; want>=floor; want = want/2/HOOKPAGE*HOOKPAGE) {
+            if (f->r->alloc32 && sizeof(void *)==8 &&
+                    want>HOOKSPACE-f->reserved) {
+                continue;           // as if a 32-bit host's space ran out
+            }
+            base = os_reserve(os, want);
+            if (base) {
+                break;
+            }
+        }
+        if (!base) {
+            return 0;
+        } else if (size && !os_commit(os, base, size)) {
+            os_unreserve(os, base, want);
+            return 0;
+        }
+        Block *b     = alloc<Block>(f->perm);
+        b->next      = f->blocks;
+        b->base      = base;
+        b->reserved  = want;
+        b->committed = size;
+        f->blocks    = b;
+        f->live++;
+        f->reserved += want;
+        return base;
+    }
+
+    Block *b = f->blocks;
+    for (; b && b->base!=(byte *)ptr; b = b->next) {}
+    if (!b || b->released) {
+        hookerror(f, "a call on a block the hook did not make, or released");
+        return 0;
+    } else if (old != b->committed) {
+        hookerror(f, "an old size that is not the block's size");
+        return 0;
+    } else if (!size) {
+        os_unreserve(os, b->base, b->reserved);
+        b->released = 1;
+        f->live--;
+        f->reserved -= b->reserved;
+        return 0;
+    } else if (size<=old || size%HOOKPAGE || size>max) {
+        hookerror(f, "a bad growth request");
+        return 0;
+    } else if (size>b->reserved || !os_commit(os, b->base+old, size-old)) {
+        return 0;                   // refused: memory.grow returns -1
+    }
+    b->committed = size;
+    return ptr;
+}
+#endif
+
 static b32 definehost(File *f, Str module, Str name, swashm_Extern e)
 {
     return e.as.ptr && swashm_define(f->linker, toswashm(module),
@@ -1796,14 +2341,23 @@ static b32 definehost(File *f, Str module, Str name, swashm_Extern e)
 // Make the file's store in the runner's region, its exec and linker,
 // and define the spectest and swashm host modules. The exec is set
 // only when everything worked, and every command needing one fails
-// without it.
+// without it. --reenter allows one more reentry, the trampoline's, and
+// --alloc sets the hook.
 static Setup setupstore(File *f)
 {
-    Setup        r      = {};
-    swashm_Arena region = {f->r->region.beg, f->r->region.end};
-    swashm_Store *s     = 0;
+    Setup         r      = {};
+    swashm_Arena  region = {f->r->region.beg, f->r->region.end};
+    swashm_Store *s      = 0;
+    swashm_Config conf   = {};
+    conf.reentry = REENTRY + (f->r->reenter ? 1 : 0);
+    #ifdef SPECTEST_PAGES
+    if (f->r->alloc) {
+        conf.alloc    = allochook;
+        conf.allocctx = f;
+    }
+    #endif
     if (region.beg < region.end) {
-        s = swashm_newstore(&region, 0);
+        s = swashm_newstore(&region, &conf);
     }
     r.status = SETUP_FAILED;
     if (!s) {
@@ -1903,14 +2457,38 @@ enum : i32 {
 };
 
 // Finish a call or instantiation: resume after the swashm module's
-// yields, and abandon any other resumable stop, so that the exec is
-// idle for the next command. The message is copied into a first, since
-// a host's trap text lives only until the exec runs again.
+// yields, and under --chunk after each OUTOFFUEL stop with another
+// grant while the budget lasts, and abandon any other resumable stop,
+// so that the exec is idle for the next command. Every grant pays at
+// least the stopped step, so a stop that used no fuel since the last is
+// a stall: counted, and abandoned. The message is copied into a first,
+// since a host's trap text lives only until the exec runs again.
 static swashm_Result settle(File *f, swashm_Result r, Arena *a)
 {
-    swashm_Instance *inst = r.instance;
-    for (i32 n = 0; r.status==SWASHM_YIELDED && r.resumable && n<MAXYIELDS;
-         n++) {
+    swashm_Instance *inst   = r.instance;
+    i32              yields = 0;
+    i64              last   = -1;
+    while (r.resumable) {
+        if (r.status==SWASHM_YIELDED && yields<MAXYIELDS) {
+            yields++;
+        } else if (r.status==SWASHM_OUTOFFUEL && f->r->chunk) {
+            i64 used = spent(f);
+            if (used == last) {
+                f->stalls++;
+                break;
+            }
+            last = used;
+            Grant g = regrant(f->r->chunk, swashm_fuel(f->exec), f->unpaid,
+                              r.need);
+            if (!g.ok) {
+                break;
+            }
+            swashm_setfuel(f->exec, g.fuel);
+            f->unpaid = g.unpaid;
+            f->grants++;
+        } else {
+            break;
+        }
         r    = swashm_resume(f->exec);
         inst = r.instance ? r.instance : inst;
     }
@@ -1929,12 +2507,20 @@ static swashm_Result makeinstance(File *f, swashm_Module *m, Arena *a)
     iz             n       = swashm_importcount(m);
     swashm_Extern *imports = alloc<swashm_Extern>(a, n);
     swashm_Result  r       = swashm_resolve(f->linker, m, imports, n);
-    if (r.status != SWASHM_OK) {
-        return r;
+    i64            used    = 0;
+    if (r.status == SWASHM_OK) {
+        meterstart(f);
+        r    = swashm_instantiate(f->exec, m, imports, n);
+        r    = settle(f, r, a);
+        used = spent(f);
     }
-    swashm_setfuel(f->exec, f->r->fuel);
-    r = swashm_instantiate(f->exec, m, imports, n);
-    return settle(f, r, a);
+    u64 h = digbyte(f->digest, DIG_INST);
+    h = digu64(h, (u64)r.status);
+    h = digu64(h, (u64)r.trap);
+    h = digu64(h, (u64)r.import);
+    h = digstr(h, fromswashm(r.message));
+    f->digest = digu64(h, (u64)used);
+    return r;
 }
 
 static void bindinst(File *f, Str name, Inst *in)
@@ -2000,7 +2586,7 @@ struct Outcome {
     Str           what;             // and about what, or null
 };
 
-static Outcome act(File *f, Cmd *c, Arena *a)
+static Outcome perform(File *f, Cmd *c, Arena *a)
 {
     Outcome o  = {};
     Action *ac = &c->action;
@@ -2055,11 +2641,69 @@ static Outcome act(File *f, Cmd *c, Arena *a)
     }
     o.nresults = sig.nresults>0 ? sig.nresults : 0;
     o.results  = alloc<swashm_Val>(a, o.nresults);
-    swashm_setfuel(f->exec, f->r->fuel);
-    swashm_Result r = swashm_call(f->exec, e.as.func, args, (i32)ac->nargs,
+    swashm_Func *fn = e.as.func;
+    if (f->r->reenter) {
+        fn = trampoline(f, e.as.func);
+        if (!fn) {
+            o.error = "--reenter: no room for a trampoline";
+            return o;
+        }
+        f->target = e.as.func;
+        f->ncalls = 0;
+        f->inner  = {};
+    }
+    f->tmp = a;
+    meterstart(f);
+    swashm_Result r = swashm_call(f->exec, fn, args, (i32)ac->nargs,
                                   o.results, o.nresults);
     o.r    = settle(f, r, a);
-    o.fuel = f->r->fuel - swashm_fuel(f->exec);
+    o.fuel = spent(f);
+    if (f->r->reenter) {
+        o.error = passedon(o.r, f->inner, f->ncalls);
+        o.r     = f->ncalls ? f->inner : o.r;
+    }
+    return o;
+}
+
+// An action's outcome into the file's digest.
+static void digaction(File *f, Cmd *c, Outcome *o)
+{
+    u64 h = digbyte(f->digest, DIG_ACTION);
+    if (o->error.data) {
+        h = digbyte(h, DIG_ERROR);
+        f->digest = digstr(h, o->error);
+        return;
+    }
+    h = digu64(h, (u64)o->r.status);
+    h = digu64(h, (u64)o->r.trap);
+    h = digstr(h, fromswashm(o->r.message));
+    h = digu64(h, (u64)o->fuel);
+    h = digu64(h, (u64)o->nresults);
+    b32 canon = f->r->canon;
+    if (c->kind==CMD_RETURN && o->r.status==SWASHM_OK && c->either) {
+        i64 match = -1;             // the alternative matched, or -1
+        for (iz i = 0; match<0 && o->nresults==1 && i<c->nexpected; i++) {
+            match = matchval(c->expected+i, o->results[0], canon) ? i : -1;
+        }
+        h = digu64(h, (u64)match);
+        if (o->nresults == 1) {
+            Val *want = match>=0 ? c->expected+match : 0;
+            h = digval(h, o->results[0], want, canon);
+        }
+    } else if (c->kind==CMD_RETURN && o->r.status==SWASHM_OK) {
+        for (i32 i = 0; i < o->nresults; i++) {
+            Val *want = i<c->nexpected ? c->expected+i : 0;
+            h = digval(h, o->results[i], want, canon);
+        }
+    }
+    f->digest = h;
+}
+
+// Perform the command's action, into the digest too.
+static Outcome act(File *f, Cmd *c, Arena *a)
+{
+    Outcome o = perform(f, c, a);
+    digaction(f, c, &o);
     return o;
 }
 
@@ -2236,13 +2880,13 @@ static void runreturn(File *f, Cmd *c, Arena tmp)
     if (ok && c->either) {
         b32 any = 0;
         for (iz i = 0; o.nresults==1 && i<c->nexpected; i++) {
-            any |= matchval(c->expected+i, o.results[0]);
+            any |= matchval(c->expected+i, o.results[0], f->r->canon);
         }
         ok = any;
     } else if (ok) {
         ok = o.nresults == c->nexpected;
         for (iz i = 0; ok && i<c->nexpected; i++) {
-            ok = matchval(c->expected+i, o.results[i]);
+            ok = matchval(c->expected+i, o.results[i], f->r->canon);
         }
     }
     if (ok) {
@@ -2324,6 +2968,7 @@ static Output *categorymatch(File *f, Cmd *c, Str message)
         passed(f, c);
         return 0;
     }
+    digcmd(f, c, OUT_TEXT);
     f->n.text++;
     f->n.total[c->kind]++;
     if (f->r->stricttext) {
@@ -2380,6 +3025,7 @@ static void runreject(File *f, Cmd *c, Arena tmp, i32 want)
 
     Output *o = 0;
     if (got==SWASHM_MALFORMED || got==SWASHM_INVALID) {
+        digcmd(f, c, OUT_SWAP);
         f->n.total[c->kind]++;
         f->n.swaps++;
         o = report(f, c, "swap");
@@ -2562,6 +3208,15 @@ static void summary(File *f)
     printcounts(o, &f->n);
     print(o, "\n");
 
+    if (f->r->digest) {
+        print(o, f->spath);
+        print(o, ": digest: ");
+        printdigest(o, f->digest);
+        print(o, " commands ");
+        print(o, commands(&f->n));
+        print(o, "\n");
+    }
+
     if (f->r->census) {
         Census *c[]     = {&f->work, &f->permuse, &f->scratchuse};
         Str     names[] = {"work", "perm", "scratch"};
@@ -2580,6 +3235,38 @@ static void summary(File *f)
         print(o, f->overbound);
         print(o, "\n");
     }
+}
+
+// After a file's last command: --chunk's stalls and --alloc's checks
+// fail the file, and its digest ends.
+static void endfile(File *f)
+{
+    Output *o = f->out;
+    if (f->stalls) {
+        print(o, f->path);
+        print(o, ": chunk: ");
+        print(o, f->stalls);
+        print(o, " resumes used no fuel\n");
+        f->n.failed++;
+    }
+    if (f->store && f->r->alloc) {
+        swashm_release(f->store);
+        f->store = 0;
+        f->exec  = 0;
+        Str why  = f->hookerr;
+        if (!why.data && f->live) {
+            why = "swashm_release left hooked memories unreleased";
+        }
+        if (why.data) {
+            print(o, f->path);
+            print(o, ": alloc: ");
+            print(o, why);
+            print(o, "\n");
+            f->n.failed++;
+        }
+    }
+    u64 h = digbyte(f->digest, DIG_END);
+    f->digest = digu64(h, (u64)commands(&f->n));
 }
 
 static i32 fileskipped(Output *o, Str path, Str why, Str what)
@@ -2629,16 +3316,15 @@ static i32 runjson(Runner *r, Str path, Str json, Arena perm)
     Json *cmds = jsonget(jr.root, "commands");
     if (!cmds || cmds->type!=JSON_ARRAY) {
         return fileerror(o, path, "JSON: no \"commands\" array", "");
-    } else if (r->mode.data) {
-        return fileskipped(o, path, r->mode, " is not implemented");
     }
 
-    File f = {};
-    f.r    = r;
-    f.out  = o;
-    f.perm = &perm;
-    f.path = path;
-    f.src  = path;
+    File f   = {};
+    f.r      = r;
+    f.out    = o;
+    f.perm   = &perm;
+    f.path   = path;
+    f.src    = path;
+    f.digest = DIGEST_INIT;
     Json *src = jsonget(jr.root, "source_filename");
     if (src && src->type==JSON_STRING) {
         f.src = src->str;
@@ -2650,7 +3336,8 @@ static i32 runjson(Runner *r, Str path, Str json, Arena perm)
     u32 levelmask = r->level==30 ? SWASHM_F_V3 : SWASHM_F_V2;
     u32 works     = r->load ? SPEC_LOADS : SPEC_RUNS;
     f.features    = (levelmask & SPEC_LOADS) | SWASHM_F_MVP;
-    u32 missing   = fileneeds(suitepath(&perm, path, r->level), r->level);
+    f.spath       = suitepath(&perm, path, r->level);
+    u32 missing   = fileneeds(f.spath, r->level);
     missing      &= ~works;
     if (missing) {
         print(o, path);
@@ -2685,9 +3372,11 @@ static i32 runjson(Runner *r, Str path, Str json, Arena perm)
         }
         runcmd(&f, &c, tmp);
     }
+    endfile(&f);
 
     summary(&f);
     addcounts(&r->total, &f.n);
+    r->digestsum += digfile(f.spath, f.digest);
     return f.n.failed || f.overbound || (r->strictswaps && f.n.swaps) ? 1 : 0;
 }
 
@@ -2804,7 +3493,7 @@ static void testvalues(Checks *k, Arena a)
               "nan:canonical classification");
         check(k, isarithnan(n->bits, n->width)==n->arith,
               "nan:arithmetic classification");
-        check(k, matchfloat(PAT_EXACT, n->bits, n->bits, n->width),
+        check(k, matchfloat(PAT_EXACT, n->bits, n->bits, n->width, 0),
               "exact bits match");
     }
 
@@ -3163,6 +3852,360 @@ static void testhosts(Checks *k, Runner *sr, Arena a)
           "unknown spectest names");
 }
 
+struct GrantCase {
+    i64 q, rem, unpaid, need;
+    i64 fuel, left;                 // the grant, if ok
+    b32 ok;
+};
+
+static void testgrants(Checks *k)
+{
+    static GrantCase cases[] = {
+        {1,    0, 100,   5,   5,  95, 1},   // need over q
+        {7,    2, 100,   5,   9,  93, 1},   // q over need, rem kept
+        {1000, 0,  10,   5,  10,   0, 1},   // the budget's rest
+        {1,    2,   2,   5,   2,   2, 0},   // the budget can't pay
+        {1,    0,   0,   1,   0,   0, 0},   // nothing left
+        {1,    3, 1000, 100, 103, 900, 1},  // a large step, whole
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        GrantCase *c = cases + i;
+        Grant      g = regrant(c->q, c->rem, c->unpaid, c->need);
+        check(k, g.ok==c->ok && g.fuel==c->fuel && g.unpaid==c->left,
+              "regrant");
+    }
+}
+
+static void testdigests(Checks *k, Arena a)
+{
+    // Constants from an independent implementation of format 1
+    check(k, digu64(DIGEST_INIT, 0x0102030405060708) == 0x8b6830c1be0c5300,
+          "digest: an integer, little-endian");
+    check(k, digstr(DIGEST_INIT, "abc") == 0xccd87dfe6bb27dc1,
+          "digest: a string");
+    check(k, digfile("address", 0x0123456789abcdef) == 0x48a386a0bb69aa34,
+          "digest: a file's share of the run's");
+
+    check(k, nanclass(0x7fc00000, 32, 0)==NAN_CANON &&
+             nanclass(0xffc00000, 32, 0)==NAN_CANON &&
+             nanclass(0xfff8000000000000, 64, 0)==NAN_CANON,
+          "nanclass: canonical, either sign");
+    check(k, nanclass(0x7fc00001, 32, 0)==NAN_QUIET &&
+             nanclass(0xfff8000000000001, 64, 0)==NAN_QUIET,
+          "nanclass: a quiet payload");
+    check(k, nanclass(0x7fa00000, 32, 0)==NAN_EXACT &&
+             nanclass(0x3f800000, 32, 0)==NAN_EXACT &&
+             nanclass(0x7fc00000, 32, 1)==NAN_EXACT,
+          "nanclass: signaling, numbers, and canon's exact bits");
+
+    u64 h1 = digval(DIGEST_INIT, testval(SWASHM_F32, 0x7fc00123), 0, 0);
+    u64 h2 = digval(DIGEST_INIT, testval(SWASHM_F32, 0xffc00456), 0, 0);
+    u64 h3 = digval(DIGEST_INIT, testval(SWASHM_F32, 0x7fc00123), 0, 1);
+    u64 h4 = digval(DIGEST_INIT, testval(SWASHM_F32, 0xffc00456), 0, 1);
+    check(k, h1==h2 && h3!=h4, "digest: quiet NaNs by class, or exact");
+    Val wf = {};
+    wf.type = SWASHM_V128;
+    wf.lane = LANE_F32;
+    Val wi  = wf;
+    wi.lane = LANE_I32;
+    u64 v1 = digval(DIGEST_INIT, testv128(0x7fc00000, 1, 2, 3), &wf, 0);
+    u64 v2 = digval(DIGEST_INIT, testv128(0xffc00000, 1, 2, 3), &wf, 0);
+    u64 v3 = digval(DIGEST_INIT, testv128(0xffc00000, 1, 2, 3), &wi, 0);
+    u64 v4 = digval(DIGEST_INIT, testv128(0x7fc00000, 1, 2, 4), &wf, 0);
+    u64 v5 = digval(DIGEST_INIT, testv128(0x7fc00000, 1, 2, 4), 0, 0);
+    check(k, v1==v2 && v2!=v3 && v1!=v4 && v4!=v5, "digest: v128 lanes");
+    Val wp    = {};
+    wp.type   = SWASHM_F64;
+    wp.pat[0] = PAT_ARITH;
+    u64 p1 = digval(DIGEST_INIT, testval(SWASHM_F64, 0x7ff8000000000000),
+                    &wp, 0);
+    u64 p2 = digval(DIGEST_INIT, testval(SWASHM_F64, 0xfff8000000000001),
+                    &wp, 0);
+    u64 p3 = digval(DIGEST_INIT, testval(SWASHM_F64, 0x7ff8000000000000),
+                    0, 0);
+    u64 p4 = digval(DIGEST_INIT, testval(SWASHM_F64, 0xfff8000000000001),
+                    &wp, 1);
+    check(k, p1==p2 && p1!=p3 && p2!=p4,
+          "digest: a NaN pattern, unless --canon");
+    u64 r1 = digval(DIGEST_INIT, testval(SWASHM_EXTERNREF,
+                                         swashm_externref(1)), 0, 0);
+    u64 r2 = digval(DIGEST_INIT, testval(SWASHM_EXTERNREF,
+                                         swashm_externref(2)), 0, 0);
+    check(k, r1 != r2, "digest: externref payloads");
+
+    Output *o = newoutput(&a, 0, -1);
+    printdigest(o, 0x00000000000001ff);
+    check(k, Str{o->buf, o->len}=="00000000000001ff", "printdigest");
+}
+
+static void testpassedon(Checks *k)
+{
+    swashm_Result inner = {};
+    swashm_Result outer = {};
+    check(k, !passedon(outer, inner, 1).data, "passedon: OK");
+    outer.status = SWASHM_BADCALL;
+    check(k, !passedon(outer, inner, 0).data, "passedon: refused early");
+    check(k, passedon(outer, inner, 1).data != 0, "passedon: a lost OK");
+
+    inner.status  = SWASHM_TRAP;
+    inner.trap    = SWASHM_TRAP_DIVZERO;
+    inner.message = swashm_str("integer divide by zero");
+    outer.status  = SWASHM_TRAP;
+    outer.trap    = SWASHM_TRAP_HOST;
+    outer.message = inner.message;
+    check(k, !passedon(outer, inner, 1).data, "passedon: a trap");
+    outer.message = swashm_str("integer divide");
+    check(k, passedon(outer, inner, 1).data != 0, "passedon: a cut message");
+    outer.message = inner.message;
+    outer.trap    = SWASHM_TRAP_DIVZERO;
+    check(k, passedon(outer, inner, 1).data != 0,
+          "passedon: a trap passed on as a host trap");
+
+    inner = {};
+    inner.status    = SWASHM_OUTOFFUEL;
+    outer           = inner;
+    outer.resumable = 1;
+    check(k, !passedon(outer, inner, 1).data, "passedon: a nested stop");
+    inner.resumable = 1;
+    check(k, passedon(outer, inner, 1).data != 0,
+          "passedon: a nested stop is never resumable");
+}
+
+#ifdef SPECTEST_PAGES
+// The hook's own checks, on real pages.
+static void testhook(Checks *k, Runner *sr, Arena a)
+{
+    File f = {};
+    f.r    = sr;
+    f.perm = &a;
+    iz   P = HOOKPAGE;
+    byte *m = (byte *)allochook(&f, 0, 0, P, 4*P);
+    check(k, m && f.live==1 && !f.hookerr.data, "hook: reserve");
+    if (!m) {
+        return;
+    }
+    b32 zero = 1;
+    for (iz i = 0; i < P; i += 4096) {
+        zero &= !m[i];
+    }
+    m[0] = 1;
+    m[P-1] = 2;
+    check(k, zero, "hook: committed pages read as zero");
+    check(k, allochook(&f, m, P, 3*P, 4*P)==m && f.blocks->committed==3*P,
+          "hook: grow in place");
+    check(k, !m[P] && !m[3*P-1] && m[0]==1 && m[P-1]==2,
+          "hook: growth keeps the contents, zeroes the rest");
+    check(k, !allochook(&f, m, P, 4*P, 4*P) && f.hookerr.data,
+          "hook: a stale old size breaks the contract");
+    f.hookerr = {};
+    check(k, !allochook(&f, m, 3*P, 5*P, 4*P) && f.hookerr.data,
+          "hook: growth past max breaks the contract");
+    f.hookerr = {};
+    check(k, !allochook(&f, m, 3*P, 0, 4*P) && !f.live && !f.hookerr.data,
+          "hook: release");
+    check(k, !allochook(&f, m, 0, 0, 4*P) && f.hookerr.data,
+          "hook: a released block");
+    f.hookerr = {};
+    byte *z = (byte *)allochook(&f, 0, 0, 0, 0);
+    check(k, z && f.live==1, "hook: an empty memory gets a block");
+    allochook(&f, z, 0, 0, 0);
+    check(k, !f.live && !f.hookerr.data, "hook: an empty memory's release");
+
+    // alloc32, as for simd_align.wast's 46 live memories: the first
+    // eight spend the budget at HOOKSMALL each, the rest get their size.
+    Runner r32 = *sr;
+    r32.alloc32 = 1;
+    File g = {};
+    g.r    = &r32;
+    g.perm = &a;
+    b32 all = 1;
+    for (i32 i = 0; i < 46; i++) {
+        all &= !!allochook(&g, 0, 0, P, HOOKBUDGET);
+    }
+    check(k, all && g.live==46 && g.reserved==HOOKBUDGET+38*P,
+          "hook: alloc32 keeps a file's memories within its budget");
+    i32 nsmall = 0;
+    for (Block *b = g.blocks; b; b = b->next) {
+        nsmall += b->reserved == HOOKSMALL;
+    }
+    check(k, nsmall==8 && g.blocks->reserved==P,
+          "hook: alloc32 reserves HOOKSMALL until the budget is spent");
+    check(k, !allochook(&g, g.blocks->base, P, 2*P, HOOKBUDGET) &&
+             !g.hookerr.data, "hook: alloc32 refuses growth past budget");
+    for (Block *b = g.blocks; b; b = b->next) {
+        allochook(&g, b->base, b->committed, 0, HOOKBUDGET);
+    }
+    check(k, !g.live && !g.reserved && !g.hookerr.data,
+          "hook: alloc32 releases return the budget");
+}
+#endif
+
+// A module importing swashm.yield, exporting loop ([i32] -> [i32],
+// counting down to 0, 5 units an iteration), trap (unreachable) and
+// yield2 ([i32] -> [i32], two yields, then its argument).
+static u8 modesmodule[] = {
+    0, 'a', 's', 'm', 1, 0, 0, 0,
+    1, 9, 2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0,    // type: 2
+    2, 0x10, 1,                                     // import: 1
+    6, 's', 'w', 'a', 's', 'h', 'm',
+    5, 'y', 'i', 'e', 'l', 'd', 0, 1,
+    3, 4, 3, 0, 1, 0,                               // func: 3
+    7, 0x18, 3,                                     // export: 3
+    4, 'l', 'o', 'o', 'p', 0, 1,
+    4, 't', 'r', 'a', 'p', 0, 2,
+    6, 'y', 'i', 'e', 'l', 'd', '2', 0, 3,
+    10, 0x1f, 3,                                    // code: 3
+    16, 0, 0x03, 0x40, 0x20, 0, 0x41, 1, 0x6b,      // loop
+        0x22, 0, 0x0d, 0, 0x0b, 0x20, 0, 0x0b,
+    3, 0, 0x00, 0x0b,                               // unreachable
+    8, 0, 0x10, 0, 0x10, 0, 0x20, 0, 0x0b,          // yield yield arg
+};
+
+// An action's outcome with its first result kept: the results lie in
+// the arena that runmodes takes by value, which the next run reuses.
+struct ModeAct {
+    Outcome o;                      // results null
+    i32     value;                  // the first result, else 0
+};
+
+struct ModeRun {
+    ModeAct loop;
+    ModeAct trap;
+    ModeAct yield2;
+    i64     grants;
+    b32     ok;                     // setup, instance and release worked
+};
+
+// Invoke an export of the current instance as an action, with one i32
+// argument unless it is "trap".
+static ModeAct testact(File *f, Str field, i32 arg, Arena *a)
+{
+    Val *v    = alloc<Val>(a);
+    v->type   = SWASHM_I32;
+    v->as.i32 = arg;
+    Cmd c = {};
+    c.kind         = CMD_ACTION;
+    c.action.field = field;
+    c.action.args  = v;
+    c.action.nargs = field=="trap" ? 0 : 1;
+    ModeAct r = {};
+    r.o         = act(f, &c, a);
+    r.value     = r.o.nresults ? r.o.results[0].as.i32 : 0;
+    r.o.results = 0;
+    return r;
+}
+
+// The modes module's three exports, run in one store of xr's modes in
+// xr's region, which then ends as a file does (endfile).
+static ModeRun runmodes(Runner *xr, swashm_Module *m, Arena a)
+{
+    ModeRun r = {};
+    File    f = {};
+    f.r       = xr;
+    f.out     = xr->out;
+    f.perm    = &a;
+    f.src     = "selftest";
+    f.digest  = DIGEST_INIT;
+    if (setupstore(&f).status != SETUP_OK) {
+        return r;
+    }
+    swashm_Result in = makeinstance(&f, m, &a);
+    if (in.status==SWASHM_OK && in.instance) {
+        Inst *inst = alloc<Inst>(&a);
+        inst->inst = in.instance;
+        f.current  = inst;
+        r.loop     = testact(&f, "loop", 100, &a);
+        r.trap     = testact(&f, "trap", 0, &a);
+        r.yield2   = testact(&f, "yield2", 8, &a);
+        r.ok       = 1;
+    }
+    r.grants = f.grants;
+    endfile(&f);
+    r.ok &= !f.n.failed && !f.stalls;
+    return r;
+}
+
+static b32 sameoutcome(ModeAct *x, ModeAct *y)
+{
+    Outcome *a = &x->o;
+    Outcome *b = &y->o;
+    return !a->error.data && !b->error.data &&
+           a->r.status==b->r.status && a->r.trap==b->r.trap &&
+           a->fuel==b->fuel && a->nresults==b->nresults &&
+           x->value==y->value;
+}
+
+// Each mode against the default, through the library.
+static void testmodes(Checks *k, Runner *sr, Arena a)
+{
+    iz    quarter = (a.end - a.beg)/4;
+    Arena scratch = {a.end-quarter, a.end};
+    a.end = scratch.beg;
+    swashm_Module *m = testload(&a, scratch, modesmodule,
+                                countof(modesmodule));
+    check(k, m != 0, "selftest modes module loads");
+    if (!m) {
+        return;
+    }
+    Runner xr = *sr;
+    iz half   = (a.end - a.beg)/2;
+    xr.region = {a.end-half, a.end};
+    a.end     = xr.region.beg;
+    xr.fuel   = 100000;
+
+    ModeRun base = runmodes(&xr, m, a);
+    check(k, base.ok && base.loop.o.r.status==SWASHM_OK &&
+             base.loop.o.nresults==1 && !base.loop.value &&
+             base.loop.o.fuel>=500, "modes: loop");
+    check(k, base.trap.o.r.status==SWASHM_TRAP &&
+             base.trap.o.r.trap==SWASHM_TRAP_UNREACHABLE, "modes: trap");
+    check(k, base.yield2.o.r.status==SWASHM_OK &&
+             base.yield2.value==8, "modes: yield2");
+
+    i64 chunks[] = {1, 7, 1000};
+    for (iz i = 0; i < countof(chunks); i++) {
+        xr.chunk  = chunks[i];
+        ModeRun c = runmodes(&xr, m, a);
+        check(k, c.ok && sameoutcome(&c.loop, &base.loop) &&
+                 sameoutcome(&c.trap, &base.trap) &&
+                 sameoutcome(&c.yield2, &base.yield2),
+              "modes: --chunk gives the same outcomes and fuel");
+        check(k, chunks[i]>base.loop.o.fuel ? !c.grants : c.grants>=2,
+              "modes: --chunk resumes");
+    }
+    xr.chunk = 7;
+    xr.fuel  = 100;                 // out of fuel, as with one grant
+    ModeRun lo = runmodes(&xr, m, a);
+    xr.chunk = 0;
+    ModeRun l1 = runmodes(&xr, m, a);
+    check(k, lo.ok && l1.ok && lo.loop.o.r.status==SWASHM_OUTOFFUEL &&
+             sameoutcome(&lo.loop, &l1.loop),
+          "modes: --chunk runs out where one grant does");
+    xr.fuel = 100000;
+
+    xr.reenter = 1;
+    for (i64 q = 0; q < 2; q++) {
+        xr.chunk  = q;
+        ModeRun r = runmodes(&xr, m, a);
+        check(k, r.ok && sameoutcome(&r.loop, &base.loop) &&
+                 sameoutcome(&r.trap, &base.trap),
+              "modes: --reenter gives the same outcomes and fuel");
+        check(k, sameoutcome(&r.yield2, &base.yield2),
+              "modes: --reenter's nested yields, the default's fuel");
+        check(k, !r.grants, "modes: --reenter --chunk: an action's nested "
+                            "call runs on the whole budget, never regranted");
+    }
+    xr.reenter = 0;
+    xr.chunk   = 0;
+
+    #ifdef SPECTEST_PAGES
+    xr.alloc  = 1;
+    ModeRun h = runmodes(&xr, m, a);
+    check(k, h.ok && sameoutcome(&h.loop, &base.loop),
+          "modes: --alloc, every memory released");
+    #endif
+}
+
 // The worse of two exit statuses, in the order 2, 1, 0, 77.
 [[maybe_unused]] static i32 worse(i32 a, i32 b)
 {
@@ -3258,6 +4301,12 @@ static void testnoexec(Checks *k, Runner *sr)
     testvalues(&k, sr.scratch);
     testcommands(&k, sr.scratch);
     testtraps(&k);
+    testgrants(&k);
+    testdigests(&k, sr.scratch);
+    testpassedon(&k);
+    #ifdef SPECTEST_PAGES
+    testhook(&k, &sr, sr.scratch);
+    #endif
 
     i32 nspectest = 0;
     for (iz i = 0; i < countof(hostfuncs); i++) {
@@ -3273,6 +4322,7 @@ static void testnoexec(Checks *k, Runner *sr)
     check(&k, expectstatus(0, 0) == 1, "--expect fails a passing run");
     check(&k, expectstatus(2, 0) == 2, "--expect keeps an error");
     testhosts(&k, &sr, a);
+    testmodes(&k, &sr, a);
 
     print(k.o, "selftest: ");
     print(k.o, k.run);
@@ -3297,14 +4347,19 @@ static Str usagetext =
 "                   a load over a bound fails\n"
 "  --census-work P  the census's work limit, P% of the budget (25)\n"
 "  --plain          plain translation (test build)\n"
-"  --canon          load with SWASHM_LOAD_CANONNAN\n"
+"  --canon          load with SWASHM_LOAD_CANONNAN: NaN results canonical\n"
+"  --chunk Q        fuel in grants of max(Q, need), resuming until done\n"
+"  --reenter        call every action through a nested host call\n"
+"  --alloc          memories from a reserve-and-commit swashm_Alloc hook\n"
+"  --alloc32        --alloc reserving as on 32-bit hosts: 64 MiB at most,\n"
+"                   512 MiB a file, then each memory's initial size\n"
+"  --digest         print a digest of every file's outcomes\n"
 "  --fuel N         fuel per action and start function (2^34)\n"
 "  --line N         stop before the first command after line N\n"
 "  --expect-commands N, --expect-passed N\n"
 "                   fail unless the totals over every file equal N\n"
 "  --self-test      check the runner itself\n"
-"  -v               print every command\n"
-"  --chunk Q, --reenter, --alloc, --digest: not implemented (exit 77)\n";
+"  -v               print every command\n";
 
 // A non-negative decimal option value, or -1.
 [[maybe_unused]] static i64 parsecount(Str s)
@@ -3386,7 +4441,9 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
                 return usage(err, "bad value for", a);
             }
             if (a == "--fuel") {
-                r.fuel = n;
+                r.fuel = n<SWASHM_FUELMAX ? n : SWASHM_FUELMAX;
+            } else if (a == "--chunk") {
+                r.chunk = n;
             } else if (a == "--line") {
                 r.line = n;
             } else if (a == "--census-work") {
@@ -3395,12 +4452,17 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
                 expectcommands = n;
             } else if (a == "--expect-passed") {
                 expectpassed = n;
-            } else {
-                r.mode = a;
             }
             i++;
-        } else if (a=="--reenter" || a=="--alloc" || a=="--digest") {
-            r.mode = a;
+        } else if (a == "--reenter") {
+            r.reenter = 1;
+        } else if (a == "--alloc") {
+            r.alloc = 1;
+        } else if (a == "--alloc32") {
+            r.alloc   = 1;
+            r.alloc32 = 1;
+        } else if (a == "--digest") {
+            r.digest = 1;
         } else if (a == "--load") {
             r.load = 1;
         } else if (a == "--strict-text") {
@@ -3441,6 +4503,12 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
                      {});
     }
     #endif
+    r.alloc32 |= r.alloc && sizeof(void *)<8;
+    #ifndef SPECTEST_PAGES
+    if (r.alloc) {
+        return usage(err, "--alloc needs a platform layer with pages", {});
+    }
+    #endif
 
     // An eighth for each command's temporaries, including the load's
     // scratch arena; half for each file's store region; the rest for
@@ -3476,6 +4544,13 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
         printcounts(out, &r.total);
         print(out, " passed ");
         print(out, allpassed(&r.total));
+        print(out, "\n");
+    }
+    if (r.digest) {
+        print(out, "total: digest ");
+        printdigest(out, r.digestsum);
+        print(out, " files ");
+        print(out, ran);
         print(out, "\n");
     }
     b32 held = expected(out, expectcommands, commands(&r.total), "commands");
