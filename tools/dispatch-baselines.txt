@@ -20,12 +20,39 @@
 # Merged into m3 on top of M3 perf (M3 gate, 2026-12): re-measured the
 # same way: GNU-16 arm64 +14 (the runfix guard), Clang arm64 and x86-64
 # rows +2 to +4; i386, the mingw rows and GNU-15 x86 are unchanged.
-665 Clang-23 mach-o arm64 cet=0
-867 GNU-16 mach-o arm64 cet=0
-664 Clang-23 elf64-x86-64 cet=0
-664 Clang-23 elf64-x86-64 cet=1
-650 Clang-23 elf32-i386 cet=0
-666 Clang-23 pe-x86-64 cet=0
-848 GNU-15 elf64-x86-64 cet=1
-852 GNU-16 pe-x86-64 cet=0
-809 GNU-16 pe-i386 cet=0
+# M5 E1 (acc, 2026-12): 57 acc variant handlers (irops_acc.inc), and
+# ACCKILL, an empty asm at each non-ACCPUT handler's dispatch that ends
+# acc's live range, which clang no longer tail-merges: Clang 64-bit rows
+# +244 to +258, GCC rows +56 (GNU-16 pe-i386 +57), Clang i386 (acc dead)
+# +29. Re-recorded as for M3 perf (Clang x86 and both mingw rows
+# cross-compiled on the Mac, GNU-15 on rat); none collapsed.
+# M5 round 1 (E1 acc, E2 select, E8 BRCOPY merged, 2026-12): one more
+# handler than E1 (BRCOPY, last in h_fused.inc), re-recorded the same
+# way: GNU-16 arm64 +1, Clang i386 +5, every other row +3; none collapsed.
+# M5 E11/E13 (I64STORE2, 2026-12): two more handlers, I64STORE2 and
+# I64STORE2_AD (last in h_fused.inc; GCC off AArch64 puts I64STORE2_AD
+# by I64STORE_AD in h_mem.inc); re-recorded the same way on m5 after
+# round 2 (E10's -O0 work changed no count): every row +2 but Clang
+# i386 -2 (acc is dead there); none collapsed.
+914 Clang-23 mach-o arm64 cet=0
+926 GNU-16 mach-o arm64 cet=0
+927 Clang-23 elf64-x86-64 cet=0
+927 Clang-23 elf64-x86-64 cet=1
+682 Clang-23 elf32-i386 cet=0
+925 Clang-23 pe-x86-64 cet=0
+909 GNU-15 elf64-x86-64 cet=1
+913 GNU-16 pe-x86-64 cet=0
+871 GNU-16 pe-i386 cet=0
+# M5 spills (m5b core r1, 2026-12): "spills COUNT KEY", run()'s
+# stack-pointer operands, the check on ACCKILL (dispatch.cmake), on m5
+# as the gate ran it, recorded the same way as the counts (Clang x86
+# and both mingw rows cross-compiled on the Mac). GNU-15 on rat has
+# none yet: its gate prints the line to add.
+spills 50 Clang-23 mach-o arm64 cet=0
+spills 24 GNU-16 mach-o arm64 cet=0
+spills 686 Clang-23 elf64-x86-64 cet=0
+spills 686 Clang-23 elf64-x86-64 cet=1
+spills 1610 Clang-23 elf32-i386 cet=0
+spills 644 Clang-23 pe-x86-64 cet=0
+spills 87 GNU-16 pe-x86-64 cet=0
+spills 4995 GNU-16 pe-i386 cet=0

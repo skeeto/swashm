@@ -139,20 +139,20 @@ L_F64NEAREST:
     OD = f64nearest(OA);
     NEXT(2);
 L_F64SQRT:
-    OD = f64sqrt(OA);
-    NEXT(2);
+    PUT(f64sqrt(OA));
+    PUTNEXT(2);
 L_F64ADD:
-    OD = f64add(OA, OB);
-    NEXT(2);
+    PUT(f64add(OA, OB));
+    PUTNEXT(2);
 L_F64SUB:
-    OD = f64sub(OA, OB);
-    NEXT(2);
+    PUT(f64sub(OA, OB));
+    PUTNEXT(2);
 L_F64MUL:
-    OD = f64mul(OA, OB);
-    NEXT(2);
+    PUT(f64mul(OA, OB));
+    PUTNEXT(2);
 L_F64DIV:
-    OD = f64div(OA, OB);
-    NEXT(2);
+    PUT(f64div(OA, OB));
+    PUTNEXT(2);
 L_F64MIN:
     OD = f64min(OA, OB);
     NEXT(2);
@@ -184,14 +184,14 @@ L_F64GE:
 // f64 with a constant right operand
 
 L_F64ADDK:
-    OD = f64add(OA, ip[2].k);
-    NEXT(3);
+    PUT(f64add(OA, ip[2].k));
+    PUTNEXT(3);
 L_F64SUBK:
     OD = f64sub(OA, ip[2].k);
     NEXT(3);
 L_F64MULK:
-    OD = f64mul(OA, ip[2].k);
-    NEXT(3);
+    PUT(f64mul(OA, ip[2].k));
+    PUTNEXT(3);
 L_F64DIVK:
     OD = f64div(OA, ip[2].k);
     NEXT(3);
@@ -328,3 +328,16 @@ L_CANONF32:
 L_CANONF64:
     OD = f64canon(OA);
     NEXT(2);
+
+// Acc variants (irops_acc.inc): AA reads r.a from acc, AB r.b, and so on
+L_F64SQRT_AA:  PUT(f64sqrt(AA));                      PUTNEXT(2);
+L_F64ADD_AA:   PUT(f64add(AA, OB));                   PUTNEXT(2);
+L_F64ADD_AB:   PUT(f64add(OA, AB));                   PUTNEXT(2);
+L_F64SUB_AA:   PUT(f64sub(AA, OB));                   PUTNEXT(2);
+L_F64SUB_AB:   PUT(f64sub(OA, AB));                   PUTNEXT(2);
+L_F64MUL_AA:   PUT(f64mul(AA, OB));                   PUTNEXT(2);
+L_F64MUL_AB:   PUT(f64mul(OA, AB));                   PUTNEXT(2);
+L_F64DIV_AA:   PUT(f64div(AA, OB));                   PUTNEXT(2);
+L_F64DIV_AB:   PUT(f64div(OA, AB));                   PUTNEXT(2);
+L_F64ADDK_AA:  PUT(f64add(AA, ip[2].k));              PUTNEXT(3);
+L_F64MULK_AA:  PUT(f64mul(AA, ip[2].k));              PUTNEXT(3);

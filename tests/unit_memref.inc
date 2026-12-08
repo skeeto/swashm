@@ -180,7 +180,7 @@ static Cell *mrop(MrEnv *e, i32 op)
     Cell *c = e->ir + e->len;
     i32   n = irformats[irinfo[op].format].cells;
     for (i32 i = 0; i < n; i++) {
-        c[i] = Cell{};
+        c[i].k = 0;           // all 8 bytes: Cell{} may clear only h
     }
     c->h = e->labels[op];
     e->len += n;

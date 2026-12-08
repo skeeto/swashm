@@ -5,7 +5,10 @@
 // Loads the module, instantiates it in a fresh store, calls its export
 // run(N), an (i32) -> i32 function, and prints the checksum it returns
 // with the time of each phase. Through swashm.h alone, plus swashm_test.h
-// in swashm-bench-test (linked to swashm-testlib) for --plain.
+// in swashm-bench-test (linked to swashm-testlib) for --plain. A kernel
+// may import one function, env.hostfn, (i32) -> i32: the hostcall
+// kernel's host side, x*0x9e3779b1 + 0x7f4a7c15 modulo 2^32, the same
+// function as bench/wasm3host.c and the native build compute.
 //
 //   --fuel F     fuel for each call (default SWASHM_FUELMAX, unlimited)
 //   --slice S    the exec's fuel slice (swashm_ExecConfig.slice)
@@ -15,8 +18,12 @@
 //   --func NAME  the export to call (run)
 //   --expect C   fail unless the checksum is C, compared modulo 2^32
 //   --pin CPU    Windows only: pin the process to one logical processor
-//   --region B   the store region in bytes (256 MiB, or half of what
-//                is left of the process arena if less)
+//   --region B   the store region in bytes (256 MiB, or what is left
+//                of the process arena after load's arenas if less)
+//   --loads L    load exactly L times instead of for about 20 ms; run.py
+//                times its kernels with --loads 1, as wasm3 loads once
+//   --load-only  load only, for load throughput: no N, no instance, and
+//                only the module and load lines
 //   --skip-internal
 //                exit 77, CTest's skip, if the call stops on
 //                SWASHM_TRAP_INTERNAL: for the smoke CTest of a kernel
@@ -35,9 +42,13 @@
 //   checksum: C (unsigned)
 //
 // A module of a few hundred bytes loads in microseconds, so load repeats
-// for about 20 ms (at most 10,000 times) and reports the mean. Times are
-// CPU time of the process on POSIX, and wall time (QueryPerformance-
-// Counter) on Windows, where CPU time has only scheduler-tick resolution.
+// for about 20 ms (at most 10,000 times) and reports the mean; a 10 MB
+// module (bench's big.wasm) loads once. --loads fixes the count instead,
+// so that a kernel's process time holds a single load like wasm3's.
+// Arenas follow swashm_load's bounds, scratch by the module's largest
+// function body. Times are CPU time of the process on POSIX, and wall
+// time (QueryPerformanceCounter) on Windows, where CPU time has only
+// scheduler-tick resolution.
 //
 // Exit status: 0 on success; 1 if loading, instantiation or the call
 // fails, or the checksum differs from --expect; 2 for a usage or I/O
@@ -289,10 +300,12 @@ struct Config {
     i64 fuel;                       // -1 for the default
     i64 slice;                      // 0 for the default
     i32 reps;
+    i32 loads;                      // 0 for about 20 ms of loads
     i32 pin;                        // -1 for none
     iz  region;                     // 0 for the default
     i64 expect;                     // -1 for none
     b32 plain;
+    b32 loadonly;
     b32 skipinternal;
     b32 ok;
 };
@@ -308,7 +321,9 @@ static void usage(Output *e)
         "  --func NAME  the (i32) -> i32 export to call (run)\n"
         "  --expect C   fail unless the checksum is C, modulo 2^32\n"
         "  --pin CPU    pin to one logical processor (Windows only)\n"
-        "  --region B   store region bytes (min(256 MiB, half of free))\n"
+        "  --region B   store region bytes (min(256 MiB, what is left))\n"
+        "  --loads L    load exactly L times (default: about 20 ms of loads)\n"
+        "  --load-only  load only: swashm-bench --load-only FILE.wasm\n"
         "  --skip-internal  exit 77 on an internal trap (pending features)\n");
 }
 
@@ -328,6 +343,8 @@ static Config parseargs(Output *e, Str *args, i32 nargs)
         b32 hasval = i+1 < nargs;
         if (a == "--plain") {
             r.plain = 1;
+        } else if (a == "--load-only") {
+            r.loadonly = 1;
         } else if (a == "--skip-internal") {
             r.skipinternal = 1;
         } else if (a=="--fuel" && hasval) {
@@ -351,6 +368,13 @@ static Config parseargs(Output *e, Str *args, i32 nargs)
                 return r;
             }
             r.reps = (i32)v.value;
+        } else if (a=="--loads" && hasval) {
+            ParsedInt v = parseint(args[++i], 1, 10000);
+            if (!v.ok) {
+                print(e, "swashm-bench: --loads: expected 1 to 10^4\n");
+                return r;
+            }
+            r.loads = (i32)v.value;
         } else if (a=="--func" && hasval) {
             r.func = args[++i];
         } else if (a=="--expect" && hasval) {
@@ -388,11 +412,15 @@ static Config parseargs(Output *e, Str *args, i32 nargs)
             return r;
         }
     }
-    if (npos != 2) {
+    if (npos != 2-r.loadonly) {
         usage(e);
         return r;
     }
     r.path = pos[0];
+    if (r.loadonly) {
+        r.ok = 1;
+        return r;
+    }
     ParsedInt n = parseint(pos[1], -0x80000000ll, 0x7fffffffll);
     if (!n.ok) {
         print(e, "swashm-bench: N: expected a 32-bit signed integer\n");
@@ -449,6 +477,46 @@ static b32 checkexport(Output *e, swashm_Module *m, Str name)
     return 1;
 }
 
+// Whether the module imports nothing, or just env.hostfn, (i32) -> i32.
+static b32 checkimports(Output *e, swashm_Module *m)
+{
+    swashm_Size n = swashm_importcount(m);
+    if (!n) {
+        return 1;
+    }
+    swashm_Port       p = swashm_importinfo(m, 0);
+    swashm_ExternType t = p.type;
+    if (n>1 || !(fromswashm(p.module)=="env") ||
+            !(fromswashm(p.name)=="hostfn") ||
+            t.kind!=SWASHM_EXTERN_FUNC || t.sig.nparams!=1 ||
+            t.sig.nresults!=1 || t.sig.params[0]!=SWASHM_I32 ||
+            t.sig.results[0]!=SWASHM_I32) {
+        print(e, "swashm-bench: a kernel may import only env.hostfn, "
+                 "(i32) -> i32\n");
+        return 0;
+    }
+    return 1;
+}
+
+// The hostcall kernel's host function (above).
+static int hostfn(swashm_Call *c)
+{
+    u32 x = (u32)c->slots[0];
+    c->slots[0] = x*0x9e3779b1u + 0x7f4a7c15u;
+    return SWASHM_OK;
+}
+
+// env.hostfn in the store, or a null extern on OOM.
+static swashm_Extern newhostfn(swashm_Store *s)
+{
+    swashm_Extern    r  = {};
+    swashm_Type      i  = SWASHM_I32;
+    swashm_FuncType *ft = swashm_newfunctype(s, &i, 1, &i, 1);
+    r.as.func = ft ? swashm_newfunc(s, ft, hostfn, 0) : 0;
+    r.kind    = r.as.func ? SWASHM_EXTERN_FUNC : 0;
+    return r;
+}
+
 struct Rep {
     i64 tinst;                      // nanoseconds
     i64 trun;
@@ -479,8 +547,19 @@ static Rep onerep(Os *os, Output *e, Config *c, swashm_Module *m,
         return r;
     }
 
+    swashm_Size   nimports = swashm_importcount(m);
+    swashm_Extern imports[1] = {};
+    if (nimports) {
+        imports[0] = newhostfn(s);
+        if (!imports[0].kind) {
+            print(e, "swashm-bench: no host function: the store region is "
+                     "too small\n");
+            return r;
+        }
+    }
+
     i64 t0 = os_now(os);
-    swashm_Result res = swashm_instantiate(x, m, 0, 0);
+    swashm_Result res = swashm_instantiate(x, m, imports, nimports);
     i64 t1 = os_now(os);
     if (res.status) {
         printfail(e, "instantiate", res.status, res.message);
@@ -529,6 +608,72 @@ static Rep onerep(Os *os, Output *e, Config *c, swashm_Module *m,
     return r;
 }
 
+// The module and load lines.
+static void printload(Output *o, Config *c, Str wasm, i64 tload, i64 loads)
+{
+    i64 permean = tload / loads;
+    print(o, "module:   ");
+    print(o, c->path);
+    print(o, " (");
+    print(o, (i64)wasm.len);
+    print(o, " bytes)\nload:     ");
+    printfixed(o, permean, 1000000000);
+    print(o, " s (");
+    // MB/s = bytes / (ns/1e9) / 1e6 = bytes*1000/ns, with one decimal
+    i64 rate = permean ? (i64)((f64)wasm.len*10000.0/(f64)permean + 0.5) : 0;
+    printfixed(o, rate, 10);
+    print(o, " MB/s, mean of ");
+    print(o, loads);
+    print(o, " loads)\n");
+}
+
+// A cursor over a module's bytes, for largestbody.
+struct Reader {
+    Str s;
+    iz  off;
+    b32 err;
+};
+
+// A u32 LEB128, or 0 with err set.
+static u64 readleb(Reader *r)
+{
+    u64 v = 0;
+    for (i32 shift = 0; shift<35 && r->off<r->s.len; shift += 7) {
+        u8 b = r->s[r->off++];
+        v |= (u64)(b & 0x7f) << shift;
+        if (!(b & 0x80)) return v;
+    }
+    r->err = 1;
+    return 0;
+}
+
+// The size of the largest function body, for swashm_load's scratch
+// bound, or the module's size when it is malformed (the bound still
+// holds, since no body is larger).
+static iz largestbody(Str w)
+{
+    Reader r   = {w, 8, w.len<8};
+    iz     max = 0;
+    while (!r.err && r.off<w.len) {
+        u8  id   = w[r.off++];
+        u64 size = readleb(&r);
+        if (r.err || size>(u64)(w.len - r.off)) {
+            return w.len;
+        }
+        iz end = r.off + (iz)size;
+        for (u64 n = id==10 ? readleb(&r) : 0; !r.err && n; n--) {
+            u64 len = readleb(&r);
+            if (r.err || len>(u64)(end - r.off)) {
+                return w.len;
+            }
+            max    = (iz)len>max ? (iz)len : max;
+            r.off += (iz)len;
+        }
+        r.off = end;
+    }
+    return r.err ? w.len : max;
+}
+
 static i32 bench(Os *os, Arena a, Str *args, i32 nargs)
 {
     Output *o = newoutput(&a, os, 1);
@@ -567,31 +712,33 @@ static i32 bench(Os *os, Arena a, Str *args, i32 nargs)
         return EXIT_USAGE;
     }
 
-    // Arenas: perm by swashm_load's bound (swashm.h); then the store
-    // region, at most 256 MiB, since the kernels need a few MiB of
-    // linear memory and the exec 1.4 MiB; then scratch, by its bound
-    // with the whole module standing in for the largest body, or what
-    // is left. Checked before the arithmetic.
-    if (wasm.len > (a.end - a.beg)/(4*SWASHM_LOAD_SCRATCH_PER_BYTE)) {
+    // Arenas: perm and scratch by swashm_load's bounds (swashm.h), with
+    // scratch by the largest body; then the store region from the rest,
+    // at most 256 MiB, since the kernels need a few MiB of linear memory
+    // and the exec 1.4 MiB. Checked before the arithmetic.
+    iz body = largestbody(wasm);
+    if (wasm.len > (a.end - a.beg)/SWASHM_LOAD_PERM_PER_BYTE ||
+            body > (a.end - a.beg)/SWASHM_LOAD_SCRATCH_PER_BYTE) {
         os_oom();
     }
     iz    permcap = wasm.len*SWASHM_LOAD_PERM_PER_BYTE +
                     SWASHM_LOAD_PERM_FIXED;
     byte *permmem = (byte *)allocbytes(&a, permcap);
 
+    iz    scratchcap = body*SWASHM_LOAD_SCRATCH_PER_BYTE +
+                       SWASHM_LOAD_SCRATCH_FIXED;
+    scratchcap = scratchcap<a.end-a.beg ? scratchcap : a.end-a.beg;
+    byte *scratchmem = (byte *)allocbytes(&a, scratchcap);
+
     iz    avail   = a.end - a.beg;
-    iz    regcap  = avail/2<(iz)1<<28 ? avail/2 : (iz)1<<28;
+    iz    regcap  = avail<(iz)1<<28 ? avail : (iz)1<<28;
     regcap = c.region && c.region<regcap ? c.region : regcap;
     Arena region  = {};
     region.beg    = (byte *)allocbytes(&a, regcap);
     region.end    = region.beg + regcap;
 
-    iz    scratchcap = wasm.len*SWASHM_LOAD_SCRATCH_PER_BYTE +
-                       SWASHM_LOAD_SCRATCH_FIXED;
-    scratchcap = scratchcap<a.end-a.beg ? scratchcap : a.end-a.beg;
-    byte *scratchmem = (byte *)allocbytes(&a, scratchcap);
-
-    // Load repeatedly into the same perm, keeping the last module.
+    // Load repeatedly into the same perm, keeping the last module: for
+    // about 20 ms, or exactly --loads times.
     swashm_Module *m     = 0;
     i64            loads = 0;
     i64            t0    = os_now(os);
@@ -614,14 +761,14 @@ static i32 bench(Os *os, Arena a, Str *args, i32 nargs)
         }
         m = ld.module;
         loads++;
-    } while (tload<20000000 && loads<10000);
+    } while (c.loads ? loads<c.loads : tload<20000000 && loads<10000);
 
-    if (swashm_importcount(m)) {
-        print(e, "swashm-bench: kernels may not import anything\n");
-        flush(e);
-        return EXIT_FAIL;
+    if (c.loadonly) {
+        printload(o, &c, wasm, tload, loads);
+        flush(o);
+        return o->err ? EXIT_USAGE : EXIT_OK;
     }
-    if (!checkexport(e, m, c.func)) {
+    if (!checkimports(e, m) || !checkexport(e, m, c.func)) {
         flush(e);
         return EXIT_FAIL;
     }
@@ -643,20 +790,8 @@ static i32 bench(Os *os, Arena a, Str *args, i32 nargs)
         }
     }
 
-    i64 permean = tload / loads;
-    print(o, "module:   ");
-    print(o, c.path);
-    print(o, " (");
-    print(o, (i64)wasm.len);
-    print(o, " bytes)\nload:     ");
-    printfixed(o, permean, 1000000000);
-    print(o, " s (");
-    // MB/s = bytes / (ns/1e9) / 1e6 = bytes*1000/ns, with one decimal
-    i64 rate = permean ? (i64)((f64)wasm.len*10000.0/(f64)permean + 0.5) : 0;
-    printfixed(o, rate, 10);
-    print(o, " MB/s, mean of ");
-    print(o, loads);
-    print(o, " loads)\ninstance: ");
+    printload(o, &c, wasm, tload, loads);
+    print(o, "instance: ");
     printfixed(o, best.tinst, 1000000000);
     print(o, " s\nrun:      ");
     printsecs(o, best.trun);
@@ -686,7 +821,7 @@ static i32 bench(Os *os, Arena a, Str *args, i32 nargs)
 #if defined(_WIN32)
 // Platform layer: Win32, through hand-declared kernel32 functions. The
 // C runtime supplies main() and its ANSI argv; memory is one committed
-// VirtualAlloc block, 512 MiB on 64-bit hosts and 256 MiB on 32-bit.
+// VirtualAlloc block, 1 GiB on 64-bit hosts and 256 MiB on 32-bit.
 
 enum : i32 {
     FILE_ATTRIBUTE_NORMAL = 0x80,
@@ -801,7 +936,7 @@ static b32 os_pin(Os *, i32 cpu)
 
 int main(int argc, char **argv)
 {
-    iz    cap = sizeof(void *)==8 ? (iz)1<<29 : (iz)1<<28;
+    iz    cap = sizeof(void *)==8 ? (iz)1<<30 : (iz)1<<28;
     byte *mem = VirtualAlloc(0, cap, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);
     if (!mem) {
         writeall(GetStdHandle(-12), "swashm-bench: cannot reserve memory\n");

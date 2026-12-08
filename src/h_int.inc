@@ -32,8 +32,8 @@ L_I32LTS:
     OD = (i32)OA < (i32)OB;
     NEXT(2);
 L_I32LTU:
-    OD = (u32)OA < (u32)OB;
-    NEXT(2);
+    PUT((u32)OA < (u32)OB);
+    PUTNEXT(2);
 L_I32GTS:
     OD = (i32)OA > (i32)OB;
     NEXT(2);
@@ -62,14 +62,14 @@ L_I32POPCNT:
     OD = (u32)__builtin_popcount((u32)OA);
     NEXT(2);
 L_I32ADD:
-    OD = (u32)OA + (u32)OB;
-    NEXT(2);
+    PUT((u32)OA + (u32)OB);
+    PUTNEXT(2);
 L_I32SUB:
     OD = (u32)OA - (u32)OB;
     NEXT(2);
 L_I32MUL:
-    OD = (u32)OA * (u32)OB;
-    NEXT(2);
+    PUT((u32)OA * (u32)OB);
+    PUTNEXT(2);
 L_I32DIVS:
     if (!(u32)OB) TRAP(SWASHM_TRAP_DIVZERO);
     if ((u32)OA==0x80000000u && (i32)OB==-1) TRAP(SWASHM_TRAP_OVERFLOW);
@@ -88,14 +88,14 @@ L_I32REMU:
     OD = (u32)OA % (u32)OB;
     NEXT(2);
 L_I32AND:
-    OD = (u32)OA & (u32)OB;
-    NEXT(2);
+    PUT((u32)OA & (u32)OB);
+    PUTNEXT(2);
 L_I32OR:
     OD = (u32)OA | (u32)OB;
     NEXT(2);
 L_I32XOR:
-    OD = (u32)OA ^ (u32)OB;
-    NEXT(2);
+    PUT((u32)OA ^ (u32)OB);
+    PUTNEXT(2);
 L_I32SHL:
     OD = (u32)OA << (OB & 31);
     NEXT(2);
@@ -115,8 +115,8 @@ L_I32ROTR:
 // i32 with an imm32 right operand
 
 L_I32ADDI:
-    OD = (u32)OA + (u32)ip[1].ri.i;
-    NEXT(2);
+    PUT((u32)OA + (u32)ip[1].ri.i);
+    PUTNEXT(2);
 L_I32MULI:
     OD = (u32)OA * (u32)ip[1].ri.i;
     NEXT(2);
@@ -138,26 +138,26 @@ L_I32REMUI:
     OD = (u32)OA % (u32)ip[1].ri.i;
     NEXT(2);
 L_I32ANDI:
-    OD = (u32)OA & (u32)ip[1].ri.i;
-    NEXT(2);
+    PUT((u32)OA & (u32)ip[1].ri.i);
+    PUTNEXT(2);
 L_I32ORI:
-    OD = (u32)OA | (u32)ip[1].ri.i;
-    NEXT(2);
+    PUT((u32)OA | (u32)ip[1].ri.i);
+    PUTNEXT(2);
 L_I32XORI:
     OD = (u32)OA ^ (u32)ip[1].ri.i;
     NEXT(2);
 L_I32SHLI:
-    OD = (u32)OA << ((u32)ip[1].ri.i & 31);
-    NEXT(2);
+    PUT((u32)OA << ((u32)ip[1].ri.i & 31));
+    PUTNEXT(2);
 L_I32SHRSI:
     OD = (u32)((i32)OA >> ((u32)ip[1].ri.i & 31));
     NEXT(2);
 L_I32SHRUI:
-    OD = (u32)OA >> ((u32)ip[1].ri.i & 31);
-    NEXT(2);
+    PUT((u32)OA >> ((u32)ip[1].ri.i & 31));
+    PUTNEXT(2);
 L_I32ROTLI:
-    OD = (u32)OA<<((u32)ip[1].ri.i & 31) | (u32)OA>>(-(u32)ip[1].ri.i & 31);
-    NEXT(2);
+    PUT((u32)OA<<((u32)ip[1].ri.i & 31) | (u32)OA>>(-(u32)ip[1].ri.i & 31));
+    PUTNEXT(2);
 L_I32ROTRI:
     OD = (u32)OA>>((u32)ip[1].ri.i & 31) | (u32)OA<<(-(u32)ip[1].ri.i & 31);
     NEXT(2);
@@ -243,8 +243,8 @@ L_I64SUB:
     OD = OA - OB;
     NEXT(2);
 L_I64MUL:
-    OD = OA * OB;
-    NEXT(2);
+    PUT(OA * OB);
+    PUTNEXT(2);
 L_I64DIVS:
     if (!OB) TRAP(SWASHM_TRAP_DIVZERO);
     if (OA==0x8000000000000000u && (i64)OB==-1) TRAP(SWASHM_TRAP_OVERFLOW);
@@ -313,8 +313,8 @@ L_I64REMUI:
     OD = OA % (u64)(i64)ip[1].ri.i;
     NEXT(2);
 L_I64ANDI:
-    OD = OA & (u64)(i64)ip[1].ri.i;
-    NEXT(2);
+    PUT(OA & (u64)(i64)ip[1].ri.i);
+    PUTNEXT(2);
 L_I64ORI:
     OD = OA | (u64)(i64)ip[1].ri.i;
     NEXT(2);
@@ -331,8 +331,8 @@ L_I64SHRUI:
     OD = OA >> ((u32)ip[1].ri.i & 63);
     NEXT(2);
 L_I64ROTLI:
-    OD = OA<<((u32)ip[1].ri.i & 63) | OA>>(-(u32)ip[1].ri.i & 63);
-    NEXT(2);
+    PUT(OA<<((u32)ip[1].ri.i & 63) | OA>>(-(u32)ip[1].ri.i & 63));
+    PUTNEXT(2);
 L_I64ROTRI:
     OD = OA>>((u32)ip[1].ri.i & 63) | OA<<(-(u32)ip[1].ri.i & 63);
     NEXT(2);
@@ -683,3 +683,29 @@ L_BRGEU64I:
     }
     CHARGE(ip[1].r.c);
     NEXT(3);
+
+// Acc variants (irops_acc.inc): AA reads r.a from acc, AB r.b, and so on
+L_I32LTU_AA:    PUT((u32)AA < (u32)OB);                              PUTNEXT(2);
+L_I32LTU_AB:    PUT((u32)OA < (u32)AB);                              PUTNEXT(2);
+L_I32ADD_AA:    PUT((u32)AA + (u32)OB);                              PUTNEXT(2);
+L_I32ADD_AB:    PUT((u32)OA + (u32)AB);                              PUTNEXT(2);
+L_I32MUL_AA:    PUT((u32)AA * (u32)OB);                              PUTNEXT(2);
+L_I32MUL_AB:    PUT((u32)OA * (u32)AB);                              PUTNEXT(2);
+L_I32AND_AA:    PUT((u32)AA & (u32)OB);                              PUTNEXT(2);
+L_I32AND_AB:    PUT((u32)OA & (u32)AB);                              PUTNEXT(2);
+L_I32XOR_AA:    PUT((u32)AA ^ (u32)OB);                              PUTNEXT(2);
+L_I32XOR_AB:    PUT((u32)OA ^ (u32)AB);                              PUTNEXT(2);
+L_I32ADDI_AA:   PUT((u32)AA + (u32)ip[1].ri.i);                      PUTNEXT(2);
+L_I32ANDI_AA:   PUT((u32)AA & (u32)ip[1].ri.i);                      PUTNEXT(2);
+L_I32ORI_AA:    PUT((u32)AA | (u32)ip[1].ri.i);                      PUTNEXT(2);
+L_I32SHLI_AA:   PUT((u32)AA << ((u32)ip[1].ri.i & 31));              PUTNEXT(2);
+L_I32SHRUI_AA:  PUT((u32)AA >> ((u32)ip[1].ri.i & 31));              PUTNEXT(2);
+L_I32ROTLI_AA:
+    PUT((u32)AA<<((u32)ip[1].ri.i & 31) | (u32)AA>>(-(u32)ip[1].ri.i & 31));
+    PUTNEXT(2);
+L_I64MUL_AA:    PUT(AA * OB);                                        PUTNEXT(2);
+L_I64MUL_AB:    PUT(OA * AB);                                        PUTNEXT(2);
+L_I64ANDI_AA:   PUT(AA & (u64)(i64)ip[1].ri.i);                      PUTNEXT(2);
+L_I64ROTLI_AA:
+    PUT(AA<<((u32)ip[1].ri.i & 63) | AA>>(-(u32)ip[1].ri.i & 63));
+    PUTNEXT(2);

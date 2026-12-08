@@ -11,6 +11,8 @@
 #   llvm-coff   llvm-objdump's coff-x86-64 reads as GNU's pe-x86-64
 #   ppc64-opd   an ELFv1 symbol names its .opd descriptor
 #   s390x       br %r1 counts, br %r14 (return) does not; brasl is a call
+#   spills      arm64 [sp operands: at the baseline and a tenth over
+#               pass, beyond fails (ACCKILL undone), fewer pass
 #
 # This is free and unencumbered software released into the public domain.
 
@@ -211,6 +213,35 @@ runcase(s390x
   "dis.text@0x6f60.txt" "\nx.o:     file format elf64-s390\n\n    6f60:\tbrasl %r14, 0x6f60\n    6f66:\tR_390_PLT32DBL memset+0x2\n")
 expect(s390x FALSE "300 indirect branches in 1201 instructions"
        "zeroslots\\(\\) calls out")
+
+# spills: 300 handlers, N of them with an [sp operand, against "spills
+# 150": 165 passes, 166 fails with the dispatch count unchanged, and
+# fewer, 100, passes.
+foreach(case "spills-ok;165;TRUE;within 165 \\(the baseline 150"
+             "spills-over;166;FALSE;166 stack-pointer operands, beyond 165"
+             "spills-fewer;100;TRUE;within 165")
+  list(GET case 0 name)
+  list(GET case 1 nsp)
+  list(GET case 2 okrc)
+  list(GET case 3 re)
+  math(EXPR nplain "300 - ${nsp}")
+  body(a "mach-o arm64" ${nsp} "ldr x8, [sp, #16]" "ldr x9, [x20, #8]!"
+       "add x19, x19, #8" "br x9")
+  body(b "mach-o arm64" ${nplain} "ldr x8, [x21]" "ldr x9, [x20, #8]!"
+       "add x19, x19, #8" "br x9")
+  string(REGEX REPLACE "^.*Disassembly of section .text:\n\n" "" b "${b}")
+  set(compiler Clang-23)
+  set(baselines "300 Clang-23 mach-o arm64 cet=0\nspills 150 Clang-23 mach-o arm64 cet=0\n")
+  runcase(${name}
+    version.txt "${llvm}"
+    syms.txt "0000000000000000 l     F __TEXT,__text ${run}
+0000000000004e30 l     F __TEXT,__text _ZL9zeroslotsPyi
+"
+    "dis-${run}.txt" "${a}${b}"
+    "dis-_ZL9zeroslotsPyi.txt" "${zero}")
+  expect(${name} ${okrc} "300 indirect branches in 1200 instructions"
+         "run\\(\\): ${nsp} stack-pointer operands" "${re}")
+endforeach()
 
 if(failed GREATER 0)
   message(FATAL_ERROR "dispatchselftest: ${failed} case(s) failed")

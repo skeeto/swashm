@@ -56,6 +56,20 @@ static i32 testframe(swashm_Instance *inst, Cell *ip)
     Code *c = codeat(inst->module, ip);
     return c ? c->frameslots : 0x10000;
 }
+
+// A checked slot operand. A call, not an inline conditional: clang -O0
+// gives every conditional's value a stack slot of its own, which made
+// the test library's run() frame 41 KB, past Windows' 1 MiB main stack
+// at 24 reentries (tests/wast/host.wast). Here only a value live across
+// a check takes one: 11 KB, gated by gate-frames-test-O0.
+[[gnu::noinline]]
+static u64 *testslot(u64 *fp, iz s, i32 n)
+{
+    if (s >= n) {
+        __builtin_trap();
+    }
+    return fp + s;
+}
 #endif
 
 // The fuel left after paying c, for CHARGE. At -O2 it inlines to the
@@ -73,6 +87,55 @@ static b32 memout(u64 ea, u64 n, u64 size)
     return ea + n > size;
 }
 
+// -O0 (§7.7; §10.2: within 5x of -O2). Unoptimized, every helper call
+// is a real call with a frame of its own, and the hot ones (the bounds
+// compare, the fuel subtraction, little-endian loads and stores, float
+// arithmetic) cost the kernels more than the handlers around them. So in
+// 64-bit -O0 builds, O0INLINE, run() defines macros over those helpers'
+// names (below its registers), each one expression with no locals and
+// the same bits: the float operations are one asm instruction where FOP
+// uses one, so operand order holds, through run()'s scratch tf. There
+// PUT also skips acc, and NEXT and JUMP dispatch on their own (DISPATCH).
+// 32-bit hosts keep the calls and acc, which keep their -O0 frames under
+// the gate, and hosts where FOPASM is 0 keep the float calls. Optimized
+// builds never see any of this.
+#if !defined(__OPTIMIZE__) && __SIZEOF_POINTER__ == 8
+#  define O0INLINE 1
+typedef u16 U16u __attribute((aligned(1), may_alias));  // unaligned
+typedef u32 U32u __attribute((aligned(1), may_alias));
+typedef u64 U64u __attribute((aligned(1), may_alias));
+#  if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#    define O0LE16(v) __builtin_bswap16(v)
+#    define O0LE32(v) __builtin_bswap32(v)
+#    define O0LE64(v) __builtin_bswap64(v)
+#  else
+#    define O0LE16(v) (v)
+#    define O0LE32(v) (v)
+#    define O0LE64(v) (v)
+#  endif
+#  if defined(__aarch64__)
+#    define O0FOP(op, w, a, b)                                              \
+        ({ __asm__("f" #op " %" #w "0, %" #w "1, %" #w "2"                  \
+                   : "=w"(tf) : "w"(a), "w"(b)); tf; })
+#    define O0FOP32(op, a, b) (u32)O0FOP(op, s, (u32)(a), (u32)(b))
+#    define O0FOP64(op, a, b) O0FOP(op, d, (u64)(a), (u64)(b))
+#  elif defined(__SSE2_MATH__) && defined(__AVX__)
+#    define O0FOP(op, a, b)                                                 \
+        ({ __asm__("v" #op " {%2, %1, %0|%0, %1, %2}"                       \
+                   : "=x"(tf) : "x"(a), "x"(b)); tf; })
+#    define O0FOP32(op, a, b) (u32)O0FOP(op##ss, (u32)(a), (u32)(b))
+#    define O0FOP64(op, a, b) O0FOP(op##sd, (u64)(a), (u64)(b))
+#  elif defined(__SSE2_MATH__)
+#    define O0FOP(op, a, b)                                                 \
+        ({ __asm__(#op " {%2, %0|%0, %2}"                                   \
+                   : "=x"(tf) : "0"(a), "x"(b)); tf; })
+#    define O0FOP32(op, a, b) (u32)O0FOP(op##ss, (u32)(a), (u32)(b))
+#    define O0FOP64(op, a, b) O0FOP(op##sd, (u64)(a), (u64)(b))
+#  endif
+#else
+#  define O0INLINE 0
+#endif
+
 // GCC's SLP vectorizer would pair the loads of x->r at entry with
 // SYNC's stores, then keep ip, fp, rec and inst in vector registers, and
 // the shuffles grow the shared dispatch block past what GCC unfactors:
@@ -81,6 +144,25 @@ static b32 memout(u64 ea, u64 n, u64 size)
 // not an attribute on run(): GCC never inlines across a mismatch of
 // optimize attributes, and the pragma gives every function one, so
 // run() called every float op, compare and load helper.
+
+// GCC at -O0 loads ip and fp from the frame for every operand, about
+// half of each handler's instructions: sha256 ran 6.3x slower than -O2.
+// On AArch64 GCC -O0 builds, O0REG, run()'s ip and fp are global
+// register variables instead, which GCC keeps in x19 and x20 and
+// reserves for the rest of the unity build, so nothing after this point
+// uses them for anything else. Code before it, and outside the build,
+// saves them as callee-saved registers. run() saves the caller's values
+// on entry and restores them at every return, since the code after this
+// point no longer saves them: run() is the only function that writes
+// them. Local register variables would not do, since GCC is free to
+// allocate the same register to temporaries. clang supports neither.
+#if O0INLINE && defined(__aarch64__) && !defined(__clang__)
+#  define O0REG 1
+register Cell *ip asm("x19");
+register u64  *fp asm("x20");
+#else
+#  define O0REG 0
+#endif
 
 [[gnu::noinline, gnu::used]]
 static i32 run(swashm_Exec *x, void *const **labels)
@@ -95,14 +177,24 @@ static i32 run(swashm_Exec *x, void *const **labels)
         return 0;
     }
 
+    #if O0REG
+    Cell            *o0ipsave = ip;     // the caller's x19 and x20
+    u64             *o0fpsave = fp;
+    #  define O0RESTORE do { ip = o0ipsave; fp = o0fpsave; } while (0)
+    ip = x->r.ip;
+    fp = x->r.fp;
+    #else
+    #  define O0RESTORE do {} while (0)
     Cell            *ip      = x->r.ip;     // registers
     u64             *fp      = x->r.fp;
+    #endif
     Frame           *rec     = x->r.rec;
     swashm_Instance *inst    = x->r.inst;
     u8              *mem     = inst->mem0->base;
     u64              memsize = inst->mem0->size;
     i64              fuel    = 0;           // the slice: the first charge
     i64              pending = 0;           // the charge that failed
+    u64              acc     = 0;           // the last ACCPUT op's result
     i64              left;                  // CHARGE's fuel after paying
     // CHARGE evaluates its cost once and tests the sign of what is left.
     // At -O0 each 64-bit temporary takes its own stack slot, and on
@@ -118,11 +210,22 @@ static i32 run(swashm_Exec *x, void *const **labels)
     Cell            *e;
     i32              status;
     (void)mem; (void)memsize;               // until the memory handlers
+    #if O0INLINE
+    (void)acc;                              // unused at -O0, below
+    (void)fuelleft; (void)memout;           // replaced by macros, below
+    (void)load16;   (void)load32;   (void)load64;
+    (void)store16;  (void)store32;  (void)store64;
+    #endif
+    #ifdef O0FOP32
+    u64              tf;                    // -O0's float results, below
+    (void)f32add;   (void)f32sub;   (void)f32mul;   (void)f32div;
+    (void)f64add;   (void)f64sub;   (void)f64mul;   (void)f64div;
+    #endif
 
     #ifdef SWASHM_TEST
     i32 tframe = testframe(inst, ip);       // slot checks (§7.7 rule 7)
     #  define TESTFRAME(n)      tframe = (n)
-    #  define SLOT(s)           fp[(s) < tframe ? (s) : (__builtin_trap(), 0)]
+    #  define SLOT(s)           (*testslot(fp, (s), tframe))
     #  define SPANCHECK(s, n)   if ((s) + (n) > tframe) __builtin_trap()
     #  define CHAOS             if (testhooks.chaos) testchaos(inst, ip, fp)
     #else
@@ -136,13 +239,115 @@ static i32 run(swashm_Exec *x, void *const **labels)
     #define OB        SLOT(ip[1].r.b)
     #define OC        SLOT(ip[1].r.c)
     #define OD        SLOT(ip[1].r.d)
-    #define NEXT(n)   do { ip += (n); CHAOS; goto *ip->h; } while (0)
-    #define JUMP(b)   do { ip = (b) + (b)->br.disp; CHAOS; goto *ip->h; } \
-                      while (0)
+    // An acc variant's operand from acc (irops_acc.inc), which the
+    // previous instruction wrote along with slot s. SWASHM_TEST builds
+    // check that they agree, except where a chaos hook scribbles on the
+    // slots between instructions. On 32-bit hosts the variants read the
+    // slot, so acc is dead and takes no registers. So do 64-bit -O0
+    // builds (O0INLINE), where acc would cost a store and a load per
+    // ACCPUT op.
+    #if __SIZEOF_POINTER__ == 4 || O0INLINE
+    #  define ACCGET(s) SLOT(s)
+    #elif defined(SWASHM_TEST)
+    #  define ACCGET(s) (acc==SLOT(s) || testhooks.chaos                  \
+                             ? acc : (__builtin_trap(), 0))
+    #else
+    #  define ACCGET(s) acc
+    #endif
+    #define AA        ACCGET(ip[1].r.a)
+    #define AB        ACCGET(ip[1].r.b)
+    #define AC        ACCGET(ip[1].r.c)
+    #define AD        ACCGET(ip[1].r.d)
+    // acc is live only from an ACCPUT op to the next instruction, but
+    // every indirect branch reaches every variant, so the compiler keeps
+    // it live through every handler, and across their calls. On arm64,
+    // with its 10 callee-saved registers, clang then spilled acc, mem or
+    // memsize to the stack in the hot handlers (§6.10). ACCKILL tells it
+    // acc holds nothing: an empty asm that "writes" it. NEXT and JUMP,
+    // the host call and the entry and return paths end with it; an
+    // ACCPUT op ends with PUTNEXT instead. FUELPIN keeps CHARGE from
+    // carrying the old and new fuel apart across a call, which took one
+    // more register. In 64-bit -O0 builds acc is unused, and ACCKILL
+    // would cost a store at every dispatch: there it is empty.
+    #if defined(__clang__) && __SIZEOF_POINTER__ == 8 && !O0INLINE
+    #  define ACCKILL   __asm__("" : "=r"(acc))
+    #else
+    #  define ACCKILL   (void)0
+    #endif
+    #if defined(__clang__) && __SIZEOF_POINTER__ == 8
+    #  define FUELPIN   __asm__("" : "+r"(fuel))
+    #else
+    #  define FUELPIN   (void)0
+    #endif
+    // An ACCPUT op's result e: to acc, then to slot r.d. GCC on x86-64
+    // otherwise loads r.d after computing e, and the late store address
+    // cost sieve 12% on biron's i9-12900; ACCPIN makes it load r.d first.
+    // In 64-bit -O0 builds (O0INLINE), where the variants read the slot, it
+    // goes to the slot alone; 32-bit GCC -O0 would give each e a 64-bit
+    // temporary of its own, 384 B in all on ppc32, where acc holds it.
+    #if defined(__x86_64__) && !defined(__clang__)
+    #  define ACCPIN(v) __asm__("" : "+r"(v))
+    #else
+    #  define ACCPIN(v) (void)0
+    #endif
+    #if O0INLINE
+    #  define PUT(e)    (void)(SLOT(ip[1].r.d) = (e))
+    #else
+    #  define PUT(e)    do { t1 = ip[1].r.d;  ACCPIN(t1);  acc = (e);       \
+                             SLOT((iz)t1) = acc; } while (0)
+    #endif
+    // The -O0 stand-ins for helpers (O0INLINE, above).
+    #if O0INLINE
+    #  define fuelleft(f, c)      ((f) - (c))
+    #  define memout(ea, n, size) ((ea) + (n) > (size))
+    #  define load16(p)           (u32)O0LE16(*(U16u *)(p))
+    #  define load32(p)           (u32)O0LE32(*(U32u *)(p))
+    #  define load64(p)           (u64)O0LE64(*(U64u *)(p))
+    #  define store16(p, v)       (void)(*(U16u *)(p) = O0LE16((u16)(v)))
+    #  define store32(p, v)       (void)(*(U32u *)(p) = O0LE32((u32)(v)))
+    #  define store64(p, v)       (void)(*(U64u *)(p) = O0LE64((u64)(v)))
+    #  ifdef O0FOP32
+    #    define f32add(a, b)      O0FOP32(add, a, b)
+    #    define f32sub(a, b)      O0FOP32(sub, a, b)
+    #    define f32mul(a, b)      O0FOP32(mul, a, b)
+    #    define f32div(a, b)      O0FOP32(div, a, b)
+    #    define f64add(a, b)      O0FOP64(add, a, b)
+    #    define f64sub(a, b)      O0FOP64(sub, a, b)
+    #    define f64mul(a, b)      O0FOP64(mul, a, b)
+    #    define f64div(a, b)      O0FOP64(div, a, b)
+    #  endif
+    #endif
+    // Dispatch. Both compilers merge all of run()'s goto *ip->h into one
+    // indirect branch, which optimized builds duplicate back into each
+    // handler (§9.4's dispatch gate) and -O0 builds do not. One branch
+    // for every handler predicts poorly: with it fib ran 1.8x and sha256
+    // 1.5x slower at -O0 (clang, M4; GCC gains less). So at -O0 on
+    // AArch64 each NEXT and JUMP is its own br. That is sound only
+    // because -O0 keeps every variable in the frame between statements,
+    // so no label expects a value in a register; optimized builds never
+    // do it. Calls, returns and the exits keep goto *ip->h, which also
+    // keeps every label a target of the merged branch.
+    #if O0INLINE && defined(__aarch64__)
+    #  define DISPATCH  do { __asm__ volatile ("br %0" : : "r"(ip->h));    \
+                             __builtin_unreachable(); } while (0)
+    #else
+    #  define DISPATCH  goto *ip->h
+    #endif
+    #define PUTNEXT(n) do { ip += (n); CHAOS; DISPATCH; } while (0)
+    #define NEXT(n)   do { ACCKILL; PUTNEXT(n); } while (0)
+    #define JUMP(b)   do { ip = (b) + (b)->br.disp; ACCKILL; CHAOS;       \
+                           DISPATCH; } while (0)
+    #ifndef SWASHM_BENCH_NOFUEL
     #define CHARGE(n) do { pending = (i64)(n);                            \
                            left = fuelleft(fuel, pending);                \
                            if (left < 0) goto refuel;                     \
-                           fuel = left; } while (0)
+                           fuel = left;  FUELPIN; } while (0)
+    #else
+    // Benchmark-only (§10.2): no charges, to measure what they cost. Not
+    // a feature: fuel limits, slices and interrupts are ignored.
+    #define CHARGE(n) do { (void)(n); (void)left; (void)fuelleft;         \
+                           if (0) goto refuel; } while (0)
+    #endif
     #define TRAP(k)   do { x->trap = (k); goto trap; } while (0)
     #define SYNC      do { x->r.ip = ip; x->r.fp = fp; x->r.rec = rec; \
                            x->r.inst = inst; } while (0)
@@ -159,20 +364,22 @@ static i32 run(swashm_Exec *x, void *const **labels)
 
   hostcall:                     // f: host function, e: return ip
     SYNC;                       // ip stays at the call: a stop reruns it
-    x->fuel += fuel;            // the host sees the whole total,
-    fuel = 0;                   //   and the next charge refills
-    status  = callhost(x, f, fp + ip[1].r.d);   // non-inlined
+    t0      = (u64)callhost(x, f, fp + ip[1].r.d, fuel);  // non-inlined
     mem     = inst->mem0->base; // the host may have grown memory 0
     memsize = inst->mem0->size; //   (fixes safe's stale memsize)
-    if (status != SWASHM_OK) goto hoststatus;
+    if ((i64)t0 < 0) goto hoststatus;
+    fuel = (i64)t0;             // the next slice
     ip = e;
+    ACCKILL;
     goto *ip->h;
-  hoststatus:                   // callhost mapped status: a trap traps;
-    x->resumehost = f;          //   a stop stops at the call, to rerun
-    x->resumeip   = ip;         //   it on resume, told it was resumed;
-    if (status == SWASHM_TRAP) {//   anything else (from a nested call)
-        goto trap;              //   ends the activation. Backtraces
-    }                           //   show f (§7.6)
+  hoststatus:                   // callhost's ~status, register folded:
+    fuel          = 0;          //   a trap traps; a stop stops at the
+    status        = (i32)~t0;   //   call, to rerun it on resume, told it
+    x->resumehost = f;          //   was resumed; anything else (from a
+    x->resumeip   = ip;         //   nested call) ends the activation.
+    if (status == SWASHM_TRAP) {//   Backtraces show f (§7.6)
+        goto trap;
+    }
     goto stop;                  // EXCEPTION (3.0) rethrows here at M10
   unimplemented: __attribute((unused)); // reserved: no handler jumps
     TRAP(SWASHM_TRAP_INTERNAL);         //   here since M3 (§17)
@@ -198,20 +405,34 @@ static i32 run(swashm_Exec *x, void *const **labels)
     goto *ip->h;                // run the charging handler again
   stop:                         // the fuel is already folded
     SYNC;
+    O0RESTORE;
     return status;
   trap:
     SYNC;
     x->fuel += fuel;
+    O0RESTORE;
     return SWASHM_TRAP;
   exhausted:
     SYNC;
     x->fuel += fuel;
+    O0RESTORE;
     return SWASHM_EXHAUSTED;
 
     #undef OA
     #undef OB
     #undef OC
     #undef OD
+    #undef ACCGET
+    #undef AA
+    #undef AB
+    #undef AC
+    #undef AD
+    #undef ACCKILL
+    #undef DISPATCH
+    #undef PUTNEXT
+    #undef PUT
+    #undef ACCPIN
+    #undef FUELPIN
     #undef CHAOS
     #undef NEXT
     #undef JUMP
@@ -229,6 +450,25 @@ static i32 run(swashm_Exec *x, void *const **labels)
     #undef ZEROANY
     #undef ENTERCODE
     #undef MOVESLOTS
+    #if O0INLINE
+    #  undef fuelleft
+    #  undef memout
+    #  undef load16
+    #  undef load32
+    #  undef load64
+    #  undef store16
+    #  undef store32
+    #  undef store64
+    #  undef f32add
+    #  undef f32sub
+    #  undef f32mul
+    #  undef f32div
+    #  undef f64add
+    #  undef f64sub
+    #  undef f64mul
+    #  undef f64div
+    #endif
+    #undef O0RESTORE
 }
 
 // Record a static trap message for a host trap.
@@ -274,8 +514,7 @@ static b32 hostref(swashm_Store *s, u64 cv, u64 w)
 // the activation (EXCEPTION only while one is pending). A value that is
 // not a status is SWASHM_TRAP_HOST "host function returned an invalid
 // status", and a bad reference result likewise traps.
-[[gnu::noinline]]
-static i32 callhost(swashm_Exec *x, swashm_Func *f, u64 *args)
+static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
 {
     CanonType *t = f->type;
     if (!f->fn || !t) {         // not a host function made by the API
@@ -284,7 +523,15 @@ static i32 callhost(swashm_Exec *x, swashm_Func *f, u64 *args)
     }
     swashm_Store *s = x->store;
     i32 nslots = t->pslots>t->rslots ? t->pslots : t->rslots;
-    x->r.top = args + nslots;
+    u64 *top   = args + nslots;
+    Cell *ip   = x->r.ip;
+    if (ip->h == x->calli) {
+        // CALLI's index sits above its arguments (xlat), and a stop
+        // reruns CALLI, which reads it again: nested calls go above it
+        u64 *index = x->r.fp + ip[1].r.a + 1;
+        top = index>top ? index : top;
+    }
+    x->r.top = top;
 
     swashm_Call call = {};
     call.exec     = x;
@@ -300,6 +547,7 @@ static i32 callhost(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->resumeip   = 0;
     x->trap       = 0;          // so a bare SWASHM_TRAP is told apart
     x->msglen     = 0;
+    x->need       = 0;          //   and a bare SWASHM_OUTOFFUEL
 
     // A nested call that fails takes a fresh stop snapshot, and one that
     // succeeds drops it. If f passes the failure on, returning the same
@@ -316,6 +564,11 @@ static i32 callhost(swashm_Exec *x, swashm_Func *f, u64 *args)
         x->stopdepth = stopdepth;
     } else if (status!=SWASHM_OK && status!=x->stopstatus) {
         x->stopdepth = 0;
+    }
+    // need is what the stopped step lacks: if the total covers it,
+    // it came from a nested stop f swallowed, and f stopped on its own
+    if (status==SWASHM_OUTOFFUEL && x->fuel>=x->need) {
+        x->need = 0;
     }
     switch (status) {
     case SWASHM_OK:
@@ -358,6 +611,43 @@ static i32 callhost(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->trap = SWASHM_TRAP_HOST;
     hostmsg(x, cstr("host function returned an invalid status"));
     return SWASHM_TRAP;
+}
+
+// callhostfn with run()'s fuel register (§7.4): folds it into x->fuel,
+// so the host sees the whole total, and on success returns the next
+// slice for the register, as refuel would take it at the next charge;
+// on failure ~status, negative, and the register stays folded.
+// Otherwise that charge would always fail into refuel and run its
+// handler twice (E9, E17: a tenth of bench/hostcall). It stays exact:
+// whatever the host did through the API (swashm_setfuel, swashm_charge,
+// nested calls, which fold their own registers back) left the new total
+// in x->fuel, read only after the call, and moving part of it into the
+// register keeps the sum. A slice smaller than the next charge still
+// refuels there, as refuel takes max(pending, slice). With an interrupt
+// pending the register stays empty, so the next charge refuels and stops
+// there; one raised by another thread after this load waits for a
+// refuel, within a slice (swashm.h). The fold and the refill live here,
+// so that run()'s side stays one call that passes the register and
+// takes it back: E19's inline refill changed run()'s registers and
+// layout, and biron's fib and the M4's vm ran 5% slower. One i64, not
+// a struct, which Win64 returns through memory: with one, biron's
+// hostcall ran 3% slower even as its fuel cost fell.
+[[gnu::noinline]]
+static i64 callhost(swashm_Exec *x, swashm_Func *f, u64 *args, i64 fuel)
+{
+    x->fuel += fuel;
+    i32 status = callhostfn(x, f, args);
+    if (status != SWASHM_OK) {
+        return ~(i64)status;
+    }
+    i64 r = 0;
+    #ifndef SWASHM_BENCH_NOFUEL
+    if (!__atomic_load_n(&x->interrupt, __ATOMIC_RELAXED)) {
+        r = x->slice<x->fuel ? x->slice : x->fuel;
+        x->fuel -= r;
+    }
+    #endif
+    return r;
 }
 
 // Zero n slots at function entry. The empty asm makes p opaque on every

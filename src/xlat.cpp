@@ -131,11 +131,40 @@ static void xmapadd(Xlat *x, i32 cell)
     t->mapat   = x->at;
 }
 
+// The last instruction is final: no fusion rewrites it any more. If the
+// one before it, with no label bound between, left a slot it reads in
+// acc, make it the variant that reads acc instead (§6.10, irops_acc.inc):
+// r.a first, then r.b, r.c and a store's value r.d. Called before the
+// next instruction is emitted, and before a label binds.
+static void xaccpick(Xlat *x)
+{
+    Xstate *t = x->t;
+    if (x->plain || x->err->status || t->prev<0 || t->last<0) {
+        return;
+    }
+    Cell *p = t->ir + t->prev;
+    Cell *c = t->ir + t->last;
+    if (!(irinfo[p[0].op].flags & ACCPUT) ||
+        t->prev+irformats[irinfo[p[0].op].format].cells != t->last) {
+        return;
+    }
+    i16 const *var = accops.var[c[0].op];
+    u16        d   = p[1].r.d;
+    u16        r[] = {c[1].r.d, c[1].r.a, c[1].r.b, c[1].r.c};
+    for (i32 k = 1; k <= 4; k++) {
+        if (var[k&3] && r[k&3]==d) {
+            c[0].op = (u64)var[k&3];
+            return;
+        }
+    }
+}
+
 // Append an instruction of irop's format, its cells zeroed but cell 0,
 // and return cell 0. It gets an offset map entry if it may trap, charge
 // or call, and becomes the retarget candidate if it produces.
 static Cell *xemit(Xlat *x, i32 irop)
 {
+    xaccpick(x);
     Xstate *t    = x->t;
     IrInfo  info = irinfo[irop];
     Cell   *c    = xcells(x, irformats[info.format].cells);
@@ -320,6 +349,7 @@ static b32 xbind(Xlat *x, Label *l)
         xopen(x, s);
         s = next;
     }
+    xaccpick(x);
     l->patches = 0;
     l->sites   = 0;
     l->pos     = here;
@@ -338,6 +368,7 @@ static void xbindloop(Xlat *x, Xframe *f)
     if (t->acc+1 - t->openbase > 65535) {
         xsplit(x);
     }
+    xaccpick(x);
     f->label.pos    = xhere(x);
     f->label.base   = t->acc;
     f->label.chain  = 0;
@@ -647,8 +678,8 @@ static Cell *xaddbr(Xlat *x, Cell *br, XmapAt m)
     u16   a  = br[1].r.a;
     u16   b  = br[1].r.b;
     i32   fo = -1;
-    if (c[0].op != IR_I32ADDI) {
-        return br;
+    if (accops.base[c[0].op] != IR_I32ADDI) {
+        return br;                          // its acc variant reads a slot
     }
     if (op==IR_BRNZ || op==IR_BRNEI) {
         fo = a==d ? IR_BRADDNEI : -1;
@@ -709,7 +740,8 @@ static Cell *xcondbr(Xlat *x, Operand *cond, b32 invert)
         // since the fused negations are NaN-correct
         i32 p  = t->eqzof;
         i32 pn = irformats[irinfo[t->ir[p].op].format].cells;
-        if (p+pn==t->cand && xfuse((i32)t->ir[p].op, t->ir[p+1].ri.i, 0)>=0) {
+        i32 pop = accops.base[t->ir[p].op];         // final, so maybe acc's
+        if (p+pn==t->cand && xfuse(pop, t->ir[p+1].ri.i, 0)>=0) {
             x->perm->beg = (byte *)(t->ir + t->cand);    // the same slot
             t->cand = p;
             t->last = p;
@@ -720,7 +752,7 @@ static Cell *xcondbr(Xlat *x, Operand *cond, b32 invert)
     }
     if (n && cond->kind==E_TEMP && t->ir[t->cand+1].r.d==cond->slot) {
         Cell *c  = t->ir + t->cand;
-        i32   op = (i32)c[0].op;
+        i32   op = accops.base[c[0].op];
         i32   br = xfuse(op, c[1].ri.i, invert);
         if (br >= 0) {
             i32 k    = c[1].ri.i;           // DAI: the imm, over r.b, r.c
@@ -1309,6 +1341,28 @@ static void xend(Xlat *x, Ctl *c)
     }
 }
 
+// An unconditional br that moves nothing, after a COPY, the last
+// instruction with no label bound since: the COPY grows into BRCOPY,
+// which takes the br's offset map entry (§6.10). Returns its branch
+// cell, or 0 if it doesn't fuse and the caller emits BR.
+static Cell *xbrcopy(Xlat *x)
+{
+    Xstate *t = x->t;
+    if (x->plain || x->err->status || t->last<0 ||
+        t->last+2!=xhere(x) || t->ir[t->last].op!=IR_COPY) {
+        return 0;
+    }
+    Cell *c = t->ir + t->last;
+    if (xcells(x, 1) == x->sink) {
+        return 0;                           // out of memory
+    }
+    c[0].op = (u64)IR_BRCOPY;
+    xmapadd(x, t->last);
+    t->cand = -1;
+    t->prev = -1;
+    return c + 2;
+}
+
 static void xbr(Xlat *x, i32 wasmop, Ctl *target)
 {
     Xstate *t = x->t;
@@ -1330,7 +1384,8 @@ static void xbr(Xlat *x, i32 wasmop, Ctl *target)
             c[1].r.b = mv.n;
             xedge(x, c+2, target);
         } else {
-            xedge(x, xemit(x, IR_BR)+1, target);
+            Cell *b = xbrcopy(x);
+            xedge(x, b ? b : xemit(x, IR_BR)+1, target);
         }
         xdiscard(x);
         xtransfer(x);
@@ -1487,6 +1542,29 @@ static b32 xfusemem(Xlat *x, i32 irop, Operand *a, u16 v, u64 offset)
     return 1;
 }
 
+// Fuse i64 store irop of slot v at slot a plus offset into the last
+// instruction, an I64STORE of v at a plus offset + 8 with no label bound
+// since, as an I64STORE2 at offset (§6.10, irops_fused.inc). Its check
+// and its trap are the first store's, whose offset map entry it keeps.
+// The last instruction is not final yet, so not an acc variant: xaccpick
+// picks I64STORE2_AD later. Returns whether it did.
+static b32 xstorepair(Xlat *x, i32 irop, u16 a, u16 v, u64 offset)
+{
+    Xstate *t = x->t;
+    if (x->plain || x->err->status || irop!=IR_I64STORE || t->last<0 ||
+        t->last+2!=xhere(x)) {
+        return 0;
+    }
+    Cell *c = t->ir + t->last;
+    if (c[0].op!=(u64)IR_I64STORE || c[1].ri.d!=v || c[1].ri.a!=a ||
+        (u32)c[1].ri.i!=offset+8) {
+        return 0;
+    }
+    c[0].op   = (u64)IR_I64STORE2;
+    c[1].ri.i = (i32)(u32)offset;
+    return 1;
+}
+
 // Loads (DAI) and stores (SAI), memory 0 with a u32 offset (§6.8).
 static void xmem(Xlat *x, i32 irop, u32 memidx, u64 offset)
 {
@@ -1505,7 +1583,8 @@ static void xmem(Xlat *x, i32 irop, u32 memidx, u64 offset)
         Operand *v  = xopd(x, 0);
         u16      as = xloc(x, a);
         u16      vs = xloc(x, v);
-        if (!xfusemem(x, irop, a, vs, offset)) {
+        if (!xfusemem(x, irop, a, vs, offset) &&
+            !xstorepair(x, irop, as, vs, offset)) {
             Cell *c = xemit(x, irop);
             c[1].ri.d = vs;
             c[1].ri.a = as;

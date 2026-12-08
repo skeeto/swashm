@@ -7,7 +7,9 @@
 # checks, IN §4.14) under build/bench/, plus each kernel natively. Then
 # runs every kernel of bench/kernels/kernels.txt (or those named) at its
 # benchmark n, takes the best of --reps CPU times (user+sys of the child
-# process, so load and process start count for both engines), checks
+# process, so one load and process start count for both engines: since
+# M5 swashm-bench gets --loads 1, as wasm3 loads once, where before its
+# 20 ms load loop counted too; --loads 0 restores that), checks
 # every checksum modulo 2^32 against the native one recorded in
 # kernels.txt, and prints a table with the swashm / wasm3 and swashm /
 # native ratios and geometric means, then the verdict on the M2 target
@@ -16,9 +18,75 @@
 # SIMD kernels (simd, marked "*" in the table) are built with -msimd128.
 # wasm3 has no SIMD, so they run on swashm and natively only: their
 # wasm3 cells read "n/a", and they are left out of every geomean and of
-# the target, which stay over the kernels wasm3 runs (the G-perf set),
-# comparable with baseline.md. Since M3 swashm runs them, and a
+# the target, which stay over the G-perf set, the ten kernels of IN
+# §4.14, comparable with baseline.md. Since M3 swashm runs them, and a
 # failure on one counts like any other.
+#
+# hostcall (M5, marked "+") imports env.hostfn: swashm-bench supplies
+# it, and so does bench/wasm3host.c, a wasm3 runner that run.py builds
+# on wasm3's libm3.a, standing in for wasm3's CLI on this kernel alone.
+# It reports its swashm / wasm3 ratio but stays outside the geomeans and
+# the target, like simd, so that they remain comparable with earlier
+# milestones.
+#
+# Modes besides the comparison (design §10.2's M5 targets):
+#
+#   --cost fuel       swashm against a benchmark-only build without fuel
+#                     charges (-DSWASHM_BENCH_NOFUEL): fuel's cost per
+#                     kernel (target: geomean <= 3%, none above 10%)
+#   --cost slice      the default fuel slice against an unlimited one
+#                     (--slice 2^62): the slice's cost (target <= 2%)
+#   --cost O0         an -O0 build against -O2 (target: within 5x)
+#   --load            load time over a ladder of smith-made modules from
+#                     about 1 KB to big.wasm's 10 MB (bench/bigwasm.cpp):
+#                     ns per byte, linear within 2x, and MB/s on big
+#                     (target >= 10); bench/vshare.py has the verifier's
+#                     share
+#
+# Each cost mode times two swashm builds or settings with the engines'
+# alternation, best of --reps each, and prints variant / base per kernel
+# (every kernel, simd and hostcall included) with the geomean over the
+# G-perf set and the verdict over all kernels. On the M4 the fuel cost
+# per kernel is judged at --reps 61 (design §10.1): at best of 15 the
+# nofuel arm's best moves by 10-30% on hostcall and about 3% on vm,
+# as much as the 10% margin, and a larger n does not steady it.
+#
+# Verdicts: a target's geomean test is judged only when all ten G-perf
+# kernels ran (naming fewer judges "every kernel" alone, and says so),
+# and a kernel that failed in either arm or engine, simd and hostcall
+# included, fails the verdict.
+#
+# Remote Windows host (§10.1's pinning on biron.local):
+#
+#   --host HOST       run the comparison on HOST, a Windows machine with
+#                     w64devkit, reached by ssh and scp:
+#                     copies src/, swashm.h, bench/ and wasm3's sources
+#                     (from --wasm3-src) there, builds swashm-bench with
+#                     g++ -O2, wasm3 as its CMake Release does (gcc -O3
+#                     -march=native, d_m3GuardedMemory=0), wasm3host, the
+#                     natives and bench/wintime.c, then times each run
+#                     with wintime pinned to logical processor --pin
+#                     (ProcessorAffinity; 2, a P-core on the i9-12900).
+#                     Times are wall seconds of the pinned process, best
+#                     of --reps.
+#                     With --cost, the same staging builds only the
+#                     swashm-bench variants the mode needs (g++ -O2, and
+#                     the same plus -DSWASHM_BENCH_NOFUEL, or -O0), and
+#                     the two arms alternate run by run, each run pinned
+#                     to --pin. With --load, the ladder's modules are
+#                     made here and copied, and each swashm-bench
+#                     --load-only runs pinned. Before timing and again
+#                     after, run.py lists the host's wintime.exe
+#                     processes (tasklist) and every process pinned to
+#                     fewer than all processors, and stops if one holds
+#                     --pin or its hyper-threading sibling (--pin ^ 1):
+#                     two pinned benchmarks would share the core unseen.
+#                     bench/vshare.py --host measures the verifier's
+#                     share the same way
+#   --pin CPU         the logical processor for --host (2; on the
+#                     i9-12900, 0-15 are the P-cores' threads)
+#   --remote-dir D    the staging directory under the host's %TMP%
+#                     (swashm-bench)
 #
 #   --build-kernels   rebuild bench/kernels/*.wasm and kernels.txt (needs
 #                     a wasm32 clang and wasm-ld) instead of timing; with
@@ -26,38 +94,51 @@
 #                     (without SIMD, or for a SIMD kernel that it does
 #                     use SIMD) and wasm-interp checks its smoke checksum
 #   --wasm-cc CC      the wasm32 clang (Homebrew clang when present)
-#   --reps N          best of N runs per engine and kernel (5)
+#   --reps N          best of N runs per engine and kernel (5; 61 for
+#                     the per-kernel fuel cost on the M4, as above)
 #   --cc, --cxx       compilers for wasm3 and the natives, and for
 #                     swashm (Homebrew clang when present)
 #   --wasm3-cc CC     a different compiler for wasm3
-#   --build-dir DIR   build tree (build/bench)
+#   --build-dir DIR   build tree (build/bench). A tree keeps the compiler
+#                     it was configured with: run.py stops if --cxx or
+#                     --cc names another, so give each compiler its own
 #   --swashm PATH     use this swashm-bench instead of building one, e.g.
 #                     swashm-bench-test with --swashm-args=--plain
 #   --swashm-args S   extra arguments for swashm-bench (--fuel, --slice)
+#   --loads N         swashm-bench's --loads in timed runs (1, one load
+#                     like wasm3); 0 for its own 20 ms of loads, the
+#                     method before M5, for comparison with old results.
+#                     --load keeps its 20 ms means either way
 #   --wasm3 PATH      use this wasm3 instead of building one
 #   --only ENGINE     time one engine: swashm, wasm3 or native
 #   --nice N          raise this process's niceness first (children
 #                     inherit it); lowering it needs root
 #   --markdown        print the table as Markdown
 #   --target M2|M5    which §10.2 target to judge (M2)
+#   --wasm3-src DIR   wasm3's sources (~/src/wasm3, read-only)
 #
 # Exit status: 0 when every run succeeded with the right checksum, else
-# 1 (the verdict on the target is printed, not part of the status).
+# 1 (the verdict on the target is printed, not part of the status); 2
+# on a build or usage error. --self-test checks the verdicts and the
+# build-tree check on made-up data, and the bench sources' 80 columns
+# (CTest bench/run.py).
 #
 # macOS cannot pin a process to a core, so results need an idle machine
 # (§10.1); the best of N filters out most interference from processes at
 # lower priority, such as a background fuzz campaign, and the header
 # prints the load average so a noisy run shows. Linux: run under taskset.
+# A/B between two swashm builds: --swashm each in turn with the same
+# --reps, alternating the two runs, and keep each one's best.
 #
 # This is free and unencumbered software released into the public domain.
 import argparse
 import math
 import os
 import re
-import resource
 import shutil
 import subprocess
 import sys
+import tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -68,24 +149,30 @@ KDIR = os.path.join(HERE, "kernels")
 # wasm3 cannot run, is sized by its native time instead, 0.04 s, inside
 # the others' native range (0.02-0.2 s). wabt's wasm-interp takes 24 s
 # on it, against about 37 s on nbody, so an interpreter's time should
-# land in the others' range too.
+# land in the others' range too. hostcall's n makes wasm3 take about
+# 0.3 s on the M4.
 KERNELS = [
-    ("fib",      35,      20),
-    ("sieve",    30,      1),
-    ("matmul",   20,      2),
-    ("crc32",    400,     2),
-    ("sha256",   1000,    4),
-    ("mandel",   1000,    50),
-    ("heapsort", 20,      1),
-    ("vm",       30000,   100),
-    ("nbody",    3000000, 1000),
-    ("memops",   2000000, 10000),
-    ("simd",     4000,    4),
+    ("fib",      35,       20),
+    ("sieve",    30,       1),
+    ("matmul",   20,       2),
+    ("crc32",    400,      2),
+    ("sha256",   1000,     4),
+    ("mandel",   1000,     50),
+    ("heapsort", 20,       1),
+    ("vm",       30000,    100),
+    ("nbody",    3000000,  1000),
+    ("memops",   2000000,  10000),
+    ("simd",     4000,     4),
+    ("hostcall", 20000000, 1000),
 ]
 
 # Kernels that use SIMD (design §10.1's simd: a -msimd128 dot product and
 # blur). wasm3 has no SIMD; see the header.
 SIMD_KERNELS = {"simd"}
+
+# Kernels that import env.hostfn: wasm3 runs them through wasm3host, and
+# wabt's wasm-interp cannot check them.
+HOST_KERNELS = {"hostcall"}
 
 # Wasm 2.0 without SIMD: the MVP plus exactly 2.0's other features
 # (SIMD_KERNELS add -msimd128, never -mrelaxed-simd). No
@@ -105,6 +192,24 @@ WABT_V2 = [
 ]
 TARGETS = {"M2": (1.5, 2.0), "M5": (1.0, 1.25)}
 
+# The cost modes: the base and variant settings' names, and the §10.2
+# M5 target on variant / base, as (geomean at most, every kernel at
+# most), None where the target says nothing.
+COSTS = {
+    "fuel":  ("nofuel", "fuel", 1.03, 1.10),
+    "slice": ("unlimited", "default", 1.02, None),
+    "O0":    ("-O2", "-O0", None, 5.0),
+}
+
+# --load's ladder: bigwasm's function counts, about 1 KB to 10 MB. The
+# last is big.wasm, the "big" module of §10.1.
+LADDER = [1, 2, 6, 20, 60, 200, 600, 2000, 6000, 20000]
+BIGFUNCS = 20000
+
+# --host: (host, pin, staging directory under %TMP%), else None.
+REMOTE = None
+SSHCTL = None
+
 
 def die(msg):
     print(f"run.py: {msg}", file=sys.stderr)
@@ -116,24 +221,71 @@ def default_compiler(name, fallback):
     return path if os.access(path, os.X_OK) else fallback
 
 
-def check(cmd):
+def check(cmd, **kw):
     """Run cmd quietly; on failure show its output and exit."""
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       stdin=subprocess.DEVNULL)
+                       **({"stdin": subprocess.DEVNULL} | kw))
     if r.returncode:
         sys.stderr.write(r.stdout.decode(errors="replace"))
         die(f"failed ({r.returncode}): {' '.join(cmd)}")
+    return r.stdout.decode(errors="replace")
+
+
+def read_cache(build):
+    """A configured tree's CMakeCache.txt as {name: value}, or None."""
+    path = os.path.join(build, "CMakeCache.txt")
+    if not os.path.exists(path):
+        return None
+    cache = {}
+    with open(path) as f:
+        for line in f:
+            m = re.match(r"^([A-Za-z_0-9]+):[A-Z]+=(.*)$", line.rstrip("\n"))
+            if m:
+                cache[m.group(1)] = m.group(2)
+    return cache
+
+
+def same_program(a, b):
+    """Whether two compiler names, as given or as cached, are one file."""
+    if a == b:
+        return True
+    pa, pb = shutil.which(a), shutil.which(b)
+    return bool(pa and pb) and os.path.realpath(pa) == os.path.realpath(pb)
+
+
+def stale_defs(cache, defs):
+    """The defs a configured tree disagrees with: (compilers, others),
+    each a list of (name, cached, wanted). A tree configured earlier
+    keeps its compiler, which CMake cannot change in place, so a later
+    --cxx or --cc with the same --build-dir would time the old one."""
+    compilers, others = [], []
+    for k, v in defs.items():
+        old = cache.get(k)
+        if k in ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER"):
+            if old is None or not same_program(old, v):
+                compilers.append((k, old, v))
+        elif old != v:
+            others.append((k, old, v))
+    return compilers, others
 
 
 def cmake_build(src, build, defs, targets):
-    if not os.path.exists(os.path.join(build, "build.ninja")):
+    cache = read_cache(build)
+    configured = os.path.exists(os.path.join(build, "build.ninja"))
+    if configured and cache is not None:
+        compilers, others = stale_defs(cache, defs)
+        if compilers:
+            k, old, v = compilers[0]
+            die(f"{build} was configured with {k}={old}, not {v}: pick "
+                f"another --build-dir (one per compiler)")
+        configured = not others     # reconfigure with the new values
+    if not configured:
         check(["cmake", "-G", "Ninja", "-S", src, "-B", build] +
               [f"-D{k}={v}" for k, v in defs.items()])
     check(["ninja", "-C", build] + targets)
 
 
-def build_wasm3(build, cc):
-    src = os.path.expanduser("~/src/wasm3")
+def build_wasm3(build, cc, src):
     if not os.path.isdir(src):
         die(f"{src} not found: pass --wasm3 or --only")
     cmake_build(src, build, {
@@ -145,14 +297,28 @@ def build_wasm3(build, cc):
     return os.path.join(build, "wasm3")
 
 
-def build_swashm(build, cxx):
-    cmake_build(ROOT, build, {
+def build_wasm3host(build, cc, src):
+    """bench/wasm3host.c on the libm3.a of build_wasm3's tree."""
+    exe = os.path.join(build, "wasm3host")
+    lib = os.path.join(build, "source", "libm3.a")
+    c = os.path.join(HERE, "wasm3host.c")
+    if (not os.path.exists(exe) or
+            os.path.getmtime(exe) < max(map(os.path.getmtime, [lib, c]))):
+        check([cc, "-O3", "-Dd_m3GuardedMemory=0", "-I",
+               os.path.join(src, "source"), "-o", exe, c, lib, "-lm"])
+    return exe
+
+
+def build_swashm(build, cxx, extra=None, targets=("swashm-bench",)):
+    defs = {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CXX_COMPILER": cxx,
         "SWASHM_BENCH": "ON",
         "SWASHM_TESTS": "OFF",
         "SWASHM_TOOLS": "OFF",
-    }, ["swashm-bench"])
+    }
+    defs.update(extra or {})
+    cmake_build(ROOT, build, defs, list(targets))
     return os.path.join(build, "bench", "swashm-bench")
 
 
@@ -160,8 +326,56 @@ def is_simd(kernel):
     return kernel in SIMD_KERNELS
 
 
+def in_gset(kernel):
+    """In the G-perf set: the geomeans and the targets."""
+    return kernel not in SIMD_KERNELS and kernel not in HOST_KERNELS
+
+
+def gperf():
+    """The G-perf set: the ten kernels the geomeans cover."""
+    return [k for k, _, _ in KERNELS if in_gset(k)]
+
+
+def judge(target, rs, judged, failed, gmax, kmax, digits):
+    """The verdict line on a target. rs maps kernels to their ratios;
+    judged lists the kernels run that the target covers; failed, every
+    kernel run that failed in either arm or engine, whether or not the
+    target covers it. The geomean test needs the whole G-perf set: on
+    fewer kernels it is left out, and the line says so. Any failure is
+    a FAIL, since "every kernel" was not measured."""
+    gset = gperf()
+    full = all(k in judged for k in gset)
+    tests = []
+    if gmax is not None and full:
+        tests.append(f"geomean <= {gmax:.2f}x")
+    if kmax is not None:
+        tests.append(f"every kernel <= {kmax:.2f}x")
+    head = f"# {target} target, {' and '.join(tests)}"
+    partial = ""
+    if gmax is not None and not full:
+        n = sum(k in judged for k in gset)
+        partial = (f";\n#   {n} of the {len(gset)} G-perf kernels ran, so "
+                   f"the geomean <= {gmax:.2f}x test is not judged")
+    if not tests:
+        return f"# {target} target: no verdict{partial}"
+    if failed:
+        return f"{head}: FAIL ({', '.join(failed)} failed{partial})"
+    if not judged:
+        return None
+    worst = max(judged, key=lambda k: rs[k])
+    ok = rs[worst] <= kmax if kmax is not None else True
+    gtext = ""
+    if gmax is not None and full:
+        g = geomean([rs[k] for k in gset])
+        ok &= g <= gmax
+        gtext = f"geomean {g:.{digits}f}x, "
+    return (f"{head}: {'PASS' if ok else 'FAIL'} ({gtext}worst {worst} "
+            f"{rs[worst]:.{digits}f}x{partial})")
+
+
 def label(kernel):
-    return kernel + "*" if is_simd(kernel) else kernel
+    return kernel + ("*" if is_simd(kernel) else
+                     "+" if kernel in HOST_KERNELS else "")
 
 
 def build_native(build, cc, kernel):
@@ -177,8 +391,31 @@ def build_native(build, cc, kernel):
     return exe
 
 
+def ssh(host):
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=auto",
+            "-o", "ControlPersist=300", "-o", f"ControlPath={SSHCTL}", host]
+
+
+def run_remote(cmd):
+    """Run cmd in the staging directory on REMOTE's host, pinned by
+    wintime; return (wall seconds, status, output)."""
+    host, pin, rdir = REMOTE
+    line = (f"cd /d %TMP%\\{rdir} && wintime.exe {pin} " + " ".join(cmd))
+    r = subprocess.run(ssh(host) + [line], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    out = r.stdout.decode(errors="replace")
+    m = re.search(r"^wintime: ([\d.]+) ([\d.]+) (\d+)\s*$", out, re.M)
+    if r.returncode or not m:
+        return 0.0, r.returncode or 255, out
+    return float(m.group(1)), int(m.group(3)), out
+
+
 def run_cpu(cmd):
-    """Run cmd; return (CPU seconds of the child, status, output)."""
+    """Run cmd; return (CPU seconds of the child, status, output). With
+    --host, the wall seconds of the pinned process instead."""
+    if REMOTE:
+        return run_remote(cmd)
+    import resource     # POSIX only: --self-test runs on Windows too
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        stdin=subprocess.DEVNULL)
@@ -188,10 +425,13 @@ def run_cpu(cmd):
     return cpu, r.returncode, r.stdout.decode(errors="replace")
 
 
+SWASHM_SUM = re.compile(r"^checksum: (\d+)\r?$", re.M)
 CHECKSUM = {
-    "swashm": re.compile(r"^checksum: (\d+)$", re.M),
-    "native": re.compile(r"^checksum: (\d+)$", re.M),
-    "wasm3":  re.compile(r"^Result: (-?\d+)$", re.M),
+    "swashm":  SWASHM_SUM,
+    "native":  SWASHM_SUM,
+    "base":    SWASHM_SUM,
+    "variant": SWASHM_SUM,
+    "wasm3":   re.compile(r"^Result: (-?\d+)\r?$", re.M),
 }
 
 
@@ -232,6 +472,8 @@ def measure(cmds, k, n, want, reps, errors):
 def read_kernels():
     path = os.path.join(KDIR, "kernels.txt")
     r = {}
+    if not os.path.exists(path):
+        return r
     with open(path) as f:
         for line in f:
             if line[:1].isalpha():
@@ -240,12 +482,20 @@ def read_kernels():
     return r
 
 
-def build_kernels(args):
+def build_kernels(args, names):
+    """Rebuild the named kernels (all when none are named), keeping the
+    others' lines of kernels.txt."""
     wasm_cc = args.wasm_cc or default_compiler("clang", "wasm32-clang")
     validate = shutil.which("wasm-validate")
     interp = shutil.which("wasm-interp")
+    old = read_kernels()
     lines = []
     for k, n, sn in KERNELS:
+        if names and k not in names:
+            if k in old:
+                on, oc, osn, osc = old[k]
+                lines.append(f"{k:<9} {on:<8} {oc:<11} {osn:<6} {osc}\n")
+            continue
         src = os.path.join(KDIR, f"{k}.c")
         out = os.path.join(KDIR, f"{k}.wasm")
         simd = ["-msimd128"] if is_simd(k) else []
@@ -269,7 +519,7 @@ def build_kernels(args):
             if not isinstance(c, int):
                 die(f"{k}: native: {c}")
             sums.append(c)
-        if interp:
+        if interp and k not in HOST_KERNELS:
             r = subprocess.run([interp] + WABT_V2 +
                                [out, "-r", "run", "-a", f"i32:{sn}"],
                                stdout=subprocess.PIPE, text=True)
@@ -301,66 +551,41 @@ def fmt(t):
     return "-" if t is None else f"{t:.3f}"
 
 
-def main():
-    p = argparse.ArgumentParser(description="swashm against wasm3")
-    p.add_argument("kernels", nargs="*")
-    p.add_argument("--build-kernels", action="store_true")
-    p.add_argument("--reps", type=int, default=5)
-    p.add_argument("--cc", default=default_compiler("clang", "cc"))
-    p.add_argument("--cxx", default=default_compiler("clang++", "c++"))
-    p.add_argument("--wasm-cc")
-    p.add_argument("--wasm3-cc")
-    p.add_argument("--build-dir", default=os.path.join(ROOT, "build",
-                                                       "bench"))
-    p.add_argument("--swashm")
-    p.add_argument("--swashm-args", default="")
-    p.add_argument("--wasm3")
-    p.add_argument("--only", choices=["swashm", "wasm3", "native"])
-    p.add_argument("--nice", type=int, default=0)
-    p.add_argument("--markdown", action="store_true")
-    p.add_argument("--target", choices=sorted(TARGETS), default="M2")
-    args = p.parse_args()
+def ratio(a, b):
+    return a / b if a and b else None
 
-    if args.nice:
-        os.nice(args.nice)
-    if args.build_kernels:
-        build_kernels(args)
-        return 0
 
-    table = read_kernels()
-    names = args.kernels or [k for k, _, _ in KERNELS]
-    for k in names:
-        if k not in table:
-            die(f"unknown kernel: {k}")
+def rfmt(r):
+    return "-" if r is None else f"{r:.2f}x"
 
-    engines = [args.only] if args.only else ["native", "wasm3", "swashm"]
-    cmds = {}
-    if "swashm" in engines:
-        exe = args.swashm or build_swashm(
-            os.path.join(args.build_dir, "swashm"), args.cxx)
-        cmds["swashm"] = lambda k, n: ([exe] + args.swashm_args.split() +
-                                       [os.path.join(KDIR, f"{k}.wasm"),
-                                        str(n)])
-    if "wasm3" in engines:
-        exe3 = args.wasm3 or build_wasm3(
-            os.path.join(args.build_dir, "wasm3"),
-            args.wasm3_cc or args.cc)
-        cmds["wasm3"] = lambda k, n: [exe3, "--func", "run",
-                                      os.path.join(KDIR, f"{k}.wasm"),
-                                      str(n)]
-    if "native" in engines:
-        nat = os.path.join(args.build_dir, "native")
-        cmds["native"] = lambda k, n: [build_native(nat, args.cc, k),
-                                       str(n)]
 
+def header(args):
     load = os.getloadavg()
-    print(f"# best of {args.reps} CPU times (s); load average "
+    timing = "wall times of the pinned process" if REMOTE else "CPU times"
+    loads = ("" if args.load else
+             f"; {args.loads} swashm load{'s' if args.loads > 1 else ''} "
+             f"per run" if args.loads else "; swashm loads for 20 ms per run")
+    print(f"# best of {args.reps} {timing} (s); load average "
           f"{load[0]:.2f} {load[1]:.2f} {load[2]:.2f}; niceness "
-          f"{os.nice(0)}")
-    if load[0] > 1.5:
+          f"{os.nice(0)}{loads}")
+    if REMOTE:
+        host, pin, _ = REMOTE
+        r = subprocess.run(ssh(host) + [
+            "powershell -NoProfile -Command \"(Get-CimInstance "
+            "Win32_Processor).LoadPercentage\""],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        pct = r.stdout.strip() or "?"
+        print(f"# host {host}, pinned to logical processor {pin}; its CPU "
+              f"load {pct}%")
+        check_core()
+    elif load[0] > 1.5:
         print("# warning: the machine is busy; other processes compete "
               "for the CPU")
 
+
+def compare(args, cmds, names, table):
+    """The engines' comparison: the table, geomeans and verdict."""
+    header(args)
     if args.markdown:
         print("| kernel | n | native | wasm3 | swashm | swashm / wasm3 | "
               "swashm / native |")
@@ -369,16 +594,12 @@ def main():
         print(f"{'kernel':<9} {'n':>8} {'native':>7} {'wasm3':>7} "
               f"{'swashm':>7} {'sw/w3':>7} {'sw/nat':>7}  checksum")
 
-    def ratio(a, b):
-        return a / b if a and b else None
-
-    def rfmt(r):
-        return "-" if r is None else f"{r:.2f}x"
-
     ok = True
-    gset = [k for k in names if not is_simd(k)]     # the G-perf set
+    gset = [k for k in names if in_gset(k)]
+    failed = []
     times = {e: [] for e in ("native", "wasm3", "swashm")}
     ratios = []
+    rs3 = {}
     natratios = []
     errors = []
     for k in names:
@@ -394,15 +615,18 @@ def main():
             if e == "wasm3" and is_simd(k):
                 cell[e] = "n/a"
             elif row[e] is not None:
-                if not is_simd(k):
+                if in_gset(k):
                     times[e].append(row[e])
             elif e in kcmds:
                 ok = False
+                if k not in failed:
+                    failed.append(k)
         r3 = ratio(row["swashm"], row["wasm3"])
         rn = ratio(row["swashm"], row["native"])
-        if not is_simd(k):
+        if in_gset(k):
             if r3 is not None:
                 ratios.append(r3)
+                rs3[k] = r3
             if rn is not None:
                 natratios.append(rn)
         rs = "n/a" if is_simd(k) else rfmt(r3)
@@ -429,20 +653,512 @@ def main():
               f"{fmt(g['wasm3']):>7} {fmt(g['swashm']):>7} {rfmt(gr):>7} "
               f"{rfmt(gn):>7}")
 
-    if len(gset) < len(names):
+    if gset and len(gset) < len(gperf()):
+        print(f"# the geomeans cover the {len(gset)} G-perf kernels named, "
+              f"not all {len(gperf())}")
+    if any(is_simd(k) for k in names):
         print("# * SIMD kernel: wasm3 has no SIMD, so swashm against "
               "native only; not in the\n#   geomeans or the target, "
               "which cover the kernels wasm3 runs")
+    if any(k in HOST_KERNELS for k in names):
+        print("# + host-call kernel, on wasm3 through bench/wasm3host.c; "
+              "not in the geomeans\n#   or the target, which stay over "
+              "the ten G-perf kernels")
     for err in errors:
         print(f"run.py: {err}", file=sys.stderr)
-    if gr is not None:
+    if REMOTE:
+        check_core()
+    if "swashm" in cmds and "wasm3" in cmds:
+        # The target covers the G-perf kernels; a failure anywhere,
+        # simd and hostcall included, fails it.
         gmax, kmax = TARGETS[args.target]
-        worst = max(ratios)
-        verdict = "PASS" if gr <= gmax and worst <= kmax else "FAIL"
-        print(f"# {args.target} target: geomean <= {gmax}x and no kernel "
-              f"above {kmax}x: {verdict} (geomean {gr:.2f}x, worst "
-              f"{worst:.2f}x)")
+        line = judge(args.target, rs3, gset, failed, gmax, kmax, 2)
+        if line:
+            print(line)
     return 0 if ok else 1
+
+
+def cost_builds(args, bd):
+    """A local cost mode's two swashm-bench builds, base and variant."""
+    default = build_swashm(os.path.join(bd, "swashm"), args.cxx)
+    if args.cost == "fuel":
+        base = build_swashm(os.path.join(bd, "swashm-nofuel"), args.cxx,
+                            {"CMAKE_CXX_FLAGS": "-DSWASHM_BENCH_NOFUEL"})
+        variant = default
+    elif args.cost == "slice":
+        base = variant = default
+    else:
+        # A build type of its own: neither Release's -O2 nor Debug's -Og
+        # and UBSan (CMakeLists.txt's swashm_flags).
+        base = default
+        variant = build_swashm(os.path.join(bd, "swashm-O0"), args.cxx,
+                               {"CMAKE_BUILD_TYPE": "O0",
+                                "CMAKE_CXX_FLAGS": "-O0"})
+    return base, variant
+
+
+def cost(args, names, table):
+    """A cost mode: variant against base, per kernel."""
+    bname, vname, gmax, kmax = COSTS[args.cost]
+    bd = args.build_dir
+    bargs, vargs = [], []
+    if args.cost == "slice":
+        bargs = ["--slice", str(2**62)]
+    if REMOTE:
+        # The same arms, built on the host with g++, pinned by wintime.
+        v = {"fuel": "nofuel", "slice": "", "O0": "O0"}[args.cost]
+        stage_remote(args, sorted({"", v}), wasm3=False)
+        exes = {b: f"swashm-bench{'-' + b if b else ''}.exe"
+                for b in ("", v)}
+        base, variant = (exes[v], exes[""]) if args.cost == "fuel" else \
+            (exes[""], exes[v])
+        kpath = lambda k: f"bench/kernels/{k}.wasm"
+        compiler = f"g++ on {REMOTE[0]}"
+    else:
+        base, variant = cost_builds(args, bd)
+        kpath = lambda k: os.path.join(KDIR, f"{k}.wasm")
+        compiler = os.path.basename(args.cxx)
+    extra = loadargs(args) + args.swashm_args.split()
+
+    def cmd(exe, a):
+        return lambda k, n: [exe] + a + extra + [kpath(k), str(n)]
+    cmds = {"base": cmd(base, bargs), "variant": cmd(variant, vargs)}
+
+    header(args)
+    print(f"# --cost {args.cost}: {vname} against {bname}, swashm built by "
+          f"{compiler}; the two alternate run by run")
+    if args.markdown:
+        print(f"| kernel | n | {bname} | {vname} | {vname} / {bname} |")
+        print("|---|---:|---:|---:|---:|")
+    else:
+        print(f"{'kernel':<9} {'n':>8} {bname:>9} {vname:>9} {'ratio':>8}")
+    ok = True
+    errors = []
+    rs = {}
+    for k in names:
+        n, want = table[k][0], table[k][1]
+        best = measure(cmds, k, n, want, args.reps, errors)
+        r = ratio(best["variant"], best["base"])
+        if r is None:
+            ok = False
+        else:
+            rs[k] = r
+        cells = (label(k), n, fmt(best["base"]), fmt(best["variant"]),
+                 f"{r:.3f}x" if r else "-")
+        if args.markdown:
+            print("| " + " | ".join(map(str, cells)) + " |")
+        else:
+            print(f"{cells[0]:<9} {cells[1]:>8} {cells[2]:>9} "
+                  f"{cells[3]:>9} {cells[4]:>8}", flush=True)
+    gset = [k for k in names if in_gset(k)]
+    g = (geomean([rs[k] for k in gset])
+         if gset and all(k in rs for k in gset) else None)
+    gs = f"{g:.3f}x" if g else "-"
+    if args.markdown:
+        print(f"| geomean | | | | {gs} |")
+    else:
+        print(f"{'geomean':<9} {'':>8} {'':>9} {'':>9} {gs:>8}")
+    if gset and len(gset) < len(gperf()):
+        print(f"# the geomean covers the {len(gset)} G-perf kernels named, "
+              f"not all {len(gperf())}; * and + kernels\n#   are outside "
+              f"it, but count for \"every kernel\"")
+    else:
+        print("# the geomean is over the G-perf set; * and + kernels are "
+              "outside it, but count\n#   for \"every kernel\"")
+    if args.cost == "fuel" and args.reps < 61 and not REMOTE:
+        print(f"# below best of 61, per-kernel ratios on the M4 swing by "
+              f"about as much as the\n#   10% margin: §10.1 judges the "
+              f"fuel cost per kernel with --reps 61")
+    for err in errors:
+        print(f"run.py: {err}", file=sys.stderr)
+    if REMOTE:
+        check_core()
+    failed = [k for k in names if k not in rs]
+    line = judge("M5", rs, names, failed, gmax, kmax, 3)
+    if line:
+        print(line)
+    return 0 if ok else 1
+
+
+LOADLINE = re.compile(r"^load: +([\d.]+) s \(([\d.]+) MB/s", re.M)
+
+
+def load(args):
+    """--load: load time over the ladder, and MB/s on big."""
+    bd = os.path.join(args.build_dir, "swashm")
+    # The modules are made here even for --host: bigwasm's bytes depend
+    # only on its arguments.
+    build_swashm(bd, args.cxx, targets=("swashm-bigwasm",))
+    gen = os.path.join(bd, "bench", "swashm-bigwasm")
+    ldir = os.path.join(args.build_dir, "load")
+    os.makedirs(ldir, exist_ok=True)
+    mods = []
+    for nf in LADDER:
+        path = os.path.join(ldir, f"big-{nf}.wasm")
+        check([gen, str(nf), path])
+        mods.append((nf, path, os.path.getsize(path)))
+    if REMOTE:
+        stage_remote(args, wasm3=False,
+                     files=[(p, f"load/big-{nf}.wasm") for nf, p, _ in mods])
+        exe = "swashm-bench.exe"
+        mods = [(nf, f"load/big-{nf}.wasm", size) for nf, _, size in mods]
+    else:
+        exe = args.swashm or build_swashm(bd, args.cxx)
+
+    header(args)
+    print("# --load: swashm_load on bigwasm modules (smith's, merged), "
+          "best of --reps\n#   processes, each the mean of loads over "
+          "about 20 ms")
+    best = {}
+    errors = []
+    for _ in range(args.reps):
+        for nf, path, _ in mods:
+            _, status, out = run_cpu([exe, "--load-only", path])
+            m = LOADLINE.search(out)
+            if status or not m:
+                errors.append(f"{path}: {out.strip()}")
+                continue
+            t = float(m.group(1))
+            best[nf] = min(best.get(nf, t), t)
+    for err in errors:
+        print(f"run.py: {err}", file=sys.stderr)
+    if REMOTE:
+        check_core()
+    if len(best) != len(mods):
+        return 1
+
+    if args.markdown:
+        print("| functions | bytes | load s | ns/byte | MB/s |")
+        print("|---:|---:|---:|---:|---:|")
+    else:
+        print(f"{'functions':>9} {'bytes':>9} {'load s':>11} "
+              f"{'ns/byte':>8} {'MB/s':>7}")
+    nsb = {}
+    for nf, path, size in mods:
+        t = best[nf]
+        nsb[nf] = t * 1e9 / size
+        mbs = size / t / 1e6
+        if args.markdown:
+            print(f"| {nf} | {size} | {t:.6f} | {nsb[nf]:.1f} | "
+                  f"{mbs:.1f} |")
+        else:
+            print(f"{nf:>9} {size:>9} {t:>11.6f} {nsb[nf]:>8.1f} "
+                  f"{mbs:>7.1f}")
+    lin = max(nsb.values()) / min(nsb.values())
+    bigsize = mods[-1][2]
+    bigmbs = bigsize / best[BIGFUNCS] / 1e6
+    verdict = "PASS" if lin <= 2 and bigmbs >= 10 else "FAIL"
+    print(f"# M5 target, ns/byte within 2x from {mods[0][2]} B to "
+          f"{bigsize} B and >= 10 MB/s on big: {verdict} (spread "
+          f"{lin:.2f}x, big {bigmbs:.1f} MB/s)")
+    print("# the verifier's share: bench/vshare.py (smithbig.wasm is "
+          "this big)")
+    return 0
+
+
+# --host's swashm-bench builds: variant name, g++ flags. "" is the
+# default build, swashm-bench.exe; the others are swashm-bench-NAME.exe.
+REMOTE_BUILDS = {
+    "":       "-O2",
+    "nofuel": "-O2 -DSWASHM_BENCH_NOFUEL",
+    "O0":     "-O0",
+}
+
+
+def keep(t):
+    """tarfile filter: no dot files or objects."""
+    name = os.path.basename(t.name)
+    return None if name.startswith(".") or name.endswith(".o") else t
+
+
+def send_remote(tarpath, script):
+    """scp tarpath to REMOTE's staging directory under %TMP%, unpack it
+    there and run script, a w64devkit sh script, in it; print its
+    "remote:" lines. The script goes on stdin by itself, the archive by
+    scp, never both through one stdin (~/.claude/test-hosts.md)."""
+    host, _, rdir = REMOTE
+    check(["scp", "-q", "-o", "BatchMode=yes", tarpath,
+           f"{host}:AppData/Local/Temp/{rdir}.tar"])
+    full = f"""set -e
+export PATH="$HOME/w64devkit/bin:$PATH"
+cd "$TMP"
+rm -rf {rdir}
+mkdir {rdir}
+cd {rdir}
+tar xf ../{rdir}.tar
+echo "remote: $(g++ --version | head -n 1)"
+gcc -O2 -o wintime.exe bench/wintime.c
+""" + script + "echo remote: built\n"
+    out = check(ssh(host) + ["w64devkit\\bin\\sh.exe -l -s"],
+                input=full.encode(), stdin=None)
+    for line in out.splitlines():
+        if line.startswith("remote:"):
+            print("#", line)
+
+
+def check_core():
+    """Before and after a remote session: no other benchmark pinned to
+    our core.
+    Lists wintime.exe (tasklist) and every process with an affinity
+    narrower than the machine; stops if one includes --pin or its
+    hyper-threading sibling (pin ^ 1, P-cores on the i9-12900)."""
+    host, pin, _ = REMOTE
+    r = subprocess.run(ssh(host) + [
+        'tasklist /fi "imagename eq wintime.exe" /fo csv /nh'],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, text=True)
+    wt = [l for l in r.stdout.splitlines() if l.startswith('"wintime.exe"')]
+    r = subprocess.run(ssh(host) + [
+        'powershell -NoProfile -Command "$all = [int64][math]::Pow(2, '
+        '[Environment]::ProcessorCount) - 1; Get-Process -ErrorAction '
+        'SilentlyContinue | ForEach-Object { try { $a = [int64]'
+        '$_.ProcessorAffinity; if ($a -and $a -ne $all) '
+        '{ \\"$($_.Name) $($_.Id) $a\\" } } catch {} }"'],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, text=True)
+    mine = (1 << pin) | (1 << (pin ^ 1))
+    pinned = []
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) == 3 and f[2].isdigit():
+            pinned.append((f[0], f[1], int(f[2])))
+    clash = [p for p in pinned if p[2] & mine]
+    names = ", ".join(f"{n} {i} mask {m:#x}" for n, i, m in pinned)
+    print(f"# tasklist on {host}: {len(wt)} wintime.exe running; pinned "
+          f"processes: {names or 'none'}")
+    if clash:
+        die(f"logical processor {pin} or {pin ^ 1} is taken: "
+            f"{', '.join(f'{n} {i}' for n, i, _ in clash)}; pick another "
+            f"--pin")
+
+
+def stage_remote(args, builds=("",), wasm3=True, files=()):
+    """Copy the sources to the host and build there: the swashm-bench
+    variants named in builds (REMOTE_BUILDS), wasm3, wasm3host and the
+    natives when wasm3, and wintime. files are (local path, path in the
+    staging directory) pairs to copy too."""
+    _, _, rdir = REMOTE
+    os.makedirs(args.build_dir, exist_ok=True)
+    tarpath = os.path.join(args.build_dir, f"{rdir}.tar")
+    src3 = args.wasm3_src
+
+    with tarfile.open(tarpath, "w") as t:
+        t.add(os.path.join(ROOT, "src"), "src", filter=keep)
+        t.add(os.path.join(ROOT, "swashm.h"), "swashm.h")
+        for f in ("swashm-bench.cpp", "wasm3host.c", "wintime.c"):
+            t.add(os.path.join(HERE, f), f"bench/{f}")
+        for f in sorted(os.listdir(KDIR)):
+            if f.endswith((".c", ".h", ".wasm")):
+                t.add(os.path.join(KDIR, f), f"bench/kernels/{f}")
+        if wasm3:
+            t.add(os.path.join(src3, "source"), "wasm3/source", filter=keep)
+            for f in ("main.c", "spectest.wasm.h"):
+                t.add(os.path.join(src3, "platforms", "app", f),
+                      f"wasm3/{f}")
+        for local, there in files:
+            t.add(local, there)
+    script = """base="-fno-exceptions -fno-rtti -fno-threadsafe-statics
+      -fno-stack-protector -ffp-contract=off -fno-math-errno"
+"""
+    for b in builds:
+        sfx = f"-{b}" if b else ""
+        fl = REMOTE_BUILDS[b]
+        script += f"""g++ -std=c++20 {fl} $base -I. -c -o swashm{sfx}.o \\
+    src/swashm.cpp
+g++ -std=c++20 {fl} $base -o swashm-bench{sfx}.exe bench/swashm-bench.cpp \\
+    swashm{sfx}.o
+echo "remote: swashm-bench{sfx}.exe: g++ {fl}"
+"""
+    if not wasm3:
+        send_remote(tarpath, script)
+        return
+    script += """w3="-O3 -march=native -fomit-frame-pointer -fno-stack-check
+    -fno-stack-protector -fno-asynchronous-unwind-tables -Dd_m3HasTracer
+    -Dd_m3HasWASI -Dd_m3GuardedMemory=0 -Iwasm3/source"
+gcc $w3 -c wasm3/source/*.c
+gcc $w3 -o wasm3.exe wasm3/main.c m3_*.o -lm -Wl,--stack,8388608
+gcc $w3 -o wasm3host.exe bench/wasm3host.c m3_*.o -lm -Wl,--stack,8388608
+for k in bench/kernels/*.c; do
+    n=$(basename $k .c)
+    if [ $n = native ]; then continue; fi
+    gcc -O2 -ffp-contract=off -DKERNEL="\\"$n.c\\"" -o native-$n.exe \\
+        bench/kernels/native.c
+done
+"""
+    send_remote(tarpath, script)
+
+
+def loadargs(args):
+    """swashm-bench's arguments for --loads."""
+    return ["--loads", str(args.loads)] if args.loads else []
+
+
+def selftest():
+    """--self-test: the verdicts and the cache check on made-up data,
+    without building or timing anything (CTest bench/run.py)."""
+    import tempfile
+    errs = []
+
+    def want(got, *parts):
+        if got is None or not all(p in got for p in parts):
+            errs.append(f"{got!r} lacks {parts!r}")
+    allg = gperf()
+    every = {k: 1.01 for k in allg} | {"simd": 1.02, "hostcall": 1.05}
+    names = allg + ["simd", "hostcall"]
+    # Every kernel ran and passed.
+    want(judge("M5", every, names, [], 1.03, 1.10, 3), ": PASS (geomean")
+    # A failed kernel is a FAIL, in each mode, wherever it is.
+    for k in ("sha256", "simd", "hostcall"):
+        rs = {j: r for j, r in every.items() if j != k}
+        want(judge("M5", rs, names, [k], 1.03, 1.10, 3),
+             ": FAIL (", f"{k} failed")
+        want(judge("M5", rs, names, [k], None, 5.0, 3), ": FAIL (")
+        want(judge("M5", rs, allg, [k], 1.0, 1.25, 2), ": FAIL (")
+    # O0 on two kernels, one of them failing.
+    want(judge("M5", {"fib": 2.8}, ["fib", "sha256"], ["sha256"], None,
+               5.0, 3), "every kernel <= 5.00x: FAIL (sha256 failed)")
+    # A subset judges every kernel but not the geomean.
+    got = judge("M5", {"vm": 1.08, "fib": 1.02}, ["vm", "fib"], [], 1.03,
+                1.10, 3)
+    want(got, "every kernel <= 1.10x: PASS (worst vm", "2 of the 10")
+    if "geomean <=" in got.split(":")[0]:
+        errs.append(f"subset judged a geomean: {got}")
+    want(judge("M5", {"fib": 1.0}, ["fib"], [], 1.02, None, 3),
+         "no verdict", "1 of the 10")
+    # Over the limit.
+    want(judge("M5", every | {"vm": 1.11}, names, [], 1.03, 1.10, 3),
+         ": FAIL (geomean", "worst vm 1.110x")
+    want(judge("M5", every | {"hostcall": 1.2}, names, [], 1.03, 1.10, 3),
+         ": FAIL (", "worst hostcall")
+    # A tree configured with clang refuses g++, and takes a new flag.
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "CMakeCache.txt"), "w") as f:
+            f.write("CMAKE_CXX_COMPILER:STRING=/opt/llvm/bin/clang++\n"
+                    "CMAKE_BUILD_TYPE:STRING=Release\n")
+        cache = read_cache(d)
+        c, o = stale_defs(cache, {"CMAKE_CXX_COMPILER": "/usr/bin/g++-16",
+                                  "CMAKE_BUILD_TYPE": "Release"})
+        if [x[0] for x in c] != ["CMAKE_CXX_COMPILER"] or o:
+            errs.append(f"stale_defs: {c} {o}")
+        c, o = stale_defs(cache, {"CMAKE_CXX_COMPILER":
+                                  "/opt/llvm/bin/clang++",
+                                  "CMAKE_BUILD_TYPE": "O0"})
+        if c or [x[0] for x in o] != ["CMAKE_BUILD_TYPE"]:
+            errs.append(f"stale_defs: {c} {o}")
+    # The house style's 80 columns, in bench's own sources (the kernels
+    # are IN §4.14's).
+    for f in ("swashm-bench.cpp", "bigwasm.cpp", "vshare.cpp", "wasm3host.c",
+              "wintime.c", "run.py", "vshare.py"):
+        with open(os.path.join(HERE, f), encoding="utf-8") as fh:
+            for i, line in enumerate(fh, 1):
+                if len(line.rstrip("\n")) > 80:
+                    errs.append(f"bench/{f}:{i}: over 80 columns")
+    for e in errs:
+        print(f"run.py: self-test: {e}", file=sys.stderr)
+    print(f"run.py: self-test: {'FAIL' if errs else 'PASS'}")
+    return 1 if errs else 0
+
+
+def main():
+    global REMOTE, SSHCTL
+    if sys.argv[1:] == ["--self-test"]:
+        return selftest()
+    p = argparse.ArgumentParser(description="swashm against wasm3")
+    p.add_argument("kernels", nargs="*")
+    p.add_argument("--build-kernels", action="store_true")
+    p.add_argument("--reps", type=int, default=5)
+    p.add_argument("--cc", default=default_compiler("clang", "cc"))
+    p.add_argument("--cxx", default=default_compiler("clang++", "c++"))
+    p.add_argument("--wasm-cc")
+    p.add_argument("--wasm3-cc")
+    p.add_argument("--wasm3-src", default=os.path.expanduser("~/src/wasm3"))
+    p.add_argument("--build-dir", default=os.path.join(ROOT, "build",
+                                                       "bench"))
+    p.add_argument("--swashm")
+    p.add_argument("--swashm-args", default="")
+    p.add_argument("--loads", type=int, default=1)
+    p.add_argument("--wasm3")
+    p.add_argument("--only", choices=["swashm", "wasm3", "native"])
+    p.add_argument("--nice", type=int, default=0)
+    p.add_argument("--markdown", action="store_true")
+    p.add_argument("--target", choices=sorted(TARGETS), default="M2")
+    p.add_argument("--cost", choices=sorted(COSTS))
+    p.add_argument("--load", action="store_true")
+    p.add_argument("--host")
+    p.add_argument("--pin", type=int, default=2)
+    p.add_argument("--remote-dir", default="swashm-bench")
+    args = p.parse_args()
+    args.build_dir = os.path.abspath(args.build_dir)
+    if not 0 <= args.loads <= 10000:
+        die("--loads: expected 0 to 10000")
+
+    if args.nice:
+        os.nice(args.nice)
+    known = {k for k, _, _ in KERNELS}
+    for k in args.kernels:
+        if k not in known:
+            die(f"unknown kernel: {k}")
+    if args.build_kernels:
+        build_kernels(args, args.kernels)
+        return 0
+    if args.host:
+        if args.swashm or args.wasm3:
+            die("--host builds its own engines")
+        os.makedirs(args.build_dir, exist_ok=True)
+        SSHCTL = os.path.join(args.build_dir, "ssh-%h")
+        REMOTE = (args.host, args.pin, args.remote_dir)
+    if args.load:
+        return load(args)
+
+    table = read_kernels()
+    names = args.kernels or [k for k, _, _ in KERNELS if k in table]
+    for k in names:
+        if k not in table:
+            die(f"{k} is not in kernels.txt: run --build-kernels {k}")
+    if args.cost:
+        return cost(args, names, table)
+
+    engines = [args.only] if args.only else ["native", "wasm3", "swashm"]
+    cmds = {}
+    if REMOTE:
+        stage_remote(args)
+        cmds["swashm"] = lambda k, n: ["swashm-bench.exe", *loadargs(args),
+                                       *args.swashm_args.split(),
+                                       f"bench/kernels/{k}.wasm", str(n)]
+        cmds["wasm3"] = lambda k, n: (
+            ["wasm3host.exe"] if k in HOST_KERNELS
+            else ["wasm3.exe", "--func", "run"]) + [
+                f"bench/kernels/{k}.wasm", str(n)]
+        cmds["native"] = lambda k, n: [f"native-{k}.exe", str(n)]
+        cmds = {e: cmds[e] for e in engines}
+        return compare(args, cmds, names, table)
+
+    if "swashm" in engines:
+        exe = args.swashm or build_swashm(
+            os.path.join(args.build_dir, "swashm"), args.cxx)
+        cmds["swashm"] = lambda k, n: ([exe] + loadargs(args) +
+                                       args.swashm_args.split() +
+                                       [os.path.join(KDIR, f"{k}.wasm"),
+                                        str(n)])
+    if "wasm3" in engines:
+        cc3 = args.wasm3_cc or args.cc
+        b3 = os.path.join(args.build_dir, "wasm3")
+        exe3 = args.wasm3 or build_wasm3(b3, cc3, args.wasm3_src)
+        host3 = None
+        if any(k in HOST_KERNELS for k in names):
+            if args.wasm3:
+                die("--wasm3 cannot run hostcall: leave it out or name "
+                    "the kernels")
+            host3 = build_wasm3host(b3, cc3, args.wasm3_src)
+        cmds["wasm3"] = lambda k, n: (
+            [host3] if k in HOST_KERNELS
+            else [exe3, "--func", "run"]) + [os.path.join(KDIR, f"{k}.wasm"),
+                                             str(n)]
+    if "native" in engines:
+        nat = os.path.join(args.build_dir, "native")
+        cmds["native"] = lambda k, n: [build_native(nat, args.cc, k),
+                                       str(n)]
+    return compare(args, cmds, names, table)
 
 
 if __name__ == "__main__":

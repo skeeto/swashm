@@ -1477,6 +1477,206 @@ static void test_startstatus(void)
 }
 
 
+// Fuel around host calls (§7.4, §7.5): run() refills its fuel register
+// on a host call's return, so the first charge after it is where a stop
+// must come, exactly, under any slice, with the host having interrupted
+// the exec, emptied its fuel or charged for its own work; and never by
+// calling the host again. hfuelwasm, from wat2wasm with the 2.0 flags:
+//   (module
+//     (import "env" "h" (func $h (param i32) (result i32)))
+//     (memory 1)
+//     (func (export "loop") (param i32) (result i32) (local i32)
+//       (loop $l
+//         (local.set 1 (call $h (local.get 1)))
+//         (br_if $l (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+//       (local.get 1))
+//     (func (export "fill") (param i32) (result i32)
+//       (local.set 0 (call $h (local.get 0)))
+//       (memory.fill (i32.const 0) (i32.const 7) (local.get 0))
+//       (i32.load8_u (i32.const 0))))
+// loop(n) calls h n times, each call followed by the br_if's charge,
+// and costs 8n + 1; fill(n) charges (n+1)/32 for the fill right after
+// h's return, and costs 9 + (n+1)/32.
+static unsigned char hfuelwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01,
+    0x68, 0x00, 0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x05, 0x03, 0x01, 0x00,
+    0x01, 0x07, 0x0f, 0x02, 0x04, 0x6c, 0x6f, 0x6f, 0x70, 0x00, 0x01, 0x04,
+    0x66, 0x69, 0x6c, 0x6c, 0x00, 0x02, 0x0a, 0x31, 0x02, 0x18, 0x01, 0x01,
+    0x7f, 0x03, 0x40, 0x20, 0x01, 0x10, 0x00, 0x21, 0x01, 0x20, 0x00, 0x41,
+    0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x20, 0x01, 0x0b, 0x16, 0x00,
+    0x20, 0x00, 0x10, 0x00, 0x21, 0x00, 0x41, 0x00, 0x41, 0x07, 0x20, 0x00,
+    0xfc, 0x0b, 0x00, 0x41, 0x00, 0x2d, 0x00, 0x00, 0x0b,
+};
+
+enum { HF_PLAIN, HF_INTERRUPT, HF_EMPTY, HF_RAISE };
+
+static int       hfmode;            // HF_*, at call hfat
+static int       hfat;
+static int       hfcalls;           // calls that returned OK
+static long long hfcharge;          // swashm_charge per call
+
+// h(v) = v + 1, after charging hfcharge
+static int hfhost(swashm_Call *call)
+{
+    if (hfcharge) {
+        int status = swashm_charge(call, hfcharge);
+        if (status) {
+            return status;
+        }
+    }
+    if (++hfcalls == hfat) {
+        if (hfmode == HF_INTERRUPT) {
+            swashm_interrupt(call->exec);
+        } else if (hfmode == HF_EMPTY) {
+            swashm_setfuel(call->exec, 0);
+        } else if (hfmode == HF_RAISE) {
+            swashm_setfuel(call->exec, 2000);
+        }
+    }
+    call->slots[0] = (unsigned)call->slots[0] + 1;
+    return SWASHM_OK;
+}
+
+// Call f(arg) on grants of max(q, need), resuming each OUTOFFUEL stop,
+// and any other resumable stop at once. Returns the fuel used, or -1
+// unless it completes with want.
+static long long hfrun(swashm_Exec *x, swashm_Func *f, int arg, int want,
+                       long long q)
+{
+    swashm_Val in  = i32v(arg);
+    swashm_Val out = i32v(0);
+    long long  granted = q;
+    swashm_setfuel(x, q);
+    swashm_Result r = swashm_call(x, f, &in, 1, &out, 1);
+    for (int i = 0; r.resumable && i < 100000; i++) {
+        if (r.status == SWASHM_OUTOFFUEL) {
+            long long g = r.need>q ? r.need : q;
+            granted += g;
+            swashm_setfuel(x, swashm_fuel(x) + g);
+        }
+        r = swashm_resume(x);
+    }
+    if (r.status!=SWASHM_OK || out.as.i32!=want) {
+        fprintf(stderr, "api: hfrun(%d): status %d, %d, want %d\n", arg,
+                r.status, out.as.i32, want);
+        return -1;
+    }
+    return granted - swashm_fuel(x);
+}
+
+static void test_hostfuel(void)
+{
+    swashm_Arena     r   = region(1<<20);
+    swashm_Store    *s   = swashm_newstore(&r, 0);
+    swashm_Type      i32 = SWASHM_I32;
+    swashm_FuncType *ii  = swashm_newfunctype(s, &i32, 1, &i32, 1);
+    swashm_Extern    imp = ext(SWASHM_EXTERN_FUNC,
+                               swashm_newfunc(s, ii, hfhost, 0));
+    static long long slices[] = {1, 2, 7, 0};
+    for (int i = 0; i < (int)COUNT(slices); i++) {
+        swashm_ExecConfig ec;
+        memset(&ec, 0, sizeof(ec));
+        ec.stack  = 16<<10;
+        ec.frames = 64;
+        ec.slice  = slices[i];
+        swashm_Exec  *x   = swashm_newexec(s, &ec);
+        swashm_Result res = swashm_instantiate(x, LOAD(hfuelwasm), &imp, 1);
+        EXPECT(res.status == SWASHM_OK);
+        if (!res.instance) {
+            return;
+        }
+        swashm_Func *loop = exportfunc(res.instance, "loop");
+        swashm_Func *fill = exportfunc(res.instance, "fill");
+        swashm_Val   in   = i32v(5);
+        swashm_Val   out;
+
+        // Exactly enough, one less, then in grants of 1, 3 and 8
+        hfmode = HF_PLAIN;
+        hfcharge = 0;
+        for (long long q = 40; q <= 41; q++) {
+            hfcalls = 0;
+            swashm_setfuel(x, q);
+            res = swashm_call(x, loop, &in, 1, &out, 1);
+            EXPECT(q==41 ? res.status==SWASHM_OK && out.as.i32==5 &&
+                           !swashm_fuel(x)
+                         : res.status==SWASHM_OUTOFFUEL && res.need==1 &&
+                           res.resumable && swashm_fuel(x)==0);
+            EXPECT(hfcalls == 5);           // stopped after the last call
+            swashm_abandon(x);
+        }
+        static long long grants[] = {1, 3, 8};
+        for (int g = 0; g < (int)COUNT(grants); g++) {
+            hfcalls = 0;
+            EXPECT(hfrun(x, loop, 5, 5, grants[g]) == 41);
+            EXPECT(hfcalls == 5);
+            hfcalls = 0;
+            EXPECT(hfrun(x, fill, 99, 7, grants[g]) == 9 + 100/32);
+            EXPECT(hfcalls == 1);
+        }
+
+        // A fill's charge right after the return: enough, then one short
+        for (long long q = 11; q <= 12; q++) {
+            in = i32v(95);                  // fills 96 bytes: 3 units
+            swashm_setfuel(x, q);
+            res = swashm_call(x, fill, &in, 1, &out, 1);
+            EXPECT(q==12 ? res.status==SWASHM_OK && out.as.i32==7
+                         : res.status==SWASHM_OUTOFFUEL && res.need==3 &&
+                           swashm_fuel(x)==2);
+            if (q == 11) {
+                swashm_setfuel(x, 3);
+                res = swashm_resume(x);
+                EXPECT(res.status==SWASHM_OK && out.as.i32==7);
+                EXPECT(swashm_fuel(x) == 0);
+            }
+        }
+        in = i32v(5);
+
+        // The host interrupts, or empties the fuel, at its third call:
+        // the stop comes at the next charge, the br_if, without calling
+        // it again, and the resume completes on the same total
+        for (int mode = HF_INTERRUPT; mode <= HF_EMPTY; mode++) {
+            hfmode  = mode;
+            hfat    = 3;
+            hfcalls = 0;
+            swashm_setfuel(x, 1000);
+            res = swashm_call(x, loop, &in, 1, &out, 1);
+            EXPECT(res.resumable && hfcalls==3);
+            if (mode == HF_INTERRUPT) {
+                EXPECT(res.status == SWASHM_INTERRUPTED);
+                EXPECT(swashm_fuel(x) == 1000 - 24);
+            } else {
+                EXPECT(res.status==SWASHM_OUTOFFUEL && res.need==8);
+                EXPECT(swashm_fuel(x) == 0);
+                swashm_setfuel(x, 1000 - 24);
+            }
+            res = swashm_resume(x);
+            EXPECT(res.status==SWASHM_OK && out.as.i32==5 && hfcalls==5);
+            EXPECT(swashm_fuel(x) == 1000 - 41);
+        }
+
+        // The host raises the fuel at its third call, from a total that
+        // couldn't finish: the rest is paid from the new total
+        hfmode  = HF_RAISE;
+        hfat    = 3;
+        hfcalls = 0;
+        swashm_setfuel(x, 30);
+        res = swashm_call(x, loop, &in, 1, &out, 1);
+        EXPECT(res.status==SWASHM_OK && out.as.i32==5 && hfcalls==5);
+        EXPECT(swashm_fuel(x) == 2000 - (41 - 24));
+
+        // The host's own charges count, and one it can't pay stops at
+        // the call, which reruns it
+        hfmode   = HF_PLAIN;
+        hfcharge = 2;
+        hfcalls  = 0;
+        EXPECT(hfrun(x, loop, 5, 5, 1) == 41 + 5*2);
+        EXPECT(hfcalls == 5);
+        hfcharge = 0;
+    }
+}
+
+
 // Backtraces (§7.6): byte offsets from the offset maps, exact in either
 // translation (api-plain runs this whole file with the plain one), and
 // through host functions and nested calls
@@ -2170,6 +2370,7 @@ int main(void)
     test_misc();
     test_borrow();
     test_startstatus();
+    test_hostfuel();
     test_backtrace();
     test_misuse();
     test_suspendother();

@@ -17,65 +17,77 @@
 //
 // This is free and unencumbered software released into the public domain.
 
-// t0 = the effective address of an n-byte access; trap if out of bounds.
-// One 64-bit operation, and memout's compare, keep -O0 frames small (§7.7)
-#define MEMADDR(n)                                                          \
-    t0 = (u32)OA;                                                           \
+// t0 = the effective address of an n-byte access at address a; trap if
+// out of bounds. One 64-bit operation, and memout's compare, keep -O0
+// frames small (§7.7). In 64-bit -O0 builds (O0INLINE, interp.cpp) the
+// check takes the address as an expression and t0 is written after it:
+// clang's -O0 code branched on t0 just stored and reloaded, which on the
+// M4 cost nbody 40%, and the address forms below and in h_simd.inc
+// follow suit.
+#if O0INLINE
+#  define MEMADDR(a, n)                                                     \
+    if (memout((u64)(u32)(a) + (u32)ip[1].ri.i, n, memsize))                \
+        TRAP(SWASHM_TRAP_MEMORY);                                           \
+    t0 = (u64)(u32)(a) + (u32)ip[1].ri.i
+#else
+#  define MEMADDR(a, n)                                                     \
+    t0 = (u32)(a);                                                          \
     t1 = (u32)ip[1].ri.i;                                                   \
     t0 += t1;                                                               \
     if (memout(t0, n, memsize)) TRAP(SWASHM_TRAP_MEMORY)
+#endif
 
 L_I32LOAD:                                  // also f32.load, i64.load32_u
-    MEMADDR(4);
-    OD = load32(mem + (uptr)t0);
-    NEXT(2);
+    MEMADDR(OA, 4);
+    PUT(load32(mem + (uptr)t0));
+    PUTNEXT(2);
 L_I64LOAD:                                  // also f64.load
-    MEMADDR(8);
-    OD = load64(mem + (uptr)t0);
-    NEXT(2);
+    MEMADDR(OA, 8);
+    PUT(load64(mem + (uptr)t0));
+    PUTNEXT(2);
 L_I32LOAD8S:
-    MEMADDR(1);
+    MEMADDR(OA, 1);
     OD = (u32)(i32)(i8)mem[(uptr)t0];
     NEXT(2);
 L_I32LOAD8U:                                // also i64.load8_u
-    MEMADDR(1);
-    OD = mem[(uptr)t0];
-    NEXT(2);
+    MEMADDR(OA, 1);
+    PUT(mem[(uptr)t0]);
+    PUTNEXT(2);
 L_I32LOAD16S:
-    MEMADDR(2);
+    MEMADDR(OA, 2);
     OD = (u32)(i32)(i16)load16(mem + (uptr)t0);
     NEXT(2);
 L_I32LOAD16U:                               // also i64.load16_u
-    MEMADDR(2);
+    MEMADDR(OA, 2);
     OD = load16(mem + (uptr)t0);
     NEXT(2);
 L_I64LOAD8S:
-    MEMADDR(1);
+    MEMADDR(OA, 1);
     OD = (u64)(i64)(i8)mem[(uptr)t0];
     NEXT(2);
 L_I64LOAD16S:
-    MEMADDR(2);
+    MEMADDR(OA, 2);
     OD = (u64)(i64)(i16)load16(mem + (uptr)t0);
     NEXT(2);
 L_I64LOAD32S:
-    MEMADDR(4);
+    MEMADDR(OA, 4);
     OD = (u64)(i64)(i32)load32(mem + (uptr)t0);
     NEXT(2);
 
 L_I32STORE:                                 // also f32.store, i64.store32
-    MEMADDR(4);
+    MEMADDR(OA, 4);
     store32(mem + (uptr)t0, (u32)OD);
     NEXT(2);
 L_I64STORE:                                 // also f64.store
-    MEMADDR(8);
+    MEMADDR(OA, 8);
     store64(mem + (uptr)t0, OD);
     NEXT(2);
 L_I32STORE8:                                // also i64.store8
-    MEMADDR(1);
+    MEMADDR(OA, 1);
     mem[(uptr)t0] = (u8)OD;
     NEXT(2);
 L_I32STORE16:                               // also i64.store16
-    MEMADDR(2);
+    MEMADDR(OA, 2);
     store16(mem + (uptr)t0, (u16)OD);
     NEXT(2);
 
@@ -128,5 +140,22 @@ L_MEMINIT:                                  // r.a d, r.b s, r.c n; w.lo data
 L_DATADROP:                                 // ri.i data
     segdrop(inst->datadropped, (u32)ip[1].ri.i);
     NEXT(2);
+
+// Acc variants (irops_acc.inc): AA reads r.a from acc, AD the stored value;
+// I64STORE2_AD is h_fused.inc's I64STORE2 reading acc, here for GCC's
+// layout of run() off AArch64; clang's and AArch64 GCC's keep it there
+L_I32LOAD_AA:    MEMADDR(AA, 4);  PUT(load32(mem + (uptr)t0));              PUTNEXT(2);
+L_I64LOAD_AA:    MEMADDR(AA, 8);  PUT(load64(mem + (uptr)t0));              PUTNEXT(2);
+L_I32LOAD8U_AA:  MEMADDR(AA, 1);  PUT(mem[(uptr)t0]);                       PUTNEXT(2);
+L_I32STORE_AA:   MEMADDR(AA, 4);  store32(mem + (uptr)t0, (u32)OD);         NEXT(2);
+L_I32STORE_AD:   MEMADDR(OA, 4);  store32(mem + (uptr)t0, (u32)AD);         NEXT(2);
+L_I64STORE_AA:   MEMADDR(AA, 8);  store64(mem + (uptr)t0, OD);              NEXT(2);
+L_I64STORE_AD:   MEMADDR(OA, 8);  store64(mem + (uptr)t0, AD);              NEXT(2);
+#if !defined(__clang__) && !defined(__aarch64__)
+L_I64STORE2_AD:  MEMADDR(OA, 16); t1 = AD;  store64(mem + (uptr)t0 + 8, t1);
+                 store64(mem + (uptr)t0, t1);                               NEXT(2);
+#endif
+L_I32STORE8_AA:  MEMADDR(AA, 1);  mem[(uptr)t0] = (u8)OD;                   NEXT(2);
+L_I32STORE8_AD:  MEMADDR(OA, 1);  mem[(uptr)t0] = (u8)AD;                   NEXT(2);
 
 #undef MEMADDR

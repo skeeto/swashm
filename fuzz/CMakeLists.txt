@@ -24,7 +24,8 @@
 # own libFuzzer-compatible driver instead, which works as well.
 #
 # CTests: fuzz-regress/<target> replays fuzz/regress/<target>/, every
-# finding, when it exists at configure time (label fuzz-regress); builds
+# finding, when it exists at configure time (label fuzz-regress), and
+# fuzz-campaign-selftest tests campaign.sh's G-fuzz check (-T); builds
 # without SWASHM_FUZZ replay it through tests/CMakeLists.txt instead,
 # every target but fuzz_validdiff, which needs libwabt. A new target
 # joins both lists.
@@ -139,6 +140,16 @@ foreach(t fuzz_load fuzz_json fuzz_verify fuzz_run fuzz_resume fuzz_stack
     set_tests_properties(fuzz-regress/${t} PROPERTIES LABELS fuzz-regress)
   endif()
 endforeach()
+
+# G-fuzz's check, campaign.sh -O (which targets owe their budget, from
+# the ledger and git), on its fixture repository; skipped without git
+find_program(SWASHM_SH sh)
+if(SWASHM_SH)
+  add_test(NAME fuzz-campaign-selftest
+    COMMAND ${SWASHM_SH} ${CMAKE_CURRENT_SOURCE_DIR}/campaign.sh -T)
+  set_tests_properties(fuzz-campaign-selftest PROPERTIES
+    LABELS gate SKIP_RETURN_CODE 77)
+endif()
 
 # The seeds come from the spec2 tree the tests directory converts, or
 # from SWASHM_SPEC2_JSON_DIR; flattened, since names are unique per tree.

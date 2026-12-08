@@ -303,8 +303,8 @@ static i32 unit_xexec(XRun *r, Code *c, u64 *fp)
             return UNIT_XBAD;
         }
         Cell *ip  = ir + i;
-        i32   op  = (i32)ip[0].op;
-        Cell  c1  = ip[1];
+        i32   op  = accops.base[ip[0].op];  // an acc variant's slot holds
+        Cell  c1  = ip[1];                  //   what acc does (§6.10)
         u64   a   = fp[c1.r.a];
         u64   b   = fp[c1.r.b];
         i32   imm = c1.ri.i;
@@ -427,6 +427,22 @@ static i32 unit_xexec(XRun *r, Code *c, u64 *fp)
                 u32 v = (u32)fp[c1.ri.d];
                 xcpy(r->mem+ea, &v, 4);
             } break;
+            case IR_I64STORE: {
+                u64 ea = (u64)(u32)fp[c1.ri.a] + (u32)imm;
+                if (ea+8 > sizeof(r->mem)) return SWASHM_TRAP_MEMORY;
+                xcpy(r->mem+ea, fp+c1.ri.d, 8);
+            } break;
+            case IR_I64STORE2: {            // at ea + 8, then at ea
+                u64 ea = (u64)(u32)fp[c1.ri.a] + (u32)imm;
+                if (ea+16 > sizeof(r->mem)) return SWASHM_TRAP_MEMORY;
+                xcpy(r->mem+ea+8, fp+c1.ri.d, 8);
+                xcpy(r->mem+ea, fp+c1.ri.d, 8);
+            } break;
+            case IR_I64LOAD: {
+                u64 ea = (u64)(u32)fp[c1.ri.a] + (u32)imm;
+                if (ea+8 > sizeof(r->mem)) return SWASHM_TRAP_MEMORY;
+                xcpy(fp+c1.ri.d, r->mem+ea, 8);
+            } break;
             case IR_FUEL:
                 if (!unit_xcharge(r, c1.w.lo)) return UNIT_XSTOP;
                 break;
@@ -439,6 +455,11 @@ static i32 unit_xexec(XRun *r, Code *c, u64 *fp)
             case IR_BRNZ:   to =  (u32)a ? 2 : -1;  break;
             case IR_BRZ64:  to = !a      ? 2 : -1;  break;
             case IR_BRNZ64: to =  a      ? 2 : -1;  break;
+            case IR_BRCOPY:
+                if (!unit_xcharge(r, ip[2].br.cost)) return UNIT_XSTOP;
+                fp[c1.r.d] = a;
+                i += 2 + ip[2].br.disp;
+                continue;
             case IR_BRM:
                 if (!unit_xcharge(r, ip[2].br.cost)) return UNIT_XSTOP;
                 xmov(fp+c1.r.d, fp+c1.r.a, c1.r.b*8);
@@ -653,7 +674,7 @@ static void unit_xsum()
     expect(unit_xbr(ir+2, 2, 13, 1));
     expect(ir[3].op==IR_I32LOAD && ir[4].ri.d==4 && ir[4].ri.a==0);
     expect(ir[4].ri.i == 0);
-    expect(unit_xcell(ir+5, IR_I32ADD, 2, 4, 2, 0));
+    expect(unit_xcell(ir+5, IR_I32ADD_AA, 2, 4, 2, 0)); // s4 from acc
     expect(ir[7].op==IR_I32ADDI && ir[8].ri.d==0 && ir[8].ri.a==0);
     expect(ir[8].ri.i == 4);
     // ++i and the ne+br_if fused into BRADDNE (§6.10)
@@ -793,7 +814,7 @@ static void unit_xalias()
     expect(unit_xcell(ir+2, IR_COPY, 1, 0, 0, 0));
     expect(ir[4].op==IR_CONST32 && ir[5].ri.d==0 && ir[5].ri.i==5);
     expect(unit_xcell(ir+6, IR_I32ADD, 1, 1, 2, 0));
-    expect(unit_xcell(ir+8, IR_I32ADD, 0, 1, 0, 0));    // RETP retargeted
+    expect(unit_xcell(ir+8, IR_I32ADD_AA, 0, 1, 0, 0)); // RETP, s1 from acc
     expect(ir[10].op==IR_RETP && x->codes[1].len==11);
     u64 a[1] = {10};
     u64 w[1] = {25};
@@ -1280,6 +1301,134 @@ static void unit_xplain()
     expect(unit_xcount(c, IR_CANONF32) == 0);
 }
 
+// A COPY then a br fuse into BRCOPY, which takes the br's offset map
+// entry and charges what BR would; plain mode keeps COPY and BR, with
+// the same fuel, and a stop at the BRCOPY writes nothing.
+static void unit_xbrcopy()
+{
+    XT *x = &unit_xt;
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "ii:i");
+    XFUNC(x, 1,
+        0x01, 0x01, 0x7f,               // (local $t i32)
+        0x02, 0x40,                     // block
+        0x03, 0x40,                     //   loop
+        0x20, 0x00, 0x45, 0x0d, 0x01,   //     a == 0: out          3
+        0x20, 0x00, 0x41, 0x01, 0x6b,   //     a - 1
+        0x21, 0x00,                     //     set a                4
+        0x20, 0x01, 0x20, 0x00, 0x6a,   //     b + a
+        0x21, 0x02,                     //     set t                4
+        0x20, 0x02, 0x21, 0x01,         //     set b to t           2
+        0x0c, 0x00,                     //     br 0                 1
+        0x0b,
+        0x0b,
+        0x20, 0x01,                     // b                        1
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    Code *c  = x->codes + 1;
+    Cell *ir = c->ir;
+    expect(c->len==12 && c->cost==3);
+    expect(unit_xcell(ir+0, IR_BRZ, 0, 0, 0, 11));
+    expect(unit_xbr(ir+2, 2, 10, 1));
+    expect(ir[3].op==IR_I32ADDI && ir[4].ri.d==0 && ir[4].ri.a==0);
+    expect(unit_xcell(ir+5, IR_I32ADD_AB, 2, 1, 0, 0)); // s0 from acc
+    expect(unit_xcell(ir+7, IR_BRCOPY, 1, 2, 0, 0));
+    expect(unit_xbr(ir+9, 9, 0, 3) && !ir[9].br.x);
+    expect(unit_xcell(ir+10, IR_RET1, 0, 1, 0, 0));
+    expect(unit_xcheck(c));
+    u8 want[] = {0, 10, 7, 20};             // the br_if, then the br
+    expect(unit_xbytes(c->offmap, c->noffmap, want, countof(want)));
+
+    x->plain = 1;
+    expect(unit_xok(unit_xload(x)));
+    expect(unit_xcount(c, IR_BRCOPY) == 0);
+    expect(unit_xcount(c, IR_COPY)>=1 && unit_xcount(c, IR_BR)==1);
+
+    for (u32 a = 0; a < 6; a++) {
+        u64 args[2] = {a, 1000};
+        u64 w[1]    = {1000 + a*(a - 1)/2};
+        unit_xboth(x, 1, args, 2, 0, w, 1, 14*(i64)a + 4);
+    }
+
+    // A limit that stops at the BRCOPY, the last of the first iteration
+    // (entry 3, fall 11, then its 3): b keeps its value, as at the BR
+    u64 args[2] = {3, 1000};
+    XRes p = unit_xrun(x, 1, 1, args, 2, 16);
+    XRes o = unit_xrun(x, 0, 1, args, 2, 16);
+    expect(p.status==UNIT_XSTOP && o.status==UNIT_XSTOP);
+    expect(p.fuel==o.fuel && o.fuel==14 && unit_xr.stack[1]==1000);
+    o = unit_xrun(x, 0, 1, args, 2, 46);
+    expect(o.status==0 && o.fuel==46 && o.vals[0]==1003);
+}
+
+// i64 stores of one value off one base, each 8 below the last, fuse in
+// pairs into I64STORE2 at the lower offset, which keeps the first
+// store's offset map entry: its one check fails just when the first
+// store's does, writing nothing. The pair after an ACCPUT op reads acc.
+// Plain mode keeps every store, with the same fuel.
+static void unit_xstore2()
+{
+    XT *x = &unit_xt;
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "iI:I");
+    unit_vtype(&x->t, 1, "iI:I");
+    XFUNC(x, 1,
+        0x00,
+        0x20, 0x00, 0x20, 0x01, 0x37, 0x03, 0x10,   // i64.store offset=16
+        0x20, 0x00, 0x20, 0x01, 0x37, 0x03, 0x08,   // i64.store offset=8
+        0x20, 0x00, 0x20, 0x01, 0x37, 0x03, 0x00,   // i64.store
+        0x20, 0x00, 0x29, 0x03, 0x08,               // i64.load offset=8
+        0x0b);
+    XFUNC(x, 2,
+        0x00,
+        0x20, 0x01, 0x20, 0x01, 0x7e, 0x21, 0x01,   // v = v*v
+        0x20, 0x00, 0x20, 0x01, 0x37, 0x03, 0x08,   // i64.store offset=8
+        0x20, 0x00, 0x20, 0x01, 0x37, 0x03, 0x00,   // i64.store
+        0x20, 0x00, 0x29, 0x03, 0x00,               // i64.load
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    Code *c  = x->codes + 1;
+    Cell *ir = c->ir;
+    expect(ir[0].op==IR_I64STORE2 && ir[1].ri.d==1 && ir[1].ri.a==0);
+    expect(ir[1].ri.i == 8);
+    expect(ir[2].op==IR_I64STORE && ir[3].ri.d==1 && ir[3].ri.a==0);
+    expect(ir[3].ri.i==0 && ir[4].op==IR_I64LOAD);
+    expect(unit_xcount(c, IR_I64STORE2) == 1);
+    u8 want[] = {0, 5, 2, 14, 2, 5};       // stores 1 and 3, the load
+    expect(unit_xbytes(c->offmap, c->noffmap, want, countof(want)));
+    Code *c2 = x->codes + 2;
+    expect(c2->ir[0].op == IR_I64MUL);
+    expect(c2->ir[2].op==IR_I64STORE2_AD && c2->ir[3].ri.i==0);
+
+    x->plain = 1;
+    expect(unit_xok(unit_xload(x)));
+    expect(!unit_xcount(c, IR_I64STORE2) && unit_xcount(c, IR_I64STORE)==3);
+    expect(!unit_xcount(c2, IR_I64STORE2_AD));
+
+    u64 v = 0x1122334455667788;
+    u64 a0[2] = {8, v};
+    u64 w0[1] = {v};
+    unit_xboth(x, 1, a0, 2, 0, w0, 1, 11);
+    u64 a1[2] = {232, v};                   // the last 24 bytes
+    unit_xboth(x, 1, a1, 2, 0, w0, 1, 11);
+    u64 a2[2] = {233, v};                   // the first store traps
+    unit_xboth(x, 1, a2, 2, SWASHM_TRAP_MEMORY, 0, 0, 11);
+    b32 same = 1;
+    for (i32 i = 0; i < (i32)sizeof(unit_xr.mem); i++) {
+        same &= unit_xr.mem[i] == (u8)(i*7 + 1);
+    }
+    expect(same);
+    u64 a3[2] = {0xfffffff0, v};            // no wrap to address 0
+    unit_xboth(x, 1, a3, 2, SWASHM_TRAP_MEMORY, 0, 0, 11);
+    u64 a4[2] = {240, 3};
+    u64 w4[1] = {9};
+    unit_xboth(x, 2, a4, 2, 0, w4, 1, 12);
+    u64 a5[2] = {241, 3};
+    unit_xboth(x, 2, a5, 2, SWASHM_TRAP_MEMORY, 0, 0, 12);
+}
+
 // Memory: loads and stores keep their offsets; a trap mid-chain. Perm:
 // the IR share of a tiny function; out of perm fails with OOM.
 static void unit_xmisc()
@@ -1440,6 +1589,100 @@ static void unit_xread()
     expect(!ld->err.status);
 }
 
+// Whether any instruction of c reads an operand from acc.
+static b32 unit_xhasacc(Code *c)
+{
+    for (i32 i = 0, len; i < c->len; i += len) {
+        len = irlen(c->ir+i, c->len-i);
+        if (!len) {
+            return 1;
+        }
+        if (accfield(irinfo[c->ir[i].op].flags) >= 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Acc variants (§6.10, irops_acc.inc): picked when the instruction just
+// before produced the operand, never in plain mode, and the fusions
+// that look at a final instruction see its base op.
+static void unit_xacc()
+{
+    XT *x = &unit_xt;
+
+    // (a ^ b) + c: the add reads the xor from acc
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "iii:i");
+    XFUNC(x, 1,
+        0x00,
+        0x20, 0x00, 0x20, 0x01, 0x73,   // local.get 0 local.get 1 i32.xor
+        0x20, 0x02, 0x6a,               // local.get 2 i32.add
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    Cell *ir = x->codes[1].ir;
+    expect(unit_xcell(ir+0, IR_I32XOR, 3, 0, 1, 0));
+    expect(unit_xcell(ir+2, IR_I32ADD_AA, 0, 3, 2, 0));
+    expect(ir[4].op==IR_RETP && x->codes[1].len==5);
+    x->plain = 1;
+    expect(unit_xok(unit_xload(x)));
+    expect(!unit_xhasacc(x->codes + 1));
+    u64 a[3] = {0x0f, 0xf0, 0xffffff01};
+    u64 w[1] = {0};
+    unit_xboth(x, 1, a, 3, 0, w, 1, 5);
+
+    // eqz of a compare that read acc, then br_if: the compare still
+    // fuses, inverted, into a branch on the slots
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "iii:i");
+    XFUNC(x, 1,
+        0x00,
+        0x02, 0x40,                     // block
+        0x20, 0x00, 0x20, 0x01, 0x73,   //   local.get 0 local.get 1 i32.xor
+        0x20, 0x02, 0x49, 0x45,         //   local.get 2 i32.lt_u i32.eqz
+        0x0d, 0x00,                     //   br_if 0
+        0x41, 0x07, 0x0f,               //   i32.const 7 return
+        0x0b,
+        0x41, 0x09,                     // i32.const 9
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    ir = x->codes[1].ir;
+    expect(unit_xcell(ir+0, IR_I32XOR, 3, 0, 1, 0));
+    expect(ir[2].op==IR_BRGEU && ir[3].r.a==3 && ir[3].r.b==2);
+    expect(!unit_xhasacc(x->codes + 1));
+    u64 b1[3] = {1, 2, 4};
+    u64 w1[1] = {7};
+    unit_xboth(x, 1, b1, 3, 0, w1, 1, 9);
+    u64 b2[3] = {1, 2, 3};
+    u64 w2[1] = {9};
+    unit_xboth(x, 1, b2, 3, 0, w2, 1, 8);
+
+    // A loop counter's add, which reads acc, fuses with the tee and the
+    // br_if after it into BRADDNEI, which reads the slot (§6.10 row 8e)
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "ii:i");
+    XFUNC(x, 1,
+        0x00,
+        0x03, 0x40,                     // loop
+        0x20, 0x00, 0x20, 0x01, 0x71,   //   local.get 0 local.get 1 i32.and
+        0x41, 0x7f, 0x6a,               //   i32.const -1 i32.add
+        0x22, 0x00, 0x0d, 0x00,         //   local.tee 0 br_if 0
+        0x0b,
+        0x20, 0x00,                     // local.get 0
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    ir = x->codes[1].ir;
+    expect(unit_xcell(ir+0, IR_I32AND, 2, 0, 1, 0));
+    expect(ir[2].op==IR_BRADDNEI && ir[3].r.d==0 && ir[3].r.a==2);
+    expect(!unit_xhasacc(x->codes + 1));
+    u64 c1[2] = {5, 0xffffffff};
+    u64 w3[1] = {0};
+    unit_xboth(x, 1, c1, 2, 0, w3, 1, 7*5 + 1);
+}
+
 static void unit_xlat()
 {
     unit_xsum();
@@ -1450,7 +1693,10 @@ static void unit_xlat()
     unit_xbrtable();
     unit_xdeep();
     unit_xplain();
+    unit_xbrcopy();
+    unit_xstore2();
     unit_xmisc();
     unit_xmirror64();
     unit_xread();
+    unit_xacc();
 }

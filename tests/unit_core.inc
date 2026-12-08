@@ -360,6 +360,21 @@ static void unit_corebranch(void *const *labels)
         expect(core.stack[2]==want[k][2] && x->fuel==1000-1-4);
     }
 
+    // BRCOPY copies one whole slot, then branches; out of fuel it stops
+    // at itself, having written nothing
+    corereset(labels);
+    corecode(3, 1, 7, 3, 0, 1);
+    Cell *bc = coreop(IR_BRCOPY, 3);
+    bc[1].r.d = 2;
+    bc[1].r.a = 0;
+    coreret1(1);
+    corebr(bc+2, coreret1(2), 5);
+    expect(corerun(0, 1ull<<40 | 7, 20, 30) == SWASHM_OK);
+    expect(core.stack[0]==(1ull<<40 | 7) && x->fuel==1000-1-5);
+    x->fuel = 1 + 4;
+    expect(corerun(0, 10, 20, 30)==SWASHM_OUTOFFUEL && x->need==5);
+    expect(x->r.ip==bc && core.stack[2]==30 && x->fuel==4);
+
     // BRCM moves only when taken; its fall cost is a u32
     for (i32 k = 0; k < 3; k++) {
         corereset(labels);
@@ -1024,6 +1039,155 @@ static void unit_corehostapi()
     #undef COREEXPORT
 }
 
+// A stop in a host function reruns its call on resume, and CALLI reads
+// its table index again, from the slot above the arguments where xlat
+// put it (computed, or in plain translation any operand). Nested calls
+// from the host start above that slot (callhostfn), so the rerun calls
+// the host again, resumed. Before, a nested g(arg) wrote over the index:
+// the rerun called table[1] = g (arg 1) or trapped UNDEFINED (arg 77).
+// With a local.get index only plain translation failed.
+static u8 unit_corecalliwasm[] = {  // wat2wasm of:
+    // (type $ii (func (param i32) (result i32)))
+    // (import "h" "h" (func $h (type $ii)))
+    // (table 2 funcref)
+    // (elem (i32.const 0) $h $g)
+    // (func $g (export "g") (param i32) (result i32)
+    //   (i32.add (local.get 0) (i32.const 100)))
+    // (func (export "f") (param i32 i32) (result i32)
+    //   (call_indirect (type $ii) (local.get 0)
+    //     (i32.and (local.get 1) (i32.const 1))))
+    // (func (export "fl") (param i32 i32) (result i32)
+    //   (call_indirect (type $ii) (local.get 0) (local.get 1)))
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x02, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x02, 0x07,
+    0x01, 0x01, 0x68, 0x01, 0x68, 0x00, 0x00, 0x03, 0x04, 0x03, 0x00, 0x01,
+    0x01, 0x04, 0x04, 0x01, 0x70, 0x00, 0x02, 0x07, 0x0e, 0x03, 0x01, 0x67,
+    0x00, 0x01, 0x01, 0x66, 0x00, 0x02, 0x02, 0x66, 0x6c, 0x00, 0x03, 0x09,
+    0x08, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x02, 0x00, 0x01, 0x0a, 0x21, 0x03,
+    0x08, 0x00, 0x20, 0x00, 0x41, 0xe4, 0x00, 0x6a, 0x0b, 0x0c, 0x00, 0x20,
+    0x00, 0x20, 0x01, 0x41, 0x01, 0x71, 0x11, 0x00, 0x00, 0x0b, 0x09, 0x00,
+    0x20, 0x00, 0x20, 0x01, 0x11, 0x00, 0x00, 0x0b,
+};
+
+struct CoreRerun {
+    swashm_Func *g;
+    i32          mode;      // 0 yield after g(arg), 1 swallow, 2 pass on
+    i32          arg;       // the nested call's argument
+    i32          calls;
+    i32          resumed;
+    i32          nested;    // the nested call's status
+    i64          need;      //   and need
+};
+static CoreRerun corererun;
+
+static i32 corererunh(swashm_Call *call)
+{
+    CoreRerun *h = &corererun;
+    h->calls++;
+    if (call->resumed) {
+        h->resumed++;
+        call->slots[0] = (u32)call->slots[0] + 1;
+        return SWASHM_OK;
+    }
+    swashm_Val arg = {};
+    swashm_Val res = {};
+    arg.type   = SWASHM_I32;
+    arg.as.i32 = h->arg;
+    if (h->mode == 0) {
+        swashm_Result r = swashm_call(call->exec, h->g, &arg, 1, &res, 1);
+        h->nested = r.status;
+        return SWASHM_YIELDED;
+    }
+    // Modes 1 and 2: g can't pay, so it stops OUTOFFUEL with a need. f
+    // swallows it, restores the fuel and stops alone (1), or passes it on
+    // with the fuel still short (2)
+    long long keep = swashm_fuel(call->exec);
+    swashm_setfuel(call->exec, 0);
+    swashm_Result r = swashm_call(call->exec, h->g, &arg, 1, &res, 1);
+    h->nested = r.status;
+    h->need   = r.need;
+    if (h->mode == 1) {
+        swashm_setfuel(call->exec, keep);
+    }
+    return SWASHM_OUTOFFUEL;
+}
+
+static void unit_corererun()
+{
+    CoreRerun *h = &corererun;
+    for (i32 plain = 0; plain < 2; plain++) {
+        testhooks.plain = plain;
+        swashm_Module *m = storeload(unit_corecalliwasm,
+                                     countof(unit_corecalliwasm));
+        testhooks.plain = 0;
+        swashm_Arena  region = storeregion(4<<20);
+        swashm_Store *s      = swashm_newstore(&region, 0);
+        swashm_Exec  *x      = s ? swashm_newexec(s, 0) : 0;
+        expect(m && x);
+        if (!m || !x) {
+            return;
+        }
+        swashm_Func  *hf  = swashm_newfunc(s, storetype(s, "i:i"),
+                                           corererunh, 0);
+        swashm_Extern imp = extfunc(hf);
+        swashm_Result r   = swashm_instantiate(x, m, &imp, 1);
+        expect(r.status == SWASHM_OK);
+        if (r.status != SWASHM_OK) {
+            return;
+        }
+        swashm_Instance *inst = r.instance;
+        *h   = CoreRerun{};
+        h->g = swashm_export(inst, cstr("g")).as.func;
+
+        // Both index forms, after a nested g(1) and g(77)
+        char const *names[] = {"f", "fl"};
+        i32         args[]  = {1, 77};
+        for (i32 n = 0; n < countof(names); n++) {
+            for (i32 a = 0; a < countof(args); a++) {
+                swashm_Func *f = swashm_export(inst, cstr(names[n])).as.func;
+                swashm_Val in[2] = {};
+                swashm_Val out   = {};
+                in[0].type   = in[1].type = SWASHM_I32;
+                in[0].as.i32 = 5;           // h(5), through table[0]
+                h->mode      = 0;
+                h->arg       = args[a];
+                h->calls     = h->resumed = 0;
+                r = swashm_call(x, f, in, 2, &out, 1);
+                expect(r.status==SWASHM_YIELDED && r.resumable);
+                expect(h->nested==SWASHM_OK && h->calls==1);
+                r = swashm_resume(x);
+                expect(r.status==SWASHM_OK && out.as.i32==6);
+                expect(h->calls==2 && h->resumed==1);
+            }
+        }
+
+        // need belongs to the stop it's reported with: a nested stop's
+        // need, swallowed, never shows under the host's own OUTOFFUEL,
+        // and one passed on keeps it
+        swashm_Val in  = {};
+        swashm_Val out = {};
+        in.type   = SWASHM_I32;
+        in.as.i32 = 5;
+        h->mode   = 1;
+        h->calls  = h->resumed = 0;
+        r = swashm_call(x, hf, &in, 1, &out, 1);
+        expect(h->nested==SWASHM_OUTOFFUEL && h->need>0);
+        expect(r.status==SWASHM_OUTOFFUEL && r.resumable && r.need==0);
+        r = swashm_resume(x);
+        expect(r.status==SWASHM_OK && out.as.i32==6 && h->resumed==1);
+
+        long long keep = swashm_fuel(x);
+        h->mode  = 2;
+        h->calls = h->resumed = 0;
+        r = swashm_call(x, hf, &in, 1, &out, 1);
+        expect(h->nested == SWASHM_OUTOFFUEL);
+        expect(r.status==SWASHM_OUTOFFUEL && r.need==h->need);
+        swashm_setfuel(x, keep);
+        r = swashm_resume(x);
+        expect(r.status==SWASHM_OK && out.as.i32==6 && h->resumed==1);
+    }
+}
+
 static void unit_core()
 {
     void *const *labels = 0;
@@ -1035,4 +1199,5 @@ static void unit_core()
     unit_corefuel(labels);
     unit_corereentry(labels);
     unit_corehostapi();
+    unit_corererun();
 }

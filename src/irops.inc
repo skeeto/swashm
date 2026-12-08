@@ -8,8 +8,8 @@
 //   WIDTH   slots per value field (the format's 'v' roles): 1, or 2 for
 //           a v128; scalar ('s') fields are always one slot
 //   FLAGS   0, or an | of PRODUCES, TRAPS, CHARGES, BRANCH, TERMINATOR,
-//           CALLS, STUB, and the kinds of the index immediates, X1<kind>
-//           and X2<kind> (defs.cpp)
+//           CALLS, STUB, ACCPUT, ACC<field>, and the kinds of the index
+//           immediates, X1<kind> and X2<kind> (defs.cpp)
 //
 // Names. An op that implements one Wasm instruction takes its mnemonic,
 // uppercased, with '.' and '_' removed: i32.add is I32ADD, and
@@ -28,6 +28,8 @@
 // (irops_fused.inc) join their two ops' names: I32XORSHLI, F64MULADD (R:
 // the temp on the right), BRADDNEI, and the address forms <mem>A (after
 // an i32.add k) and <mem>X (after an i32.shl k): I32LOAD8UA, I64LOADX.
+// The acc variants (irops_acc.inc) add _A and the field read from acc,
+// one of A, B, C and D: I32ADD_AB, I32STORE_AD.
 // There is no SUBI: x - k is ADDI with -k. Ops with
 // no single Wasm counterpart have descriptive names: MEMSIZE, MEMGROW,
 // MEMFILL, MEMCOPY, MEMINIT, DATADROP, TABLE*, CONST32, CONST64, CONSTV,
@@ -62,3 +64,6 @@
 #include "irops_ref.inc"
 #include "irops_simd.inc"
 #include "irops_fused.inc"
+#define ACC(op, f, format, flags) IR(op##_A##f, format, 1, flags|ACC##f)
+#include "irops_acc.inc"
+#undef ACC

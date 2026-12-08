@@ -142,7 +142,7 @@ static Cell *uvemitk(UvFn *f, i32 op, i32 k)
     }
     Cell *ip = f->ir + f->len;
     for (i32 i = 0; i < cells; i++) {
-        ip[i] = Cell{};
+        ip[i].k = 0;          // all 8 bytes: Cell{} may clear only h
     }
     ip[0].op = (u64)op;
     if (irinfo[op].format == FMT_BRTAB) {
@@ -353,6 +353,10 @@ static void unit_verify_slots()
     ip = uvone(IR_I32STORE);
     ip[1].ri = {15, 15, 0x7fffffff};            UVOK;
     ip[1].ri = {16, 15, 0};                     UVBAD;
+    ip = uvone(IR_I64STORE2);                   // the run-time check
+    ip[1].ri = {15, 15, -1};                    UVOK;   //   covers ea + 16
+    ip[1].ri = {16, 15, 0};                     UVBAD;
+    ip[1].ri = {15, 16, 0};                     UVBAD;
     ip = uvone(IR_V128STORE);
     ip[1].ri = {14, 15, 0};                     UVOK;
     ip[1].ri = {15, 15, 0};                     UVBAD;
@@ -621,6 +625,16 @@ static void unit_verify_branches()
     ip[1].r = {8, 0, 8, 0};                     UVOK;
     ip[1].r = {9, 0, 8, 0};                     UVBAD;
     ip[1].r = {8, 0, 8, 1};                     UVBAD;
+    // BRCOPY: two slots, r.b and r.c zero, a branch cell with x zero
+    ip = uvone(IR_BRCOPY);
+    ip[1].r = {15, 15, 0, 0};                   UVOK;
+    ip[1].r = {16, 0, 0, 0};                    UVBAD;
+    ip[1].r = {0, 16, 0, 0};                    UVBAD;
+    ip[1].r = {0, 0, 1, 0};                     UVBAD;
+    ip[1].r = {0, 0, 0, 1};                     UVBAD;
+    ip[1].r = {0, 0, 0, 0};
+    ip[2].br.x = 1;                             UVBAD;
+    ip[2].br.x = 0;  ip[2].br.disp = 2;         UVBAD;  // into nothing
     ip = uvone(IR_BRCM);
     ip[1].r = {8, 0, 8, 15};
     ip[2].w = {0x7fffffff, 0};                  UVOK;
@@ -675,6 +689,8 @@ static void unit_verify_offmap()
         {5, 0x82, 0x00, 7, 2, 7},               // an overlong delta
         {13, 2, 0xff, 0xff, 0xff, 0xff, 0xff,   // a 10-byte offset
          0xff, 0xff, 0xff, 0xff, 0x01, 2, 7},
+        {6, 2, 7, 2, 7, 2, 7},                  // an extra at 6 = len-1
+        {7, 2, 7, 2, 0x87, 0x01, 0, 0},         // a two-byte offset
     };
     for (i32 i = 0; i < countof(cases); i++) {
         f->code.offmap  = cases[i] + 1;
@@ -695,6 +711,10 @@ static void unit_verify_offmap()
          0xff, 0xff, 0xff, 0xff, 0x7f, 7, 2, 7},
         {12, 0x82, 0x80, 0x80, 0x80, 0x80,      // 2 + 2^35
          0x01, 7, 2, 7, 0, 0, 0},
+        {8, 2, 7, 2, 7, 9, 7, 0, 7},            // a good pair after a bad
+        {17, 2, 7, 2, 7, 0x80, 0x80, 0x80,      // after an 11-byte delta
+         0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0, 7},
+        {4, 2, 0x80, 2, 7},                     // offset runs into a pair
     };
     for (i32 i = 0; i < countof(bad); i++) {
         f->code.offmap  = bad[i] + 1;
@@ -1049,6 +1069,77 @@ static void unit_verify_disasm()
     expect(streq(s, cstr(" 0  I32STORE [s6 + 8], s5\n 2  ?\n")));
 }
 
+// Acc variants (§6.10): each follows an ACCPUT op whose r.d is the field
+// it reads from acc, and no branch lands on it, nor the entry.
+static void unit_verify_acc()
+{
+    i32 nvariants = 0;
+    for (i32 op = 0; op < IR_COUNT; op++) {
+        i32 k = accfield(irinfo[op].flags);
+        if (k < 0) {
+            continue;
+        }
+        nvariants++;
+        UvFn *f  = uvbegin(16);
+        Cell *bz = uvemit(f, IR_BRZ);
+        Cell *p  = uvemit(f, IR_I32ADD);
+        p[1].r = {5, 1, 2, 0};
+        Cell *v  = uvemit(f, op);
+        u16  *fv[] = {&v[1].r.d, &v[1].r.a, &v[1].r.b, &v[1].r.c};
+        *fv[k] = 5;
+        i32 end = f->len;
+        uvemit(f, IR_RETP);
+        uvto(f, bz+2, end);                     UVOK;
+        uvto(f, bz+2, (i32)(p - f->ir));        UVOK;
+        uvto(f, bz+2, (i32)(v - f->ir));        UVBAD;  // lands on it
+        uvto(f, bz+2, end);
+        p[1].r.d = 6;                           UVBAD;  // another slot
+        p[1].r.d = 5;
+        *fv[k] = 4;                             UVBAD;
+        *fv[k] = 5;
+        p[0].op = IR_I32SUB;                    UVBAD;  // not ACCPUT
+        p[0].op = IR_CALLX;
+        p[1].r = {5, 0, 0, 0};                  UVBAD;  // a call returns
+        p[0].op = IR_I32XOR;
+        p[1].r = {5, 1, 2, 0};                  UVOK;
+
+        // the op just before: an ACCPUT op earlier does not count
+        f = uvbegin(16);
+        Cell *q = uvemit(f, IR_I32ADD);
+        q[1].r = {5, 1, 2, 0};
+        p = uvemit(f, IR_I32SUB);
+        p[1].r = {6, 1, 2, 0};
+        v = uvemit(f, op);
+        u16 *gv[] = {&v[1].r.d, &v[1].r.a, &v[1].r.b, &v[1].r.c};
+        *gv[k] = 5;
+        uvemit(f, IR_RETP);                     UVBAD;
+        p[0].op = IR_CALLX;
+        p[1].r = {5, 0, 0, 0};                  UVBAD;
+        p[0].op = IR_I32XOR;
+        p[1].r = {6, 1, 2, 0};                  UVBAD;
+        p[1].r.d = 5;                           UVOK;
+
+        // the entry
+        f = uvbegin(16);
+        v = uvemit(f, op);
+        uvemit(f, IR_RETP);                     UVBAD;
+    }
+    expect(nvariants == 58);
+
+    // A chain: a variant is ACCPUT too
+    UvFn *f = uvbegin(16);
+    Cell *ip = uvemit(f, IR_I32XOR);
+    ip[1].r = {1, 2, 3, 0};
+    ip = uvemit(f, IR_I32ADD_AA);
+    ip[1].r = {4, 1, 2, 0};
+    ip = uvemit(f, IR_I32STORE_AD);
+    ip[1].ri = {4, 0, 8};
+    uvemit(f, IR_RETP);                         UVOK;
+    ip[1].ri.d = 1;                             UVBAD;  // the xor's
+    ip[0].op = IR_I32STORE_AA;
+    ip[1].ri = {0, 4, 8};                       UVOK;
+}
+
 // Random corruptions of valid functions: both checkers must agree on
 // every one, whatever it is.
 static void unit_verify_mutations()
@@ -1103,9 +1194,34 @@ static void unit_verify_mutations()
     expect(accepted < 3000);
 }
 
+// The fixture zeroes whole cells: Cell{} value-initialises only h, and
+// 32-bit clang then stores only its four bytes, leaving stale fields from
+// the previous instruction in the high half (r.b, r.c, w.hi, ri.i).
+static void unit_verify_fixture()
+{
+    UvFn *f = uvbegin(16);
+    xset(f->ir, 0xff, sizeof(f->ir));
+    i32   ops[] = {IR_BRTABLE, IR_CONSTV, IR_I64STORE2};
+    for (i32 n = 0; n < countof(ops); n++) {
+        Cell *ip    = uvemitk(f, ops[n], 3);
+        i32   cells = (i32)(f->ir + f->len - ip);
+        expect(cells > 1);
+        expect(ip[0].op == (u64)ops[n]);
+        for (i32 i = 1; i < cells; i++) {
+            if (ops[n]==IR_BRTABLE && i==2) {
+                expect(ip[i].w.lo == 3);
+                expect(ip[i].w.hi == 0);
+            } else {
+                expect(ip[i].k == 0);
+            }
+        }
+    }
+}
+
 static void unit_verify()
 {
     uvinit();
+    unit_verify_fixture();
     unit_verify_code();
     unit_verify_slots();
     unit_verify_indexes();
@@ -1117,5 +1233,6 @@ static void unit_verify()
     unit_verify_irlen();
     unit_verify_link();
     unit_verify_disasm();
+    unit_verify_acc();
     unit_verify_mutations();
 }

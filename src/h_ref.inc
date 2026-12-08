@@ -117,11 +117,19 @@ L_GLOBALSETV:
     NEXT(2);
 
 L_SELECT:                                   // r.c != 0 ? r.a : r.b
-    OD = (u32)OC ? OA : OB;
+    if ((u32)OC) { OD = OA; NEXT(2); }      // a branch, not a csel: the
+    OD = OB;                                // condition predicts well
     NEXT(2);
 L_SELECTV:                                  // both halves read, then written
-    t0 = (u32)OC ? OA : OB;
-    t1 = (u32)OC ? fp[ip[1].r.a+1] : fp[ip[1].r.b+1];
+    if ((u32)OC) {
+        t0 = OA;
+        t1 = fp[ip[1].r.a+1];
+        OD = t0;
+        fp[ip[1].r.d+1] = t1;
+        NEXT(2);
+    }
+    t0 = OB;
+    t1 = fp[ip[1].r.b+1];
     OD = t0;
     fp[ip[1].r.d+1] = t1;
     NEXT(2);

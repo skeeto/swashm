@@ -15,11 +15,20 @@
 #                          <= 3840 B
 #   gate-frames-O0         stackusage.cmake: run() and every frame
 #                          <= 3840 B
+#   gate-frames-test-O0    the same on an -O0 SWASHM_TEST object, whose
+#                          checked slot operands cost frame: run()
+#                          and every frame <= 16 KiB, so 32 reentries
+#                          fit in Windows' 1 MiB main stack (the
+#                          CRT-free test runner)
 #   gate-frames-ppc32-O0   the same, clang only, cross-compiled for
 #   gate-frames-i686-O0    powerpc-linux-gnu and i686-linux-gnu
 #   gate-frames-ppc32-O2   as gate-frames-O2, cross-compiled likewise
 #   gate-frames-i686-O2
-#   gate-dispatch          dispatch.cmake: run()'s indirect branches at
+#   gate-frames-armhf-O0   armhf GCC, when arm-linux-gnueabihf-g++ or
+#   gate-frames-armhf-O2   arm-linux-musleabihf-g++ exists: run() and
+#                          every frame <= 8 KiB at -O0, its own limit
+#                          (§7.7), and as gate-frames-O2 at -O2
+#   gate-dispatch         dispatch.cmake: run()'s indirect branches at
 #                          -O2 within 2% of dispatch-baselines.txt,
 #                          and no call in zeroslots()
 #   gate-dispatch-pe64     the same on mingw GCC cross-compiled objects,
@@ -53,6 +62,12 @@ if(SWASHM_TESTS)
     target_compile_options(swashm-gate-${level} PRIVATE
       ${SWASHM_BASEFLAGS} -${level} -fstack-usage)
   endforeach()
+  add_library(swashm-gate-test-O0 OBJECT
+    ${PROJECT_SOURCE_DIR}/src/swashm.cpp)
+  set_target_properties(swashm-gate-test-O0 PROPERTIES
+    CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  target_compile_options(swashm-gate-test-O0 PRIVATE
+    ${SWASHM_BASEFLAGS} -O0 -DSWASHM_TEST -fstack-usage)
   add_library(swashm-symfixture OBJECT symfixture.cpp)
   set_target_properties(swashm-symfixture PROPERTIES
     CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -83,10 +98,14 @@ if(SWASHM_TESTS)
   add_test(NAME gate-frames-O0
     COMMAND ${CMAKE_COMMAND} "-DOBJ=$<TARGET_OBJECTS:swashm-gate-O0>"
             -DRUNMAX=3840 -DMAX=3840 ${stackusage})
+  add_test(NAME gate-frames-test-O0
+    COMMAND ${CMAKE_COMMAND} "-DOBJ=$<TARGET_OBJECTS:swashm-gate-test-O0>"
+            -DRUNMAX=16384 -DMAX=16384 ${stackusage})
   set_tests_properties(gate-symbols gate-symbols-O0 gate-symbols-selftest
-                       gate-frames-O2 gate-frames-O0 PROPERTIES LABELS gate)
-  set_tests_properties(gate-frames-O2 gate-frames-O0 PROPERTIES
-    SKIP_REGULAR_EXPRESSION "stackusage: skipped")
+                       gate-frames-O2 gate-frames-O0 gate-frames-test-O0
+                       PROPERTIES LABELS gate)
+  set_tests_properties(gate-frames-O2 gate-frames-O0 gate-frames-test-O0
+    PROPERTIES SKIP_REGULAR_EXPRESSION "stackusage: skipped")
 
   # clang also checks frames on 32-bit targets, where 64-bit values take
   # register pairs and their temporaries the most stack: ppc32 (the
@@ -149,12 +168,16 @@ if(SWASHM_TESTS)
     COMMAND ${CMAKE_COMMAND} "-DROOT=${PROJECT_SOURCE_DIR}"
             "-DDESIGN=${PROJECT_SOURCE_DIR}/doc/design.md"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/designfiles.cmake)
+  add_test(NAME gate-design-code
+    COMMAND ${CMAKE_COMMAND} "-DROOT=${PROJECT_SOURCE_DIR}"
+            "-DDESIGN=${PROJECT_SOURCE_DIR}/doc/design.md"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/designcode.cmake)
   add_test(NAME gate-static-selftest
     COMMAND ${CMAKE_COMMAND} "-DDIR=${CMAKE_CURRENT_BINARY_DIR}/gatefixtures"
             "-DTOOLS=${CMAKE_CURRENT_SOURCE_DIR}"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/gateselftest.cmake)
   set_tests_properties(gate-harden gate-verifier-size gate-interfaces
-                       gate-design gate-static-selftest
+                       gate-design gate-design-code gate-static-selftest
                        PROPERTIES LABELS gate)
 
   add_test(NAME gate-dispatch-selftest
@@ -210,6 +233,38 @@ if(SWASHM_TESTS)
               -P ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.cmake)
     set_tests_properties(gate-dispatch-${name} PROPERTIES LABELS gate)
   endforeach()
+
+  # armhf GCC gives every 64-bit temporary its own stack slot at -O0,
+  # zero-extensions included, so its -O0 run() is about 7 KiB, over
+  # 3840 B; Linux armhf has no stack probes, so it gets its own limit,
+  # 8 KiB, which holds it from growing further (§7.7). Its -O2 frames
+  # meet the usual limits. Debian's cross compiler or Homebrew's musl
+  # one; compile only, as above.
+  find_program(SWASHM_ARMHF_CXX
+               NAMES arm-linux-gnueabihf-g++ arm-linux-musleabihf-g++)
+  if(SWASHM_ARMHF_CXX)
+    set(armflags ${SWASHM_BASEFLAGS})
+    list(REMOVE_ITEM armflags -msse2 -mfpmath=sse)
+    foreach(lim "O0;8192;8192" "O2;512;3840")
+      list(GET lim 0 level)
+      list(GET lim 1 runmax)
+      list(GET lim 2 max)
+      set(obj ${CMAKE_CURRENT_BINARY_DIR}/gate-armhf-${level}.o)
+      add_custom_command(OUTPUT ${obj}
+        COMMAND ${SWASHM_ARMHF_CXX} -std=c++20 ${armflags} -${level}
+                -fstack-usage -c ${PROJECT_SOURCE_DIR}/src/swashm.cpp
+                -o ${obj}
+        DEPENDS ${gatedeps} VERBATIM)
+      add_custom_target(swashm-gate-armhf-${level} ALL DEPENDS ${obj})
+      add_test(NAME gate-frames-armhf-${level}
+        COMMAND ${CMAKE_COMMAND} -DOBJ=${obj} -DRUNMAX=${runmax}
+                -DMAX=${max} ${stackusage})
+      set_tests_properties(gate-frames-armhf-${level}
+                           PROPERTIES LABELS gate)
+    endforeach()
+  else()
+    message(STATUS "swashm: no armhf GCC, no gate-frames-armhf")
+  endif()
 endif()
 
 # swashm-run (M4 embed), under SWASHM_TOOLS: the command-line runner and

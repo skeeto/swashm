@@ -13,7 +13,10 @@
 // MICROSECONDS the best of REPS rounds, each round the mean of enough
 // loads to take about 20 ms (at most 10,000), as a first load, not
 // counted, estimates. A module that fails to load is reported on
-// standard error and skipped.
+// standard error and skipped, and makes the exit status 1.
+//
+// Exit status: 0 when every module loaded; 1 if one did not; 2 for a
+// usage or I/O error.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -40,6 +43,11 @@ int main(int argc, char **argv)
     byte *scr  = (byte *)malloc((uz)cap);
     iz    bcap = (iz)1 << 26;
     u8   *buf  = (u8 *)malloc((uz)bcap);
+    if (!mem || !scr || !buf) {
+        fprintf(stderr, "vshare: out of memory\n");
+        return 2;
+    }
+    i32 status = 0;
     for (i32 a = 2; a < argc; a++) {
         FILE *f = fopen(argv[a], "rb");
         if (!f) {
@@ -83,11 +91,12 @@ int main(int argc, char **argv)
         }
         if (!ok) {
             fprintf(stderr, "vshare: %s: load failed\n", argv[a]);
+            status = 1;
             continue;
         }
         printf("%s %ld %lld %.3f\n", argv[a], (long)len, (long long)cells,
                best*1e6);
         fflush(stdout);
     }
-    return 0;
+    return status;
 }

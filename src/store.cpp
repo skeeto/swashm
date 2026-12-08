@@ -439,6 +439,7 @@ swashm_Exec *swashm_newexec(swashm_Store *s, swashm_ExecConfig *config)
     x->stub[0].h = labels[IR_ENTER];
     x->stub[1].r = {};                      // r.d = 0: the callee's frame
     x->stub[2].h = labels[IR_EXIT];         //   at the arguments
+    x->calli     = labels[IR_CALLI];        // for callhostfn
     execreset(x);
     x->stop      = x->r;
     x->next      = s->execs;

@@ -5,10 +5,10 @@
 //
 // This is free and unencumbered software released into the public domain.
 //  name        format width flags
-IR(I32LOAD,    DAI,  1, PRODUCES|TRAPS)              // also f32.load, i64.load32_u
-IR(I64LOAD,    DAI,  1, PRODUCES|TRAPS)              // also f64.load
+IR(I32LOAD,    DAI,  1, PRODUCES|TRAPS|ACCPUT)       // also f32.load, i64.load32_u
+IR(I64LOAD,    DAI,  1, PRODUCES|TRAPS|ACCPUT)       // also f64.load
 IR(I32LOAD8S,  DAI,  1, PRODUCES|TRAPS)
-IR(I32LOAD8U,  DAI,  1, PRODUCES|TRAPS)              // also i64.load8_u
+IR(I32LOAD8U,  DAI,  1, PRODUCES|TRAPS|ACCPUT)       // also i64.load8_u
 IR(I32LOAD16S, DAI,  1, PRODUCES|TRAPS)
 IR(I32LOAD16U, DAI,  1, PRODUCES|TRAPS)              // also i64.load16_u
 IR(I64LOAD8S,  DAI,  1, PRODUCES|TRAPS)

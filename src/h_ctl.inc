@@ -37,22 +37,25 @@
                     fp[c->zfrom+2] = 0;  fp[c->zfrom+3] = 0
 #define ZEROANY     if (c->zcount > 4) { ZEROSLOTS; } else { ZEROFOUR; }
 
-#define ENTERCODE                                                           \
+// ip is set before the zeroing, and the instance switched, so that no
+// handler value but the fuel lives across zeroslots() (§6.10 8f).
+#define ENTERCODE(zero)                                                     \
     ip = c->ir;                                                             \
+    zero;                                                                   \
     TESTFRAME(c->frameslots);                                               \
+    ACCKILL;                                                                \
     CHAOS;                                                                  \
     goto *ip->h
 
 #define ENTERWASM(cont, zero)                                               \
     c = f->code;                                                            \
     PUSHFRAME(cont);                                                        \
-    zero;                                                                   \
     if (f->inst != inst) {                  /* switch: reload the pair */   \
         inst    = f->inst;                                                  \
         mem     = inst->mem0->base;                                         \
         memsize = inst->mem0->size;                                         \
     }                                                                       \
-    ENTERCODE
+    ENTERCODE(zero)
 
 #define RETURN                                                              \
     harden(rec > x->recs);                                                  \
@@ -65,6 +68,7 @@
         memsize = inst->mem0->size;                                         \
     }                                                                       \
     TESTFRAME(testframe(inst, ip));                                         \
+    ACCKILL;                                                                \
     CHAOS;                                                                  \
     goto *ip->h
 
@@ -147,19 +151,17 @@ L_BRTABLE:                                  // r.a index, r.b src, r.c n;
 L_CALL:                                     // r.d base; cell 2: Code *
     c = (Code *)ip[2].p;
     PUSHFRAME(ip + 3);
-    ZEROSLOTS;
-    ENTERCODE;                              // same instance: no reload
+    ENTERCODE(ZEROSLOTS);                   // same instance: no reload
 
 L_CALLZ0:                                   // callee zcount == 0
     c = (Code *)ip[2].p;
     PUSHFRAME(ip + 3);
-    ENTERCODE;
+    ENTERCODE((void)0);
 
 L_CALLZ4:                                   // callee zcount <= 4
     c = (Code *)ip[2].p;
     PUSHFRAME(ip + 3);
-    ZEROFOUR;
-    ENTERCODE;
+    ENTERCODE(ZEROFOUR);
 
 L_CALLX:                                    // ri.d base, ri.i function index
     f = inst->funcs[ip[1].ri.i];
@@ -207,6 +209,7 @@ L_ENTER:                                    // the stub: [ENTER r.d=0][EXIT]
 L_EXIT:
     SYNC;
     x->fuel += fuel;
+    O0RESTORE;                              // O0REG (interp.cpp)
     return SWASHM_OK;
 
 L_FUEL:                                     // w.lo cost

@@ -152,6 +152,7 @@ enum IrOp : i32 {
                                 /*   fall cost; cell 2: w.hi 0         */   \
     F(BRAS,    4, 3, "vssc")    /* likewise, compared with slot r.b    */   \
     F(BRM,     3, 2, "ddn.")    /* r.d dst, r.a src, r.b n */               \
+    F(BRDA,    3, 2, "vv..")    /* r.d = r.a, then the branch cell */       \
     F(BRCM,    4, 3, "ddns")    /* r.c cond; cell 2: w.lo fall cost */      \
     F(BRTAB,   3, 3, ".sdn")    /* r.a index, r.b src, r.c n; cell 2: */    \
                                 /*   w.lo = k; k+1 branch cells, the    */  \
@@ -194,7 +195,7 @@ struct IrFormatInfo {
     char roles[5];
 };
 
-[[maybe_unused]] static IrFormatInfo const irformats[] = {
+[[maybe_unused]] static constexpr IrFormatInfo irformats[] = {
     #define F(name, cells, branch, roles) {cells, branch, roles},
     SWASHM_FORMATS
     #undef F
@@ -227,6 +228,12 @@ enum : u32 {
     CALLS       = 1u<<5,        // a call: an offset map entry, and its
                                 //   function's entry cost must be >= 1
     STUB        = 1u<<6,        // only in the exec stub, never module code
+    ACCPUT      = 1u<<7,        // a width-1 producer that never charges and
+                                //   also leaves its result in run()'s acc
+    ACCD        = 1u<<8,        // an acc variant (§6.10): reads field d, a,
+    ACCA        = 1u<<9,        //   b or c from acc, which the instruction
+    ACCB        = 1u<<10,       //   just before (ACCPUT) wrote along with
+    ACCC        = 1u<<11,       //   that slot; never a branch target
     X1FUNC   = XK_FUNC<<16,   X1CODE   = XK_CODE<<16,   X1TYPE = XK_TYPE<<16,
     X1TABLE  = XK_TABLE<<16,  X1FTABLE = XK_FTABLE<<16, X1MEM  = XK_MEM<<16,
     X1GLOBAL = XK_GLOBAL<<16, X1ELEM   = XK_ELEM<<16,   X1DATA = XK_DATA<<16,
@@ -256,12 +263,67 @@ struct IrInfo {
     u32 flags;
 };
 
-[[maybe_unused]] static IrInfo const irinfo[] = {
+[[maybe_unused]] static constexpr IrInfo irinfo[] = {
     #define IR(name, format, width, flags) {FMT_##format, width, flags},
     #include "irops.inc"
     #undef IR
 };
 static_assert(countof(irinfo) == IR_COUNT);
+
+// The field an acc variant reads from acc: 0 d, 1 a, 2 b, 3 c, as cell
+// 1 orders them, or -1 for any other op.
+[[maybe_unused]] static constexpr i32 accfield(u32 flags)
+{
+    u32 f = flags>>8 & 15;
+    return f ? __builtin_ctz(f) : -1;
+}
+
+// The acc variants (irops_acc.inc): of each op, the variant reading
+// each field from acc, or 0 for none; and of each op, its base, itself
+// unless a variant. The translator picks them (§6.10).
+struct AccOps {
+    i16 var[IR_COUNT][4];
+    i16 base[IR_COUNT];
+};
+
+static constexpr AccOps mkaccops()
+{
+    AccOps r = {};
+    for (i32 i = 0; i < IR_COUNT; i++) {
+        r.base[i] = (i16)i;
+    }
+    #define ACC(op, f, ...)                                                 \
+        r.var[IR_##op][accfield(ACC##f)] = IR_##op##_A##f;                  \
+        r.base[IR_##op##_A##f]           = IR_##op;
+    #include "irops_acc.inc"
+    #undef ACC
+    return r;
+}
+
+[[maybe_unused]] static constexpr AccOps accops{mkaccops()};
+
+// Each variant has its base's format and flags, plus its field's flag,
+// and its base is width 1 and never charges.
+static constexpr b32 accsound()
+{
+    for (i32 i = 0; i < IR_COUNT; i++) {
+        i32     b = accops.base[i];
+        IrInfo  v = irinfo[i];
+        IrInfo  o = irinfo[b];
+        u32     f = v.flags & (ACCD|ACCA|ACCB|ACCC);
+        if (b==i ? f!=0 : (v.format!=o.format || v.width!=1 ||
+                           v.flags!=(o.flags|f) || (o.flags&CHARGES) ||
+                           __builtin_popcount(f)!=1)) {
+            return 0;
+        }
+        if ((v.flags&ACCPUT) && (v.width!=1 || !(v.flags&PRODUCES) ||
+                                 (v.flags&CHARGES))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+static_assert(accsound(), "irops_acc.inc disagrees with its bases");
 
 #ifdef SWASHM_TEST
 [[maybe_unused]] static char const *const irnames[] = {   // the disassembler's
@@ -690,6 +752,7 @@ struct swashm_Exec {
                                 //   host call
     Cell             stub[3];   // ENTER (2 cells), EXIT: under every
                                 //   activation
+    void            *calli;     // run()'s CALLI label (callhostfn)
     // swashm_Call.resumed: hoststatus records the host function whose
     // status ended or stopped the activation, and its call instruction.
     // The next callhost reports resumed if both match, then clears them,
@@ -1171,11 +1234,13 @@ struct Memarg { u64 offset; u32 mem; };
 // before anything calls it: the frame and dispatch gates read it.
 // callhost runs a host function for run(), with x->r synced: caller is
 // 0 when inst is &store->hostinst, and resumed comes from x->resumehost
-// and x->resumeip.
+// and x->resumeip. It takes run()'s fuel register and folds it into
+// x->fuel for the host. It returns the register's next slice, >= 0, if
+// f returned SWASHM_OK, else ~status, < 0, with the register folded.
 [[gnu::noinline, gnu::used]]
 static i32  run(swashm_Exec *, void *const **labels);  // §7.1
 [[gnu::noinline]]
-static i32  callhost(swashm_Exec *, swashm_Func *, u64 *args);
+static i64  callhost(swashm_Exec *, swashm_Func *, u64 *args, i64 fuel);
 [[gnu::noinline]]
 static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
 

@@ -188,10 +188,12 @@ add_test(NAME unityhost-alone COMMAND swashm-unityalone)
 set_tests_properties(unityhost unityhost-alone PROPERTIES LABELS build)
 
 # clang warns of pragmas it ignores per target, such as float_control on
-# ARM32 and MIPS: swashm.cpp must compile warning-free for those targets
-# too, so -Werror builds there work. A clang without the target skips.
+# ARM32 and MIPS, and of AltiVec vector compares on ppc64: swashm.cpp
+# must compile warning-free for those targets too, so -Werror builds
+# there work. A clang without the target skips.
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  foreach(target armv7a-linux-gnueabihf mips-linux-gnu)
+  foreach(target armv7a-linux-gnueabihf mips-linux-gnu
+                 powerpc64le-linux-gnu powerpc64-linux-gnu)
     add_test(NAME cross-syntax/${target}
       COMMAND ${CMAKE_CXX_COMPILER} --target=${target} -std=c++20
               -fno-exceptions -fno-rtti -fno-threadsafe-statics

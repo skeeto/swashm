@@ -14,6 +14,16 @@
 # endbr64 at every handler label, which grows run() without changing
 # dispatch; the count of those is printed too, for the baselines to
 # record.
+# Spills (M5): run()'s stack-pointer-relative operands are counted
+# too (arm64 [sp, x86 (%rsp) and (%esp), ppc (r1), riscv (sp)):
+# ACCKILL, an empty asm in interp.cpp, keeps clang from spilling acc,
+# mem or memsize in the hot handlers (O10), and a compiler that undid
+# it would keep every dispatch branch and frame byte, but not this
+# count (clang 23 arm64 without it: 105, against 50). A line
+# "spills COUNT KEY" in BASELINES is that key's baseline, and more than
+# a tenth above it (at least 4) fails; fewer passes, and a key without
+# one prints the line to add. GCC's ACCPIN orders loads and changes no
+# count, and FUELPIN no longer lowers clang 23's: those are G-perf's.
 # Baselines (M2): BASELINES holds lines of "COUNT KEY", where KEY is
 # "COMPILER FORMAT cet=N": the compiler's id and major version, the
 # object's file format as GNU objdump names it (llvm-objdump's coff-*
@@ -147,11 +157,16 @@ disassemble(run lines)
 set(count 0)
 set(ninsns 0)
 set(nendbr 0)
+set(nspill 0)
 foreach(line IN LISTS lines)
   if(NOT line MATCHES "^ *[0-9a-f]+:")
     continue()
   endif()
   math(EXPR ninsns "${ninsns} + 1")
+  if(line MATCHES "\\[sp[],]" OR line MATCHES "\\(%[er]sp[),]" OR
+     line MATCHES "[0-9]\\(r1\\)" OR line MATCHES "[0-9]\\(sp\\)")
+    math(EXPR nspill "${nspill} + 1")
+  endif()
   if(line MATCHES "[ \t]br[ \t]+x[0-9]+" OR
      line MATCHES "[ \t]jmp[a-z]*[ \t]+\\*" OR
      line MATCHES "[ \t]bctr([ \t]|$)" OR
@@ -168,6 +183,7 @@ foreach(line IN LISTS lines)
 endforeach()
 message(STATUS
   "dispatch: run(): ${count} indirect branches in ${ninsns} instructions")
+message(STATUS "dispatch: run(): ${nspill} stack-pointer operands")
 if(nendbr GREATER 0)
   message(STATUS "dispatch: run(): ${nendbr} endbr (CET, -fcf-protection)")
 endif()
@@ -193,11 +209,15 @@ if(BASELINES)
   endif()
   set(key "${COMPILER} ${format} cet=${cet}")
   set(baseline "")
+  set(spills "")
   if(EXISTS "${BASELINES}")
     file(STRINGS "${BASELINES}" entries)
     foreach(entry IN LISTS entries)
       if(entry MATCHES "^([0-9]+) (.*)$" AND CMAKE_MATCH_2 STREQUAL key)
         set(baseline "${CMAKE_MATCH_1}")
+      endif()
+      if(entry MATCHES "^spills ([0-9]+) (.*)$" AND CMAKE_MATCH_2 STREQUAL key)
+        set(spills "${CMAKE_MATCH_1}")
       endif()
     endforeach()
   endif()
@@ -216,6 +236,23 @@ if(BASELINES)
     endif()
     message(STATUS
       "dispatch: within 2% of the baseline ${baseline} for \"${key}\"")
+  endif()
+  if(spills STREQUAL "")
+    message(STATUS "dispatch: no spill baseline for \"${key}\"; to record it:")
+    message(STATUS "  spills ${nspill} ${key}")
+  else()
+    math(EXPR slack "${spills} / 10")
+    if(slack LESS 4)
+      set(slack 4)
+    endif()
+    math(EXPR limit "${spills} + ${slack}")
+    if(nspill GREATER limit)
+      message(FATAL_ERROR "dispatch: run(): ${nspill} stack-pointer "
+        "operands, beyond ${limit} (the baseline ${spills} for "
+        "\"${key}\" and a tenth): a register hint (ACCKILL) undone?")
+    endif()
+    message(STATUS "dispatch: ${nspill} stack-pointer operands, within "
+      "${limit} (the baseline ${spills} for \"${key}\")")
   endif()
 endif()
 

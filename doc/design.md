@@ -1606,6 +1606,7 @@ last column says:
 | `TRAP` | 2 | `w.lo` trap code | a valid code |
 | `BRCK` | 4 | `r.a` slot, `r.c` fall cost; cell 2 = imm64 k; branch cell | slot; target |
 | `BRAI`, `BRAS` | 4 | `r.d` = `r.a` + cell 2's `w.lo`, then compared with the imm16 or slot `r.b`; `r.c` fall cost; branch cell | slots; `w.hi` = 0; target |
+| `BRDA` | 3 | `r.d` = `r.a`, then the branch cell (M5, `BRCOPY`) | slots; target |
 | `DABI` | 2 | `r.d`, `r.a`, `r.b` slots; `r.c` a shift count | slots |
 | `DASI` | 3 | `r.d` value, `r.a` index, `r.b` a shift count; cell 2 `w.lo` offset | slots; `w.hi` = 0 |
 
@@ -1945,6 +1946,9 @@ These are fused by in-place rewrite of the last instruction, under rule
 | 8c | integer shift by a constant + `add`/`and`/`or`/`xor` (`I32XORSHLI` etc., `DABI`) | M2 (G-perf) |
 | 8d | f64 `add`/`sub`/`mul` + another, temp on either side (`F64MULADD`, `F64MULADDR` etc., `DABC`), each step rounded | M2 (G-perf) |
 | 8e | `i32.add k` + `local.tee` + `br_if` on it, a loop counter (`BRADDNEI`, `BRADDNE`; `BRAI`, `BRAS`) | M2 (G-perf) |
+| 8f | write-through accumulator: a consumer reads a field from `acc`, which the instruction just before it wrote with its slot (`<op>_A<field>`, `irops_acc.inc`) | M5 (E1) |
+| 8g | two `i64.store`s of one value off one base, the second 8 bytes below the first (`I64STORE2`, `SAI`), as clang lowers a small memset: one check of 16 bytes fails exactly when the first store's does, so it keeps the first's offset map entry | M5 (E11) |
+| 8h | `local.set` (a `COPY`) + an unconditional `br` that moves nothing (`BRCOPY`, `BRDA`): copies, then branches, charging what `BR` does, since `COPY` is free; it takes the `br`'s offset map entry | M5 (E8) |
 | 9 | a frame constant pool | after M5, if measured |
 
 Rows 5 and 6 are in M2 at the judges' request: without them every float
@@ -1978,6 +1982,44 @@ moves the branch's offset map entry to the merged instruction.
 Rejected: a peephole window over several instructions. It breaks the
 last-instruction soundness argument, and it would need to prove that no
 other consumer reads the intermediate value.
+
+Row 8f, the write-through accumulator (M5 E1, §17):
+33 hot width-1 producers that do not charge carry `ACCPUT` and write
+their result to `acc`, then to their slot (`PUT(expr)`: `acc = expr;`
+then slot r.d `= acc`; on GCC x86-64 it loads r.d first, through
+`ACCPIN`, since a late store address cost sieve 12% on biron).
+58 variants of hot consumers, `<op>_A<field>` (`I32ADD_AA`,
+`I32STORE_AD`, `F64MULADDR_AC`, `I64STORE2_AD`), read one field from `acc` instead of
+the frame; each has its base op's format and flags plus `ACC<field>`,
+and never charges. `defs.cpp`'s `accops` maps a base op and field to its
+variant and back, and `accsound()` checks the table at compile time.
+- The translator picks the variant lazily (`xaccpick`): when the next
+  instruction is emitted, or a label binds, it finalizes the last one,
+  if it directly follows an `ACCPUT` op and one of its fields is that
+  op's `r.d`, trying a, b, c, then d. A label bound after it or a
+  fusion that rewrites it happens first, so a variant is never a branch
+  target; fusions that inspect a finalized instruction (8b, 8e) map it
+  back through `accops.base`. Plain mode never picks one, and fuel is
+  unchanged.
+- The verifier (§6.13) checks in its one pass that an acc op directly
+  follows an `ACCPUT` op whose `r.d` is the acc field, and does not mark
+  it an instruction start, so no branch, call return or entry lands on
+  it.
+- In `run()`, NEXT, JUMP, the entry and return paths and the host call
+  end with `ACCKILL`, an empty asm that tells clang `acc` holds nothing
+  now; an `ACCPUT` op ends with `PUTNEXT` instead. Without it `acc` was
+  live through every handler and across every call, and clang on arm64
+  spilled `acc` or `mem` to the stack in the hot handlers. For
+  the same reason `ENTERCODE` sets `ip` before the zeroing, so only the
+  fuel lives across `zeroslots()`, and `FUELPIN` keeps CHARGE's new
+  fuel in the fuel register. Both are clang-only and 64-bit-only.
+- On 32-bit hosts the variants read the slot, so `acc` is dead and
+  run()'s frames are unchanged (§9.4); the IR is the same on every host.
+  `SWASHM_TEST` builds trap if `acc` and the slot differ.
+- `tests/wast/acc.wast` runs every variant, traps included, in both
+  modes; `unit_verify_acc` rejects each variant after a non-`ACCPUT` op
+  (a call among them, and also when an `ACCPUT` op came earlier), on a
+  branch target, and with a field that is not the producer's slot.
 
 ### 6.11 IR examples
 
@@ -2026,7 +2068,7 @@ for `local.get $n`, `i32.eqz` and `br_if`.
 $sum    (P 2, R 1, frame 6, cost 3, len 15)
  0  BRZ     s1                    fuel 1/16  → 13   ; eqz+br_if fused
  3  I32LOAD s4, [s0 + 0]                            ; loop label L: cell 3
- 5  I32ADD  s2, s4, s2                              ; retargeted by local.set $s
+ 5  I32ADD_AA s2, s4, s2                            ; retargeted; s4 from acc
  7  I32ADDI s0, s0, 4                               ; retargeted by local.set $p
  9  BRADDNE s3, s3, s1, 1         fuel 16/1  → 3    ; ++i, ne+br_if, backward
 13  RET1    s2                                      ; block end label: cell 13
@@ -2035,6 +2077,8 @@ $sum    (P 2, R 1, frame 6, cost 3, len 15)
 - Four dispatches per iteration, for 16 Wasm instructions: the add
   retargeted by `local.tee $i` fuses with the compare+branch that
   reads `$i` (§6.10 row 8e).
+- The add reads the loaded value from acc, where the load just left it
+  as well as in s4 (§6.10 row 8f).
 - The backward edge charges 16 ≥ 1, as the verifier requires.
 - The fall edges prepay the chains they fall into: 16 into the loop, and
   1 into the label at cell 13.
@@ -2166,19 +2210,22 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
     }
     u64 *tgt = starts + words;
     zero(starts, 2*words);
-    u32 pks[FMT_COUNT] = {};            // vfpack(f), on first use
     b32 calls = 0;
     i32 last  = 0;
+    i32 put   = -1;                     // the ACCPUT op just before: its r.d
     for (i32 i = 0, len; i < n; i += len) {         // the one pass
         len = cells(c, i);              // 0: bad op, stub, or past n
         if (!len) return 0;
-        i32 f  = format(c->ir[i].op);
-        u32 pk = pks[f] ? pks[f] : (pks[f] = vfpack(f));
+        u32 flags = irinfo[c->ir[i].op].flags;
+        u32 pk    = vfpacks.pk[format(c->ir[i].op)];  // compile time
         if (!vfinsn(c, i, len, pk, tgt)) return 0;  // marks its targets
         if (mayfault(c->ir[i].op) && !mapped(c, i)) return 0;   // offmap
+        i32 k = accfield(flags);        // an acc variant's field, else -1
+        if (k >= 0 && put != field(c, i, k)) return 0;
+        put    = flags&ACCPUT ? c->ir[i+1].r.d : -1;
         calls |= iscall(c->ir[i].op);
         last   = i;
-        starts[i>>6] |= (u64)1 << (i&63);
+        starts[i>>6] |= (u64)(k<0) << (i&63);       // acc variant: no start
     }
     if (!offmapok(c) || !isterminator(c->ir[last].op)) return 0;
     if (calls && c->cost < 1) return 0;             // every recursion pays
@@ -2195,9 +2242,12 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
   asks of cell 1's four u16 fields: a class for each (unused and so 0, a
   value slot of the op's width, a scalar slot, a span's start or length,
   a call base, or any u16 for a cost, imm16 or lane), which field holds
-  the span length, and whether the format has more to check. verify
-  computes it the first time each function uses a format. Each field is
-  then compared with its class's limit from a small table, without
+  the span length, whether the format has more to check, and the
+  format's cells and first branch cell, so the pass reads one word per
+  instruction. The packs are computed at compile time into the table
+  `vfpacks`, one per format, and a `static_assert` (`vfpacksok`) checks
+  that every format's cells and branch cell fit their bits. Each field
+  is then compared with its class's limit from a small table, without
   branching on the roles.
 - **The rest of the format**, only where the pack says so: index words
   below their kind's count, `FUEL` and `TRAP` operands, call bases with
@@ -2205,6 +2255,15 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
   0.
 - **Branch cells.** Each target lies in the function, and a backward one
   costs at least 1. Its bit goes into the target bitmap.
+
+The pass also checks the accumulator of §6.10 row 8f. An acc variant
+(`accfield(flags)` names the field it reads from `acc`) must directly
+follow an `ACCPUT` op whose `r.d` is that field, the slot whose value it
+left in `acc`. An acc variant's bit stays clear in `starts`, so no
+branch, `br_table` entry or catch clause may land on it. A call is no
+`ACCPUT` op and cell 0 has none before it, so neither a call return nor
+the entry resumes at one either: `acc` holds the right value whenever an
+acc variant runs.
 
 After the pass, one word-wise AND-NOT over the two bitmaps finds any
 target that is not an instruction start. The work is linear in n.
@@ -2231,7 +2290,8 @@ What it guarantees, independently of the translator:
 - **I1**: every slot operand (both slots for v128) and every span lies
   below `frameslots`.
 - **I2**: every branch, `br_table` entry and catch clause lands on an
-  instruction start in the same function.
+  instruction start in the same function, and an acc variant is never
+  an instruction start.
 - **I3**: every op is known and no stub, every instruction ends inside
   the function, and the last one is a terminator.
 - **I4**: every index immediate is below the module's count for its kind.
@@ -2256,6 +2316,8 @@ lists:
   `LANEMEM`, `DASI`, `BRAI` and `BRAS`, and `BULK`'s `r.d` when the op
   produces nothing.
 - **Tables.** `CALLI`'s table holds function references (`XK_FTABLE`).
+- **The accumulator**, as above: an acc variant reads the field the
+  `ACCPUT` op just before it wrote.
 - **The offset map**, as §6.14 says: pairs well formed, cells increasing
   and below `len`, and a pair at every `TRAPS`, `CHARGES` and `CALLS`
   instruction.
@@ -2343,6 +2405,8 @@ static i32 run(swashm_Exec *x, void *const **labels)
     u64              memsize = inst->mem0->size;
     i64              fuel    = 0;           // the slice, filled at the first charge
     i64              pending = 0;           // the charge that failed
+    u64              acc     = 0;           // the last ACCPUT op's result (§6.10 8f)
+    i64              left;                  // CHARGE's fuel after paying
 
     u64              t0, t1;                // handler scratch: function scope (§7.7)
     Code            *c;
@@ -2355,10 +2419,23 @@ static i32 run(swashm_Exec *x, void *const **labels)
     #define OB        fp[ip[1].r.b]         //   frameslots in SWASHM_TEST builds
     #define OC        fp[ip[1].r.c]
     #define OD        fp[ip[1].r.d]
-    #define NEXT(n)   do { ip += (n); goto *ip->h; } while (0)
-    #define JUMP(b)   do { ip = (b) + (b)->br.disp; goto *ip->h; } while (0)
-    #define CHARGE(n) do { if (fuel < (n)) { pending = (n); goto refuel; } \
-                           fuel -= (n); } while (0)
+    #define ACCGET(s) acc                   // 32-bit hosts: fp[s]
+    #define AA        ACCGET(ip[1].r.a)     // an acc variant's operand
+    #define AB        ACCGET(ip[1].r.b)
+    #define AC        ACCGET(ip[1].r.c)
+    #define AD        ACCGET(ip[1].r.d)
+    #define PUT(e)    do { acc = (e); fp[ip[1].r.d] = acc; } while (0)
+    #define ACCKILL   __asm__("" : "=r"(acc))   // acc dead: clang, 64-bit
+    #define FUELPIN   __asm__("" : "+r"(fuel))  // clang, 64-bit
+    #define DISPATCH  goto *ip->h
+    #define PUTNEXT(n) do { ip += (n); DISPATCH; } while (0)    // after PUT
+    #define NEXT(n)   do { ACCKILL; PUTNEXT(n); } while (0)
+    #define JUMP(b)   do { ip = (b) + (b)->br.disp; ACCKILL;             \
+                           DISPATCH; } while (0)
+    #define CHARGE(n) do { pending = (i64)(n);                            \
+                           left = fuelleft(fuel, pending);                \
+                           if (left < 0) goto refuel;                     \
+                           fuel = left;  FUELPIN; } while (0)
     #define TRAP(k)   do { x->trap = (k); goto trap; } while (0)
     #define SYNC      do { x->r.ip = ip; x->r.fp = fp; x->r.rec = rec; \
                            x->r.inst = inst; } while (0)
@@ -2406,6 +2483,14 @@ static i32 run(swashm_Exec *x, void *const **labels)
 }
 ```
 
+The listing is simplified: `interp.cpp` also has `SWASHM_TEST`'s slot
+and `acc` checks (§7.7 rule 7), the `-O0` forms of `ACCGET`, `PUT`,
+`DISPATCH` and the helpers (§7.7), `ACCPIN` for GCC on x86-64, and the
+empty forms of `ACCKILL` and `FUELPIN` where they do not apply. The
+accumulator macros are §6.10 row 8f's: an acc variant reads its operand
+with `AA`-`AD`, an `ACCPUT` op writes its result with `PUT` and ends
+with `PUTNEXT`, and every other dispatch kills `acc`.
+
 - **The label table is `static const` inside `run()`**, and `run(0,
   &labels)` hands it out. That is no global state: the table is constant
   data.
@@ -2425,7 +2510,8 @@ static i32 run(swashm_Exec *x, void *const **labels)
 | `rec` | next free frame record | calls, returns |
 | `inst` | current instance | instance switches |
 | `mem`, `memsize` | memory 0's base and size, as a pair (I7) | grow, instance switch, host call, entry |
-| `fuel` | the current slice | refuel; folded into `x->fuel` at every exit |
+| `fuel` | the current slice | refuel, host-call return (`callhost`'s next slice, §7.4); folded into `x->fuel` at every exit |
+| `acc` | the last `ACCPUT` op's result (§6.10 row 8f), 64-bit hosts | every `ACCPUT` op; dead elsewhere (`ACCKILL`) |
 
 Computed goto keeps these in machine registers on every target. That is
 impossible with four-argument musttail handlers on Win64 and i386.
@@ -2443,13 +2529,14 @@ Representative handlers:
     CHARGE(c->cost);                                                        \
     rec->ret = (ret);  rec->fp = fp;  rec->inst = inst;  rec++;             \
     fp += ip[1].r.d;                                                        \
-    zeroslots(fp + c->zfrom, c->zcount);                                    \
     if (f->inst != inst) {                  /* switch: reload the pair */   \
         inst    = f->inst;                                                  \
         mem     = inst->mem0->base;                                         \
         memsize = inst->mem0->size;                                         \
     }                                                                       \
-    ip = c->ir;                                                             \
+    ip = c->ir;                             /* before the call (§6.10) */   \
+    zeroslots(fp + c->zfrom, c->zcount);                                    \
+    ACCKILL;                                /* acc dead (§6.10 8f) */       \
     goto *ip->h
 
 L_CALL:                                     // r.d base; cell 2: Code *
@@ -2459,8 +2546,9 @@ L_CALL:                                     // r.d base; cell 2: Code *
     CHARGE(c->cost);
     rec->ret = ip + 3;  rec->fp = fp;  rec->inst = inst;  rec++;
     fp += ip[1].r.d;
-    zeroslots(fp + c->zfrom, c->zcount);
     ip = c->ir;                             // same instance: no reload
+    zeroslots(fp + c->zfrom, c->zcount);
+    ACCKILL;
     goto *ip->h;
 
 L_CALLX:                                    // ri.d base, ri.i function index
@@ -2535,22 +2623,33 @@ L_EXIT:
 ```cpp
   hostcall:                     // f: host function, e: return ip
     SYNC;                       // ip stays at the call: a stop reruns it
-    x->fuel += fuel;            // the host sees the whole total,
-    fuel = 0;                   //   and the next charge refills
-    status  = callhost(x, f, fp + ip[1].r.d);   // non-inlined
+    t0      = (u64)callhost(x, f, fp + ip[1].r.d, fuel);  // non-inlined
     mem     = inst->mem0->base; // the host may have grown memory 0
     memsize = inst->mem0->size; //   (fixes safe's stale memsize)
-    if (status != SWASHM_OK) goto hoststatus;
+    if ((i64)t0 < 0) goto hoststatus;   // ~status, register folded
+    fuel = (i64)t0;             // the next slice
     ip = e;
+    ACCKILL;
     goto *ip->h;
 ```
 
 `callhost()` does the rest:
-1. Sets `x->r.top = args + max(P, R)`, so nested calls start above
+1. Folds run()'s fuel register into `x->fuel`, so the host sees the
+   whole total. After a successful call it moves the next slice,
+   `min(slice, x->fuel)`, back out and returns it, as the next charge's
+   refuel would have; with an interrupt pending it returns 0, so that
+   charge refuels and stops. On failure it returns `~status`, negative,
+   with the register left folded. The sum stays exact whatever the host
+   did through the API, and the schedule is unchanged (M5, §17): before
+   M5 run() folded the register and every charge after a host call
+   failed into refuel and ran its handler twice.
+2. Sets `x->r.top = args + max(P, R)`, or for `CALLI` past its index
+   slot if that is higher (xlat puts the index above the arguments, and
+   a stop's rerun reads it again), so nested calls start above
    everything live.
-2. Builds a `swashm_Call` on the native stack and calls the function.
-3. Validates funcref results against the store (§4.7).
-4. Maps the return value.
+3. Builds a `swashm_Call` on the native stack and calls the function.
+4. Validates funcref results against the store (§4.7).
+5. Maps the return value.
 
 At `hoststatus`:
 - `TRAP` carries the message from `swashm_trap`.
@@ -2666,8 +2765,13 @@ Gates, run by `tools/stackusage.cmake` with `-fstack-usage`:
   for powerpc-linux-gnu and i686-linux-gnu, cross-compiled
   (`gate-frames-ppc32-O0`, `gate-frames-i686-O0`). 3840 B rather than
   4 KiB, because mingw GCC probes frames from 4000 B and Win64 adds
-  32 B of shadow space (§9.4). armhf GCC 15 misses the `-O0` limit
-  (§17, M2) and no gate host builds it.
+  32 B of shadow space (§9.4). armhf GCC is the one exception: it
+  gives every 64-bit temporary its own slot at `-O0`, zero-extensions
+  included, so its `-O0` `run()` is about 7 KiB (7344 B with GCC 15,
+  7096 B with GCC 14 at M5). Linux armhf has no stack probes, so it
+  gets a limit of its own, 8 KiB at `-O0` (`gate-frames-armhf-O0`),
+  which keeps it from growing; at `-O2` it meets the usual limits
+  (`gate-frames-armhf-O2`).
 - At `-O0` on 32-bit targets each 64-bit temporary costs stack: GCC on
   ppc32 gives each 64-bit arithmetic result, and each zero-extension
   stored through a pointer, its own 8 B slot, and clang on ppc32 spills
@@ -2678,6 +2782,76 @@ Gates, run by `tools/stackusage.cmake` with `-fstack-usage`:
 - A nightly job runs `spec2` on an `-O0` build. Measured `-O0` speed is
   1.5-2.3 ns per op, 3-4x slower than `-O2`. Debug builds use `-Og`,
   which matches `-O2` speed.
+
+**-O0 speed** (M5's E10, §17). `run.py --cost O0` geomeans went
+from 5.40x to 2.64x (clang 23) and 4.72x to 2.06x (GCC 16) on an Apple
+M4, every G-perf kernel under 4.3x:
+- Four costs dominated `-O0`, found by PC sampling `run()` by handler
+  (the fourth, GCC's operand access, is below):
+  - **Helper calls.** `fuelleft()`, `memout()`, `load32()` and the
+    float helpers are calls at `-O0`. On 64-bit hosts (`O0INLINE`)
+    `interp.cpp` defines them as macros over plain expressions,
+    unaligned `may_alias` loads with a byte swap on big-endian hosts,
+    and one-instruction asm for float add/sub/mul/div, which must not
+    be reassociated or contracted. 32-bit hosts keep the helpers, since
+    there every 64-bit temporary costs frame (above).
+  - **One shared dispatch branch** (see `DISPATCH`). AArch64 only; x86-64
+    needs a `jmp *%0` form, not done.
+  - **clang branching on a reloaded `t0`.** MEMADDR stored `t0`,
+    reloaded it, branched on the bound, and reloaded it again. The
+    Apple M4 runs that store-reload-branch pattern far slower than its
+    instruction count suggests: checking the address expression first
+    and storing `t0` afterwards took clang's nbody from 6.4 s to 3.9 s.
+    GCC is insensitive. So MEMADDR, ADDRA, ADDRX (`h_mem.inc`,
+    `h_fused.inc`), VMEM, VMEMA and VLANE (`h_simd.inc`) check the
+    address first under `#if O0INLINE`. `CHARGE` keeps the same
+    store-reload-branch shape on `left`: E9, which would have changed
+    it, was dropped (§17), and it remains open.
+- `ACCGET` and `PUT` go straight to the slot on `O0INLINE` hosts: the
+  `acc` register cache only adds stores and reloads at `-O0`.
+- simd.cpp's `ld*`/`st*`, saturation and widening helpers become macros
+  and vector builtins at `-O0` on little-endian hosts (`SIMDO0`).
+- All of it is under `#ifndef __OPTIMIZE__`: `-O2` objects are
+  byte-identical (clang, GCC, mingw x86-64/i686, clang x86-64 and ppc32).
+  clang's `run()` frame at `-O0` grows from 320 B to 912 B on AArch64
+  (920 B x86-64); 32-bit and GCC frames are unchanged.
+- **GCC's operand access.** GCC's `-O0` handlers were about 1.5x
+  clang's instruction count: every slot operand reloads `ip` and `fp`
+  from the frame (about 8 instructions), so sha256 and nbody stayed
+  near 6x after the changes above. On AArch64 GCC `-O0` builds
+  (`O0REG`) `ip` and `fp` are global register variables in x19 and x20,
+  reserved for the rest of the unity build; `run()` saves the caller's
+  values and restores them at each return (`O0RESTORE`, one line in
+  `h_ctl.inc`'s `L_EXIT`). That took GCC sha256 from 2.7 s to 1.0 s and
+  its `run()` frame from 192 B to 112 B. Its cost: in that one build
+  configuration, a function after `run()` that forgets to declare an
+  `ip` or `fp` compiles against the register. clang has no global
+  register variables, and x86-64 GCC (rbx, r12) is untried.
+- **simd** was the worst kernel after E10 (9.9x clang, 5.3x GCC; it
+  was 16x and 10x), since each v128 operation remained an out-of-line
+  call at `-O0` by rule 2, with the vectors passed through memory:
+  sampled, 64% of clang's time was in the helpers and their nested
+  calls, narrowing (`i8x16narrowi16x8u`, a lane loop) alone 10%.
+  E16 (M5): rule 2 forbids `always_inline`, not a macro of one
+  expression, and on 64-bit little-endian x86-64 and AArch64 a v128 is
+  a register. There, at `-O0` (`VINLINE`, `h_simd.inc`), macros of 70
+  hot helpers' names replace the calls with one statement each over
+  unaligned `may_alias` vector lvalues of the slots and memory: the
+  same lane arithmetic, `__builtin_convertvector` and
+  `__builtin_shufflevector` for the widenings, compare masks for the
+  saturating narrow, AArch64's `tbl`/`tbx` asm writing the destination
+  for shuffle and swizzle, one IEEE vector operation for float
+  add/sub/mul (no NaN rule changes, no contraction). No named locals;
+  rule 3 holds since each is one assignment. simd went to 3.4x clang
+  and 1.7x GCC (`--cost O0`, M4 Max); the remaining time is all in
+  `run()`'s own `-O0` handler code, so about 3x is the floor of an
+  `-O0` interpreter dispatch per v128 op, like the scalar kernels, and
+  simd needs no exemption from the 5x budget. Frames: `run()` at `-O0`
+  grows 256 B (clang AArch64), 128 B (clang x86-64), 96 B (mingw GCC
+  x86-64: one 32-byte vector of both narrowing operands spilled 624 B,
+  so it narrows each half), 0 B (GCC AArch64); 32-bit hosts and every
+  `-O2` object are unchanged, byte for byte. Other 64-bit hosts
+  (ppc64, riscv64) keep the calls, untried.
 
 ### 7.8 Numerics without UB
 
@@ -2691,7 +2865,7 @@ The recipes are EX §1, verified there. Summary:
 | rotates | `a << (b & 31) \| a >> (-b & 31)` |
 | `clz`, `ctz` | `a ? __builtin_clz(a) : 32` |
 | `popcnt` | `__builtin_popcount` (libgcc helper allowed) |
-| `add`, `mul` | hardware, with the operand order pinned: given two NaNs the hardware returns the first (aarch64: unless only the second is signaling), and C compilers swap the operands of these ops (clang in `F64MULADDR`, GCC -O2 even in `F64ADD`). On aarch64 and x86 SSE each is one asm instruction, which the compiler cannot reorder; elsewhere `a op a` when `a` is a NaN, so a NaN first operand meets itself. Not that select everywhere: it put a compare on every add and mul's critical path and cost mandel 17% (§10.2). `tests/wast/nanorder.wast` checks every form, `unit_numeric.inc` each host's bits |
+| `add`, `mul` | hardware, with the operand order pinned: given two NaNs the hardware returns the first (aarch64: unless only the second is signaling), and C compilers swap the operands of these ops (clang in `F64MULADDR`, GCC -O2 even in `F64ADD`). On aarch64 and x86 SSE each is one asm instruction, which the compiler cannot reorder; elsewhere `a op a` when `a` is a NaN, so a NaN first operand meets itself. Not that select everywhere: it put a compare on every add and mul's critical path and cost mandel 17% (§10.2). SIMD's `f32x4`/`f64x2` `add` and `mul` pin the order the same way (`VFOP` in `simd.cpp`, also in `h_simd.inc`'s `-O0` forms: GCC `-O0` on x86-64 put `b` first). `tests/wast/nanorder.wast` checks every form, `unit_numeric.inc` each host's bits, `tests/wast/simdnanorder.wast` and `unit_simd.inc` the SIMD forms |
 | `min`, `max` | NaN in either gives `a + b` (a quiet NaN, by the add rule); equal values give `a \| b` for min and `a & b` for max, which orders ±0 |
 | `abs`, `neg`, `copysign` | bit operations, so NaN payloads are preserved exactly |
 | `trunc`, `floor`, `ceil`, `nearest` | integer code on the bits, testing NaN first. Never libm, and never GCC's inline SSE2 trunc, which returns an sNaN unquieted. Verified on all 2^32 f32 inputs |
@@ -3134,18 +3308,23 @@ compile `-O0` objects with `--target=powerpc-linux-gnu` and
 `--target=i686-linux-gnu` (compile only, so no sysroot), as custom
 commands, since CMake on Apple adds `-arch`, which a foreign target
 refuses, and frame-check them as `gate-frames-ppc32-O0` and
-`gate-frames-i686-O0`; a clang without the target gets no test.
+`gate-frames-i686-O0`; a clang without the target gets no test. Where
+an armhf GCC exists (`arm-linux-gnueabihf-g++`, as on rat, or
+Homebrew's `arm-linux-musleabihf-g++`), any build compiles and checks
+it the same way, `-O0` against its own 8 KiB (§7.7) as
+`gate-frames-armhf-O0` and `-O2` as `gate-frames-armhf-O2`.
 
 | Gate | Tool | Rule |
 |---|---|---|
 | symbols | `tools/symcheck.cmake` (`nm` over `libswashm.a`, and over the `-O0` object, where vague linkage shows) | undefined symbols: only `memcpy`, `memmove`, `memset` (plus `bzero` on Darwin) and compiler-runtime helpers from an allowlist (`__udivdi3`, `__popcountdi2`, `__aeabi_*` ...); never `__stack_chk_fail`, `___chkstk_ms`, `__cxa_*`, `_Unwind_*`, `operator new` or any libm name. Defined symbols with external linkage: only `swashm_*`, plus the placement-new instantiations `_ZnwI*` and i686 PIC's `__x86.get_pc_thunk.*`. No writable data outside `SWASHM_TEST` builds. A self-test runs it on `tools/symfixture.cpp`, which holds one of each violation |
-| frames | `tools/stackusage.cmake` | `run()` ≤ 512 B at `-O2` and ≤ 3840 B at `-O0` (§7.7); every function ≤ 3840 B at either level, so Windows needs no stack probes |
-| dispatch | `tools/dispatch.cmake` (`objdump`) | the indirect-branch count in `run()` at `-O2` stays within 2% of its baseline in `tools/dispatch-baselines.txt`, and `zeroslots()` calls nothing |
+| frames | `tools/stackusage.cmake` | `run()` ≤ 512 B at `-O2` and ≤ 3840 B at `-O0` (§7.7); every function ≤ 3840 B at either level, so Windows needs no stack probes; and `run()` ≤ 16 KiB in an `-O0` `SWASHM_TEST` object (`gate-frames-test-O0`), whose checked slots cost frame, so 32 reentries fit Windows' 1 MiB main stack |
+| dispatch | `tools/dispatch.cmake` (`objdump`) | the indirect-branch count in `run()` at `-O2` stays within 2% of its baseline in `tools/dispatch-baselines.txt`; its stack-pointer operands at most a tenth (at least 4) above their `spills COUNT KEY` baseline there, which catches a compiler undoing `ACCKILL` (M5), and `zeroslots()` calls nothing |
 | harden | `tools/harden.cmake` | at most 10 uses of `harden(` in `src/*.cpp` and `src/*.inc`, comments included |
 | verifier size | `tools/verifiersize.cmake` | the verifier part of `verify.cpp`, from the line `// The verifier` to `// The linker`, ≤ 600 lines; a missing heading fails |
 | interfaces | `tools/interfaces.cmake` | every cross-file prototype in `defs.cpp` is named in §12.3's code block |
 | design files | `tools/designfiles.cmake` (`gate-design`, M4) | §1.1 names every `tests/*.{c,cpp,cmake}`, `fuzz/*.{cpp,sh}` and `tools/*.{cpp,cmake,wat}` (by path or glob) and every unit fragment's area; §9.3 every `unit_*.inc`; §9.5 every `fuzz_*` target; §17 `spectest.cpp`'s digest constants |
-| self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden, verifier size, interfaces and design files fail on fixtures past their limits; the dispatch gate reads canned `objdump` output of each toolchain right |
+| design code | `tools/designcode.cmake` (`gate-design-code`, M5) | the version agrees in `swashm.h`, `CMakeLists.txt`, §1.4 and `doc/embedding.md`'s `GIT_TAG` (§16 question 10); §7.1 names every macro of `run()`'s vocabulary; §7.4's host-call listing is `interp.cpp`'s, comments aside; §6.13 names `verify.cpp`'s constexpr tables and the `defs.cpp` functions `verify()` calls; §9.5 says of no target with regress inputs that it has none; §12.1 or §12.2 names every `src/*.{cpp,inc}`; no experiment-report phrases; each "N runs, worst ..." in `bench/baseline.md` lists N ratios |
+| self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden, verifier size, interfaces, design files and design code fail on fixtures past their limits; the dispatch gate reads canned `objdump` output of each toolchain right |
 | warnings | CI flags | `-Wall -Wextra -Werror` for the library and tests |
 | build cost | nightly | compile time and peak memory of `swashm.cpp` at `-O2`: growth over 25% needs review, against the baseline last accepted in §17 (M3's) |
 
@@ -3228,15 +3407,16 @@ so agents extend it in parallel) turns input bytes into a valid module:
 - `fuzz/regress/<target>/`: every finding, replayed by CTest (label
   `fuzz-regress`, test `fuzz-regress/<target>`) in every build, through
   `fuzz/main_fuzz.cpp`'s replayer where libFuzzer is absent. A target
-  gets the test once its directory exists (`fuzz_api` has none yet);
+  gets the test once its directory exists, and every target has one;
   `fuzz_validdiff`'s runs only in `SWASHM_FUZZ_WABT` builds.
 - `fuzz/ledger.md`: one line per campaign: target, configuration, CPU
   hours, executions, coverage, findings.
 - Campaigns run on the Mac and the Linux VM. A milestone's G-fuzz gate
   requires 2 CPU-hours per relevant target since its last change, with
-  no open findings. Longer campaigns (24 CPU-hours or more) run later,
-  when the Mac is otherwise idle; their findings are fixed like any
-  other.
+  no open findings; `fuzz/campaign.sh -O 2` checks that from the ledger
+  and git, and `-t owed` runs just the targets it finds owing. Longer
+  campaigns (24 CPU-hours or more) run later, when the Mac is otherwise
+  idle; their findings are fixed like any other.
 
 ### 9.6 The host matrix
 
@@ -3294,21 +3474,60 @@ Each milestone's gate is a set of these (§12):
 
 - **`bench/swashm-bench.cpp`** loads, instantiates and calls `run(n)`,
   then prints the checksum, load time and MB/s, and run time. It takes
-  `--fuel`, `--slice` and `--plain`.
+  `--fuel`, `--slice`, `--plain`, `--loads L` and `--load-only` (load
+  alone, no instance or call: `run.py --load`'s timer), among others
+  its usage lists. By default it repeats the load for about 20 ms (at
+  most 10,000 times) and reports the mean, for load throughput;
+  `--loads L` loads exactly L times.
 - **`bench/run.py`**, run as `uv run --no-project python bench/run.py`,
-  takes the best of 5 CPU times for swashm and for wasm3. wasm3 is built
-  out of tree from the read-only `~/src/wasm3` with
+  takes the best of `--reps` (5) CPU times per engine (user+sys of the
+  whole process: start, one load, instantiation and the call), the
+  engines alternating run by run. Since M5 swashm-bench runs with
+  `--loads 1`, so each engine loads the module once; before M5 its 20 ms
+  load loop counted in swashm's time, about 6-8% of the geomean
+  (`--loads 0` reproduces that method, and G-perf numbers before M5 use
+  it). wasm3 is built out of tree from the read-only `~/src/wasm3` with
   `-Dd_m3GuardedMemory=0` (IN §4.14). Checksums are compared modulo
   2^32, and the script prints a table with the geometric mean.
+  `--target M5` checks §10.2's speed targets. `--cost fuel|slice|O0`
+  measures one cost target, alternating its two arms run by run: the
+  default build against `-DSWASHM_BENCH_NOFUEL`, the default slice
+  against `--slice 2^62`, or `-O0` against `-O2`. `--load` times
+  `swashm_load` over a ladder of bigwasm modules from 781 B to 10 MB,
+  for linearity and MB/s on big. A verdict judges a geomean only when
+  all ten G-perf kernels ran, and a kernel that failed in either arm
+  fails it. Each `--build-dir` keeps the compiler it was configured
+  with, and run.py stops if `--cxx` or `--cc` names another.
+- **The fuel cost per kernel** (§10.2's 10%) is judged on the M4 as
+  best of 61 (`--cost fuel --reps 61`), not the default 5: at best of
+  15 the nofuel arm's best moves by 10-30% on `hostcall` (0.11-0.19 s
+  across runs, for a 0.14 s kernel) and by about ±3% on `vm`, which
+  puts single runs on either side of the limit (GCC hostcall 0.78x to
+  1.15x). A larger `n` does not help: at four times hostcall's `n`,
+  six best-of-15 runs with GCC still gave 0.77x to 1.21x. The geomean
+  target is steadier, and best of 15 suffices for it. The nofuel build
+  is not a lower bound per kernel either: clang's `vm` runs 6-7% slower
+  without charges in every run (0.93-0.94x), a code layout effect,
+  which lowers clang's geomean by about 0.6%.
 - **`bench/vshare.py`** measures the verifier's share of load time
   (§6.13). It builds `bench/vshare.cpp`, a load timer, on the sources
   and on a copy whose `xfinish` skips verify, alternates the two, and
   prints each module's share against the 25% target. Its default set is
-  the largest spec2 modules, the kernels, and `big.wasm` and
-  `bigfn.wasm`, generated with wabt.
-- **Pinning.** Linux runs under `taskset` on one core. On biron, the
-  process pins itself to a P-core through `ProcessorAffinity`. On macOS,
-  runs need an idle machine.
+  the largest spec2 modules, the kernels, and `big.wasm`, `bigfn.wasm`
+  and `smithbig.wasm`, generated with wabt and smith.
+- **`--host HOST --pin N`** runs every mode of both scripts on a Windows
+  machine with w64devkit (biron). The sources and the locally made
+  modules go by scp, and only the build script goes on stdin; every arm
+  is built there with g++, and every timed run is pinned to logical
+  processor N by `bench/wintime.c`, which reports the pinned process's
+  wall time. Before and after a session the scripts list the host's
+  `wintime.exe` processes and every process pinned to fewer than all
+  processors, and stop if one holds N or its hyper-threading sibling.
+- **Pinning.** Linux runs under `taskset` on one core. On biron, every
+  timed process runs under wintime pinned to one P-core, after the check
+  above. On macOS, runs need an idle machine; under load, ratios from
+  alternated arms are the meaningful numbers and absolute times are
+  provisional.
 
 ### 10.2 Baseline and targets
 
@@ -3348,6 +3567,37 @@ wasm3, worst memops 1.59x; GCC 16 geomean 1.07x, worst memops 1.65x.
 crc32 1.87x, memops 1.75x with clang): dispatch counts, and on GCC one
 build problem (§1.2), which the superinstructions of §6.10's rows 7 to
 8e fixed.
+
+**M5's result**, at the gate after the M5 review (ff68029;
+`bench/baseline.md`, "swashm at M5"), at niceness 0 on an M4 that other
+sessions kept at load average 2.3-6.9, and on the i9 pinned to a P-core,
+one load per timed run (§10.1): geomean 0.84x wasm3 with clang 23 (worst
+vm 1.16x, whose 8.29x of native matches round 2's 8.40x on a quieter
+machine), 0.86x with GCC 16 (worst sieve 1.11x), and 0.71x on the i9
+with GCC 16 (worst vm 1.12x). Fuel costs 0.8%, 0.9% and 1.1% in geomean,
+best of 61 (§10.1); the worst kernel is hostcall 3.6% (clang), sha256
+3.0% (GCC) and crc32 9.9% (the i9, against 9.4-9.8% in round 2: the
+thinnest margin). Best of 61 is still not proof against load: clang's
+first pass, beside other compiles at load 5.4-6.9, put `hostcall` at
+14.0% with both arms 8-23% slower than in any quieter run, and an
+alternating A/B of the hostcall kernel before and after the review (four
+rounds each at load 2.3-3.2, 1.016x-1.069x before and 1.025x-1.069x
+after) showed its arms about 3% slower, within §10.3's 5%, so the rerun
+at load 2.4-3.5 is the verdict. At round 2 (8a66895, load 1.1-2.5),
+single best-of-15 runs had put clang's `hostcall` at 12.0% once in three
+and GCC's vm at 10.3-10.7% twice in five, and a review's later GCC run
+put `hostcall` at 15.4%, while best of 61 gave fib 5.5% and vm 8.5%.
+Round 1 missed the per-kernel limit on `hostcall` (10.5-11%) and the
+i9's matmul (10.5-10.7%). M5's last gate fix moved the host-call
+return's refill into `callhost` (§7.4), but most of the change against
+round 1 was the nofuel arm, not a faster fuel build. The slice costs
+0.4%, 0.2% and -0.2%. `-O0` is 2.66x, 2.08x and 2.77x of `-O2` in
+geomean, the worst kernel sha256 4.28x (clang), simd 3.32x after M5's
+`-O0` inline forms (§7.7). Load is linear within 1.58x (clang) to 1.82x
+(the i9) from 781 B to 10 MB, at 69-96 MB/s on big, and the verifier
+takes at most 22.7% of a module's load (left-to-right.0, on the i9). The
+M4 gate's numbers (1.11x) used the old method, which counted swashm's 20
+ms load loop.
 
 The benchmark-only build (`SWASHM_BENCH_NOFUEL`) exists to measure fuel.
 It is not a feature, and the library has no switch to disable metering.
@@ -4032,11 +4282,64 @@ CPU-hours per target run after the review.
 
 | Agent | Files |
 |---|---|
-| fused | `h_fused.inc`, `irops_fused.inc`, and for M5 `xlat.cpp` and `verify.cpp`: the fusions M5's profiles pick, beyond M2's rows 7 to 8e of §6.10, with their formats and linker variants |
+| fused | `h_fused.inc`, `irops_fused.inc`, the new `irops_acc.inc`, and for M5 `xlat.cpp` and `verify.cpp`: the fusions M5's profiles pick, beyond M2's rows 7 to 8e of §6.10, with their formats and linker variants |
 | bench | `bench/` |
+
+Edits outside the rows, accepted at review (§17). M5's experiments ran
+as fused or bench and edited other owners' files; the integrator merged
+them, and the lead accepted each. None moves ownership: from M6 each
+file stays with the owner its header names (`irops_acc.inc` with
+fused), and the lead sends fixes there.
+- The handler vocabulary of §7.1, which §12.1 freezes, changed by the
+  lead's acceptance of E1 and E10: `NEXT`, `JUMP` and `CHARGE` were
+  redefined (`ACCKILL`, `DISPATCH`, `FUELPIN`), and `acc`, `ACCGET`,
+  `AA`-`AD`, `PUT`, `PUTNEXT`, `ACCKILL`, `ACCPIN`, `DISPATCH` and
+  `FUELPIN` added. §7.1's listing is the new vocabulary.
+- core's `interp.cpp`: the accumulator and its macros (E1), the `-O0`
+  forms `O0INLINE` and `O0REG` (E10), `SWASHM_BENCH_NOFUEL`'s `CHARGE`
+  (bench, §10.2); and as gate round 2's fix, by core itself, the
+  host-call refill (§7.4) with `tests/api.c` (M4 embed's) and
+  `tests/wast/fuelout.wast`. core's `h_ctl.inc`: `ACCKILL` on the
+  entry and return paths (E1), `O0REG`'s restore at `EXIT` (E10); its
+  `unit_core.inc`: `BRCOPY`'s case (E8).
+- alu's `h_int.inc`, `h_float.inc`, `irops_int.inc` and
+  `irops_float.inc`, and memref's `h_mem.inc`, `h_ref.inc` and
+  `irops_mem.inc`: the `ACCPUT` producers and their acc variants (E1),
+  `MEMADDR`'s check-first `-O0` form (E10), a copy of
+  `I64STORE2_AD` for GCC off AArch64 (E13), and the branch form of
+  `SELECT` and `SELECTV` (E2).
+- M3 simd's `h_simd.inc` and `simd.cpp`: the `-O0` forms (E10's
+  `VMEM`, `VMEMA` and `VLANE`; E16's `VINLINE` and `SIMDO0`).
+- verify's `fuzz/slowverify.cpp`, `fuzz/fuzz_verify.cpp` and
+  `unit_verify.inc`, xlat's `unit_xlat.inc` and M3 simdx's
+  `unit_xlat_simd.inc`: the acc rule, `BRDA` and `I64STORE2` in the
+  reference verifier and the unit cases (E1, E8, E13, E21);
+  `tests/wast/acc.wast` is new (E1), and `tests/wast/fused.wast` grew
+  (E8, E13).
+- The lead's `defs.cpp`, `irops.inc` and `tools/dispatch-baselines.txt`
+  (the contract changes of §17, and the re-recorded G-dispatch
+  baselines), by the lead at each merge.
 
 Gate: G-perf for M5, and every earlier gate again. The user tags the
 release (§16).
+Result (the gate after the review, §17): M5 ran as five rounds of
+measured experiments (E1-E22) on branch m5, one gate fix and one review
+round; merged: the write-through accumulator (§6.10 row 8f), branch-form
+`select`, `BRCOPY` (8h), `I64STORE2` (8g), the `-O0` inline forms for
+scalar and SIMD handlers (§7.7), cheaper verifier checks, the bench
+harness's one load per run and remote cost modes (§10.1), `callhost`'s
+fuel refill (§7.4), and the review's fixes (the `CALLI` host rerun, SIMD
+NaN order at `-O0`, and the gates and tests of §17). Every earlier gate
+passes, G-fuzz included (2 CPU-hours per target at 4263c8a, all eleven
+clean, `fuzz/ledger.md`): four trees plus ASan and the fuzz tree, spec2
+52,893/52,893 optimized and `--plain` with `--strict-text`, every mode's
+digest equal (`eb48a03ae5d0b094`, unchanged since M4: the fuel schedule
+is frozen), G-oom, every sanitizer row, G-det on all six hosts, and the
+static gates. G-perf passes every target with clang and GCC on the M4
+and on the i9: speed 0.84x, 0.86x and 0.71x wasm3; fuel 0.8%, 0.9% and
+1.1% in geomean, worst kernel 3.6%, 3.0% and 9.9% (best of 61); slice,
+`-O0` and load well inside. Round 1 had failed on fuel cost per kernel
+(`hostcall`, the i9's matmul).
 
 **M6: tail calls and extended constants.**
 
@@ -4213,7 +4516,7 @@ static b32  fpcontracts();
 
 // interp.cpp
 static i32  run(swashm_Exec *, void *const **labels);   // §7.1
-static i32  callhost(swashm_Exec *, swashm_Func *, u64 *args);
+static i64  callhost(swashm_Exec *, swashm_Func *, u64 *args, i64 fuel);
 static void zeroslots(u64 *, i32 n);    // never a libc call (§7.7)
 
 // store.cpp
@@ -4634,7 +4937,14 @@ user says otherwise:
   dominate wall time. The other five hosts gate every milestone.
 - Question 2 is asked when M9 starts, since only M9 and M10 need it.
 - Question 10: no tags. The project's standing rule is to commit at
-  milestones and never push or tag unless the user asks.
+  milestones and never push or tag unless the user asks. Until the user
+  asks, the version stays 0.1.0, and M5's release commit is the 2.0
+  feature set, not a version. The release step is the user's: when they
+  ask, the version is bumped in a commit of its own to the number they
+  choose (the default `1.0.0`), in `swashm.h`'s `SWASHM_VERSION`,
+  `CMakeLists.txt`'s and §1.4's `project(swashm VERSION ...)` and
+  `doc/embedding.md`'s `GIT_TAG`, and they sign the tag on it. The
+  `gate-design-code` test fails unless those four agree.
 
 
 ## 17. The lead's review notes
@@ -4862,9 +5172,11 @@ Additions from the review of this design, binding on implementers:
     one-add effective address (§7.7) brought them to 2992 B and 2944 B;
     clang's `-O2` code is instruction-identical and every `-O2` frame
     unchanged. clang builds now cross-check ppc32 and i686 at `-O0`
-    (§9.4). Still open: armhf GCC 15 spills even zero-extensions into
-    locals, and its `-O0` `run()` is 5216 B (4344 B before M2's
-    superinstructions); no gate host builds armhf (§9.6). Owner: core.
+    (§9.4). Left open: armhf GCC 15 spills even zero-extensions into
+    locals, and its `-O0` `run()` was 5216 B (4344 B before M2's
+    superinstructions). At M5 it was 7344 B; the user's decision
+    (2026-12-08) gave armhf GCC its own `-O0` limit, 8 KiB, checked
+    wherever an armhf GCC exists (§7.7, §9.4).
 - **M3:** SIMD execution for 2.0 (the 236 `0xFD` opcodes; relaxed SIMD
   stays at M8, §11.5). Four agents: simd (`simd.cpp`, `h_simd.inc`,
   `unit_simd.inc`), simdx (`xlat_simd.cpp`, `unit_xlat_simd.inc`),
@@ -5183,3 +5495,209 @@ Additions from the review of this design, binding on implementers:
     every kernel within -1.6% to +2.6% (three alternating rounds,
     best-of). A five-minute ASan+UBSan smoke of all 11 targets found
     nothing (16k to 4.7M executions).
+- **M5:** performance; the 2.0 release. M5 ran as five rounds of
+  measured experiments on branch m5, each in its own worktree, judged by
+  §10.3's rules (alternating A/B, best of 9-25, on the M4 with clang and
+  GCC and on the i9 pinned to a P-core) and merged by an integrator per
+  round; `bench/baseline.md` has every round's tables.
+  - Merged: E1, the write-through accumulator (§6.10 row 8f; crc32
+    -49%, sha256 -22% with clang); E2, `SELECT`/`SELECTV` as branches
+    (clang heapsort -35%); E3, one load per timed run in `run.py`
+    (§10.1); E8, `BRCOPY` (row 8h; vm -7% with clang); E10, the `-O0`
+    inline forms (§7.7: `O0INLINE`, `O0REG`, the `MEMADDR` reorder;
+    clang `-O0` 5.4x to 2.6x of `-O2`); E13, `I64STORE2` (row 8g, E11's
+    store pair re-landed; memops -13 to -16%); E16, SIMD's `-O0` forms
+    (`VINLINE`; simd 9.9x to 3.3x); E21, cheaper verifier checks
+    (`vfpacks` at compile time, no per-function memo; the i9's worst
+    share 29.8% to 22%); E22, E17's remote cost, load and vshare modes.
+  - Dropped, with their measurements in `bench/baseline.md` and the
+    experiment notes: E4 (store of an immediate: sieve's dispatches
+    -31% but no time, since its loop is bound by a slot's store and
+    reload; i9 heapsort +9%), E9 and E20 (cheaper `CHARGE` forms:
+    layout effects of ±5-10% swamp them; the i9's matmul cost follows
+    the branch cell's 16-bit cost load, not `CHARGE`'s moves), E12
+    (bulk-memory fast path: memops +3% only), E14 (handler alignment:
+    memops' mode follows addresses inside `I64STORE`, not handler
+    starts), E15/E18 (dead acc-producer stores: matmul -14% on the M4,
+    but the i9's fib and sha256 +10-20%, and with E18's AArch64-only
+    form GCC's fuel-cost ratio on hostcall rose past 10%), E19
+    (host-call return refill: hostcall's fuel cost to 1-9%, but i9 fib
+    and M4 clang vm +5%).
+  - New IR ops: 58 acc variants `<op>_A<field>` (`irops_acc.inc`), on
+    33 `ACCPUT` producers; `BRCOPY` (format `BRDA`); `I64STORE2`
+    (`SAI`). Indirect branches per object (G-dispatch) went from 665
+    to 914 (clang arm64), 867 to 926 (GCC arm64), 852 to 913 and 809
+    to 871 (mingw pe64, pe32): `tools/dispatch-baselines.txt` was
+    re-recorded at each change and no gate collapsed.
+  - Contract changes (`src/defs.cpp`): the flags `ACCPUT`, `ACCD`,
+    `ACCA`, `ACCB`, `ACCC`; `accfield`, `accops` and `accsound()`;
+    format `BRDA`; `irinfo` and `irformats` are `constexpr`. The
+    verifier checks that an acc variant directly follows an `ACCPUT` op
+    writing its field and is no instruction start. Fuel is unchanged
+    (§16 question 6): no new op charges differently from the ops it
+    replaces, and the spec2 digest is still `eb48a03ae5d0b094`.
+    `swashm.h` is unchanged. Harness: `swashm-bench --loads`, `run.py
+    --loads/--cost/--load/--host/--pin`, `vshare.py --host/--pin`.
+    At gate round 2 (m5-fix-core-r2): `i64 callhost(swashm_Exec *,
+    swashm_Func *, u64 *args, i64 fuel)`, which takes run()'s fuel
+    register, folds it into `x->fuel` and returns the next slice, or
+    `~status` on failure (§7.4, §12.3); before, it returned the status
+    and run() folded the register itself.
+  - Integration fixes at the gate: m4's commits after m5 branched
+    (bbeb5fa..9fc2361: G-fuzz harness fixes, their regress inputs,
+    `tests/api.c`'s suspend tests) merged into m5, with no library
+    change; E22 merged so every target can be measured on biron.
+  - Gate round 1 (cdcf3e9 for G-perf, 410e963 for the rest; the library
+    is the same): the Mac's four trees, 0 warnings, ctest 1414/1414
+    (clang) and 1407/1407 (GCC); ASan+UBSan 1409/1414 (the five static
+    gates on instrumented code); fuzz tree 1415/1415, `fuzz-regress`
+    included; spec2 52,893/52,893 optimized and `--plain` with
+    `--strict-text --strict-swaps` in all six; every mode's digest
+    equals the default's over spec2 (`eb48a03ae5d0b094`, canon
+    `89ef23981d16b0e7`) and `tests/wast` (`7f732da66e5db5e0`, fuelout
+    `2a0b422fb735c612`; both changed from M4 with M5's new wast cases);
+    G-oom clean. Matrix digest `b4eb7053...` (the same as M4's)
+    identical on the Mac, the Ubuntu VM, the Windows ARM64 VM,
+    biron.local, rat ppc32 and the XP laptop (16 configurations), each
+    host's full profile passing. Ubuntu VM: ASan+UBSan GCC and clang,
+    MSan (Release) unit, api, api-plain, interrupt and spec2 both ways,
+    TSan the interrupt test five times and api, `-O0` spec2 both ways;
+    ppc32 UBSan (GCC 15 dynamic, QEMU) spec2 both ways. A five-minute
+    ASan+UBSan smoke of all 11 targets found nothing. G-perf (§10.2):
+    every target passes on the M4 with clang and GCC and on the i9 but
+    fuel cost per kernel: `hostcall` 10.5-10.6% (clang, M4) and
+    10.9-11.0% (i9), matmul 10.5-10.7% (i9), against 10%. Open, owner
+    core: make the host-call return and the charged branches cheaper
+    without changing the schedule (E19's refill is the candidate for
+    hostcall, if its layout cost can be avoided). The M5 G-fuzz budget
+    (2 CPU-hours per target since the last library change, this
+    section's rule) is also still owed at the release commit.
+  - Gate fix (round 2, m5-fix-core-r2, bd511a7, owner core): the
+    host-call return refills the fuel register. `callhost` folds the
+    register into `x->fuel` before the host runs and, on success,
+    returns `min(slice, x->fuel)` (0 with an interrupt pending), which
+    run() takes back, so the first charge after a host call no longer
+    fails into refuel and runs its handler twice. E19 did the refill
+    inline in run() and cost the i9's fib and the M4's vm 5% through
+    layout; done in `callhost`, GCC x86-64's handlers compile as before.
+    An i64 rather than a struct, which Win64 returns through memory (3%
+    slower on the i9). The schedule is unchanged: spec2's digest is
+    still `eb48a03ae5d0b094` in every mode. `tests/api.c`'s
+    `test_hostfuel` and `tests/wast/fuelout.wast`'s host module cover
+    running out at the first charge after a host return, slices 1, 2,
+    7 and the default, an interrupt and an emptied total from inside
+    the host, and host charges (fuelout's digest is now
+    `21ed9b3a84ff20f8`). Rejected: E20's one load of the branch cell in
+    the charged-branch handlers (crc32 -9% on the i9, but sha256 +6 to
+    +15%, sieve +17%, fib +4 to +12%).
+  - Gate round 2 (8a66895): the Mac's four trees, 0 warnings, ctest
+    1414/1414 (clang) and 1407/1407 (GCC); ASan+UBSan 1409/1414 (the
+    five static gates on instrumented code); fuzz tree 1415/1415,
+    `fuzz-regress` included; spec2 52,893/52,893 optimized and
+    `--plain` with `--strict-text --strict-swaps` in all six; every
+    mode's digest equals the default's over spec2 (`eb48a03ae5d0b094`,
+    canon `89ef23981d16b0e7`), `tests/wast` (`7f732da66e5db5e0`) and
+    fuelout (`21ed9b3a84ff20f8`); G-oom clean; G-frame (run() 128 B /
+    1296 B at `-O2`/`-O0`, ppc32 320 B / 2960 B, i686 412 B / 1180 B),
+    G-dispatch (914, pe64 913, pe32 871: the baselines did not change),
+    G-sym, harden, verifier 466 lines. Matrix digest `b4eb7053...` (the
+    same as M4's) identical on the Mac, the Ubuntu VM, the Windows ARM64
+    VM, biron.local, rat ppc32 and the XP laptop (16 configurations),
+    each host's full profile passing (XP's modes digest
+    `eb48a03ae5d0b094`). Ubuntu VM: ASan+UBSan GCC 1372/1372 and clang
+    1375/1375 with spec2 both ways, MSan (Release) unit, api, api-plain,
+    interrupt and spec2 both ways, TSan the interrupt test five times
+    (22.8k-23.0k random stops, no reports) and api, `-O0` spec2 both
+    ways (0.50 s GCC, 0.58 s clang); ppc32 UBSan (GCC 15 dynamic, QEMU)
+    spec2 both ways, no runtime
+    errors. A five-minute ASan+UBSan smoke of all 11 targets found
+    nothing (14k to 4.8M executions). G-perf (§10.2), on an idle M4 at
+    niceness 0 and the i9 pinned to LP 10: speed 0.82x (clang), 0.86x
+    (GCC), 0.71x (i9) wasm3, worst kernel 1.07x, 1.09x, 1.12x; fuel
+    1.3%, 1.9%, 1.0% in geomean, worst kernel fib 5.5%, vm 8.5% (best of
+    61), crc32 9.4-9.8% (best of 15 and 31); slice 0.0%, 0.4%, -0.1%;
+    `-O0` 2.65x, 2.11x, 2.75x (worst 4.21x); load linear within
+    1.57-1.85x, 71-102 MB/s on big; verifier at most 22.5% of load. The
+    per-kernel fuel margin is thin on the M4: single best-of-15 runs put
+    clang's hostcall at 1.120x once in three (a slow fuel arm, 0.123 s
+    against 0.116-0.118 s) and GCC's vm at 1.103x and 1.107x twice in
+    five (both arms moving by a few percent), while best of 61 gives
+    5.5% and 8.5%. The M5 G-fuzz budget (2 CPU-hours per target since
+    the last library change) is still owed at the release commit, and
+    the version bump with the signed tag is the user's step (§16,
+    question 10).
+  - Review (m5b round 1; eight fix branches merged at 760dc25..ff68029,
+    no fuel or IR change: spec2's digest is still `eb48a03ae5d0b094`).
+    Core: a host function called by `CALLI` that stopped and was rerun
+    could have its index slot overwritten by nested calls from the host,
+    so the rerun called another function; `callhostfn` now puts the top
+    past `CALLI`'s index (§7.4 step 2), through a new internal
+    `swashm_Exec` field `calli` (run()'s `CALLI` label, set in
+    `swashm_newexec`). A bare `SWASHM_OUTOFFUEL` from a host kept a
+    stale `need` from a nested stop it swallowed; `callhostfn` clears it
+    (`tests/unit_core.inc`'s `unit_corererun` covers both). The test
+    library's `SLOT` check is a call (`testslot`), which cut clang
+    `-O0`'s `SWASHM_TEST` run() frame from 41 KB to 11 KB (Windows' 1
+    MiB stack at 24 reentries), gated by the new `gate-frames-test-O0`;
+    `gate-dispatch` now also counts run()'s stack-pointer operands
+    against a `spills` baseline, which gates `ACCKILL`. SIMD: GCC `-O0`
+    on x86-64 put `b` first in `f32x4`/`f64x2` `add` and `mul`, so two
+    NaNs gave the wrong one; `VFOP` pins the order (§7.8,
+    `tests/wast/simdnanorder.wast`), and clang's ppc64/ppc64le AltiVec
+    builds compile under `-Werror` (new cross-syntax targets). Fused:
+    `unit_verify_acc` was vacuous for a call between an `ACCPUT` op and
+    its variant and lacked the intervening-op case; `acc.wast` now runs
+    all 58 variants, `I64STORE2_AD` and the store variants' traps
+    included. Verify: `Cell{}` left half a cell unzeroed on 32-bit clang
+    in the test fixtures (`.k = 0`, `unit_verify_fixture`). Bench:
+    `run.py` judged a failed kernel or a subset as PASS and ignored
+    `--cxx` on a cached tree; `vshare` passed with modules that failed
+    to load; `wintime` overflowed on a long CPU number; §10.1 now judges
+    fuel cost per kernel as best of 61 and records each arm's noise.
+    Fuzz: `fuzz/campaign.sh -O 2` decides G-fuzz from `fuzz/ledger.md`
+    and git (CTest `fuzz-campaign-selftest`); the ledger has every M5
+    gate's host rows. Design: §6.13, §7.1, §7.4, §7.7, §9.5, §10.2,
+    §12.2 and §16 question 10 made to match the code, checked by the
+    new `gate-design-code`; `bench/baseline.md`'s fuel-margin runs
+    corrected; the dispatch baselines' E1 note adds up. Contract
+    changes: `swashm_Exec.calli` (internal, `defs.cpp`); `swashm.h`,
+    the fuel schedule and the IR are unchanged. `tests/wast`'s digest is
+    now `75d4c00091487375` (the new `acc.wast` and `simdnanorder.wast`
+    cases); `run.py`'s verdict lines and `vshare`'s exit status changed.
+  - Gate after the review (ff68029): the Mac's four trees, 0 warnings,
+    ctest 1425/1425 (clang) and 1416/1416 (GCC); ASan+UBSan 1419/1425
+    (the six static gates on instrumented code, `gate-frames-test-O0`
+    now among them); fuzz tree 1427/1427, `fuzz-regress` included;
+    spec2 52,893/52,893 optimized and `--plain` with `--strict-text
+    --strict-swaps` in all six; every mode's digest equals the default's
+    over spec2 (`eb48a03ae5d0b094`, canon `89ef23981d16b0e7`),
+    `tests/wast` (`75d4c00091487375`) and fuelout (`21ed9b3a84ff20f8`);
+    G-oom clean; G-frame (run() 128 B / 1296 B at `-O2`/`-O0`, ppc32
+    320 B / 2960 B, i686 412 B / 1180 B, the `SWASHM_TEST` `-O0` run()
+    10736 B against 16 KiB), G-dispatch (914, pe64 913, pe32 871, and
+    the new spill counts at their baselines), G-sym, harden, verifier
+    466 lines, `gate-design-code`. Matrix digest `b4eb7053...` (as at
+    M4) identical on the Mac, the Ubuntu VM, the Windows ARM64 VM,
+    biron.local, rat ppc32 and the XP laptop (16 configurations), each
+    host's full profile passing (XP's modes digest
+    `eb48a03ae5d0b094`). Ubuntu VM: ASan+UBSan GCC 1380/1380 and clang
+    1385/1385 with spec2 both ways, MSan (Release) unit, api, api-plain,
+    interrupt and spec2 both ways, TSan the interrupt test five times
+    (23.4k-24.0k random stops, no reports) and api, `-O0` spec2 both
+    ways (0.54 s GCC, 0.62 s clang); ppc32 UBSan (GCC 15 dynamic, QEMU)
+    spec2 both ways, no runtime errors. A five-minute ASan+UBSan smoke
+    of all 11 targets found nothing (12k to 6.7M executions). G-perf
+    (§10.2) passes at niceness 0, on a Mac other sessions kept at load
+    2.3-6.9 and the i9 pinned to LP 10: speed 0.84x (clang), 0.86x
+    (GCC), 0.71x (i9) wasm3, worst kernel 1.16x, 1.11x, 1.12x; fuel
+    0.8%, 0.9%, 1.1% in geomean, worst kernel hostcall 3.6%, sha256
+    3.0%, crc32 9.9% (best of 61); slice 0.4%, 0.2%, -0.2%; `-O0`
+    2.66x, 2.08x, 2.77x (worst 4.28x); load linear within 1.58-1.82x,
+    69-96 MB/s on big; verifier at most 22.7% of load. Clang's first
+    fuel pass, at load 5.4-6.9, put hostcall at 14.0%; an A/B before
+    and after the review showed its arms about 3% slower, and the rerun
+    at load 2.4-3.5 passes. G-fuzz ran after the review: 2 CPU-hours
+    for each of the eleven targets at 4263c8a (the review gate plus
+    the armhf frame gate, §7.7), no findings, and `fuzz/campaign.sh
+    -O 2` passes. The version bump and the signed tag remain the
+    user's step (§16, question 10).

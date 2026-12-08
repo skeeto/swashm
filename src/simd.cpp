@@ -71,6 +71,23 @@ using i64x2 = i64 __attribute((vector_size(16)));
 using f32x4 = f32 __attribute((vector_size(16)));
 using f64x2 = f64 __attribute((vector_size(16)));
 
+// clang on PowerPC with AltiVec (ppc64, ppc64le) warns at every vector
+// compare that its result, a lane mask of "vector bool" type, will become
+// what -faltivec-src-compat=xl gives, one scalar bool. Every compare here
+// wants the mask, which is what clang gives today, so the warning is off
+// in this file, and should the default change, these asserts fail the
+// build rather than let a mask become a splatted bool.
+#if defined(__clang__) && defined(__ALTIVEC__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-altivec-src-compat"
+static_assert(sizeof(u8x16{} == u8x16{}) == 16, "vector compare is a mask");
+static_assert(sizeof(u16x8{} == u16x8{}) == 16, "vector compare is a mask");
+static_assert(sizeof(u32x4{} == u32x4{}) == 16, "vector compare is a mask");
+static_assert(sizeof(u64x2{} == u64x2{}) == 16, "vector compare is a mask");
+static_assert(sizeof(f32x4{} == f32x4{}) == 16, "vector compare is a mask");
+static_assert(sizeof(f64x2{} == f64x2{}) == 16, "vector compare is a mask");
+#endif
+
 enum : b32 { SIMDBE = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ };
 
 // f32 arithmetic, compares, min, max, pmin and pmax go lane by lane
@@ -98,6 +115,19 @@ enum : b32 { F32LANES = 0 };
 
 
 // The image
+
+// At -O0 each primitive below is a call, several per helper, which cost
+// the simd kernel more than the helpers' own work. So there, on
+// little-endian hosts, macros of the same names stand in for them in the
+// helpers that follow them, with the same copies, and the functions stay
+// for the unit tests.
+#if !defined(__OPTIMIZE__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#  define SIMDO0 1
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wunused-function"
+#else
+#  define SIMDO0 0
+#endif
 
 // Reverse the bytes of each lane: little-endian image to native lanes
 // and back on a big-endian host.
@@ -178,6 +208,24 @@ static f64x2 ldf64(u64 *p)          { return (f64x2)ld64(p); }
 static void  stf32(u64 *p, f32x4 v) { st32(p, (u32x4)v); }
 static void  stf64(u64 *p, f64x2 v) { st64(p, (u64x2)v); }
 
+#if SIMDO0
+#  define SIMDLD(T, p)    ({ T o0v; __builtin_memcpy(&o0v, (p), 16); o0v; })
+#  define SIMDST(T, p, v) ({ T o0v = (T)(v); __builtin_memcpy((p), &o0v, 16); })
+#  define ld8(p)          SIMDLD(u8x16, p)
+#  define ld16(p)         SIMDLD(u16x8, p)
+#  define ld32(p)         SIMDLD(u32x4, p)
+#  define ld64(p)         SIMDLD(u64x2, p)
+#  define st8(p, v)       SIMDST(u8x16, p, v)
+#  define st16(p, v)      SIMDST(u16x8, p, v)
+#  define st32(p, v)      SIMDST(u32x4, p, v)
+#  define st64(p, v)      SIMDST(u64x2, p, v)
+#  define ldf32(p)        SIMDLD(f32x4, p)
+#  define ldf64(p)        SIMDLD(f64x2, p)
+#  define stf32(p, v)     SIMDST(f32x4, p, v)
+#  define stf64(p, v)     SIMDST(f64x2, p, v)
+#endif
+
+
 // n little-endian bytes at p, n <= 8: memory and image lanes alike.
 static u64 rdle(u8 *p, i32 n)
 {
@@ -220,6 +268,15 @@ static u16 sat16s(i32 x)
 {
     return (u16)(x<-32768 ? -32768 : x>32767 ? 32767 : x);
 }
+
+#if SIMDO0
+// Called per lane, so at -O0 likewise macros; x is a lane read.
+#  define sat8s(x)  (u8)((i32)(x)<-128 ? -128 : (i32)(x)>127 ? 127 : (i32)(x))
+#  define sat8u(x)  (u8)((i32)(x)<0 ? 0 : (i32)(x)>255 ? 255 : (i32)(x))
+#  define sat16u(x) (u16)((i32)(x)<0 ? 0 : (i32)(x)>65535 ? 65535 : (i32)(x))
+#  define sat16s(x) (u16)((i32)(x)<-32768 ? -32768 :                       \
+                          (i32)(x)>32767 ? 32767 : (i32)(x))
+#endif
 
 
 // Memory: p is in bounds, checked by the handler (h_simd.inc)
@@ -1080,6 +1137,20 @@ OUTLINE void i16x8narrowi32x4u(u64 *d, u64 *a, u64 *b)
 }
 
 // The lanes of half h (0 low, 1 high), widened
+#if SIMDO0
+// At -O0 each lane of the loop below costs a whole vector load and
+// store, so there a shuffle and an integer conversion instead.
+using u8x8 = u8 __attribute((vector_size(8)));
+using i8x8 = i8 __attribute((vector_size(8)));
+static u16x8 widen8(u64 *a, i32 h, b32 sign)
+{
+    u8x16 v = ld8(a);
+    u8x8  x = h ? __builtin_shufflevector(v, v, 8, 9, 10, 11, 12, 13, 14, 15)
+                : __builtin_shufflevector(v, v, 0, 1, 2, 3, 4, 5, 6, 7);
+    return sign ? (u16x8)__builtin_convertvector((i8x8)x, i16x8)
+                : __builtin_convertvector(x, u16x8);
+}
+#else
 static u16x8 widen8(u64 *a, i32 h, b32 sign)
 {
     u8x16 v = ld8(a);
@@ -1090,6 +1161,7 @@ static u16x8 widen8(u64 *a, i32 h, b32 sign)
     }
     return r;
 }
+#endif
 
 static u32x4 widen16(u64 *a, i32 h, b32 sign)
 {
@@ -1130,6 +1202,17 @@ EXTEND(OUTLINE, i64x2extendhighi32x4u, st64, widen32, 1, 0)
 #undef EXTEND
 
 // The fused extend pair (irops_simd.inc): lanes 0-3, 8 to 32 bits
+#if SIMDO0
+using u8x4o = u8 __attribute((vector_size(4)));    // as widen8's, -O0
+using i8x4o = i8 __attribute((vector_size(4)));
+static u32x4 widen8x4(u64 *a, b32 sign)
+{
+    u8x16 v = ld8(a);
+    u8x4o x = __builtin_shufflevector(v, v, 0, 1, 2, 3);
+    return sign ? (u32x4)__builtin_convertvector((i8x4o)x, i32x4)
+                : __builtin_convertvector(x, u32x4);
+}
+#else
 static u32x4 widen8x4(u64 *a, b32 sign)
 {
     u8x16 v = ld8(a);
@@ -1140,6 +1223,7 @@ static u32x4 widen8x4(u64 *a, b32 sign)
     }
     return r;
 }
+#endif
 
 CHEAP void i32x4extendlowi8x16s(u64 *d, u64 *a) { st32(d, widen8x4(a, 1)); }
 CHEAP void i32x4extendlowi8x16u(u64 *d, u64 *a) { st32(d, widen8x4(a, 0)); }
@@ -1233,9 +1317,56 @@ OUTLINE void f32x4neg(u64 *d, u64 *a) { st32(d, ld32(a) ^ (u32)F32SIGN); }
 OUTLINE void f64x2abs(u64 *d, u64 *a) { st64(d, ld64(a) & (u64)F64ABS); }
 OUTLINE void f64x2neg(u64 *d, u64 *a) { st64(d, ld64(a) ^ (u64)F64SIGN); }
 
-CHEAP void f64x2add(u64 *d, u64 *a, u64 *b) { stf64(d, ldf64(a) + ldf64(b)); }
+// add and mul with a's NaN when both operands are NaNs, as the scalar
+// FOP (numeric.cpp, §7.8): compilers treat a vector add or multiply as
+// commutative, and GCC at -O0 on x86-64 put b first, which the hardware
+// returns. VFOP(r, op, w, x, y) sets r = x op y for op add or mul, w-bit
+// lanes: one asm instruction on AArch64 and x86 SSE2, the order fixed,
+// so h_simd.inc's -O0 forms use it too; elsewhere x op y with y replaced
+// by x in the lanes where x is a NaN, which either order then gives.
+#if defined(__aarch64__)
+#  define VFOP(r, op, w, x, y)                                          \
+    __asm__("f" #op " %0." VFOP##w ", %1." VFOP##w ", %2." VFOP##w      \
+            : "=w"(r) : "w"(x), "w"(y))
+#  define VFOP32 "4s"
+#  define VFOP64 "2d"
+#elif defined(__SSE2__) && defined(__AVX__)
+#  define VFOP(r, op, w, x, y)                                          \
+    __asm__("v" #op VFOP##w " {%2, %1, %0|%0, %1, %2}"                  \
+            : "=x"(r) : "x"(x), "x"(y))
+#  define VFOP32 "ps"
+#  define VFOP64 "pd"
+#elif defined(__SSE2__)
+#  define VFOP(r, op, w, x, y)                                          \
+    __asm__(#op VFOP##w " {%2, %0|%0, %2}" : "=x"(r) : "0"(x), "x"(y))
+#  define VFOP32 "ps"
+#  define VFOP64 "pd"
+#else
+#  define VFOP(r, op, w, x, y)                                          \
+    do {                                                                \
+        __typeof__(x) vfop_x = x;                                       \
+        r = VFOP_##op(vfop_x, vfop_x!=vfop_x ? vfop_x : (y));           \
+    } while (0)
+#  define VFOP_add(x, y) ((x) + (y))
+#  define VFOP_mul(x, y) ((x) * (y))
+#endif
+
+CHEAP void f64x2add(u64 *d, u64 *a, u64 *b)
+{
+    f64x2 r;
+    VFOP(r, add, 64, ldf64(a), ldf64(b));
+    stf64(d, r);
+}
+
 CHEAP void f64x2sub(u64 *d, u64 *a, u64 *b) { stf64(d, ldf64(a) - ldf64(b)); }
-CHEAP void f64x2mul(u64 *d, u64 *a, u64 *b) { stf64(d, ldf64(a) * ldf64(b)); }
+
+CHEAP void f64x2mul(u64 *d, u64 *a, u64 *b)
+{
+    f64x2 r;
+    VFOP(r, mul, 64, ldf64(a), ldf64(b));
+    stf64(d, r);
+}
+
 OUTLINE void f64x2div(u64 *d, u64 *a, u64 *b) { stf64(d, ldf64(a) / ldf64(b)); }
 
 #define FARITH32(attr, name, f, op)                     \
@@ -1247,10 +1378,22 @@ OUTLINE void f64x2div(u64 *d, u64 *a, u64 *b) { stf64(d, ldf64(a) / ldf64(b)); }
             stf32(d, ldf32(a) op ldf32(b));             \
         }                                               \
     }
-FARITH32(CHEAP,   f32x4add, f32add, +)
+#define FPIN32(name, f, op)                             \
+    CHEAP void name(u64 *d, u64 *a, u64 *b)             \
+    {                                                   \
+        if (F32LANES) {                                 \
+            zip32(d, a, b, l##f);                       \
+        } else {                                        \
+            f32x4 r;                                    \
+            VFOP(r, op, 32, ldf32(a), ldf32(b));        \
+            stf32(d, r);                                \
+        }                                               \
+    }
+FPIN32(f32x4add, f32add, add)
 FARITH32(CHEAP,   f32x4sub, f32sub, -)
-FARITH32(CHEAP,   f32x4mul, f32mul, *)
+FPIN32(f32x4mul, f32mul, mul)
 FARITH32(OUTLINE, f32x4div, f32div, /)
+#undef FPIN32
 #undef FARITH32
 
 OUTLINE void f32x4sqrt(u64 *d, u64 *a)    { map32(d, a, f32sqrt);    }
@@ -1404,5 +1547,30 @@ OUTLINE void f64x2promotelowf32x4(u64 *d, u64 *a)
 #if !defined(__clang__)
 #  pragma GCC diagnostic pop
 #endif
+#if defined(__clang__) && defined(__ALTIVEC__)
+#  pragma clang diagnostic pop
+#endif
 
 #undef OUTLINE
+#if SIMDO0
+#  pragma GCC diagnostic pop
+#  undef sat8s
+#  undef sat8u
+#  undef sat16u
+#  undef sat16s
+#  undef SIMDLD
+#  undef SIMDST
+#  undef ld8
+#  undef ld16
+#  undef ld32
+#  undef ld64
+#  undef st8
+#  undef st16
+#  undef st32
+#  undef st64
+#  undef ldf32
+#  undef ldf64
+#  undef stf32
+#  undef stf64
+#endif
+#undef SIMDO0

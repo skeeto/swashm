@@ -780,6 +780,43 @@ static void unit_simd_subnormal(MrEnv *e)
 }
 
 
+// Which NaN add and mul return (simdnanorder.wast): with two quiet NaN
+// lanes, a's, through run() (at -O0 on x86-64 and AArch64, h_simd.inc's
+// inline forms) and the helpers directly; a signaling a comes back
+// quieted. sub rides along. GCC at -O0 on x86-64 returned b's.
+static void unit_simd_nanorder(MrEnv *e)
+{
+    SimdV a32 = simd32(0x7fe00001, 0x7fe00002, 0xffe00003, 0x7fe00004);
+    SimdV b32 = simd32(0x7fd00001, 0xffd00002, 0x7fd00003, 0x7fd00004);
+    SimdV s32 = simd32(0x7fa00001, 0xffa00002, 0x7f800003, 0x7f800004);
+    SimdV q32 = simd32(0x7fe00001, 0xffe00002, 0x7fc00003, 0x7fc00004);
+    SimdV a64 = simd64(0x7ff8000000000011, 0xfff8000000000012);
+    SimdV b64 = simd64(0x7ffc000000000001, 0xfffc000000000002);
+    SimdV s64 = simd64(0x7ff0000000000011, 0xfff4000000000012);
+    SimdV q64 = simd64(0x7ff8000000000011, 0xfffc000000000012);
+    i32 ops32[] = {IR_F32X4ADD, IR_F32X4SUB, IR_F32X4MUL};
+    i32 ops64[] = {IR_F64X2ADD, IR_F64X2SUB, IR_F64X2MUL};
+    for (i32 i = 0; i < 3; i++) {
+        expect(simdeq(simdv(e, ops32[i], a32, b32), a32));
+        expect(simdeq(simdv(e, ops32[i], b32, a32), b32));
+        expect(simdeq(simdv(e, ops32[i], s32, b32), q32));
+        expect(simdeq(simdv(e, ops64[i], a64, b64), a64));
+        expect(simdeq(simdv(e, ops64[i], b64, a64), b64));
+        expect(simdeq(simdv(e, ops64[i], s64, b64), q64));
+    }
+
+    void (*f32s[])(u64 *, u64 *, u64 *) = {f32x4add, f32x4sub, f32x4mul};
+    void (*f64s[])(u64 *, u64 *, u64 *) = {f64x2add, f64x2sub, f64x2mul};
+    for (i32 i = 0; i < 3; i++) {
+        SimdV r;
+        f32s[i](r.s, a32.s, b32.s);  expect(simdeq(r, a32));
+        f32s[i](r.s, s32.s, b32.s);  expect(simdeq(r, q32));
+        f64s[i](r.s, a64.s, b64.s);  expect(simdeq(r, a64));
+        f64s[i](r.s, s64.s, b64.s);  expect(simdeq(r, q64));
+    }
+}
+
+
 // Hand vectors
 
 static void unit_simd_vectors(MrEnv *e)
@@ -1328,5 +1365,6 @@ static void unit_simd()
     unit_simd_ref(&env);
     unit_simd_mem(&env);
     unit_simd_subnormal(&env);
+    unit_simd_nanorder(&env);
     unit_simd_fused(&env);
 }

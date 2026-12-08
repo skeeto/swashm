@@ -287,7 +287,7 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         i32 op = rdbelow(r, IR_COUNT);
         if (t == ninsn) {
             i32 ends[] = {IR_RETP, IR_RET1, IR_RETN, IR_TRAP, IR_BR,
-                          IR_BRTABLE, IR_BRM};
+                          IR_BRTABLE, IR_BRM, IR_BRCOPY};
             op = ends[rdbelow(r, countof(ends))];
         }
         if (irinfo[op].flags & STUB) {
@@ -302,7 +302,7 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         }
         Cell *ip = ir + n;
         for (i32 i = 0; i < cells; i++) {
-            ip[i] = Cell{};
+            ip[i].k = 0;
         }
         ip[0].op = (u64)op;
         starts[nstarts++] = n;
@@ -628,7 +628,7 @@ static i32 fvunlink(swashm_Module *m, Code *c, Cell *ir)
         if (op < 0) {
             return -1;
         }
-        ir[i] = Cell{};
+        ir[i].k = 0;
         ir[i].op = (u64)op;
         i32 len = irlen(ir+i, c->len-i);
         if (!len) {
@@ -636,7 +636,7 @@ static i32 fvunlink(swashm_Module *m, Code *c, Cell *ir)
         }
         if (op==IR_CALL || op==IR_CALLZ0 || op==IR_CALLZ4) {
             Code *callee = (Code *)c->ir[i+2].p;
-            ir[i+2] = Cell{};
+            ir[i+2].k = 0;
             ir[i+2].w.lo = (u32)(callee - m->codes);
         }
         i += len;

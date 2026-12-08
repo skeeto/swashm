@@ -1,8 +1,9 @@
 // Freestanding benchmark kernels (design §10.1, IN §4.14): no libc, one
 // exported entry point, run(n), returning a u32 checksum. Copied from
-// doc/research/interp-bench/kernels, except simd.c (M3). bench/run.py
-// --build-kernels builds each for Wasm 2.0 (no SIMD, no 3.0 features)
-// with
+// doc/research/interp-bench/kernels, except simd.c (M3) and hostcall.c
+// (M5), which imports env.hostfn, supplied by each engine's host side.
+// bench/run.py --build-kernels builds each for Wasm 2.0 (no SIMD, no 3.0
+// features) with
 //   clang --target=wasm32 -mcpu=mvp -mmutable-globals -msign-ext
 //         -mnontrapping-fptoint -mbulk-memory -mmultivalue
 //         -mreference-types -O2 -ffp-contract=off -nostdlib -Wl,--no-entry

@@ -41,8 +41,8 @@ static i64 slowlen(Cell *ip, i64 avail)
     switch (irinfo[op].format) {
     case FMT_N:                                         cells = 1; break;
     case FMT_DK: case FMT_DAK: case FMT_BRC: case FMT_BRCI:
-    case FMT_BRM: case FMT_CALL: case FMT_CALLI: case FMT_BULK:
-    case FMT_LANEMEM: case FMT_DASI:                    cells = 3; break;
+    case FMT_BRM: case FMT_BRDA: case FMT_CALL: case FMT_CALLI:
+    case FMT_BULK: case FMT_LANEMEM: case FMT_DASI:     cells = 3; break;
     case FMT_DV: case FMT_BRCM: case FMT_SHUF:
     case FMT_BRCK: case FMT_BRAI: case FMT_BRAS:        cells = 4; break;
     case FMT_BRTAB:
@@ -150,13 +150,20 @@ static b32 slowisstart(SlowState *s, i64 t)
     return 0;
 }
 
-// A branch cell at cell j: lands on a start, pays when backward, and x
-// is 0 unless dst says it is a span of n slots.
+// Whether op reads an operand from acc: an acc variant (irops_acc.inc).
+static b32 slowaccop(u64 op)
+{
+    u32 fl = irinfo[op].flags;
+    return (fl&ACCD) || (fl&ACCA) || (fl&ACCB) || (fl&ACCC);
+}
+
+// A branch cell at cell j: lands on a start that is no acc variant, pays
+// when backward, and x is 0 unless dst says it is a span of n slots.
 static b32 slowbranch(SlowState *s, i64 j, b32 dst, i64 n)
 {
     Cell b = s->c->ir[j];
     i64  t = j + b.br.disp;
-    if (!slowisstart(s, t)) {
+    if (!slowisstart(s, t) || slowaccop(s->c->ir[t].op)) {
         return 0;
     }
     if (t<=j && b.br.cost==0) {
@@ -242,6 +249,9 @@ static b32 slowinsn(SlowState *s, i64 at, i64 len)
         return d==0 && slowval(s, a, 1) && b==0 && slowbranch(s, at+3, 0, 0);
     case FMT_BRM:
         return slowspan(s, d, b) && slowspan(s, a, b) && cc==0 &&
+               slowbranch(s, at+2, 0, 0);
+    case FMT_BRDA:
+        return slowval(s, d, w) && slowval(s, a, w) && b==0 && cc==0 &&
                slowbranch(s, at+2, 0, 0);
     case FMT_BRCM:
         return slowspan(s, d, b) && slowspan(s, a, b) && slowval(s, cc, 1)
@@ -446,6 +456,22 @@ static b32 slowverify(swashm_Module *m, Code *c, Arena scratch)
         }
         if (fl & CALLS) {
             calls = 1;
+        }
+        if (slowaccop(c->ir[at].op)) {
+            // the instruction before wrote the field's slot and acc
+            if (k == 0) {
+                return 0;
+            }
+            Cell *p    = c->ir + s.starts[k-1];
+            Cell *q    = c->ir + at;
+            u16   want = 0;
+            if      (fl & ACCD) want = q[1].r.d;
+            else if (fl & ACCA) want = q[1].r.a;
+            else if (fl & ACCB) want = q[1].r.b;
+            else                want = q[1].r.c;
+            if (!(irinfo[p->op].flags & ACCPUT) || p[1].r.d!=want) {
+                return 0;
+            }
         }
     }
     return !calls || c->cost>=1;

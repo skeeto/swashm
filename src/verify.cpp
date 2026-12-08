@@ -20,6 +20,10 @@
 //   Cells never decrease and stay below len. Every TRAPS, CHARGES and
 //   CALLS instruction has a pair at its first cell; other pairs are
 //   allowed.
+// - An acc variant (ACCD, ACCA, ACCB, ACCC) follows an ACCPUT op whose
+//   r.d is the field it reads from acc, and is no branch target. Not
+//   the entry either, and no call returns to it, since nothing comes
+//   before the entry and no call is ACCPUT.
 // - The Code's pslots and rslots equal its type's slot counts, its
 //   funcidx is a defined function's whose type is typeidx, and zfrom + 4
 //   <= frameslots, for CALLZ4's four stores. 3.0's tables (catches,
@@ -55,12 +59,12 @@ static VfSlots vfslots(swashm_Module *m, u64 t)
     if (t>=(u64)m->ntypes || m->types[t].kind!=DT_FUNC) {
         return r;
     }
-    DefType *d = m->types + t;
-    for (i32 i = 0; i < d->nparams; i++) {
-        r.p += vtwidth(d->vals[i]);
-    }
-    for (i32 i = 0; i < d->nresults; i++) {
-        r.r += vtwidth(d->vals[d->nparams+i]);
+    DefType *d  = m->types + t;
+    i32      np = d->nparams;
+    for (i32 i = 0; i < np+d->nresults; i++) {  // one loop: calls are hot
+        i32 w = vtwidth(d->vals[i]);
+        r.p += i<np ? w : 0;
+        r.r += i<np ? 0 : w;
     }
     r.ok = 1;
     return r;
@@ -130,7 +134,7 @@ enum : i32 {                        // classes of the roles letters
 
 // The class of a roles letter, branch-free: (r*9>>3) & 15 is a perfect
 // hash of the nine letters, and the letter in its slot confirms a match.
-static i32 vfrole(char r)
+static constexpr i32 vfrole(char r)
 {
     i32 h = (u8)r*9>>3 & 15;
     return "ds?.v?i??l?n??bc"[h]==r ? (i32)(0x6577476776710723u>>4*h & 15)
@@ -140,7 +144,8 @@ static i32 vfrole(char r)
 enum : u32 {
     VP_N       = 4*4,               // bits 16-18: the 'n' field, 4 if none
     VP_SPECIAL = 1u<<19,            // more to check than cell 1 and x == 0
-    VP_READY   = 1u<<20,            // never 0 once computed
+    VP_CELLS   = 20,                // bits 20-22: the format's cells
+    VP_BRANCH  = 23,                // bits 23-24: its first branch cell
 };
 
 #define VF_BIT(f)   ((u64)1 << FMT_##f)
@@ -148,9 +153,9 @@ static_assert(FMT_COUNT <= 64);
 
 // A format's checks, packed: cell 1's four field classes, 4 bits each,
 // fields the format overlays counted VR_ANY; where its span length is;
-// whether it needs vfinsn's per-format cases. verify calls it the first
-// time each function uses the format.
-static u32 vfpack(i32 f)
+// whether it needs vfinsn's per-format cases; its cells and its first
+// branch cell, so that verify reads one word per instruction.
+static constexpr u32 vfpack(i32 f)
 {
     u64 bit  = (u64)1 << f;
     u64 none = VF_BIT(N) | VF_BIT(BR) | VF_BIT(FUEL) | VF_BIT(TRAP);
@@ -162,7 +167,9 @@ static u32 vfpack(i32 f)
                VF_BIT(LANEMEM) | VF_BIT(DASI) | VF_BIT(BRAI) |
                VF_BIT(BRAS);
     i32 nf = bit&none ? 0 : bit&two ? 2 : 4;    // fields roles describe
-    u32 r  = VP_READY | (bit&more ? (u32)VP_SPECIAL : 0u);
+    u32 r  = (bit&more ? (u32)VP_SPECIAL : 0u) |
+             (u32)irformats[f].cells<<VP_CELLS |
+             (u32)irformats[f].branch<<VP_BRANCH;
     i32 n  = 4;
     for (i32 k = 0; k < 4; k++) {
         i32 cls = k<nf ? vfrole(irformats[f].roles[k]) : VR_ANY;
@@ -172,6 +179,35 @@ static u32 vfpack(i32 f)
     return r | (u32)n<<VP_N;
 }
 #undef VF_BIT
+
+struct VfPacks {
+    u32 pk[FMT_COUNT];
+};
+
+static constexpr VfPacks vfmkpacks()
+{
+    VfPacks r = {};
+    for (i32 f = 0; f < FMT_COUNT; f++) {
+        r.pk[f] = vfpack(f);
+    }
+    return r;
+}
+
+static constexpr VfPacks vfpacks{vfmkpacks()};    // vfpack's, by format
+
+// Whether every format's cells and branch cell fit their bits.
+static constexpr b32 vfpacksok()
+{
+    for (i32 f = 0; f < FMT_COUNT; f++) {
+        u32 pk = vfpacks.pk[f];
+        if ((pk>>VP_CELLS & 7)!=irformats[f].cells ||
+            (pk>>VP_BRANCH & 3)!=irformats[f].branch) {
+            return 0;
+        }
+    }
+    return 1;
+}
+static_assert(vfpacksok());
 
 // Check the instruction at cell i, len cells, against its format: slots
 // and spans in the frame, indexes, costs, zeros in unused fields, and
@@ -211,7 +247,8 @@ static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
             base = ok ? vfcallspan(v, m->functypes[ip[1].ri.i]) : -1;
             break;
         case FMT_CALL:
-            ok   = x==XK_CODE && vfindex(m, x, ip[2].w.lo) && !ip[2].w.hi;
+            ok   = x==XK_CODE && !ip[2].w.hi &&     // vfindex, inline
+                   ip[2].w.lo < (i64)m->nfuncs-m->nfuncimports;
             base = ok ? vfcallspan(v, m->functypes[m->nfuncimports +
                                                    ip[2].w.lo]) : -1;
             break;
@@ -240,18 +277,21 @@ static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
 
     // Cell 1 by roles, branch-free: each field against its class's
     // limit; n is the span length of the 'd' fields
-    i32 r[8] = {ip[1].r.d, ip[1].r.a, ip[1].r.b, ip[1].r.c};
-    i32 n    = r[pk>>VP_N & 7];
-    i32 lim[8] = {
+    Cell c1 = ip[1];
+    u64  w  = c1.r.d | (u64)c1.r.a<<16 | (u64)c1.r.b<<32 | (u64)c1.r.c<<48;
+    u32  ni = pk>>VP_N & 7;                     // 4: none, so n = 0
+    i32  n  = (i32)(w>>(16*ni & 63) & (ni<4 ? 0xffff : 0));
+    i32  lim[8] = {
         0, frame-info.width, frame-1, frame-n, frame,
         base<0 ? -1 : frame-base, 0xffff, -1,
     };
-    for (i32 k = 0; k < 4; k++) {
-        ok &= r[k] <= lim[pk>>4*k & 7];
-    }
+    ok &= c1.r.d <= lim[pk     & 7];
+    ok &= c1.r.a <= lim[pk>>4  & 7];
+    ok &= c1.r.b <= lim[pk>>8  & 7];
+    ok &= c1.r.c <= lim[pk>>12 & 7];
 
     // Branch cells: BRTAB's x is a span of n slots, every other x is 0
-    for (i32 j = irformats[f].branch; j && j<len; j++) {
+    for (i32 j = pk>>VP_BRANCH & 3; j && j<len; j++) {
         Cell b = ip[j];
         i64  t = (i64)i + j + b.br.disp;
         ok &= t>=0 && t<c->len && (t>i+j || b.br.cost>=1);
@@ -266,7 +306,8 @@ static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
 struct VfMap {                      // a cursor over Code.offmap
     u8 *beg, *end;
     i64 cell;                       // the current pair's, -1 before any
-    b32 bad;                        // malformed: no more pairs
+    i64 from;                       // the next delta's base: cell, or 0
+    b32 bad;                        // malformed: no more pairs, beg = end
 };
 
 // One unsigned LEB128 of at most 10 bytes, -1 if malformed or truncated.
@@ -295,21 +336,21 @@ static i64 vfleb(VfMap *p)
 // malformed pair, which also marks the map bad.
 static b32 vfnext(VfMap *p, i32 n)
 {
-    if (p->bad || p->beg==p->end) {
-        return 0;
-    }
     i64 delta = -1;
     if (p->end-p->beg>=2 && !((p->beg[0]|p->beg[1]) & 0x80)) {
         delta   = p->beg[0];            // the usual one-byte pair
         p->beg += 2;
+    } else if (p->beg == p->end) {
+        return 0;                       // the end, or bad
     } else if ((delta = vfleb(p))>=0 && vfleb(p)<0) {
         delta = -1;
     }
-    if (delta<0 || delta>=(i64)n - (p->cell<0 ? 0 : p->cell)) {
+    if ((u64)delta >= (u64)(n - p->from)) {    // from < n, so delta < 0 too
         p->bad = 1;
+        p->beg = p->end;
         return 0;
     }
-    p->cell = (p->cell<0 ? 0 : p->cell) + delta;
+    p->cell = p->from += delta;
     return 1;
 }
 
@@ -391,10 +432,10 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
     }
 
     // Pass 1: decode, check fields and the offset map, mark starts
-    VfMap map   = {c->offmap, c->offmap+c->noffmap, -1, 0};
+    VfMap map   = {c->offmap, c->offmap+c->noffmap, -1, 0, 0};
     b32   calls = 0;
     i32   last  = 0;
-    u32   pks[FMT_COUNT] = {};          // vfpack's, computed as needed
+    i32   put   = -1;                   // the ACCPUT op just before, its r.d
     Vf    v     = {m, c, tgt, n, ~(u64)0, -1};
     for (i32 i = 0, len; i < n; i += len) {
         Cell *ip = c->ir + i;
@@ -403,7 +444,8 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
         }
         u32 flags = irinfo[ip->op].flags;
         i32 f     = irinfo[ip->op].format;
-        len = irformats[f].cells;
+        u32 pk    = vfpacks.pk[f];
+        len = pk>>VP_CELLS & 7;
         if (len > n-i) {
             return 0;
         }
@@ -414,16 +456,24 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
             }
             len = (i32)full;
         }
-        u32 pk = pks[f] ? pks[f] : (pks[f] = vfpack(f));
         if ((flags & STUB) || !vfinsn(&v, i, len, pk)) {
             return 0;
         }
         if ((flags & (TRAPS|CHARGES|CALLS)) && !vfmapped(&map, i, n)) {
             return 0;
         }
+        // An acc variant reads the slot the op just before wrote, and
+        // left in acc: it is no start, so no branch lands on it, and
+        // neither does a call return, nor the entry
+        i32 k     = accfield(flags);
+        i32 fd[4] = {ip[1].r.d, ip[1].r.a, ip[1].r.b, ip[1].r.c};
+        if (k>=0 && put!=fd[k&3]) {
+            return 0;
+        }
+        put    = flags&ACCPUT ? ip[1].r.d : -1;
         calls |= (flags & CALLS) != 0;
         last   = i;
-        starts[i>>6] |= (u64)1 << (i&63);
+        starts[i>>6] |= (u64)(k<0) << (i&63);
     }
     while (vfnext(&map, n)) {}              // the rest must be well formed
     if (map.bad || !(irinfo[c->ir[last].op].flags & TERMINATOR)) {
@@ -806,6 +856,7 @@ static void disinsn(DisBuf *b, swashm_Module *m, Code *c, i32 i, i32 op,
         disbranch(b, ip, 3, 1, ip[1].r.c, i);
         break;
     case FMT_BRM:
+    case FMT_BRDA:
         disbranch(b, ip, 2, 0, 0, i);
         break;
     case FMT_BRCM:

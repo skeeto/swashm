@@ -258,6 +258,7 @@ static i32 unit_xsexec(Code *c, u64 *fp)
         case IR_FUEL:   r->fuel += c1.w.lo;                         break;
         case IR_TRAP:   return (i32)c1.w.lo;
         case IR_BR:     to = 1;                                     break;
+        case IR_BRCOPY: fp[c1.r.d] = fp[c1.r.a];  to = 2;            break;
         case IR_BRZ:    to = !(u32)fp[c1.r.a] ? 2 : -1;             break;
         case IR_BRNZ:   to =  (u32)fp[c1.r.a] ? 2 : -1;             break;
         case IR_RETP:   return 0;
@@ -269,6 +270,8 @@ static i32 unit_xsexec(Code *c, u64 *fp)
             r->fuel += to>0 ? ip[to].br.cost : c1.r.c;
         } else if (op == IR_BR) {
             r->fuel += ip[1].br.cost;
+        } else if (op == IR_BRCOPY) {
+            r->fuel += ip[2].br.cost;
         }
         i = to>0 ? i + to + ip[to].br.disp : i + n;
     }

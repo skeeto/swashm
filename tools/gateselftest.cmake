@@ -1,10 +1,10 @@
-# gateselftest.cmake: the harden, verifier size, interfaces and design
-# files gates' self-test
+# gateselftest.cmake: the harden, verifier size, interfaces, design
+# files and design code gates' self-test
 #
 #   cmake -DDIR=scratch -DTOOLS=tools -P gateselftest.cmake
 #
 # Writes fixtures under DIR and runs harden.cmake, verifiersize.cmake,
-# interfaces.cmake and designfiles.cmake on them, failing unless each
+# interfaces.cmake, designfiles.cmake and designcode.cmake on them, failing unless each
 # gate passes at its limit, fails one past it with the right count, and
 # fails a verify.cpp without its headings. interfaces.cmake must pass a
 # design naming every prototype, ignoring definitions and comments, and
@@ -12,6 +12,9 @@
 # with no prototypes. designfiles.cmake must pass a design naming a
 # tree's files, areas and targets, and fail one losing any of them, the
 # digest constants or §9.5, and a tree with no unit fragment.
+# designcode.cmake must pass a design agreeing with a small tree, and
+# fail each disagreement it checks, a design without §7.4 and a tree
+# without swashm.h.
 # The harden fixture also holds what must not count: the #define, an
 # identifier ending in harden, and a .h file outside the glob.
 #
@@ -159,7 +162,84 @@ expect(designfiles.cmake "no section 9.5 in" ${dargs} "-DDESIGN=${DIR}/dnosec.md
 expect(designfiles.cmake "no tests/unit_.*inc under"
        "-DROOT=${DIR}/nonesuch" "-DDESIGN=${DIR}/dok.md")
 
+# designcode: a tree with a version, run()'s macros and host call, a
+# verifier table and helper, a regress directory, two sources and a
+# baseline, against a design that agrees, then designs and trees that
+# each break one
+set(croot "${DIR}/codetree")
+file(REMOVE_RECURSE "${croot}")
+file(WRITE "${croot}/swashm.h" "#define SWASHM_VERSION      \"1.2.3\"\n")
+file(WRITE "${croot}/CMakeLists.txt" "project(swashm VERSION 1.2.3 LANGUAGES CXX)\n")
+file(WRITE "${croot}/doc/embedding.md" "  GIT_TAG        v1.2.3)\n")
+file(WRITE "${croot}/src/interp.cpp"
+  "    #define OA        fp[ip[1].r.a]\n    #define NEXT(n)   goto *ip->h\n"
+  "    #  define PUT(e)  acc = (e)\n    #define TRAP(k)   goto trap\n"
+  "    #include \"h_ctl.inc\"\n    #define LATER 1\n"
+  "  hostcall:                     // f\n    SYNC;\n"
+  "    fuel = (i64)t0;   // the next slice\n    ip = e;\n    goto *ip->h;\n")
+file(WRITE "${croot}/src/verify.cpp"
+  "static constexpr Packs packs{mkpacks()};\n"
+  "static b32 verify(swashm_Module *m, Code *c)\n{\n"
+  "    return accfield(c->n) && local(c);\n}\n")
+file(WRITE "${croot}/src/defs.cpp"
+  "// The contract\n"
+  "[[maybe_unused]] static constexpr i32 accfield(u32 flags)\n{\n}\n")
+file(WRITE "${croot}/fuzz/regress/fuzz_t/x" "")
+file(WRITE "${croot}/bench/baseline.md"
+  "Runs: clang 2 runs, worst 1.1x (a 0.5 s arm)\nand 1.2x. GCC 1 runs, worst 1.0x; done.\n")
+set(c71 "### 7.1 Dispatch\n\n`OA`, `NEXT`, `PUT` and `TRAP`.\n\n")
+string(CONCAT c74 "### 7.4 Host calls\n\n```cpp\n  hostcall:\n    SYNC;\n"
+        "    fuel = (i64)t0;\n    ip = e;   // resume\n    goto *ip->h;\n```\n\n")
+set(c613 "### 6.13 The verifier\n\n`packs` and `accfield(flags)`.\n\n")
+set(c95 "### 9.5 Fuzzing\n\n`fuzz_t` has some.\n\n")
+set(c12 "### 12.1 Rules\n\n`src/interp.cpp`\n\n### 12.2 M\n\n| `verify.cpp`, `defs.cpp` |\n\n")
+set(c14 "### 1.4 CMake\n\nproject(swashm VERSION 1.2.3 LANGUAGES CXX)\n\n")
+file(WRITE "${DIR}/cok.md" "${c14}${c613}${c71}${c74}${c95}${c12}")
+string(REPLACE "1.2.3" "1.2.4" cver "${c14}")
+file(WRITE "${DIR}/cver.md" "${cver}${c613}${c71}${c74}${c95}${c12}")
+string(REPLACE "`PUT` and " "" c71put "${c71}")
+file(WRITE "${DIR}/c71.md" "${c14}${c613}${c71put}${c74}${c95}${c12}")
+string(REPLACE "    ip = e;" "    ip = e;\n    ACCKILL;" c74k "${c74}")
+file(WRITE "${DIR}/c74.md" "${c14}${c613}${c71}${c74k}${c95}${c12}")
+string(REPLACE "`packs` and " "" c613t "${c613}")
+file(WRITE "${DIR}/c613.md" "${c14}${c613t}${c71}${c74}${c95}${c12}")
+string(REPLACE " and `accfield(flags)`" "" c613h "${c613}")
+file(WRITE "${DIR}/c613h.md" "${c14}${c613h}${c71}${c74}${c95}${c12}")
+string(REPLACE "has some" "has none" c95n "${c95}")
+file(WRITE "${DIR}/c95.md" "${c14}${c613}${c71}${c74}${c95n}${c12}")
+string(REPLACE ", `defs.cpp`" "" c12d "${c12}")
+file(WRITE "${DIR}/c12.md" "${c14}${c613}${c71}${c74}${c95}${c12d}")
+file(WRITE "${DIR}/crep.md"
+  "${c14}${c613}${c71}${c74}${c95}${c12}Notes for the lead to take or leave.\n")
+file(WRITE "${DIR}/cno74.md" "${c14}${c613}${c71}${c95}${c12}")
+set(cargs "-DROOT=${croot}")
+expect(designcode.cmake pass ${cargs} "-DDESIGN=${DIR}/cok.md")
+expect(designcode.cmake "disagrees: version:design:1.2.4\n"
+       ${cargs} "-DDESIGN=${DIR}/cver.md")
+expect(designcode.cmake "disagrees: 7.1:PUT\n" ${cargs} "-DDESIGN=${DIR}/c71.md")
+expect(designcode.cmake "disagrees: 7.4:hostcall\n"
+       ${cargs} "-DDESIGN=${DIR}/c74.md")
+expect(designcode.cmake "disagrees: 6.13:packs\n"
+       ${cargs} "-DDESIGN=${DIR}/c613.md")
+expect(designcode.cmake "disagrees: 6.13:accfield\n"
+       ${cargs} "-DDESIGN=${DIR}/c613h.md")
+expect(designcode.cmake "disagrees: 9.5:fuzz_t-has-regress\n"
+       ${cargs} "-DDESIGN=${DIR}/c95.md")
+expect(designcode.cmake "disagrees: 12:defs.cpp\n"
+       ${cargs} "-DDESIGN=${DIR}/c12.md")
+expect(designcode.cmake "disagrees: report:to-take-or-leave\n"
+       ${cargs} "-DDESIGN=${DIR}/crep.md")
+expect(designcode.cmake "no section 7.4 in" ${cargs} "-DDESIGN=${DIR}/cno74.md")
+file(COPY "${croot}/" DESTINATION "${DIR}/codetree2")
+file(WRITE "${DIR}/codetree2/doc/embedding.md" "  GIT_TAG        v0.1.0)\n")
+file(WRITE "${DIR}/codetree2/bench/baseline.md" "clang 3 runs, worst 1.1x and 1.2x.\n")
+expect(designcode.cmake
+       "disagrees: version:embedding.md:0.1.0[ \n]+baseline:3-runs-2-ratios\n"
+       "-DROOT=${DIR}/codetree2" "-DDESIGN=${DIR}/cok.md")
+expect(designcode.cmake "no swashm.h under"
+       "-DROOT=${DIR}/designtree" "-DDESIGN=${DIR}/cok.md")
+
 if(failures)
   message(FATAL_ERROR "gateselftest:${failures}")
 endif()
-message(STATUS "gateselftest: the four gates hold their limits")
+message(STATUS "gateselftest: the five gates hold their limits")

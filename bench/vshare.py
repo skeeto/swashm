@@ -11,8 +11,10 @@
 #
 # per module, with the module's size and IR cells and the verifier's cost
 # per cell. With no files it times the default set: the largest spec2
-# suite modules, every bench kernel, and the synthetic big.wasm and
-# bigfn.wasm, generated (wat2wasm, wabt) into the build directory.
+# suite modules, every bench kernel, the synthetic big.wasm and
+# bigfn.wasm, generated (wat2wasm, wabt) into the build directory, and
+# smithbig.wasm, design §10.1's "big" (bench/bigwasm.cpp: 20,000 smith
+# functions, 10 MB, as run.py --load and CTest bench/big make it).
 #
 #   --cxx CXX         the compiler (Homebrew clang when present, else c++)
 #   --build-dir DIR   scratch directory for binaries and generated
@@ -24,21 +26,35 @@
 #   --target PCT      the share to judge against (25)
 #   --all             every module in --spec that loads, not just the
 #                     largest; modules without code don't count, and
-#                     those under a microsecond are noisy
+#                     those under a microsecond are noisy. Without it,
+#                     every module named or in the default set must load
 #   --markdown        print a Markdown table
+#   --host HOST       time on HOST, a Windows machine with w64devkit (as
+#                     run.py --host): copies both source trees, vshare.cpp,
+#                     wintime.c and the modules (made here) there by scp,
+#                     builds "with" and "without" with g++ -O2, and runs
+#                     each pinned to --pin by wintime, after run.py's
+#                     check that no other pinned process holds that core
+#   --pin CPU         the logical processor for --host (2)
+#   --remote-dir D    the staging directory under the host's %TMP%
+#                     (vshare)
 #
 # Exit status: 0 when every module is at or under the target, 1 if one
-# is over, 2 on a build or load failure.
+# is over, 2 on a build or load failure: a module that does not load
+# (outside --all), one that loads in only one of the two builds (even
+# with --all), or a module of the default set missing from --spec.
 #
-# Owner: M2 verify (the M5 gate reruns it).
+# Owner: M2 verify (the M5 gate reruns it); smithbig.wasm, M5 bench.
 #
 # This is free and unencumbered software released into the public domain.
 import argparse
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKIP = ("    if (!verify(x->m, c, *x->scratch)) {",
@@ -95,6 +111,58 @@ def build(cxx, src, out):
     subprocess.run(cmd, check=True)
 
 
+LINE = re.compile(r'^(\S+) (\d+) (\d+) ([\d.]+)\r?$')
+
+
+def remote(a, bd, nov, files):
+    """--host: stage, build, and return a function that runs one binary
+    pinned there on every file, giving its output with local paths."""
+    sys.path.insert(0, os.path.join(ROOT, 'bench'))
+    sys.dont_write_bytecode = True   # no bench/__pycache__
+    import run as rp
+    rp.SSHCTL = os.path.join(bd, 'ssh-%h')
+    rp.REMOTE = (a.host, a.pin, a.remote_dir)
+    names = {f'm/{i}-{os.path.basename(f)}': f for i, f in enumerate(files)}
+    tarpath = os.path.join(bd, a.remote_dir + '.tar')
+    with tarfile.open(tarpath, 'w') as t:
+        t.add(os.path.join(ROOT, 'src'), 'src', filter=rp.keep)
+        t.add(os.path.join(nov, 'src'), 'nov/src', filter=rp.keep)
+        for h in ('swashm.h', 'swashm_test.h'):
+            t.add(os.path.join(ROOT, h), h)
+            t.add(os.path.join(nov, h), 'nov/' + h)
+        for f in ('vshare.cpp', 'wintime.c'):
+            t.add(os.path.join(ROOT, 'bench', f), 'bench/' + f)
+        for n, f in names.items():
+            t.add(f, n)
+    fl = ('-std=c++20 -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics'
+          ' -ffp-contract=off -fno-math-errno -w')
+    rp.send_remote(tarpath, f"""g++ {fl} -I . -o with.exe bench/vshare.cpp
+g++ {fl} -I nov -o without.exe bench/vshare.cpp
+echo "remote: with.exe, without.exe: g++ {fl}"
+""")
+    load = os.getloadavg()
+    print(f'# host {a.host}, pinned to logical processor {a.pin}; local load'
+          f' average {load[0]:.2f}')
+    rp.check_core()
+
+    def runv(v, reps):
+        out, err, bad = [], [], 0
+        chunk = list(names)
+        # cmd.exe takes about 8,000 characters per line.
+        for i in range(0, len(chunk), 100):
+            _, status, text = rp.run_remote([v + '.exe', str(reps)] +
+                                            chunk[i:i+100])
+            bad |= status
+            for line in text.splitlines():
+                m = LINE.match(line)
+                if m and m.group(1) in names:
+                    out.append(' '.join((names[m.group(1)],) + m.groups()[1:]))
+                elif line.strip() and not line.startswith('wintime:'):
+                    err.append(line.rstrip('\r') + '\n')
+        return bad, '\n'.join(out), ''.join(err)
+    return runv
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('files', nargs='*')
@@ -108,6 +176,9 @@ def main():
     p.add_argument('--target', type=float, default=25)
     p.add_argument('--all', action='store_true')
     p.add_argument('--markdown', action='store_true')
+    p.add_argument('--host')
+    p.add_argument('--pin', type=int, default=2)
+    p.add_argument('--remote-dir', default='vshare')
     a = p.parse_args()
 
     bd = os.path.abspath(a.build_dir)
@@ -123,11 +194,12 @@ def main():
     if text.count(SKIP[0]) != 1:
         sys.exit('vshare.py: cannot find the verify call in xfinish')
     open(xlat, 'w').write(text.replace(SKIP[0], SKIP[1]))
-    try:
-        build(a.cxx, ROOT, os.path.join(bd, 'with'))
-        build(a.cxx, nov, os.path.join(bd, 'without'))
-    except subprocess.CalledProcessError:
-        return 2
+    if not a.host:
+        try:
+            build(a.cxx, ROOT, os.path.join(bd, 'with'))
+            build(a.cxx, nov, os.path.join(bd, 'without'))
+        except subprocess.CalledProcessError:
+            return 2
 
     files = a.files
     if not files:
@@ -135,7 +207,13 @@ def main():
         if a.all:
             files = sorted(os.path.join(a.spec, s) for s in os.listdir(a.spec)
                            if s.endswith('.wasm'))
-        files = [f for f in files if os.path.exists(f)]
+        missing = [f for f in files if not os.path.exists(f)]
+        if missing and not a.all:
+            names = ', '.join(os.path.basename(f) for f in missing)
+            print(f'vshare.py: {len(missing)} of the {len(SPEC)} spec2'
+                  f' modules are not in {a.spec}: {names}; build the spec2'
+                  ' suite or pass --spec', file=sys.stderr)
+            return 2
         kd = os.path.join(ROOT, 'bench/kernels')
         files += sorted(os.path.join(kd, k) for k in os.listdir(kd)
                         if k.endswith('.wasm'))
@@ -144,29 +222,57 @@ def main():
             if not os.path.exists(path):
                 gen(path, nf, ns)
             files.append(path)
+        bigexe = os.path.join(bd, 'bigwasm')
+        path = os.path.join(bd, 'smithbig.wasm')
+        subprocess.run([a.cxx, '-std=c++20', '-O2', '-w', '-o', bigexe,
+                        os.path.join(ROOT, 'bench/bigwasm.cpp')], check=True)
+        subprocess.run([bigexe, '20000', path], check=True)
+        files.append(path)
+
+    def runv(v, reps):
+        r = subprocess.run([os.path.join(bd, v), str(reps)] + files,
+                           capture_output=True, text=True)
+        return r.returncode, r.stdout, r.stderr
+    if a.host:
+        runv = remote(a, bd, nov, files)
 
     best = {}
     for _ in range(a.rounds):
         for v in ('with', 'without'):
-            r = subprocess.run([os.path.join(bd, v), str(a.reps)] + files,
-                               capture_output=True, text=True)
-            if r.returncode:
-                sys.stderr.write(r.stderr)
+            status, stdout, stderr = runv(v, a.reps)
+            # vshare's 1 is a module that did not load, which --all
+            # skips; the check after the rounds catches the others.
+            if status and (status != 1 or not a.all):
+                sys.stderr.write(stderr)
                 return 2
             if v == 'with' and not a.all:
-                sys.stderr.write(r.stderr)
-            for line in r.stdout.splitlines():
+                sys.stderr.write(stderr)
+            for line in stdout.splitlines():
                 path, size, cells, us = line.rsplit(' ', 3)
                 k = (v, path)
                 best[k] = min(best.get(k, 1e18), float(us))
                 best[('info', path)] = (int(size), int(cells))
 
+    if a.host:
+        sys.modules['run'].check_core()
     over = 0
     if a.markdown:
         print('| module | bytes | cells | load us | without | share |'
               ' ns/cell |')
         print('|---|---:|---:|---:|---:|---:|---:|')
-    files = [f for f in files if ('with', f) in best and ('without', f) in best]
+    bad = 0
+    for f in files:
+        w, wo = ('with', f) in best, ('without', f) in best
+        if w != wo:
+            print(f'vshare.py: {f}: loads only {"with" if w else "without"}'
+                  ' the verifier', file=sys.stderr)
+            bad = 1
+        elif not w and not a.all:
+            print(f'vshare.py: {f}: did not load', file=sys.stderr)
+            bad = 1
+    if bad:
+        return 2
+    files = [f for f in files if ('with', f) in best]
     for f in files:
         w, wo = best[('with', f)], best[('without', f)]
         size, cells = best[('info', f)]

@@ -5,7 +5,8 @@
 // one simd.cpp helper with slot pointers (§7.9), which reads every
 // operand before writing the destination, so run() keeps no v128 in its
 // own frame at any optimization level (simd.cpp's CHEAP helpers inline
-// only where a v128 fits a register). A v128 operand is two slots from
+// only where a v128 fits a register, and VINLINE's -O0 macros, below,
+// only on hosts where it does). A v128 operand is two slots from
 // its field; VD, VA, VB and VC point at them, and in SWASHM_TEST builds
 // check the second slot against the frame, which covers the first.
 // Scalar operands and results go through OA, OB and OD as everywhere:
@@ -28,20 +29,189 @@
 #define VC  (&SLOT(ip[1].r.c + 1) - 1)
 #define VK  (&ip[2].k)                  // a K op's constant b
 
-// t0 = the effective address of an n-byte access; trap if out of bounds
-#define VMEM(n)                                                             \
+// t0 = the effective address of an n-byte access; trap if out of bounds.
+// In 64-bit -O0 builds the check comes first, as for MEMADDR (h_mem.inc).
+#if O0INLINE
+#  define VMEM(n)                                                           \
+    if (memout((u64)(u32)OA + (u32)ip[1].ri.i, n, memsize))                 \
+        TRAP(SWASHM_TRAP_MEMORY);                                           \
+    t0 = (u64)(u32)OA + (u32)ip[1].ri.i
+#  define VMEMA(n)                                                          \
+    if (memout((u64)(u32)(OA + (u32)ip[1].ri.i), n, memsize))              \
+        TRAP(SWASHM_TRAP_MEMORY);                                           \
+    t0 = (u32)(OA + (u32)ip[1].ri.i)
+#  define VLANE(n)                                                          \
+    if (memout((u64)(u32)OA + ip[2].w.lo, n, memsize))                      \
+        TRAP(SWASHM_TRAP_MEMORY);                                           \
+    t0 = (u64)(u32)OA + ip[2].w.lo
+#else
+#  define VMEM(n)                                                           \
     t0 = (u32)OA;                                                           \
     t1 = (u32)ip[1].ri.i;                                                   \
     t0 += t1;                                                               \
     if (memout(t0, n, memsize)) TRAP(SWASHM_TRAP_MEMORY)
-#define VMEMA(n)                                                            \
+#  define VMEMA(n)                                                          \
     t0 = (u32)(OA + (u32)ip[1].ri.i);                                       \
     if (memout(t0, n, memsize)) TRAP(SWASHM_TRAP_MEMORY)
-#define VLANE(n)                                                            \
+#  define VLANE(n)                                                          \
     t0 = (u32)OA;                                                           \
     t1 = ip[2].w.lo;                                                        \
     t0 += t1;                                                               \
     if (memout(t0, n, memsize)) TRAP(SWASHM_TRAP_MEMORY)
+#endif
+
+// -O0 (§7.7, §10.2). Each helper call above costs the simd kernel more
+// than its vector work: the call, the helper's frame, its arguments
+// spilled and reloaded, the v128 copied in and out of locals. So in
+// 64-bit -O0 builds on little-endian x86-64 and AArch64, where a v128
+// is a register, VINLINE, macros of the hot helpers' names stand in for
+// them here, each one statement over the slots and memory with no
+// locals: an unaligned may_alias vector lvalue per operand (V8 to VF64),
+// the same lane arithmetic as simd.cpp's, the destination written last
+// (rule 3). AArch64's shuffle and swizzle are its tbl and tbx, as in
+// simd.cpp, the asm's output the destination itself. The other helpers
+// stay calls, and optimized builds never see any of this.
+#if O0INLINE && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    (defined(__x86_64__) || defined(__aarch64__))
+#  define VINLINE 1
+#  define VTYPE(t, s) t __attribute((vector_size(s), aligned(1), may_alias))
+    typedef VTYPE(u8,  16) V8;
+    typedef VTYPE(i8,  16) VI8;
+    typedef VTYPE(u16, 16) V16;
+    typedef VTYPE(i16, 16) VI16;
+    typedef VTYPE(u32, 16) V32;
+    typedef VTYPE(i32, 16) VI32;
+    typedef VTYPE(u64, 16) V64;
+    typedef VTYPE(i64, 16) VI64;
+    typedef VTYPE(f32, 16) VF32;
+    typedef VTYPE(f64, 16) VF64;
+    typedef VTYPE(u8,  8)  V8x8;    // the narrow sources of the widenings
+    typedef VTYPE(i8,  8)  VI8x8;
+    typedef VTYPE(u16, 8)  V16x4;
+    typedef VTYPE(i16, 8)  VI16x4;
+    typedef VTYPE(u32, 8)  V32x2;
+    typedef VTYPE(i32, 8)  VI32x2;
+    typedef VTYPE(u8,  4)  V8x4;
+    typedef VTYPE(i8,  4)  VI8x4;
+#  undef VTYPE
+#  define VV(T, p)    (*(T *)(p))
+#  define VSET(T, d, e) (void)(VV(T, d) = (e))
+#  define VCVT(e, T)  __builtin_convertvector(e, T)
+#  define VLO8(T, a)  __builtin_shufflevector(VV(T, a), VV(T, a),           \
+                                              0, 1, 2, 3, 4, 5, 6, 7)
+#  define VHI8(T, a)  __builtin_shufflevector(VV(T, a), VV(T, a),           \
+                                              8, 9, 10, 11, 12, 13, 14, 15)
+#  define VLO4(T, a)  __builtin_shufflevector(VV(T, a), VV(T, a), 0, 1, 2, 3)
+#  define VHI4(T, a)  __builtin_shufflevector(VV(T, a), VV(T, a), 4, 5, 6, 7)
+#  define VSAT8U(a)   VCVT((VV(VI16, a) & ~(VV(VI16, a) >> 15)) |          \
+                           (VV(VI16, a) > 255), V8x8)
+// Memory
+#  define v128load(d, p)        VSET(V8, d, VV(V8, p))
+#  define v128store(p, v)       VSET(V8, p, VV(V8, v))
+#  define v128load8x8s(d, p)    VSET(V16, d, (V16)VCVT(VV(VI8x8, p), VI16))
+#  define v128load8x8u(d, p)    VSET(V16, d, VCVT(VV(V8x8, p), V16))
+#  define v128load16x4s(d, p)   VSET(V32, d, (V32)VCVT(VV(VI16x4, p), VI32))
+#  define v128load16x4u(d, p)   VSET(V32, d, VCVT(VV(V16x4, p), V32))
+#  define v128load32x2s(d, p)   VSET(V64, d, (V64)VCVT(VV(VI32x2, p), VI64))
+#  define v128load32x2u(d, p)   VSET(V64, d, VCVT(VV(V32x2, p), V64))
+#  define v128load8x4s(d, p)    VSET(V32, d, (V32)VCVT(VV(VI8x4, p), VI32))
+#  define v128load8x4u(d, p)    VSET(V32, d, VCVT(VV(V8x4, p), V32))
+#  define v128load8splat(d, p)  VSET(V8,  d, (V8){}  + *(p))
+#  define v128load16splat(d, p) VSET(V16, d, (V16){} + *(U16u *)(p))
+#  define v128load32splat(d, p) VSET(V32, d, (V32){} + *(U32u *)(p))
+#  define v128load64splat(d, p) VSET(V64, d, (V64){} + *(U64u *)(p))
+#  define v128load32zero(d, p)  VSET(V32, d, ((V32){*(U32u *)(p)}))
+#  define v128load64zero(d, p)  VSET(V64, d, ((V64){*(U64u *)(p)}))
+#  define v128store8lane(p, v, k)  (void)(*(p) = ((u8 *)(v))[(k) & 15])
+#  define v128store16lane(p, v, k) (void)(*(U16u *)(p) = ((U16u *)(v))[(k) & 7])
+#  define v128store32lane(p, v, k) (void)(*(U32u *)(p) = ((U32u *)(v))[(k) & 3])
+#  define v128store64lane(p, v, k) (void)(*(U64u *)(p) = ((U64u *)(v))[(k) & 1])
+// Shuffles and splats
+#  if defined(__aarch64__)
+#    define i8x16shuffle(d, a, b, idx)                                      \
+        __asm__ ("tbl %0.16b, {%1.16b}, %3.16b\n\t"                         \
+                 "tbx %0.16b, {%2.16b}, %4.16b"                             \
+                 : "=&w"(VV(V8, d))                                         \
+                 : "w"(VV(V8, a)), "w"(VV(V8, b)),                          \
+                   "w"(VV(V8, idx) & 31), "w"((VV(V8, idx) & 31) - 16))
+#    define i8x16swizzle(d, a, b)                                           \
+        __asm__ ("tbl %0.16b, {%1.16b}, %2.16b"                             \
+                 : "=w"(VV(V8, d)) : "w"(VV(V8, a)), "w"(VV(V8, b)))
+#  endif
+#  define i8x16splat(d, x)      VSET(V8,  d, (V8){}  + (u8)(x))
+#  define i16x8splat(d, x)      VSET(V16, d, (V16){} + (u16)(x))
+#  define i32x4splat(d, x)      VSET(V32, d, (V32){} + (u32)(x))
+#  define i64x2splat(d, x)      VSET(V64, d, (V64){} + (u64)(x))
+// Bitwise
+#  define v128not(d, a)         VSET(V8, d, ~VV(V8, a))
+#  define v128and(d, a, b)      VSET(V8, d, VV(V8, a) & VV(V8, b))
+#  define v128andnot(d, a, b)   VSET(V8, d, VV(V8, a) & ~VV(V8, b))
+#  define v128or(d, a, b)       VSET(V8, d, VV(V8, a) | VV(V8, b))
+#  define v128xor(d, a, b)      VSET(V8, d, VV(V8, a) ^ VV(V8, b))
+// Integer lanes: unsigned arithmetic, signed views by cast, counts masked
+#  define i8x16add(d, a, b)     VSET(V8,  d, VV(V8,  a) + VV(V8,  b))
+#  define i8x16sub(d, a, b)     VSET(V8,  d, VV(V8,  a) - VV(V8,  b))
+#  define i16x8add(d, a, b)     VSET(V16, d, VV(V16, a) + VV(V16, b))
+#  define i16x8sub(d, a, b)     VSET(V16, d, VV(V16, a) - VV(V16, b))
+#  define i16x8mul(d, a, b)     VSET(V16, d, VV(V16, a) * VV(V16, b))
+#  define i32x4add(d, a, b)     VSET(V32, d, VV(V32, a) + VV(V32, b))
+#  define i32x4sub(d, a, b)     VSET(V32, d, VV(V32, a) - VV(V32, b))
+#  define i32x4mul(d, a, b)     VSET(V32, d, VV(V32, a) * VV(V32, b))
+#  define i64x2add(d, a, b)     VSET(V64, d, VV(V64, a) + VV(V64, b))
+#  define i64x2sub(d, a, b)     VSET(V64, d, VV(V64, a) - VV(V64, b))
+#  define i16x8abs(d, a)        VSET(V16, d, (VV(V16, a) ^                  \
+                                    (V16)(VV(VI16, a) >> 15)) -             \
+                                    (V16)(VV(VI16, a) >> 15))
+#  define i32x4abs(d, a)        VSET(V32, d, (VV(V32, a) ^                  \
+                                    (V32)(VV(VI32, a) >> 31)) -             \
+                                    (V32)(VV(VI32, a) >> 31))
+#  define i8x16shl(d, a, n)     VSET(V8,  d, VV(V8,  a) << (i32)((n) & 7))
+#  define i8x16shru(d, a, n)    VSET(V8,  d, VV(V8,  a) >> (i32)((n) & 7))
+#  define i16x8shl(d, a, n)     VSET(V16, d, VV(V16, a) << (i32)((n) & 15))
+#  define i16x8shru(d, a, n)    VSET(V16, d, VV(V16, a) >> (i32)((n) & 15))
+#  define i16x8shrs(d, a, n)    VSET(V16, d, (V16)(VV(VI16, a) >>           \
+                                                   (i32)((n) & 15)))
+#  define i32x4shl(d, a, n)     VSET(V32, d, VV(V32, a) << (i32)((n) & 31))
+#  define i32x4shru(d, a, n)    VSET(V32, d, VV(V32, a) >> (i32)((n) & 31))
+#  define i32x4shrs(d, a, n)    VSET(V32, d, (V32)(VV(VI32, a) >>           \
+                                                   (i32)((n) & 31)))
+#  define i64x2shl(d, a, n)     VSET(V64, d, VV(V64, a) << (i32)((n) & 63))
+#  define i64x2shru(d, a, n)    VSET(V64, d, VV(V64, a) >> (i32)((n) & 63))
+// Narrowing: each operand's negative lanes to 0 by their spread sign,
+// lanes past 255 to all ones by their compare's mask, truncated (VSAT8U),
+// then a's lanes and b's. Not one 32-byte vector of both: mingw GCC
+// spilled its temporaries, 624 B more frame.
+#  define i8x16narrowi16x8u(d, a, b)                                        \
+    VSET(V8, d, __builtin_shufflevector(VSAT8U(a), VSAT8U(b),               \
+                                        0, 1, 2, 3, 4, 5, 6, 7,             \
+                                        8, 9, 10, 11, 12, 13, 14, 15))
+// Widening: half a shape's lanes, converted
+#  define i16x8extendlowi8x16s(d, a)  VSET(V16, d, (V16)VCVT(VLO8(VI8, a), VI16))
+#  define i16x8extendhighi8x16s(d, a) VSET(V16, d, (V16)VCVT(VHI8(VI8, a), VI16))
+#  define i16x8extendlowi8x16u(d, a)  VSET(V16, d, VCVT(VLO8(V8, a), V16))
+#  define i16x8extendhighi8x16u(d, a) VSET(V16, d, VCVT(VHI8(V8, a), V16))
+#  define i32x4extendlowi16x8s(d, a)  VSET(V32, d, (V32)VCVT(VLO4(VI16, a), VI32))
+#  define i32x4extendhighi16x8s(d, a) VSET(V32, d, (V32)VCVT(VHI4(VI16, a), VI32))
+#  define i32x4extendlowi16x8u(d, a)  VSET(V32, d, VCVT(VLO4(V16, a), V32))
+#  define i32x4extendhighi16x8u(d, a) VSET(V32, d, VCVT(VHI4(V16, a), V32))
+#  define i32x4extendlowi8x16s(d, a)  VSET(V32, d, (V32)VCVT(VLO4(VI8, a), VI32))
+#  define i32x4extendlowi8x16u(d, a)  VSET(V32, d, VCVT(VLO4(V8, a), V32))
+// Float lanes: one IEEE vector operation, as simd.cpp's CHEAP helpers
+// (F32LANES is 0 on these hosts), add and mul through its VFOP, one asm
+// instruction with a first, so a's NaN wins as at -O2 (§7.8)
+#  define f32x4add(d, a, b)     VFOP(VV(VF32, d), add, 32,                 \
+                                     VV(VF32, a), VV(VF32, b))
+#  define f32x4sub(d, a, b)     VSET(VF32, d, VV(VF32, a) - VV(VF32, b))
+#  define f32x4mul(d, a, b)     VFOP(VV(VF32, d), mul, 32,                 \
+                                     VV(VF32, a), VV(VF32, b))
+#  define f64x2add(d, a, b)     VFOP(VV(VF64, d), add, 64,                 \
+                                     VV(VF64, a), VV(VF64, b))
+#  define f64x2sub(d, a, b)     VSET(VF64, d, VV(VF64, a) - VV(VF64, b))
+#  define f64x2mul(d, a, b)     VFOP(VV(VF64, d), mul, 64,                 \
+                                     VV(VF64, a), VV(VF64, b))
+#else
+#  define VINLINE 0
+#endif
 
 L_V128LOAD:
     VMEM(16);
@@ -444,3 +614,89 @@ L_I32X4MULK:                  i32x4mul(VD, VA, VK);                  NEXT(4);
 #undef VMEM
 #undef VMEMA
 #undef VLANE
+#if VINLINE
+#  undef VV
+#  undef VSET
+#  undef VCVT
+#  undef VLO8
+#  undef VHI8
+#  undef VLO4
+#  undef VHI4
+#  undef VSAT8U
+#  undef v128load
+#  undef v128store
+#  undef v128load8x8s
+#  undef v128load8x8u
+#  undef v128load16x4s
+#  undef v128load16x4u
+#  undef v128load32x2s
+#  undef v128load32x2u
+#  undef v128load8x4s
+#  undef v128load8x4u
+#  undef v128load8splat
+#  undef v128load16splat
+#  undef v128load32splat
+#  undef v128load64splat
+#  undef v128load32zero
+#  undef v128load64zero
+#  undef v128store8lane
+#  undef v128store16lane
+#  undef v128store32lane
+#  undef v128store64lane
+#  undef i8x16shuffle
+#  undef i8x16swizzle
+#  undef i8x16splat
+#  undef i16x8splat
+#  undef i32x4splat
+#  undef i64x2splat
+#  undef v128not
+#  undef v128and
+#  undef v128andnot
+#  undef v128or
+#  undef v128xor
+#  undef i8x16add
+#  undef i8x16sub
+#  undef i16x8add
+#  undef i16x8sub
+#  undef i16x8mul
+#  undef i32x4add
+#  undef i32x4sub
+#  undef i32x4mul
+#  undef i64x2add
+#  undef i64x2sub
+#  undef i16x8abs
+#  undef i32x4abs
+#  undef i8x16shl
+#  undef i8x16shru
+#  undef i16x8shl
+#  undef i16x8shru
+#  undef i16x8shrs
+#  undef i32x4shl
+#  undef i32x4shru
+#  undef i32x4shrs
+#  undef i64x2shl
+#  undef i64x2shru
+#  undef i8x16narrowi16x8u
+#  undef i16x8extendlowi8x16s
+#  undef i16x8extendhighi8x16s
+#  undef i16x8extendlowi8x16u
+#  undef i16x8extendhighi8x16u
+#  undef i32x4extendlowi16x8s
+#  undef i32x4extendhighi16x8s
+#  undef i32x4extendlowi16x8u
+#  undef i32x4extendhighi16x8u
+#  undef i32x4extendlowi8x16s
+#  undef i32x4extendlowi8x16u
+#  undef f32x4add
+#  undef f32x4sub
+#  undef f32x4mul
+#  undef f64x2add
+#  undef f64x2sub
+#  undef f64x2mul
+#endif
+#undef VINLINE
+#undef VFOP
+#undef VFOP32
+#undef VFOP64
+#undef VFOP_add
+#undef VFOP_mul
