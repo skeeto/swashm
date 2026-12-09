@@ -26,9 +26,11 @@
 //                only the module and load lines
 //   --skip-internal
 //                exit 77, CTest's skip, if the call stops on
-//                SWASHM_TRAP_INTERNAL: for the smoke CTest of a kernel
-//                whose instructions translate to that trap until their
-//                milestone lands (simd until M3's simd and simdx)
+//                SWASHM_TRAP_INTERNAL or the load is MALFORMED: for the
+//                smoke CTest of a kernel whose instructions translate to
+//                that trap, or don't decode, until their milestone lands
+//                (simd until M3's simd and simdx, tailcall until M6's
+//                tail)
 //
 // Output, on standard output, one "key: value" line each:
 //
@@ -324,7 +326,8 @@ static void usage(Output *e)
         "  --region B   store region bytes (min(256 MiB, what is left))\n"
         "  --loads L    load exactly L times (default: about 20 ms of loads)\n"
         "  --load-only  load only: swashm-bench --load-only FILE.wasm\n"
-        "  --skip-internal  exit 77 on an internal trap (pending features)\n");
+        "  --skip-internal  exit 77 on an internal trap or a MALFORMED load\n"
+        "               (pending features)\n");
 }
 
 static Config parseargs(Output *e, Str *args, i32 nargs)
@@ -756,6 +759,12 @@ static i32 bench(Os *os, Arena a, Str *args, i32 nargs)
             print(e, ": ");
             print(e, fromswashm(ld.message));
             print(e, "\n");
+            if (c.skipinternal && ld.status==SWASHM_MALFORMED) {
+                print(e, "swashm-bench: skipped: the kernel needs a "
+                         "feature this build does not decode yet\n");
+                flush(e);
+                return EXIT_SKIP;
+            }
             flush(e);
             return EXIT_FAIL;
         }

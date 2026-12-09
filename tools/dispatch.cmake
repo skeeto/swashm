@@ -7,13 +7,15 @@
 # the count: each handler should keep its own dispatch branch, and a
 # collapse like perf's (83 of 575) shows here. M0 only prints it; M2
 # records per-compiler baselines, and from then on the gate fails beyond
-# 2% of its baseline. It also fails if zeroslots() calls anything, such
-# as memset or bzero (§12.3). Reads GNU objdump or llvm-objdump output;
-# counts arm64 br, x86 jmp *, ppc bctr, arm bx/ldr pc/mov pc, riscv jr,
-# s390x br. x86 compilers that default to -fcf-protection (CET) put an
-# endbr64 at every handler label, which grows run() without changing
-# dispatch; the count of those is printed too, for the baselines to
-# record.
+# 2% of its baseline. It also fails if zeroslots() or tailentry() (M6,
+# §11.1) calls anything, such as memset, memmove or bzero (§12.3): each
+# loop sits behind an empty asm for that, which a compiler or an edit
+# could undo with every test still passing. Reads GNU objdump or
+# llvm-objdump output; counts arm64 br, x86 jmp *, ppc bctr, arm bx/ldr
+# pc/mov pc, riscv jr, s390x br. x86 compilers that default to
+# -fcf-protection (CET) put an endbr64 at every handler label, which
+# grows run() without changing dispatch; the count of those is printed
+# too, for the baselines to record.
 # Spills (M5): run()'s stack-pointer-relative operands are counted
 # too (arm64 [sp, x86 (%rsp) and (%esp), ppc (r1), riscv (sp)):
 # ACCKILL, an empty asm in interp.cpp, keeps clang from spilling acc,
@@ -140,6 +142,7 @@ endfunction()
 
 locate("_ZL3runP11swashm_ExecPPKPv" run)
 locate("_ZL9zeroslotsP[A-Za-z0-9_]*" zero)
+locate("_ZL9tailentryP[A-Za-z0-9_]*" tail)
 
 # One located function's disassembly, with relocations
 function(disassemble fn out)
@@ -256,24 +259,30 @@ if(BASELINES)
   endif()
 endif()
 
-disassemble(zero lines)
-set(bad "")
-set(nzero 0)
-foreach(line IN LISTS lines)
-  if(line MATCHES "^ *[0-9a-f]+:")
-    math(EXPR nzero "${nzero} + 1")
+# A located function that must call nothing, by name for the messages
+function(nocalls fn what)
+  disassemble(${fn} lines)
+  set(bad "")
+  set(n 0)
+  foreach(line IN LISTS lines)
+    if(line MATCHES "^ *[0-9a-f]+:")
+      math(EXPR n "${n} + 1")
+    endif()
+    set(call "[ \t](bl|blr|blx|call[lq]?|bctrl|jal|jalr|brasl|basr)[ \t]")
+    if(line MATCHES "memset|memcpy|memmove|bzero" OR
+       (line MATCHES "^ *[0-9a-f]+:" AND line MATCHES "${call}"))
+      list(APPEND bad "${line}")
+    endif()
+  endforeach()
+  if(n EQUAL 0)
+    message(FATAL_ERROR "dispatch: no instructions in ${${fn}_SYM}")
   endif()
-  if(line MATCHES "memset|memcpy|memmove|bzero" OR
-     (line MATCHES "^ *[0-9a-f]+:" AND
-      line MATCHES "[ \t](bl|blr|blx|call[lq]?|bctrl|jal|jalr|brasl|basr)[ \t]"))
-    list(APPEND bad "${line}")
+  if(bad)
+    list(JOIN bad "\n  " bad)
+    message(FATAL_ERROR "dispatch: ${what} calls out:\n  ${bad}")
   endif()
-endforeach()
-if(nzero EQUAL 0)
-  message(FATAL_ERROR "dispatch: no instructions in ${zero_SYM}")
-endif()
-if(bad)
-  list(JOIN bad "\n  " bad)
-  message(FATAL_ERROR "dispatch: zeroslots() calls out:\n  ${bad}")
-endif()
-message(STATUS "dispatch: zeroslots(): no calls")
+  message(STATUS "dispatch: ${what}: no calls")
+endfunction()
+
+nocalls(zero "zeroslots()")
+nocalls(tail "tailentry()")

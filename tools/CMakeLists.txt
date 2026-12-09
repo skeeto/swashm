@@ -14,7 +14,8 @@
 #   gate-frames-O2         stackusage.cmake: run() <= 512 B, every frame
 #                          <= 3840 B
 #   gate-frames-O0         stackusage.cmake: run() and every frame
-#                          <= 3840 B
+#                          <= 3840 B (8 KiB when the tree's own
+#                          compiler is 32-bit ARM GCC, §7.7)
 #   gate-frames-test-O0    the same on an -O0 SWASHM_TEST object, whose
 #                          checked slot operands cost frame: run()
 #                          and every frame <= 16 KiB, so 32 reentries
@@ -28,11 +29,17 @@
 #   gate-frames-armhf-O2   arm-linux-musleabihf-g++ exists: run() and
 #                          every frame <= 8 KiB at -O0, its own limit
 #                          (§7.7), and as gate-frames-O2 at -O2
+#   gate-arm32probe        the probe that gives a tree whose own
+#   gate-arm32probe-native compiler is 32-bit ARM GCC the armhf -O0
+#                          limit takes armhf GCC, and a GNU tree's
+#                          own compiler exactly when it is 32-bit ARM
 #   gate-dispatch         dispatch.cmake: run()'s indirect branches at
 #                          -O2 within 2% of dispatch-baselines.txt,
 #                          and no call in zeroslots()
 #   gate-dispatch-pe64     the same on mingw GCC cross-compiled objects,
 #   gate-dispatch-pe32     when x86_64- and i686-w64-mingw32-g++ exist
+#   gate-dispatch-x64      the same, clang only, cross-compiled for
+#                          x86_64-linux-gnu (its spill count)
 #   gate-harden            harden.cmake: at most 10 harden sites in src/
 #   gate-verifier-size     verifiersize.cmake: the verifier part of
 #                          verify.cpp, "// The verifier" up to
@@ -91,13 +98,43 @@ if(SWASHM_TESTS)
             "-DSYMCHECK=${CMAKE_CURRENT_SOURCE_DIR}/symcheck.cmake"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/symselftest.cmake)
 
+  # A tree whose own compiler is armhf GCC, native or cross, takes the
+  # armhf -O0 limit below (§7.7), as gate-frames-armhf-O0 does, or its
+  # gate-frames-O0 fails on the frame that gate passes. The probe
+  # compiles only for 32-bit ARM (__arm__; AArch64 defines it not).
+  # gate-arm32probe checks that it tells the two apart: the armhf GCC,
+  # where one exists, takes it, and a GNU tree's own compiler takes it
+  # exactly when that tree got the armhf limit.
+  set(armhfO0 8192)
+  set(frameO0 3840)
+  set(arm32src "#if !defined(__arm__)
+#  error not 32-bit ARM
+#endif
+int main(void) { return 0; }
+")
+  set(arm32probe ${CMAKE_CURRENT_BINARY_DIR}/arm32probe.cpp)
+  file(WRITE ${arm32probe} "${arm32src}")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    check_cxx_source_compiles("${arm32src}" SWASHM_GNU_ARM32)
+    if(SWASHM_GNU_ARM32)
+      set(frameO0 ${armhfO0})
+    endif()
+    add_test(NAME gate-arm32probe-native
+      COMMAND ${CMAKE_CXX_COMPILER} -fsyntax-only ${arm32probe})
+    if(NOT SWASHM_GNU_ARM32)
+      set_tests_properties(gate-arm32probe-native PROPERTIES WILL_FAIL ON)
+    endif()
+    set_tests_properties(gate-arm32probe-native PROPERTIES LABELS gate)
+  endif()
+
   set(stackusage -P ${CMAKE_CURRENT_SOURCE_DIR}/stackusage.cmake)
   add_test(NAME gate-frames-O2
     COMMAND ${CMAKE_COMMAND} "-DOBJ=$<TARGET_OBJECTS:swashm-gate-O2>"
             -DRUNMAX=512 -DMAX=3840 ${stackusage})
   add_test(NAME gate-frames-O0
     COMMAND ${CMAKE_COMMAND} "-DOBJ=$<TARGET_OBJECTS:swashm-gate-O0>"
-            -DRUNMAX=3840 -DMAX=3840 ${stackusage})
+            -DRUNMAX=${frameO0} -DMAX=${frameO0} ${stackusage})
   add_test(NAME gate-frames-test-O0
     COMMAND ${CMAKE_COMMAND} "-DOBJ=$<TARGET_OBJECTS:swashm-gate-test-O0>"
             -DRUNMAX=16384 -DMAX=16384 ${stackusage})
@@ -152,6 +189,33 @@ if(SWASHM_TESTS)
                              PROPERTIES LABELS gate)
       endforeach()
     endforeach()
+    # Clang's x86-64 spills (dispatch-baselines.txt), which only a cross
+    # check saw: M6's tail calls once raised them by a third (§17).
+    execute_process(
+      COMMAND ${CMAKE_CXX_COMPILER} --target=x86_64-linux-gnu -c ${probe}
+              -o ${CMAKE_CURRENT_BINARY_DIR}/crossprobe-x64.o
+      RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET)
+    # The host's objdump may be GNU's for another architecture (aarch64
+    # Linux), which can't read x86-64: use the compiler's llvm-objdump.
+    string(REGEX MATCH "^[0-9]+" major "${CMAKE_CXX_COMPILER_VERSION}")
+    get_filename_component(cxxdir ${CMAKE_CXX_COMPILER} DIRECTORY)
+    find_program(SWASHM_X64_OBJDUMP NAMES llvm-objdump llvm-objdump-${major}
+                 HINTS ${cxxdir} /usr/lib/llvm-${major}/bin)
+    if(rc EQUAL 0 AND SWASHM_X64_OBJDUMP)
+      set(obj ${CMAKE_CURRENT_BINARY_DIR}/gate-dispatch-x64.o)
+      add_custom_command(OUTPUT ${obj}
+        COMMAND ${CMAKE_CXX_COMPILER} --target=x86_64-linux-gnu -std=c++20
+                ${SWASHM_BASEFLAGS} -O2 -c
+                ${PROJECT_SOURCE_DIR}/src/swashm.cpp -o ${obj}
+        DEPENDS ${gatedeps} VERBATIM)
+      add_custom_target(swashm-gate-dispatch-x64 ALL DEPENDS ${obj})
+      add_test(NAME gate-dispatch-x64
+        COMMAND ${CMAKE_COMMAND} "-DOBJDUMP=${SWASHM_X64_OBJDUMP}" -DOBJ=${obj}
+                -DCOMPILER=Clang-${major}
+                "-DBASELINES=${CMAKE_CURRENT_SOURCE_DIR}/dispatch-baselines.txt"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.cmake)
+      set_tests_properties(gate-dispatch-x64 PROPERTIES LABELS gate)
+    endif()
   endif()
 
   add_test(NAME gate-harden
@@ -245,7 +309,7 @@ if(SWASHM_TESTS)
   if(SWASHM_ARMHF_CXX)
     set(armflags ${SWASHM_BASEFLAGS})
     list(REMOVE_ITEM armflags -msse2 -mfpmath=sse)
-    foreach(lim "O0;8192;8192" "O2;512;3840")
+    foreach(lim "O0;${armhfO0};${armhfO0}" "O2;512;3840")
       list(GET lim 0 level)
       list(GET lim 1 runmax)
       list(GET lim 2 max)
@@ -259,9 +323,12 @@ if(SWASHM_TESTS)
       add_test(NAME gate-frames-armhf-${level}
         COMMAND ${CMAKE_COMMAND} -DOBJ=${obj} -DRUNMAX=${runmax}
                 -DMAX=${max} ${stackusage})
-      set_tests_properties(gate-frames-armhf-${level}
-                           PROPERTIES LABELS gate)
+      set_tests_properties(gate-frames-armhf-${level} PROPERTIES
+        LABELS gate SKIP_REGULAR_EXPRESSION "stackusage: skipped")
     endforeach()
+    add_test(NAME gate-arm32probe
+      COMMAND ${SWASHM_ARMHF_CXX} -fsyntax-only ${arm32probe})
+    set_tests_properties(gate-arm32probe PROPERTIES LABELS gate)
   else()
     message(STATUS "swashm: no armhf GCC, no gate-frames-armhf")
   endif()

@@ -164,7 +164,13 @@ register u64  *fp asm("x20");
 #  define O0REG 0
 #endif
 
-[[gnu::noinline, gnu::used]]
+// run() starts on a 64-byte boundary, so its handlers' placement in
+// cache lines and fetch blocks is its own code's, not that of whatever
+// the unity build puts before it. M6 grew the code before it, which
+// moved run() by 2512 B in mingw GCC's object (16 mod 64): unaligned,
+// fib on biron ran 1.06x master's, aligned 1.01x, and master itself ran
+// as fast aligned as unaligned (§10.3, §17).
+[[gnu::noinline, gnu::used, gnu::aligned(64)]]
 static i32 run(swashm_Exec *x, void *const **labels)
 {
     static void *const table[] = {
@@ -189,6 +195,12 @@ static i32 run(swashm_Exec *x, void *const **labels)
     u64             *fp      = x->r.fp;
     #endif
     Frame           *rec     = x->r.rec;
+    #if defined(__x86_64__)
+    u64             *volatile stackend = x->stackend; // h_tail.inc
+    #  define STACKEND stackend
+    #else
+    #  define STACKEND x->stackend
+    #endif
     swashm_Instance *inst    = x->r.inst;
     u8              *mem     = inst->mem0->base;
     u64              memsize = inst->mem0->size;
@@ -358,11 +370,13 @@ static i32 run(swashm_Exec *x, void *const **labels)
     #include "h_int.inc"
     #include "h_float.inc"
     #include "h_mem.inc"
+    #include "h_tail.inc"
     #include "h_ref.inc"
     #include "h_simd.inc"
     #include "h_fused.inc"
 
   hostcall:                     // f: host function, e: return ip
+                                // (h_tail.inc's tailhost: a copy)
     SYNC;                       // ip stays at the call: a stop reruns it
     t0      = (u64)callhost(x, f, fp + ip[1].r.d, fuel);  // non-inlined
     mem     = inst->mem0->base; // the host may have grown memory 0
@@ -449,6 +463,7 @@ static i32 run(swashm_Exec *x, void *const **labels)
     #undef ZEROFOUR
     #undef ZEROANY
     #undef ENTERCODE
+    #undef STACKEND
     #undef MOVESLOTS
     #if O0INLINE
     #  undef fuelleft
@@ -525,9 +540,10 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     i32 nslots = t->pslots>t->rslots ? t->pslots : t->rslots;
     u64 *top   = args + nslots;
     Cell *ip   = x->r.ip;
-    if (ip->h == x->calli) {
+    if (ip->h==x->calli || ip->h==x->tcalli) {
         // CALLI's index sits above its arguments (xlat), and a stop
-        // reruns CALLI, which reads it again: nested calls go above it
+        // reruns CALLI, which reads it again: nested calls go above it.
+        // TCALLI's likewise, when its callee is a host function
         u64 *index = x->r.fp + ip[1].r.a + 1;
         top = index>top ? index : top;
     }
@@ -613,6 +629,35 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     return SWASHM_TRAP;
 }
 
+// The resume marker belongs to the rerun of the stopped call alone. A
+// rerun CALLI or TCALLI reads its callee from the table again, which the
+// host may have changed while suspended: if it no longer finds the
+// marked host function, the rerun goes elsewhere and never reaches
+// callhostfn, and the marker would outlive it, telling a later fresh
+// call at the same instruction it was resumed (§7.4). swashm_resume
+// drops it here, before run() reruns the call, so no handler pays.
+static void resumecheck(swashm_Exec *x)
+{
+    Cell        *ip = x->resumeip;
+    swashm_Func *f  = x->resumehost;
+    if (!ip) {
+        return;
+    }
+    if (ip != x->r.ip) {
+        f = 0;                  // not the stop's call: stale
+    } else if (ip->h==x->calli || ip->h==x->tcalli) {
+        swashm_Table *tab = x->r.inst->tables[ip[2].w.hi];
+        u64           i   = (u32)x->r.fp[ip[1].r.a];
+        if (i>=tab->size || (swashm_Func *)(uptr)tab->elems[(uz)i]!=f) {
+            f = 0;
+        }
+    }
+    if (!f) {
+        x->resumehost = 0;
+        x->resumeip   = 0;
+    }
+}
+
 // callhostfn with run()'s fuel register (§7.4): folds it into x->fuel,
 // so the host sees the whole total, and on success returns the next
 // slice for the register, as refuel would take it at the next charge;
@@ -648,6 +693,26 @@ static i64 callhost(swashm_Exec *x, swashm_Func *f, u64 *args, i64 fuel)
     }
     #endif
     return r;
+}
+
+// A tail call's frame (§11.1): move the callee's P arguments from src
+// down to fp, where src >= fp, so a forward copy is overlap-safe, then
+// zero its locals. Out of line, so that the tail-call handlers keep no
+// value live across a call, which on arm64 cost clang registers in every
+// handler (§6.10, the dispatch gate's spill count). The empty asm keeps
+// the loops from becoming memmove or memset calls, as in zeroslots().
+[[gnu::noinline]]
+static void tailentry(u64 *fp, u64 *src, Code *c)
+{
+    for (i32 i = 0; i < c->pslots; i++) {
+        fp[i] = src[i];
+        asm ("" : "+r"(fp));
+    }
+    u64 *p = fp + c->zfrom;
+    for (i32 i = 0; i < c->zcount; i++) {
+        p[i] = 0;
+        asm ("" : "+r"(p));
+    }
 }
 
 // Zero n slots at function entry. The empty asm makes p opaque on every

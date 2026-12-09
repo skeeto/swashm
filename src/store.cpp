@@ -440,6 +440,7 @@ swashm_Exec *swashm_newexec(swashm_Store *s, swashm_ExecConfig *config)
     x->stub[1].r = {};                      // r.d = 0: the callee's frame
     x->stub[2].h = labels[IR_EXIT];         //   at the arguments
     x->calli     = labels[IR_CALLI];        // for callhostfn
+    x->tcalli    = labels[IR_TCALLI];
     execreset(x);
     x->stop      = x->r;
     x->next      = s->execs;
@@ -754,15 +755,19 @@ swashm_Table *swashm_newtable(swashm_Store *s, swashm_ExternType *type,
         return 0;
     }
 
-    Arena        *a    = &s->region;
-    byte         *mark = a->beg;
-    swashm_Table *t    = make<swashm_Table>(a);
-    u64          *e    = t ? make<u64>(a, (iz)lim.min) : 0;
+    Arena        *a     = &s->region;
+    byte         *mark  = a->beg;
+    swashm_Table *t     = make<swashm_Table>(a);
+    u64           avail = (u64)(a->end - a->beg);
+
+    // Elements 8-aligned, as tablegrow's new blocks are, even where
+    // alignof(u64) is 4 (i686 SysV): growing in place needs it
+    byte *e = t && lim.min<=avail/8 ? makebytes(a, (iz)(lim.min*8), 8) : 0;
     if (!e) {
         a->beg = mark;
         return 0;
     }
-    tableinit(s, t, cv, lim, e, w.word);
+    tableinit(s, t, cv, lim, (u64 *)e, w.word);
     return t;
 }
 

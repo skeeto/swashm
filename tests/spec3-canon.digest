@@ -1,0 +1,150 @@
+# tests/spec3-canon.digest: spec3's digests from swashm-spectest --digest
+# --canon (format 1), the reference for spec3-canon-digest-ref
+# (tests/CMakeLists.txt): under CANONNAN, every NaN result's exact bits.
+# Made from ref/spec-3.0's test/core at 9d36019, 241 files outside gc/
+# (7 of them skip stubs), converted by wast2json 1.0.42 with the 3.0
+# flags, under SWASHM_FUELVERSION 1. Only the files whose features
+# tests/features.inc says have landed run and get a line, so each
+# milestone that adds a feature adds its files' lines here.
+# Each line hashes a file's outcomes: results, trap codes and messages,
+# load and link messages, and every action's fuel exactly, so a line
+# moves with the fuel schedule, a message or a result. An intended
+# change copies the build tree's spec3-canon.digest over this file,
+# keeping these comments, and says in its commit which lines moved and
+# why.
+# M6: the runner's branch was made without data, global, return_call
+# and return_call_indirect; the integration merge of the tail and const
+# branches added their four lines (132 files).
+address: digest: ace9aeb0ff3cc2e8 commands 259
+block: digest: 69e35160dfad434f commands 208
+br: digest: fdd1825618b18f42 commands 97
+bulk-memory/bulk: digest: c12799bfb36da9de commands 117
+bulk-memory/memory_copy: digest: 74bfeb26e4c0ab67 commands 4450
+bulk-memory/memory_fill: digest: 70ad265a10e162f2 commands 100
+bulk-memory/memory_init: digest: fca6247161efd3ff commands 240
+bulk-memory/table_copy: digest: ade833a1651b50e8 commands 1727
+bulk-memory/table_fill: digest: 2bec26c8b28f8511 commands 45
+bulk-memory/table_init: digest: 94981177da277cf0 commands 779
+call: digest: 8d062152f73fff7a commands 91
+call_indirect: digest: 95b18b41d7d681b8 commands 161
+comments: digest: 96d7f0056fed39dc commands 8
+const: digest: 40836499412e250a commands 702
+conversions: digest: c081714ac0c713ef commands 619
+custom: digest: 7d851f684343d355 commands 11
+data: digest: 0b2e2d7925d340fd commands 65
+endianness: digest: d31ae3ea4afd7938 commands 69
+f32: digest: 7505f66b7d2c8cf4 commands 2512
+f32_bitwise: digest: b2056b29cd8c8673 commands 364
+f32_cmp: digest: c95fdc2ac7f3b7f9 commands 2407
+f64: digest: e0ed56fbb8569995 commands 2512
+f64_bitwise: digest: 9c518b94197cf2f3 commands 364
+f64_cmp: digest: 0ebab5d5902aede9 commands 2407
+fac: digest: d7613751b0d06c1e commands 8
+float_exprs: digest: 823b40c1add7a01e commands 927
+float_literals: digest: e8babe979d0d82ab commands 101
+float_memory: digest: 44c6b4388c6c6cbd commands 90
+float_misc: digest: 5cbf465aef6043a1 commands 471
+forward: digest: 007872f092ff81c7 commands 5
+func_ptrs: digest: 26289ed220a25422 commands 36
+global: digest: 167f4a414e67fdeb commands 120
+i32: digest: 1283e0c8b8bdd32c commands 458
+i64: digest: 7e0a75c815df6b9f commands 414
+id: digest: 750edfbbe9b87f4a commands 1
+if: digest: 00cf948d8b617446 commands 217
+inline-module: digest: 4235f34862a9729f commands 1
+int_exprs: digest: cd3e0c44261b2d46 commands 108
+int_literals: digest: 567aefb97376d7dc commands 31
+labels: digest: 14e48bd5c7b4bffc commands 29
+left-to-right: digest: 2f0931a0f946c46c commands 96
+load: digest: 867e2185bbdd053c commands 84
+local_get: digest: 847294c884690756 commands 36
+local_set: digest: dc1eff1b0782ccc4 commands 53
+loop: digest: 07fc4567563c3ce7 commands 105
+memory_grow: digest: edfc1f1cab515607 commands 104
+memory_redundancy: digest: 7c2e416d886238ae commands 8
+memory_size: digest: 8b5cde36e46ca59b commands 42
+memory_trap: digest: e87ef4032ca5d052 commands 182
+names: digest: ea84a49fffdf3650 commands 486
+nop: digest: 0d70548485518d03 commands 88
+obsolete-keywords: digest: 1457e9df979cf64d commands 0
+ref_func: digest: ce6fbda582e67887 commands 16
+return: digest: 59917e14cc5d4805 commands 84
+return_call: digest: 16c510231ee98966 commands 47
+return_call_indirect: digest: 96c18bcc90647375 commands 68
+simd/simd_address: digest: 748e58c9d9ea6a6b commands 45
+simd/simd_align: digest: 1dc87e07128fbc51 commands 66
+simd/simd_bit_shift: digest: 783fc248cba3cb20 commands 237
+simd/simd_bitwise: digest: 7dc49b479bf82690 commands 169
+simd/simd_boolean: digest: 583049f250dc7fe9 commands 273
+simd/simd_const: digest: 476542323e0187fc commands 577
+simd/simd_conversions: digest: 6c2ceaa3535a0013 commands 252
+simd/simd_f32x4: digest: 7cc0c26d46ecf817 commands 782
+simd/simd_f32x4_arith: digest: 26b7dcf747fd322e commands 1822
+simd/simd_f32x4_cmp: digest: 2835541261af5515 commands 2601
+simd/simd_f32x4_pmin_pmax: digest: 57b36d559d72c280 commands 3879
+simd/simd_f32x4_rounding: digest: 2af06e786c6d7a15 commands 185
+simd/simd_f64x2: digest: fe22d2c3bc1b3c14 commands 803
+simd/simd_f64x2_arith: digest: e10199ba44a3fabe commands 1825
+simd/simd_f64x2_cmp: digest: 3dfb6212672b93bd commands 2679
+simd/simd_f64x2_pmin_pmax: digest: 12b407a9a0a87e54 commands 3879
+simd/simd_f64x2_rounding: digest: 8d575f7f833f545f commands 185
+simd/simd_i16x8_arith2: digest: dcd215d75dfe6cb5 commands 170
+simd/simd_i16x8_arith: digest: a179abd888a69b61 commands 194
+simd/simd_i16x8_cmp: digest: 12c0aae963c1c69b commands 465
+simd/simd_i16x8_extadd_pairwise_i8x16: digest: bf95d1463ddaa691 commands 21
+simd/simd_i16x8_extmul_i8x16: digest: 2976d13a443af9b1 commands 117
+simd/simd_i16x8_q15mulr_sat_s: digest: 6af9b950038e98e1 commands 30
+simd/simd_i16x8_sat_arith: digest: 4e972b1999458627 commands 218
+simd/simd_i32x4_arith2: digest: d2bc5c0bb656b1e6 commands 137
+simd/simd_i32x4_arith: digest: 4e5de3fb4e7fbd31 commands 194
+simd/simd_i32x4_cmp: digest: e205b45978ce4385 commands 465
+simd/simd_i32x4_dot_i16x8: digest: 3f8c05498fb4d65c commands 32
+simd/simd_i32x4_extadd_pairwise_i16x8: digest: 3858ca24d103d719 commands 21
+simd/simd_i32x4_extmul_i16x8: digest: 0ffd1dad9f2e1e91 commands 117
+simd/simd_i32x4_trunc_sat_f32x4: digest: 39a337399cd846ae commands 107
+simd/simd_i32x4_trunc_sat_f64x2: digest: 0ee2d0498862a466 commands 107
+simd/simd_i64x2_arith2: digest: 7f66abb281f549a1 commands 25
+simd/simd_i64x2_arith: digest: 8c4c717cf073bab2 commands 200
+simd/simd_i64x2_cmp: digest: a26ad2ef4d063e97 commands 113
+simd/simd_i64x2_extmul_i32x4: digest: 8226e94a04533291 commands 117
+simd/simd_i8x16_arith2: digest: c6b5c3b3ad95fac5 commands 205
+simd/simd_i8x16_arith: digest: d5ced476e07ab88f commands 131
+simd/simd_i8x16_cmp: digest: 6d3a8e95a6f6481d commands 445
+simd/simd_i8x16_sat_arith: digest: 1cab08ea1de40d83 commands 202
+simd/simd_int_to_int_extend: digest: ad998d54fe29581a commands 253
+simd/simd_lane: digest: 7d8dc865b059e485 commands 369
+simd/simd_linking: digest: 5dd397fb8de6f8d2 commands 2
+simd/simd_load16_lane: digest: d0a1a30525bb1dbe commands 36
+simd/simd_load32_lane: digest: e7b8e9c733b90ace commands 24
+simd/simd_load64_lane: digest: 0dfd4ae78370a3e3 commands 16
+simd/simd_load8_lane: digest: 9ee8566c2df85e69 commands 52
+simd/simd_load: digest: d8c432c16ce72ded commands 36
+simd/simd_load_extend: digest: 020f821d7fcd8233 commands 98
+simd/simd_load_splat: digest: dc15bfa3a17628a8 commands 122
+simd/simd_load_zero: digest: d12704e3bb488f09 commands 33
+simd/simd_select: digest: 03577cfa465b5e5b commands 7
+simd/simd_splat: digest: 96c8f1c9f564080a commands 184
+simd/simd_store16_lane: digest: 7b7f4fea5581ce69 commands 36
+simd/simd_store32_lane: digest: f374675b51a8eec6 commands 24
+simd/simd_store64_lane: digest: 4edb2a4a066fbea5 commands 16
+simd/simd_store8_lane: digest: 2104c897c088edb9 commands 52
+simd/simd_store: digest: df1b41e54e220290 commands 25
+skip-stack-guard-page: digest: 80891978aac8dbb8 commands 11
+stack: digest: 6bd03ef54b10c613 commands 7
+start: digest: bb0dacf3570279ae commands 19
+store: digest: 94a710d6f389e134 commands 61
+switch: digest: a8d2c27b41e98fba commands 28
+table_get: digest: 9b4c0c6a1347a8b8 commands 16
+table_grow: digest: 04af7409f6ce7980 commands 56
+table_set: digest: 60a023985656063c commands 26
+table_size: digest: 221d7bae1da4617a commands 39
+token: digest: 9f20eb25f616320f commands 35
+traps: digest: d3145898696b1b68 commands 36
+type: digest: 43a5eba1eef1531d commands 1
+unreachable: digest: 746dac52ca8e162d commands 64
+unwind: digest: 4c1b7818265bd1ab commands 50
+utf8-custom-section-id: digest: c0b576a30c0422af commands 176
+utf8-import-field: digest: 2a769fdd8d7f40e6 commands 176
+utf8-import-module: digest: 30bdd943f58664fa commands 176
+utf8-invalid-encoding: digest: 4606e51fac5ac546 commands 0
+total: digest 3fae90725277fe77 files 132

@@ -6,13 +6,14 @@
 # Runs matrix.sh, stop.sh and report.sh against the "mac" profile (the
 # local one, with SWR_MACBASE pointing into SCRATCHDIR) and host.sh's
 # "stub" profile, whose runner is a shell script, from a tarball made
-# here: no host, compiler or spec2 tree is needed. Checks the PID that
+# here: no host, compiler or spec tree is needed. Checks the PID that
 # is polled and stopped, BUSY, a stopped run and its children, a PID
 # reused by another process, the DONE race in the poll, stderr noise
 # around the poll's status line, the deadline of a held start command
 # (biron's DETACH=0), a failed pack with an old tarball in a reused
-# DIR, report.sh's verdicts, and host.sh's own: its PID file, a
-# digest exit status of 77 and an unknown profile, both failures.
+# DIR, report.sh's verdicts (spec2's and spec3's G-det each on its
+# own), and host.sh's own: its PID file, both suites' steps and modes,
+# a digest exit status of 77 and an unknown profile, both failures.
 # Registered as the CTest remote/selftest (not on Windows). Exits 0
 # if every check passes.
 #
@@ -74,11 +75,14 @@ chmod +x "$T/stub.sh"
 SWR_STUB=$T/stub.sh
 export SWR_STUB
 
-# The stub tarball: these scripts, two spec2 "files", a STAMP
-mkdir -p "$T/pk/remote" "$T/pk/json/spec2"
+# The stub tarball: these scripts, two spec2 and two spec3 "files", a
+# STAMP
+mkdir -p "$T/pk/remote" "$T/pk/json/spec2" "$T/pk/json/spec3"
 cp "$HERE"/*.sh "$T/pk/remote/"
-echo '{}' > "$T/pk/json/spec2/a.json"
-echo '{}' > "$T/pk/json/spec2/b.json"
+for s in spec2 spec3; do
+    echo '{}' > "$T/pk/json/$s/a.json"
+    echo '{}' > "$T/pk/json/$s/b.json"
+done
 printf 'commit stub\nsubject selftest\n' > "$T/pk/STAMP"
 (cd "$T/pk" && tar czf "$T/stub.tgz" remote json STAMP) || exit 2
 
@@ -92,7 +96,7 @@ matrix() {
     local out=$1
     shift
     env SWR_PROFILE=stub SWR_TIMEOUT=60 "$@" \
-        sh "$HERE/matrix.sh" -k "$T/stub.tgz" -o "$T/$out" -e "" \
+        sh "$HERE/matrix.sh" -k "$T/stub.tgz" -o "$T/$out" -e "" -E "" \
         -b Release mac > "$T/$out.log" 2>&1
 }
 status() { cut -d' ' -f1 "$T/$1/mac/status" 2>/dev/null; }
@@ -101,28 +105,48 @@ status() { cut -d' ' -f1 "$T/$1/mac/status" 2>/dev/null; }
 matrix run1
 check "run1 exits 0" [ $? -eq 0 ]
 check "run1 done" [ "$(status run1)" = done ]
-check "run1 G-det" grep -q 'G-det: one digest over 1 configurations' \
+check "run1 G-det spec2" \
+    grep -q 'G-det spec2: one digest over 1 configurations' \
+    "$T/run1/report.txt"
+check "run1 G-det spec3" \
+    grep -q 'G-det spec3: one digest over 1 configurations' \
     "$T/run1/report.txt"
 check "run1 pid is host.sh's" grep -q "STARTED $(cat "$W/pid")" \
     "$T/run1/mac/driver.log"
 
-check "run1 modes" grep -q \
-    "modes${TAB}ok.*digest=0123456789abcdef canon=fedcba9876543210" \
+for s in modes spec3-modes; do
+    check "run1 $s" grep -q \
+        "${TAB}$s${TAB}ok.*digest=0123456789abcdef canon=fedcba9876543210" \
+        "$T/run1/mac/results/summary.tsv"
+done
+for s in spec2 plain spec3 spec3-plain; do
+    check "run1 $s" grep -q "${TAB}$s${TAB}ok${TAB}" \
+        "$T/run1/mac/results/summary.tsv"
+done
+check "run1 spec3 level" grep -q \
+    "${TAB}spec3-digest${TAB}ok${TAB}.*args=--level 3.0 --digest" \
     "$T/run1/mac/results/summary.tsv"
+check "run1 spec3 files" grep -q "spec3/a.json spec3/b.json" \
+    "$T/run1/mac/results/stub-Release.spec3.log"
 
-# 1b. A mode whose digest differs fails the modes step
+# 1b. A mode whose digest differs fails the modes steps
 for m in --alloc --plain --reenter; do
     matrix run1b SWR_STUB_BADMODE=$m
     check "bad mode $m exits 1" [ $? -eq 1 ]
-    check "bad mode $m FAIL" grep -q "modes${TAB}FAIL" \
-        "$T/run1b/mac/results/summary.tsv"
+    for s in modes spec3-modes; do
+        check "bad mode $m $s FAIL" grep -q "${TAB}$s${TAB}FAIL" \
+            "$T/run1b/mac/results/summary.tsv"
+    done
 done
 
 # 2. The digest's exit status 77 fails the step and the run
 matrix run2 SWR_STUB_RC=77
 check "rc=77 exits 1" [ $? -eq 1 ]
-check "rc=77 FAIL" grep -q "digest${TAB}FAIL.*every file unrunnable" \
-    "$T/run2/mac/results/summary.tsv"
+for s in digest spec3-digest; do
+    check "rc=77 $s FAIL" \
+        grep -q "${TAB}$s${TAB}FAIL.*every file unrunnable" \
+        "$T/run2/mac/results/summary.tsv"
+done
 
 # 3. A deadline: the run is stopped, runner and children included
 for detach in 1 0; do
@@ -261,39 +285,63 @@ report() {
     printf 'hosts: %s\ndigest: %s\n' "$2" "$3" > "$T/$1/run"
     sh "$HERE/report.sh" "$T/$1" > "$T/$1.report" 2>&1
 }
+# mkboth DIR HOST D2 D3: a finished host with digests D2 (spec2) and D3
+mkboth() {
+    mkhost "$1" "$2" done digest ok "$3 lines=1" spec3-digest ok "$4 lines=1"
+}
 mkhost "$T/r1" mac done
 mkhost "$T/r1" xp done
 report r1 "mac xp" --digest
 check "report: done without results" [ $? -eq 1 ]
-mkhost "$T/r2" mac done digest skip x
-mkhost "$T/r2" xp done digest skip x
+mkhost "$T/r2" mac done digest skip x spec3-digest skip x
+mkhost "$T/r2" xp done digest skip x spec3-digest skip x
 report r2 "mac xp" --digest
 check "report: no digest made" [ $? -eq 1 ]
-mkhost "$T/r3" mac done digest ok "abc lines=1"
-mkhost "$T/r3" xp done digest skip x
+mkboth "$T/r3" mac abc s3
+mkhost "$T/r3" xp done digest skip x spec3-digest ok "s3 lines=1"
 report r3 "mac xp" --digest
 check "report: a host without a digest" [ $? -eq 1 ]
-mkhost "$T/r4" mac done digest ok "abc lines=1"
-mkhost "$T/r4" xp done digest ok "abc lines=1"
+mkboth "$T/r4" mac abc s3
+mkboth "$T/r4" xp abc s3
 mkhost "$T/r4" rat unreachable
-mkhost "$T/r4" old done digest ok "def lines=1"
+mkboth "$T/r4" old def s4
 report r4 "mac xp rat" --digest
 check "report: pass" [ $? -eq 0 ]
 check "report: old host ignored" sh -c '! grep -q "^old" "$1"' - "$T/r4.report"
 check "report: unreachable listed" grep -q 'not run on: rat' "$T/r4.report"
-mkhost "$T/r5" mac done digest ok "abc lines=1"
-mkhost "$T/r5" xp done digest ok "abd lines=1"
+check "report: spec2 G-det" grep -q 'G-det spec2: one digest' "$T/r4.report"
+check "report: spec3 G-det" grep -q 'G-det spec3: one digest' "$T/r4.report"
+mkboth "$T/r5" mac abc s3
+mkboth "$T/r5" xp abd s3
 report r5 "mac xp" --digest
 check "report: mismatch" [ $? -eq 1 ]
-mkhost "$T/r6" mac done digest skip DIGEST=none
+mkhost "$T/r6" mac done digest skip DIGEST=none spec3-digest skip DIGEST=none
 report r6 mac none
 check "report: digest none" [ $? -eq 0 ]
 mkhost "$T/r7" rat unreachable
 report r7 rat --digest
 check "report: nothing compared" [ $? -eq 1 ]
-
+# spec3's G-det on its own: a mismatch, a host without one, none at all
+mkboth "$T/r8" mac abc s3
+mkboth "$T/r8" xp abc s4
+report r8 "mac xp" --digest
+check "report: spec3 mismatch" [ $? -eq 1 ]
+check "report: spec3 mismatch named" \
+    grep -q 'G-det spec3: FAILED, 2 different digests' "$T/r8.report"
+mkboth "$T/r9" mac abc s3
+mkhost "$T/r9" xp done digest ok "abc lines=1"
+report r9 "mac xp" --digest
+check "report: a host without spec3" [ $? -eq 1 ]
+check "report: a host without spec3 named" \
+    grep -q 'FAILED: finished with no digest: xp' "$T/r9.report"
+mkhost "$T/r10" mac done digest ok "abc lines=1"
+mkhost "$T/r10" xp done digest ok "abc lines=1"
+report r10 "mac xp" --digest
+check "report: no spec3 at all" [ $? -eq 1 ]
+check "report: no spec3 at all named" \
+    grep -q 'G-det spec3: FAILED, no digest was made' "$T/r10.report"
 # 10. host.sh alone: its PID first, an unknown profile fails
-mkdir -p "$T/h10/json/spec2"
+mkdir -p "$T/h10/json/spec2" "$T/h10/json/spec3"
 (cd "$T/h10" || exit
  sh "$HERE/host.sh" nosuch > host.log 2>&1 &
  echo $! > bgpid

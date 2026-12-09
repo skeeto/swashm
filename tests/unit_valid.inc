@@ -9,7 +9,7 @@
 // which hooks ran (M0's null translator does nothing else visible). Many
 // cases are the spec suite's, named by file and line. They need a real
 // reader: with M0's stub only the stub's own failure is checked. Owner:
-// M1 valid.
+// M1 valid; M6 tail adds the tail calls.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -237,6 +237,9 @@ static void unit_vclasses(VT *t)
     VBAD(t, "unknown global 4", 0x00, 0x23,0x04, 0x1a, 0x0b);
     VBAD(t, "global is immutable", 0x00, 0x41,0x01, 0x24,0x00, 0x0b);
     VBAD(t, "global is immutable", 0x00, 0x42,0x01, 0x24,0x00, 0x0b);
+    t->m.features = SWASHM_F_V2 | SWASHM_F_EXTCONST;    // 3.0's text
+    VBAD(t, "immutable global", 0x00, 0x41,0x01, 0x24,0x00, 0x0b);
+    t->m.features = SWASHM_F_V2;
     VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x24,0x01, 0x0b);
 
     // MEMORY
@@ -861,6 +864,272 @@ static void unit_vlocalscharge()
     expect(w.used > w.budget);
 }
 
+// Tail calls (§11.1, return_call.wast, return_call_indirect.wast): the
+// callee's results must be the function's, then the frame is
+// unreachable; with SWASHM_F_TAILCALL clear, 2.0's verdict.
+static void unit_vtail(VT *t)
+{
+    t->m.features = SWASHM_F_V2;
+    VMAL(t, "illegal opcode", 0x00, 0x12,0x01, 0x0b);
+    VMAL(t, "illegal opcode", 0x00, 0x41,0x00, 0x13,0x00,0x00, 0x0b);
+
+    t->m.features = SWASHM_F_V2 | SWASHM_F_TAILCALL;
+    VOK(t, 0x00, 0x12,0x01, 0x0b);                  // [] -> [], itself
+    VTRACE(t, -1, WOP_RETURNCALL, WOP_END, -2);
+    VOK(t, 0x00, 0x12,0x01, 0x42,0x00, 0x1a, 0x0b);  // then polymorphic
+    VOK(t, 0x00, 0x02,0x7f, 0x12,0x01, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x12,0x01, 0x42,0x00, 0x0b);
+    VBAD(t, "unknown function 5", 0x00, 0x12,0x05, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x12,0x02, 0x0b);  // results
+    VBAD(t, "type mismatch", 0x00, 0x41,0x00, 0x13,0x01,0x00, 0x0b);
+
+    t->functypes[1] = 1;                            // the body: [i32] -> [i32]
+    VOK(t, 0x00, 0x20,0x00, 0x12,0x02, 0x0b);
+    VTRACE(t, -1, WOP_LOCALGET, WOP_RETURNCALL, WOP_END, -2);
+    VOK(t, 0x00, 0x20,0x00, 0x41,0x00, 0x13,0x01,0x00, 0x0b);
+    VTRACE(t, -1, WOP_LOCALGET, WOP_I32CONST, WOP_RETURNCALLINDIRECT,
+           WOP_END, -2);
+    expect(t->v.trace[3].nopd == 2);                // argument and index
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x42,0x02, 0x12,0x00, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x42,0x01, 0x12,0x02, 0x0b);  // params
+    VBAD(t, "type mismatch", 0x00, 0x12,0x02, 0x0b);
+    VBAD(t, "type mismatch",                        // the index on top
+         0x00, 0x41,0x00, 0x42,0x00, 0x13,0x01,0x00, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x00, 0x41,0x00, 0x13,0x01,0x01, 0x0b);
+    VBAD(t, "unknown type", 0x00, 0x41,0x00, 0x41,0x00, 0x13,0x0c,0x00, 0x0b);
+    VBAD(t, "unknown table 5",                      // the table first
+         0x00, 0x41,0x00, 0x41,0x00, 0x13,0x0c,0x05, 0x0b);
+    VBAD(t, "type mismatch",                        // results before params
+         0x00, 0x41,0x00, 0x13,0x03,0x00, 0x0b);
+    VOK(t, 0x00, 0x00, 0x13,0x01,0x00, 0x0b);       // unreachable: no params
+
+    t->functypes[1] = 10;                           // [] -> [1000 x i32]
+    VOK(t, 0x00, 0x12,0x03, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x12,0x04, 0x0b);
+    t->functypes[1] = 0;
+    t->m.features = SWASHM_F_V2;
+}
+
+// Extended constant expressions (§11.2), through swashm_load: a global
+// whose initializer is n values then n-1 adds (nested, peak n slots),
+// or a chain of n-1 multiplications by 3 (peak 2). Built in unitbuf.
+static UnitMod unit_vconstmod(i32 n, b32 nested)
+{
+    UnitMod b = {unitbuf, 0, countof(unitbuf), 0};
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&b, (u8)WASMHDR[i]);
+    }
+    umbegin(&b, 6);
+    umu32(&b, 1);
+    umbyte(&b, 0x7f);
+    umbyte(&b, 0x00);
+    if (nested) {
+        for (i32 i = 0; i < n; i++) {
+            umbyte(&b, 0x41);
+            umbyte(&b, 0x01);
+        }
+        for (i32 i = 1; i < n; i++) {
+            umbyte(&b, 0x6a);
+        }
+    } else {
+        umbyte(&b, 0x41);
+        umbyte(&b, 0x03);
+        for (i32 i = 1; i < n; i++) {
+            umbyte(&b, 0x41);
+            umbyte(&b, 0x03);
+            umbyte(&b, 0x6c);
+        }
+    }
+    umbyte(&b, 0x0b);
+    umend(&b);
+    expect(b.len < b.cap);
+    return b;
+}
+
+static void unit_vextconst()
+{
+    char const *cer = "constant expression required";
+    u32         v2  = SWASHM_F_V2;
+    u32         ext = SWASHM_F_V2 | SWASHM_F_EXTCONST;
+
+    // 100k operations either way, within the work budget
+    UnitMod     b = unit_vconstmod(100000, 1);
+    swashm_Load r = unitload((char *)b.buf, b.len, ext);
+    OK(r);
+    if (r.module) {
+        expect(r.module->globals[0].init.depth == 100000);
+        expect(r.module->constdepth == 100000);
+    }
+    swashm_TestWork w = swashm_testwork();
+    expect(w.used>0 && w.used<=w.budget/4);
+    INV(unitload((char *)b.buf, b.len, v2), cer);
+    b = unit_vconstmod(100000, 0);
+    r = unitload((char *)b.buf, b.len, ext);
+    OK(r);
+    if (r.module) {
+        expect(r.module->globals[0].init.depth == 2);
+        expect(r.module->constdepth == 2);
+    }
+    INV(unitload((char *)b.buf, b.len, v2), cer);
+    OK(unitload((char *)b.buf, b.len));     // the default has EXTCONST
+
+    // The deepest within §5.5's separate perm and scratch bounds
+    b = unit_vconstmod(40000, 1);
+    iz permcap = SWASHM_LOAD_PERM_PER_BYTE*b.len + SWASHM_LOAD_PERM_FIXED;
+    expect(permcap+SWASHM_LOAD_SCRATCH_FIXED <= countof(unit_vmem));
+    swashm_Arena perm    = {unit_vmem, unit_vmem+permcap};
+    swashm_Arena scratch = {unit_vmem+permcap,
+                            unit_vmem+permcap+SWASHM_LOAD_SCRATCH_FIXED};
+    swashm_LoadConfig conf = {ext, 0};
+    r = swashm_load(&perm, scratch, swashm_Str{b.buf, b.len}, &conf);
+    OK(r);
+    expect(perm.beg - unit_vmem < 2*b.len); // the copy, little more
+
+    // Typing over many values: the type codes beyond the inline ones
+    b = unit_vconstmod(300, 1);
+    b.buf[8+1+5+1+2+2*299] = 0x42;          // the last value an i64
+    INV(unitload((char *)b.buf, b.len, ext), "type mismatch");
+    b = unit_vconstmod(300, 1);
+    b.buf[8+1+5+1+2] = 0x42;                // the first
+    INV(unitload((char *)b.buf, b.len, ext), "type mismatch");
+    b = unit_vconstmod(300, 1);
+    b.buf[b.len-2] = 0x41;                  // the last add now i32.const
+    b.buf[b.len-1] = 0x0b;                  //   11: three values left
+    umbyte(&b, 0x0b);
+    umend(&b);
+    INV(unitload((char *)b.buf, b.len, ext), "type mismatch");
+
+    // Out of perm at each allocation in turn, the type codes' growth
+    // among them: OOM with *perm unchanged (unitload) until it fits
+    b = unit_vconstmod(300, 1);
+    i32 k = 1;
+    for (; k < 64; k++) {
+        swashm_Test hooks = {};
+        hooks.failafter = k;
+        swashm_testset(&hooks);
+        r = unitload((char *)b.buf, b.len, ext);
+        swashm_testset(0);
+        if (!r.status) {
+            break;
+        }
+        expect(r.status == SWASHM_OOM);
+    }
+    expect(k>3 && k<64);                // the module, the codes 3 times
+
+    // The type codes' transient cost, just past a doubling (module.cpp,
+    // ConstTypes): 16,385 values grow the codes to 4,096 bytes, leaving
+    // 32+64+...+2,048 = 4,064 as garbage, about as much again. Both stay
+    // under the expression's kept copy, so the load needs no perm beyond
+    // what it keeps
+    b = unit_vconstmod(16385, 1);
+    {
+        swashm_LoadConfig c   = {ext, 0};
+        iz                cap = SWASHM_LOAD_SCRATCH_FIXED;
+        swashm_Arena      sc  = {unit_vmem, unit_vmem+cap};
+        byte             *p0  = unit_vmem + cap;
+        swashm_Arena      big = {p0, unit_vmem+countof(unit_vmem)};
+        r = swashm_load(&big, sc, swashm_Str{b.buf, b.len}, &c);
+        OK(r);
+        iz used = big.beg - p0;
+        expect(4096+4064 < b.len/2);
+        expect(used > b.len);               // the kept expression in it
+        for (iz less = 0; less < 2; less++) {
+            swashm_Arena p = {p0, p0+used-less};
+            r = swashm_load(&p, sc, swashm_Str{b.buf, b.len}, &c);
+            expect(less ? r.status==SWASHM_OOM : !r.status);
+        }
+    }
+
+    // Each global sees the imported and earlier own globals, offsets
+    // see them all, and table initializers only the imported ones
+    #define G_IMP  SEC(2, "\x01\x00\x00\x03\x7f\x00")  // import i32
+    OK(MODX(ext, 0, G_IMP,
+            SEC(6, "\x02\x7f\x00\x23\x00\x0b\x7f\x00\x23\x01\x0b")));
+    INV(MODX(v2, 0, G_IMP,
+             SEC(6, "\x02\x7f\x00\x23\x00\x0b\x7f\x00\x23\x01\x0b")),
+        "unknown global 1");
+    INV(MODX(ext, 0, G_IMP,
+             SEC(6, "\x02\x7f\x00\x23\x02\x0b\x7f\x00\x41\x00\x0b")),
+        "unknown global 2");
+    INV(MODX(ext, 0, SEC(2, "\x01\x00\x00\x03\x7f\x01"),  // mutable
+             SEC(6, "\x01\x7f\x00\x23\x00\x0b")),
+        cer);
+    INV(MODX(ext, 0,
+             SEC(6, "\x02\x7f\x01\x41\x00\x0b\x7f\x00\x23\x00\x0b")),
+        cer);
+    OK(MODX(ext, 0, D_MEMORY, SEC(6, "\x01\x7f\x00\x41\x00\x0b"),
+            SEC(11, "\x01\x00\x23\x00\x0b\x00")));
+    INV(MODX(v2, 0, D_MEMORY, SEC(6, "\x01\x7f\x00\x41\x00\x0b"),
+             SEC(11, "\x01\x00\x23\x00\x0b\x00")),
+        "unknown global 0");
+    INV(MODX(ext, 0, SEC(4, "\x01\x40\x00\x70\x00\x01\x23\x00\x0b"),
+             SEC(6, "\x01\x70\x00\xd0\x70\x0b")),
+        "unknown global 0");
+    OK(MODX(ext, 0, SEC(4, "\x01\x40\x00\x70\x00\x01\xd0\x70\x0b")));
+    INV(MODX(ext, 0, SEC(4, "\x01\x40\x00\x70\x00\x01\xd0\x6f\x0b")),
+        "type mismatch");
+    swashm_Load mal =
+        MODX(v2, 0, SEC(4, "\x01\x40\x00\x70\x00\x01\xd0\x70\x0b"));
+    MAL(mal, "malformed reference type");
+    expect(mal.offset == 11);
+    mal = MODX(ext, 0, SEC(4, "\x01\x40\x00\x70\x00\x01\xd0\x70"));
+    MAL(mal, "malformed reference type");   // the initializer runs out
+    expect(mal.offset == 11);
+    #undef G_IMP
+
+    // Several errors in one module: the M6 bits keep 2.0's verdict order
+    // (imports right to left, globals, tables, memories, elements, data,
+    // exports one at a time). 3.0's check_module order came with typed
+    // references, so it is M9's, under FUNCREFS (§11, one bit each), and
+    // M9 flips every case below on purpose (design §17's open item)
+    u32 m6 = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST;
+    char const *minmax = "size minimum must not be greater than maximum";
+    u32 sets[] = {v2, m6, 0};
+    for (i32 i = 0; i < countof(sets); i++) {
+        INV(MODX(sets[i], 0, SEC(5, "\x01\x01\x02\x01"),
+                 SEC(6, "\x01\x7f\x00\x23\x00\x0b")),
+            "unknown global 0");
+        INV(MODX(sets[i], 0, SEC(4, "\x01\x70\x01\x02\x01"),
+                 SEC(6, "\x01\x7f\x00\x42\x00\x0b")),
+            "type mismatch");
+        INV(MODX(sets[i], 0, SEC(4, "\x01\x70\x01\x02\x01"),
+                 SEC(5, "\x01\x01\x02\x01")),
+            minmax);
+        INV(MODX(sets[i], 0, SEC(4, "\x01\x70\x00\x01"), D_MEMORY,
+                 SEC(9, "\x01\x00\x41\x00\x0b\x01\x07"),
+                 SEC(11, "\x01\x00\x42\x00\x0b\x00")),
+            "unknown function 7");
+        // Imports right to left (2.0's fold_right; 3.0's check_list is
+        // fold_left and says "unknown type 5")
+        INV(MODX(sets[i], 0, T_EMPTY,
+                 SEC(2, "\x02\x01" "m" "\x01" "a" "\x00\x05"
+                        "\x01" "m" "\x01" "b" "\x00\x06")),
+            "unknown type 6");
+        // Exports one at a time, so a duplicate name ahead of an unknown
+        // index wins (3.0 resolves every export before check_names and
+        // says "unknown function")
+        INV(MODX(sets[i], 0, T_EMPTY, SEC(3, "\x01\x00"),
+                 SEC(7, "\x03\x01" "a" "\x00\x00\x01" "a" "\x00\x00"
+                        "\x01" "b" "\x00\x63"),
+                 SEC(10, "\x01\x02\x00\x0b")),
+            "duplicate export name");
+        INV(MODX(sets[i], 0, T_EMPTY, SEC(3, "\x01\x00"),
+                 SEC(7, "\x03\x01" "b" "\x00\x63\x01" "a" "\x00\x00"
+                        "\x01" "a" "\x00\x00"),
+                 SEC(10, "\x01\x02\x00\x0b")),
+            "unknown function");
+    }
+    // An extended-constant data offset's error still waits for elements'
+    INV(MODX(m6, 0, SEC(4, "\x01\x70\x00\x01"), D_MEMORY,
+             SEC(9, "\x01\x00\x41\x00\x0b\x01\x07"),
+             SEC(11, "\x01\x00\x41\x00\x42\x00\x6a\x0b\x00")),
+        "unknown function 7");
+    INV(MODX(m6, 0, SEC(4, "\x01\x70\x00\x01"), D_MEMORY,
+             SEC(9, "\x01\x00\x41\x00\x0b\x00"),
+             SEC(11, "\x01\x00\x41\x00\x42\x00\x6a\x0b\x00")),
+        "type mismatch");
+}
+
 static void unit_valid()
 {
     static VT fixture;
@@ -882,6 +1151,8 @@ static void unit_valid()
     unit_vframe(t);
     unit_vinit(t);
     unit_vhooks(t);
+    unit_vtail(t);
     unit_vslots(t);
     unit_voom(t);
+    unit_vextconst();
 }

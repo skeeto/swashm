@@ -11,6 +11,8 @@
 #   llvm-coff   llvm-objdump's coff-x86-64 reads as GNU's pe-x86-64
 #   ppc64-opd   an ELFv1 symbol names its .opd descriptor
 #   s390x       br %r1 counts, br %r14 (return) does not; brasl is a call
+#   tail-memmove  tailentry() calling memmove fails, as does an object
+#               without tailentry()
 #   spills      arm64 [sp operands: at the baseline and a tenth over
 #               pass, beyond fails (ACCKILL undone), fewer pass
 #
@@ -128,6 +130,7 @@ function(expect name okrc)
 endfunction()
 
 set(zero "\nx.o:     file format elf64-x86-64\n\n    4e30:\tmov    %rdi,%rax\n    4e33:\tret\n")
+set(tail _ZL9tailentryPyS_P4Code)
 
 # gnu-cold: the .cold clone, listed after run(), must not stand in for it.
 body(hot elf64-x86-64 300 endbr64 "mov    (%rbx),%rax" "add    $0x8,%rbx"
@@ -138,12 +141,15 @@ runcase(gnu-cold
   version.txt "${gnu}"
   syms.txt "0000000000000000 l     F .text\t0000000000004e27 ${run}
 0000000000004e30 l     F .text\t0000000000000021 _ZL9zeroslotsPyi
+0000000000004e60 l     F .text\t0000000000000030 ${tail}
 0000000000000000 l     F .text.unlikely\t0000000000000002 ${run}.cold
 "
   "dis.text@0x0.txt" "${hot}"
   "dis.text@0x4e30.txt" "${zero}"
+  "dis.text@0x4e60.txt" "${zero}"
   "dis.text.unlikely@0x0.txt" "${zero}")
 expect(gnu-cold TRUE "300 indirect branches in 1200 instructions"
+       "zeroslots\\(\\): no calls" "tailentry\\(\\): no calls"
        "300 endbr" "within 2% of the baseline 300 for \"GNU-16 elf64-x86-64 cet=1\"")
 
 # collapse: no baseline, yet too few indirect branches fails.
@@ -155,9 +161,11 @@ runcase(collapse
   version.txt "${gnu}"
   syms.txt "0000000000000000 l     F .text\t0000000000004e27 ${run}
 0000000000004e30 l     F .text\t0000000000000021 _ZL9zeroslotsPyi
+0000000000004e60 l     F .text\t0000000000000030 ${tail}
 "
   "dis.text@0x0.txt" "${flat}"
-  "dis.text@0x4e30.txt" "${zero}")
+  "dis.text@0x4e30.txt" "${zero}"
+  "dis.text@0x4e60.txt" "${zero}")
 expect(collapse FALSE "1 indirect branches in 1201 instructions"
        "collapsed dispatch")
 
@@ -170,9 +178,11 @@ runcase(llvm-coff
   version.txt "${llvm}"
   syms.txt "[17](sec  1)(fl 0x00)(ty  20)(scl   3) (nx 0) 0x00000000 ${run}
 [19](sec  1)(fl 0x00)(ty  20)(scl   3) (nx 0) 0x00004b20 _ZL9zeroslotsPyi
+[21](sec  1)(fl 0x00)(ty  20)(scl   3) (nx 0) 0x00004b60 ${tail}
 "
   "dis-${run}.txt" "${coff}"
-  "dis-_ZL9zeroslotsPyi.txt" "${zero}")
+  "dis-_ZL9zeroslotsPyi.txt" "${zero}"
+  "dis-${tail}.txt" "${zero}")
 expect(llvm-coff TRUE "300 indirect branches in 1200 instructions"
        "within 2% of the baseline 300 for \"Clang-23 pe-x86-64 cet=0\"")
 
@@ -183,6 +193,7 @@ runcase(ppc64-opd
   version.txt "${llvm}"
   syms.txt "0000000000000018 l     F .opd\t0000000000005c70 ${run}
 0000000000000030 l     F .opd\t0000000000000034 _ZL9zeroslotsPyi
+0000000000000048 l     F .opd\t0000000000000040 ${tail}
 "
   relocs.txt "
 RELOCATION RECORDS FOR [.text]:
@@ -195,9 +206,11 @@ OFFSET           TYPE                     VALUE
 0000000000000018 R_PPC64_ADDR64           .text+0x100
 0000000000000020 R_PPC64_TOC              *ABS*
 0000000000000030 R_PPC64_ADDR64           .text+0x6000
+0000000000000048 R_PPC64_ADDR64           .text+0x6100
 "
   "dis.text@0x100.txt" "${ppc}"
-  "dis.text@0x6000.txt" "${zero}")
+  "dis.text@0x6000.txt" "${zero}"
+  "dis.text@0x6100.txt" "${zero}")
 expect(ppc64-opd TRUE "300 indirect branches in 1200 instructions"
        "no baseline for \"Clang-23 elf64-powerpc cet=0\"")
 
@@ -208,11 +221,41 @@ runcase(s390x
   version.txt "${llvm}"
   syms.txt "0000000000000000 l     F .text\t0000000000006f5c ${run}
 0000000000006f60 l     F .text\t0000000000000026 _ZL9zeroslotsPyi
+0000000000006fa0 l     F .text\t0000000000000030 ${tail}
 "
   "dis.text@0x0.txt" "${s390}"
   "dis.text@0x6f60.txt" "\nx.o:     file format elf64-s390\n\n    6f60:\tbrasl %r14, 0x6f60\n    6f66:\tR_390_PLT32DBL memset+0x2\n")
 expect(s390x FALSE "300 indirect branches in 1201 instructions"
        "zeroslots\\(\\) calls out")
+
+# tail-memmove: tailentry()'s argument move as a memmove call (its empty
+# asm undone) fails; so does an object without tailentry().
+set(memmove "\nx.o:\tfile format mach-o arm64\n\n    4e60:\tmov x2, x1
+    4e64:\tbl 0x4e64 <ltmp0+0x4e64>\n    4e64:\tARM64_RELOC_BRANCH26\t_memmove
+    4e68:\tret\n")
+body(arm "mach-o arm64" 300 "ldr x9, [x20, #8]!" "add x19, x19, #8" "nop"
+     "br x9")
+set(compiler Clang-23)
+set(baselines "300 Clang-23 mach-o arm64 cet=0\n")
+runcase(tail-memmove
+  version.txt "${llvm}"
+  syms.txt "0000000000000000 l     F __TEXT,__text ${run}
+0000000000004e30 l     F __TEXT,__text _ZL9zeroslotsPyi
+0000000000004e60 l     F __TEXT,__text ${tail}
+"
+  "dis-${run}.txt" "${arm}"
+  "dis-_ZL9zeroslotsPyi.txt" "${zero}"
+  "dis-${tail}.txt" "${memmove}")
+expect(tail-memmove FALSE "zeroslots\\(\\): no calls"
+       "tailentry\\(\\) calls out")
+runcase(tail-missing
+  version.txt "${llvm}"
+  syms.txt "0000000000000000 l     F __TEXT,__text ${run}
+0000000000004e30 l     F __TEXT,__text _ZL9zeroslotsPyi
+"
+  "dis-${run}.txt" "${arm}"
+  "dis-_ZL9zeroslotsPyi.txt" "${zero}")
+expect(tail-missing FALSE "_ZL9tailentryP.* missing from x.o")
 
 # spills: 300 handlers, N of them with an [sp operand, against "spills
 # 150": 165 passes, 166 fails with the dispatch count unchanged, and
@@ -236,9 +279,11 @@ foreach(case "spills-ok;165;TRUE;within 165 \\(the baseline 150"
     version.txt "${llvm}"
     syms.txt "0000000000000000 l     F __TEXT,__text ${run}
 0000000000004e30 l     F __TEXT,__text _ZL9zeroslotsPyi
+0000000000004e60 l     F __TEXT,__text ${tail}
 "
     "dis-${run}.txt" "${a}${b}"
-    "dis-_ZL9zeroslotsPyi.txt" "${zero}")
+    "dis-_ZL9zeroslotsPyi.txt" "${zero}"
+    "dis-${tail}.txt" "${zero}")
   expect(${name} ${okrc} "300 indirect branches in 1200 instructions"
          "run\\(\\): ${nsp} stack-pointer operands" "${re}")
 endforeach()

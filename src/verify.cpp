@@ -24,10 +24,20 @@
 //   r.d is the field it reads from acc, and is no branch target. Not
 //   the entry either, and no call returns to it, since nothing comes
 //   before the entry and no call is ACCPUT.
+// - A tail call's callee (TCALL, TCALLX, TCALLI) has this function's
+//   result slots, R: run() moves P arguments to fp[0..P) of this frame,
+//   and the callee returns to this function's caller. TCALLX and TCALLI
+//   are followed by RETN base, R, which a host callee returns to (§11.1).
+//   TCALL* are calls for I10: a self tail call pays its entry cost.
 // - The Code's pslots and rslots equal its type's slot counts, its
 //   funcidx is a defined function's whose type is typeidx, and zfrom + 4
 //   <= frameslots, for CALLZ4's four stores. 3.0's tables (catches,
 //   clauses, ref maps) must be empty until M10 checks them.
+// - A Code in m->codes sits at its own function's place: CALL and TCALL
+//   name code k, checked against function nfuncimports + k's type, and
+//   run() takes the callee's slot counts from m->codes[k]. A tail call
+//   moves pslots arguments out of the caller's frame, so a Code with
+//   another function's fields there would read past it.
 //
 // verify's bitmaps of instruction starts and branch targets, one bit
 // per cell each, are on the stack for up to VF_SMALL cells, else at the
@@ -88,6 +98,19 @@ static i32 vfcallspan(Vf *v, u64 t)
         v->span = !s.ok ? -1 : s.p>s.r ? s.p : s.r;
     }
     return v->span;
+}
+
+static_assert(IR_TCALLX==IR_TCALL+1 && IR_TCALLI==IR_TCALL+2, "tail calls");
+
+// The callee type of tail call ip, whose index vfinsn has checked, and
+// its base.
+static u64 vftailtype(swashm_Module *m, Cell *ip)
+{
+    switch (ip->op) {
+    case IR_TCALL:  return m->functypes[m->nfuncimports + ip[2].w.lo];
+    case IR_TCALLX: return m->functypes[ip[1].ri.i];
+    }
+    return ip[2].w.lo;
 }
 
 // Whether i is a valid index of kind k. A table for CALLI (XK_FTABLE)
@@ -402,6 +425,13 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
         m->functypes[c->funcidx]!=c->typeidx) {
         return 0;
     }
+    uptr at    = (uptr)c;
+    uptr first = (uptr)m->codes;
+    uptr place = first + (c->funcidx - (u32)m->nfuncimports)*sizeof(Code);
+    if (at>=first && at<first+(uptr)(m->nfuncs-m->nfuncimports)*sizeof(Code)
+        && at!=place) {
+        return 0;                           // another function's place
+    }
     VfSlots s = vfslots(m, c->typeidx);
     if (!s.ok || s.p!=c->pslots || s.r!=c->rslots || s.p>frame ||
         s.r>frame) {
@@ -436,6 +466,7 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
     b32   calls = 0;
     i32   last  = 0;
     i32   put   = -1;                   // the ACCPUT op just before, its r.d
+    i32   ret   = -1;                   // TCALLX/TCALLI just before: base
     Vf    v     = {m, c, tgt, n, ~(u64)0, -1};
     for (i32 i = 0, len; i < n; i += len) {
         Cell *ip = c->ir + i;
@@ -461,6 +492,19 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
         }
         if ((flags & (TRAPS|CHARGES|CALLS)) && !vfmapped(&map, i, n)) {
             return 0;
+        }
+        // A tail call: the callee's results are this function's, and a
+        // TCALLX or TCALLI is followed by RETN base, R for a host callee
+        if (ret>=0 && (ip->op!=IR_RETN || ip[1].r.a!=ret ||
+                       ip[1].r.b!=c->rslots)) {
+            return 0;
+        }
+        ret = -1;
+        if (ip->op-(u64)IR_TCALL < 3) {
+            if (vfslots(m, vftailtype(m, ip)).r != c->rslots) {
+                return 0;
+            }
+            ret = ip->op==IR_TCALL ? -1 : ip[1].r.d;
         }
         // An acc variant reads the slot the op just before wrote, and
         // left in acc: it is no start, so no branch lands on it, and
@@ -508,9 +552,9 @@ static i32 irlen(Cell *ir, i32 avail)
 
 // The linker
 
-// Rewrite op numbers to handler labels and CALL code indexes to Code *,
-// and pick call variants by the callee's locals (§6.7). Runs on verified
-// IR once every body is translated, so it cannot fail.
+// Rewrite op numbers to handler labels and CALL and TCALL code indexes
+// to Code *, and pick call variants by the callee's locals (§6.7). Runs
+// on verified IR once every body is translated, so it cannot fail.
 static void linkcode(swashm_Module *m, Code *c, void *const *labels)
 {
     i32  ncodes = m->nfuncs - m->nfuncimports;
@@ -529,6 +573,11 @@ static void linkcode(swashm_Module *m, Code *c, void *const *labels)
             Code *callee = m->codes + ip[2].w.lo;
             op = callee->zcount==0 ? IR_CALLZ0 :
                  callee->zcount<=4 ? IR_CALLZ4 : IR_CALL;
+            ip[2]   = Cell{};
+            ip[2].p = callee;
+        } else if (op == IR_TCALL) {
+            Code *callee = m->codes + ip[2].w.lo;
+            affirm(callee->funcidx == (u32)m->nfuncimports + ip[2].w.lo);
             ip[2]   = Cell{};
             ip[2].p = callee;
         }

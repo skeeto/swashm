@@ -214,6 +214,14 @@ changes to it show in those borrowed bytes. Everything else, such as
 the code and the constant expressions of globals and segments, is
 always the module's own.
 
+The first field of `swashm_LoadConfig`, zero above, is the feature mask.
+Zero enables every implemented feature, which includes the Wasm 3.0
+features listed in `swashm.h` (`SWASHM_F_*`, such as tail calls and
+extended constants), so a module using them loads. A host that must
+accept exactly what a 2.0 engine accepts passes `SWASHM_F_V2`: a module
+using a feature outside the mask then gets the 2.0 verdict, usually
+`SWASHM_MALFORMED`.
+
 **The store region**, for everything at run time. `swashm_newstore`
 takes all of the region it is given and leaves `*region` empty. Out of
 it come:
@@ -903,6 +911,16 @@ such as after swallowing a nested trap, is itself the innermost frame.
 A successful call or a trapping segment leaves an empty backtrace.
 Failures that run nothing, `LINKERR` and `BADCALL`, leave the previous
 one as it was.
+
+A tail call (`return_call`, `return_call_indirect`) replaces its
+caller's frame, so that frame is gone from the backtrace: a Wasm callee
+shows in its place, in the callee's instance, and the next frame out is
+the original caller at its `call`. Deep tail recursion shows as one
+frame. A host function reached by a tail call is the exception: it
+shows above the tail-caller, which stays at its `return_call` or
+`return_call_indirect` while the host function runs. A stop at a tail
+call, which checks and charges before anything moves, shows the
+tail-caller at that instruction.
 
 `swashm-run` prints exactly this for a failed export:
 

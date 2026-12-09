@@ -29,6 +29,11 @@
 # the target, like simd, so that they remain comparable with earlier
 # milestones.
 #
+# tailcall (M6, marked "^") is built with -mtail-call: mutual recursion
+# through return_call. wasm3 runs it (~/src/wasm3 has tail calls), and
+# like hostcall it reports its ratio outside the geomeans and the target.
+# Its CTest, bench/tailcall, checks its smoke checksum like the others'.
+#
 # Modes besides the comparison (design §10.2's M5 targets):
 #
 #   --cost fuel       swashm against a benchmark-only build without fuel
@@ -45,11 +50,11 @@
 #
 # Each cost mode times two swashm builds or settings with the engines'
 # alternation, best of --reps each, and prints variant / base per kernel
-# (every kernel, simd and hostcall included) with the geomean over the
-# G-perf set and the verdict over all kernels. On the M4 the fuel cost
-# per kernel is judged at --reps 61 (design §10.1): at best of 15 the
-# nofuel arm's best moves by 10-30% on hostcall and about 3% on vm,
-# as much as the 10% margin, and a larger n does not steady it.
+# (every kernel, simd, hostcall and tailcall included) with the geomean
+# over the G-perf set and the verdict over all kernels. On the M4 the
+# fuel cost per kernel is judged at --reps 61 (design §10.1): at best of
+# 15 the nofuel arm's best moves by 10-30% on hostcall and about 3% on
+# vm, as much as the 10% margin, and a larger n does not steady it.
 #
 # Verdicts: a target's geomean test is judged only when all ten G-perf
 # kernels ran (naming fewer judges "every kernel" alone, and says so),
@@ -164,6 +169,7 @@ KERNELS = [
     ("memops",   2000000,  10000),
     ("simd",     4000,     4),
     ("hostcall", 20000000, 1000),
+    ("tailcall", 200000,   100),
 ]
 
 # Kernels that use SIMD (design §10.1's simd: a -msimd128 dot product and
@@ -174,8 +180,17 @@ SIMD_KERNELS = {"simd"}
 # wabt's wasm-interp cannot check them.
 HOST_KERNELS = {"hostcall"}
 
+# Kernels built with -mtail-call (3.0 tail calls, M6): every call between
+# their functions is a return_call. wasm3 (its tail-call support) runs
+# them, but like hostcall they stay outside the geomeans and the target.
+TAIL_KERNELS = {"tailcall"}
+
+# The kernels outside the G-perf set, by their mark in the tables.
+OUTSIDE = (("*", SIMD_KERNELS), ("+", HOST_KERNELS), ("^", TAIL_KERNELS))
+
 # Wasm 2.0 without SIMD: the MVP plus exactly 2.0's other features
-# (SIMD_KERNELS add -msimd128, never -mrelaxed-simd). No
+# (SIMD_KERNELS add -msimd128, never -mrelaxed-simd; TAIL_KERNELS add
+# -mtail-call, which wabt then checks with WABT_TAIL). No
 # FP contraction, as for the natives: Wasm has no FMA, but clang folds
 # llvm.fmuladd fused when unrolling makes its operands constant, which
 # changed nbody's checksum.
@@ -190,6 +205,7 @@ WABT_V2 = [
     "--disable-multi-memory", "--disable-extended-const",
     "--disable-relaxed-simd",
 ]
+WABT_TAIL = [f for f in WABT_V2 if f != "--disable-tail-call"]
 TARGETS = {"M2": (1.5, 2.0), "M5": (1.0, 1.25)}
 
 # The cost modes: the base and variant settings' names, and the §10.2
@@ -328,7 +344,7 @@ def is_simd(kernel):
 
 def in_gset(kernel):
     """In the G-perf set: the geomeans and the targets."""
-    return kernel not in SIMD_KERNELS and kernel not in HOST_KERNELS
+    return not any(kernel in ks for _, ks in OUTSIDE)
 
 
 def gperf():
@@ -374,8 +390,20 @@ def judge(target, rs, judged, failed, gmax, kmax, digits):
 
 
 def label(kernel):
-    return kernel + ("*" if is_simd(kernel) else
-                     "+" if kernel in HOST_KERNELS else "")
+    return kernel + "".join(m for m, ks in OUTSIDE if kernel in ks)
+
+
+def cost_footer(gset):
+    """The note under a cost table on its geomean, gset the G-perf
+    kernels run, and on the marked kernels outside it."""
+    ms = [m for m, _ in OUTSIDE]
+    marks = ", ".join(ms[:-1]) + " and " + ms[-1]
+    if gset and len(gset) < len(gperf()):
+        return (f"# the geomean covers the {len(gset)} G-perf kernels "
+                f"named, not all {len(gperf())}; {marks}\n#   kernels "
+                f"are outside it, but count for \"every kernel\"")
+    return (f"# the geomean is over the G-perf set; {marks} kernels are "
+            f"outside it, but\n#   count for \"every kernel\"")
 
 
 def build_native(build, cc, kernel):
@@ -499,8 +527,19 @@ def build_kernels(args, names):
         src = os.path.join(KDIR, f"{k}.c")
         out = os.path.join(KDIR, f"{k}.wasm")
         simd = ["-msimd128"] if is_simd(k) else []
-        check([wasm_cc] + WASM_FLAGS + simd + ["-o", out, src])
-        if validate and not simd:
+        tail = k in TAIL_KERNELS
+        wabt = WABT_TAIL if tail else WABT_V2
+        check([wasm_cc] + WASM_FLAGS + simd + (["-mtail-call"] if tail else [])
+              + ["-o", out, src])
+        if validate and tail:
+            # 2.0 with tail calls, and it must use them.
+            check([validate] + WABT_TAIL + ["--disable-simd", out])
+            r = subprocess.run([validate] + WABT_V2 + ["--disable-simd", out],
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            if not r.returncode:
+                die(f"{k}: no tail calls in {out}")
+        elif validate and not simd:
             check([validate] + WABT_V2 + ["--disable-simd", out])
         elif validate:
             # 2.0 with SIMD, and it must use SIMD: the compiler did
@@ -520,7 +559,7 @@ def build_kernels(args, names):
                 die(f"{k}: native: {c}")
             sums.append(c)
         if interp and k not in HOST_KERNELS:
-            r = subprocess.run([interp] + WABT_V2 +
+            r = subprocess.run([interp] + wabt +
                                [out, "-r", "run", "-a", f"i32:{sn}"],
                                stdout=subprocess.PIPE, text=True)
             want = f"=> i32:{sums[1]}"
@@ -664,6 +703,9 @@ def compare(args, cmds, names, table):
         print("# + host-call kernel, on wasm3 through bench/wasm3host.c; "
               "not in the geomeans\n#   or the target, which stay over "
               "the ten G-perf kernels")
+    if any(k in TAIL_KERNELS for k in names):
+        print("# ^ tail-call kernel (3.0, M6): not in the geomeans or the "
+              "target, which stay\n#   over the ten G-perf kernels")
     for err in errors:
         print(f"run.py: {err}", file=sys.stderr)
     if REMOTE:
@@ -758,13 +800,7 @@ def cost(args, names, table):
         print(f"| geomean | | | | {gs} |")
     else:
         print(f"{'geomean':<9} {'':>8} {'':>9} {'':>9} {gs:>8}")
-    if gset and len(gset) < len(gperf()):
-        print(f"# the geomean covers the {len(gset)} G-perf kernels named, "
-              f"not all {len(gperf())}; * and + kernels\n#   are outside "
-              f"it, but count for \"every kernel\"")
-    else:
-        print("# the geomean is over the G-perf set; * and + kernels are "
-              "outside it, but count\n#   for \"every kernel\"")
+    print(cost_footer(gset))
     if args.cost == "fuel" and args.reps < 61 and not REMOTE:
         print(f"# below best of 61, per-kernel ratios on the M4 swing by "
               f"about as much as the\n#   10% margin: §10.1 judges the "
@@ -1045,6 +1081,37 @@ def selftest():
                                   "CMAKE_BUILD_TYPE": "O0"})
         if c or [x[0] for x in o] != ["CMAKE_BUILD_TYPE"]:
             errs.append(f"stale_defs: {c} {o}")
+    # Every kernel outside the G-perf set has a mark, which both cost
+    # footers and a comparison note explain.
+    with open(os.path.join(HERE, "run.py"), encoding="utf-8") as fh:
+        src = fh.read()
+    for k in [k for k, _, _ in KERNELS if not in_gset(k)]:
+        m = label(k)[len(k):]
+        if not m:
+            errs.append(f"{k}: outside the G-perf set, unmarked")
+        for foot in (cost_footer(gperf()), cost_footer(gperf()[:1])):
+            if m not in foot.replace(",", " ").split():
+                errs.append(f"{k}: the cost footer lacks {m!r}: {foot!r}")
+        if f'"# {m} ' not in src:
+            errs.append(f"{k}: no comparison note on {m!r}")
+    # The header names swashm_bench_pending only while it lists a
+    # kernel, since a pending kernel skips its CTest.
+    with open(os.path.join(HERE, "CMakeLists.txt"), encoding="utf-8") as fh:
+        pend = re.search(r"^\s*set\(swashm_bench_pending\b([^)]*)\)",
+                         fh.read(), re.M)
+    head = src[:src.index("\nimport ")]
+    if pend is None:
+        errs.append("bench/CMakeLists.txt: no swashm_bench_pending")
+    elif not pend[1].split() and "swashm_bench_pending" in head:
+        errs.append("run.py's header names swashm_bench_pending, empty")
+    # baseline.md's last "swashm at" section, the latest gate's, has a
+    # row for every kernel.
+    with open(os.path.join(HERE, "baseline.md"), encoding="utf-8") as fh:
+        last = fh.read().split("\n## swashm at ")[-1]
+    for k, _, _ in KERNELS:
+        if not re.search(rf"^\| {k}[*+^]? ", last, re.M):
+            errs.append(f"baseline.md: the last \"swashm at\" section has "
+                        f"no {k} row")
     # The house style's 80 columns, in bench's own sources (the kernels
     # are IN §4.14's).
     for f in ("swashm-bench.cpp", "bigwasm.cpp", "vshare.cpp", "wasm3host.c",

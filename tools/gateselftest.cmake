@@ -94,7 +94,8 @@ endforeach()
 string(APPEND idefs "[[maybe_unused]]\nstatic swashm_Load *split(Arena *perm,\n"
        "                            i32 n);   // two lines\n"
        "//   static Exn *exnget(ExnHeap *, u64 w);\n"
-       "[[maybe_unused]] static Code *codeat(Cell *ip)\n{ return 0; }\n")
+       "[[maybe_unused]] static Code *codeat(Cell *ip)\n{ return 0; }\n"
+       "[[gnu::noinline, gnu::used]]\nstatic void noin(u64 *);\n")
 file(WRITE "${DIR}/defs.cpp" "${idefs}")
 set(isec "")
 foreach(i RANGE 1 19)
@@ -102,13 +103,18 @@ foreach(i RANGE 1 19)
 endforeach()
 set(ihead "# d\n\n### 12.3 Interfaces\n\n```cpp\n")
 set(itail "```\n\n### 12.4 Dependencies\n\nsplit(\n")
+string(APPEND isec "static void noin(u64 *);\n")
 file(WRITE "${DIR}/ok.md" "${ihead}${isec}static Load *split(Arena *);\n${itail}")
 file(WRITE "${DIR}/short.md" "${ihead}${isec}${itail}")
+string(REPLACE "static void noin(u64 *);\n" "" nonoin "${isec}")
+file(WRITE "${DIR}/nonoin.md" "${ihead}${nonoin}static Load *split(Arena *);\n${itail}")
 string(REPLACE "### 12.3 Interfaces" "### 12.3 Interface" nosec "${ihead}")
 file(WRITE "${DIR}/nosec.md" "${nosec}${isec}static Load *split(Arena *);\n${itail}")
 expect(interfaces.cmake pass "-DDEFS=${DIR}/defs.cpp" "-DDESIGN=${DIR}/ok.md")
 expect(interfaces.cmake "missing from design .*12.3: split"
        "-DDEFS=${DIR}/defs.cpp" "-DDESIGN=${DIR}/short.md")
+expect(interfaces.cmake "missing from design .*12.3: noin"
+       "-DDEFS=${DIR}/defs.cpp" "-DDESIGN=${DIR}/nonoin.md")
 expect(interfaces.cmake "no .*12.3 in"
        "-DDEFS=${DIR}/defs.cpp" "-DDESIGN=${DIR}/nosec.md")
 expect(interfaces.cmake "only 0 prototypes"
@@ -162,10 +168,10 @@ expect(designfiles.cmake "no section 9.5 in" ${dargs} "-DDESIGN=${DIR}/dnosec.md
 expect(designfiles.cmake "no tests/unit_.*inc under"
        "-DROOT=${DIR}/nonesuch" "-DDESIGN=${DIR}/dok.md")
 
-# designcode: a tree with a version, run()'s macros and host call, a
-# verifier table and helper, a regress directory, two sources and a
-# baseline, against a design that agrees, then designs and trees that
-# each break one
+# designcode: a tree with a version, run()'s macros and host call and
+# h_tail.inc's copy, a verifier table and helper, a regress directory,
+# two sources and a baseline, against a design that agrees, then designs
+# and trees that each break one (codetree3: the copy drifts)
 set(croot "${DIR}/codetree")
 file(REMOVE_RECURSE "${croot}")
 file(WRITE "${croot}/swashm.h" "#define SWASHM_VERSION      \"1.2.3\"\n")
@@ -176,11 +182,25 @@ file(WRITE "${croot}/src/interp.cpp"
   "    #  define PUT(e)  acc = (e)\n    #define TRAP(k)   goto trap\n"
   "    #include \"h_ctl.inc\"\n    #define LATER 1\n"
   "  hostcall:                     // f\n    SYNC;\n"
-  "    fuel = (i64)t0;   // the next slice\n    ip = e;\n    goto *ip->h;\n")
+  "    fuel = (i64)t0;   // the next slice\n    ip = e;\n    goto *ip->h;\n"
+  "static i32 callhostfn(swashm_Exec *x)\n{\n"
+  "    if (ip->h==x->calli) {\n    }\n}\n")
+file(WRITE "${croot}/src/h_x.inc" "  otherhost:   // a copy\n    goto *ip->h;\n")
+file(WRITE "${croot}/src/h_tail.inc"
+  "#if TAILHOSTCOPY\n  tailhost:    // a copy\n    SYNC;\n"
+  "    fuel = (i64)t0;\n    ip = e;\n    goto *ip->h;\n#endif\n")
+file(WRITE "${croot}/src/irops_x.inc"
+  "IR(CALLI,   CALLI, 1, CALLS|X2FTABLE)\nIR(ADD,     X, 1, 0)\n")
+file(WRITE "${croot}/tests/CMakeLists.txt"
+  "set(swashm_spectimeout 300)\n  if(suite MATCHES \"^(wast|spec2)$\")\n"
+  "    list(APPEND specargs --strict-text --strict-swaps)\n"
+  "add_test(NAME smith-census COMMAND swashm-smith)\n")
 file(WRITE "${croot}/src/verify.cpp"
   "static constexpr Packs packs{mkpacks()};\n"
   "static b32 verify(swashm_Module *m, Code *c)\n{\n"
-  "    return accfield(c->n) && local(c);\n}\n")
+  "    return accfield(c->n) && local(c);\n}\n"
+  "static void linkcode(swashm_Module *m)\n{\n"
+  "    if (op==IR_CALL || op==IR_TCALL) {\n    }\n}\n")
 file(WRITE "${croot}/src/defs.cpp"
   "// The contract\n"
   "[[maybe_unused]] static constexpr i32 accfield(u32 flags)\n{\n}\n")
@@ -189,10 +209,19 @@ file(WRITE "${croot}/bench/baseline.md"
   "Runs: clang 2 runs, worst 1.1x (a 0.5 s arm)\nand 1.2x. GCC 1 runs, worst 1.0x; done.\n")
 set(c71 "### 7.1 Dispatch\n\n`OA`, `NEXT`, `PUT` and `TRAP`.\n\n")
 string(CONCAT c74 "### 7.4 Host calls\n\n```cpp\n  hostcall:\n    SYNC;\n"
-        "    fuel = (i64)t0;\n    ip = e;   // resume\n    goto *ip->h;\n```\n\n")
-set(c613 "### 6.13 The verifier\n\n`packs` and `accfield(flags)`.\n\n")
-set(c95 "### 9.5 Fuzzing\n\n`fuzz_t` has some.\n\n")
-set(c12 "### 12.1 Rules\n\n`src/interp.cpp`\n\n### 12.2 M\n\n| `verify.cpp`, `defs.cpp` |\n\n")
+        "    fuel = (i64)t0;\n    ip = e;   // resume\n    goto *ip->h;\n```\n\n"
+        "1. Folds.\n2. For `CALLI` the slot.\n3. Calls.\n\n")
+string(CONCAT c613 "### 6.13 The verifier\n\n`packs` and `accfield(flags)`.\n"
+        "- **Tables.** `CALLI`'s.\n- **The rest.**\n\n"
+        "**The linker** rewrites `CALL` and `TCALL`.\n\n")
+string(CONCAT c95 "### 7.3 Calls\n\n`otherhost` and `tailhost` copy it.\n\n"
+        "### 9.2 Runner\n\n| `--strict-text` | `spec2/` and `wast/` |\n\n"
+        "**CTest wiring**: `TIMEOUT 300`.\n\n"
+        "### 9.3 Tests\n\n| `smith-census` | it |\n\n"
+        "### 9.5 Fuzzing\n\n`fuzz_t` has some.\n\n")
+string(CONCAT c12 "### 12.1 Rules\n\n`src/interp.cpp`\n\n### 12.2 M\n\n"
+        "| `verify.cpp`, `defs.cpp` |\n\n**M6: x.**\n\n| a | `h_x.inc`, `h_tail.inc` |\n"
+        "| b | `irops_x.inc` |\n\nResult: two agents (a, b).\n\n")
 set(c14 "### 1.4 CMake\n\nproject(swashm VERSION 1.2.3 LANGUAGES CXX)\n\n")
 file(WRITE "${DIR}/cok.md" "${c14}${c613}${c71}${c74}${c95}${c12}")
 string(REPLACE "1.2.3" "1.2.4" cver "${c14}")
@@ -212,6 +241,22 @@ file(WRITE "${DIR}/c12.md" "${c14}${c613}${c71}${c74}${c95}${c12d}")
 file(WRITE "${DIR}/crep.md"
   "${c14}${c613}${c71}${c74}${c95}${c12}Notes for the lead to take or leave.\n")
 file(WRITE "${DIR}/cno74.md" "${c14}${c613}${c71}${c95}${c12}")
+string(REPLACE " and `TCALL`" "" c613lk "${c613}")
+file(WRITE "${DIR}/c613lk.md" "${c14}${c613lk}${c71}${c74}${c95}${c12}")
+string(REPLACE "`CALLI`'s" "CALLI's" c613ft "${c613}")
+file(WRITE "${DIR}/c613ft.md" "${c14}${c613ft}${c71}${c74}${c95}${c12}")
+string(REPLACE "For `CALLI` the" "For the" c742 "${c74}")
+file(WRITE "${DIR}/c742.md" "${c14}${c613}${c71}${c742}${c95}${c12}")
+string(REPLACE "`otherhost`" "it" c73 "${c95}")
+file(WRITE "${DIR}/c73.md" "${c14}${c613}${c71}${c74}${c73}${c12}")
+string(REPLACE " and `wast/`" "" c92s "${c95}")
+file(WRITE "${DIR}/c92s.md" "${c14}${c613}${c71}${c74}${c92s}${c12}")
+string(REPLACE "TIMEOUT 300" "TIMEOUT 30" c92t "${c95}")
+file(WRITE "${DIR}/c92t.md" "${c14}${c613}${c71}${c74}${c92t}${c12}")
+string(REPLACE "`smith-census`" "census" c93 "${c95}")
+file(WRITE "${DIR}/c93.md" "${c14}${c613}${c71}${c74}${c93}${c12}")
+string(REPLACE "| b |" "| c |" c122 "${c12}")
+file(WRITE "${DIR}/c122.md" "${c14}${c613}${c71}${c74}${c95}${c122}")
 set(cargs "-DROOT=${croot}")
 expect(designcode.cmake pass ${cargs} "-DDESIGN=${DIR}/cok.md")
 expect(designcode.cmake "disagrees: version:design:1.2.4\n"
@@ -230,6 +275,27 @@ expect(designcode.cmake "disagrees: 12:defs.cpp\n"
 expect(designcode.cmake "disagrees: report:to-take-or-leave\n"
        ${cargs} "-DDESIGN=${DIR}/crep.md")
 expect(designcode.cmake "no section 7.4 in" ${cargs} "-DDESIGN=${DIR}/cno74.md")
+expect(designcode.cmake "disagrees: 6.13:linker:TCALL\n"
+       ${cargs} "-DDESIGN=${DIR}/c613lk.md")
+expect(designcode.cmake "disagrees: 6.13:tables:CALLI\n"
+       ${cargs} "-DDESIGN=${DIR}/c613ft.md")
+expect(designcode.cmake "disagrees: 7.3:otherhost\n"
+       ${cargs} "-DDESIGN=${DIR}/c73.md")
+expect(designcode.cmake "disagrees: 7.4:step2:CALLI\n"
+       ${cargs} "-DDESIGN=${DIR}/c742.md")
+expect(designcode.cmake "disagrees: 9.2:strict:wast\n"
+       ${cargs} "-DDESIGN=${DIR}/c92s.md")
+expect(designcode.cmake "disagrees: 9.2:timeout:300\n"
+       ${cargs} "-DDESIGN=${DIR}/c92t.md")
+expect(designcode.cmake "disagrees: 9.3:smith-census\n"
+       ${cargs} "-DDESIGN=${DIR}/c93.md")
+expect(designcode.cmake "disagrees: 12.2:M6:b\n"
+       ${cargs} "-DDESIGN=${DIR}/c122.md")
+file(COPY "${croot}/" DESTINATION "${DIR}/codetree3")
+file(WRITE "${DIR}/codetree3/src/h_tail.inc"
+  "#if 1\n  tailhost:\n    SYNC;\n    fuel = (i64)t0;\n    goto *ip->h;\n")
+expect(designcode.cmake "disagrees: 11.1:tailhost\n"
+       "-DROOT=${DIR}/codetree3" "-DDESIGN=${DIR}/cok.md")
 file(COPY "${croot}/" DESTINATION "${DIR}/codetree2")
 file(WRITE "${DIR}/codetree2/doc/embedding.md" "  GIT_TAG        v0.1.0)\n")
 file(WRITE "${DIR}/codetree2/bench/baseline.md" "clang 3 runs, worst 1.1x and 1.2x.\n")

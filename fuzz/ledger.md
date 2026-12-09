@@ -113,6 +113,51 @@ coverage, findings.
 | 2026-12-08 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 4263c8a, exit 0, 1 rounds, M5 G-fuzz at 4263c8a | 2.00 | 1342712 | cov 6074, ft 39382, corpus 7032 | none |
 | 2026-12-08 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 4263c8a, exit 0, 1 rounds, M5 G-fuzz at 4263c8a | 1.98 | 1444167 | cov 6020, ft 37351, corpus 6162 | none |
 | 2026-12-08 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 4263c8a, exit 0, 2 rounds, M5 G-fuzz at 4263c8a | 2.01 | 379269 | cov 6438, ft 39908, corpus 6035 | none |
+| 2026-12-08 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke | 0.08 | 1320314 | cov 3100, ft 13001, corpus 2337 | none |
+| 2026-12-08 | fuzz_json | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke | 0.08 | 2265221 | cov 771, ft 4161, corpus 701 | none |
+| 2026-12-08 | fuzz_validdiff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke | 0.08 | 5320184 | cov 3178, ft 15142, corpus 2669 | none |
+| 2026-12-08 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke | 0.09 | 168152 | cov 6186, ft 31253, corpus 6531 | none |
+| 2026-12-08 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke (tail calls and extended constants generated) | 0.09 | 35203 | cov 6059, ft 30479, corpus 3819 | none |
+| 2026-12-08 | fuzz_resume | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke (tail calls and extended constants generated) | 0.08 | 57838 | cov 6251, ft 30924, corpus 4570 | none |
+| 2026-12-08 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke (tail calls and extended constants generated) | 0.09 | 25167 | cov 4069, ft 19863, corpus 1639 | none |
+| 2026-12-08 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke (tail calls and extended constants generated) | 0.09 | 66216 | cov 7134, ft 38134, corpus 5733 | none |
+| 2026-12-08 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke (tail calls and extended constants generated) | 0.09 | 92144 | cov 6112, ft 34694, corpus 5578 | none |
+| 2026-12-08 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke (tail calls and extended constants generated) | 0.08 | 64579 | cov 6108, ft 32659, corpus 4986 | none |
+| 2026-12-08 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 1e3df01+dirty (docs and baselines only), exit 0, 1 rounds, M6 gate smoke (tail calls and extended constants generated) | 0.09 | 12737 | cov 6156, ft 28249, corpus 2397 | none |
+| 2026-12-08 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke | 0.08 | 1644078 | cov 3101, ft 12725, corpus 2326 | none |
+| 2026-12-08 | fuzz_json | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke | 0.08 | 2098227 | cov 764, ft 4067, corpus 617 | none |
+| 2026-12-08 | fuzz_validdiff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke | 0.08 | 7847411 | cov 3189, ft 15008, corpus 2734 | none |
+| 2026-12-08 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke | 0.09 | 162180 | cov 6204, ft 31347, corpus 6556 | none |
+| 2026-12-08 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke (tail calls and extended constants generated) | 0.09 | 31159 | cov 6130, ft 30445, corpus 3400 | none |
+| 2026-12-08 | fuzz_resume | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke (tail calls and extended constants generated) | 0.08 | 55750 | cov 6364, ft 31792, corpus 4323 | none |
+| 2026-12-08 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke (tail calls and extended constants generated) | 0.09 | 20534 | cov 4072, ft 20118, corpus 1493 | none |
+| 2026-12-08 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke (tail calls and extended constants generated) | 0.09 | 65262 | cov 7237, ft 39902, corpus 5444 | none |
+| 2026-12-08 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke (tail calls and extended constants generated) | 0.09 | 72456 | cov 6221, ft 35252, corpus 4829 | none |
+| 2026-12-08 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke (tail calls and extended constants generated) | 0.08 | 56177 | cov 6164, ft 32766, corpus 4482 | none |
+| 2026-12-08 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, fe3fe36a, exit 0, 1 rounds, M6 gate round 1 smoke (tail calls and extended constants generated) | 0.09 | 13036 | cov 6259, ft 29298, corpus 2248 | none |
+| 2026-12-08 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke | 0.08 | 1431483 | cov 3119, ft 12967, corpus 2370 | none |
+| 2026-12-08 | fuzz_json | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke | 0.08 | 2518667 | cov 780, ft 4139, corpus 636 | none |
+| 2026-12-08 | fuzz_validdiff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke | 0.08 | 6406857 | cov 3189, ft 15011, corpus 2661 | none |
+| 2026-12-08 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke | 0.09 | 174960 | cov 6194, ft 31436, corpus 6653 | none |
+| 2026-12-08 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke (tail calls and extended constants generated) | 0.09 | 36729 | cov 6132, ft 29609, corpus 3263 | none |
+| 2026-12-08 | fuzz_resume | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke (tail calls and extended constants generated) | 0.08 | 52890 | cov 6358, ft 32576, corpus 4440 | none |
+| 2026-12-08 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke (tail calls and extended constants generated) | 0.09 | 22795 | cov 4087, ft 20672, corpus 1593 | none |
+| 2026-12-08 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke (tail calls and extended constants generated) | 0.09 | 66358 | cov 7224, ft 39894, corpus 5458 | none |
+| 2026-12-08 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke (tail calls and extended constants generated) | 0.09 | 84573 | cov 6222, ft 36041, corpus 5011 | none |
+| 2026-12-08 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke (tail calls and extended constants generated) | 0.08 | 59338 | cov 6171, ft 33186, corpus 4540 | none |
+| 2026-12-08 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 47402f4a, exit 0, 1 rounds, M6 gate round 2 smoke (tail calls and extended constants generated) | 0.09 | 13216 | cov 6353, ft 29634, corpus 2328 | none |
+| 2026-12-09 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=3, nice 19, f8f38561, exit 0, 1 rounds, wasm3 (libm3.a from ~/src/wasm3 28ecb9a, -Dd_m3GuardedMemory=0, ASan+UBSan) and wabt: of the 7,120 corpus files, 285 make modules with tail calls or extended constants, 210 of them without SIMD, which wasm3 runs; the fuzz_diff seed corpus replayed with lead bytes 1-3, 2,178 inputs, 1,635 with them, 1,616 in wasm3, none differ | 1.01 | 706725 | cov 6299, ft 37581, corpus 7804 | none |
+| 2026-12-09 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 2 rounds, M6 G-fuzz at 8565ce4f | 2.00 | 28424748 | cov 3172, ft 15295, corpus 3305 | none |
+| 2026-12-09 | fuzz_json | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 1 rounds, M6 G-fuzz at 8565ce4f | 1.99 | 51244225 | cov 824, ft 4963, corpus 1093 | none |
+| 2026-12-09 | fuzz_validdiff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 2 rounds, M6 G-fuzz at 8565ce4f | 2.00 | 80325744 | cov 3211, ft 17204, corpus 3336 | none |
+| 2026-12-09 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 1 rounds, M6 G-fuzz at 8565ce4f | 2.01 | 3709028 | cov 6426, ft 35193, corpus 9172 | none |
+| 2026-12-09 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 1 rounds, M6 G-fuzz at 8565ce4f | 2.03 | 1196165 | cov 6315, ft 38821, corpus 8109 | none |
+| 2026-12-09 | fuzz_resume | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 1 rounds, M6 G-fuzz at 8565ce4f | 2.02 | 1935558 | cov 6477, ft 38092, corpus 7706 | none |
+| 2026-12-09 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 1 rounds, M6 G-fuzz at 8565ce4f | 2.01 | 382488 | cov 4234, ft 23752, corpus 3192 | none |
+| 2026-12-09 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 1 rounds, M6 G-fuzz at 8565ce4f | 2.02 | 2358428 | cov 7482, ft 47592, corpus 9593 | none |
+| 2026-12-09 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 1 rounds, M6 G-fuzz at 8565ce4f | 2.00 | 2126858 | cov 6413, ft 41081, corpus 8395 | none |
+| 2026-12-09 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 1 rounds, M6 G-fuzz at 8565ce4f | 2.02 | 2167512 | cov 6256, ft 38132, corpus 7812 | none |
+| 2026-12-09 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 8565ce4f, exit 0, 1 rounds, M6 G-fuzz at 8565ce4f | 2.02 | 453521 | cov 6684, ft 39652, corpus 7056 | none |
 
 The M2 G-fuzz rows are the full M2 campaign, which passes G-fuzz for
 every M2 target (2 CPU-hours each; most ran the old 24). Its one
@@ -144,6 +189,25 @@ can run now, before the release commit, as `fuzz/campaign.sh -t owed
 -j 2 -p 4 2`, and M5 isn't complete until `-O` passes. It ran at
 4263c8a (the review gate's ff68029 plus the armhf frame gate): the
 M5 G-fuzz rows, all eleven clean, and `-O 2` passes.
+
+The M6 gate's rows (1e3df01, the merge of the four M6 branches plus
+glue; the checkout had uncommitted doc and baseline edits only) are the
+300-second smoke of every target. The seven smith targets generated
+tail calls and extended constants (smith's lead byte; fuzz_api and
+fuzz_oom without the peer instance). M6 changed the library and smith,
+so every target owes its 2 CPU-hours again (`fuzz/campaign.sh -O 2`).
+
+The M6 gate round 1 rows (fe3fe36a, round 0's m6 with the three round-1
+fix branches merged; the corpus is the migrated one, with smith's lead
+byte) are the same 300-second smoke, all clean, the seven smith targets
+again generating tail calls and extended constants. They don't count
+either: G-fuzz's 2 CPU-hours stay owed for all eleven targets on the M6
+library, to run with `fuzz/campaign.sh -t owed 2` once m6 is final.
+
+The M6 gate round 2 rows (47402f4a: round 1's m6 with
+`m6-fix-tail-r2` merged and the GNU-16 arm64 dispatch baseline
+re-recorded) are the same 300-second smoke, all clean. They don't count
+toward G-fuzz either.
 
 The other M2 rows are short runs: the review's, the fix branches', and the
 gate's 300-second smoke per target. None counts toward G-fuzz's budget
@@ -286,6 +350,36 @@ CPU hours are /usr/bin/time's user + sys. None counts toward G-fuzz.
   runs with -timeout=600 (sweeping an 8 KiB module takes over a minute
   under ASan on a busy machine), fuzz_api with -len_control=0.
 
+### M6 fuzz round 1 (m6-fix-fuzz-r1)
+
+- Corpus and smith's lead byte. M6's smith reads a 3.0 feature choice
+  from its first input byte (0: none, the 2.0 generator byte for
+  byte), and the fuzz/regress inputs gained a 0 in front, but
+  fuzz/corpus did not: each seed of the seven targets on smith lost its
+  first byte to the choice and made some other module, in a random
+  feature set, so the corpus no longer held what it was merged for.
+  Now every input of fuzz_api, fuzz_chaos, fuzz_diff, fuzz_resume,
+  fuzz_run and fuzz_stack has a 0 in front, and every fuzz_oom input
+  in smith mode (not a raw module, at least 8 bytes, mode even, 2,708
+  of 3,857) a 0 after its 7 case bytes. The new fuzz/corpusdigest.cpp
+  (CTest fuzz-corpus-digest, label fuzz-regress) digests the modules
+  smith makes from each target's corpus, with the input less the lead
+  byte, against fuzz/corpus.digest. The file was recorded with -0
+  (features 0, no lead byte) from the unmigrated corpus, and M5's
+  smith (356b950) gives the same digests from it, so the migrated
+  corpus makes exactly M5's modules and harness choices; the
+  unmigrated corpus fails the test.
+- fuzz/corpus/fuzz_load gains 179 modules with tail calls and extended
+  constants: spec3's return_call, return_call_indirect, global and
+  data modules and tests/wast's extconst, extconst2, tailcall and
+  tailcallfuel ones, named by SHA-1. Every corpus replays clean through
+  the replayers (clang Debug).
+- gate-oom/spec3 sweeps the converted spec3 tree (default features, so
+  tail calls and extended constants) beside gate-oom/spec2 and
+  gate-oom/wast: 5,652 modules, 6 s in clang Debug. fuzz-seeds/spec3/
+  fuzz_load and fuzz_json replay it, and swashm-fuzz-seeds copies the
+  spec3 tree into spec3/ under seeds/fuzz_load and seeds/fuzz_json.
+
 ## Hosts
 
 Per milestone, the hosts that ran its gate, and any skipped (§17: a
@@ -364,3 +458,38 @@ M5).
 | M5 review gate (ff68029) | biron.local, GCC 16 | matrix 12/12: ctest 1435/1435; digest as on the Mac. G-perf on LP 10 passes: speed 0.71x, fuel 1.011x, worst crc32 1.099x (best of 61) |
 | M5 review gate (ff68029) | rat.local: ppc32 big-endian, GCC 15, static, QEMU | matrix 12/12: ctest 1412/1412 Debug and Release; digest as on the Mac. UBSan, GCC dynamic: spec2 52,893/52,893 optimized and --plain, 0 runtime errors |
 | M5 review gate (ff68029) | XP laptop, i686 GCC 16 (xpconfig) | matrix 18/18, the full profile: modes pass, digest eb48a03ae5d0b094, canon 89ef23981d16b0e7; digest as on the Mac |
+| M6 gate round 0 (1e3df01; glue c68e3da) | Mac, clang 23 and GCC 16 | Debug and Release, 0 warnings: ctest 3431/3431 (clang), 3422/3422 (GCC); ASan+UBSan 3425/3431 (the six static gates); fuzz tree 3433/3433, fuzz-regress included; clang and GCC -O0 trees, tailcall and extconst scripts in every mode; spec3 132 files 51,284/51,284 and spec2 52,893/52,893 optimized and --plain, --strict-text --strict-swaps, in all six trees; every mode's digest equal (spec2 eb48a03ae5d0b094, canon 89ef23981d16b0e7; spec3 d74b7b6b2cdffa58, canon 3fae90725277fe77); G-oom; static gates; matrix 36/36, spec2 digest `b4eb7053...`, spec3 `daf4e160...`; smoke 11 targets, 300 s each, clean (the rows above). G-perf FAIL: §10.3 against master, vm 1.094x (clang) and 1.064x (GCC); M5's targets hold (clang speed rerun at lower load, vm 1.20x) |
+| M6 gate round 0 (c68e3da) | Ubuntu VM, GCC 15 and clang 21 | matrix 36/36, digests as on the Mac (the VM was started by the user mid-gate). At 1e3df01: ASan+UBSan GCC 3382/3382, clang 3387/3387, spec2 and spec3 both ways; MSan Release unit, api, api-plain, interrupt, spec2 and spec3 both ways; TSan interrupt x5 (22.7k-23.0k random stops, 0 reports) and api (814 checks); -O0 GCC and clang, spec2 and spec3 both ways, tailcall and extconst 59/59 |
+| M6 gate round 0 (c68e3da) | Windows 11 ARM64 VM, x86-64 w64devkit GCC 16 (emulated) | matrix 18/18: ctest 3414/3414 Debug and Release; digests as on the Mac |
+| M6 gate round 0 (1e3df01) | biron.local, GCC 16 | matrix 18/18: ctest 3438/3438; digests as on the Mac. G-perf on LP 10: speed 0.71x, slice 1.000x, -O0 worst 3.98x, load 1.84x / 70.6 MB/s, vshare 21.4%; FAIL: fuel mandel 1.140x and 1.141x (best of 61, twice), and A/B against master fib 1.060x, mandel 1.068x |
+| M6 gate round 0 (1e3df01) | rat.local: ppc32 big-endian, GCC 15, static, QEMU | matrix: Release 9/9, ctest 3416/3416; Debug ctest 3415/3416 (wast-chunk1/tailcall past 300 s under QEMU; c68e3da gives emulated spec tests 1200 s); digests as on the Mac. UBSan, GCC dynamic: spec2 and spec3 optimized and --plain, 0 runtime errors. Native aarch64 ASan+UBSan GCC 15 and clang 21: all but gate-oom/spec2 (timeout at 3000 s on the Pi), spec2 and spec3 both ways clean. GNU-15 x86-64 dispatch 912, spills 285 |
+| M6 gate round 0 (1e3df01) | XP laptop, i686 GCC 16 (xpconfig) | matrix 26/26, the full profile: unit 400,538 checks, api and api-plain 814, selftest 186; modes digest eb48a03ae5d0b094, canon 89ef23981d16b0e7; spec3 modes d74b7b6b2cdffa58, canon 3fae90725277fe77; digests as on the Mac |
+| M6 gate round 1 (fe3fe36; glue 9c5d2ee, 276ba83) | Mac, clang 23 and GCC 16 | Debug and Release, 0 warnings: ctest 3436/3436 (clang), 3426/3426 (GCC); ASan+UBSan 3430/3436 (the six static gates); fuzz tree 3438/3438, fuzz-regress, fuzz-corpus-digest and gate-oom/spec3 included; clang and GCC -O0 trees, tailcall and extconst 59/59; spec3 132 files 51,284/51,284 and spec2 52,893/52,893 optimized and --plain, --strict-text --strict-swaps, in all six trees; every mode's digest equal and as in round 0; static gates at the re-recorded dispatch baselines; matrix 36/36 (at 9c5d2ee); smoke 11 targets, 300 s each, clean (the rows above). G-perf: M5's targets hold (speed 0.84x / 0.86x, fuel 1.007x / 1.000x at r61); FAIL §10.3: GCC hostcall 1.35x master (best of 25), every other 2.0 kernel within 5% |
+| M6 gate round 1 (276ba83) | Ubuntu VM, GCC 15 and clang 21 | matrix 36/36 (at 9c5d2ee 34/36: gate-dispatch-x64 read the x86-64 object with GNU objdump for aarch64, fixed in 276ba83); digests as on the Mac. At fe3fe36: ASan+UBSan GCC 3386/3386, clang 3391/3391, spec2 and spec3 both ways; MSan Release unit, api, api-plain, interrupt, spec2 and spec3 both ways; TSan interrupt x5 (22.8k-23.1k random stops, 0 reports) and api (814 checks); -O0 GCC and clang, spec2 and spec3 both ways, tailcall and extconst 59/59 |
+| M6 gate round 1 (9c5d2ee) | Windows 11 ARM64 VM, x86-64 w64devkit GCC 16 (emulated) | matrix 18/18: ctest 3418/3418 Debug and Release; digests as on the Mac |
+| M6 gate round 1 (fe3fe36) | biron.local, GCC 16 | matrix 18/18: ctest 3442/3442; digests as on the Mac. G-perf on LP 10 passes: speed 0.70x, fuel 1.013x (worst crc32 1.094x, mandel 1.067x; r61), slice 1.000x, -O0 worst 4.12x, load 1.85x / 68.3 MB/s, vshare 21.2%; A/B against master (best of 15) every kernel within 3.6% (fib 0.990x, mandel 1.007x, sha256 1.036x) |
+| M6 gate round 1 (fe3fe36) | rat.local: ppc32 big-endian, GCC 15, static, QEMU | matrix 18/18: ctest 3419/3419 Debug and Release; digests as on the Mac. UBSan, GCC dynamic: spec2 and spec3 optimized and --plain, 0 runtime errors. GNU-15 x86-64 dispatch 912, spills 289 |
+| M6 gate round 1 (fe3fe36) | XP laptop, i686 GCC 16 (xpconfig) | matrix 26/26, the full profile: unit 400,580 checks, api and api-plain 814, selftest 186; modes digest eb48a03ae5d0b094, canon 89ef23981d16b0e7; spec3 modes d74b7b6b2cdffa58, canon 3fae90725277fe77; digests as on the Mac |
+| M6 gate round 2 (47402f4) | Mac, clang 23 and GCC 16 | Debug and Release, 0 warnings: ctest 3436/3436 (clang), 3426/3426 (GCC); ASan+UBSan 3430/3436 (the six static gates); fuzz tree 3438/3438, fuzz-regress, fuzz-corpus-digest and gate-oom/spec3 included; clang and GCC -O0 trees, tailcall and extconst 59/59; spec3 132 files 51,284/51,284 and spec2 52,893/52,893 optimized and --plain, --strict-text --strict-swaps, in all six trees; every mode's digest equal (tailcall now 37d02ea9d5a7d7c0); static gates pass, GNU-16 arm64 dispatch 930 re-recorded; matrix 36/36; smoke 11 targets, 300 s each, clean (the rows above). G-perf: speed 0.84x / 0.84x, fuel 1.013x / 1.000x (r61), slice, -O0, load, vshare pass; §10.3 against master: geomean 1.003x / 0.992x (best of 9), GCC hostcall 0.979x (best of 25), bimodal run to run (16 of 40 runs at 0.13-0.14 s, 12 at 0.28-0.29 s; master 0.14-0.22 s) |
+| M6 gate round 2 (47402f4) | Ubuntu VM, GCC 15 and clang 21 | matrix 36/36; digests as on the Mac. ASan+UBSan GCC 3386/3386, clang 3391/3391, spec2 and spec3 both ways; MSan Release unit, api, api-plain, interrupt, spec2 and spec3 both ways; TSan interrupt x5 (22.8k-23.4k random stops, 0 reports) and api (814 checks); -O0 GCC and clang, spec2 and spec3 both ways, tailcall and extconst 59/59 |
+| M6 gate round 2 (47402f4) | Windows 11 ARM64 VM, x86-64 w64devkit GCC 16 (emulated) | matrix 18/18: ctest 3418/3418 Debug and Release; digests as on the Mac |
+| M6 gate round 2 (47402f4) | biron.local, GCC 16 | unreachable (biron.local did not resolve, 20:37-22:05); its code is round 1's (GCC x86-64 compiles the same source), whose results stand |
+| M6 gate round 2 (47402f4) | rat.local: ppc32 big-endian, GCC 15, static, QEMU | matrix 18/18: ctest 3419/3419 Debug and Release; digests as on the Mac. UBSan, GCC dynamic: spec2 and spec3 optimized and --plain, 0 runtime errors |
+| M6 gate round 2 (47402f4) | XP laptop, i686 GCC 16 (xpconfig) | matrix 26/26, the full profile: unit 400,580 checks, api and api-plain 814, selftest 186; modes digest eb48a03ae5d0b094, canon 89ef23981d16b0e7; spec3 modes d74b7b6b2cdffa58, canon 3fae90725277fe77; digests as on the Mac |
+| M6 review gate (627242d) | Mac, clang 23 and GCC 16 | Debug and Release, 0 warnings: ctest 3437/3437 (clang), 3428/3428 (GCC); ASan+UBSan 3431/3437 (the six static gates); fuzz tree 3439/3439, fuzz-regress, fuzz-corpus-digest and gate-oom/spec3 included; clang and GCC -O0 3437/3437 and 3428/3428; spec2 52,893/52,893 and spec3 51,284/51,284 (132 of 241 files) optimized and --plain in all eight trees; every mode's digest equal; matrix 36/36, digests as on the other hosts. Smoke below, clean |
+| M6 review gate (627242d) | Ubuntu VM, GCC 15 and clang 21 | matrix 36/36; digests as on the Mac. ASan+UBSan GCC 3392/3392, clang 3396/3396, spec2 and spec3 both ways; MSan Release unit, api, api-plain, interrupt, spec2 and spec3 both ways; TSan interrupt x5 (23.5k-23.7k random stops, no reports) and api; -O0 GCC and clang spec2 and spec3 both ways, tailcall/extconst 59/59 |
+| M6 review gate (627242d) | Windows 11 ARM64 VM, x86-64 w64devkit GCC 16 (emulated) | unreachable: the VM was stopped (the user's to start) |
+| M6 review gate (627242d) | biron.local, GCC 16 | unreachable (biron.local did not resolve, 02:00-03:21, retried at the end); G-det and G-perf at the final library owed |
+| M6 review gate (627242d) | rat.local: ppc32 big-endian, GCC 15, static, QEMU | matrix 18/18: ctest 3425/3425 Debug and Release; digests as on the Mac. UBSan, GCC dynamic: spec2 and spec3 optimized and --plain, 0 runtime errors |
+| M6 review gate (627242d) | XP laptop, i686 GCC 16 (xpconfig) | unreachable (192.168.1.106 did not answer, retried at the end) |
+| 2026-12-09 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.08 | 1570267 | cov 3112, ft 12399, corpus 2241 | none |
+| 2026-12-09 | fuzz_json | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.08 | 3345247 | cov 786, ft 4330, corpus 724 | none |
+| 2026-12-09 | fuzz_validdiff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.08 | 4651436 | cov 3180, ft 15052, corpus 2659 | none |
+| 2026-12-09 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.09 | 168150 | cov 6258, ft 31583, corpus 6543 | none |
+| 2026-12-09 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.09 | 45263 | cov 6185, ft 31619, corpus 3946 | none |
+| 2026-12-09 | fuzz_resume | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.08 | 73017 | cov 6381, ft 32296, corpus 4543 | none |
+| 2026-12-09 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.09 | 38179 | cov 4212, ft 21408, corpus 1912 | none |
+| 2026-12-09 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.09 | 88086 | cov 7246, ft 40563, corpus 5774 | none |
+| 2026-12-09 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.09 | 106897 | cov 6236, ft 35382, corpus 5033 | none |
+| 2026-12-09 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.08 | 68331 | cov 6188, ft 33965, corpus 4854 | none |
+| 2026-12-09 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=1, nice 19, 627242d6, exit 0, 1 rounds, M6 review gate smoke (tail calls and extended constants generated) | 0.09 | 15779 | cov 6380, ft 29985, corpus 2446 | none |

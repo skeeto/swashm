@@ -63,9 +63,13 @@ static b32 f64isnan(u64 x)
 // operand order decides the payload, and plain and optimized
 // translations must agree on it (§6.4 rule 1). But C compilers treat a
 // float add or multiply as commutative, and do swap operands: clang put
-// the temp first in F64MULADDR, GCC -O2 swaps even F64ADD. On AArch64
-// and x86 SSE, add and mul are therefore one asm instruction, whose
-// operands the compiler cannot reorder, with a first. Elsewhere they
+// the temp first in F64MULADDR, GCC -O2 swaps even F64ADD. On AArch64,
+// x86 SSE and 32-bit ARM VFP, add and mul are therefore one asm
+// instruction, whose operands the compiler cannot reorder, with a
+// first. On VFP the asm also keeps a product apart from the sub after
+// it: GCC -O2 merged F64MULSUB and F64MULSUBR into VNMLS and VMLS, which
+// round twice, so -ffp-contract=off allows them, but pick another NaN
+// payload and sign than mul then sub in plain mode. Elsewhere they
 // replace b with a when a is a NaN: a NaN first operand then meets
 // itself, and either order gives the same bits. That select costs a
 // compare on the critical path of every add and mul (mandel 17%, §10.2),
@@ -81,6 +85,18 @@ enum : b32 { FOPASM = 1 };
             asm("f" #op " %s0, %s1, %s2" : "=w"(r) : "w"(x), "w"(y));   \
         } else {                                                        \
             asm("f" #op " %d0, %d1, %d2" : "=w"(r) : "w"(x), "w"(y));   \
+        }                                                               \
+    } while (0)
+#elif defined(__arm__) && defined(__ARM_FP) && (__ARM_FP & 8)
+enum : b32 { FOPASM = 1 };
+#  define FOP(r, op, x, y)                                              \
+    do {                                                                \
+        if constexpr (sizeof(r) == 4) {                                 \
+            asm("v" #op ".f32 %0, %1, %2"                               \
+                : "=t"(r) : "t"(x), "t"(y));                            \
+        } else {                                                        \
+            asm("v" #op ".f64 %P0, %P1, %P2"                            \
+                : "=w"(r) : "w"(x), "w"(y));                            \
         }                                                               \
     } while (0)
 #elif defined(__SSE2_MATH__) && defined(__AVX__)

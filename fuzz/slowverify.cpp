@@ -12,7 +12,8 @@
 // Included after the unity build (src/swashm.cpp with SWASHM_TEST), by
 // fuzz/fuzz_verify.cpp and tests/unit_verify.inc. Scratch must hold 8
 // bytes per cell plus 8 per offset map byte; it traps otherwise, since
-// that is the harness's mistake. Owner: M2 verify.
+// that is the harness's mistake. Owner: M2 verify; M6 tail adds the tail
+// call rules.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -385,6 +386,36 @@ static b32 slowhas(SlowMap map, i64 cell)
     return 0;
 }
 
+// The tail call rules at instruction k, if it is one (§11.1): the
+// callee's result slots are the function's, and TCALLX and TCALLI are
+// followed by RETN base, R. Its indexes are already checked.
+static b32 slowtail(SlowState *s, i32 k)
+{
+    swashm_Module *m  = s->m;
+    Code          *c  = s->c;
+    Cell          *ip = c->ir + s->starts[k];
+    u64            ty = 0;
+    switch (ip[0].op) {
+    case IR_TCALL:  ty = m->functypes[m->nfuncimports + ip[2].w.lo];  break;
+    case IR_TCALLX: ty = m->functypes[ip[1].ri.i];                    break;
+    case IR_TCALLI: ty = ip[2].w.lo;                                  break;
+    default:        return 1;
+    }
+    SlowType t = slowtype(m, (i64)ty);
+    if (!t.ok || t.r!=c->rslots) {
+        return 0;
+    }
+    if (ip[0].op == IR_TCALL) {
+        return 1;
+    }
+    if (k+1 >= s->nstarts) {
+        return 0;
+    }
+    Cell *next = c->ir + s->starts[k+1];
+    return next[0].op==IR_RETN && next[1].r.a==ip[1].r.d &&
+           next[1].r.b==c->rslots;
+}
+
 // The oracle: whether verify should accept c.
 static b32 slowverify(swashm_Module *m, Code *c, Arena scratch)
 {
@@ -405,6 +436,11 @@ static b32 slowverify(swashm_Module *m, Code *c, Arena scratch)
     i64 fi = c->funcidx;
     if (fi<m->nfuncimports || fi>=m->nfuncs || m->functypes[fi]!=c->typeidx) {
         return 0;
+    }
+    for (i64 k = 0; k < m->nfuncs-m->nfuncimports; k++) {
+        if (c==m->codes+k && k!=fi-m->nfuncimports) {
+            return 0;               // in m->codes, at another's place
+        }
     }
     SlowType t = slowtype(m, c->typeidx);
     if (!t.ok || t.p!=c->pslots || t.r!=c->rslots || t.p>frame || t.r>frame) {
@@ -456,6 +492,9 @@ static b32 slowverify(swashm_Module *m, Code *c, Arena scratch)
         }
         if (fl & CALLS) {
             calls = 1;
+        }
+        if (!slowtail(&s, k)) {
+            return 0;
         }
         if (slowaccop(c->ir[at].op)) {
             // the instruction before wrote the field's slot and acc

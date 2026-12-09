@@ -70,8 +70,10 @@ add_custom_command(OUTPUT big.wasm
 add_custom_target(swashm-big DEPENDS big.wasm)
 
 if(SWASHM_TESTS)
-  # Empty since M3 merged simd and simdx: an internal trap on a kernel
-  # is a failure. A later feature-gated kernel goes here until it runs.
+  # Empty from M3, when simd and simdx merged: an internal trap on a
+  # kernel is a failure. A later feature-gated kernel goes here until it
+  # runs, since swashm-bench --skip-internal also skips a MALFORMED load
+  # (tailcall was, on M6's smith branch, until tail calls merged).
   set(swashm_bench_pending)
   file(STRINGS kernels/kernels.txt swashm_kernels REGEX "^[a-z]")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS

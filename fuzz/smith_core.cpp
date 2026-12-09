@@ -37,6 +37,12 @@ static void genvload(Gen *, i32 d);         // a v128 load
 static void genvusetop(Gen *, i32 d);       // combine the v128 on top
 static void genvstore(Gen *, i32 d);        // a v128 store
 
+// Tail calls, from smith_tail.cpp
+static void genretcall(Gen *, i32 d);       // return_call
+static void genretcalli(Gen *, i32 d);      // return_call_indirect
+static b32  tailprologue(Gen *, Type *);    // the prologue's call a tail call
+static b32  altprologue(Gen *, i32 index);  // the prologue's call, another way
+
 struct Frame {
     Type bt;                        // a function's params are locals
     i32  kind;
@@ -642,7 +648,8 @@ static void genexpr(Gen *g, u8 t, i32 d)
     Type bt = {};
     bt.nr   = 1;
     bt.r[0] = t;
-    switch (opts[choose(g->s, n)]) {
+    i32 x = opts[choose(g->s, n)];
+    switch (x) {
     case X_LEAF:
         genleaf(g, t);
         return;
@@ -677,15 +684,15 @@ static void genexpr(Gen *g, u8 t, i32 d)
             canonnan(g, t);
         }
     } return;
-    case X_BLOCK:
-        structured(g, K_BLOCK, bt, d-1);
-        return;
-    case X_LOOP:
-        structured(g, K_LOOP, bt, d-1);
-        return;
-    case X_IF:
-        genexpr(g, T_I32, d-1);
-        structured(g, K_IF, bt, d-1);
+    case X_BLOCK: case X_LOOP: case X_IF:
+        if (x == X_IF) {
+            genexpr(g, T_I32, d-1);
+        }
+        structured(g, x==X_BLOCK ? K_BLOCK : x==X_LOOP ? K_LOOP : K_IF,
+                   bt, d-1);
+        if (g->m->cfg.diff && g->m->cfg.wasm3 && t==T_F32) {
+            canonnan(g, t);         // wasm3 quiets a signaling NaN result
+        }
         return;
     case X_CALL:
         gencall(g, t, d);
@@ -897,6 +904,12 @@ static Type genbt(Gen *g)
             bt = {};
         }
     }
+    if (g->m->cfg.wasm3 && (bt.np>1 || (bt.nr==1 && bt.r[0]==T_F32))) {
+        // wasm3 clobbers an enclosing block's result with a block of two
+        // or more params from local.get, and quiets a signaling NaN in
+        // an f32 result (see config.wasm3)
+        return Type{};
+    }
     return bt;
 }
 
@@ -1026,7 +1039,7 @@ enum {
     S_DROP, S_SET, S_GSET, S_NOP, S_USETOP, S_STORE, S_MEMFILL, S_MEMCOPY,
     S_MEMINIT, S_DATADROP, S_TABSET, S_TABFILL, S_TABCOPY, S_TABINIT,
     S_ELEMDROP, S_BLOCK, S_LOOP, S_IF, S_BR, S_BRIF, S_BRTABLE, S_RETURN,
-    S_UNREACHABLE, S_CALL, S_CALLI, S_VSTORE,
+    S_UNREACHABLE, S_CALL, S_CALLI, S_VSTORE, S_RETCALL, S_RETCALLI,
 };
 
 static void dropresults(Gen *g, Type *t)
@@ -1137,6 +1150,11 @@ static void genstmt(Gen *g, i32 d)
     opts[n++] = S_CALL;
     opts[n++] = S_CALL;
     opts[n++] = S_CALLI;
+    if (m->features & SMITH_TAILCALL) {
+        opts[n++] = S_RETCALL;
+        opts[n++] = S_RETCALL;
+        opts[n++] = S_RETCALLI;
+    }
 
     i32 opt = opts[choose(s, n)];
     switch (opt) {
@@ -1321,6 +1339,12 @@ static void genstmt(Gen *g, i32 d)
     case S_VSTORE:
         genvstore(g, d);
         break;
+    case S_RETCALL:
+        genretcall(g, d);
+        break;
+    case S_RETCALLI:
+        genretcalli(g, d);
+        break;
     }
 }
 
@@ -1330,7 +1354,8 @@ static void genstmt(Gen *g, i32 d)
 // The prologue: with a call budget, return zeros once it is spent, and
 // spend one; when recursing, count the entry and call a function, with
 // zero arguments, since a generated one might branch out of the
-// function before the call (a br_table to the function's label).
+// function before the call (a br_table to the function's label). With
+// tail calls, that call sometimes goes another way (altprologue).
 static void genprologue(Gen *g, i32 index)
 {
     Module *m = g->m;
@@ -1340,10 +1365,21 @@ static void genprologue(Gen *g, i32 index)
         emit(g, 0x41, 0, 0, 1);
         emit(g, 0x6a);
         emit(g, 0x24, b);
+        if (altprologue(g, index)) {
+            return;                 // with tail calls, another way
+        }
         i32   callee = m->nhosts + (index + choose(g->s, m->nfuncs))%m->nfuncs;
         Type *ft     = functype(m, callee);
         for (i32 i = 0; i < ft->np; i++) {
             genzero(g, ft->p[i]);   // no expression: it might branch out
+        }
+        m->pcallee[index] = callee - m->nhosts;
+        if (tailprologue(g, ft)) {
+            m->ptail[index] = 1;    // the body is unreachable
+            emit(g, 0x12, callee);
+            popargs(g, ft);
+            terminate(g);
+            return;
         }
         emit(g, 0x10, callee);
         popargs(g, ft);

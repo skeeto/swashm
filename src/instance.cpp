@@ -424,8 +424,10 @@ static void dropbit(u8 *bits, i32 i)
 
 // Phases 3 and 4
 
-// Phase 3: the globals, in order, each seeing those before it. Then the
-// table initializers (3.0), seeing the globals.
+// Phase 3: the globals, in order, each seeing those before it (with
+// EXTCONST; else only the imported ones). Then the table initializers
+// (3.0), which validation lets see only the imported globals. Neither
+// can fail: phase 1 checked that m->constdepth slots fit above x->r.top.
 static void initglobals(swashm_Exec *x, swashm_Instance *inst)
 {
     swashm_Module *m   = inst->module;

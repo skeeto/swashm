@@ -1,4 +1,4 @@
-# swashm: WebAssembly 2.0 interpreter library, fuel-metered and sandboxed.
+# swashm: WebAssembly interpreter library, fuel-metered and sandboxed.
 # Builds on its own or inside another project (add_subdirectory or
 # FetchContent):
 #

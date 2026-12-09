@@ -12,7 +12,7 @@
 // - unit_xexec, a small interpreter over unlinked IR that charges fuel
 //   as run() does (§6.6), so every body runs in both modes with results
 //   and fuel compared (§6.12). It knows the ops these bodies use.
-// Owner: M2 xlat.
+// Owner: M2 xlat; M6 tail adds the tail calls.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -490,6 +490,22 @@ static i32 unit_xexec(XRun *r, Code *c, u64 *fp)
                 r->depth--;
                 if (s) return s;
             } break;
+            case IR_TCALL: {                // the frame reused (§11.1)
+                i32 f = (i32)ip[2].w.lo + r->x->t.m.nfuncimports;
+                if (f >= 5 || !r->x->codes[f].ir) return UNIT_XBAD;
+                Code *callee = r->x->codes + f;
+                if (fp+callee->frameslots > r->stack+countof(r->stack)) {
+                    return UNIT_XBAD;
+                }
+                if (!unit_xcharge(r, callee->cost)) return UNIT_XSTOP;
+                xmov(fp, fp+c1.r.d, callee->pslots*8);
+                for (i32 k = 0; k < callee->zcount; k++) {
+                    fp[callee->zfrom+k] = 0;
+                }
+                c  = callee;
+                ir = c->ir;
+                i  = 0;
+            } continue;
             case IR_RETP:
                 return 0;
             case IR_RET1:
@@ -1683,6 +1699,126 @@ static void unit_xacc()
     unit_xboth(x, 1, c1, 2, 0, w3, 1, 7*5 + 1);
 }
 
+// Tail calls (§11.1): TCALL for a function of the module, TCALLX and
+// TCALLI followed by RETN base, R for a host callee; each ends its chain,
+// and what follows is dead. Self and mutual tail recursion run in one
+// frame with the same fuel in both modes.
+static void unit_xtail()
+{
+    XT *x = &unit_xt;
+
+    // sum(n, acc): 3 at entry, then 7 to recur or 1 to return
+    unit_xinit(x);
+    x->t.m.features |= SWASHM_F_TAILCALL;
+    unit_vtype(&x->t, 0, "II:I");
+    XFUNC(x, 1,
+        0x00,
+        0x20, 0x00, 0x50,               // local.get 0 i64.eqz
+        0x04, 0x7e,                     // if (result i64)
+        0x20, 0x01,                     //   local.get 1
+        0x05,                           // else
+        0x20, 0x00, 0x42, 0x01, 0x7d,   //   local.get 0 i64.const 1 i64.sub
+        0x20, 0x01, 0x20, 0x00, 0x7c,   //   local.get 1 local.get 0 i64.add
+        0x12, 0x01,                     //   return_call 1
+        0x0b,                           // end
+        0x0b);
+    for (i32 plain = 0; plain < 2; plain++) {
+        x->plain = plain;
+        expect(unit_xok(unit_xload(x)));
+        Code *c = x->codes + 1;
+        expect(unit_xcount(c, IR_TCALL) == 1);
+        for (i32 i = 0; i<c->len && unit_xlen(c, i); i += unit_xlen(c, i)) {
+            if (c->ir[i].op == IR_TCALL) {
+                expect(c->ir[i+1].r.d==2 && c->ir[i+2].w.lo==0);
+                expect(c->ir[i+1].r.a==0 && c->ir[i+2].w.hi==0);
+            }
+        }
+    }
+    u64 a[2] = {10, 0};
+    u64 w[1] = {55};
+    unit_xboth(x, 1, a, 2, 0, w, 1, 10*10+4);
+    u64 a2[2] = {5000, 0};
+    u64 w2[1] = {12502500};
+    unit_xboth(x, 1, a2, 2, 0, w2, 1, 5000*10+4);
+
+    // even and odd, each 3 at entry, then 4 to recur or 1 to return
+    unit_xinit(x);
+    x->t.m.features |= SWASHM_F_TAILCALL;
+    unit_vtype(&x->t, 0, "I:i");
+    x->t.functypes[2] = 0;
+    XFUNC(x, 1,
+        0x00, 0x20, 0x00, 0x50, 0x04, 0x7f, 0x41, 0x01, 0x05,
+        0x20, 0x00, 0x42, 0x01, 0x7d, 0x12, 0x02, 0x0b, 0x0b);
+    XFUNC(x, 2,
+        0x00, 0x20, 0x00, 0x50, 0x04, 0x7f, 0x41, 0x00, 0x05,
+        0x20, 0x00, 0x42, 0x01, 0x7d, 0x12, 0x01, 0x0b, 0x0b);
+    u64 e[1] = {7};
+    u64 we[1] = {0};
+    unit_xboth(x, 1, e, 1, 0, we, 1, 7*7+4);
+    u64 e2[1] = {10000};
+    u64 we2[1] = {1};
+    unit_xboth(x, 1, e2, 1, 0, we2, 1, 10000*7+4);
+    expect(unit_xcount(x->codes+1, IR_TCALL) == 1);
+    expect(unit_xcount(x->codes+2, IR_TCALL) == 1);
+
+    // An import: TCALLX, then RETN of the shared results at the base;
+    // the rest is dead
+    unit_xinit(x);
+    x->t.m.features |= SWASHM_F_TAILCALL;
+    x->t.functypes[1] = 2;              // [i32 i64] -> [f32], as function 0
+    XFUNC(x, 1,
+        0x00,
+        0x20, 0x00, 0x20, 0x01,         // local.get 0 local.get 1
+        0x12, 0x00,                     // return_call 0
+        0x41, 0x01, 0x1a,               // i32.const 1 drop: dead
+        0x0b);
+    for (i32 plain = 0; plain < 2; plain++) {
+        x->plain = plain;
+        expect(unit_xok(unit_xload(x)));
+        Code *c  = x->codes + 1;
+        Cell *ir = c->ir;
+        expect(c->len==8 && c->cost==3 && c->frameslots==6);
+        i32   k  = plain ? 0 : 2;       // aliases go home top first
+        expect(unit_xcell(ir+k, IR_COPY, 2, 0, 0, 0));
+        expect(unit_xcell(ir+2-k, IR_COPY, 3, 1, 0, 0));
+        expect(ir[4].op==IR_TCALLX && ir[5].ri.d==2 && ir[5].ri.i==0);
+        expect(unit_xcell(ir+6, IR_RETN, 0, 2, 1, 0));
+        u8 want[] = {4, 5};             // TCALLX, at return_call
+        expect(unit_xbytes(c->offmap, c->noffmap, want, 2));
+    }
+
+    // return_call_indirect: TCALLI reads the index from its alias, then
+    // RETN. Without params, the base is the index's home slot
+    unit_xinit(x);
+    x->t.m.features |= SWASHM_F_TAILCALL;
+    x->t.functypes[1] = 1;              // [i32] -> [i32]
+    XFUNC(x, 1,
+        0x00,
+        0x20, 0x00, 0x20, 0x00,         // local.get 0 local.get 0
+        0x13, 0x01, 0x00,               // return_call_indirect (type 1) 0
+        0x0b);
+    XFUNC(x, 2,
+        0x00,
+        0x20, 0x00,                     // local.get 0
+        0x13, 0x06, 0x00,               // return_call_indirect (type 6) 0
+        0x0b);
+    x->t.functypes[2] = 1;              // type 6 is [] -> [i32]
+    expect(unit_xok(unit_xload(x)));
+    Code *c  = x->codes + 1;
+    Cell *ir = c->ir;
+    expect(c->len==7 && c->cost==3);
+    expect(unit_xcell(ir+0, IR_COPY, 1, 0, 0, 0));
+    expect(unit_xcell(ir+2, IR_TCALLI, 1, 0, 0, 0));
+    expect(ir[4].w.lo==1 && ir[4].w.hi==0);
+    expect(unit_xcell(ir+5, IR_RETN, 0, 1, 1, 0));
+    c  = x->codes + 2;
+    ir = c->ir;
+    expect(c->len==5 && c->cost==2);
+    expect(unit_xcell(ir+0, IR_TCALLI, 1, 0, 0, 0));
+    expect(ir[2].w.lo==6 && ir[2].w.hi==0);
+    expect(unit_xcell(ir+3, IR_RETN, 0, 1, 1, 0));
+}
+
 static void unit_xlat()
 {
     unit_xsum();
@@ -1699,4 +1835,5 @@ static void unit_xlat()
     unit_xmirror64();
     unit_xread();
     unit_xacc();
+    unit_xtail();
 }

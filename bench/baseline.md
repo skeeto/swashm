@@ -1099,3 +1099,140 @@ s (nofuel) and 0.117-0.120 s (fuel) to 0.116-0.117 s and 0.119-0.124
 s, about 3%, inside §10.3's 5%. The rerun at load 2.4-3.5 passes, and
 it is the verdict. biron's crc32 is 1.099x at best of 61, against
 1.094x and 1.098x in round 2: the thinnest margin of the gate.
+
+## The tailcall kernel (M6)
+
+`bench/kernels/tailcall.c`, design §10.1's "mutual recursion through
+`return_call`": the Collatz trajectories of 1 to n, each step a tail
+call among four functions of one signature (`step` dispatches to
+`even` or `odd`, which tail call `step` again, and at 1 to `next`,
+which starts the next trajectory or returns the checksum). Each call is
+`musttail` and `noinline`, so built with `-mtail-call` every call in
+the module, `run`'s too, is a `return_call`: 529 bytes, 5 functions, 7
+`return_call` and no `call`, about 130 tail calls per trajectory, in
+one frame that is reused and never grown. Natively the calls are jumps.
+`run.py --build-kernels` checks the `.wasm` on wabt's `wasm-interp`
+with tail calls enabled (`WABT_TAIL`), every other 3.0 feature off.
+
+Its n, 200000, makes wasm3 (which has tail calls) take about 0.47 s on
+the M4, inside the others' range; native takes 0.031 s. The checksum
+at n 200000 is 1615704299, and at the smoke n 100 it is 1447884060,
+which the `bench/tailcall` CTest checks like every other kernel's
+(`swashm_bench_pending` in `bench/CMakeLists.txt` stays empty: on M6's
+smith branch, before swashm decoded tail calls, the CTest skipped
+through `--skip-internal`'s MALFORMED case instead).
+
+The kernel is marked `tailcall^`. Like `hostcall+` it reports its
+swashm / wasm3 ratio but is outside every geomean and the §10.2
+targets, which stay over the ten G-perf kernels so that the tables
+here remain comparable; it counts for each cost mode's "every kernel".
+
+## swashm at M6
+
+The M6 review gate, 2026-12-09, at 627242d (round 2's library plus the
+eleven `m6b-fix-*-r1` merges of the review; `run()` is unchanged but
+for whitespace, the new code is load time, resume and 32-bit ARM). Every
+Mac run at niceness 0, after every build, test, matrix and fuzz smoke on
+the Mac had finished (rat's QEMU matrix ran on its own machine), the
+load average 1.2-2.5 (2.30 at the start; each log has its own). Every
+checksum matched in every run. Logs: the review gate's `perf/` and
+`ab/` directories.
+
+    uv run --no-project python bench/run.py --target M5 --reps 9 [--cxx g++-16]
+    ... --reps 61 --cost fuel; --reps 9 --cost slice; --reps 5 --cost O0; --reps 5 --load
+    uv run --no-project python bench/vshare.py --rounds 3 [--cxx g++-16]
+
+biron.local did not resolve during this gate or round 2, so its column
+is round 1's (2026-12-08, at fe3fe36, pinned to logical processor 10,
+its CPU load 1-6%, no other pinned process or `wintime.exe`). Neither
+round 2's `TAILHOSTCOPY` (GCC on AArch64 alone) nor the review changed
+`run()`'s x86-64 code; biron's G-det and G-perf at the final library are
+owed (design §17).
+
+swashm / wasm3, best of 9 (Mac: CPU time; biron: wall time of the
+pinned process), and swashm / native:
+
+| kernel | Mac clang 23 | Mac GCC 16 | biron GCC 16 (r1) | / native: clang, GCC, biron |
+|---|---:|---:|---:|---:|
+| fib | 0.46x | 0.48x | 0.40x | 5.21x, 5.48x, 5.10x |
+| sieve | 1.06x | 1.10x | 0.94x | 5.66x, 5.77x, 5.59x |
+| matmul | 0.80x | 0.78x | 0.53x | 6.18x, 5.97x, 11.35x |
+| crc32 | 0.64x | 0.68x | 0.55x | 1.62x, 1.76x, 1.75x |
+| sha256 | 0.83x | 0.85x | 0.59x | 10.40x, 10.68x, 9.75x |
+| mandel | 1.02x | 1.07x | 0.74x | 3.96x, 4.07x, 2.76x |
+| heapsort | 0.67x | 0.70x | 0.85x | 5.27x, 5.48x, 4.02x |
+| vm | 1.10x | 1.01x | 1.11x | 8.38x, 7.89x, 6.37x |
+| nbody | 1.03x | 1.04x | 0.70x | 10.59x, 10.77x, 9.30x |
+| memops | 1.01x | 1.08x | 0.95x | 1.61x, 1.75x, 1.62x |
+| hostcall+ | 1.26x | 1.52x | 0.87x | 5.18x, 6.25x, 6.37x |
+| simd* | | | | 18.01x, 21.64x, 31.60x |
+| tailcall^ | 0.70x | 0.68x | 0.55x | 10.75x, 10.32x, 9.97x |
+| geomean | **0.83x** | **0.85x** | **0.70x** | 4.97x, 5.09x, 4.75x |
+
+tailcall's seconds: clang 0.333, GCC 0.320, biron 0.345 (wasm3 0.473,
+0.470, 0.627). Round 2 gave 0.333 s (0.70x) and 0.320 s (0.68x).
+
+| Target (§10.2) | Mac clang 23 | Mac GCC 16 | biron GCC 16 (r1) |
+|---|---|---|---|
+| geomean ≤ 1.0x, none above 1.25x | 0.83x, worst vm 1.10x: pass | 0.85x, worst sieve 1.10x: pass | 0.70x, worst vm 1.11x: pass |
+| fuel ≤ 3% geomean (best of 61) | 1.1%: pass | 0.4%: pass | 1.3%: pass |
+| fuel ≤ 10% on any kernel (best of 61) | worst hostcall 4.9%, fib 4.3%: pass | worst memops 4.4%: pass | worst crc32 9.4%, mandel 6.7%: pass |
+| default slice ≤ 2% (best of 9) | 0.1%: pass | -1.0%: pass | 0.0%: pass |
+| `-O0` within 5x of `-O2` (best of 5) | geomean 2.69x, worst sha256 4.22x: pass | geomean 2.12x, worst crc32 3.06x: pass | geomean 2.77x, worst nbody 4.12x: pass |
+| load linear within 2x, 781 B to 10 MB | 1.53x: pass | 1.64x: pass | 1.85x: pass |
+| ≥ 10 MB/s on big | 102.0 MB/s: pass | 94.0 MB/s: pass | 68.3 MB/s: pass |
+| verifier ≤ 25% of load (vshare, 3 rounds) | worst 20.4% (memory_copy.96), smithbig 10.8%: pass | worst 18.0% (call_indirect.0), smithbig 10.1%: pass | worst 21.2% (left-to-right.0), smithbig 10.0%: pass |
+
+The tailcall kernel in each cost mode (variant / base):
+
+| mode | Mac clang 23 | Mac GCC 16 | biron GCC 16 (r1) |
+|---|---:|---:|---:|
+| fuel / nofuel, best of 61 | 0.996x | 0.945x | 0.997x |
+| default / unlimited slice, best of 9 | 1.022x | 0.991x | 1.009x |
+| `-O0` / `-O2`, best of 5 | 2.19x | 1.78x | 2.43x |
+| verifier share of load (vshare) | 10.5% | 14.2% | 16.5% |
+
+On the Mac tailcall's fuel arm is no slower than its nofuel arm (GCC
+0.322 s with fuel against 0.341 s without, clang 0.322 against 0.323
+s): the nofuel arm's best moves with layout, as vm's does (0.948x,
+0.994x), so these say only that fuel costs tailcall no more than the
+2.0 kernels.
+
+§10.3, swashm only, master 356b950 against m6 from git archives,
+alternating, `run.py --only swashm --reps 3`, three rounds, best of
+9 (load 1.2-1.7), every 2.0 kernel:
+
+| kernel | clang 23 | GCC 16 |
+|---|---:|---:|
+| fib | 1.013 | 1.012 |
+| sieve | 0.994 | 1.000 |
+| matmul | 1.082 | 0.980 |
+| crc32 | 0.973 | 0.940 |
+| sha256 | 1.000 | 0.965 |
+| mandel | 1.000 | 1.000 |
+| heapsort | 1.000 | 1.000 |
+| vm | 0.990 | 0.965 |
+| nbody | 1.012 | 1.000 |
+| memops | 0.988 | 1.000 |
+| simd* | 1.002 | 1.012 |
+| hostcall+ | 0.910 | 0.954 |
+| geomean (ten) | 1.005 | 0.986 |
+
+Best of 25 on the marginal kernels (five alternating rounds of 5, load
+1.3-3.9): clang crc32 1.000, fib 0.987, hostcall 1.000, matmul 0.995,
+vm 0.987; GCC crc32 1.013, fib 1.000, hostcall 0.960, matmul 0.980, vm
+0.969. Clang's matmul, then, alone of the 2.0 kernels: m6's best of 3
+was 0.211 s in each of the first three rounds against master's
+0.195-0.201 s, and 0.194-0.209 s against 0.195-0.202 s in the next
+five; 41 more alternating single runs (load 2.0-2.5) gave a best of
+0.196 against 0.192 s (1.021x) and medians 0.208 against 0.198 s
+(1.051x). Over all 75 runs of each arm the best is 0.194 against
+0.192 s (1.010x). Best-of, §10's measure, passes; the median sits at
+the line, as the review's A/Bs found (design §17: fuel identical, a
+layout shift of `run()`). GCC's hostcall is still bimodal from process
+to process: in 30 alternating runs (wall time) m6 had 14 at 0.25 s or
+more and a median of 0.20 s, master none and 0.19 s; best 0.14 s
+against 0.14 s.
+
+Every M5 target still passes on every Mac setup, and no 2.0 kernel is
+more than 5% slower than at M5 by best-of.

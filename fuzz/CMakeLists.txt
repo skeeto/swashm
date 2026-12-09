@@ -32,7 +32,9 @@
 #
 # Seeds: the target swashm-fuzz-seeds copies the converted spec2 tree's
 # modules to seeds/fuzz_load and its scripts to seeds/fuzz_json in this
-# build directory. A campaign starts from a corpus directory of its own,
+# build directory, and the spec3 tree's, when converted, to a spec3
+# directory under each (libFuzzer reads corpus directories
+# recursively). A campaign starts from a corpus directory of its own,
 # with the seeds as a second, read-only corpus:
 #
 #   cmake --build build/fuzz --target swashm-fuzz-seeds
@@ -153,10 +155,18 @@ endif()
 
 # The seeds come from the spec2 tree the tests directory converts, or
 # from SWASHM_SPEC2_JSON_DIR; flattened, since names are unique per tree.
+# The spec3 tree (SWASHM_SPEC3_JSON_DIR, or the converted one) keeps its
+# layout, since 3.0 has both memory_grow.wast and
+# multi-memory/memory_grow.wast; a missing tree copies nothing.
 if(NOT SWASHM_SPEC2_JSON_DIR STREQUAL "")
   set(seedsrc "${SWASHM_SPEC2_JSON_DIR}")
 else()
   set(seedsrc "${PROJECT_BINARY_DIR}/tests/spec2")
+endif()
+if(NOT SWASHM_SPEC3_JSON_DIR STREQUAL "")
+  set(seedsrc3 "${SWASHM_SPEC3_JSON_DIR}")
+else()
+  set(seedsrc3 "${PROJECT_BINARY_DIR}/tests/spec3")
 endif()
 set(seedscript ${CMAKE_CURRENT_BINARY_DIR}/seeds.cmake)
 file(WRITE ${seedscript} [[
@@ -165,15 +175,23 @@ file(GLOB_RECURSE json "${SRC}/*.json")
 file(MAKE_DIRECTORY "${DST}/fuzz_load" "${DST}/fuzz_json")
 file(COPY ${wasm} DESTINATION "${DST}/fuzz_load")
 file(COPY ${json} DESTINATION "${DST}/fuzz_json")
+if(IS_DIRECTORY "${SRC3}")
+  file(COPY "${SRC3}/" DESTINATION "${DST}/fuzz_load/spec3"
+       FILES_MATCHING PATTERN "*.wasm")
+  file(COPY "${SRC3}/" DESTINATION "${DST}/fuzz_json/spec3"
+       FILES_MATCHING PATTERN "*.json")
+endif()
 ]])
 add_custom_target(swashm-fuzz-seeds
-  COMMAND ${CMAKE_COMMAND} "-DSRC=${seedsrc}"
+  COMMAND ${CMAKE_COMMAND} "-DSRC=${seedsrc}" "-DSRC3=${seedsrc3}"
           "-DDST=${CMAKE_CURRENT_BINARY_DIR}/seeds" -P ${seedscript}
-  COMMENT "Copying fuzz seeds from ${seedsrc}"
+  COMMENT "Copying fuzz seeds from ${seedsrc} and ${seedsrc3}"
   VERBATIM)
-if(TARGET swashm-spec2-json)
-  add_dependencies(swashm-fuzz-seeds swashm-spec2-json)
-endif()
+foreach(suite spec2 spec3)
+  if(TARGET swashm-${suite}-json)
+    add_dependencies(swashm-fuzz-seeds swashm-${suite}-json)
+  endif()
+endforeach()
 
 # fuzz_validdiff: swashm_load's verdicts against libwabt's reader and
 # validator, configured to 2.0. Off by default: it links libwabt.a (and

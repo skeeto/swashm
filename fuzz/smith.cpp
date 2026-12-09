@@ -1,16 +1,23 @@
 // smith.cpp: valid Wasm 2.0 modules, and their fuel twins, from bytes (§9.5)
 //
 // smith(arena, bytes, config) turns any input into a module that
-// validates under the 2.0 feature set, and into its instrumented twin.
-// Each input byte is a choice, and an exhausted input chooses 0, which
-// always means the smallest option: fewer items, a leaf instead of an
-// expression, the end of a block. The first choice is whether the module
-// may use SIMD (smith_simd.cpp); without it, every later choice means
-// what it meant before SIMD, so a 0 byte in front of an older input
-// gives that input's module. The module:
+// validates under the 2.0 feature set, plus the 3.0 features that
+// config.features allows, and into its instrumented twin. Each input
+// byte is a choice, and an exhausted input chooses 0, which always means
+// the smallest option: fewer items, a leaf instead of an expression, the
+// end of a block. With config.features (SMITH_*, M6: tail calls and
+// extended constants, and the peer), the first choice is which of them
+// the module may use, 0 for none; the next (the first without) is
+// whether it may use SIMD (smith_simd.cpp). Without a feature, every
+// later choice means what it meant before the feature, so a 0 byte in
+// front of an older input gives that input's module: 2.0 generation is
+// unchanged with config.features 0 (bigwasm, the 2.0 census), and in
+// front of every regress input of the smith targets, one 0 byte for
+// SIMD (M3) and one for 3.0 (M6). The module:
 //   - imports host functions from "host" (unless config.diff): trap,
 //     yield, reenter, grow, charge, mix and refs, implemented by the host
-//     side below on swashm.h;
+//     side below on swashm.h; with tail calls and SMITH_PEER, Wasm
+//     functions from "peer", the harness's peer instance;
 //   - defines 1-10 functions, 0-3 tables, 0-1 memory, globals, element
 //     and data segments of every mode, and maybe a start function;
 //   - builds every body on a type stack, so the module validates: typed
@@ -18,13 +25,21 @@
 //     return, calls direct and indirect, memory, table, bulk and
 //     reference instructions (smith_core.cpp), and with SIMD, v128
 //     values everywhere a type goes and every 2.0 SIMD instruction
-//     (smith_simd.cpp);
+//     (smith_simd.cpp), and with tail calls return_call and
+//     return_call_indirect (smith_tail.cpp);
+//   - with extended constants (EXTCONST), global initializers and
+//     segment offsets of i32 and i64 add, sub and mul over constants
+//     and global.get, global initializers of any type that read an
+//     earlier immutable global, and element items that read one (never
+//     with config.diff: wabt 1.0.42 reads only imported globals there);
+//     each value is computed here, so offsets stay where they were;
 //   - bounds every loop: a loop's back edges are br_ifs guarded by its
 //     own counter local, which only the guard writes; a call budget
 //     global ("budget", reset by the harness before each call) bounds
 //     the call tree; with config.recurse instead, every function first
 //     calls another, recursing until the stack runs out, and counts its
-//     entries in "entries";
+//     entries in "entries" (with tail calls, maybe through a table, the
+//     peer, or to a host function that traps: smith_tail.cpp);
 //   - with config.diff, for comparison with other engines: no imports,
 //     every memory and table with a max (so growth limits agree), a
 //     smaller call budget (so their stacks suffice), and the NaN of
@@ -34,10 +49,14 @@
 //     may produce there, as it is);
 //   - with config.wasm3 too, for fuzz_diff against wasm3, around its
 //     bugs: no br_if out of a block or if with more than one result
-//     (when not taken, wasm3 loses the first value), and the NaN of
-//     every f32 abs, neg, copysign and select made canonical (wasm3
-//     quiets a signaling NaN there); SIMD in half the modules rather
-//     than three quarters, since wasm3 has none (Smith.simd tells);
+//     (when not taken, wasm3 loses the first value); no block, loop or
+//     if of two or more params (given local.gets, wasm3 overwrites the
+//     result of a block around it); the NaN of every f32 abs, neg,
+//     copysign and select, and of every block, loop and if expression
+//     of type f32, made canonical, and no statement block with an f32
+//     result alone (wasm3 quiets a signaling NaN there); SIMD in half
+//     the modules rather than three quarters, since wasm3 has none
+//     (Smith.simd tells);
 //   - exports everything: functions "f0".. (defined functions only),
 //     globals "g0".., tables "t0"..; "mem"; "budget" or "entries".
 // The twin is the same module plus one global, exported as "count",
@@ -46,11 +65,11 @@
 //     global.set $count (i64.add (global.get $count) (i64.const k))
 // where k counts the original non-free instructions of the region (the
 // entry region also the locals zeroing, zcount/4, where zcount counts
-// slots: two per v128 local), computed from the Wasm
-// structure alone: regions end at if, br_if, br, br_table, return,
-// unreachable and else, and start at function entry, after if, br_if
-// and else, at a loop's start when some branch targets it, and after the
-// end of a block or if when some branch targets it. Before each bulk
+// slots: two per v128 local), computed from the Wasm structure alone:
+// regions end at if, br_if, br, br_table, return, unreachable, else and
+// the tail calls, and start at function entry, after if, br_if and else,
+// at a loop's start when some branch targets it, and after the end of a
+// block or if when some branch targets it. Before each bulk
 // operation and each grow, the twin adds the dynamic charge from the
 // operand on the stack: n/32 for memory.fill, copy and init; n/4 for
 // table.fill, copy and init; 2048 per page for memory.grow and n/4 for
@@ -60,7 +79,10 @@
 // the host's swashm_charge totals, equals the fuel the call consumed.
 //
 // The harness (below the generator) instantiates smith modules on
-// swashm, with the host functions, a side exec for reentry, and helpers
+// swashm, with the host functions, the peer instance (smith_tail.cpp's
+// peer module, instantiated first in the same store for a module that
+// imports from "peer"; for the twin, the peer's twin, whose count
+// twincount adds), a side exec for reentry, and helpers
 // the fuzz targets share: calling every export with arguments from a
 // stream, recording outcomes, hashing memories, globals and tables.
 // Every result the harness gets checks against §2.2: never BADCALL, and
@@ -69,17 +91,23 @@
 //
 // Built alone, smith writes modules for checking with other tools:
 //   $ c++ -std=c++20 -DSMITH_MAIN -o smith fuzz/smith.cpp
-//   $ ./smith [-t] [-r] [-d] [-3] <input >module.wasm     one input
-//   $ ./smith [-r] [-d] [-3] -n 5000 DIR       DIR/N.wasm, DIR/N.twin.wasm
-//   $ ./smith [-r] [-d] [-3] -c 8 1500         every SIMD opcode 8+ times
+//   $ ./smith [-t] [-r] [-d] [-3] [-x] <input >module.wasm    one input
+//   $ ./smith [-r] [-d] [-3] [-x] -n 5000 DIR  DIR/N.wasm, DIR/N.twin.wasm
+//   $ ./smith [-r] [-d] [-3] [-x] -c 8 1500    every SIMD opcode 8+ times
+//   $ ./smith [-t] -p >peer.wasm                the peer, or its twin
 //   $ flags="--disable-exceptions --disable-tail-call --disable-memory64"
 //   $ flags="$flags --disable-multi-memory --disable-extended-const"
 //   $ flags="$flags --disable-relaxed-simd"
 //   $ for f in DIR/*.wasm; do wasm-validate $flags $f || echo $f; done
 // where -t writes the twin, -r, -d and -3 select config.recurse,
-// config.diff and config.wasm3, -n makes N modules from pseudo-random
-// inputs, and -c counts the SIMD opcodes in the same N modules (the
-// smith-census test), failing when any appears fewer than MIN times.
+// config.diff and config.wasm3, -x config.features SMITH_M6 (each module
+// then validates with the two 3.0 flags left out: wabt enables tail
+// calls and extended constants by default, and rejects only global.get
+// of a defined global in an initializer, which config.diff avoids), -n
+// makes N modules from pseudo-random inputs, and -c counts the SIMD
+// opcodes in the same N modules (the smith-census tests), failing when
+// any appears fewer than MIN times; with -x also the tail calls and the
+// modules with extended constants (smith-census-m6).
 //
 // The targets on smith's modules, each documented in its own header:
 //   fuzz_run     plain, optimized and twin agree; fuel matches the twin
@@ -99,7 +127,8 @@
 // libFuzzer (GCC), fuzz/main_fuzz.cpp replays files and directories, and
 // AFL++ drives the same binaries. With wabt in fuzz_diff, run under
 // ASAN_OPTIONS=detect_container_overflow=0.
-// Owner: M2 smith; SIMD (smith_simd.cpp), M3 smith.
+// Owner: M2 smith; SIMD (smith_simd.cpp), M3 smith; tail calls
+// (smith_tail.cpp) and extended constants, M6 smith.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -166,6 +195,20 @@ enum {
     DYN_TABLE,                      // n/4, n on top
     DYN_MEMGROW,                    // 2048 per page within k pages
     DYN_TABGROW,                    // n/4 within k elements of table b
+};
+
+// The 3.0 features smith may use (SmithConfig.features), with swashm.h's
+// SWASHM_F_* values; PEER is smith's own: imports from the harness's
+// peer instance, Wasm functions that tail call (smith_tail.cpp).
+enum : u32 {
+    SMITH_TAILCALL = 1u<<3,
+    SMITH_EXTCONST = 1u<<4,
+    SMITH_PEER     = 1u<<16,
+    SMITH_M6       = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_PEER,
+};
+
+enum {
+    MAXCOPS = 15,                   // a constant expression's operations
 };
 
 
@@ -340,12 +383,25 @@ struct Func {
     b32  vscratch;                  // diff's v128 NaN scratch is used
 };
 
+// An extended constant expression (3.0): consts, global.get and the
+// i32 and i64 add, sub and mul, in order; empty for the 2.0 forms.
+struct Cop {
+    i32 op;                         // 0x41, 0x42, 0x23 or the arithmetic
+    i64 k;                          // the constant or the global
+};
+
+struct Cexpr {
+    Cop ops[MAXCOPS];
+    i32 n;
+};
+
 struct Global {
-    u8  type;
-    b32 mut;
-    i32 initop;                     // 0x41-0x44, 0xd0 or 0xd2
-    i64 initk;
-    u8  v128[16];                   // T_V128's v128.const
+    u8    type;
+    b32   mut;
+    i32   initop;                   // 0x41-0x44, 0xd0 or 0xd2
+    i64   initk;                    //   (an expression's value)
+    u8    v128[16];                 // T_V128's v128.const
+    Cexpr expr;                     // with EXTCONST, the encoded form
 };
 
 struct Table {
@@ -358,26 +414,30 @@ struct Table {
 enum { SEG_ACTIVE, SEG_PASSIVE, SEG_DECLARATIVE };
 
 struct Elem {
-    i32 mode;
-    i32 table;
-    u32 offset;
-    u8  type;
-    b32 exprs;                      // expressions rather than indexes
-    i32 n;
-    i32 items[MAXELEMLEN];          // function indexes, -1 for ref.null
+    i32   mode;
+    i32   table;
+    u32   offset;
+    u8    type;
+    b32   exprs;                    // expressions rather than indexes
+    i32   n;
+    i32   items[MAXELEMLEN];        // function indexes, -1 for ref.null,
+                                    //   -2-g for global.get g (EXTCONST)
+    Cexpr off;                      // the offset's, with EXTCONST
 };
 
 struct Data {
-    i32 mode;
-    u32 offset;
-    i32 len;
-    u8  bytes[MAXDATALEN];
+    i32   mode;
+    u32   offset;
+    i32   len;
+    u8    bytes[MAXDATALEN];
+    Cexpr off;
 };
 
 struct SmithConfig {
     b32 diff;                       // for other engines (above)
     b32 recurse;                    // unbounded recursion, "entries"
     b32 wasm3;                      // around wasm3's bugs (above)
+    u32 features;                   // SMITH_*: 3.0 allowed; 0 for 2.0
 };
 
 // The host functions a module may import from "host".
@@ -401,14 +461,47 @@ static HostSpec hostspecs[NHOSTS] = {
     {"refs",    {T_EXTERNREF, T_FUNCREF},    2, {T_FUNCREF, T_EXTERNREF}, 2},
 };
 
+// With PEER, the Wasm functions a module may import from "peer", the
+// harness's peer instance: smith_tail.cpp's peer module, by export name.
+// genpeers picks among the first NPEERS; P_BOUNCE serves config.recurse
+// alone, the prologue's way through the peer (smith_tail.cpp).
+enum { P_COUNT, P_EVEN, P_IND, P_MEM, P_VALS, NPEERS, P_BOUNCE = NPEERS };
+
+static HostSpec peerspecs[NPEERS+1] = {
+    {"f0", {T_I32},                     1, {T_I32},                     1},
+    {"f1", {T_I64},                     1, {T_I64},                     1},
+    {"f3", {T_I32, T_I32},              2, {T_I32},                     1},
+    {"f5", {T_I32, T_I32},              2, {T_I32},                     1},
+    {"f6", {T_FUNCREF, T_EXTERNREF, T_V128, T_F64}, 4,
+           {T_V128, T_EXTERNREF, T_FUNCREF, T_F64}, 4},
+    {"f7", {T_FUNCREF},                 1, {},                          0},
+};
+
+enum { MAXIMPORTS = (i32)NHOSTS + NPEERS + 1 };
+
+// With config.recurse, the ways a prologue calls (smith_tail.cpp's
+// altprologue): directly, through a table, through the peer, or to a
+// host function that traps.
+enum { PRO_DIRECT, PRO_INDIRECT, PRO_PEER, PRO_HOST };
+
+// An import's spec by its catalog index: the hosts, then the peers.
+static HostSpec *importspec(i32 i)
+{
+    return i<NHOSTS ? hostspecs+i : peerspecs+(i - NHOSTS);
+}
+
 struct Module {
     SmithConfig cfg;
     b32         simd;               // v128 and SIMD instructions allowed
+    u32         features;           // SMITH_*, the 3.0 ones allowed
     Type        types[MAXTYPES];
     i32         ntypes;
-    i32         hosts[NHOSTS];      // catalog index, in import order
-    i32         hosttype[NHOSTS];
-    i32         nhosts;
+    i32         hosts[MAXIMPORTS];  // catalog index (importspec), in
+    i32         hosttype[MAXIMPORTS];   // import order: hosts, then peers
+    i32         nhosts;             // imports, peers included
+    i32         pcallee[MAXFUNCS];  // config.recurse: the prologue's
+    b32         ptail[MAXFUNCS];    //   callee (-1 for a host), whether
+    i32         pkind[MAXFUNCS];    //   a tail call, and which way (PRO_*)
     Func        funcs[MAXFUNCS];
     i32         nfuncs;
     Global      globals[MAXGLOBALS+1];
@@ -503,8 +596,142 @@ static u64 tablecap(Table *t)
     return max<(u64)SMITH_TABLEELEMS ? max : (u64)SMITH_TABLEELEMS;
 }
 
+static void addimport(Module *m, i32 catalog)
+{
+    HostSpec *h = importspec(catalog);
+    Type      t = {};
+    t.np = h->np;
+    t.nr = h->nr;
+    __builtin_memcpy(t.p, h->p, sizeof(t.p));
+    __builtin_memcpy(t.r, h->r, sizeof(t.r));
+    m->hosts[m->nhosts]    = catalog;
+    m->hosttype[m->nhosts] = addtype(m, t);
+    m->nhosts++;
+}
+
 #include "smith_core.cpp"
 #include "smith_simd.cpp"
+#include "smith_tail.cpp"
+
+
+// Extended constant expressions (EXTCONST)
+
+static i64 wrapto(u8 t, i64 v)
+{
+    return t==T_I32 ? (i64)(i32)(u32)v : v;
+}
+
+static void putcop(Cexpr *e, i32 op, i64 k)
+{
+    affirm(e->n < MAXCOPS);
+    e->ops[e->n].op = op;
+    e->ops[e->n].k  = k;
+    e->n++;
+}
+
+// Whether global j is one an expression of type t may read: immutable,
+// of the type, and before lim. With config.diff none is: wabt 1.0.42
+// lets initializers read only imported globals, and smith has none.
+static b32 readable(Module *m, i32 j, u8 t, i32 lim)
+{
+    Global *gl = m->globals + j;
+    return !m->cfg.diff && j<lim && j<m->nusergl && !gl->mut && gl->type==t;
+}
+
+static i32 pickreadable(Module *m, Src *s, u8 t, i32 lim)
+{
+    i32 n = 0;
+    for (i32 j = 0; j < m->nusergl; j++) {
+        n += readable(m, j, t, lim);
+    }
+    if (!n) {
+        return -1;
+    }
+    i32 k = choose(s, n);
+    for (i32 j = 0; j < m->nusergl; j++) {
+        if (readable(m, j, t, lim) && !k--) return j;
+    }
+    return -1;
+}
+
+// Append a random i32 or i64 expression of at most 2^(d+1)-1 operations,
+// reading globals before lim; return its value, wrapped as it evaluates.
+static i64 gencexpr(Module *m, Src *s, Cexpr *e, u8 t, i32 lim, i32 d)
+{
+    static i32 ops[2][3] = {{0x6a, 0x6b, 0x6c}, {0x7c, 0x7d, 0x7e}};
+    if (d<=0 || chance(s, 35)) {
+        i32 j = chance(s, 40) ? pickreadable(m, s, t, lim) : -1;
+        if (j >= 0) {
+            putcop(e, 0x23, j);
+            return m->globals[j].initk;
+        }
+        i64 k = 0;
+        switch (choose(s, 3)) {
+        case 0:  k = choose(s, 256);                            break;
+        case 1:  k = (i64)takebits(s, 4);                       break;
+        default: k = (i64)takebits(s, t==T_I32 ? 4 : 8);
+        }
+        k = wrapto(t, k);
+        putcop(e, t==T_I32 ? 0x41 : 0x42, k);
+        return k;
+    }
+    i32 which = choose(s, 3);
+    u64 a     = (u64)gencexpr(m, s, e, t, lim, d-1);
+    u64 b     = (u64)gencexpr(m, s, e, t, lim, d-1);
+    putcop(e, ops[t==T_I64][which], 0);
+    switch (which) {
+    case 0:  return wrapto(t, (i64)(a + b));
+    case 1:  return wrapto(t, (i64)(a - b));
+    }
+    return wrapto(t, (i64)(a * b));
+}
+
+// An i32 segment offset of the given value: an expression over every
+// immutable global, then the difference added.
+static void genoffset(Module *m, Src *s, Cexpr *e, u32 offset)
+{
+    i64 v = gencexpr(m, s, e, T_I32, m->nusergl, 1 + choose(s, 2));
+    putcop(e, 0x41, wrapto(T_I32, (i64)(offset - (u32)v)));
+    putcop(e, 0x6a, 0);
+}
+
+// With EXTCONST, maybe replace global i's initializer: an expression
+// for i32 and i64, else a global.get of an earlier global of its type,
+// whose value it takes.
+static void genextinit(Module *m, Src *s, i32 i)
+{
+    Global *g = m->globals + i;
+    if (!(m->features & SMITH_EXTCONST) || !chance(s, 40)) {
+        return;
+    }
+    if (g->type==T_I32 || g->type==T_I64) {
+        g->initop = g->type==T_I32 ? 0x41 : 0x42;
+        g->initk  = gencexpr(m, s, &g->expr, g->type, i, 1 + choose(s, 3));
+        return;
+    }
+    i32 j = pickreadable(m, s, g->type, i);
+    if (j >= 0) {
+        Global *src = m->globals + j;
+        g->initop = src->initop;
+        g->initk  = src->initk;
+        __builtin_memcpy(g->v128, src->v128, 16);
+        putcop(&g->expr, 0x23, j);
+    }
+}
+
+static void putcexpr(Buf *b, Cexpr *e)
+{
+    for (i32 i = 0; i < e->n; i++) {
+        Cop *c = e->ops + i;
+        putbyte(b, c->op);
+        switch (c->op) {
+        case 0x41: putsleb(b, (i32)c->k);  break;
+        case 0x42: putsleb(b, c->k);       break;
+        case 0x23: putuleb(b, (u64)c->k);  break;
+        }
+    }
+    putbyte(b, 0x0b);
+}
 
 
 // Module generation
@@ -548,21 +775,30 @@ static void genconstinit(Src *s, Module *m, Global *g)
 
 static void genmodule(Module *m, Src *s, Arena *a)
 {
+    if (m->cfg.features) {
+        // The first choice with any 3.0 feature configured: which the
+        // module may use, 0 for none, so that a 0 byte in front of an
+        // older input gives that input's module.
+        static u32 sets[] = {
+            0, SMITH_TAILCALL, SMITH_EXTCONST,
+            SMITH_TAILCALL|SMITH_EXTCONST,
+        };
+        m->features = sets[choose(s, countof(sets))];
+        if (m->features & SMITH_TAILCALL) {
+            m->features |= SMITH_PEER;
+        }
+        m->features &= m->cfg.features;
+    }
     m->simd = chance(s, m->cfg.wasm3 ? 50 : 75);
 
     if (!m->cfg.diff) {
         for (i32 i = 0; i < NHOSTS; i++) {
             if (chance(s, 45)) {
-                HostSpec *h = hostspecs + i;
-                Type      t = {};
-                t.np = h->np;
-                t.nr = h->nr;
-                __builtin_memcpy(t.p, h->p, sizeof(t.p));
-                __builtin_memcpy(t.r, h->r, sizeof(t.r));
-                m->hosts[m->nhosts]    = i;
-                m->hosttype[m->nhosts] = addtype(m, t);
-                m->nhosts++;
+                addimport(m, i);
             }
+        }
+        if (m->features & SMITH_PEER) {
+            genpeers(m, s);
         }
     }
 
@@ -587,7 +823,11 @@ static void genmodule(Module *m, Src *s, Arena *a)
 
     m->nfuncs = 1 + choose(s, MAXFUNCS);
     for (i32 i = 0; i < m->nfuncs; i++) {
-        i32 type = addtype(m, randtype(m, s, MAXPARAMS, MAXRESULTS));
+        Type t = randtype(m, s, MAXPARAMS, MAXRESULTS);
+        if (m->features & SMITH_TAILCALL) {
+            t = tailtype(m, s, t, i);
+        }
+        i32 type = addtype(m, t);
         m->funcs[i].type = type<0 ? 0 : type;
     }
 
@@ -597,6 +837,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
         g->type = valtype(m, s);
         g->mut  = chance(s, 60);
         genconstinit(s, m, g);
+        genextinit(m, s, i);
     }
     m->special = m->nusergl;
     m->globals[m->special].type   = T_I32;
@@ -626,10 +867,17 @@ static void genmodule(Module *m, Src *s, Arena *a)
             u32 min = m->tables[e->table].min;
             e->n      = (u32)e->n<=min ? e->n : (i32)min;
             e->offset = (u32)choose(s, (i32)(min - (u32)e->n) + 1);
+            if ((m->features & SMITH_EXTCONST) && chance(s, 50)) {
+                genoffset(m, s, &e->off, e->offset);
+            }
         }
         for (i32 k = 0; k < e->n; k++) {
             b32 null = e->type==T_EXTERNREF || (e->exprs && chance(s, 25));
             e->items[k] = null ? -1 : choose(s, nallfuncs(m));
+            if (e->exprs && (m->features & SMITH_EXTCONST) && chance(s, 20)) {
+                i32 j = pickreadable(m, s, e->type, m->nusergl);
+                e->items[k] = j<0 ? e->items[k] : -2 - j;
+            }
         }
     }
 
@@ -646,6 +894,9 @@ static void genmodule(Module *m, Src *s, Arena *a)
             d->len    = d->len<=room ? d->len : (i32)room;
             room     -= d->len;
             d->offset = (u32)choose(s, (i32)(room<65535 ? room : 65535) + 1);
+            if ((m->features & SMITH_EXTCONST) && chance(s, 50)) {
+                genoffset(m, s, &d->off, d->offset);
+            }
         }
     }
 
@@ -742,8 +993,8 @@ static void putins(Buf *b, Func *f, Ins *in)
         putbyte(b, op);
         putblocktype(b, in->k);
         return;
-    case 0x0c: case 0x0d: case 0x10: case 0x20: case 0x21: case 0x22:
-    case 0x23: case 0x24: case 0x25: case 0x26: case 0xd2:
+    case 0x0c: case 0x0d: case 0x10: case 0x12: case 0x20: case 0x21:
+    case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0xd2:
         putbyte(b, op);
         putuleb(b, (u32)in->a);
         return;
@@ -754,7 +1005,7 @@ static void putins(Buf *b, Func *f, Ins *in)
             putuleb(b, (u32)f->labels[in->k + i]);
         }
         return;
-    case 0x11:
+    case 0x11: case 0x13:
         putbyte(b, op);
         putuleb(b, (u32)in->a);
         putuleb(b, (u32)in->b);
@@ -797,7 +1048,7 @@ static b32 endsregion(i32 op)
 {
     switch (op) {
     case 0x00: case 0x04: case 0x05: case 0x0c: case 0x0d: case 0x0e:
-    case 0x0f:
+    case 0x0f: case 0x12: case 0x13:
         return 1;
     }
     return 0;
@@ -966,8 +1217,8 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
     if (m->nhosts) {
         putuleb(&sec, (u64)m->nhosts);
         for (i32 i = 0; i < m->nhosts; i++) {
-            putname(&sec, "host", -1);
-            putname(&sec, hostspecs[m->hosts[i]].name, -1);
+            putname(&sec, m->hosts[i]<NHOSTS ? "host" : "peer", -1);
+            putname(&sec, importspec(m->hosts[i])->name, -1);
             putbyte(&sec, 0);
             putuleb(&sec, (u64)m->hosttype[i]);
         }
@@ -1001,7 +1252,9 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
         Global *g = m->globals + i;
         putbyte(&sec, g->type);
         putbyte(&sec, g->mut ? 1 : 0);
-        if (g->type == T_V128) {
+        if (g->expr.n) {
+            putcexpr(&sec, &g->expr);
+        } else if (g->type == T_V128) {
             putvinit(&sec, g->v128);
         } else {
             putinit(&sec, g->initop, g->initk);
@@ -1069,7 +1322,11 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
             putbyte(&sec, flags);
             if (e->mode == SEG_ACTIVE) {
                 if (named) putuleb(&sec, (u64)e->table);
-                putinit(&sec, 0x41, e->offset);
+                if (e->off.n) {
+                    putcexpr(&sec, &e->off);
+                } else {
+                    putinit(&sec, 0x41, e->offset);
+                }
             }
             if (e->mode!=SEG_ACTIVE || named) {
                 putbyte(&sec, e->exprs ? e->type : 0);   // elemkind 0
@@ -1078,6 +1335,10 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
             for (i32 k = 0; k < e->n; k++) {
                 if (!e->exprs) {
                     putuleb(&sec, (u64)e->items[k]);
+                } else if (e->items[k] < -1) {
+                    putbyte(&sec, 0x23);
+                    putuleb(&sec, (u64)(-2 - e->items[k]));
+                    putbyte(&sec, 0x0b);
                 } else if (e->items[k] < 0) {
                     putinit(&sec, 0xd0, e->type);
                 } else {
@@ -1104,7 +1365,9 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
         for (i32 i = 0; i < m->ndatas; i++) {
             Data *d = m->datas + i;
             putbyte(&sec, d->mode==SEG_PASSIVE ? 1 : 0);
-            if (d->mode != SEG_PASSIVE) {
+            if (d->off.n) {
+                putcexpr(&sec, &d->off);
+            } else if (d->mode != SEG_PASSIVE) {
                 putinit(&sec, 0x41, d->offset);
             }
             putuleb(&sec, (u64)d->len);
@@ -1125,7 +1388,46 @@ struct Smith {
     iz  twinlen;
     iz  used;                       // input bytes consumed
     b32 simd;                       // the module uses v128 or SIMD
+    u32 features;                   // SMITH_*: the 3.0 ones it uses
+    u32 tailonly;                   // config.recurse: see tailonly()
 };
+
+// The 3.0 features the module uses: SMITH_TAILCALL for any tail call,
+// SMITH_EXTCONST for any extended constant expression, SMITH_PEER for
+// any import from the peer.
+static u32 usesfeatures(Module *m)
+{
+    u32 r = 0;
+    for (i32 i = 0; i < m->nhosts; i++) {
+        r |= m->hosts[i]>=NHOSTS ? (u32)SMITH_PEER : 0;
+    }
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        Func *f = m->funcs + i;
+        for (i32 k = 0; k < f->len; k++) {
+            i32 op = f->code[k].op;
+            r |= op==0x12 || op==0x13 ? (u32)SMITH_TAILCALL : 0;
+        }
+    }
+    for (i32 i = 0; i < m->nglobals; i++) {
+        r |= m->globals[i].expr.n ? (u32)SMITH_EXTCONST : 0;
+    }
+    for (i32 i = 0; i < m->nelems; i++) {
+        Elem *e = m->elems + i;
+        r |= e->off.n ? (u32)SMITH_EXTCONST : 0;
+        for (i32 k = 0; k < e->n; k++) {
+            r |= e->items[k]<-1 ? (u32)SMITH_EXTCONST : 0;
+        }
+    }
+    for (i32 i = 0; i < m->ndatas; i++) {
+        r |= m->datas[i].off.n ? (u32)SMITH_EXTCONST : 0;
+    }
+    return r;
+}
+
+// The input byte that chose the 3.0 features (genmodule), or 0: the
+// harness's streams skip it (newstream).
+[[maybe_unused]]
+static u8 *smithlead;
 
 // The arena needs about 5 MiB per call; results live there.
 static Smith smith(Arena *a, u8 *data, iz len, SmithConfig cfg)
@@ -1135,12 +1437,15 @@ static Smith smith(Arena *a, u8 *data, iz len, SmithConfig cfg)
     Module *m = alloc<Module>(a);
     m->cfg = cfg;
     genmodule(m, &s, a);
-    r.used    = s.used;
-    r.simd    = usessimd(m);
-    r.wasm    = alloc<u8>(a, MAXOUT);
-    r.len     = encode(r.wasm, m, 0, *a);
-    r.twin    = alloc<u8>(a, MAXOUT);
-    r.twinlen = encode(r.twin, m, 1, *a);
+    smithlead  = cfg.features && len ? data : 0;
+    r.used     = s.used;
+    r.simd     = usessimd(m);
+    r.features = usesfeatures(m);
+    r.tailonly = tailonly(m);
+    r.wasm     = alloc<u8>(a, MAXOUT);
+    r.len      = encode(r.wasm, m, 0, *a);
+    r.twin     = alloc<u8>(a, MAXOUT);
+    r.twinlen  = encode(r.twin, m, 1, *a);
     return r;
 }
 
@@ -1186,9 +1491,10 @@ static u64 mix64(u64 h, u64 v)
 }
 
 // The harness's own choices: the input smith left over, then a PRNG
-// seeded from all of the input but its first byte, smith's SIMD choice
-// in most targets, so that an input from before SIMD, behind a 0 byte,
-// makes the same choices as it did then.
+// seeded from all of the input but smith's 3.0 choice (smithlead, when
+// the latest smith call made one) and the first byte besides, smith's
+// SIMD choice in most targets, so that an input from before SIMD or
+// 3.0, behind 0 bytes, makes the same choices as it did then.
 struct Stream {
     u8 *data;
     iz  len;
@@ -1198,9 +1504,16 @@ struct Stream {
 [[maybe_unused]]
 static Stream newstream(u8 *data, iz len, iz used)
 {
-    Stream s = {};
+    Stream s     = {};
+    b32    first = 1;
     s.rng = 0x100;
-    for (iz i = 1; i < len; i++) {
+    for (iz i = 0; i < len; i++) {
+        if (data+i == smithlead) {
+            continue;
+        } else if (first) {
+            first = 0;
+            continue;
+        }
         s.rng = mix64(s.rng, data[i]);
     }
     s.data = data + used;
@@ -1479,8 +1792,9 @@ struct Run {
     swashm_Module   *module;
     swashm_Result    init;          // instantiate's
     Host             host;
-    swashm_Func     *imports[NHOSTS];
+    swashm_Func     *imports[MAXIMPORTS];
     i32              nimports;
+    swashm_Instance *peer;          // the peer's, for imports from "peer"
     swashm_Func     *funcs[MAXEXPORTS];     // by export index, or 0
     i64              initfuel;      // consumed by instantiate
 };
@@ -1504,6 +1818,44 @@ static void findfuncs(Run *r)
         swashm_Extern e = swashm_exportat(r->inst, i);
         r->funcs[i] = e.kind==SWASHM_EXTERN_FUNC ? e.as.func : 0;
     }
+}
+
+// The peer's module (smith_tail.cpp), or its twin, loaded on first use
+// with the test hooks as they are: a target that injects allocation
+// failures (fuzz_oom) leaves PEER out of its configuration.
+static swashm_Module *peermodule(b32 twin)
+{
+    static swashm_Module *mods[2];
+    static u8 *volatile   mem;      // still reachable at exit, as smith's
+    if (!mods[twin]) {
+        iz cap = 16<<20;
+        mem = (u8 *)malloc((uz)cap);
+        check(!!mem, "out of memory");
+        Arena   a    = {mem, mem+cap};
+        Module *pm   = alloc<Module>(&a);
+        genpeer(pm, &a);
+        u8     *wasm = alloc<u8>(&a, MAXOUT);
+        iz      len  = encode(wasm, pm, twin, a);
+        a.beg = wasm + len;         // the rest for the module
+        swashm_Arena      perm = {(char *)a.beg, (char *)a.end};
+        swashm_LoadConfig conf = {};
+        conf.features = SWASHM_F_V2 | SWASHM_F_TAILCALL;
+        swashm_Load ld = swashm_load(&perm, swashm_Arena{}, {wasm, len}, &conf);
+        check(!!ld.module, "the peer module was rejected");
+        mods[twin] = ld.module;
+    }
+    return mods[twin];
+}
+
+// Instantiate the peer for module m's imports, the twin's peer for the
+// twin (which exports "count"); 0 when it didn't fit.
+static swashm_Instance *instantiatepeer(Run *r, swashm_Module *m)
+{
+    b32 twin = swashm_exportindex(m, swashm_str("count")) >= 0;
+    swashm_Result res = swashm_instantiate(r->x, peermodule(twin), 0, 0);
+    check(res.status==SWASHM_OK || res.status==SWASHM_OOM,
+          "the peer failed to instantiate");
+    return res.status==SWASHM_OK ? res.instance : 0;
 }
 
 // Set up a store in the block and instantiate the module, the start
@@ -1535,11 +1887,20 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     r->host.yields    = rc->yields;
     r->host.sidescale = rc->sidefuel / SIDEFUEL;
 
-    swashm_Extern imports[NHOSTS] = {};
+    swashm_Extern imports[MAXIMPORTS] = {};
     swashm_Size   n = swashm_importcount(m);
-    check(n <= NHOSTS, "too many imports");
+    check(n <= MAXIMPORTS, "too many imports");
     for (swashm_Size i = 0; i < n; i++) {
         swashm_Port p = swashm_importinfo(m, i);
+        if (samestr(p.module, "peer")) {
+            if (!r->peer && !(r->peer = instantiatepeer(r, m))) {
+                return SETUP_FAIL;
+            }
+            imports[i] = swashm_export(r->peer, p.name);
+            check(imports[i].kind==SWASHM_EXTERN_FUNC, "unknown peer import");
+            r->imports[i] = imports[i].as.func;
+            continue;
+        }
         i32 h = 0;
         for (; h<NHOSTS && !samestr(p.name, hostspecs[h].name); h++) {}
         check(h<NHOSTS && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
@@ -1879,17 +2240,20 @@ static Arena inputarena()
     return Arena{mem, mem+cap};
 }
 
-// Load a smith module, plainly or not; smith's modules always load.
+// Load a smith module, plainly or not; smith's modules always load, with
+// 2.0 and the 3.0 features smith knows.
 [[maybe_unused]]
 static swashm_Module *loadsmith(Arena *a, u8 *wasm, iz len, b32 plain)
 {
     swashm_Test t = {};
     t.plain = plain;
     swashm_testset(&t);
-    iz           cap  = 16<<20;
-    u8          *mem  = alloc<u8>(a, cap);
-    swashm_Arena perm = {(char *)mem, (char *)mem + cap};
-    swashm_Load  ld   = swashm_load(&perm, swashm_Arena{}, {wasm, len}, 0);
+    iz                cap  = 16<<20;
+    u8               *mem  = alloc<u8>(a, cap);
+    swashm_Arena      perm = {(char *)mem, (char *)mem + cap};
+    swashm_LoadConfig conf = {};
+    conf.features = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST;
+    swashm_Load ld = swashm_load(&perm, swashm_Arena{}, {wasm, len}, &conf);
     swashm_testset(0);
     if (!ld.module) {
         fprintf(stderr, "%s: smith module rejected: status %d, offset "
@@ -1981,10 +2345,18 @@ static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
     return res;
 }
 
+// The twin's count, its peer's added.
 [[maybe_unused]]
 static u64 twincount(Run *r, Exports *e)
 {
-    return e->count<0 ? 0 : globalkey(r, e->count);
+    u64 n = e->count<0 ? 0 : globalkey(r, e->count);
+    if (r->peer) {
+        swashm_Extern c = swashm_export(r->peer, swashm_str("count"));
+        if (c.kind == SWASHM_EXTERN_GLOBAL) {
+            n += valkey(r, swashm_globalget(c.as.global));
+        }
+    }
+    return n;
 }
 #endif
 
@@ -2005,10 +2377,14 @@ static void writefile(char const *path, u8 *p, iz len)
 }
 
 // The census (-c): how often each SIMD opcode appears in the modules,
-// before encoding; reports and fails on every one below min.
+// before encoding; reports and fails on every one below min. With 3.0
+// features (-x), also return_call, return_call_indirect, and modules
+// with extended constants, with peer imports, and (-r) prologues with
+// a tail call, and calling through a table, the peer and a host.
 static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
 {
     static i64 counts[256];
+    i64 m6[8] = {};                 // 0x12, 0x13, ext, peer, prologues
     u64 rng = 1;
     for (i32 i = 0; i < n; i++) {
         Arena a   = perm;
@@ -2026,10 +2402,31 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
             for (i32 k = 0; k < m->funcs[f].len; k++) {
                 i32 op = m->funcs[f].code[k].op;
                 if (op>=OP_SIMD && op<OP_SIMD+256) counts[op-OP_SIMD]++;
+                m6[0] += op == 0x12;
+                m6[1] += op == 0x13;
             }
+            m6[4] += m->ptail[f];
+            m6[5] += m->pkind[f] == PRO_INDIRECT;
+            m6[6] += m->pkind[f] == PRO_PEER;
+            m6[7] += m->pkind[f] == PRO_HOST;
         }
+        u32 used = usesfeatures(m);
+        m6[2] += !!(used & SMITH_EXTCONST);
+        m6[3] += !!(used & SMITH_PEER);
     }
     i32 low = 0;
+    static char const *what[] = {
+        "return_call", "return_call_indirect", "extended constants",
+        "peer imports", "tail call prologues", "indirect prologues",
+        "peer prologues", "host prologues",
+    };
+    for (i32 i = 0; cfg.features && i < countof(m6); i++) {
+        if (m6[i]<min && (i<4 || cfg.recurse) && (i!=3 || !cfg.diff)) {
+            printf("smith: %s appear %lld times, below %d\n", what[i],
+                   (long long)m6[i], min);
+            low++;
+        }
+    }
     for (i32 i = 0; i < countof(vops); i++) {
         for (i32 sub = vops[i].first; sub <= vops[i].last; sub++) {
             if (counts[sub] < min) {
@@ -2049,9 +2446,14 @@ int main(int argc, char **argv)
     i32         n    = 0;
     i32         min  = -1;
     char       *dir  = 0;
+    b32         peer = 0;
     for (i32 i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t")) {
             twin = 1;
+        } else if (!strcmp(argv[i], "-x")) {
+            cfg.features = SMITH_M6;
+        } else if (!strcmp(argv[i], "-p")) {
+            peer = 1;
         } else if (!strcmp(argv[i], "-r")) {
             cfg.recurse = 1;
         } else if (!strcmp(argv[i], "-d")) {
@@ -2065,8 +2467,8 @@ int main(int argc, char **argv)
             min = atoi(argv[++i]);
             n   = atoi(argv[++i]);
         } else {
-            fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] "
-                    "[-n N DIR | -c MIN N]\n");
+            fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] [-x] "
+                    "[-p | -n N DIR | -c MIN N]\n");
             return 1;
         }
     }
@@ -2079,6 +2481,14 @@ int main(int argc, char **argv)
     Arena perm = {mem, mem+cap};
     if (min >= 0) {
         return census(perm, cfg, n, min);
+    }
+    if (peer) {
+        Module *pm  = alloc<Module>(&perm);
+        genpeer(pm, &perm);
+        u8     *out = alloc<u8>(&perm, MAXOUT);
+        iz      len = encode(out, pm, twin, perm);
+        fwrite(out, 1, (uz)len, stdout);
+        return fflush(stdout) || ferror(stdout);
     }
     if (!dir) {
         static u8 input[1<<20];

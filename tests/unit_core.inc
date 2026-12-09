@@ -2,7 +2,7 @@
 // reentry, stops and fuel exactness, on hand-linked IR (§7)
 //
 // Included by unit.cpp, which provides expect and has included the whole
-// unity build. Owner: M2 core.
+// unity build. Owner: M2 core; M6 tail adds the tail calls.
 //
 // The other handlers are still stubs here, so these programs compute
 // with host functions: dec and inc add -1 and +1 to an i32 in place,
@@ -1188,6 +1188,317 @@ static void unit_corererun()
     }
 }
 
+// resumed marks the rerun of the stopped call, never a later fresh one
+// (resumecheck). h yields at f's TCALLI (g's CALLI) after pointing
+// table[0] at w (v), so the rerun calls w, which calls f again: that
+// call of h at the same instruction, with argument 100, is fresh. Before,
+// the marker outlived the rerun and h answered 101 for it. Mode 1 puts
+// h back before yielding, and the rerun still finds it, resumed.
+static u8 unit_corestalewasm[] = {  // wat2wasm of:
+    // (type $ii (func (param i32) (result i32)))
+    // (import "h" "h" (func $h (type $ii)))
+    // (table $t (export "t") 3 funcref)
+    // (elem (i32.const 0) $h $h $w)
+    // (func $f (export "f") (param i32) (result i32)
+    //   (return_call_indirect (type $ii) (local.get 0) (i32.const 0)))
+    // (func $w (export "w") (param i32) (result i32)
+    //   (table.set $t (i32.const 0) (table.get $t (i32.const 1)))
+    //   (i32.add (i32.const 1000) (call $f (i32.const 100))))
+    // (func $g (export "g") (param i32) (result i32)
+    //   (call_indirect (type $ii) (local.get 0) (i32.const 0)))
+    // (func $v (export "v") (param i32) (result i32)
+    //   (table.set $t (i32.const 0) (table.get $t (i32.const 1)))
+    //   (i32.add (i32.const 1000) (call $g (i32.const 100))))
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x02, 0x07, 0x01, 0x01, 0x68, 0x01, 0x68, 0x00,
+    0x00, 0x03, 0x05, 0x04, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x01, 0x70,
+    0x00, 0x03, 0x07, 0x15, 0x05, 0x01, 0x74, 0x01, 0x00, 0x01, 0x66, 0x00,
+    0x01, 0x01, 0x77, 0x00, 0x02, 0x01, 0x67, 0x00, 0x03, 0x01, 0x76, 0x00,
+    0x04, 0x09, 0x09, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x03, 0x00, 0x00, 0x02,
+    0x0a, 0x3d, 0x04, 0x09, 0x00, 0x20, 0x00, 0x41, 0x00, 0x13, 0x00, 0x00,
+    0x0b, 0x13, 0x00, 0x41, 0x00, 0x41, 0x01, 0x25, 0x00, 0x26, 0x00, 0x41,
+    0xe8, 0x07, 0x41, 0xe4, 0x00, 0x10, 0x01, 0x6a, 0x0b, 0x09, 0x00, 0x20,
+    0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b, 0x13, 0x00, 0x41, 0x00, 0x41,
+    0x01, 0x25, 0x00, 0x26, 0x00, 0x41, 0xe8, 0x07, 0x41, 0xe4, 0x00, 0x10,
+    0x03, 0x6a, 0x0b,
+};
+
+struct CoreStale {
+    swashm_Table *t;
+    swashm_Func  *h;
+    swashm_Func  *w;        // what table[0] holds over the stop
+    i32           mode;     // 0 leave w there, 1 put h back
+    i32           calls;
+    i32           resumed;
+};
+static CoreStale corestale;
+
+static i32 corestaleh(swashm_Call *call)
+{
+    CoreStale *h   = &corestale;
+    u32        arg = (u32)call->slots[0];
+    if (call->resumed) {
+        h->resumed++;
+        call->slots[0] = arg + 1;
+        return SWASHM_OK;
+    }
+    if (h->calls++) {
+        call->slots[0] = arg + 7;
+        return SWASHM_OK;
+    }
+    swashm_Val v = {};
+    v.type    = SWASHM_FUNCREF;
+    v.as.func = h->w;
+    expect(swashm_tableset(h->t, 0, v) == SWASHM_OK);
+    if (h->mode) {
+        v.as.func = h->h;
+        expect(swashm_tableset(h->t, 0, v) == SWASHM_OK);
+    }
+    return SWASHM_YIELDED;
+}
+
+static void unit_corestale()
+{
+    CoreStale    *h      = &corestale;
+    swashm_Arena  region = storeregion(4<<20);
+    swashm_Store *s      = swashm_newstore(&region, 0);
+    swashm_Exec  *x      = s ? swashm_newexec(s, 0) : 0;
+    expect(x != 0);
+    if (!x) {
+        return;
+    }
+    swashm_Func  *hf  = swashm_newfunc(s, storetype(s, "i:i"), corestaleh, 0);
+    swashm_Extern imp = extfunc(hf);
+    for (i32 plain = 0; plain < 2; plain++) {
+        testhooks.plain = plain;
+        swashm_Module *m = storeload(unit_corestalewasm,
+                                     countof(unit_corestalewasm));
+        testhooks.plain = 0;
+        expect(m != 0);
+        if (!m) {
+            return;
+        }
+        swashm_Result r = swashm_instantiate(x, m, &imp, 1);
+        expect(r.status == SWASHM_OK);
+        if (r.status != SWASHM_OK) {
+            return;
+        }
+        swashm_Instance *inst = r.instance;
+        char const *calls[] = {"f", "g"};   // TCALLI, CALLI
+        char const *wraps[] = {"w", "v"};
+        for (i32 n = 0; n < countof(calls); n++) {
+            for (i32 mode = 0; mode < 2; mode++) {
+                *h      = CoreStale{};
+                h->t    = swashm_export(inst, cstr("t")).as.table;
+                h->h    = hf;
+                h->w    = swashm_export(inst, cstr(wraps[n])).as.func;
+                h->mode = mode;
+                swashm_Func *f   = swashm_export(inst, cstr(calls[n])).as.func;
+                swashm_Val   in  = {};
+                swashm_Val   out = {};
+                in.type   = SWASHM_I32;
+                in.as.i32 = 1;
+                r = swashm_call(x, f, &in, 1, &out, 1);
+                expect(r.status==SWASHM_YIELDED && r.resumable);
+                r = swashm_resume(x);
+                expect(r.status == SWASHM_OK);
+                if (mode) {
+                    expect(out.as.i32==2 && h->calls==1 && h->resumed==1);
+                } else {
+                    expect(out.as.i32==1107 && h->calls==2 && !h->resumed);
+                }
+                swashm_Val v = {};
+                v.type    = SWASHM_FUNCREF;
+                v.as.func = hf;
+                expect(swashm_tableset(h->t, 0, v) == SWASHM_OK);
+            }
+        }
+    }
+}
+
+// Tail calls (§11.1): the frame and its record are reused, so depth is
+// unbounded; the stack check is at fp and comes before the charge, and a
+// stop leaves the arguments in place; TCALLX and TCALLI switch instances,
+// trap as CALLI does, and run host callees through the host path, whose
+// results the following RETN returns.
+static Cell *coretail(i32 op, i32 base, i32 code)
+{
+    Cell *c = coreop(op, 3);
+    c[1].r.d = (u16)base;
+    c[2].p   = core.codes + code;
+    return c;
+}
+
+static void unit_coretail(void *const *labels)
+{
+    swashm_Exec *x = &core.x;
+
+    // Count down by dec, a million deep in 16 records and 256 slots:
+    // 1 at entry, 1 on the fall, so 2n + 1
+    corereset(labels);
+    corecode(1, 1, 5, 1, 0, 1);
+    Cell *b = coreop(IR_BRZ, 3);
+    b[1].r.a = 0;
+    b[1].r.c = 1;
+    corecallx(0, CF_DEC);
+    coretail(IR_TCALL, 0, 0);
+    corebr(b+2, coreop(IR_RETP, 1), 0);
+    x->fuel = (i64)1 << 40;
+    expect(corerun(0, 1000000, 0, 0) == SWASHM_OK);
+    expect(core.stack[0]==0 && x->fuel==((i64)1<<40) - 2000001);
+    expect(x->r.rec==core.recs && x->r.ip==x->stub+2);
+
+    // The arguments move down over the frame base, and the callee's
+    // locals are zeroed, four stores or zeroslots
+    for (i32 k = 0; k < 4; k++) {
+        i32 zcount = k<2 ? 2 : 6;
+        corereset(labels);
+        corecode(3, 1, 7, 3, 0, 1);
+        coretail(IR_TCALL, 1, 1);
+        corecode(2, 1, 2+zcount+4, 2, zcount, 1);
+        coreretn(k&1 ? 2 : 1, 1);           // the second argument, a local
+        expect(corerun(0, 10, 20, 30) == SWASHM_OK);
+        expect(core.stack[0] == (k&1 ? 0u : 30u));
+        expect(core.stack[1]==30 && x->fuel==1000-2);
+        expect(x->r.rec == core.recs);
+    }
+
+    // The callee's frame is checked at fp, not past the base, and before
+    // the charge: exhausted at the tail call with the arguments in place
+    corereset(labels);
+    corecode(1, 1, 5, 1, 0, 1);
+    Cell *tc = coretail(IR_TCALL, 3, 1);
+    corecode(1, 1, 6, 1, 0, 1);
+    coreop(IR_RETP, 1);
+    core.stack[3] = 77;
+    x->stackend = core.stack + 6;
+    expect(corerun(0, 5, 0, 0)==SWASHM_OK && core.stack[0]==77);
+    corereset(labels);
+    corecode(1, 1, 5, 1, 0, 1);
+    tc = coretail(IR_TCALL, 3, 1);
+    corecode(1, 1, 7, 1, 0, 1);
+    coreop(IR_RETP, 1);
+    core.stack[3] = 77;
+    x->stackend = core.stack + 6;
+    expect(corerun(0, 5, 0, 0) == SWASHM_EXHAUSTED);
+    expect(x->r.ip==tc && x->fuel==999 && core.stack[0]==5);
+
+    // A stop at the callee's charge moves nothing, and resumes
+    corereset(labels);
+    corecode(3, 1, 7, 3, 0, 1);
+    tc = coretail(IR_TCALL, 1, 1);
+    corecode(2, 1, 6, 2, 0, 5);
+    coreretn(1, 1);
+    x->fuel = 4;
+    expect(corerun(0, 10, 20, 30) == SWASHM_OUTOFFUEL);
+    expect(x->r.ip==tc && x->need==5 && x->fuel==3);
+    expect(core.stack[0]==10 && core.stack[1]==20 && core.stack[2]==30);
+    x->fuel = 5;
+    expect(run(x, 0)==SWASHM_OK && core.stack[0]==30 && x->fuel==0);
+
+    // TCALLX into another instance and back: memory.size sees each one's
+    // memory, 1 page in inst2 and 0 in inst once the call returns
+    corereset(labels);
+    corecode(1, 2, 7, 1, 0, 1);
+    corecall(IR_CALL, 1, 2);
+    Cell *ms = coreop(IR_MEMSIZE, 2);
+    ms[1].ri.d = 2;
+    coreretn(1, 2);
+    corecode(1, 1, 5, 1, 0, 1);             // CF_OTHER's code, in inst2
+    ms = coreop(IR_MEMSIZE, 2);
+    ms[1].ri.d = 0;
+    coreop(IR_RETP, 1);
+    corecode(1, 1, 5, 1, 0, 1);
+    Cell *tx = coreop(IR_TCALLX, 2);
+    tx[1].ri.d = 0;
+    tx[1].ri.i = CF_OTHER;
+    coreretn(0, 1);
+    expect(corerun(0, 0, 0, 0) == SWASHM_OK);
+    expect(core.stack[0]==1 && core.stack[1]==0 && x->fuel==1000-3);
+    expect(x->r.inst==&core.inst && x->r.rec==core.recs);
+
+    // TCALLX to a host: the host path, then the RETN; a yield stops at
+    // the TCALLX and resumes there, told so
+    corereset(labels);
+    corecode(1, 1, 5, 1, 0, 1);
+    tx = coreop(IR_TCALLX, 2);
+    tx[1].ri.d = 0;
+    tx[1].ri.i = CF_INC;
+    coreretn(0, 1);
+    expect(corerun(0, 41, 0, 0)==SWASHM_OK && core.stack[0]==42);
+    corereset(labels);
+    corecode(2, 1, 6, 2, 0, 1);
+    tx = coreop(IR_TCALLX, 2);
+    tx[1].ri.d = 0;
+    tx[1].ri.i = CF_PROBE;
+    coreretn(0, 1);
+    core.funcs[CF_PROBE].type = core.types + 1;
+    coreprobe.yields = 1;
+    coreprobe.result = 0;
+    expect(corerun(0, 3, 4, 0) == SWASHM_YIELDED);
+    expect(x->r.ip==tx && core.stack[0]==3 && core.stack[1]==4);
+    expect(run(x, 0)==SWASHM_OK && coreprobe.calls==2);
+    expect(coreprobe.last.resumed && core.stack[0]==0 && x->fuel==999);
+    expect(coreprobe.callers[1] == &core.inst);
+
+    // TCALLI: bounds, null, then the type, then Wasm or host, as CALLI
+    struct { u64 idx; i32 status, trap; u64 result; } cs[] = {
+        {0, SWASHM_OK, 0, 8},
+        {(1ull<<32), SWASHM_OK, 0, 8},
+        {1, SWASHM_TRAP, SWASHM_TRAP_UNINITIALIZED, 0},
+        {2, SWASHM_OK, 0, 6},
+        {3, SWASHM_TRAP, SWASHM_TRAP_SIGNATURE, 0},
+        {4, SWASHM_TRAP, SWASHM_TRAP_UNDEFINED, 0},
+        {0xffffffff, SWASHM_TRAP, SWASHM_TRAP_UNDEFINED, 0},
+    };
+    for (i32 k = 0; k < countof(cs); k++) {
+        corereset(labels);
+        corecode(2, 1, 6, 2, 0, 1);
+        Cell *ti = coreop(IR_TCALLI, 3);
+        ti[1].r.d  = 1;
+        ti[1].r.a  = 0;
+        coreretn(1, 1);
+        corecode(1, 1, 5, 1, 0, 2);
+        corecallx(0, CF_INC);
+        coreop(IR_RETP, 1);
+        core.elems[0] = (u64)(uptr)(core.funcs + 1);
+        core.elems[1] = 0;
+        core.elems[2] = (u64)(uptr)(core.funcs + CF_DEC);
+        core.elems[3] = (u64)(uptr)(core.funcs + CF_PROBE);
+        i32 status = corerun(0, cs[k].idx, 7, 0);
+        expect(status == cs[k].status);
+        if (status == SWASHM_OK) {
+            expect(core.stack[0] == cs[k].result);
+            expect(x->fuel == 1000 - 1 - (cs[k].result==8 ? 2 : 0));
+            expect(x->r.rec == core.recs);
+        } else {
+            expect(x->trap==cs[k].trap && x->r.ip==ti && x->fuel==999);
+            expect(coreprobe.calls == 0);
+        }
+    }
+
+    // TCALLI to a host function: nested calls start past the index slot,
+    // which a rerun after a stop reads again (§7.4, callhostfn)
+    corereset(labels);
+    x->tcalli = labels[IR_TCALLI];
+    corecode(4, 1, 8, 4, 0, 1);
+    Cell *ti = coreop(IR_TCALLI, 3);
+    ti[1].r.d  = 1;
+    ti[1].r.a  = 3;
+    ti[2].w.lo = 1;
+    coreretn(1, 1);
+    core.elems[3] = (u64)(uptr)(core.funcs + CF_PROBE);
+    core.funcs[CF_PROBE].type = core.types + 1;
+    coreprobe.yields = 1;
+    core.stack[3] = 3;
+    expect(corerun(0, 0, 40, 41) == SWASHM_YIELDED);
+    expect(x->r.ip==ti && coreprobe.top==core.stack+4);
+    expect(core.stack[1]==40 && core.stack[2]==41 && core.stack[3]==3);
+    expect(run(x, 0)==SWASHM_OK && coreprobe.calls==2);
+    expect(coreprobe.last.resumed && coreprobe.top==core.stack+4);
+    expect(core.stack[0] == 0);
+}
+
 static void unit_core()
 {
     void *const *labels = 0;
@@ -1195,9 +1506,11 @@ static void unit_core()
     unit_corebranch(labels);
     unit_corecall(labels);
     unit_corecalli(labels);
+    unit_coretail(labels);
     unit_corehost(labels);
     unit_corefuel(labels);
     unit_corereentry(labels);
     unit_corehostapi();
     unit_corererun();
+    unit_corestale();
 }

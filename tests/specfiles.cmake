@@ -58,3 +58,21 @@ function(swashm_runner_skips wast out)
   endif()
   set(${out} "${skips}" PARENT_SCOPE)
 endfunction()
+
+# Whether a reference digest file, ref, applies to a suite converted by
+# converter ("wast2json VERSION"), into out: it does when it names that
+# converter in a "# ... wast2json VERSION" comment line, or when
+# converter is empty, a tree converted elsewhere, taken to be from the
+# converter the reference names (tools/remote/pack.sh converts on the
+# machine that made the references). made gets the name the reference
+# gives, empty when none.
+function(swashm_digest_ref_ok ref converter out made)
+  file(STRINGS "${ref}" line REGEX "^#.* wast2json [0-9.]+")
+  string(REGEX MATCH "wast2json [0-9.]+" name "${line}")
+  set(ok 0)
+  if("${converter}" STREQUAL "" OR "${converter}" STREQUAL "${name}")
+    set(ok 1)
+  endif()
+  set(${out} ${ok} PARENT_SCOPE)
+  set(${made} "${name}" PARENT_SCOPE)
+endfunction()

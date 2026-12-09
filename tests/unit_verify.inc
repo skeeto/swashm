@@ -7,7 +7,7 @@
 // slow checker (fuzz/slowverify.cpp), which must agree; a random mutation
 // loop at the end compares the two on thousands more. Also irlen,
 // linkcode's variants, and the disassembler on §6.11's examples.
-// Owner: M2 verify.
+// Owner: M2 verify; M6 tail adds the tail calls.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -80,6 +80,9 @@ static void uvinit()
     m->nfuncs       = 6;
     m->nfuncimports = 1;
     m->codes        = uvmod.codes;
+    for (i32 i = 0; i < 5; i++) {
+        uvmod.codes[i].funcidx = (u32)i + 1;    // each at its own place
+    }
     uvmod.codes[1].zcount = 0;      // function 2: CALLZ0
     uvmod.codes[2].zcount = 3;      // function 3: CALLZ4
     uvmod.codes[3].zcount = 4;      // function 4: CALLZ4
@@ -209,6 +212,24 @@ static b32 uvrun(UvFn *f)
     b32 fast = verify(&uvmod.m, &f->code, a);
     b32 slow = slowverify(&uvmod.m, &f->code, a);
     expect(fast == slow);
+    return fast;
+}
+
+// uvrun with f's Code placed in the module, as code k, which must be
+// function k + 1's place: the module's Code is restored after.
+static b32 uvrunat(UvFn *f, i32 k)
+{
+    if (!f->ownmap) {
+        uvseal(f);
+    }
+    Code  keep = uvmod.codes[k];
+    Code *c    = uvmod.codes + k;
+    *c = f->code;
+    Arena a = {uvscratch, uvscratch + countof(uvscratch)};
+    b32 fast = verify(&uvmod.m, c, a);
+    b32 slow = slowverify(&uvmod.m, c, a);
+    expect(fast == slow);
+    *c = keep;
     return fast;
 }
 
@@ -1218,6 +1239,201 @@ static void unit_verify_fixture()
     }
 }
 
+// Function 1 afresh as [i32] -> [i32], which uvmod.functypes[1] must
+// say: frame slots, one parameter.
+static UvFn *uvbegin1(i32 frame)
+{
+    UvFn *f = uvbegin(frame);
+    f->code.typeidx = 1;
+    f->code.pslots  = 1;
+    f->code.rslots  = 1;
+    f->code.zfrom   = 1;
+    return f;
+}
+
+// Tail calls (§11.1): TCALL* are calls for I10; the callee's result
+// slots are the function's; TCALLX and TCALLI are followed by RETN of
+// those slots at their base; the linker gives TCALL its Code.
+static void unit_verify_tail()
+{
+    // [] -> []: TCALL to itself, the only instruction
+    UvFn *f  = uvbegin(16);
+    Cell *ip = uvemit(f, IR_TCALL);             UVOK;
+    f->code.cost = 0;                           UVBAD;  // I10
+    f->code.cost = 1;
+    ip[2].w.lo = 1;                             UVBAD;  // R = 1, not 0
+    ip[2].w.lo = 5;                             UVBAD;
+    ip[2].w.lo = 0;  ip[1].r.d = 16;            UVOK;   // P = R = 0
+    ip[1].r.d  = 17;                            UVBAD;
+    ip[1].r.d  = 0;  ip[1].r.a = 1;             UVBAD;
+    ip[1].r.a  = 0;  ip[2].w.hi = 1;            UVBAD;
+
+    // [i32] -> [i32]
+    uvmod.functypes[1] = 1;
+    f  = uvbegin1(16);
+    ip = uvemit(f, IR_TCALL);                   UVOK;   // itself
+    ip[2].w.lo = 3;                             UVOK;   // function 4
+    ip[2].w.lo = 1;  ip[1].r.d = 10;            UVOK;   // P = 6, R = 1
+    ip[1].r.d  = 11;                            UVBAD;
+    ip[2].w.lo = 2;  ip[1].r.d = 0;             UVBAD;  // R = 7
+    ip[2].w.lo = 4;                             UVOK;   // f32: one slot
+
+    // TCALLX, then RETN base, R
+    f  = uvbegin1(16);
+    ip = uvemit(f, IR_TCALLX);
+    ip[1].ri = {5, 0, 0};                       // the import, [i32] -> [i32]
+    Cell *rt = uvemit(f, IR_RETN);
+    rt[1].r  = {0, 5, 1, 0};                    UVOK;
+    rt[1].r.a = 4;                              UVBAD;  // not the base
+    rt[1].r.a = 5;  rt[1].r.b = 2;              UVBAD;  // not R
+    rt[1].r.b = 0;                              UVBAD;
+    rt[1].r.b = 1;
+    ip[1].ri.i = 1;                             UVOK;   // itself
+    ip[1].ri.i = 2;                             UVOK;   // P = 6, R = 1
+    ip[1].ri.i = 3;                             UVBAD;  // R = 7
+    ip[1].ri.i = 5;                             UVOK;   // f32
+    ip[1].ri.i = 0;
+    rt[0].op = IR_RETP;  rt[1].r = {};          UVBAD;
+    rt[0].op = IR_RET1;  rt[1].r = {0, 5, 0, 0}; UVBAD;
+    rt[0].op = IR_RETN;  rt[1].r = {0, 5, 1, 0}; UVOK;
+    f->code.cost = 0;                           UVBAD;  // I10
+    f->code.cost = 1;
+    f->len -= 2;                                UVBAD;  // TCALLX last
+    f->len += 2;
+    uvemit(f, IR_RETP);                         UVOK;   // dead after RETN
+    f  = uvbegin1(16);
+    ip = uvemit(f, IR_TCALLX);
+    ip[1].ri = {5, 0, 0};
+    uvemit(f, IR_RETP);
+    uvemit(f, IR_RETN)[1].r = {0, 5, 1, 0};     UVBAD;  // not right after
+
+    // TCALLI, then RETN base, R
+    f  = uvbegin1(16);
+    ip = uvemit(f, IR_TCALLI);
+    ip[1].r = {5, 4, 0, 0};
+    ip[2].w = {1, 0};
+    rt = uvemit(f, IR_RETN);
+    rt[1].r = {0, 5, 1, 0};                     UVOK;
+    rt[1].r.a = 6;                              UVBAD;
+    rt[1].r.a = 5;
+    ip[2].w = {4, 0};                           UVBAD;  // R = 7
+    ip[2].w = {3, 0};                           UVOK;   // P = 6, R = 1
+    ip[1].r.d = 11;  rt[1].r.a = 11;            UVBAD;  // past the frame
+    ip[2].w = {1, 0};                           UVOK;
+    ip[2].w = {2, 0};                           UVOK;   // f32
+    ip[2].w = {2, 1};                           UVBAD;  // externref
+    ip[2].w = {0, 0};                           UVBAD;  // R = 0
+
+    // In the module, a Code sits at its own function's place: TCALL
+    // takes the callee's pslots from m->codes[k], which must be function
+    // nfuncimports + k's. A function 2 Code, P = 6, in function 1's place
+    // made a TCALL to code 0 at base 10 pass, then copy six slots from
+    // fp+10 of a 16-slot frame.
+    f = uvbegin1(16);
+    uvemit(f, IR_TCALL)[1].r.d = 15;            // to code 0, P = R = 1
+    expect(uvrun(f) && uvrunat(f, 0));
+    expect(!uvrunat(f, 1) && !uvrunat(f, 3));
+    f->code.funcidx = 4;                        // [i32] -> [i32] too
+    expect(uvrun(f) && uvrunat(f, 3));
+    expect(!uvrunat(f, 0));
+    f = uvbegin(16);
+    f->code.funcidx = 2;
+    f->code.typeidx = 3;
+    f->code.pslots  = 6;
+    f->code.rslots  = 1;
+    f->code.zfrom   = 6;
+    uvemit(f, IR_RET1);
+    expect(uvrun(f) && uvrunat(f, 1));
+    expect(!uvrunat(f, 0));
+
+    // acc across a tail call: an acc variant right after an ACCPUT op
+    // passes, but not with a TCALL* between them, though after TCALL it
+    // is dead code (§6.10: "a call among them")
+    for (i32 op = IR_TCALL; op <= IR_TCALLI+1; op++) {
+        f  = uvbegin1(16);
+        ip = uvemit(f, IR_I32ADD);
+        ip[1].r = {2, 0, 0, 0};
+        if (op == IR_TCALL) {
+            uvemit(f, IR_TCALL);
+        } else if (op == IR_TCALLX) {
+            uvemit(f, IR_TCALLX)[1].ri = {5, 0, 0};
+            uvemit(f, IR_RETN)[1].r = {0, 5, 1, 0};
+        } else if (op == IR_TCALLI) {
+            Cell *t = uvemit(f, IR_TCALLI);
+            t[1].r = {5, 4, 0, 0};
+            t[2].w = {1, 0};
+            uvemit(f, IR_RETN)[1].r = {0, 5, 1, 0};
+        }
+        uvemit(f, IR_I32ADD_AA)[1].r = {3, 2, 0, 0};
+        uvemit(f, IR_RETP);
+        expect(uvrun(f) == (op > IR_TCALLI));   // last: no call between
+    }
+
+    // Only RETN follows TCALLX and TCALLI, whatever another op's fields:
+    // here r.a and r.b hold the base and R
+    i32 others[] = {IR_I32ADD, IR_I32SUB, IR_I64ADD, IR_I32XOR};
+    for (i32 i = 0; i < countof(others); i++) {
+        for (i32 op = IR_TCALLX; op <= IR_TCALLI; op++) {
+            f  = uvbegin1(16);
+            ip = uvemit(f, op);
+            if (op == IR_TCALLX) {
+                ip[1].ri = {5, 0, 0};
+            } else {
+                ip[1].r = {5, 4, 0, 0};
+                ip[2].w = {1, 0};
+            }
+            Cell *rt = uvemit(f, IR_RETN);
+            rt[1].r = {0, 5, 1, 0};
+            uvemit(f, IR_RETP);                 UVOK;
+            rt[0].op = (u64)others[i];          UVBAD;
+        }
+    }
+
+    // The linker: TCALL's code index becomes the Code
+    f  = uvbegin1(16);
+    ip = uvemit(f, IR_TCALL);
+    ip[2].w.lo = 3;
+    expect(uvrun(f));
+    void *const *labels = 0;
+    run(0, &labels);
+    linkcode(&uvmod.m, &f->code, labels);
+    expect(ip[0].h==labels[IR_TCALL] && ip[2].p==uvmod.codes+3);
+
+    // Random corruptions of a function with both shapes: both checkers
+    // agree on every one
+    u64 rng = 0x2545f4914f6cdd1d;
+    i32 accepted = 0;
+    for (i32 round = 0; round < 2000; round++) {
+        f = uvbegin1(12);
+        Cell *bz = uvemit(f, IR_BRZ);
+        ip = uvemit(f, IR_TCALLX);
+        ip[1].ri = {3, 0, 0};
+        uvemit(f, IR_RETN)[1].r = {0, 3, 1, 0};
+        i32 at = f->len;
+        ip = uvemit(f, IR_TCALLI);
+        ip[1].r = {3, 0, 0, 0};
+        ip[2].w = {1, 0};
+        uvemit(f, IR_RETN)[1].r = {0, 3, 1, 0};
+        uvto(f, bz+2, at);
+        uvseal(f);
+        i32 nmut = 1 + (i32)(rng>>63);
+        for (i32 k = 0; k < nmut; k++) {
+            rng = rng*0x3243f6a8885a308d + 1;
+            u64 r    = rng >> 16;
+            i32 cell = (i32)(r % (u64)f->len);
+            switch (r>>40 & 3) {
+            case 0:  f->ir[cell].r.a  = (u16)(r>>24 & 7);           break;
+            case 1:  f->ir[cell].r.b  = (u16)(r>>24 & 3);           break;
+            case 2:  f->ir[cell].op   = (u64)IR_TCALL + (r>>24)%6;  break;
+            case 3:  f->ir[cell].w.lo = (u32)(r>>24 & 7);           break;
+            }
+        }
+        accepted += uvrun(f);
+    }
+    uvmod.functypes[1] = 0;
+    expect(accepted>0 && accepted<2000);
+}
+
 static void unit_verify()
 {
     uvinit();
@@ -1235,4 +1451,5 @@ static void unit_verify()
     unit_verify_disasm();
     unit_verify_acc();
     unit_verify_mutations();
+    unit_verify_tail();
 }

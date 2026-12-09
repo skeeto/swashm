@@ -18,8 +18,9 @@
 // Whether the k-th failure fired is learned by probing the rest of the
 // countdown with swashm_newstore, which allocates once (fired). Any
 // other input is one case, a mode byte, failure indexes and arena
-// sizes, then a module: smith's bytes (mode even) or raw module bytes
-// (mode odd). Mode bits 1-3 add the NAMES, CUSTOM and CANONNAN flags to
+// sizes, then a module: smith's bytes (mode even; tail calls and
+// extended constants on, no peer imports) or raw module bytes (mode
+// odd). Mode bits 1-3 add the NAMES, CUSTOM and CANONNAN flags to
 // steps 1-3. Steps:
 //   1. Load with arenas at the §5.5 bounds, no failure: the reference.
 //   2. Load again with the k-th allocation failing.
@@ -729,13 +730,15 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     iz     blen  = len - 7;
 
     swashm_Str wasm = {};
-    Stream     st   = newstream(input, len, len);
     if (mode & 1) {
         wasm = {body, blen};
     } else {
-        Smith sm = smith(&a, body, blen, SmithConfig{});
+        SmithConfig cfg = {};
+        cfg.features = SMITH_TAILCALL | SMITH_EXTCONST;    // no peer
+        Smith sm = smith(&a, body, blen, cfg);
         wasm = {sm.wasm, sm.len};
     }
+    Stream st = newstream(input, len, len);     // after smith's 3.0 choice
 
     iz permbound    = SWASHM_LOAD_PERM_PER_BYTE*wasm.len +
                       SWASHM_LOAD_PERM_FIXED;

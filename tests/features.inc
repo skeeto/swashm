@@ -11,13 +11,19 @@
 // stem, prefixed with its directory when the level has a "dir/" row for
 // it (spectest.cpp: suitepath), so a tree may be converted anywhere.
 // The 3.0 rows are TE Appendix B's "needs" column; "binary" needs the
-// 3.0 binary changes, taken as all of them. Owner: M1 runner.
+// 3.0 binary changes, taken as all of them. Appendix B missed two files
+// whose counts did not change: binary-leb128 and memory read limits as
+// u64 LEBs (TE §5.6), so before MEMORY64 they get 2.0's message for an
+// over-long LEB, and memory a malformed for its invalid "memory size",
+// failing --strict-text and --strict-swaps. Owner: M1 runner.
 //
 // This is free and unencumbered software released into the public domain.
 
 enum : u32 {
-    SPEC_LOADS = SWASHM_F_V2,       // M1: decoding and validation of 2.0
-    SPEC_RUNS  = SWASHM_F_V2,       // M2: MVP | POSTMVP; M3: SIMD
+    // M1: decoding and validation of 2.0; M6: tail calls, extended constants
+    SPEC_LOADS = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST,
+    // M2: MVP | POSTMVP; M3: SIMD; M6: as for loads
+    SPEC_RUNS  = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST,
 };
 
 static SpecNeed specneeds[] = {
@@ -25,8 +31,8 @@ static SpecNeed specneeds[] = {
     {20, "",                        SWASHM_F_MVP | SWASHM_F_POSTMVP},
     {20, "simd/",                   SWASHM_F_SIMD},
 
-    // 3.0: nothing runs until M6 lowers this row to MVP | POSTMVP
-    {30, "",                        SWASHM_F_V3},
+    // 3.0: every file needs MVP | POSTMVP (M6), and the rows below more
+    {30, "",                        SWASHM_F_MVP | SWASHM_F_POSTMVP},
     {30, "bulk-memory/",            0},
     {30, "exceptions/",             SWASHM_F_EXCEPTIONS},
     {30, "gc/",                     SWASHM_F_GC},
@@ -37,6 +43,7 @@ static SpecNeed specneeds[] = {
     {30, "simd/simd_memory-multi",  SWASHM_F_MULTIMEMORY},
     {30, "align",                   SWASHM_F_MULTIMEMORY},
     {30, "binary",                  SWASHM_F_V3},
+    {30, "binary-leb128",           SWASHM_F_MEMORY64},
     {30, "br_if",                   SWASHM_F_FUNCREFS},
     {30, "br_on_non_null",          SWASHM_F_FUNCREFS},
     {30, "br_on_null",              SWASHM_F_FUNCREFS},
@@ -53,6 +60,7 @@ static SpecNeed specneeds[] = {
     {30, "linking",                 SWASHM_F_FUNCREFS},
     {30, "local_init",              SWASHM_F_FUNCREFS},
     {30, "local_tee",               SWASHM_F_FUNCREFS},
+    {30, "memory",                  SWASHM_F_MEMORY64},
     {30, "ref",                     SWASHM_F_FUNCREFS},
     {30, "ref_as_non_null",         SWASHM_F_FUNCREFS},
     {30, "ref_is_null",             SWASHM_F_FUNCREFS},

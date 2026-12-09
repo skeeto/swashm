@@ -21,9 +21,12 @@
 #   -w          test the working tree's tracked files instead of a commit
 #   -k TGZ      reuse a tarball from an earlier pack.sh, packing nothing
 #   -s DIR      the spec2 .wast tree (pack.sh's default otherwise)
+#   -t DIR      the spec3 .wast tree (likewise)
 #   -b BUILDS   build types (default "Debug Release")
 #   -e N        spec2 runs must pass exactly N commands (default 52893,
 #               the 148 files of G-spec2; "" for no check)
+#   -E N        spec3 runs likewise (default 51284, M6's 132 runnable
+#               files of the 241 outside gc/; "" for no check)
 #   -d DIGEST   the digest step's runner arguments (host.sh): default
 #               --digest; "none" skips the step
 #
@@ -56,20 +59,24 @@ REV=
 WORKTREE=0
 TGZ=
 SPEC2=
+SPEC3=
 BUILDS="Debug Release"
 EXPECT=52893
+EXPECT3=51284
 DIGEST=--digest
-while getopts o:r:wk:s:b:e:d: opt; do
+while getopts o:r:wk:s:t:b:e:E:d: opt; do
     case $opt in
     o) OUT=$OPTARG ;;
     r) REV=$OPTARG ;;
     w) WORKTREE=1 ;;
     k) TGZ=$OPTARG ;;
     s) SPEC2=$OPTARG ;;
+    t) SPEC3=$OPTARG ;;
     b) BUILDS=$OPTARG ;;
     e) EXPECT=$OPTARG ;;
+    E) EXPECT3=$OPTARG ;;
     d) DIGEST=$OPTARG ;;
-    *) sed -n '3,30s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+    *) sed -n '3,32s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
     esac
 done
 shift $((OPTIND - 1))
@@ -100,6 +107,7 @@ if [ -z "$TGZ" ]; then
     [ -n "$REV" ] && set -- "$@" -r "$REV"
     [ $WORKTREE -eq 1 ] && set -- "$@" -w
     [ -n "$SPEC2" ] && set -- "$@" -s "$SPEC2"
+    [ -n "$SPEC3" ] && set -- "$@" -t "$SPEC3"
     t=$(date +%s)
     log "packing"
     { sh "$HERE/pack.sh" "$@" "$TGZ"; echo $? > "$OUT/pack.rc"; } 2>&1 |

@@ -216,7 +216,7 @@ EOF
 # startscript HOST: unpack the tarball in a fresh work directory and
 # start host.sh detached; prints STARTED and host.sh's own PID once
 # host.sh has recorded it. Refuses while a host.sh runs there (BUSY).
-# Uses matrix.sh's JOBS, BUILDS, EXPECT and DIGEST.
+# Uses matrix.sh's JOBS, BUILDS, EXPECT, EXPECT3 and DIGEST.
 startscript() {
     hostinfo "$1"
     echo "$PREFIX"
@@ -232,7 +232,8 @@ rm -rf "\$W" && mkdir -p "\$W" && cd "\$W" &&
     tar xzf "\$B/swashm-remote.tgz" 2>unpack.log &&
     rm -f "\$B/swashm-remote.tgz" ||
     { echo "UNPACK FAILED"; exit 4; }
-sh remote/host.sh -j "$JOBS" -b "$BUILDS" -e "$EXPECT" -d "$DIGEST" \\
+sh remote/host.sh -j "$JOBS" -b "$BUILDS" -e "$EXPECT" -E "$EXPECT3" \\
+    -d "$DIGEST" \\
     ${SWR_PROFILE:-$1} \\
     > host.log 2>&1 < /dev/null &
 i=0

@@ -13,7 +13,8 @@
 // Oracles: no crash or sanitizer report (§9.1: the TCB checks what it
 // follows), every status a known one but BADCALL (the harness misuses
 // nothing), resumable exactly for a stop, every trap code a known one,
-// and fuel never above what was set. Seeds: any bytes. Owner: M2 smith.
+// and fuel never above what was set. Smith's 3.0 features are on
+// (config.features). Seeds: any bytes. Owner: M2 smith.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -73,7 +74,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     u8   *input = alloc<u8>(&a, len + 1);
     if (len) memcpy(input, data, size);
 
-    Smith          sm = smith(&a, input, len, SmithConfig{});
+    SmithConfig    cfg = {};
+    cfg.features = SMITH_M6;
+    Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, below(&st, 2));
     Exports        e  = exportsof(m);

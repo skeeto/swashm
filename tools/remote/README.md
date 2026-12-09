@@ -24,13 +24,16 @@ and digests copied back, and the digests compared (G-det, §9.7).
 
 1. **Pack** (`pack.sh`). `git archive` of the commit (`-r REV`, default
    HEAD; `-w` for the working tree's tracked files via `git stash
-   create`, which leaves the stash list alone), the spec2 `.wast` tree
-   and `tests/wast` converted to JSON by the archived tree's own CMake
-   rules (targets `swashm-spec2-json`, `swashm-wast-json`, so the 2.0
-   wast2json flags are tests/CMakeLists.txt's), and these scripts, as
-   one gzipped tarball (about 2 MB). Every host gets the same JSON, so
-   hosts without wast2json (the Windows hosts) need nothing more
-   (§9.2, `SWASHM_SPEC2_JSON_DIR` and `SWASHM_WAST_JSON_DIR`), and the
+   create`, which leaves the stash list alone), the spec2 and spec3
+   `.wast` trees (`-s`, `-t`; spec3 without `gc/`) and `tests/wast`
+   converted to JSON by the archived tree's own CMake rules (targets
+   `swashm-spec2-json`, `swashm-spec3-json`, `swashm-wast-json`, so the
+   2.0 and 3.0 wast2json flags are tests/CMakeLists.txt's; spec3's 7
+   files wast2json cannot convert are skip stubs, counted in `STAMP`),
+   and these scripts, as one gzipped tarball. Every host gets the same
+   JSON, so hosts without wast2json (the Windows hosts) need nothing
+   more (§9.2, `SWASHM_SPEC2_JSON_DIR`, `SWASHM_SPEC3_JSON_DIR` and
+   `SWASHM_WAST_JSON_DIR`), and the
    digests compare like with like. macOS tar is told to store no
    extended attributes, so GNU and busybox tar extract it quietly.
 2. **Copy** with scp to the host's temporary directory
@@ -68,11 +71,12 @@ Release`), `host.sh` runs:
 
 | Step | What |
 |---|---|
-| conf, build | CMake + Ninja, `-DSWASHM_SPEC2_JSON_DIR`, `-DSWASHM_WAST_JSON_DIR`, `-DSWASHM_BENCH=ON` (not rat); the build fails on any `warning:` |
+| conf, build | CMake + Ninja, `-DSWASHM_SPEC2_JSON_DIR`, `-DSWASHM_SPEC3_JSON_DIR`, `-DSWASHM_WAST_JSON_DIR`, `-DSWASHM_BENCH=ON` (not rat); the build fails on any `warning:` |
 | ctest | the whole CTest suite, gates included, `-j JOBS` |
 | spec2 | `swashm-spectest` over all 148 files in one process, with `--expect-commands N --expect-passed N` (`-e`, default 52893) |
 | plain | the same through `swashm-spectest-test --plain` |
 | digest | `swashm-spectest $DIGEST` over the same files: the SHA-256 of its whole output |
+| spec3, spec3-plain, spec3-digest | the same three over spec3's 241 files with `--level 3.0`, `-E` (default 51284: from M6, 132 files run and the rest exit 77, as `tests/features.inc` says) |
 
 | Host | Profile | Configurations | Jobs | Notes |
 |---|---|---|---|---|
@@ -81,7 +85,7 @@ Release`), `host.sh` runs:
 | Windows 11 ARM64 VM 192.168.64.6 | `win` | w64devkit GCC 16 | 6 | x86-64 code under emulation |
 | biron.local | `biron` | w64devkit GCC 16 | 12 | cmd.exe login: control scripts go to `w64devkit\bin\sh.exe -l -s` with w64devkit/bin first on PATH; the start command stays connected until host.sh ends |
 | rat.local | `rat` | ppc32 GCC 15 cross, static | 4 | runners and CTests run under qemu-ppc |
-| XP laptop 192.168.1.106 | `xp` | w64devkit GCC 16, i686 | 1 | no CMake: compiles only the library, the test library, `unit`, `api`, `api-plain` and the two runners, with the flags of CMakeLists.txt and tests/CMakeLists.txt, and runs unit, api, api-plain, the runner self-test, spec2, plain, digest and modes (what CTest's spec2-strict-text and spec2-digest-MODE tests check elsewhere) |
+| XP laptop 192.168.1.106 | `xp` | w64devkit GCC 16, i686 | 1 | no CMake: compiles only the library, the test library, `unit`, `api`, `api-plain` and the two runners, with the flags of CMakeLists.txt and tests/CMakeLists.txt, and runs unit, api, api-plain, the runner self-test, the spec, plain and digest steps of both suites, and modes and spec3-modes (what CTest's spec2-strict-text, spec2-digest-MODE and their spec3 tests check elsewhere) |
 
 The XP profile copies `swashm_flags`, `SWASHM_BASEFLAGS`, the API
 tests' flags and the runners' link options (CRT-free, `-nostdlib++`)
@@ -114,7 +118,8 @@ doesn't kill the run, which was started detached.
 ### The digest (G-det)
 
 `DIGEST` in host.sh (`-d` here) is the one setting: the runner's
-arguments for the digest step. The default is §9.2's `--digest`, the
+arguments for the digest steps (spec3's after `--level 3.0`). The
+default is §9.2's `--digest`, the
 runner's per-file and total hashes of every command's outcome and
 fuel. `-d none` skips the step; any other runner arguments may stand
 in for a diagnosis (`-d -v`, as the m3 run below did). The runner's
@@ -123,11 +128,31 @@ exit status 77 means every file was unrunnable, and fails the step.
 The step's digest is the SHA-256 of everything the runner prints,
 with the files in one order (`LC_ALL=C sort`) and given by the same
 relative paths on every host, and the output is kept gzipped
-(`CONFIG.digest.out.gz`) so that a mismatch can be diffed. `report.sh`
-passes G-det when every digest made, on every host and configuration,
-is the same one, and every host that finished made one; it fails when
-no digest was made at all (unless `-d none`), and lists the hosts that
-were unreachable.
+(`CONFIG.digest.out.gz`, `CONFIG.spec3-digest.out.gz`) so that a
+mismatch can be diffed. `report.sh` judges G-det for spec2 and spec3
+apart: a suite passes when every digest made of it, on every host and
+configuration, is the same one, and every host that finished made
+one; it fails when no digest of it was made at all (unless `-d
+none`), so G-det never passes vacuously, and a run from before M6,
+with no spec3 steps, fails its spec3 G-det. Hosts that were
+unreachable are listed.
+
+## Results on m6-runner (fbaec88), 2026-12-08
+
+spec3's steps checked before tail calls and extended constants land:
+the tarball from `pack.sh -r fbaec88` (4.95 MB; spec3 241 files, 7 skip
+stubs) with `data`, `global`, `return_call` and `return_call_indirect`
+removed from json/spec3 by hand, then `matrix.sh -k TGZ -b Release -E
+50984 xp biron rat`; exit 0.
+
+| Host | Status | Wall | Result |
+|---|---|---|---|
+| xp | done | 602 s | 13/13 steps; spec2 52,893 and spec3 50,984 both ways; modes `eb48a03ae5d0b094` (canon `89ef23981d16b0e7`), spec3-modes `30ab7eba4bdbfd07` (canon `990e93c171740126`), the Mac's |
+| biron | done | 146 s | 9/9 steps; ctest 3343/3343 |
+| rat | done | 1116 s | 9/9 steps; ctest 3322/3322 (ppc32 under QEMU) |
+
+G-det spec2 `b4eb7053...` (as at M4) and spec3 `bec89f18...`, each one
+digest over the three configurations. The VMs were stopped.
 
 ## Results on m4
 

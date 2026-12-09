@@ -1,7 +1,8 @@
 // wasmops_ctl.inc: Wasm opcodes: control and calls
 //
 // Rows WASMOP(NAME, PREFIX, CODE, TEXT, IMM, SIG, FEATURE, IROP, IMMOP,
-// CLASS); wasmops.inc explains the columns. Owner: M1 valid.
+// CLASS); wasmops.inc explains the columns. Owner: M1 valid; M6 tail
+// adds return_call and return_call_indirect.
 //
 // This is free and unencumbered software released into the public domain.
 //     name          prefix code  text             imm        sig  feature irop  immop class
@@ -18,3 +19,5 @@ WASMOP(BRTABLE,      0,     0x0e, "br_table",      BRTABLE,   "",  MVP,    NONE,
 WASMOP(RETURN,       0,     0x0f, "return",        NONE,      "",  MVP,    NONE, NONE, CONTROL)
 WASMOP(CALL,         0,     0x10, "call",          FUNC,      "",  MVP,    NONE, NONE, CALL)
 WASMOP(CALLINDIRECT, 0,     0x11, "call_indirect", CALLI,     "",  MVP,    NONE, NONE, CALL)
+WASMOP(RETURNCALL,   0,     0x12, "return_call",   FUNC,      "",  TAILCALL, NONE, NONE, CALL)
+WASMOP(RETURNCALLINDIRECT, 0, 0x13, "return_call_indirect", CALLI, "", TAILCALL, NONE, NONE, CALL)

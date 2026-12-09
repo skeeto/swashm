@@ -59,6 +59,38 @@ if(NOT got STREQUAL "")
   math(EXPR failed "${failed} + 1")
 endif()
 
+# A reference digest applies to its own converter and to a pre-converted
+# tree, which names none: swashm_add_spec_digests passes an omitted
+# CONVERTER, an unset variable, as "${opt_CONVERTER}", which must read
+# as empty rather than as the variable's name (no spec2-digest-ref on
+# any matrix host).
+file(WRITE "${dir}/ref.digest"
+  "# tests/x.digest: made from y, 148 files, converted\n"
+  "# by wast2json 1.0.42 --disable-x.\nfile a.json 0123\n")
+file(WRITE "${dir}/bare.digest" "file a.json 0123\n")
+function(specfiles_ref ref expect)
+  cmake_parse_arguments(PARSE_ARGV 2 opt "" "CONVERTER" "")
+  swashm_digest_ref_ok("${ref}" "${opt_CONVERTER}" ok made)
+  if(NOT "${ok}:${made}" STREQUAL "${expect}")
+    message(STATUS "specfiles: digest ref ${ARGN}: got \"${ok}:${made}\"")
+    math(EXPR failed "${failed} + 1")
+    set(failed ${failed} PARENT_SCOPE)
+  endif()
+endfunction()
+foreach(c "wast2json 1.0.42;1:wast2json 1.0.42"
+          "wast2json 1.0.41;0:wast2json 1.0.42"
+          "-;1:wast2json 1.0.42")
+  list(GET c 0 conv)
+  list(GET c 1 expect)
+  if(conv STREQUAL "-")
+    specfiles_ref("${dir}/ref.digest" "${expect}")
+  else()
+    specfiles_ref("${dir}/ref.digest" "${expect}" CONVERTER "${conv}")
+  endif()
+endforeach()
+specfiles_ref("${dir}/bare.digest" "1:")
+specfiles_ref("${dir}/bare.digest" "0:" CONVERTER "wast2json 1.0.42")
+
 if(failed GREATER 0)
   message(FATAL_ERROR "specfiles: ${failed} check(s) failed")
 endif()

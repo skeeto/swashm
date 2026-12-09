@@ -13,7 +13,7 @@
 // it checks or pushes beyond two, plus a br_table's targets and labels,
 // and the budget is checked after every instruction. The stacks grow by
 // doubling from the back of scratch, which is restored after the body.
-// Owner: M1 valid.
+// Owner: M1 valid; M6 tail adds the tail calls.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -701,7 +701,9 @@ static void vglobal(Xlat *x, Reader *r, i32 wop)
         s.push  = g->type;
         s.npush = 1;
     } else if (!g->mut) {
-        vinvalid(x, "global is immutable");
+        // The 3.0 reference renamed 2.0's message (valid.ml)
+        b32 v3 = !!(x->m->features & ~(u32)SWASHM_F_V2);
+        vinvalid(x, v3 ? "immutable global" : "global is immutable");
         return;
     } else {
         s.pop[s.npop++] = g->type;
@@ -958,13 +960,21 @@ static void vref(Xlat *x, Reader *r, i32 wop)
     affirm(0);
 }
 
-// call, call_indirect
+// call, call_indirect, and the tail calls return_call and
+// return_call_indirect (§11.1): the callee's results must match the
+// function's, checked before its parameters as the reference does, and
+// then the frame becomes unreachable. 3.0's match is subtyping, which
+// is equality until typed references (M9).
 static void vcall(Xlat *x, Reader *r, i32 wop)
 {
-    swashm_Module *m     = x->m;
-    u32            index = readu32(r);
-    u32            table = 0;
-    if (wop == WOP_CALLINDIRECT) {
+    swashm_Module *m        = x->m;
+    i32            indirect = wop==WOP_CALLINDIRECT ||
+                              wop==WOP_RETURNCALLINDIRECT;
+    i32            tail     = wop==WOP_RETURNCALL ||
+                              wop==WOP_RETURNCALLINDIRECT;
+    u32            index    = readu32(r);
+    u32            table    = 0;
+    if (indirect) {
         if (m->features & SWASHM_F_POSTMVP) {
             table = readu32(r);
         } else {
@@ -976,7 +986,7 @@ static void vcall(Xlat *x, Reader *r, i32 wop)
     }
 
     DefType *d = 0;
-    if (wop == WOP_CALL) {
+    if (!indirect) {
         if (index >= (u32)m->nfuncs) {
             vunknown(x, UK_FUNC, index);
             return;
@@ -998,20 +1008,40 @@ static void vcall(Xlat *x, Reader *r, i32 wop)
         d = m->types + index;
     }
 
-    i32     indirect = wop == WOP_CALLINDIRECT;
-    i32     npop     = indirect + d->nparams;
-    ValType cond     = VT_I32;
+    i32 np = d->nparams;
+    i32 nr = d->nresults;
+    if (tail) {
+        ValType *want = vresults(x, x->ctl);
+        if (nr != x->ctl->nresults) {
+            vmismatch(x);
+            return;
+        }
+        for (i32 i = 0; i < nr; i++) {
+            if (!vtsub(m, d->vals[np+i], want[i])) {
+                vmismatch(x);
+                return;
+            }
+        }
+        x->v->extra += nr>2 ? nr-2 : 0;
+    }
+
+    i32     npop = indirect + np;
+    ValType cond = VT_I32;
     if ((indirect && !vcheck(x, &cond, 1, 0)) ||
-        !vcheck(x, d->vals, d->nparams, indirect) ||
-        !vroom(x, npop, d->vals+d->nparams, d->nresults)) {
+        !vcheck(x, d->vals, np, indirect) ||
+        !vroom(x, npop, d->vals+np, nr)) {
         return;
     }
     if (vhook(x, wop)) {
         xcall(x, wop, index, table);
     }
     vdrop(x, npop);
-    for (i32 i = 0; i < d->nresults; i++) {
-        vpush(x, d->vals[d->nparams+i]);
+    if (tail) {
+        vunreachable(x);
+        return;
+    }
+    for (i32 i = 0; i < nr; i++) {
+        vpush(x, d->vals[np+i]);
     }
 }
 

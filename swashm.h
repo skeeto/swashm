@@ -1,4 +1,4 @@
-// swashm: WebAssembly 2.0 interpreter library, fuel-metered and sandboxed
+// swashm: WebAssembly interpreter library, fuel-metered and sandboxed
 //
 // swashm decodes, validates, translates and runs WebAssembly modules
 // without a JIT. A misbehaving module can trap, run out of fuel or exhaust
@@ -6,7 +6,9 @@
 // swashm was given. swashm allocates only from arenas the host hands it,
 // keeps no global state, does no I/O, and needs nothing from libc but
 // memcpy, memmove and memset (and bzero on Darwin), which compilers may
-// emit. Wasm 3.0 features arrive behind feature bits (see SWASHM_F_*).
+// emit. It implements Wasm 2.0, and Wasm 3.0 features as they land,
+// each behind its own feature bit (see SWASHM_F_*). The default load
+// enables every implemented feature; SWASHM_F_V2 gives 2.0 verdicts.
 //
 // Loading, instantiating and calling:
 //

@@ -3,7 +3,9 @@
 #   cmake -DDEFS=src/defs.cpp -DDESIGN=doc/design.md -P interfaces.cmake
 #
 # Every cross-file prototype in defs.cpp (a "[[maybe_unused]] static"
-# declaration that ends in ";", not a definition) must be named, as
+# declaration that ends in ";", not a definition, or one under another
+# attribute list, such as interp.cpp's "[[gnu::noinline]] static"
+# prototypes, M6) must be named, as
 # "name(", in the code block of design §12.3. Fails listing the names
 # that are missing, or if it finds neither prototypes nor the section:
 # the gate must not pass by losing track of either. §12.3 may list more,
@@ -20,7 +22,7 @@ file(READ "${DEFS}" defs)
 # Declarations only: from the attribute to the closing ");" with no "{"
 # or ";" between, so a definition never matches.
 string(REGEX MATCHALL
-  "\\[\\[maybe_unused\\]\\][ \t\n]*static[^;{]*[ *&][a-z_0-9]+\\([^;{]*\\);"
+  "\\[\\[[a-z_:, ]+\\]\\][ \t\n]*static[^;{]*[ *&][a-z_0-9]+\\([^;{]*\\);"
   decls "${defs}")
 set(names "")
 foreach(decl IN LISTS decls)

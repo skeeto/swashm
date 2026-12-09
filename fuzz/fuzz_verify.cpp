@@ -9,6 +9,11 @@
 //     run()'s labels, and a hash of the input seeds the mutations;
 //   - any other input drives a generator of mostly well-formed IR for a
 //     function of a built-in module (below), and then the mutations.
+// The generator knows the tail calls' rules (§11.1): TCALLX and TCALLI
+// are usually followed by RETN base, R, and a tail callee's results
+// usually take the function's R slots, so variants of both pass and
+// their mutants test the rules. Every variant is checked in its
+// function's place in m->codes, where it runs.
 // Rounds of random mutations follow: bits, fields set to boundary
 // values, ops, displacements, Code fields, lengths, offset map bytes.
 // Oracles, each an abort after a message and a disassembly on stderr:
@@ -22,7 +27,7 @@
 // instantiated in a fresh store and every exported function called with
 // zero arguments, little fuel, and the chaos hook scribbling on slots.
 // Any outcome but a crash or a sanitizer report passes. Inputs over 64 KiB
-// are ignored. Owner: M2 verify.
+// are ignored. Owner: M2 verify; M6 tail adds the tail calls.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -211,6 +216,38 @@ static i32 fvspan(swashm_Module *m, u32 t)
     return p>r ? p : r;
 }
 
+// Slots a function type's results take, or -1.
+static i32 fvrslots(swashm_Module *m, u32 t)
+{
+    if (t>=(u32)m->ntypes || m->types[t].kind!=DT_FUNC) {
+        return -1;
+    }
+    DefType *d = m->types + t;
+    i32 n = 0;
+    for (i32 i = d->nparams; i < d->nparams + d->nresults; i++) {
+        n += vtwidth(d->vals[i]);
+    }
+    return n;
+}
+
+// A tail call's callee index of kind k (XK_CODE, XK_FUNC or XK_TYPE),
+// from a random start, whose type's results take R slots, as verify
+// requires; or i when there is none.
+static u32 fvtailee(Rd *r, swashm_Module *m, i32 k, i32 R, u32 i)
+{
+    i64 n = k==XK_TYPE ? m->ntypes : m->nfuncs;
+    i64 b = k==XK_CODE ? m->nfuncimports : 0;
+    i64 s = rdbelow(r, n - b);
+    for (i64 j = 0; j < n-b; j++) {
+        i64 x = b + (s + j)%(n - b);
+        u32 t = k==XK_TYPE ? (u32)x : m->functypes[x];
+        if (fvrslots(m, t) == R) {
+            return (u32)(x - b);
+        }
+    }
+    return i;
+}
+
 // A valid index of kind k most of the time.
 static u32 fvindex(Rd *r, swashm_Module *m, i32 k)
 {
@@ -342,6 +379,14 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
             ip[2].w.lo = rdu32(r);
             break;
         }
+        if (op-(u32)IR_TCALL<3 && rdbyte(r)%4) {    // a callee R can take
+            if (in.format == FMT_CALLX) {
+                ip[1].ri.i = (i32)fvtailee(r, m, x1, c->rslots,
+                                           (u32)ip[1].ri.i);
+            } else {
+                ip[2].w.lo = fvtailee(r, m, x1, c->rslots, ip[2].w.lo);
+            }
+        }
         switch (in.format) {
         case FMT_CALL:
             base = (u32)ip[2].w.lo<(u32)(m->nfuncs - m->nfuncimports) ?
@@ -403,6 +448,18 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
                          (u16)rdbelow(r, frame - span + 1) : 0;
         }
         n += cells;
+
+        // TCALLX and TCALLI are followed by RETN base, R (§11.1), else
+        // verify rejects them, and their rules go untested. Usually more
+        // instructions follow, past the pair.
+        if ((op==IR_TCALLX || op==IR_TCALLI) && rdbyte(r)%8) {
+            Cell *rt = ir + n;
+            rt[0].k  = rt[1].k = 0;
+            rt[0].op = (u64)IR_RETN;
+            rt[1].r  = {0, ip[1].r.d, (u16)c->rslots, 0};
+            starts[nstarts++] = n;
+            n += irformats[irinfo[IR_RETN].format].cells;
+        }
     }
 
     // Branches land on starts; backward ones pay
@@ -581,10 +638,15 @@ static void fvrun(swashm_Module *m, i32 k, Code *v, u64 seed)
 
 // The target
 
-// One variant: both checkers, verify again with the least scratch and
-// with none, and verify must leave the IR as it found it.
-static b32 fvcheck(swashm_Module *m, Code *c)
+// One variant of code k: both checkers, verify again with the least
+// scratch and with none, and verify must leave the IR as it found it.
+// The variant is checked in code k's place, where fvrun puts it, since a
+// Code in m->codes must sit at its own function's place.
+static b32 fvcheck(swashm_Module *m, i32 k, Code *v)
 {
+    Code  keep = m->codes[k];
+    Code *c    = m->codes + k;
+    *c = *v;
     Arena a = {fv.scratch, fv.scratch + fv.nscratch};
     if (c->len>0 && c->len<=MAXCELLS) {
         memcpy(fv.keep, c->ir, (uz)c->len*sizeof(Cell));
@@ -606,6 +668,7 @@ static b32 fvcheck(swashm_Module *m, Code *c)
         memcmp(fv.keep, c->ir, (uz)c->len*sizeof(Cell))) {
         fvfail("verify changed the IR", m, c, fast, slow);
     }
+    *c = keep;
     return fast;
 }
 
@@ -634,7 +697,7 @@ static i32 fvunlink(swashm_Module *m, Code *c, Cell *ir)
         if (!len) {
             return -1;
         }
-        if (op==IR_CALL || op==IR_CALLZ0 || op==IR_CALLZ4) {
+        if (op==IR_CALL || op==IR_CALLZ0 || op==IR_CALLZ4 || op==IR_TCALL) {
             Code *callee = (Code *)c->ir[i+2].p;
             ir[i+2].k = 0;
             ir[i+2].w.lo = (u32)(callee - m->codes);
@@ -696,7 +759,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         fvgen(&r, m, k, &base, fv.base, fv.basemap);
     }
     i32 runs = 0;
-    if (fvcheck(m, &base) && runs<MAXRUNS) {
+    if (fvcheck(m, k, &base) && runs<MAXRUNS) {
         fvrun(m, k, &base, r.rng);
         runs++;
     }
@@ -713,7 +776,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         for (i32 i = 0; i < nmut; i++) {
             fvmutate(&r, &v, MAXCELLS);
         }
-        if (fvcheck(m, &v) && runs<MAXRUNS && v.len<=MAXCELLS) {
+        if (fvcheck(m, k, &v) && runs<MAXRUNS && v.len<=MAXCELLS) {
             fvrun(m, k, &v, r.rng);
             runs++;
         }

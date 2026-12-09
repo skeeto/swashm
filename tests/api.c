@@ -1,10 +1,11 @@
 // api.c: a C test of swashm.h: stores, host objects, linking,
 // instantiation, segments, globals, tables, the memory hook, calls,
-// v128 through host function slots and raw calls, backtraces, and every
-// function's misuse
+// v128 through host function slots and raw calls, backtraces (with
+// those after 3.0 tail calls), and every function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
-// alone. The modules come from wat2wasm with the 2.0 flags. The
+// alone. The modules come from wat2wasm with the 2.0 flags, except
+// tailwasm, which uses tail calls (in the default load mask). The
 // execution tests (test_exec) need the translator, the linker and the
 // interpreter; -DSWASHM_API_EXEC=0 leaves them out, for a library whose
 // M2 parts have not all landed. -DSWASHM_API_PLAIN=1, linked with the
@@ -290,6 +291,59 @@ static unsigned char customwasm[] = {
     0x78, 0x79, 0x00, 0x02, 0x01, 0x62,
 };
 
+
+// tailwasm, from wat2wasm 1.0.42 (tail calls on by default; so is the
+// load mask), and tailpeerwasm, (func (export "f") (param
+// i32) (result i32) unreachable) at 0x20. Offsets are wasm-objdump's:
+//   (module
+//     (import "env" "h" (func $h (param i32) (result i32)))
+//     (import "env" "peer" (func $peer (param i32) (result i32)))
+//     (type $ii (func (param i32) (result i32)))
+//     (table 2 funcref)
+//     (elem (i32.const 0) $h $peer)
+//     (func $deep (export "deep") (param i32) (result i32)
+//       local.get 0 i32.eqz
+//       if unreachable end                          ;; 0x6d
+//       local.get 0 i32.const 1 i32.sub
+//       return_call $deep)                          ;; 0x74
+//     (func $outer (export "outer") (param i32) (result i32)
+//       local.get 0 call $deep)                     ;; 0x7b
+//     (func $th (param i32) (result i32)
+//       local.get 0 return_call $h)                 ;; 0x82
+//     (func $thi (param i32) (result i32)
+//       local.get 0 local.get 0
+//       return_call_indirect (type $ii))            ;; 0x8b
+//     (func $tp (param i32) (result i32)
+//       local.get 0 return_call $peer)              ;; 0x93
+//     (func (export "th") (param i32) (result i32)
+//       local.get 0 call $th)                       ;; 0x9a
+//     (func (export "thi") (param i32) (result i32)
+//       local.get 0 call $thi)                      ;; 0xa1
+//     (func (export "tp") (param i32) (result i32)
+//       local.get 0 call $tp))                      ;; 0xa8
+static unsigned char tailwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x02, 0x14, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x01,
+    0x68, 0x00, 0x00, 0x03, 0x65, 0x6e, 0x76, 0x04, 0x70, 0x65, 0x65, 0x72,
+    0x00, 0x00, 0x03, 0x09, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x02, 0x07, 0x20, 0x05, 0x04, 0x64,
+    0x65, 0x65, 0x70, 0x00, 0x02, 0x05, 0x6f, 0x75, 0x74, 0x65, 0x72, 0x00,
+    0x03, 0x02, 0x74, 0x68, 0x00, 0x07, 0x03, 0x74, 0x68, 0x69, 0x00, 0x08,
+    0x02, 0x74, 0x70, 0x00, 0x09, 0x09, 0x08, 0x01, 0x00, 0x41, 0x00, 0x0b,
+    0x02, 0x00, 0x01, 0x0a, 0x46, 0x08, 0x10, 0x00, 0x20, 0x00, 0x45, 0x04,
+    0x40, 0x00, 0x0b, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x12, 0x02, 0x0b, 0x06,
+    0x00, 0x20, 0x00, 0x10, 0x02, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x12, 0x00,
+    0x0b, 0x09, 0x00, 0x20, 0x00, 0x20, 0x00, 0x13, 0x00, 0x00, 0x0b, 0x06,
+    0x00, 0x20, 0x00, 0x12, 0x01, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x10, 0x04,
+    0x0b, 0x06, 0x00, 0x20, 0x00, 0x10, 0x05, 0x0b, 0x06, 0x00, 0x20, 0x00,
+    0x10, 0x06, 0x0b,
+};
+
+static unsigned char tailpeerwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01,
+    0x66, 0x00, 0x00, 0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b,
+};
 
 static int checks;
 static int failures;
@@ -1948,6 +2002,172 @@ static void test_backtrace(void)
     EXPECT(swashm_backtrace(x, 0, 1) == 0);
 }
 
+// Backtraces after tail calls (§11.1): a tail call's frame is gone, so
+// a Wasm callee shows in its tail-caller's place, above the original
+// caller at its call, in the callee's instance. A host callee shows
+// above its tail-caller, which stays behind at its return_call or
+// return_call_indirect as storage. A stop at a tail call, before
+// anything moves, shows the tail-caller at that instruction.
+
+static swashm_Func *tailh;
+static int          tailyield;
+
+static int tailhost(swashm_Call *call)
+{
+    if (!tailyield) {
+        return swashm_trap(call, S("tail host"));
+    } else if (!call->resumed) {
+        return SWASHM_YIELDED;
+    }
+    call->slots[0] = (unsigned)call->slots[0] + 1;
+    return SWASHM_OK;
+}
+
+typedef struct {
+    swashm_Instance *instance;      // null for tailh
+    int              funcidx;
+    swashm_Size      offset;
+} TailWant;
+
+// Is the exec's backtrace exactly want, all n frames?
+static int tailbt(swashm_Exec *x, TailWant *want, int n)
+{
+    swashm_Frame fr[8];
+    swashm_Size  got = swashm_backtrace(x, fr, 8);
+    if (got != n) {
+        fprintf(stderr, "api: tail: %ld frames, want %d\n", (long)got, n);
+        return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        swashm_Frame f  = fr[i];
+        TailWant     w  = want[i];
+        int          ok = f.instance==w.instance && f.funcidx==w.funcidx &&
+                          f.offset==w.offset;
+        ok &= w.instance ? f.func!=0 : f.func==tailh;
+        if (!ok) {
+            fprintf(stderr, "api: tail: frame %d: func %d offset %ld, want "
+                    "%d %ld\n", i, f.funcidx, (long)f.offset, w.funcidx,
+                    (long)w.offset);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_tailbt(void)
+{
+    swashm_Arena  r = region(4<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = swashm_newexec(s, 0);
+    swashm_Type   i32 = SWASHM_I32;
+    tailh = swashm_newfunc(s, swashm_newfunctype(s, &i32, 1, &i32, 1),
+                           tailhost, 0);
+
+    swashm_Module *pm  = LOAD(tailpeerwasm);
+    swashm_Module *tm  = LOAD(tailwasm);
+    swashm_Result  res = swashm_instantiate(x, pm, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Instance *pi = res.instance;
+    if (!pi) {
+        return;
+    }
+    swashm_Func  *pf     = exportfunc(pi, "f");
+    swashm_Extern imp[2] = {ext(SWASHM_EXTERN_FUNC, tailh),
+                            ext(SWASHM_EXTERN_FUNC, pf)};
+    res = swashm_instantiate(x, tm, imp, 2);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Instance *ti = res.instance;
+    if (!ti) {
+        return;
+    }
+
+    swashm_Val arg;
+    swashm_Val out;
+
+    // Wasm callee: three tail calls replace deep's frame, and outer is
+    // next, at its call; called directly, deep is alone
+    TailWant deep[2] = {{ti, 2, 0x6d}, {ti, 3, 0x7b}};
+    arg = i32v(3);
+    res = swashm_call(x, exportfunc(ti, "outer"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+    EXPECT(tailbt(x, deep, 2));
+    res = swashm_call(x, exportfunc(ti, "deep"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+    EXPECT(tailbt(x, deep, 1));
+
+    // Host callee, direct and indirect: the host function, then the
+    // tail-caller kept at its return_call, then the original caller
+    TailWant th[3]  = {{0, -1, -1}, {ti, 4, 0x82}, {ti, 7, 0x9a}};
+    TailWant thi[3] = {{0, -1, -1}, {ti, 5, 0x8b}, {ti, 8, 0xa1}};
+    arg = i32v(5);
+    res = swashm_call(x, exportfunc(ti, "th"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+    EXPECT(tailbt(x, th, 3));
+    arg = i32v(0);
+    res = swashm_call(x, exportfunc(ti, "thi"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+    EXPECT(tailbt(x, thi, 3));
+
+    // The same frames at a yield, and none once the resume completes
+    tailyield = 1;
+    arg = i32v(5);
+    res = swashm_call(x, exportfunc(ti, "th"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_YIELDED && res.resumable);
+    EXPECT(tailbt(x, th, 3));
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==6);
+    EXPECT(tailbt(x, th, 0));
+    tailyield = 0;
+
+    // Cross-instance Wasm callee, direct and indirect: the peer's frame
+    // in the peer's instance, then the original caller in this one
+    TailWant tp[2]  = {{pi, 0, 0x20}, {ti, 9, 0xa8}};
+    TailWant tpi[2] = {{pi, 0, 0x20}, {ti, 8, 0xa1}};
+    arg = i32v(1);
+    res = swashm_call(x, exportfunc(ti, "tp"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+    EXPECT(tailbt(x, tp, 2));
+    res = swashm_call(x, exportfunc(ti, "thi"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+    EXPECT(tailbt(x, tpi, 2));
+
+    // Every stop while outer(3) runs, at fuel 0 up: outer alone before
+    // its call, then deep at its if or, before each tail call moves
+    // anything, at its return_call, with outer at its call beneath;
+    // each resume goes on to the trap
+    swashm_Func *outer = exportfunc(ti, "outer");
+    int          stops = 0;
+    int          attail = 0;
+    arg = i32v(3);
+    for (long long f = 0;; f++) {
+        swashm_setfuel(x, f);
+        res = swashm_call(x, outer, &arg, 1, &out, 1);
+        if (res.status != SWASHM_OUTOFFUEL) {
+            break;
+        }
+        swashm_Frame fr[4];
+        swashm_Size  n = swashm_backtrace(x, fr, 4);
+        EXPECT(res.resumable && n>=1 && n<=2);
+        if (n == 2) {
+            stops++;
+            attail += fr[0].offset == 0x74;
+            EXPECT(fr[0].instance==ti && fr[0].funcidx==2);
+            EXPECT(fr[0].offset==0x6b || fr[0].offset==0x74);
+            EXPECT(fr[1].instance==ti && fr[1].funcidx==3);
+            EXPECT(fr[1].offset == 0x7b);
+        } else {
+            EXPECT(fr[0].instance==ti && fr[0].funcidx==3);
+        }
+        swashm_setfuel(x, SWASHM_FUELMAX);
+        res = swashm_resume(x);
+        EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+        EXPECT(tailbt(x, deep, 2));
+    }
+    EXPECT(res.status==SWASHM_TRAP && tailbt(x, deep, 2));
+    EXPECT(stops>0 && attail>0 && attail<stops);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+}
+
 
 // Every function's documented misuse (§2.1, §2.6) not checked above:
 // null and foreign objects, bad counts and types, wrong exec states,
@@ -2372,6 +2592,7 @@ int main(void)
     test_startstatus();
     test_hostfuel();
     test_backtrace();
+    test_tailbt();
     test_misuse();
     test_suspendother();
     #endif

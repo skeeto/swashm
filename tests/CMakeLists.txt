@@ -22,8 +22,7 @@
 #                    wast2json.cmake (TE §6.3); exit 77 is Skipped;
 #                    wast/ is tests/wast/, swashm's own scripts, run
 #                    with the arguments of a script's ";; runner: ARGS"
-#                    lines; wast/ and spec2/ with --strict-text
-#                    --strict-swaps
+#                    lines; all three with --strict-text --strict-swaps
 #   <suite>-<mode>/...
 #                    the same JSON through a runner mode, one suite per
 #                    entry of SWASHM_SPEC_MODES (§9.2): by default plain,
@@ -31,14 +30,16 @@
 #                    a wast script leaves modes out with ";; runner
 #                    skips: MODE..." lines
 #   spec2-strict-text, spec2-digest, spec2-digest-<mode>,
-#   spec2-canon-digest, spec2-canon-digest-plain
-#                    G-modes and G-det over all of spec2 in one process
-#                    each (swashm_add_spec_digests, digest.cmake):
-#                    spec2-digest writes spec2.digest, which every mode
-#                    but canon must reproduce
-#   spec2-digest-ref, spec2-canon-digest-ref
+#   spec2-canon-digest, spec2-canon-digest-plain, and spec3-... likewise
+#                    G-modes and G-det over all of spec2 or spec3 in one
+#                    process each (swashm_add_spec_digests,
+#                    digest.cmake): spec2-digest writes spec2.digest,
+#                    which every mode but canon must reproduce; spec3
+#                    runs the files whose features have landed
+#   spec2-digest-ref, spec2-canon-digest-ref, and spec3-... likewise
 #                    spec2.digest and spec2-canon.digest against the
 #                    committed tests/spec2.digest and spec2-canon.digest
+#                    (spec3.digest, spec3-canon.digest)
 #   wast-digest, wast-digest-<mode>, wast-fuelout-digest[-<mode>]
 #                    the same mode digests over tests/wast's scripts
 #   spec2-count, spec2-total
@@ -64,9 +65,17 @@
 #   smith-census, smith-census-diff
 #                    every SIMD opcode in smith's modules at least 8
 #                    times in 1500, plain and with config.diff
-#   fuzz-seeds/<target>
-#                    the converted spec2 tree, every module and script,
-#                    replayed the same way
+#   smith-census-m6, smith-census-m6-diff, smith-census-m6-recurse
+#                    the same with the 3.0 features of M6 (-x), and
+#                    tail calls and extended constants at least 8 times,
+#                    with -r also each way a prologue calls
+#   fuzz-corpus-digest
+#                    smith's modules from fuzz/corpus against
+#                    fuzz/corpus.digest: the corpus keeps up with
+#                    smith's input format
+#   fuzz-seeds/<target>, fuzz-seeds/spec3/<target>
+#                    the converted spec2 and spec3 trees, every module
+#                    and script, replayed the same way
 #
 # The runner, spectest.cpp through main_posix.cpp or the CRT-free
 # main_win32.cpp, is built twice: swashm-spectest on the library, and
@@ -325,7 +334,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/specfiles.cmake)
 find_program(SWASHM_WAST2JSON NAMES wast2json DOC "wabt's wast2json")
 set(SWASHM_SPEC2_DIR "${PROJECT_SOURCE_DIR}/ref/spec-2.0/test/core"
     CACHE PATH "Wasm 2.0 .wast tree (empty: no 2.0 spec tests)")
-set(SWASHM_SPEC3_DIR ""
+set(SWASHM_SPEC3_DIR "${PROJECT_SOURCE_DIR}/ref/spec-3.0/test/core"
     CACHE PATH "Wasm 3.0 .wast tree (empty: no 3.0 spec tests)")
 set(SWASHM_SPEC_EXCLUDE "^gc/"
     CACHE STRING "Regex of .wast paths, relative to the tree, to leave out")
@@ -336,7 +345,7 @@ set(SWASHM_SPEC3_JSON_DIR ""
 set(SWASHM_WAST_JSON_DIR ""
     CACHE PATH "Pre-converted tests/wast JSON tree, used instead of converting")
 set(SWASHM_SPEC2_DIGESTS "${CMAKE_CURRENT_SOURCE_DIR}"
-    CACHE PATH "Directory of spec2's reference digests (empty: none)")
+    CACHE PATH "Directory of the spec suites' reference digests (empty: none)")
 set(SWASHM_SPEC_MODES "plain;chunk1;chunk7;chunk1000;reenter;alloc;canon"
     CACHE STRING
     "Runner modes, a suite each: plain chunkN reenter alloc canon census")
@@ -376,17 +385,30 @@ function(swashm_wast2json_flags level out)
   set(${out} "${flags}" PARENT_SCOPE)
 endfunction()
 
+# Spec test timeouts, in seconds: a file's tests, and a whole suite's
+# digest runs. Under an emulator (rat's qemu-ppc) everything runs some
+# hundred times slower, and M6's 10^6-deep tail recursion with --chunk 1
+# (tests/wast/tailcall.wast) took 300 s per file and 341 s per digest
+# in a Debug build there, so the limits are four times as long.
+set(swashm_spectimeout 300)
+set(swashm_digesttimeout 600)
+if(CMAKE_CROSSCOMPILING_EMULATOR)
+  set(swashm_spectimeout 1200)
+  set(swashm_digesttimeout 2400)
+endif()
+
 # One converted file's tests: the suite's own, then one per mode, each
 # with SWASHM_SPEC_ARGS. The plain and census modes run the build with
 # the test hooks. swashm's own scripts, the wast suite, are its
-# regression tests, and spec2 passes completely since M3, so in both a
-# swap or a message mismatch fails (M4: zero --strict-text mismatches).
+# regression tests, spec2 passes completely since M3, and spec3 every
+# file whose features have landed since M6, so in all three a swap or a
+# message mismatch fails (M4: zero --strict-text mismatches).
 # Arguments after ARGS go to the runner after SWASHM_SPEC_ARGS; modes
 # after SKIP get no test (a script's ";; runner skips:" lines).
 function(swashm_add_spec_test suite stem level json)
   cmake_parse_arguments(PARSE_ARGV 4 opt "" "" "ARGS;SKIP")
   set(specargs ${swashm_specargs})
-  if(suite MATCHES "^(wast|spec2)$")
+  if(suite MATCHES "^(wast|spec2|spec3)$")
     list(APPEND specargs --strict-text --strict-swaps)
   endif()
   list(APPEND specargs ${opt_ARGS})
@@ -394,7 +416,7 @@ function(swashm_add_spec_test suite stem level json)
            COMMAND swashm-spectest --level "${level}" ${specargs}
                    "${json}")
   set_tests_properties("${suite}/${stem}" PROPERTIES
-    LABELS "spec;${suite}" SKIP_RETURN_CODE 77 TIMEOUT 300)
+    LABELS "spec;${suite}" SKIP_RETURN_CODE 77 TIMEOUT ${swashm_spectimeout})
   foreach(mode IN LISTS SWASHM_SPEC_MODES)
     if(mode IN_LIST opt_SKIP)
       continue()
@@ -414,7 +436,8 @@ function(swashm_add_spec_test suite stem level json)
              COMMAND ${runner} --level "${level}" ${specargs} ${args}
                      "${json}")
     set_tests_properties("${suite}-${mode}/${stem}" PROPERTIES
-      LABELS "spec;${suite}-${mode}" SKIP_RETURN_CODE 77 TIMEOUT 300)
+      LABELS "spec;${suite}-${mode}" SKIP_RETURN_CODE 77
+      TIMEOUT ${swashm_spectimeout})
   endforeach()
 endfunction()
 
@@ -451,14 +474,17 @@ endfunction()
 
 # The G-modes and G-det tests (§9.2, §9.7) over a whole suite, each one
 # runner process over every file given, with --strict-text and
-# --strict-swaps (M4: zero mismatches): spec2, until spec3 runs, and
-# tests/wast in groups of the same runner lines (swashm_wast_digests).
-# For spec2, when the tree has its 148 files, the M3 count too, 52,893
-# commands, all passed.
-#   spec2-strict-text     the plain run (wast's are its per-file tests)
+# --strict-swaps (M4: zero mismatches): spec2, spec3 (from M6, its
+# files whose features have landed; the others exit 77 and print no
+# digest line) and tests/wast in groups of the same runner lines
+# (swashm_wast_digests). For spec2, when the tree has its 148 files,
+# the M3 count too, 52,893 commands, all passed. spec3 has no count
+# until M10: its reference digests pin each running file's commands.
+#   SPEC-strict-text      the plain run, SPEC spec2 or spec3 (wast's are
+#                         its per-file tests)
 #   NAME-digest           --digest, writing NAME.digest in the build
-#                         tree: spec2.digest is the file G-det compares
-#                         between hosts
+#                         tree: spec2.digest and spec3.digest are the
+#                         files G-det compares between hosts
 #   NAME-digest-MODE      the same digest from --plain, --chunk 1, 7 and
 #                         1000, --reenter, --alloc, --alloc32 (--alloc
 #                         reserving as on 32-bit hosts) and --reenter
@@ -467,38 +493,51 @@ endfunction()
 #                         --reenter's trampoline, which grants the whole
 #                         budget before its nested call, so reenter-chunk7
 #                         runs only start functions chunked (spectest.cpp)
-#   spec2-canon-digest    --canon's, spec2-canon.digest, and
-#   spec2-canon-digest-plain
+#   SPEC-canon-digest     --canon's, SPEC-canon.digest, and
+#   SPEC-canon-digest-plain
 #                         --canon --plain's, which must equal it: under
 #                         CANONNAN the NaN bits are exact too
-#   spec2-digest-ref, spec2-canon-digest-ref
-#                         spec2.digest and spec2-canon.digest against the
+#   SPEC-digest-ref, SPEC-canon-digest-ref
+#                         SPEC.digest and SPEC-canon.digest against the
 #                         committed ones in SWASHM_SPEC2_DIGESTS (tests/),
 #                         so that a change in the fuel schedule, in a
 #                         trap message or in a NaN's bits fails even when
-#                         every mode and host agree; only for the 148
-#                         files, and when converting, only with the
-#                         wast2json version the reference names (a
-#                         pre-converted tree is taken to be from it, as
-#                         tools/remote/pack.sh makes on the same machine)
+#                         every mode and host agree; only for the whole
+#                         tree (spec2's 148 files, spec3's 241 outside
+#                         gc/, 7 of them skip stubs), and when
+#                         converting, only with the wast2json version the
+#                         reference names (a pre-converted tree is taken
+#                         to be from it, as tools/remote/pack.sh makes on
+#                         the same machine)
 # Arguments after ARGS go to every run (a wast script's runner lines);
 # CONVERTER is "wast2json VERSION" when this build converts the suite.
 function(swashm_add_spec_digests name level jsons)
   cmake_parse_arguments(PARSE_ARGV 3 opt "" "CONVERTER" "ARGS")
-  if(NOT name MATCHES "^(spec2|wast)(-|$)")
-    return()                        # spec3: not until its files all run
+  if(NOT name MATCHES "^(spec2|spec3|wast)(-|$)")
+    return()
   endif()
   list(LENGTH jsons n)
   set(strict --level "${level}" ${swashm_specargs} --strict-text
              --strict-swaps ${opt_ARGS})
-  set(spec2 0)
-  if(name STREQUAL "spec2")
-    set(spec2 1)
+  set(spec 0)                       # spec2 or spec3: canon and references
+  set(whole 0)                      # the whole tree, for the references
+  if(name STREQUAL "spec3")
+    set(spec 1)
+    if(n EQUAL 241)
+      set(whole 1)
+    else()
+      message(STATUS "swashm: ${name}: ${n} files, not 241: no reference "
+                     "digest tests")
+    endif()
+  elseif(name STREQUAL "spec2")
+    set(spec 1)
     if(n EQUAL 148)
+      set(whole 1)
       list(APPEND strict --expect-commands 52893 --expect-passed 52893)
     else()
       message(WARNING "swashm: ${name}: ${n} files, not 148: the digest "
-                      "and strict-text tests run without the M3 count")
+                      "and strict-text tests run without the M3 count, "
+                      "and with no reference digest tests")
     endif()
   endif()
   if("--load" IN_LIST swashm_specargs OR n EQUAL 0)
@@ -509,11 +548,11 @@ function(swashm_add_spec_digests name level jsons)
   file(WRITE "${list}" "${text}\n")
   list(JOIN strict " " args)
 
-  if(spec2)
+  if(spec)
     add_test(NAME ${name}-strict-text
              COMMAND swashm-spectest ${strict} ${jsons})
     set_tests_properties(${name}-strict-text PROPERTIES
-      LABELS "spec;${name}-strict-text" TIMEOUT 600)
+      LABELS "spec;${name}-strict-text" TIMEOUT ${swashm_digesttimeout})
   endif()
 
   set(script ${CMAKE_CURRENT_SOURCE_DIR}/digest.cmake)
@@ -523,7 +562,7 @@ function(swashm_add_spec_digests name level jsons)
             "-DARGS=${args}" -DFILES=${list} -DOUT=${out}.digest
             -P ${script})
   set_tests_properties(${name}-digest PROPERTIES
-    LABELS "spec;${name}-digest" TIMEOUT 600
+    LABELS "spec;${name}-digest" TIMEOUT ${swashm_digesttimeout}
     FIXTURES_SETUP ${name}-digest)
 
   set(modes plain chunk1 chunk7 chunk1000 reenter alloc alloc32
@@ -543,10 +582,10 @@ function(swashm_add_spec_digests name level jsons)
               -DOUT=${out}-${mode}.digest -DREF=${out}.digest
               -P ${script})
     set_tests_properties(${name}-digest-${mode} PROPERTIES
-      LABELS "spec;${name}-${mode};${name}-digest" TIMEOUT 600
-      FIXTURES_REQUIRED ${name}-digest)
+      LABELS "spec;${name}-${mode};${name}-digest"
+      TIMEOUT ${swashm_digesttimeout} FIXTURES_REQUIRED ${name}-digest)
   endforeach()
-  if(NOT spec2)
+  if(NOT spec)
     return()
   endif()
 
@@ -555,7 +594,7 @@ function(swashm_add_spec_digests name level jsons)
             "-DARGS=${args} --canon" -DFILES=${list}
             -DOUT=${out}-canon.digest -P ${script})
   set_tests_properties(${name}-canon-digest PROPERTIES
-    LABELS "spec;${name}-canon;${name}-digest" TIMEOUT 600
+    LABELS "spec;${name}-canon;${name}-digest" TIMEOUT ${swashm_digesttimeout}
     FIXTURES_SETUP ${name}-canon-digest)
   add_test(NAME ${name}-canon-digest-plain
     COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:swashm-spectest-test>
@@ -567,11 +606,7 @@ function(swashm_add_spec_digests name level jsons)
     FIXTURES_REQUIRED ${name}-canon-digest)
 
   # The committed references, made by the converter their comments name
-  if(SWASHM_SPEC2_DIGESTS STREQUAL "")
-    return()
-  elseif(NOT n EQUAL 148)
-    message(STATUS "swashm: ${name}: ${n} files, not 148: no reference "
-                   "digest tests")
+  if(SWASHM_SPEC2_DIGESTS STREQUAL "" OR NOT whole)
     return()
   endif()
   foreach(kind digest canon-digest)
@@ -581,9 +616,9 @@ function(swashm_add_spec_digests name level jsons)
       message(WARNING "swashm: ${ref} not found: no ${name}-${kind}-ref")
       continue()
     endif()
-    file(STRINGS "${ref}" made REGEX "^#.* wast2json [0-9.]+")
-    string(REGEX MATCH "wast2json [0-9.]+" made "${made}")
-    if(NOT opt_CONVERTER STREQUAL "" AND NOT opt_CONVERTER STREQUAL made)
+    # Quoted: an unset opt_CONVERTER, a pre-converted tree, is empty
+    swashm_digest_ref_ok("${ref}" "${opt_CONVERTER}" ok made)
+    if(NOT ok)
       message(STATUS "swashm: ${name}: converted by ${opt_CONVERTER}, "
                      "not ${made}: no ${name}-${kind}-ref")
       continue()
@@ -617,6 +652,10 @@ macro(swashm_wast_entry var stem json extra skips)
 endmacro()
 
 function(swashm_wast_digests level files converter)
+  set(conv "")                      # never an empty value (CMP0174)
+  if(NOT converter STREQUAL "")
+    set(conv CONVERTER "${converter}")
+  endif()
   set(plain "")
   set(dmodes plain chunk1 chunk7 chunk1000 reenter alloc)
   list(LENGTH files n)
@@ -646,12 +685,11 @@ function(swashm_wast_digests level files converter)
       list(APPEND plain "${json}")
     else()
       string(REPLACE "/" "-" group "wast-${stem}")
-      swashm_add_spec_digests(${group} "${level}" "${json}"
-                              CONVERTER "${converter}" ARGS ${extra})
+      swashm_add_spec_digests(${group} "${level}" "${json}" ${conv}
+                              ARGS ${extra})
     endif()
   endwhile()
-  swashm_add_spec_digests(wast "${level}" "${plain}"
-                          CONVERTER "${converter}")
+  swashm_add_spec_digests(wast "${level}" "${plain}" ${conv})
 endfunction()
 
 function(swashm_add_spec_suite name dir level)
@@ -679,10 +717,22 @@ function(swashm_add_spec_suite name dir level)
     # Mirror the tree: wast2json names modules after the JSON file, and
     # 3.0 has both memory_grow.wast and multi-memory/memory_grow.wast.
     set(json "${CMAKE_CURRENT_BINARY_DIR}/${name}/${stem}.json")
+    # A script of swashm's own may ask for runner arguments, such as
+    # --fuel, with lines ";; runner: ARGS"; editing them reconfigures.
+    # One that asks for --level 3.0 is converted at that level (M6).
+    set(extra "")
+    set(skips "")
+    set(fileflags "${flags}")
+    if(name STREQUAL "wast")
+      swashm_runner_args("${dir}/${rel}" extra)
+      if(extra MATCHES "(^|;)--level;3\\.0(;|$)")
+        swashm_wast2json_flags(3.0 fileflags)
+      endif()
+    endif()
     add_custom_command(
       OUTPUT "${json}"
       COMMAND "${CMAKE_COMMAND}" "-DWAST2JSON=${SWASHM_WAST2JSON}"
-              "-DFLAGS=${flags}" "-DSRC=${dir}/${rel}" "-DOUT=${json}"
+              "-DFLAGS=${fileflags}" "-DSRC=${dir}/${rel}" "-DOUT=${json}"
               -P "${CMAKE_CURRENT_SOURCE_DIR}/wast2json.cmake"
       DEPENDS "${dir}/${rel}" "${CMAKE_CURRENT_SOURCE_DIR}/wast2json.cmake"
               "${SWASHM_WAST2JSON}"
@@ -692,14 +742,9 @@ function(swashm_add_spec_suite name dir level)
     if(NOT rel MATCHES "/")
       list(APPEND top "${json}")
     endif()
-    # A script of swashm's own may ask for runner arguments, such as
-    # --fuel, with lines ";; runner: ARGS"; editing them reconfigures.
-    set(extra "")
-    set(skips "")
     if(name STREQUAL "wast")
       set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                    "${dir}/${rel}")
-      swashm_runner_args("${dir}/${rel}" extra)
       swashm_runner_skips("${dir}/${rel}" skips)
       swashm_wast_entry(wastfiles "${stem}" "${json}" "${extra}" "${skips}")
     endif()
@@ -853,6 +898,15 @@ elseif(SWASHM_WAST2JSON AND IS_DIRECTORY "${SWASHM_SPEC2_DIR}")
 else()
   set(seeddir "")
 endif()
+# The converted spec3 tree too (M6): tail calls and extended constants
+# reach the seeds and G-oom only through it.
+if(NOT SWASHM_SPEC3_JSON_DIR STREQUAL "")
+  set(seeddir3 "${SWASHM_SPEC3_JSON_DIR}")
+elseif(SWASHM_WAST2JSON AND IS_DIRECTORY "${SWASHM_SPEC3_DIR}")
+  set(seeddir3 "${CMAKE_CURRENT_BINARY_DIR}/spec3")
+else()
+  set(seeddir3 "")
+endif()
 foreach(t load json verify run resume stack oom chaos diff api)
   add_executable(swashm-replay-${t}
     ${fuzzdir}/fuzz_${t}.cpp ${fuzzdir}/main_fuzz.cpp)
@@ -876,16 +930,29 @@ foreach(t load json verify run resume stack oom chaos diff api)
     set_tests_properties(fuzz-seeds/fuzz_${t} PROPERTIES
       LABELS fuzz-seeds TIMEOUT 600)
   endif()
+  if(t MATCHES "^(load|json)$" AND NOT seeddir3 STREQUAL "")
+    add_test(NAME fuzz-seeds/spec3/fuzz_${t}
+             COMMAND swashm-replay-${t} ${seeddir3})
+    set_tests_properties(fuzz-seeds/spec3/fuzz_${t} PROPERTIES
+      LABELS fuzz-seeds TIMEOUT 600)
+  endif()
 endforeach()
 
 # G-oom (§9.7, owner fuzz): fuzz_oom sweeps every module of the
-# converted spec2 tree and of tests/wast, failing each allocation of
-# load, instantiate and calls in turn (fuzz/fuzz_oom.cpp). Not under an
-# emulator: the sweep takes over 30 minutes per suite in QEMU (rat's
-# ppc32, M4 gate), and G-oom is judged on native trees.
+# converted spec2 and spec3 trees and of tests/wast, failing each
+# allocation of load, instantiate and calls in turn (fuzz/fuzz_oom.cpp),
+# the spec3 modules under the default features, so with tail calls and
+# extended constants (M6). Not under an emulator: the sweep takes over
+# 30 minutes per suite in QEMU (rat's ppc32, M4 gate), and G-oom is
+# judged on native trees.
 if(NOT seeddir STREQUAL "" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
   add_test(NAME gate-oom/spec2 COMMAND swashm-replay-oom ${seeddir})
   set_tests_properties(gate-oom/spec2 PROPERTIES
+    LABELS gate-oom TIMEOUT 1800)
+endif()
+if(NOT seeddir3 STREQUAL "" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_test(NAME gate-oom/spec3 COMMAND swashm-replay-oom ${seeddir3})
+  set_tests_properties(gate-oom/spec3 PROPERTIES
     LABELS gate-oom TIMEOUT 1800)
 endif()
 if(NOT SWASHM_WAST_JSON_DIR STREQUAL "")
@@ -909,8 +976,27 @@ target_compile_definitions(swashm-smith PRIVATE SMITH_MAIN)
 swashm_flags(swashm-smith)
 add_test(NAME smith-census COMMAND swashm-smith -c 8 1500)
 add_test(NAME smith-census-diff COMMAND swashm-smith -d -c 8 1500)
-set_tests_properties(smith-census smith-census-diff PROPERTIES
+# M6 smith: with the 3.0 features (-x), also return_call,
+# return_call_indirect, extended constants, peer imports and, with -r,
+# tail call prologues and prologues calling through a table, the peer
+# and a host, each at least 8 times (with -r in 2000 modules: the
+# prologue's choices leave one SIMD opcode at 7 in 1500).
+add_test(NAME smith-census-m6 COMMAND swashm-smith -x -c 8 1500)
+add_test(NAME smith-census-m6-diff COMMAND swashm-smith -x -d -c 8 1500)
+add_test(NAME smith-census-m6-recurse COMMAND swashm-smith -x -r -c 8 2000)
+set_tests_properties(smith-census smith-census-diff smith-census-m6
+  smith-census-m6-diff smith-census-m6-recurse PROPERTIES
   LABELS fuzz-regress)
+
+# fuzz/corpus keeps up with smith's input format (owner fuzz, M6): the
+# digest of the modules smith makes from the corpus of every target on
+# smith, as fuzz/corpusdigest.cpp describes, against fuzz/corpus.digest.
+add_executable(swashm-corpusdigest ${fuzzdir}/corpusdigest.cpp)
+swashm_flags(swashm-corpusdigest)
+add_test(NAME fuzz-corpus-digest
+         COMMAND swashm-corpusdigest ${fuzzdir}/corpus
+                 ${fuzzdir}/corpus.digest)
+set_tests_properties(fuzz-corpus-digest PROPERTIES LABELS fuzz-regress)
 
 # A replay that finds no input fails, rather than passing untested (as
 # 32-bit glibc's non-LFS readdir once made it).

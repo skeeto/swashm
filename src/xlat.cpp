@@ -30,7 +30,7 @@
 // instruction. noffmap counts its bytes. A fused compare+branch takes
 // the br_if's or if's offset.
 //
-// Owner: M2 xlat.
+// Owner: M2 xlat; M6 tail adds the tail calls.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -1454,7 +1454,11 @@ static void xreturn(Xlat *x)
 }
 
 // The callee's frame starts at the first argument, materialized in its
-// home slot with the rest (§6.7).
+// home slot with the rest (§6.7). A tail call (§11.1) ends the chain and
+// the function: TCALL replaces the frame, and TCALLX and TCALLI do too
+// unless the callee is a host function, which returns to the RETN that
+// follows them, of the R result slots, at the base, that the callee and
+// this function share.
 static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
 {
     Xstate *t = x->t;
@@ -1464,7 +1468,10 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
     xpeak(x, x->top);
     xtick(x);
     swashm_Module *m        = x->m;
-    i32            indirect = wasmop == WOP_CALLINDIRECT;
+    i32            indirect = wasmop==WOP_CALLINDIRECT ||
+                              wasmop==WOP_RETURNCALLINDIRECT;
+    i32            tail     = wasmop==WOP_RETURNCALL ||
+                              wasmop==WOP_RETURNCALLINDIRECT;
     u32            typeidx  = indirect ? index : m->functypes[index];
     DefType       *d        = m->types + typeidx;
     i32            np       = d->nparams;
@@ -1473,23 +1480,25 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
     for (i32 k = 0; k < np; k++) {
         xmat(x, xopd(x, indirect+k));
     }
+    b32 local = 0;
     if (indirect) {
         Operand *e = xopd(x, 0);
         u16      s = xloc(x, e);
-        Cell    *c = xemit(x, IR_CALLI);
+        Cell    *c = xemit(x, tail ? IR_TCALLI : IR_CALLI);
         c[1].r.d  = (u16)base;
         c[1].r.a  = s;
         c[2].w.lo = typeidx;
         c[2].w.hi = table;
         xrelease(x, e);
     } else if (index < (u32)m->nfuncimports) {
-        Cell *c = xemit(x, IR_CALLX);
+        Cell *c = xemit(x, tail ? IR_TCALLX : IR_CALLX);
         c[1].ri.d = (u16)base;
         c[1].ri.i = (i32)index;
     } else {
-        Cell *c = xemit(x, IR_CALL);
+        Cell *c = xemit(x, tail ? IR_TCALL : IR_CALL);
         c[1].r.d  = (u16)base;
         c[2].w.lo = index - (u32)m->nfuncimports;
+        local = 1;
     }
     i32 ps = 0;
     i32 rs = 0;
@@ -1500,6 +1509,15 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
         rs += vtwidth(d->vals[d->nparams+i]);
     }
     xpeak(x, base + (ps>rs ? ps : rs));
+    if (tail) {
+        if (!local) {
+            Cell *c = xemit(x, IR_RETN);
+            c[1].r.a = (u16)base;
+            c[1].r.b = (u16)rs;
+        }
+        xdiscard(x);
+        xtransfer(x);
+    }
 }
 
 // Fuse the last instruction, the producer of address temp a, into load

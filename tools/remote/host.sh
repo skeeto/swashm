@@ -1,11 +1,13 @@
 #!/bin/sh
 # host.sh: build and test one host of the matrix (§9.6)
 #
-#   sh remote/host.sh [-j JOBS] [-b BUILDS] [-e COMMANDS] [-d DIGEST] PROFILE
+#   sh remote/host.sh [-j JOBS] [-b BUILDS] [-e COMMANDS] [-E COMMANDS3]
+#                     [-d DIGEST] PROFILE
 #
 # Runs inside an unpacked matrix tarball (pack.sh), from its top
-# directory W, which holds swashm/ (git archive), json/spec2 and
-# json/wast (pre-converted, §9.2), remote/ (these scripts) and STAMP.
+# directory W, which holds swashm/ (git archive), json/spec2, json/spec3
+# and json/wast (pre-converted, §9.2), remote/ (these scripts) and
+# STAMP.
 # matrix.sh starts it detached on each host and polls for W/DONE. Any
 # POSIX sh with "local" works: macOS, dash, bash, and w64devkit's
 # busybox ash.
@@ -21,13 +23,15 @@
 #            unit, api, api-plain and the two runners directly, with
 #            the flags of CMakeLists.txt and tests/CMakeLists.txt
 #   stub     selftest.sh's: $SWR_STUB (an absolute path) stands in for
-#            both runners, and only spec2, digest and modes run
+#            both runners, and only the spec, digest and modes steps
+#            run
 #
 # Options:
 #   -j JOBS      parallel jobs for ninja and ctest (default: CPU count)
 #   -b BUILDS    build types, "Debug Release" by default
 #   -e COMMANDS  each spec2 run must pass exactly COMMANDS commands
 #                (--expect-commands and --expect-passed); empty: no check
+#   -E COMMANDS3 the same for each spec3 run
 #   -d DIGEST    the digest step's runner arguments (see DIGEST below)
 #
 # For each configuration (compiler and build type) the steps are:
@@ -36,11 +40,16 @@
 #   spec2        swashm-spectest over all of json/spec2, one process
 #   plain        the same, swashm-spectest-test --plain
 #   digest       the runner with DIGEST over the same files
+#   spec3, spec3-plain, spec3-digest
+#                the same three over json/spec3, with --level 3.0: the
+#                files whose features have landed run, and the rest
+#                exit 77 and print no digest line (tests/features.inc)
 # xp replaces conf, build and ctest with build, unit, api, api-plain
-# and selftest, and adds modes (xpmodes).
+# and selftest, and adds modes and spec3-modes (xpmodes).
 #
 # DIGEST is the one place that says how a digest is made: the runner is
-# run as "swashm-spectest $DIGEST FILES" and the digest is the SHA-256
+# run as "swashm-spectest $DIGEST FILES" (spec3's with --level 3.0
+# first) and the digest is the SHA-256
 # of everything it prints. The default is §9.2's --digest; "none" skips
 # the step, and any other runner arguments may stand in (-v, say). A
 # runner exit status of 77 means every file was unrunnable, which
@@ -61,14 +70,17 @@ echo $$ > pid
 JOBS=
 BUILDS="Debug Release"
 EXPECT=
+EXPECT3=
 DIGEST=--digest
-while getopts j:b:e:d: opt; do
+while getopts j:b:e:E:d: opt; do
     case $opt in
     j) JOBS=$OPTARG ;;
     b) BUILDS=$OPTARG ;;
     e) EXPECT=$OPTARG ;;
+    E) EXPECT3=$OPTARG ;;
     d) DIGEST=$OPTARG ;;
-    *) echo "usage: host.sh [-j N] [-b BUILDS] [-e N] [-d DIGEST] PROFILE" >&2
+    *) echo "usage: host.sh [-j N] [-b BUILDS] [-e N] [-E N] [-d DIGEST]" \
+            "PROFILE" >&2
        exit 2 ;;
     esac
 done
@@ -115,23 +127,33 @@ sha() {
     fi
 }
 
-# The spec2 files, in one order on every host: the order is part of the
-# runner's output, and so of the digest. A dotfile is never a test.
-(cd "$W/json" && find spec2 -name '*.json' ! -name '.*' | sort) \
-    > "$W/files.txt"
-NFILES=$(wc -l < "$W/files.txt" | tr -d ' ')
+# Each suite's files, in one order on every host: the order is part of
+# the runner's output, and so of the digest. A dotfile is never a test.
+# A suite missing from the tarball lists no files, and its runs fail.
+for s in spec2 spec3; do
+    (cd "$W/json" && find $s -name '*.json' ! -name '.*' 2>/dev/null |
+     sort) > "$W/$s.files"
+done
+NFILES=$(wc -l < "$W/spec2.files" | tr -d ' ')
+NFILES3=$(wc -l < "$W/spec3.files" | tr -d ' ')
 SPECARGS=
 if [ -n "$EXPECT" ]; then
     SPECARGS="--expect-commands $EXPECT --expect-passed $EXPECT"
 fi
+SPECARGS3=
+if [ -n "$EXPECT3" ]; then
+    SPECARGS3="--expect-commands $EXPECT3 --expect-passed $EXPECT3"
+fi
 
-# spec CONFIG STEP RUNNER ARGS...: one runner over every spec2 file
+# spec CONFIG STEP SUITE RUNNER ARGS...: one runner over every file of
+# SUITE (spec2 or spec3)
 spec() {
-    local cfg=$1 step=$2 runner=$3 t log rc total
-    shift 3
+    local cfg=$1 step=$2 suite=$3 runner=$4 t log rc total
+    shift 4
     t=$(now)
     log=$R/$cfg.$step.log
-    (cd "$W/json" && "$runner" "$@" $(cat "$W/files.txt")) > "$log" 2>&1
+    (cd "$W/json" && "$runner" "$@" $(cat "$W/$suite.files")) \
+        > "$log" 2>&1
     rc=$?
     n='\([0-9]*\)'
     total=$(grep '^total:' "$log" | head -1 |
@@ -146,26 +168,29 @@ failed=\\1 swaps=\\2 commands=\\3 passed=\\4/")
     fi
 }
 
-# digest CONFIG RUNNER: the G-det digest (DIGEST above)
+# digest CONFIG STEP SUITE RUNNER ARGS...: the G-det digest of SUITE
+# (DIGEST above, after ARGS)
 digest() {
-    local cfg=$1 runner=$2 t out rc d lines
+    local cfg=$1 step=$2 suite=$3 runner=$4 t out rc d lines
+    shift 4
     t=$(now)
     if [ "$DIGEST" = none ]; then
-        record "$cfg" digest skip "$t" "DIGEST=none"
+        record "$cfg" "$step" skip "$t" "DIGEST=none"
         return
     fi
-    out=$R/$cfg.digest.out
-    (cd "$W/json" && "$runner" $DIGEST $(cat "$W/files.txt")) > "$out" 2>&1
+    out=$R/$cfg.$step.out
+    (cd "$W/json" && "$runner" "$@" $DIGEST $(cat "$W/$suite.files")) \
+        > "$out" 2>&1
     rc=$?
     d=$(sha < "$out")
     lines=$(wc -l < "$out" | tr -d ' ')
     gzip -9 -f "$out"
     if [ $rc -eq 77 ]; then
-        record "$cfg" digest FAIL "$t" "rc=77 (every file unrunnable) $d"
+        record "$cfg" "$step" FAIL "$t" "rc=77 (every file unrunnable) $d"
     elif [ $rc -ne 0 ]; then
-        record "$cfg" digest FAIL "$t" "rc=$rc $d"
+        record "$cfg" "$step" FAIL "$t" "rc=$rc $d"
     else
-        record "$cfg" digest ok "$t" "$d lines=$lines args=$DIGEST"
+        record "$cfg" "$step" ok "$t" "$d lines=$lines args=$*${*:+ }$DIGEST"
     fi
 }
 
@@ -187,8 +212,8 @@ runctest() {
     fi
 }
 
-# cmakeconfig NAME BUILDTYPE CMAKEARGS...: conf, build, ctest, spec2,
-# plain and digest in build/NAME-BUILDTYPE
+# cmakeconfig NAME BUILDTYPE CMAKEARGS...: conf, build, ctest, and the
+# spec, plain and digest steps of spec2 and spec3 in build/NAME-BUILDTYPE
 cmakeconfig() {
     local cfg=$1-$2 bt=$2 b t rc nw
     shift 2
@@ -197,6 +222,7 @@ cmakeconfig() {
     t=$(now)
     cmake -G Ninja -S "$W/swashm" -B "$b" -DCMAKE_BUILD_TYPE="$bt" \
           -DSWASHM_SPEC2_JSON_DIR="$W/json/spec2" \
+          -DSWASHM_SPEC3_JSON_DIR="$W/json/spec3" \
           -DSWASHM_WAST_JSON_DIR="$W/json/wast" \
           "$@" > "$R/$cfg.conf.log" 2>&1
     rc=$?
@@ -216,20 +242,36 @@ cmakeconfig() {
         [ $rc -ne 0 ] && return
     fi
     runctest "$cfg" "$b"
-    spec "$cfg" spec2 "$b/tests/swashm-spectest" $SPECARGS
-    spec "$cfg" plain "$b/tests/swashm-spectest-test" --plain $SPECARGS
-    digest "$cfg" "$b/tests/swashm-spectest"
+    specsteps "$cfg" "$b/tests/swashm-spectest" \
+              "$b/tests/swashm-spectest-test"
 }
 
-# xpmodes CONFIG DIR: what CTest's spec2-digest tests check elsewhere
-# (tests/CMakeLists.txt, G-modes): --strict-text --strict-swaps, and
-# the runner's total digest the same under --plain, --chunk 1, 7 and
-# 1000, --reenter, --alloc and --reenter --chunk 7, and --canon's under
-# --canon --plain
+# specsteps CONFIG RUNNER TESTRUNNER: the spec, plain and digest steps
+# of spec2 and spec3
+specsteps() {
+    spec "$1" spec2 spec2 "$2" $SPECARGS
+    spec "$1" plain spec2 "$3" --plain $SPECARGS
+    digest "$1" digest spec2 "$2"
+    spec "$1" spec3 spec3 "$2" --level 3.0 $SPECARGS3
+    spec "$1" spec3-plain spec3 "$3" --level 3.0 --plain $SPECARGS3
+    digest "$1" spec3-digest spec3 "$2" --level 3.0
+}
+
+# xpmodes CONFIG DIR SUITE: what CTest's spec2-digest and spec3-digest
+# tests check elsewhere (tests/CMakeLists.txt, G-modes) for SUITE:
+# --strict-text --strict-swaps, and the runner's total digest the same
+# under --plain, --chunk 1, 7 and 1000, --reenter, --alloc and
+# --reenter --chunk 7, and --canon's under --canon --plain; the step
+# is modes for spec2 and spec3-modes for spec3
 xpmodes() {
-    local cfg=$1 o=$2 t log m r a d ref= cref= bad= rc
+    local cfg=$1 o=$2 suite=$3 t log m r a d ref= cref= bad= rc
+    local step level sargs
+    step=modes level=2.0 sargs=$SPECARGS
+    if [ "$suite" = spec3 ]; then
+        step=spec3-modes level=3.0 sargs=$SPECARGS3
+    fi
     t=$(now)
-    log=$R/$cfg.modes.log
+    log=$R/$cfg.$step.log
     : > "$log"
     for m in default plain chunk1 chunk7 chunk1000 reenter alloc \
              reenter-chunk7 canon canon-plain; do
@@ -247,8 +289,8 @@ xpmodes() {
         canon-plain) a="--canon --plain"; r=$o/swashm-spectest-test.exe ;;
         esac
         echo "+ $m: $a" >> "$log"
-        (cd "$W/json" && "$r" --level 2.0 --strict-text --strict-swaps \
-             $SPECARGS $a --digest $(cat "$W/files.txt")) > "$log.out" 2>&1
+        (cd "$W/json" && "$r" --level $level --strict-text --strict-swaps \
+             $sargs $a --digest $(cat "$W/$suite.files")) > "$log.out" 2>&1
         rc=$?
         grep -v -e ': digest: ' -e ': summary: ' "$log.out" >> "$log"
         d=$(sed -n 's/^total: digest \([0-9a-f]*\) .*/\1/p' "$log.out")
@@ -265,16 +307,17 @@ xpmodes() {
         esac
     done
     if [ -z "$bad" ]; then
-        record "$cfg" modes ok "$t" "digest=$ref canon=$cref"
+        record "$cfg" $step ok "$t" "digest=$ref canon=$cref"
     else
-        record "$cfg" modes FAIL "$t" "digest=$ref canon=$cref$bad"
+        record "$cfg" $step FAIL "$t" "digest=$ref canon=$cref$bad"
     fi
 }
 
 # The XP laptop: no CMake, one slow core. Only what the gate needs:
-# unit, api, api-plain, the runner's self-test, spec2 both ways, the
-# digest and the modes. The flags mirror CMakeLists.txt (SWASHM_BASEFLAGS with
-# SWASHM_I686, SWASHM_WARNINGS, swashm_flags' Debug and Release flags)
+# unit, api, api-plain, the runner's self-test, spec2 and spec3 both
+# ways, their digests and their modes. The flags mirror CMakeLists.txt
+# (SWASHM_BASEFLAGS with SWASHM_I686, SWASHM_WARNINGS, swashm_flags'
+# Debug and Release flags)
 # and tests/CMakeLists.txt (apiflags with CMake's own C flags for each
 # build type; the runners CRT-free and -nostdlib++). As in cmakeconfig,
 # any "warning:" fails the build, the linker's included.
@@ -348,10 +391,9 @@ xpconfig() {
     else
         record "$cfg" selftest FAIL "$t" "rc=$rc"
     fi
-    spec "$cfg" spec2 "$o/swashm-spectest.exe" $SPECARGS
-    spec "$cfg" plain "$o/swashm-spectest-test.exe" --plain $SPECARGS
-    digest "$cfg" "$o/swashm-spectest.exe"
-    xpmodes "$cfg" "$o"
+    specsteps "$cfg" "$o/swashm-spectest.exe" "$o/swashm-spectest-test.exe"
+    xpmodes "$cfg" "$o" spec2
+    xpmodes "$cfg" "$o" spec3
 }
 
 {
@@ -362,10 +404,11 @@ xpconfig() {
     echo "builds: $BUILDS"
     echo "digest: $DIGEST"
     echo "spec2 files: $NFILES"
+    echo "spec3 files: $NFILES3"
     command -v cmake >/dev/null 2>&1 && cmake --version | head -1
 } > "$R/env.txt"
 START=$(now)
-progress "start: jobs $JOBS, builds $BUILDS, $NFILES files"
+progress "start: jobs $JOBS, builds $BUILDS, $NFILES+$NFILES3 files"
 
 case $PROFILE in
 mac)
@@ -426,9 +469,9 @@ stub)
         mkdir -p "$o"
         ln -s "$SWR_STUB" "$o/swashm-spectest.exe"
         ln -s "$SWR_STUB" "$o/swashm-spectest-test.exe"
-        spec "stub-$bt" spec2 "$SWR_STUB" $SPECARGS
-        digest "stub-$bt" "$SWR_STUB"
-        xpmodes "stub-$bt" "$o"
+        specsteps "stub-$bt" "$SWR_STUB" "$SWR_STUB"
+        xpmodes "stub-$bt" "$o" spec2
+        xpmodes "stub-$bt" "$o" spec3
     done
     ;;
 *)

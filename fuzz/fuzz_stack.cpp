@@ -2,7 +2,11 @@
 //
 // Input: smith's bytes (fuzz/smith.cpp), with config.recurse: every
 // function first counts its entry in the global "entries" and calls
-// another, so any call recurses until a stack runs out. Then the
+// another, so any call recurses until a stack runs out; with tail
+// calls, the call is sometimes a return_call, and goes now and then
+// through a table, through the peer instance and back, or to a host
+// function that traps (smith_tail.cpp's altprologue), so that the stack
+// runs out on each call path, tail calls' included. Then the
 // harness's: the value stack size and frame record count of the exec,
 // the slicing, and the export to call. The module loads once, optimized,
 // and runs in fresh stores with that exec configuration, reentering on
@@ -20,7 +24,11 @@
 //     entries and the same fuel consumed, main and side: exhaustion at
 //     the same depth;
 //   - C stops with OUTOFFUEL, never EXHAUSTED, at no more entries than
-//     R: running out of fuel and of stack never stand in for each other.
+//     R: running out of fuel and of stack never stand in for each other;
+//   - when every prologue call from the export on is a return_call
+//     (Smith.tailonly, config.features), R stops with OUTOFFUEL, or
+//     EXHAUSTED with no more entries than functions: a tail call cycle
+//     runs in constant stack.
 // Seeds: any bytes. Owner: M2 smith.
 //
 // This is free and unencumbered software released into the public domain.
@@ -113,7 +121,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig    cfg = {};
-    cfg.recurse = 1;
+    cfg.recurse  = 1;
+    cfg.features = SMITH_M6;
     Smith          sm  = smith(&a, input, len, cfg);
     Stream         st  = newstream(input, len, sm.used);
     swashm_Module *m   = loadsmith(&a, sm.wasm, sm.len, 0);
@@ -143,6 +152,15 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     }
     check(rr.o.status != SWASHM_OK, "unbounded recursion completed");
     b32 exhausted = rr.o.status == SWASHM_EXHAUSTED;
+    if (sm.tailonly>>args.func & 1) {
+        // Tail calls alone: once each function on the cycle was entered,
+        // at the one frame, the stack can no longer run out.
+        if (exhausted && rr.entries>(i64)e.n) {
+            differ("a tail call cycle exhausted the stack", &rr, &rr);
+        }
+        check(exhausted || rr.o.status==SWASHM_OUTOFFUEL,
+              "a tail call cycle ended other than by fuel or stack");
+    }
 
     RunConfig rs = rc;
     rs.yields = 1;

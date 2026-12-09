@@ -28,6 +28,11 @@
 #             ($CXX or Homebrew's LLVM), SWASHM_FUZZ and, where libwabt
 #             is installed, SWASHM_FUZZ_WABT, if it has no cache yet;
 #             built either way
+#   -3 LIB    with -B's configuration, also SWASHM_FUZZ_WASM3: fuzz_diff
+#             against wasm3, LIB its libm3.a (built out of tree with
+#             -Dd_m3GuardedMemory=0), its headers in $WASM3_SRC
+#             (~/src/wasm3/source); the ledger's configuration says
+#             "wasm3"
 #   -o DIR    the campaign directory (build/campaign-YYYYMMDD-HHMM)
 #   -j J      fork workers per target (2)
 #   -p P      targets running at once (all); the rest wait their turn
@@ -49,8 +54,9 @@
 #             files its binary is built from changed, the working tree
 #             included: the library (src/, swashm.h, swashm_test.h),
 #             fuzz/main_fuzz.cpp, fuzz/CMakeLists.txt, its own source
-#             and what that includes (smith, slowverify.cpp, or the spec
-#             runner for fuzz_json). Prints a line per target; exits 1
+#             and what that includes (smith.cpp and each smith_*.cpp it
+#             #includes, slowverify.cpp, or the spec runner for
+#             fuzz_json). Prints a line per target; exits 1
 #             if any owes, 3 outside a git checkout
 #   -T        self-test -O on a fixture repository (exit 77 without git)
 #
@@ -76,6 +82,7 @@ par=0
 targets=
 keep=0
 note=
+wasm3=
 ledger=
 dry=0
 owed=0
@@ -86,7 +93,7 @@ usage() {
     exit 2
 }
 
-while getopts B:o:j:p:t:kc:l:ns:OTh opt; do
+while getopts B:o:j:p:t:kc:l:ns:3:OTh opt; do
     case $opt in
     B) build=$OPTARG ;;
     o) out=$OPTARG ;;
@@ -98,6 +105,7 @@ while getopts B:o:j:p:t:kc:l:ns:OTh opt; do
     l) ledger=$OPTARG ;;
     n) dry=1 ;;
     s) src=$(cd "$OPTARG" && pwd) || exit 2 ;;
+    3) wasm3=$OPTARG ;;
     O) owed=1 ;;
     T) selftest=1 ;;
     *) usage ;;
@@ -115,16 +123,18 @@ selftest() {
     command -v git >/dev/null 2>&1 ||
         { echo "campaign.sh: -T needs git" >&2; exit 77; }
     dir=$(mktemp -d "${TMPDIR:-/tmp}/campaign-T.XXXXXX") || exit 1
-    GIT_CEILING_DIRECTORIES=$dir    # step 13 must find no repository
+    GIT_CEILING_DIRECTORIES=$dir    # step 15 must find no repository
     export GIT_CEILING_DIRECTORIES
     trap 'rm -rf "$dir"' EXIT
     repo=$dir/repo
     led=$dir/ledger.md
     mkdir -p "$repo/src" "$repo/fuzz" "$repo/tests"
     for f in src/xlat.cpp swashm.h fuzz/smith.cpp fuzz/slowverify.cpp \
-             fuzz/fuzz_load.cpp tests/json.cpp README; do
+             fuzz/smith_tail.cpp fuzz/smith_notes.cpp fuzz/fuzz_load.cpp \
+             tests/json.cpp README; do
         echo 1 > "$repo/$f"
     done
+    echo '#include "smith_tail.cpp"' >> "$repo/fuzz/smith.cpp"
     g() {
         git -C "$repo" -c user.name=t -c user.email=t@t \
             -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@" ||
@@ -190,18 +200,23 @@ fuzz_oom fuzz_chaos fuzz_diff fuzz_api"
         ledrow $t $b 2.00 0 none >> "$led"
     done
     expect 9 0 ""
+    echo 2 > "$repo/fuzz/smith_notes.cpp"
+    expect 10 0 ""                              # not #included by smith
+    echo 2 > "$repo/fuzz/smith_tail.cpp"
+    expect 11 1 "$smith"                        # #included by smith
+    g checkout -q -- fuzz/smith_tail.cpp fuzz/smith_notes.cpp
     echo 2 > "$repo/tests/json.cpp"
     commit c > /dev/null
-    expect 10 1 "fuzz_json"
+    expect 12 1 "fuzz_json"
     echo 2 > "$repo/fuzz/smith.cpp"
-    expect 11 1 "fuzz_json $smith"
+    expect 13 1 "fuzz_json $smith"
     echo 2 > "$repo/fuzz/slowverify.cpp"
     echo 2 > "$repo/fuzz/fuzz_load.cpp"
-    expect 12 1 "fuzz_load fuzz_json fuzz_verify $smith"
+    expect 14 1 "fuzz_load fuzz_json fuzz_verify $smith"
     rm -rf "$repo/.git"
-    expect 13 3 ""                              # no git checkout
+    expect 15 3 ""                              # no git checkout
     [ $fails -eq 0 ] || exit 1
-    echo "campaign.sh -T: 13 steps pass"
+    echo "campaign.sh -T: 15 steps pass"
     exit 0
 }
 
@@ -217,7 +232,9 @@ seconds=$((budget / jobs))          # the first round's wall time
 [ "$seconds" -gt 0 ] || { echo "campaign.sh: budget too small" >&2; exit 2; }
 min=$(awk -v h="$hours" 'BEGIN { printf "%.4f", h*0.99 }')
 
-# The paths a target's binary is built from, as -O counts them
+# The paths a target's binary is built from, as -O counts them. The
+# smith targets take smith.cpp's own #include "smith_*.cpp" list, so a
+# new generator file counts as soon as smith.cpp includes it.
 deps() {
     d="src swashm.h swashm_test.h fuzz/main_fuzz.cpp fuzz/CMakeLists.txt"
     d="$d fuzz/$1.cpp"
@@ -225,7 +242,9 @@ deps() {
     fuzz_json)   d="$d tests/spectest.cpp tests/json.cpp tests/features.inc" ;;
     fuzz_verify) d="$d fuzz/slowverify.cpp" ;;
     fuzz_load|fuzz_validdiff) ;;
-    *)           d="$d fuzz/smith.cpp fuzz/smith_core.cpp fuzz/smith_simd.cpp" ;;
+    *)           d="$d fuzz/smith.cpp $(sed -n \
+                     's|^#include "\(smith_[A-Za-z0-9_]*\.cpp\)".*|fuzz/\1|p' \
+                     "$src/fuzz/smith.cpp" 2>/dev/null)" ;;
     esac
     echo $d
 }
@@ -315,10 +334,16 @@ if [ ! -f "$build/CMakeCache.txt" ]; then
     spec=
     [ -d "$src/ref/spec-2.0/test/core" ] &&
         spec=-DSWASHM_SPEC2_DIR=$src/ref/spec-2.0/test/core
+    w3=-DSWASHM_FUZZ_WASM3=OFF
+    [ -n "$wasm3" ] &&
+        w3="-DSWASHM_FUZZ_WASM3=ON -DSWASHM_WASM3_LIB=$wasm3
+            -DSWASHM_WASM3_INCLUDE=${WASM3_SRC:-$HOME/src/wasm3/source}"
     run cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cxx" \
-        -DSWASHM_FUZZ=ON -DSWASHM_FUZZ_WABT=$wabt $spec || exit 1
+        -DSWASHM_FUZZ=ON -DSWASHM_FUZZ_WABT=$wabt $w3 $spec || exit 1
 fi
+grep -q '^SWASHM_FUZZ_WASM3:BOOL=ON' "$build/CMakeCache.txt" 2>/dev/null &&
+    note="wasm3${note:+, $note}"
 if [ -z "$targets" ]; then
     for t in $all; do
         if grep -q "^$t:" "$build/build.ninja" 2>/dev/null ||

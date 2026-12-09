@@ -1,5 +1,5 @@
 # designcode.cmake: the design's listings and records keep up with the
-# code (§6.13, §7.1, §7.4, §9.5, §12, §16 question 10)
+# code (§6.13, §7.1, §7.4, §9.5, §11.1, §12, §16 question 10)
 #
 #   cmake -DROOT=source-dir -DDESIGN=doc/design.md -P designcode.cmake
 #
@@ -10,13 +10,23 @@
 #   - §7.1 names every macro run() defines from OA to its first handler
 #     fragment, the handler vocabulary §12.1 freezes;
 #   - §7.4's listing of the host call is interp.cpp's, statement for
-#     statement, comments and spacing aside;
+#     statement, comments and spacing aside, and so is h_tail.inc's copy,
+#     tailhost, but for its label (§11.1);
 #   - §6.13 names verify.cpp's constexpr tables and every defs.cpp
-#     function that verify() itself calls;
+#     function that verify() itself calls; its linker paragraph every op
+#     linkcode() names, and its Tables item every op whose flags in
+#     src/irops_*.inc hold X2FTABLE (M6: TCALL and TCALLI);
+#   - §7.3 names every other host-call block in src/h_*.inc (a label
+#     ending in "host:", M6's tailhost), and §7.4's step 2 every op
+#     whose label callhostfn() tests for the index slot (M6: TCALLI);
+#   - §9.2's --strict-text row names every suite run with it, and its
+#     CTest wiring every spec timeout in tests/CMakeLists.txt; §9.3's
+#     table every smith-census test there (M6);
 #   - §9.5 says of no target with a fuzz/regress directory that it has
 #     none;
 #   - §12.1 or §12.2 names every src/*.cpp and src/*.inc, so every file
-#     has an owner;
+#     has an owner, and each milestone's table in §12.2 has a row for
+#     every agent its result names ("four agents (tail, ...)", M6);
 #   - the design holds no experiment-report phrases ("notes for the
 #     lead", "to take or leave");
 #   - each "N runs, worst ..." in bench/baseline.md lists N ratios.
@@ -136,6 +146,18 @@ if(NOT hc STREQUAL dhc)
   list(APPEND missing "7.4:hostcall")
 endif()
 
+# §11.1: tailhost, GCC on AArch64's copy of hostcall for the tail calls'
+# host path, which no fuzz build compiles (they are clang's): hostcall's
+# statements but for its label
+need(src/h_tail.inc)
+file(READ "${ROOT}/src/h_tail.inc" htail)
+between(th "${htail}" "\n  tailhost:" "goto *ip->h;" "tailhost in h_tail.inc")
+string(REPLACE "\n  tailhost:" "\n  hostcall:" th "${th}")
+squeeze(th "${th}")
+if(NOT th STREQUAL hc)
+  list(APPEND missing "11.1:tailhost")
+endif()
+
 # §6.13: the verifier's tables and contract helpers
 need(src/verify.cpp)
 need(src/defs.cpp)
@@ -163,6 +185,105 @@ foreach(name IN LISTS tabs helpers)
   endif()
 endforeach()
 
+# §6.13: the ops the linker rewrites, and the funcref-table ops
+between(lbody "${verifycpp}" "\nstatic void linkcode(" "\n}\n" "linkcode() in verify.cpp")
+string(REGEX MATCHALL "IR_[A-Z0-9_]+" lops "${lbody}")
+list(TRANSFORM lops REPLACE "^IR_" "")
+list(REMOVE_DUPLICATES lops)
+if(NOT lops)
+  message(FATAL_ERROR "designcode: no ops in linkcode()")
+endif()
+between(s613l "${s613}\n" "**The linker**" "\n\n" "the linker in 6.13")
+foreach(op IN LISTS lops)
+  if(NOT s613l MATCHES "`${op}`")
+    list(APPEND missing "6.13:linker:${op}")
+  endif()
+endforeach()
+file(GLOB iropsfiles "${ROOT}/src/irops_*.inc")
+set(fops "")
+foreach(f IN LISTS iropsfiles)
+  file(STRINGS "${f}" lines REGEX "^IR\\([A-Z0-9_]+,.*X2FTABLE")
+  foreach(l IN LISTS lines)
+    string(REGEX MATCH "^IR\\(([A-Z0-9_]+)," ignored "${l}")
+    list(APPEND fops "${CMAKE_MATCH_1}")
+  endforeach()
+endforeach()
+if(NOT fops)
+  message(FATAL_ERROR "designcode: no X2FTABLE op in src/irops_*.inc")
+endif()
+between(s613t "${s613}" "**Tables.**" "\n- " "the Tables item in 6.13")
+foreach(op IN LISTS fops)
+  if(NOT s613t MATCHES "`${op}`")
+    list(APPEND missing "6.13:tables:${op}")
+  endif()
+endforeach()
+
+# §7.3: host-call blocks besides hostcall; §7.4: callhostfn's index slot
+section(s73 7.3)
+file(GLOB hfiles "${ROOT}/src/h_*.inc")
+foreach(f IN LISTS hfiles)
+  file(STRINGS "${f}" lines REGEX "^  [a-z_]+host:")
+  foreach(l IN LISTS lines)
+    string(REGEX MATCH "^  ([a-z_]+host):" ignored "${l}")
+    set(label "${CMAKE_MATCH_1}")
+    if(NOT s73 MATCHES "`${label}`")
+      list(APPEND missing "7.3:${label}")
+    endif()
+  endforeach()
+endforeach()
+between(chf "${interp}" "\nstatic i32 callhostfn(" "\n}\n" "callhostfn() in interp.cpp")
+string(REGEX MATCHALL "ip->h *== *x->[a-z0-9_]+" slotops "${chf}")
+list(TRANSFORM slotops REPLACE "^ip->h *== *x->" "")
+if(NOT slotops)
+  message(FATAL_ERROR "designcode: no index-slot test in callhostfn()")
+endif()
+between(s742 "${s74}" "\n2. " "\n3. " "step 2 of 7.4")
+foreach(op IN LISTS slotops)
+  string(TOUPPER "${op}" up)
+  if(NOT s742 MATCHES "`${up}`")
+    list(APPEND missing "7.4:step2:${up}")
+  endif()
+endforeach()
+
+# §9.2: the strict suites and the timeouts; §9.3: the census tests
+need(tests/CMakeLists.txt)
+file(READ "${ROOT}/tests/CMakeLists.txt" testscm)
+section(s92 9.2)
+if(NOT testscm MATCHES
+   "suite MATCHES \"\\^\\(([a-z0-9|]+)\\)\\$\"\\)[ \n]*list\\(APPEND specargs --strict-text")
+  message(FATAL_ERROR "designcode: no strict suites in tests/CMakeLists.txt")
+endif()
+string(REPLACE "|" ";" strict "${CMAKE_MATCH_1}")
+string(REGEX MATCH "\n\\| `--strict-text` \\|[^\n]*" s92row "${s92}")
+if(NOT s92row)
+  message(FATAL_ERROR "designcode: no --strict-text row in 9.2")
+endif()
+foreach(suite IN LISTS strict)
+  if(NOT s92row MATCHES "`${suite}/`")
+    list(APPEND missing "9.2:strict:${suite}")
+  endif()
+endforeach()
+string(REGEX MATCHALL "set\\(swashm_[a-z]+timeout [0-9]+\\)" touts "${testscm}")
+if(NOT touts)
+  message(FATAL_ERROR "designcode: no spec timeouts in tests/CMakeLists.txt")
+endif()
+between(s92w "${s92}\n" "**CTest wiring**" "\n\n" "the CTest wiring in 9.2")
+foreach(t IN LISTS touts)
+  string(REGEX MATCH "([0-9]+)\\)$" ignored "${t}")
+  set(secs "${CMAKE_MATCH_1}")
+  if(NOT s92w MATCHES "[^0-9]${secs}[^0-9]")
+    list(APPEND missing "9.2:timeout:${secs}")
+  endif()
+endforeach()
+section(s93 9.3)
+string(REGEX MATCHALL "add_test\\(NAME smith-census[a-z0-9-]*" census "${testscm}")
+list(TRANSFORM census REPLACE "^add_test\\(NAME " "")
+foreach(t IN LISTS census)
+  if(NOT s93 MATCHES "`${t}`")
+    list(APPEND missing "9.3:${t}")
+  endif()
+endforeach()
+
 # §9.5: targets with regress inputs
 section(s95 9.5)
 file(GLOB regress RELATIVE "${ROOT}/fuzz/regress" "${ROOT}/fuzz/regress/*")
@@ -186,6 +307,20 @@ foreach(f IN LISTS srcs)
   string(FIND "${s12}" "`src/${f}`" b)
   if(a LESS 0 AND b LESS 0)
     list(APPEND missing "12:${f}")
+  endif()
+endforeach()
+# A milestone's agents, as its result names them, each have a row
+string(REPLACE ";" "," s122m "${s122}")
+string(REPLACE "\n**M" ";" s122m "${s122m}")
+foreach(m IN LISTS s122m)
+  if(m MATCHES "^([0-9]+):.* agents \\(([a-z, ]+)\\)")
+    set(num "${CMAKE_MATCH_1}")
+    string(REGEX REPLACE ",? and |, " ";" agents "${CMAKE_MATCH_2}")
+    foreach(a IN LISTS agents)
+      if(NOT m MATCHES "\n\\| ${a} \\|")
+        list(APPEND missing "12.2:M${num}:${a}")
+      endif()
+    endforeach()
   endif()
 endforeach()
 

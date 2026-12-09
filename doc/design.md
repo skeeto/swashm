@@ -178,6 +178,7 @@ src/h_ctl.inc           ENTER, EXIT, branches, br_table, calls, returns, FUEL
 src/h_int.inc           integer ALU, compares, compare+branch, imm forms
 src/h_float.inc         float arithmetic, compares, conversions
 src/h_mem.inc           loads, stores, memory.size/grow, bulk memory
+src/h_tail.inc          tail calls (M6, §11.1)
 src/h_ref.inc           tables, references, globals, select, copies
 src/h_simd.inc          v128 handlers, bodies in simd.cpp
 src/h_fused.inc         superinstructions (M5)
@@ -231,6 +232,8 @@ fuzz/fuzz_*.cpp         targets (§9.5), fuzz_validdiff included;
                         fuzz/main_fuzz.cpp drives AFL++ and corpus replay
 fuzz/slowverify.cpp     independent IR checker for fuzz_verify
 fuzz/corpus/            minimized seeds per target
+fuzz/corpusdigest.cpp   smith's modules from the corpus against
+                        fuzz/corpus.digest (M6)
 fuzz/regress/           every finding, replayed by CTest
 fuzz/ledger.md          one line per fuzzing campaign
 fuzz/campaign.sh        runs a campaign's CPU-hour budget per target (M4)
@@ -591,7 +594,11 @@ the stop point.
   status with `resumable = 0`, its frames are discarded, and the host
   function decides: it can return a trap, or return the same status,
   which stops the outer call *before* the host call. Resuming then calls
-  the host function again with `resumed` set.
+  the host function again with `resumed` set. Only that rerun is told
+  so: a `call_indirect` or `return_call_indirect` whose table entry the
+  host changed while suspended reruns into the new callee, and the
+  marker is dropped (`resumecheck`), so a later fresh call at the same
+  instruction is not taken for the rerun.
 - `EXHAUSTED`, `TRAP`, `EXCEPTION` and `OOM` end the call and discard its
   frames.
 - Running out of fuel never looks like stack exhaustion, and the reverse
@@ -2307,15 +2314,25 @@ lists:
 - **The `Code` fields** (`fieldsok`): `pslots` and `rslots` equal the
   type's slot counts; `funcidx` is a defined function's, and
   `m->functypes[funcidx] == typeidx`; `zfrom + 4 <= frameslots`, for
-  `CALLZ4`'s four stores; `zcount` fits the frame. 3.0's tables
-  (catches, clauses, ref maps) stay empty until M10 checks them.
+  `CALLZ4`'s four stores; `zcount` fits the frame. A `Code` in
+  `m->codes` sits at its own function's place, `funcidx -
+  nfuncimports` (M6): a tail call copies the callee's `pslots` from
+  `m->codes[k]` out of the caller's frame, checked against function
+  `nfuncimports + k`'s type. 3.0's tables (catches, clauses, ref maps)
+  stay empty until M10 checks them.
 - **Costs.** The u32 costs (`FUEL`, `BRCM`'s fall, `Code.cost`) stay
   below 2^31, so no handler's arithmetic on them overflows.
 - **Zeros.** A field a format leaves unused holds 0, as does a branch
   cell's `x` everywhere but `BRTAB`, cell 2's `w.hi` in `BRTAB`,
   `LANEMEM`, `DASI`, `BRAI` and `BRAS`, and `BULK`'s `r.d` when the op
   produces nothing.
-- **Tables.** `CALLI`'s table holds function references (`XK_FTABLE`).
+- **Tables.** `CALLI`'s and `TCALLI`'s table holds function references
+  (`XK_FTABLE`).
+- **Tail calls** (M6, §11.1): a tail call's callee (`TCALL`, `TCALLX`,
+  `TCALLI`) has this function's result slots, R, and `TCALLX` and
+  `TCALLI` are followed by `RETN base, R`, which a host callee returns
+  to. `TCALL*` are calls for I10, so a self tail call pays its entry
+  cost.
 - **The accumulator**, as above: an acc variant reads the field the
   `ACCPUT` op just before it wrote.
 - **The offset map**, as §6.14 says: pairs well formed, cells increasing
@@ -2334,7 +2351,8 @@ linker", stays within 600 lines, for review, which a gate checks (§9.4).
 
 **The linker** runs after verification, so it cannot fail:
 - it rewrites op numbers to `labels[op]`, from `run(0, &labels)`;
-- it rewrites `CALL` code indexes to `Code *`;
+- it rewrites `CALL` and `TCALL` code indexes to `Code *` (`TCALL`
+  from M6, §11.1);
 - it picks the call variant by the callee's `zcount` (`CALLZ0` for none,
   `CALLZ4` up to four, else `CALL`, §6.7).
 
@@ -2604,7 +2622,9 @@ L_EXIT:
   pointer, which is UB.
 - **Each call kind expands its own entry path** (the `ENTERWASM` macro),
   so each keeps its own indirect branch for prediction. Host calls share
-  one out-of-line block, since they're slow anyway.
+  one out-of-line block, since they're slow anyway; under GCC on
+  AArch64 only, `TCALLX` and `TCALLI` jump to `tailhost`, a copy of it
+  in `h_tail.inc` kept in step with it (M6, §11.1).
 - **Entering from the host.** `swashm_call` writes the arguments at
   `x->r.top`, sets `x->r.target`, `ip = x->stub` and `fp = x->r.top`, then calls
   `run()`. `ENTER` is the ordinary call path with base 0, and its record
@@ -2643,10 +2663,10 @@ L_EXIT:
    did through the API, and the schedule is unchanged (M5, §17): before
    M5 run() folded the register and every charge after a host call
    failed into refuel and ran its handler twice.
-2. Sets `x->r.top = args + max(P, R)`, or for `CALLI` past its index
-   slot if that is higher (xlat puts the index above the arguments, and
-   a stop's rerun reads it again), so nested calls start above
-   everything live.
+2. Sets `x->r.top = args + max(P, R)`, or for `CALLI` and `TCALLI`
+   past the index slot if that is higher (xlat puts the index above the
+   arguments, and a stop's rerun reads it again; `TCALLI` from M6,
+   §11.1), so nested calls start above everything live.
 3. Builds a `swashm_Call` on the native stack and calls the function.
 4. Validates funcref results against the store (§4.7).
 5. Maps the return value.
@@ -2771,7 +2791,8 @@ Gates, run by `tools/stackusage.cmake` with `-fstack-usage`:
   7096 B with GCC 14 at M5). Linux armhf has no stack probes, so it
   gets a limit of its own, 8 KiB at `-O0` (`gate-frames-armhf-O0`),
   which keeps it from growing; at `-O2` it meets the usual limits
-  (`gate-frames-armhf-O2`).
+  (`gate-frames-armhf-O2`). A tree whose own compiler is 32-bit ARM
+  GCC, native or cross, holds `gate-frames-O0` to the same 8 KiB.
 - At `-O0` on 32-bit targets each 64-bit temporary costs stack: GCC on
   ppc32 gives each 64-bit arithmetic result, and each zero-extension
   stored through a pointer, its own 8 B slot, and clang on ppc32 spills
@@ -2865,7 +2886,7 @@ The recipes are EX §1, verified there. Summary:
 | rotates | `a << (b & 31) \| a >> (-b & 31)` |
 | `clz`, `ctz` | `a ? __builtin_clz(a) : 32` |
 | `popcnt` | `__builtin_popcount` (libgcc helper allowed) |
-| `add`, `mul` | hardware, with the operand order pinned: given two NaNs the hardware returns the first (aarch64: unless only the second is signaling), and C compilers swap the operands of these ops (clang in `F64MULADDR`, GCC -O2 even in `F64ADD`). On aarch64 and x86 SSE each is one asm instruction, which the compiler cannot reorder; elsewhere `a op a` when `a` is a NaN, so a NaN first operand meets itself. Not that select everywhere: it put a compare on every add and mul's critical path and cost mandel 17% (§10.2). SIMD's `f32x4`/`f64x2` `add` and `mul` pin the order the same way (`VFOP` in `simd.cpp`, also in `h_simd.inc`'s `-O0` forms: GCC `-O0` on x86-64 put `b` first). `tests/wast/nanorder.wast` checks every form, `unit_numeric.inc` each host's bits, `tests/wast/simdnanorder.wast` and `unit_simd.inc` the SIMD forms |
+| `add`, `mul` | hardware, with the operand order pinned: given two NaNs the hardware returns the first (aarch64: unless only the second is signaling), and C compilers swap the operands of these ops (clang in `F64MULADDR`, GCC -O2 even in `F64ADD`). On aarch64, x86 SSE and 32-bit ARM VFP each is one asm instruction, which the compiler cannot reorder, nor merge with a following `sub` (armhf GCC -O2 made `F64MULSUB` and `F64MULSUBR` into VFP's double-rounding VNMLS and VMLS, which `-ffp-contract=off` allows but which return another NaN than plain mode's `mul` then `sub`); elsewhere `a op a` when `a` is a NaN, so a NaN first operand meets itself. Not that select everywhere: it put a compare on every add and mul's critical path and cost mandel 17% (§10.2). SIMD's `f32x4`/`f64x2` `add` and `mul` pin the order the same way (`VFOP` in `simd.cpp`, also in `h_simd.inc`'s `-O0` forms: GCC `-O0` on x86-64 put `b` first). `tests/wast/nanorder.wast` checks every form, `unit_numeric.inc` each host's bits, `tests/wast/simdnanorder.wast` and `unit_simd.inc` the SIMD forms |
 | `min`, `max` | NaN in either gives `a + b` (a quiet NaN, by the add rule); equal values give `a \| b` for min and `a & b` for max, which orders ±0 |
 | `abs`, `neg`, `copysign` | bit operations, so NaN payloads are preserved exactly |
 | `trunc`, `floor`, `ceil`, `nearest` | integer code on the bits, testing NaN first. Never libm, and never GCC's inline SSE2 trunc, which returns an sNaN unquieted. Verified on all 2^32 f32 inputs |
@@ -2940,8 +2961,7 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
     if (p.bytes > s->region.end - s->region.beg) return status(SWASHM_OOM);
     if (!hookmemories(s, m, &p)) return status(SWASHM_OOM);  // released
     swashm_Instance *inst = build(s, m, imports, &p);        // phase 2
-    initglobals(x, inst);                   // phase 3: cannot trap
-    inittables(x, inst);
+    initglobals(x, inst);                   // phase 3: globals, tables
     i32 trap = applysegments(x, inst);      // phase 4: visible effects
     if (trap) return failed(x, inst, trap);
     return runstart(x, inst);               // READY, FAILED or a stop
@@ -2967,7 +2987,13 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
 5. **The initializer stack.** Initializers run on the exec's free slots
    (phase 3), so `m->constdepth` slots must fit between `x->r.top` and
    `stackend`, else `SWASHM_LIMIT` "exec stack too small for
-   initializers". This needs a value stack under a few KiB to happen.
+   initializers". Under 2.0 an initializer peaks at 2 slots (a `v128`),
+   so this needs a value stack under a few KiB. Under `SWASHM_F_EXTCONST`
+   (§11.2) a peak of `n` slots takes `n` constants and `n - 1` operators,
+   at least 3 bytes a slot, so a valid module of about 400 KB reaches the
+   default 1 MiB stack (131,072 slots) and gets this LIMIT; the spec and
+   the reference instantiate it. An implementation limit, kept: the
+   evaluator runs on the exec's slots, and a larger `stack` admits it.
 
 **Phase 2: allocation, decided by one check.**
 1. **Sizing.** `p.bytes` is an upper bound of everything phase 2 takes:
@@ -3195,7 +3221,10 @@ or I/O).
 **Modes.** Each one replays the whole suite through another path and
 must pass everything. Each mode of `SWASHM_SPEC_MODES` gets one suite
 per converted suite, `spec2-MODE/...` and `wast-MODE/...` (a script in
-`tests/wast/` leaves a mode out with `;; runner skips: MODE`):
+`tests/wast/` leaves a mode out with `;; runner skips: MODE`), and from
+M6 `spec3-MODE/...`, with `spec3-digest`, its modes and
+`spec3-canon-digest` named as spec2's below (the files whose features
+have landed; `tests/spec3.digest` is its reference):
 
 | Flag | CTest label | What it proves |
 |---|---|---|
@@ -3204,7 +3233,7 @@ per converted suite, `spec2-MODE/...` and `wast-MODE/...` (a script in
 | `--reenter` | `spec2-reenter`, `wast-reenter` | every action goes through a host function that makes a nested `swashm_call`: nesting, status and trap propagation |
 | `--alloc` | `spec2-alloc`, `wast-alloc` | memories come from a reserve-and-commit hook (`mmap` or `VirtualAlloc`): the fixed-base path |
 | `--canon` | `spec2-canon`, `wast-canon` | with `SWASHM_LOAD_CANONNAN`, every NaN assertion still passes |
-| `--strict-text` | `spec2-strict-text`; `spec2/` and `wast/` run with it and `--strict-swaps` | decode and validation messages match the reference's by prefix (M4) |
+| `--strict-text` | `spec2-strict-text`, `spec3-strict-text`; `spec2/`, `spec3/` (M6) and `wast/` run with it and `--strict-swaps` | decode and validation messages match the reference's by prefix (M4) |
 | `--digest` | `spec2-digest`, `spec2-digest-MODE`, `spec2-canon-digest`, `spec2-canon-digest-plain` | prints one hash of every outcome and of each action's fuel; every mode but canon reproduces `spec2-digest`'s, compared by `tests/digest.cmake`, and G-det compares it between hosts |
 
 The digest hashes a NaN result as its pattern class, because hardware
@@ -3220,7 +3249,10 @@ testable as ordinary `.wast` assertions.
 
 **CTest wiring** follows TE §6.3:
 - one test per `.wast`, converted at build time by
-  `tests/wast2json.cmake`, with `SKIP_RETURN_CODE 77` and `TIMEOUT 300`;
+  `tests/wast2json.cmake`, with `SKIP_RETURN_CODE 77` and `TIMEOUT 300`,
+  and the digest runs `TIMEOUT 600`; four times each, 1200 and 2400,
+  under `CMAKE_CROSSCOMPILING_EMULATOR` (M6: rat's qemu-ppc Debug ran
+  the 10^6-deep tail recursion at `--chunk 1` past 300 s);
 - suites `spec2` (2.0 flags), `spec3` (3.0 flags; its directory defaults
   to `ref/spec-3.0/test/core` from M6) and `wast` (swashm's scripts);
 - the mode suites reuse the converted JSON with different runner
@@ -3283,7 +3315,10 @@ testable as ordinary `.wast` assertions.
 | `cross-syntax/*`, `cross-neonf32` | clang only: `swashm.cpp` for armv7a and mips with `-fsyntax-only`; no f32 NEON instruction for armv7a (§7.9) |
 | `runner/*` | the runner's self-tests, `tests/specfiles.cmake`'s helpers, and the failure paths of `--expect`, the census and an empty replay |
 | `smith-census`, `smith-census-diff` | every SIMD opcode at least 8 times in smith's 1500 modules, plain and with `config.diff` |
-| `gate-oom/spec2`, `gate-oom/wast` | G-oom (§9.7, M4): `fuzz_oom`'s sweep over the converted spec2 tree and `tests/wast`; not under a cross-compiling emulator |
+| `smith-census-m6`, `smith-census-m6-diff`, `smith-census-m6-recurse` | with M6's features (`-x`), also `return_call`, `return_call_indirect`, extended constants and peer imports, and with `-r` tail-call prologues, each at least 8 times in 1500 modules: the CTest proof that smith generates M6's features (§11) |
+| `gate-oom/spec2`, `gate-oom/spec3`, `gate-oom/wast` | G-oom (§9.7, M4; spec3 M6): `fuzz_oom`'s sweep over the converted spec2 and spec3 trees and `tests/wast`; not under a cross-compiling emulator |
+| `fuzz-seeds/*`, `fuzz-seeds/spec3/*` | `fuzz_load` and `fuzz_json` replaying every module and script of the converted spec2 and spec3 trees (spec3 M6) |
+| `fuzz-corpus-digest` | `fuzz/corpusdigest.cpp`: the modules smith makes from `fuzz/corpus` for each target on smith, as `fuzz/corpus.digest` records, so the corpus keeps up with smith's input format (M6) |
 
 The spec suites and their modes are §9.2's, the fuzz replays §9.5's,
 and the static gates §9.4's.
@@ -3312,18 +3347,23 @@ refuses, and frame-check them as `gate-frames-ppc32-O0` and
 an armhf GCC exists (`arm-linux-gnueabihf-g++`, as on rat, or
 Homebrew's `arm-linux-musleabihf-g++`), any build compiles and checks
 it the same way, `-O0` against its own 8 KiB (§7.7) as
-`gate-frames-armhf-O0` and `-O2` as `gate-frames-armhf-O2`.
+`gate-frames-armhf-O0` and `-O2` as `gate-frames-armhf-O2`. In a tree
+whose own compiler is 32-bit ARM GCC (it defines `__arm__`), native or
+cross, `gate-frames-O0` takes that 8 KiB too; `gate-arm32probe` checks
+that the probe deciding this accepts the armhf GCC, and
+`gate-arm32probe-native` that a GNU tree's own compiler passes it
+exactly when the tree took the armhf limit.
 
 | Gate | Tool | Rule |
 |---|---|---|
 | symbols | `tools/symcheck.cmake` (`nm` over `libswashm.a`, and over the `-O0` object, where vague linkage shows) | undefined symbols: only `memcpy`, `memmove`, `memset` (plus `bzero` on Darwin) and compiler-runtime helpers from an allowlist (`__udivdi3`, `__popcountdi2`, `__aeabi_*` ...); never `__stack_chk_fail`, `___chkstk_ms`, `__cxa_*`, `_Unwind_*`, `operator new` or any libm name. Defined symbols with external linkage: only `swashm_*`, plus the placement-new instantiations `_ZnwI*` and i686 PIC's `__x86.get_pc_thunk.*`. No writable data outside `SWASHM_TEST` builds. A self-test runs it on `tools/symfixture.cpp`, which holds one of each violation |
 | frames | `tools/stackusage.cmake` | `run()` ≤ 512 B at `-O2` and ≤ 3840 B at `-O0` (§7.7); every function ≤ 3840 B at either level, so Windows needs no stack probes; and `run()` ≤ 16 KiB in an `-O0` `SWASHM_TEST` object (`gate-frames-test-O0`), whose checked slots cost frame, so 32 reentries fit Windows' 1 MiB main stack |
-| dispatch | `tools/dispatch.cmake` (`objdump`) | the indirect-branch count in `run()` at `-O2` stays within 2% of its baseline in `tools/dispatch-baselines.txt`; its stack-pointer operands at most a tenth (at least 4) above their `spills COUNT KEY` baseline there, which catches a compiler undoing `ACCKILL` (M5), and `zeroslots()` calls nothing |
+| dispatch | `tools/dispatch.cmake` (`objdump`) | the indirect-branch count in `run()` at `-O2` stays within 2% of its baseline in `tools/dispatch-baselines.txt`; its stack-pointer operands at most a tenth (at least 4) above their `spills COUNT KEY` baseline there, which catches a compiler undoing `ACCKILL` (M5), and neither `zeroslots()` nor `tailentry()` (M6) calls anything |
 | harden | `tools/harden.cmake` | at most 10 uses of `harden(` in `src/*.cpp` and `src/*.inc`, comments included |
 | verifier size | `tools/verifiersize.cmake` | the verifier part of `verify.cpp`, from the line `// The verifier` to `// The linker`, ≤ 600 lines; a missing heading fails |
-| interfaces | `tools/interfaces.cmake` | every cross-file prototype in `defs.cpp` is named in §12.3's code block |
+| interfaces | `tools/interfaces.cmake` | every cross-file prototype in `defs.cpp`, under `[[maybe_unused]]` or another attribute list such as `[[gnu::noinline]]` (M6), is named in §12.3's code block |
 | design files | `tools/designfiles.cmake` (`gate-design`, M4) | §1.1 names every `tests/*.{c,cpp,cmake}`, `fuzz/*.{cpp,sh}` and `tools/*.{cpp,cmake,wat}` (by path or glob) and every unit fragment's area; §9.3 every `unit_*.inc`; §9.5 every `fuzz_*` target; §17 `spectest.cpp`'s digest constants |
-| design code | `tools/designcode.cmake` (`gate-design-code`, M5) | the version agrees in `swashm.h`, `CMakeLists.txt`, §1.4 and `doc/embedding.md`'s `GIT_TAG` (§16 question 10); §7.1 names every macro of `run()`'s vocabulary; §7.4's host-call listing is `interp.cpp`'s, comments aside; §6.13 names `verify.cpp`'s constexpr tables and the `defs.cpp` functions `verify()` calls; §9.5 says of no target with regress inputs that it has none; §12.1 or §12.2 names every `src/*.{cpp,inc}`; no experiment-report phrases; each "N runs, worst ..." in `bench/baseline.md` lists N ratios |
+| design code | `tools/designcode.cmake` (`gate-design-code`, M5) | the version agrees in `swashm.h`, `CMakeLists.txt`, §1.4 and `doc/embedding.md`'s `GIT_TAG` (§16 question 10); §7.1 names every macro of `run()`'s vocabulary; §7.4's host-call listing is `interp.cpp`'s, comments aside, and so is `h_tail.inc`'s copy `tailhost` but for its label (§11.1, M6); §6.13 names `verify.cpp`'s constexpr tables and the `defs.cpp` functions `verify()` calls, its linker paragraph every op `linkcode()` names, and its Tables item every `X2FTABLE` op; §7.3 names every other host-call block (`tailhost`) and §7.4's step 2 every op `callhostfn()` gives the index slot (M6); §9.2's `--strict-text` row names every strict suite and its CTest wiring every spec timeout, §9.3 every `smith-census*` test (M6); §9.5 says of no target with regress inputs that it has none; §12.1 or §12.2 names every `src/*.{cpp,inc}`, and a milestone's §12.2 table has a row for every agent its result names (M6); no experiment-report phrases; each "N runs, worst ..." in `bench/baseline.md` lists N ratios |
 | self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden, verifier size, interfaces, design files and design code fail on fixtures past their limits; the dispatch gate reads canned `objdump` output of each toolchain right |
 | warnings | CI flags | `-Wall -Wextra -Werror` for the library and tests |
 | build cost | nightly | compile time and peak memory of `swashm.cpp` at `-O2`: growth over 25% needs review, against the baseline last accepted in §17 (M3's) |
@@ -3654,7 +3694,7 @@ Every 3.0 feature follows these rules:
 | M7 | multi-memory | `MULTIMEMORY` | memarg flag bit 6 and a memory index; memory indexes on `memory.size`, `grow`, `fill`, `copy`, `init` | `multi-memory/` (41), `simd/simd_memory-multi`, `align` |
 | M7 | memory64, table64 | `MEMORY64` | limits flags 0x04 and 0x05 with u64 bounds; i64 addresses and table indexes | `memory64/` (25) |
 | M8 | relaxed SIMD | `RELAXEDSIMD` | 0xFD 256-275 | `relaxed-simd/` (7) |
-| M9 | typed function references | `FUNCREFS` | `63`/`64` reference types; `call_ref` 0x14, `return_call_ref` 0x15, `ref.as_non_null` 0xD4, `br_on_null` 0xD5, `br_on_non_null` 0xD6; table initializers (`40 00`); rec groups and `sub` of function types | new: `call_ref`, `return_call_ref`, `br_on_null`, `br_on_non_null`, `ref_as_non_null`, `local_init`, `ref`; changed: `br_if`, `br_table`, `elem`, `func`, `linking`, `local_tee`, `ref_is_null`, `select`, `table`, `unreached-invalid`, `unreached-valid`, `bulk-memory/table-sub`; the `type-*` files by hand (§9.2) |
+| M9 | typed function references | `FUNCREFS` | `63`/`64` reference types; `call_ref` 0x14, `return_call_ref` 0x15, `ref.as_non_null` 0xD4, `br_on_null` 0xD5, `br_on_non_null` 0xD6; table initializers (`40 00`, decoded since M6 under `EXTCONST` with 2.0's types, §11.2); rec groups and `sub` of function types | new: `call_ref`, `return_call_ref`, `br_on_null`, `br_on_non_null`, `ref_as_non_null`, `local_init`, `ref`; changed: `br_if`, `br_table`, `elem`, `func`, `linking`, `local_tee`, `ref_is_null`, `select`, `table`, `unreached-invalid`, `unreached-valid`, `bulk-memory/table-sub`; the `type-*` files by hand (§9.2) |
 | M10 | exception handling | `EXCEPTIONS` | tag section 13, extern kind 4, `throw` 0x08, `throw_ref` 0x0A, `try_table` 0x1F, `exnref` 0x69 | `exceptions/` (all four, §9.2); the tag cases of `exports`, `imports` and `instance` |
 
 ### 11.1 Tail calls
@@ -3669,13 +3709,36 @@ Every 3.0 feature follows these rules:
 ```cpp
 L_TCALL:                                    // r.d base; cell 2: Code *
     c = (Code *)ip[2].p;
-    if (x->stackend - fp < c->frameslots) goto exhausted;
+    if (STACKEND - fp < c->frameslots) goto exhausted;  // x->stackend
     CHARGE(c->cost);
-    xmov(fp, fp + ip[1].r.d, (iz)c->pslots*8);  // arguments to the frame base
-    zeroslots(fp + c->zfrom, c->zcount);
+    t0 = ip[1].r.d;
     ip = c->ir;                             // the same frame and record
+    tailentry(fp, fp + t0, c);              // arguments down, locals zeroed
     goto *ip->h;
 ```
+
+`tailentry()` (interp.cpp, next to `zeroslots()`) is out of line, a
+forward copy of the `P` argument slots (overlap-safe, since the base is
+above `fp`) and then the locals' zeroing, each loop behind an empty asm
+so that neither becomes a libc call. Inline, the move and zeroing cost
+clang arm64 registers in every handler (179 stack-pointer operands in
+run() against 50), so the tail calls have no `Z0`/`Z4` variants.
+
+The handlers live in `h_tail.inc`, included after `h_mem.inc`, and run()
+is 64-byte aligned: both for §10.3, since inline in `h_ctl.inc` they
+moved every hot handler and slowed vm and fib by 6-10% with no 2.0 code
+changed (§17). On x86-64 the stack check reads `STACKEND`, run()'s
+volatile stack copy of `x->stackend`, and the host-callee test is
+`__builtin_expect`ed false: a hot read of `x` made clang x86-64 reload
+it before every charged dispatch (§9.4's spill count; `h_tail.inc`).
+Under GCC on AArch64 that hint, on the two more edges into run()'s
+shared `hostcall`, moved CALLX's host path to run()'s far end (2.0's
+hostcall kernel 1.35x master), so there `TCALLX` and `TCALLI` go to
+`tailhost`, a copy of `hostcall` in `h_tail.inc` that leaves through
+the shared `hoststatus`; the two are kept in step, statement for
+statement, which the design-code gate checks (`designcode.cmake`),
+since no fuzz build compiles the copy. Every other compiler and target
+compiles the shared path, as before.
 
 - **The frame is reused.** The arguments move down to `fp[0..P)`, the
   record is untouched, and the callee returns straight to the original
@@ -3698,12 +3761,24 @@ L_TCALL:                                    // r.d base; cell 2: Code *
   arguments and results. So the host path of `TCALLX`, `TCALLI` and
   `TCALLR` tells the throw routine to start at the caller's frame
   (§11.7).
+- **Backtraces** follow from the frames: the replaced frame is gone, so
+  a Wasm callee shows in its tail-caller's place, in the callee's
+  instance, above the original caller at its call. A host callee shows
+  above the tail-caller's storage frame, at its `return_call` or
+  `return_call_indirect`; a stop at a tail call shows the tail-caller
+  there. `tests/api.c` (`test_tailbt`) pins each case.
 - **Validation**: the callee's results must match the caller's (3.0:
   subtypes), then the stack is polymorphic. A tail call ends its fuel
   region.
 - **The verifier** treats `TCALL*` as calls for I10 (a self tail call
   pays its own entry cost, which is at least 1) and checks the argument
-  span and the trailing `RETN`.
+  span, that the callee's result slot count is the caller's (it tracks
+  no types; `valid.cpp` checks those), and the trailing `RETN base, R`.
+  `slowverify` mirrors the rules.
+- **A host callee of `TCALLI`** keeps the index slot safe the way
+  `CALLI`'s does (§7.4 step 2): `callhostfn` puts nested calls above it
+  when the stopped instruction is either (`swashm_Exec.tcalli`, run()'s
+  label, beside `calli`).
 
 ### 11.2 Extended constant expressions
 
@@ -3711,10 +3786,23 @@ L_TCALL:                                    // r.d base; cell 2: Code *
   expressions, and `global.get` of imported or earlier immutable globals
   in global initializers (BV §3.1, §3.5). Table initializers still see
   only imported globals, and segment offsets see every immutable
-  global.
+  global. A mutable global is "constant expression required", an index
+  out of range "unknown global N". Typing follows the reference's
+  `check_const`: every instruction's constness first, then the types,
+  the first error winning in each stage.
+- **Table initializers** (`40 00 reftype limits expr`) decode under
+  `EXTCONST` from M6, not `FUNCREFS`: `global.wast` has three, with only
+  2.0's reference types, so M9 only widens their types. As in the
+  reference, any decoding error inside the form is "malformed reference
+  type" at the `0x40`.
+- Under any 3.0 bit, `global.set` of an immutable global says "immutable
+  global" (3.0's `valid.ml`); under `SWASHM_F_V2` alone, 2.0's "global
+  is immutable".
 - The initializer evaluator (§8.1, phase 3) gains the three operations,
   wrapping. `ConstExpr.depth` records each expression's peak slots, and
-  `m->constdepth` their maximum.
+  `m->constdepth` their maximum. A peak can now be about a third of the
+  module's bytes, so phase 1's initializer-stack LIMIT (§8.1, item 5) is
+  reachable by a module of about 400 KB on the default exec stack.
 - Nothing in the interpreter changes.
 
 ### 11.3 What 2.0 already reserves
@@ -4345,13 +4433,47 @@ and on the i9: speed 0.84x, 0.86x and 0.71x wasm3; fuel 0.8%, 0.9% and
 
 | Agent | Files |
 |---|---|
-| tail | `valid.cpp`, `xlat.cpp`, `h_ctl.inc`, `irops_ctl.inc`, `verify.cpp`, `fuzz/smith_tail.cpp`, `bench/kernels/tailcall` |
+| tail | `valid.cpp`, `xlat.cpp`, `h_ctl.inc`, `h_tail.inc`, `irops_ctl.inc`, `verify.cpp` |
 | const | `module.cpp`, `instance.cpp` |
+| smith | `fuzz/smith.cpp`, `fuzz/smith_core.cpp`, `fuzz/smith_tail.cpp`, `bench/kernels/tailcall` (the plan gave the last two to tail, §17) |
 | runner | the spec3 suite, `tests/features.inc` |
 
 Gate: G-spec3 for `return_call`, `return_call_indirect`, `global` and
 `data`, and every other spec3 file whose needs (`tests/features.inc`)
 are met; 10^6-deep tail recursion in `tests/wast/`.
+Result (the M6 gate, §17): four agents (tail, const, smith, runner)
+merged at m6 with glue; the 3.0 files run and pass: 132 of spec3's 241
+files outside `gc/` (51,284 commands) optimized and `--plain` with
+`--strict-text --strict-swaps`, `return_call`, `return_call_indirect`,
+`global` and `data` among them, and spec2 52,893/52,893 under
+`SWASHM_F_V2` with its digests unchanged (`eb48a03ae5d0b094`, canon
+`89ef23981d16b0e7`); every mode's digest equal over spec2, spec3
+(`d74b7b6b2cdffa58`, canon `3fae90725277fe77`) and `tests/wast`; the
+10^6-deep self, mutual, indirect and cross-instance tail recursion in
+every mode, at `-O0` too; G-det identical on all six hosts; every
+sanitizer row; the fuzz smoke clean.
+G-perf failed §10.3 in round 0 (vm 9.4% slower with clang and 6.4%
+with GCC on the M4; on the i9 fib 6.0% and mandel 6.8%), with Clang
+23's x86-64 spill count up by a third. Round 1 (tail's fix: the
+handlers in `h_tail.inc`, run() 64-byte aligned, `STACKEND`, the
+host-callee test expected false) brought vm, fib and mandel back within
+5% on both machines and the spills to 712 (ELF) and 692 (PE), and every
+other item passes again on all six hosts. But GCC 16's arm64 hostcall
+was 1.35x master's, from the host-callee test's `__builtin_expect`.
+Round 2 (tail: under GCC on AArch64, the tail calls' host path is a
+copy of `hostcall`, `tailhost`) passes the gate on every reachable
+host (biron unreachable; its code unchanged since round 1): GCC
+hostcall 0.979x master at best of 25, every 2.0 kernel within 1.6%
+at best of 9 on the M4 (geomean 1.003x clang, 0.992x GCC), M5's
+targets held. GCC's hostcall is bimodal run to run (§17).
+The review's eleven fix branches (§17) merged at 627242d, whose gate
+passes on every reachable host (mac, ubuntu, rat; the Windows VM, XP
+and biron unreachable): spec2 and spec3 digests unchanged, M5's targets
+held, §10.3 by best-of (clang matmul 0.995x at best of 25, 1.021x at
+best of 41, its median 1.05x). G-fuzz ran after the review: 2
+CPU-hours for each of the eleven targets at 8565ce4, no findings, and
+`fuzz/campaign.sh -O 2` passes. Still owed: G-det on the Windows VM,
+XP and biron, and biron's G-perf, at the final library.
 
 **M7: multi-memory, memory64, table64.** Four agents.
 
@@ -4518,6 +4640,7 @@ static b32  fpcontracts();
 static i32  run(swashm_Exec *, void *const **labels);   // §7.1
 static i64  callhost(swashm_Exec *, swashm_Func *, u64 *args, i64 fuel);
 static void zeroslots(u64 *, i32 n);    // never a libc call (§7.7)
+static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1)
 
 // store.cpp
 static i64  memgrow(swashm_Store *, swashm_Memory *, u64 pages);  // -1 or old
@@ -5701,3 +5824,341 @@ Additions from the review of this design, binding on implementers:
     the armhf frame gate, §7.7), no findings, and `fuzz/campaign.sh
     -O 2` passes. The version bump and the signed tag remain the
     user's step (§16, question 10).
+- **M6:** tail calls and extended constants. Four agents, each in its
+  own worktree from master (356b950): tail (`m6-tail`, 960d324), const
+  (`m6-const`, 37cb46d), smith (`m6-smith`, a70a48d) and runner
+  (`m6-runner`, dff09c3), merged `--no-ff` in that order into m6.
+  - Conflicts: `module.cpp`'s `features()` (const's version, whose
+    `implemented` mask also lets `TAILCALL` through), `tests/features.inc`
+    (runner's: `SPEC_LOADS` and `SPEC_RUNS` gain `TAILCALL | EXTCONST`,
+    the 3.0 row is lowered to `MVP | POSTMVP`, and `binary-leb128` and
+    `memory` need `MEMORY64` until M7, since 3.0 reads their limits as
+    u64 LEBs) and `tests/unit_valid.inc` (both agents' tests kept).
+  - Accepted contract changes. Tail: `swashm_Exec.tcalli` (internal,
+    `defs.cpp`; set in `swashm_newexec`), `callhostfn`'s index-slot rule
+    for `TCALLI` (§11.1), the noinline `tailentry()` beside
+    `zeroslots()`, the 0x12 and 0x13 rows of `wasmops_ctl.inc`
+    (`WOP_COUNT` 439), `slowverify`'s tail rules, `fuzz_verify`'s
+    unlinking of `TCALL`, and per-script `--level 3.0` conversion in
+    `tests/CMakeLists.txt`. Const: the default load features (mask 0)
+    are everything implemented, `V2 | TAILCALL | EXTCONST`, so one
+    `unit_reader.inc` case names `SWASHM_F_V2`; table initializers
+    decode under `EXTCONST` (§11.2), since `global.wast` needs them and
+    2.0's reference types suffice. Smith: `SmithConfig.features` and a
+    lead choice byte (0 is the 2.0 generator, byte for byte), the peer
+    instance with its own twin, `SMITH_M6` in the fuzz targets, a 0 byte
+    before every regress input, `fuzz_diff` enabling wabt's tail calls
+    and extended constants per module, and the tailcall kernel outside
+    the G-perf geomean. Runner: spec3 per-file, mode and digest suites
+    with `--strict-text --strict-swaps`, the references
+    `tests/spec3.digest` and `spec3-canon.digest`, and the spec3 steps
+    of `tools/remote` (`-t`, `-E`, G-det per suite).
+  - Deviations accepted: no `TCALLZ0`/`Z4` (the out-of-line
+    `tailentry()`, §11.1); the verifier compares result slot counts, not
+    types; `fuzz/smith_tail.cpp` and `bench/kernels/tailcall` were
+    written by the smith agent, not tail as the plan said, and belong
+    to smith from here on (§12.2's row). Edits outside each agent's
+    §12.2 row, all kept: tail's tail-call cases in `unit_core.inc`,
+    `unit_xlat.inc` and `unit_verify.inc` (their Owner lines updated),
+    `unit_valid.inc`'s validation cases and `swashm_newexec`'s
+    `tcalli` (`store.cpp`); const's extended-constant cases in
+    `unit_store.inc` (embed's, frozen in M6) and `unit_valid.inc`;
+    smith's `bench/swashm-bench.cpp` (`--skip-internal` also exits 77
+    on a `MALFORMED` load), `bench/run.py`, `bench/CMakeLists.txt` and
+    `kernels.txt` for the kernel, the `SMITH_M6` lines of the fuzz
+    targets, and the `smith-census-m6*` tests in `tests/CMakeLists.txt`.
+  - Integration glue on m6 (1e3df01, c68e3da): `global.set` of an
+    immutable global says 3.0's "immutable global" under any 3.0 bit
+    (`global.wast:285` and `:290` under `--strict-text`), 2.0's text
+    under `SWASHM_F_V2`; `tests/spec3.digest` and `spec3-canon.digest`
+    re-recorded with the four new files (132 files); tailcall leaves
+    `swashm_bench_pending`; spec tests get four times the timeout under
+    an emulator (rat's qemu-ppc Debug ran `wast-chunk1/tailcall`, the
+    10^6-deep recursion at `--chunk 1`, past 300 s); the dispatch
+    baselines re-recorded for the three handlers (§9.4), but not Clang
+    23's x86-64 spill rows.
+  - Open, owner tail: §10.3. Alternating A/B against master (best of 9
+    on the M4, best of 15 on the i9 pinned to LP 10): vm 1.094x with
+    clang and 1.064x with GCC on the M4; fib 1.060x and mandel 1.068x
+    on the i9 (fuel build; mandel's fuel cost there is 1.14x at best
+    of 61, nofuel arm unchanged); every other 2.0 kernel within 5%. The
+    run() code of the old handlers differs only by register naming, so
+    this is layout: with the three handlers moved after `h_fused.inc`,
+    clang vm was 1.057x instead of 1.096x in the same A/B. Also tail's:
+    on Clang 23 x86-64 (ELF and PE, cross-compiled), run()'s
+    stack-pointer operands rose from 686 to 914 (644 to 878): the stack
+    check's read of `x` in the tail handlers makes clang reload a second
+    spilled value before the dispatch of every charged handler. Not run
+    by any ctest gate, nor measured for speed by any host; the baselines
+    keep the old counts so the cross-compiled check fails until fixed.
+  - Open, owner valid/types (M9): with several errors in one module,
+    3.0's `check_module` (reference `valid.ml` 1148-1166) differs from
+    `module.cpp`'s pending order, which is 2.0's, in four ways, all to
+    flip together under `FUNCREFS`: types before imports (2.0 checks
+    imports first); imports left to right (3.0's `check_list` is
+    `fold_left`, 2.0's `fold_right` goes right to left, so two unknown
+    type indexes 5 and 6 give "unknown type 5", not 6); then funcs,
+    memories, tables, globals, data before elems (2.0: globals,
+    tables, memories, elems, data); and every export resolved before
+    `check_names`, so an unknown index anywhere beats a duplicate name
+    (`module.cpp`'s `exportsection` reports whichever export comes
+    first, as 2.0's per-export check did). No runnable spec3 file
+    depends on it; the end of `unit_valid`'s `unit_vextconst` pins
+    2.0's verdict for the last three (no 2.0 type can be invalid)
+    under `V2`, the M6 bits and the default set, for M9 to flip
+    deliberately. The rule, against §11.2's "immutable global": a
+    message's wording may follow 3.0 under any 3.0 bit, but which
+    error a module gets is its verdict, so it waits for the bit
+    whose feature changed it. Owner fuzz: `fuzz/corpus` inputs lack
+    smith's lead byte (they now land in a random feature set), and
+    `gate-oom` and `fuzz-seeds` sweep spec2 only. G-fuzz's 2 CPU-hour
+    budget is owed for every target the M6 library touched.
+  - Gate (round 0; tested at 1e3df01, the four merges plus the first
+    glue; c68e3da adds the emulator timeouts and the baselines):
+    FAIL on G-perf, every other item passing. The Mac's four trees, 0
+    warnings, ctest 3431/3431 (clang) and 3422/3422 (GCC); ASan+UBSan
+    3425/3431 (the six static gates on instrumented code); fuzz tree
+    3433/3433, `fuzz-regress` included; clang and GCC `-O0` trees run
+    the tail-call and extended-constant scripts in every mode. spec3
+    132 of 241 files, 51,284/51,284 commands, and spec2 52,893/52,893,
+    optimized and `--plain` with `--strict-text --strict-swaps`, in all
+    six trees. Every mode's digest equals the default's: spec2
+    `eb48a03ae5d0b094` (canon `89ef23981d16b0e7`, both unchanged),
+    spec3 `d74b7b6b2cdffa58` (canon `3fae90725277fe77`), `tests/wast`
+    `8223ebea7c8d7fa1` (`extconst2.wast` joined the group), fuelout
+    `21ed9b3a84ff20f8`, tailcall `bee30de15bf8a7d9`, tailcallfuel
+    `72913fe672852d96`, extconst `699b5d8910029fac`. G-oom clean.
+    G-frame: run() 128 B / 1296 B at `-O2`/`-O0`, ppc32 320 B / 3008 B,
+    i686 412 B / 1180 B, armhf 144 B / 7152 B, `SWASHM_TEST` `-O0`
+    10736 B; G-dispatch at the new baselines; verifier 493 lines.
+    G-det: one spec2 digest (`b4eb7053...`, as at M4 and M5) and one
+    spec3 digest (`daf4e160...`) over every configuration of the Mac,
+    the Ubuntu VM, the Windows ARM64 VM, biron.local, rat ppc32 and the
+    XP laptop (XP's modes digests equal the Mac's for both suites); the
+    two VMs ran at c68e3da, after the user started them. rat's ppc32
+    Debug build first timed out on `wast-chunk1/tailcall` (the glue's
+    emulator timeouts). §9.3: Ubuntu VM ASan+UBSan GCC 3382/3382 and
+    clang 3387/3387 with spec2 and spec3 both ways, MSan (Release)
+    unit, api, api-plain, interrupt and both suites both ways, TSan the
+    interrupt test five times (22.7k-23.0k random stops, no reports)
+    and api, `-O0` both suites both ways with GCC and clang; rat's
+    native ASan+UBSan the same but `gate-oom/spec2`, past 3000 s on the
+    Pi; ppc32 UBSan (GCC 15 dynamic, QEMU) spec2 and spec3 both ways,
+    no runtime errors. A five-minute ASan+UBSan smoke of all 11 targets
+    found nothing (12.7k to 5.3M executions), smith's seven generating
+    tail calls and extended constants. G-perf (§10.2) at niceness 0:
+    M5's targets hold (clang 0.84x wasm3 at load 1.6-2.1, worst vm
+    1.20x, after a first pass at 2.5-4.7 put vm at 1.26x; GCC 0.87x;
+    the i9 0.71x), but for fuel per kernel on the i9: mandel 1.14x in
+    two runs of best of 61, its nofuel arm as at M5 and its fuel build
+    7% slower. §10.3 fails as the open item above says. The tailcall
+    kernel runs at 0.69x wasm3 (clang), 0.65x (GCC), 0.56x (i9).
+  - Round 1: `m6-fix-tail-r1` (bc4cbbb), `m6-fix-valid-r1` (7e6f7ec)
+    and `m6-fix-fuzz-r1` (0fc8251) merged `--no-ff` into m6 without
+    conflicts. Accepted: tail's handlers and macros in the new
+    `h_tail.inc` (its row in §12.2), included after `h_mem.inc`, with
+    `interp.cpp`'s include line, run()'s `[[gnu::aligned(64)]]`, the
+    `STACKEND` local and macro (run()'s volatile copy of `x->stackend`
+    on x86-64, `x->stackend` elsewhere), the host-callee tests'
+    `__builtin_expect`, and the clang-only `gate-dispatch-x64`
+    (`tools/CMakeLists.txt`). Valid's rejection of the check-order item
+    for M6 (the order is 3.0's `check_module` restructuring, which
+    belongs to `FUNCREFS`; switching it under an M6 bit would break
+    §11's one-bit-each rule) with its `unit_valid` test pinning 2.0's
+    order under `V2`, `V2 | TAILCALL | EXTCONST` and the default set, so
+    that M9 flips it deliberately; the item stays open for valid/types
+    at M9. Fuzz: every smith target's corpus migrated to the lead byte
+    (`fuzz_oom`'s after its 7 case bytes), `fuzz/corpusdigest.cpp` and
+    `fuzz/corpus.digest` (CTest `fuzz-corpus-digest`, the migrated
+    corpus making exactly M5's modules), 179 tail-call and
+    extended-constant seeds for `fuzz_load`, `gate-oom/spec3` and
+    `fuzz-seeds/spec3/*` (`tests/CMakeLists.txt`, the seeds target in
+    `fuzz/CMakeLists.txt`), and their §1.1 and §9 rows. G-fuzz stays
+    owed (fuzz's deferral accepted: the budget counts only on the final
+    library).
+  - Round 1 glue: `tools/dispatch-baselines.txt` re-recorded for the
+    moved handlers (Clang x86-64 counts 930, spills 712 ELF and 692 PE,
+    Clang i386 1521, GNU-15 289, GNU-16 pe-x86-64 95 and pe-i386 5063;
+    9c5d2ee); `gate-dispatch-x64` finds the compiler's `llvm-objdump`
+    (276ba83): on the Ubuntu VM `CMAKE_OBJDUMP` is GNU objdump for
+    aarch64, which can't read the x86-64 object, and the test failed in
+    both clang trees of the matrix. (Clang 21 there counts 919 and 938
+    spills; no baseline, so it prints the lines.)
+  - Gate (round 1; tested at fe3fe36, the merges, with the glue on
+    top): FAIL on G-perf, every other item passing on all six hosts.
+    The Mac's four trees, 0 warnings, ctest 3436/3436 (clang) and
+    3426/3426 (GCC); ASan+UBSan 3430/3436 (the six static gates on
+    instrumented code); fuzz tree 3438/3438 with `fuzz-regress`,
+    `fuzz-corpus-digest` and `gate-oom/spec3`; clang and GCC `-O0`
+    trees, the tail-call and extended-constant scripts 59/59. spec3
+    132 of 241 files, 51,284/51,284, and spec2 52,893/52,893, optimized
+    and `--plain` with `--strict-text --strict-swaps`, in all six
+    trees; every mode's digest as in round 0 (spec2 `eb48a03ae5d0b094`
+    and canon `89ef23981d16b0e7` unchanged). G-frame: run() 128 B /
+    1296 B, ppc32 320 B / 3008 B, i686 412 B / 1180 B, armhf 144 B /
+    7152 B, `SWASHM_TEST` `-O0` 10736 B, GCC 112 B / 192 B; G-dispatch
+    at the new baselines; verifier 493 lines. G-det: one spec2 digest
+    (`b4eb7053...`) and one spec3 digest (`daf4e160...`) over all 20
+    configurations of the six hosts. §9.3 on the Ubuntu VM (ASan+UBSan
+    GCC 3386/3386 and clang 3391/3391 with spec2 and spec3 both ways,
+    MSan, TSan interrupt x5 at 22.8k-23.1k random stops with no
+    reports, `-O0` both suites both ways) and ppc32 UBSan on rat, all
+    clean. Smoke: 11 targets, 300 s each, clean. G-perf (§10.2) at
+    niceness 0 holds M5's targets everywhere: speed 0.84x / 0.86x /
+    0.70x wasm3 (clang, GCC, the i9), fuel 1.007x / 1.000x / 1.013x
+    (r61; worst hostcall 1.050x, sieve 1.039x, crc32 1.094x; the i9's
+    mandel 1.067x, against 1.14x in round 0), slice, `-O0`, load and
+    vshare. §10.3 against master (alternating): clang vm 0.985x, GCC
+    vm 0.968x, the i9 fib 0.990x and mandel 1.007x, every 2.0 kernel
+    within 5% but one: GCC 16's arm64 hostcall, 0.199 s against 0.147
+    s at best of 25 (1.35x; 0.20-0.27 s against 0.14-0.18 s run by
+    run). Built from the same source without the two
+    `__builtin_expect(f->host, 0)` in `h_tail.inc` it is 0.15 s, so
+    the expect reshapes GCC's arm64 code for the host-call path; but
+    without it Clang 23 x86-64's spills return to 918 (PE 882). The
+    i9 (GCC x86-64) keeps hostcall at 0.987x and clang arm64 at 0.96x
+    with it. Open, owner tail: keep the expect only where it pays, or
+    find another shape. The tailcall kernel: 0.69x wasm3 (clang),
+    0.65x (GCC), 0.55x (i9).
+  - Round 2: `m6-fix-tail-r2` (b8cdd92) merged `--no-ff` into m6
+    without conflicts (d482699). Accepted: under GCC on AArch64 only
+    (`TAILHOSTCOPY`), `TCALLX` and `TCALLI` keep the expect and jump to
+    `tailhost`, a copy of run()'s `hostcall` in `h_tail.inc` that exits
+    through the shared `hoststatus`, so that CALLX's `hostcall` block
+    keeps master's predecessors; every other compiler and target
+    preprocesses to round 1's source. The contract change outside the
+    owner's files, a comment line at `interp.cpp`'s `hostcall` pointing
+    to the copy, is accepted: the two must stay in step (§11.1). The
+    regression tests in `tests/wast/tailcall.wast` (tail-called host
+    callees that grow memory, through `return_call` and
+    `return_call_indirect`, then a store and load in the new page by
+    the caller's caller; a host trap through `return_call_indirect` on
+    a second table) run in every mode; the tailcall script's digest is
+    now `37d02ea9d5a7d7c0`. Glue: `tools/dispatch-baselines.txt`
+    GNU-16 arm64 929 -> 930, the copy's dispatch (47402f4).
+  - Gate (round 2, at 47402f4): PASS on every reachable host; biron
+    did not resolve (`biron.local`, mDNS) from 20:37 to 22:05 and is
+    recorded unreachable. Its GCC x86-64 code is round 1's (the
+    mingw x86-64 dispatch counts, 916 and 95 spills, are unchanged),
+    so its round-1 results stand. The Mac's four trees, 0 warnings,
+    ctest 3436/3436 (clang) and 3426/3426 (GCC); ASan+UBSan 3430/3436
+    (the six static gates on instrumented code); fuzz tree 3438/3438;
+    clang and GCC `-O0`, tail-call and extended-constant scripts
+    59/59. spec3 132 of 241 files, 51,284/51,284, and spec2
+    52,893/52,893, optimized and `--plain`, `--strict-text
+    --strict-swaps`, in all six trees; every mode's digest equal (spec2
+    `eb48a03ae5d0b094`, canon `89ef23981d16b0e7`, spec3
+    `d74b7b6b2cdffa58` / `3fae90725277fe77` unchanged). Static gates as
+    in round 1 but GNU-16 arm64 dispatch 930. G-det: one spec2 digest
+    (`b4eb7053...`) and one spec3 digest (`daf4e160...`) over 14
+    configurations (mac, ubuntu, win, rat, xp). §9.3 on the Ubuntu VM
+    (ASan+UBSan GCC 3386/3386 and clang 3391/3391, MSan, TSan interrupt
+    x5 at 22.8k-23.4k random stops, `-O0`) and ppc32 UBSan on rat, all
+    clean. Smoke: 11 targets, 300 s each, clean. G-perf on the M4 at
+    niceness 0 holds M5's targets: speed 0.84x / 0.84x wasm3 (clang,
+    GCC), fuel 1.013x / 1.000x (r61; worst fib 1.052x, memops 1.033x),
+    slice 1.000x / 0.995x, `-O0` worst 4.22x / 3.06x, load 1.56x /
+    1.64x, vshare worst 22.7% / 19.1%. §10.3 against master, best of 9
+    alternating: geomean 1.003x (clang) and 0.992x (GCC), no 2.0
+    kernel above 1.015x; best of 25 on the closest: clang matmul
+    1.016x, fib 1.013x, hostcall 1.008x; GCC hostcall 0.979x (0.141 s
+    against 0.144 s; every round's best of 5 0.141-0.143 s against
+    0.144-0.181 s), vm 0.961x. GCC's hostcall is bimodal from process
+    to process, though: of 40 alternating runs, 16 at 0.13-0.14 s CPU
+    and 12 at 0.28-0.29 s, against master's 0.14-0.22 s (median 0.18
+    against 0.17 s, mean 0.199 against 0.176 s). Best-of, §10's
+    measure, passes; the slow mode is noted for the lead. Clang's matmul
+    best-of does not hold at 1.016x either: the review's alternating
+    A/Bs gave 1.036x (best of 15 and of 31), and the design fix's
+    1.039x (best of 31, load 2.2-7.0) and 0.985x (best of 41, load
+    about 11), while every set's median is 1.06x-1.07x (0.214 s against
+    0.200 s, 0.220 against 0.206). Fuel is identical (1078291297) and
+    run() moved from 0x3480 to 0x3540, so the shift is layout; best-of
+    passes, but the margin is about 4%, not 1.6%. The
+    tailcall kernel: 0.70x wasm3 (clang), 0.68x (GCC); fuel
+    0.967x / 0.927x; `-O0` 2.13x / 1.81x.
+  - Review (m6b): eleven fix branches merged `--no-ff` into m6 in this
+    order, at 627242d: const (4da0728), bench (c883c80), tail
+    (bb2bd30), embed (ab8e698), core (33f230d), build (a8af99c), runner
+    (e0b82e7), smith (53ec33a), design (ad2cad2), fuzz (58a307b) and
+    valid (47e302e). One conflict, design's against tail's in the
+    design-code gate (the §9.4 row and `tools/gateselftest.cmake`'s
+    fixture): both kept, the fixture holding `h_x.inc`'s `otherhost`
+    and tail's `h_tail.inc` `tailhost` with its drifting `codetree3`.
+    Fixed: tail, `resumecheck()` (`swashm_resume` drops a stale
+    host-resume mark when the call at `x->r.ip` is gone or a
+    `CALLI`/`TCALLI` rerun's table entry is no longer the marked host
+    function; §2.2), the verifier's position rule (a `Code` in
+    `m->codes` sits at `funcidx - nfuncimports`; §6.13, `slowverify`
+    mirrors it), `fuzz_verify` generating and placing `TCALLX`/`TCALLI`
+    with `RETN`, accumulator-across-tail-call mutants caught, the
+    dispatch gate requiring `tailentry()` and its calling nothing, and
+    the design-code check `11.1:tailhost`; const, §8.1's initializer
+    stack bound and limit, the phantom `inittables()`, `ConstTypes`'s
+    comment, with tests; core, 32-bit ARM VFP's asm `FOP` (no fused
+    `VNMLS`/`VMLS`; §7.8) and 8-aligned table elements on i686
+    (`swashm_newtable`); build, `gate-frames-O0` at the armhf 8 KiB in
+    any tree whose own compiler is 32-bit ARM GCC (`gate-arm32probe`,
+    `-native`; §7.7, §9.4), and the armhf frame gates skip, not pass,
+    without their object; runner, the digest references kept for a
+    pre-converted tree (`swashm_digest_ref_ok`); embed, tail calls in
+    backtraces (embedding §8, §11.1; `test_tailbt`) and the header
+    title; smith, `fuzz_stack`'s indirect, peer and host prologues
+    (`TCALLX`, `TCALLI`, the instance switch and the host path now
+    reached), the tailcall kernel's comment, and `campaign.sh -3` with
+    three wasm3 divergences triaged as wasm3's (fuzz/ledger.md);
+    design, §6.13, §7.3, §7.4, §9.2, §9.3, §12.2 and §12.3 brought up
+    to the code, each by a new design-code or interfaces check; fuzz,
+    `campaign.sh`'s smith deps read from `smith.cpp`'s includes; bench,
+    run.py's tailcall text and cost footer, and the M6 sections of
+    `bench/baseline.md`; valid, the M9 check-order item completed
+    above. Contract changes accepted: `resumecheck()` in `interp.cpp`
+    called from `api.cpp`; the verifier's position rule; `FOPASM` 1 on
+    32-bit ARM VFP; `swashm_newtable`'s 8-byte alignment; the dispatch,
+    interfaces and design-code gates' new checks; smith's peer module
+    with `f7` and a second table (only recurse modules import it).
+    Rejected, recorded: tail's GCC hostcall bimodality (no fix in
+    tail's files: the slow mode follows the arena's address, near the
+    image 0.14 s in 10 of 10 runs, at macOS's usual far placement
+    0.29-0.31 s, with the tail handlers never run; for the lead,
+    whether §10.3 should also judge a median); fuzz's G-fuzz, still
+    owed on the final library.
+  - Gate (review, at 627242d): PASS on every reachable host. Not
+    reachable: the Windows ARM64 VM (stopped; a VM is the user's to
+    start), the XP laptop (no answer) and biron.local (did not
+    resolve, retried at the end). The Mac's four trees, 0 warnings,
+    ctest 3437/3437 (clang) and 3428/3428 (GCC); ASan+UBSan 3431/3437
+    (the six static gates on instrumented code); fuzz tree 3439/3439;
+    clang and GCC `-O0` 3437/3437 and 3428/3428 with 0 warnings. spec3
+    132 of 241 files, 51,284/51,284, and spec2 52,893/52,893,
+    optimized and `--plain`, `--strict-text --strict-swaps`, in all
+    eight trees; every mode's digest equal in six (spec2
+    `eb48a03ae5d0b094`, canon `89ef23981d16b0e7`, spec3
+    `d74b7b6b2cdffa58` / `3fae90725277fe77`, `tests/wast`
+    `8223ebea7c8d7fa1`, tailcall `37d02ea9d5a7d7c0`, unchanged). Static
+    gates as in round 2 (G-dispatch arm64 clang 917/46, GCC 930/24,
+    pe64 916/95, pe32 874/5063, x64 930/712; `tailentry()` and
+    `zeroslots()` call nothing) but the verifier at 500 lines and 61
+    interface prototypes. G-det: one spec2 digest (`b4eb7053...`) and
+    one spec3 digest (`daf4e160...`) over mac, ubuntu and rat. §9.3 on
+    the Ubuntu VM (ASan+UBSan GCC 3392/3392 and clang 3396/3396, MSan,
+    TSan interrupt x5 at 23.5k-23.7k random stops, api, `-O0`) and
+    ppc32 UBSan on rat, all clean. Smoke: 11 targets, 300 s each,
+    clean (15.8k to 4.65M executions). G-perf on the M4 at niceness 0
+    holds M5's targets: speed 0.83x / 0.85x wasm3 (clang, GCC), fuel
+    1.011x / 1.004x (r61; worst hostcall 1.049x, memops 1.044x), slice
+    1.001x / 0.990x, `-O0` worst 4.22x / 3.06x, load 1.53x / 1.64x,
+    vshare worst 20.4% / 18.0%. §10.3 against master, best of 9
+    alternating: geomean 1.005x (clang) and 0.986x (GCC), every 2.0
+    kernel within 1.3% but clang's matmul, 1.082x; best of 25 on the
+    marginal kernels, matmul 0.995x, and of 41 more single runs 1.021x
+    (median 1.051x), so it passes by best-of with its median at the
+    line, as above. GCC's hostcall: best 0.14 s against 0.14 s, 14 of
+    30 processes 0.25 s or more. The tailcall kernel: 0.70x wasm3
+    (clang), 0.68x (GCC); fuel 0.996x / 0.945x; `-O0` 2.19x / 1.78x.
+  - G-fuzz (after the review, at 8565ce4): 2 CPU-hours for each of
+    the eleven targets (`fuzz/campaign.sh -t owed -j 2 -p 4 2`), no
+    findings, 0.38M (`fuzz_stack`) to 80M (`fuzz_validdiff`)
+    executions; `fuzz/campaign.sh -O 2` passes. G-det on the Windows
+    VM, XP and biron and biron's G-perf remain owed at this library,
+    for when those hosts answer.

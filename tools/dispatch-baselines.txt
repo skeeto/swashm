@@ -34,25 +34,50 @@
 # by I64STORE_AD in h_mem.inc); re-recorded the same way on m5 after
 # round 2 (E10's -O0 work changed no count): every row +2 but Clang
 # i386 -2 (acc is dead there); none collapsed.
-914 Clang-23 mach-o arm64 cet=0
-926 GNU-16 mach-o arm64 cet=0
-927 Clang-23 elf64-x86-64 cet=0
-927 Clang-23 elf64-x86-64 cet=1
-682 Clang-23 elf32-i386 cet=0
-925 Clang-23 pe-x86-64 cet=0
-909 GNU-15 elf64-x86-64 cet=1
-913 GNU-16 pe-x86-64 cet=0
-871 GNU-16 pe-i386 cet=0
+# M6 (tail calls, 2026-12): three handlers, TCALL, TCALLX and TCALLI
+# (h_ctl.inc), re-recorded at the M6 gate the same way (Clang x86 and
+# both mingw rows cross-compiled on the Mac, GNU-15 on rat): every row
+# +3 but Clang x86-64 +1 and Clang i386 +14; none collapsed.
+# M6 gate round 1 (m6-fix-tail-r1: the handlers in h_tail.inc after
+# h_mem.inc, run() aligned to 64): re-recorded the same way; Clang
+# x86-64 rows +2, every other count unchanged.
+# M6 gate round 2 (m6-fix-tail-r2: under GCC on AArch64, TCALLX and
+# TCALLI go to tailhost, a copy of hostcall in h_tail.inc): GNU-16 arm64
+# +1, for the copy's dispatch; every other compiler and target
+# compiles the same code as round 1, its counts unchanged.
+917 Clang-23 mach-o arm64 cet=0
+930 GNU-16 mach-o arm64 cet=0
+930 Clang-23 elf64-x86-64 cet=0
+930 Clang-23 elf64-x86-64 cet=1
+696 Clang-23 elf32-i386 cet=0
+930 Clang-23 pe-x86-64 cet=0
+912 GNU-15 elf64-x86-64 cet=1
+916 GNU-16 pe-x86-64 cet=0
+874 GNU-16 pe-i386 cet=0
 # M5 spills (m5b core r1, 2026-12): "spills COUNT KEY", run()'s
 # stack-pointer operands, the check on ACCKILL (dispatch.cmake), on m5
 # as the gate ran it, recorded the same way as the counts (Clang x86
 # and both mingw rows cross-compiled on the Mac). GNU-15 on rat has
 # none yet: its gate prints the line to add.
-spills 50 Clang-23 mach-o arm64 cet=0
+# M6 spills (M6 gate): the tail-call handlers moved them, recorded the
+# same way, and GNU-15 on rat recorded for the first time (281 before
+# M6). Not re-recorded: Clang 23's x86-64 rows (ELF 686 -> 914, PE 644
+# -> 878). The tail-call stack check's read of x makes clang reload a
+# second value before the dispatch of every charged handler there, the
+# regression this check exists to catch, so those two keys fail until
+# the tail owner fixes it (design §17, M6).
+# M6 gate round 1: fixed by m6-fix-tail-r1 (STACKEND, run()'s volatile
+# copy of x->stackend on x86-64; the host-callee test expected false),
+# which brings back master's one fp reload per charged dispatch. Every
+# row re-recorded the same way: Clang x86-64 ELF 712 (+26 on master's
+# 686) and PE 692 (+48), Clang i386 1521, GNU-15 289, GNU-16
+# pe-x86-64 95 and pe-i386 5063; the arm64 rows unchanged.
+spills 46 Clang-23 mach-o arm64 cet=0
 spills 24 GNU-16 mach-o arm64 cet=0
-spills 686 Clang-23 elf64-x86-64 cet=0
-spills 686 Clang-23 elf64-x86-64 cet=1
-spills 1610 Clang-23 elf32-i386 cet=0
-spills 644 Clang-23 pe-x86-64 cet=0
-spills 87 GNU-16 pe-x86-64 cet=0
-spills 4995 GNU-16 pe-i386 cet=0
+spills 712 Clang-23 elf64-x86-64 cet=0
+spills 712 Clang-23 elf64-x86-64 cet=1
+spills 1521 Clang-23 elf32-i386 cet=0
+spills 692 Clang-23 pe-x86-64 cet=0
+spills 289 GNU-15 elf64-x86-64 cet=1
+spills 95 GNU-16 pe-x86-64 cet=0
+spills 5063 GNU-16 pe-i386 cet=0

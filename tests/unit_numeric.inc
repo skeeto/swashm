@@ -431,14 +431,18 @@ static void unit_numeric_helpers()
 
     // add and mul with two NaNs give the first, quieted, whatever order
     // the compiler would pick, also as an R chain composes them. On
-    // AArch64 and x86 SSE the order is pinned by an asm instruction, not
-    // by a select on the critical path (mandel lost 17% to that, §10.2).
-    // AArch64 prefers a signaling second operand over a quiet first.
-    // Windows on ARM's i686 emulation does too (x86-64's does not), so
-    // either passes there (sfirst = -1). QEMU user-mode x86 (10.2)
-    // returns the larger payload for SSE, unlike the hardware, Rosetta
-    // and Windows' x86-64 emulation, so this and nanorder.wast fail there.
+    // AArch64, x86 SSE and 32-bit ARM VFP the order is pinned by an asm
+    // instruction, not by a select on the critical path (mandel lost 17%
+    // to that, §10.2). AArch64 (and VFP) prefers a signaling second operand
+    // over a quiet first. Windows on ARM's i686 emulation does too
+    // (x86-64's does not), so either passes there (sfirst = -1). QEMU
+    // user-mode x86 (10.2) returns the larger payload for SSE, unlike the
+    // hardware, Rosetta and Windows' x86-64 emulation, so this and
+    // nanorder.wast fail there. A mul then a sub must not merge into
+    // VFP's VMLS or VNMLS, which pick another NaN (F64MULSUB, F64MULSUBR).
 #if defined(__aarch64__)
+    i32 pinned = 1, sfirst = 0;
+#elif defined(__arm__) && defined(__ARM_FP) && (__ARM_FP & 8)
     i32 pinned = 1, sfirst = 0;
 #elif defined(__SSE2_MATH__) && defined(__i386__)
     i32 pinned = 1, sfirst = -1;
@@ -473,6 +477,9 @@ static void unit_numeric_helpers()
         expect(f64mul(qc, f64add(qa, qb)) == qc);   // F64ADDMULR
         expect(f64add(qc, f64mul(qa, F64ONE)) == qc);   // F64MULADDR
         expect(f64add(f64mul(qa, F64ONE), qc) == qa);   // F64MULADD
+        volatile u64 va = qa, vb = F64ONE, vc = qc;     // not folded
+        expect(f64sub(f64mul(va, vb), vc) == qa);       // F64MULSUB
+        expect(f64sub(vc, f64mul(va, vb)) == qc);       // F64MULSUBR
         u64 qs = sfirst ? qa : sb|F64QUIET;
         u64 qt = sfirst<0 ? sb|F64QUIET : qs;
         u64 ra = f64add(qa, sb), rm = f64mul(qa, sb);

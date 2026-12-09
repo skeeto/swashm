@@ -753,6 +753,7 @@ struct swashm_Exec {
     Cell             stub[3];   // ENTER (2 cells), EXIT: under every
                                 //   activation
     void            *calli;     // run()'s CALLI label (callhostfn)
+    void            *tcalli;    // run()'s TCALLI label (callhostfn)
     // swashm_Call.resumed: hoststatus records the host function whose
     // status ended or stopped the activation, and its call instruction.
     // The next callhost reports resumed if both match, then clears them,
@@ -1111,6 +1112,11 @@ struct Memarg { u64 offset; u32 mem; };
 //                            argument's slot
 //   call_indirect          xcall(x, WOP_CALLINDIRECT, typeidx, table): the
 //                            arguments, then the i32 index on top
+//   return_call, return_call_indirect (3.0)
+//                          xcall(x, WOP_RETURNCALL or
+//                            WOP_RETURNCALLINDIRECT, ...) as call and
+//                            call_indirect; then the frame becomes
+//                            unreachable
 //   block, loop, if        xblock(x, ctl), below
 //   else                   xelse(x, ctl), below
 //   end                    xend(x, ctl), below
@@ -1243,6 +1249,8 @@ static i32  run(swashm_Exec *, void *const **labels);  // §7.1
 static i64  callhost(swashm_Exec *, swashm_Func *, u64 *args, i64 fuel);
 [[gnu::noinline]]
 static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
+[[gnu::noinline]]
+static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1)
 
 // store.cpp: memgrow and tablegrow return the old size, or -1. They only
 // allocate, repeating the limit check as a backstop, and never charge:

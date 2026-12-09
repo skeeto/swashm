@@ -9,10 +9,15 @@
 //   wasm3     with -DSWASHM_DIFF_WASM3 (CMake SWASHM_FUZZ_WASM3), 2.0
 //             without SIMD, linked from an out-of-tree libm3.a built
 //             with -Dd_m3GuardedMemory=0; it sits out every module that
-//             uses v128 (Smith.simd);
+//             uses v128 (Smith.simd); the wasm3 checkout in use runs
+//             return_call, return_call_indirect and extended constants,
+//             so modules with those take part;
 //   wabt      with -DSWASHM_DIFF_WABT (CMake SWASHM_FUZZ_WABT), libwabt's
 //             interpreter in process, its features cut back to 2.0, SIMD
-//             included.
+//             included, plus tail calls and extended constants for a
+//             module that uses them (Smith.features; smith keeps
+//             global.get of defined globals out of constant expressions
+//             under config.diff, which wabt rejects).
 // Each instantiates (the start function included), then makes the same
 // export calls, each with the budget reset. Oracles, each a trap after
 // both outcomes on stderr:
@@ -34,8 +39,10 @@
 // go on; when swashm drops out, the first engine left stands in as the
 // base. Built without either engine, fuzz_diff compares swashm with
 // itself, plain against optimized, which keeps it building and running
-// everywhere. With wasm3 built in, smith avoids a shape wasm3 gets
-// wrong (config.wasm3: br_if out of a multi-value block, not taken).
+// everywhere. With wasm3 built in, smith avoids the shapes wasm3 gets
+// wrong (config.wasm3: br_if out of a multi-value block, not taken;
+// blocks of two or more params; a signaling NaN out of an f32 block).
+// fuzz/campaign.sh -3 builds it so.
 // Seeds: any bytes. Run with
 // ASAN_OPTIONS=detect_container_overflow=0 when wabt is in, since
 // libwabt.a is not instrumented. Owner: M2 smith; SIMD, M3 smith.
@@ -477,7 +484,8 @@ struct Wb {
     wi::Module::Ptr    mod;
 };
 
-static wabt::Features wbfeatures()
+// 2.0 with SIMD, and the 3.0 features the module uses (Smith.features).
+static wabt::Features wbfeatures(u32 uses)
 {
     wabt::Features f;
     f.disable_exceptions();
@@ -500,6 +508,12 @@ static wabt::Features wbfeatures()
     f.enable_multi_value();
     f.enable_bulk_memory();
     f.enable_reference_types();
+    if (uses & SMITH_TAILCALL) {
+        f.enable_tail_call();
+    }
+    if (uses & SMITH_EXTCONST) {
+        f.enable_extended_const();
+    }
     return f;
 }
 
@@ -513,10 +527,10 @@ static Res wbtrap(wi::Trap::Ptr &trap)
     return r;
 }
 
-static Res wbopen(Wb *w, u8 *wasm, iz len)
+static Res wbopen(Wb *w, u8 *wasm, iz len, u32 uses)
 {
     Res            r = {};
-    wabt::Features f = wbfeatures();
+    wabt::Features f = wbfeatures(uses);
     w->store = new wi::Store(f);
     wabt::ReadBinaryOptions options(f, 0, false, true, false);
     wabt::Errors    errors;
@@ -703,9 +717,10 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig cfg = {};
-    cfg.diff    = 1;
+    cfg.diff     = 1;
+    cfg.features = SMITH_TAILCALL | SMITH_EXTCONST;
     #ifdef SWASHM_DIFF_WASM3
-    cfg.wasm3   = 1;
+    cfg.wasm3    = 1;
     #endif
     budgetvalue = DIFF_BUDGET;
     Smith          sm = smith(&a, input, len, cfg);
@@ -758,7 +773,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     #endif
     #ifdef SWASHM_DIFF_WABT
     Wb  wb  = {};
-    Res rb  = wbopen(&wb, sm.wasm, sm.len);
+    Res rb  = wbopen(&wb, sm.wasm, sm.len, sm.features);
     b32 swb = rb.status != R_SKIP;
     if (swb) against(&en, "wabt", &rb, none, 0, -1);
     #endif

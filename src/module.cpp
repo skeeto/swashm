@@ -623,23 +623,73 @@ static Instr walkstep(Decode *d, Reader *r, Walk *w)
     return in;
 }
 
+// The operand types of an extended constant expression (§11.2): two bits
+// an entry, enough for its binary operators, which take two of i32 or
+// i64. The entries beyond the inline ones go at perm's front, which
+// constant restores, growing by doubling. Each value takes at least two
+// input bytes, so the codes cost at most a quarter byte per input byte.
+// Each growth abandons the buffer before it, so the garbage is about as
+// much again: under half a byte per input byte in all, and less than the
+// copy of the expression that constant keeps in their place.
+enum { CT_I32 = 1, CT_I64 = 2, CT_OTHER = 3 };
+
+struct ConstTypes {
+    u8 *codes;                  // small, or perm's front
+    iz  cap;                    // entries codes holds
+    u8  small[16];
+};
+
+static i32 ctget(ConstTypes *s, iz i)
+{
+    return s->codes[i>>2] >> (i&3)*2 & 3;
+}
+
+// Set entry i, the new top: the bits above it in its byte are garbage.
+static b32 ctset(Decode *d, Reader *r, ConstTypes *s, iz i, i32 code)
+{
+    if (i == s->cap) {
+        iz    len  = s->cap / 4;
+        byte *more = makebytes(d->ld.perm, 2*len, 1);
+        if (!more) {
+            fail(&d->ld.err, SWASHM_OOM, "out of memory");
+            r->beg = r->end;
+            return 0;
+        }
+        xcpy(more, s->codes, len);
+        s->codes = (u8 *)more;
+        s->cap   = 2 * s->cap;
+    }
+    i32 shift = (i32)(i&3) * 2;
+    i32 keep  = s->codes[i>>2] & ((1<<shift) - 1);
+    s->codes[i>>2] = (u8)(keep | code<<shift);
+    return 1;
+}
+
 // A constant expression up to its end, decoded as the reference's
 // instr_block and end_, then validated as its check_const: constness
-// over the top-level instructions in order, against the imported
-// globals (C′), then typing, which must leave exactly a want.
-static Const constant(Decode *d, Reader *r, ValType want)
+// over the top-level instructions in order, against the first nglobals
+// globals, then typing, which must leave exactly a want. With EXTCONST
+// constness admits i32 and i64 add, sub and mul, and typing tracks the
+// operand types. ConstExpr.depth is the peak of the slots the values
+// take; evaluation (instance.cpp) never needs more.
+static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
 {
     Const          c    = {};
     swashm_Module *m    = d->ld.m;
     byte          *mark = d->ld.perm->beg;
     u8            *beg  = r->beg;
+    b32            ext  = d->ld.features & SWASHM_F_EXTCONST;
     Pend           consterr = {};
     Pend           typeerr  = {};
     i32            ninstr   = 0;
-    i32            nvals    = 0;
-    ValType        top      = 0;
+    iz             nvals    = 0;            // operand stack height
+    ValType        bottom   = 0;            // the bottom value's type
     i32            slots    = 0;
+    i32            peak     = 0;
+    ConstTypes     types    = {};
     Walk           w        = {};
+    types.codes = types.small;
+    types.cap   = 4 * countof(types.small);
 
     for (;;) {
         Instr in = walkstep(d, r, &w);
@@ -658,7 +708,8 @@ static Const constant(Decode *d, Reader *r, ValType want)
             ninstr++;
         } else {
             ninstr++;
-            ValType t = 0;
+            ValType t     = 0;
+            ValType binop = 0;          // an extended operator's type
             switch (row) {
             case WOP_I32CONST:  t = VT_I32;   break;
             case WOP_I64CONST:  t = VT_I64;   break;
@@ -681,7 +732,7 @@ static Const constant(Decode *d, Reader *r, ValType want)
                 c.item.index = (u32)x;
                 break;
             case WOP_GLOBALGET:
-                if (x >= (u64)m->nglobalimports) {
+                if (x >= (u64)nglobals) {
                     note(&consterr, inputoff(d, at),
                          unknownmsg(MK_GLOBAL, x));
                 } else if (m->globals[x].mut) {
@@ -693,18 +744,47 @@ static Const constant(Decode *d, Reader *r, ValType want)
                 c.item.op    = ITEM_GLOBAL;
                 c.item.index = (u32)x;
                 break;
+            case WOP_I32ADD: case WOP_I32SUB: case WOP_I32MUL:
+                binop = VT_I32;
+                break;
+            case WOP_I64ADD: case WOP_I64SUB: case WOP_I64MUL:
+                binop = VT_I64;
+                break;
             default:
                 note(&consterr, inputoff(d, at),
                      "constant expression required");
             }
-            if (t) {
+            if (binop && !ext) {
+                binop = 0;
+                note(&consterr, inputoff(d, at),
+                     "constant expression required");
+            }
+
+            if (typeerr.msg || consterr.msg) {
+                // typing stopped at its first error
+            } else if (binop) {
+                i32 code = binop==VT_I32 ? CT_I32 : CT_I64;
+                if (nvals<2 || ctget(&types, nvals-1)!=code ||
+                    ctget(&types, nvals-2)!=code) {
+                    note(&typeerr, inputoff(d, at), "type mismatch");
+                } else {
+                    nvals--;
+                    slots--;
+                    bottom = nvals==1 ? binop : bottom;
+                }
+            } else if (t) {
+                i32 code = t==VT_I32 ? CT_I32 : t==VT_I64 ? CT_I64 : CT_OTHER;
+                if (ext && !ctset(d, r, &types, nvals, code)) {
+                    break;
+                }
+                bottom = nvals ? bottom : t;
                 nvals++;
-                top    = t;
                 slots += vtwidth(t);
+                peak   = slots>peak ? slots : peak;
             }
         }
     }
-    d->ld.perm->beg = mark;             // the nesting bits
+    d->ld.perm->beg = mark;             // the nesting bits, the types
     if (d->ld.err.status) {
         return c;
     }
@@ -713,7 +793,7 @@ static Const constant(Decode *d, Reader *r, ValType want)
         c.err = consterr;
     } else if (typeerr.msg) {
         c.err = typeerr;
-    } else if (nvals!=1 || !vtsub(m, top, want)) {
+    } else if (nvals!=1 || !vtsub(m, bottom, want)) {
         note(&c.err, inputoff(d, beg), "type mismatch");
     }
     if (ninstr != 1) {
@@ -722,9 +802,26 @@ static Const constant(Decode *d, Reader *r, ValType want)
     swashm_Str kept = keepcopy(d, beg, r->beg - beg);
     c.expr.beg   = kept.data;
     c.expr.len   = (i32)kept.len;
-    c.expr.depth = slots;
-    m->constdepth = slots>m->constdepth ? slots : m->constdepth;
+    c.expr.depth = peak;
+    m->constdepth = peak>m->constdepth ? peak : m->constdepth;
     return c;
+}
+
+// The globals a constant expression may name (§11.2): 2.0's only the
+// imported ones. With EXTCONST a global's initializer sees those before
+// it, own is its index among the own globals, a segment's offset or
+// item (own -1) every global, and a table initializer (own -2), checked
+// before the globals as in the reference, still the imported ones.
+static i32 constglobals(Decode *d, i32 own)
+{
+    swashm_Module *m = d->ld.m;
+    if (!(d->ld.features & SWASHM_F_EXTCONST) || own==-2) {
+        return m->nglobalimports;
+    } else if (own == -1) {
+        return m->nglobals;
+    }
+    i32 n = m->nglobals - m->nglobalimports;
+    return m->nglobalimports + (own<n ? own : n);
 }
 
 
@@ -1029,16 +1126,42 @@ static void tablesection(Decode *d, Reader *r)
     }
     m->ntables = m->ntableimports + (i32)(n<=(u32)cap ? n : (u32)cap);
     for (u32 i = 0; i < n; i++) {
-        u8      *tat = r->beg;
-        TableDef t   = {};
+        u8      *tat  = r->beg;
+        TableDef t    = {};
+        Const    c    = {};
+        b32      init = r->beg<r->end && *r->beg==0x40 &&
+                        (d->ld.features & SWASHM_F_EXTCONST);
+        if (init) {
+            r->beg++;
+            u8 *zat = r->beg;
+            if (readbyte(r) && !r->err->status) {
+                failat(r, zat, SWASHM_MALFORMED, "zero byte expected");
+            }
+        }
         t.type = reftype(d, r);
         t.lim  = limits(r);
+        if (init && !r->err->status) {
+            c = constant(d, r, t.type, constglobals(d, -2));
+            t.init = c.expr;
+        }
+        if (init && d->ld.err.status==SWASHM_MALFORMED) {
+            // The reference tries this form, and on a decoding error
+            // anywhere in it decodes the plain form, which fails at the
+            // 0x40 as a reference type.
+            d->ld.err      = {};
+            d->ld.err.func = -1;
+            r->beg         = tat;
+            reftype(d, r);
+        }
         if (r->err->status || !charge(d, r, tat, 1)) {
             return;
         }
         char const *msg = checktable(t.lim);
         if (msg) {
             note(&d->pend[P_TABLE], inputoff(d, tat), msg);
+        }
+        if (c.err.msg) {
+            note(&d->pend[P_TABLE], c.err.offset, c.err.msg);
         }
         if (i < (u32)cap) {
             m->tables[m->ntableimports+i] = t;
@@ -1091,7 +1214,7 @@ static void globalsection(Decode *d, Reader *r)
         if (r->err->status) {
             return;
         }
-        Const c = constant(d, r, g.type);
+        Const c = constant(d, r, g.type, constglobals(d, (i32)i));
         if (r->err->status || !charge(d, r, gat, 1)) {
             return;
         }
@@ -1278,7 +1401,7 @@ static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
         if (flag & 2) {
             s->table = readu32(r);
         }
-        Const c = constant(d, r, VT_I32);
+        Const c = constant(d, r, VT_I32, constglobals(d, -1));
         s->offset = c.expr;
         offseterr = c.err;
         if (s->table >= (u32)m->ntables) {
@@ -1325,7 +1448,7 @@ static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
         u8       *iat = r->beg;
         ElemItem *it  = i<(u32)cap ? s->items+i : &spare;
         if (exprs) {
-            Const c = constant(d, r, s->type);
+            Const c = constant(d, r, s->type, constglobals(d, -1));
             if (c.err.msg) {
                 note(&itemerr, c.err.offset, c.err.msg);
             }
@@ -1525,7 +1648,7 @@ static void datasection(Decode *d, Reader *r)
                 note(&err, inputoff(d, mat),
                      unknownmsg(MK_MEMORY, s->memory));
             }
-            Const c = constant(d, r, VT_I32);
+            Const c = constant(d, r, VT_I32, constglobals(d, -1));
             s->offset = c.expr;
             if (c.err.msg) {
                 note(&err, c.err.offset, c.err.msg);
@@ -1759,11 +1882,13 @@ static Err verdict(Decode *d)
     return Err{};
 }
 
-// Feature dependencies (§5.6), within what is implemented: 2.0.
+// Feature dependencies (§5.6), within what is implemented: 2.0, tail
+// calls and extended constants (M6).
 static u32 features(u32 f)
 {
+    u32 implemented = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST;
     if (!f) {
-        return SWASHM_F_V2;
+        return implemented;
     }
     f |= SWASHM_F_MVP;
     if (f & SWASHM_F_RELAXEDSIMD) {
@@ -1772,7 +1897,7 @@ static u32 features(u32 f)
     if (f & (SWASHM_F_FUNCREFS | SWASHM_F_EXCEPTIONS)) {
         f |= SWASHM_F_POSTMVP;
     }
-    return f & SWASHM_F_V2;
+    return f & implemented;
 }
 
 static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,

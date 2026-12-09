@@ -704,6 +704,7 @@ swashm_Result swashm_resume(swashm_Exec *x)
     x->msglen    = 0;
     x->need      = 0;
     x->stopdepth = 0;
+    resumecheck(x);
 
     i32 st = enter(x, 0);
     if (x->starting) {

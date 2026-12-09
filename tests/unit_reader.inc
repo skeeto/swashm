@@ -511,8 +511,9 @@ static void unit_definitions()
     OK(MOD(SEC(2, "\x01\x00\x00\x03\x7f\x00"), SEC(6, "\x01\x7f\x00\x23\x00\x0b")));
     INV(MOD(SEC(2, "\x01\x00\x00\x03\x7f\x01"), SEC(6, "\x01\x7f\x00\x23\x00\x0b")),
         req);                                       // mutable
-    INV(MOD(SEC(6, "\x02\x7f\x00\x41\x00\x0b\x7f\x00\x23\x00\x0b")),
-        "unknown global 0");                        // C′ only
+    INV(MODX(SWASHM_F_V2, 0,
+             SEC(6, "\x02\x7f\x00\x41\x00\x0b\x7f\x00\x23\x00\x0b")),
+        "unknown global 0");                        // 2.0: C′ only
     INV(MOD(SEC(6, "\x01\x7f\x00\x41\x00\x01\x0b")), req);     // nop
     INV(MOD(SEC(6, "\x01\x7f\x00\x0b")), "type mismatch");     // empty
     INV(MOD(SEC(6, "\x01\x7f\x00\x41\x00\x41\x00\x0b")), "type mismatch");

@@ -18,7 +18,8 @@
 //     exceeds the fuel left;
 //   - the same globals after each call, and the same hash of memory,
 //     globals and tables at the end.
-// Seeds: any bytes. Owner: M2 smith.
+// Smith's 3.0 features are on (config.features: tail calls, extended
+// constants, peer imports). Seeds: any bytes. Owner: M2 smith.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -61,7 +62,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     u8   *input = alloc<u8>(&a, len + 1);
     if (len) memcpy(input, data, size);
 
-    Smith          sm = smith(&a, input, len, SmithConfig{});
+    SmithConfig    cfg = {};
+    cfg.features = SMITH_M6;
+    Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, 0);
 

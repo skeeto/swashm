@@ -126,6 +126,20 @@ static u8 wreexport[] = {
 
 
 
+// Extended constants (§11.2): an imported global env.g, then own globals
+// (g + 1) * 3, 0 - 1 as i64, and the first minus 5; a table initialized
+// with ref.func 0; a data segment at the last global plus 2.
+static u8 wextconst[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+    0x00, 0x00, 0x02, 0x0a, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x67, 0x03,
+    0x7f, 0x00, 0x03, 0x02, 0x01, 0x00, 0x04, 0x09, 0x01, 0x40, 0x00, 0x70,
+    0x00, 0x02, 0xd2, 0x00, 0x0b, 0x05, 0x03, 0x01, 0x00, 0x01, 0x06, 0x1c,
+    0x03, 0x7f, 0x00, 0x23, 0x00, 0x41, 0x01, 0x6a, 0x41, 0x03, 0x6c, 0x0b,
+    0x7e, 0x00, 0x42, 0x00, 0x42, 0x01, 0x7d, 0x0b, 0x7f, 0x00, 0x23, 0x01,
+    0x41, 0x05, 0x6b, 0x0b, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, 0x0b, 0x0a,
+    0x01, 0x00, 0x23, 0x03, 0x41, 0x02, 0x6a, 0x0b, 0x01, 0xaa,
+};
+
 // Regions and modules for the tests: regions from one static pool,
 // modules loaded into one perm.
 
@@ -587,6 +601,7 @@ static void unit_storetable()
     }
     expect(t->elems[0]==(u64)(uptr)f && t->elems[1]==(u64)(uptr)f);
     u64 *elems = t->elems;
+    expect(!((uptr)elems & 7));     // even where alignof(u64) is 4
 
     // In place, then a new block, then the max
     expect(swashm_tablegrow(t, 1, valtyped(SWASHM_FUNCREF)) == 2);
@@ -1360,6 +1375,90 @@ static void unit_storev128()
     expect(ok);
 }
 
+// Extended constants at instantiation (§8.1 phase 3): wrapping, own
+// globals, table initializers, offsets, and initializers 100k deep on
+// the exec's slots, which must hold m->constdepth of them.
+static void unit_storeextconst()
+{
+    swashm_Arena   region = storeregion(4<<20);
+    swashm_Store  *s      = swashm_newstore(&region, 0);
+    swashm_Exec   *x      = swashm_newexec(s, 0);
+    swashm_Module *m      = LOADW(wextconst);
+    if (!s || !x || !m) {
+        return;
+    }
+    swashm_ExternType gt  = globaltype(SWASHM_I32, 0);
+    swashm_Global    *g   = swashm_newglobal(s, &gt, vali32(10));
+    swashm_Extern     imp = extglobal(g);
+    swashm_Result     r   = swashm_instantiate(x, m, &imp, 1);
+    expect(r.status == SWASHM_OK);
+    swashm_Instance *inst = r.instance;
+    if (inst) {
+        expect(inst->globals[1]->val[0] == 33);
+        expect(inst->globals[2]->val[0] == ~(u64)0);
+        expect(inst->globals[3]->val[0] == 28);
+        swashm_Table *t = inst->tables[0];
+        expect(t->size == 2);
+        expect(t->elems[0] == (u64)(uptr)inst->funcs[0]);
+        expect(t->elems[1] == (u64)(uptr)inst->funcs[0]);
+        expect(inst->mems[0]->base[30]==0xaa && !inst->mems[0]->base[29]);
+    }
+
+    // 100k values deep: the default exec holds them, a small one is LIMIT
+    UnitMod     b  = unit_vconstmod(100000, 1);
+    swashm_Load ld = unitload((char *)b.buf, b.len);
+    if (!ld.module) {
+        return;
+    }
+    r = swashm_instantiate(x, ld.module, 0, 0);
+    expect(r.status == SWASHM_OK);
+    expect(r.instance && r.instance->globals[0]->val[0]==100000);
+    swashm_ExecConfig small = {};
+    small.stack = 8*100000 - 8;
+    swashm_Exec *xs = swashm_newexec(s, &small);
+    r = swashm_instantiate(xs, ld.module, 0, 0);
+    expect(r.status == SWASHM_LIMIT);
+    expect(streq(r.message, cstr("exec stack too small for initializers")));
+
+    // 100k operations long, wrapping
+    b  = unit_vconstmod(100000, 0);
+    ld = unitload((char *)b.buf, b.len);
+    if (!ld.module) {
+        return;
+    }
+    u32 want = 1;
+    for (i32 i = 0; i < 100000; i++) {
+        want *= 3;
+    }
+    r = swashm_instantiate(xs, ld.module, 0, 0);
+    expect(r.status == SWASHM_OK);
+    expect(r.instance && r.instance->globals[0]->val[0]==want);
+
+    // A valid module of about 400 KB reaches the default stack (§8.1,
+    // phase 1 item 5): its exact capacity in slots instantiates, one
+    // more is LIMIT
+    i32 full = (i32)(SWASHM_DEFSTACK / (iz)sizeof(u64));
+    expect(full == 131072);
+    b  = unit_vconstmod(full, 1);
+    ld = unitload((char *)b.buf, b.len);
+    if (!ld.module) {
+        return;
+    }
+    expect(b.len < 400000);
+    r = swashm_instantiate(x, ld.module, 0, 0);
+    expect(r.status == SWASHM_OK);
+    expect(r.instance && r.instance->globals[0]->val[0]==(u64)full);
+    b  = unit_vconstmod(full+1, 1);
+    ld = unitload((char *)b.buf, b.len);
+    if (!ld.module) {
+        return;
+    }
+    expect(b.len < 400000);
+    r = swashm_instantiate(x, ld.module, 0, 0);
+    expect(r.status == SWASHM_LIMIT);
+    expect(streq(r.message, cstr("exec stack too small for initializers")));
+}
+
 static void unit_store()
 {
     unit_storenew();
@@ -1372,6 +1471,7 @@ static void unit_store()
     unit_storeoom();
     unit_storecall();
     unit_storev128();
+    unit_storeextconst();
 }
 
 #undef LOADW
