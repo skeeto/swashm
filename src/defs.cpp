@@ -125,7 +125,18 @@ enum IrOp : i32 {
 // nothing, a lane store's r.d. Each BRTAB branch cell's x is a 'd' span
 // of r.c slots, checked like r.b's. Immediates beyond cell 1 are listed
 // per format. Index immediates (X1, X2) are bounded by the module's
-// count of the kind the op's flags name.
+// count of the kind the op's flags name. X1 is ri.i, or cell 2's w.lo,
+// or in MEMX and LANEMEMX cell 3's w.lo; X2 is cell 2's w.hi.
+//
+// MEMX and LANEMEMX (M7, §6.8, §11.4) are the accesses that don't take
+// the 2.0 fast path: any memory but memory 0 with i32 addresses. Cell 2
+// is the offset, any u64 (below 2^32 for an i32 memory, by validation),
+// and cell 3's w.lo the memory index; cell 3's w.hi is 0. The address
+// slot r.a is read as u64 for an i64 memory and as (u32) for an i32 one,
+// the memory object's SWASHM_ADDR64 saying which (import matching makes
+// it the validator's type). The effective address is formed with
+// __builtin_add_overflow and checked against the memory's size, from
+// inst->mems[k] on every access, before any pointer is formed.
 #define SWASHM_FORMATS                                                      \
     F(N,       1, 0, "....")    /* nothing */                               \
     F(A,       2, 0, ".v..")    /* RET1 */                                  \
@@ -180,7 +191,11 @@ enum IrOp : i32 {
     F(SHUF,    4, 0, "vvv.")    /* cells 2-3: 16 lane indexes, masked */    \
     F(LANEMEM, 3, 0, "vsvl")    /* r.d loaded v128, r.a address, r.b   */   \
                                 /*   v128 in, r.c lane; cell 2: w.lo    */  \
-                                /*   offset, w.hi 0 */
+                                /*   offset, w.hi 0 */                      \
+    F(MEMX,    4, 0, "vs..")    /* r.d loaded or stored value, r.a     */   \
+                                /*   address; cell 2: k offset; cell 3: */  \
+                                /*   w.lo memory (X1), w.hi 0 */            \
+    F(LANEMEMX, 4, 0, "vsvl")   /* LANEMEM's cell 1; cells 2-3 as MEMX */
 
 enum IrFormat : u8 {
     #define F(name, ...) FMT_##name,
@@ -567,6 +582,110 @@ struct swashm_Module {
 }
 
 
+// Address types and the M7 forms (§11.4)
+
+// The address type, VT_I32 or VT_I64, of memory k or table k of m,
+// imports included: the module reads SWASHM_ADDR64 into Limits.flags,
+// and import matching (§8.2) requires equal address types, so a runtime
+// object's flags agree with it. For the validator (operand and result
+// types, data and element segment offsets), the translator and
+// instantiation. k must be in range.
+[[maybe_unused]] static ValType memaddr(swashm_Module *m, u32 k)
+{
+    return m->mems[k].flags&SWASHM_ADDR64 ? VT_I64 : VT_I32;
+}
+
+[[maybe_unused]] static ValType tableaddr(swashm_Module *m, u32 k)
+{
+    return m->tables[k].lim.flags&SWASHM_ADDR64 ? VT_I64 : VT_I32;
+}
+
+// The MEMX or LANEMEMX form (the M suffix) of a 2.0 DAI, SAI or LANEMEM
+// memory access op as the wasmops rows name it, or IR_NONE for any
+// other op, fused and acc forms included: those exist only for the
+// fast path.
+[[maybe_unused]] static constexpr i32 irmemx(i32 irop)
+{
+    switch (irop) {
+    #define M(op) case IR_##op: return IR_##op##M;
+    M(I32LOAD)        M(I64LOAD)        M(I32LOAD8S)      M(I32LOAD8U)
+    M(I32LOAD16S)     M(I32LOAD16U)     M(I64LOAD8S)      M(I64LOAD16S)
+    M(I64LOAD32S)     M(I32STORE)       M(I64STORE)       M(I32STORE8)
+    M(I32STORE16)     M(V128LOAD)       M(V128LOAD8X8S)   M(V128LOAD8X8U)
+    M(V128LOAD16X4S)  M(V128LOAD16X4U)  M(V128LOAD32X2S)  M(V128LOAD32X2U)
+    M(V128LOAD8SPLAT) M(V128LOAD16SPLAT) M(V128LOAD32SPLAT)
+    M(V128LOAD64SPLAT) M(V128LOAD32ZERO) M(V128LOAD64ZERO) M(V128STORE)
+    M(V128LOAD8LANE)  M(V128LOAD16LANE) M(V128LOAD32LANE) M(V128LOAD64LANE)
+    M(V128STORE8LANE) M(V128STORE16LANE) M(V128STORE32LANE)
+    M(V128STORE64LANE)
+    #undef M
+    }
+    return IR_NONE;
+}
+
+// Each M form has its base's width and flags, but for ACCPUT, plus
+// X1MEM, and MEMX for DAI and SAI, LANEMEMX for LANEMEM.
+static constexpr b32 irmemxsound()
+{
+    for (i32 i = 0; i < IR_COUNT; i++) {
+        i32 x = irmemx(i);
+        if (x == IR_NONE) {
+            continue;
+        }
+        IrInfo b = irinfo[i];
+        IrInfo v = irinfo[x];
+        u8     f = b.format==FMT_LANEMEM ? FMT_LANEMEMX : FMT_MEMX;
+        if ((b.format!=FMT_DAI && b.format!=FMT_SAI &&
+             b.format!=FMT_LANEMEM) || v.format!=f || v.width!=b.width ||
+            v.flags!=((b.flags & ~ACCPUT) | X1MEM)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+static_assert(irmemxsound(), "irops_mem.inc's M rows disagree with irmemx");
+
+// The op the translator emits for irop, a memory, table or indirect
+// call op as the hooks receive it, given the hook's index arguments:
+//   xmem, xsimd     a the memory
+//   xmisc           a and b as they are passed (memory.init: data,
+//                     memory; memory.copy and table.copy: dst, src;
+//                     table.init: elem, table; the rest: the index, 0)
+//   xcall           IR_CALLI for call_indirect, IR_TCALLI for
+//                     return_call_indirect, a the table
+// Memory 0 with i32 addresses keeps the 2.0 ops on run()'s registers;
+// any other memory takes the M form (memory.copy: unless both are
+// memory 0 with i32 addresses). MEMSIZE serves memory 0 of either type.
+// A table with i64 addresses takes the 64 form (table.copy: if either
+// is); TABLESIZE serves both, its size zero-extended being the i64
+// result too. Any other op comes back unchanged. Indexes must be in
+// range.
+[[maybe_unused]] static i32 irpick(swashm_Module *m, i32 irop, u32 a, u32 b)
+{
+    b32 fast = !a && m->nmems && memaddr(m, 0)==VT_I32;
+    switch (irop) {
+    case IR_MEMSIZE:    return a ? IR_MEMSIZEM : irop;
+    case IR_MEMGROW:    return fast ? irop : IR_MEMGROWM;
+    case IR_MEMFILL:    return fast ? irop : IR_MEMFILLM;
+    case IR_MEMCOPY:    return fast && !b ? irop : IR_MEMCOPYM;
+    case IR_MEMINIT:    return !b && memaddr(m, 0)==VT_I32 ? irop
+                                                           : IR_MEMINITM;
+    case IR_TABLEGET:   return tableaddr(m, a)==VT_I64 ? IR_TABLEGET64  : irop;
+    case IR_TABLESET:   return tableaddr(m, a)==VT_I64 ? IR_TABLESET64  : irop;
+    case IR_TABLEGROW:  return tableaddr(m, a)==VT_I64 ? IR_TABLEGROW64 : irop;
+    case IR_TABLEFILL:  return tableaddr(m, a)==VT_I64 ? IR_TABLEFILL64 : irop;
+    case IR_TABLEINIT:  return tableaddr(m, b)==VT_I64 ? IR_TABLEINIT64 : irop;
+    case IR_TABLECOPY:  return (tableaddr(m, a)==VT_I64 ||
+                                tableaddr(m, b)==VT_I64) ? IR_TABLECOPY64
+                                                         : irop;
+    case IR_CALLI:      return tableaddr(m, a)==VT_I64 ? IR_CALLI64  : irop;
+    case IR_TCALLI:     return tableaddr(m, a)==VT_I64 ? IR_TCALLI64 : irop;
+    }
+    i32 x = irmemx(irop);
+    return x==IR_NONE || fast ? irop : x;
+}
+
+
 // Stores, execs and runtime objects (§4.3, §4.5, §4.6, §11.7)
 
 enum : u32 {                    // object magic: "s" and three letters, LE
@@ -754,6 +873,8 @@ struct swashm_Exec {
                                 //   activation
     void            *calli;     // run()'s CALLI label (callhostfn)
     void            *tcalli;    // run()'s TCALLI label (callhostfn)
+    void            *calli64;   // run()'s CALLI64 and TCALLI64 labels
+    void            *tcalli64;  //   (M7): their index slots likewise
     // swashm_Call.resumed: hoststatus records the host function whose
     // status ended or stopped the activation, and its call instruction.
     // The next callhost reports resumed if both match, then clears them,

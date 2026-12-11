@@ -11,11 +11,15 @@
 //             with -Dd_m3GuardedMemory=0; it sits out every module that
 //             uses v128 (Smith.simd); the wasm3 checkout in use runs
 //             return_call, return_call_indirect and extended constants,
-//             so modules with those take part;
+//             and multi-memory, memory64 and table64, so modules with
+//             those take part (an active data segment out of bounds,
+//             which smith makes in i64 memories, is no trap in wasm3:
+//             it drops out);
 //   wabt      with -DSWASHM_DIFF_WABT (CMake SWASHM_FUZZ_WABT), libwabt's
 //             interpreter in process, its features cut back to 2.0, SIMD
-//             included, plus tail calls and extended constants for a
-//             module that uses them (Smith.features; smith keeps
+//             included, plus tail calls, extended constants,
+//             multi-memory and memory64 for a module that uses them
+//             (Smith.features; smith keeps
 //             global.get of defined globals out of constant expressions
 //             under config.diff, which wabt rejects).
 // Each instantiates (the start function included), then makes the same
@@ -30,8 +34,8 @@
 //     result NaN but +-canonical a difference, the specification's
 //     canonical rule; in loose ones, payload-carrying operands, only a
 //     non-arithmetic NaN differs, the arithmetic rule);
-//   - after each call, memory and the numeric globals (v128 exactly)
-//     are the same.
+//   - after each call, every memory and the numeric globals (v128
+//     exactly) are the same.
 // Comparison stops for the input, without a verdict, once any engine
 // runs out of resources: swashm OUTOFFUEL or EXHAUSTED, wasm3 "stack
 // overflow" or an error that is no trap, wabt "call stack exhausted",
@@ -45,7 +49,8 @@
 // fuzz/campaign.sh -3 builds it so.
 // Seeds: any bytes. Run with
 // ASAN_OPTIONS=detect_container_overflow=0 when wabt is in, since
-// libwabt.a is not instrumented. Owner: M2 smith; SIMD, M3 smith.
+// libwabt.a is not instrumented. Owner: M2 smith; SIMD, M3 smith;
+// memories, M7 smith.
 //
 // The swashm side keeps house style; the engines' sides are written as
 // their APIs demand.
@@ -85,7 +90,7 @@ struct Res {
     char        message[96];
 };
 
-// The engine-independent state: memory and numeric globals.
+// The engine-independent state: memories and numeric globals.
 struct DiffState {
     u64 mem;
     u64 globals;
@@ -218,8 +223,8 @@ struct Names {
     char func[MAXEXPORTS][16];      // by Exports index
     char global[MAXEXPORTS][16];    // numeric globals, in export order
     i32  nglobals;
-    b32  hasmem;                    // memory exported (smith's "mem")
-};
+    i32  nmems;                     // memories ("mem", "mem1", ...), all
+};                                  //   defined, in index order
 
 // wasm3 cannot read reference globals, so states leave them out.
 static b32 isreftype(swashm_Type t)
@@ -246,7 +251,7 @@ static Names namesof(swashm_Module *m, Exports *e)
         if (p.type.kind==SWASHM_EXTERN_GLOBAL && !isreftype(p.type.type)) {
             cname(n.global[n.nglobals++], p.name);
         } else if (p.type.kind == SWASHM_EXTERN_MEMORY) {
-            n.hasmem = 1;
+            n.nmems++;
         }
     }
     return n;
@@ -294,13 +299,14 @@ static Res swashmres(Run *r, swashm_Result res, swashm_Val *vals, i32 n)
 static DiffState swashmstate(Run *r)
 {
     DiffState   s  = {};
+    s.mem          = 0x100;
     s.globals      = 0x100;
     swashm_Size ne = swashm_exportcount(r->module);
     for (swashm_Size i = 0; i < ne; i++) {
         swashm_Extern e = swashm_exportat(r->inst, i);
         if (e.kind == SWASHM_EXTERN_MEMORY) {
             swashm_Str b = swashm_membytes(e.as.memory);
-            s.mem = hashbytes(b.data, b.len);
+            s.mem = mix64(s.mem, hashbytes(b.data, b.len));
         } else if (e.kind == SWASHM_EXTERN_GLOBAL) {
             swashm_Val v = swashm_globalget(e.as.global);
             Halves     h = halves(v.as.v128.bytes);
@@ -446,11 +452,12 @@ static Res w3call(W3 *w, char const *name, Args *a)
 
 static DiffState w3state(W3 *w, Names *n)
 {
-    DiffState s    = {};
-    size_t    size = 0;
-    u8       *mem  = m3_GetMemory(w->mod, &size, 0);
-    if (n->hasmem) {
-        s.mem = hashbytes(mem, mem ? (iz)size : 0);     // null when empty
+    DiffState s = {};
+    s.mem = 0x100;
+    for (i32 i = 0; i < n->nmems; i++) {
+        size_t size = 0;
+        u8    *mem  = m3_GetMemory(w->mod, &size, (u32)i);  // 0 when empty
+        s.mem = mix64(s.mem, hashbytes(mem, mem ? (iz)size : 0));
     }
     s.globals = 0x100;
     for (i32 i = 0; i < n->nglobals; i++) {
@@ -513,6 +520,12 @@ static wabt::Features wbfeatures(u32 uses)
     }
     if (uses & SMITH_EXTCONST) {
         f.enable_extended_const();
+    }
+    if (uses & SMITH_MULTIMEMORY) {
+        f.enable_multi_memory();
+    }
+    if (uses & SMITH_MEMORY64) {
+        f.enable_memory64();
     }
     return f;
 }
@@ -661,10 +674,10 @@ static Res wbcall(Wb *w, char const *name, Args *a)
 static DiffState wbstate(Wb *w, Names *n)
 {
     DiffState s = {};
-    auto &mems = w->inst->memories();
-    if (!mems.empty()) {
-        auto m = w->store->UnsafeGet<wi::Memory>(mems[0]);
-        s.mem = hashbytes(m->UnsafeData(), (iz)m->ByteSize());
+    s.mem = 0x100;
+    for (auto ref : w->inst->memories()) {
+        auto m = w->store->UnsafeGet<wi::Memory>(ref);
+        s.mem = mix64(s.mem, hashbytes(m->UnsafeData(), (iz)m->ByteSize()));
     }
     s.globals = 0x100;
     for (i32 i = 0; i < n->nglobals; i++) {
@@ -718,7 +731,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     SmithConfig cfg = {};
     cfg.diff     = 1;
-    cfg.features = SMITH_TAILCALL | SMITH_EXTCONST;
+    cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7;
     #ifdef SWASHM_DIFF_WASM3
     cfg.wasm3    = 1;
     #endif

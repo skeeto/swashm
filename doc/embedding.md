@@ -137,6 +137,65 @@ int runonce(swashm_Arena *perm, swashm_Arena scratch, swashm_Str wasm,
 ```
 
 
+### Several memories, memory64 and table64 (3.0)
+
+With `SWASHM_F_MULTIMEMORY` an instance has any number of memories, and
+with `SWASHM_F_MEMORY64` any memory or table may take 64-bit addresses.
+The API is the same for all of them:
+
+- `swashm_memoryof(inst, i)` is memory `i` in the module's index space,
+  imports first, and 0 past the last; a host function reaches its
+  caller's other memories this way. One memory may appear at several
+  indexes, imported twice.
+- `swashm_externtype` sets `SWASHM_ADDR64` in `flags` for an i64 memory
+  or table. Sizes are pages or elements as `unsigned long long` either
+  way, and `swashm_membytes`'s length is the size in bytes, which on an
+  i64 memory may pass 4 GiB on a 64-bit host.
+- `swashm_newmemory` and `swashm_newtable` take `SWASHM_ADDR64` in the
+  type's flags, so a host can make either kind to import. Linking checks
+  the address type: an i64 memory never satisfies an i32 import, nor
+  the reverse (`LINKERR`).
+- An i64 memory's limit is 2^48 pages, but the store's `mempages`
+  caps every memory, 16 GiB by default (1 GiB on 32-bit hosts), and an
+  i64 table, like any table, stops at `tableelems`, below 2^32
+  elements. A table type whose minimum is 2^32 or more can't be made.
+- `memory.grow` on an i64 memory returns an i64, -1 when refused, as
+  `swashm_memgrow` does for any memory. Growing memory 0 or any other
+  memory from a host function is safe: run() reloads its registers for
+  memory 0 after every host call and every `memory.grow`.
+- Speed: accesses to memory 0 with i32 addresses run at 2.0's speed.
+  An access to an i64 memory 0 or to any other memory runs out of line,
+  about 1.5x-1.7x slower on an access-bound loop (1.2 to 1.7 ns more
+  per access on an Apple M4). Put the hot data in an i32 memory 0.
+
+```c
+// The total size in bytes of an instance's memories, counting a memory
+// imported at two indexes twice, as a host function would see them.
+unsigned long long allmembytes(swashm_Instance *inst)
+{
+    unsigned long long total = 0;
+    for (int i = 0;; i++) {
+        swashm_Memory *m = swashm_memoryof(inst, i);
+        if (!m) {
+            return total;
+        }
+        total += (unsigned long long)swashm_membytes(m).len;
+    }
+}
+
+// An i64 memory of one page that may grow to 2^20 pages (64 GiB) if the
+// store's mempages allows, for an import declared (memory i64 1 ...).
+swashm_Memory *newmem64(swashm_Store *s)
+{
+    swashm_ExternType t = {0};
+    t.kind  = SWASHM_EXTERN_MEMORY;
+    t.flags = SWASHM_HASMAX | SWASHM_ADDR64;
+    t.min   = 1;
+    t.max   = 1ull << 20;
+    return swashm_newmemory(s, &t);
+}
+```
+
 ## 3. Arenas and sizing
 
 swashm never allocates on its own. It takes memory from arenas the host
@@ -301,9 +360,11 @@ own that never moves. The contract:
 | `alloc(ctx, ptr, size, 0, max)` | release the block (from `swashm_release`) | ignored |
 
 - `max` is the memory's declared maximum, capped by the type's limit
-  (65536 pages for an i32 memory) and by `mempages`, in bytes; the
-  same `max` comes with every call for one block, so a hook can
-  recompute its reservation instead of storing it.
+  (65536 pages for an i32 memory, 2^48 for an i64 one) and by
+  `mempages`, in bytes, and never more than the largest multiple of
+  64 KiB that fits a `swashm_Size`; the same `max` comes with every
+  call for one block, so a hook can recompute its reservation instead
+  of storing it. `old` and `size` are never negative or above `max`.
 - Committed bytes must read as zero.
 - Growth must not move the block. Returning any pointer but `ptr`
   breaks the contract, and swashm stops the program.

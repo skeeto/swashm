@@ -3,10 +3,12 @@
 // One instruction per call, after its u32 opcode, checked in the
 // reference interpreter's order: the immediates decode (MALFORMED), then
 // vmemarg checks the memory and the alignment, then the lane indexes
-// ("invalid lane index"), then vbegin the operand types. v128.const
-// calls xconst; every other row calls xsimd, whose imm points into the
-// input at the lane byte or the 16 shuffle bytes. A row's IMM, not its
-// CLASS, says how to decode it. Owner: M1 simdv.
+// ("invalid lane index"), then vbegin the operand types, an address
+// having its memory's type (§11.4). v128.const calls xconst; every
+// other row calls xsimd, whose imm points into the input at the lane
+// byte or the 16 shuffle bytes. A row's IMM, not its CLASS, says how to
+// decode it. Owner: M1 simdv; M7 memv adds memory indexes and address
+// types.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -23,17 +25,28 @@ static i32 simdlanes(u8 imm)
     return 0;
 }
 
-// Whether a memarg decodes but no lane byte follows it. The reference
-// decodes the whole instruction before it checks the memory, so then
-// the missing byte is the error, not the memory or the alignment.
-static b32 simdnolane(Reader *r)
+// Whether a memarg decodes, as vmemarg reads it, but no lane byte
+// follows it. The reference decodes the whole instruction before it
+// checks the memory, so then the missing byte is the error, not the
+// memory or the alignment.
+static b32 simdnolane(Xlat *x, Reader *r)
 {
-    Err    e = {};
-    Reader s = *r;
+    Err    e        = {};
+    Reader s        = *r;
+    u32    features = x->m->features;
     s.err = &e;
-    u32 align = readu32(&s);
-    readu32(&s);
-    return !e.status && align<32 && s.beg==s.end;
+    u32 flags = readu32(&s);
+    b32 multi = features & SWASHM_F_MULTIMEMORY;
+    b32 ok    = flags < (multi ? 0x80u : 32u);
+    if (ok && multi && (flags & 0x40)) {
+        readu32(&s);
+    }
+    if (features & SWASHM_F_MEMORY64) {
+        readu64(&s);
+    } else {
+        readu32(&s);
+    }
+    return !e.status && ok && s.beg==s.end;
 }
 
 static void validsimd(Xlat *x, Reader *r, u32 code)
@@ -66,7 +79,7 @@ static void validsimd(Xlat *x, Reader *r, u32 code)
         break;
     case IMM_MEMLANE0: case IMM_MEMLANE1: case IMM_MEMLANE2:
     case IMM_MEMLANE3:
-        if (simdnolane(r)) {
+        if (simdnolane(x, r)) {
             r->beg = r->end;
             readbyte(r);                    // the reader's end error
             return;

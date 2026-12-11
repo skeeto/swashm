@@ -142,9 +142,9 @@ static void genretcalli(Gen *g, i32 d)
     }
     Type *ft = m->types + type;
     genargs(g, ft, d);
-    genindex(g, d);
+    u8 at = tindex(g, ti, d);
     emit(g, 0x13, type, ti);
-    pop(g, T_I32);
+    pop(g, at);
     popargs(g, ft);
     terminate(g);
 }
@@ -273,10 +273,11 @@ static b32 altprologue(Gen *g, i32 index)
                 for (i32 i = 0; i < ft->np; i++) {
                     genzero(g, ft->p[i]);
                 }
-                emit(g, 0x41, 0, 0, k);
-                push(g, T_I32);
+                u8 at = tableat(m, ti);
+                emit(g, at==T_I32 ? 0x41 : 0x42, 0, 0, k);
+                push(g, at);
                 emit(g, tail ? 0x13 : 0x11, type, ti);
-                pop(g, T_I32);
+                pop(g, at);
                 popargs(g, ft);
                 m->pcallee[index] = callee - m->nhosts;
                 m->ptail[index]   = tail;

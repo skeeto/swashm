@@ -12,7 +12,8 @@
 // - unit_xexec, a small interpreter over unlinked IR that charges fuel
 //   as run() does (§6.6), so every body runs in both modes with results
 //   and fuel compared (§6.12). It knows the ops these bodies use.
-// Owner: M2 xlat; M6 tail adds the tail calls.
+// Owner: M2 xlat; M6 tail adds the tail calls, M7 memx the M and 64
+// forms, through the hooks (unit_xmhook) until the validator has them.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -1819,6 +1820,467 @@ static void unit_xtail()
     expect(unit_xcell(ir+3, IR_RETN, 0, 1, 1, 0));
 }
 
+// M7's forms (§11.4) through the hooks. The instructions whose
+// immediates or operand types need M7's validator (a memarg's memory
+// index, i64 addresses and table indexes) run as vstep runs a hook:
+// vhook, the hook, then the operands popped and the result pushed where
+// x->out says. The rest come from the body through vstep itself.
+struct XM {
+    Xlat   x;
+    Reader r;
+    byte  *mark;                // scratch's end, restored at the end
+    u8     lane;                // a lane immediate for xsimd
+};
+
+static XM unit_xm;
+
+enum { XM_MEM, XM_SIMD, XM_MISC, XM_CALL };
+
+// Start translating function f of x, in mode plain.
+static XM *unit_xmbegin(XT *x, i32 f, b32 plain)
+{
+    XM *h = &unit_xm;
+    VT *t = &x->t;
+    iz  pc = 4<<20;
+    iz  sc = 16<<20;
+    t->perm     = Arena{unit_vmem, unit_vmem + pc};
+    t->scratch  = Arena{unit_vmem + pc + 64, unit_vmem + pc + 64 + sc};
+    x->err      = Err{};
+    x->codes[f] = Code{};
+    xcpy(unit_vbody, x->bodies[f], x->lens[f]);
+    Loader *ld = &t->ld;
+    *ld = Loader{};
+    ld->m         = &t->m;
+    ld->perm      = &t->perm;
+    ld->scratch   = &t->scratch;
+    ld->base      = unit_vbody;
+    ld->len       = x->lens[f];
+    ld->work      = 1<<20;
+    ld->features  = t->m.features;
+    ld->refs      = t->refs;
+    ld->datacount = t->datacount;
+    ld->plain     = plain;
+    t->v          = Vstate{};
+    *h = XM{};
+    h->r    = Reader{unit_vbody, unit_vbody+x->lens[f], unit_vbody, &ld->err};
+    h->mark = t->scratch.end;
+    expect(vstart(&h->x, ld, f, &h->r, x->codes + f, &t->v));
+    return h;
+}
+
+// n instructions from the body.
+static void unit_xmstep(XM *h, i32 n)
+{
+    for (i32 i = 0; i < n; i++) {
+        vstep(&h->x, &h->r);
+    }
+}
+
+// One instruction of row wop through hook (XM_*): a and b its indexes
+// or memarg, npop operands, a result of type push unless VT_BOT.
+static void unit_xmhook(XM *h, i32 hook, i32 wop, u32 a, u64 b, i32 npop,
+                        ValType push)
+{
+    Xlat *x    = &h->x;
+    i32   irop = wasmops[wop].irop;
+    if (vhook(x, wop)) {
+        switch (hook) {
+        case XM_MEM:
+            xmem(x, irop, a, b);
+            break;
+        case XM_SIMD:
+            xsimd(x, irop, wasmops[wop].cls==WC_LANE ? &h->lane : 0, a, b);
+            break;
+        case XM_MISC:
+            xmisc(x, irop, a, (u32)b);
+            break;
+        case XM_CALL:
+            xcall(x, wop, a, (u32)b);
+            break;
+        }
+    }
+    vdrop(x, npop);
+    if (push != VT_BOT) {
+        vpushout(x, push);
+    }
+    if (wop==WOP_RETURNCALL || wop==WOP_RETURNCALLINDIRECT) {
+        vunreachable(x);
+    }
+}
+
+// The rest of the body, then the function's end: its error, and the
+// Code checked when there is none.
+static Err unit_xmend(XM *h, XT *x, i32 f)
+{
+    while (h->x.nctl && !h->x.err->status) {
+        vstep(&h->x, &h->r);
+    }
+    vfinish(&h->x, &h->r);
+    x->t.scratch.end = h->mark;
+    Err e = x->t.ld.err;
+    expect(unit_xok(e));
+    if (unit_xok(e)) {
+        expect(unit_xcheck(x->codes + f));
+    }
+    return e;
+}
+
+// The cell of c's nth instruction (from 0) with op irop, or -1.
+static i32 unit_xmfind(Code *c, i32 irop, i32 nth)
+{
+    for (i32 i = 0; i<c->len && unit_xlen(c, i); i += unit_xlen(c, i)) {
+        if (c->ir[i].op==(u64)irop && !nth--) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Whether cell i of c is a MEMX or LANEMEMX op irop with these fields.
+static b32 unit_xmx(Code *c, i32 i, i32 irop, u16 d, u16 a, u16 b, u16 cc,
+                    u64 offset, u32 mem)
+{
+    return i>=0 && unit_xcell(c->ir+i, irop, d, a, b, cc) &&
+           c->ir[i+2].k==offset && c->ir[i+3].w.lo==mem &&
+           !c->ir[i+3].w.hi;
+}
+
+// Scalar loads and stores off memory 0 with i32 addresses are MEMX, with
+// nothing fused; memory 0 keeps DAI, SAI and its fusions. Fuel is one
+// per instruction in both modes.
+static void unit_xmemxscalar()
+{
+    XT *x = &unit_xt;
+    for (i32 mem = 0; mem < 2; mem++) {
+        for (i32 plain = 0; plain < 2; plain++) {
+            unit_xinit(x);
+            x->t.m.nmems = 2;
+            unit_vtype(&x->t, 0, "ii:i");
+            XFUNC(x, 1,
+                0x00,
+                0x20, 0x00, 0x20, 0x01,     // local.get 0 local.get 1
+                0x20, 0x00,                 // [i32.store offset=4] local.get 0
+                0x0b);                      // [i32.load offset=8]
+            XM *h = unit_xmbegin(x, 1, plain);
+            unit_xmstep(h, 2);
+            unit_xmhook(h, XM_MEM, WOP_I32STORE, (u32)mem, 4, 2, VT_BOT);
+            unit_xmstep(h, 1);
+            unit_xmhook(h, XM_MEM, WOP_I32LOAD, (u32)mem, 8, 1, VT_I32);
+            expect(unit_xok(unit_xmend(h, x, 1)));
+            Code *c = x->codes + 1;
+            expect(c->cost == 5);
+            if (plain) {
+                expect(unit_xcount(c, mem ? IR_I32STOREM : IR_I32STORE)==1);
+                expect(unit_xcount(c, mem ? IR_I32LOADM : IR_I32LOAD)==1);
+                continue;
+            }
+            Cell *ir = c->ir;
+            if (mem) {
+                expect(c->len == 9);
+                expect(unit_xmx(c, 0, IR_I32STOREM, 1, 0, 0, 0, 4, 1));
+                expect(unit_xmx(c, 4, IR_I32LOADM, 0, 0, 0, 0, 8, 1));
+                expect(ir[8].op == IR_RETP);
+                expect(c->noffmap == 4);    // a map entry at each access
+                expect(c->offmap[0]==0 && c->offmap[2]==4);
+            } else {
+                expect(c->len == 5);
+                expect(ir[0].op==IR_I32STORE && ir[1].ri.d==1);
+                expect(ir[1].ri.a==0 && ir[1].ri.i==4);
+                expect(ir[2].op==IR_I32LOAD && ir[3].ri.d==0);
+                expect(ir[3].ri.a==0 && ir[3].ri.i==8);
+                expect(ir[4].op == IR_RETP);
+            }
+        }
+    }
+
+    // i32.add k into the address: memory 0 fuses it (I32LOADA), memory
+    // 1 keeps the add, which wraps, and the offset apart
+    for (i32 mem = 0; mem < 2; mem++) {
+        unit_xinit(x);
+        x->t.m.nmems = 2;
+        unit_vtype(&x->t, 0, "i:i");
+        XFUNC(x, 1, 0x00, 0x20, 0x00, 0x41, 0x04, 0x6a, 0x0b);
+        XM *h = unit_xmbegin(x, 1, 0);
+        unit_xmstep(h, 3);                  // local.get 0 i32.const 4 add
+        unit_xmhook(h, XM_MEM, WOP_I32LOAD, (u32)mem, 0, 1, VT_I32);
+        expect(unit_xok(unit_xmend(h, x, 1)));
+        Code *c = x->codes + 1;
+        if (mem) {
+            expect(c->ir[0].op==IR_I32ADDI && c->ir[1].ri.i==4);
+            expect(unit_xmx(c, 2, IR_I32LOADM, 0, 1, 0, 0, 0, 1));
+        } else {
+            expect(c->ir[0].op==IR_I32LOADA && c->ir[1].ri.i==4);
+        }
+    }
+
+    // Memory 0 with i64 addresses: MEMX for every access, any u64
+    // offset, and two i64.stores 8 bytes apart stay two (no I64STORE2)
+    for (i32 plain = 0; plain < 2; plain++) {
+        unit_xinit(x);
+        x->t.mems[0].flags = SWASHM_ADDR64;
+        unit_vtype(&x->t, 0, "I:I");
+        XFUNC(x, 1,
+            0x00,
+            0x20, 0x00, 0x20, 0x00,         // [i64.store offset=8]
+            0x20, 0x00, 0x20, 0x00,         // [i64.store offset=0]
+            0x20, 0x00,                     // [i64.load offset=2^40]
+            0x0b);
+        XM *h = unit_xmbegin(x, 1, plain);
+        unit_xmstep(h, 2);
+        unit_xmhook(h, XM_MEM, WOP_I64STORE, 0, 8, 2, VT_BOT);
+        unit_xmstep(h, 2);
+        unit_xmhook(h, XM_MEM, WOP_I64STORE, 0, 0, 2, VT_BOT);
+        unit_xmstep(h, 1);
+        unit_xmhook(h, XM_MEM, WOP_I64LOAD, 0, (u64)1<<40, 1, VT_I64);
+        expect(unit_xok(unit_xmend(h, x, 1)));
+        Code *c = x->codes + 1;
+        expect(c->cost == 8);
+        expect(unit_xcount(c, IR_I64STOREM) == 2);
+        expect(unit_xcount(c, IR_I64STORE2) == 0);
+        if (!plain) {
+            expect(c->len == 13);
+            expect(unit_xmx(c, 0, IR_I64STOREM, 0, 0, 0, 0, 8, 0));
+            expect(unit_xmx(c, 4, IR_I64STOREM, 0, 0, 0, 0, 0, 0));
+            expect(unit_xmx(c, 8, IR_I64LOADM, 0, 0, 0, 0, (u64)1<<40, 0));
+        }
+    }
+
+    // The accumulator (§6.10 row 8f): a store of an add's result reads
+    // acc on memory 0 (I32STORE_AD), never in an M form
+    for (i32 mem = 0; mem < 2; mem++) {
+        unit_xinit(x);
+        x->t.m.nmems = 2;
+        unit_vtype(&x->t, 0, "ii:");
+        XFUNC(x, 1, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b);
+        XM *h = unit_xmbegin(x, 1, 0);
+        unit_xmstep(h, 4);                  // local.get 0 (0 + 1)
+        unit_xmhook(h, XM_MEM, WOP_I32STORE, (u32)mem, 0, 2, VT_BOT);
+        expect(unit_xok(unit_xmend(h, x, 1)));
+        Code *c = x->codes + 1;
+        expect(unit_xcell(c->ir, IR_I32ADD, 3, 0, 1, 0));
+        if (mem) {
+            expect(unit_xmx(c, 2, IR_I32STOREM, 3, 0, 0, 0, 0, 1));
+        } else {
+            expect(c->ir[2].op==IR_I32STORE_AD && c->ir[3].ri.d==3);
+        }
+    }
+}
+
+// v128 loads, stores and lanes off the fast path: MEMX and LANEMEMX,
+// the lane in r.c as LANEMEM has it.
+static void unit_xmemxsimd()
+{
+    XT *x = &unit_xt;
+    for (i32 plain = 0; plain < 2; plain++) {
+        unit_xinit(x);
+        x->t.m.features |= SWASHM_F_SIMD;
+        x->t.m.nmems = 2;
+        x->t.mems[1].flags = SWASHM_ADDR64;
+        unit_vtype(&x->t, 0, "Iv:v");
+        XFUNC(x, 1,
+            0x00,
+            0x20, 0x00, 0x20, 0x01,         // [v128.store]
+            0x20, 0x00, 0x20, 0x01,         // [v128.load8_lane 5]
+            0x20, 0x00,                     // [v128.load32_zero offset=3]
+            0x1a,                           // drop
+            0x20, 0x00, 0x20, 0x01,         // [v128.store16_lane 1]
+            0x0b);
+        XM *h = unit_xmbegin(x, 1, plain);
+        unit_xmstep(h, 2);
+        unit_xmhook(h, XM_SIMD, WOP_V128STORE, 1, 0, 2, VT_BOT);
+        unit_xmstep(h, 2);
+        h->lane = 5;
+        unit_xmhook(h, XM_SIMD, WOP_V128LOAD8LANE, 1, (u64)1<<40, 2,
+                    VT_V128);
+        unit_xmstep(h, 1);
+        unit_xmhook(h, XM_SIMD, WOP_V128LOAD32ZERO, 1, 3, 1, VT_V128);
+        unit_xmstep(h, 3);
+        h->lane = 1;
+        unit_xmhook(h, XM_SIMD, WOP_V128STORE16LANE, 1, 0, 2, VT_BOT);
+        expect(unit_xok(unit_xmend(h, x, 1)));
+        Code *c = x->codes + 1;
+        expect(c->cost == 12);
+        expect(unit_xcount(c, IR_V128STOREM) == 1);
+        expect(unit_xcount(c, IR_V128LOAD8LANEM) == 1);
+        expect(unit_xcount(c, IR_V128LOAD32ZEROM) == 1);
+        expect(unit_xcount(c, IR_V128STORE16LANEM) == 1);
+        if (!plain) {
+            expect(unit_xmx(c, 0, IR_V128STOREM, 1, 0, 0, 0, 0, 1));
+            expect(unit_xmx(c, 4, IR_V128LOAD8LANEM, 3, 0, 1, 5,
+                            (u64)1<<40, 1));
+            expect(unit_xmx(c, 8, IR_V128LOAD32ZEROM, 5, 0, 0, 0, 3, 1));
+            expect(unit_xmx(c, 12, IR_V128STORE16LANEM, 0, 0, 1, 1, 0, 1));
+        }
+    }
+}
+
+// memory.size, grow, fill, copy and init: MEMSIZE for memory 0 of
+// either address type, the 2.0 ops for memory 0 with i32 addresses
+// (memory.copy: both sides), else the M forms, their fields the 2.0
+// ops'.
+static void unit_xmemxmisc()
+{
+    XT *x = &unit_xt;
+    for (i32 wide = 0; wide < 2; wide++) {
+        for (i32 plain = 0; plain < 2; plain++) {
+            unit_xinit(x);
+            x->t.m.nmems = 2;
+            x->t.mems[0].flags = wide ? SWASHM_ADDR64 : 0;
+            unit_vtype(&x->t, 0, "I:I");
+            XFUNC(x, 1,
+                0x00,
+                0x1a,                       // [size 0 grow 0 size 1 grow 1]
+                0x20, 0x00, 0x20, 0x00, 0x20, 0x00, // [fill 1]
+                0x20, 0x00, 0x20, 0x00, 0x20, 0x00, // [copy 0 1]
+                0x20, 0x00, 0x20, 0x00, 0x20, 0x00, // [copy 0 0]
+                0x20, 0x00, 0x20, 0x00, 0x20, 0x00, // [init 1 1]
+                0x20, 0x00, 0x20, 0x00, 0x20, 0x00, // [init 1 0]
+                0x1a, 0x20, 0x00,           // drop local.get 0
+                0x0b);
+            XM *h = unit_xmbegin(x, 1, plain);
+            ValType a0 = wide ? VT_I64 : VT_I32;
+            unit_xmhook(h, XM_MISC, WOP_MEMORYSIZE, 0, 0, 0, a0);
+            unit_xmhook(h, XM_MISC, WOP_MEMORYGROW, 0, 0, 1, a0);
+            unit_xmhook(h, XM_MISC, WOP_MEMORYSIZE, 1, 0, 0, VT_I32);
+            unit_xmhook(h, XM_MISC, WOP_MEMORYGROW, 1, 0, 1, VT_I32);
+            unit_xmstep(h, 4);
+            unit_xmhook(h, XM_MISC, WOP_MEMORYFILL, 1, 0, 3, VT_BOT);
+            unit_xmstep(h, 3);
+            unit_xmhook(h, XM_MISC, WOP_MEMORYCOPY, 0, 1, 3, VT_BOT);
+            unit_xmstep(h, 3);
+            unit_xmhook(h, XM_MISC, WOP_MEMORYCOPY, 0, 0, 3, VT_BOT);
+            unit_xmstep(h, 3);
+            unit_xmhook(h, XM_MISC, WOP_MEMORYINIT, 1, 1, 3, VT_BOT);
+            unit_xmstep(h, 3);
+            unit_xmhook(h, XM_MISC, WOP_MEMORYINIT, 1, 0, 3, VT_BOT);
+            expect(unit_xok(unit_xmend(h, x, 1)));
+            Code *c = x->codes + 1;
+            expect(c->cost == 4 + 1 + 5*4 + 2);
+            if (plain) {
+                continue;
+            }
+            Cell *ir = c->ir;
+            i32   i  = 0;
+            expect(ir[i].op==IR_MEMSIZE && ir[i+1].ri.d==1);
+            expect(ir[i+1].ri.i == 0);
+            i += 2;
+            expect(ir[i].op==(wide ? IR_MEMGROWM : IR_MEMGROW));
+            expect(ir[i+1].ri.d==1 && ir[i+1].ri.a==1 && ir[i+1].ri.i==0);
+            i += 2;
+            expect(ir[i].op==IR_MEMSIZEM && ir[i+1].ri.d==2);
+            expect(ir[i+1].ri.a==0 && ir[i+1].ri.i==1);
+            i += 2;
+            expect(ir[i].op==IR_MEMGROWM && ir[i+1].ri.d==2);
+            expect(ir[i+1].ri.a==2 && ir[i+1].ri.i==1);
+            i += 2;
+            expect(unit_xcell(ir+i, IR_MEMFILLM, 0, 0, 0, 0));
+            expect(ir[i+2].w.lo==1 && ir[i+2].w.hi==0);
+            i += 3;
+            expect(unit_xcell(ir+i, IR_MEMCOPYM, 0, 0, 0, 0));
+            expect(ir[i+2].w.lo==0 && ir[i+2].w.hi==1);
+            i += 3;
+            expect(ir[i].op==(wide ? IR_MEMCOPYM : IR_MEMCOPY));
+            expect(ir[i+2].w.lo==0 && ir[i+2].w.hi==0);
+            i += 3;
+            expect(ir[i].op==IR_MEMINITM);
+            expect(ir[i+2].w.lo==1 && ir[i+2].w.hi==1);
+            i += 3;
+            expect(ir[i].op==(wide ? IR_MEMINITM : IR_MEMINIT));
+            expect(ir[i+2].w.lo==1 && ir[i+2].w.hi==0);
+            i += 3;
+            expect(ir[i].op==IR_RETP && c->len==i+1);
+        }
+    }
+}
+
+// An i64 table takes the 64 forms, but TABLESIZE; table.copy if either
+// side is i64; call_indirect and return_call_indirect CALLI64 and
+// TCALLI64, then RETN.
+static void unit_xmemxtable()
+{
+    XT *x = &unit_xt;
+    for (i32 plain = 0; plain < 2; plain++) {
+        unit_xinit(x);
+        x->t.m.features |= SWASHM_F_TAILCALL;
+        x->t.tables[0].lim.flags = SWASHM_ADDR64;
+        unit_vtype(&x->t, 0, "I:i");
+        XFUNC(x, 1,
+            0x00,
+            0x20, 0x00, 0x1a,               // [table.get 0] drop
+            0x20, 0x00, 0x20, 0x00,         // [table.get 0] [table.set 0]
+            0x1a,                           // [table.size 0] drop
+            0xd0, 0x70, 0x20, 0x00, 0x1a,   // [table.grow 0] drop
+            0x20, 0x00, 0xd0, 0x70, 0x20, 0x00, // [table.fill 0]
+            0x20, 0x00, 0x20, 0x00, 0x20, 0x00, // [copy 0 1]
+            0x20, 0x00, 0x20, 0x00, 0x20, 0x00, // [copy 1 0]
+            0x20, 0x00, 0x20, 0x00, 0x20, 0x00, // [copy 1 1]
+            0x20, 0x00, 0x20, 0x00, 0x20, 0x00, // [init 0 0]
+            0x20, 0x00, 0x20, 0x00, 0x20, 0x00, // [init 1 1]
+            0x20, 0x00, 0x20, 0x00,         // [call_indirect 1 0] drop
+            0x1a,
+            0x20, 0x00, 0x20, 0x00,         // [return_call_indirect 1 0]
+            0x0b);
+        XM *h = unit_xmbegin(x, 1, plain);
+        unit_xmstep(h, 1);
+        unit_xmhook(h, XM_MISC, WOP_TABLEGET, 0, 0, 1, VT_FUNCREF);
+        unit_xmstep(h, 3);
+        unit_xmhook(h, XM_MISC, WOP_TABLEGET, 0, 0, 1, VT_FUNCREF);
+        unit_xmhook(h, XM_MISC, WOP_TABLESET, 0, 0, 2, VT_BOT);
+        unit_xmhook(h, XM_MISC, WOP_TABLESIZE, 0, 0, 0, VT_I64);
+        unit_xmstep(h, 3);
+        unit_xmhook(h, XM_MISC, WOP_TABLEGROW, 0, 0, 2, VT_I64);
+        unit_xmstep(h, 4);
+        unit_xmhook(h, XM_MISC, WOP_TABLEFILL, 0, 0, 3, VT_BOT);
+        i32 copies[][2] = {{0, 1}, {1, 0}, {1, 1}};
+        for (i32 k = 0; k < 3; k++) {
+            unit_xmstep(h, 3);
+            unit_xmhook(h, XM_MISC, WOP_TABLECOPY, (u32)copies[k][0],
+                        (u32)copies[k][1], 3, VT_BOT);
+        }
+        unit_xmstep(h, 3);
+        unit_xmhook(h, XM_MISC, WOP_TABLEINIT, 0, 0, 3, VT_BOT);
+        unit_xmstep(h, 3);
+        unit_xmhook(h, XM_MISC, WOP_TABLEINIT, 1, 1, 3, VT_BOT);
+        unit_xmstep(h, 2);
+        unit_xmhook(h, XM_CALL, WOP_CALLINDIRECT, 1, 0, 2, VT_I32);
+        unit_xmstep(h, 3);
+        unit_xmhook(h, XM_CALL, WOP_RETURNCALLINDIRECT, 1, 0, 2, VT_BOT);
+        expect(unit_xok(unit_xmend(h, x, 1)));
+        Code *c = x->codes + 1;
+        expect(unit_xcount(c, IR_TABLEGET64) == 2);
+        expect(unit_xcount(c, IR_TABLESET64) == 1);
+        expect(unit_xcount(c, IR_TABLESIZE) == 1);
+        expect(unit_xcount(c, IR_TABLEGROW64) == 1);
+        expect(unit_xcount(c, IR_TABLEFILL64) == 1);
+        expect(unit_xcount(c, IR_TABLECOPY64) == 2);
+        expect(unit_xcount(c, IR_TABLECOPY) == 1);
+        expect(unit_xcount(c, IR_TABLEINIT64) == 1);
+        expect(unit_xcount(c, IR_TABLEINIT) == 1);
+        expect(unit_xcount(c, IR_CALLI64) == 1);
+        expect(unit_xcount(c, IR_TCALLI64) == 1);
+        expect(unit_xcount(c, IR_CALLI)+unit_xcount(c, IR_TCALLI) == 0);
+        i32 at = unit_xmfind(c, IR_TCALLI64, 0);
+        expect(at>=0 && c->ir[at+2].w.lo==1 && c->ir[at+2].w.hi==0);
+        expect(unit_xcell(c->ir+at+3, IR_RETN, 0, c->ir[at+1].r.d, 1, 0));
+        expect(c->ir[unit_xmfind(c, IR_TABLECOPY, 0)+2].w.lo == 1);
+        expect(c->ir[unit_xmfind(c, IR_TABLEINIT64, 0)+2].w.hi == 0);
+        if (!plain) {
+            i32 s = unit_xmfind(c, IR_TABLESET64, 0);
+            expect(s>=0 && c->ir[s+1].ri.d==2 && c->ir[s+1].ri.a==0);
+            i32 g = unit_xmfind(c, IR_TABLEGROW64, 0);
+            expect(unit_xcell(c->ir+g, IR_TABLEGROW64, 1, 1, 0, 0));
+        }
+    }
+}
+
+static void unit_xmemx()
+{
+    unit_xmemxscalar();
+    unit_xmemxsimd();
+    unit_xmemxmisc();
+    unit_xmemxtable();
+}
+
 static void unit_xlat()
 {
     unit_xsum();
@@ -1836,4 +2298,5 @@ static void unit_xlat()
     unit_xread();
     unit_xacc();
     unit_xtail();
+    unit_xmemx();
 }

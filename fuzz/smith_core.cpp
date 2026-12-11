@@ -43,6 +43,24 @@ static void genretcalli(Gen *, i32 d);      // return_call_indirect
 static b32  tailprologue(Gen *, Type *);    // the prologue's call a tail call
 static b32  altprologue(Gen *, i32 index);  // the prologue's call, another way
 
+// Memories and table64, from smith_mem.cpp (M7)
+struct MemOp;
+struct SimdRange;
+struct Vmemarg;
+static void    genmaccess(Gen *, MemOp *, b32 store, i32 d);  // load, store
+static void    genmsize(Gen *, u8 t);             // memory.size yielding t
+static void    genmgrow(Gen *, u8 t, i32 d);      // memory.grow yielding t
+static void    genmfill(Gen *, i32 d);            // memory.fill
+static void    genmcopy(Gen *, i32 d);            // memory.copy
+static void    genminit(Gen *, i32 d);            // memory.init
+static Vmemarg genvaddrm(Gen *, SimdRange *, i32 d);  // a SIMD access's
+static u8      tableat(Module *, i32 ti);         // T_I32, or T_I64
+static i32     picktableat(Gen *, u8 at);         // a table of that type
+static u8      tindex(Gen *, i32 ti, i32 d);      // an index into ti
+static void    tlen(Gen *, u8 t, i32 d);          // a table op's length
+static void    gentgrow64(Gen *, i32 ti, i32 d);  // table64's grow delta
+static void    putmemarg(Buf *, Ins *);
+
 struct Frame {
     Type bt;                        // a function's params are locals
     i32  kind;
@@ -167,10 +185,11 @@ static Ins *emit(Gen *g, i32 op, i32 a = 0, i32 b = 0, i64 k = 0)
     Func *f = g->f;
     affirm(f->len < MAXINS);
     Ins *r = f->code + f->len++;
-    r->op = op;
-    r->a  = a;
-    r->b  = b;
-    r->k  = k;
+    r->op  = op;
+    r->a   = a;
+    r->b   = b;
+    r->mem = 0;
+    r->k   = k;
     g->left -= op >= 0;
     return r;
 }
@@ -522,6 +541,11 @@ static void genload(Gen *g, u8 t, i32 d)
     i32 k = choose(g->s, n);
     for (i32 i = 0; i < countof(loads); i++) {
         if (loads[i].t==t && !k--) {
+            if (g->m->features & SMITH_M7) {
+                genmaccess(g, loads+i, 0, d);   // any memory
+                push(g, t);
+                return;
+            }
             i32 align  = 0;
             i64 offset = 0;
             genaddr(g, d);
@@ -578,9 +602,9 @@ static void gencalli(Gen *g, u8 t, i32 d)
         Type *ft = m->types + i;
         if (ft->nr==1 && ft->r[0]==t && !k--) {
             genargs(g, ft, d);
-            genindex(g, d);
+            u8 at = tindex(g, ti, d);
             emit(g, 0x11, i, ti);
-            pop(g, T_I32);
+            pop(g, at);
             popargs(g, ft);
             push(g, t);
             return;
@@ -626,11 +650,12 @@ static void genexpr(Gen *g, u8 t, i32 d)
         opts[n++] = X_LOAD;
         opts[n++] = X_LOAD;
     }
-    if (m->hasmem && t==T_I32) {
+    b32 i64ok = t==T_I64 && (m->features & SMITH_MEMORY64);    // M7
+    if (m->hasmem && (t==T_I32 || i64ok)) {
         opts[n++] = X_MEMSIZE;
         opts[n++] = X_MEMGROW;
     }
-    if (m->ntables && t==T_I32) {
+    if (m->ntables && (t==T_I32 || i64ok)) {
         opts[n++] = X_TABSIZE;
         opts[n++] = X_TABGROW;
     }
@@ -708,32 +733,53 @@ static void genexpr(Gen *g, u8 t, i32 d)
         }
         return;
     case X_MEMSIZE:
+        if (m->features & SMITH_M7) {
+            genmsize(g, t);
+            return;
+        }
         emit(g, 0x3f);
         push(g, T_I32);
         return;
     case X_MEMGROW: {
         static u32 masks[] = {0, 1, 3};
+        if (m->features & SMITH_M7) {
+            genmgrow(g, t, d);
+            return;
+        }
         genexpr(g, T_I32, d-1);
         genmask(g, masks, countof(masks), 3);
         emit(g, OP_DYN, DYN_MEMGROW, 0, (i64)memcap(m));
         emit(g, 0x40);
     } return;
-    case X_TABSIZE:
-        emit(g, 0xfc10, picktable(g, 0));
-        push(g, T_I32);
-        return;
+    case X_TABSIZE: {
+        i32 ti = picktableat(g, t);     // with table64, maybe none
+        if (ti < 0) {
+            genleaf(g, t);
+            return;
+        }
+        emit(g, 0xfc10, ti);
+        push(g, t);
+    } return;
     case X_TABGROW: {
         static u32 masks[] = {0, 3, 7, 15};
-        i32 ti = picktable(g, 0);
+        i32 ti = picktableat(g, t);
+        if (ti < 0) {
+            genleaf(g, t);
+            return;
+        }
         u8  tt = m->tables[ti].type;
         genexpr(g, tt, d-1);
-        genexpr(g, T_I32, d-1);
-        genmask(g, masks, countof(masks), 3);
-        emit(g, OP_DYN, DYN_TABGROW, ti, (i64)tablecap(m->tables+ti));
+        if (t == T_I64) {
+            gentgrow64(g, ti, d);
+        } else {
+            genexpr(g, T_I32, d-1);
+            genmask(g, masks, countof(masks), 3);
+            emit(g, OP_DYN, DYN_TABGROW, ti, (i64)tablecap(m->tables+ti));
+        }
         emit(g, 0xfc0f, ti);
-        pop(g, T_I32);
+        pop(g, t);
         pop(g, tt);
-        push(g, T_I32);
+        push(g, t);
     } return;
     case X_ISNULL: {
         u8 rt = chance(g->s, 50) ? T_EXTERNREF : T_FUNCREF;
@@ -748,9 +794,9 @@ static void genexpr(Gen *g, u8 t, i32 d)
             genleaf(g, t);
             return;
         }
-        genindex(g, d);
+        u8 at = tindex(g, ti, d);
         emit(g, 0x25, ti);
-        pop(g, T_I32);
+        pop(g, at);
         push(g, t);
     } return;
     }
@@ -1192,6 +1238,10 @@ static void genstmt(Gen *g, i32 d)
         MemOp *op     = stores + choose(s, countof(stores));
         i32    align  = 0;
         i64    offset = 0;
+        if (m->features & SMITH_M7) {
+            genmaccess(g, op, 1, d);    // any memory
+            break;
+        }
         genaddr(g, d);
         genexpr(g, op->t, d-1);
         genmemarg(g, op, &align, &offset);
@@ -1200,6 +1250,10 @@ static void genstmt(Gen *g, i32 d)
         pop(g, T_I32);
     } break;
     case S_MEMFILL:
+        if (m->features & SMITH_M7) {
+            genmfill(g, d);
+            break;
+        }
         genaddr(g, d);
         genexpr(g, T_I32, d-1);
         genlen(g, d, 1);
@@ -1208,6 +1262,10 @@ static void genstmt(Gen *g, i32 d)
         g->sp -= 3;
         break;
     case S_MEMCOPY:
+        if (m->features & SMITH_M7) {
+            genmcopy(g, d);
+            break;
+        }
         genaddr(g, d);
         genaddr(g, d);
         genlen(g, d, 1);
@@ -1217,6 +1275,10 @@ static void genstmt(Gen *g, i32 d)
         break;
     case S_MEMINIT: {
         static u32 masks[] = {7, 31};
+        if (m->features & SMITH_M7) {
+            genminit(g, d);
+            break;
+        }
         genaddr(g, d);
         genexpr(g, T_I32, d-1);
         genmask(g, masks, countof(masks), 10);
@@ -1231,31 +1293,32 @@ static void genstmt(Gen *g, i32 d)
     case S_TABSET: {
         i32 ti = picktable(g, 0);
         u8  tt = m->tables[ti].type;
-        genindex(g, d);
+        u8  at = tindex(g, ti, d);
         genexpr(g, tt, d-1);
         emit(g, 0x26, ti);
         pop(g, tt);
-        pop(g, T_I32);
+        pop(g, at);
     } break;
     case S_TABFILL: {
         i32 ti = picktable(g, 0);
         u8  tt = m->tables[ti].type;
-        genindex(g, d);
+        u8  at = tindex(g, ti, d);
         genexpr(g, tt, d-1);
-        genlen(g, d, 0);
-        emit(g, OP_DYN, DYN_TABLE);
+        tlen(g, at, d);
+        emit(g, OP_DYN, at==T_I64 ? DYN_TABLE64 : DYN_TABLE);
         emit(g, 0xfc11, ti);
-        pop(g, T_I32);
+        pop(g, at);
         pop(g, tt);
-        pop(g, T_I32);
+        pop(g, at);
     } break;
     case S_TABCOPY: {
         i32 dst = picktable(g, 0);
         i32 src = picktable(g, m->tables[dst].type);
-        genindex(g, d);
-        genindex(g, d);
-        genlen(g, d, 0);
-        emit(g, OP_DYN, DYN_TABLE);
+        u8  atd = tindex(g, dst, d);
+        u8  ats = tindex(g, src, d);
+        u8  nt  = atd==T_I64 && ats==T_I64 ? T_I64 : T_I32;     // narrower
+        tlen(g, nt, d);
+        emit(g, OP_DYN, nt==T_I64 ? DYN_TABLE64 : DYN_TABLE);
         emit(g, 0xfc0e, dst, src);
         g->sp -= 3;
     } break;
@@ -1269,7 +1332,7 @@ static void genstmt(Gen *g, i32 d)
         if (!ncand) {
             break;
         }
-        genindex(g, d);
+        tindex(g, ti, d);           // the source and length are i32
         genindex(g, d);
         genlen(g, d, 0);
         emit(g, OP_DYN, DYN_TABLE);
@@ -1329,9 +1392,9 @@ static void genstmt(Gen *g, i32 d)
         i32   type = choose(s, m->ntypes);
         Type *ft   = m->types + type;
         genargs(g, ft, d);
-        genindex(g, d);
+        u8 at = tindex(g, ti, d);
         emit(g, 0x11, type, ti);
-        pop(g, T_I32);
+        pop(g, at);
         popargs(g, ft);
         pushresults(g, ft);
         dropresults(g, ft);

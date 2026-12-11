@@ -100,6 +100,13 @@ static u64 sizeof_(u64 n, u64 size)
     return n*size + 16;
 }
 
+// a + b, saturating at all ones: several memory64 memories can sum past
+// 2^64 bytes (M7), and a saturated plan always fails the sizing check.
+static u64 satadd(u64 a, u64 b)
+{
+    return b>~a ? ~(u64)0 : a+b;
+}
+
 // An upper bound of the region bytes phase 2 takes, the hooked bases
 // excepted (§8.1).
 static u64 planbytes(swashm_Store *s, swashm_Module *m)
@@ -110,29 +117,29 @@ static u64 planbytes(swashm_Store *s, swashm_Module *m)
     i32 ownglobs  = m->nglobals - m->nglobalimports;
     i32 owntags   = m->ntags    - m->ntagimports;
     u64 b = 0;
-    b += sizeof_(1,           sizeof(swashm_Instance));
-    b += sizeof_(m->ntypes,   sizeof(CanonType *));
-    b += sizeof_(m->nfuncs,   sizeof(swashm_Func *));
-    b += sizeof_(ownfuncs,    sizeof(swashm_Func));
-    b += sizeof_(m->ntables,  sizeof(swashm_Table *));
-    b += sizeof_(owntables,   sizeof(swashm_Table));
-    b += sizeof_(m->nmems,    sizeof(swashm_Memory *));
-    b += sizeof_(ownmems,     sizeof(swashm_Memory));
-    b += sizeof_(m->nglobals, sizeof(swashm_Global *));
-    b += sizeof_(ownglobs,    sizeof(swashm_Global));
-    b += sizeof_(m->ntags,    sizeof(swashm_Tag *));
-    b += sizeof_(owntags,     sizeof(swashm_Tag));
-    b += sizeof_((u64)(m->nelems + 7)/8, 1);
-    b += sizeof_((u64)(m->ndatas + 7)/8, 1);
+    b = satadd(b, sizeof_(1,           sizeof(swashm_Instance)));
+    b = satadd(b, sizeof_(m->ntypes,   sizeof(CanonType *)));
+    b = satadd(b, sizeof_(m->nfuncs,   sizeof(swashm_Func *)));
+    b = satadd(b, sizeof_(ownfuncs,    sizeof(swashm_Func)));
+    b = satadd(b, sizeof_(m->ntables,  sizeof(swashm_Table *)));
+    b = satadd(b, sizeof_(owntables,   sizeof(swashm_Table)));
+    b = satadd(b, sizeof_(m->nmems,    sizeof(swashm_Memory *)));
+    b = satadd(b, sizeof_(ownmems,     sizeof(swashm_Memory)));
+    b = satadd(b, sizeof_(m->nglobals, sizeof(swashm_Global *)));
+    b = satadd(b, sizeof_(ownglobs,    sizeof(swashm_Global)));
+    b = satadd(b, sizeof_(m->ntags,    sizeof(swashm_Tag *)));
+    b = satadd(b, sizeof_(owntags,     sizeof(swashm_Tag)));
+    b = satadd(b, sizeof_((u64)(m->nelems + 7)/8, 1));
+    b = satadd(b, sizeof_((u64)(m->ndatas + 7)/8, 1));
     for (i32 i = m->ntableimports; i < m->ntables; i++) {
-        b += sizeof_(m->tables[i].lim.min, sizeof(u64));
+        b = satadd(b, sizeof_(m->tables[i].lim.min, sizeof(u64)));
     }
     if (!s->conf.alloc) {
         for (i32 i = m->nmemimports; i < m->nmems; i++) {
-            b += sizeof_(m->mems[i].min, PAGE);
+            b = satadd(b, sizeof_(m->mems[i].min, PAGE));
         }
     }
-    return b + (u64)canonbytes(s, m);
+    return satadd(b, (u64)canonbytes(s, m));
 }
 
 // Phase 1: every check that needs no change, and the temporary arrays
@@ -200,7 +207,8 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
         }
     }
     for (i32 i = m->ntableimports; i < m->ntables; i++) {
-        if (m->tables[i].lim.min > s->conf.tableelems) {
+        u64 min = m->tables[i].lim.min;     // never 2^32 (§11.4)
+        if (min>s->conf.tableelems || min>0xffffffff) {
             p.r = outcome(SWASHM_LIMIT,
                           swashm_str("table size exceeds the store's limit"));
             return p;
@@ -452,8 +460,10 @@ static void initglobals(swashm_Exec *x, swashm_Instance *inst)
 }
 
 // Phase 4's segments: the active element segments in order, then the
-// declarative ones are dropped, then the active data segments. Returns
-// a trap code, or 0, with everything before a trap written.
+// declarative ones are dropped, then the active data segments, each
+// into its own table or memory (M7: any of them), its offset of that
+// one's address type, u64 for i64. Returns a trap code, or 0, with
+// everything before a trap written.
 static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
 {
     swashm_Module *m   = inst->module;
@@ -464,7 +474,8 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
         if (e->mode != SEG_ACTIVE) {
             continue;
         }
-        u64 off = evalconst(inst, e->offset, sp, cap) ? (u32)sp[0] : 0;
+        u64 off = evalconst(inst, e->offset, sp, cap) ? sp[0] : 0;
+        off = tableaddr(m, e->table)==VT_I64 ? off : (u32)off;
         swashm_Table *t   = inst->tables[e->table];
         if ((u64)e->count > t->size || off > t->size-(u64)e->count) {
             return SWASHM_TRAP_TABLE;
@@ -485,7 +496,8 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
         if (d->mode != SEG_ACTIVE) {
             continue;
         }
-        u64 off = evalconst(inst, d->offset, sp, cap) ? (u32)sp[0] : 0;
+        u64 off = evalconst(inst, d->offset, sp, cap) ? sp[0] : 0;
+        off = memaddr(m, d->memory)==VT_I64 ? off : (u32)off;
         u64            len = (u64)d->bytes.len;
         swashm_Memory *mem = inst->mems[d->memory];
         if (len>mem->size || off>mem->size-len) {

@@ -1,4 +1,4 @@
-// h_tail.inc: tail call handlers: TCALL, TCALLX, TCALLI (§11.1)
+// h_tail.inc: tail call handlers: TCALL, TCALLX, TCALLI, TCALLI64 (§11.1)
 //
 // Included by run() in interp.cpp, after h_mem.inc. Handlers use run()'s
 // registers, its scratch variables and its macros only, and follow §7.7,
@@ -106,6 +106,10 @@ L_TCALLI:                                   // r.d base, r.a index slot;
         goto TAILHOST;
     }
     TAILWASM;
+
+L_TCALLI64:                                 // TCALLI on an i64 table (M7),
+    if (OA > 0xffffffff) TRAP(SWASHM_TRAP_UNDEFINED);  // as CALLI64 is
+    goto L_TCALLI;                          //   on CALLI (h_ref.inc)
 
 #if TAILHOSTCOPY
   tailhost:                     // interp.cpp's hostcall, to its hoststatus

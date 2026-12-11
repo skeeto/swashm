@@ -2,7 +2,8 @@
 // reentry, stops and fuel exactness, on hand-linked IR (§7)
 //
 // Included by unit.cpp, which provides expect and has included the whole
-// unity build. Owner: M2 core; M6 tail adds the tail calls.
+// unity build. Owner: M2 core; M6 tail adds the tail calls, M7 memh the
+// M memory ops, the 64 table ops and CALLI64.
 //
 // The other handlers are still stubs here, so these programs compute
 // with host functions: dec and inc add -1 and +1 to an i32 in place,
@@ -1499,6 +1500,604 @@ static void unit_coretail(void *const *labels)
     expect(core.stack[0] == 0);
 }
 
+
+// M7: the M memory ops, the 64 table ops and CALLI64 (§11.4)
+
+// Memories for the M ops: index 0 is core.mem0 (empty, in run()'s
+// registers), 1 an i32 memory, 2 an i64 memory, 3 core.mem0's object again
+// with a page (memory 0 imported twice), each with a page and room for a
+// second, and max 2 pages but for 3's 3 pages, mempages 2.
+static u8             corememb[3][2*65536];
+static swashm_Memory  corememx[2];
+static swashm_Memory *corememp[4];
+
+// Refill the memories' bytes with their patterns.
+static void corememfill()
+{
+    for (i32 i = 0; i < 3; i++) {
+        for (i32 k = 0; k < countof(corememb[i]); k++) {
+            corememb[i][k] = (u8)(k*7 + i);
+        }
+    }
+}
+
+static void corememreset(void *const *labels)
+{
+    corereset(labels);
+    for (i32 i = 0; i < 2; i++) {
+        swashm_Memory *m = corememx + i;
+        *m = swashm_Memory{};
+        m->magic = M_MEM;
+        m->flags = i ? SWASHM_ADDR64 : 0;
+        m->base  = corememb[i];
+        m->size  = 65536;
+        m->cap   = 2*65536;
+        m->max   = 2*65536;
+        m->store = &core.store;
+    }
+    core.mem0.base  = corememb[2];
+    core.mem0.size  = 65536;
+    core.mem0.cap   = 2*65536;
+    core.mem0.max   = 3*65536;
+    core.mem0.store = &core.store;
+    core.store.conf.mempages = 2;
+    corememp[0] = &core.mem0;
+    corememp[1] = corememx + 0;
+    corememp[2] = corememx + 1;
+    corememp[3] = &core.mem0;
+    core.inst.mems = corememp;
+    corememfill();
+    core.x.fuel = 1<<20;
+}
+
+// One MEMX or LANEMEMX op of code 0, then RETN of its value: r.d 2, r.a 0
+// (the address), r.b 4 (a lane op's v128), r.c lane.
+static Cell *corememop(i32 op, u64 off, u32 mem, i32 nret)
+{
+    corecode(3, 2, 8, 3, 0, 1);
+    Cell *c = coreop(op, 4);
+    c[1].r.d  = 2;
+    c[1].r.a  = 0;
+    c[1].r.b  = 4;
+    c[1].r.c  = 1;
+    c[2].k    = off;
+    c[3].w.lo = mem;
+    coreretn(2, nret);
+    return c;
+}
+
+static void unit_corememx(void *const *labels)
+{
+    swashm_Exec *x = &core.x;
+
+    // Loads: memory 1 reads 32 address bits, memory 2 all 64; the sum
+    // with the offset may not wrap, and the access must fit the size
+    struct {
+        i32 op; u32 mem; u64 addr, off; i32 status; u64 want;
+    } ls[] = {
+        {IR_I32LOADM,     1, 0x10, 0, SWASHM_OK, 0},
+        {IR_I32LOADM,     1, 0x100000010, 0, SWASHM_OK, 0},
+        {IR_I32LOADM,     2, 0x100000010, 0, SWASHM_TRAP, 0},
+        {IR_I64LOADM,     2, 65536-8, 0, SWASHM_OK, 0},
+        {IR_I64LOADM,     2, 65536-7, 0, SWASHM_TRAP, 0},
+        {IR_I64LOADM,     2, 0, 65536-8, SWASHM_OK, 0},
+        {IR_I64LOADM,     2, 8, 65536-15, SWASHM_TRAP, 0},
+        {IR_I32LOAD8UM,   2, 0, 1ull<<32, SWASHM_TRAP, 0},
+        {IR_I32LOAD8UM,   2, 1ull<<32, 0, SWASHM_TRAP, 0},
+        {IR_I32LOAD8UM,   2, ~0ull, 1, SWASHM_TRAP, 0},
+        {IR_I32LOAD8UM,   2, 1, ~0ull, SWASHM_TRAP, 0},
+        {IR_I32LOAD8UM,   2, ~0ull, 0, SWASHM_TRAP, 0},
+        {IR_I32LOAD8UM,   1, ~0ull, 0, SWASHM_TRAP, 0},
+        {IR_I32LOAD8UM,   1, 0xffff0000ffffull, 0, SWASHM_OK, 0},
+        {IR_I32LOAD8SM,   3, 3, 0, SWASHM_OK, 0},
+        {IR_I32LOAD16SM,  1, 9, 4, SWASHM_OK, 0},
+        {IR_I32LOAD16UM,  2, 9, 4, SWASHM_OK, 0},
+        {IR_I64LOAD8SM,   2, 17, 0, SWASHM_OK, 0},
+        {IR_I64LOAD16SM,  2, 17, 0, SWASHM_OK, 0},
+        {IR_I64LOAD32SM,  2, 65536-4, 0, SWASHM_OK, 0},
+        {IR_I64LOAD32SM,  0, 0, 0, SWASHM_TRAP, 0},
+    };
+    for (i32 k = 0; k < countof(ls); k++) {
+        corememreset(labels);
+        if (ls[k].mem == 0) {
+            core.mem0.size = 0;
+        }
+        Cell *op = corememop(ls[k].op, ls[k].off, ls[k].mem, 1);
+        i32 status = corerun(0, ls[k].addr, 0, 0);
+        expect(status == ls[k].status);
+        if (status != SWASHM_OK) {
+            expect(x->trap==SWASHM_TRAP_MEMORY && x->r.ip==op);
+            continue;
+        }
+        u8 *m = corememp[ls[k].mem]->base;
+        u64 a = corememp[ls[k].mem]->flags&SWASHM_ADDR64 ? ls[k].addr
+                                                         : (u32)ls[k].addr;
+        u8 *p = m + a + ls[k].off;
+        u64 v = 0;
+        switch (ls[k].op) {
+        case IR_I32LOADM:    v = load32(p);                     break;
+        case IR_I64LOADM:    v = load64(p);                     break;
+        case IR_I32LOAD8SM:  v = (u32)(i32)(i8)p[0];            break;
+        case IR_I32LOAD8UM:  v = p[0];                          break;
+        case IR_I32LOAD16SM: v = (u32)(i32)(i16)load16(p);      break;
+        case IR_I32LOAD16UM: v = load16(p);                     break;
+        case IR_I64LOAD8SM:  v = (u64)(i64)(i8)p[0];            break;
+        case IR_I64LOAD16SM: v = (u64)(i64)(i16)load16(p);      break;
+        case IR_I64LOAD32SM: v = (u64)(i64)(i32)load32(p);      break;
+        }
+        expect(core.stack[0] == v);
+    }
+
+    // Stores write only their bytes, at the effective address, and a
+    // trapping store writes nothing
+    struct { i32 op; i32 n; } ss[] = {
+        {IR_I32STOREM, 4}, {IR_I64STOREM, 8}, {IR_I32STORE8M, 1},
+        {IR_I32STORE16M, 2},
+    };
+    for (i32 k = 0; k < countof(ss); k++) {
+        for (u32 mem = 1; mem <= 2; mem++) {
+            corememreset(labels);
+            corecode(3, 1, 8, 3, 0, 1);
+            Cell *op = coreop(ss[k].op, 4);
+            op[1].r.d  = 1;
+            op[1].r.a  = 0;
+            op[2].k    = 3;
+            op[3].w.lo = mem;
+            coreop(IR_RETP, 1);
+            u8 *b = corememp[mem]->base;
+            u8  before[32];
+            xcpy(before, b + 0xfff0, 32);
+            expect(corerun(0, 0xffed, 0x0102030405060708, 0) == SWASHM_OK);
+            for (i32 i = 0; i < 32; i++) {
+                b32 in = i>=0 && i<ss[k].n;
+                expect(b[0xfff0+i] == (in ? (u8)(0x08 - i) : before[i]));
+            }
+            u64 addr = 65536 - (u64)ss[k].n - 3;   // the last that fits
+            if (mem == 1) {
+                addr |= 0xabcd00000000;     // i32: the low 32 bits
+            }
+            expect(corerun(0, addr, 0, 0) == SWASHM_OK);
+            corememreset(labels);
+            corecode(3, 1, 8, 3, 0, 1);
+            op = coreop(ss[k].op, 4);
+            op[1].r.d  = 1;
+            op[2].k    = 3;
+            op[3].w.lo = mem;
+            coreop(IR_RETP, 1);
+            xcpy(before, b + 65536-16, 16);
+            expect(corerun(0, addr+1, ~0ull, 0) == SWASHM_TRAP);
+            expect(x->trap==SWASHM_TRAP_MEMORY && x->r.ip==op);
+            expect(!__builtin_memcmp(before, b + 65536-16, 16));
+        }
+    }
+
+    // v128: loads, a store, and lane ops, on the i64 memory past 2^32
+    static u8 zero8[8];
+    corememreset(labels);
+    corememop(IR_V128LOADM, 0x100000000, 2, 2);
+    expect(corerun(0, 0, 0, 0)==SWASHM_TRAP && x->trap==SWASHM_TRAP_MEMORY);
+    corememreset(labels);
+    corememop(IR_V128LOADM, 65536-16-5, 2, 2);
+    expect(corerun(0, 5, 0, 0) == SWASHM_OK);
+    expect(!__builtin_memcmp(core.stack, corememb[1]+65536-16, 16));
+    corememreset(labels);
+    corememop(IR_V128LOAD64SPLATM, 0, 1, 2);
+    expect(corerun(0, 0x700000008, 0, 0) == SWASHM_OK);
+    expect(!__builtin_memcmp(core.stack, corememb[0]+8, 8));
+    expect(core.stack[1]==core.stack[0]);
+    corememreset(labels);
+    corememop(IR_V128LOAD32ZEROM, 0, 2, 2);
+    expect(corerun(0, 65536-4, 0, 0)==SWASHM_OK && core.stack[1]==0);
+    expect(!__builtin_memcmp(core.stack, corememb[1]+65536-4, 4));
+    expect(!__builtin_memcmp((u8 *)core.stack+4, zero8, 4));
+    corememreset(labels);
+    corememop(IR_V128LOAD8X8SM, 0, 2, 2);
+    expect(corerun(0, 65536-7, 0, 0) == SWASHM_TRAP);
+    corememreset(labels);
+    corememop(IR_V128LOAD32LANEM, 4, 2, 2);
+    // v128 slots hold the lanes' bytes in memory order (simd.cpp), so
+    // the vectors here are byte images, the same on any host
+    u8 lanev[16] = {1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16};
+    __builtin_memcpy(core.stack+4, lanev, 16);
+    expect(corerun(0, 65536-8, 0, 0) == SWASHM_OK);
+    __builtin_memcpy(lanev+4, corememb[1]+65532, 4);
+    expect(!__builtin_memcmp(core.stack, lanev, 16));
+    corememreset(labels);
+    corememop(IR_V128LOAD32LANEM, 5, 2, 2);
+    expect(corerun(0, 65536-8, 0, 0) == SWASHM_TRAP);
+    corememreset(labels);
+    corecode(3, 1, 8, 3, 0, 1);
+    Cell *vs = coreop(IR_V128STORE16LANEM, 4);
+    vs[1].r.a  = 0;
+    vs[1].r.b  = 4;
+    vs[1].r.c  = 13;                        // masked: lane 5, high half
+    vs[2].k    = 0x10;
+    vs[3].w.lo = 1;
+    coreop(IR_RETP, 1);
+    u8 lane5[16] = {0,0,0,0,0,0,0,0, 0,0,0xef,0xbe,0,0,0,0};
+    __builtin_memcpy(core.stack+4, lane5, 16);
+    expect(corerun(0, 0xff00000000, 0, 0) == SWASHM_OK);
+    expect(load16(corememb[0]+0x10) == 0xbeef);
+    corememreset(labels);
+    corecode(3, 1, 8, 3, 0, 1);
+    vs = coreop(IR_V128STOREM, 4);
+    vs[1].r.d  = 4;
+    vs[1].r.a  = 0;
+    vs[3].w.lo = 2;
+    coreop(IR_RETP, 1);
+    u8 seq[16] = {1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16};
+    __builtin_memcpy(core.stack+4, seq, 16);
+    expect(corerun(0, 65536-16, 0, 0) == SWASHM_OK);
+    expect(corememb[1][65535]==0x10 && corememb[1][65520]==0x01);
+    expect(corerun(0, 65536-15, 0, 0) == SWASHM_TRAP);
+
+    // memory.size and memory.grow: the result in the address type, -1
+    // as all ones or 0xffffffff, refusals uncharged, the max, mempages
+    // and the type's pages checked without wrapping
+    struct {
+        u32 mem; u64 n; u64 want; u64 size; i64 fuel;
+    } gs[] = {
+        {1, 1, 1, 2, 2048+1},
+        {1, 0x100000001, 1, 2, 2048+1},     // i32: 32 bits of n
+        {2, 1, 1, 2, 2048+1},
+        {2, 0, 1, 1, 1},
+        {1, 2, 0xffffffff, 1, 1},
+        {2, 2, ~0ull, 1, 1},
+        {2, 0x100000001, ~0ull, 1, 1},
+        {2, ~0ull, ~0ull, 1, 1},
+        {2, 1ull<<48, ~0ull, 1, 1},
+        {1, 0xffffffff, 0xffffffff, 1, 1},
+        {3, 2, 0xffffffff, 1, 1},           // mempages 2, max 3
+        {3, 1, 1, 2, 2048+1},
+    };
+    for (i32 k = 0; k < countof(gs); k++) {
+        corememreset(labels);
+        corecode(1, 2, 4, 1, 0, 1);
+        Cell *g = coreop(IR_MEMGROWM, 2);
+        g[1].ri.d = 1;
+        g[1].ri.a = 0;
+        g[1].ri.i = (i32)gs[k].mem;
+        Cell *sz = coreop(IR_MEMSIZEM, 2);
+        sz[1].ri.d = 2;
+        sz[1].ri.i = (i32)gs[k].mem;
+        Cell *s0 = coreop(IR_MEMSIZE, 2);   // memory 0 from the registers
+        s0[1].ri.d = 3;
+        coreretn(1, 3);
+        swashm_Memory *m = corememp[gs[k].mem];
+        u8 *last = m->base + 65536;
+        expect(corerun(0, gs[k].n, 0, 0) == SWASHM_OK);
+        expect(core.stack[0] == gs[k].want);
+        expect(core.stack[1]==gs[k].size && m->size==gs[k].size*65536);
+        expect(core.stack[2] == (gs[k].mem==3 ? gs[k].size : 1));
+        expect(x->fuel == (1<<20) - gs[k].fuel);
+        if (gs[k].size == 2) {
+            expect(last[0]==0 && last[65535]==0);    // zeroed
+        }
+    }
+
+    // memory.fill: d and n by the type, bounds before any write
+    corememreset(labels);
+    corecode(3, 0, 4, 3, 0, 1);
+    Cell *fl = coreop(IR_MEMFILLM, 3);
+    fl[1].r.a  = 0;
+    fl[1].r.b  = 1;
+    fl[1].r.c  = 2;
+    fl[2].w.lo = 2;
+    coreop(IR_RETP, 1);
+    expect(corerun(0, 65536-64, 0x1ab, 64) == SWASHM_OK);
+    expect(corememb[1][65536-65]!=0xab && corememb[1][65536-64]==0xab);
+    expect(corememb[1][65535]==0xab && x->fuel==(1<<20)-1-2);
+    expect(corerun(0, 65536-63, 0xcd, 64) == SWASHM_TRAP);
+    expect(x->trap==SWASHM_TRAP_MEMORY && corememb[1][65535]==0xab);
+    expect(corerun(0, 0x100000000, 0xcd, 0) == SWASHM_TRAP);
+    expect(corerun(0, 65536, 0xcd, 0) == SWASHM_OK);
+    expect(corerun(0, 65536, 0xcd, 1ull<<32) == SWASHM_TRAP);
+    expect(corememb[1][65535] == 0xab);
+    fl[2].w.lo = 1;                         // i32: 32 bits of d and n
+    expect(corerun(0, 0x300000010, 0xee, 0x100000002) == SWASHM_OK);
+    expect(corememb[0][0x10]==0xee && corememb[0][0x11]==0xee);
+    expect(corememb[0][0x12] != 0xee);
+
+    // memory.copy: across memories and address types, n by the narrower
+    // type, memmove semantics within one memory
+    corememreset(labels);
+    corecode(3, 0, 4, 3, 0, 1);
+    Cell *cp = coreop(IR_MEMCOPYM, 3);
+    cp[1].r.a  = 0;
+    cp[1].r.b  = 1;
+    cp[1].r.c  = 2;
+    cp[2].w.lo = 1;                         // i32 dst
+    cp[2].w.hi = 2;                         // i64 src
+    coreop(IR_RETP, 1);
+    expect(corerun(0, 0x500000020, 65536-4, 0x100000004) == SWASHM_OK);
+    expect(load32(corememb[0]+0x20) == load32(corememb[1]+65532));
+    expect(corerun(0, 0x20, 1ull<<32, 4) == SWASHM_TRAP);
+    expect(x->trap == SWASHM_TRAP_MEMORY);
+    cp[2].w.lo = 2;                         // both i64: n is u64
+    corememfill();
+    expect(corerun(0, 0, 0, 0x100000004) == SWASHM_TRAP);
+    x->fuel = 1<<20;
+    expect(corerun(0, 1, 0, 64) == SWASHM_OK);
+    expect(corememb[1][1]==(u8)(0*7+1) && corememb[1][64]==(u8)(63*7+1));
+    expect(x->fuel == (1<<20)-1-2);
+    corememfill();
+    expect(corerun(0, 0, 1, 64) == SWASHM_OK);
+    expect(corememb[1][0]==(u8)(1*7+1) && corememb[1][63]==(u8)(64*7+1));
+    expect(corerun(0, 65536, 0, 1) == SWASHM_TRAP);
+    expect(corerun(0, 65536, 65536, 0) == SWASHM_OK);
+    expect(corerun(0, 0, 65537, 0) == SWASHM_TRAP);
+    cp[2].w.lo = 3;                         // memory 0's object
+    cp[2].w.hi = 1;
+    expect(corerun(0, 65536-8, 0, 8) == SWASHM_OK);
+    expect(load64(corememb[2]+65536-8) == load64(corememb[0]));
+
+    // memory.init: s and n are 32 bits, d by the memory's type
+    corememreset(labels);
+    DataSeg seg = {};
+    u8 segbytes[] = {1, 2, 3, 4, 5};
+    u8 dropped[1] = {};
+    seg.mode  = SEG_PASSIVE;
+    seg.bytes = swashm_Str{segbytes, countof(segbytes)};
+    core.mod.datas  = &seg;
+    core.mod.ndatas = 1;
+    core.inst.datadropped = dropped;
+    corecode(3, 0, 4, 3, 0, 1);
+    Cell *in = coreop(IR_MEMINITM, 3);
+    in[1].r.a  = 0;
+    in[1].r.b  = 1;
+    in[1].r.c  = 2;
+    in[2].w.lo = 0;
+    in[2].w.hi = 2;
+    coreop(IR_RETP, 1);
+    expect(corerun(0, 65536-3, 0x100000002, 0x100000003) == SWASHM_OK);
+    expect(!__builtin_memcmp(corememb[1]+65533, segbytes+2, 3));
+    expect(corerun(0, 65536-2, 2, 3) == SWASHM_TRAP);
+    expect(corerun(0, 0x100000000, 0, 0) == SWASHM_TRAP);
+    expect(corerun(0, 0, 3, 3) == SWASHM_TRAP);
+    dropped[0] = 1;
+    expect(corerun(0, 0, 0, 1) == SWASHM_TRAP);
+    expect(corerun(0, 65536, 0, 0) == SWASHM_OK);
+    core.mod.datas  = 0;
+    core.mod.ndatas = 0;
+}
+
+// core with its functions inside the store's span, so that funcword
+// takes their words, and table 0 with i64 indexes.
+static void coretablereset(void *const *labels)
+{
+    corereset(labels);
+    core.store.lo    = (uptr)&core;
+    core.store.span  = sizeof(core);
+    core.table.flags = SWASHM_ADDR64;
+}
+
+// The 64 table ops and CALLI64: full 64-bit indexes, out of bounds at
+// 2^32 and beyond, where the 2.0 forms read 32 bits.
+static void unit_coretable64(void *const *labels)
+{
+    swashm_Exec *x = &core.x;
+
+    // table.get and table.set
+    struct { i32 op; u64 i; i32 status; } gs[] = {
+        {IR_TABLEGET,   0x100000001, SWASHM_OK},
+        {IR_TABLEGET64, 0x100000001, SWASHM_TRAP},
+        {IR_TABLEGET64, 3, SWASHM_OK},
+        {IR_TABLEGET64, 4, SWASHM_TRAP},
+        {IR_TABLEGET64, ~0ull, SWASHM_TRAP},
+        {IR_TABLESET64, 3, SWASHM_OK},
+        {IR_TABLESET64, 1ull<<32, SWASHM_TRAP},
+    };
+    for (i32 k = 0; k < countof(gs); k++) {
+        coretablereset(labels);
+        core.elems[1] = core.elems[3] = (u64)(uptr)(core.funcs + 1);
+        corecode(2, 1, 4, 2, 0, 1);
+        Cell *op = coreop(gs[k].op, 2);
+        op[1].ri.d = 1;
+        op[1].ri.a = 0;
+        coreret1(1);
+        i32 status = corerun(0, gs[k].i, 0, 0);
+        expect(status == gs[k].status);
+        if (status != SWASHM_OK) {
+            expect(x->trap==SWASHM_TRAP_TABLE && x->r.ip==op);
+        } else if (gs[k].op == IR_TABLESET64) {
+            expect(core.elems[3] == 0);
+        } else {
+            expect(core.stack[0] == core.elems[(u32)gs[k].i]);
+        }
+    }
+
+    // table.grow: n is u64, -1 all ones, refusals uncharged
+    struct { u64 n; u64 want; u64 size; i64 fuel; } ws[] = {
+        {1, 2, 3, 1+0},
+        {4, 2, 6, 1+1},
+        {5, ~0ull, 2, 1},
+        {0x100000001, ~0ull, 2, 1},
+        {~0ull, ~0ull, 2, 1},
+        {0, 2, 2, 1},
+    };
+    for (i32 k = 0; k < countof(ws); k++) {
+        coretablereset(labels);
+        u64 elems[8] = {};
+        core.table.elems = elems;
+        core.table.size  = 2;
+        core.table.cap   = 8;
+        core.table.max   = 6;
+        core.store.conf.tableelems = 100;
+        x->fuel = 100;
+        corecode(2, 1, 4, 2, 0, 1);
+        Cell *op = coreop(IR_TABLEGROW64, 3);
+        op[1].r.d  = 2;
+        op[1].r.a  = 1;
+        op[1].r.b  = 0;
+        op[2].w.lo = 0;
+        coreret1(2);
+        u64 w = (u64)(uptr)(core.funcs + 2);
+        expect(corerun(0, ws[k].n, w, 0) == SWASHM_OK);
+        expect(core.stack[0]==ws[k].want && core.table.size==ws[k].size);
+        expect(x->fuel == 100 - ws[k].fuel);
+        expect(elems[ws[k].size-1] == (ws[k].size>2 ? w : 0));
+    }
+
+    // table.fill, table.copy and table.init with i64 indexes; copy's n is
+    // 32 bits when either table is i32
+    coretablereset(labels);
+    swashm_Table  t32 = core.table;
+    u64           e32[4] = {};
+    swashm_Table *tabs[2] = {&core.table, &t32};
+    t32.elems = e32;
+    t32.flags = 0;
+    core.inst.tables = tabs;
+    u64 w = (u64)(uptr)(core.funcs + 3);
+    corecode(3, 0, 4, 3, 0, 1);
+    Cell *fl = coreop(IR_TABLEFILL64, 3);
+    fl[1].r.a = 0;
+    fl[1].r.b = 1;
+    fl[1].r.c = 2;
+    coreop(IR_RETP, 1);
+    expect(corerun(0, 2, w, 2)==SWASHM_OK && core.elems[3]==w);
+    expect(core.elems[1] == 0);
+    expect(corerun(0, 0x100000000, w, 1) == SWASHM_TRAP);
+    expect(x->trap == SWASHM_TRAP_TABLE);
+    expect(corerun(0, 0, w, 0x100000000) == SWASHM_TRAP);
+    expect(corerun(0, 4, w, 0) == SWASHM_OK);
+    expect(corerun(0, 5, w, 0)==SWASHM_TRAP && !core.elems[0]);
+
+    coretablereset(labels);
+    core.inst.tables = tabs;
+    core.elems[0] = w;
+    corecode(3, 0, 4, 3, 0, 1);
+    Cell *cp = coreop(IR_TABLECOPY64, 3);
+    cp[1].r.a  = 0;
+    cp[1].r.b  = 1;
+    cp[1].r.c  = 2;
+    cp[2].w.lo = 1;                         // i32 dst: d and n 32 bits
+    cp[2].w.hi = 0;                         // i64 src: s 64
+    coreop(IR_RETP, 1);
+    expect(corerun(0, 0x100000003, 0, 0x100000001) == SWASHM_OK);
+    expect(e32[3] == w);
+    expect(corerun(0, 0, 0x100000000, 1) == SWASHM_TRAP);
+    expect(x->trap == SWASHM_TRAP_TABLE);
+    cp[2].w.lo = 0;                         // both i64: n is u64
+    cp[2].w.hi = 0;
+    expect(corerun(0, 0, 0, 0x100000000) == SWASHM_TRAP);
+    x->fuel = 1000;
+    expect(corerun(0, 1, 0, 3)==SWASHM_OK && core.elems[1]==w);
+    expect(x->fuel == 1000-1-0);
+
+    coretablereset(labels);
+    ElemSeg  es = {};
+    ElemItem items[2] = {{ITEM_FUNC, 4}, {ITEM_NULL, 0}};
+    u8       dropped[1] = {};
+    es.mode  = SEG_PASSIVE;
+    es.type  = HT_FUNC;
+    es.count = 2;
+    es.items = items;
+    core.mod.elems  = &es;
+    core.mod.nelems = 1;
+    core.inst.elemdropped = dropped;
+    core.elems[3] = w;
+    corecode(3, 0, 4, 3, 0, 1);
+    Cell *ti = coreop(IR_TABLEINIT64, 3);
+    ti[1].r.a = 0;
+    ti[1].r.b = 1;
+    ti[1].r.c = 2;
+    coreop(IR_RETP, 1);
+    expect(corerun(0, 2, 0x100000000, 0x100000002) == SWASHM_OK);
+    expect(core.elems[2]==(u64)(uptr)core.fptrs[4] && !core.elems[3]);
+    expect(corerun(0, 0x100000002, 0, 1) == SWASHM_TRAP);
+    expect(x->trap == SWASHM_TRAP_TABLE);
+    expect(corerun(0, 3, 0, 2) == SWASHM_TRAP);
+    expect(corerun(0, 4, 2, 0) == SWASHM_OK);
+    expect(corerun(0, 4, 3, 0) == SWASHM_TRAP);
+    core.mod.elems  = 0;
+    core.mod.nelems = 0;
+
+    // CALLI64: bounds over all 64 bits, then as CALLI
+    struct { u64 idx; i32 status, trap; u64 result; } cs[] = {
+        {0, SWASHM_OK, 0, 8},
+        {(1ull<<32), SWASHM_TRAP, SWASHM_TRAP_UNDEFINED, 0},
+        {1, SWASHM_TRAP, SWASHM_TRAP_UNINITIALIZED, 0},
+        {2, SWASHM_OK, 0, 6},
+        {3, SWASHM_TRAP, SWASHM_TRAP_SIGNATURE, 0},
+        {4, SWASHM_TRAP, SWASHM_TRAP_UNDEFINED, 0},
+        {~0ull, SWASHM_TRAP, SWASHM_TRAP_UNDEFINED, 0},
+    };
+    for (i32 tail = 0; tail < 2; tail++) {
+        for (i32 k = 0; k < countof(cs); k++) {
+            coretablereset(labels);
+            corecode(2, 1, 6, 2, 0, 1);
+            Cell *ci = coreop(tail ? IR_TCALLI64 : IR_CALLI64, 3);
+            ci[1].r.d  = 1;
+            ci[1].r.a  = 0;
+            if (tail) {
+                coreretn(1, 1);
+            } else {
+                coreret1(1);
+            }
+            corecode(1, 1, 5, 1, 0, 2);
+            corecallx(0, CF_INC);
+            coreop(IR_RETP, 1);
+            core.elems[0] = (u64)(uptr)(core.funcs + 1);
+            core.elems[1] = 0;
+            core.elems[2] = (u64)(uptr)(core.funcs + CF_DEC);
+            core.elems[3] = (u64)(uptr)(core.funcs + CF_PROBE);
+            i32 status = corerun(0, cs[k].idx, 7, 0);
+            expect(status == cs[k].status);
+            if (status == SWASHM_OK) {
+                expect(core.stack[0] == cs[k].result);
+                expect(x->fuel == 1000 - 1 - (cs[k].result==8 ? 2 : 0));
+            } else {
+                expect(x->trap==cs[k].trap && x->r.ip==ci && x->fuel==999);
+            }
+        }
+    }
+
+    // A host callee through CALLI64 and TCALLI64: nested calls start past
+    // the index slot, which a rerun after a stop reads again, all 64
+    // bits of it (callhostfn, resumecheck)
+    for (i32 tail = 0; tail < 2; tail++) {
+        coretablereset(labels);
+        x->calli64  = labels[IR_CALLI64];
+        x->tcalli64 = labels[IR_TCALLI64];
+        corecode(4, 1, 8, 4, 0, 1);
+        Cell *ci = coreop(tail ? IR_TCALLI64 : IR_CALLI64, 3);
+        ci[1].r.d  = 1;
+        ci[1].r.a  = 3;
+        ci[2].w.lo = 1;
+        coreretn(1, 1);
+        core.elems[3] = (u64)(uptr)(core.funcs + CF_PROBE);
+        core.funcs[CF_PROBE].type = core.types + 1;
+        coreprobe.yields = 1;
+        core.stack[3] = 3;
+        expect(corerun(0, 0, 40, 41) == SWASHM_YIELDED);
+        expect(x->r.ip==ci && coreprobe.top==core.stack+4);
+        expect(core.stack[1]==40 && core.stack[2]==41 && core.stack[3]==3);
+        resumecheck(x);
+        expect(x->resumehost == core.funcs+CF_PROBE);
+        core.stack[3] = 0x100000003;        // a 2.0 read would find it
+        resumecheck(x);
+        expect(!x->resumehost && !x->resumeip);
+        core.stack[3] = 3;
+        expect(run(x, 0)==SWASHM_OK && coreprobe.calls==2);
+        expect(!coreprobe.last.resumed && coreprobe.top==core.stack+4);
+    }
+
+    // callhostfn tests the index slot before the labels: a CALLX at base
+    // 0 to a () -> () host function passes the slot test (its r.a is 0,
+    // so fp + 1 is past top), but it has no index, so nested calls still
+    // start at its base
+    coretablereset(labels);
+    x->calli64  = labels[IR_CALLI64];
+    x->tcalli64 = labels[IR_TCALLI64];
+    coretype(2, 0, 0, 0, 0, 0);
+    core.funcs[CF_PROBE].type = core.types + 2;
+    corecode(1, 1, 4, 1, 0, 1);
+    corecallx(0, CF_PROBE);
+    coreret1(0);
+    expect(corerun(0, 7, 0, 0) == SWASHM_OK);
+    expect(coreprobe.calls==1 && coreprobe.top==core.stack);
+}
+
 static void unit_core()
 {
     void *const *labels = 0;
@@ -1513,4 +2112,6 @@ static void unit_core()
     unit_corehostapi();
     unit_corererun();
     unit_corestale();
+    unit_corememx(labels);
+    unit_coretable64(labels);
 }

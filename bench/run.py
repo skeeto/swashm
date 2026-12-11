@@ -42,6 +42,21 @@
 #   --cost slice      the default fuel slice against an unlimited one
 #                     (--slice 2^62): the slice's cost (target <= 2%)
 #   --cost O0         an -O0 build against -O2 (target: within 5x)
+#   --cost master     this tree's default build against --against DIR's,
+#                     a checkout of master: §10.3's "no kernel more than
+#                     5% slower", and rule R2's "every kernel's fuel
+#                     build within 2% of master's" (design §10.2, M7),
+#                     both judged on every kernel, ratios printed and
+#                     judged to 4 decimals. One run is one session;
+#                     for GCC, R1 judges three of them
+#   --sessions F...   combine saved --cost master outputs, one session
+#                     per file, under rule R1 (design §10.3): a 2.0
+#                     kernel passes when it is within 5% in a majority
+#                     of the three sessions, and 3.0's tailcall must be
+#                     within in all three. No verdict unless the files
+#                     are three distinct sessions, each best of 25 at
+#                     niceness 0, of one GCC build ("built by", host
+#                     included) against one master. Times nothing
 #   --load            load time over a ladder of smith-made modules from
 #                     about 1 KB to big.wasm's 10 MB (bench/bigwasm.cpp):
 #                     ns per byte, linear within 2x, and MB/s on big
@@ -86,8 +101,14 @@
 #                     fewer than all processors, and stops if one holds
 #                     --pin or its hyper-threading sibling (--pin ^ 1):
 #                     two pinned benchmarks would share the core unseen.
+#                     The header samples the host's CPU load three
+#                     times, 3 s apart after staging, and warns when it
+#                     reads none or every one read is above 10%
 #                     bench/vshare.py --host measures the verifier's
 #                     share the same way
+#                     With --cost master, DIR's src/, swashm.h and
+#                     bench/swashm-bench.cpp go too, as master/, built
+#                     the same way into swashm-bench-master.exe
 #   --pin CPU         the logical processor for --host (2; on the
 #                     i9-12900, 0-15 are the P-cores' threads)
 #   --remote-dir D    the staging directory under the host's %TMP%
@@ -144,6 +165,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -215,12 +237,35 @@ COSTS = {
     "fuel":  ("nofuel", "fuel", 1.03, 1.10),
     "slice": ("unlimited", "default", 1.02, None),
     "O0":    ("-O2", "-O0", None, 5.0),
+    "master": ("master", "candidate", None, 1.05),
 }
+
+# Rule R2 (design §10.2): the M5 fuel target also passes when the
+# candidate's fuel build is within this of master's on every kernel, in
+# the same session as the failed --cost fuel. And rule R1 (§10.3): for
+# GCC, §10.3 judges this many sessions, a kernel passing in a majority.
+R2LIMIT = 1.02
+R1SESSIONS = 3
+# R1's sessions are each best of R1REPS at niceness 0 (§10.3), and
+# --cost master prints its ratios to RDIGITS decimals, the value judged.
+R1REPS = 25
+RDIGITS = 4
+# Kernels outside 2.0 (3.0's tailcall): R1's majority is the owner's
+# rule for 2.0 kernels, so these must pass in every session.
+NOT20_KERNELS = TAIL_KERNELS
 
 # --load's ladder: bigwasm's function counts, about 1 KB to 10 MB. The
 # last is big.wasm, the "big" module of §10.1.
 LADDER = [1, 2, 6, 20, 60, 200, 600, 2000, 6000, 20000]
 BIGFUNCS = 20000
+
+# --host: the host's CPU load is sampled HOSTSAMPLES times, HOSTSETTLE
+# seconds apart starting after staging, and the header warns when every
+# sample is above HOSTBUSY percent (LoadPercentage averages all of the
+# i9's 24 logical processors: one busy process reads about 4%).
+HOSTSAMPLES = 3
+HOSTSETTLE = 3
+HOSTBUSY = 10
 
 # --host: (host, pin, staging directory under %TMP%), else None.
 REMOTE = None
@@ -325,7 +370,8 @@ def build_wasm3host(build, cc, src):
     return exe
 
 
-def build_swashm(build, cxx, extra=None, targets=("swashm-bench",)):
+def build_swashm(build, cxx, extra=None, targets=("swashm-bench",),
+                 src=ROOT):
     defs = {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CXX_COMPILER": cxx,
@@ -334,7 +380,7 @@ def build_swashm(build, cxx, extra=None, targets=("swashm-bench",)):
         "SWASHM_TOOLS": "OFF",
     }
     defs.update(extra or {})
-    cmake_build(ROOT, build, defs, list(targets))
+    cmake_build(src, build, defs, list(targets))
     return os.path.join(build, "bench", "swashm-bench")
 
 
@@ -598,6 +644,19 @@ def rfmt(r):
     return "-" if r is None else f"{r:.2f}x"
 
 
+def host_busy(pcts):
+    """Why a remote host's load samples (LoadPercentage strings, "?"
+    where ssh read none) do not show it idle, or None: no sample read,
+    or every one read above HOSTBUSY percent (one quiet sample shows a
+    passing burst)."""
+    read = [int(p) for p in pcts if p.isdigit()]
+    if not read:
+        return "did not report its load"
+    if min(read) > HOSTBUSY:
+        return f"is busy, its load above {HOSTBUSY}% in every sample"
+    return None
+
+
 def header(args):
     load = os.getloadavg()
     timing = "wall times of the pinned process" if REMOTE else "CPU times"
@@ -609,13 +668,23 @@ def header(args):
           f"{os.nice(0)}{loads}")
     if REMOTE:
         host, pin, _ = REMOTE
-        r = subprocess.run(ssh(host) + [
-            "powershell -NoProfile -Command \"(Get-CimInstance "
-            "Win32_Processor).LoadPercentage\""],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        pct = r.stdout.strip() or "?"
+        # Staging (scp, then g++) has just finished: let it settle, then
+        # sample the host's load a few times.
+        pcts = []
+        for i in range(HOSTSAMPLES):
+            time.sleep(HOSTSETTLE)
+            r = subprocess.run(ssh(host) + [
+                "powershell -NoProfile -Command \"(Get-CimInstance "
+                "Win32_Processor).LoadPercentage\""],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            pcts.append(r.stdout.strip() or "?")
         print(f"# host {host}, pinned to logical processor {pin}; its CPU "
-              f"load {pct}%")
+              f"load {'%, '.join(pcts)}% ({HOSTSETTLE} s apart, after "
+              f"staging)")
+        busy = host_busy(pcts)
+        if busy:
+            print(f"# warning: {host} {busy}; other processes may compete "
+                  f"for the CPU")
         check_core()
     elif load[0] > 1.5:
         print("# warning: the machine is busy; other processes compete "
@@ -729,6 +798,10 @@ def cost_builds(args, bd):
         variant = default
     elif args.cost == "slice":
         base = variant = default
+    elif args.cost == "master":
+        base = build_swashm(os.path.join(bd, "swashm-master"), args.cxx,
+                            src=args.against)
+        variant = default
     else:
         # A build type of its own: neither Release's -O2 nor Debug's -Og
         # and UBSan (CMakeLists.txt's swashm_flags).
@@ -748,12 +821,15 @@ def cost(args, names, table):
         bargs = ["--slice", str(2**62)]
     if REMOTE:
         # The same arms, built on the host with g++, pinned by wintime.
-        v = {"fuel": "nofuel", "slice": "", "O0": "O0"}[args.cost]
+        v = {"fuel": "nofuel", "slice": "", "O0": "O0",
+             "master": "master"}[args.cost]
         stage_remote(args, sorted({"", v}), wasm3=False)
         exes = {b: f"swashm-bench{'-' + b if b else ''}.exe"
                 for b in ("", v)}
-        base, variant = (exes[v], exes[""]) if args.cost == "fuel" else \
-            (exes[""], exes[v])
+        if args.cost in ("fuel", "master"):
+            base, variant = exes[v], exes[""]
+        else:
+            base, variant = exes[""], exes[v]
         kpath = lambda k: f"bench/kernels/{k}.wasm"
         compiler = f"g++ on {REMOTE[0]}"
     else:
@@ -769,6 +845,8 @@ def cost(args, names, table):
     header(args)
     print(f"# --cost {args.cost}: {vname} against {bname}, swashm built by "
           f"{compiler}; the two alternate run by run")
+    if args.cost == "master":
+        print(f"# master: {args.against}")
     if args.markdown:
         print(f"| kernel | n | {bname} | {vname} | {vname} / {bname} |")
         print("|---|---:|---:|---:|---:|")
@@ -777,6 +855,9 @@ def cost(args, names, table):
     ok = True
     errors = []
     rs = {}
+    # --cost master prints and judges its ratios at RDIGITS, so that
+    # --sessions, reading them back, sees the values judged.
+    digits = RDIGITS if args.cost == "master" else 3
     for k in names:
         n, want = table[k][0], table[k][1]
         best = measure(cmds, k, n, want, args.reps, errors)
@@ -784,9 +865,10 @@ def cost(args, names, table):
         if r is None:
             ok = False
         else:
+            r = round(r, digits) if args.cost == "master" else r
             rs[k] = r
         cells = (label(k), n, fmt(best["base"]), fmt(best["variant"]),
-                 f"{r:.3f}x" if r else "-")
+                 f"{r:.{digits}f}x" if r else "-")
         if args.markdown:
             print("| " + " | ".join(map(str, cells)) + " |")
         else:
@@ -810,10 +892,164 @@ def cost(args, names, table):
     if REMOTE:
         check_core()
     failed = [k for k in names if k not in rs]
+    if args.cost == "master":
+        # Both rules judge every kernel, 3.0's tailcall included, in
+        # this one session. (R1 over three takes a majority for 2.0
+        # kernels only: see majority.)
+        print(judge("§10.3", rs, names, failed, None, kmax, digits))
+        print(judge("R2 (M5 fuel against master's fuel build)", rs, names,
+                    failed, None, R2LIMIT, digits))
+        return 0 if ok else 1
     line = judge("M5", rs, names, failed, gmax, kmax, 3)
     if line:
         print(line)
     return 0 if ok else 1
+
+
+COSTROW = re.compile(r"^([a-z0-9]+)[*+^]? +\d+ +\S+ +\S+ +(?:([\d.]+)x|-)$")
+BESTLINE = re.compile(r"^# best of (\d+) .*; niceness (-?\d+)")
+COSTLINE = re.compile(r"^# --cost master: .*, swashm built by (.+?); the two")
+
+
+def read_session(path):
+    """A saved --cost master output: (its "# " header lines, its method
+    {reps, nice, compiler, master}, each None where the header lacks it,
+    and {kernel: (candidate / master, decimals printed), or None where a
+    run failed})."""
+    head, rs = [], {}
+    meta = {"reps": None, "nice": None, "compiler": None, "master": None}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            m = COSTROW.match(line)
+            if m:
+                v = m.group(2)
+                rs[m.group(1)] = (float(v), len(v.partition(".")[2])
+                                  ) if v else None
+                continue
+            m = BESTLINE.match(line)
+            if m:
+                meta["reps"], meta["nice"] = int(m[1]), int(m[2])
+            m = COSTLINE.match(line)
+            if m:
+                meta["compiler"] = m[1]
+            if line.startswith("# master: "):
+                meta["master"] = line[len("# master: "):]
+            if line.startswith(("# best of", "# --cost", "# master:")):
+                head.append(line)
+    if not any(h.startswith("# --cost master:") for h in head) or not rs:
+        die(f"{path}: not the output of --cost master")
+    return head, meta, rs
+
+
+def is_gcc(compiler):
+    """Whether a "built by" name is GCC: g++-16, g++ on biron.local, a
+    cross x86_64-w64-mingw32-g++. clang++ is not."""
+    name = compiler.split(" on ")[0]
+    return (re.search(r"(^|[-/])(g\+\+|gcc)(-[\d.]+)?$", name) is not None
+            and "clang" not in name)
+
+
+def r1_method(paths, metas):
+    """Why these sessions cannot be judged under R1, or None: R1 takes
+    three distinct sessions of one GCC build on one host against one
+    master, each best of R1REPS at niceness 0 (§10.3)."""
+    why = []
+    real = [os.path.realpath(p) for p in paths]
+    if len(set(real)) != len(real):
+        why.append("a session is given twice")
+    for i, m in enumerate(metas, 1):
+        if m["reps"] != R1REPS:
+            why.append(f"s{i} is best of {m['reps']}, not {R1REPS}")
+        if m["nice"] != 0:
+            why.append(f"s{i} ran at niceness {m['nice']}, not 0")
+        if m["compiler"] is None or not is_gcc(m["compiler"]):
+            why.append(f"s{i} was built by {m['compiler']}, not GCC")
+        if m["master"] is None:
+            why.append(f"s{i} names no master")
+    for key, what in (("compiler", "compiler or host"),
+                      ("master", "master")):
+        vals = {m[key] for m in metas}
+        if len(vals) > 1:
+            why.append(f"the sessions' {what} differ: "
+                       f"{', '.join(sorted(map(str, vals)))}")
+    return "; ".join(why) if why else None
+
+
+def within(cell, kmax):
+    """Whether a session's (ratio, decimals) is within kmax. Rows of
+    --cost master print RDIGITS decimals, the value it judged; an older
+    output's 3 decimals hide up to half a unit, so such a value counts
+    within only if the largest ratio it stands for is."""
+    if cell is None:
+        return False
+    r, d = cell
+    if d < RDIGITS:
+        r += 0.5 * 10**-d
+    return r <= kmax
+
+
+def majority(sessions, kmax, why=None):
+    """Rule R1's verdict line over sessions, each {kernel: (ratio,
+    decimals) or None}: a 2.0 kernel passes when it is within kmax in
+    more than half of R1SESSIONS sessions, one missing from a session,
+    or failed there, counting against it. A kernel outside 2.0
+    (NOT20_KERNELS) keeps §10.3's single-session rule, so it must be
+    within in every session. why, from r1_method, refuses a verdict."""
+    head = (f"# R1 (§10.3 under GCC), every 2.0 kernel <= {kmax:.2f}x in "
+            f"a majority of {R1SESSIONS} sessions, 3.0's in all")
+    if len(sessions) != R1SESSIONS:
+        return (f"{head}: no verdict ({len(sessions)} sessions given, R1 "
+                f"takes {R1SESSIONS})")
+    if why:
+        return f"{head}: no verdict ({why})"
+    names = []
+    for rs in sessions:
+        names += [k for k in rs if k not in names]
+    bad = []
+    for k in names:
+        ok = sum(within(rs.get(k), kmax) for rs in sessions)
+        if k in NOT20_KERNELS:
+            if ok < len(sessions):
+                bad.append(f"{k} {ok}/{len(sessions)}, 3.0: needs all")
+        elif 2*ok <= len(sessions):
+            bad.append(f"{k} {ok}/{len(sessions)}")
+    if bad:
+        return f"{head}: FAIL ({', '.join(bad)})"
+    return f"{head}: PASS ({len(names)} kernels)"
+
+
+def combine(args):
+    """--sessions: rule R1 over saved --cost master outputs."""
+    kmax = COSTS["master"][3]
+    sessions, metas = [], []
+    for i, path in enumerate(args.sessions, 1):
+        head, meta, rs = read_session(path)
+        print(f"# session {i}: {path}")
+        for h in head:
+            print(f"#   {h[2:]}")
+        sessions.append(rs)
+        metas.append(meta)
+    names = []
+    for rs in sessions:
+        names += [k for k in rs if k not in names]
+    print(f"{'kernel':<9} " +
+          " ".join(f"{'s' + str(i):>7}" for i in range(1, len(sessions) + 1))
+          + f" {'within':>7}")
+    for k in names:
+        cs = [s.get(k) for s in sessions]
+        ok = sum(within(c, kmax) for c in cs)
+        print(f"{label(k):<9} " +
+              " ".join(f"{c[0]:.{c[1]}f}x" if c else f"{'-':>6}"
+                       for c in cs) +
+              f" {ok:>5}/{len(cs)}")
+    if any(c and c[1] < RDIGITS for s in sessions for c in s.values()):
+        print(f"# a session prints ratios to fewer than {RDIGITS} "
+              f"decimals: such a ratio counts\n#   within only if the "
+              f"largest value it rounds from is")
+    line = majority(sessions, kmax, r1_method(args.sessions, metas))
+    print(line)
+    return 0 if ": PASS (" in line else 1
 
 
 LOADLINE = re.compile(r"^load: +([\d.]+) s \(([\d.]+) MB/s", re.M)
@@ -898,6 +1134,7 @@ REMOTE_BUILDS = {
     "":       "-O2",
     "nofuel": "-O2 -DSWASHM_BENCH_NOFUEL",
     "O0":     "-O0",
+    "master": "-O2",
 }
 
 
@@ -993,16 +1230,23 @@ def stage_remote(args, builds=("",), wasm3=True, files=()):
                       f"wasm3/{f}")
         for local, there in files:
             t.add(local, there)
+        if "master" in builds:
+            m = args.against
+            t.add(os.path.join(m, "src"), "master/src", filter=keep)
+            t.add(os.path.join(m, "swashm.h"), "master/swashm.h")
+            t.add(os.path.join(m, "bench", "swashm-bench.cpp"),
+                  "master/bench/swashm-bench.cpp")
     script = """base="-fno-exceptions -fno-rtti -fno-threadsafe-statics
       -fno-stack-protector -ffp-contract=off -fno-math-errno"
 """
     for b in builds:
         sfx = f"-{b}" if b else ""
         fl = REMOTE_BUILDS[b]
-        script += f"""g++ -std=c++20 {fl} $base -I. -c -o swashm{sfx}.o \\
-    src/swashm.cpp
-g++ -std=c++20 {fl} $base -o swashm-bench{sfx}.exe bench/swashm-bench.cpp \\
-    swashm{sfx}.o
+        d = "master/" if b == "master" else ""     # --against's tree
+        script += f"""g++ -std=c++20 {fl} $base -I./{d} -c -o swashm{sfx}.o \\
+    {d}src/swashm.cpp
+g++ -std=c++20 {fl} $base -I./{d} -o swashm-bench{sfx}.exe \\
+    {d}bench/swashm-bench.cpp swashm{sfx}.o
 echo "remote: swashm-bench{sfx}.exe: g++ {fl}"
 """
     if not wasm3:
@@ -1032,6 +1276,8 @@ def loadargs(args):
 def selftest():
     """--self-test: the verdicts and the cache check on made-up data,
     without building or timing anything (CTest bench/run.py)."""
+    import contextlib
+    import io
     import tempfile
     errs = []
 
@@ -1066,6 +1312,89 @@ def selftest():
          ": FAIL (geomean", "worst vm 1.110x")
     want(judge("M5", every | {"hostcall": 1.2}, names, [], 1.03, 1.10, 3),
          ": FAIL (", "worst hostcall")
+    # R1: a majority of three sessions within 5%, kernel by kernel.
+    def cells(d):
+        return {k: None if r is None else (r, RDIGITS) for k, r in d.items()}
+    s1 = cells({"vm": 1.075, "fib": 1.01})
+    s2 = cells({"vm": 1.014, "fib": 1.06})
+    s3 = cells({"vm": 1.021, "fib": 1.01})
+    want(majority([s1, s2, s3], 1.05), ": PASS (2 kernels)")
+    want(majority([s1, s2, s1], 1.05), ": FAIL (vm 1/3)")
+    want(majority([s1, s2, cells({"vm": 1.0})], 1.05), ": FAIL (fib 1/3)")
+    want(majority([s1, s2, s3 | {"fib": None}], 1.05), ": FAIL (fib 1/3)")
+    want(majority([s2, s3], 1.05), "no verdict (2 sessions")
+    want(majority([s1, s2, s3], 1.05, "why"), "no verdict (why)")
+    # 3.0's tailcall keeps the single-session rule: 1.06x in one of
+    # three sessions fails it, where a 2.0 kernel would pass.
+    t = [s | cells({"tailcall": r})
+         for s, r in ((s1, 1.06), (s2, 1.0), (s3, 1.0))]
+    want(majority(t, 1.05), ": FAIL (tailcall 2/3, 3.0: needs all)")
+    t = [s | cells({"tailcall": 1.01}) for s in (s1, s2, s3)]
+    want(majority(t, 1.05), ": PASS (3 kernels)")
+    # A ratio printed to 3 decimals counts within only if its largest
+    # value does: 1.050x may be 1.0504x, which its session failed.
+    if within((1.05, 3), 1.05) or not within((1.049, 3), 1.05):
+        errs.append("within: 3 decimals")
+    if not within((1.05, 4), 1.05) or within((1.0501, 4), 1.05):
+        errs.append("within: 4 decimals")
+    # R1's preconditions on the sessions' headers.
+    good = {"reps": 25, "nice": 0, "compiler": "g++-16", "master": "/m"}
+    got = r1_method(["a", "b", "c"], [good] * 3)
+    if got:
+        errs.append(f"r1_method refused good sessions: {got}")
+    for paths, change, part in (
+            (["a", "a", "c"], {}, "given twice"),
+            (["a", "b", "./a"], {}, "given twice"),
+            (["a", "b", "c"], {"reps": 5}, "best of 5, not 25"),
+            (["a", "b", "c"], {"nice": 9}, "niceness 9, not 0"),
+            (["a", "b", "c"], {"compiler": "clang++"}, "not GCC"),
+            (["a", "b", "c"], {"compiler": "g++ on biron.local"},
+             "compiler or host differ"),
+            (["a", "b", "c"], {"master": "/n"}, "master differ"),
+            (["a", "b", "c"], {"master": None}, "names no master")):
+        got = r1_method(paths, [good, good, good | change])
+        want(got, part)
+    for c, g in (("g++-16", True), ("g++ on biron.local", True),
+                 ("x86_64-w64-mingw32-g++", True), ("gcc", True),
+                 ("clang++", False), ("clang++ on biron.local", False),
+                 ("", False)):
+        if is_gcc(c) != g:
+            errs.append(f"is_gcc({c!r}) is not {g}")
+    # The idle check on a remote host's load samples.
+    if host_busy(["68", "2", "3"]) or host_busy(["0", "1", "4"]):
+        errs.append("host_busy: a quiet sample read busy")
+    want(host_busy(["87", "40", "29"]), "busy")
+    want(host_busy(["?", "?", "?"]), "did not report")
+    want(host_busy(["87", "?", "29"]), "busy")
+    if host_busy(["2", "?", "1"]):
+        errs.append("host_busy: one unread sample read busy")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "s.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# best of 25 CPU times (s); load average 1.00; "
+                    "niceness 0; 1 swashm load per run\n"
+                    "# --cost master: candidate against master, swashm "
+                    "built by g++-16; the two alternate run by run\n"
+                    "# master: /m\n"
+                    f"{'vm':<9} {30000:>8} {'1.243':>9} {'1.255':>9} "
+                    f"{'1.010x':>8}\n"
+                    f"{'fib':<9} {35:>8} {'0.080':>9} {'0.084':>9} "
+                    f"{'1.0504x':>8}\n"
+                    f"{'simd*':<9} {4000:>8} {'0.100':>9} {'-':>9} "
+                    f"{'-':>8}\n")
+        _, meta, rs = read_session(path)
+        if rs != {"vm": (1.01, 3), "fib": (1.0504, 4), "simd": None}:
+            errs.append(f"read_session: {rs}")
+        if meta != good:
+            errs.append(f"read_session: {meta}")
+        # The same file three times gives no verdict.
+        args = argparse.Namespace(sessions=[path] * 3)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = combine(args)
+        if rc == 0 or "no verdict (a session is given twice" not in \
+                out.getvalue():
+            errs.append(f"combine on one file thrice: {out.getvalue()!r}")
     # A tree configured with clang refuses g++, and takes a new flag.
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "CMakeCache.txt"), "w") as f:
@@ -1154,7 +1483,18 @@ def main():
     p.add_argument("--host")
     p.add_argument("--pin", type=int, default=2)
     p.add_argument("--remote-dir", default="swashm-bench")
+    p.add_argument("--against")
+    p.add_argument("--sessions", nargs="+")
     args = p.parse_args()
+    if args.sessions:
+        return combine(args)
+    if (args.cost == "master") != bool(args.against):
+        die("--cost master and --against DIR go together")
+    if args.against:
+        args.against = os.path.abspath(args.against)
+        if not os.path.exists(os.path.join(args.against, "src",
+                                           "swashm.cpp")):
+            die(f"--against {args.against}: no src/swashm.cpp")
     args.build_dir = os.path.abspath(args.build_dir)
     if not 0 <= args.loads <= 10000:
         die("--loads: expected 0 to 10000")

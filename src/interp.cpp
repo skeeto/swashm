@@ -136,6 +136,267 @@ typedef u64 U64u __attribute((aligned(1), may_alias));
 #  define O0INLINE 0
 #endif
 
+// The M7 memory and table ops, out of line (§11.4 "Handlers"): every
+// MEMX and LANEMEMX access, MEMSIZEM, MEMGROWM, MEMFILLM, MEMCOPYM,
+// MEMINITM and the TABLE*64 family. run() gives each a two-instruction
+// entry that puts its op in t0 and joins one shared block, which calls
+// memxop: under GCC, run()'s layout of the 2.0 handlers moves with every
+// block it holds (§17, M7), so the new ops keep as little of run() as
+// they can. Same semantics, traps and fuel as the handlers they replace:
+// checks, then the charge, compare-first, then the writes, so a refuel
+// reruns the op from the start.
+//
+// Returns the fuel register after the charge, >= 0, and run() steps ip
+// past the op; or, negative, the trap code negated (-1 to -63), or -64
+// less the charge that failed, for run() to refuel and rerun the op.
+// Nothing is written on either failure. One i64, as callhost returns:
+// run()'s side stays a call that passes the fuel register and takes it
+// back, with no struct in its frame.
+[[gnu::noinline, gnu::cold]]
+static i64 memxop(swashm_Instance *inst, Cell *ip, u64 *fp, i64 fuel, i32 op)
+{
+    #ifdef SWASHM_TEST
+    i32 frame = testframe(inst, ip);        // slot checks (§7.7 rule 7)
+    #  define XS(s) (*testslot(fp, (s), frame))
+    #else
+    #  define XS(s) fp[s]
+    #endif
+    #define XA      XS(ip[1].r.a)
+    #define XB      XS(ip[1].r.b)
+    #define XC      XS(ip[1].r.c)
+    #define XD      XS(ip[1].r.d)
+    #define XVD     (&XS(ip[1].r.d + 1) - 1)    // v128 operands: two slots
+    #define XVB     (&XS(ip[1].r.b + 1) - 1)
+    #define XLANE   ip[1].r.c
+    #define XTRAP(k)    return -(i64)(k)
+    #ifndef SWASHM_BENCH_NOFUEL
+    #  define XCHARGE(n)                                                    \
+        do { if ((i64)(n) > fuel) return -64 - (i64)(n);                   \
+             fuel -= (i64)(n); } while (0)
+    #else
+    #  define XCHARGE(n)  (void)(n)
+    #endif
+
+    swashm_Memory *m   = 0;
+    swashm_Table  *tab = 0;
+    u8            *p   = 0;
+    u64            n   = 0;
+    u64            t0  = 0;
+    u64            t1  = 0;
+    switch (op) {
+    case IR_I32LOADM:   case IR_I32LOAD8SM:  case IR_I32LOAD8UM:
+    case IR_I32LOAD16SM:case IR_I32LOAD16UM: case IR_I64LOADM:
+    case IR_I64LOAD8SM: case IR_I64LOAD16SM: case IR_I64LOAD32SM:
+    case IR_I32STOREM:  case IR_I64STOREM:   case IR_I32STORE8M:
+    case IR_I32STORE16M:
+    case IR_V128LOADM:       case IR_V128LOAD8X8SM:   case IR_V128LOAD8X8UM:
+    case IR_V128LOAD16X4SM:  case IR_V128LOAD16X4UM:  case IR_V128LOAD32X2SM:
+    case IR_V128LOAD32X2UM:  case IR_V128LOAD8SPLATM: case IR_V128LOAD16SPLATM:
+    case IR_V128LOAD32SPLATM:case IR_V128LOAD64SPLATM:case IR_V128LOAD32ZEROM:
+    case IR_V128LOAD64ZEROM: case IR_V128STOREM:
+    case IR_V128LOAD8LANEM:  case IR_V128LOAD16LANEM: case IR_V128LOAD32LANEM:
+    case IR_V128LOAD64LANEM: case IR_V128STORE8LANEM: case IR_V128STORE16LANEM:
+    case IR_V128STORE32LANEM:case IR_V128STORE64LANEM:
+        switch (op) {
+        case IR_I32LOAD8SM:  case IR_I32LOAD8UM:  case IR_I64LOAD8SM:
+        case IR_I32STORE8M:  case IR_V128LOAD8SPLATM:
+        case IR_V128LOAD8LANEM: case IR_V128STORE8LANEM:
+            n = 1;
+            break;
+        case IR_I32LOAD16SM: case IR_I32LOAD16UM: case IR_I64LOAD16SM:
+        case IR_I32STORE16M: case IR_V128LOAD16SPLATM:
+        case IR_V128LOAD16LANEM: case IR_V128STORE16LANEM:
+            n = 2;
+            break;
+        case IR_I32LOADM:    case IR_I64LOAD32SM: case IR_I32STOREM:
+        case IR_V128LOAD32SPLATM: case IR_V128LOAD32ZEROM:
+        case IR_V128LOAD32LANEM:  case IR_V128STORE32LANEM:
+            n = 4;
+            break;
+        case IR_V128LOADM:   case IR_V128STOREM:
+            n = 16;
+            break;
+        default:
+            n = 8;
+        }
+        p = memxea(inst, ip, XA, n);        // bulk.cpp: the §11.4 check
+        if (!p) XTRAP(SWASHM_TRAP_MEMORY);
+        switch (op) {
+        case IR_I32LOADM:    XD = load32(p);                        break;
+        case IR_I64LOADM:    XD = load64(p);                        break;
+        case IR_I32LOAD8SM:  XD = (u32)(i32)(i8)p[0];               break;
+        case IR_I32LOAD8UM:  XD = p[0];                             break;
+        case IR_I32LOAD16SM: XD = (u32)(i32)(i16)load16(p);         break;
+        case IR_I32LOAD16UM: XD = load16(p);                        break;
+        case IR_I64LOAD8SM:  XD = (u64)(i64)(i8)p[0];               break;
+        case IR_I64LOAD16SM: XD = (u64)(i64)(i16)load16(p);         break;
+        case IR_I64LOAD32SM: XD = (u64)(i64)(i32)load32(p);         break;
+        case IR_I32STOREM:   store32(p, (u32)XD);                   break;
+        case IR_I64STOREM:   store64(p, XD);                        break;
+        case IR_I32STORE8M:  p[0] = (u8)XD;                         break;
+        case IR_I32STORE16M: store16(p, (u16)XD);                   break;
+        case IR_V128LOADM:        v128load(XVD, p);                 break;
+        case IR_V128LOAD8X8SM:    v128load8x8s(XVD, p);             break;
+        case IR_V128LOAD8X8UM:    v128load8x8u(XVD, p);             break;
+        case IR_V128LOAD16X4SM:   v128load16x4s(XVD, p);            break;
+        case IR_V128LOAD16X4UM:   v128load16x4u(XVD, p);            break;
+        case IR_V128LOAD32X2SM:   v128load32x2s(XVD, p);            break;
+        case IR_V128LOAD32X2UM:   v128load32x2u(XVD, p);            break;
+        case IR_V128LOAD8SPLATM:  v128load8splat(XVD, p);           break;
+        case IR_V128LOAD16SPLATM: v128load16splat(XVD, p);          break;
+        case IR_V128LOAD32SPLATM: v128load32splat(XVD, p);          break;
+        case IR_V128LOAD64SPLATM: v128load64splat(XVD, p);          break;
+        case IR_V128LOAD32ZEROM:  v128load32zero(XVD, p);           break;
+        case IR_V128LOAD64ZEROM:  v128load64zero(XVD, p);           break;
+        case IR_V128STOREM:       v128store(p, XVD);                break;
+        case IR_V128LOAD8LANEM:   v128load8lane(XVD, XVB, p, XLANE);    break;
+        case IR_V128LOAD16LANEM:  v128load16lane(XVD, XVB, p, XLANE);   break;
+        case IR_V128LOAD32LANEM:  v128load32lane(XVD, XVB, p, XLANE);   break;
+        case IR_V128LOAD64LANEM:  v128load64lane(XVD, XVB, p, XLANE);   break;
+        case IR_V128STORE8LANEM:  v128store8lane(p, XVB, XLANE);        break;
+        case IR_V128STORE16LANEM: v128store16lane(p, XVB, XLANE);       break;
+        case IR_V128STORE32LANEM: v128store32lane(p, XVB, XLANE);       break;
+        case IR_V128STORE64LANEM: v128store64lane(p, XVB, XLANE);       break;
+        }
+        break;
+
+    case IR_MEMSIZEM:                       // ri.d pages; ri.i memory
+        XD = inst->mems[ip[1].ri.i]->size >> 16;
+        break;
+    case IR_MEMGROWM:                       // ri.d old pages or -1, ri.a n;
+        m  = inst->mems[ip[1].ri.i];        //   ri.i memory
+        t0 = memgrowpages(m, XA);
+        if (t0 != ~(u64)0) {                // all ones: refused, no charge
+            XCHARGE(t0 * 2048);             // t0 < 2^48
+        }
+        XD = memgrowx(inst->store, m, t0);  // run() reloads mem, memsize
+        break;
+    case IR_MEMFILLM:                       // r.a d, r.b value, r.c n;
+        m  = inst->mems[ip[2].w.lo];        //   w.lo memory
+        t1 = memx(m, XC);
+        if (memxout(m, XA, t1)) XTRAP(SWASHM_TRAP_MEMORY);
+        XCHARGE(t1 / 32);
+        xset(memxp(m, XA), (u8)XB, (iz)t1);
+        break;
+    case IR_MEMCOPYM:                       // r.a d, r.b s, r.c n;
+        m  = inst->mems[ip[2].w.lo];        //   w.lo dst, w.hi src
+        t1 = memxlen(m, inst->mems[ip[2].w.hi], XC);
+        if (memxout(m, XA, t1) || memxout(inst->mems[ip[2].w.hi], XB, t1)) {
+            XTRAP(SWASHM_TRAP_MEMORY);
+        }
+        XCHARGE(t1 / 32);
+        xmov(memxp(m, XA), memxp(inst->mems[ip[2].w.hi], XB), (iz)t1);
+        break;
+    case IR_MEMINITM:                       // r.a d, r.b s, r.c n;
+        m  = inst->mems[ip[2].w.hi];        //   w.lo data, w.hi memory
+        t0 = (u32)XB;
+        t1 = (u32)XC;
+        if (t0+t1 > datalen(inst, ip[2].w.lo) || memxout(m, XA, t1)) {
+            XTRAP(SWASHM_TRAP_MEMORY);
+        }
+        XCHARGE(t1 / 32);
+        xcpy(memxp(m, XA),
+             inst->module->datas[ip[2].w.lo].bytes.data + (uptr)t0, (iz)t1);
+        break;
+
+    // The 64 forms: a table never holds 2^32 or more elements
+    // (store.cpp), so an i64 index or length of 2^32 or more is out of
+    // bounds, with the trap its 2.0 form gives one past the end; below
+    // that, each is its 2.0 handler (h_ref.inc), checks in its order.
+    case IR_TABLEGET64:                     // ri.d value, ri.a i; ri.i table
+        tab = inst->tables[ip[1].ri.i];
+        t0  = XA;
+        if (t0 >= tab->size) XTRAP(SWASHM_TRAP_TABLE);
+        XD = tab->elems[(uptr)t0];
+        break;
+    case IR_TABLESET64:                     // ri.d value, ri.a i; ri.i table
+        tab = inst->tables[ip[1].ri.i];
+        t0  = XA;
+        if (t0 >= tab->size) XTRAP(SWASHM_TRAP_TABLE);
+        if (badref(inst->store, tab, XD)) XTRAP(SWASHM_TRAP_INTERNAL);
+        tab->elems[(uptr)t0] = XD;
+        break;
+    case IR_TABLEGROW64:                    // r.d old size or -1, r.a init,
+        tab = inst->tables[ip[2].w.lo];     //   r.b n; w.lo table
+        if (badref(inst->store, tab, XA)) XTRAP(SWASHM_TRAP_INTERNAL);
+        t0 = XB;
+        t1 = tab->size;                     // below 2^32, and max too
+        if (t0 > 0xffffffff - t1 || t1+t0 > inst->store->conf.tableelems ||
+            t0 > tab->max - t1) {
+            XD = ~(u64)0;                   // refused: no charge
+            break;
+        }
+        XCHARGE(t0 / 4);
+        if (t0) {
+            t1 = (u64)tablegrow(inst->store, tab, t0, XA);
+        }
+        XD = t1;                            // -1 stays all ones
+        break;
+    case IR_TABLEFILL64:                    // r.a i, r.b value, r.c n;
+        tab = inst->tables[ip[2].w.lo];     //   w.lo table
+        t0  = XA;
+        t1  = XC;
+        if (t0 > tab->size || t1 > tab->size - t0) {
+            XTRAP(SWASHM_TRAP_TABLE);
+        }
+        if (badref(inst->store, tab, XB)) XTRAP(SWASHM_TRAP_INTERNAL);
+        XCHARGE(t1 / 4);
+        tablefill(tab, t0, XB, t1);
+        break;
+    case IR_TABLECOPY64:                    // r.a d, r.b s, r.c n;
+        tab = inst->tables[ip[2].w.lo];     //   w.lo dst, w.hi src
+        t1  = tabxlen(tab, inst->tables[ip[2].w.hi], XC);
+        if (tabx(tab, XA) > 0xffffffff || t1 > 0xffffffff ||
+            tabx(inst->tables[ip[2].w.hi], XB) > 0xffffffff) {
+            XTRAP(SWASHM_TRAP_TABLE);       // d, s by their own types
+        }
+        if (reffamily(tab->type) != reffamily(inst->tables[ip[2].w.hi]->type)) {
+            XTRAP(SWASHM_TRAP_INTERNAL);
+        }
+        t0 = (u32)XA;                       // then TABLECOPY's own reads
+        n  = (u32)XB;
+        t1 = (u32)XC;
+        if (t0+t1 > tab->size || n+t1 > inst->tables[ip[2].w.hi]->size) {
+            XTRAP(SWASHM_TRAP_TABLE);
+        }
+        XCHARGE(t1 / 4);
+        tablecopy(tab, t0, inst->tables[ip[2].w.hi], n, t1);
+        break;
+    case IR_TABLEINIT64:                    // r.a d, r.b s, r.c n;
+        tab = inst->tables[ip[2].w.hi];     //   w.lo elem, w.hi table
+        if (XA > 0xffffffff) XTRAP(SWASHM_TRAP_TABLE);
+        if (reffamily(tab->type) !=
+            reffamily(inst->module->elems[ip[2].w.lo].type)) {
+            XTRAP(SWASHM_TRAP_INTERNAL);
+        }
+        t0 = (u32)XB;
+        t1 = (u32)XC;
+        if (t0+t1 > elemlen(inst, ip[2].w.lo) || XA + t1 > tab->size) {
+            XTRAP(SWASHM_TRAP_TABLE);
+        }
+        XCHARGE(t1 / 4);
+        if (!tableinitseg(inst, tab, XA, inst->module->elems+ip[2].w.lo,
+                          t0, t1)) {
+            XTRAP(SWASHM_TRAP_INTERNAL);
+        }
+        break;
+    default:
+        XTRAP(SWASHM_TRAP_INTERNAL);        // not an outlined op
+    }
+    return fuel;
+
+    #undef XS
+    #undef XA
+    #undef XB
+    #undef XC
+    #undef XD
+    #undef XVD
+    #undef XVB
+    #undef XLANE
+    #undef XTRAP
+    #undef XCHARGE
+}
+
 // GCC's SLP vectorizer would pair the loads of x->r at entry with
 // SYNC's stores, then keep ip, fp, rec and inst in vector registers, and
 // the shuffles grow the shared dispatch block past what GCC unfactors:
@@ -374,6 +635,11 @@ static i32 run(swashm_Exec *x, void *const **labels)
     #include "h_ref.inc"
     #include "h_simd.inc"
     #include "h_fused.inc"
+    #if MEMXLATE == 2           // x86-64 GCC's M entries (h_mem.inc)
+    MEMXENTRIES
+    #endif
+    #undef MEMXENTRIES
+    #undef MEMXLATE
 
   hostcall:                     // f: host function, e: return ip
                                 // (h_tail.inc's tailhost: a copy)
@@ -540,12 +806,20 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     i32 nslots = t->pslots>t->rslots ? t->pslots : t->rslots;
     u64 *top   = args + nslots;
     Cell *ip   = x->r.ip;
-    if (ip->h==x->calli || ip->h==x->tcalli) {
-        // CALLI's index sits above its arguments (xlat), and a stop
-        // reruns CALLI, which reads it again: nested calls go above it.
-        // TCALLI's likewise, when its callee is a host function
-        u64 *index = x->r.fp + ip[1].r.a + 1;
-        top = index>top ? index : top;
+    // CALLI's index sits above its arguments (xlat), and a stop reruns
+    // CALLI, which reads it again: nested calls go above it. TCALLI's
+    // likewise, when its callee is a host function, and the i64 table
+    // forms' (M7). The slot is compared before the four labels: a CALLX
+    // has r.a 0, so it passes only at base 0 with no slots, and a host
+    // call through CALLX skips the label loads. The four labels tested
+    // first, where master tested two, cost the hostcall kernel 4-6% on
+    // the M4 under both compilers (§10.3; memh, M7 round 3).
+    uptr index = (uptr)x->r.fp + ((uptr)ip[1].r.a + 1)*sizeof(u64);
+    if (index > (uptr)top) {
+        if (ip->h==x->calli || ip->h==x->tcalli ||
+            ip->h==x->calli64 || ip->h==x->tcalli64) {
+            top = (u64 *)index;
+        }
     }
     x->r.top = top;
 
@@ -645,9 +919,13 @@ static void resumecheck(swashm_Exec *x)
     }
     if (ip != x->r.ip) {
         f = 0;                  // not the stop's call: stale
-    } else if (ip->h==x->calli || ip->h==x->tcalli) {
+    } else if (ip->h==x->calli || ip->h==x->tcalli ||
+               ip->h==x->calli64 || ip->h==x->tcalli64) {
         swashm_Table *tab = x->r.inst->tables[ip[2].w.hi];
-        u64           i   = (u32)x->r.fp[ip[1].r.a];
+        u64           i   = x->r.fp[ip[1].r.a];
+        if (ip->h==x->calli || ip->h==x->tcalli) {
+            i = (u32)i;         // the i64 table forms (M7) read all 64
+        }
         if (i>=tab->size || (swashm_Func *)(uptr)tab->elems[(uz)i]!=f) {
             f = 0;
         }

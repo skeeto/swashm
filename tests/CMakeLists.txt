@@ -41,7 +41,9 @@
 #                    committed tests/spec2.digest and spec2-canon.digest
 #                    (spec3.digest, spec3-canon.digest)
 #   wast-digest, wast-digest-<mode>, wast-fuelout-digest[-<mode>]
-#                    the same mode digests over tests/wast's scripts
+#                    the same mode digests over tests/wast's scripts;
+#                    a digest whose files all skip (exit 77, features
+#                    not yet implemented) is Skipped, as its files are
 #   spec2-count, spec2-total
 #                    spec2's 90 files outside simd/ in one run: under
 #                    --load, the runnable commands must be the M2 gate's
@@ -69,10 +71,18 @@
 #                    the same with the 3.0 features of M6 (-x), and
 #                    tail calls and extended constants at least 8 times,
 #                    with -r also each way a prologue calls
+#   smith-census-m7, smith-census-m7-diff, smith-census-m7-recurse
+#                    the same with M7's too (-y), in 3000 modules, and
+#                    each memory access opcode naming a memory 1+ and on
+#                    an i64 memory, the other memory and table64 forms,
+#                    and the segments, at least 8 times
 #   fuzz-corpus-digest
 #                    smith's modules from fuzz/corpus against
 #                    fuzz/corpus.digest: the corpus keeps up with
 #                    smith's input format
+#   fuzz-regress-m7  every smith target's fuzz/regress/<target>/m7-exec-*
+#                    inputs exist and make M7 modules, so the
+#                    fuzz-regress replays execute M7's handlers
 #   fuzz-seeds/<target>, fuzz-seeds/spec3/<target>
 #                    the converted spec2 and spec3 trees, every module
 #                    and script, replayed the same way
@@ -563,7 +573,7 @@ function(swashm_add_spec_digests name level jsons)
             -P ${script})
   set_tests_properties(${name}-digest PROPERTIES
     LABELS "spec;${name}-digest" TIMEOUT ${swashm_digesttimeout}
-    FIXTURES_SETUP ${name}-digest)
+    FIXTURES_SETUP ${name}-digest SKIP_REGULAR_EXPRESSION "exited 77")
 
   set(modes plain chunk1 chunk7 chunk1000 reenter alloc alloc32
             reenter-chunk7)
@@ -583,7 +593,8 @@ function(swashm_add_spec_digests name level jsons)
               -P ${script})
     set_tests_properties(${name}-digest-${mode} PROPERTIES
       LABELS "spec;${name}-${mode};${name}-digest"
-      TIMEOUT ${swashm_digesttimeout} FIXTURES_REQUIRED ${name}-digest)
+      TIMEOUT ${swashm_digesttimeout} FIXTURES_REQUIRED ${name}-digest
+      SKIP_REGULAR_EXPRESSION "exited 77")
   endforeach()
   if(NOT spec)
     return()
@@ -984,8 +995,17 @@ add_test(NAME smith-census-diff COMMAND swashm-smith -d -c 8 1500)
 add_test(NAME smith-census-m6 COMMAND swashm-smith -x -c 8 1500)
 add_test(NAME smith-census-m6-diff COMMAND swashm-smith -x -d -c 8 1500)
 add_test(NAME smith-census-m6-recurse COMMAND swashm-smith -x -r -c 8 2000)
+# M7 smith: with multi-memory and memory64 too (-y), each scalar and
+# SIMD memory access naming a memory 1+ and on an i64 memory, memory.*
+# with indexes and i64 operands, table64's operations, segments and
+# memory imports (smith_mem.cpp's memcensus), each at least 8 times, in
+# 3000 modules: M7's choices spread the 1500's thinner.
+add_test(NAME smith-census-m7 COMMAND swashm-smith -y -c 8 3000)
+add_test(NAME smith-census-m7-diff COMMAND swashm-smith -y -d -c 8 3000)
+add_test(NAME smith-census-m7-recurse COMMAND swashm-smith -y -r -c 8 3000)
 set_tests_properties(smith-census smith-census-diff smith-census-m6
-  smith-census-m6-diff smith-census-m6-recurse PROPERTIES
+  smith-census-m6-diff smith-census-m6-recurse smith-census-m7
+  smith-census-m7-diff smith-census-m7-recurse PROPERTIES
   LABELS fuzz-regress)
 
 # fuzz/corpus keeps up with smith's input format (owner fuzz, M6): the
@@ -997,6 +1017,9 @@ add_test(NAME fuzz-corpus-digest
          COMMAND swashm-corpusdigest ${fuzzdir}/corpus
                  ${fuzzdir}/corpus.digest)
 set_tests_properties(fuzz-corpus-digest PROPERTIES LABELS fuzz-regress)
+add_test(NAME fuzz-regress-m7
+         COMMAND swashm-corpusdigest -7 ${fuzzdir}/regress)
+set_tests_properties(fuzz-regress-m7 PROPERTIES LABELS fuzz-regress)
 
 # A replay that finds no input fails, rather than passing untested (as
 # 32-bit glibc's non-LFS readdir once made it).

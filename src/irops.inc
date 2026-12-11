@@ -19,6 +19,12 @@
 //   ...V    the v128 form of a width-1 op: GLOBALGETV, SELECTV. COPY
 //           and RET1 have none: a v128 copies with MOVE and returns with
 //           RETN, n = 2
+//   ...M    the out-of-line memory-index form (M7, §11.4) of a load,
+//           store, lane, size, grow or bulk op, for any memory but 0 or
+//           for memory 0 with i64 addresses: I32LOADM, MEMSIZEM
+//   ...64   on TABLE* and CALLI/TCALLI, the i64-table form, reading a
+//           full 64-bit index (M7): TABLEGET64, CALLI64. Unlike the 64
+//           of BR<relation>64, which means i64 operands
 // Compare+branch ops are BR<relation>[64][I]: BRLTS compares two i32
 // slots, BRLTS64 two i64 slots, and BRLTSI and BRLTS64I a slot against
 // the imm16 in r.b (sign-extended). BRZ, BRNZ, BRZ64 and BRNZ64 test one
@@ -52,9 +58,12 @@
 // Reinterpretations need no op at all: their wasmops rows say IR_RETYPE.
 //
 // Each fragment has one owner per milestone (§12). Adding a row means
-// adding its handler L_NAME to the matching h_*.inc, or the label table
-// in run() fails to compile. The order of rows is the op numbering, which
-// nothing outside one build depends on.
+// adding its handler L_NAME to one of run()'s h_*.inc, or the label
+// table in run() fails to compile: usually the matching one, but the acc
+// ops are in h_int.inc, the tail calls (TCALLI64 too) in h_tail.inc,
+// CALLI64 and TABLE*64 in h_ref.inc, and the M entries are h_mem.inc's
+// MEMXENTRIES, expanded where MEMXLATE says (§11.4). The order of rows
+// is the op numbering, which nothing outside one build depends on.
 //
 // This is free and unencumbered software released into the public domain.
 #include "irops_ctl.inc"

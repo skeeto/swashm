@@ -18,10 +18,10 @@
 // Whether the k-th failure fired is learned by probing the rest of the
 // countdown with swashm_newstore, which allocates once (fired). Any
 // other input is one case, a mode byte, failure indexes and arena
-// sizes, then a module: smith's bytes (mode even; tail calls and
-// extended constants on, no peer imports) or raw module bytes (mode
-// odd). Mode bits 1-3 add the NAMES, CUSTOM and CANONNAN flags to
-// steps 1-3. Steps:
+// sizes, then a module: smith's bytes (mode even; tail calls, extended
+// constants, multi-memory and memory64 on, no peer imports) or raw
+// module bytes (mode odd). Mode bits 1-3 add the NAMES, CUSTOM and
+// CANONNAN flags to steps 1-3. Steps:
 //   1. Load with arenas at the §5.5 bounds, no failure: the reference.
 //   2. Load again with the k-th allocation failing.
 //   3. Load into one shared arena of size P (from the input, up to the
@@ -640,13 +640,9 @@ static void smithcase(swashm_Module *m, b32 start, i32 k2, i32 k3,
     if (inj.res.status >= 0) {
         swashm_Result got = settle(&r1, inj.res);
         if (got.status == SWASHM_OOM) {
-            swashm_Extern imports[NHOSTS] = {};
-            for (i32 i = 0; i < r1.nimports; i++) {
-                imports[i].kind    = SWASHM_EXTERN_FUNC;
-                imports[i].as.func = r1.imports[i];
-            }
+            // setup's imports, host memories (M7) included
             swashm_setfuel(r1.x, CALLFUEL);
-            got = settle(&r1, swashm_instantiate(r1.x, m, imports,
+            got = settle(&r1, swashm_instantiate(r1.x, m, r1.externs,
                                                  r1.nimports));
             check(got.status == want.status,
                   "instantiation after an OOM differs");
@@ -734,7 +730,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         wasm = {body, blen};
     } else {
         SmithConfig cfg = {};
-        cfg.features = SMITH_TAILCALL | SMITH_EXTCONST;    // no peer
+        cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7;  // no peer
         Smith sm = smith(&a, body, blen, cfg);
         wasm = {sm.wasm, sm.len};
     }

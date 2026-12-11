@@ -15,6 +15,10 @@
 //   SAI             v128.store: ri.d the value; ri.a the address; ri.i
 //   LANEMEM         r.d the loaded v128, 0 for a store; r.a the address,
 //                   r.b the v128; r.c the lane; cell 2 w.lo the offset
+//   MEMX            as DAI or SAI (r.d, r.a), the M forms of any memory
+//                   but memory 0 with i32 addresses (irpick, §11.4):
+//                   cell 2 k the u64 offset, cell 3 w.lo the memory
+//   LANEMEMX        as LANEMEM, cells 2-3 as MEMX
 //
 // Operands are read where they are (xread): an alias reads its local's
 // slots, and a pending scalar constant is materialized into its home
@@ -40,7 +44,7 @@
 // Translator-dead code needs no test of its own: xtick counts nothing
 // there, xemit writes to the sink, and no operand is an alias.
 //
-// Owner: M3 simdx.
+// Owner: M3 simdx; M7 memx adds the M forms.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -207,17 +211,16 @@ static void xsimd(Xlat *x, i32 irop, u8 *imm, u32 memidx, u64 offset)
     for (; sig[npop] != ':'; npop++) {}
     char        r    = sig[npop+1];
     i32         rw   = r=='v' ? 2 : r ? 1 : 0;      // the result's slots
+    if (irmemx(irop) != IR_NONE) {          // a memory access
+        irop = offset>0xffffffffu ? irmemx(irop)
+                                  : irpick(x->m, irop, memidx, 0);
+    }
     IrInfo      info = irinfo[irop];
     u8          f    = info.format;
     affirm(npop>=1 && npop<=3 && info.width==2);
 
     xpeak(x, x->top);
     xtick(x);
-    if ((f==FMT_DAI || f==FMT_SAI || f==FMT_LANEMEM) &&
-        (memidx || offset>0xffffffffu)) {
-        failat(x->err, x->at, SWASHM_LIMIT, "not implemented: memory form");
-        return;                             // multi-memory, memory64: M7
-    }
 
     Operand *deep = x->opd + x->nopd - npop;
     u16      home = deep->slot;
@@ -258,12 +261,24 @@ static void xsimd(Xlat *x, i32 irop, u8 *imm, u32 memidx, u64 offset)
         c[1].ri.i = (i32)(u32)offset;
         break;
     case FMT_LANEMEM:
+    case FMT_LANEMEMX:
         affirm(imm);
         c[1].r.d  = info.flags&PRODUCES ? home : 0;
         c[1].r.a  = s[0];
         c[1].r.b  = s[1];
         c[1].r.c  = imm[0];
-        c[2].w.lo = (u32)offset;
+        if (f == FMT_LANEMEM) {
+            c[2].w.lo = (u32)offset;
+        } else {
+            c[2].k    = offset;
+            c[3].w.lo = memidx;
+        }
+        break;
+    case FMT_MEMX:                          // a load's r.b is 0
+        c[1].r.d  = info.flags&PRODUCES ? home : s[1];
+        c[1].r.a  = s[0];
+        c[2].k    = offset;
+        c[3].w.lo = memidx;
         break;
     case FMT_LANEGET: case FMT_LANESET:
         affirm(imm);

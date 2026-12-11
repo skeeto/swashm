@@ -13,7 +13,8 @@
 // it checks or pushes beyond two, plus a br_table's targets and labels,
 // and the budget is checked after every instruction. The stacks grow by
 // doubling from the back of scratch, which is restored after the body.
-// Owner: M1 valid; M6 tail adds the tail calls.
+// Owner: M1 valid; M6 tail adds the tail calls; M7 memv memory indexes
+// and address types (§11.4).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -29,6 +30,8 @@ struct Vstate {
                                 //   results pushed, for the work budget
     i64    extra;               // its other work: br_table targets, labels
     u32    ninstr;              // instructions so far: br_table's stamps
+    ValType addr;               // the instruction's memory's address type,
+                                //   from vmemarg, for vbegin and vdone
 #ifdef SWASHM_TEST
     i32    nhooks;              // hooks run, xbegin and xfinish included
     Vtrace trace[32];           // the first of them
@@ -390,6 +393,19 @@ static Vsig vsig(i32 wop)
     return s;
 }
 
+// A row's signature, for a memarg row with the address type of the
+// memory vmemarg read in place of the row's i32.
+static Vsig vsigof(Xlat *x, i32 wop)
+{
+    Vsig s   = vsig(wop);
+    u8   imm = wasmops[wop].imm;
+    if ((imm>=IMM_MEMARG0 && imm<=IMM_MEMARG4) ||
+        (imm>=IMM_MEMLANE0 && imm<=IMM_MEMLANE3)) {
+        s.pop[0] = x->v->addr;
+    }
+    return s;
+}
+
 static b32 vbeginsig(Xlat *x, i32 wop, Vsig *s)
 {
     if (x->err->status) {
@@ -422,7 +438,7 @@ static void vdonesig(Xlat *x, Vsig *s)
 // instruction's first byte, set by validfunc.
 static b32 vbegin(Xlat *x, i32 wop)
 {
-    Vsig s = vsig(wop);
+    Vsig s = vsigof(x, wop);
     return vbeginsig(x, wop, &s);
 }
 
@@ -430,39 +446,86 @@ static b32 vbegin(Xlat *x, i32 wop)
 // and push its result, located at x->out. Nothing if an error is set.
 static void vdone(Xlat *x, i32 wop)
 {
-    Vsig s = vsig(wop);
+    Vsig s = vsigof(x, wop);
     vdonesig(x, &s);
 }
 
+// A memarg's u64 offset (MEMORY64). The reference reads one stream over
+// the module, and 3.0's binary-leb128 has bodies sized for 2.0's u32
+// offsets, so an offset that runs past the body is read on into what
+// follows for its error, as there. One that ends past the body is the
+// end of the body, as before.
+static u64 voffset64(Xlat *x, Reader *r)
+{
+    Reader all = {r->beg, x->ld->base + x->ld->len, r->base, r->err};
+    u64    v   = readu64(&all);
+    if (!r->err->status && all.beg>r->end) {
+        failat(r, r->end, SWASHM_MALFORMED,
+               "unexpected end of section or function");
+    }
+    if (r->err->status) {
+        r->beg = r->end;
+        return 0;
+    }
+    r->beg = all.beg;
+    return v;
+}
+
 // For valid_simd.cpp and the loads and stores here: read a memarg whose
-// alignment exponent may be at most maxalign, and check the memory.
-// Decoding fails first ("malformed memop flags" for an exponent of 32 or
-// more), then "unknown memory 0", then the alignment. Returns zeros once
-// any error is set.
+// alignment exponent may be at most maxalign, and check it. Decoding
+// fails first: "malformed memop flags" for 2.0's exponent of 32 or more,
+// or with MULTIMEMORY for flags of 0x80 or more, whose bit 6 says a
+// memory index follows; with MEMORY64 the offset is a u64 (§11.4). Then,
+// as the reference's check_memop, the memory, the alignment, and an i32
+// memory's offset below 2^32. Records the memory's address type for
+// vbegin. Returns zeros once any error is set.
 static Memarg vmemarg(Xlat *x, Reader *r, i32 maxalign)
 {
-    u32 align = readu32(r);
+    u32 features = x->m->features;
+    u8 *at       = r->beg;
+    u32 flags    = readu32(r);
+    u32 mem      = 0;
+    if (r->err->status) {
+        return Memarg{};
+    } else if (!(features & SWASHM_F_MULTIMEMORY)) {
+        if (flags >= 32) {
+            failat(r, r->beg-1, SWASHM_MALFORMED, "malformed memop flags");
+            return Memarg{};
+        }
+    } else if (flags >= 0x80) {
+        failat(r, at, SWASHM_MALFORMED, "malformed memop flags");
+        return Memarg{};
+    } else if (flags & 0x40) {
+        mem = readu32(r);
+    }
+    u64 offset = 0;
+    if (features & SWASHM_F_MEMORY64) {
+        offset = voffset64(x, r);
+    } else {
+        offset = readu32(r);
+    }
     if (r->err->status) {
         return Memarg{};
     }
-    if (align >= 32) {
-        failat(r, r->beg-1, SWASHM_MALFORMED, "malformed memop flags");
+    if (mem >= (u32)x->m->nmems) {
+        vunknown(x, UK_MEMORY, mem);
         return Memarg{};
     }
-    u32 offset = readu32(r);
-    if (r->err->status) {
-        return Memarg{};
-    }
-    if (x->m->nmems < 1) {
-        vunknown(x, UK_MEMORY, 0);
-        return Memarg{};
-    }
-    if ((i32)align > maxalign) {
+    if ((i32)(flags & 0x3f) > maxalign) {
         vinvalid(x, "alignment must not be larger than natural");
         return Memarg{};
     }
+    ValType addr = memaddr(x->m, mem);
+    if (addr==VT_I32 && offset>0xffffffff) {
+        // The reference checks memory 0's type here, the memory64
+        // proposal's rule from before multi-memory; this is the memory's
+        vinvalid(x, "offset out of range");
+        return Memarg{};
+    }
+    x->v->addr = addr;
     Memarg ma = {};
     ma.offset = offset;
+    ma.mem    = mem;
     return ma;
 }
 
@@ -547,6 +610,22 @@ static void vzero(Reader *r)
     if (readbyte(r)) {
         failat(r, at, SWASHM_MALFORMED, "zero byte expected");
     }
+}
+
+// A memory index: 2.0's zero byte, a u32 with MULTIMEMORY.
+static u32 vmemidx(Xlat *x, Reader *r)
+{
+    if (x->m->features & SWASHM_F_MULTIMEMORY) {
+        return readu32(r);
+    }
+    vzero(r);
+    return 0;
+}
+
+// The narrower of two address types, for copies' lengths.
+static ValType vnarrow(ValType a, ValType b)
+{
+    return a==VT_I32 ? a : b;
 }
 
 // Little-endian bytes, as a float constant's bits; 0 after a short read.
@@ -714,15 +793,16 @@ static void vglobal(Xlat *x, Reader *r, i32 wop)
     vdonesig(x, &s);
 }
 
-// Loads and stores, memory.size and memory.grow
+// Loads and stores, memory.size and memory.grow: addresses, sizes and
+// deltas have the memory's address type.
 static void vmemory(Xlat *x, Reader *r, i32 wop)
 {
     WasmOp op = wasmops[wop];
     Memarg ma = {};
     if (op.imm == IMM_MEMIDX) {
-        vzero(r);
-        if (!x->err->status && x->m->nmems<1) {
-            vunknown(x, UK_MEMORY, 0);
+        ma.mem = vmemidx(x, r);
+        if (!x->err->status && ma.mem>=(u32)x->m->nmems) {
+            vunknown(x, UK_MEMORY, ma.mem);
         }
     } else {
         ma = vmemarg(x, r, op.imm - IMM_MEMARG0);
@@ -730,7 +810,12 @@ static void vmemory(Xlat *x, Reader *r, i32 wop)
     if (x->err->status) {
         return;
     }
-    Vsig s = vsig(wop);
+    Vsig s = vsigof(x, wop);
+    if (op.imm == IMM_MEMIDX) {
+        ValType addr = memaddr(x->m, ma.mem);
+        s.pop[0] = addr;                    // memory.grow's delta
+        s.push   = addr;
+    }
     if (vbeginsig(x, wop, &s)) {
         if (op.imm == IMM_MEMIDX) {
             xmisc(x, op.irop, ma.mem, 0);
@@ -753,22 +838,23 @@ static void vtable(Xlat *x, Reader *r, i32 wop)
         return;
     }
     ValType t = x->m->tables[i].type;
+    ValType a = tableaddr(x->m, i);         // indexes, sizes and counts
     Vsig    s = {};
     switch (wop) {
     case WOP_TABLEGET:
-        s = Vsig{1, 1, {VT_I32}, t};
+        s = Vsig{1, 1, {a}, t};
         break;
     case WOP_TABLESET:
-        s = Vsig{2, 0, {VT_I32, t}, VT_BOT};
+        s = Vsig{2, 0, {a, t}, VT_BOT};
         break;
     case WOP_TABLESIZE:
-        s = Vsig{0, 1, {}, VT_I32};
+        s = Vsig{0, 1, {}, a};
         break;
     case WOP_TABLEGROW:
-        s = Vsig{2, 1, {t, VT_I32}, VT_I32};
+        s = Vsig{2, 1, {t, a}, a};
         break;
     case WOP_TABLEFILL:
-        s = Vsig{3, 0, {VT_I32, t, VT_I32}, VT_BOT};
+        s = Vsig{3, 0, {a, t, a}, VT_BOT};
         break;
     default:
         affirm(0);
@@ -789,19 +875,22 @@ static b32 vneeddata(Xlat *x)
 }
 
 // memory.init, data.drop, memory.copy, memory.fill, table.init,
-// elem.drop, table.copy: xmisc(irop, a, b)
+// elem.drop, table.copy: xmisc(irop, a, b). Destinations have their
+// memory's or table's address type, as memory.fill's length does; a
+// copy's length has the narrower of the two, and an init's source and
+// length are i32s.
 static void vbulk(Xlat *x, Reader *r, i32 wop)
 {
     u32 a = 0;
     u32 b = 0;
     switch (wop) {
-    case WOP_MEMORYINIT: a = readu32(r); vzero(r);       break;
-    case WOP_DATADROP:   a = readu32(r);                 break;
-    case WOP_MEMORYCOPY: vzero(r); vzero(r);             break;
-    case WOP_MEMORYFILL: vzero(r);                       break;
-    case WOP_TABLEINIT:  a = readu32(r); b = readu32(r); break;
-    case WOP_ELEMDROP:   a = readu32(r);                 break;
-    case WOP_TABLECOPY:  a = readu32(r); b = readu32(r); break;
+    case WOP_MEMORYINIT: a = readu32(r); b = vmemidx(x, r);     break;
+    case WOP_DATADROP:   a = readu32(r);                        break;
+    case WOP_MEMORYCOPY: a = vmemidx(x, r); b = vmemidx(x, r);  break;
+    case WOP_MEMORYFILL: a = vmemidx(x, r);                     break;
+    case WOP_TABLEINIT:  a = readu32(r); b = readu32(r);        break;
+    case WOP_ELEMDROP:   a = readu32(r);                        break;
+    case WOP_TABLECOPY:  a = readu32(r); b = readu32(r);        break;
     default:             affirm(0);
     }
     if (x->err->status) {
@@ -809,19 +898,21 @@ static void vbulk(Xlat *x, Reader *r, i32 wop)
     }
 
     swashm_Module *m = x->m;
+    Vsig           s = vsig(wop);
     switch (wop) {
-    case WOP_MEMORYINIT:
+    case WOP_MEMORYINIT:                    // data a, memory b
         if (!vneeddata(x)) {
             return;
         }
-        if (m->nmems < 1) {
-            vunknown(x, UK_MEMORY, 0);
+        if (b >= (u32)m->nmems) {
+            vunknown(x, UK_MEMORY, b);
             return;
         }
         if (a >= (u32)m->ndatas) {
             vunknown(x, UK_DATA, a);
             return;
         }
+        s.pop[0] = memaddr(m, b);
         break;
     case WOP_DATADROP:
         if (!vneeddata(x)) {
@@ -832,12 +923,26 @@ static void vbulk(Xlat *x, Reader *r, i32 wop)
             return;
         }
         break;
-    case WOP_MEMORYCOPY:
-    case WOP_MEMORYFILL:
-        if (m->nmems < 1) {
-            vunknown(x, UK_MEMORY, 0);
+    case WOP_MEMORYCOPY:                    // dst a, src b
+        if (a >= (u32)m->nmems) {
+            vunknown(x, UK_MEMORY, a);
             return;
         }
+        if (b >= (u32)m->nmems) {
+            vunknown(x, UK_MEMORY, b);
+            return;
+        }
+        s.pop[0] = memaddr(m, a);
+        s.pop[1] = memaddr(m, b);
+        s.pop[2] = vnarrow(s.pop[0], s.pop[1]);
+        break;
+    case WOP_MEMORYFILL:
+        if (a >= (u32)m->nmems) {
+            vunknown(x, UK_MEMORY, a);
+            return;
+        }
+        s.pop[0] = memaddr(m, a);
+        s.pop[2] = s.pop[0];
         break;
     case WOP_TABLEINIT:                     // elem a, table b
         if (b >= (u32)m->ntables) {
@@ -852,6 +957,7 @@ static void vbulk(Xlat *x, Reader *r, i32 wop)
             vmismatch(x);
             return;
         }
+        s.pop[0] = tableaddr(m, b);
         break;
     case WOP_ELEMDROP:
         if (a >= (u32)m->nelems) {
@@ -872,10 +978,12 @@ static void vbulk(Xlat *x, Reader *r, i32 wop)
             vmismatch(x);
             return;
         }
+        s.pop[0] = tableaddr(m, a);
+        s.pop[1] = tableaddr(m, b);
+        s.pop[2] = vnarrow(s.pop[0], s.pop[1]);
         break;
     }
 
-    Vsig s = vsig(wop);
     if (vbeginsig(x, wop, &s)) {
         xmisc(x, wasmops[wop].irop, a, b);
     }
@@ -1026,7 +1134,7 @@ static void vcall(Xlat *x, Reader *r, i32 wop)
     }
 
     i32     npop = indirect + np;
-    ValType cond = VT_I32;
+    ValType cond = indirect ? tableaddr(m, table) : VT_I32;  // the index
     if ((indirect && !vcheck(x, &cond, 1, 0)) ||
         !vcheck(x, d->vals, np, indirect) ||
         !vroom(x, npop, d->vals+np, nr)) {
@@ -1416,6 +1524,7 @@ static void vstep(Xlat *x, Reader *r)
     v->ninstr++;
     v->moved = 0;
     v->extra = 0;
+    v->addr  = VT_I32;
     vinstr(x, r);
     x->ld->work -= 1 + (v->moved>2 ? v->moved-2 : 0) + v->extra;
     if (x->ld->work < 0) {

@@ -12,6 +12,11 @@
 //   over all of cell 1 (FUEL, TRAP, BR). A word of cell 2 that holds no
 //   index, count, cost or offset holds 0 too, as does every branch
 //   cell's x but BRTAB's, and BULK's r.d when the op produces nothing.
+// - MEMX and LANEMEMX (M7): cell 2 is any u64 offset, since memxea
+//   (bulk.cpp, called from interp.cpp's memxop) adds it to the address
+//   without wrapping; cell 3's w.lo is a memory, its w.hi 0. The M
+//   ops in DX and BULK, and the 64 table ops, are checked as their 2.0
+//   ops are, by their formats and flags.
 // - u32 costs (FUEL, BRCM's fall, Code.cost) stay below 2^31, so no
 //   handler's arithmetic on them can overflow or turn negative.
 // - Code.offmap is noffmap bytes of pairs, each two unsigned LEB128s of
@@ -24,10 +29,11 @@
 //   r.d is the field it reads from acc, and is no branch target. Not
 //   the entry either, and no call returns to it, since nothing comes
 //   before the entry and no call is ACCPUT.
-// - A tail call's callee (TCALL, TCALLX, TCALLI) has this function's
-//   result slots, R: run() moves P arguments to fp[0..P) of this frame,
-//   and the callee returns to this function's caller. TCALLX and TCALLI
-//   are followed by RETN base, R, which a host callee returns to (§11.1).
+// - A tail call's callee (TCALL, TCALLX, TCALLI, TCALLI64) has this
+//   function's result slots, R: run() moves P arguments to fp[0..P) of
+//   this frame, and the callee returns to this function's caller.
+//   TCALLX, TCALLI and TCALLI64 are followed by RETN base, R, which a
+//   host callee returns to (§11.1).
 //   TCALL* are calls for I10: a self tail call pays its entry cost.
 // - The Code's pslots and rslots equal its type's slot counts, its
 //   funcidx is a defined function's whose type is typeidx, and zfrom + 4
@@ -100,7 +106,8 @@ static i32 vfcallspan(Vf *v, u64 t)
     return v->span;
 }
 
-static_assert(IR_TCALLX==IR_TCALL+1 && IR_TCALLI==IR_TCALL+2, "tail calls");
+static_assert(IR_TCALLX==IR_TCALL+1 && IR_TCALLI==IR_TCALL+2 &&
+              IR_TCALLI64==IR_TCALL+4, "tail calls");
 
 // The callee type of tail call ip, whose index vfinsn has checked, and
 // its base.
@@ -113,8 +120,9 @@ static u64 vftailtype(swashm_Module *m, Cell *ip)
     return ip[2].w.lo;
 }
 
-// Whether i is a valid index of kind k. A table for CALLI (XK_FTABLE)
-// must also hold function references, whose words CALLI follows.
+// Whether i is a valid index of kind k. A table for CALLI or CALLI64
+// (XK_FTABLE) must also hold function references, whose words they
+// follow.
 static b32 vfindex(swashm_Module *m, i32 k, u32 i)
 {
     i64 count = -1;
@@ -188,7 +196,7 @@ static constexpr u32 vfpack(i32 f)
                VF_BIT(CALLX) | VF_BIT(CALL) | VF_BIT(CALLI) |
                VF_BIT(BULK) | VF_BIT(BRCM) | VF_BIT(BRTAB) |
                VF_BIT(LANEMEM) | VF_BIT(DASI) | VF_BIT(BRAI) |
-               VF_BIT(BRAS);
+               VF_BIT(BRAS) | VF_BIT(MEMX) | VF_BIT(LANEMEMX);
     i32 nf = bit&none ? 0 : bit&two ? 2 : 4;    // fields roles describe
     u32 r  = (bit&more ? (u32)VP_SPECIAL : 0u) |
              (u32)irformats[f].cells<<VP_CELLS |
@@ -249,8 +257,8 @@ static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
     i32            base  = -1;      // what a 'b' field needs above it
     b32            ok    = !x;
 
-    // Indexes (X1 in ri.i or cell 2's w.lo, X2 in cell 2's w.hi) and the
-    // layouts beyond cell 1's four u16 fields
+    // Indexes (X1 in ri.i, cell 2's w.lo or MEMX's cell 3 w.lo, X2 in
+    // cell 2's w.hi) and the layouts beyond cell 1's four u16 fields
     if (pk & VP_SPECIAL) {
         switch (f) {
         case FMT_N:
@@ -294,6 +302,10 @@ static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
         case FMT_BRAI:
         case FMT_BRAS:
             ok &= !ip[2].w.hi;
+            break;
+        case FMT_MEMX:
+        case FMT_LANEMEMX:
+            ok = x==XK_MEM && vfindex(m, x, ip[3].w.lo) && !ip[3].w.hi;
             break;
         }
     }
@@ -494,13 +506,14 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
             return 0;
         }
         // A tail call: the callee's results are this function's, and a
-        // TCALLX or TCALLI is followed by RETN base, R for a host callee
+        // TCALLX, TCALLI or TCALLI64 is followed by RETN base, R for a
+        // host callee
         if (ret>=0 && (ip->op!=IR_RETN || ip[1].r.a!=ret ||
                        ip[1].r.b!=c->rslots)) {
             return 0;
         }
         ret = -1;
-        if (ip->op-(u64)IR_TCALL < 3) {
+        if (ip->op-(u64)IR_TCALL<3 || ip->op==IR_TCALLI64) {
             if (vfslots(m, vftailtype(m, ip)).r != c->rslots) {
                 return 0;
             }
@@ -718,6 +731,17 @@ static b32 dismemop(i32 op)
     return 0;
 }
 
+// A memory access's offset: in decimal, or in hex from 2^63 (MEMX).
+static void disoffset(DisBuf *b, u64 off)
+{
+    if (off >> 63) {
+        disstr(b, "0x");
+        dishex(b, off, 16);
+    } else {
+        disnum(b, (i64)off);
+    }
+}
+
 static void dissep(DisBuf *b, b32 *first)
 {
     if (!*first) {
@@ -752,7 +776,12 @@ static void disinsn(DisBuf *b, swashm_Module *m, Code *c, i32 i, i32 op,
     i32          f     = info.format;
     IrFormatInfo fmt   = irformats[f];
     b32          first = 1;
-    b32          mem   = f==FMT_LANEMEM || dismemop(op);
+    b32          memx  = f==FMT_MEMX || f==FMT_LANEMEMX;
+    b32          mem   = f==FMT_LANEMEM || memx || dismemop(op);
+    b32          store = f==FMT_SAI ||
+                         (f==FMT_MEMX && !(info.flags & PRODUCES));
+    u64          off   = f==FMT_LANEMEM ? ip[2].w.lo :
+                         memx           ? ip[2].k    : (u32)ip[1].ri.i;
     i32          v[4]  = {ip[1].r.d, ip[1].r.a, ip[1].r.b, ip[1].r.c};
 
     discell(b, i);
@@ -785,11 +814,11 @@ static void disinsn(DisBuf *b, swashm_Module *m, Code *c, i32 i, i32 op,
         first = 0;
         break;
     }
-    if (mem && f==FMT_SAI) {
+    if (mem && store) {
         disstr(b, "[s");
         disnum(b, v[1]);
         disstr(b, " + ");
-        disnum(b, (u32)ip[1].ri.i);
+        disoffset(b, off);
         disstr(b, "], s");
         disnum(b, v[0]);
         nf    = 0;
@@ -805,7 +834,7 @@ static void disinsn(DisBuf *b, swashm_Module *m, Code *c, i32 i, i32 op,
             disstr(b, "[s");
             disnum(b, v[k]);
             disstr(b, " + ");
-            disnum(b, f==FMT_LANEMEM ? ip[2].w.lo : (u32)ip[1].ri.i);
+            disoffset(b, off);
             disbyte(b, ']');
             continue;
         }
@@ -880,6 +909,16 @@ static void disinsn(DisBuf *b, swashm_Module *m, Code *c, i32 i, i32 op,
         }
         break;
     case FMT_LANEMEM:
+        break;
+    case FMT_MEMX:
+    case FMT_LANEMEMX:
+        dissep(b, &first);
+        disstr(b, "mem ");
+        disnum(b, ip[3].w.lo);
+        if (ip[3].w.hi) {
+            disstr(b, " !");
+            disnum(b, ip[3].w.hi);
+        }
         break;
     case FMT_FUEL:
     case FMT_TRAP:

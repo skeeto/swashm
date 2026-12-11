@@ -25,10 +25,11 @@
 //     while W tracks, the change in W's "count" equals O's fuel
 //     consumed, main and side exec, less the host's swashm_charge total.
 // With config.features, smith adds the 3.0 features (tail calls,
-// extended constants) and imports from the peer instance; the twin runs
-// against the peer's twin. Seeds: any bytes; smith maps every input to
-// a valid module. Owner: M2 smith; backtraces, M4 fuzz; tail calls and
-// extended constants, M6 smith.
+// extended constants, multi-memory, memory64) and imports from the peer
+// instance; the twin runs against the peer's twin. Seeds: any bytes;
+// smith maps every input to a valid module. Owner: M2 smith;
+// backtraces, M4 fuzz; tail calls and extended constants, M6 smith;
+// multi-memory and memory64, M7 smith.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -161,7 +162,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig cfg = {};
-    cfg.features = SMITH_M6;
+    cfg.features = SMITH_M6 | SMITH_M7;
     Smith  sm = smith(&a, input, len, cfg);
     Stream st = newstream(input, len, sm.used);
     wasmlen = sm.len>sm.twinlen ? sm.len : sm.twinlen;  // W's frames too

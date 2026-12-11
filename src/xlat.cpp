@@ -30,7 +30,8 @@
 // instruction. noffmap counts its bytes. A fused compare+branch takes
 // the br_if's or if's offset.
 //
-// Owner: M2 xlat; M6 tail adds the tail calls.
+// Owner: M2 xlat; M6 tail adds the tail calls, M7 memx the M and 64
+// forms of memory and table ops (§11.4).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -1458,7 +1459,9 @@ static void xreturn(Xlat *x)
 // the function: TCALL replaces the frame, and TCALLX and TCALLI do too
 // unless the callee is a host function, which returns to the RETN that
 // follows them, of the R result slots, at the base, that the callee and
-// this function share.
+// this function share. An i64 table's call_indirect and
+// return_call_indirect are CALLI64 and TCALLI64 (§11.4), alike but for
+// the index's width.
 static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
 {
     Xstate *t = x->t;
@@ -1484,7 +1487,8 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
     if (indirect) {
         Operand *e = xopd(x, 0);
         u16      s = xloc(x, e);
-        Cell    *c = xemit(x, tail ? IR_TCALLI : IR_CALLI);
+        Cell    *c = xemit(x, irpick(m, tail ? IR_TCALLI : IR_CALLI,
+                                     table, 0));
         c[1].r.d  = (u16)base;
         c[1].r.a  = s;
         c[2].w.lo = typeidx;
@@ -1583,7 +1587,11 @@ static b32 xstorepair(Xlat *x, i32 irop, u16 a, u16 v, u64 offset)
     return 1;
 }
 
-// Loads (DAI) and stores (SAI), memory 0 with a u32 offset (§6.8).
+// Loads (DAI) and stores (SAI) of memory 0 with i32 addresses and a u32
+// offset; any other access is irop's M form, MEMX, which no fusion
+// touches: cell 2 the u64 offset, cell 3's w.lo the memory (§6.8,
+// §11.4). An offset of 2^32 or more takes MEMX too, though validation
+// leaves none for an i32 memory.
 static void xmem(Xlat *x, i32 irop, u32 memidx, u64 offset)
 {
     Xstate *t = x->t;
@@ -1592,8 +1600,23 @@ static void xmem(Xlat *x, i32 irop, u32 memidx, u64 offset)
     }
     xpeak(x, x->top);
     xtick(x);
-    if (memidx || offset>0xffffffffu) {
-        failat(x->err, x->at, SWASHM_LIMIT, "not implemented: memory form");
+    i32 op = offset>0xffffffffu ? irmemx(irop)
+                                : irpick(x->m, irop, memidx, 0);
+    if (op != irop) {
+        b32      store = !(irinfo[op].flags & PRODUCES);
+        Operand *a     = xopd(x, store);
+        i32      home  = a->slot;
+        u16      as    = xloc(x, a);
+        u16      vs    = store ? xloc(x, xopd(x, 0)) : (u16)home;
+        Cell    *c     = xemit(x, op);
+        c[1].r.d  = vs;
+        c[1].r.a  = as;
+        c[2].k    = offset;
+        c[3].w.lo = memidx;
+        for (i32 k = 0; k <= store; k++) {
+            xrelease(x, xopd(x, k));
+        }
+        xpeak(x, home + (store ? 0 : irinfo[op].width));
         return;
     }
     if (irinfo[irop].format == FMT_SAI) {
@@ -1626,7 +1649,9 @@ static void xmem(Xlat *x, i32 irop, u32 memidx, u64 offset)
 }
 
 // Memory size and growth, tables, bulk operations, references, and
-// unreachable: DX, BULK and TRAP ops, operands deepest first.
+// unreachable: DX, BULK and TRAP ops, operands deepest first. irpick
+// names the op: the M form off memory 0 with i32 addresses, the 64 form
+// of an i64 table (§11.4); their fields are the 2.0 op's.
 static void xmisc(Xlat *x, i32 irop, u32 a, u32 b)
 {
     Xstate *t = x->t;
@@ -1665,10 +1690,11 @@ static void xmisc(Xlat *x, i32 irop, u32 a, u32 b)
     for (i32 k = 0; k < npop; k++) {
         s[k] = xloc(x, xopd(x, npop-1-k));
     }
-    IrInfo info = irinfo[irop];
+    i32    op   = irpick(x->m, irop, a, b);
+    IrInfo info = irinfo[op];
     i32    home = npop ? xopd(x, npop-1)->slot : x->top;
     i32    d    = info.flags&PRODUCES ? home : 0;
-    Cell  *c    = xemit(x, irop);
+    Cell  *c    = xemit(x, op);
     if (info.format == FMT_DX) {
         c[1].ri.d = (u16)(irop==IR_TABLESET ? s[1] : d);
         c[1].ri.a = s[0];

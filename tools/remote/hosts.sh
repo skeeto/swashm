@@ -4,9 +4,11 @@
 #   DEST      ssh destination, or "local" for this Mac
 #   SHELLCMD  the remote command that reads a script on stdin
 #   PREFIX    shell lines the scripts start with (biron's PATH)
-#   BASE      the host's temporary directory, as its shell spells it;
-#             the work directory is BASE/swashm-remote
+#   BASE      the host's temporary directory, as its shell spells it
 #   SCPDIR    the same directory as scp addresses it
+#   WORK      the run's name: the work directory is BASE/WORK and the
+#             tarball BASE/WORK.tgz; two profiles on one host (ubuntu,
+#             ppc) need different names
 #   JOBS      parallel jobs for host.sh
 #   GROUP     "mac" for hosts on this Mac's cores (run in sequence)
 #   DETACH    1: the start command returns at once and host.sh runs on
@@ -33,6 +35,7 @@ hostinfo() {
     TRIES=3
     GROUP=own
     DETACH=1
+    WORK=swashm-remote
     case $1 in
     mac)
         DEST=local
@@ -69,12 +72,21 @@ hostinfo() {
         JOBS=12
         DETACH=0
         TIMEOUT=14400 ;;
-    rat)
-        DEST=rat.local
+    ppc)
+        # ppc32 big-endian on the Ubuntu VM: its cross GCC and qemu-ppc.
+        # In /tmp, as test-hosts.md says, under a name of its own so
+        # that its work directory is not the ubuntu row's.
+        DEST=192.168.64.11
         BASE=/tmp
         SCPDIR=/tmp
-        JOBS=4
-        TIMEOUT=43200 ;;
+        WORK=swashm-remote-ppc
+        JOBS=6
+        GROUP=mac
+        TIMEOUT=14400 ;;
+    rat)
+        # Retired: the ppc host does its work on the Ubuntu VM
+        echo "hosts.sh: rat.local is retired; use the ppc host" >&2
+        return 1 ;;
     xp)
         # One core on Wi-Fi: stalls of a minute or two are normal
         DEST=192.168.1.106
@@ -123,13 +135,13 @@ xreach() {
     echo 'echo ok' | xsh "$1" | grep -q '^ok'
 }
 
-# xput HOST FILE: copy the tarball to BASE/swashm-remote.tgz
+# xput HOST FILE: copy the tarball to BASE/WORK.tgz
 xput() {
     hostinfo "$1"
     if [ "$DEST" = local ]; then
-        mkdir -p "$SCPDIR" && cp "$2" "$SCPDIR/swashm-remote.tgz"
+        mkdir -p "$SCPDIR" && cp "$2" "$SCPDIR/$WORK.tgz"
     else
-        scp -q $SSHOPTS "$2" "$DEST:$SCPDIR/swashm-remote.tgz"
+        scp -q $SSHOPTS "$2" "$DEST:$SCPDIR/$WORK.tgz"
     fi
 }
 
@@ -137,12 +149,12 @@ xput() {
 xfetch() {
     hostinfo "$1"
     printf '%s\n' "$PREFIX" \
-        "cd \"$BASE/swashm-remote\" && tar czf fetch.tgz results host.log" |
+        "cd \"$BASE/$WORK\" && tar czf fetch.tgz results host.log" |
         xsh "$1" || return 1
     if [ "$DEST" = local ]; then
-        cp "$SCPDIR/swashm-remote/fetch.tgz" "$2"
+        cp "$SCPDIR/$WORK/fetch.tgz" "$2"
     else
-        scp -q $SSHOPTS "$DEST:$SCPDIR/swashm-remote/fetch.tgz" "$2"
+        scp -q $SSHOPTS "$DEST:$SCPDIR/$WORK/fetch.tgz" "$2"
     fi
 }
 
@@ -223,14 +235,14 @@ startscript() {
     procfuncs
     cat <<EOF
 B="$BASE"
-W="\$B/swashm-remote"
+W="\$B/$WORK"
 if [ ! -f "\$W/DONE" ] && p=\$(hostpid "\$W"); then
     echo "BUSY \$p"
     exit 3
 fi
 rm -rf "\$W" && mkdir -p "\$W" && cd "\$W" &&
-    tar xzf "\$B/swashm-remote.tgz" 2>unpack.log &&
-    rm -f "\$B/swashm-remote.tgz" ||
+    tar xzf "\$B/$WORK.tgz" 2>unpack.log &&
+    rm -f "\$B/$WORK.tgz" ||
     { echo "UNPACK FAILED"; exit 4; }
 sh remote/host.sh -j "$JOBS" -b "$BUILDS" -e "$EXPECT" -E "$EXPECT3" \\
     -d "$DIGEST" \\
@@ -261,7 +273,7 @@ pollscript() {
     echo "$PREFIX"
     procfuncs
     cat <<EOF
-W="$BASE/swashm-remote"
+W="$BASE/$WORK"
 if [ -f "\$W/DONE" ]; then
     echo DONE
 elif hostpid "\$W" >/dev/null; then
@@ -281,7 +293,7 @@ stopscript() {
     echo "$PREFIX"
     procfuncs
     cat <<EOF
-W="$BASE/swashm-remote"
+W="$BASE/$WORK"
 if [ ! -f "\$W/DONE" ] && p=\$(hostpid "\$W"); then
     killtree "\$p"
     echo "stopped \$p"

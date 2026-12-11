@@ -32,7 +32,8 @@
 // the imports or the function section leaves no body validated, since a
 // body's type must exist, but each is still decoded (skimbody), as are
 // the bodies of a module that can't be valid for its framing, and an
-// INVALID body's bytes past its error. Owner: M1 reader.
+// INVALID body's bytes past its error. Owner: M1 reader; M7 memv adds
+// memory64's limits, memory indexes and address types (§11.4).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -289,13 +290,28 @@ static ValType reftype(Decode *d, Reader *r)
     return failat(r, at, SWASHM_MALFORMED, "malformed reference type");
 }
 
-// Limits: the flag is a u1 LEB128, as in the reference.
-static Limits limits(Reader *r)
+// Limits. 2.0's flag is a u1 LEB128 and its bounds u32s, as in the
+// reference; with MEMORY64 the flag is a byte holding only bit 0 (a
+// maximum) and bit 2 (i64 addresses, SWASHM_ADDR64), and the bounds are
+// u64s (§11.4).
+static Limits limits(Decode *d, Reader *r)
 {
     Limits lim  = {};
     u8    *at   = r->beg;
     u32    flag = readbyte(r);
     if (r->err->status) {
+        return lim;
+    } else if (d->ld.features & SWASHM_F_MEMORY64) {
+        if (flag & 0xfa) {
+            failat(r, at, SWASHM_MALFORMED, "malformed limits flags");
+            return lim;
+        }
+        lim.min   = readu64(r);
+        lim.flags = flag&4 ? SWASHM_ADDR64 : 0;
+        if (flag & 1) {
+            lim.max    = readu64(r);
+            lim.flags |= SWASHM_HASMAX;
+        }
         return lim;
     } else if ((flag & 0x7f) >= 2) {
         failat(r, at, SWASHM_MALFORMED, "integer too large");
@@ -325,15 +341,30 @@ static char const *checklimits(Limits lim, u64 range, char const *msg)
     return 0;
 }
 
-static char const *checktable(Limits lim)
+// A table's or memory's limits by its address type. MEMORY64 brings 3.0's
+// wording, which names the type.
+static char const *checktable(Decode *d, Limits lim)
 {
-    return checklimits(lim, 0xffffffff, "table size must be at most 2^32-1");
+    if (lim.flags & SWASHM_ADDR64) {
+        return checklimits(lim, ~0ull,
+                           "table size must be at most 2^64-1 for i64");
+    }
+    char const *v3 = "table size must be at most 2^32-1 for i32";
+    char const *v2 = "table size must be at most 2^32-1";
+    return checklimits(lim, 0xffffffff,
+                       d->ld.features&SWASHM_F_MEMORY64 ? v3 : v2);
 }
 
-static char const *checkmemory(Limits lim)
+static char const *checkmemory(Decode *d, Limits lim)
 {
+    if (lim.flags & SWASHM_ADDR64) {
+        return checklimits(lim, SWASHM_MAXPAGES64, "memory size must be at "
+                           "most 2^48 pages (256 TiB) for i64");
+    }
+    char const *v3 = "memory size must be at most 2^16 pages (4 GiB) for i32";
+    char const *v2 = "memory size must be at most 65536 pages (4GiB)";
     return checklimits(lim, SWASHM_MAXPAGES32,
-                       "memory size must be at most 65536 pages (4GiB)");
+                       d->ld.features&SWASHM_F_MEMORY64 ? v3 : v2);
 }
 
 static b32 mutability(Reader *r)
@@ -355,13 +386,49 @@ static void zerobyte(Reader *r)
     }
 }
 
-static void memop(Reader *r)
+// A memarg, as valid.cpp's vmemarg decodes it: 2.0's alignment exponent
+// is below 32; with MULTIMEMORY it is a flags field below 0x80 whose bit
+// 6 says a memory index follows, and with MEMORY64 the offset is a u64.
+static void memop(Decode *d, Reader *r)
 {
-    u32 align = readu32(r);
-    if (!r->err->status && align>=32) {
-        failat(r, r->beg-1, SWASHM_MALFORMED, "malformed memop flags");
+    u32 features = d->ld.features;
+    u8 *at       = r->beg;
+    u32 flags    = readu32(r);
+    if (r->err->status) {
+        return;
+    } else if (!(features & SWASHM_F_MULTIMEMORY)) {
+        if (flags >= 32) {
+            failat(r, r->beg-1, SWASHM_MALFORMED, "malformed memop flags");
+            return;
+        }
+    } else if (flags >= 0x80) {
+        failat(r, at, SWASHM_MALFORMED, "malformed memop flags");
+        return;
+    } else if (flags & 0x40) {
+        readu32(r);
     }
-    readu32(r);
+    if (!(features & SWASHM_F_MEMORY64)) {
+        readu32(r);
+        return;
+    }
+    // u64, read on past the body for its error as vmemarg does
+    Reader all = {r->beg, inputend(d), r->base, r->err};
+    readu64(&all);
+    if (!r->err->status && all.beg>r->end) {
+        failat(r, r->end, SWASHM_MALFORMED,
+               "unexpected end of section or function");
+    }
+    r->beg = r->err->status ? r->end : all.beg;
+}
+
+// A memory index: 2.0's zero byte, a u32 with MULTIMEMORY.
+static void memidx(Decode *d, Reader *r)
+{
+    if (d->ld.features & SWASHM_F_MULTIMEMORY) {
+        readu32(r);
+    } else {
+        zerobyte(r);
+    }
 }
 
 // A block type, the reference's three alternatives in turn: a type
@@ -453,11 +520,11 @@ static u64 immediates(Decode *d, Reader *r, u8 imm)
     case IMM_MEMARG2:
     case IMM_MEMARG3:
     case IMM_MEMARG4:
-        memop(r);
+        memop(d, r);
         return 0;
     case IMM_MEMIDX:
     case IMM_MEMFILL:
-        zerobyte(r);
+        memidx(d, r);
         return 0;
     case IMM_I32:
         reads32(r);
@@ -475,11 +542,11 @@ static u64 immediates(Decode *d, Reader *r, u8 imm)
         return reftype(d, r);
     case IMM_MEMINIT:
         readu32(r);
-        zerobyte(r);
+        memidx(d, r);
         return 0;
     case IMM_MEMCOPY:
-        zerobyte(r);
-        zerobyte(r);
+        memidx(d, r);
+        memidx(d, r);
         return 0;
     case IMM_V128:
     case IMM_SHUFFLE:
@@ -495,7 +562,7 @@ static u64 immediates(Decode *d, Reader *r, u8 imm)
     case IMM_MEMLANE1:
     case IMM_MEMLANE2:
     case IMM_MEMLANE3:
-        memop(r);
+        memop(d, r);
         readbyte(r);
         return 0;
     }
@@ -1025,12 +1092,12 @@ static void importsection(Decode *d, Reader *r, i32 pass)
         } break;
         case 1:
             tab.type = reftype(d, r);
-            tab.lim  = limits(r);
-            note(&p, inputoff(d, iat), checktable(tab.lim));
+            tab.lim  = limits(d, r);
+            note(&p, inputoff(d, iat), checktable(d, tab.lim));
             break;
         case 2:
-            mem = limits(r);
-            note(&p, inputoff(d, iat), checkmemory(mem));
+            mem = limits(d, r);
+            note(&p, inputoff(d, iat), checkmemory(d, mem));
             break;
         case 3:
             glo.type = valtype(d, r);
@@ -1081,6 +1148,9 @@ static void importsection(Decode *d, Reader *r, i32 pass)
 
     if (!pass && d->nimp[SWASHM_EXTERN_TABLE]>SWASHM_MAXTABLES) {
         failat(r, at, SWASHM_LIMIT, "too many tables");
+    } else if (!pass && (d->ld.features & SWASHM_F_MULTIMEMORY) &&
+               d->nimp[SWASHM_EXTERN_MEMORY]>SWASHM_MAXMEMORIES) {
+        failat(r, at, SWASHM_LIMIT, "too many memories");
     }
 }
 
@@ -1139,7 +1209,7 @@ static void tablesection(Decode *d, Reader *r)
             }
         }
         t.type = reftype(d, r);
-        t.lim  = limits(r);
+        t.lim  = limits(d, r);
         if (init && !r->err->status) {
             c = constant(d, r, t.type, constglobals(d, -2));
             t.init = c.expr;
@@ -1156,7 +1226,7 @@ static void tablesection(Decode *d, Reader *r)
         if (r->err->status || !charge(d, r, tat, 1)) {
             return;
         }
-        char const *msg = checktable(t.lim);
+        char const *msg = checktable(d, t.lim);
         if (msg) {
             note(&d->pend[P_TABLE], inputoff(d, tat), msg);
         }
@@ -1169,22 +1239,30 @@ static void tablesection(Decode *d, Reader *r)
     }
 }
 
+// Without MULTIMEMORY, more than one memory is 2.0's INVALID (endchecks),
+// so the LIMIT applies only with it.
 static void memorysection(Decode *d, Reader *r)
 {
-    swashm_Module *m = d->ld.m;
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
     u32            n  = veccount(d, r, 2).n;
     i32 cap = d->cap[SWASHM_EXTERN_MEMORY];
     if (r->err->status) {
+        return;
+    } else if ((d->ld.features & SWASHM_F_MULTIMEMORY) &&
+               overlimit(r, at, n, n<=(u32)cap ? (i32)n : -1,
+                         SWASHM_MAXMEMORIES - m->nmemimports,
+                         "too many memories")) {
         return;
     }
     m->nmems = m->nmemimports + (i32)(n<=(u32)cap ? n : (u32)cap);
     for (u32 i = 0; i < n; i++) {
         u8    *mat = r->beg;
-        Limits lim = limits(r);
+        Limits lim = limits(d, r);
         if (r->err->status || !charge(d, r, mat, 1)) {
             return;
         }
-        char const *msg = checkmemory(lim);
+        char const *msg = checkmemory(d, lim);
         if (msg) {
             note(&d->pend[P_MEMORY], inputoff(d, mat), msg);
         }
@@ -1401,7 +1479,11 @@ static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
         if (flag & 2) {
             s->table = readu32(r);
         }
-        Const c = constant(d, r, VT_I32, constglobals(d, -1));
+        ValType addr = VT_I32;              // the offset's type
+        if (!r->err->status && s->table<(u32)m->ntables) {
+            addr = tableaddr(m, s->table);
+        }
+        Const c = constant(d, r, addr, constglobals(d, -1));
         s->offset = c.expr;
         offseterr = c.err;
         if (s->table >= (u32)m->ntables) {
@@ -1644,11 +1726,14 @@ static void datasection(Decode *d, Reader *r)
             if (flag == 2) {
                 s->memory = readu32(r);
             }
+            ValType addr = VT_I32;          // the offset's type
             if (!r->err->status && s->memory>=(u32)m->nmems) {
                 note(&err, inputoff(d, mat),
                      unknownmsg(MK_MEMORY, s->memory));
+            } else if (!r->err->status) {
+                addr = memaddr(m, s->memory);
             }
-            Const c = constant(d, r, VT_I32, constglobals(d, -1));
+            Const c = constant(d, r, addr, constglobals(d, -1));
             s->offset = c.expr;
             if (c.err.msg) {
                 note(&err, c.err.offset, c.err.msg);
@@ -1854,7 +1939,7 @@ static void endchecks(Decode *d)
     if (m->ntables>1 && !(d->ld.features & SWASHM_F_POSTMVP)) {
         note(&d->pend[P_TABCOUNT], 0, "multiple tables are not allowed (yet)");
     }
-    if (m->nmems > 1) {
+    if (m->nmems>1 && !(d->ld.features & SWASHM_F_MULTIMEMORY)) {
         note(&d->pend[P_MEMCOUNT], 0,
              "multiple memories are not allowed (yet)");
     }
@@ -1883,10 +1968,11 @@ static Err verdict(Decode *d)
 }
 
 // Feature dependencies (§5.6), within what is implemented: 2.0, tail
-// calls and extended constants (M6).
+// calls and extended constants (M6), multi-memory and memory64 (M7).
 static u32 features(u32 f)
 {
-    u32 implemented = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST;
+    u32 implemented = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
+                      SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64;
     if (!f) {
         return implemented;
     }

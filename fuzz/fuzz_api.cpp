@@ -1,24 +1,27 @@
 // fuzz_api.cpp: the embedding API two ways, and its misuse (§2, §9.5)
 //
-// Input: smith's bytes (fuzz/smith.cpp; tail calls and extended
-// constants on, no peer imports, which Q could not resolve), then the
+// Input: smith's bytes (fuzz/smith.cpp; tail calls, extended constants,
+// multi-memory and memory64 on, no peer imports, which Q could not
+// resolve), then the
 // harness's: reentry on the caller's exec or a side exec, whether
 // yields stop, and a sequence of API operations. The module loads
 // once, optimized, and instantiates in three stores, each with smith's
 // host functions:
-//   P  smith's setup: memories in the store region, imports passed
-//      directly, calls through swashm_call;
+//   P  smith's setup: memories in the store region (its own PREGION),
+//      imports passed directly, calls through swashm_call;
 //   Q  memories from a swashm_Alloc hook (calloc'd reservations, never
-//      moved), imports defined in a linker and resolved from it, calls
-//      through swashm_callraw;
+//      moved), imports (host functions, and M7's imported memories)
+//      defined in a linker and resolved from it, calls through
+//      swashm_callraw;
 //   F  a foreign store, whose objects the misuse operations pass in.
 // Each operation applies to P and Q alike: export calls (arguments from
 // the stream), resume and abandon in any exec state, setfuel,
 // interrupt, global, table and memory access through the API (any
-// index, values of any type), externtype, export lookups, backtraces,
-// and misuse: wrong argument counts and types, functions, references
-// and table values from F, calls and instantiation while suspended,
-// resumes while idle, objects of the wrong kind, null objects.
+// index, values of any type; any memory of several), externtype,
+// export lookups, backtraces, and misuse: wrong argument counts and
+// types, functions, references and table values from F, calls and
+// instantiation while suspended, resumes while idle, objects of the
+// wrong kind, null objects.
 // Oracles, each a trap after a message on stderr:
 //   - P and Q agree on every operation: status, trap code, resumability,
 //     need, results (funcrefs by export), remaining fuel, backtraces
@@ -36,7 +39,7 @@
 // Seeds: any bytes; smith-sized ones (fuzz_run's corpus) reach the
 // multi-function modules the oracles need. P's region holds its memories
 // and never frees, so instantiation stops at MAXINSTS new instances,
-// before P alone runs out. Owner: M4 fuzz.
+// before P alone runs out. Owner: M4 fuzz; M7's features, M7 smith.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -54,14 +57,26 @@ enum {
 };
 
 // P's region holds every memory (Q's come from the hook) and frees
-// nothing, so each instantiation takes up to SMITH_MEMPAGES of it that Q
-// doesn't: unbounded, P alone runs out (SWASHM_OOM, as documented) and
-// the stores no longer compare. MAXINSTS keeps the original and the new
-// instances, each at its memory and table caps twice over (growth
-// abandons blocks), with 8 MiB for the store and execs, within REGION.
-static_assert((1+MAXINSTS) * 2*(SMITH_MEMPAGES*65536 +
+// nothing, so each instantiation takes up to MAXMEMS*SMITH_MEMPAGES of
+// it that Q doesn't: unbounded, P alone runs out (SWASHM_OOM, as
+// documented) and the stores no longer compare. MAXINSTS keeps the
+// original and the new instances, each at its memory and table caps
+// twice over (growth abandons blocks), with 8 MiB for the store and
+// execs, within PREGION, P's own block (Q and F keep REGION).
+enum : i64 { PREGION = 144<<20 };
+static_assert((1+MAXINSTS) * 2*((i64)MAXMEMS*SMITH_MEMPAGES*65536 +
                                 (i64)MAXTABLES*SMITH_TABLEELEMS*16) +
-              (8<<20) <= (i64)REGION, "MAXINSTS too large for REGION");
+              (8<<20) <= PREGION, "MAXINSTS too large for PREGION");
+
+static u8 *pregion()
+{
+    static u8 *block;
+    if (!block) {
+        block = (u8 *)malloc((uz)PREGION);
+        check(!!block, "out of memory");
+    }
+    return block;
+}
 
 
 // The hook: reservations from calloc, so committed bytes read as zero.
@@ -122,11 +137,35 @@ static void setupq(Run *r, u8 *block, swashm_Module *m, RunConfig *rc,
     swashm_Linker *l = swashm_newlinker(r->store);
     check(!!l, "Q's linker failed");
     swashm_Size n = swashm_importcount(m);
+    check(n <= MAXIMPORTS, "too many imports");
     for (swashm_Size i = 0; i < n; i++) {
         swashm_Port p = swashm_importinfo(m, i);
+        if (p.type.kind == SWASHM_EXTERN_MEMORY) {
+            // smith_mem.cpp's "mem<k>", as smith's setup makes them: an
+            // earlier import of the name is the same memory (the linker
+            // has it), else a new one of the import's type, defined
+            swashm_Extern e = {};
+            for (swashm_Size j = 0; j<i && !e.kind; j++) {
+                swashm_Port q = swashm_importinfo(m, j);
+                if (r->externs[j].kind==SWASHM_EXTERN_MEMORY &&
+                    q.name.len==p.name.len &&
+                    !memcmp(q.name.data, p.name.data, (uz)q.name.len)) {
+                    e = r->externs[j];
+                }
+            }
+            if (!e.kind) {
+                e.kind      = SWASHM_EXTERN_MEMORY;
+                e.as.memory = swashm_newmemory(r->store, &p.type);
+                check(!!e.as.memory, "Q's memory failed");
+                check(swashm_define(l, p.module, p.name, e) == SWASHM_OK,
+                      "define failed");
+            }
+            r->externs[i] = e;
+            continue;
+        }
         i32 h = 0;
         for (; h<NHOSTS && !samestr(p.name, hostspecs[h].name); h++) {}
-        check(h < NHOSTS, "unknown import");
+        check(h<NHOSTS && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
         swashm_Signature s  = p.type.sig;
         swashm_FuncType *ft = swashm_newfunctype(r->store, s.params, s.nparams,
                                                  s.results, s.nresults);
@@ -139,14 +178,13 @@ static void setupq(Run *r, u8 *block, swashm_Module *m, RunConfig *rc,
         check(swashm_define(l, p.module, p.name, e) == SWASHM_OK,
               "define failed");
         r->imports[i] = f;
+        r->externs[i] = e;
     }
     r->nimports = (i32)n;
 
     // Externs and instances of another store are refused
-    swashm_Extern fe = {};
-    fe.kind    = SWASHM_EXTERN_FUNC;
-    fe.as.func = n ? foreign->imports[0] : 0;
-    if (fe.as.func) {
+    swashm_Extern fe = n ? foreign->externs[0] : swashm_Extern{};
+    if (fe.kind) {
         check(swashm_define(l, swashm_str("x"), swashm_str("y"), fe) ==
               SWASHM_BADCALL, "define of a foreign extern");
     }
@@ -155,16 +193,17 @@ static void setupq(Run *r, u8 *block, swashm_Module *m, RunConfig *rc,
               SWASHM_BADCALL, "defineinstance of a foreign instance");
     }
 
-    swashm_Extern imports[NHOSTS] = {};
+    swashm_Extern imports[MAXIMPORTS] = {};
     if (n) {
         swashm_Result bad = swashm_resolve(l, m, imports, n-1);
         check(bad.status == SWASHM_BADCALL, "resolve into too small an array");
     }
-    swashm_Result res = swashm_resolve(l, m, imports, NHOSTS);
+    swashm_Result res = swashm_resolve(l, m, imports, MAXIMPORTS);
     check(res.status == SWASHM_OK, "resolve failed");
     for (swashm_Size i = 0; i < n; i++) {
-        check(imports[i].kind==SWASHM_EXTERN_FUNC &&
-              imports[i].as.func==r->imports[i], "resolve found another");
+        check(imports[i].kind==r->externs[i].kind &&
+              imports[i].as.ptr==r->externs[i].as.ptr,
+              "resolve found another");
     }
     swashm_setfuel(r->x, rc->fuel);
     swashm_setfuel(r->side, rc->sidefuel);
@@ -557,8 +596,13 @@ static void optable(Pair *pr, Stream *st, b32 grow)
 
 static void opmemory(Pair *pr, Stream *st, Hook *hook)
 {
-    swashm_Memory *pm = swashm_memoryof(pr->p->inst, 0);
-    swashm_Memory *qm = swashm_memoryof(pr->q->inst, 0);
+    // Memory 0, or with several (M7) any of them: a draw only then, so
+    // that an input from before M7 makes the same choices
+    i32 nmems = 0;
+    for (; nmems<MAXMEMS && swashm_memoryof(pr->p->inst, nmems); nmems++) {}
+    i32 k = nmems>1 ? below(st, nmems) : 0;
+    swashm_Memory *pm = swashm_memoryof(pr->p->inst, k);
+    swashm_Memory *qm = swashm_memoryof(pr->q->inst, k);
     if (!pm) {
         check(!qm, "memoryof differs");
         return;
@@ -795,19 +839,18 @@ static void opinstantiate(Pair *pr)
         }
         pr->insts++;
     }
-    swashm_Extern pimp[NHOSTS] = {};
-    swashm_Extern qimp[NHOSTS] = {};
+    swashm_Extern pimp[MAXIMPORTS] = {};
+    swashm_Extern qimp[MAXIMPORTS] = {};
     for (i32 i = 0; i < pr->p->nimports; i++) {
-        pimp[i].kind    = qimp[i].kind = SWASHM_EXTERN_FUNC;
-        pimp[i].as.func = pr->p->imports[i];
-        qimp[i].as.func = pr->q->imports[i];
+        pimp[i] = pr->p->externs[i];
+        qimp[i] = pr->q->externs[i];
     }
     if (!pr->suspended && pr->p->nimports) {
-        qimp[0].as.func = pr->f->imports[0];        // foreign: refused
+        qimp[0] = pr->f->externs[0];                // foreign: refused
         swashm_Result r = swashm_instantiate(pr->q->x, pr->p->module, qimp,
                                              pr->p->nimports);
         check(r.status == SWASHM_BADCALL, "instantiate with a foreign import");
-        qimp[0].as.func = pr->q->imports[0];
+        qimp[0] = pr->q->externs[0];
     }
     arm(pr->p, &pr->e, CALLFUEL, SIDEFUEL);
     arm(pr->q, &pr->e, CALLFUEL, SIDEFUEL);
@@ -842,7 +885,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig    cfg = {};
-    cfg.features = SMITH_TAILCALL | SMITH_EXTCONST;  // Q has no peer
+    cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7;  // no peer
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, 0);
@@ -855,7 +898,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     static Run p, q, f;
     static Hook hook;
     hook = {};
-    check(setup(&p, regionblock(0), m, &rc) == SETUP_OK, "setup failed");
+    RunConfig prc = rc;
+    prc.region = PREGION;
+    check(setup(&p, pregion(), m, &prc) == SETUP_OK, "setup failed");
     check(setup(&f, regionblock(2), m, &rc) == SETUP_OK, "setup failed");
     setupq(&q, regionblock(1), m, &rc, &hook, &f);
 

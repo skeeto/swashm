@@ -444,8 +444,9 @@ static void unit_imports()
 
     MAL(MOD(SEC(2, "\x01\x00\x00\x04\x00")), "malformed import kind");
     MAL(MOD(SEC(2, "\x01\x00\x00\x80\x00")), "malformed import kind");
-    MAL(MOD(SEC(2, "\x01\x00\x00\x02\x02\x00")), "integer too large");
-    MAL(MOD(SEC(2, "\x01\x00\x00\x02\x81\x00\x00")),
+    MAL(MODX(SWASHM_F_V2, 0, SEC(2, "\x01\x00\x00\x02\x02\x00")),
+        "integer too large");
+    MAL(MODX(SWASHM_F_V2, 0, SEC(2, "\x01\x00\x00\x02\x81\x00\x00")),
         "integer representation too long");
     MAL(MOD(SEC(2, "\x01\x00\x00\x03\x7f\x02")), "malformed mutability");
     MAL(MOD(SEC(2, "\x01\x00\x00\x03\x7f\x81")), "malformed mutability");
@@ -453,9 +454,9 @@ static void unit_imports()
     INV(MOD(SEC(2, "\x01\x00\x00\x00\x00")), "unknown type 0");
     INV(MOD(SEC(2, "\x01\x00\x00\x02\x01\x02\x01")),
         "size minimum must not be greater than maximum");
-    INV(MOD(SEC(2, "\x01\x00\x00\x02\x00\x81\x80\x04")),
+    INV(MODX(SWASHM_F_V2, 0, SEC(2, "\x01\x00\x00\x02\x00\x81\x80\x04")),
         "memory size must be at most 65536 pages (4GiB)");
-    INV(MOD(SEC(2, "\x01\x00\x00\x02\x01\x00\x81\x80\x04")),
+    INV(MODX(SWASHM_F_V2, 0, SEC(2, "\x01\x00\x00\x02\x01\x00\x81\x80\x04")),
         "memory size must be at most 65536 pages (4GiB)");
     OK(MOD(SEC(2, "\x01\x00\x00\x02\x01\x00\x80\x80\x04")));
     INV(MOD(SEC(2, "\x01\x00\x00\x01\x70\x01\x02\x01")),
@@ -470,9 +471,10 @@ static void unit_imports()
         "unknown type 5");
 
     // Multiple memories, after everything else
-    INV(MOD(SEC(2, "\x02\x00\x00\x02\x00\x00" "\x00\x00\x02\x00\x00")),
+    INV(MODX(SWASHM_F_V2, 0,
+             SEC(2, "\x02\x00\x00\x02\x00\x00" "\x00\x00\x02\x00\x00")),
         "multiple memories are not allowed (yet)");
-    INV(MOD(SEC(5, "\x02\x00\x00\x00\x00")),
+    INV(MODX(SWASHM_F_V2, 0, SEC(5, "\x02\x00\x00\x00\x00")),
         "multiple memories are not allowed (yet)");
     INV(MOD(SEC(5, "\x02\x00\x00\x00\x00"), SEC(8, "\x00")),
         "unknown function 0");
@@ -492,7 +494,7 @@ static void unit_definitions()
     INV(MODX(SWASHM_F_MVP, 0, SEC(4, "\x02\x70\x00\x00\x70\x00\x00")),
         "multiple tables are not allowed (yet)");
     OK(MOD(SEC(5, "\x01\x01\x00\x80\x80\x04")));
-    INV(MOD(SEC(5, "\x01\x00\x81\x80\x04")),
+    INV(MODX(SWASHM_F_V2, 0, SEC(5, "\x01\x00\x81\x80\x04")),
         "memory size must be at most 65536 pages (4GiB)");
     INV(MOD(SEC(5, "\x01\x01\x02\x01")),
         "size minimum must not be greater than maximum");
@@ -539,9 +541,12 @@ static void unit_definitions()
         "illegal opcode");
     MAL(MODX(SWASHM_F_MVP | SWASHM_F_POSTMVP, 0,
              SEC(6, "\x01\x7f\x00\xfd\x0c\x0b")), "illegal opcode");
-    MAL(MOD(SEC(6, "\x01\x7f\x00\x3f\x01\x0b")), "zero byte expected");
-    MAL(MOD(SEC(6, "\x01\x7f\x00\xfc\x0a\x00\x01\x0b")), "zero byte expected");
-    MAL(MOD(SEC(6, "\x01\x7f\x00\x28\x20\x00\x0b")), "malformed memop flags");
+    MAL(MODX(SWASHM_F_V2, 0, SEC(6, "\x01\x7f\x00\x3f\x01\x0b")),
+        "zero byte expected");
+    MAL(MODX(SWASHM_F_V2, 0, SEC(6, "\x01\x7f\x00\xfc\x0a\x00\x01\x0b")),
+        "zero byte expected");
+    MAL(MODX(SWASHM_F_V2, 0, SEC(6, "\x01\x7f\x00\x28\x20\x00\x0b")),
+        "malformed memop flags");
     INV(MOD(SEC(6, "\x01\x7f\x00\x28\x1f\x00\x0b")), req);
     MAL(MOD(SEC(6, "\x01\x7f\x00\x02\x60\x0b")), "malformed reference type");
     MAL(MOD(SEC(6, "\x01\x7f\x00\xd0\x7f\x0b")), "malformed reference type");
@@ -729,7 +734,7 @@ static void unit_segments()
             SEC(6, "\x01\x7e\x00\x41\x00\x0b")), "type mismatch");
     INV(MOD(SEC(4, "\x01\x70\x01\x01\x00"), SEC(5, "\x01\x01\x01\x00"),
             SEC(8, "\x05")), "size minimum must not be greater than maximum");
-    INV(MOD(SEC(5, "\x01\x00\x81\x80\x04"), SEC(8, "\x05")),
+    INV(MODX(SWASHM_F_V2, 0, SEC(5, "\x01\x00\x81\x80\x04"), SEC(8, "\x05")),
         "memory size must be at most 65536 pages (4GiB)");
     #undef SEGS
 }

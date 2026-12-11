@@ -9,7 +9,8 @@
 // which hooks ran (M0's null translator does nothing else visible). Many
 // cases are the spec suite's, named by file and line. They need a real
 // reader: with M0's stub only the stub's own failure is checked. Owner:
-// M1 valid; M6 tail adds the tail calls.
+// M1 valid; M6 tail adds the tail calls; M7 memv multi-memory and
+// memory64.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -23,7 +24,8 @@ struct VT {                     // a module, a loader, one body's results
     ValType       wide[1000];   // type 10: [] -> [1000 x i32];
     ValType       widev[1000];  //   type 11: [] -> [1000 x v128]
     u32           functypes[5];
-    TableDef      tables[2];
+    TableDef      tables[3];    // M7 cases use a third
+    Limits        mems[3];      // likewise memories
     GlobalDef     globals[4];
     ElemSeg       elems[2];
     u8            refs[1];
@@ -115,6 +117,7 @@ static void unit_vinit(VT *t)
     t->tables[1].type = VT_EXTERNREF;
     m->tables       = t->tables;
     m->ntables      = 2;
+    m->mems         = t->mems;
     m->nmems        = 1;
     t->globals[0].type = VT_I32;
     t->globals[1].type = VT_I64;
@@ -1130,6 +1133,285 @@ static void unit_vextconst()
         "type mismatch");
 }
 
+// Multi-memory and memory64 in bodies (§11.4): memory 1 has i64
+// addresses, memory 2 i32, and table 2 i64 indexes. The valid cases
+// below validate and translate (the M forms, M7 memx) to SWASHM_OK.
+static b32 unit_vm7ok(VT *t, i32 line, u8 *body, iz len)
+{
+    xcpy(unit_vbody, body, len);
+    Err e  = unit_vgo(t, len, len);
+    b32 ok = !e.status;
+    if (!ok) {
+        fprintf(stderr, "unit_valid.inc:%d: got %d \"%.*s\"\n", line,
+                e.status, (int)e.message.len, (char *)e.message.data);
+    }
+    expect(ok);
+    return ok;
+}
+#define VM7OK(t, ...)                                                   \
+    do {                                                                \
+        u8 b_[] = {__VA_ARGS__};                                        \
+        unit_vm7ok(t, __LINE__, b_, countof(b_));                       \
+    } while (0)
+
+static void unit_vmem64(VT *t)
+{
+    char const *align = "alignment must not be larger than natural";
+    char const *tm    = "type mismatch";
+    unit_vinit(t);
+    t->m.features      = SWASHM_F_V2 | SWASHM_F_MULTIMEMORY |
+                         SWASHM_F_MEMORY64;
+    t->mems[1].flags   = SWASHM_ADDR64;
+    t->m.nmems         = 3;
+    t->tables[2].type  = VT_FUNCREF;
+    t->tables[2].lim.flags = SWASHM_ADDR64;
+    t->m.ntables       = 3;
+
+    // Memargs: bit 6 and an index, the address its memory's type
+    VM7OK(t, 0x00, 0x42,0x00, 0x28,0x42,0x01,0x00, 0x1a, 0x0b);
+    VM7OK(t, 0x00, 0x41,0x00, 0x28,0x42,0x02,0x00, 0x1a, 0x0b);
+    VM7OK(t, 0x00, 0x41,0x00, 0x28,0x42,0x80,0x00,0x00, 0x1a, 0x0b);
+    VBAD(t, tm, 0x00, 0x41,0x00, 0x28,0x42,0x01,0x00, 0x1a, 0x0b);
+    VBAD(t, tm, 0x00, 0x42,0x00, 0x28,0x42,0x02,0x00, 0x1a, 0x0b);
+    VBAD(t, tm, 0x00, 0x42,0x00, 0x42,0x00, 0x37,0x43,0x02,0x00, 0x0b);
+    VM7OK(t, 0x00, 0x42,0x00, 0x42,0x00, 0x37,0x43,0x01,0x00, 0x0b);
+    VBAD(t, "unknown memory 3",         // the memory before the alignment
+         0x00, 0x41,0x00, 0x28,0x45,0x03,0x00, 0x1a, 0x0b);
+    VBAD(t, align, 0x00, 0x42,0x00, 0x28,0x43,0x01,0x00, 0x1a, 0x0b);
+    VBAD(t, align, 0x00, 0x41,0x00, 0x28,0x20,0x00, 0x1a, 0x0b);
+    VBAD(t, align, 0x00, 0x41,0x00, 0x28,0x3f,0x00, 0x1a, 0x0b);
+    VMAL(t, "malformed memop flags",
+         0x00, 0x41,0x00, 0x28,0x80,0x01,0x00, 0x1a, 0x0b);
+    VMAL(t, "malformed memop flags",    // align.wast: 0x100 and up too
+         0x00, 0x41,0x00, 0x28,0x80,0x02,0x00, 0x1a, 0x0b);
+
+    // u64 offsets: below 2^32 for an i32 memory, after the alignment
+    VBAD(t, "offset out of range", 0x00, 0x41,0x00,
+         0x28,0x02,0x80,0x80,0x80,0x80,0x10, 0x1a, 0x0b);
+    VBAD(t, "offset out of range", 0x00, 0x41,0x00,
+         0x28,0x42,0x02,0x80,0x80,0x80,0x80,0x10, 0x1a, 0x0b);
+    VBAD(t, align, 0x00, 0x41,0x00,
+         0x28,0x03,0x80,0x80,0x80,0x80,0x10, 0x1a, 0x0b);
+    VM7OK(t, 0x00, 0x41,0x00, 0x28,0x02,0xff,0xff,0xff,0xff,0x0f, 0x1a,
+             0x0b);
+    VM7OK(t, 0x00, 0x42,0x00, 0x28,0x42,0x01,
+             0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x01, 0x1a, 0x0b);
+    VMAL(t, "integer too large", 0x00, 0x42,0x00, 0x28,0x42,0x01,
+         0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x02, 0x1a, 0x0b);
+
+    // memory.size and memory.grow: a u32 index, the memory's type
+    VOK(t, 0x00, 0x3f,0x01, 0x50, 0x1a, 0x3f,0x80,0x00, 0x45, 0x1a,
+           0x42,0x01, 0x40,0x01, 0x50, 0x1a, 0x41,0x01, 0x40,0x02, 0x1a,
+           0x0b);
+    VBAD(t, tm, 0x00, 0x3f,0x01, 0x45, 0x1a, 0x0b);
+    VBAD(t, tm, 0x00, 0x41,0x01, 0x40,0x01, 0x1a, 0x0b);
+    VBAD(t, "unknown memory 3", 0x00, 0x3f,0x03, 0x1a, 0x0b);
+
+    // Bulk: the destination's type, a copy's narrower length, init's i32s
+    VOK(t, 0x00, 0x42,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0a,0x01,0x00,
+           0x41,0x00, 0x42,0x00, 0x41,0x00, 0xfc,0x0a,0x00,0x01,
+           0x42,0x00, 0x42,0x00, 0x42,0x00, 0xfc,0x0a,0x01,0x01,
+           0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0a,0x02,0x00,
+           0x42,0x00, 0x41,0x00, 0x42,0x00, 0xfc,0x0b,0x01,
+           0x42,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x08,0x01,0x01, 0x0b);
+    VBAD(t, tm, 0x00, 0x42,0x00, 0x41,0x00, 0x42,0x00, 0xfc,0x0a,0x01,0x00,
+         0x0b);
+    VBAD(t, tm, 0x00, 0x42,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0b,0x01,
+         0x0b);
+    VBAD(t, tm, 0x00, 0x42,0x00, 0x42,0x00, 0x42,0x00, 0xfc,0x08,0x01,0x01,
+         0x0b);
+    VBAD(t, "unknown memory 3", 0x00, 0x41,0x00, 0x41,0x00, 0x41,0x00,
+         0xfc,0x0a,0x03,0x04, 0x0b);
+    VBAD(t, "unknown memory 4", 0x00, 0x41,0x00, 0x41,0x00, 0x41,0x00,
+         0xfc,0x0a,0x00,0x04, 0x0b);
+    VBAD(t, "unknown memory 3",         // the memory before the segment
+         0x00, 0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x08,0x05,0x03, 0x0b);
+
+    // Table64: indexes, sizes and counts i64; copies' narrower length
+    VOK(t, 0x00, 0x42,0x00, 0x25,0x02, 0x1a,
+           0x42,0x00, 0xd0,0x70, 0x26,0x02,
+           0xfc,0x10,0x02, 0x50, 0x1a,
+           0xd0,0x70, 0x42,0x01, 0xfc,0x0f,0x02, 0x50, 0x1a,
+           0x42,0x00, 0xd0,0x70, 0x42,0x01, 0xfc,0x11,0x02,
+           0x42,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0e,0x02,0x00,
+           0x41,0x00, 0x42,0x00, 0x41,0x00, 0xfc,0x0e,0x00,0x02,
+           0x42,0x00, 0x42,0x00, 0x42,0x00, 0xfc,0x0e,0x02,0x02,
+           0x42,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0c,0x00,0x02,
+           0x42,0x00, 0x11,0x00,0x02, 0x0b);
+    VBAD(t, tm, 0x00, 0x41,0x00, 0x25,0x02, 0x1a, 0x0b);
+    VBAD(t, tm, 0x00, 0xfc,0x10,0x02, 0x45, 0x1a, 0x0b);
+    VBAD(t, tm, 0x00, 0x42,0x00, 0x41,0x00, 0x42,0x00, 0xfc,0x0e,0x02,0x00,
+         0x0b);
+    VBAD(t, tm, 0x00, 0x42,0x00, 0x41,0x00, 0x42,0x00, 0xfc,0x0c,0x00,0x02,
+         0x0b);
+    VBAD(t, tm, 0x00, 0x41,0x00, 0x11,0x00,0x02, 0x0b);
+    VBAD(t, tm, 0x00, 0x42,0x00, 0x11,0x00,0x00, 0x0b);
+
+    // SIMD memargs decode and type alike, lanes after the memory
+    VM7OK(t, 0x00, 0x42,0x00, 0xfd,0x00,0x44,0x01,0x00, 0x1a, 0x0b);
+    VBAD(t, tm, 0x00, 0x41,0x00, 0xfd,0x00,0x44,0x01,0x00, 0x1a, 0x0b);
+    VM7OK(t, 0x00, 0x42,0x00, 0xfd,0x0c,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+             0xfd,0x54,0x40,0x01,0x00,0x0f, 0x1a, 0x0b);
+    VBAD(t, "invalid lane index", 0x00, 0x42,0x00,
+         0xfd,0x0c,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+         0xfd,0x54,0x40,0x01,0x00,0x10, 0x1a, 0x0b);
+    VBAD(t, "unknown memory 3", 0x00, 0x42,0x00,
+         0xfd,0x0c,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+         0xfd,0x54,0x40,0x03,0x00,0x10, 0x1a, 0x0b);
+    VMAL(t, "unexpected end of section or function",
+         0x00, 0x42,0x00, 0xfd,0x54,0x40,0x01,0x00);
+
+    // A u64 offset reads on past the body, as the reference's one stream
+    // does (binary-leb128.wast:405 sizes the body for a u32): its error
+    // is the LEB's, and only one that ends past the body is "unexpected
+    // end". 2.0's u32 offset, and any other immediate, stop at the body.
+    u8 cut[] = {0x00, 0x41,0x00, 0x28,0x02, 0x82,0x80,0x80,0x80,
+                0x80,0x80,0x80,0x80,0x80,0x80,0x00, 0x1a, 0x0b};
+    xcpy(unit_vbody, cut, countof(cut));
+    Err e = unit_vgo(t, 9, countof(cut));
+    expect(e.status==SWASHM_MALFORMED && e.offset==15 &&
+           streq(e.message, cstr("integer representation too long")));
+    cut[14] = 0x00;                     // ends at 15, past the body's 9
+    xcpy(unit_vbody, cut, countof(cut));
+    e = unit_vgo(t, 9, countof(cut));
+    expect(e.status==SWASHM_MALFORMED && e.offset==9 &&
+           streq(e.message, cstr("unexpected end of section or function")));
+    t->m.features = SWASHM_F_V2;
+    e = unit_vgo(t, 9, countof(cut));
+    expect(e.status==SWASHM_MALFORMED && e.offset==9 &&
+           streq(e.message, cstr("unexpected end of section or function")));
+
+    // The bits apart: MULTIMEMORY's flags with u32 offsets, MEMORY64's
+    // u64 offsets with 2.0's flags
+    t->m.features = SWASHM_F_V2 | SWASHM_F_MULTIMEMORY;
+    VBAD(t, align, 0x00, 0x41,0x00, 0x28,0x20,0x00, 0x1a, 0x0b);
+    VMAL(t, "integer too large", 0x00, 0x41,0x00,
+         0x28,0x02,0x80,0x80,0x80,0x80,0x10, 0x1a, 0x0b);
+    t->m.features = SWASHM_F_V2 | SWASHM_F_MEMORY64;
+    VMAL(t, "malformed memop flags",
+         0x00, 0x41,0x00, 0x28,0x42,0x01,0x00, 0x1a, 0x0b);
+    VMAL(t, "zero byte expected", 0x00, 0x3f,0x01, 0x1a, 0x0b);
+    VBAD(t, "offset out of range", 0x00, 0x41,0x00,
+         0x28,0x02,0x80,0x80,0x80,0x80,0x10, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x42,0x00, 0x25,0x02, 0x1a, 0x0b);
+
+    // 2.0's verdicts without either
+    t->m.features = SWASHM_F_V2;
+    VMAL(t, "malformed memop flags",
+         0x00, 0x41,0x00, 0x28,0x42,0x01,0x00, 0x1a, 0x0b);
+    VMAL(t, "zero byte expected",
+         0x00, 0x41,0x00, 0x41,0x00, 0x41,0x00, 0xfc,0x0a,0x01,0x00, 0x0b);
+    VMAL(t, "integer too large", 0x00, 0x41,0x00,
+         0x28,0x02,0x80,0x80,0x80,0x80,0x10, 0x1a, 0x0b);
+    unit_vinit(t);
+}
+
+// Multi-memory and memory64 in modules: limits, counts, segments.
+static void unit_vmem64mod()
+{
+    u32 m7  = SWASHM_F_V2 | SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64;
+    u32 v2  = SWASHM_F_V2;
+    u32 mm  = SWASHM_F_V2 | SWASHM_F_MULTIMEMORY;
+    u32 m64 = SWASHM_F_V2 | SWASHM_F_MEMORY64;
+    char const *lf = "malformed limits flags";
+
+    // Limits: a flags byte of bits 0 and 2, then u64 bounds
+    swashm_Load r = MODX(m7, 0, SEC(5, "\x02\x04\x01\x05\x00\x02"));
+    OK(r);
+    expect(r.module && r.module->mems[0].flags==SWASHM_ADDR64);
+    expect(r.module && r.module->mems[1].flags==(SWASHM_ADDR64|SWASHM_HASMAX));
+    expect(r.module && r.module->mems[1].max==2);
+    MAL(MODX(m64, 0, SEC(5, "\x01\x08\x00")), lf);
+    MAL(MODX(m64, 0, SEC(5, "\x01\x02\x00")), lf);       // shared
+    MAL(MODX(m64, 0, SEC(5, "\x01\x81\x00\x00\x00")), lf);
+    MAL(MODX(m64, 0, SEC(4, "\x01\x70\x10\x00")), lf);
+    MAL(MODX(mm, 0, SEC(5, "\x01\x04\x00")), "integer too large");
+    MAL(MODX(v2, 0, SEC(5, "\x01\x04\x00")), "integer too large");
+    OK(MODX(m64, 0, SEC(5, "\x01\x00\x80\x80\x80\x80\x80\x00")));
+    MAL(MODX(v2, 0, SEC(5, "\x01\x00\x80\x80\x80\x80\x80\x00")),
+        "integer representation too long");
+
+    // Bounds by address type, in 3.0's words
+    OK(MODX(m7, 0, SEC(5, "\x01\x04\x80\x80\x80\x80\x80\x80\x40")));
+    INV(MODX(m7, 0, SEC(5, "\x01\x04\x81\x80\x80\x80\x80\x80\x40")),
+        "memory size must be at most 2^48 pages (256 TiB) for i64");
+    INV(MODX(m7, 0, SEC(5, "\x01\x05\x00\x81\x80\x80\x80\x80\x80\x40")),
+        "memory size must be at most 2^48 pages (256 TiB) for i64");
+    INV(MODX(m7, 0, SEC(5, "\x01\x00\x81\x80\x04")),
+        "memory size must be at most 2^16 pages (4 GiB) for i32");
+    INV(MODX(m7, 0, SEC(2, "\x01\x00\x00\x02\x01\x00\x81\x80\x04")),
+        "memory size must be at most 2^16 pages (4 GiB) for i32");
+    INV(MODX(m7, 0, SEC(5, "\x01\x05\x02\x01")),
+        "size minimum must not be greater than maximum");
+    OK(MODX(m7, 0, SEC(4, "\x01\x70\x04\x80\x80\x80\x80\x10")));
+    INV(MODX(m7, 0, SEC(4, "\x01\x70\x00\x80\x80\x80\x80\x10")),
+        "table size must be at most 2^32-1 for i32");
+    INV(MODX(m7, 0,
+             SEC(2, "\x01\x00\x00\x01\x70\x01\x00\x80\x80\x80\x80\x10")),
+        "table size must be at most 2^32-1 for i32");
+    r = MODX(m7, 0, SEC(2, "\x01\x00\x00\x01\x70\x04\x00"));
+    OK(r);
+    expect(r.module && r.module->tables[0].lim.flags==SWASHM_ADDR64);
+
+    // Several memories, imported and defined, and their LIMIT
+    OK(MODX(mm, 0, SEC(2, "\x01\x00\x00\x02\x00\x00"),
+            SEC(5, "\x02\x00\x00\x00\x00"),
+            SEC(7, "\x01\x01" "m" "\x02\x02")));
+    INV(MODX(m64, 0, SEC(5, "\x02\x00\x00\x00\x00")),
+        "multiple memories are not allowed (yet)");
+    {
+        static char mems[1 + 2*101];
+        mems[0] = 101;
+        for (i32 i = 0; i < 101; i++) {
+            mems[1+2*i] = 0;
+            mems[2+2*i] = 0;
+        }
+        LIM(unitmod(mm, 0, 5, mems, (i32)countof(mems), -1),
+            "too many memories");
+        INV(unitmod(v2, 0, 5, mems, (i32)countof(mems), -1),
+            "multiple memories are not allowed (yet)");
+        mems[0] = 100;
+        OK(unitmod(mm, 0, 5, mems, (i32)countof(mems)-2, -1));
+        static char imps[1 + 5*101];        // "" "" memory, min 0
+        imps[0] = 101;
+        for (i32 i = 0; i < 101; i++) {
+            xcpy(imps+1+5*i, (void *)"\x00\x00\x02\x00\x00", 5);
+        }
+        LIM(unitmod(mm, 0, 2, imps, (i32)countof(imps), -1),
+            "too many memories");
+        INV(unitmod(v2, 0, 2, imps, (i32)countof(imps), -1),
+            "multiple memories are not allowed (yet)");
+    }
+
+    // Data segments name their memory; offsets have its address type
+    #define D_TWO  SEC(5, "\x02\x00\x01\x04\x01")      // i32, then i64
+    OK(MODX(m7, 0, D_TWO, SEC(11, "\x02\x02\x01\x42\x00\x0b\x00"
+                                  "\x00\x41\x00\x0b\x00")));
+    INV(MODX(m7, 0, D_TWO, SEC(11, "\x01\x02\x01\x41\x00\x0b\x00")),
+        "type mismatch");
+    INV(MODX(m7, 0, D_TWO, SEC(11, "\x01\x02\x02\x42\x00\x0b\x00")),
+        "unknown memory 2");
+    INV(MODX(m7, 0, D_TWO, SEC(11, "\x01\x02\x02\x01\x0b\x00")),
+        "unknown memory 2");            // the memory before the offset
+    #undef D_TWO
+    OK(MODX(m7, 0, SEC(4, "\x01\x70\x04\x01"),
+            SEC(9, "\x01\x00\x42\x00\x0b\x00")));
+    INV(MODX(m7, 0, SEC(4, "\x01\x70\x04\x01"),
+             SEC(9, "\x01\x00\x41\x00\x0b\x00")), "type mismatch");
+    OK(MODX(m7, 0, SEC(4, "\x02\x70\x00\x01\x70\x04\x01"),
+            SEC(9, "\x02\x02\x01\x42\x00\x0b\x00\x00" "\x00\x41\x00\x0b\x00")));
+
+    // Constant expressions decode the new immediates
+    INV(MODX(m7, 0, SEC(6, "\x01\x7f\x00\x28\x42\x01\x00\x0b")),
+        "constant expression required");
+    INV(MODX(m7, 0, SEC(6, "\x01\x7f\x00\x3f\x01\x0b")),
+        "constant expression required");
+    INV(MODX(m7, 0, SEC(6, "\x01\x7f\x00\xfc\x0a\x01\x02\x0b")),
+        "constant expression required");
+    MAL(MODX(m7, 0, SEC(6, "\x01\x7f\x00\x28\x80\x01\x00\x0b")),
+        "malformed memop flags");
+}
+
 static void unit_valid()
 {
     static VT fixture;
@@ -1155,4 +1437,6 @@ static void unit_valid()
     unit_vslots(t);
     unit_voom(t);
     unit_vextconst();
+    unit_vmem64(t);
+    unit_vmem64mod();
 }

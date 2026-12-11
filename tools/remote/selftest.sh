@@ -13,7 +13,8 @@
 # (biron's DETACH=0), a failed pack with an old tarball in a reused
 # DIR, report.sh's verdicts (spec2's and spec3's G-det each on its
 # own), and host.sh's own: its PID file, both suites' steps and modes,
-# a digest exit status of 77 and an unknown profile, both failures.
+# a digest exit status of 77 and an unknown profile, both failures,
+# and hosts.sh's work directories (the ppc row's in /tmp, apart).
 # Registered as the CTest remote/selftest (not on Windows). Exits 0
 # if every check passes.
 #
@@ -303,12 +304,12 @@ report r3 "mac xp" --digest
 check "report: a host without a digest" [ $? -eq 1 ]
 mkboth "$T/r4" mac abc s3
 mkboth "$T/r4" xp abc s3
-mkhost "$T/r4" rat unreachable
+mkhost "$T/r4" ppc unreachable
 mkboth "$T/r4" old def s4
-report r4 "mac xp rat" --digest
+report r4 "mac xp ppc" --digest
 check "report: pass" [ $? -eq 0 ]
 check "report: old host ignored" sh -c '! grep -q "^old" "$1"' - "$T/r4.report"
-check "report: unreachable listed" grep -q 'not run on: rat' "$T/r4.report"
+check "report: unreachable listed" grep -q 'not run on: ppc' "$T/r4.report"
 check "report: spec2 G-det" grep -q 'G-det spec2: one digest' "$T/r4.report"
 check "report: spec3 G-det" grep -q 'G-det spec3: one digest' "$T/r4.report"
 mkboth "$T/r5" mac abc s3
@@ -318,8 +319,8 @@ check "report: mismatch" [ $? -eq 1 ]
 mkhost "$T/r6" mac done digest skip DIGEST=none spec3-digest skip DIGEST=none
 report r6 mac none
 check "report: digest none" [ $? -eq 0 ]
-mkhost "$T/r7" rat unreachable
-report r7 rat --digest
+mkhost "$T/r7" ppc unreachable
+report r7 ppc --digest
 check "report: nothing compared" [ $? -eq 1 ]
 # spec3's G-det on its own: a mismatch, a host without one, none at all
 mkboth "$T/r8" mac abc s3
@@ -350,6 +351,31 @@ check "host.sh pid" [ "$(cat "$T/h10/pid")" = "$(cat "$T/h10/bgpid")" ]
 check "host.sh DONE" [ -f "$T/h10/DONE" ]
 check "unknown profile fails" \
     grep -q "profile${TAB}FAIL" "$T/h10/results/summary.tsv"
+
+# 11. hosts.sh: test-hosts.md's directories. The ppc row shares the
+# Ubuntu VM with the ubuntu row, so it works in /tmp under a name of
+# its own; every script it sends names that directory and tarball.
+hostdirs() {
+    (. "$HERE/hosts.sh" && hostinfo "$1" && echo "$DEST $BASE $WORK")
+}
+check "hosts: ubuntu in /tmp" \
+    [ "$(hostdirs ubuntu)" = "192.168.64.11 /tmp swashm-remote" ]
+check "hosts: ppc in /tmp, apart" \
+    [ "$(hostdirs ppc)" = "192.168.64.11 /tmp swashm-remote-ppc" ]
+check "hosts: ppc's scripts" sh -c '
+    . "$1/hosts.sh" &&
+    startscript ppc | grep -q "^W=\"\\\$B/swashm-remote-ppc\"" &&
+    startscript ppc | grep -q "swashm-remote-ppc\.tgz" &&
+    pollscript ppc | grep -q "^W=\"/tmp/swashm-remote-ppc\"" &&
+    stopscript ppc | grep -q "^W=\"/tmp/swashm-remote-ppc\"" &&
+    ! { startscript ppc; pollscript ppc; stopscript ppc; } |
+        grep -q /var/tmp' sh "$HERE"
+check "hosts: rat retired" \
+    sh -c '. "$1/hosts.sh" && ! hostinfo rat 2>/dev/null' sh "$HERE"
+# The README's per-host table names only profiles that exist
+check "README names no rat profile" sh -c '
+    ! grep -q "(not rat)" "$1/README.md" &&
+    ! grep "^| [^|]* | \`rat\`" "$1/README.md" | grep -q .' sh "$HERE"
 
 echo "remote selftest: $npass passed, $nfail failed"
 [ $nfail -eq 0 ]

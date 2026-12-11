@@ -185,3 +185,97 @@ static b32 tableinitseg(swashm_Instance *inst, swashm_Table *t, u64 d,
     }
     return 1;
 }
+
+
+// Memories by index and i64 addresses (M7, §11.4). The M ops, which run
+// in interp.cpp's memxop out of run() (h_mem.inc holds only their
+// entries), load a memory's base and size from inst->mems[k] on every
+// execution, through these helpers, and read an address, delta, d or n
+// by the memory object's address type: u64 for an i64 memory, the low
+// 32 bits for an i32 one.
+// Import matching requires equal address types, so the object's type is
+// the validator's. Each check is done without arithmetic that can wrap.
+
+// v as an address or length of memory m.
+static u64 memx(swashm_Memory *m, u64 v)
+{
+    return m->flags&SWASHM_ADDR64 ? v : (u32)v;
+}
+
+// The n bytes of an MEMX or LANEMEMX access at address a, with cell 2's
+// offset, in the memory cell 3's w.lo names, or null when any byte is
+// out of bounds: the check of every M access, in interp.cpp's memxop
+// (§11.4), the sum formed without wrapping before any pointer.
+static u8 *memxea(swashm_Instance *inst, Cell *ip, u64 a, u64 n)
+{
+    swashm_Memory *m = inst->mems[ip[3].w.lo];
+    u64 ea;
+    if (__builtin_add_overflow(memx(m, a), ip[2].k, &ea) ||
+        m->size<n || ea>m->size-n) {
+        return 0;
+    }
+    return m->base + (uptr)ea;
+}
+
+// Does [d, d+n) run past memory m's size, d by its address type? n is
+// already the op's length.
+static b32 memxout(swashm_Memory *m, u64 d, u64 n)
+{
+    d = memx(m, d);
+    return d>m->size || n>m->size-d;
+}
+
+// Address a of memory m, bounds checked.
+static u8 *memxp(swashm_Memory *m, u64 a)
+{
+    return m->base + (uptr)memx(m, a);
+}
+
+// memory.copy's n: u64 only when both sides are i64 memories, the
+// narrower address type otherwise.
+static u64 memxlen(swashm_Memory *d, swashm_Memory *s, u64 n)
+{
+    return d->flags & s->flags & SWASHM_ADDR64 ? n : (u32)n;
+}
+
+// The pages a memory.grow of v asks memory m for, or all ones when the
+// limits refuse it: the memory's max (its declared max, its type's 2^16
+// or 2^48 pages and the store's mempages, the least of them), and each
+// of those again, compared without overflow. Nothing grows here.
+static u64 memgrowpages(swashm_Memory *m, u64 v)
+{
+    u64 n     = memx(m, v);
+    u64 pages = m->size >> 16;
+    u64 limit = m->flags&SWASHM_ADDR64 ? SWASHM_MAXPAGES64 : SWASHM_MAXPAGES32;
+    if (m->size>m->max || n>(m->max - m->size)>>16 ||
+        pages+n>limit || pages+n>m->store->conf.mempages) {
+        return ~(u64)0;                     // n < 2^48 past the first test
+    }
+    return n;
+}
+
+// Grow memory m by n pages, from memgrowpages, charged already: memory
+// .grow's result in m's address type, the old size in pages, or -1 as
+// all ones for an i64 memory, 0xffffffff for an i32 one.
+static u64 memgrowx(swashm_Store *s, swashm_Memory *m, u64 n)
+{
+    i64 r = n==~(u64)0 ? -1 : memgrow(s, m, n);
+    return r<0 ? memx(m, ~(u64)0) : (u64)r;
+}
+
+
+// Tables with i64 addresses (M7, §11.4): their index, d and n are u64,
+// and a table never holds 2^32 or more elements (store.cpp), so a large
+// index is out of bounds like any other.
+
+// v as an index or length of table t.
+static u64 tabx(swashm_Table *t, u64 v)
+{
+    return t->flags&SWASHM_ADDR64 ? v : (u32)v;
+}
+
+// table.copy's n: u64 only when both tables are i64, else 32 bits.
+static u64 tabxlen(swashm_Table *d, swashm_Table *s, u64 n)
+{
+    return d->flags & s->flags & SWASHM_ADDR64 ? n : (u32)n;
+}

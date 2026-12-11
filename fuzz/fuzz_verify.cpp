@@ -8,9 +8,11 @@
 //     its functions' linked IR is unlinked back to op numbers through
 //     run()'s labels, and a hash of the input seeds the mutations;
 //   - any other input drives a generator of mostly well-formed IR for a
-//     function of a built-in module (below), and then the mutations.
-// The generator knows the tail calls' rules (§11.1): TCALLX and TCALLI
-// are usually followed by RETN base, R, and a tail callee's results
+//     function of a built-in module (below), and then the mutations;
+//     after a "\0M7\0" prefix, of the M7 built-in module, with an i64
+//     memory, a second and a third memory and a table64.
+// The generator knows the tail calls' rules (§11.1): TCALLX, TCALLI and
+// TCALLI64 are usually followed by RETN base, R, and a tail callee's results
 // usually take the function's R slots, so variants of both pass and
 // their mutants test the rules. Every variant is checked in its
 // function's place in m->codes, where it runs.
@@ -27,7 +29,9 @@
 // instantiated in a fresh store and every exported function called with
 // zero arguments, little fuel, and the chaos hook scribbling on slots.
 // Any outcome but a crash or a sanitizer report passes. Inputs over 64 KiB
-// are ignored. Owner: M2 verify; M6 tail adds the tail calls.
+// are ignored. Owner: M2 verify; M6 tail adds the tail calls, M7 memx
+// MEMX and LANEMEMX (cell 2 any offset, often near 2^32 or 2^64, cell 3
+// a memory), TCALLI64 and the M7 built-in module.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -78,6 +82,47 @@ static u8 builtin[] = {
     0x01, 0x00, 0xfc, 0x09, 0x00, 0x0b, 0x0b, 0x14, 0x02, 0x00, 0x41, 0x08,
     0x0b, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x01, 0x07, 0x70, 0x61, 0x73,
     0x73, 0x69, 0x76, 0x65,
+};
+
+// The M7 built-in module (wat2wasm 1.0.42, its defaults): the built-in
+// module's types, functions and exports, plus three memories, an i32
+// (1, 2), an i64 (1, 2) and an i32 (0, 1); a third table, a funcref table
+// with i64 addresses; an active element segment on that table64, and
+// active data segments on memories 1 and 2. Its functions load, store,
+// copy and init on memory 1, read a lane from it, and call through and
+// read the table64, so that the loader's IR for them has M forms. For
+// an input with its prefix (fvm7), fvindex gives memory indexes 1 and 2
+// and table64 index 2 in range, so accepted MEMX, LANEMEMX, CALLI64,
+// TCALLI64 and TABLE*64 variants run against an i64 memory, other
+// memories than 0 (memxop's inst->mems[k], k != 0) and a table64.
+static u8 builtin7[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x19, 0x04, 0x60,
+    0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x04, 0x7f, 0x7e, 0x7d,
+    0x7c, 0x01, 0x7e, 0x60, 0x02, 0x7b, 0x7f, 0x03, 0x7f, 0x7f, 0x7f, 0x03,
+    0x07, 0x06, 0x00, 0x01, 0x02, 0x03, 0x01, 0x00, 0x04, 0x0a, 0x03, 0x70,
+    0x00, 0x04, 0x6f, 0x00, 0x02, 0x70, 0x04, 0x03, 0x05, 0x0a, 0x03, 0x01,
+    0x01, 0x02, 0x05, 0x01, 0x02, 0x01, 0x00, 0x01, 0x06, 0x36, 0x06, 0x7f,
+    0x01, 0x41, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7c, 0x01, 0x44,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x7f, 0x00, 0x41,
+    0x07, 0x0b, 0x70, 0x01, 0xd0, 0x70, 0x0b, 0x7b, 0x01, 0xfd, 0x0c, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x0b, 0x07, 0x1f, 0x06, 0x02, 0x66, 0x30, 0x00, 0x00,
+    0x02, 0x66, 0x31, 0x00, 0x01, 0x02, 0x66, 0x32, 0x00, 0x02, 0x02, 0x66,
+    0x33, 0x00, 0x03, 0x02, 0x66, 0x34, 0x00, 0x04, 0x02, 0x66, 0x35, 0x00,
+    0x05, 0x09, 0x1c, 0x04, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x01, 0x02,
+    0x03, 0x01, 0x00, 0x02, 0x04, 0x00, 0x03, 0x00, 0x01, 0x04, 0x02, 0x02,
+    0x42, 0x00, 0x0b, 0x00, 0x02, 0x01, 0x04, 0x0c, 0x01, 0x03, 0x0a, 0x5f,
+    0x06, 0x02, 0x00, 0x0b, 0x10, 0x06, 0x01, 0x7f, 0x01, 0x7e, 0x01, 0x7d,
+    0x01, 0x7c, 0x01, 0x7b, 0x01, 0x7f, 0x20, 0x00, 0x0b, 0x0a, 0x01, 0x02,
+    0x7f, 0x42, 0x08, 0x29, 0x43, 0x01, 0x04, 0x0b, 0x15, 0x01, 0x01, 0x7e,
+    0x42, 0x00, 0x20, 0x00, 0xfd, 0x56, 0x42, 0x01, 0x00, 0x02, 0xfd, 0x1b,
+    0x02, 0x41, 0x00, 0x41, 0x00, 0x0b, 0x09, 0x00, 0x20, 0x00, 0x42, 0x01,
+    0x11, 0x01, 0x02, 0x0b, 0x1e, 0x00, 0x42, 0x00, 0x41, 0x00, 0x41, 0x05,
+    0xfc, 0x08, 0x01, 0x01, 0x41, 0x00, 0x42, 0x00, 0x41, 0x00, 0xfc, 0x0a,
+    0x02, 0x01, 0x42, 0x00, 0x25, 0x02, 0x1a, 0xfc, 0x09, 0x00, 0x0b, 0x0b,
+    0x1b, 0x03, 0x02, 0x01, 0x42, 0x08, 0x0b, 0x05, 0x68, 0x65, 0x6c, 0x6c,
+    0x6f, 0x01, 0x07, 0x70, 0x61, 0x73, 0x73, 0x69, 0x76, 0x65, 0x02, 0x02,
+    0x41, 0x00, 0x0b, 0x00
 };
 
 struct Fv {                         // the process-wide work areas
@@ -267,6 +312,21 @@ static u32 fvindex(Rd *r, swashm_Module *m, i32 k)
     return rdbyte(r)%16 ? (u32)rdbelow(r, n) : rdedge(r, n);
 }
 
+// A MEMX or LANEMEMX offset: a u32, any u64, one within a page or two
+// (accesses in bounds), or one just under 2^32 or 2^64, where address
+// plus offset overflows memxea's u32 or u64.
+static u64 fvoffset(Rd *r)
+{
+    switch (rdbyte(r) % 8) {
+    case 0:  return (u64)rdu32(r)<<32 | rdu32(r);
+    case 1:  return 0xffffffff - (u64)rdbelow(r, 1<<17);
+    case 2:  return ~(u64)0 - (u64)rdbelow(r, 1<<17);
+    case 3:
+    case 4:  return (u64)rdbelow(r, 1<<17);
+    }
+    return rdu32(r);
+}
+
 // The offset map pairs every TRAPS, CHARGES and CALLS op needs, maybe
 // with extras. Returns its length.
 static i32 fvmap(Rd *r, Cell *ir, i32 len, u8 *map)
@@ -378,8 +438,13 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         case FMT_LANEMEM:
             ip[2].w.lo = rdu32(r);
             break;
+        case FMT_MEMX: case FMT_LANEMEMX:
+            ip[2].k    = fvoffset(r);
+            ip[3].w.lo = fvindex(r, m, x1);
+            break;
         }
-        if (op-(u32)IR_TCALL<3 && rdbyte(r)%4) {    // a callee R can take
+        b32 tail = op-(u32)IR_TCALL<3 || op==IR_TCALLI64;
+        if (tail && rdbyte(r)%4) {                  // a callee R can take
             if (in.format == FMT_CALLX) {
                 ip[1].ri.i = (i32)fvtailee(r, m, x1, c->rslots,
                                            (u32)ip[1].ri.i);
@@ -449,10 +514,10 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         }
         n += cells;
 
-        // TCALLX and TCALLI are followed by RETN base, R (§11.1), else
-        // verify rejects them, and their rules go untested. Usually more
-        // instructions follow, past the pair.
-        if ((op==IR_TCALLX || op==IR_TCALLI) && rdbyte(r)%8) {
+        // TCALLX, TCALLI and TCALLI64 are followed by RETN base, R
+        // (§11.1), else verify rejects them, and their rules go untested.
+        // Usually more instructions follow, past the pair.
+        if (tail && op!=IR_TCALL && rdbyte(r)%8) {
             Cell *rt = ir + n;
             rt[0].k  = rt[1].k = 0;
             rt[0].op = (u64)IR_RETN;
@@ -716,8 +781,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     b32 wasm = size>=4 && !memcmp(data, "\0asm", 4);
     Rd  r    = {};
     r.rng = fvhash((u8 *)data, (iz)size);
+    b32 fvm7 = !wasm && size>=4 && !memcmp(data, "\0M7\0", 4);
     if (!wasm) {
-        r.p   = (u8 *)data;
+        r.p   = (u8 *)data + (fvm7 ? 4 : 0);
         r.end = (u8 *)data + size;
     }
 
@@ -725,6 +791,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     swashm_Arena scratch = {(char *)fv.scratch,
                             (char *)fv.scratch + fv.nscratch};
     swashm_Str   input   = wasm ? swashm_Str{(u8 *)data, (iz)size} :
+                           fvm7 ? swashm_Str{builtin7, countof(builtin7)} :
                                   swashm_Str{builtin, countof(builtin)};
     swashm_Load  ld      = swashm_load(&perm, scratch, input, 0);
     swashm_Module *m     = ld.module;
@@ -734,6 +801,12 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             abort();
         }
         return 0;
+    }
+    if (fvm7 && (m->nmems!=3 || m->ntables!=3 || memaddr(m, 0)!=VT_I32 ||
+                 memaddr(m, 1)!=VT_I64 || memaddr(m, 2)!=VT_I32 ||
+                 tableaddr(m, 2)!=VT_I64)) {
+        fvsay("fuzz_verify: the M7 built-in module lost its shape\n");
+        abort();
     }
     i32 ncodes = m->nfuncs - m->nfuncimports;
     if (ncodes < 1) {

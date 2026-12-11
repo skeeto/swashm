@@ -881,7 +881,9 @@ reservation up front (a 7.6 MB body would need about 245 MB of headroom).
 **Optional: fixed base through `swashm_Alloc`.**
 - `instantiate` and `newmemory` call
   `alloc(ctx, 0, 0, min, max)` with
-  `max = min(declared max, type limit, mempages) × 64 KiB`.
+  `max = min(declared max, type limit, mempages) × 64 KiB`, and no
+  more than the largest multiple of 64 KiB that fits a `swashm_Size`
+  (§11.4); no size passed with it exceeds it.
 - Growth calls `alloc(ctx, base, old, new, max)`. The hook commits in
   place and returns `base`, or returns 0 for -1. Any other pointer breaks
   the contract: the host may already have freed the block, so swashm
@@ -1609,7 +1611,8 @@ last column says:
 | `RET1`, `RETN` | 2 | `r.a` src, `r.b` n | span |
 | `FUEL` | 2 | `w.lo` cost | cost ≥ 1 |
 | `BULK` | 3 | `r.a`, `r.b`, `r.c` slots; `w.lo`, `w.hi` indexes | slots; indexes |
-| `MEMX` | 3 | `r.d`, `r.a`, `r.b` memory index; imm64 offset | 3.0 multi-memory and memory64 forms |
+| `MEMX` | 4 | `r.d` value, `r.a` address; cell 2 = u64 offset; cell 3 `w.lo` memory | slots; index; `w.hi` = 0 (M7, §6.8) |
+| `LANEMEMX` | 4 | `LANEMEM`'s cell 1; cells 2-3 as `MEMX` | as `LANEMEM` and `MEMX` (M7) |
 | `TRAP` | 2 | `w.lo` trap code | a valid code |
 | `BRCK` | 4 | `r.a` slot, `r.c` fall cost; cell 2 = imm64 k; branch cell | slot; target |
 | `BRAI`, `BRAS` | 4 | `r.d` = `r.a` + cell 2's `w.lo`, then compared with the imm16 or slot `r.b`; `r.c` fall cost; branch cell | slots; `w.hi` = 0; target |
@@ -1900,7 +1903,7 @@ safe's 12.2% overhead on fib.
 | Form | Encoding | Check |
 |---|---|---|
 | memory 0, i32 address, u32 offset (LLVM's shape) | `DAI`/`SAI`, imm32 offset | `ea = (u64)(u32)addr + off; ea + N > memsize` traps; ea < 2^33, so no overflow |
-| other memory or i64 address (3.0) | `MEMX`: memory index, u64 offset | `__builtin_add_overflow(addr, off, &ea)`, then `memsize < N \|\| ea > memsize - N` traps |
+| any other memory, or an i64 address (M7) | `MEMX` or `LANEMEMX`: u64 offset in cell 2, memory index in cell 3 | `__builtin_add_overflow(addr, off, &ea)`, then `size < N \|\| ea > size - N` traps, `size` from `inst->mems[k]` |
 
 - **The effective address is formed in u64 and checked before any
   pointer is formed**, so `mem + ea` is only computed when it is in
@@ -1911,6 +1914,14 @@ safe's 12.2% overhead on fib.
   `inst->mems[k]` on each access.
 - Bulk operations check every bound before writing anything (EX §2.5),
   and use `memmove` semantics.
+- **The M forms (M7).** Each DAI, SAI and LANEMEM access op has an M
+  form, `I32LOAD` → `I32LOADM`, `V128LOAD8LANE` → `V128LOAD8LANEM`
+  (`irmemx`), and `memory.size`, `grow`, `fill`, `copy` and `init`
+  have `MEMSIZEM` ... `MEMINITM`. An M op reads an address, length or
+  delta as u64 for an i64 memory and as `(u32)` for an i32 one, by the
+  memory object's `SWASHM_ADDR64`. `irpick` (`defs.cpp`) chooses
+  between the 2.0 op and its M form, and §11.4 has the rule. No M form
+  is fused or has an acc variant.
 
 ### 6.9 SIMD in the IR
 
@@ -1927,7 +1938,8 @@ safe's 12.2% overhead on fib.
 - Lane-indexed loads and stores use `LANEMEM`, 3 cells: r.d the loaded
   v128 (0 for a store), r.a the address, r.b the v128 operand, r.c the
   lane, cell 2's `w.lo` the offset. Other v128 loads are `DAI` and
-  `v128.store` is `SAI`; `MEMX` waits for M7.
+  `v128.store` is `SAI`; off the fast path they are `MEMX` and
+  `LANEMEMX` (M7, §6.8).
 - f32x4 and f64x2 splat, extract and replace use the i32x4 and i64x2 IR
   ops. `irops_simd.inc`'s header has every format's fields.
 - `valid_simd.cpp` and `xlat_simd.cpp` receive the 0xFD prefix through
@@ -2324,15 +2336,15 @@ lists:
   below 2^31, so no handler's arithmetic on them overflows.
 - **Zeros.** A field a format leaves unused holds 0, as does a branch
   cell's `x` everywhere but `BRTAB`, cell 2's `w.hi` in `BRTAB`,
-  `LANEMEM`, `DASI`, `BRAI` and `BRAS`, and `BULK`'s `r.d` when the op
-  produces nothing.
+  `LANEMEM`, `DASI`, `BRAI` and `BRAS`, cell 3's `w.hi` in `MEMX` and
+  `LANEMEMX` (M7), and `BULK`'s `r.d` when the op produces nothing.
 - **Tables.** `CALLI`'s and `TCALLI`'s table holds function references
-  (`XK_FTABLE`).
+  (`XK_FTABLE`), as do `CALLI64`'s and `TCALLI64`'s (M7, §11.4).
 - **Tail calls** (M6, §11.1): a tail call's callee (`TCALL`, `TCALLX`,
-  `TCALLI`) has this function's result slots, R, and `TCALLX` and
-  `TCALLI` are followed by `RETN base, R`, which a host callee returns
-  to. `TCALL*` are calls for I10, so a self tail call pays its entry
-  cost.
+  `TCALLI`, and from M7 `TCALLI64`) has this function's result slots,
+  R, and `TCALLX`, `TCALLI` and `TCALLI64` are followed by `RETN base,
+  R`, which a host callee returns to. `TCALL*` are calls for I10, so a
+  self tail call pays its entry cost.
 - **The accumulator**, as above: an acc variant reads the field the
   `ACCPUT` op just before it wrote.
 - **The offset map**, as §6.14 says: pairs well formed, cells increasing
@@ -2666,7 +2678,9 @@ L_EXIT:
 2. Sets `x->r.top = args + max(P, R)`, or for `CALLI` and `TCALLI`
    past the index slot if that is higher (xlat puts the index above the
    arguments, and a stop's rerun reads it again; `TCALLI` from M6,
-   §11.1), so nested calls start above everything live.
+   §11.1; `CALLI64` and `TCALLI64` from M7, §11.4, whose resumed check
+   reads the index as u64), so nested calls start above everything
+   live.
 3. Builds a `swashm_Call` on the native stack and calls the function.
 4. Validates funcref results against the store (§4.7).
 5. Maps the return value.
@@ -2981,7 +2995,8 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
    `SWASHM_LINKERR` with `import` set to its index: "unknown import" for
    an extern of kind 0, else "incompatible import type".
 4. **Resource caps.** An own memory whose min exceeds `mempages`, or an
-   own table whose min exceeds `tableelems`, is `SWASHM_LIMIT` ("memory
+   own table whose min exceeds `tableelems` or is 2^32 or more (whatever
+   `tableelems` says, §11.4), is `SWASHM_LIMIT` ("memory
    size exceeds the store's limit", "table size exceeds the store's
    limit"). Declared maxima are never a reason to fail.
 5. **The initializer stack.** Initializers run on the exec's free slots
@@ -3316,9 +3331,11 @@ testable as ordinary `.wast` assertions.
 | `runner/*` | the runner's self-tests, `tests/specfiles.cmake`'s helpers, and the failure paths of `--expect`, the census and an empty replay |
 | `smith-census`, `smith-census-diff` | every SIMD opcode at least 8 times in smith's 1500 modules, plain and with `config.diff` |
 | `smith-census-m6`, `smith-census-m6-diff`, `smith-census-m6-recurse` | with M6's features (`-x`), also `return_call`, `return_call_indirect`, extended constants and peer imports, and with `-r` tail-call prologues, each at least 8 times in 1500 modules: the CTest proof that smith generates M6's features (§11) |
+| `smith-census-m7`, `smith-census-m7-diff`, `smith-census-m7-recurse` | with M7's features too (`-y`), also each scalar and SIMD memory access naming a memory 1+ and on an i64 memory, `memory.*` with indexes and i64 operands, table64's operations, data and element segments with indexes and i64 offsets, memories of 0 pages and memory imports, each at least 8 times in 3000 modules: the CTest proof that smith generates M7's features (§11) |
 | `gate-oom/spec2`, `gate-oom/spec3`, `gate-oom/wast` | G-oom (§9.7, M4; spec3 M6): `fuzz_oom`'s sweep over the converted spec2 and spec3 trees and `tests/wast`; not under a cross-compiling emulator |
 | `fuzz-seeds/*`, `fuzz-seeds/spec3/*` | `fuzz_load` and `fuzz_json` replaying every module and script of the converted spec2 and spec3 trees (spec3 M6) |
 | `fuzz-corpus-digest` | `fuzz/corpusdigest.cpp`: the modules smith makes from `fuzz/corpus` for each target on smith, as `fuzz/corpus.digest` records, so the corpus keeps up with smith's input format (M6) |
+| `fuzz-regress-m7` | `fuzz/corpusdigest.cpp -7`: each target on smith has `fuzz/regress/<target>/m7-exec-*` inputs, and each makes an M7 module under the target's configuration, so the `fuzz-regress` replays execute M7's handlers (M7) |
 
 The spec suites and their modes are §9.2's, the fuzz replays §9.5's,
 and the static gates §9.4's.
@@ -3332,7 +3349,7 @@ Sanitizer and configuration runs:
 | MSan | clang | unit, spec2 | Linux VM |
 | TSan | clang | the interrupt test (another thread calls `swashm_interrupt`) | Linux VM |
 | `-O0` | GCC, clang | spec2, nightly | Linux VM |
-| UBSan on ppc32 | GCC, dynamic, under QEMU | spec2, in the background (minutes) | rat |
+| UBSan on ppc32 | GCC, dynamic, under QEMU | spec2, in the background (minutes) | the Ubuntu VM (`ppc`) |
 
 ### 9.4 Static gates
 
@@ -3344,7 +3361,7 @@ compile `-O0` objects with `--target=powerpc-linux-gnu` and
 commands, since CMake on Apple adds `-arch`, which a foreign target
 refuses, and frame-check them as `gate-frames-ppc32-O0` and
 `gate-frames-i686-O0`; a clang without the target gets no test. Where
-an armhf GCC exists (`arm-linux-gnueabihf-g++`, as on rat, or
+an armhf GCC exists (`arm-linux-gnueabihf-g++` on a Linux host, or
 Homebrew's `arm-linux-musleabihf-g++`), any build compiles and checks
 it the same way, `-O0` against its own 8 KiB (§7.7) as
 `gate-frames-armhf-O0` and `-O2` as `gate-frames-armhf-O2`. In a tree
@@ -3448,7 +3465,12 @@ so agents extend it in parallel) turns input bytes into a valid module:
   `fuzz-regress`, test `fuzz-regress/<target>`) in every build, through
   `fuzz/main_fuzz.cpp`'s replayer where libFuzzer is absent. A target
   gets the test once its directory exists, and every target has one;
-  `fuzz_validdiff`'s runs only in `SWASHM_FUZZ_WABT` builds.
+  `fuzz_validdiff`'s runs only in `SWASHM_FUZZ_WABT` builds. Besides
+  findings, each target on smith keeps `m7-exec-*` coverage seeds,
+  picked for the M7 paths they execute (memories 1+ and i64 memories,
+  their traps, grows that succeed and fail, table64, `CALLI64`, a
+  refuel inside `memx`); `fuzz-regress-m7` (corpusdigest `-7`) fails
+  when a target has none or one no longer makes an M7 module.
 - `fuzz/ledger.md`: one line per campaign: target, configuration, CPU
   hours, executions, coverage, findings.
 - Campaigns run on the Mac and the Linux VM. A milestone's G-fuzz gate
@@ -3464,7 +3486,7 @@ so agents extend it in parallel) turns input bytes into a valid module:
 |---|---|---|
 | macOS arm64 (this Mac, M4) | clang 23, GCC 16 | development, ASan, fuzzing, benchmarks |
 | Linux aarch64 (the Ubuntu VM) | GCC, clang | MSan, TSan, `-O0`, frame gates, fuzzing |
-| rat.local | GCC 15 cross, QEMU | big-endian ppc32; x86-64 Linux under QEMU |
+| the Ubuntu VM (`ppc` row) | GCC 15 cross, QEMU | big-endian ppc32; x86-64 Linux under QEMU (rat.local is retired) |
 | Windows 11 ARM64 (the UTM VM) | w64devkit GCC 16 | mingw, CRT-free consumer |
 | biron.local, Windows 11 x86-64 | w64devkit GCC 16 | real x86, benchmarks on a pinned P-core |
 | the XP laptop, i686 | w64devkit GCC 16 | 32-bit, x87-free floats, `-lgcc` helpers, old Windows |
@@ -3532,9 +3554,20 @@ Each milestone's gate is a set of these (§12):
   `--target M5` checks §10.2's speed targets. `--cost fuel|slice|O0`
   measures one cost target, alternating its two arms run by run: the
   default build against `-DSWASHM_BENCH_NOFUEL`, the default slice
-  against `--slice 2^62`, or `-O0` against `-O2`. `--load` times
-  `swashm_load` over a ladder of bigwasm modules from 781 B to 10 MB,
-  for linearity and MB/s on big. A verdict judges a geomean only when
+  against `--slice 2^62`, or `-O0` against `-O2`. `--cost master
+  --against MASTER` times this tree's default build against the one
+  in MASTER, a checkout of master (on `--host`, built there from a
+  copy too), and judges §10.3's 5% and rule R2's 2% (§10.2) on every
+  kernel, printing and judging ratios to 4 decimals; `--sessions F...`
+  reads three saved outputs of it and judges rule R1 (§10.3), a
+  majority of sessions per 2.0 kernel and all three for `tailcall`. It
+  gives no verdict unless the files are three distinct sessions, each
+  best of 25 at niceness 0, of one GCC build on one host against one
+  master. With `--host` the header samples the host's CPU load three
+  times, 3 s apart after staging, and warns when every sample read is
+  above 10% (LoadPercentage averages all 24 logical processors).
+  `--load` times `swashm_load` over a ladder of bigwasm modules from
+  781 B to 10 MB, for linearity and MB/s on big. A verdict judges a geomean only when
   all ten G-perf kernels ran, and a kernel that failed in either arm
   fails it. Each `--build-dir` keeps the compiler it was configured
   with, and run.py stops if `--cxx` or `--cc` names another.
@@ -3593,12 +3626,21 @@ The geometric mean is 5.7x native.
 | M2 | geomean time ≤ 1.5x wasm3 on the M4 with clang; no kernel above 2x |
 | M3 | spec2 on an `-O0` build in at most 2 minutes on the Linux VM |
 | M5 | geomean ≤ 1.0x wasm3 on the M4 with clang and with GCC, and on the i9 with GCC; no kernel above 1.25x |
-| M5 | fuel costs ≤ 3% geomean and ≤ 10% on any kernel, against a benchmark-only build that compiles charges out |
+| M5 | fuel costs ≤ 3% geomean and ≤ 10% on any kernel, against a benchmark-only build that compiles charges out; or, for a later milestone, rule R2 below |
 | M5 | the default slice costs ≤ 2% against an unlimited one |
 | M5 | `-O0` within 5x of `-O2` |
 | M5 | load time linear within 2x from 1 KB to 10 MB modules; at least 10 MB/s on `big`; the verifier at most 25% of load |
 | after M5 | stretch: geomean ≥ 1.25x faster than wasm3 |
-| after M5 | no change slows any kernel by more than 5% |
+| after M5 | no change slows any kernel by more than 5% (§10.3; rule R1 for GCC) |
+
+**Rule R2** (the owner's decision, 2026-12-10, M7; §17). After M5,
+M5's fuel target also passes if, in the same session as the failed
+`--cost fuel`, the candidate's fuel build is within 2% of master's fuel
+build on every kernel, best of 25 alternating (`run.py --cost master
+--against MASTER`, §10.1). The reason: the nofuel build is a reference,
+not a product, and a change can speed it alone; on biron at M7 gate
+round 8 m7's fuel build equalled master's (sha256 0.420 s against 0.419
+s) and only the nofuel build got faster, which failed the ratio.
 
 **M2's result**, `bench/run.py --reps 9` on the M4 with the fuzz
 campaign running (load average 11 to 14): clang 23 geomean 1.14x
@@ -3651,6 +3693,20 @@ It is not a feature, and the library has no switch to disable metering.
 - **3.0 must not slow 2.0.** New features add IR ops, handlers and
   translation rules. Dispatch, `CALL` and memory-0 access change only
   with G-perf evidence.
+- **Against master.** "No change slows any kernel by more than 5%"
+  (§10.2) is judged as best of 25, the candidate's default build
+  alternating run by run against master's at niceness 0 (`run.py
+  --cost master --against MASTER`, §10.1), on every kernel, 3.0's
+  `tailcall` included. clang is judged on one session.
+- **Rule R1, GCC** (the owner's decision, 2026-12-10, M7; §17). For
+  GCC builds on any host, a 2.0 kernel passes if it is within 5% of
+  master in a majority of three independent sessions, each one as
+  above (`run.py --sessions S1 S2 S3` combines their saved outputs).
+  R1 covers 2.0 kernels only: 3.0's `tailcall` keeps the single-session
+  rule, so it must be within 5% in each of the three.
+  The reason: GCC's layout of run() moves the same binary's vm ratio
+  by up to 6% between sessions (M7 gate round 8: 1.015x, 1.074x,
+  1.021x), and master plus two dead labels already exceeds 5%.
 - **Measure before fusing.** Each superinstruction needs a profile
   showing the pair among the hottest, and a kernel that gains. M2's
   G-perf work worked this way: dynamic op-pair profiles of the ten
@@ -3842,6 +3898,163 @@ compiles the shared path, as before.
   memory's address type.
 - SIMD memory instructions decode their memarg through the same
   function as scalar ones, so `simd_memory-multi` needs nothing extra.
+
+**The contract** (M7, frozen before its four agents start; `defs.cpp`,
+`irops_mem.inc`, `irops_ref.inc` and `irops_ctl.inc` hold it):
+- **Address types.** `Limits.flags` holds `SWASHM_ADDR64` for an i64
+  memory or table, imports included (module.cpp reads the limits flag
+  0x04). `memaddr(m, k)` and `tableaddr(m, k)` give `VT_I32` or
+  `VT_I64`, for the validator's operand and result types, segment
+  offsets and the translator. `swashm_Memory.flags` and
+  `swashm_Table.flags` hold the same bit, and import matching (§8.2)
+  requires equal address types, so a handler may read the type from
+  the object. No struct gains a field for it, and `inst->mems`,
+  `inst->mem0`, `DataSeg.memory`, `ElemSeg.table` and the u64 `Limits`
+  are as 2.0 left them; a `ConstExpr` offset has its segment's memory's
+  or table's address type.
+- **Which op.** The hooks keep their signatures and receive the 2.0 op
+  of the instruction's wasmops row; `irpick(m, irop, a, b)` names the
+  op to emit:
+  - memory 0 with i32 addresses keeps every 2.0 op (`DAI`, `SAI`,
+    `LANEMEM`, `MEMGROW`, `MEMFILL`, `MEMINIT`; `MEMCOPY` when both
+    sides are); `MEMSIZE` serves memory 0 of either type, from the
+    registers;
+  - any other memory takes the M form: `irmemx(irop)` for accesses
+    (`MEMX`, or `LANEMEMX` for lanes), and `MEMSIZEM`, `MEMGROWM`,
+    `MEMFILLM`, `MEMCOPYM`, `MEMINITM`;
+  - a table with i64 addresses takes the 64 form: `TABLEGET64`,
+    `TABLESET64`, `TABLEGROW64`, `TABLEFILL64`, `TABLEINIT64`,
+    `TABLECOPY64` (if either side is i64), `CALLI64` and `TCALLI64`.
+    `TABLESIZE` serves both, its size zero-extended being the i64 too.
+- **The ops.** Each M or 64 op has its 2.0 op's fields, flags and trap
+  codes, with these differences (the X-list headers repeat them). The
+  35 M accesses drop `ACCPUT` (`memx` ends in no `PUTNEXT`, §6.10's
+  accumulator) and add `X1MEM`, marking the memory index in cell 3:
+  each M access's flags are its base's `(flags & ~ACCPUT) | X1MEM`, as
+  `irmemxsound()` in `defs.cpp` asserts. Formats and fields:
+
+  | Op | Format | Fields |
+  |---|---|---|
+  | M loads and stores (35) | `MEMX`, `LANEMEMX` | the 2.0 op's cell 1; cell 2 `k` the offset; cell 3 `w.lo` the memory, `w.hi` 0 |
+  | `MEMSIZEM` | `DX` | `ri.d` pages; `ri.i` memory |
+  | `MEMGROWM` | `DX` | `ri.d` old pages or -1, `ri.a` delta; `ri.i` memory |
+  | `MEMFILLM` | `BULK` | `r.a` d, `r.b` value, `r.c` n; `w.lo` memory |
+  | `MEMCOPYM` | `BULK` | `r.a` d, `r.b` s, `r.c` n; `w.lo` dst, `w.hi` src memory |
+  | `MEMINITM` | `BULK` | `r.a` d, `r.b` s, `r.c` n; `w.lo` data, `w.hi` memory |
+  | `TABLEGET64`, `TABLESET64` | `DX` | as `TABLEGET`, `TABLESET` |
+  | `TABLEGROW64` | `BULK` | `r.d` old size or -1, `r.a` init, `r.b` n; `w.lo` table |
+  | `TABLEFILL64` | `BULK` | `r.a` i, `r.b` value, `r.c` n; `w.lo` table |
+  | `TABLECOPY64` | `BULK` | `r.a` d, `r.b` s, `r.c` n; `w.lo` dst, `w.hi` src |
+  | `TABLEINIT64` | `BULK` | `r.a` d, `r.b` s, `r.c` n; `w.lo` elem, `w.hi` table |
+  | `CALLI64`, `TCALLI64` | `CALLI` | as `CALLI`, `TCALLI`; `TCALLI64` is followed by `RETN base, R` |
+
+- **Operand widths.** An M op reads an address, delta, d or n as u64
+  for an i64 memory and as `(u32)` for an i32 one, by the memory
+  object's flag. The 64 ops read their index, d and n as u64, except
+  `TABLEINIT64`'s s and n (the segment's, `(u32)`) and `TABLECOPY64`,
+  which reads d and s by their own tables' types. Copies take n as u64
+  only when both sides are i64; `MEMINITM` takes s and n as `(u32)`.
+  Results: `MEMGROWM` and `TABLEGROW64` write -1 as all ones for an i64
+  memory or table, `0xffffffff` for an i32 one; sizes are written
+  zero-extended.
+- **Bounds.** An access's effective address is
+  `__builtin_add_overflow(addr, offset, &ea)`, trapping on overflow,
+  then `size < N || ea > size - N` traps, all before any pointer is
+  formed; bulk ops check `d > size || n > size - d` likewise, with no
+  addition that can wrap. A table never holds 2^32 or more elements on
+  any host, whatever `tableelems` says (store.cpp and instantiation,
+  §8.1, refuse more), so an
+  i64 index of 2^32 or more is out of bounds wherever an i32 one would
+  be: `CALLI64` traps `SWASHM_TRAP_UNDEFINED` for it, as `CALLI` does
+  past the size. A memory's `max` in bytes never wraps: store.cpp
+  clamps pages so that pages × 65,536 < 2^64. No size ever exceeds an
+  `iz` either: `memgrow` fails a grow past `PTRDIFF_MAX` as -1 after
+  the charge, as an allocation failure, and a hook's `max` is capped at
+  the largest page multiple that fits an `iz` (M7 round 9). Several
+  memory64 memories can sum past 2^64 bytes, so instantiate's plan
+  saturates rather than wrapping, and the sizing check gives OOM.
+- **memory.grow** of any memory reloads `mem` and `memsize` from
+  `inst->mem0` (§17), failed or not, since memory k may be memory 0
+  imported twice. `MEMGROWM` checks the limits (`max`, the type's 2^16
+  or 2^48 pages, `mempages`) without overflow, then charges, then calls
+  `memgrow`, as `MEMGROW` does.
+- **Fuel** (§6.6, frozen). Every M and 64 op costs what its 2.0 op
+  costs: 1 per instruction from the translator, plus n / 32 for
+  memory bulk ops, n / 4 for table bulk ops and `table.grow`, and 2048
+  per page for `memory.grow`, after the same checks. Plain mode
+  charges the same.
+- **Host calls.** `swashm_Exec.calli64` and `tcalli64` hold run()'s
+  `CALLI64` and `TCALLI64` labels (`swashm_newexec`, store.cpp), and
+  `callhostfn` treats them as `CALLI` and `TCALLI` (§7.4 step 2): the
+  index slot stays above nested calls, and the resumed check reads the
+  index as u64.
+- **The verifier** checks `MEMX` and `LANEMEMX` as their roles say,
+  cell 3's `w.lo` below `m->nmems` and its `w.hi` 0; the M and 64 ops
+  in `DX` and `BULK` like their 2.0 ops; `CALLI64` and `TCALLI64` like
+  `CALLI` and `TCALLI`, their table `XK_FTABLE`.
+- **The API** needs nothing new: `swashm_memoryof` takes any memory
+  index, `swashm_externtype` and `swashm_importinfo` report
+  `SWASHM_ADDR64` and u64 limits, and `swashm_newmemory` and
+  `swashm_newtable` accept `SWASHM_ADDR64` from M7 (refused before).
+- **Handlers** (M7 gate rounds 6 and 8, §17). No M or 64 op runs in
+  run() but `CALLI64` and `TCALLI64`. Every `MEMX` and `LANEMEMX`
+  access, `MEMSIZEM`, `MEMGROWM`, `MEMFILLM`, `MEMCOPYM`, `MEMINITM`
+  and the `TABLE*64` family has a two-instruction entry in run() (`t0
+  = op; goto memx`) that joins one shared block, `memx`.
+- **Where the entries sit** (since M7 gate round 8). The entries and
+  `memx` are one macro, `MEMXENTRIES`, defined in `h_mem.inc`, and
+  `MEMXLATE` says where run() expands it. In AArch64 GCC builds it
+  sits in `h_mem.inc` after the 2.0 memory handlers (round 6's place,
+  chosen on the M4). In x86-64 GCC builds it sits after `h_fused.inc`
+  in `interp.cpp`, the end of run()'s handlers (round 9's place, chosen
+  on biron, where nbody ran 1.02x-1.05x master's in `h_ref.inc` and
+  failed rule R2). In every other build it sits in `h_ref.inc` between
+  `CONSTV` and `COPY` (round 7's place, chosen on biron). Each build
+  compiles exactly the code of the round that chose its place.
+- **`memx`** calls `memxop` (`interp.cpp`), noinline and cold, with
+  `inst`, `ip`, `fp`, the fuel register and the op. `memxop` does the
+  whole op out of line: the checks (`memxea`, `bulk.cpp`, for an
+  access), then the charge, compare-first against the register it was
+  passed, then the writes. It returns the register after the charge,
+  and `memx` steps `ip` by the op's format length; or the trap code
+  negated, which `memx` traps with; or -64 less the charge that failed,
+  which `memx` puts in `pending` and refuels, rerunning the op from the
+  start as `CHARGE` would. One `i64`, as `callhost` returns: a
+  two-word struct put 16 B in run()'s frame and cost clang's vm 3%
+  (§17). `memx` reloads `mem` and `memsize` from `inst->mem0` after
+  every M op, since `MEMGROWM` may grow memory 0 imported twice. Plain
+  mode charges the same, and the IR, its formats and its fuel are
+  unchanged. Each op still needs a label of its own, since linked IR
+  keeps no op number (cell 0 holds the label) and no M or 64 format
+  has a field free in every op for one, so run() holds 48 labels for
+  M7, as before, but two instructions behind each instead of a handler.
+  `CALLI64` and `TCALLI64` check the high bits, then jump into `CALLI`'s
+  and `TCALLI`'s bodies, as before.
+- **What an M access costs.** Every access of an i64 memory 0 and of
+  any memory k>0 goes through `memxop`. Against the 2.0 i32 memory-0
+  path, on a loop of one i64 load, one i64 store and one `i64.load8_u`
+  per step (10^8 steps, best of 7 to 9 alternating, M4, gate round 9):
+  i64 memory 0 1.55x (clang and GCC), memory 1 1.62x (clang) and 1.55x
+  (GCC), about 1.2 to 1.7 ns more per access; the review saw 1.70x and
+  1.73x. No bench kernel uses an M op, so G-perf does not track it; the
+  follow-up is queued in §17 (M7 gate round 9).
+- **As built** (M7 gate). memh's handlers replaced the stubs, and gate
+  round 6 moved them out of run() (**Handlers**, above): the access
+  check is `memxea` at every optimization level, so the `-O0` frames
+  carry none of it. `CALLI64` sits in `h_ref.inc` after the `TABLE*64`
+  entries (not `h_ctl.inc`) and `TCALLI64` in `h_tail.inc`, and every
+  2.0 handler keeps its source and its one entry. `callhostfn`
+  compares the index slot with the top before it loads the four call
+  labels (M7 gate round 3):
+  a `CALLX`'s `r.a` is 0, so a host call through `CALLX` skips the
+  label loads, which had cost the hostcall kernel 4-6% (§17). The
+  validator checks "offset out of range" against the memory the
+  instruction names (the reference checks memory 0's type, from before
+  multi-memory), and under `MEMORY64` reads a memarg's u64 offset LEB
+  past the body's end to find its LEB error, as the reference's one
+  stream does (`binary-leb128.wast`). More than
+  `SWASHM_MAXMEMORIES` memories is `SWASHM_LIMIT` "too many memories"
+  under `MULTIMEMORY`; without it, 2.0's verdicts are unchanged.
 
 ### 11.5 Relaxed SIMD
 
@@ -4472,8 +4685,10 @@ and biron unreachable): spec2 and spec3 digests unchanged, M5's targets
 held, §10.3 by best-of (clang matmul 0.995x at best of 25, 1.021x at
 best of 41, its median 1.05x). G-fuzz ran after the review: 2
 CPU-hours for each of the eleven targets at 8565ce4, no findings, and
-`fuzz/campaign.sh -O 2` passes. Still owed: G-det on the Windows VM,
-XP and biron, and biron's G-perf, at the final library.
+`fuzz/campaign.sh -O 2` passes. The checks owed at the final library
+ran at 7c4a837 on 2026-12-09 (§17): G-det on the Windows VM, XP and
+biron matches mac, ubuntu and rat, and biron's G-perf passes (§10.3
+1.003x, M5's targets held). Nothing owed.
 
 **M7: multi-memory, memory64, table64.** Four agents.
 
@@ -4486,6 +4701,181 @@ XP and biron, and biron's G-perf, at the final library.
 
 Gate: `multi-memory/` (41 files), `memory64/` (25 files),
 `simd/simd_memory-multi` and `align`; G-perf shows no 2.0 kernel slower.
+Result (M7 gate round 0, §17): FAIL. The four agents merged with two
+textual conflicts; the integration fixed wabt's `align.wast:1017`
+encoding in the runner (`fixalign`), a little-endian assumption in the
+M7 v128 unit checks (ppc32), and three smith harness limits the first
+M7 smoke found. Everything else passes on all six hosts: the 70 M7
+spec3 files and every other runnable one (202 of 241 files, 61,094
+commands) and spec2 under `SWASHM_F_V2` (52,893, digests unchanged)
+optimized and `--plain` in eight Mac trees; every mode's digest
+equal; 2.0 load verdicts identical to master's; G-oom; the §9.3
+sanitizers; G-det (one spec2 and one spec3 digest over 16
+configurations); smoke clean. It fails G-dispatch's Clang 23 x86 spill
+rows (`x` reloaded before 234 dispatches) and G-perf: §10.3 against
+master on the M4 with GCC (matmul 1.149x, vm 1.107x, hostcall 1.055x
+at best of 25; vm 1.104x already at the contract) and on biron (sieve
+1.059x-1.081x; 1.127x at the contract), and M5's fuel target on
+biron (matmul 1.107x) and with clang on the M4 (hostcall 1.109x-1.116x
+at r61). Owner: memh (run()'s layout and register allocation with the
+M7 handlers).
+Round 1 (§17): FAIL, on G-perf alone. memh's fix (`MEMXCHECK`, one
+trap branch per M access under clang on x86) ends Clang's `x` reload,
+so G-dispatch passes with the Clang x86 rows re-recorded, and every
+other item passes again on all six hosts. GCC compiles the same code
+as in round 0, and its numbers still fail: §10.3 on the M4 (matmul
+1.168x, vm 1.067x at best of 25) and on biron (sieve 1.066x, hostcall
+1.073x), and M5's fuel target with GCC on the M4 and biron (matmul
+1.129x and 1.120x at r61); clang's fuel target now passes (hostcall
+1.087x). memh found no handler-level cause (§17, M7 round 1), so the
+lead's decision on run()'s layout under GCC is what is left.
+Round 2 (§17): FAIL, on G-perf alone, with the library unchanged
+(memh's round 2 found nothing to change in its files: the GCC slowdown
+is code alignment and block order, and master padded with nops shows
+it too). Every other item passes again. G-perf at Mac load 5.4-13.5
+(other sessions): §10.3 with GCC fails again (matmul 1.196x, vm
+1.106x, hostcall 1.122x, best of 25), and on biron (sieve 1.078x;
+tailcall, a 3.0 kernel, 1.095x); clang's hostcall comes out at 1.058x
+(median 1.079x), 1.025x in round 1 on the same code at load 1.3-3.2;
+the fuel target fails in all three setups (clang hostcall 1.110x, GCC
+vm 1.101x and geomean 1.031x, biron tailcall 1.125x). Still waiting on
+the lead's decision about GCC layout.
+Round 3 (§17): FAIL, on §10.3 under GCC alone. memh's fix (`callhostfn`
+compares the index slot before the four call labels, §11.4) brings the
+hostcall kernel back to master's (clang 0.975x, biron 1.007x at best of
+25), and every other item passes on all six hosts, with `ppc` on the
+Ubuntu VM in place of rat. At Mac load 1.2-2.2 (4.2 at the first speed
+run), clang's §10.3 passes (worst vm 1.044x, geomean 0.999x) and M5's
+targets pass everywhere, fuel included (worst: clang fib 1.054x, GCC fib
+1.079x, biron matmul 1.099x). GCC still fails §10.3: on the M4 matmul
+1.104x (median 1.136x) and vm 1.080x, on biron sieve 1.083x. memh showed
+master plus 8 to 48 dead labels gives the same numbers (matmul
+1.11x-1.14x, biron sieve 1.12x), so what is left is the lead's rule for
+GCC layout.
+Round 4 (§17): FAIL, again on §10.3 under GCC alone. memh's r4 branch
+had no commits (both items rejected), so the library is round 3's.
+Every other item passes on all six hosts. This time the A/B ran master
+plus 48 dead labels as a third GCC arm, which confirms memh's claim
+without memh's help. On the M4, m7 gives matmul 1.120x and vm 1.099x,
+and the dead-label arm gives matmul 1.130x and vm 1.078x. On biron, m7
+gives sieve 1.078x and the dead-label arm 1.122x. The Mac's GCC
+hostcall comes out at 1.099x (median 1.179x), against 1.028x for the
+dead-label arm and 1.041x in round 3. clang's §10.3 passes (vm 1.039x,
+geomean 0.997x). GCC's fuel target failed its first run (geomean
+1.033x) and passed exactly at the line on a retry (1.030x). Waiting on
+the lead's rule for GCC layout.
+Round 5 (§17): FAIL, on GCC alone. `m7-fix-memh-r5` had no commits
+(memh's run() pad sweep and cold labels fixed nothing), so the library
+is round 3's again. Every other item passes on all six hosts. §10.3
+against master, best of 25: clang passes (vm 1.046x, geomean 1.003x);
+GCC fails (matmul 1.107x, vm 1.078x; master plus 48 dead labels gives
+1.081x and 1.055x), and so does biron (sieve 1.078x, dead labels
+1.122x). GCC's hostcall is master's this time (1.000x). GCC's fuel
+target fails twice on the M4 (1.032x with vm 1.103x, then 1.031x),
+while master's 7c4a837, run the same way, gives 1.004x. Waiting on the
+lead's rule for GCC layout.
+Round 6 (§17): FAIL, on biron alone. The lead's outlining
+(`m7-outline-r6`, merged as ee977f6: the M and 64 ops run in `memxop`
+out of line, §11.4 "Handlers") passes every item on the Mac with both
+compilers and every non-perf item on all six hosts, with the dispatch
+baselines re-recorded (360819d). §10.3 against master on the M4, best
+of 25: GCC passes (vm 1.035x, median 1.075x; geomean 1.011x; master
+plus 48 dead labels 1.037x) and so does clang (vm 1.031x, geomean
+0.999x); M5's fuel target passes (GCC 1.015x, worst vm 1.090x; clang
+1.003x). On biron (mingw GCC 16, LP 10) §10.3 fails (fib 1.059x,
+sha256 1.119x, nbody 1.061x; medians the same) and so does M5's fuel
+target, twice (matmul 1.118x and 1.117x, sha256 1.104x), where master
+run the same way passes (1.014x, worst crc32 1.093x, matmul 1.033x).
+Waiting on the lead's call on biron's GCC layout.
+Round 7 (§17): FAIL, on GCC layout again. memh's placement
+(`m7-fix-memh-r7`, merged as a89d833: the M entries and `memx` moved
+to `h_ref.inc` between `CONSTV` and `COPY`) changes no code, IR, fuel
+or dispatch count, and every non-perf item passes on all six hosts.
+biron's §10.3 now passes (geomean 1.000x, worst sieve 1.032x, best of
+25), but its M5 fuel target fails twice (1.031x and 1.037x: sha256
+1.124x and 1.133x, matmul 1.123x and 1.132x), with master passing the
+same way (1.012x, 1.014x); here it is the fuel build that is slower
+than master's (sha256 0.447-0.450 s against 0.418-0.419 s), its
+nofuel build master's. On the M4 the placement costs GCC: §10.3
+fails twice (vm 1.081x, median 1.083x, and fib 1.062x; then vm
+1.092x, fib 1.051x), where round 6's code, run beside it, gives vm
+1.038x and matmul 1.059x. clang passes (vm 1.027x) and so does every
+other M5 target on the Mac. Waiting on the lead's rule for GCC layout.
+Round 8 (§17): FAIL, on GCC layout once more. memh's
+`m7-fix-memh-r8` (merged as 9ab6efe) puts the M entries and `memx` in
+one macro, `MEMXENTRIES`, which AArch64 GCC expands at round 6's place
+and every other build at round 7's: each build's code is byte-identical
+to the round that chose its place, so no dispatch count, digest or fuel
+changes. Every non-perf item passes on the Mac, biron and XP; the
+Ubuntu and Windows 11 ARM64 VMs were stopped all round (sanitizers,
+ppc32 and the `ubuntu`, `ppc` and `win` matrix rows not run). On the
+M4 with GCC, §10.3 fails in the first session (vm 1.075x, median
+1.068x) and passes in the second (geomean 1.003x, vm 1.014x); M5's fuel
+target fails once (vm 1.103x) and passes twice (vm 1.083x, 1.085x).
+On biron §10.3 passes (geomean 0.999x) and the fuel target fails again
+(1.029x, sha256 1.118x, matmul 1.115x) with biron idle, while master
+passes (1.014x). There the fuel builds are equal (sha256 0.419 s,
+matmul 0.193 s, both) and m7's nofuel build is the faster (sha256 0.375
+s against 0.394 s), as memh reported. Waiting on the lead's rule.
+Re-judged under rules R1 and R2 (§10.2, §10.3; §17, the owner's
+decision of 2026-12-10), at 460812d, niceness 0: FAIL, on biron's
+fuel target alone. §10.3 against master 7c4a837, best of 25
+alternating: GCC on the M4 passes R1 (three sessions; vm 1.041x,
+1.078x, 1.000x, every other kernel within 3.2% in all three; Mac load
+1.4-3.8), clang passes its one session (geomean 1.002x, worst simd
+1.026x), and biron passes all three of its sessions (worst nbody
+1.024x). M5's fuel target at r61 passes on the M4 (GCC 1.010x, worst
+vm 1.088x; clang 1.000x, worst fib 1.046x) and fails on biron again
+(1.026x: sha256 1.116x, matmul 1.111x), and R2 in the same session
+fails too, by nbody alone: the fuel build is within 0.3% of master's
+on every kernel the fuel target failed (sha256 1.003x, matmul 1.003x,
+crc32 1.002x), but nbody is 1.025x (1.014x-1.024x in the §10.3
+sessions). Waiting on the lead's call on nbody. Still owed: G-fuzz,
+2 CPU-hours for each of the eleven targets on the final M7 library
+(`fuzz/campaign.sh -O 2` lists all eleven; §17), from the corpus with
+M7's seeds (round 9).
+Round 8's VM rows, at the final library (14219d8: 460812d's library
+and m7-fix-remote-r9's ppc row in `/tmp`), 2026-12-10: the `ubuntu`
+(36/36), `ppc` (18/18) and `win` (18/18) matrix rows pass with round
+7's G-det digests (spec2 b4eb7053...2539, spec3 6a7d84c5...b418), so
+G-build and G-det hold on all six hosts at this library; §9.3's rows
+pass on the Ubuntu VM (ASan+UBSan GCC and clang ctest, spec2 and spec3
+both ways, 0 runtime errors; MSan; TSan interrupt x5 and api, 0
+warnings; -O0 GCC and clang), as does ppc32 UBSan (both suites both
+ways, mem64 and multimem, unit, api; 0 runtime errors); GNU-15
+x86-64 dispatch is 911/288, its baseline.
+Not gated: an M access (an i64 memory 0, or any memory k>0) costs
+about 1.55x-1.7x the 2.0 i32 path on an access-bound loop, 1.2 to 1.7
+ns per access (§11.4 "What an M access costs"); a follow-up is queued
+(§17, M7 gate round 9).
+Round 9 (§17), under rules R1 and R2: PASS, at ae3b9cc (library
+7704a2d: the nine round-9 fixes merged, x86-64 GCC's M entries after
+`h_fused.inc`, and the gate's M7 seeds for `fuzz_api` and
+`fuzz_chaos`). Every item passes on all six hosts: 0 warnings in the
+eight Mac trees, ctest, every static gate (dispatch counts all at
+their baselines, GNU-15 x86-64 911/288 included, nothing
+re-recorded), spec2 52,893 and spec3 61,094 (202 of 241 files) both
+ways, digests unchanged (spec3 `f0b5771626ffa61e`, canon
+`d5d6b87b827fd377`), G-modes, G-oom, 2.0 verdicts identical to
+master's over 26,952 inputs (the whole corpus and regress set now),
+§9.3's sanitizers and ppc32 UBSan on the Ubuntu VM, G-det (one spec2
+and one spec3 digest over 16 configurations), smoke clean. G-perf,
+niceness 0: §10.3 against master, best of 25, passes with clang (one
+session, worst vm 1.022x), with GCC on the M4 by R1 (vm 1.028x,
+1.067x, 1.021x; every other kernel within 2.5% in all three) and on
+biron in all three sessions (nbody 1.010x-1.011x, where it was
+1.014x-1.025x); M5's targets pass on the M4 with both compilers (fuel
+r61: clang 1.007x, GCC 1.014x, worst vm 1.093x) and on biron by R2:
+its fuel target misses by crc32 (1.102x, geomean 1.017x), and the
+session's `--cost master` runs give R2 PASS right after it (worst
+tailcall 1.0199x; nbody 1.011x) and in the third (1.015x), FAIL in the
+one before it by tailcall alone (1.034x; every 2.0 kernel within
+1.2%). M7 is done once G-fuzz's owed hours pass (above, §17).
+
+G-fuzz (§9.5, §17), after round 9 at d9a2bdd: 2 CPU-hours for each of
+the eleven targets (`fuzz/campaign.sh -t owed -j 2 -p 4 2`), no
+findings; `fuzz/campaign.sh -O 2` reports every target clean. M7 is
+done.
 
 **M8: relaxed SIMD.** One agent owns `valid_simd.cpp`, `xlat_simd.cpp`,
 `simd.cpp`, `h_simd.inc`, `irops_simd.inc` and `fuzz/smith_simd.cpp`.
@@ -4893,7 +5283,7 @@ the default):
 | Cap | Default | Exceeded |
 |---|---|---|
 | `mempages` | 262,144 pages (16 GiB); 16,384 on 32-bit hosts | instantiation `LIMIT`; `memory.grow` returns -1 |
-| `tableelems` | 10,000,000 | instantiation `LIMIT`; `table.grow` returns -1 |
+| `tableelems` | 10,000,000 | instantiation `LIMIT` (also for a min of 2^32 or more, any cap); `table.grow` returns -1 |
 | `reentry` | 32 nested `run()` activations | `EXHAUSTED` |
 | `stack` | 1 MiB of value stack | `EXHAUSTED` |
 | `frames` | 16,384 frame records | `EXHAUSTED` |
@@ -6160,5 +6550,807 @@ Additions from the review of this design, binding on implementers:
     the eleven targets (`fuzz/campaign.sh -t owed -j 2 -p 4 2`), no
     findings, 0.38M (`fuzz_stack`) to 80M (`fuzz_validdiff`)
     executions; `fuzz/campaign.sh -O 2` passes. G-det on the Windows
-    VM, XP and biron and biron's G-perf remain owed at this library,
-    for when those hosts answer.
+    VM, XP and biron and biron's G-perf were owed at this library, for
+    when those hosts answered (next bullet).
+  - Owed checks at 7c4a837 (master, the final M6 library), 2026-12-09:
+    G-det with matrix.sh on win, biron and xp: one spec2 digest
+    (b4eb7053...2539) and one spec3 digest (daf4e160...7150) over their
+    six configurations, the same as mac, ubuntu and rat. Every row
+    passed (ctest 3447/3447 on biron, xp's unit/api/selftest, spec2
+    52,893 and spec3 51,284 both ways, xp's mode digests
+    eb48a03ae5d0b094 / d74b7b6b2cdffa58). biron G-perf, pinned to LP 10,
+    CPU load 0-7%: §10.3 A/B against 356b950, best of 15 alternating,
+    geomean 1.003x, every 2.0 kernel within 2.2% (worst sha256 1.022x);
+    M5 targets: speed 0.71x (worst vm 1.12x), fuel r61 1.016x (worst
+    crc32 1.094x), slice 1.000x, -O0 worst nbody 4.10x, load 1.84x at
+    71.1 MB/s; tailcall 0.340 s, fuel 1.023x, -O0 2.43x. Nothing owed.
+- **M7 contract** (`m7-contract`, from master 7c4a837): before the four
+  agents (memv, memx, memh, smith) start, the interfaces they share are
+  frozen in §11.4's contract, §6.1, §6.8, §6.13 and §7.4. Its choices:
+  - `MEMX` is 4 cells, not the 3 of the first draft with the memory
+    index in `r.b`: no roles letter fits a u16 index, and with cell 3's
+    `w.lo` it has `LANEMEMX`'s layout, so one address macro serves
+    both. Accesses are rare enough off memory 0 that 8 bytes more per
+    instruction don't matter, and §6.12's bound holds (a memarg
+    instruction is at least 3 bytes).
+  - The M ops take the address type from the memory object, not from
+    the IR: `BULK` has no field left for it, and one rule for every M op
+    beats two. The table ops are split by type instead, as the design
+    always said, so the i32 paths keep their `(u32)` read; within
+    `TABLECOPY64`, d and s go by their own tables' objects. Import
+    matching already requires equal address types (`instance.cpp`), so
+    the object agrees with the validator.
+  - One op per access kind and width (35 M accesses), not a kind field
+    and a switch: memory64 code runs entirely on them.
+  - No `TABLESIZE64`; a size is below 2^32, which store.cpp now
+    guarantees for every table, so the 64 table ops can treat an index
+    of 2^32 or more as out of bounds without a second path.
+  - `irmemx` and `irpick` in `defs.cpp` freeze the choice between a 2.0
+    op and its M or 64 form, so memx, memh's tests and smith agree.
+  - `swashm.h` is unchanged: its API was index-based and u64 from M2.
+  - Every new label is one stub block at the end of `h_mem.inc`, so the
+    build stays green and 2.0 IR is byte-identical: G-dispatch moves by
+    that one block, and memh's handlers replace it.
+  - Outside memh's §12.2 row, memh also writes `CALLI64`'s handler in
+    `h_ctl.inc`, `TCALLI64`'s in `h_tail.inc` (it needs that file's
+    macros), and `callhostfn`'s and the resumed check's two labels in
+    `interp.cpp`; memx updates `fuzz/slowverify.cpp` and
+    `fuzz/fuzz_verify.cpp` for the two formats with `verify.cpp`. The
+    rows of `CALLI64` and `TCALLI64` went into `irops_ctl.inc`, beside
+    `CALLI` and `TCALLI`.
+  - G-dispatch at the contract: clang arm64 and x64 and the native
+    trees within their baselines; mingw GCC 16 not. pe64 keeps 916
+    indirect branches but its stack-pointer operands go from 95 to 176
+    (80 are `cmp %rdx,0x30(%rsp)`: memsize spilled in the 2.0 memory
+    handlers), and pe32 goes from 874 to 905 branches (stack operands
+    5063 to 3776). It follows the number of new labels alone: 8 more
+    (the table and call rows) change nothing, 21 more give the full
+    shift, and neither the stub block's place, one block per label,
+    nor the rows' order in the X-list changes it. memh's handlers move
+    these counts again, so the baselines wait for the integrator, and
+    pe64's memsize spill is memh's to look at against §10.3.
+- **M7 integration** (branch m7 from `m7-contract`): memv (37220a3),
+  memx (57a2fc9), memh (c8f7c60) and smith (8e31a2e) merged `--no-ff`
+  in that order. Two conflicts, both kept: `tests/unit_valid.inc`'s
+  fixture (memv's `tables[3]` and `mems[3]` cover memx's `mems[2]`)
+  and `tests/features.inc`'s header (memv's align note and memh's
+  tests/wast rows). Decisions on the agents' reports:
+  - Accepted from memv: `unit_reader.inc`'s 2.0 cases naming
+    `SWASHM_F_V2`; the fixture's memories; align's row needing
+    `MULTIMEMORY | MEMORY64`; "offset out of range" checked against
+    the memory the instruction names (§11.4 "As built"); one bit each
+    (memarg flags and memory indexes with `MULTIMEMORY`, u64 offsets
+    and limits with `MEMORY64`); the u64 offset LEB read past a body's
+    end under `MEMORY64`; LIMIT "too many memories" only under
+    `MULTIMEMORY`.
+  - Accepted from memx: the per-format `MEMX`/`LANEMEMX` checks and
+    `TCALLI64` in `fuzz/slowverify.cpp` and `fuzz/fuzz_verify.cpp`
+    (the contract's); hook-driven unit cases; any u64 `MEMX` offset
+    verifying, the handler adding it without wrapping.
+  - Accepted from memh: `CALLI64` in `h_ref.inc` instead of
+    `h_ctl.inc`; the 64 forms as prefixes jumping into the 2.0 bodies;
+    `interp.cpp`'s `callhostfn` and `resumecheck` labels; the
+    features.inc rows `mem64` and `multimem` for its tests/wast
+    scripts; the digest tests' `SKIP_REGULAR_EXPRESSION "exited 77"`
+    (a group whose files all wait for a feature is Skipped, not
+    Failed); `bulk.cpp`'s `memx*`, `tab*` and `-O0` `memxea`; `MEMXPIN`
+    on clang AArch64 only. Rejected: Clang 23's x86 spills (below).
+  - Accepted from smith: its edits to `smith_simd.cpp`,
+    `smith_tail.cpp`, `fuzz_diff.cpp` (every memory hashed), the
+    targets' configurations, the four `fuzz_stack` regress lead bytes,
+    the `smith-census-m7*` tests and their §9.3 row; `fuzz_api` and
+    `fuzz_chaos` without M7 for now. Closed in round 9
+    (m7-fix-smith-r9): both now configure `SMITH_M7` (`fuzz_api`'s Q
+    defines imported memories in its linker, P gets its own
+    `PREGION`), so chaos scribbles reach i64 addresses, memory
+    indexes and table64 indexes; their earlier M7 ledger rows say M7
+    was off, and their G-fuzz hours count for M7 only from then on.
+    Also accepted (recorded at gate round 9; outside smith's row, which
+    names only `smith_mem.cpp`):
+    `fuzz/smith.cpp` (`SMITH_MULTIMEMORY`, `SMITH_MEMORY64` and
+    `SMITH_M7`, `Mem`, the `-y` option, loadsmith's features, host
+    memory imports made with `swashm_newmemory`) and
+    `fuzz/smith_core.cpp` (the M7 hooks in `genload`, `gencalli`,
+    `genexpr` and `genstmt`).
+  - Also accepted from memh (recorded at gate round 9): the section
+    "Several memories, memory64 and table64 (3.0)" of
+    `doc/embedding.md`, embed's file (§12.2), with no embed agent in
+    M7.
+  - Const (recorded at gate round 9): the default load features (mask
+    0) are everything implemented (M6's rule), now `V2 | TAILCALL |
+    EXTCONST | MULTIMEMORY | MEMORY64`. Under the default, 811 corpus
+    and regress inputs change verdict, none from OK to a failure (memv's
+    report); `fuzz_validdiff` pins `V2` and is unaffected.
+  - Integration glue (on m7): `tests/spectest.cpp`'s `fixalign`, a
+    retry like `adddatacount`: wabt 1.0.42 writes a memarg alignment
+    of 2^32 or more as flags 0, so `align.wast:1017` got the offset
+    error first; an `assert_invalid` that expects "alignment must not
+    be larger than natural" and got "offset out of range" on a load or
+    store with flags 0 loads again with flags 0x3f, as the reference
+    encoder would. `tests/api.c`'s `test_m7` and `unit_valid.inc`'s
+    `VM7OK` made strict. spec3's references re-recorded: 202 files,
+    61,094 commands, `f0b5771626ffa61e` (canon `d5d6b87b827fd377`), no
+    earlier line moved; `tools/remote`'s spec3 count likewise.
+    `tests/unit_core.inc`: the M7 v128 checks compared slots with
+    little-endian loads, but a v128 slot holds memory's bytes in order,
+    so 7 failed on ppc32; they compare byte images. smith's harness
+    limits the first M7 smoke found (none in swashm): `MAXIMPORTS` and
+    `MAXEXPORTS` counting the memories (`fuzz_stack`, `fuzz_run`),
+    no 2^16-page and larger maxes under `config.diff` (wabt grew where
+    swashm's harness cap refused, `fuzz_diff`), and `fuzz_oom`'s retry
+    after an OOM passing memory imports as such (`Run.externs`); their
+    inputs are regress files.
+  - G-dispatch: memh's handlers add 33-51 indirect branches on every
+    key, re-recorded (`tools/dispatch-baselines.txt`); spills
+    re-recorded for Clang arm64 (53), GNU-16 pe-x86-64 (107) and
+    pe-i386 (5691). Not re-recorded: Clang 23's x86 spill rows (ELF
+    x86-64 712 to 978, PE 692 to 951, i386 1521 to 2362). There run()
+    no longer keeps `x` in a callee-saved register: it is saved at
+    entry and reloaded (`movq 0x10(%rsp), %r14`) before 234 dispatches,
+    the charged branch handlers' among them, the class of regression
+    M6 round 0 had. `gate-dispatch-x64` fails until memh brings it
+    back; the Mac's arm64 code and GCC's x86 code are unaffected.
+- **M7 gate round 0** (at feacbc4, docs after): FAIL, on G-dispatch's
+  Clang x86 spill rows and G-perf; every other item passes on all six
+  hosts. The Mac's eight trees (clang and GCC Debug, Release and
+  `-O0`, ASan+UBSan, fuzz), 0 warnings; ctest all pass but
+  `gate-dispatch-x64` in the clang-built trees (and the static gates
+  in the instrumented one). spec3 202 of 241 files, 61,094/61,094,
+  and spec2 52,893/52,893, optimized and `--plain`, `--strict-text
+  --strict-swaps`, 0 swaps; every mode's digest equal (spec2
+  `eb48a03ae5d0b094` / `89ef23981d16b0e7` unchanged, spec3
+  `f0b5771626ffa61e` / `d5d6b87b827fd377`, `tests/wast` mem64
+  `4ec9a8e42352e179`, multimem `e4838217ec0beec6`). Load verdicts
+  (status, function, offset, message) over 22,647 spec2, spec3,
+  tests/wast, corpus and regress inputs byte-identical to master's
+  under MVP, MVP|POSTMVP, V2 and V2 with TAILCALL, EXTCONST or both.
+  Frames: run() 128/1312 B (clang `-O2`/`-O0`), ppc32 320/3296, i686
+  412/1196, armhf `-O0` 7536 (8 KiB), SWASHM_TEST `-O0` 11664; the
+  verifier 507 lines. §9.3 on the Ubuntu VM (ASan+UBSan GCC 3429 and
+  clang 3433, MSan, TSan interrupt x5, `-O0`) clean; ppc32 UBSan on
+  rat: spec2, spec3, the M7 wast scripts, api, unit (after the fix).
+  G-det: matrix 34/36 on the Mac (`gate-dispatch-x64`), 36/36 ubuntu,
+  18/18 win, biron and rat, 26/26 XP; one spec2 digest (`b4eb7053...`)
+  and one spec3 digest (`6a7d84c5...`) over all sixteen
+  configurations. Smoke: 11 targets, 300 s each, clean. G-perf on the
+  M4 at niceness 0 (load 1.8-5.7): M5's targets hold but clang fuel
+  (hostcall 1.116x, 1.109x at r61); §10.3 by best of 25: clang passes
+  (vm 1.047x, median 1.049x), GCC fails (matmul 1.149x, vm 1.107x,
+  hostcall 1.055x). biron on LP 10: speed 0.71x, slice, `-O0`, load
+  pass; fuel fails (matmul 1.107x); §10.3 fails on sieve (1.059x to
+  1.081x over three runs; the contract alone 1.127x). The contract
+  already moved GCC's vm and biron's sieve, so the label count and
+  layout, not one handler, look like the cause; memh owns the fix
+  (gate-0's reproducers), and Clang's x86 `x` reload with it.
+- **M7 gate round 1** (fix merge 2f358a6, at df28ef4; docs after):
+  FAIL, on G-perf alone. Merged `m7-fix-memh-r1` (f3ccaab): under
+  clang on x86-64 and i386, `MEMXCHECK` (`h_mem.inc`) or's an M
+  access's three bounds failures into one value behind an empty asm,
+  one branch into run()'s shared trap block instead of three (105
+  edges in all, which made clang keep `x` out of a register there and
+  reload it before 223 dispatches). Elsewhere the check is as before;
+  GCC and clang AArch64 compile the same code as round 0 (the mingw
+  objects are byte-identical). `tools/dispatch-baselines.txt`
+  re-recorded for the Clang x86 rows only: spills ELF x86-64 766 (CET
+  too), PE 752, i386 1934 (the new handlers' own; a stack reload sits
+  within three instructions of 230 of 721 dispatches, master 219 of
+  696), counts i386 721, PE 973. Fresh Mac trees (clang and GCC Debug,
+  Release, `-O0`, ASan+UBSan, fuzz), 0 warnings: ctest all pass, but
+  the six static gates in the instrumented tree; `gate-dispatch-x64`
+  passes in every clang tree. spec3 202 of 241 files, 61,094/61,094,
+  and spec2 52,893/52,893, optimized and `--plain`, `--strict-text
+  --strict-swaps`, 0 swaps, in all eight; every mode's digest equal
+  and unchanged (spec2 `eb48a03ae5d0b094` / `89ef23981d16b0e7`, spec3
+  `f0b5771626ffa61e` / `d5d6b87b827fd377`, so `tests/spec3.digest`
+  stands); G-oom; load verdicts over the 22,647 inputs byte-identical
+  to master's under the six masks. Frames as round 0 (run() 128/1312
+  B, ppc32 320/3296, i686 412/1196, armhf `-O0` 7536, SWASHM_TEST
+  11664); verifier 507 lines. §9.3 on the Ubuntu VM (ASan+UBSan GCC
+  3429, clang 3433, MSan, TSan interrupt x5 with 23.3k-23.6k random
+  stops, `-O0`) and ppc32 UBSan on rat (spec2, spec3, the M7 wast
+  scripts, unit 402,198, api 1061): 0 runtime errors. G-det: mac
+  36/36, ubuntu 36/36, win, biron and rat 18/18, XP 26/26; one spec2
+  (`b4eb7053...`) and one spec3 digest (`6a7d84c5...`) over sixteen
+  configurations. Smoke: 11 targets, 300 s each, no findings. G-perf
+  at niceness 0 (Mac load 1.3-3.2): M5's speed, slice, `-O0`, load
+  and vshare targets pass on the Mac (both compilers) and biron; fuel
+  passes with clang (hostcall 1.087x) but fails with GCC (matmul
+  1.129x on the M4, 1.120x on biron). §10.3 against master, best of
+  25 alternating: clang passes (vm 1.043x, median 1.041x; fib
+  1.038x); GCC fails (matmul 1.168x, median 1.165x; vm 1.067x, median
+  1.069x); biron fails (sieve 1.066x, median 1.047x; hostcall 1.073x;
+  sha256 1.049x, median 1.036x). memh's report traced these to the
+  label count and GCC's block order and register allocation, not one
+  handler (the contract alone gave matmul 1.065x and vm 1.124x, and
+  every M7 handler stubbed to one TRAP still 1.126x / 1.087x); its
+  best placement, the M7 handlers after `h_ref.inc` (matmul 1.055x,
+  vm 1.027x, hostcall 1.08x), needs an `interp.cpp` include. Left for
+  the lead: a layout decision for run() under GCC, or §10.3's line
+  for GCC layout effects (E9/E20).
+- **M7 gate round 2** (at 0fa8334, the library of df28ef4): FAIL, on
+  G-perf alone. `m7-fix-memh-r2` had no commits (memh rejected all
+  three items: master shifted by 4, 8 or 16 bytes of nops shows the
+  same GCC matmul and vm slowdown, the hot handlers are the same
+  instructions as master's at other addresses, and GCC's STC block
+  order flips with the label count; sixteen placements in memh's
+  files gave matmul 1.047x-1.176x and vm 0.95x-1.08x), so the merge
+  was a no-op and nothing was re-recorded: `tests/spec3.digest`
+  (round 0) and `tools/dispatch-baselines.txt` (round 1) stand.
+  Fresh Mac trees, 0 warnings, ctest as round 1 (3474 clang, 3465
+  GCC, 3476 fuzz; the instrumented tree fails only the six static
+  gates); static gates 27/27 and 23/23 with the same numbers (run()
+  128/1312 B; x64 972/766, arm64 959/53, pe64 961/107, pe32
+  916/5691; verifier 507 lines); spec2 52,893 and spec3 61,094 (202
+  of 241 files) both ways in all eight trees; digests unchanged;
+  load verdicts over 22,647 inputs under six masks byte-identical to
+  master's. Ubuntu VM: ASan+UBSan GCC 3429 and clang 3433, MSan,
+  TSan interrupt x5 (23.2k-24.6k random stops), `-O0`, 0 runtime
+  errors. ppc32 UBSan: spec2, spec3 and the M7 wast scripts both ways
+  ran on rat; its unit and api steps were stopped on rat twice by
+  another session, which left a note saying ppc32 runs had moved off
+  rat at the user's request, so they were rerun on the Ubuntu VM
+  with the same cross GCC 15 and qemu-ppc (unit 402,198/0, api 1061,
+  0 runtime errors). G-det: mac 36/36, ubuntu 36/36, win 18/18, biron
+  18/18, XP 26/26; the rat-profile matrix (ppc32, 18/18) was also
+  moved by that session to the Ubuntu VM under qemu-ppc, and gave the
+  same digests. One spec2 digest (`b4eb7053...`) and one spec3 digest
+  (`6a7d84c5...`) over all of them. Smoke: 11 targets, 300 s each,
+  clean. G-perf, last, niceness 0, Mac load 5.4-13.5 from other
+  sessions (round 1: 1.3-3.2): M5 speed (clang 0.84x, GCC 0.88x,
+  biron 0.71x), slice, `-O0`, load and vshare pass; fuel fails with
+  clang (hostcall 1.110x), GCC (vm 1.101x, geomean 1.031x) and on
+  biron (tailcall 1.125x, matmul 1.101x). §10.3 against master, best
+  of 25 alternating: GCC matmul 1.196x (median 1.199x), hostcall
+  1.122x, vm 1.106x (median 1.040x); biron sieve 1.078x (median
+  1.078x); clang hostcall 1.058x (median 1.079x), vm 1.047x (median
+  1.040x). The clang and fuel numbers moved with the load, not the
+  code, and GCC compiles round 1's code. Lead's call: run()'s GCC
+  layout, or a §10.3 rule for GCC layout effects (memh suggests
+  comparing against master shifted by 0, 4, 8 and 16 bytes).
+- **M7 gate round 3** (merge 8869e49 of `m7-fix-memh-r3`; docs
+  after): FAIL, on §10.3 under GCC alone. memh's r3 fix makes
+  `callhostfn` compare the index slot with the top before it loads the
+  four call labels (a `CALLX`'s `r.a` is 0, so host calls through
+  `CALLX` skip them; unit_core checks a `CALLX` at base 0); run() is
+  unchanged, so no dispatch counts moved and nothing was re-recorded
+  (`tests/spec3.digest` round 0's, `tools/dispatch-baselines.txt`
+  round 1's). memh rejected the GCC items with evidence: master plus
+  8, 24 or 48 dead `TRAP` labels gives matmul 1.11x-1.14x and vm
+  1.08x-1.10x on the M4 and sieve 1.12x on biron, and GCC keeps 3 of
+  master's 767 adjacent 2.0 handler pairs in m7's run() against about
+  460 with 24 dead labels. Fresh Mac trees, 0 warnings: ctest 3474
+  (clang), 3465 (GCC), 3476 (fuzz); the instrumented tree fails only
+  the six static gates. Static gates 27/27 and 23/23 with round 2's
+  numbers. spec2 52,893 and spec3 61,094 (202 of 241 files) both ways
+  in all eight trees; digests unchanged; load verdicts over 22,647
+  inputs under six masks identical to master's. Ubuntu VM: ASan+UBSan
+  GCC 3429 and clang 3433, MSan, TSan interrupt x5 (23.2k-23.4k
+  random stops), `-O0`, 0 runtime errors; ppc32 UBSan on the VM (the
+  `ppc` row; rat.local retired, b2aef09): spec2, spec3 and the M7
+  wast scripts both ways, unit 402,200/0, api 1061, 0 runtime errors.
+  G-det: mac 36/36, ubuntu 36/36, ppc 18/18, win 18/18, biron 18/18,
+  XP 26/26, one spec2 digest (`b4eb7053...`) and one spec3 digest
+  (`6a7d84c5...`) over 16 configurations. Smoke: 11 targets, 300 s
+  each, clean. G-perf, last, niceness 0, Mac load 1.2-2.2 (4.2 at the
+  first speed run): M5 speed
+  (clang 0.84x, GCC 0.88x, biron 0.71x), fuel at r61 (clang 1.013x,
+  worst fib 1.054x; GCC 1.024x, worst fib 1.079x; biron 1.018x,
+  worst matmul 1.099x), slice, `-O0`, load and vshare pass. §10.3
+  against master, best of 25 alternating: clang PASS (vm 1.044x,
+  median 1.044x; hostcall 0.975x; geomean 0.999x); GCC FAIL: matmul
+  1.104x (median 1.136x), vm 1.080x (median 1.022x), hostcall 1.041x
+  (median 1.075x) and fib 1.048x (median 1.036x) within 2% of the
+  line; biron FAIL: sieve 1.083x (median 1.083x), sha256 1.043x
+  within 2% (hostcall 1.007x). Lead's call, unchanged: run()'s GCC
+  layout, or a §10.3 rule for GCC layout (memh proposes judging GCC
+  against master plus k dead labels).
+- **M7 gate round 4** (ef5d736; `m7-fix-memh-r4` had no commits,
+  so the merge was a no-op and the library is round 3's): FAIL, on
+  §10.3 under GCC alone. Nothing was re-recorded (`tests/spec3.digest`
+  round 0's, `tools/dispatch-baselines.txt` round 1's), and the static
+  gates print exactly round 3's numbers. Fresh Mac trees have 0
+  warnings. ctest: 3474 (clang), 3465 (GCC), 3476 (fuzz); the ASan
+  tree fails only the six static gates. spec2 52,893 and spec3 61,094
+  (202 of 241 files) both ways in all eight trees, with digests
+  unchanged. Load verdicts match master's over 22,647 inputs under six
+  masks. Ubuntu VM: ASan+UBSan GCC 3429 and clang 3433, MSan, TSan
+  interrupt x5 (23.1k-23.3k random stops), `-O0`, 0 runtime errors.
+  ppc32 UBSan on the VM: spec2, spec3, mem64 and multimem both ways,
+  unit 402,200/0, api 1061, 0 runtime errors. G-det: mac 36/36, ubuntu
+  36/36, ppc 18/18, win 18/18, biron 18/18, XP 26/26, with round 3's
+  two digests over 16 configurations. Smoke: 11 targets, clean. G-perf
+  ran last at niceness 0, Mac load 1.3-2.5 (4.1 at the first speed
+  run). biron rebooted itself (03:04:58) during its first M5 run, and
+  the retry passed. M5 speed: clang 0.83x, GCC 0.88x, biron 0.71x.
+  Fuel at r61: clang 1.016x (worst fib 1.068x); biron 1.018x (worst
+  matmul 1.100x); GCC failed with 1.033x (vm 1.080x), then passed at
+  1.030x on a retry (worst fib 1.069x). Slice, `-O0`, load and vshare
+  pass.
+  §10.3, best of 25, alternating against master 7c4a837, with
+  master plus memh's 48 dead `TRAP` labels as a third GCC arm (dk):
+  - clang PASS: vm 1.039x (median 1.047x), geomean 0.997x.
+  - GCC FAIL: matmul 1.120x (dk 1.130x), vm 1.099x (dk 1.078x),
+    hostcall 1.099x (median 1.179x; dk 1.028x), fib 1.049x (dk
+    1.000x). Geomean 1.027x (dk 1.016x).
+  - biron FAIL: sieve 1.078x (dk 1.122x). sha256 1.045x is within 2%
+    of the line. hostcall 1.007x.
+
+  So this gate confirms independently that dead labels alone reproduce
+  matmul, vm and sieve. GCC's hostcall is a different case: here it is
+  well above its dead-label arm, and it moved from 1.041x to 1.099x
+  between rounds 3 and 4 with the same code. Lead's call, unchanged:
+  run()'s GCC layout, or a §10.3 rule for GCC layout.
+- **M7 gate round 5** (f049dd0; `m7-fix-memh-r5` had no commits, so
+  the merge was a no-op and the library is round 3's): FAIL, on GCC
+  alone. memh tried two more levers: 0-60 bytes of entry pad in m7's
+  run() and cold attributes on the 35 MEMX labels. Neither fixes matmul
+  or vm, and master shifted the same way moves 4-5%. Nothing was
+  re-recorded (`tests/spec3.digest` round 0's,
+  `tools/dispatch-baselines.txt` round 1's), and the static gates print
+  round 4's numbers. Fresh Mac trees have 0 warnings. ctest: 3474
+  (clang), 3465 (GCC), 3476 (fuzz); the ASan tree fails only the six
+  static gates. spec2 52,893 and spec3 61,094 (202 of 241 files) pass
+  both ways in all eight trees, with digests unchanged. Load verdicts
+  match master's over 22,647 inputs under six masks. Ubuntu VM:
+  ASan+UBSan GCC 3429 and clang 3433, MSan, TSan interrupt x5
+  (23.2k-23.6k random stops), `-O0`, 0 runtime errors. Its `/tmp`
+  tmpfs had filled with earlier rounds' trees, so the clang `-O0` and
+  ppc32 rows were rerun after they were removed. ppc32 UBSan on the VM:
+  spec2, spec3, mem64 and multimem both ways, unit 402,200/0, api 1061,
+  0 runtime errors. G-det: mac 36/36, ubuntu 36/36, ppc 18/18, win
+  18/18, biron 18/18, XP 26/26, with the same two digests over 16
+  configurations. Smoke: 11 targets, clean. G-perf ran last at
+  niceness 0, Mac load 1.1-3.0 (3.7 at the first speed run). M5
+  speed: clang 0.83x, GCC 0.86x,
+  biron 0.71x. Fuel at r61: clang 1.014x (worst fib 1.044x) and biron
+  1.018x (worst tailcall 1.099x) pass. GCC fails twice, 1.032x (vm
+  1.103x) and then 1.031x (vm 1.073x), while master 7c4a837 run the
+  same way gives 1.004x (worst memops 1.033x). Slice, `-O0`, load and
+  vshare pass.
+  §10.3, best of 25, alternating against master, with dk (master plus
+  48 dead `TRAP` labels) as a third GCC arm:
+  - clang PASS: vm 1.046x (median 1.045x), within 2% of the line;
+    geomean 1.003x.
+  - GCC FAIL: matmul 1.107x (median 1.111x; dk 1.081x), vm 1.078x
+    (median 1.096x; dk 1.055x), fib 1.061x (dk 1.000x), hostcall
+    1.000x (median 1.297x). Geomean 1.029x (dk 1.011x).
+  - biron FAIL: sieve 1.078x (median 1.078x; dk 1.122x). sha256 1.043x
+    is within 2% of the line, and hostcall 1.000x.
+
+  The §10.3 result is round 4's within noise, and this is the third
+  gate on the same code. The new fact is the fuel target: master's GCC
+  build passes at 1.004x where m7's fails twice. So under GCC the M7
+  layout costs fuel mode more than plain mode. Lead's call, unchanged:
+  run()'s GCC layout, or a §10.3 and M5-fuel rule for GCC layout.
+- **M7 gate round 6, outlined M ops** (`m7-outline-r6`, the lead's
+  decision after round 5: shrink run() back toward master's shape).
+  The label budget came first: master 7c4a837 against master plus K
+  dead `TRAP` labels, GCC 16 on the M4, alternating, best of 25
+  (medians in brackets). K = 2 already gives matmul 1.178x (1.127x)
+  and vm 1.094x (1.064x); K = 4 1.151x and 1.067x; K = 13 1.168x and
+  1.094x, plus fib 1.051x and sha256 1.051x; K = 48 1.162x and 1.078x,
+  plus sha256 1.057x and heapsort 1.052x. So no number of new labels
+  is free under GCC, the two that `CALLI64` and `TCALLI64` need
+  included: the cost is not the count. Nor could the M ops share one
+  label: linked IR keeps no op number (cell 0 holds the label) and no
+  M or 64 format has a field free in every op for one, so a shared
+  block cannot tell its ops apart without an IR or linker change,
+  which this round did not make. Instead each M and 64 op but the two
+  calls keeps its label with a two-instruction entry (`t0 = op; goto
+  memx`), and one block calls `memxop` (`interp.cpp`) for the whole op
+  out of line (§11.4 "Handlers"). The IR, verifier, translator, fuel,
+  traps and messages are unchanged: spec2 52,893 (`eb48a03ae5d0b094`)
+  and spec3 61,094 over 202 files (`f0b5771626ffa61e`), optimized and
+  `--plain`, `--strict-text --strict-swaps`, in clang and GCC Debug
+  and Release and ASan+UBSan trees, 0 warnings; ctest passes but for
+  the dispatch counts and the instrumented tree's usual static gates.
+  The first form returned a two-word struct, which cost clang's vm
+  6.4% (it fails) against 3.1% for one `i64` in the same session.
+  - Frames shrink: clang run() 144/1296 B (`-O2`/`-O0`), ppc32
+    320/3040, i686 412/1180, armhf `-O0` 7160, SWASHM_TEST `-O0`
+    10736; GCC 112/192. Verifier 507 lines.
+  - G-dispatch, for the integrator to re-record (indirect branches /
+    stack-pointer operands, against round 1's baselines): Clang arm64
+    918/57 (959/53), Clang x86-64 931/832 (972/766), GNU-16 arm64
+    930/24 (981/24), GNU-16 pe-x86-64 915/87 (961/107), GNU-16
+    pe-i386 909/3683 (916/5691, within its baseline). Clang x86-64's
+    spills rise but move away from dispatch: a stack reload sits
+    within three instructions of 15 of its 931 indirect jumps, against
+    225 of 972 in m7 and 223 of 930 in master.
+  - §10.3 on the M4, best of 25 alternating against master, final run
+    (niceness 0, load 2.0-3.6): GCC PASS, geomean 1.000x, vm 1.032x
+    (median 1.064x), matmul 0.995x, the rest within 2%; master plus 48
+    dead labels in the same run gives matmul 1.090x and vm 1.077x.
+    clang PASS, geomean 1.002x, vm 1.021x. Two earlier sessions gave
+    GCC vm 1.039x and 1.048x, and m7 itself (round 5's code) matmul
+    1.135x and vm 1.080x beside them.
+  - M5's fuel target at best of 61 on the M4: GCC 1.012x (worst vm
+    1.081x) and clang 1.005x (worst fib 1.043x), both PASS; master's
+    GCC build in the same session 1.000x.
+  - biron (mingw GCC 16, LP 10, best of 25): FAIL, fib 1.059x, sha256
+    1.119x and nbody 1.059x, medians the same (tailcall 1.087x, a 3.0
+    kernel); geomean 1.020x. Master plus 48 dead labels there gives
+    fib 1.059x, sieve 1.125x and nbody 1.072x, and m7 sieve 1.078x and
+    sha256 1.043x. Every M7 entry moved after `h_fused.inc` instead
+    made it fib 1.307x, so the entries stay where M7 put them.
+  - What outlining costs the M ops (not gated): a loop of one i64 load,
+    one i64 store and one i32.load8_u per step, 10^8 steps, best of 11
+    alternating, m7 (b340e103) against this: memory64 1.25x (clang)
+    and 1.54x (GCC), multi-memory 1.30x and 1.58x, about 0.7 to 1.5 ns
+    more per access.
+  So outlining passes §10.3 and M5's fuel target on the M4 with both
+  compilers, and fails §10.3 on biron's x86 GCC build only, where the
+  same kernels move with dead labels alone. Lead's call: biron's
+  layout, or §10.3's rule for GCC layout effects.
+- **M7 gate round 6** (merge ee977f6 of `m7-outline-r6`, then 360819d
+  and the docs): FAIL, on biron alone. Integration: `--no-ff` merge,
+  no conflicts and no glue. No contract change was proposed or
+  accepted. The outlining moved every G-dispatch key, so
+  `tools/dispatch-baselines.txt` is re-recorded with its reason (counts
+  / spills): Clang arm64 918/57, GNU-16 arm64 930/24, Clang x86-64
+  931/832, i386 692/1623, pe-x86-64 931/155, GNU-16 pe-x86-64 915/87,
+  pe-i386 909/3683, all on the Mac (x86 and mingw cross-compiled), and
+  GNU-15 x86-64 911/288 on the Ubuntu VM (`x86_64-linux-gnu-g++` 15.2;
+  rat retired; master gives 912/289 there). Clang x86-64's spills rise
+  but leave the dispatches: a stack reload within three instructions of
+  15 of 931 `jmp*` (round 1: 245 of 972). The library, IR and fuel are
+  the outline branch's, so `tests/spec3.digest` is not re-recorded
+  (`f0b5771626ffa61e`, canon `d5d6b87b827fd377`, the 70 M7 files
+  running). Fresh Mac trees, 0 warnings: ctest 3474 (clang), 3465
+  (GCC), 3476 (fuzz); the ASan tree fails only the six static gates.
+  Static gates 27/27 and 23/23: run() clang 144/1296 B, ppc32
+  320/3040, i686 412/1180, armhf `-O0` 7160, test `-O0` 10736, GCC
+  112/192; harden 2, verifier 507 lines, interfaces 61. spec2 52,893
+  and spec3 61,094 (202 of 241 files) both ways in all eight trees,
+  digests unchanged; load verdicts over 22,647 inputs under six masks
+  identical to master's. Ubuntu VM: ASan+UBSan GCC 3429 and clang 3433,
+  MSan, TSan interrupt x5 (23.3k-23.7k random stops), `-O0`, 0 runtime
+  errors; ppc32 UBSan there: spec2, spec3, mem64 and multimem both
+  ways, unit 402,200/0, api 1061, 0 runtime errors. G-det: mac 36/36,
+  ubuntu 36/36, ppc 18/18, win 18/18, biron 18/18, XP 26/26, round 5's
+  two digests over 16 configurations. Smoke: 11 targets, 300 s each,
+  clean. G-perf last, niceness 0, Mac load 2.2-4.9 (other sessions):
+  - M4, M5 targets: speed clang 0.84x (worst vm 1.18x) and GCC 0.85x
+    (worst sieve 1.10x); fuel r61 clang 1.003x (worst fib 1.029x) and
+    GCC 1.015x (worst vm 1.090x); slice, `-O0`, load and vshare pass.
+  - M4, §10.3 against master, best of 25 alternating: clang PASS,
+    geomean 0.999x, vm 1.031x (median 1.042x) and simd 1.034x (median
+    1.019x) within 2% of the line; GCC PASS, geomean 1.011x, vm 1.035x
+    (median 1.075x), the rest at most 1.024x (fib). Master plus 48 dead
+    labels in the same run: matmul 1.165x, vm 1.107x.
+  - biron (LP 10): speed 0.72x, slice, `-O0` and load pass. §10.3 FAIL:
+    fib 1.059x, sha256 1.119x, nbody 1.061x (medians the same; the
+    dead-label arm fib 1.050x, nbody 1.069x, sieve 1.125x, sha256
+    0.952x). Fuel r61 FAIL twice: 1.017x with matmul 1.118x and sha256
+    1.104x, then matmul 1.117x and sha256 1.104x; master 7c4a837 run
+    the same way right after: 1.014x, PASS (worst crc32 1.093x, matmul
+    1.033x, sha256 1.065x).
+
+  So outlining fixes the M4 under GCC, as the outline round found, and
+  leaves biron, where both the plain A/B and the fuel-mode cost move
+  with layout: the dead-label arm alone gives fib and nbody the same
+  numbers. Lead's call: biron's GCC layout, or §10.3's and M5 fuel's
+  rule for GCC layout effects.
+- **M7 gate round 7** (merge a89d833 of `m7-fix-memh-r7`, then the
+  docs): FAIL, on GCC layout (M4 §10.3, biron fuel). Integration:
+  `--no-ff` merge, no conflicts and no glue; §11.4 "Handlers" now says
+  where the entries sit (`h_ref.inc`, between `CONSTV` and `COPY`). No
+  contract change was proposed or accepted. Every G-dispatch key is
+  its baseline exactly (Clang arm64 918/57, GNU-16 arm64 930/24, Clang
+  x86-64 931/832 with and without CET, i386 692/1623, pe-x86-64
+  931/155, GNU-16 pe-x86-64 915/87, pe-i386 909/3683, GNU-15 x86-64
+  911/288 on the Ubuntu VM), so nothing is re-recorded, and the spec3
+  digest is unchanged (`f0b5771626ffa61e`, canon `d5d6b87b827fd377`).
+  Fresh Mac trees, 0 warnings: ctest 3474 (clang), 3465 (GCC), 3476
+  (fuzz); the ASan tree fails only the six static gates. Static gates
+  27/27 and 23/23 with round 6's frames (clang run() 144/1296 B, ppc32
+  320/3040, i686 412/1180, armhf `-O0` 7160, test `-O0` 10736; GCC
+  112/192), harden 2, verifier 507 lines, interfaces 61. spec2 52,893
+  and spec3 61,094 (202 of 241 files) both ways in all eight trees;
+  load verdicts over 22,647 inputs under six masks identical to
+  master's. Ubuntu VM: ASan+UBSan GCC 3429 and clang 3433, MSan, TSan
+  interrupt x5 (23.5k-23.8k random stops), `-O0`, 0 runtime errors;
+  ppc32 UBSan: spec2, spec3, mem64 and multimem both ways, unit
+  402,200/0, api 1061. G-det: mac 36/36, ubuntu 36/36, ppc 18/18, win
+  18/18, biron 18/18, XP 26/26, the same two digests over 16
+  configurations. Smoke: 11 targets, 300 s each, clean. G-perf last,
+  niceness 0, Mac load 1.2-5.3:
+  - M4, M5 targets: speed clang 0.84x (worst vm 1.13x) and GCC 0.86x
+    (worst sieve 1.11x); fuel r61 clang 1.005x (worst fib 1.045x) and
+    GCC 1.009x (worst hostcall 1.081x); slice, `-O0`, load and vshare
+    pass.
+  - M4, §10.3 against master, best of 25 alternating: clang PASS,
+    geomean 1.002x, vm 1.027x (median 1.026x), crc32 1.029x; GCC FAIL,
+    vm 1.081x (median 1.083x) and fib 1.062x (median 1.049x). A second
+    GCC session with round 6's code (0a519cc) as a third arm: m7 vm
+    1.092x (median 1.052x) and fib 1.051x (median 1.024x), round 6 vm
+    1.038x and matmul 1.059x (median 1.041x). So on the M4 under GCC
+    this placement trades round 6's matmul for vm and fib, and neither
+    stays inside 5% in every session.
+  - biron (LP 10; the user was running a game there, CPU 20-62% at
+    times): speed 0.71x, slice, `-O0` and load pass; §10.3 PASS,
+    geomean 1.000x, worst sieve 1.032x. Fuel r61 FAIL twice: 1.031x
+    (sha256 1.124x, matmul 1.123x, crc32 1.100x) and 1.037x (sha256
+    1.133x, matmul 1.132x, crc32 1.112x); master run the same way
+    after each: 1.012x and 1.014x, PASS. In these runs the nofuel arm
+    matches master's (sha256 0.397 s against 0.394 s) and the fuel
+    build is the slower one (0.447-0.450 s against 0.418-0.419 s),
+    unlike memh's r7 measurements.
+
+  Lead's call, unchanged: run()'s GCC layout, or the rule §10.3 and
+  M5's fuel target apply to GCC layout effects.
+- **M7 gate round 8** (merge 9ab6efe of `m7-fix-memh-r8`, then the
+  docs): FAIL, on GCC layout (biron fuel; M4 §10.3 and fuel pass only
+  on retry). Integration: `--no-ff` merge, no conflicts, no glue, no
+  contract change. §11.4 "Handlers" now says where `MEMXENTRIES`
+  expands (`MEMXLATE`: AArch64 GCC after the 2.0 memory handlers,
+  every other build in `h_ref.inc` between `CONSTV` and `COPY`). The
+  objects confirm memh's claim: clang arm64, i386, x86-64 (CET) and
+  pe-x86-64 and both mingw objects are byte-identical to a89d833's,
+  and GCC 16 arm64's text to 0a519cc's, so every G-dispatch key is its
+  baseline (Clang arm64 918/57, GNU-16 arm64 930/24, pe-x86-64 915/87,
+  pe-i386 909/3683 in ctest; GNU-15 x86-64 not measured, its code
+  unchanged by the macro's condition) and nothing is re-recorded; the
+  spec3 digest stays `f0b5771626ffa61e` (canon `d5d6b87b827fd377`).
+  Fresh Mac trees, 0 warnings: ctest 3474 (clang), 3465 (GCC), 3476
+  (fuzz); ASan fails only the six static gates. Static gates 27/27 and
+  23/23 with the same frames as round 7, harden 2, verifier 507 lines,
+  interfaces 61. spec2 52,893 and spec3 61,094 (202 of 241 files) both
+  ways in all eight trees; load verdicts over 22,647 inputs under six
+  masks identical to master's. G-det: mac 36/36, biron 18/18, XP 26/26,
+  the same digests as round 7. The Ubuntu and Windows 11 ARM64 VMs were
+  stopped (utmctl, at the start and the end): §9.3's sanitizer rows,
+  ppc32 UBSan and the `ubuntu`, `ppc` and `win` rows did not run.
+  Smoke: 11 targets, 300 s each, clean. G-perf last, niceness 0, Mac
+  load 1.1-4.9 (other sessions):
+  - M4, M5 targets: speed clang 0.84x (worst vm 1.12x), GCC 0.85x
+    (worst sieve 1.10x); fuel r61 clang 1.009x (worst fib 1.033x), GCC
+    FAIL 1.016x (vm 1.103x), then PASS twice (vm 1.083x and 1.085x;
+    master between them 1.002x, vm 1.004x: m7's GCC fuel build runs vm
+    1.253-1.293 s against master's 1.243 s, its nofuel 1.155-1.192 s
+    against 1.238 s); slice, `-O0`, load and vshare pass.
+  - M4, §10.3 against master, best of 25: clang PASS (geomean 0.998x,
+    vm 1.026x, median 1.018x; crc32 1.014x); GCC FAIL in the first
+    session (vm 1.075x, median 1.068x; the rest at most 1.012x), PASS
+    in the second (geomean 1.003x, vm 1.014x, median 1.039x; matmul
+    1.021x).
+  - biron (LP 10, idle: CPU 0-2%): speed 0.71x, slice 0.999x, `-O0`
+    worst nbody 3.95x, load 69.2 MB/s; §10.3 PASS (geomean 0.999x,
+    worst nbody 1.022x). Fuel r61 FAIL (1.029x: sha256 1.118x, matmul
+    1.115x); master the same way PASS (1.014x). The fuel builds match
+    (sha256 0.419 s, matmul 0.193 s, crc32 0.079 s, both), m7's nofuel
+    build is faster (sha256 0.375 against 0.394 s, matmul 0.173 against
+    0.187 s), confirming memh's r8 reading over round 7's.
+
+  Lead's call: whether M5's fuel target judges a build against its own
+  nofuel build when only the nofuel arm moved (biron), and whether
+  GCC's §10.3 and fuel target on the M4 pass on a passing retry session.
+- **M7: gate rules R1 and R2 (owner's decision, 2026-12-10).** After
+  rounds 6-8 failed only on measurements the owner judged artifacts,
+  two rules join the gate. These notes override the sections above
+  where they differ.
+  - **R1, §10.3 under GCC** (§10.3). For GCC builds on any host, a
+    2.0 kernel passes if it is within 5% of master in a majority of
+    three independent sessions, each best of 25 alternating against
+    master at niceness 0. GCC's layout of run() moves the same
+    binary's vm ratio by up to 6% between sessions (round 8: 1.015x,
+    1.074x, 1.021x), and master plus two dead labels already exceeds
+    5%. clang keeps the single session.
+  - **R2, M5's fuel target** (§10.2). The fuel target also passes if,
+    in the same session, the candidate's fuel build is within 2% of
+    master's fuel build on every kernel (best of, alternating). On
+    biron m7's fuel build equals master's (sha256 0.420 s against
+    0.419 s), and only the nofuel reference got faster, which failed
+    the ratio.
+  - **Tooling** (§10.1). `bench/run.py --cost master --against DIR`
+    times this tree's default build against a master checkout's,
+    locally or on `--host` (master's sources are copied and built there
+    too), alternating run by run, and judges §10.3's 5% and R2's 2% on
+    every kernel; `--sessions S1 S2 S3` combines three saved outputs
+    under R1. `--self-test` covers the majority and the parser.
+    §11.4 "Handlers" now says plainly where `MEMXENTRIES` expands.
+  - **M7 re-judged** at 460812d (the library of 9ab6efe), master
+    7c4a837 exported by `git archive`, niceness 0 (zsh `no_bg_nice`),
+    uptime and biron's CPU load recorded per session (logs in the
+    scratchpad's `m7/rules/out/`). Builds: GCC 16 and clang 23
+    Release on the M4, mingw g++ 16.2 `-O2` on biron, pinned to LP 10
+    (idle: 0-6% in the samples before, at the start of and after each
+    session, but one sample of 87% at the first session's start, right
+    after its remote build, and one of 29% before the second's
+    staging; no other pinned process in any `check_core`).
+    - §10.3, M4, GCC 16, three sessions, best of 25 (N=25 per arm and
+      kernel), load 1.4-3.8: vm 1.041x, 1.078x, 1.000x (2/3 within);
+      every other kernel within 5% in all three (worst hostcall
+      1.032x, tailcall 1.031x); geomeans 1.006x, 1.010x, 0.999x. R1:
+      PASS. A fourth GCC session, the R2 run after the fuel target,
+      gave vm 1.075x again, so vm on GCC fails about every other
+      session; R1 judges the three.
+    - §10.3, M4, clang 23, one session, load 1.9-2.4: PASS, geomean
+      1.002x, worst simd 1.026x (the R2 run, load 2.9-3.1: worst simd
+      1.024x, vm 1.023x).
+    - M5 fuel, M4, r61: GCC PASS 1.010x (worst vm 1.088x; load
+      2.4-2.8); clang PASS 1.000x (worst fib 1.046x; load 2.9-3.0).
+      R2 is not needed for either.
+    - biron §10.3, three sessions, best of 25: PASS in each (worst
+      nbody 1.024x, 1.014x, 1.020x; fib 1.020x; heapsort 0.95x).
+    - biron M5 fuel, r61: FAIL, 1.026x (sha256 1.116x, matmul 1.111x,
+      crc32 1.089x; nofuel sha256 0.376 s, fuel 0.420 s). R2 in the
+      same session, best of 25: FAIL by nbody alone, 1.025x; sha256
+      1.003x, matmul 1.003x, crc32 1.002x, geomean 0.999x. nbody's own
+      fuel cost is 1.003x, so its 2.5% is not fuel but the layout seen
+      in every biron §10.3 session since round 6 (1.014x-1.025x).
+
+  Verdict under the rules: FAIL, on biron's fuel target alone (R2's
+  2% missed by nbody, 1.025x). Every other perf item passes. Lead's
+  call: whether R2's "every kernel" means the kernels that failed the
+  fuel target (then it passes), or nbody's 2.5% on biron needs a fix.
+  Still owed either way: G-fuzz, §9.5's 2 CPU-hours for each of the
+  eleven targets on the final M7 library (`fuzz/campaign.sh -O 2`
+  lists all eleven since 8565ce4f; M7's ledger rows are 0.08-0.09
+  CPU-hour smoke runs). Run `fuzz/campaign.sh -t owed -j 2 -p 4 2`
+  once the library is final and the Mac idle, and declare M7 done
+  only when `-O 2` passes, as M6 did at 8565ce4.
+  Round 8's VM rows, owed since both VMs were stopped that round, ran
+  at the final library (m7-fix-remote-r9, 14219d8: 460812d's library;
+  only tools/remote changed, its `ppc` row now working in
+  `/tmp/swashm-remote-ppc` as ~/.claude/test-hosts.md says, not
+  `/var/tmp`), with both VMs up, 22:24-22:56:
+    - `matrix.sh ubuntu ppc win`: 36/36, 18/18, 18/18, warnings 0;
+      ctest 3460 GCC / 3469 clang (ubuntu), 3437 (ppc), 3460 (win).
+      G-det: one spec2 digest (b4eb7053...2539) and one spec3 digest
+      (6a7d84c5...b418) over the 8 configurations, round 7's and the
+      Mac's, biron's and XP's in round 8: G-build and G-det now hold on
+      all six hosts at this library.
+    - §9.3 on the Ubuntu VM (gcc 15, clang 21): ASan+UBSan ctest GCC
+      3429/3429 and clang 3433/3433 (static gates excluded, as
+      before), spec2 52,893 and spec3 61,094 both ways in each with 0
+      runtime errors; MSan (unit, api, api-plain, interrupt; both
+      suites both ways) clean; TSan interrupt x5 and api, 0 warnings;
+      -O0 GCC and clang both suites both ways, tailcall/extconst 59/59.
+    - ppc32 UBSan (GCC 15, qemu-ppc): both suites both ways, the mem64
+      and multimem wast scripts both ways, unit 402,200 and api 1,061
+      checks, 0 runtime errors.
+    - GNU-15 x86-64 (x86_64-linux-gnu-g++ 15.2, gate flags) dispatch:
+      911 indirect branches, 288 stack-pointer operands, 771 endbr:
+      its baseline, as round 8 argued.
+- **M7 round 9, fuzz: M7 seeds.** M7 left `fuzz/corpus` at M6's
+  inputs, every one with lead byte 0 (2.0's modules), so a campaign
+  reached multi-memory and memory64 only by mutating that byte (2.5%
+  of `fuzz_diff`'s executions in 180 s, 0 `memxop` calls replaying the
+  corpus). Each smith target's corpus gains copies of its inputs with
+  the lead byte set (`fuzz_oom`: data[7], smith-mode inputs only),
+  0x04-0x0f where the target configures M7 and 0x01-0x03 for
+  `fuzz_api` and `fuzz_chaos`, which configure only M6's features,
+  kept where libFuzzer's `-merge=1` found new coverage over the
+  existing corpus; `fuzz_load`, `fuzz_verify` and `fuzz_validdiff`
+  gain the spec3 `memory64/`, `multi-memory/` and
+  `simd_memory-multi` modules likewise. `fuzz-corpus-digest` now also
+  fails when a 3.0 feature a target configures is used by fewer than
+  32 of its corpus's modules (`fuzz/corpusdigest.cpp`'s MINUSES), and
+  `fuzz/corpus.digest` is re-recorded for the added inputs (the old
+  inputs' modules are unchanged). Added: `fuzz_run` 411, `fuzz_resume`
+  524, `fuzz_diff` 526, `fuzz_stack` 150, `fuzz_oom` 589, `fuzz_api`
+  335, `fuzz_chaos` 507, `fuzz_load` 67, `fuzz_verify` 135,
+  `fuzz_validdiff` 26. The load-level corpora's modules that load only
+  with the M7 bits went from 2, 2 and 3 to 59, 112 and 20, and
+  replaying `fuzz_run`'s corpus and regress set now makes 235,641
+  `memxop` calls (0 before), `fuzz_diff`'s 474 M7 modules of 1,265.
+  The new seeds don't change G-fuzz's owed budget above.
+  Integration glue at gate round 9: m7-fix-smith-r9 made `fuzz_api`
+  and `fuzz_chaos` configure M7 too, so after both merges their
+  corpora had no M7 module and `fuzz-corpus-digest` failed (0 inputs
+  using multi-memory and memory64). The gate added the same kind of
+  seeds for them, lead byte cycling 0x04-0x0f, kept by `-merge=1` with
+  the merged library: `fuzz_api` 459 (176 multi-memory, 202 memory64
+  modules), `fuzz_chaos` 534 (230, 246); their `corpus.digest` lines
+  re-recorded, the other five unchanged; every new seed replays with
+  exit 0 in clang Debug, GCC Release and ASan+UBSan.
+- **M7 gate round 9 (design fixes).** The review's documentation
+  findings for owner design, fixed on `m7-fix-design-r9`: §9.3's ppc32
+  UBSan row and §9.4's armhf example no longer name rat; §11.4 states
+  the M accesses' flags (`ACCPUT` dropped, `X1MEM` added, as
+  `irmemxsound()` asserts); §8.1 step 4 and §14's `tableelems` row add
+  the LIMIT for a table min of 2^32 or more; M6's owed checks recorded
+  (§12.2, and M6's entry above); the M7 integration entry records
+  smith's `smith.cpp` and `smith_core.cpp`, memh's `embedding.md`
+  section and the default mask's 811 verdicts; the M access cost
+  measured and written into §11.4, §12.2 and `doc/embedding.md`.
+  - The M access cost, at afa59b50, clang 23 and GCC 16 Release, the
+    review's loop (`m32`, `m64`, `mm1`: i64 load, i64 store,
+    `i64.load8_u` per step, 10^8 steps), best of 9 alternating,
+    niceness 0, Mac load 28-38 (four agents; indicative): clang 0.686
+    s, 1.063 s (1.55x), 1.112 s (1.62x); GCC 0.869 s, 1.359 s (1.56x),
+    1.346 s (1.55x). The review measured 1.70x and 1.73x (clang, load
+    about 30), its verifiers 1.55x-1.65x (load 7-9). Round 6's figures
+    (1.25x-1.58x) were against the inline M handler, not the 2.0 path.
+  - Follow-up, queued (not M7's gate): (a) a non-gated memory64 and
+    multi-memory kernel in `bench/kernels`, so the cost is tracked;
+    (b) then try dropping `memxop`'s cold attribute and an inline
+    memory-0 i64 path in `memx` for the commonest widths, keyed on
+    `t0` (no new labels), judged with `bench/run.py --cost master`
+    under R1.
+- **M7 gate round 9** (merges of the nine `m7-fix-*-r9` branches,
+  7b79766 through c88d372, then glue 7704a2d and ae3b9cc and the
+  docs): PASS under rules R1 and R2.
+  - Merges, in order: memh (both commits, the x86-64 GCC placement
+    7bb0bb9 included), smith, memx, fuzz, remote, bench, design, build,
+    memv, all `--no-ff`. Conflicts: `fuzz/corpusdigest.cpp` (smith's
+    `smithoffset` and `-7` check against fuzz's `Hashed` and MINUSES;
+    both kept, `hashinput` now calls `smithoffset`) and `doc/design.md`
+    three times (§12.2's M7 result and §17: remote's VM rows, fuzz's
+    G-fuzz note, design's notes; every side's text kept).
+  - Glue: m7-fix-smith-r9 made `fuzz_api` and `fuzz_chaos` configure
+    `SMITH_M7`, while m7-fix-fuzz-r9 seeded them with M6 lead bytes
+    only, so after both merges `fuzz-corpus-digest`'s MINUSES check
+    failed (0 multi-memory and memory64 inputs). The gate added M7
+    seeds the fuzz branch's way (lead bytes 0x04-0x0f, `-merge=1`):
+    `fuzz_api` 459, `fuzz_chaos` 534, both replayed clean in three
+    trees, their two `corpus.digest` lines re-recorded (7704a2d; round
+    9 fuzz entry above). Two lines past 80 columns reflowed, in
+    `irops.inc` (comment) and `tools/remote/README.md` (ae3b9cc).
+  - Accepted contract changes: memh's x86-64 GCC placement
+    (`MEMXLATE 2`, the expansion in `interp.cpp` after `h_fused.inc`;
+    §11.4 "Where the entries sit"), judged against master as §10.3
+    says: its heapsort 1.054x against m7 on biron is m7's own 0.95x
+    lead over master going away (against master: 0.998x in all three
+    sessions here); memh's additive lines in §3.5, §11.4 "Bounds" and
+    `doc/embedding.md` §4. smith's changes to the `fuzz_api` harness
+    (M4 fuzz's file: Q's linker defines imported memories, every
+    import passes through `Run.externs`, `opmemory` picks among
+    several memories, P's own `PREGION`), `corpusdigest -7` and the
+    CTest `fuzz-regress-m7`. memx's `fuzz_verify` built-in M7 module
+    and its regress seeds. fuzz's MINUSES check, its seeds and its
+    §12.2/§17 text. remote's and design's §12.2/§17 text and design's
+    `doc/embedding.md` "Speed" bullet.
+  - Refuted findings of the round 9 review, recorded and not acted on:
+    `style-docs:fuzz-verify-eval-order` and
+    `open-items:shared-label-not-queued`.
+  - Decision on R2: judged, strictly (every kernel, tailcall
+    included), on the session's `--cost master` run right after the
+    fuel target, as the R1/R2 re-judge did. The lead's open question on
+    nbody is moot: memh's placement puts biron's nbody at 1.010x-1.011x
+    against master.
+  - Results (scratchpad `m7/gate-9.md`, logs in `m7/gate/g9`). Eight
+    fresh Mac trees, 0 warnings; ctest 3475 (clang), 3466 (GCC), 3477
+    (fuzz); ASan fails only the six instrumented static gates. Static
+    gates 27/27 and 23/23 with round 8's frames (run() clang 144/1296,
+    ppc32 320/3040, i686 412/1180, armhf -O0 7160, test -O0 10736; GCC
+    112/192), harden 2, verifier 507 lines, interfaces 61; dispatch:
+    Clang arm64 918/57, x86-64 931/832, GNU-16 arm64 930/24, pe-x86-64
+    915/87, pe-i386 909/3683, and on the Ubuntu VM GNU-15 x86-64
+    911/288 with the new placement: every key its baseline. spec2
+    52,893 and spec3 61,094 both ways in all eight trees; every mode's
+    digest equal and unchanged; load verdicts under six masks identical
+    to master's over 26,952 inputs. Ubuntu VM: ASan+UBSan GCC
+    3430/3430 and clang 3434/3434, MSan, TSan interrupt x5 (23.2k-23.4k
+    random stops) and api, -O0 both compilers, 0 runtime errors; ppc32
+    UBSan both suites both ways, mem64 and multimem, unit 402,217 and
+    api 1,061. G-det: mac 36/36, ubuntu 36/36, ppc 18/18, win 18/18,
+    biron 18/18, XP 26/26, one spec2 digest (b4eb7053...2539) and one
+    spec3 digest (6a7d84c5...b418) over 16 configurations. Smoke: 11
+    targets, 300 s each, M7 generated by all seven smith targets now,
+    clean.
+  - G-perf last, niceness 0, Mac load 1.2-4.4 (6.6 at the first
+    session's start, after the smoke), biron on LP 10 at 0-14% CPU:
+    - M4: speed clang 0.84x (worst vm 1.10x), GCC 0.85x (worst sieve
+      1.08x); fuel r61 clang 1.007x (worst fib 1.042x), GCC 1.014x
+      (worst vm 1.093x); slice 1.000x and 1.011x; `-O0` worst sha256
+      4.15x and crc32 3.17x; load 100.3 and 92.4 MB/s; vshare 0 of 44.
+    - M4 §10.3 against master 7c4a837, best of 25: clang PASS
+      (geomean 0.996x, worst vm 1.022x); GCC R1 PASS (`--sessions`):
+      vm 1.028x, 1.067x, 1.021x, every other kernel within 2.5% in all
+      three, tailcall at most 1.025x.
+    - biron: speed 0.70x (worst vm 1.12x), slice 1.000x, `-O0` worst
+      nbody 4.05x, load 69.7 MB/s; §10.3 three sessions, all PASS, R1
+      PASS (worst 2.0 kernel nbody 1.011x; sha256 0.928x); fuel r61
+      FAIL by a hair (geomean 1.017x, crc32 1.102x), R2 PASS in the
+      run after it (worst tailcall 1.0199x, nbody 1.011x) and the third
+      (tailcall 1.015x), FAIL in the run before it on tailcall alone
+      (1.034x).
+  - Still owed: G-fuzz on this library (above); M7 is done when
+    `fuzz/campaign.sh -O 2` passes.
+- **M7 G-fuzz** (at d9a2bdd, after gate round 9): 2 CPU-hours for each
+  of the eleven targets, ASan+UBSan, `-fork=2`, four targets at a time,
+  all exit 0 with no findings (fuzz/ledger.md's 2026-12-11 rows; corpora
+  of 1,168-10,500 inputs). `fuzz/campaign.sh -O 2` passes, so M7 is
+  done and squashes onto master.

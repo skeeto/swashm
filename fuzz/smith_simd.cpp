@@ -503,13 +503,14 @@ static void vcanonin(Gen *g, SimdRange *r, i32 sub, b32 strict)
     }
 }
 
-static void emitv(Gen *g, SimdRange *r, i32 sub, i32 a = 0, i32 b = 0,
+static Ins *emitv(Gen *g, SimdRange *r, i32 sub, i32 a = 0, i32 b = 0,
                   i64 k = 0, b32 strict = 0)
 {
-    emit(g, vop(sub), a, b, k);
+    Ins *in = emit(g, vop(sub), a, b, k);
     if (r->nan && g->m->cfg.diff) {
         canonv(g, r->nan, strict);
     }
+    return in;
 }
 
 // A shift count: often an edge around some lane width.
@@ -526,16 +527,22 @@ static void genshift(Gen *g, i32 d)
 struct Vmemarg {
     i32 align;
     i64 offset;
+    i32 mem;                        // as Ins.mem
+    u8  at;                         // the address's type
 };
 
 // An address on the stack, and a memarg for the range's access: most
 // often smith_core.cpp's masked address, else the last bytes of memory,
 // (memory.size << 16) - k, which wraps to a huge address in an empty
-// memory.
+// memory. With M7, smith_mem.cpp's, in any memory.
 static Vmemarg genvaddr(Gen *g, SimdRange *r, i32 d)
 {
+    if (g->m->features & SMITH_M7) {
+        return genvaddrm(g, r, d);
+    }
     Vmemarg ma = {};
     Src    *s  = g->s;
+    ma.at      = T_I32;
     ma.align   = choose(s, r->align + 1);
     if (chance(s, 30)) {
         emit(g, 0x3f);              // memory.size
@@ -627,15 +634,16 @@ static void genvop(Gen *g, SimdRange *r, i32 sub, i32 d)
         return;                     // pushed
     case V_LOAD: {
         Vmemarg ma = genvaddr(g, r, d);
-        emitv(g, r, sub, ma.align, 0, ma.offset);
-        pop(g, T_I32);
+        emitv(g, r, sub, ma.align, 0, ma.offset)->mem = ma.mem;
+        pop(g, ma.at);
     } break;
     case V_LOADLANE: {
-        Vmemarg ma = genvaddr(g, r, d);
+        Vmemarg ma   = genvaddr(g, r, d);
         genexpr(g, T_V128, d-1);
-        emitv(g, r, sub, ma.align, choose(g->s, r->lanes), ma.offset);
+        i32     lane = choose(g->s, r->lanes);
+        emitv(g, r, sub, ma.align, lane, ma.offset)->mem = ma.mem;
         pop(g, T_V128);
-        pop(g, T_I32);
+        pop(g, ma.at);
     } break;
     case V_STORE:
     case V_STORELANE: {
@@ -645,9 +653,9 @@ static void genvop(Gen *g, SimdRange *r, i32 sub, i32 d)
         if (r->cls == V_STORELANE) {
             lane = choose(g->s, r->lanes);
         }
-        emitv(g, r, sub, ma.align, lane, ma.offset);
+        emitv(g, r, sub, ma.align, lane, ma.offset)->mem = ma.mem;
         pop(g, T_V128);
-        pop(g, T_I32);
+        pop(g, ma.at);
     } return;                       // nothing pushed
     }
     push(g, vresult(r));
@@ -770,13 +778,11 @@ static void putsimd(Buf *b, Func *f, Ins *in)
     switch (r->cls) {
     case V_LOAD:
     case V_STORE:
-        putuleb(b, (u32)in->a);
-        putuleb(b, (u32)in->k);
+        putmemarg(b, in);
         break;
     case V_LOADLANE:
     case V_STORELANE:
-        putuleb(b, (u32)in->a);
-        putuleb(b, (u32)in->k);
+        putmemarg(b, in);
         putbyte(b, in->b);
         break;
     case V_EXTRACT:

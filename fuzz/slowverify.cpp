@@ -13,7 +13,7 @@
 // fuzz/fuzz_verify.cpp and tests/unit_verify.inc. Scratch must hold 8
 // bytes per cell plus 8 per offset map byte; it traps otherwise, since
 // that is the harness's mistake. Owner: M2 verify; M6 tail adds the tail
-// call rules.
+// call rules, M7 memx MEMX, LANEMEMX and TCALLI64.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -46,6 +46,7 @@ static i64 slowlen(Cell *ip, i64 avail)
     case FMT_BULK: case FMT_LANEMEM: case FMT_DASI:     cells = 3; break;
     case FMT_DV: case FMT_BRCM: case FMT_SHUF:
     case FMT_BRCK: case FMT_BRAI: case FMT_BRAS:        cells = 4; break;
+    case FMT_MEMX: case FMT_LANEMEMX:                   cells = 4; break;
     case FMT_BRTAB:
         if (avail < 3) {
             return 0;
@@ -186,15 +187,21 @@ static b32 slowinsn(SlowState *s, i64 at, i64 len)
     i64 lo = ip[2 < len ? 2 : 0].w.lo;
     i64 hi = ip[2 < len ? 2 : 0].w.hi;
     i64 imm = ip[1].ri.i;
+    b32 mx  = in.format==FMT_MEMX || in.format==FMT_LANEMEMX;
 
     if (in.flags & STUB) {
         return 0;
     }
-    // Which formats may carry indexes, and where
+    // Which formats may carry indexes, and where: MEMX and LANEMEMX
+    // name a memory in cell 3, whose w.hi is 0, and cell 2 is any offset
     b32 xri = in.format==FMT_DX || in.format==FMT_CALLX;
     b32 xw  = in.format==FMT_CALL || in.format==FMT_CALLI ||
               in.format==FMT_BULK;
-    if ((x1 && !xri && !xw) || (x2 && !xw) || (xri && (!x1 || x2))) {
+    if ((x1 && !xri && !xw && !mx) || (x2 && !xw) || (xri && (!x1 || x2))) {
+        return 0;
+    }
+    if (mx && (x1!=XK_MEM || x2 || !slowindex(m, x1, ip[3].w.lo) ||
+               ip[3].w.hi!=0)) {
         return 0;
     }
     if (xri && !slowindex(m, x1, (u32)imm)) {
@@ -315,6 +322,10 @@ static b32 slowinsn(SlowState *s, i64 at, i64 len)
     case FMT_LANEMEM:
         return slowval(s, d, w) && slowval(s, a, 1) && slowval(s, b, w) &&
                hi==0;
+    case FMT_MEMX:                      // d the loaded or stored value
+        return slowval(s, d, w) && slowval(s, a, 1) && b==0 && cc==0;
+    case FMT_LANEMEMX:
+        return slowval(s, d, w) && slowval(s, a, 1) && slowval(s, b, w);
     case FMT_DABI:                      // r.c a count, masked
         return slowval(s, d, w) && slowval(s, a, w) && slowval(s, b, w);
     case FMT_DASI:                      // r.b a count, masked; lo offset
@@ -387,8 +398,8 @@ static b32 slowhas(SlowMap map, i64 cell)
 }
 
 // The tail call rules at instruction k, if it is one (§11.1): the
-// callee's result slots are the function's, and TCALLX and TCALLI are
-// followed by RETN base, R. Its indexes are already checked.
+// callee's result slots are the function's, and TCALLX, TCALLI and
+// TCALLI64 are followed by RETN base, R. Its indexes are already checked.
 static b32 slowtail(SlowState *s, i32 k)
 {
     swashm_Module *m  = s->m;
@@ -399,6 +410,7 @@ static b32 slowtail(SlowState *s, i32 k)
     case IR_TCALL:  ty = m->functypes[m->nfuncimports + ip[2].w.lo];  break;
     case IR_TCALLX: ty = m->functypes[ip[1].ri.i];                    break;
     case IR_TCALLI: ty = ip[2].w.lo;                                  break;
+    case IR_TCALLI64: ty = ip[2].w.lo;                                break;
     default:        return 1;
     }
     SlowType t = slowtype(m, (i64)ty);

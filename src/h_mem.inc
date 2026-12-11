@@ -15,6 +15,14 @@
 // which only allocates (§6.6): a grow that the limits refuse costs only
 // the instruction. Any grow, failed or not, reloads the pair (§17).
 //
+// M7 (§11.4) adds the M forms: every access to a memory other than
+// memory 0, or to an i64 memory 0, reads the memory from inst->mems and
+// its address, offset and lengths as u64 where the memory is i64
+// (bulk.cpp's memx), and its checks, charges and writes come in the
+// order of its 2.0 form, with the same traps. They run out of line, in
+// interp.cpp's memxop, from one shared block, memx, whose entries sit
+// below or in h_ref.inc as MEMXLATE says (§17, M7). Owner: M7 memh.
+//
 // This is free and unencumbered software released into the public domain.
 
 // t0 = the effective address of an n-byte access at address a; trap if
@@ -159,3 +167,96 @@ L_I32STORE8_AA:  MEMADDR(AA, 1);  mem[(uptr)t0] = (u8)OD;                   NEXT
 L_I32STORE8_AD:  MEMADDR(OA, 1);  mem[(uptr)t0] = (u8)AD;                   NEXT(2);
 
 #undef MEMADDR
+
+// The M forms (M7, §11.4): any memory but memory 0, or an i64 memory 0.
+// None runs in run(): each label puts its op in t0 and joins memx, which
+// calls interp.cpp's memxop, out of line and cold, for the whole op
+// (checks, charge, writes), so run() holds two instructions per op and
+// one shared block. memx refuels or traps as memxop says, and reloads
+// mem and memsize from inst->mem0 after every M op, since MEMGROWM may
+// grow memory 0 imported twice (§17). memxop returns the fuel register
+// after the charge; or the trap code negated, which memx traps with; or
+// -64 less the charge that failed, which memx refuels for, rerunning the
+// op. The TABLE*64 family (h_ref.inc) joins it too.
+//
+// Where these sit is a layout choice, not a semantic one: under GCC
+// every block run() holds moves the placement of its 2.0 handlers, whose
+// code it leaves alone (§17, M7). MEMXENTRIES holds them, and MEMXLATE
+// says where run() expands it. AArch64 GCC: here, after the 2.0 memory
+// handlers, round 6's place, where the M4's vm kernel ran 1.015x-1.074x
+// master's over three sessions, against 1.07x-1.11x in h_ref.inc (M7
+// round 8). x86-64 GCC: at the end of run()'s handlers, after
+// h_fused.inc (interp.cpp), where biron's nbody, 1.02x-1.05x master's
+// in h_ref.inc, ran 1.01x (M7 round 9). Every other build: in h_ref.inc,
+// between CONSTV and COPY, where mingw GCC on biron put every 2.0 kernel
+// within 2.5% of master and here sha256 ran 1.12x (M7 round 7). Each
+// build compiles exactly the code of the round that chose its place.
+#if !defined(__clang__) && defined(__aarch64__)
+#  define MEMXLATE 0
+#elif !defined(__clang__) && defined(__x86_64__)
+#  define MEMXLATE 2
+#else
+#  define MEMXLATE 1
+#endif
+
+#define MEMXENTRIES \
+L_I32LOADM:         t0 = IR_I32LOADM;           goto memx;                  \
+L_I64LOADM:         t0 = IR_I64LOADM;           goto memx;                  \
+L_I32LOAD8SM:       t0 = IR_I32LOAD8SM;         goto memx;                  \
+L_I32LOAD8UM:       t0 = IR_I32LOAD8UM;         goto memx;                  \
+L_I32LOAD16SM:      t0 = IR_I32LOAD16SM;        goto memx;                  \
+L_I32LOAD16UM:      t0 = IR_I32LOAD16UM;        goto memx;                  \
+L_I64LOAD8SM:       t0 = IR_I64LOAD8SM;         goto memx;                  \
+L_I64LOAD16SM:      t0 = IR_I64LOAD16SM;        goto memx;                  \
+L_I64LOAD32SM:      t0 = IR_I64LOAD32SM;        goto memx;                  \
+L_I32STOREM:        t0 = IR_I32STOREM;          goto memx;                  \
+L_I64STOREM:        t0 = IR_I64STOREM;          goto memx;                  \
+L_I32STORE8M:       t0 = IR_I32STORE8M;         goto memx;                  \
+L_I32STORE16M:      t0 = IR_I32STORE16M;        goto memx;                  \
+L_V128LOADM:        t0 = IR_V128LOADM;          goto memx;                  \
+L_V128LOAD8X8SM:    t0 = IR_V128LOAD8X8SM;      goto memx;                  \
+L_V128LOAD8X8UM:    t0 = IR_V128LOAD8X8UM;      goto memx;                  \
+L_V128LOAD16X4SM:   t0 = IR_V128LOAD16X4SM;     goto memx;                  \
+L_V128LOAD16X4UM:   t0 = IR_V128LOAD16X4UM;     goto memx;                  \
+L_V128LOAD32X2SM:   t0 = IR_V128LOAD32X2SM;     goto memx;                  \
+L_V128LOAD32X2UM:   t0 = IR_V128LOAD32X2UM;     goto memx;                  \
+L_V128LOAD8SPLATM:  t0 = IR_V128LOAD8SPLATM;    goto memx;                  \
+L_V128LOAD16SPLATM: t0 = IR_V128LOAD16SPLATM;   goto memx;                  \
+L_V128LOAD32SPLATM: t0 = IR_V128LOAD32SPLATM;   goto memx;                  \
+L_V128LOAD64SPLATM: t0 = IR_V128LOAD64SPLATM;   goto memx;                  \
+L_V128LOAD32ZEROM:  t0 = IR_V128LOAD32ZEROM;    goto memx;                  \
+L_V128LOAD64ZEROM:  t0 = IR_V128LOAD64ZEROM;    goto memx;                  \
+L_V128STOREM:       t0 = IR_V128STOREM;         goto memx;                  \
+L_V128LOAD8LANEM:   t0 = IR_V128LOAD8LANEM;     goto memx;                  \
+L_V128LOAD16LANEM:  t0 = IR_V128LOAD16LANEM;    goto memx;                  \
+L_V128LOAD32LANEM:  t0 = IR_V128LOAD32LANEM;    goto memx;                  \
+L_V128LOAD64LANEM:  t0 = IR_V128LOAD64LANEM;    goto memx;                  \
+L_V128STORE8LANEM:  t0 = IR_V128STORE8LANEM;    goto memx;                  \
+L_V128STORE16LANEM: t0 = IR_V128STORE16LANEM;   goto memx;                  \
+L_V128STORE32LANEM: t0 = IR_V128STORE32LANEM;   goto memx;                  \
+L_V128STORE64LANEM: t0 = IR_V128STORE64LANEM;   goto memx;                  \
+L_MEMSIZEM:         t0 = IR_MEMSIZEM;           goto memx;                  \
+L_MEMGROWM:         t0 = IR_MEMGROWM;           goto memx;                  \
+L_MEMFILLM:         t0 = IR_MEMFILLM;           goto memx;                  \
+L_MEMCOPYM:         t0 = IR_MEMCOPYM;           goto memx;                  \
+L_MEMINITM:         t0 = IR_MEMINITM;           goto memx;                  \
+                                                                            \
+  memx:                                                                     \
+    t1 = (u64)memxop(inst, ip, fp, fuel, (i32)t0);                          \
+    mem     = inst->mem0->base;                                             \
+    memsize = inst->mem0->size;                                             \
+    if ((i64)t1 < 0) goto memxfail;                                         \
+    fuel = (i64)t1;                                                         \
+    FUELPIN;                                                                \
+    ip += irformats[irinfo[t0].format].cells;                               \
+    ACCKILL;                                                                \
+    CHAOS;                                                                  \
+    DISPATCH;                                                               \
+  memxfail:                                                                 \
+    if ((i64)t1 > -64) TRAP((i32)-(i64)t1);                                 \
+    pending = -64 - (i64)t1;                                                \
+    goto refuel;
+
+#if !MEMXLATE
+MEMXENTRIES
+#endif

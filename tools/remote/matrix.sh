@@ -12,7 +12,7 @@
 #   ubuntu  192.168.64.11 (UTM VM)     gcc, clang
 #   win     192.168.64.6 (UTM VM)      w64devkit GCC 16, x86-64 emulated
 #   biron   biron.local                w64devkit GCC 16 (cmd.exe login)
-#   rat     rat.local                  ppc32 GCC 15 cross, qemu-ppc
+#   ppc     192.168.64.11 (UTM VM)     ppc32 GCC 15 cross, qemu-ppc
 #   xp      192.168.1.106              w64devkit GCC 16, i686, no CMake
 #
 # Options:
@@ -25,14 +25,14 @@
 #   -b BUILDS   build types (default "Debug Release")
 #   -e N        spec2 runs must pass exactly N commands (default 52893,
 #               the 148 files of G-spec2; "" for no check)
-#   -E N        spec3 runs likewise (default 51284, M6's 132 runnable
+#   -E N        spec3 runs likewise (default 61094, M7's 202 runnable
 #               files of the 241 outside gc/; "" for no check)
 #   -d DIGEST   the digest step's runner arguments (host.sh): default
 #               --digest; "none" skips the step
 #
 # Scheduling: the Mac and its two VMs share the Mac's cores with the
-# fuzz campaigns, so mac, ubuntu and win run one after another with 6
-# jobs each. rat, biron and xp are machines of their own and run
+# fuzz campaigns, so mac, ubuntu, ppc and win run one after another
+# with 6 jobs each. biron and xp are machines of their own and run
 # alongside. A host that doesn't answer is recorded as unreachable and
 # skipped: a VM that is down is for the user to start (never a script),
 # and the others need the network.
@@ -62,7 +62,7 @@ SPEC2=
 SPEC3=
 BUILDS="Debug Release"
 EXPECT=52893
-EXPECT3=51284
+EXPECT3=61094
 DIGEST=--digest
 while getopts o:r:wk:s:t:b:e:E:d: opt; do
     case $opt in
@@ -80,7 +80,7 @@ while getopts o:r:wk:s:t:b:e:E:d: opt; do
     esac
 done
 shift $((OPTIND - 1))
-HOSTS=${*:-mac ubuntu win biron rat xp}
+HOSTS=${*:-mac ubuntu ppc win biron xp}
 
 . "$HERE/hosts.sh"
 for h in $HOSTS; do

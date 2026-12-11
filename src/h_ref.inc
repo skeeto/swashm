@@ -15,6 +15,10 @@
 // each access, since growth moves them (§3.6). Bulk ops check bounds,
 // charge, then write, as in h_mem.inc.
 //
+// M7 (§11.4) adds the entries to the out-of-line M ops and their shared
+// block memx before COPY (but in AArch64 GCC builds, h_mem.inc), and the
+// 64 forms and CALLI64 after MOVE (owner: M7 memh).
+//
 // Globals are fixed cells: val[0], and val[1] for a v128, whose two slots
 // and two words hold the same 16-byte little-endian image. ref.null is
 // CONST64 0 (or the translator's pending constant) and ref.is_null is
@@ -144,9 +148,38 @@ L_CONSTV:                                   // cells 2-3: the LE image
     OD = ip[2].k;
     fp[ip[1].r.d+1] = ip[3].k;
     NEXT(4);
+
+// The M entries and memx (h_mem.inc's MEMXENTRIES) sit here, between
+// CONSTV and COPY, in every build but GCC's: AArch64 GCC's are in
+// h_mem.inc, x86-64 GCC's after h_fused.inc (interp.cpp).
+#if MEMXLATE == 1
+MEMXENTRIES
+#endif
+
 L_COPY:
     OD = OA;
     NEXT(2);
 L_MOVE:                                     // r.b slots from r.a to r.d
     xmov(fp + ip[1].r.d, fp + ip[1].r.a, ip[1].r.b*(iz)sizeof(u64));
     NEXT(2);
+
+
+// The 64 forms (M7, §11.4): tables with i64 indexes, whose index, d and
+// n are u64. Each joins memx (above), which runs it out of line in
+// interp.cpp's memxop: the 2.0 form's checks in its order after the
+// high bits, so the 2.0 handlers above keep their code and their one
+// entry each.
+
+L_TABLEGET64:       t0 = IR_TABLEGET64;         goto memx;
+L_TABLESET64:       t0 = IR_TABLESET64;         goto memx;
+L_TABLEGROW64:      t0 = IR_TABLEGROW64;        goto memx;
+L_TABLEFILL64:      t0 = IR_TABLEFILL64;        goto memx;
+L_TABLECOPY64:      t0 = IR_TABLECOPY64;        goto memx;
+L_TABLEINIT64:      t0 = IR_TABLEINIT64;        goto memx;
+
+// call_indirect on an i64 table: CALLI (h_ctl.inc) for an index below
+// 2^32, and "undefined element" for any other. callhostfn keeps its
+// index slot above nested calls, and resumecheck reads it, as for CALLI.
+L_CALLI64:                                  // r.d base, r.a index slot;
+    if (OA > 0xffffffff) TRAP(SWASHM_TRAP_UNDEFINED);  // cell 2 as CALLI's
+    goto L_CALLI;

@@ -7,7 +7,8 @@
 // slow checker (fuzz/slowverify.cpp), which must agree; a random mutation
 // loop at the end compares the two on thousands more. Also irlen,
 // linkcode's variants, and the disassembler on §6.11's examples.
-// Owner: M2 verify; M6 tail adds the tail calls.
+// Owner: M2 verify; M6 tail adds the tail calls, M7 memx the M and 64
+// forms.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -1434,6 +1435,131 @@ static void unit_verify_tail()
     expect(accepted>0 && accepted<2000);
 }
 
+// M7 (§11.4): MEMX and LANEMEMX name a memory in cell 3's w.lo, w.hi 0,
+// and take any u64 offset in cell 2; the M and 64 ops in DX and BULK
+// are checked as their 2.0 ops; CALLI64 and TCALLI64 as CALLI and
+// TCALLI, TCALLI64 followed by RETN base, R.
+static void unit_verify_memx()
+{
+    uvmod.m.nmems = 2;
+    Cell *ip = uvone(IR_I32LOADM);
+    ip[1].r = {15, 15, 0, 0};
+    ip[2].k = ~(u64)0;
+    ip[3].w = {1, 0};                           UVOK;
+    ip[3].w = {2, 0};                           UVBAD;  // no memory 2
+    ip[3].w = {1, 1};                           UVBAD;
+    ip[3].w = {0, 0};                           UVOK;
+    ip[2].k = 0;                                UVOK;
+    ip[1].r = {16, 15, 0, 0};                   UVBAD;
+    ip[1].r = {15, 16, 0, 0};                   UVBAD;
+    ip[1].r = {15, 15, 1, 0};                   UVBAD;  // unused
+    ip[1].r = {15, 15, 0, 1};                   UVBAD;
+    ip = uvone(IR_I64STOREM);
+    ip[1].r = {15, 15, 0, 0};
+    ip[2].k = (u64)1 << 40;
+    ip[3].w = {1, 0};                           UVOK;
+    uvmod.m.nmems = 1;                          UVBAD;
+    uvmod.m.nmems = 0;
+    ip[3].w = {0, 0};                           UVBAD;  // no memory
+    uvmod.m.nmems = 2;                          UVOK;
+    ip = uvone(IR_V128LOADM);
+    ip[1].r = {14, 15, 0, 0};
+    ip[3].w = {1, 0};                           UVOK;
+    ip[1].r.d = 15;                             UVBAD;  // two slots
+    ip = uvone(IR_V128STOREM);
+    ip[1].r = {14, 15, 0, 0};                   UVOK;
+    ip[1].r.d = 15;                             UVBAD;
+    ip = uvone(IR_V128LOAD8LANEM);
+    ip[1].r = {14, 15, 14, 0xffff};
+    ip[2].k = 0xfffffffffffffff0u;
+    ip[3].w = {1, 0};                           UVOK;
+    ip[1].r.b = 15;                             UVBAD;
+    ip[1].r.b = 14;  ip[1].r.a = 16;            UVBAD;
+    ip[1].r.a = 15;  ip[3].w = {1, 1};          UVBAD;
+    ip[3].w = {2, 0};                           UVBAD;
+    ip = uvone(IR_V128STORE64LANEM);
+    ip[1].r = {0, 15, 14, 1};
+    ip[3].w = {1, 0};                           UVOK;
+    ip[1].r.b = 15;                             UVBAD;
+
+    // DX and BULK: as MEMSIZE ... TABLEINIT
+    ip = uvone(IR_MEMSIZEM);
+    ip[1].ri = {15, 0, 1};                      UVOK;
+    ip[1].ri = {15, 0, 2};                      UVBAD;
+    ip = uvone(IR_MEMGROWM);
+    ip[1].ri = {15, 15, 1};                     UVOK;
+    ip[1].ri = {15, 16, 1};                     UVBAD;
+    ip[1].ri = {15, 15, -1};                    UVBAD;
+    ip = uvone(IR_MEMFILLM);
+    ip[1].r = {0, 15, 15, 15};
+    ip[2].w = {1, 0};                           UVOK;
+    ip[2].w = {2, 0};                           UVBAD;
+    ip[2].w = {1, 1};                           UVBAD;
+    ip[2].w = {1, 0};  ip[1].r.d = 1;           UVBAD;
+    ip = uvone(IR_MEMCOPYM);
+    ip[2].w = {0, 1};                           UVOK;
+    ip[2].w = {1, 0};                           UVOK;
+    ip[2].w = {1, 2};                           UVBAD;
+    ip = uvone(IR_MEMINITM);
+    ip[2].w = {0, 1};                           UVOK;
+    ip[2].w = {1, 1};                           UVBAD;  // no data 1
+    ip[2].w = {0, 2};                           UVBAD;
+    ip = uvone(IR_TABLEGET64);
+    ip[1].ri = {2, 15, 5};                      UVOK;
+    ip[1].ri = {2, 15, 6};                      UVBAD;
+    ip = uvone(IR_TABLESET64);
+    ip[1].ri = {15, 15, 0};                     UVOK;
+    ip[1].ri = {16, 15, 0};                     UVBAD;
+    ip = uvone(IR_TABLEGROW64);
+    ip[1].r = {15, 14, 13, 0};
+    ip[2].w = {5, 0};                           UVOK;
+    ip[2].w = {6, 0};                           UVBAD;
+    ip = uvone(IR_TABLEFILL64);
+    ip[1].r = {0, 15, 15, 15};
+    ip[2].w = {4, 0};                           UVOK;
+    ip[1].r.d = 1;                              UVBAD;
+    ip = uvone(IR_TABLECOPY64);
+    ip[2].w = {5, 4};                           UVOK;
+    ip[2].w = {6, 4};                           UVBAD;
+    ip = uvone(IR_TABLEINIT64);
+    ip[2].w = {1, 5};                           UVOK;
+    ip[2].w = {2, 5};                           UVBAD;
+
+    // CALLI64: a function type, a table of function references
+    ip = uvone(IR_CALLI64);
+    ip[1].r = {15, 15, 0, 0};
+    ip[2].w = {1, 0};                           UVOK;
+    ip[2].w = {1, 1};                           UVBAD;  // externref
+    ip[2].w = {1, 4};                           UVBAD;
+    ip[2].w = {6, 0};                           UVBAD;
+    ip[2].w = {3, 0};                           UVBAD;  // P = 6 at 15
+    ip[2].w = {1, 0};  ip[1].r.a = 16;          UVBAD;
+    ip[1].r.a = 15;  uvfn.code.cost = 0;        UVBAD;
+
+    // TCALLI64, then RETN base, R
+    uvmod.functypes[1] = 1;
+    UvFn *f = uvbegin1(16);
+    ip = uvemit(f, IR_TCALLI64);
+    ip[1].r = {5, 4, 0, 0};
+    ip[2].w = {1, 0};
+    Cell *rt = uvemit(f, IR_RETN);
+    rt[1].r = {0, 5, 1, 0};                     UVOK;
+    rt[1].r.a = 6;                              UVBAD;  // not the base
+    rt[1].r.a = 5;  rt[1].r.b = 2;              UVBAD;  // not R
+    rt[1].r.b = 1;  ip[2].w = {4, 0};           UVBAD;  // R = 7
+    ip[2].w = {2, 1};                           UVBAD;  // externref
+    ip[2].w = {2, 0};                           UVOK;   // f32
+    rt[0].op = IR_RETP;  rt[1].r = {};          UVBAD;
+    rt[0].op = IR_I32ADD;  rt[1].r = {0, 5, 1, 0}; UVBAD;
+    f->len -= 2;                                UVBAD;  // TCALLI64 last
+    f->code.cost = 0;
+    f->len += 2;
+    rt[0].op = IR_RETN;                         UVBAD;  // I10
+    f->code.cost = 1;                           UVOK;
+    uvmod.functypes[1] = 0;
+    uvmod.m.nmems = 1;
+}
+
 static void unit_verify()
 {
     uvinit();
@@ -1452,4 +1578,5 @@ static void unit_verify()
     unit_verify_acc();
     unit_verify_mutations();
     unit_verify_tail();
+    unit_verify_memx();
 }

@@ -6,27 +6,33 @@
 // byte is a choice, and an exhausted input chooses 0, which always means
 // the smallest option: fewer items, a leaf instead of an expression, the
 // end of a block. With config.features (SMITH_*, M6: tail calls and
-// extended constants, and the peer), the first choice is which of them
-// the module may use, 0 for none; the next (the first without) is
-// whether it may use SIMD (smith_simd.cpp). Without a feature, every
-// later choice means what it meant before the feature, so a 0 byte in
-// front of an older input gives that input's module: 2.0 generation is
-// unchanged with config.features 0 (bigwasm, the 2.0 census), and in
-// front of every regress input of the smith targets, one 0 byte for
-// SIMD (M3) and one for 3.0 (M6). The module:
+// extended constants, and the peer; M7: multi-memory and memory64), the
+// first choice is which of them the module may use, 0 for none, M6's
+// in its low two bits and M7's in the next two; the next (the first
+// without) is whether it may use SIMD (smith_simd.cpp). Without a
+// feature, every later choice means what it meant before the feature,
+// so a 0 byte in front of an older input gives that input's module: 2.0
+// generation is unchanged with config.features 0 (bigwasm, the 2.0
+// census), and in front of every regress input of the smith targets,
+// one 0 byte for SIMD (M3) and one for 3.0 (M6), whose bits 2-3 M7
+// cleared where they were set. The module:
 //   - imports host functions from "host" (unless config.diff): trap,
 //     yield, reenter, grow, charge, mix and refs, implemented by the host
 //     side below on swashm.h; with tail calls and SMITH_PEER, Wasm
-//     functions from "peer", the harness's peer instance;
+//     functions from "peer", the harness's peer instance; with M7,
+//     memories from "host" too (smith_mem.cpp), which the harness makes;
 //   - defines 1-10 functions, 0-3 tables, 0-1 memory, globals, element
-//     and data segments of every mode, and maybe a start function;
+//     and data segments of every mode, and maybe a start function; with
+//     M7, up to four memories, i64 memories and tables among them, and
+//     segments into any of them (smith_mem.cpp);
 //   - builds every body on a type stack, so the module validates: typed
 //     expressions, blocks of any block type, br, br_if, br_table,
 //     return, calls direct and indirect, memory, table, bulk and
 //     reference instructions (smith_core.cpp), and with SIMD, v128
 //     values everywhere a type goes and every 2.0 SIMD instruction
 //     (smith_simd.cpp), and with tail calls return_call and
-//     return_call_indirect (smith_tail.cpp);
+//     return_call_indirect (smith_tail.cpp), with M7 naming memories and
+//     taking i64 addresses and table indexes (smith_mem.cpp);
 //   - with extended constants (EXTCONST), global initializers and
 //     segment offsets of i32 and i64 add, sub and mul over constants
 //     and global.get, global initializers of any type that read an
@@ -58,9 +64,11 @@
 //     the modules rather than three quarters, since wasm3 has none
 //     (Smith.simd tells);
 //   - exports everything: functions "f0".. (defined functions only),
-//     globals "g0".., tables "t0"..; "mem"; "budget" or "entries".
+//     globals "g0".., tables "t0"..; "mem" (with M7 "mem", "mem1"..);
+//     "budget" or "entries".
 // The twin is the same module plus one global, exported as "count",
-// and one i32 local per function. At the start of every region (§6.6)
+// and one i32 local per function (and with MEMORY64 an i64 one). At
+// the start of every region (§6.6)
 // it adds the region's cost k to count:
 //     global.set $count (i64.add (global.get $count) (i64.const k))
 // where k counts the original non-free instructions of the region (the
@@ -75,8 +83,10 @@
 // table.fill, copy and init; 2048 per page for memory.grow and n/4 for
 // table.grow when the new size is within the limit (the declared max,
 // the type's limit, and SMITH_MEMPAGES or SMITH_TABLEELEMS, which the
-// harness configures). For a completed call, the change in count, plus
-// the host's swashm_charge totals, equals the fuel the call consumed.
+// harness configures), of any memory or table and either address type
+// (smith_mem.cpp's putdyn64 for i64 operands). For a completed call, the
+// change in count, plus the host's swashm_charge totals, equals the fuel
+// the call consumed.
 //
 // The harness (below the generator) instantiates smith modules on
 // swashm, with the host functions, the peer instance (smith_tail.cpp's
@@ -91,9 +101,9 @@
 //
 // Built alone, smith writes modules for checking with other tools:
 //   $ c++ -std=c++20 -DSMITH_MAIN -o smith fuzz/smith.cpp
-//   $ ./smith [-t] [-r] [-d] [-3] [-x] <input >module.wasm    one input
-//   $ ./smith [-r] [-d] [-3] [-x] -n 5000 DIR  DIR/N.wasm, DIR/N.twin.wasm
-//   $ ./smith [-r] [-d] [-3] [-x] -c 8 1500    every SIMD opcode 8+ times
+//   $ ./smith [-t] [-r] [-d] [-3] [-x|-y] <input >module.wasm  one input
+//   $ ./smith [-r] [-d] [-3] [-x|-y] -n 5000 DIR  DIR/N.wasm, N.twin.wasm
+//   $ ./smith [-r] [-d] [-3] [-x|-y] -c 8 1500  every SIMD opcode 8+ times
 //   $ ./smith [-t] -p >peer.wasm                the peer, or its twin
 //   $ flags="--disable-exceptions --disable-tail-call --disable-memory64"
 //   $ flags="$flags --disable-multi-memory --disable-extended-const"
@@ -107,7 +117,10 @@
 // makes N modules from pseudo-random inputs, and -c counts the SIMD
 // opcodes in the same N modules (the smith-census tests), failing when
 // any appears fewer than MIN times; with -x also the tail calls and the
-// modules with extended constants (smith-census-m6).
+// modules with extended constants (smith-census-m6). -y adds M7's
+// features, SMITH_M7 (validate with --disable-memory64 and
+// --disable-multi-memory left out too), and its census items
+// (smith_mem.cpp's memcensus; smith-census-m7).
 //
 // The targets on smith's modules, each documented in its own header:
 //   fuzz_run     plain, optimized and twin agree; fuel matches the twin
@@ -128,7 +141,8 @@
 // AFL++ drives the same binaries. With wabt in fuzz_diff, run under
 // ASAN_OPTIONS=detect_container_overflow=0.
 // Owner: M2 smith; SIMD (smith_simd.cpp), M3 smith; tail calls
-// (smith_tail.cpp) and extended constants, M6 smith.
+// (smith_tail.cpp) and extended constants, M6 smith; multi-memory and
+// memory64 (smith_mem.cpp), M7 smith.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -195,20 +209,29 @@ enum {
     DYN_TABLE,                      // n/4, n on top
     DYN_MEMGROW,                    // 2048 per page within k pages
     DYN_TABGROW,                    // n/4 within k elements of table b
+    DYN_BULK64,                     // the four with an i64 n on top and
+    DYN_TABLE64,                    //   an i64 size (MEMORY64); the grows'
+    DYN_MEMGROW64,                  //   b is the memory or table, k the
+    DYN_TABGROW64,                  //   limit (smith_mem.cpp's putdyn64)
 };
 
 // The 3.0 features smith may use (SmithConfig.features), with swashm.h's
 // SWASHM_F_* values; PEER is smith's own: imports from the harness's
 // peer instance, Wasm functions that tail call (smith_tail.cpp).
+// MULTIMEMORY and MEMORY64 (M7) are smith_mem.cpp's.
 enum : u32 {
-    SMITH_TAILCALL = 1u<<3,
-    SMITH_EXTCONST = 1u<<4,
-    SMITH_PEER     = 1u<<16,
-    SMITH_M6       = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_PEER,
+    SMITH_TAILCALL    = 1u<<3,
+    SMITH_EXTCONST    = 1u<<4,
+    SMITH_MULTIMEMORY = 1u<<5,
+    SMITH_MEMORY64    = 1u<<6,
+    SMITH_PEER        = 1u<<16,
+    SMITH_M6          = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_PEER,
+    SMITH_M7          = SMITH_MULTIMEMORY | SMITH_MEMORY64,
 };
 
 enum {
     MAXCOPS = 15,                   // a constant expression's operations
+    MAXMEMS = 4,                    // with M7, imported ones included
 };
 
 
@@ -364,7 +387,8 @@ struct Ins {
     i32 op;                         // a byte, 0xfc00|sub, or OP_*
     i32 a;
     i32 b;
-    i64 k;
+    i32 mem;                        // a memarg's: 0 for memory 0 unnamed,
+    i64 k;                          //   else 1 + the index it names (M7)
 };
 
 struct Func {
@@ -409,7 +433,19 @@ struct Table {
     b32 hasmax;
     u32 min;
     u32 max;
+    b32 addr64;                     // table64 (MEMORY64)
 };
+
+// With M7, a memory (smith_mem.cpp); without, hasmem and the rest of
+// Module's memory fields describe the one memory.
+struct Mem {
+    b32 addr64;                     // memory64
+    b32 hasmax;
+    u64 min;
+    u64 max;
+    b32 imported;                   // from "host" as "mem<name>", before
+    i32 name;                       //   the defined ones; a name twice
+};                                  //   imports one memory twice
 
 enum { SEG_ACTIVE, SEG_PASSIVE, SEG_DECLARATIVE };
 
@@ -427,10 +463,12 @@ struct Elem {
 
 struct Data {
     i32   mode;
-    u32   offset;
+    u64   offset;
     i32   len;
     u8    bytes[MAXDATALEN];
     Cexpr off;
+    i32   memory;                   // active, with M7: the memory, and
+    b32   named;                    //   whether flag 2 names it
 };
 
 struct SmithConfig {
@@ -477,7 +515,9 @@ static HostSpec peerspecs[NPEERS+1] = {
     {"f7", {T_FUNCREF},                 1, {},                          0},
 };
 
-enum { MAXIMPORTS = (i32)NHOSTS + NPEERS + 1 };
+// Function imports (hosts, then peers), one more, and with M7 up to
+// MAXMEMS memory imports (smith_mem.cpp)
+enum { MAXIMPORTS = (i32)NHOSTS + NPEERS + 1 + MAXMEMS };
 
 // With config.recurse, the ways a prologue calls (smith_tail.cpp's
 // altprologue): directly, through a table, through the peer, or to a
@@ -514,6 +554,9 @@ struct Module {
     b32         memhasmax;
     u32         memmin;
     u32         memmax;
+    Mem         mems[MAXMEMS];      // with M7 (smith_mem.cpp): memory 0
+    i32         nmems;              //   as above when hasmem, then more
+    i32         nmemimp;            // the imported ones, first
     Elem        elems[MAXELEMS];
     i32         nelems;
     Data        datas[MAXDATAS];
@@ -612,6 +655,7 @@ static void addimport(Module *m, i32 catalog)
 #include "smith_core.cpp"
 #include "smith_simd.cpp"
 #include "smith_tail.cpp"
+#include "smith_mem.cpp"
 
 
 // Extended constant expressions (EXTCONST)
@@ -686,13 +730,13 @@ static i64 gencexpr(Module *m, Src *s, Cexpr *e, u8 t, i32 lim, i32 d)
     return wrapto(t, (i64)(a * b));
 }
 
-// An i32 segment offset of the given value: an expression over every
-// immutable global, then the difference added.
-static void genoffset(Module *m, Src *s, Cexpr *e, u32 offset)
+// A segment offset of the given value and type, i32 or (MEMORY64) i64:
+// an expression over every immutable global, then the difference added.
+static void genoffset(Module *m, Src *s, Cexpr *e, u8 t, u64 offset)
 {
-    i64 v = gencexpr(m, s, e, T_I32, m->nusergl, 1 + choose(s, 2));
-    putcop(e, 0x41, wrapto(T_I32, (i64)(offset - (u32)v)));
-    putcop(e, 0x6a, 0);
+    i64 v = gencexpr(m, s, e, t, m->nusergl, 1 + choose(s, 2));
+    putcop(e, t==T_I32 ? 0x41 : 0x42, wrapto(t, (i64)(offset - (u64)v)));
+    putcop(e, t==T_I32 ? 0x6a : 0x7c, 0);
 }
 
 // With EXTCONST, maybe replace global i's initializer: an expression
@@ -778,10 +822,20 @@ static void genmodule(Module *m, Src *s, Arena *a)
     if (m->cfg.features) {
         // The first choice with any 3.0 feature configured: which the
         // module may use, 0 for none, so that a 0 byte in front of an
-        // older input gives that input's module.
+        // older input gives that input's module. Its low two bits pick
+        // M6's, the next two M7's, so that without M7 configured the
+        // byte means what it meant at M6.
         static u32 sets[] = {
             0, SMITH_TAILCALL, SMITH_EXTCONST,
             SMITH_TAILCALL|SMITH_EXTCONST,
+            SMITH_MULTIMEMORY, SMITH_MULTIMEMORY|SMITH_TAILCALL,
+            SMITH_MULTIMEMORY|SMITH_EXTCONST,
+            SMITH_MULTIMEMORY|SMITH_TAILCALL|SMITH_EXTCONST,
+            SMITH_MEMORY64, SMITH_MEMORY64|SMITH_TAILCALL,
+            SMITH_MEMORY64|SMITH_EXTCONST,
+            SMITH_MEMORY64|SMITH_TAILCALL|SMITH_EXTCONST,
+            SMITH_M7, SMITH_M7|SMITH_TAILCALL, SMITH_M7|SMITH_EXTCONST,
+            SMITH_M7|SMITH_TAILCALL|SMITH_EXTCONST,
         };
         m->features = sets[choose(s, countof(sets))];
         if (m->features & SMITH_TAILCALL) {
@@ -808,6 +862,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
         m->memhasmax = m->cfg.diff || chance(s, 50);
         m->memmax    = m->memmin + (u32)choose(s, 5);
     }
+    genmems(m, s);                  // with M7, more of them, and imports
 
     m->ntables = choose(s, MAXTABLES+1);
     for (i32 i = 0; i < m->ntables; i++) {
@@ -820,6 +875,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
             t->max = 1;             // wasm3 reads a max of 0 as none
         }
     }
+    gentable64(m, s);               // with MEMORY64, some are table64
 
     m->nfuncs = 1 + choose(s, MAXFUNCS);
     for (i32 i = 0; i < m->nfuncs; i++) {
@@ -868,7 +924,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
             e->n      = (u32)e->n<=min ? e->n : (i32)min;
             e->offset = (u32)choose(s, (i32)(min - (u32)e->n) + 1);
             if ((m->features & SMITH_EXTCONST) && chance(s, 50)) {
-                genoffset(m, s, &e->off, e->offset);
+                genoffset(m, s, &e->off, tableat(m, e->table), e->offset);
             }
         }
         for (i32 k = 0; k < e->n; k++) {
@@ -881,7 +937,9 @@ static void genmodule(Module *m, Src *s, Arena *a)
         }
     }
 
-    m->ndatas = m->hasmem ? choose(s, MAXDATAS+1) : 0;
+    // With M7, genmdatas below instead
+    m->ndatas = m->hasmem && !(m->features & SMITH_M7) ?
+                choose(s, MAXDATAS+1) : 0;
     for (i32 i = 0; i < m->ndatas; i++) {
         Data *d  = m->datas + i;
         d->mode  = chance(s, 50) ? SEG_PASSIVE : SEG_ACTIVE;
@@ -895,10 +953,11 @@ static void genmodule(Module *m, Src *s, Arena *a)
             room     -= d->len;
             d->offset = (u32)choose(s, (i32)(room<65535 ? room : 65535) + 1);
             if ((m->features & SMITH_EXTCONST) && chance(s, 50)) {
-                genoffset(m, s, &d->off, d->offset);
+                genoffset(m, s, &d->off, T_I32, d->offset);
             }
         }
     }
+    genmdatas(m, s);
 
     m->start = -1;
     if (chance(s, 20)) {
@@ -938,11 +997,12 @@ static void genmodule(Module *m, Src *s, Arena *a)
 
 // Encoding
 
-static void putlimits(Buf *b, b32 hasmax, u32 min, u32 max)
+// Limits: flags bit 0 for a max, bit 2 for 64-bit addresses (M7).
+static void putlimits(Buf *b, i32 flags, u64 min, u64 max)
 {
-    putbyte(b, hasmax ? 1 : 0);
+    putbyte(b, flags);
     putuleb(b, min);
-    if (hasmax) putuleb(b, max);
+    if (flags & 1) putuleb(b, max);
 }
 
 static void putblocktype(Buf *b, i64 k)
@@ -976,11 +1036,11 @@ static void putins(Buf *b, Func *f, Ins *in)
         i32 sub = op - 0xfc00;
         putbyte(b, 0xfc);
         putuleb(b, (u64)sub);
-        switch (sub) {
-        case  8: putuleb(b, (u32)in->a); putbyte(b, 0);       break;
+        switch (sub) {      // a memory index is 0 but with M7
+        case  8: putuleb(b, (u32)in->a); putuleb(b, (u32)in->b); break;
         case  9: putuleb(b, (u32)in->a);                     break;
-        case 10: putbyte(b, 0); putbyte(b, 0);               break;
-        case 11: putbyte(b, 0);                              break;
+        case 10: putuleb(b, (u32)in->a); putuleb(b, (u32)in->b); break;
+        case 11: putuleb(b, (u32)in->a);                     break;
         case 12: putuleb(b, (u32)in->a); putuleb(b, (u32)in->b); break;
         case 13: putuleb(b, (u32)in->a);                     break;
         case 14: putuleb(b, (u32)in->a); putuleb(b, (u32)in->b); break;
@@ -1017,7 +1077,7 @@ static void putins(Buf *b, Func *f, Ins *in)
         return;
     case 0x3f: case 0x40:
         putbyte(b, op);
-        putbyte(b, 0);
+        putuleb(b, (u32)in->a);     // the memory, 0 but with M7
         return;
     case 0x41: case 0x42: case 0x43: case 0x44:
         putconst(b, op, in->k);
@@ -1029,8 +1089,7 @@ static void putins(Buf *b, Func *f, Ins *in)
     }
     if (op>=0x28 && op<=0x3e) {
         putbyte(b, op);
-        putuleb(b, (u32)in->a);
-        putuleb(b, (u32)in->k);
+        putmemarg(b, in);
         return;
     }
     putbyte(b, op);
@@ -1109,7 +1168,7 @@ static void putdyn(Buf *b, Ins *in, i32 count, i32 tmp)
             putconst(b, 0x42, 11);
             putbyte(b, 0x86);                   // i64.shl: 2048 per page
             putconst(b, 0x42, 0);
-            putbyte(b, 0x3f);  putbyte(b, 0);   // memory.size
+            putbyte(b, 0x3f);  putuleb(b, (u32)in->b);  // memory.size
         } else {
             putconst(b, 0x42, 2);
             putbyte(b, 0x88);
@@ -1134,12 +1193,14 @@ static void putbody(Buf *out, Module *m, Func *f, b32 twin, Arena scratch)
 {
     Buf body = newbuf(&scratch, MAXOUT/2);
 
-    // Locals, in runs of one type; the twin's temporary last
+    // Locals, in runs of one type; the twin's temporaries last: an i32,
+    // and with MEMORY64 an i64, for the dynamic charges
+    b32 wide = twin && (m->features & SMITH_MEMORY64);
     i32 runs = 0;
     for (i32 i = 0; i < f->nlocals; i++) {
         runs += !i || f->locals[i]!=f->locals[i-1];
     }
-    putuleb(&body, (u64)(runs + (twin ? 1 : 0)));
+    putuleb(&body, (u64)(runs + (twin ? 1 : 0) + wide));
     for (i32 i = 0; i < f->nlocals;) {
         i32 n = 1;
         for (; i+n<f->nlocals && f->locals[i+n]==f->locals[i]; n++) {}
@@ -1153,6 +1214,10 @@ static void putbody(Buf *out, Module *m, Func *f, b32 twin, Arena scratch)
     if (twin) {
         putuleb(&body, 1);
         putbyte(&body, T_I32);
+    }
+    if (wide) {
+        putuleb(&body, 1);          // the i64 one, after the i32
+        putbyte(&body, T_I64);
     }
 
     i32 zcount = 0;
@@ -1171,7 +1236,9 @@ static void putbody(Buf *out, Module *m, Func *f, b32 twin, Arena scratch)
                 putcount(&body, count, k);
             }
         } else if (in->op == OP_DYN) {
-            if (twin) {
+            if (twin && in->a>=DYN_BULK64) {
+                putdyn64(&body, in, count, tmp + 1);
+            } else if (twin) {
                 putdyn(&body, in, count, tmp);
             }
         } else {
@@ -1214,14 +1281,15 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
     }
     putsection(&out, 1, &sec);
 
-    if (m->nhosts) {
-        putuleb(&sec, (u64)m->nhosts);
+    if (m->nhosts || m->nmemimp) {
+        putuleb(&sec, (u64)(m->nhosts + m->nmemimp));
         for (i32 i = 0; i < m->nhosts; i++) {
             putname(&sec, m->hosts[i]<NHOSTS ? "host" : "peer", -1);
             putname(&sec, importspec(m->hosts[i])->name, -1);
             putbyte(&sec, 0);
             putuleb(&sec, (u64)m->hosttype[i]);
         }
+        putmemimports(&sec, m);
         putsection(&out, 2, &sec);
     }
 
@@ -1236,12 +1304,16 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
         for (i32 i = 0; i < m->ntables; i++) {
             Table *t = m->tables + i;
             putbyte(&sec, t->type);
-            putlimits(&sec, t->hasmax, t->min, t->max);
+            putlimits(&sec, t->hasmax | t->addr64<<2, t->min, t->max);
         }
         putsection(&out, 4, &sec);
     }
 
-    if (m->hasmem) {
+    if (m->features & SMITH_M7) {
+        if (putmemsec(&sec, m)) {
+            putsection(&out, 5, &sec);
+        }
+    } else if (m->hasmem) {
         putuleb(&sec, 1);
         putlimits(&sec, m->memhasmax, m->memmin, m->memmax);
         putsection(&out, 5, &sec);
@@ -1267,7 +1339,8 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
     }
     putsection(&out, 6, &sec);
 
-    i32 nexports = m->nfuncs + m->nglobals + m->ntables + m->hasmem + twin;
+    i32 nmems    = m->features&SMITH_M7 ? m->nmems : m->hasmem;
+    i32 nexports = m->nfuncs + m->nglobals + m->ntables + nmems + twin;
     putuleb(&sec, (u64)nexports);
     for (i32 i = 0; i < m->nfuncs; i++) {
         putname(&sec, "f", i);
@@ -1288,10 +1361,10 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
         putbyte(&sec, 1);
         putuleb(&sec, (u64)i);
     }
-    if (m->hasmem) {
-        putname(&sec, "mem", -1);
+    for (i32 i = 0; i < nmems; i++) {
+        putname(&sec, "mem", i ? i : -1);       // "mem", "mem1", ...
         putbyte(&sec, 2);
-        putuleb(&sec, 0);
+        putuleb(&sec, (u64)i);
     }
     if (twin) {
         putname(&sec, "count", -1);
@@ -1325,7 +1398,8 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
                 if (e->off.n) {
                     putcexpr(&sec, &e->off);
                 } else {
-                    putinit(&sec, 0x41, e->offset);
+                    u8 t = tableat(m, e->table);
+                    putinit(&sec, t==T_I32 ? 0x41 : 0x42, e->offset);
                 }
             }
             if (e->mode!=SEG_ACTIVE || named) {
@@ -1364,11 +1438,15 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
         putuleb(&sec, (u64)m->ndatas);
         for (i32 i = 0; i < m->ndatas; i++) {
             Data *d = m->datas + i;
-            putbyte(&sec, d->mode==SEG_PASSIVE ? 1 : 0);
+            putbyte(&sec, d->mode==SEG_PASSIVE ? 1 : d->named ? 2 : 0);
+            if (d->named) {
+                putuleb(&sec, (u64)d->memory);
+            }
             if (d->off.n) {
                 putcexpr(&sec, &d->off);
             } else if (d->mode != SEG_PASSIVE) {
-                putinit(&sec, 0x41, d->offset);
+                u8 t = dataat(m, d);
+                putinit(&sec, t==T_I32 ? 0x41 : 0x42, (i64)d->offset);
             }
             putuleb(&sec, (u64)d->len);
             putbytes(&sec, d->bytes, d->len);
@@ -1394,10 +1472,10 @@ struct Smith {
 
 // The 3.0 features the module uses: SMITH_TAILCALL for any tail call,
 // SMITH_EXTCONST for any extended constant expression, SMITH_PEER for
-// any import from the peer.
+// any import from the peer, and M7's (usesmems).
 static u32 usesfeatures(Module *m)
 {
-    u32 r = 0;
+    u32 r = usesmems(m);
     for (i32 i = 0; i < m->nhosts; i++) {
         r |= m->hosts[i]>=NHOSTS ? (u32)SMITH_PEER : 0;
     }
@@ -1460,7 +1538,8 @@ enum : i64 {
     SIDEFUEL  = 1<<20,              // the side exec's fuel per call
     TWINSCALE = 8,                  // the twin's fuel, relative
     MAXCALLS  = 16,                 // export calls per input
-    MAXEXPORTS = MAXFUNCS + MAXGLOBALS + MAXTABLES + 4,
+    MAXEXPORTS = MAXFUNCS + MAXGLOBALS + MAXTABLES + 4 + MAXMEMS-1,  // M7:
+                                    //   mem1, mem2, mem3
 };
 
 static char const *fuzzname    = "smith";
@@ -1793,6 +1872,7 @@ struct Run {
     swashm_Result    init;          // instantiate's
     Host             host;
     swashm_Func     *imports[MAXIMPORTS];
+    swashm_Extern    externs[MAXIMPORTS];   // every import, as passed
     i32              nimports;
     swashm_Instance *peer;          // the peer's, for imports from "peer"
     swashm_Func     *funcs[MAXEXPORTS];     // by export index, or 0
@@ -1900,6 +1980,25 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
             check(imports[i].kind==SWASHM_EXTERN_FUNC, "unknown peer import");
             r->imports[i] = imports[i].as.func;
             continue;
+        } else if (p.type.kind == SWASHM_EXTERN_MEMORY) {
+            // smith_mem.cpp's "mem<k>": an earlier import of the name
+            // is the same memory, else a new one of the import's type
+            for (swashm_Size j = 0; j<i && !imports[i].kind; j++) {
+                swashm_Str q = swashm_importinfo(m, j).name;
+                if (imports[j].kind==SWASHM_EXTERN_MEMORY &&
+                    q.len==p.name.len && !memcmp(q.data, p.name.data,
+                                                 (uz)q.len)) {
+                    imports[i] = imports[j];
+                }
+            }
+            if (!imports[i].kind) {
+                imports[i].kind      = SWASHM_EXTERN_MEMORY;
+                imports[i].as.memory = swashm_newmemory(r->store, &p.type);
+                if (!imports[i].as.memory) {
+                    return SETUP_FAIL;
+                }
+            }
+            continue;
         }
         i32 h = 0;
         for (; h<NHOSTS && !samestr(p.name, hostspecs[h].name); h++) {}
@@ -1917,6 +2016,9 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
         r->imports[i]      = f;
     }
     r->nimports = (i32)n;
+    for (swashm_Size i = 0; i < n; i++) {
+        r->externs[i] = imports[i];
+    }
 
     swashm_setfuel(r->x, rc->fuel);
     swashm_setfuel(r->side, rc->sidefuel);
@@ -2252,7 +2354,8 @@ static swashm_Module *loadsmith(Arena *a, u8 *wasm, iz len, b32 plain)
     u8               *mem  = alloc<u8>(a, cap);
     swashm_Arena      perm = {(char *)mem, (char *)mem + cap};
     swashm_LoadConfig conf = {};
-    conf.features = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST;
+    conf.features = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
+                    SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64;
     swashm_Load ld = swashm_load(&perm, swashm_Arena{}, {wasm, len}, &conf);
     swashm_testset(0);
     if (!ld.module) {
@@ -2380,10 +2483,12 @@ static void writefile(char const *path, u8 *p, iz len)
 // before encoding; reports and fails on every one below min. With 3.0
 // features (-x), also return_call, return_call_indirect, and modules
 // with extended constants, with peer imports, and (-r) prologues with
-// a tail call, and calling through a table, the peer and a host.
+// a tail call, and calling through a table, the peer and a host. With
+// M7's (-y), also smith_mem.cpp's memcensus items.
 static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
 {
     static i64 counts[256];
+    static i64 m7[NMEMCENSUS];
     i64 m6[8] = {};                 // 0x12, 0x13, ext, peer, prologues
     u64 rng = 1;
     for (i32 i = 0; i < n; i++) {
@@ -2413,6 +2518,7 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         u32 used = usesfeatures(m);
         m6[2] += !!(used & SMITH_EXTCONST);
         m6[3] += !!(used & SMITH_PEER);
+        memcensus(m, m7);
     }
     i32 low = 0;
     static char const *what[] = {
@@ -2424,6 +2530,17 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         if (m6[i]<min && (i<4 || cfg.recurse) && (i!=3 || !cfg.diff)) {
             printf("smith: %s appear %lld times, below %d\n", what[i],
                    (long long)m6[i], min);
+            low++;
+        }
+    }
+    for (i32 i = 0; (cfg.features & SMITH_M7) && i < NMEMCENSUS; i++) {
+        MemCensus c = memcensusitem(cfg, i);
+        if (c.what && m7[i]<min) {
+            printf("smith: %s", c.what);
+            if (c.op >= 0) {
+                printf(" 0x%x", c.op);
+            }
+            printf(" appear %lld times, below %d\n", (long long)m7[i], min);
             low++;
         }
     }
@@ -2452,6 +2569,8 @@ int main(int argc, char **argv)
             twin = 1;
         } else if (!strcmp(argv[i], "-x")) {
             cfg.features = SMITH_M6;
+        } else if (!strcmp(argv[i], "-y")) {
+            cfg.features = SMITH_M6 | SMITH_M7;
         } else if (!strcmp(argv[i], "-p")) {
             peer = 1;
         } else if (!strcmp(argv[i], "-r")) {
@@ -2467,7 +2586,7 @@ int main(int argc, char **argv)
             min = atoi(argv[++i]);
             n   = atoi(argv[++i]);
         } else {
-            fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] [-x] "
+            fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] [-x | -y] "
                     "[-p | -n N DIR | -c MIN N]\n");
             return 1;
         }

@@ -3,7 +3,7 @@
 #
 #   tools/remote/stop.sh HOST...
 #
-# Kills the run's host.sh (its PID in BASE/swashm-remote/pid, written
+# Kills the run's host.sh (its PID in BASE/WORK/pid, written
 # by host.sh itself) and the processes under it, such as a compiler or
 # runner, and nothing else: on the XP laptop only processes the scripts
 # started may be stopped, and only by PID (~/.claude/test-hosts.md).

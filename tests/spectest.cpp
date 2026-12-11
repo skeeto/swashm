@@ -16,7 +16,9 @@
 //                     commands, run assert_malformed and assert_invalid,
 //                     and skip every other command; an assert_invalid
 //                     module that wabt encoded without its data count
-//                     section loads again with one (adddatacount)
+//                     section loads again with one (adddatacount),
+//                     and one whose huge alignment wabt wrote as 0
+//                     loads again with 0x3f (fixalign)
 //   --strict-text     a load or link error whose message does not start
 //                     with the expected text fails the command (else
 //                     it warns)
@@ -1776,6 +1778,26 @@ static Str adddatacount(Arena *a, Str w)
     return concat(a, head, cuthead(w, code));
 }
 
+// wabt 1.0.42 encodes a memarg's alignment of 2^32 or more as flags 0,
+// so align.wast:1017 (align=2^63 with an offset out of range for an i32
+// memory) fails on the offset where the suite, written in text, expects
+// the alignment error the reference reports first. The reference encoder
+// writes the alignment's exponent. Returns w with the flags byte of the
+// load or store (0x28-0x3e) at the error's offset, a 0, replaced by 0x3f
+// (2^63: any exponent past natural gives the same verdict), or a null
+// Str if those bytes are not such an instruction. Only assert_invalid
+// uses this (runreject), and only for that expected text.
+static Str fixalign(Arena *a, Str w, iz offset)
+{
+    if (offset<8 || offset>=w.len-1 || w[offset]<0x28 || w[offset]>0x3e ||
+        w[offset+1]) {
+        return {};
+    }
+    Str r = concat(a, w, {});
+    r[offset+1] = 0x3f;
+    return r;
+}
+
 enum : u8 {
     PATTERN = 0xa5,                 // census: untouched scratch bytes
 };
@@ -3000,6 +3022,23 @@ static void runreject(File *f, Cmd *c, Arena tmp, i32 want)
         Loaded retry = {};
         retry.path = ld.path;
         retry.wasm = adddatacount(&tmp, ld.wasm);
+        if (retry.wasm.data) {
+            perm = *f->perm;
+            ld   = loadbytes(f, c, &perm, &tmp, retry);
+            if (!loaded(f, c, &ld)) {
+                return;
+            }
+        }
+    }
+    // A wabt artifact (fixalign): likewise for a huge alignment.
+    Str bigalign = "alignment must not be larger than natural";
+    Str badoff   = "offset out of range";
+    if (want==SWASHM_INVALID && ld.ld.status==SWASHM_INVALID &&
+        startswith(c->text, bigalign) &&
+        startswith(fromswashm(ld.ld.message), badoff)) {
+        Loaded retry = {};
+        retry.path = ld.path;
+        retry.wasm = fixalign(&tmp, ld.wasm, (iz)ld.ld.offset);
         if (retry.wasm.data) {
             perm = *f->perm;
             ld   = loadbytes(f, c, &perm, &tmp, retry);

@@ -20,6 +20,11 @@
 // funcref must be a function of this store (funcword), an externref a
 // tagged word (§4.7). Owner: M2 embed.
 //
+// M7 (§11.4, memh): memories and tables of either address type. An i64
+// memory's type allows 2^48 pages and an i64 table's any u64 max, but
+// mempages and tableelems cap both as they do i32 ones (memmax,
+// tablemax), and no table ever holds 2^32 elements.
+//
 // This is free and unencumbered software released into the public domain.
 
 #if defined(__SANITIZE_ADDRESS__)
@@ -40,6 +45,16 @@ enum : u64 { PAGE = 65536 };
 static iz maxsize()
 {
     return (iz)((uz)-1 >> 1);
+}
+
+// The max a hook sees: a memory's byte limit, but no more than the
+// largest multiple of 64 KiB that fits an iz, so it never wraps and
+// stays a whole number of pages (doc/embedding.md §4). No size passed
+// with it exceeds it: memtypeok and plan bound min, memgrow the rest.
+static iz hookmax(u64 max)
+{
+    u64 top = (u64)maxsize()/PAGE*PAGE;
+    return (iz)(max<top ? max : top);
 }
 
 // Object checks: the magic word, and the store when one is given.
@@ -371,8 +386,7 @@ void swashm_release(swashm_Store *s)
         return;
     }
     for (swashm_Memory *m = s->hooked; m; m = m->next) {
-        u64 max = m->max<(u64)maxsize() ? m->max : (u64)maxsize();
-        hookcall(s, m->base, (iz)m->cap, 0, (iz)max);
+        hookcall(s, m->base, (iz)m->cap, 0, hookmax(m->max));
         m->base = (u8 *)m;
         m->size = m->cap = m->max = 0;
     }
@@ -441,6 +455,8 @@ swashm_Exec *swashm_newexec(swashm_Store *s, swashm_ExecConfig *config)
     x->stub[2].h = labels[IR_EXIT];         //   at the arguments
     x->calli     = labels[IR_CALLI];        // for callhostfn
     x->tcalli    = labels[IR_TCALLI];
+    x->calli64   = labels[IR_CALLI64];      // M7: i64 tables
+    x->tcalli64  = labels[IR_TCALLI64];
     execreset(x);
     x->stop      = x->r;
     x->next      = s->execs;
@@ -552,12 +568,22 @@ int swashm_charge(swashm_Call *call, long long fuel)
 
 // Memories (§3.5)
 
+// The page limit of a memory type: 2^16 for i32 addresses, 2^48 for
+// i64 (M7), but never so many that the size in bytes wraps a u64.
+static u64 mempagelimit(Limits lim)
+{
+    u64 top = lim.flags&SWASHM_ADDR64 ? SWASHM_MAXPAGES64 : SWASHM_MAXPAGES32;
+    return top<~(u64)0/PAGE ? top : ~(u64)0/PAGE;
+}
+
 // A memory's byte limit: the least of its declared max, the type's
-// limit, and the store's cap. Limits were validated: min <= max.
+// limit, and the store's cap. Limits were validated: min <= max. Below
+// 2^64 for any cap, so neither it nor a size wraps (§11.4).
 static u64 memmax(swashm_Store *s, Limits lim)
 {
-    u64 pages = lim.flags&SWASHM_HASMAX ? lim.max : SWASHM_MAXPAGES32;
-    pages = pages<SWASHM_MAXPAGES32 ? pages : SWASHM_MAXPAGES32;
+    u64 top   = mempagelimit(lim);
+    u64 pages = lim.flags&SWASHM_HASMAX ? lim.max : top;
+    pages = pages<top ? pages : top;
     pages = pages<s->conf.mempages ? pages : s->conf.mempages;
     return pages * PAGE;
 }
@@ -586,29 +612,28 @@ static void meminit(swashm_Store *s, swashm_Memory *m, Limits lim, u8 *base,
 static u8 *hooknew(swashm_Store *s, Limits lim)
 {
     u64 min = lim.min * PAGE;
-    u64 max = memmax(s, lim);
-    max = max<(u64)maxsize() ? max : (u64)maxsize();
-    return (u8 *)hookcall(s, 0, 0, (iz)min, (iz)max);
+    return (u8 *)hookcall(s, 0, 0, (iz)min, hookmax(memmax(s, lim)));
 }
 
 // Give a block back to the hook.
 static void hookfree(swashm_Store *s, u8 *base, Limits lim)
 {
-    u64 max = memmax(s, lim);
-    max = max<(u64)maxsize() ? max : (u64)maxsize();
-    hookcall(s, base, (iz)(lim.min*PAGE), 0, (iz)max);
+    hookcall(s, base, (iz)(lim.min*PAGE), 0, hookmax(memmax(s, lim)));
 }
 
-// Is a memory type acceptable to this store: valid 2.0 limits within
-// the cap, and a min size that fits an iz?
+// Is a memory type acceptable to this store: valid limits for its
+// address type (i64 from M7) within the cap, and a min size that fits
+// an iz?
 static b32 memtypeok(swashm_Store *s, Limits lim)
 {
-    if (lim.flags & ~(u32)SWASHM_HASMAX) {
-        return 0;                           // ADDR64 waits for M7
+    if (lim.flags & ~(u32)(SWASHM_HASMAX | SWASHM_ADDR64)) {
+        return 0;
     }
     b32 hasmax = lim.flags & SWASHM_HASMAX;
-    return lim.min<=SWASHM_MAXPAGES32 && lim.min<=s->conf.mempages &&
-           (!hasmax || (lim.max>=lim.min && lim.max<=SWASHM_MAXPAGES32)) &&
+    u64 top    = lim.flags&SWASHM_ADDR64 ? SWASHM_MAXPAGES64
+                                         : SWASHM_MAXPAGES32;
+    return lim.min<=top && lim.min<=s->conf.mempages &&
+           (!hasmax || (lim.max>=lim.min && lim.max<=top)) &&
            lim.min <= (u64)maxsize()/PAGE;
 }
 
@@ -617,8 +642,10 @@ swashm_Memory *swashm_newmemory(swashm_Store *s, swashm_ExternType *type)
     if (!isstore(s) || !type) {
         return 0;
     }
-    Limits lim = {type->min, type->max, (u32)type->flags & SWASHM_HASMAX};
-    if (type->flags & ~SWASHM_HASMAX || !memtypeok(s, lim)) {
+    u32    fl  = (u32)type->flags & (SWASHM_HASMAX | SWASHM_ADDR64);
+    Limits lim = {type->min, type->max, fl};
+    if (type->flags & ~(SWASHM_HASMAX | SWASHM_ADDR64) ||
+        !memtypeok(s, lim)) {
         return 0;
     }
     if (!(lim.flags & SWASHM_HASMAX)) {
@@ -659,12 +686,14 @@ static i64 memgrow(swashm_Store *s, swashm_Memory *m, u64 pages)
         return -1;
     }
     u64 size = old + pages*PAGE;
+    if (size > (u64)maxsize()) {
+        return -1;                          // an iz, as hookmax (§11.4)
+    }
 
     if (m->flags & MEM_HOOKED) {
         if (size > m->cap) {
-            u64   max = m->max<(u64)maxsize() ? m->max : (u64)maxsize();
-            void *p   = hookcall(s, m->base, (iz)m->cap, (iz)size,
-                                  (iz)max);
+            void *p = hookcall(s, m->base, (iz)m->cap, (iz)size,
+                               hookmax(m->max));
             if (!p) {
                 return -1;
             }
@@ -707,7 +736,9 @@ static i64 memgrow(swashm_Store *s, swashm_Memory *m, u64 pages)
 // Tables (§3.6)
 
 // A table's element limit: the least of its declared max, the i32 index
-// range, and the store's cap.
+// range, and the store's cap. A table never holds 2^32 or more elements,
+// with i64 indexes too (M7), whatever the cap: the 64 handlers rely on
+// it (§11.4).
 static u64 tablemax(swashm_Store *s, Limits lim)
 {
     u64 max = lim.flags&SWASHM_HASMAX ? lim.max : 0xffffffff;
@@ -736,15 +767,18 @@ static void tableinit(swashm_Store *s, swashm_Table *t, u64 type, Limits lim,
 swashm_Table *swashm_newtable(swashm_Store *s, swashm_ExternType *type,
                               swashm_Val init)
 {
-    if (!isstore(s) || !type || type->flags&~SWASHM_HASMAX) {
+    if (!isstore(s) || !type ||
+        type->flags&~(SWASHM_HASMAX | SWASHM_ADDR64)) {
         return 0;
     }
-    u64 cv = cvcheck(s, type->type);
-    Limits lim = {type->min, type->max, (u32)type->flags & SWASHM_HASMAX};
+    u64    cv  = cvcheck(s, type->type);
+    u32    fl  = (u32)type->flags & (SWASHM_HASMAX | SWASHM_ADDR64);
+    Limits lim = {type->min, type->max, fl};
     b32 hasmax = lim.flags & SWASHM_HASMAX;
+    b32 addr64 = lim.flags & SWASHM_ADDR64;   // any u64 max, M7
     if (!cv || !typeisref(type->type) || lim.min>0xffffffff ||
         lim.min>s->conf.tableelems ||
-        (hasmax && (lim.max<lim.min || lim.max>0xffffffff))) {
+        (hasmax && (lim.max<lim.min || (!addr64 && lim.max>0xffffffff)))) {
         return 0;
     }
     if (!hasmax) {

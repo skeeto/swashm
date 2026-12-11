@@ -1,7 +1,8 @@
 // irops_ctl.inc: IR ops for control: branches, calls, returns, fuel, traps
 //
 // Rows IR(NAME, FORMAT, WIDTH, FLAGS); irops.inc explains the columns
-// and the names. Owner: M2 core; M6 tail adds the tail calls, M9 call_ref.
+// and the names. Owner: M2 core; M6 tail adds the tail calls, M7 memh
+// CALLI64 and TCALLI64 (rows from M7's contract), M9 call_ref.
 //
 // This is free and unencumbered software released into the public domain.
 //  name     format width flags
@@ -21,6 +22,8 @@ IR(CALLI,   CALLI, 1, CALLS|CHARGES|TRAPS|X1TYPE|X2FTABLE) // w.hi: a funcref ta
 IR(TCALL,   CALL,  1, CALLS|CHARGES|TRAPS|X1CODE|TERMINATOR)  // reuses the frame (§11.1)
 IR(TCALLX,  CALLX, 1, CALLS|CHARGES|TRAPS|X1FUNC)          // then RETN base, R, where a
 IR(TCALLI,  CALLI, 1, CALLS|CHARGES|TRAPS|X1TYPE|X2FTABLE) //   host callee returns
+IR(CALLI64, CALLI, 1, CALLS|CHARGES|TRAPS|X1TYPE|X2FTABLE) // M7: CALLI and TCALLI on an
+IR(TCALLI64,CALLI, 1, CALLS|CHARGES|TRAPS|X1TYPE|X2FTABLE) //   i64 table, the index u64
 IR(RETP,    N,     1, TERMINATOR)                          // results already in fp[0..R)
 IR(RET1,    A,     1, TERMINATOR)                          // fp[0] = r.a
 IR(RETN,    RETN,  1, TERMINATOR)                          // move r.b slots from r.a to fp[0]

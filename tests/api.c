@@ -1,11 +1,13 @@
 // api.c: a C test of swashm.h: stores, host objects, linking,
 // instantiation, segments, globals, tables, the memory hook, calls,
 // v128 through host function slots and raw calls, backtraces (with
-// those after 3.0 tail calls), and every function's misuse
+// those after 3.0 tail calls), i64 memories and tables and memories by
+// index (3.0, M7), and every function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
-// tailwasm, which uses tail calls (in the default load mask). The
+// tailwasm, which uses tail calls (in the default load mask), and
+// m7wasm, multi-memory and memory64. The
 // execution tests (test_exec) need the translator, the linker and the
 // interpreter; -DSWASHM_API_EXEC=0 leaves them out, for a library whose
 // M2 parts have not all landed. -DSWASHM_API_PLAIN=1, linked with the
@@ -360,7 +362,7 @@ static int failures;
 #define COUNT(a)  ((swashm_Size)(sizeof(a) / sizeof(*(a))))
 
 static char permmem[1<<21];
-static char poolmem[72<<20];
+static char poolmem[74<<20];
 static swashm_Size poolused;
 
 static swashm_Arena region(swashm_Size len)
@@ -2300,8 +2302,8 @@ static void test_misuse(void)
     // Host externs with bad types
     swashm_ExternType t = limits(SWASHM_EXTERN_MEMORY, 0, 2, 1, SWASHM_HASMAX);
     EXPECT(!swashm_newmemory(s, &t));             // min above max
-    t = limits(SWASHM_EXTERN_MEMORY, 0, 1, 0, SWASHM_ADDR64);
-    EXPECT(!swashm_newmemory(s, &t));
+    t = limits(SWASHM_EXTERN_MEMORY, 0, 1, 0, 1<<2);
+    EXPECT(!swashm_newmemory(s, &t));             // no such flag
     t = limits(SWASHM_EXTERN_MEMORY, 0, 70000, 0, 0);
     EXPECT(!swashm_newmemory(s, &t));
     EXPECT(!swashm_newmemory(s, 0) && !swashm_newmemory(0, &t));
@@ -2569,6 +2571,148 @@ static void test_suspendother(void)
 }
 #endif
 
+
+// M7: i64 memories and tables, and memories by index (3.0's
+// multi-memory and memory64)
+
+// (memory $a (export "a") 1 2) (memory $b (export "b") i64 1 3)
+// (table $t (export "t") i64 2 funcref)
+// (data (memory $b) (i64.const 0x10) "hi")
+// (elem (table $t) (i64.const 1) func $size)
+// (func (export "load") (param i64) (result i32)
+//   (i32.load8_u $b (local.get 0)))
+// (func (export "grow") (param i64) (result i64)
+//   (memory.grow $b (local.get 0)))
+// (func $size (export "size") (result i64) (memory.size $b))
+// (func (export "call") (param i64) (result i64)
+//   (call_indirect $t (result i64) (local.get 0)))
+static unsigned char m7wasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x03, 0x60,
+    0x01, 0x7e, 0x01, 0x7f, 0x60, 0x01, 0x7e, 0x01, 0x7e, 0x60, 0x00, 0x01,
+    0x7e, 0x03, 0x05, 0x04, 0x00, 0x01, 0x02, 0x01, 0x04, 0x04, 0x01, 0x70,
+    0x04, 0x02, 0x05, 0x07, 0x02, 0x01, 0x01, 0x02, 0x05, 0x01, 0x03, 0x07,
+    0x29, 0x07, 0x01, 0x61, 0x02, 0x00, 0x01, 0x62, 0x02, 0x01, 0x01, 0x74,
+    0x01, 0x00, 0x04, 0x6c, 0x6f, 0x61, 0x64, 0x00, 0x00, 0x04, 0x67, 0x72,
+    0x6f, 0x77, 0x00, 0x01, 0x04, 0x73, 0x69, 0x7a, 0x65, 0x00, 0x02, 0x04,
+    0x63, 0x61, 0x6c, 0x6c, 0x00, 0x03, 0x09, 0x07, 0x01, 0x00, 0x42, 0x01,
+    0x0b, 0x01, 0x02, 0x0a, 0x1e, 0x04, 0x08, 0x00, 0x20, 0x00, 0x2d, 0x40,
+    0x01, 0x00, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x40, 0x01, 0x0b, 0x04, 0x00,
+    0x3f, 0x01, 0x0b, 0x07, 0x00, 0x20, 0x00, 0x11, 0x02, 0x00, 0x0b, 0x0b,
+    0x09, 0x01, 0x02, 0x01, 0x42, 0x10, 0x0b, 0x02, 0x68, 0x69,
+};
+
+static swashm_Val i64v(long long v)
+{
+    swashm_Val r;
+    memset(&r, 0, sizeof(r));
+    r.type   = SWASHM_I64;
+    r.as.i64 = v;
+    return r;
+}
+
+static void test_m7(void)
+{
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 64<<10;
+    xc.frames = 64;
+    swashm_Arena  r = region(1<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = swashm_newexec(s, &xc);
+    int a64 = SWASHM_HASMAX | SWASHM_ADDR64;
+
+    // Host objects with i64 addresses: u64 limits, ADDR64 reported
+    swashm_ExternType t = limits(SWASHM_EXTERN_MEMORY, 0, 1, 1ULL<<40, a64);
+    swashm_Memory *m = swashm_newmemory(s, &t);
+    EXPECT(m != 0);
+    if (m) {
+        swashm_ExternType et = swashm_externtype(ext(SWASHM_EXTERN_MEMORY, m));
+        EXPECT(et.flags==a64 && et.min==1 && et.max==1ULL<<40);
+        EXPECT(swashm_memgrow(m, 1) == 1);
+        EXPECT(swashm_membytes(m).len == 2*65536);
+        EXPECT(swashm_memgrow(m, 1ULL<<40) == -1);
+        EXPECT(swashm_memgrow(m, ~0ULL) == -1);
+    }
+    t = limits(SWASHM_EXTERN_MEMORY, 0, 1, (1ULL<<48) + 1, a64);
+    EXPECT(!swashm_newmemory(s, &t));
+    t = limits(SWASHM_EXTERN_TABLE, SWASHM_FUNCREF, 1, 1ULL<<33, a64);
+    swashm_Table *tab = swashm_newtable(s, &t, typed(SWASHM_FUNCREF));
+    EXPECT(tab != 0);
+    if (tab) {
+        swashm_ExternType et = swashm_externtype(ext(SWASHM_EXTERN_TABLE, tab));
+        EXPECT(et.flags==a64 && et.min==1 && et.max==1ULL<<33);
+        EXPECT(swashm_tablegrow(tab, 1, typed(SWASHM_FUNCREF)) == 1);
+        EXPECT(swashm_tablegrow(tab, 1ULL<<32, typed(SWASHM_FUNCREF)) == -1);
+        EXPECT(!swashm_tableget(tab, 1ULL<<32).type);
+        EXPECT(swashm_tableset(tab, (1ULL<<32) + 1, typed(SWASHM_FUNCREF))
+               == SWASHM_BADCALL);
+    }
+    t = limits(SWASHM_EXTERN_TABLE, SWASHM_FUNCREF, 1, 1ULL<<33,
+               SWASHM_HASMAX);
+    EXPECT(!swashm_newtable(s, &t, typed(SWASHM_FUNCREF)));
+    t = limits(SWASHM_EXTERN_TABLE, SWASHM_FUNCREF, 1ULL<<32, 0,
+               SWASHM_ADDR64);
+    EXPECT(!swashm_newtable(s, &t, typed(SWASHM_FUNCREF)));
+
+    // A module of two memories, the second i64, and an i64 table, which
+    // the default load mask takes (M7)
+    swashm_Arena scratch = {0, 0};
+    swashm_Str   input   = {m7wasm, COUNT(m7wasm)};
+    swashm_Load  ld      = swashm_load(&perm, scratch, input, 0);
+    EXPECT(ld.status == SWASHM_OK);
+    if (!ld.module) {
+        printf("api: the M7 module: %.*s\n",
+               (int)ld.message.len, (char *)ld.message.data);
+        return;
+    }
+    swashm_Port p = swashm_exportinfo(ld.module, 1);
+    EXPECT(p.type.kind==SWASHM_EXTERN_MEMORY && p.type.flags==a64);
+    EXPECT(p.type.min==1 && p.type.max==3);
+    swashm_Result res = swashm_instantiate(x, ld.module, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Instance *inst = res.instance;
+    if (!inst) {
+        return;
+    }
+    swashm_Memory *ma = swashm_memoryof(inst, 0);
+    swashm_Memory *mb = swashm_memoryof(inst, 1);
+    EXPECT(ma && mb && ma!=mb && !swashm_memoryof(inst, 2));
+    EXPECT(mb == swashm_export(inst, S("b")).as.memory);
+    swashm_Str bytes = swashm_membytes(mb);
+    EXPECT(bytes.len==65536 && bytes.data[0x10]=='h' && bytes.data[0x11]=='i');
+    EXPECT(!swashm_membytes(ma).data[0x10]);
+    swashm_ExternType et = swashm_externtype(ext(SWASHM_EXTERN_MEMORY, mb));
+    EXPECT(et.flags==a64 && et.min==1 && et.max==3);
+    #if SWASHM_API_EXEC
+    swashm_Val v;
+    swashm_Val arg = i64v(0x11);
+    res = swashm_call(x, exportfunc(inst, "load"), &arg, 1, &v, 1);
+    EXPECT(res.status==SWASHM_OK && v.as.i32=='i');
+    arg = i64v(0x100000011);                // a 32-bit address would hit
+    res = swashm_call(x, exportfunc(inst, "load"), &arg, 1, &v, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_MEMORY);
+    EXPECT(swashm_memgrow(mb, 1) == 1);     // the host grows memory 1,
+    res = swashm_call(x, exportfunc(inst, "size"), 0, 0, &v, 1);
+    EXPECT(res.status==SWASHM_OK && v.type==SWASHM_I64 && v.as.i64==2);
+    arg = i64v(2);                          //   past its max: -1 as i64
+    res = swashm_call(x, exportfunc(inst, "grow"), &arg, 1, &v, 1);
+    EXPECT(res.status==SWASHM_OK && v.as.i64==-1);
+    arg = i64v(1);
+    res = swashm_call(x, exportfunc(inst, "grow"), &arg, 1, &v, 1);
+    EXPECT(res.status==SWASHM_OK && v.as.i64==2);
+    EXPECT(swashm_membytes(mb).len == 3*65536);
+    arg = i64v(0x30000ffff);
+    res = swashm_call(x, exportfunc(inst, "load"), &arg, 1, &v, 1);
+    EXPECT(res.status == SWASHM_TRAP);
+    arg = i64v(1);                          // call_indirect, i64 index
+    res = swashm_call(x, exportfunc(inst, "call"), &arg, 1, &v, 1);
+    EXPECT(res.status==SWASHM_OK && v.as.i64==3);
+    arg = i64v(0x100000001);
+    res = swashm_call(x, exportfunc(inst, "call"), &arg, 1, &v, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNDEFINED);
+    #endif
+}
+
 int main(void)
 {
     #if SWASHM_API_PLAIN
@@ -2581,6 +2725,7 @@ int main(void)
     test_link();
     test_init();
     test_hook();
+    test_m7();
     #if SWASHM_API_EXEC
     test_exec();
     test_v128();

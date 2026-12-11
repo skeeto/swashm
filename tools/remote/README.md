@@ -5,7 +5,7 @@ one tarball for every host, the same builds and tests everywhere, logs
 and digests copied back, and the digests compared (G-det, §9.7).
 
     tools/remote/matrix.sh                      # all six hosts
-    tools/remote/matrix.sh ubuntu rat           # some of them
+    tools/remote/matrix.sh ubuntu ppc           # some of them
     tools/remote/report.sh DIR                  # re-report a run
     tools/remote/stop.sh xp                     # stop a host's run
     sh tools/remote/selftest.sh                 # the scripts' own tests
@@ -37,12 +37,14 @@ and digests copied back, and the digests compared (G-det, §9.7).
    digests compare like with like. macOS tar is told to store no
    extended attributes, so GNU and busybox tar extract it quietly.
 2. **Copy** with scp to the host's temporary directory
-   (`swashm-remote.tgz`), then **start**: a short control script on
+   (`swashm-remote.tgz`; the `ppc` profile's name is
+   `swashm-remote-ppc`), then **start**: a short control script on
    the remote shell's stdin (never together with an archive) unpacks
-   into `TMP/swashm-remote`, deleting the previous run's tree, and
-   starts `host.sh` detached. `host.sh` writes its own PID to `pid`
-   first thing (busybox-w32's `$!` is a forkshell, not `host.sh`). A
-   run still going there makes the start refuse (`busy`).
+   into `TMP/swashm-remote` (`ppc`: `TMP/swashm-remote-ppc`),
+   deleting the previous run's tree, and starts `host.sh` detached.
+   `host.sh` writes its own PID to `pid` first thing (busybox-w32's
+   `$!` is a forkshell, not `host.sh`). A run still going there makes
+   the start refuse (`busy`).
 3. **Poll** every 30 s (XP: 120 s) for `DONE`; a host whose `host.sh`
    is gone without `DONE` is `dead`. A PID counts only while it is
    still `host.sh` (below). Only the poll's status line is read, so a
@@ -71,12 +73,12 @@ Release`), `host.sh` runs:
 
 | Step | What |
 |---|---|
-| conf, build | CMake + Ninja, `-DSWASHM_SPEC2_JSON_DIR`, `-DSWASHM_SPEC3_JSON_DIR`, `-DSWASHM_WAST_JSON_DIR`, `-DSWASHM_BENCH=ON` (not rat); the build fails on any `warning:` |
+| conf, build | CMake + Ninja, `-DSWASHM_SPEC2_JSON_DIR`, `-DSWASHM_SPEC3_JSON_DIR`, `-DSWASHM_WAST_JSON_DIR`, `-DSWASHM_BENCH=ON` (not ppc); the build fails on any `warning:` |
 | ctest | the whole CTest suite, gates included, `-j JOBS` |
 | spec2 | `swashm-spectest` over all 148 files in one process, with `--expect-commands N --expect-passed N` (`-e`, default 52893) |
 | plain | the same through `swashm-spectest-test --plain` |
 | digest | `swashm-spectest $DIGEST` over the same files: the SHA-256 of its whole output |
-| spec3, spec3-plain, spec3-digest | the same three over spec3's 241 files with `--level 3.0`, `-E` (default 51284: from M6, 132 files run and the rest exit 77, as `tests/features.inc` says) |
+| spec3, spec3-plain, spec3-digest | the same three over spec3's 241 files with `--level 3.0`, `-E` (default 61094: from M7, 202 files run and the rest exit 77, as `tests/features.inc` says) |
 
 | Host | Profile | Configurations | Jobs | Notes |
 |---|---|---|---|---|
@@ -84,7 +86,7 @@ Release`), `host.sh` runs:
 | Ubuntu VM 192.168.64.11 | `ubuntu` | gcc 15, clang 21 | 6 | |
 | Windows 11 ARM64 VM 192.168.64.6 | `win` | w64devkit GCC 16 | 6 | x86-64 code under emulation |
 | biron.local | `biron` | w64devkit GCC 16 | 12 | cmd.exe login: control scripts go to `w64devkit\bin\sh.exe -l -s` with w64devkit/bin first on PATH; the start command stays connected until host.sh ends |
-| rat.local | `rat` | ppc32 GCC 15 cross, static | 4 | runners and CTests run under qemu-ppc |
+| Ubuntu VM 192.168.64.11 | `ppc` | ppc32 GCC 15 cross, static | 6 | runners and CTests run under qemu-ppc; works in `/tmp/swashm-remote-ppc`, apart from the `ubuntu` row's `/tmp/swashm-remote`. rat.local is retired (M7): the same toolchain on the VM is about six times faster |
 | XP laptop 192.168.1.106 | `xp` | w64devkit GCC 16, i686 | 1 | no CMake: compiles only the library, the test library, `unit`, `api`, `api-plain` and the two runners, with the flags of CMakeLists.txt and tests/CMakeLists.txt, and runs unit, api, api-plain, the runner self-test, the spec, plain and digest steps of both suites, and modes and spec3-modes (what CTest's spec2-strict-text, spec2-digest-MODE and their spec3 tests check elsewhere) |
 
 The XP profile copies `swashm_flags`, `SWASHM_BASEFLAGS`, the API
@@ -103,8 +105,8 @@ and then every process under it as listed just before: on XP, `kill
 -9` ends one process, and its children run on.
 
 **Scheduling.** The Mac and its two VMs share the Mac's cores with the
-fuzz campaigns, so `mac`, `ubuntu` and `win` run one after another with
-6 jobs each; `rat`, `biron` and `xp` run alongside them. Nothing here
+fuzz campaigns, so `mac`, `ubuntu`, `ppc` and `win` run one after another
+with 6 jobs each; `biron` and `xp` run alongside them. Nothing here
 starts, stops or restarts a VM: one that is down shows as
 `unreachable`, and the user starts it from UTM.
 

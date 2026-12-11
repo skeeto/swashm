@@ -13,17 +13,23 @@
 // The 3.0 rows are TE Appendix B's "needs" column; "binary" needs the
 // 3.0 binary changes, taken as all of them. Appendix B missed two files
 // whose counts did not change: binary-leb128 and memory read limits as
-// u64 LEBs (TE §5.6), so before MEMORY64 they get 2.0's message for an
+// u64 LEBs (TE §5.6), so without MEMORY64 they get 2.0's message for an
 // over-long LEB, and memory a malformed for its invalid "memory size",
-// failing --strict-text and --strict-swaps. Owner: M1 runner.
+// failing --strict-text and --strict-swaps. align needs MEMORY64 too:
+// its "offset out of range" cases have u64 offsets (§11.4). tests/wast's
+// 3.0 scripts (runner: --level 3.0) have rows here too, by stem: mem64
+// and multimem (M7). Owner: M1 runner; M7 memv adds the M7 bits.
 //
 // This is free and unencumbered software released into the public domain.
 
 enum : u32 {
-    // M1: decoding and validation of 2.0; M6: tail calls, extended constants
-    SPEC_LOADS = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST,
-    // M2: MVP | POSTMVP; M3: SIMD; M6: as for loads
-    SPEC_RUNS  = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST,
+    // M1: decoding and validation of 2.0; M6: tail calls, extended
+    // constants; M7: multi-memory, memory64
+    SPEC_LOADS = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
+                 SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64,
+    // M2: MVP | POSTMVP; M3: SIMD; M6, M7: as for loads
+    SPEC_RUNS  = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
+                 SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64,
 };
 
 static SpecNeed specneeds[] = {
@@ -41,7 +47,7 @@ static SpecNeed specneeds[] = {
     {30, "relaxed-simd/",           SWASHM_F_RELAXEDSIMD | SWASHM_F_SIMD},
     {30, "simd/",                   SWASHM_F_SIMD},
     {30, "simd/simd_memory-multi",  SWASHM_F_MULTIMEMORY},
-    {30, "align",                   SWASHM_F_MULTIMEMORY},
+    {30, "align",                   SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64},
     {30, "binary",                  SWASHM_F_V3},
     {30, "binary-leb128",           SWASHM_F_MEMORY64},
     {30, "br_if",                   SWASHM_F_FUNCREFS},
@@ -61,6 +67,9 @@ static SpecNeed specneeds[] = {
     {30, "local_init",              SWASHM_F_FUNCREFS},
     {30, "local_tee",               SWASHM_F_FUNCREFS},
     {30, "memory",                  SWASHM_F_MEMORY64},
+    {30, "mem64",                   SWASHM_F_MEMORY64 | SWASHM_F_MULTIMEMORY |
+                                    SWASHM_F_SIMD | SWASHM_F_TAILCALL},
+    {30, "multimem",                SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64},
     {30, "ref",                     SWASHM_F_FUNCREFS},
     {30, "ref_as_non_null",         SWASHM_F_FUNCREFS},
     {30, "ref_is_null",             SWASHM_F_FUNCREFS},

@@ -1,8 +1,9 @@
 # dispatch-baselines.txt: gate-dispatch baselines (tools/dispatch.cmake)
 # "COUNT COMPILER FORMAT cet=N"; changed only by review (design §9.4)
 # arm64: the Mac. x86 (2026-12): Clang-23 cross-compiled on the Mac with
-# the gate flags; GNU-15 ELF on rat (x86_64-linux-gnu-g++, its default
-# -fcf-protection); GNU-16 pe-x86-64 on biron, pe-i386 on the XP laptop.
+# the gate flags; GNU-15 ELF on the Ubuntu VM since M7 round 6
+# (x86_64-linux-gnu-g++ 15.2, its default -fcf-protection; rat before
+# that, now retired); GNU-16 pe-x86-64 on biron, pe-i386 on the XP laptop.
 # M3 fix (simd r1): the SIMD helpers stay out of line, which ended mingw
 # GCC 16's collapsed PE dispatch (one indirect branch) and dropped the
 # helpers' own jump tables from run(). Re-recorded on the Mac (both
@@ -45,15 +46,36 @@
 # TCALLI go to tailhost, a copy of hostcall in h_tail.inc): GNU-16 arm64
 # +1, for the copy's dispatch; every other compiler and target
 # compiles the same code as round 1, its counts unchanged.
-917 Clang-23 mach-o arm64 cet=0
+# M7 (multi-memory, memory64, table64; M7 gate, 2026-12): memh's 44
+# handlers (35 MEMX/LANEMEMX accesses, the M bulk and size/grow ops,
+# TABLE*64, CALLI64, TCALLI64), re-recorded the same way (Clang x86 and
+# both mingw rows cross-compiled on the Mac, GNU-15 on rat): Clang
+# arm64 +42, GNU-16 arm64 +51, Clang x86-64 +42 (PE +41), Clang i386
+# +33, GNU-15 +45, GNU-16 pe-x86-64 +45 and pe-i386 +42; none collapsed.
+# M7 gate round 1 (m7-fix-memh-r1: under clang on x86, MEMXCHECK or's
+# an M access's three bounds failures into one trap branch): Clang i386
+# 729 -> 721 and Clang pe-x86-64 971 -> 973, cross-compiled on the Mac
+# as before; Clang x86-64 (972) unchanged. GCC compiles the same code as
+# round 0 (the change is clang-only; both mingw objects byte-identical),
+# so the GNU rows and the arm64 rows stand.
+# M7 gate round 6 (m7-outline-r6: the 46 M and 64 ops but CALLI64 and
+# TCALLI64 keep a two-instruction entry in run(), t0 = op; goto memx,
+# and memxop in interp.cpp does the op out of line): fewer dispatches
+# and different spills. Re-recorded the same way (Clang x86 and both
+# mingw rows cross-compiled on the Mac), GNU-15 now on the Ubuntu VM
+# (x86_64-linux-gnu-g++ 15.2, rat retired; master gives 912/289 there):
+# Clang arm64 959 -> 918, GNU-16 arm64 981 -> 930, Clang x86-64 972 ->
+# 931, Clang i386 721 -> 692, Clang pe-x86-64 973 -> 931, GNU-15 957 ->
+# 911, GNU-16 pe-x86-64 961 -> 915, pe-i386 916 -> 909; none collapsed.
+918 Clang-23 mach-o arm64 cet=0
 930 GNU-16 mach-o arm64 cet=0
-930 Clang-23 elf64-x86-64 cet=0
-930 Clang-23 elf64-x86-64 cet=1
-696 Clang-23 elf32-i386 cet=0
-930 Clang-23 pe-x86-64 cet=0
-912 GNU-15 elf64-x86-64 cet=1
-916 GNU-16 pe-x86-64 cet=0
-874 GNU-16 pe-i386 cet=0
+931 Clang-23 elf64-x86-64 cet=0
+931 Clang-23 elf64-x86-64 cet=1
+692 Clang-23 elf32-i386 cet=0
+931 Clang-23 pe-x86-64 cet=0
+911 GNU-15 elf64-x86-64 cet=1
+915 GNU-16 pe-x86-64 cet=0
+909 GNU-16 pe-i386 cet=0
 # M5 spills (m5b core r1, 2026-12): "spills COUNT KEY", run()'s
 # stack-pointer operands, the check on ACCKILL (dispatch.cmake), on m5
 # as the gate ran it, recorded the same way as the counts (Clang x86
@@ -72,12 +94,38 @@
 # row re-recorded the same way: Clang x86-64 ELF 712 (+26 on master's
 # 686) and PE 692 (+48), Clang i386 1521, GNU-15 289, GNU-16
 # pe-x86-64 95 and pe-i386 5063; the arm64 rows unchanged.
-spills 46 Clang-23 mach-o arm64 cet=0
+# M7 spills (M7 gate): the new handlers' own, recorded the same way:
+# Clang arm64 53 (+7, in the new handlers and run()'s entry; every 2.0
+# handler's code is the contract's), GNU-16 pe-x86-64 107 (+12) and
+# pe-i386 5691 (+628 over 2,370 more instructions). GNU-16 arm64 (18)
+# and GNU-15 (305) are within theirs, unchanged. Not re-recorded:
+# Clang 23's x86 rows (ELF x86-64 712 -> 978, PE 692 -> 951, i386
+# 1521 -> 2362). There x stays in a callee-saved register no longer:
+# it is reloaded from the frame (movq 0x10(%rsp), %r14) before 234
+# dispatches, the charged branch handlers' among them, the regression
+# M6 round 0 had; those keys fail until memh fixes it (design §17, M7).
+# M7 gate round 1: fixed by m7-fix-memh-r1 (MEMXCHECK, one trap branch
+# per M access under clang x86; 105 edges into the shared trap block
+# had kept x out of a register). x is no longer reloaded before the
+# dispatches: in run(), a stack reload within three instructions of a
+# jmp* comes before 245 of 972 on x86-64 (master 243 of 930, round 0
+# 268) and 230 of 721 on i386 (master 219 of 696, round 0 287). The
+# rest of the excess is the 44 handlers' own spills. Re-recorded the
+# same way: Clang x86-64 ELF 766 (+54 on M6's 712), PE 752 (+60), i386
+# 1934 (+413, the new handlers on six registers).
+# M7 gate round 6 (m7-outline-r6), recorded the same way: the M ops'
+# work left run(), so its spills moved. Clang x86-64 rises (766 -> 832)
+# but away from dispatch: a stack reload within three instructions of a
+# jmp* now comes before 15 of 931 (round 1: 245 of 972; master 243 of
+# 930), i386 87 of 692. Clang arm64 53 -> 57, i386 1934 -> 1623, PE
+# 752 -> 155; GNU-15 289 -> 288 (Ubuntu VM), GNU-16 pe-x86-64 107 ->
+# 87, pe-i386 5691 -> 3683; GNU-16 arm64 24 unchanged.
+spills 57 Clang-23 mach-o arm64 cet=0
 spills 24 GNU-16 mach-o arm64 cet=0
-spills 712 Clang-23 elf64-x86-64 cet=0
-spills 712 Clang-23 elf64-x86-64 cet=1
-spills 1521 Clang-23 elf32-i386 cet=0
-spills 692 Clang-23 pe-x86-64 cet=0
-spills 289 GNU-15 elf64-x86-64 cet=1
-spills 95 GNU-16 pe-x86-64 cet=0
-spills 5063 GNU-16 pe-i386 cet=0
+spills 832 Clang-23 elf64-x86-64 cet=0
+spills 832 Clang-23 elf64-x86-64 cet=1
+spills 1623 Clang-23 elf32-i386 cet=0
+spills 155 Clang-23 pe-x86-64 cet=0
+spills 288 GNU-15 elf64-x86-64 cet=1
+spills 87 GNU-16 pe-x86-64 cet=0
+spills 3683 GNU-16 pe-i386 cet=0

@@ -8,7 +8,7 @@
 // verify), so the call tests overwrite the start of a function's IR with
 // linked EXIT or TRAP cells (storepatch): that exercises invoke, stops,
 // resume, nesting and the start function on run()'s M0 handlers alone.
-// Owner: M2 embed.
+// Owner: M2 embed; M7 memh adds the i64 memories, tables and offsets.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -479,7 +479,7 @@ static void unit_storemem()
     t = memtype(1, 70000, 1);
     expect(!swashm_newmemory(s, &t));
     t = memtype(1, 2, 1);
-    t.flags |= SWASHM_ADDR64;
+    t.flags |= 1<<2;                        // no such flag
     expect(!swashm_newmemory(s, &t));
     expect(!swashm_newmemory(s, 0) && !swashm_newmemory(0, &mt));
     expect(swashm_memgrow(0, 1) == -1);
@@ -1459,6 +1459,261 @@ static void unit_storeextconst()
     expect(streq(r.message, cstr("exec stack too small for initializers")));
 }
 
+
+// M7: i64 memories and tables through the API, the caps that keep sizes
+// from wrapping, and instantiation with i64 segment offsets (§11.4). A
+// 2.0 module stands in for a memory64 one, its limits and offsets
+// patched, which is what module.cpp gives instantiation for one.
+
+// A constant expression of i64.const v.
+static ConstExpr storeconst64(u8 *buf, i64 v)
+{
+    i32 n = 0;
+    buf[n++] = 0x42;
+    for (b32 more = 1; more;) {
+        u8 b = (u8)(v & 0x7f);
+        v >>= 7;
+        more = !((v==0 && !(b&0x40)) || (v==-1 && (b&0x40)));
+        buf[n++] = (u8)(b | (more ? 0x80 : 0));
+    }
+    buf[n++] = 0x0b;
+    ConstExpr e = {};
+    e.beg   = buf;
+    e.len   = n;
+    e.depth = 1;
+    return e;
+}
+
+static void unit_storem7()
+{
+    swashm_Arena      region = storeregion(1<<20);
+    swashm_Config     conf   = {};
+    swashm_ExecConfig xc     = {};
+    conf.mempages   = 6;
+    conf.tableelems = 100;
+    xc.stack        = 4096;
+    xc.frames       = 16;
+    swashm_Store *s = swashm_newstore(&region, &conf);
+    swashm_Exec  *x = swashm_newexec(s, &xc);
+    expect(s && x);
+    if (!s || !x) {
+        return;
+    }
+    expect(x->calli64 && x->calli64!=x->calli);     // for callhostfn
+    expect(x->tcalli64 && x->tcalli64!=x->tcalli);
+
+    // i64 memories: 2^48 pages for the type, mempages for the store, the
+    // result and the type report ADDR64
+    swashm_ExternType mt = memtype(1, 3, 1);
+    mt.flags |= SWASHM_ADDR64;
+    swashm_Memory *m = swashm_newmemory(s, &mt);
+    expect(m && m->flags==(SWASHM_HASMAX|SWASHM_ADDR64) && m->max==3*PAGE);
+    if (m) {
+        expect(swashm_memgrow(m, 2)==1 && m->size==3*PAGE);
+        expect(swashm_memgrow(m, 1) == -1);
+        swashm_ExternType et = swashm_externtype(extmemory(m));
+        expect(et.flags==(SWASHM_HASMAX|SWASHM_ADDR64) && et.min==3);
+    }
+    mt = memtype(1, 70000, 1);
+    expect(!swashm_newmemory(s, &mt));      // i32: 2^16 pages
+    mt.flags |= SWASHM_ADDR64;
+    m = swashm_newmemory(s, &mt);
+    expect(m && m->max==6*PAGE);            // mempages
+    mt = memtype(1, (1ull<<48)+1, 1);
+    mt.flags |= SWASHM_ADDR64;
+    expect(!swashm_newmemory(s, &mt));
+    mt = memtype(1, 1ull<<48, 1);
+    mt.flags |= SWASHM_ADDR64;
+    expect(swashm_newmemory(s, &mt) != 0);
+    mt = memtype(7, 0, 0);
+    mt.flags |= SWASHM_ADDR64;
+    expect(!swashm_newmemory(s, &mt));      // past mempages
+    mt.flags = 1<<2;
+    expect(!swashm_newmemory(s, &mt));
+
+    // A byte max never wraps, whatever mempages says
+    swashm_Store big = *s;
+    big.conf.mempages = ~0ull;
+    Limits lim = {0, 0, SWASHM_ADDR64};
+    expect(memmax(&big, lim) == ((1ull<<48) - 1)*PAGE);
+    lim.flags |= SWASHM_HASMAX;
+    lim.max    = 1ull<<48;
+    expect(memmax(&big, lim) == ((1ull<<48) - 1)*PAGE);
+    lim.max    = 5;
+    expect(memmax(&big, lim) == 5*PAGE);
+    lim = Limits{0, 0, 0};
+    expect(memmax(&big, lim) == 65536*PAGE);
+
+    // i64 tables: any u64 max, but never 2^32 elements
+    swashm_ExternType tt = tabletype(SWASHM_FUNCREF, 2, 1ull<<40, 1);
+    expect(!swashm_newtable(s, &tt, valtyped(SWASHM_FUNCREF)));
+    tt.flags |= SWASHM_ADDR64;
+    swashm_Table *t = swashm_newtable(s, &tt, valtyped(SWASHM_FUNCREF));
+    expect(t && t->max==100 && (t->flags & SWASHM_ADDR64));
+    if (t) {
+        swashm_ExternType et = swashm_externtype(exttable(t));
+        expect(et.flags==(SWASHM_HASMAX|SWASHM_ADDR64) && et.max==1ull<<40);
+    }
+    tt = tabletype(SWASHM_FUNCREF, 1ull<<32, 0, 0);
+    tt.flags |= SWASHM_ADDR64;
+    expect(!swashm_newtable(s, &tt, valtyped(SWASHM_FUNCREF)));
+    big.conf.tableelems = ~0ull;
+    lim = Limits{0, 0, SWASHM_ADDR64};
+    expect(tablemax(&big, lim) == 0xffffffff);
+    lim = Limits{0, 1ull<<40, SWASHM_ADDR64|SWASHM_HASMAX};
+    expect(tablemax(&big, lim) == 0xffffffff);
+
+    // Instantiation: a table of 2^32 elements is refused whatever the cap
+    swashm_Module *lm = LOADW(wlimits);
+    lm->tables[0].lim.min = 1ull<<32;
+    swashm_Arena  rl = storeregion(64<<10);
+    swashm_Config cl = {};
+    cl.tableelems = ~0ull;
+    swashm_Store *sl = swashm_newstore(&rl, &cl);
+    swashm_Exec  *xl = swashm_newexec(sl, &xc);
+    swashm_Result r  = swashm_instantiate(xl, lm, 0, 0);
+    expect(r.status == SWASHM_LIMIT);
+    expect(streq(r.message, cstr("table size exceeds the store's limit")));
+
+    // Data segments into an i64 memory take u64 offsets: 2^32 is out of
+    // bounds, where a 32-bit read would find 0; address types must match
+    u8 c1[16], c2[16];
+    swashm_Module *dm = LOADW(wdataoob);
+    dm->mems[0].flags |= SWASHM_ADDR64;
+    dm->datas[0].offset = storeconst64(c1, 1);
+    dm->datas[1].offset = storeconst64(c2, 1ll<<32);
+    mt = memtype(1, 0, 0);
+    swashm_Memory *m32 = swashm_newmemory(s, &mt);
+    mt.flags |= SWASHM_ADDR64;
+    swashm_Memory *m64 = swashm_newmemory(s, &mt);
+    swashm_Extern imp = extmemory(m32);
+    r = swashm_instantiate(x, dm, &imp, 1);
+    expect(r.status == SWASHM_LINKERR);
+    imp = extmemory(m64);
+    r = swashm_instantiate(x, dm, &imp, 1);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_MEMORY);
+    expect(m64 && m64->base[1]=='a' && m64->base[2]=='b' && !m64->base[0]);
+    dm->datas[1].offset = storeconst64(c2, 65533);
+    r = swashm_instantiate(x, dm, &imp, 1);
+    expect(r.status == SWASHM_OK);
+    expect(m64 && m64->base[65533]=='x' && m64->base[65535]=='z');
+    dm->datas[1].offset = storeconst64(c2, -1);
+    r = swashm_instantiate(x, dm, &imp, 1);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_MEMORY);
+
+    // Element segments into an i64 table likewise
+    swashm_Module *eo = LOADW(welemoob);
+    eo->tables[0].lim.flags |= SWASHM_ADDR64;
+    eo->elems[1].offset = storeconst64(c2, (1ll<<32) + 1);
+    eo->elems[0].offset = storeconst64(c1, 0);
+    tt = tabletype(SWASHM_FUNCREF, 3, 0, 0);
+    tt.flags |= SWASHM_ADDR64;
+    swashm_Table *t64 = swashm_newtable(s, &tt, valtyped(SWASHM_FUNCREF));
+    swashm_Extern eimp[2] = {exttable(t64), extmemory(m32)};
+    r = swashm_instantiate(x, eo, eimp, 2);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_TABLE);
+    expect(t64 && t64->elems[0] && !t64->elems[1]);
+    eo->elems[1].offset = storeconst64(c2, 1);
+    r = swashm_instantiate(x, eo, eimp, 2);
+    expect(r.status == SWASHM_OK);
+    expect(t64 && t64->elems[1] && t64->elems[2]);
+    eimp[0] = exttable(t);                  // i64, but 2 elements of 3
+    r = swashm_instantiate(x, eo, eimp, 2);
+    expect(r.status == SWASHM_LINKERR);
+}
+
+// M7: hooks and instantiation with huge memory64 limits. A hook sees
+// only sizes that fit an iz, a max of whole pages, and size <= max, even
+// when mempages leaves the type's 2^48 pages as the only cap; a grow
+// past an iz fails as -1 instead. A strict hook counts any other call.
+struct StrictHook {
+    byte buf[2<<16];
+    i32  calls;
+    i32  bad;
+    iz   lastmax;
+};
+static StrictHook unit_stricthook;
+
+static void *stricthook(void *ctx, void *ptr, iz old, iz size, iz max)
+{
+    StrictHook *h = (StrictHook *)ctx;
+    h->calls++;
+    h->lastmax = max;
+    if (old<0 || size<0 || max<0 || size>max || old>max ||
+        old%(iz)PAGE || size%(iz)PAGE || max%(iz)PAGE) {
+        h->bad++;
+    }
+    if ((ptr && !size) || size>countof(h->buf)) {  // a signed check, as
+        return 0;                                  //   the contract allows
+    }
+    return ptr ? ptr : h->buf;
+}
+
+// Three own i64 memories of 2^47-1, 2^47-1 and 2 pages: their bytes sum
+// to 2^64 + 2^17, past a u64.
+static u8 wmemwrap[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x13, 0x03, 0x04,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x04, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0x1f, 0x04, 0x02,
+};
+
+static void unit_storem7hook()
+{
+    StrictHook   *h      = &unit_stricthook;
+    swashm_Arena  region = storeregion(256<<10);
+    swashm_Config conf   = {};
+    conf.mempages = ~0ull;
+    conf.alloc    = stricthook;
+    conf.allocctx = h;
+    swashm_Store *s = swashm_newstore(&region, &conf);
+    expect(s != 0);
+    if (!s) {
+        return;
+    }
+    iz top = (iz)((u64)maxsize()/PAGE*PAGE);
+
+    swashm_ExternType mt = memtype(0, 0, 0);
+    mt.flags |= SWASHM_ADDR64;
+    swashm_Memory *m = swashm_newmemory(s, &mt);
+    expect(m && h->calls==1 && h->lastmax==top);
+    if (m) {
+        expect(swashm_memgrow(m, 1ull<<47) == -1);  // 2^63 bytes
+        expect(swashm_memgrow(m, (u64)top/PAGE + 1) == -1);
+        expect(swashm_memgrow(m, 1)==0 && m->size==PAGE);
+        expect(swashm_memgrow(m, (u64)top/PAGE) == -1);
+        expect(swashm_memgrow(m, 2) == -1);         // the hook's refusal
+        expect(m->size == PAGE);
+        swashm_Str b = swashm_membytes(m);
+        expect(b.len == (iz)PAGE);
+    }
+    swashm_release(s);
+    expect(h->calls==4 && h->lastmax==top);
+    expect(!h->bad);
+
+    // The plan saturates instead of wrapping, so instantiation is OOM
+    // with nothing taken, never a sizing check that passes
+    swashm_Module *mm = LOADW(wmemwrap);
+    expect(mm && mm->nmems==3);
+    swashm_Arena      rw = storeregion(256<<10);
+    swashm_Config     cw = {};
+    swashm_ExecConfig xc = {};
+    cw.mempages = ~0ull;
+    xc.stack    = 4096;
+    xc.frames   = 16;
+    swashm_Store *sw = swashm_newstore(&rw, &cw);
+    swashm_Exec  *xw = swashm_newexec(sw, &xc);
+    expect(sw && xw);
+    if (!mm || !sw || !xw) {
+        return;
+    }
+    expect(planbytes(sw, mm) == ~(u64)0);
+    byte *beg = sw->region.beg;
+    byte *end = sw->region.end;
+    swashm_Result r = swashm_instantiate(xw, mm, 0, 0);
+    expect(r.status == SWASHM_OOM);
+    expect(sw->region.beg==beg && sw->region.end==end);
+}
+
 static void unit_store()
 {
     unit_storenew();
@@ -1472,6 +1727,8 @@ static void unit_store()
     unit_storecall();
     unit_storev128();
     unit_storeextconst();
+    unit_storem7();
+    unit_storem7hook();
 }
 
 #undef LOADW

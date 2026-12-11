@@ -18,7 +18,7 @@
 #   win      w64devkit GCC 16 (the Windows 11 ARM64 VM: x86-64 code
 #            under emulation)
 #   biron    w64devkit GCC 16 (Windows 11 x86-64)
-#   rat      powerpc-linux-gnu-gcc, static, run by qemu-ppc
+#   ppc      powerpc-linux-gnu-gcc, static, run by qemu-ppc
 #   xp       w64devkit GCC 16 (i686, Windows XP), no CMake: compiles
 #            unit, api, api-plain and the two runners directly, with
 #            the flags of CMakeLists.txt and tests/CMakeLists.txt
@@ -441,7 +441,7 @@ win|biron)
             -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
     done
     ;;
-rat)
+ppc)
     powerpc-linux-gnu-g++ --version | head -1 >> "$R/env.txt"
     cat > "$W/ppc.cmake" <<'EOF'
 set(CMAKE_SYSTEM_NAME Linux)
