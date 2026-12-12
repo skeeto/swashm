@@ -1,12 +1,11 @@
 // fuzz_api.cpp: the embedding API two ways, and its misuse (§2, §9.5)
 //
 // Input: smith's bytes (fuzz/smith.cpp; tail calls, extended constants,
-// multi-memory and memory64 on, no peer imports, which Q could not
-// resolve), then the
-// harness's: reentry on the caller's exec or a side exec, whether
-// yields stop, and a sequence of API operations. The module loads
-// once, optimized, and instantiates in three stores, each with smith's
-// host functions:
+// multi-memory, memory64 and relaxed SIMD on, no peer imports, which Q
+// could not resolve), then the harness's: reentry on the caller's exec
+// or a side exec, whether yields stop, and a sequence of API operations.
+// The module loads once, optimized, and instantiates in three stores,
+// each with smith's host functions:
 //   P  smith's setup: memories in the store region (its own PREGION),
 //      imports passed directly, calls through swashm_call;
 //   Q  memories from a swashm_Alloc hook (calloc'd reservations, never
@@ -885,7 +884,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig    cfg = {};
-    cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7;  // no peer
+    cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, 0);

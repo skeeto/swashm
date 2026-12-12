@@ -2,6 +2,8 @@
 //
 //   $ corpusdigest [-0] CORPUS [DIGESTS]
 //   $ corpusdigest -7 REGRESS
+//   $ corpusdigest -8 REGRESS
+//   $ corpusdigest -l REGRESS
 //
 // For each target that hands its input to smith, reads every file of
 // CORPUS/<target>/ and makes the module as the target does, with its
@@ -15,11 +17,11 @@
 // Prints one line per target, "TARGET COUNT DIGEST", or with DIGESTS
 // compares them with that file's lines and exits 1 on any difference.
 // With DIGESTS it also checks that each 3.0 feature a target configures
-// (tail calls, the peer, extended constants, multi-memory, memory64) is
-// used by the modules of at least MINUSES of its inputs, and exits 1 if
-// not: a campaign starts from these seeds, so a feature without them is
-// left to mutations of the lead byte (M7's corpus had none for its two
-// features). The counts go to stderr.
+// (tail calls, the peer, extended constants, multi-memory, memory64,
+// relaxed SIMD) is used by the modules of at least MINUSES of its
+// inputs, and exits 1 if not: a campaign starts from these seeds, so a
+// feature without them is left to mutations of the lead byte (M7's
+// corpus had none for its two features). The counts go to stderr.
 //
 // A change to smith's input format, such as M6's lead byte (0 is the
 // 2.0 generator, byte for byte), must carry the corpus along: prefixed
@@ -41,7 +43,23 @@
 // succeed and fail, table64 and CALLI64, and in fuzz_resume a refuel
 // inside memx. An input that no longer makes an M7 module (a change to
 // smith's input format, or a target configured without M7) fails.
-// Owner: M6 fuzz; -7, M7 smith.
+//
+// -8 does the same for M8: "m8-exec-*" inputs whose modules use relaxed
+// SIMD (fuzz-regress-m8), in every target here but fuzz_stack, whose
+// functions recurse first, so its inputs seldom execute any. Each is
+// named for the relaxed opcodes (256-275) it executes, found with a
+// dispatch probe on each opcode's last IR cell; together a target's
+// execute all 20 (fuzz_diff: the 14 that alias 2.0's, all config.diff
+// allows). The same inputs are in fuzz/corpus, so a campaign starts
+// from them too.
+//
+// -l checks the lead byte of every input in REGRESS/<target>/: its
+// reserved bits (SMITH_LEADBITS up) are clear, and setting them changes
+// nothing in the module, so that a feature claiming the next bit (M9's
+// FUNCREFS, bit 5) leaves every finding making the module it made
+// (fuzz-regress-lead, label fuzz-regress). A new finding with any set
+// clears them first: smith reads them as 0.
+// Owner: M6 fuzz; -7, M7 smith; relaxed SIMD and -8, M8 relaxed; -l, M8 fuzz.
 //
 // This is free and unencumbered software released into the public domain.
 #define _FILE_OFFSET_BITS 64        // before any include
@@ -70,6 +88,7 @@ static struct {
     {SMITH_EXTCONST,    "extconst"},
     {SMITH_MULTIMEMORY, "multimemory"},
     {SMITH_MEMORY64,    "memory64"},
+    {SMITH_RELAXEDSIMD, "relaxedsimd"},
 };
 
 // Kinds of target input
@@ -86,15 +105,21 @@ struct Target {
     u32         features;
 };
 
-// The targets on smith's modules and their configurations
+// The targets on smith's modules and their configurations: every 3.0
+// feature, or all but the peer
+enum : u32 {
+    ALL3   = SMITH_M6 | SMITH_M7 | SMITH_M8,
+    NOPEER = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8,
+};
+
 static Target targets[] = {
-    {"fuzz_api",    IN_SMITH, 0, 0, SMITH_TAILCALL|SMITH_EXTCONST|SMITH_M7},
-    {"fuzz_chaos",  IN_SMITH, 0, 0, SMITH_M6|SMITH_M7},
-    {"fuzz_diff",   IN_SMITH, 1, 0, SMITH_TAILCALL|SMITH_EXTCONST|SMITH_M7},
-    {"fuzz_oom",    IN_OOM,   0, 0, SMITH_TAILCALL|SMITH_EXTCONST|SMITH_M7},
-    {"fuzz_resume", IN_SMITH, 0, 0, SMITH_M6|SMITH_M7},
-    {"fuzz_run",    IN_SMITH, 0, 0, SMITH_M6|SMITH_M7},
-    {"fuzz_stack",  IN_SMITH, 0, 1, SMITH_M6|SMITH_M7},
+    {"fuzz_api",    IN_SMITH, 0, 0, NOPEER},
+    {"fuzz_chaos",  IN_SMITH, 0, 0, ALL3},
+    {"fuzz_diff",   IN_SMITH, 1, 0, NOPEER},
+    {"fuzz_oom",    IN_OOM,   0, 0, NOPEER},
+    {"fuzz_resume", IN_SMITH, 0, 0, ALL3},
+    {"fuzz_run",    IN_SMITH, 0, 0, ALL3},
+    {"fuzz_stack",  IN_SMITH, 0, 1, ALL3},
 };
 
 static u64 hashbytes(u64 h, u8 *p, iz len)
@@ -205,15 +230,21 @@ static Digest digestdir(Arena a, Target *t, b32 legacy, char const *corpus)
     return r;
 }
 
-// -7: the m7-exec-* inputs of each target's regress directory, which
-// must exist and make M7 modules. Returns the exit status.
-static i32 checkm7(Arena a, char const *regress)
+// -7 and -8 (m): the m7-exec-* or m8-exec-* inputs of each target's
+// regress directory, which must exist and make modules using M7's or
+// M8's features; -8 skips fuzz_stack (recurse). Returns the exit status.
+static i32 checkexec(Arena a, char const *regress, i32 m)
 {
-    static char const prefix[] = "m7-exec-";
+    char const *prefix = m==7 ? "m7-exec-" : "m8-exec-";
+    u32         bits   = m==7 ? SMITH_M7 : SMITH_M8;
+    iz          plen   = (iz)strlen(prefix);
     i32 bad = 0;
     u8 *buf = alloc<u8>(&a, MAXFILE+1);
     for (i32 i = 0; i < countof(targets); i++) {
         Target *t = targets + i;
+        if (m==8 && t->recurse) {
+            continue;
+        }
         char    path[4096];
         snprintf(path, sizeof(path), "%s/%s", regress, t->name);
         DIR *dir = opendir(path);
@@ -223,7 +254,7 @@ static i32 checkm7(Arena a, char const *regress)
         }
         i32 count = 0;
         for (dirent *e; (e = readdir(dir));) {
-            if (strncmp(e->d_name, prefix, sizeof(prefix)-1)) {
+            if (strncmp(e->d_name, prefix, (uz)plen)) {
                 continue;
             }
             snprintf(path, sizeof(path), "%s/%s/%s", regress, t->name,
@@ -241,15 +272,15 @@ static i32 checkm7(Arena a, char const *regress)
                 cfg.features = t->features;
                 uses = smith(&fa, input+off, len-off, cfg).features;
             }
-            if (!(uses & SMITH_M7)) {
-                fprintf(stderr, "corpusdigest: %s makes no M7 module\n",
-                        path);
+            if (!(uses & bits)) {
+                fprintf(stderr, "corpusdigest: %s makes no M%d module\n",
+                        path, m);
                 bad = 1;
             }
             count++;
         }
         closedir(dir);
-        printf("%s %d m7-exec\n", t->name, count);
+        printf("%s %d m%d-exec\n", t->name, count, m);
         if (!count) {
             fprintf(stderr, "corpusdigest: no %s* in %s/%s\n", prefix,
                     regress, t->name);
@@ -259,17 +290,86 @@ static i32 checkm7(Arena a, char const *regress)
     return bad;
 }
 
+// -l: every input of each target's regress directory has its lead
+// byte's reserved bits clear, and smith ignores them. Returns the exit
+// status.
+static i32 checklead(Arena a, char const *regress)
+{
+    u8  reserved = (u8)(0xff << SMITH_LEADBITS);
+    i32 bad      = 0;
+    u8 *buf      = alloc<u8>(&a, MAXFILE+1);
+    for (i32 i = 0; i < countof(targets); i++) {
+        Target *t = targets + i;
+        char    path[4096];
+        snprintf(path, sizeof(path), "%s/%s", regress, t->name);
+        DIR *dir = opendir(path);
+        if (!dir) {
+            fprintf(stderr, "corpusdigest: cannot open %s\n", path);
+            return 2;
+        }
+        i32 count = 0;
+        for (dirent *e; (e = readdir(dir));) {
+            if (e->d_name[0] == '.') {
+                continue;
+            }
+            snprintf(path, sizeof(path), "%s/%s/%s", regress, t->name,
+                     e->d_name);
+            iz    len   = readinput(buf, path);
+            Arena fa    = a;
+            u8   *input = alloc<u8>(&fa, len+1);
+            memcpy(input, buf, (uz)len);
+            iz off = smithoffset(t, input, len);
+            if (off<0 || len<=off) {
+                continue;
+            }
+            count++;
+            if (input[off] & reserved) {
+                fprintf(stderr, "corpusdigest: %s: lead byte %02x has "
+                        "reserved bits set (clear them)\n", path,
+                        input[off]);
+                bad = 1;
+                continue;
+            }
+
+            SmithConfig cfg = {};
+            cfg.diff     = t->diff;
+            cfg.recurse  = t->recurse;
+            cfg.features = t->features;
+            Smith want = smith(&fa, input+off, len-off, cfg);
+            input[off] |= reserved;
+            Smith got  = smith(&fa, input+off, len-off, cfg);
+
+            b32 same = want.len==got.len && want.twinlen==got.twinlen &&
+                       !memcmp(want.wasm, got.wasm, (uz)want.len) &&
+                       !memcmp(want.twin, got.twin, (uz)want.twinlen);
+            if (!same) {
+                fprintf(stderr, "corpusdigest: %s: smith reads the lead "
+                        "byte's reserved bits\n", path);
+                bad = 1;
+            }
+        }
+        closedir(dir);
+        printf("%s %d lead\n", t->name, count);
+    }
+    return bad;
+}
+
 int main(int argc, char **argv)
 {
     b32   legacy = 0;
-    b32   m7     = 0;
+    i32   exec   = 0;               // -7 or -8
+    b32   lead   = 0;
     char *corpus = 0;
     char *want   = 0;
     for (i32 i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-0")) {
             legacy = 1;
         } else if (!strcmp(argv[i], "-7")) {
-            m7 = 1;
+            exec = 7;
+        } else if (!strcmp(argv[i], "-8")) {
+            exec = 8;
+        } else if (!strcmp(argv[i], "-l")) {
+            lead = 1;
         } else if (!corpus) {
             corpus = argv[i];
         } else if (!want) {
@@ -279,9 +379,11 @@ int main(int argc, char **argv)
             break;
         }
     }
-    if (!corpus || (m7 && (legacy || want))) {
+    if (!corpus || ((exec || lead) && (legacy || want)) || (exec && lead)) {
         fprintf(stderr, "usage: corpusdigest [-0] CORPUS [DIGESTS]\n"
-                        "       corpusdigest -7 REGRESS\n");
+                        "       corpusdigest -7 REGRESS\n"
+                        "       corpusdigest -8 REGRESS\n"
+                        "       corpusdigest -l REGRESS\n");
         return 2;
     }
 
@@ -294,8 +396,10 @@ int main(int argc, char **argv)
         return 2;
     }
     Arena a = {mem, mem+cap};
-    if (m7) {
-        return checkm7(a, corpus);
+    if (exec) {
+        return checkexec(a, corpus, exec);
+    } else if (lead) {
+        return checklead(a, corpus);
     }
 
     static char got[4096];

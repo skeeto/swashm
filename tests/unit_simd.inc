@@ -29,7 +29,12 @@
 // - The superinstructions against the plain ops they replace: shifts by
 //   an immediate, K ops, the extend pair, and A loads, whose address
 //   plus k wraps at 2^32 before the bounds check.
-// Owner: M3 simd.
+// - Relaxed SIMD (M8): madd and nmadd on inputs whose fused result
+//   differs, against a reference that rounds the product, and the dot
+//   products' unsigned b and saturation. All six are translator
+//   sequences of 2.0 IR ops (xsimdseq in xlat_simd.cpp), so these run
+//   through a loaded module, in both translations.
+// Owner: M3 simd; M8 relaxed adds the relaxed tests.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -1356,6 +1361,292 @@ static void unit_simd_fused(MrEnv *e)
     }
 }
 
+
+// Relaxed SIMD (3.0, M8, §11.5)
+
+// round(round(x*y) + z), negating x first for nmadd: the product goes
+// through a volatile, so even this file, compiled after end.inc has
+// popped the contraction guards, rounds it before the add
+static u32 refmadd32(u32 a, u32 b, u32 c, b32 neg)
+{
+    f32 x = bitsf(a);
+    volatile f32 p = (neg ? -x : x) * bitsf(b);
+    return fbits(p + bitsf(c));
+}
+
+static u64 refmadd64(u64 a, u64 b, u64 c, b32 neg)
+{
+    f64 x = bitsd(a);
+    volatile f64 p = (neg ? -x : x) * bitsd(b);
+    return dbits(p + bitsd(c));
+}
+
+// The i16x8 dot product's lane i: a signed, b unsigned, saturated
+static i64 refdot(SimdV a, SimdV b, i32 i)
+{
+    i64 r = simdlanes(a, 1, 2*i)  *(i64)simdlane(b, 1, 2*i) +
+            simdlanes(a, 1, 2*i+1)*(i64)simdlane(b, 1, 2*i+1);
+    return clampi(r, -32768, 32767);
+}
+
+// The relaxed ops, each (param v128 v128 v128) (result v128) from its
+// parameters in order: "a" f32x4.relaxed_madd, "b" nmadd, "c" and "d"
+// f64x2's, "e" i16x8.relaxed_dot_i8x16_i7x16_s (of a and b), "f" the
+// i32x4 add form; then results set into an operand's local, which the
+// sequence reads after its first step: "g" f32x4 nmadd into c's, "h"
+// f64x2 madd into a's, "i" the add form into c's, "j" the dot product
+// into b's, "k" the dot product of a and a into a's; "l" the dot
+// product of the dot product of a and b, and c.
+static u8 unit_simdrelaxedwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x01, 0x60,
+    0x03, 0x7b, 0x7b, 0x7b, 0x01, 0x7b, 0x03, 0x0d, 0x0c, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x31, 0x0c,
+    0x01, 0x61, 0x00, 0x00, 0x01, 0x62, 0x00, 0x01, 0x01, 0x63, 0x00, 0x02,
+    0x01, 0x64, 0x00, 0x03, 0x01, 0x65, 0x00, 0x04, 0x01, 0x66, 0x00, 0x05,
+    0x01, 0x67, 0x00, 0x06, 0x01, 0x68, 0x00, 0x07, 0x01, 0x69, 0x00, 0x08,
+    0x01, 0x6a, 0x00, 0x09, 0x01, 0x6b, 0x00, 0x0a, 0x01, 0x6c, 0x00, 0x0b,
+    0x0a, 0xa2, 0x01, 0x0c, 0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02,
+    0xfd, 0x85, 0x02, 0x0b, 0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02,
+    0xfd, 0x86, 0x02, 0x0b, 0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02,
+    0xfd, 0x87, 0x02, 0x0b, 0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02,
+    0xfd, 0x88, 0x02, 0x0b, 0x09, 0x00, 0x20, 0x00, 0x20, 0x01, 0xfd, 0x92,
+    0x02, 0x0b, 0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfd, 0x93,
+    0x02, 0x0b, 0x0f, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfd, 0x86,
+    0x02, 0x21, 0x02, 0x20, 0x02, 0x0b, 0x0f, 0x00, 0x20, 0x00, 0x20, 0x01,
+    0x20, 0x02, 0xfd, 0x87, 0x02, 0x21, 0x00, 0x20, 0x00, 0x0b, 0x0f, 0x00,
+    0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfd, 0x93, 0x02, 0x21, 0x02, 0x20,
+    0x02, 0x0b, 0x0d, 0x00, 0x20, 0x00, 0x20, 0x01, 0xfd, 0x92, 0x02, 0x21,
+    0x01, 0x20, 0x01, 0x0b, 0x0d, 0x00, 0x20, 0x00, 0x20, 0x00, 0xfd, 0x92,
+    0x02, 0x21, 0x00, 0x20, 0x00, 0x0b, 0x0e, 0x00, 0x20, 0x00, 0x20, 0x01,
+    0xfd, 0x92, 0x02, 0x20, 0x02, 0xfd, 0x92, 0x02, 0x0b,
+};
+
+struct SimdRelaxed {
+    swashm_Exec     *x[2];
+    swashm_Instance *inst[2];               // optimized, plain
+};
+
+// Load and instantiate the module in both translations.
+static b32 simdrelaxedinit(SimdRelaxed *r)
+{
+    for (i32 p = 0; p < 2; p++) {
+        swashm_Test t = {};
+        t.plain = p;
+        swashm_testset(&t);
+        swashm_Module *m = storeload(unit_simdrelaxedwasm,
+                                     countof(unit_simdrelaxedwasm));
+        swashm_testset(0);
+        swashm_ExecConfig cfg = {};
+        cfg.stack  = 64<<10;
+        cfg.frames = 64;
+        swashm_Arena  region = storeregion(1<<20);
+        swashm_Store *s      = swashm_newstore(&region, 0);
+        r->x[p] = s ? swashm_newexec(s, &cfg) : 0;
+        if (!m || !r->x[p]) {
+            expect(0);
+            return 0;
+        }
+        swashm_Result res = swashm_instantiate(r->x[p], m, 0, 0);
+        expect(res.status == SWASHM_OK);
+        if (res.status != SWASHM_OK) {
+            return 0;
+        }
+        r->inst[p] = res.instance;
+    }
+    return 1;
+}
+
+// Call export name on a, b, c in both translations, which must agree to
+// the bit (NaN payloads included, §6.12), and return the result.
+static SimdV simdrelaxed(SimdRelaxed *r, char const *name, SimdV a, SimdV b,
+                         SimdV c = {})
+{
+    SimdV v[2] = {};
+    for (i32 p = 0; p < 2; p++) {
+        u64 slots[6] = {a.s[0], a.s[1], b.s[0], b.s[1], c.s[0], c.s[1]};
+        swashm_Func  *f   = swashm_export(r->inst[p], cstr(name)).as.func;
+        swashm_Result res = swashm_callraw(r->x[p], f, slots, 6);
+        expect(res.status == SWASHM_OK);
+        v[p].s[0] = slots[0];
+        v[p].s[1] = slots[1];
+    }
+    expect(simdeq(v[0], v[1]));
+    return v[0];
+}
+
+// madd and nmadd unfused, on inputs whose fused result differs; the
+// dot products with b unsigned, against the definitions on random lanes
+// and edges; NaNs through madd by the mul and add rules (§7.8); the
+// sequences also with their result set into an operand's local.
+static void unit_simd_relaxed()
+{
+    static SimdRelaxed relax;
+    SimdRelaxed       *rx = &relax;
+    if (!simdrelaxedinit(rx)) {
+        return;
+    }
+
+    // x*y rounds to 1 (1 - 2^-26 in f32, 1 - 2^-60 in f64), so x*y - 1
+    // is 0 unfused and -2^-26 fused; max*2 overflows to inf unfused,
+    // where fused max*2 - max is max; and the newer testsuite's case
+    // that rounding the exact f64 sum to f32 gets wrong.
+    SimdV x32 = simd32(0x3f800400, 0x7f7fffff, 0x3ff40a3e, 0x40000000);
+    SimdV y32 = simd32(0x3f7ff800, 0x40000000, 0x3fe158e1, 0x40400000);
+    SimdV z32 = simd32(0xbf800000, 0xff7fffff, 0xafa0fbff, 0x40800000);
+    SimdV m32 = simd32(0x00000000, 0x7f800000, 0x4056d1bb, 0x41200000);
+    expect(simdeq(simdrelaxed(rx, "a", x32, y32, z32), m32));
+    SimdV w32 = simd32(0x3f800000, 0x7f7fffff, 0x2fa0fbff, 0x40800000);
+    w32 = simdrelaxed(rx, "b", x32, y32, w32);
+    expect(simdlane(w32, 4, 0)==0 && simdlane(w32, 4, 1)==0xff800000);
+    expect(simdlane(w32, 4, 3) == 0xc0000000);
+    SimdV x64 = simd64(0x3ff0000000400000, 0x7fefffffffffffff);
+    SimdV y64 = simd64(0x3fefffffff800000, 0x4000000000000000);
+    SimdV z64 = simd64(0xbff0000000000000, 0xffefffffffffffff);
+    SimdV m64 = simd64(0, 0x7ff0000000000000);
+    expect(simdeq(simdrelaxed(rx, "c", x64, y64, z64), m64));
+    SimdV o64 = simd64(0x3ff0000000000000, 0x7fefffffffffffff);
+    SimdV p64 = simd64(0, 0xfff0000000000000);
+    expect(simdeq(simdrelaxed(rx, "d", x64, y64, o64), p64));
+
+    // NaNs: a's over b's in the product, the product's over c's, and
+    // nmadd's negation flips a's sign; the f64 lanes likewise
+    SimdV na = simd32(0x7fe00001, 0x3f800000, 0x7fe00001, 0x3f800000);
+    SimdV nb = simd32(0x7fd00002, 0x3f800000, 0x3f800000, 0x7fd00002);
+    SimdV nc = simd32(0x7fc00003, 0x7fc00003, 0x7fc00003, 0x3f800000);
+    expect(simdeq(simdrelaxed(rx, "a", na, nb, nc),
+                  simd32(0x7fe00001, 0x7fc00003, 0x7fe00001, 0x7fd00002)));
+    expect(simdeq(simdrelaxed(rx, "b", na, nb, nc),
+                  simd32(0xffe00001, 0x7fc00003, 0xffe00001, 0x7fd00002)));
+    SimdV da = simd64(0x7ff8000000000011, 0x3ff0000000000000);
+    SimdV db = simd64(0x7ffc000000000001, 0x3ff0000000000000);
+    SimdV dc = simd64(0x7ff8000000000003, 0x7ff8000000000003);
+    expect(simdeq(simdrelaxed(rx, "c", da, db, dc),
+                  simd64(0x7ff8000000000011, 0x7ff8000000000003)));
+    expect(simdeq(simdrelaxed(rx, "d", da, db, dc),
+                  simd64(0xfff8000000000011, 0x7ff8000000000003)));
+
+    // A quiet NaN then a signaling one, b after a and c after the
+    // product: the earlier NaN, but AArch64 returns the later signaling
+    // one quieted (§7.8, unit_numeric's sfirst). Pinned on AArch64 and
+    // x86-64 SSE; other hosts may return either.
+#if defined(__aarch64__)
+    i32 sfirst = 0;
+#elif defined(__SSE2_MATH__) && !defined(__i386__)
+    i32 sfirst = 1;
+#else
+    i32 sfirst = -1;
+#endif
+    {
+        SimdV sa = simd32(0x7fc00001, 0x3f800000, 0x7fc00001, 0x3f800000);
+        SimdV sb = simd32(0x7fa00000, 0x7fc00001, 0x7fa00000, 0x7fc00001);
+        SimdV sc = simd32(0, 0x7fa00000, 0, 0x7fa00000);
+        u64   later = 0x7fe00000;
+        SimdV m = simdrelaxed(rx, "a", sa, sb, sc);
+        SimdV n = simdrelaxed(rx, "b", sa, sb, sc);
+        u32   first[2][4] = {
+            {0x7fc00001, 0x7fc00001, 0x7fc00001, 0x7fc00001},
+            {0xffc00001, 0x7fc00001, 0xffc00001, 0x7fc00001},
+        };
+        for (i32 i = 0; i < 4; i++) {
+            u64 rm = simdlane(m, 4, i), rn = simdlane(n, 4, i);
+            expect(sfirst!=0  || (rm==later && rn==later));
+            expect(sfirst!=1  || (rm==first[0][i] && rn==first[1][i]));
+            expect(rm==later || rm==first[0][i]);
+            expect(rn==later || rn==first[1][i]);
+        }
+        SimdV ta = simd64(0x7ff8000000000001, 0x3ff0000000000000);
+        SimdV tb = simd64(0x7ff4000000000000, 0x7ff8000000000001);
+        SimdV tc = simd64(0, 0x7ff4000000000000);
+        u64   tlater = 0x7ffc000000000000;
+        SimdV p = simdrelaxed(rx, "c", ta, tb, tc);
+        SimdV q = simdrelaxed(rx, "d", ta, tb, tc);
+        u64   tfirst[2][2] = {
+            {0x7ff8000000000001, 0x7ff8000000000001},
+            {0xfff8000000000001, 0x7ff8000000000001},
+        };
+        for (i32 i = 0; i < 2; i++) {
+            u64 rp = simdlane(p, 8, i), rq = simdlane(q, 8, i);
+            expect(sfirst!=0  || (rp==tlater && rq==tlater));
+            expect(sfirst!=1  || (rp==tfirst[0][i] && rq==tfirst[1][i]));
+            expect(rp==tlater || rp==tfirst[0][i]);
+            expect(rq==tlater || rq==tfirst[1][i]);
+        }
+    }
+
+    // The dot product's corners: -128 * 255 twice saturates low, 127 *
+    // 255 twice high, -128 * 128 twice is exactly -32768, and b = 129
+    // is 129, not -127; the add form sums those pairs, c's lanes wrap
+    SimdV da8 = simd8({0x80,0x80, 0x7f,0x7f, 0x80,0x80, 0x80,0x7f,
+                       0x01,0xff, 0x80,0x80, 0x7f,0x7f, 0x00,0x00});
+    SimdV db8 = simd8({0xff,0xff, 0xff,0xff, 0x80,0x80, 0x81,0x81,
+                       0xff,0x01, 0x7f,0x7f, 0x80,0x80, 0x00,0x00});
+    SimdV dot = simd16(0x8000, 0x7fff, 0x8000, 0xff7f,
+                       0x00fe, 0x8100, 0x7f00, 0x0000);
+    expect(simdeq(simdrelaxed(rx, "e", da8, db8), dot));
+    expect(simdeq(simdrelaxed(rx, "j", da8, db8), dot));
+    SimdV c4 = simd32(1, 0x7fffffff, 0x80000000, 0xffffffff);
+    expect(simdeq(simdrelaxed(rx, "f", da8, db8, c4),
+                  simd32(0, 0x7fff7f7e, 0x7fff81fe, 0x00007eff)));
+
+    u64 rng = 0xd1342543de82ef95;
+    for (i32 t = 0; t < 2000; t++) {
+        SimdV a = simdrand(&rng, t%2 ? 4 : 1);
+        SimdV b = simdrand(&rng, t%2 ? 4 : 1);
+        SimdV c = simdrand(&rng, t%2 ? 4 : 2);
+        for (i32 neg = 0; neg < 2; neg++) {
+            SimdRef want = {};
+            want.anynan  = 1;
+            want.rn      = 4;
+            for (i32 i = 0; i < 4; i++) {
+                u32 r = refmadd32((u32)simdlane(a, 4, i),
+                                  (u32)simdlane(b, 4, i),
+                                  (u32)simdlane(c, 4, i), neg);
+                simdput(&want.v, 4, i, r);
+            }
+            SimdV v = simdrelaxed(rx, neg ? "b" : "a", a, b, c);
+            expect(simdmatch(want, v));
+            if (neg) {
+                expect(simdeq(simdrelaxed(rx, "g", a, b, c), v));
+            }
+
+            want.rn = 8;
+            for (i32 i = 0; i < 2; i++) {
+                u64 r = refmadd64(simdlane(a, 8, i), simdlane(b, 8, i),
+                                  simdlane(c, 8, i), neg);
+                simdput(&want.v, 8, i, r);
+            }
+            v = simdrelaxed(rx, neg ? "d" : "c", a, b, c);
+            expect(simdmatch(want, v));
+            if (!neg) {
+                expect(simdeq(simdrelaxed(rx, "h", a, b, c), v));
+            }
+        }
+
+        SimdV d = {};
+        SimdV s = {};
+        for (i32 i = 0; i < 8; i++) {
+            simdput(&d, 2, i, (u64)refdot(a, b, i));
+        }
+        for (i32 i = 0; i < 4; i++) {
+            u64 r = (u64)(refdot(a, b, 2*i) + refdot(a, b, 2*i+1)) +
+                    simdlane(c, 4, i);
+            simdput(&s, 4, i, r);
+        }
+        expect(simdeq(simdrelaxed(rx, "e", a, b), d));
+        expect(simdeq(simdrelaxed(rx, "j", a, b), d));
+        expect(simdeq(simdrelaxed(rx, "f", a, b, c), s));
+        expect(simdeq(simdrelaxed(rx, "i", a, b, c), s));
+        SimdV aa = {};
+        SimdV dd = {};
+        for (i32 i = 0; i < 8; i++) {
+            simdput(&aa, 2, i, (u64)refdot(a, a, i));
+            simdput(&dd, 2, i, (u64)refdot(d, c, i));
+        }
+        expect(simdeq(simdrelaxed(rx, "k", a, a), aa));
+        expect(simdeq(simdrelaxed(rx, "l", a, b, c), dd));
+    }
+}
+
 static void unit_simd()
 {
     static MrEnv env;
@@ -1367,4 +1658,5 @@ static void unit_simd()
     unit_simd_subnormal(&env);
     unit_simd_nanorder(&env);
     unit_simd_fused(&env);
+    unit_simd_relaxed();
 }

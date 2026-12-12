@@ -54,7 +54,8 @@
 #                     kernel passes when it is within 5% in a majority
 #                     of the three sessions, and 3.0's tailcall must be
 #                     within in all three. No verdict unless the files
-#                     are three distinct sessions, each best of 25 at
+#                     are three distinct sessions (files, "# session:"
+#                     ids and rows all differ), each best of 25 at
 #                     niceness 0, of one GCC build ("built by", host
 #                     included) against one master. Times nothing
 #   --load            load time over a ladder of smith-made modules from
@@ -126,8 +127,10 @@
 #                     swashm (Homebrew clang when present)
 #   --wasm3-cc CC     a different compiler for wasm3
 #   --build-dir DIR   build tree (build/bench). A tree keeps the compiler
-#                     it was configured with: run.py stops if --cxx or
-#                     --cc names another, so give each compiler its own
+#                     and sources it was configured with: run.py stops if
+#                     --cxx or --cc names another compiler, or --against
+#                     or this checkout other sources, so give each
+#                     compiler and checkout its own
 #   --swashm PATH     use this swashm-bench instead of building one, e.g.
 #                     swashm-bench-test with --swashm-args=--plain
 #   --swashm-args S   extra arguments for swashm-bench (--fuel, --slice)
@@ -330,10 +333,25 @@ def stale_defs(cache, defs):
     return compilers, others
 
 
+def stale_source(cache, src):
+    """The source directory a configured tree was made from, if not src,
+    else None. CMake cannot move a tree to other sources, so a --build-dir
+    reused with another --against, or from another checkout, would build
+    and time the old sources under the new name."""
+    old = cache.get("CMAKE_HOME_DIRECTORY")
+    if old is None or os.path.realpath(old) != os.path.realpath(src):
+        return str(old)
+    return None
+
+
 def cmake_build(src, build, defs, targets):
     cache = read_cache(build)
     configured = os.path.exists(os.path.join(build, "build.ninja"))
     if configured and cache is not None:
+        old = stale_source(cache, src)
+        if old:
+            die(f"{build} was configured from {old}, not {src}: pick "
+                f"another --build-dir (one per source tree)")
         compilers, others = stale_defs(cache, defs)
         if compilers:
             k, old, v = compilers[0]
@@ -463,6 +481,29 @@ def build_native(build, cc, kernel):
         check([cc, "-O2", "-ffp-contract=off", f'-DKERNEL="{src}"', "-o",
                exe, os.path.join(KDIR, "native.c")])
     return exe
+
+
+def sshctl():
+    """--host's ssh ControlPath: %C, a fixed-length hash of the
+    connection, in a new private directory under /tmp, never under
+    --build-dir. A socket path is limited to 104 bytes on macOS, and ssh
+    first listens on ControlPath plus 17 bytes, so a deep --build-dir
+    failed every --host mode. Removed at exit, its master closed."""
+    import atexit
+    import tempfile
+    d = tempfile.mkdtemp(prefix="swb", dir="/tmp" if os.path.isdir("/tmp")
+                         else None)
+    path = os.path.join(d, "%C")
+
+    def done():
+        if REMOTE:
+            subprocess.run(ssh(REMOTE[0]) + ["-O", "exit"],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL)
+        shutil.rmtree(d, ignore_errors=True)
+    atexit.register(done)
+    return path
 
 
 def ssh(host):
@@ -847,6 +888,10 @@ def cost(args, names, table):
           f"{compiler}; the two alternate run by run")
     if args.cost == "master":
         print(f"# master: {args.against}")
+        # What tells sessions apart for --sessions: a copied file is
+        # not a second session.
+        print(f"# session: {time.strftime('%Y-%m-%dT%H:%M:%S')} pid "
+              f"{os.getpid()}")
     if args.markdown:
         print(f"| kernel | n | {bname} | {vname} | {vname} / {bname} |")
         print("|---|---:|---:|---:|---:|")
@@ -913,11 +958,13 @@ COSTLINE = re.compile(r"^# --cost master: .*, swashm built by (.+?); the two")
 
 def read_session(path):
     """A saved --cost master output: (its "# " header lines, its method
-    {reps, nice, compiler, master}, each None where the header lacks it,
+    {reps, nice, compiler, master, session}, each None where the header
+    lacks it,
     and {kernel: (candidate / master, decimals printed), or None where a
     run failed})."""
     head, rs = [], {}
-    meta = {"reps": None, "nice": None, "compiler": None, "master": None}
+    meta = {"reps": None, "nice": None, "compiler": None, "master": None,
+            "session": None}
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.rstrip("\n")
@@ -935,7 +982,10 @@ def read_session(path):
                 meta["compiler"] = m[1]
             if line.startswith("# master: "):
                 meta["master"] = line[len("# master: "):]
-            if line.startswith(("# best of", "# --cost", "# master:")):
+            if line.startswith("# session: "):
+                meta["session"] = line[len("# session: "):]
+            if line.startswith(("# best of", "# --cost", "# master:",
+                                "# session:")):
                 head.append(line)
     if not any(h.startswith("# --cost master:") for h in head) or not rs:
         die(f"{path}: not the output of --cost master")
@@ -950,14 +1000,25 @@ def is_gcc(compiler):
             and "clang" not in name)
 
 
-def r1_method(paths, metas):
+def r1_method(paths, metas, sessions):
     """Why these sessions cannot be judged under R1, or None: R1 takes
     three distinct sessions of one GCC build on one host against one
-    master, each best of R1REPS at niceness 0 (§10.3)."""
+    master, each best of R1REPS at niceness 0 (§10.3). Distinct: other
+    files, other "# session:" ids where both have one (outputs before
+    M8 have none), and other rows, since two sessions printing the same
+    ratio to 4 decimals on every kernel are one session copied."""
     why = []
     real = [os.path.realpath(p) for p in paths]
     if len(set(real)) != len(real):
         why.append("a session is given twice")
+    for i in range(len(metas)):
+        for j in range(i + 1, len(metas)):
+            a, b = metas[i]["session"], metas[j]["session"]
+            if a is not None and a == b:
+                why.append(f"s{i+1} and s{j+1} are one session ({a})")
+            elif sessions[i] == sessions[j]:
+                why.append(f"s{i+1} and s{j+1} have the same rows, a "
+                           f"session copied")
     for i, m in enumerate(metas, 1):
         if m["reps"] != R1REPS:
             why.append(f"s{i} is best of {m['reps']}, not {R1REPS}")
@@ -1047,7 +1108,8 @@ def combine(args):
         print(f"# a session prints ratios to fewer than {RDIGITS} "
               f"decimals: such a ratio counts\n#   within only if the "
               f"largest value it rounds from is")
-    line = majority(sessions, kmax, r1_method(args.sessions, metas))
+    line = majority(sessions, kmax,
+                    r1_method(args.sessions, metas, sessions))
     print(line)
     return 0 if ": PASS (" in line else 1
 
@@ -1338,10 +1400,24 @@ def selftest():
     if not within((1.05, 4), 1.05) or within((1.0501, 4), 1.05):
         errs.append("within: 4 decimals")
     # R1's preconditions on the sessions' headers.
-    good = {"reps": 25, "nice": 0, "compiler": "g++-16", "master": "/m"}
-    got = r1_method(["a", "b", "c"], [good] * 3)
+    good = {"reps": 25, "nice": 0, "compiler": "g++-16", "master": "/m",
+            "session": None}
+    rows = [s1, s2, s3]
+    got = r1_method(["a", "b", "c"], [good] * 3, rows)
     if got:
         errs.append(f"r1_method refused good sessions: {got}")
+    ids = [good | {"session": f"2026-12-11T10:0{i}:00 pid {i}"}
+           for i in range(3)]
+    got = r1_method(["a", "b", "c"], ids, rows)
+    if got:
+        errs.append(f"r1_method refused sessions with ids: {got}")
+    # One session in three files: the same id, or the same rows.
+    want(r1_method(["a", "b", "c"], [ids[0], ids[1], ids[0]], rows),
+         "s1 and s3 are one session")
+    want(r1_method(["a", "b", "c"], [good] * 3, [s1, s2, s1]),
+         "s1 and s3 have the same rows")
+    want(r1_method(["a", "b", "c"], ids, [s1, s2, s2]),
+         "s2 and s3 have the same rows")
     for paths, change, part in (
             (["a", "a", "c"], {}, "given twice"),
             (["a", "b", "./a"], {}, "given twice"),
@@ -1352,7 +1428,7 @@ def selftest():
              "compiler or host differ"),
             (["a", "b", "c"], {"master": "/n"}, "master differ"),
             (["a", "b", "c"], {"master": None}, "names no master")):
-        got = r1_method(paths, [good, good, good | change])
+        got = r1_method(paths, [good, good, good | change], rows)
         want(got, part)
     for c, g in (("g++-16", True), ("g++ on biron.local", True),
                  ("x86_64-w64-mingw32-g++", True), ("gcc", True),
@@ -1395,6 +1471,24 @@ def selftest():
         if rc == 0 or "no verdict (a session is given twice" not in \
                 out.getvalue():
             errs.append(f"combine on one file thrice: {out.getvalue()!r}")
+        # Three copies of it, under other names, give none either.
+        paths = []
+        for n in "abc":
+            paths.append(os.path.join(d, f"{n}.txt"))
+            shutil.copyfile(path, paths[-1])
+        args = argparse.Namespace(sessions=paths)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = combine(args)
+        if rc == 0 or "no verdict (s1 and s2 have the same rows" not in \
+                out.getvalue():
+            errs.append(f"combine on three copies: {out.getvalue()!r}")
+        # The session line written by --cost master is read back.
+        with open(paths[0], "a", encoding="utf-8") as f:
+            f.write("# session: 2026-12-11T10:00:00 pid 1\n")
+        if read_session(paths[0])[1]["session"] != \
+                "2026-12-11T10:00:00 pid 1":
+            errs.append("read_session: no session id")
     # A tree configured with clang refuses g++, and takes a new flag.
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "CMakeCache.txt"), "w") as f:
@@ -1410,6 +1504,24 @@ def selftest():
                                   "CMAKE_BUILD_TYPE": "O0"})
         if c or [x[0] for x in o] != ["CMAKE_BUILD_TYPE"]:
             errs.append(f"stale_defs: {c} {o}")
+        # A tree keeps its sources: another --against, or checkout, is
+        # refused, the same one by another spelling is not.
+        src = os.path.join(d, "master")
+        os.mkdir(src)
+        cache["CMAKE_HOME_DIRECTORY"] = src
+        if stale_source(cache, os.path.join(d, ".", "master")):
+            errs.append("stale_source: refused its own sources")
+        if stale_source(cache, d) != src:
+            errs.append("stale_source: took other sources")
+        if not stale_source({}, src):
+            errs.append("stale_source: took a cache without sources")
+    # --host's ssh socket stays under macOS's 104 bytes whatever
+    # --build-dir is: %C expands to 40 hex digits, and ssh first
+    # listens on the path plus 17 bytes.
+    if os.name == "posix":
+        ctl = sshctl()
+        if "%C" not in ctl or len(ctl) - 2 + 40 + 17 >= 104:
+            errs.append(f"sshctl: {ctl!r} too long for a socket")
     # Every kernel outside the G-perf set has a mark, which both cost
     # footers and a comparison note explain.
     with open(os.path.join(HERE, "run.py"), encoding="utf-8") as fh:
@@ -1512,7 +1624,7 @@ def main():
         if args.swashm or args.wasm3:
             die("--host builds its own engines")
         os.makedirs(args.build_dir, exist_ok=True)
-        SSHCTL = os.path.join(args.build_dir, "ssh-%h")
+        SSHCTL = sshctl()
         REMOTE = (args.host, args.pin, args.remote_dir)
     if args.load:
         return load(args)

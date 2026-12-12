@@ -15,6 +15,8 @@
 # branches added their four lines (132 files).
 # M7: the integration merge of memv, memx, memh and smith added the 70
 # multi-memory and memory64 files' lines (202 files); no other line moved.
+# M8: the integration merge of m8-relaxed added the 7 relaxed-simd/ files'
+# lines (209 files); no other line moved.
 address: digest: 523ae2cd0f15be90 commands 259
 align: digest: c35d6330714e4afb commands 119
 binary-leb128: digest: a864802aa16622f2 commands 91
@@ -137,6 +139,13 @@ names: digest: ea84a49fffdf3650 commands 486
 nop: digest: 0d70548485518d03 commands 88
 obsolete-keywords: digest: 1457e9df979cf64d commands 0
 ref_func: digest: ce6fbda582e67887 commands 16
+relaxed-simd/i16x8_relaxed_q15mulr_s: digest: 6130a4eefedc2b6a commands 3
+relaxed-simd/i32x4_relaxed_trunc: digest: 96b125f4bb79ea75 commands 1
+relaxed-simd/i8x16_relaxed_swizzle: digest: fe7211bdfa0c89e5 commands 6
+relaxed-simd/relaxed_dot_product: digest: 20471400059f109e commands 11
+relaxed-simd/relaxed_laneselect: digest: 27dba9bbbb55de3a commands 12
+relaxed-simd/relaxed_madd_nmadd: digest: 80bb80ec203a3582 commands 19
+relaxed-simd/relaxed_min_max: digest: 0884ef494e5eff3d commands 25
 return: digest: 59917e14cc5d4805 commands 84
 return_call: digest: 16c510231ee98966 commands 47
 return_call_indirect: digest: 96c18bcc90647375 commands 68
@@ -217,4 +226,4 @@ utf8-custom-section-id: digest: c0b576a30c0422af commands 176
 utf8-import-field: digest: 2a769fdd8d7f40e6 commands 176
 utf8-import-module: digest: 30bdd943f58664fa commands 176
 utf8-invalid-encoding: digest: 4606e51fac5ac546 commands 0
-total: digest f0b5771626ffa61e files 202
+total: digest 99048acf4bc6ae55 files 209

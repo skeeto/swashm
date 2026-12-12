@@ -1,4 +1,5 @@
-// smith_simd.cpp: smith's SIMD, the 236 0xfd instructions of Wasm 2.0
+// smith_simd.cpp: smith's SIMD, the 236 0xfd instructions of Wasm 2.0,
+// and the 20 of 3.0's relaxed SIMD
 //
 // Included by smith.cpp after smith_core.cpp, whose generator calls in
 // here when the module allows SIMD (Module.simd, the first choice):
@@ -32,6 +33,17 @@
 //   each arithmetic NaN lane made canonical, so only a non-arithmetic
 //   NaN still differs. pmin, pmax, abs and neg work on the bits and
 //   keep them.
+// - With relaxed SIMD (SMITH_RELAXEDSIMD in Module.features, M8), the
+//   table's relaxed rows join their classes: the opcodes 256-275, unary,
+//   binary and ternary, chosen as any other, each adding 1 to its
+//   class's weight (genvclass). Without it no relaxed row counts in any
+//   choice, so every choice means what it meant before.
+//   Under config.diff only the 14 that alias a 2.0 instruction (§11.5)
+//   take part: madd and nmadd are unfused in swashm and fused in wabt
+//   1.0.42, and wabt's dot products take b signed (and its add form
+//   differs further), so no reference engine agrees with those six.
+//   Relaxed min and max have min's and max's open NaN, made comparable
+//   as theirs are.
 // The instrumented twin needs nothing here: every SIMD instruction costs
 // 1 (§6.6) and none charges dynamically, so smith.cpp's region costs
 // count them like any other.
@@ -159,7 +171,35 @@ static SimdRange vops[] = {
     {240, 245, V_BIN,       0,     0,  0, 64},  // f64x2.add .. max
     {246, 247, V_BIN,       0,     0,  0, 0},   // f64x2.pmin, pmax
     {248, 255, V_UN,        0,     0,  0, 0},   // trunc_sat, convert
+
+    // Relaxed SIMD (3.0, M8): ranges from VRELAXED on
+    {256, 256, V_BIN,       0,     0,  0, 0},   // i8x16.relaxed_swizzle
+    {257, 260, V_UN,        0,     0,  0, 0},   // i32x4.relaxed_trunc_*
+    {261, 262, V_TERN,      0,     0,  0, 32},  // f32x4.relaxed_madd, nmadd
+    {263, 264, V_TERN,      0,     0,  0, 64},  // f64x2.relaxed_madd, nmadd
+    {265, 268, V_TERN,      0,     0,  0, 0},   // relaxed_laneselect
+    {269, 270, V_BIN,       0,     0,  0, 32},  // f32x4.relaxed_min, max
+    {271, 272, V_BIN,       0,     0,  0, 64},  // f64x2.relaxed_min, max
+    {273, 273, V_BIN,       0,     0,  0, 0},   // i16x8.relaxed_q15mulr_s
+    {274, 274, V_BIN,       0,     0,  0, 0},   // relaxed_dot_i8x16_i7x16_s
+    {275, 275, V_TERN,      0,     0,  0, 0},   // and its add form
 };
+
+enum { VRELAXED = 256 };            // the first relaxed SIMD opcode
+
+// Whether the module may use the range: a relaxed one only with relaxed
+// SIMD, and under config.diff only one that aliases a 2.0 instruction,
+// not madd, nmadd (261-264) or the dot products (274-275).
+static b32 vallowed(Module *m, SimdRange *r)
+{
+    if (r->first < VRELAXED) {
+        return 1;
+    } else if (!(m->features & SMITH_RELAXEDSIMD)) {
+        return 0;
+    }
+    b32 own = (r->first>=261 && r->last<=264) || r->first>=274;
+    return !own || !m->cfg.diff;
+}
 
 // Opcodes smith emits by name.
 enum {
@@ -662,7 +702,12 @@ static void genvop(Gen *g, SimdRange *r, i32 sub, i32 d)
 }
 
 // An instruction of one of the classes allowed by mask, leaving t (0
-// for none): a class by weight, then one of its opcodes.
+// for none): a class by weight, then one of its opcodes. Each relaxed
+// opcode a class allows adds 1 to its weight, so the ternary class,
+// whose weight of 2 was bitselect's alone, doesn't starve the five
+// relaxed sequences there (madd, nmadd, dot_add) and laneselect, and
+// bitselect keeps about half its share. Without relaxed SIMD the
+// weights are as before.
 static void genvclass(Gen *g, u32 mask, u8 t, i32 d)
 {
     i32 weights[NVCLASS] = {};
@@ -670,12 +715,16 @@ static void genvclass(Gen *g, u32 mask, u8 t, i32 d)
     for (i32 c = 0; c < NVCLASS; c++) {
         b32 ok = mask>>c & 1 && (g->m->hasmem || !vmemclass(c));
         for (i32 i = 0; ok && i < countof(vops); i++) {
-            if (vops[i].cls==c && vresult(vops+i)==t) {
-                weights[c] = vweights[c];
-                total += weights[c];
-                break;
+            SimdRange *r = vops + i;
+            if (r->cls!=c || vresult(r)!=t || !vallowed(g->m, r)) {
+                continue;
+            }
+            weights[c] = weights[c] ? weights[c] : vweights[c];
+            if (r->first >= VRELAXED) {
+                weights[c] += r->last - r->first + 1;
             }
         }
+        total += weights[c];
     }
     if (!total) {
         affirm(t);                  // statements check memory first
@@ -688,13 +737,14 @@ static void genvclass(Gen *g, u32 mask, u8 t, i32 d)
     }
     i32 k = 0;
     for (i32 i = 0; i < countof(vops); i++) {
-        SimdRange *r = vops + i;
-        k += r->cls==c && vresult(r)==t ? r->last - r->first + 1 : 0;
+        SimdRange *r  = vops + i;
+        b32        ok = r->cls==c && vresult(r)==t && vallowed(g->m, r);
+        k += ok ? r->last - r->first + 1 : 0;
     }
     k = choose(g->s, k);
     for (i32 i = 0; i < countof(vops); i++) {
         SimdRange *r = vops + i;
-        if (r->cls!=c || vresult(r)!=t) {
+        if (r->cls!=c || vresult(r)!=t || !vallowed(g->m, r)) {
             continue;
         } else if (k > r->last - r->first) {
             k -= r->last - r->first + 1;
@@ -727,13 +777,14 @@ static void genvusetop(Gen *g, i32 d)
     u32 mask = 1u<<V_BIN | 1u<<V_SHIFT | 1u<<V_REPLACE;
     i32 k    = 0;
     for (i32 i = 0; i < countof(vops); i++) {
-        SimdRange *r = vops + i;
-        k += mask>>r->cls & 1 ? r->last - r->first + 1 : 0;
+        SimdRange *r  = vops + i;
+        b32        ok = mask>>r->cls & 1 && vallowed(g->m, r);
+        k += ok ? r->last - r->first + 1 : 0;
     }
     k = choose(g->s, k);
     for (i32 i = 0; i < countof(vops); i++) {
         SimdRange *r = vops + i;
-        if (!(mask>>r->cls & 1)) {
+        if (!(mask>>r->cls & 1) || !vallowed(g->m, r)) {
             continue;
         } else if (k > r->last - r->first) {
             k -= r->last - r->first + 1;

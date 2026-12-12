@@ -38,19 +38,30 @@
 // The IR bound (§6.12): an 0xFD instruction takes at least 2 input
 // bytes, so 64 bytes of IR. The most it emits is 32: a SHUF (18 input
 // bytes), or an op and its CANON. A lane memory op is 24 bytes for at
-// least 5 input bytes. Materialized operands are charged to their
-// pushes, as in xlat.cpp.
+// least 5 input bytes. A relaxed sequence takes at least 3 input bytes
+// (codes 256-275), 96 bytes of IR: madd and nmadd emit at most 64, three
+// ops and a CANON, but the dot products 112 and 144, which xfinish's
+// check allows as t->over (§6.12, §11.5). Materialized operands are
+// charged to their pushes, as in xlat.cpp.
 //
 // Translator-dead code needs no test of its own: xtick counts nothing
 // there, xemit writes to the sink, and no operand is an alias.
 //
-// Owner: M3 simdx; M7 memx adds the M forms.
+// Relaxed SIMD (3.0, §11.5): its wasmops rows name 2.0 IR ops for 14
+// of its 20 instructions, placed as any other. The other six name
+// IR_NONE, and xsimdseq emits each as a sequence of 2.0 ops (§11.5):
+// madd, nmadd and both dot products. So run() holds no relaxed block,
+// and its layout of the 2.0 handlers is master's (§17, M8 gate round 2).
+//
+// Owner: M3 simdx; M7 memx adds the M forms; M8 relaxed the relaxed
+// sequences.
 //
 // This is free and unencumbered software released into the public domain.
 
 // The CANON op following irop under SWASHM_LOAD_CANONNAN, or -1: the
 // ops that may make a NaN, not abs, neg, pmin, pmax or conversions from
-// integers (§7.8).
+// integers (§7.8). Relaxed madd and nmadd canonicalize like add, their
+// last op, and the other relaxed float ops are 2.0's (§11.5).
 static i32 xsimdcanon(i32 irop)
 {
     switch (irop) {
@@ -202,10 +213,123 @@ static b32 xsimdfuse(Xlat *x, i32 irop, i32 fop, u16 home, u16 *s,
     return 1;
 }
 
+// One step of a relaxed sequence: op, a DA or DAB, from a (and b) into
+// d.
+static void xsimdstep(Xlat *x, i32 op, u16 d, u16 a, u16 b)
+{
+    Cell *c = xemit(x, op);
+    c[1].r.d = d;
+    c[1].r.a = a;
+    c[1].r.b = b;
+}
+
+// The relaxed instructions whose rows name IR_NONE (§11.5), as
+// sequences of 2.0 ops through the deepest operand's home slot h. madd
+// and nmadd, of three operands a, b, c:
+//
+//   madd       MUL h = a*b;  ADD h = h + c
+//   nmadd      NEG h = -a;   MUL h = h*b;  ADD h = h + c
+//
+// Each step is one handler that rounds its result into a slot, so madd
+// is unfused by construction, wherever the compiler's contraction might
+// reach (§7.8), and nmadd's negation is exact, so it rounds -(a*b) once
+// and the sum once. NaNs follow the ops' rules in turn: a's over b's,
+// then the product's over c's (AArch64: unless only the later one is
+// signaling, §7.8).
+//
+// The i16x8 dot product, b unsigned, of a and b, through two scratch
+// v128s above the operands, t and u (the frame's top and top + 2):
+//
+//   t = extend_low_s a;   u = extend_low_u b;   t = i32x4.dot t, u
+//   u = extend_high_u b;  h = extend_high_s a;  h = i32x4.dot h, u
+//   h = i16x8.narrow_s t, h
+//
+// Each i32 lane of the dots is a pair's exact sum, at most 2*128*255 in
+// magnitude, and the narrowing saturates it to i16. The add form, with
+// c, follows it with EXTADDPAIRWISEI16X8S h and I32X4ADD h = h + c.
+//
+// Writing h early is safe: only a's value can be there, and a is read
+// by no later step; b and c are read where they are, an alias's local
+// or their own home slots above h, never h, t or u. The last step
+// writes h, as one op would, so a local.set may retarget it, or its
+// CANON under SWASHM_LOAD_CANONNAN, and no superinstruction fuses any
+// step: they are emitted as here in both modes. One Wasm instruction,
+// ticked once (§6.6). The dots' scratch slots extend the frame past the
+// pushes, so the validator checks them against SWASHM_MAXFRAME live or
+// not, as it checks pushes (simdscratch in valid_simd.cpp). Their IR
+// passes §6.12's 96 bytes for a 3-byte instruction, 112 and 144 bytes,
+// and the excess counts in t->over.
+static void xsimdseq(Xlat *x)
+{
+    b32 dot  = x->wop==WOP_I16X8RELAXEDDOTI8X16I7X16S ||
+               x->wop==WOP_I32X4RELAXEDDOTI8X16I7X16ADDS;
+    i32 npop = x->wop==WOP_I16X8RELAXEDDOTI8X16I7X16S ? 2 : 3;
+    i32 top  = x->top;
+    affirm(!dot || top+4<=SWASHM_MAXFRAME);     // valid_simd.cpp checked
+    xpeak(x, top);
+    xtick(x);
+    i32 at   = xhere(x);
+    u16 home = x->opd[x->nopd-npop].slot;
+    u16 a    = xread(x, npop-1);
+    u16 b    = xread(x, npop-2);
+    u16 c    = npop==3 ? xread(x, 0) : 0;
+    u16 t    = (u16)top;
+    u16 u    = (u16)(top + 2);
+    i32 add  = IR_NONE;                     // the last step, reading c
+    switch (x->wop) {
+    case WOP_F32X4RELAXEDNMADD:
+        xsimdstep(x, IR_F32X4NEG, home, a, 0);
+        a = home;
+        [[fallthrough]];
+    case WOP_F32X4RELAXEDMADD:
+        xsimdstep(x, IR_F32X4MUL, home, a, b);
+        add = IR_F32X4ADD;
+        break;
+    case WOP_F64X2RELAXEDNMADD:
+        xsimdstep(x, IR_F64X2NEG, home, a, 0);
+        a = home;
+        [[fallthrough]];
+    case WOP_F64X2RELAXEDMADD:
+        xsimdstep(x, IR_F64X2MUL, home, a, b);
+        add = IR_F64X2ADD;
+        break;
+    case WOP_I16X8RELAXEDDOTI8X16I7X16S:
+    case WOP_I32X4RELAXEDDOTI8X16I7X16ADDS:
+        xsimdstep(x, IR_I16X8EXTENDLOWI8X16S,  t,    a,    0);
+        xsimdstep(x, IR_I16X8EXTENDLOWI8X16U,  u,    b,    0);
+        xsimdstep(x, IR_I32X4DOTI16X8S,        t,    t,    u);
+        xsimdstep(x, IR_I16X8EXTENDHIGHI8X16U, u,    b,    0);
+        xsimdstep(x, IR_I16X8EXTENDHIGHI8X16S, home, a,    0);
+        xsimdstep(x, IR_I32X4DOTI16X8S,        home, home, u);
+        xsimdstep(x, IR_I16X8NARROWI32X4S,     home, t,    home);
+        if (npop == 3) {
+            xsimdstep(x, IR_I32X4EXTADDPAIRWISEI16X8S, home, home, 0);
+            add = IR_I32X4ADD;
+        }
+        break;
+    default:
+        affirm(0);
+    }
+    if (add != IR_NONE) {
+        xsimdstep(x, add, home, home, c);
+    }
+    for (i32 k = 0; k < npop; k++) {
+        xrelease(x, x->opd + x->nopd - 1 - k);
+    }
+    xpeak(x, dot ? top+4 : home+2);
+    i32 bytes = 8*(xhere(x) - at);
+    x->t->over += bytes>96 ? bytes-96 : 0;
+    xsimdcanonat(x, add, home);
+}
+
 // imm: the lane byte or the 16 shuffle bytes, else 0. memidx, offset:
 // a memory op's memarg.
 static void xsimd(Xlat *x, i32 irop, u8 *imm, u32 memidx, u64 offset)
 {
+    if (irop == IR_NONE) {                  // a relaxed sequence
+        xsimdseq(x);
+        return;
+    }
     char const *sig  = wasmops[x->wop].sig;
     i32         npop = 0;
     for (; sig[npop] != ':'; npop++) {}

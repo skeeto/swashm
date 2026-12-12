@@ -6,9 +6,10 @@
 // byte is a choice, and an exhausted input chooses 0, which always means
 // the smallest option: fewer items, a leaf instead of an expression, the
 // end of a block. With config.features (SMITH_*, M6: tail calls and
-// extended constants, and the peer; M7: multi-memory and memory64), the
-// first choice is which of them the module may use, 0 for none, M6's
-// in its low two bits and M7's in the next two; the next (the first
+// extended constants, and the peer; M7: multi-memory and memory64; M8:
+// relaxed SIMD), the first choice is which of them the module may use, 0
+// for none, M6's in its low two bits, M7's in the next two and M8's in
+// the fifth (the byte modulo 32); the next (the first
 // without) is whether it may use SIMD (smith_simd.cpp). Without a
 // feature, every later choice means what it meant before the feature,
 // so a 0 byte in front of an older input gives that input's module: 2.0
@@ -30,7 +31,9 @@
 //     return, calls direct and indirect, memory, table, bulk and
 //     reference instructions (smith_core.cpp), and with SIMD, v128
 //     values everywhere a type goes and every 2.0 SIMD instruction
-//     (smith_simd.cpp), and with tail calls return_call and
+//     (smith_simd.cpp), with relaxed SIMD its 20 instructions too (but
+//     under config.diff only the 14 that alias 2.0's), with tail calls
+//     return_call and
 //     return_call_indirect (smith_tail.cpp), with M7 naming memories and
 //     taking i64 addresses and table indexes (smith_mem.cpp);
 //   - with extended constants (EXTCONST), global initializers and
@@ -101,9 +104,9 @@
 //
 // Built alone, smith writes modules for checking with other tools:
 //   $ c++ -std=c++20 -DSMITH_MAIN -o smith fuzz/smith.cpp
-//   $ ./smith [-t] [-r] [-d] [-3] [-x|-y] <input >module.wasm  one input
-//   $ ./smith [-r] [-d] [-3] [-x|-y] -n 5000 DIR  DIR/N.wasm, N.twin.wasm
-//   $ ./smith [-r] [-d] [-3] [-x|-y] -c 8 1500  every SIMD opcode 8+ times
+//   $ ./smith [-t] [-r] [-d] [-3] [-x|-y|-z] <input >module.wasm  one input
+//   $ ./smith [-r] [-d] [-3] [-x|-y|-z] -n 5000 DIR  DIR/N.wasm, N.twin.wasm
+//   $ ./smith [-r] [-d] [-3] [-x|-y|-z] -c 8 1500  every SIMD opcode 8+ times
 //   $ ./smith [-t] -p >peer.wasm                the peer, or its twin
 //   $ flags="--disable-exceptions --disable-tail-call --disable-memory64"
 //   $ flags="$flags --disable-multi-memory --disable-extended-const"
@@ -120,7 +123,9 @@
 // modules with extended constants (smith-census-m6). -y adds M7's
 // features, SMITH_M7 (validate with --disable-memory64 and
 // --disable-multi-memory left out too), and its census items
-// (smith_mem.cpp's memcensus; smith-census-m7).
+// (smith_mem.cpp's memcensus; smith-census-m7). -z adds M8's, relaxed
+// SIMD (validate without --disable-relaxed-simd), whose opcodes the
+// census then counts too (smith-census-m8).
 //
 // The targets on smith's modules, each documented in its own header:
 //   fuzz_run     plain, optimized and twin agree; fuel matches the twin
@@ -142,7 +147,7 @@
 // ASAN_OPTIONS=detect_container_overflow=0.
 // Owner: M2 smith; SIMD (smith_simd.cpp), M3 smith; tail calls
 // (smith_tail.cpp) and extended constants, M6 smith; multi-memory and
-// memory64 (smith_mem.cpp), M7 smith.
+// memory64 (smith_mem.cpp), M7 smith; relaxed SIMD, M8 relaxed.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -218,15 +223,27 @@ enum {
 // The 3.0 features smith may use (SmithConfig.features), with swashm.h's
 // SWASHM_F_* values; PEER is smith's own: imports from the harness's
 // peer instance, Wasm functions that tail call (smith_tail.cpp).
-// MULTIMEMORY and MEMORY64 (M7) are smith_mem.cpp's.
+// MULTIMEMORY and MEMORY64 (M7) are smith_mem.cpp's, RELAXEDSIMD (M8)
+// smith_simd.cpp's.
 enum : u32 {
     SMITH_TAILCALL    = 1u<<3,
     SMITH_EXTCONST    = 1u<<4,
     SMITH_MULTIMEMORY = 1u<<5,
     SMITH_MEMORY64    = 1u<<6,
+    SMITH_RELAXEDSIMD = 1u<<7,
     SMITH_PEER        = 1u<<16,
     SMITH_M6          = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_PEER,
     SMITH_M7          = SMITH_MULTIMEMORY | SMITH_MEMORY64,
+    SMITH_M8          = SMITH_RELAXEDSIMD,
+};
+
+// The low bits of smith's 3.0 lead byte that mean anything (genmodule):
+// M6's two, M7's two, M8's one. The bits above are reserved, read as 0,
+// and the next feature takes bit 5 (M9's FUNCREFS, which M8 owns bit 4
+// ahead of). fuzz/regress keeps them clear (corpusdigest -l), so that
+// its inputs make the same modules once a feature claims one.
+enum {
+    SMITH_LEADBITS = 5,
 };
 
 enum {
@@ -823,8 +840,9 @@ static void genmodule(Module *m, Src *s, Arena *a)
         // The first choice with any 3.0 feature configured: which the
         // module may use, 0 for none, so that a 0 byte in front of an
         // older input gives that input's module. Its low two bits pick
-        // M6's, the next two M7's, so that without M7 configured the
-        // byte means what it meant at M6.
+        // M6's, the next two M7's, the next M8's, so that without M7
+        // or M8 configured the byte means what it meant before them;
+        // the bits from SMITH_LEADBITS up are reserved (see there).
         static u32 sets[] = {
             0, SMITH_TAILCALL, SMITH_EXTCONST,
             SMITH_TAILCALL|SMITH_EXTCONST,
@@ -837,7 +855,10 @@ static void genmodule(Module *m, Src *s, Arena *a)
             SMITH_M7, SMITH_M7|SMITH_TAILCALL, SMITH_M7|SMITH_EXTCONST,
             SMITH_M7|SMITH_TAILCALL|SMITH_EXTCONST,
         };
-        m->features = sets[choose(s, countof(sets))];
+        static_assert(2*countof(sets) == 1<<SMITH_LEADBITS);
+        i32 k = choose(s, 1<<SMITH_LEADBITS);
+        m->features = sets[k % countof(sets)];
+        m->features |= k>=countof(sets) ? (u32)SMITH_M8 : 0;
         if (m->features & SMITH_TAILCALL) {
             m->features |= SMITH_PEER;
         }
@@ -1472,7 +1493,8 @@ struct Smith {
 
 // The 3.0 features the module uses: SMITH_TAILCALL for any tail call,
 // SMITH_EXTCONST for any extended constant expression, SMITH_PEER for
-// any import from the peer, and M7's (usesmems).
+// any import from the peer, M7's (usesmems), and SMITH_RELAXEDSIMD for
+// any relaxed SIMD instruction.
 static u32 usesfeatures(Module *m)
 {
     u32 r = usesmems(m);
@@ -1484,6 +1506,7 @@ static u32 usesfeatures(Module *m)
         for (i32 k = 0; k < f->len; k++) {
             i32 op = f->code[k].op;
             r |= op==0x12 || op==0x13 ? (u32)SMITH_TAILCALL : 0;
+            r |= op>=OP_SIMD+256 ? (u32)SMITH_RELAXEDSIMD : 0;
         }
     }
     for (i32 i = 0; i < m->nglobals; i++) {
@@ -2355,7 +2378,8 @@ static swashm_Module *loadsmith(Arena *a, u8 *wasm, iz len, b32 plain)
     swashm_Arena      perm = {(char *)mem, (char *)mem + cap};
     swashm_LoadConfig conf = {};
     conf.features = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
-                    SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64;
+                    SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
+                    SWASHM_F_RELAXEDSIMD;
     swashm_Load ld = swashm_load(&perm, swashm_Arena{}, {wasm, len}, &conf);
     swashm_testset(0);
     if (!ld.module) {
@@ -2487,7 +2511,7 @@ static void writefile(char const *path, u8 *p, iz len)
 // M7's (-y), also smith_mem.cpp's memcensus items.
 static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
 {
-    static i64 counts[256];
+    static i64 counts[276];
     static i64 m7[NMEMCENSUS];
     i64 m6[8] = {};                 // 0x12, 0x13, ext, peer, prologues
     u64 rng = 1;
@@ -2506,7 +2530,7 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         for (i32 f = 0; f < m->nfuncs; f++) {
             for (i32 k = 0; k < m->funcs[f].len; k++) {
                 i32 op = m->funcs[f].code[k].op;
-                if (op>=OP_SIMD && op<OP_SIMD+256) counts[op-OP_SIMD]++;
+                if (op>=OP_SIMD && op<OP_SIMD+276) counts[op-OP_SIMD]++;
                 m6[0] += op == 0x12;
                 m6[1] += op == 0x13;
             }
@@ -2544,7 +2568,13 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
             low++;
         }
     }
+    Module *cm = alloc<Module>(&perm);  // vallowed's view of cfg
+    cm->cfg      = cfg;
+    cm->features = cfg.features;
     for (i32 i = 0; i < countof(vops); i++) {
+        if (!vallowed(cm, vops+i)) {
+            continue;
+        }
         for (i32 sub = vops[i].first; sub <= vops[i].last; sub++) {
             if (counts[sub] < min) {
                 printf("smith: 0xfd %d appears %lld times, below %d\n", sub,
@@ -2571,6 +2601,8 @@ int main(int argc, char **argv)
             cfg.features = SMITH_M6;
         } else if (!strcmp(argv[i], "-y")) {
             cfg.features = SMITH_M6 | SMITH_M7;
+        } else if (!strcmp(argv[i], "-z")) {
+            cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8;
         } else if (!strcmp(argv[i], "-p")) {
             peer = 1;
         } else if (!strcmp(argv[i], "-r")) {
@@ -2586,7 +2618,7 @@ int main(int argc, char **argv)
             min = atoi(argv[++i]);
             n   = atoi(argv[++i]);
         } else {
-            fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] [-x | -y] "
+            fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] [-x | -y | -z] "
                     "[-p | -n N DIR | -c MIN N]\n");
             return 1;
         }

@@ -8,7 +8,8 @@
 // immediates, then one bad immediate or operand at a time, then in
 // unreachable code. Many cases are the spec suite's, named by file and
 // line. Like unit_valid, they need a real reader. A failing VCASE here
-// prints unit_valid.inc's name with this file's line. Owner: M1 simdv.
+// prints unit_valid.inc's name with this file's line. Owner: M1 simdv;
+// M8 relaxed adds the relaxed rows.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -310,16 +311,42 @@ static void unit_srow(VT *t, i32 wop)
     }
 }
 
+// Every row, a relaxed one (3.0, M8) with its bit, and without it the
+// verdict of 2.0, whose 0xFD prefix has no such opcode.
 static void unit_srows(VT *t)
 {
-    i32 n = 0;
+    i32 n       = 0;
+    i32 relaxed = 0;
     for (i32 w = 0; w < WOP_COUNT; w++) {
-        if (wasmops[w].prefix == 0xfd) {
-            unit_srow(t, w);
-            n++;
+        WasmOp op = wasmops[w];
+        if (op.prefix!=0xfd || op.feature==SWASHM_F_RELAXEDSIMD) {
+            continue;
         }
+        expect(op.feature == SWASHM_F_SIMD);
+        unit_srow(t, w);
+        n++;
     }
     expect(n == 236);
+    for (i32 w = 0; w < WOP_COUNT; w++) {
+        WasmOp op = wasmops[w];
+        if (op.feature != SWASHM_F_RELAXEDSIMD) {
+            continue;
+        }
+        expect(op.prefix==0xfd && op.code==256u+(u32)relaxed);
+        relaxed++;
+        t->m.features = SWASHM_F_V2 | SWASHM_F_RELAXEDSIMD;
+        unit_srow(t, w);
+        t->m.features = SWASHM_F_V2;
+        SB s = unit_sstart();
+        unit_sop(&s, w, 0, 0);
+        unit_sbyte(&s, 0x0b);
+        SMAL(t, w, &s, "illegal opcode", 1);
+        t->m.features = SWASHM_F_V3;            // the 3.0 bits but this one
+        t->m.features &= ~(u32)SWASHM_F_RELAXEDSIMD;
+        SMAL(t, w, &s, "illegal opcode", 1);
+        t->m.features = SWASHM_F_V2;
+    }
+    expect(relaxed == 20);
     for (i32 i = 0; i < countof(unit_simms); i++) {
         WasmOp op = wasmops[unit_simms[i].wop];
         if (unit_simms[i].align >= 0) {     // the rows agree

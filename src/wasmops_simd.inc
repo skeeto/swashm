@@ -1,7 +1,9 @@
-// wasmops_simd.inc: Wasm opcodes: the 0xFD prefix of Wasm 2.0
+// wasmops_simd.inc: Wasm opcodes: the 0xFD prefix of Wasm 2.0, and 3.0's
+// relaxed SIMD
 //
 // Rows WASMOP(NAME, PREFIX, CODE, TEXT, IMM, SIG, FEATURE, IROP, IMMOP,
-// CLASS); wasmops.inc explains the columns. Owner: M1 simdv.
+// CLASS); wasmops.inc explains the columns. Owner: M1 simdv; M8 relaxed
+// adds 256-275.
 //
 // This is free and unencumbered software released into the public domain.
 //     name                       prefix code text                             imm       sig      feature irop                       immop class
@@ -241,3 +243,27 @@ WASMOP(I32X4TRUNCSATF64X2SZERO,   0xfd,  252, "i32x4.trunc_sat_f64x2_s_zero",  N
 WASMOP(I32X4TRUNCSATF64X2UZERO,   0xfd,  253, "i32x4.trunc_sat_f64x2_u_zero",  NONE,     "v:v",   SIMD,   I32X4TRUNCSATF64X2UZERO,   NONE, SIMPLE)
 WASMOP(F64X2CONVERTLOWI32X4S,     0xfd,  254, "f64x2.convert_low_i32x4_s",     NONE,     "v:v",   SIMD,   F64X2CONVERTLOWI32X4S,     NONE, SIMPLE)
 WASMOP(F64X2CONVERTLOWI32X4U,     0xfd,  255, "f64x2.convert_low_i32x4_u",     NONE,     "v:v",   SIMD,   F64X2CONVERTLOWI32X4U,     NONE, SIMPLE)
+
+// Relaxed SIMD (3.0, M8): the deterministic choices of §11.5. Fourteen
+// rows name a 2.0 op; madd, nmadd and both dot products name NONE:
+// xsimd emits them as sequences of 2.0 ops (xlat_simd.cpp).
+WASMOP(I8X16RELAXEDSWIZZLE,           0xfd,  256, "i8x16.relaxed_swizzle",              NONE,     "vv:v",  RELAXEDSIMD, I8X16SWIZZLE,                 NONE, SIMPLE)
+WASMOP(I32X4RELAXEDTRUNCF32X4S,       0xfd,  257, "i32x4.relaxed_trunc_f32x4_s",        NONE,     "v:v",   RELAXEDSIMD, I32X4TRUNCSATF32X4S,          NONE, SIMPLE)
+WASMOP(I32X4RELAXEDTRUNCF32X4U,       0xfd,  258, "i32x4.relaxed_trunc_f32x4_u",        NONE,     "v:v",   RELAXEDSIMD, I32X4TRUNCSATF32X4U,          NONE, SIMPLE)
+WASMOP(I32X4RELAXEDTRUNCF64X2SZERO,   0xfd,  259, "i32x4.relaxed_trunc_f64x2_s_zero",   NONE,     "v:v",   RELAXEDSIMD, I32X4TRUNCSATF64X2SZERO,      NONE, SIMPLE)
+WASMOP(I32X4RELAXEDTRUNCF64X2UZERO,   0xfd,  260, "i32x4.relaxed_trunc_f64x2_u_zero",   NONE,     "v:v",   RELAXEDSIMD, I32X4TRUNCSATF64X2UZERO,      NONE, SIMPLE)
+WASMOP(F32X4RELAXEDMADD,              0xfd,  261, "f32x4.relaxed_madd",                 NONE,     "vvv:v", RELAXEDSIMD, NONE,                         NONE, SIMPLE)
+WASMOP(F32X4RELAXEDNMADD,             0xfd,  262, "f32x4.relaxed_nmadd",                NONE,     "vvv:v", RELAXEDSIMD, NONE,                         NONE, SIMPLE)
+WASMOP(F64X2RELAXEDMADD,              0xfd,  263, "f64x2.relaxed_madd",                 NONE,     "vvv:v", RELAXEDSIMD, NONE,                         NONE, SIMPLE)
+WASMOP(F64X2RELAXEDNMADD,             0xfd,  264, "f64x2.relaxed_nmadd",                NONE,     "vvv:v", RELAXEDSIMD, NONE,                         NONE, SIMPLE)
+WASMOP(I8X16RELAXEDLANESELECT,        0xfd,  265, "i8x16.relaxed_laneselect",           NONE,     "vvv:v", RELAXEDSIMD, V128BITSELECT,                NONE, SIMPLE)
+WASMOP(I16X8RELAXEDLANESELECT,        0xfd,  266, "i16x8.relaxed_laneselect",           NONE,     "vvv:v", RELAXEDSIMD, V128BITSELECT,                NONE, SIMPLE)
+WASMOP(I32X4RELAXEDLANESELECT,        0xfd,  267, "i32x4.relaxed_laneselect",           NONE,     "vvv:v", RELAXEDSIMD, V128BITSELECT,                NONE, SIMPLE)
+WASMOP(I64X2RELAXEDLANESELECT,        0xfd,  268, "i64x2.relaxed_laneselect",           NONE,     "vvv:v", RELAXEDSIMD, V128BITSELECT,                NONE, SIMPLE)
+WASMOP(F32X4RELAXEDMIN,               0xfd,  269, "f32x4.relaxed_min",                  NONE,     "vv:v",  RELAXEDSIMD, F32X4MIN,                     NONE, SIMPLE)
+WASMOP(F32X4RELAXEDMAX,               0xfd,  270, "f32x4.relaxed_max",                  NONE,     "vv:v",  RELAXEDSIMD, F32X4MAX,                     NONE, SIMPLE)
+WASMOP(F64X2RELAXEDMIN,               0xfd,  271, "f64x2.relaxed_min",                  NONE,     "vv:v",  RELAXEDSIMD, F64X2MIN,                     NONE, SIMPLE)
+WASMOP(F64X2RELAXEDMAX,               0xfd,  272, "f64x2.relaxed_max",                  NONE,     "vv:v",  RELAXEDSIMD, F64X2MAX,                     NONE, SIMPLE)
+WASMOP(I16X8RELAXEDQ15MULRS,          0xfd,  273, "i16x8.relaxed_q15mulr_s",            NONE,     "vv:v",  RELAXEDSIMD, I16X8Q15MULRSATS,             NONE, SIMPLE)
+WASMOP(I16X8RELAXEDDOTI8X16I7X16S,    0xfd,  274, "i16x8.relaxed_dot_i8x16_i7x16_s",    NONE,     "vv:v",  RELAXEDSIMD, NONE,                         NONE, SIMPLE)
+WASMOP(I32X4RELAXEDDOTI8X16I7X16ADDS, 0xfd,  275, "i32x4.relaxed_dot_i8x16_i7x16_add_s", NONE,     "vvv:v", RELAXEDSIMD, NONE,                         NONE, SIMPLE)

@@ -122,7 +122,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     SmithConfig    cfg = {};
     cfg.recurse  = 1;
-    cfg.features = SMITH_M6 | SMITH_M7;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8;
     Smith          sm  = smith(&a, input, len, cfg);
     Stream         st  = newstream(input, len, sm.used);
     swashm_Module *m   = loadsmith(&a, sm.wasm, sm.len, 0);

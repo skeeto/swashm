@@ -19,9 +19,9 @@
 // countdown with swashm_newstore, which allocates once (fired). Any
 // other input is one case, a mode byte, failure indexes and arena
 // sizes, then a module: smith's bytes (mode even; tail calls, extended
-// constants, multi-memory and memory64 on, no peer imports) or raw
-// module bytes (mode odd). Mode bits 1-3 add the NAMES, CUSTOM and
-// CANONNAN flags to steps 1-3. Steps:
+// constants, multi-memory, memory64 and relaxed SIMD on, no peer
+// imports) or raw module bytes (mode odd). Mode bits 1-3 add the
+// NAMES, CUSTOM and CANONNAN flags to steps 1-3. Steps:
 //   1. Load with arenas at the §5.5 bounds, no failure: the reference.
 //   2. Load again with the k-th allocation failing.
 //   3. Load into one shared arena of size P (from the input, up to the
@@ -730,7 +730,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         wasm = {body, blen};
     } else {
         SmithConfig cfg = {};
-        cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7;  // no peer
+        cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8;
         Smith sm = smith(&a, body, blen, cfg);
         wasm = {sm.wasm, sm.len};
     }

@@ -4,11 +4,12 @@
 // reference interpreter's order: the immediates decode (MALFORMED), then
 // vmemarg checks the memory and the alignment, then the lane indexes
 // ("invalid lane index"), then vbegin the operand types, an address
-// having its memory's type (§11.4). v128.const calls xconst; every
-// other row calls xsimd, whose imm points into the input at the lane
-// byte or the 16 shuffle bytes. A row's IMM, not its CLASS, says how to
-// decode it. Owner: M1 simdv; M7 memv adds memory indexes and address
-// types.
+// having its memory's type (§11.4), then, for the relaxed dot
+// products, the frame limit (simdscratch). v128.const calls xconst;
+// every other row calls xsimd, whose imm points into the input at the
+// lane byte or the 16 shuffle bytes. A row's IMM, not its CLASS, says
+// how to decode it. Owner: M1 simdv; M7 memv adds memory indexes and
+// address types; M8 relaxed the dot products' frame check.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -23,6 +24,17 @@ static i32 simdlanes(u8 imm)
     case IMM_LANE2:  case IMM_MEMLANE3: return 2;
     }
     return 0;
+}
+
+// Whether the row's translation takes frame slots past the pushes: the
+// relaxed dot products' two scratch v128s just above the operands
+// (xsimdseq, §11.5). Like a push, they're checked against
+// SWASHM_MAXFRAME live or not, so the verdict doesn't depend on
+// reachability.
+static b32 simdscratch(i32 wop)
+{
+    return wop==WOP_I16X8RELAXEDDOTI8X16I7X16S ||
+           wop==WOP_I32X4RELAXEDDOTI8X16I7X16ADDS;
 }
 
 // Whether a memarg decodes, as vmemarg reads it, but no lane byte
@@ -112,8 +124,15 @@ static void validsimd(Xlat *x, Reader *r, u32 code)
         if (vbegin(x, wop)) {
             xconst(x, VT_V128, lo, hi);
         }
-    } else if (vbegin(x, wop)) {
-        xsimd(x, op.irop, lanes ? imm : 0, ma.mem, ma.offset);
+    } else {
+        b32 live = vbegin(x, wop);
+        if (!x->err->status && simdscratch(wop) &&
+            x->top+4>SWASHM_MAXFRAME) {
+            live = vframelimit(x);
+        }
+        if (live) {
+            xsimd(x, op.irop, lanes ? imm : 0, ma.mem, ma.offset);
+        }
     }
     vdone(x, wop);
 }

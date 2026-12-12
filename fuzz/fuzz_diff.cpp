@@ -18,10 +18,13 @@
 //   wabt      with -DSWASHM_DIFF_WABT (CMake SWASHM_FUZZ_WABT), libwabt's
 //             interpreter in process, its features cut back to 2.0, SIMD
 //             included, plus tail calls, extended constants,
-//             multi-memory and memory64 for a module that uses them
-//             (Smith.features; smith keeps
-//             global.get of defined globals out of constant expressions
-//             under config.diff, which wabt rejects).
+//             multi-memory, memory64 and relaxed SIMD for a module that
+//             uses them (Smith.features; smith keeps global.get of
+//             defined globals out of constant expressions under
+//             config.diff, which wabt rejects, and of relaxed SIMD
+//             generates only the 14 instructions that alias 2.0's,
+//             since wabt fuses madd and takes the dot products' b
+//             signed, §11.5).
 // Each instantiates (the start function included), then makes the same
 // export calls, each with the budget reset. Oracles, each a trap after
 // both outcomes on stderr:
@@ -50,7 +53,7 @@
 // Seeds: any bytes. Run with
 // ASAN_OPTIONS=detect_container_overflow=0 when wabt is in, since
 // libwabt.a is not instrumented. Owner: M2 smith; SIMD, M3 smith;
-// memories, M7 smith.
+// memories, M7 smith; relaxed SIMD, M8 relaxed.
 //
 // The swashm side keeps house style; the engines' sides are written as
 // their APIs demand.
@@ -527,6 +530,9 @@ static wabt::Features wbfeatures(u32 uses)
     if (uses & SMITH_MEMORY64) {
         f.enable_memory64();
     }
+    if (uses & SMITH_RELAXEDSIMD) {
+        f.enable_relaxed_simd();
+    }
     return f;
 }
 
@@ -731,7 +737,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     SmithConfig cfg = {};
     cfg.diff     = 1;
-    cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7;
+    cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8;
     #ifdef SWASHM_DIFF_WASM3
     cfg.wasm3    = 1;
     #endif

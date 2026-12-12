@@ -46,9 +46,9 @@
 // too. The primitives below (ld8, st32, bsel, ...) inline into the
 // helpers.
 //
-// Relaxed SIMD (§11.5, 3.0) reuses these: its translator rows map most
-// relaxed ops to 2.0 IR ops, and its six new helpers come with M8.
-// Owner: M3 simd.
+// Relaxed SIMD (§11.5, 3.0) reuses these and adds none: its translator
+// rows map each relaxed op to a 2.0 IR op or a sequence of them
+// (xlat_simd.cpp). Owner: M3 simd.
 //
 // This is free and unencumbered software released into the public domain.
 

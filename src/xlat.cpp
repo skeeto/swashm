@@ -58,6 +58,8 @@ struct Xstate {
     Xframe   *loops;            // loop labels bound in the current chain
     u32       entry;            // the entry chain's cost, once closed
     i32       nfuel;            // FUEL splits, for the IR bound
+    i64       over;             // IR bytes past the bound's 32 per byte:
+                                //   relaxed dot products (xlat_simd.cpp)
     i32       peak;             // frame slots the IR touches
     i32       first;            // the first instruction's offset
     Site     *freesites;
@@ -1743,9 +1745,10 @@ static void xfinish(Xlat *x)
     c->frameslots = (u16)frame;
 
     #ifdef SWASHM_TEST
-    // §6.12's bound, measured on the instructions, plus FUEL splits
+    // §6.12's bound, measured on the instructions, plus FUEL splits and
+    // the relaxed dot products' excess
     i64 bytes = (i64)x->at + 1 - t->first;
-    affirm((i64)c->len*8 <= 32*bytes + 64 + 16*(i64)t->nfuel);
+    affirm((i64)c->len*8 <= 32*bytes + 64 + 16*(i64)t->nfuel + t->over);
     #endif
 
     if (t->nmap) {

@@ -78,7 +78,7 @@ Release`), `host.sh` runs:
 | spec2 | `swashm-spectest` over all 148 files in one process, with `--expect-commands N --expect-passed N` (`-e`, default 52893) |
 | plain | the same through `swashm-spectest-test --plain` |
 | digest | `swashm-spectest $DIGEST` over the same files: the SHA-256 of its whole output |
-| spec3, spec3-plain, spec3-digest | the same three over spec3's 241 files with `--level 3.0`, `-E` (default 61094: from M7, 202 files run and the rest exit 77, as `tests/features.inc` says) |
+| spec3, spec3-plain, spec3-digest | the same three over spec3's 241 files with `--level 3.0`, `-E` (default 61171: from M8, 209 files run and the rest exit 77, as `tests/features.inc` says) |
 
 | Host | Profile | Configurations | Jobs | Notes |
 |---|---|---|---|---|

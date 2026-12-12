@@ -67,6 +67,26 @@
 # Clang arm64 959 -> 918, GNU-16 arm64 981 -> 930, Clang x86-64 972 ->
 # 931, Clang i386 721 -> 692, Clang pe-x86-64 973 -> 931, GNU-15 957 ->
 # 911, GNU-16 pe-x86-64 961 -> 915, pe-i386 916 -> 909; none collapsed.
+# M8 (relaxed SIMD, M8 gate, 2026-12): six handlers, the four madd and
+# nmadd ops and the two dot products (h_simd.inc, after CANONF64X2),
+# each a call to its OUTLINE helper in simd.cpp and a dispatch.
+# Re-recorded the same way (Clang x86 and both mingw rows cross-compiled
+# on the Mac, GNU-15 on the Ubuntu VM): every row +6 but Clang i386 +2;
+# none collapsed. M8 fix r1 (M8 gate round 1): madd, nmadd and the dot
+# product's add form became sequences of 2.0 ops (xlat_simd.cpp), so one
+# relaxed block is left, the i16x8 dot product's handler, or on AArch64
+# GCC its memx entry (h_mem.inc's DOTMEMX), which joins memx's shared
+# dispatch. Re-recorded the same way: master's count +1 on every row but
+# GNU-16 arm64 and Clang i386 (+0); none collapsed. M8 fix r2 (gate
+# round 2): the dot products became 2.0 sequences too, so no relaxed
+# block is left in run(), whose code is master's; every row is back to
+# master's value (measured the same way, all but GNU-15, whose VM was
+# stopped: master's 911 kept, run() being identical).
+# M8 fix remote v1: GNU-15 measured on the Ubuntu VM at 3cce714
+# (x86_64-linux-gnu-g++ 15.2, tools/dispatch.cmake): 911 indirect
+# branches in 11080 instructions, 288 spills, 771 endbr, the same as
+# master 443c289's object there; run()'s disassembly is master's but
+# for the numbering of its .LC constants. Kept, now measured.
 918 Clang-23 mach-o arm64 cet=0
 930 GNU-16 mach-o arm64 cet=0
 931 Clang-23 elf64-x86-64 cet=0
@@ -120,6 +140,14 @@
 # 930), i386 87 of 692. Clang arm64 53 -> 57, i386 1934 -> 1623, PE
 # 752 -> 155; GNU-15 289 -> 288 (Ubuntu VM), GNU-16 pe-x86-64 107 ->
 # 87, pe-i386 5691 -> 3683; GNU-16 arm64 24 unchanged.
+# M8 spills (M8 gate): the six relaxed handlers' own; only two keys
+# moved, both 32-bit x86: Clang i386 1623 -> 1635 and GNU-16 pe-i386
+# 3683 -> 3694; every other key unchanged, re-measured the same way.
+# M8 fix r1 (gate round 1), with one relaxed block: Clang i386 1635 ->
+# 1622 and GNU-16 pe-i386 3694 -> 3684; every other key unchanged.
+# M8 fix r2 (gate round 2), no relaxed block: master's values again,
+# Clang i386 1623 and GNU-16 pe-i386 3683 (GNU-15 288, measured by
+# M8 fix remote v1, as above).
 spills 57 Clang-23 mach-o arm64 cet=0
 spills 24 GNU-16 mach-o arm64 cet=0
 spills 832 Clang-23 elf64-x86-64 cet=0

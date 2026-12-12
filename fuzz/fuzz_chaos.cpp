@@ -14,7 +14,7 @@
 // follows), every status a known one but BADCALL (the harness misuses
 // nothing), resumable exactly for a stop, every trap code a known one,
 // and fuel never above what was set. Smith's 3.0 features are on
-// (config.features: M6's and M7's), so scribbles reach i64 addresses
+// (config.features: M6's, M7's and M8's), so scribbles reach i64 addresses
 // and lengths, memory indexes and table64 indexes too. Seeds: any bytes.
 // Owner: M2 smith.
 //
@@ -77,7 +77,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig    cfg = {};
-    cfg.features = SMITH_M6 | SMITH_M7;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, below(&st, 2));

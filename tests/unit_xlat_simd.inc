@@ -14,7 +14,7 @@
 // wrong lane order shows on any host. The linked v128 handlers are
 // tested through run() by unit_simd.inc, and translated bodies end to
 // end by the spec suite's simd/*.wast.
-// Owner: M3 simdx.
+// Owner: M3 simdx; M8 relaxed adds the relaxed rows.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -349,7 +349,8 @@ static i32 unit_xslanes(u8 imm)
     return 0;
 }
 
-// Every 0xFD row but v128.const, translated in both modes from a body
+// Every 0xFD row but v128.const and the six relaxed sequences
+// (unit_xsrelaxed), translated in both modes from a body
 // that gets its operands from parameters and drops its result: the
 // row's format agrees with its signature, the instruction's fields are
 // where the format puts them (aliases read the parameters' slots, plain
@@ -360,12 +361,18 @@ static void unit_xsrows()
     XT *x = &unit_xt;
     static u8 body[64];
     i32 rows = 0;
+    i32 seqs = 0;
     for (i32 w = 0; w < WOP_COUNT; w++) {
         WasmOp op = wasmops[w];
         if (op.prefix!=0xfd || w==WOP_V128CONST) {
             continue;
         }
         rows++;
+        if (op.irop == IR_NONE) {           // a sequence: unit_xsrelaxed
+            expect(op.feature == SWASHM_F_RELAXEDSIMD);
+            seqs++;
+            continue;
+        }
         IrInfo info = irinfo[op.irop];
         u8     f    = info.format;
         i32    np   = 0;
@@ -407,6 +414,7 @@ static void unit_xsrows()
         sig[np] = ':';
         unit_xinit(x);
         unit_vtype(&x->t, 0, sig);
+        x->t.m.features |= op.feature;      // relaxed SIMD's (M8) too
 
         i32 len   = 0;
         i32 lanes = unit_xslanes(op.imm);
@@ -508,7 +516,8 @@ static void unit_xsrows()
                         }
         }
     }
-    expect(rows == 235);
+    expect(rows == 255);                    // 2.0's 235, relaxed SIMD's 20
+    expect(seqs == 6);                      // madd, nmadd, both dots
     x->t.m.flags = 0;
 }
 
@@ -822,8 +831,9 @@ static void unit_xsfuel()
 
 // The IR bound, 32 bytes per body byte plus 64 (§6.12), which xfinish
 // also asserts in test builds: the densest SIMD bodies, an op and its
-// CANON per 2 input bytes, shuffles of v128 locals in plain mode, and
-// a chain split by FUEL with exact fuel across the split.
+// CANON per 2 input bytes, shuffles of v128 locals in plain mode, a
+// chain split by FUEL with exact fuel across the split, and the relaxed
+// dot products' allowed excess.
 static void unit_xsbound()
 {
     XT *x = &unit_xt;
@@ -909,6 +919,37 @@ static void unit_xsbound()
         x->plain = p;
         expect(unit_xok(unit_xload(x)));
         expect(unit_xcount(x->codes + 1, IR_FUEL) == 1);
+    }
+
+    // The relaxed dot products (§11.5) exceed 32 bytes per byte: 112 and
+    // 144 for 3, on operands that cost nothing more, a call's 1000
+    // results; xfinish allows their excess (t->over)
+    for (i32 add = 0; add < 2; add++) {
+        unit_xinit(x);
+        x->t.m.features |= SWASHM_F_RELAXEDSIMD;
+        unit_vtype(&x->t, 0, ":v");
+        len = 0;
+        body[len++] = 0x00;
+        body[len++] = 0x10;                 // call 4: [] -> [1000 x v128]
+        body[len++] = 0x04;
+        i32 n = add ? 499 : 999;
+        for (i32 i = 0; i < n+add; i++) {
+            body[len++] = 0xfd;
+            body[len++] = add && i<n ? 0x93 : 0x92;
+            body[len++] = 0x02;
+        }
+        body[len++] = 0x0b;
+        x->bodies[1] = body;
+        x->lens[1]   = len;
+        for (i32 p = 0; p < 2; p++) {
+            x->plain = p;
+            expect(unit_xok(unit_xload(x)));
+            Code *c = x->codes + 1;
+            expect(unit_xcheck(c));
+            expect(c->cost == (u32)(1 + n + add));
+            expect((i64)c->len*8 > 32*(i64)len + 64);
+            expect(unit_xcount(c, IR_I32X4DOTI16X8S) == 2*(n + add));
+        }
     }
 }
 
@@ -1085,6 +1126,214 @@ static void unit_xsfused()
     x->t.m.flags = 0;
 }
 
+// The relaxed sequences (§11.5): madd as MUL and ADD, nmadd as NEG, MUL
+// and ADD, each through the deepest operand's home slot, with b and c
+// read where they are; the dot products as two extends and an i32x4 dot
+// per half into scratch slots t and u above the operands, then the
+// narrowing into home, and for the add form EXTADDPAIRWISE and ADD.
+// One unit of fuel each, as in plain mode; the CANON after madd's ADD
+// alone; the return or a local.set retargets the last step, even onto
+// a local the sequence reads after its first step; the frame covers t
+// and u.
+static void unit_xsrelaxed()
+{
+    XT *x = &unit_xt;
+    enum { A = 0x7000, B, C, H, T, U, D };  // stand-ins for the slots
+    struct {
+        u8  code;                           // the u32 after 0xfd: code+256
+        i32 npop;
+        i32 n;
+        struct { i32 op; u16 d, a, b; } step[9];
+        i32 canon;
+    } seqs[] = {
+        {261-256, 3, 2, {{IR_F32X4MUL, D, A, B},
+                         {IR_F32X4ADD, D, H, C}}, IR_CANONF32X4},
+        {262-256, 3, 3, {{IR_F32X4NEG, H, A, 0},
+                         {IR_F32X4MUL, H, H, B},
+                         {IR_F32X4ADD, D, H, C}}, IR_CANONF32X4},
+        {263-256, 3, 2, {{IR_F64X2MUL, D, A, B},
+                         {IR_F64X2ADD, D, H, C}}, IR_CANONF64X2},
+        {264-256, 3, 3, {{IR_F64X2NEG, H, A, 0},
+                         {IR_F64X2MUL, H, H, B},
+                         {IR_F64X2ADD, D, H, C}}, IR_CANONF64X2},
+        {274-256, 2, 7, {{IR_I16X8EXTENDLOWI8X16S,  T, A, 0},
+                         {IR_I16X8EXTENDLOWI8X16U,  U, B, 0},
+                         {IR_I32X4DOTI16X8S,        T, T, U},
+                         {IR_I16X8EXTENDHIGHI8X16U, U, B, 0},
+                         {IR_I16X8EXTENDHIGHI8X16S, H, A, 0},
+                         {IR_I32X4DOTI16X8S,        H, H, U},
+                         {IR_I16X8NARROWI32X4S,     D, T, H}}, -1},
+        {275-256, 3, 9, {{IR_I16X8EXTENDLOWI8X16S,  T, A, 0},
+                         {IR_I16X8EXTENDLOWI8X16U,  U, B, 0},
+                         {IR_I32X4DOTI16X8S,        T, T, U},
+                         {IR_I16X8EXTENDHIGHI8X16U, U, B, 0},
+                         {IR_I16X8EXTENDHIGHI8X16S, H, A, 0},
+                         {IR_I32X4DOTI16X8S,        H, H, U},
+                         {IR_I16X8NARROWI32X4S,     H, T, H},
+                         {IR_I32X4EXTADDPAIRWISEI16X8S, H, H, 0},
+                         {IR_I32X4ADD,              D, H, C}}, -1},
+    };
+    for (i32 i = 0; i < countof(seqs); i++) {
+        i32 npop = seqs[i].npop;
+        i32 n    = seqs[i].n;
+        for (i32 m = 0; m < 8; m++) {
+            b32 plain = m & 1;
+            b32 canon = m>>1 & 1;
+            b32 set   = m >> 2;             // the result set into local 2
+            static u8 body[16];
+            i32 len = 0;
+            body[len++] = 0x00;
+            for (i32 k = 0; k < npop; k++) {
+                body[len++] = 0x20;
+                body[len++] = (u8)k;
+            }
+            body[len++] = 0xfd;
+            body[len++] = (u8)(0x80 | seqs[i].code);
+            body[len++] = 0x02;
+            if (set) {
+                body[len++] = 0x21;         // local.set 2 local.get 2
+                body[len++] = 0x02;
+                body[len++] = 0x20;
+                body[len++] = 0x02;
+            }
+            body[len++] = 0x0b;
+            unit_xinit(x);
+            unit_vtype(&x->t, 0, "vvv:v");
+            x->t.m.features |= SWASHM_F_RELAXEDSIMD;
+            x->bodies[1] = body;
+            x->lens[1]   = len;
+            x->plain     = plain;
+            x->t.m.flags = canon ? SWASHM_LOAD_CANONNAN : 0;
+            Err e = unit_xload(x);
+            expect(unit_xok(e));
+            if (!unit_xok(e)) {
+                continue;
+            }
+            Code *c  = x->codes + 1;
+            Cell *ir = c->ir;
+            expect(unit_xcheck(c));
+            expect(c->cost == (u32)(npop + 1 + (set ? 2 : 0)));
+            i32 top = 6 + 2*npop;
+            i32 dot = seqs[i].code >= 274-256;
+            expect(c->frameslots == (dot ? top+4 : 12));
+
+            // Optimized, the operands are the parameters' slots; plain,
+            // their home slots after the MOVEs
+            i32 at  = plain ? 2*npop : 0;
+            b32 cn  = canon && seqs[i].canon>=0;
+            u16 h   = 6;
+            u16 d   = plain ? h : set ? 4 : 0;  // retargeted: local 2, or
+                                                // slot 0 to return there
+            u16 map[] = {
+                (u16)(plain ? 6 : 0), (u16)(plain ? 8 : 2),
+                (u16)(plain ? 10 : 4), h, (u16)top, (u16)(top + 2),
+                cn ? h : d,                     // the last step's
+            };
+            for (i32 k = 0; k < n; k++) {
+                u16 f[3] = {seqs[i].step[k].d, seqs[i].step[k].a,
+                            seqs[i].step[k].b};
+                for (i32 j = 0; j < 3; j++) {
+                    f[j] = f[j]>=A ? map[f[j] - A] : f[j];
+                }
+                if (k<n-1 && f[0]==map[D-A]) {
+                    f[0] = h;               // only the last is retargeted
+                }
+                expect(unit_xcell(ir+at, seqs[i].step[k].op,
+                                  f[0], f[1], f[2], 0));
+                at += 2;
+            }
+            if (cn) {
+                expect(unit_xcell(ir+at, seqs[i].canon, d, h, 0, 0));
+                at += 2;
+            }
+            expect(unit_xcount(c, IR_CANONF32X4) +
+                   unit_xcount(c, IR_CANONF64X2) == cn);
+            for (i32 k = IR_I8X16SHLI; k <= IR_I32X4MULK; k++) {
+                expect(!unit_xcount(c, k));
+            }
+            i32 tail = plain ? 2 + (set ? 4 : 0) : set ? 2 : 1;
+            expect(c->len == at + tail);        // MOVEs, RETN or RETP
+        }
+    }
+    x->t.m.flags = 0;
+}
+
+// The dot products' scratch slots are frame slots past the pushes: with
+// the operands' top at 65,531 they fit, at 65,532 the load fails as a
+// push past SWASHM_MAXFRAME would, at the instruction, live or not
+// (after unreachable, where no hook runs). madd and nmadd write only
+// their home slot, so they take no slot past the pushes and load at
+// any top up to 65,535.
+static void unit_xsrelaxedframe()
+{
+    XT *x = &unit_xt;
+    static struct {
+        u8  code;                           // after 0xfd, then 0x02
+        i32 npop;
+        i32 extra;                          // slots past the pushes
+    } const ops[] = {
+        {0x92, 2, 4},                       // i16x8 dot
+        {0x93, 3, 4},                       // i32x4 dot_add
+        {0x85, 3, 0},                       // f32x4.relaxed_madd
+        {0x86, 3, 0},                       // f32x4.relaxed_nmadd
+        {0x87, 3, 0},                       // f64x2.relaxed_madd
+        {0x88, 3, 0},                       // f64x2.relaxed_nmadd
+    };
+    static i32 const tops[] = {65531, 65532, 65535};
+    for (i32 i = 0; i < countof(ops); i++) {
+        for (i32 j = 0; j < countof(tops); j++) {
+            for (i32 dead = 0; dead < 2; dead++) {
+                // locals pad the frame: past the parameters' 4 slots,
+                // v128 locals and an i32 one where the count is odd
+                i32 npop = ops[i].npop;
+                i32 top  = tops[j];
+                i32 pad  = top - 2*npop - 4;
+                i32 nv   = pad >> 1;
+                static u8 body[32];
+                i32 len = 0;
+                body[len++] = (u8)(1 + (pad & 1));  // local entries
+                body[len++] = (u8)(0x80 | (nv & 0x7f));
+                body[len++] = (u8)(0x80 | (nv>>7 & 0x7f));
+                body[len++] = (u8)(nv >> 14);
+                body[len++] = 0x7b;                 // v128
+                if (pad & 1) {
+                    body[len++] = 0x01;
+                    body[len++] = 0x7f;             // i32
+                }
+                if (dead) {
+                    body[len++] = 0x00;             // unreachable
+                }
+                for (i32 k = 0; k < npop; k++) {
+                    body[len++] = 0x20;
+                    body[len++] = (u8)(k & 1);
+                }
+                i32 at = len;
+                body[len++] = 0xfd;
+                body[len++] = ops[i].code;
+                body[len++] = 0x02;
+                body[len++] = 0x0b;
+                unit_xinit(x);
+                unit_vtype(&x->t, 0, "vv:v");
+                x->t.m.features |= SWASHM_F_RELAXEDSIMD;
+                x->bodies[1] = body;
+                x->lens[1]   = len;
+                x->plain     = 0;
+                Err e = unit_xload(x);
+                if (top+ops[i].extra <= SWASHM_MAXFRAME) {
+                    expect(unit_xok(e));
+                    expect(unit_xok(e) && (dead ||
+                           x->codes[1].frameslots==top+ops[i].extra));
+                } else {
+                    expect(e.status == SWASHM_LIMIT);
+                    expect(e.offset == at);
+                    expect(streq(e.message,
+                                 cstr("function frame too large")));
+                }
+            }
+        }
+    }
+}
+
 static void unit_xlatsimd()
 {
     unit_xsrows();
@@ -1094,4 +1343,6 @@ static void unit_xlatsimd()
     unit_xsfuel();
     unit_xsbound();
     unit_xsfused();
+    unit_xsrelaxed();
+    unit_xsrelaxedframe();
 }

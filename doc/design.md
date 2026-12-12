@@ -161,7 +161,7 @@ src/irops.inc           X-list of IR ops; includes, in order, irops_ctl.inc,
                         (3.0: irops_exn.inc)
 src/numeric.cpp         scalar numerics on bits: rounding, conversions,
                         min/max, software sqrt
-src/simd.cpp            v128 lane helpers, big-endian swaps, relaxed choices
+src/simd.cpp            v128 lane helpers, big-endian swaps
 src/reader.cpp          Reader: bounded sub-readers, LEB128, UTF-8
 src/types.cpp           ValType, DefType, rec groups, canonical registry
 src/module.cpp          sections, imports, exports, limits, constant
@@ -1480,7 +1480,7 @@ locals, memory, references and prefixes have code of their own.
 | operand stack | ≤ 65,535 slots | slot = depth, and slots are u16 |
 | control stack | ≤ body bytes / 2 | each frame consumes ≥ 2 bytes (`block 0x40`) |
 | locals | ≤ 50,000 with params (LIMIT) | JS API limit |
-| IR per function | ≤ 32 B per body byte + 64 | §6.12; asserted after each function in test builds |
+| IR per function | ≤ 32 B per body byte + 64, plus relaxed dot products' excess (≤ 16 B per byte) | §6.12; asserted after each function in test builds |
 | validation work | ≤ 16 × module bytes + 2^20 units | the work budget |
 | perm | ≤ 64 B per module byte + 64 KiB | the module's structures, the IR, the offset maps |
 | scratch | ≤ 96 B per byte of the largest body + 4 MiB | reset per function: the stacks and the translator's working state |
@@ -2207,6 +2207,12 @@ each function in test builds:
 - A conditional branch (2 bytes) is at most 24 bytes, a `br_table`
   target 8 bytes per byte, and a `FUEL` split 16 bytes per 65,535
   instructions.
+- The exception: relaxed SIMD's dot products (§11.5) are sequences of
+  2.0 ops, 112 bytes for the i16x8 one and 144 for the add form, each
+  for 3 input bytes, and their operands may cost nothing more (a call's
+  1000 results). `xfinish` adds their excess over 96 bytes to the
+  bound, so a body of them is at most 48 B per byte, within perm's 64
+  (§5.5).
 
 ### 6.13 The verifier and the linker
 
@@ -2950,8 +2956,8 @@ The recipes are EX §1, verified there. Summary:
   small at `-O0`. Every helper is out of line (`OUTLINE`,
   `[[gnu::noinline]]`) at every level: inlined, they collapsed mingw
   GCC's dispatch and grew ppc32 GCC's `-O2` frame (§17, M3).
-- **Relaxed SIMD** (3.0) uses SI §3.5's choices. Most relaxed ops alias a
-  2.0 handler (§11.5).
+- **Relaxed SIMD** (3.0) uses SI §3.5's choices and adds no handler:
+  each op is a 2.0 IR op or a translator sequence of them (§11.5).
 
 
 ## 8. Instantiation
@@ -3332,10 +3338,12 @@ testable as ordinary `.wast` assertions.
 | `smith-census`, `smith-census-diff` | every SIMD opcode at least 8 times in smith's 1500 modules, plain and with `config.diff` |
 | `smith-census-m6`, `smith-census-m6-diff`, `smith-census-m6-recurse` | with M6's features (`-x`), also `return_call`, `return_call_indirect`, extended constants and peer imports, and with `-r` tail-call prologues, each at least 8 times in 1500 modules: the CTest proof that smith generates M6's features (§11) |
 | `smith-census-m7`, `smith-census-m7-diff`, `smith-census-m7-recurse` | with M7's features too (`-y`), also each scalar and SIMD memory access naming a memory 1+ and on an i64 memory, `memory.*` with indexes and i64 operands, table64's operations, data and element segments with indexes and i64 offsets, memories of 0 pages and memory imports, each at least 8 times in 3000 modules: the CTest proof that smith generates M7's features (§11) |
+| `smith-census-m8`, `smith-census-m8-diff`, `smith-census-m8-recurse` | with M8's relaxed SIMD too (`-z`), also its 20 opcodes (under `config.diff` the 14 that alias 2.0's, §11.5) each at least 8 times in 3000 modules: the CTest proof that smith generates relaxed SIMD |
 | `gate-oom/spec2`, `gate-oom/spec3`, `gate-oom/wast` | G-oom (§9.7, M4; spec3 M6): `fuzz_oom`'s sweep over the converted spec2 and spec3 trees and `tests/wast`; not under a cross-compiling emulator |
 | `fuzz-seeds/*`, `fuzz-seeds/spec3/*` | `fuzz_load` and `fuzz_json` replaying every module and script of the converted spec2 and spec3 trees (spec3 M6) |
 | `fuzz-corpus-digest` | `fuzz/corpusdigest.cpp`: the modules smith makes from `fuzz/corpus` for each target on smith, as `fuzz/corpus.digest` records, so the corpus keeps up with smith's input format (M6) |
 | `fuzz-regress-m7` | `fuzz/corpusdigest.cpp -7`: each target on smith has `fuzz/regress/<target>/m7-exec-*` inputs, and each makes an M7 module under the target's configuration, so the `fuzz-regress` replays execute M7's handlers (M7) |
+| `fuzz-regress-m8` | `fuzz/corpusdigest.cpp -8`: the same for `m8-exec-*` inputs and relaxed SIMD, in each target on smith but `fuzz_stack` (whose functions recurse first), picked so each target's execute all 20 relaxed opcodes (`fuzz_diff` the 14 aliases) (M8) |
 
 The spec suites and their modes are §9.2's, the fuzz replays §9.5's,
 and the static gates §9.4's.
@@ -3470,7 +3478,9 @@ so agents extend it in parallel) turns input bytes into a valid module:
   picked for the M7 paths they execute (memories 1+ and i64 memories,
   their traps, grows that succeed and fail, table64, `CALLI64`, a
   refuel inside `memx`); `fuzz-regress-m7` (corpusdigest `-7`) fails
-  when a target has none or one no longer makes an M7 module.
+  when a target has none or one no longer makes an M7 module. Likewise
+  `m8-exec-*` seeds, named for the relaxed opcodes they execute, and
+  `fuzz-regress-m8` (`-8`), in every target on smith but `fuzz_stack`.
 - `fuzz/ledger.md`: one line per campaign: target, configuration, CPU
   hours, executions, coverage, findings.
 - Campaigns run on the Mac and the Linux VM. A milestone's G-fuzz gate
@@ -3563,14 +3573,17 @@ Each milestone's gate is a set of these (§12):
   majority of sessions per 2.0 kernel and all three for `tailcall`. It
   gives no verdict unless the files are three distinct sessions, each
   best of 25 at niceness 0, of one GCC build on one host against one
-  master. With `--host` the header samples the host's CPU load three
+  master: each output's `# session:` line (time and pid) must differ,
+  and no two may print the same rows (a copied session). With `--host` the header samples the host's CPU load three
   times, 3 s apart after staging, and warns when every sample read is
   above 10% (LoadPercentage averages all 24 logical processors).
   `--load` times `swashm_load` over a ladder of bigwasm modules from
   781 B to 10 MB, for linearity and MB/s on big. A verdict judges a geomean only when
   all ten G-perf kernels ran, and a kernel that failed in either arm
-  fails it. Each `--build-dir` keeps the compiler it was configured
-  with, and run.py stops if `--cxx` or `--cc` names another.
+  fails it. Each `--build-dir` keeps the compiler and the source tree
+  it was configured with: run.py stops if `--cxx` or `--cc` names
+  another compiler, or if another tree (another `--against`, another
+  checkout) would reuse it, so give each source tree its own.
 - **The fuel cost per kernel** (§10.2's 10%) is judged on the M4 as
   best of 61 (`--cost fuel --reps 61`), not the default 5: at best of
   15 the nofuel arm's best moves by 10-30% on `hostcall` (0.11-0.19 s
@@ -3642,6 +3655,21 @@ not a product, and a change can speed it alone; on biron at M7 gate
 round 8 m7's fuel build equalled master's (sha256 0.420 s against 0.419
 s) and only the nofuel build got faster, which failed the ratio.
 
+R2 under GCC on the M4 (M8 review; §17). There one session cannot
+decide R2: byte-identical arms, master against itself, put one kernel
+3.7-5.4% off (vm 0.963x and 0.946x, memops 1.040x, hostcall 0.950x),
+and m8's GCC sessions failed R2 in 5 of 9 while run() was master's
+instruction for instruction (§10.3's R1 reason says why). So for GCC
+builds on the M4, R2 is judged over R1's three sessions at R1's terms:
+the fuel target passes if the candidate, whose default build is its
+fuel build, passes R1 against master (`run.py --sessions`; each 2.0
+kernel within 5% in a majority, 3.0's in all three), and each
+session's single-session R2 line is advisory. clang on the M4 and the
+pinned biron keep one session at 2% (biron's R2 sessions sit within
+0.4-1.5%, clang's master-against-master vm 0.996x). A rerun of
+`--cost fuel` alone is not a rule: a gate may record one, but the
+verdict is the first run's or R2's.
+
 **M2's result**, `bench/run.py --reps 9` on the M4 with the fuzz
 campaign running (load average 11 to 14): clang 23 geomean 1.14x
 wasm3, worst memops 1.59x; GCC 16 geomean 1.07x, worst memops 1.65x.
@@ -3704,9 +3732,20 @@ It is not a feature, and the library has no switch to disable metering.
   above (`run.py --sessions S1 S2 S3` combines their saved outputs).
   R1 covers 2.0 kernels only: 3.0's `tailcall` keeps the single-session
   rule, so it must be within 5% in each of the three.
-  The reason: GCC's layout of run() moves the same binary's vm ratio
+  The reason: under GCC one binary's vm time is bimodal within a
+  batch. Some GCC builds of run() have a rare fast mode, about 5-7%
+  below the bulk in 2 to 6 of 40 runs (master 443c289's vm at
+  n=30000: 1.30-1.44 s against a bulk at 1.45-1.55 s), others have
+  none (m8's GCC build, in 80 runs), and clang's is unimodal. Best of
+  25 takes the minimum, so a GCC vm ratio mostly records whether each
+  arm caught a fast run (the medians of those batches differ by about
+  0.5%, the minimums by 3-7%). That moves the same binary's vm ratio
   by up to 6% between sessions (M7 gate round 8: 1.015x, 1.074x,
-  1.021x), and master plus two dead labels already exceeds 5%.
+  1.021x; byte-identical arms 0.963x and 0.946x at M8), and master
+  plus two dead labels already exceeds 5%. Layout decides whether a
+  binary has the fast mode; the minimum over a rare mode makes the
+  swing. A per-arm median would measure what this section intends;
+  `run.py` reports best of only, a tooling item for a later milestone.
 - **Measure before fusing.** Each superinstruction needs a profile
   showing the pair among the hottest, and a kernel that gains. M2's
   G-perf work worked this way: dynamic op-pair profiles of the ten
@@ -4072,10 +4111,14 @@ The choices are SI §3.5's, the same on every host:
 | `i32x4.relaxed_dot_i8x16_i7x16_add_s` | `extadd_pairwise_s` of the above, plus c |
 
 - The decoder maps 14 of the 20 ops (256-260, 265-273) straight to 2.0
-  IR ops. New handlers are the four madd and nmadd ops (a multiply and
-  an add, each rounded) and the two dot products.
-- **Unfused madd** needs no FMA instruction and no libm, and the
-  contraction guards (§7.8) keep the compiler from fusing it.
+  IR ops. The other six, the four madd and nmadd ops (a multiply and an
+  add, each rounded) and the two dot products, are translator sequences
+  of 2.0 ops ("As built" below), so relaxed SIMD adds no IR op and no
+  handler (the rounds that got there are in §17).
+- **Unfused madd** needs no FMA instruction and no libm: the multiply
+  and the add are separate handlers, each storing its rounded result,
+  so nothing can fuse them, and the contraction guards (§7.8) cover
+  those handlers as any other.
 - **The dot product** choice is the only one inside both the formal
   definition and the newer testsuite (SI §3.3). It is not the
   deterministic profile's "b signed". §16 asks the user to choose.
@@ -4083,6 +4126,72 @@ The choices are SI §3.5's, the same on every host:
 - Tests: `relaxed-simd/` (7 files; `i32x4_relaxed_trunc` has no
   assertions). The newer `ref/testsuite` probes the dot product's corner
   case, and the chosen behavior passes it as well.
+- **As built** (M8 relaxed; the M8 gate accepted it, §17). Twenty
+  `wasmops_simd.inc` rows (`FEATURE RELAXEDSIMD`, so with the bit clear
+  the module scan's "illegal opcode" stays 2.0's and M7's verdict, as for
+  any unknown 0xFD code; `WOP_COUNT` 459). The 14 aliases name their 2.0
+  IR op in the row's IROP column and need no translator code. No IR op is
+  new. The other six rows (madd, nmadd, both dot products) name `NONE`,
+  and `xsimdseq` (`xlat_simd.cpp`) emits each as a sequence of 2.0 ops
+  through the deepest operand's home slot h: madd `MUL h = a*b; ADD h = h
+  + c`, nmadd `NEG h = -a` first; the i16x8 dot product through two
+  scratch v128s t and u just above the operands, `t = extend_low_s a; u =
+  extend_low_u b; t = i32x4.dot t, u; u = extend_high_u b; h =
+  extend_high_s a; h = i32x4.dot h, u; h = i16x8.narrow_s t, h` (each i32
+  lane a pair's exact sum, at most 65,280 in magnitude, which the
+  narrowing saturates), and the add form that, then `EXTADDPAIRWISEI16X8S
+  h; I32X4ADD h + c`. The wasm instruction is still one fuel tick (`xtick`
+  once), and its last step writes h as one op would, so a `local.set` may
+  retarget it; under `SWASHM_LOAD_CANONNAN` one `CANONF32X4`/`CANONF64X2`
+  follows madd's and nmadd's last step. madd and nmadd emit at most 64
+  bytes of IR for at least 3 input bytes; the dot products 112 and 144,
+  past §6.12's 32 per byte, and xfinish allows the excess (Xstate's
+  `over`; §6.12). The scratch slots t and u are frame slots past the
+  pushes, and the validator checks them as it checks pushes, live or not
+  (`valid_simd.cpp`'s `simdscratch`): a dot product whose operands' top
+  passes 65,531 slots fails the load with LIMIT "function frame too large"
+  (§5.5), after `unreachable` too. madd and nmadd take no slot past the
+  pushes. Each step is its own handler that stores its rounded result in a
+  slot, so madd is unfused by construction on every compiler and host
+  (x87's extended product included), and the 2.0 ops' NaN rules apply in
+  turn: a's NaN over b's, then the product's over c's (aarch64: unless
+  only the later one is signaling, which it returns quieted, as §7.8's
+  table says; so without `SWASHM_LOAD_CANONNAN` those NaN bits differ
+  between hosts, a NaN either way, while canon mode is identical
+  everywhere; `unit_simd_relaxed` pins both hosts' bits). The verifier is
+  format-driven and needs no rule of its own (`verify.cpp` unchanged). So
+  run() holds no relaxed block and compiles as master's does (M8 gate
+  round 1: the one dot product handler, inline or a memx entry, moved the
+  2.0 handlers' layout under clang and GCC on the M4 and GCC on the i9, vm
+  1.045x-1.071x, fib 1.042x-1.048x; §17). Relaxed min and max are 2.0's
+  ops and canonicalize as those do. Tests: `unit_simd.inc`'s
+  `unit_simd_relaxed` (madd, nmadd and both dots through a loaded module,
+  plain and optimized, hand vectors where fused and unfused differ, NaN
+  choice incl. quiet-then-signaling, every dot corner, 2000 random vectors
+  against references that round through a volatile, results set into an
+  operand's local, the dot product nested and of one local twice);
+  `unit_xlat_simd.inc`'s `unit_xsrelaxed` (the six sequences cell by cell
+  in eight modes: plain and optimized, canon, set into an operand local,
+  retarget, cost, frame slots), `unit_xsrelaxedframe` (the six sequences
+  at the frame limit, live and after `unreachable`: the dot products'
+  scratch slots past 65,531, madd and nmadd up to 65,535) and
+  `unit_xsbound` (the dot
+  products' excess over §6.12's bound, on a call's 1000 results);
+  `tests/wast/relaxed.wast` (unfused corners through parameters,
+  constants, chains and in-place operands, canonical NaNs where every
+  input NaN is canonical, the newer testsuite's dot corners, every alias,
+  the 20 opcodes' "type mismatch" and 276's "illegal opcode"),
+  `relaxedcanon.wast` (exact canonical bits, `--canon`), `relaxedoff.wast`
+  (level 2.0: the opcodes malformed). The runner has one spec3 directory,
+  so `ref/testsuite`'s newer relaxed files don't run under ctest; they
+  were converted by hand and pass both ways, and `relaxed.wast` carries
+  their corner cases. (The M8 gate converted all seven with wast2json
+  1.0.42's defaults, which include relaxed SIMD: 79 commands pass
+  optimized, `--plain`, `--canon` and `--canon --plain`; three of the
+  seven differ from wg-3.0's copies, the dot product and madd files among
+  them.) smith generates the 20 with `SMITH_RELAXEDSIMD` (lead byte bit
+  4), under `config.diff` only the 14 aliases: wabt 1.0.42 fuses madd and
+  takes the dot products' b signed.
 
 ### 11.6 Typed function references
 
@@ -4882,6 +4991,183 @@ done.
 It runs in parallel with M9, whose files it doesn't touch. Gate:
 `relaxed-simd/` (7 files), and the `--canon` mode with relaxed ops.
 
+M8 result (m8-relaxed, the builder's report). The 20 opcodes run as
+§11.5 chooses, behind `SWASHM_F_RELAXEDSIMD`, now in the default mask
+(§11.5 "As built"). On the Mac, clang 23 and GCC 16, Debug and Release
+and the fuzz tree, 0 warnings: ctest passes but for
+`spec3-digest-ref` and `spec3-canon-digest-ref`, whose reference
+files the integrator re-records: spec3 runs 209 files and 61,171
+commands (77 new, the `relaxed-simd/` files', in every mode), and only
+those 7 lines are new (total `99048acf4bc6ae55`, canon
+`fa38066c678e1def`); spec2's digests are unchanged
+(`eb48a03ae5d0b094`, canon `89ef23981d16b0e7`). Load verdicts under six
+masks without the bit are identical to master's over 31,461 inputs
+(corpus, regress set, spec modules, smith's relaxed modules). Dispatch
+grows by the six handlers' entries (indirect branches: Clang arm64
+918 to 924, x86-64 931 to 937, GNU-16 arm64 930 to 936, pe-x86-64 915
+to 921, pe-i386 909 to 915, whose spills go 3683 to 3694; every other
+spill count unchanged); the gates pass without re-recording. The
+verifier is unchanged at 507 lines. Unfused madd holds where fusion
+is likeliest: no FMA in the relaxed helpers with `-ffp-contract=fast`
+under clang arm64 and x86-64 (`-march=haswell`) and GCC arm64 (the
+one fused instruction is the canary's, §7.8); i686 needs SSE2 (the
+library rejects x87 at compile time), and its unit test passes, as do
+ppc32's. Remote (`tools/remote/matrix.sh ppc xp`, at 7a4cb95): ppc32
+(GCC 15, qemu-ppc, big-endian) Debug and Release build with 0
+warnings, ctest fails only the two spec3 digest references, spec2
+52,893 and spec3 61,171 both ways; the XP laptop (i686 GCC 16, SSE2)
+passes everything, unit 451,846 checks, every mode's digest the
+Mac's; G-det over both: spec2 b4eb7053...2539 (unchanged), spec3
+1eed59bc...30ac (was 6a7d84c5...b418: the relaxed files run now). The
+newer `ref/testsuite` relaxed files pass both ways when converted by
+hand; the runner has one spec3 directory, so ctest doesn't run them.
+G-perf (§10.3 against master, best of 25, niceness 0, the M4, load
+1-2.7): clang PASS (worst fib 1.016x, geomean 0.998x); GCC FAIL by
+R1: vm 1.094x, 1.083x, 1.044x and hostcall 1.091x, 1.032x, 1.052x
+over three sessions (each within 5% in one of three; every other
+kernel in all three, matmul's worst 1.034x). A master-against-master
+GCC session in the same hour put vm at 1.000x and hostcall 0.984x, so
+the cost is the build's, not the machine's: GCC allocates run() whole,
+and six new handlers move its 2.0 handlers' code (as M7's 48 dead
+labels did, §17). Two placements did not help: the six entries after
+`h_fused.inc` (vm 1.099x, 1.093x, 1.048x; hostcall 1.046x-1.083x), and
+one shared call site for all six (vm 1.053x, 1.057x, 1.097x). The
+gate decides; the branch keeps the plain entries.
+
+M8 gate round 0 (merge a1b23b8, glue a4165b7 and 1707c58; §17): FAIL,
+on G-perf alone; every other item passes on all five gating hosts.
+Eight fresh Mac trees, 0 warnings, ctest all pass (clang 3520, GCC
+3511, fuzz 3522; ASan+UBSan all but the six instrumented static
+gates); static gates 27/27 and 23/23 at the re-recorded dispatch
+baselines (every count +6 but Clang i386 +2; spills move only on
+32-bit x86). spec3 209 of 241 files, 61,171/61,171, and spec2
+52,893/52,893, optimized and `--plain`, `--strict-text --strict-swaps`,
+0 swaps, in all eight trees; `tests/spec3.digest` re-recorded
+(`99048acf4bc6ae55`, canon `fa38066c678e1def`; only the 7
+`relaxed-simd/` lines new), spec2's unchanged. The newer
+`ref/testsuite` relaxed files: 79/79 in all four runner modes. Load
+verdicts under nine masks without the bit identical to master's over
+27,861 inputs. §9.3 on the Ubuntu VM and ppc32 UBSan clean. G-det:
+matrix 36/36 mac and ubuntu, 18/18 ppc, win and biron; one spec2
+digest (`b4eb7053...`) and one spec3 digest (`1eed59bc...`) over 14
+configurations. Smoke 11 targets, 300 s each, clean. G-perf (niceness
+0, Mac load 2.6-10.6 from other sessions): M5's targets pass on the
+Mac; §10.3 clang PASS (worst hostcall 1.019x at load 4.3); GCC R1
+FAIL: hostcall 1.134x, 1.168x, 1.220x and vm 1.038x, 1.063x, 1.092x
+(master against itself: hostcall 1.018x, vm 0.978x); biron R1 FAIL:
+sha256 1.139x-1.142x and fib 1.061x-1.065x in all three sessions,
+and its fuel target FAIL (sha256 1.161x), R2 with it. The owner is
+relaxed (the six handlers' placement under GCC); scratchpad
+`m8/gate-0.md` has the reproducers.
+
+M8 gate round 1 (merge 924cc09 of m8-fix-relaxed-r1 93893ae, glue
+c31b2a1; §17): FAIL, on G-perf alone. madd, nmadd and the dot
+product's add form are now sequences of 2.0 ops (§11.5 "As built"),
+so run() keeps one relaxed block. Everything but G-perf passes on
+every reachable gating host; the Windows ARM64 VM was stopped
+throughout (unreachable, not blocking). Eight fresh Mac trees, 0
+warnings, ctest all pass (clang 3520, GCC 3511, fuzz 3522; ASan+UBSan
+all but the six instrumented static gates); static gates 27/27 and
+23/23 at re-recorded dispatch baselines (master's count +1, or +0 on
+GNU-16 arm64 and Clang i386). spec3 209 of 241 files, 61,171/61,171,
+and spec2 52,893/52,893, optimized and `--plain`, 0 swaps, in all
+eight trees; the digests (spec2 `eb48a03ae5d0b094`, spec3
+`99048acf4bc6ae55`, canon `89ef23981d16b0e7`, `fa38066c678e1def`) as
+recorded, so the sequences changed no result. `ref/testsuite`'s
+relaxed files 79/79 in four modes; load verdicts under nine masks
+without the bit identical to master's over 27,861 inputs; §9.3 and
+ppc32 UBSan clean; G-det: mac 36/36, ubuntu 36/36, ppc 18/18, biron
+18/18, one spec2 digest (`b4eb7053...`) and one spec3 digest
+(`1eed59bc...`, round 0's) over 12 configurations; smoke 11 targets
+clean. G-perf (niceness 0, Mac load 2.3-7.6): M5's targets pass on
+the Mac (clang's speed run once at vm 1.25x, FAIL, then 1.22x), and
+on biron but for fuel (matmul 1.113x, crc32 1.104x). §10.3 against
+master 443c289: GCC R1 FAIL, vm 1.0632x, 1.0453x, 1.0545x (1/3;
+master against itself vm 1.0181x), every other kernel 3/3, hostcall
+fixed (at most 1.0135x); clang FAIL, vm 1.0541x, 1.0449x, 1.0710x in
+three sessions (master against itself vm 1.0001x): new in this round;
+biron R1 PASS (fib 1.042x-1.048x, sha256 1.028x-1.030x, nbody
+1.034x-1.038x), but R2 FAIL on those three (s2, the run after fuel:
+fib 1.0430x). simd 0.991x-1.001x everywhere. Owner relaxed;
+scratchpad `m8/gate-r1.md` has the reproducers.
+
+M8 gate round 2 (merge ae0519a of m8-fix-relaxed-r2 db55ac4, glue
+b2d43d2; §17): PASS on every reachable gating host. Both dot products
+are now sequences of 2.0 ops too, so M8 adds no IR op and no handler:
+run() is master's code, and round 1's `h_mem.inc`/`interp.cpp` edits
+are reverted (§11.5 "As built"). Both UTM VMs were stopped at the start
+and at the end, so the ubuntu, ppc and win rows and §9.3's VM legs are
+unreachable, owed when the VMs run. Eight fresh Mac trees, 0 warnings,
+ctest all pass (clang 3520, GCC 3511, fuzz 3522; ASan+UBSan all but
+the six instrumented static gates); static gates 27/27 and 23/23 at
+master's dispatch baselines, re-recorded (Clang arm64 918, GNU-16
+arm64 930, x86-64 931, i386 692, pe-x86-64 915, pe-i386 909). spec3
+209 of 241 files, 61,171/61,171, and spec2 52,893/52,893, optimized
+and `--plain`, 0 swaps, in all eight trees, digests as recorded;
+`ref/testsuite`'s relaxed files 79/79 in four modes; load verdicts
+under nine masks without the bit identical to master's over 27,861
+inputs; G-det: mac 36/36 and biron 18/18, one spec2 digest
+(`b4eb7053...`) and one spec3 digest (`1eed59bc...`); smoke 11 targets
+clean. G-perf (niceness 0, Mac load 2.3-5.9): M5's targets pass on the
+Mac and biron (GCC's fuel run failed once on hostcall, 1.140x, and
+passed rerun alone, 1.010x, and passes by R2 as §10.2 judges it under
+GCC on the M4, R1 PASS; biron's fuel 1.019x has crc32 at the 10% line,
+1.098x here but 1.102x-1.104x in three other best-of-61 runs, and
+passes by R2, the fuel build within 2% of master's on every kernel in
+every session, within 1.5% here and 0.3% at the review).
+§10.3 against master 443c289: clang PASS in three sessions (worst
+hostcall 1.046x), GCC R1 PASS with 13 kernels 3/3 (vm 1.0145x,
+1.0411x, 0.9960x; a fourth session's vm 1.0694x, as at M7), biron R1
+PASS with 13 kernels 3/3 (every kernel within 1.5%). simd
+0.977x-1.003x. Scratchpad `m8/gate-r2.md` has the logs. M8 is done
+once G-fuzz's 2 CPU-hours per target pass (§9.5) and the VM rows run.
+
+M8 gate round 2, VM rows (m8-fix-remote-v1, at 3cce714; §17): the
+ubuntu VM came up, so its owed legs ran on round 2's library; the
+Windows 11 ARM64 VM stayed stopped (win unreachable, not blocking).
+G-det: ubuntu 36/36 and ppc 18/18, 0 warnings, the Mac's spec2
+(`b4eb7053...`) and spec3 (`1eed59bc...`) digests, now over 12
+configurations with mac and biron. §9.3 all clean: ASan+UBSan (GCC
+3475, clang 3479, spec2/spec3 both ways), MSan, TSan (interrupt x5,
+api), `-O0` GCC and clang (spec2/spec3, tailcall/extconst/relaxed
+157/157); ppc32 UBSan spec2/spec3, the mem64, multimem and three
+relaxed scripts both ways, unit 502,151, api 1,061, 0 runtime errors.
+GNU-15 x86-64 dispatch measured, 911/288, the same as master's object
+(run() identical but for `.LC` numbering): the baseline stands, now
+measured. M8 is done once G-fuzz's 2 CPU-hours per target pass (§9.5).
+
+M8 review and gate round v1 (merges of the five `m8-fix-*-v1` branches,
+glue fd13348 and 0b20384; §17): PASS on every reachable gating host.
+The review's 21 findings were all confirmed and fixed (SD3, G-fuzz,
+stays owed). The gate's glue cleared smith's newly reserved lead bits
+in relaxed's new seeds (modules and `corpus.digest` unchanged) and
+fixed the new sNaN test's f64 lane order on big-endian ppc32. Eight
+fresh Mac trees, 0 warnings, ctest all pass (clang 3522, GCC 3513,
+fuzz 3524; ASan+UBSan all but the six instrumented static gates);
+static gates 27/27 and 23/23 at the recorded dispatch baselines (no
+change: run() is master's code). spec3 209 of 241 files,
+61,171/61,171, and spec2 52,893/52,893, optimized and `--plain`, 0
+swaps, in all eight trees, digests as recorded; `ref/testsuite`'s
+relaxed files 79/79 in four modes; load verdicts under nine masks
+without the bit identical to master's over 28,007 inputs. G-det:
+mac 36/36, ubuntu 36/36, ppc 18/18, biron 18/18, one spec2 and one
+spec3 digest over 12 configurations; win unreachable (its VM
+stopped), not blocking. §9.3 on the ubuntu VM and ppc32 UBSan clean;
+smoke 11 targets clean. G-perf (niceness 0, Mac load 1.1-2.4): M5's
+targets pass on the Mac and biron (biron's fuel 1.019x has crc32 at
+1.102x and passes by R2, every kernel within 0.7% of master's fuel
+build); §10.3 against master 443c289: clang PASS in three sessions
+(worst matmul 1.030x), GCC R1 PASS 13/13 (vm 0.993x, 1.040x, 1.017x),
+biron R1 PASS 13/13 (all within 0.7%); simd 0.998x-1.004x. M8 is done
+once G-fuzz's 2 CPU-hours per target pass on this library (§9.5).
+
+G-fuzz (§9.5, §17), at 9461355 after round v1: 2 CPU-hours for each of
+the eleven targets, ASan+UBSan, `-fork=2`, four targets at a time, all
+exit 0 with no findings (fuzz/ledger.md's 2026-12-12 rows; corpora of
+1,142-10,709 inputs). `fuzz/campaign.sh -O 2` passes, so M8 is done.
+The Windows 11 ARM64 VM stayed stopped through every M8 round: win's
+matrix row is unrun, not blocking.
+
 **M9: typed function references.** Five agents.
 
 | Agent | Files |
@@ -5308,7 +5594,7 @@ the default):
 | type registry probes, per instantiation | 16 × type-section bytes + 2^16 | `LIMIT` "module too complex" |
 | perm | 64 bytes per module byte + 64 KiB | an `affirm` in test builds; hosts size arenas from it |
 | scratch | 96 bytes per byte of the largest body + 4 MiB | an `affirm` in test builds; hosts size arenas from it |
-| IR | 32 bytes per body byte + 64 per function | an `affirm` in test builds |
+| IR | 32 bytes per body byte + 64 per function, plus relaxed dot products' excess (§6.12) | an `affirm` in test builds |
 
 
 ## 15. The judges' flaws: fixed or rejected
@@ -7132,16 +7418,22 @@ Additions from the review of this design, binding on implementers:
   - **R1, §10.3 under GCC** (§10.3). For GCC builds on any host, a
     2.0 kernel passes if it is within 5% of master in a majority of
     three independent sessions, each best of 25 alternating against
-    master at niceness 0. GCC's layout of run() moves the same
-    binary's vm ratio by up to 6% between sessions (round 8: 1.015x,
-    1.074x, 1.021x), and master plus two dead labels already exceeds
-    5%. clang keeps the single session.
+    master at niceness 0. The same binary's GCC vm ratio moves by up
+    to 6% between sessions (round 8: 1.015x, 1.074x, 1.021x), and
+    master plus two dead labels already exceeds 5%. (The cause, found
+    at the M8 review: some GCC builds of run() have a rare fast mode
+    about 5-7% below the bulk, and best of 25 is the minimum, so the
+    ratio records whether each arm caught one; §10.3.) clang keeps the
+    single session.
   - **R2, M5's fuel target** (§10.2). The fuel target also passes if,
     in the same session, the candidate's fuel build is within 2% of
     master's fuel build on every kernel (best of, alternating). On
     biron m7's fuel build equals master's (sha256 0.420 s against
     0.419 s), and only the nofuel reference got faster, which failed
-    the ratio.
+    the ratio. Amended after the M8 review (§10.2): for GCC on the M4,
+    whose noise between identical arms exceeds 2%, R2 is judged over
+    R1's three sessions at R1's terms; a rerun of `--cost fuel` alone
+    decides nothing.
   - **Tooling** (§10.1). `bench/run.py --cost master --against DIR`
     times this tree's default build against a master checkout's,
     locally or on `--host` (master's sources are copied and built there
@@ -7354,3 +7646,444 @@ Additions from the review of this design, binding on implementers:
   all exit 0 with no findings (fuzz/ledger.md's 2026-12-11 rows; corpora
   of 1,168-10,500 inputs). `fuzz/campaign.sh -O 2` passes, so M7 is
   done and squashes onto master.
+- **M8 relaxed** (branch m8-relaxed, draft for the integrator). Contract
+  changes, each for the gate to accept or reject:
+  - Six IR ops after `CANONF64X2` in `irops_simd.inc`, so every later
+    op's number moves (the superinstructions, fused and acc ops):
+    `F32X4RELAXEDMADD`, `F32X4RELAXEDNMADD`, `F64X2RELAXEDMADD`,
+    `F64X2RELAXEDNMADD`, `I32X4RELAXEDDOTI8X16I7X16ADDS` (DABC) and
+    `I16X8RELAXEDDOTI8X16I7X16S` (DAB); width 2, `PRODUCES`, fuel 1
+    like their 2.0 siblings. The verifier needs no rule (format-driven,
+    507 lines).
+  - Twenty `wasmops_simd.inc` rows, `WOP_COUNT` 439 to 459 (unit.cpp's
+    count follows).
+  - `module.cpp`'s `features()` adds `SWASHM_F_RELAXEDSIMD` to the
+    implemented mask, a one-line edit in M9 types's file: expect a
+    trivial merge conflict there.
+  - Dispatch grows by six entries on every compiler (§12.2's M8
+    result); pe-i386 spills 3683 to 3694. The gates pass; the
+    baselines are not re-recorded.
+  - spec3's reference digests gain the 7 `relaxed-simd/` lines (left
+    for the integrator's commit: total `99048acf4bc6ae55`, canon
+    `fa38066c678e1def`); `tools/remote`'s spec3 count is 61,171.
+  - Edits outside §12.2's M8 row: `wasmops_simd.inc`, `module.cpp`,
+    `simd.cpp`'s and `h_simd.inc`'s new entries, `tests/unit*.cpp` and
+    `.inc`, `tests/features.inc` (the bit in `SPEC_LOADS`/`SPEC_RUNS`
+    and rows for the two new scripts; `relaxed-simd/` already had its
+    row), `tests/CMakeLists.txt` (`smith-census-m8*`), `fuzz/smith.cpp`
+    (`SMITH_RELAXEDSIMD`, the lead byte's fifth bit, `-z`, the census
+    to opcode 275), the seven smith targets' configurations and
+    `corpusdigest.cpp`'s table, `fuzz_diff.cpp`'s wabt features,
+    `fuzz/corpus` (879 inputs added, `corpus.digest` re-recorded),
+    17 `fuzz/regress` inputs whose lead byte had bit 4 set (cleared,
+    so they make the same modules as on master, checked against
+    master's smith), `tools/remote` (the spec3 count) and §9.3's
+    census row.
+  - Seeds: copies of each smith target's corpus with lead bytes
+    0x10-0x1f kept by `-merge=1`, then inputs whose module uses relaxed
+    ops (found under each target's own configuration), so that each
+    target has at least 32: `fuzz_api` 46, `fuzz_chaos` 64, `fuzz_diff`
+    61, `fuzz_oom` 56, `fuzz_resume` 64, `fuzz_run` 36, `fuzz_stack`
+    36. Of these, about 25 in `fuzz_run`, `fuzz_oom` and `fuzz_stack`
+    went in directly, without `-merge=1` finding new coverage in them,
+    to reach 32.
+  - G-perf: GCC fails R1 on vm and hostcall (§12.2's M8 result); clang
+    passes. Open for the gate, as M7's GCC layout was.
+  - Open: the dot product's "b unsigned" against the deterministic
+    profile's "b signed" (§11.5, §16) is the user's to confirm; the
+    newer `ref/testsuite` relaxed files want a second testsuite
+    directory in the runner to run under ctest.
+- **M8 gate round 0** (branch m8 from master 443c289: merge a1b23b8
+  of m8-relaxed 3fc2ddc, glue a4165b7 and 1707c58, docs after): FAIL,
+  on G-perf alone (§12.2's M8 result; scratchpad `m8/gate-0.md`, logs
+  in `m8/gate/g0`).
+  - Contract changes, all accepted: the six IR ops after `CANONF64X2`
+    and the renumbering behind them (the tables are generated from the
+    `.inc` rows, so nothing outside the build depends on the numbers);
+    `wasmops_simd.inc`'s 20 rows and `WOP_COUNT` 459; `features()`'s
+    implemented mask with `SWASHM_F_RELAXEDSIMD` (M9's `module.cpp`:
+    M9's integrator keeps the line); smith's lead byte read modulo 32,
+    bit 4 for `SMITH_RELAXEDSIMD`, with the 17 named `fuzz/regress`
+    inputs cleared of that bit so that each still makes its M7 module;
+    879 seeds and `corpus.digest`; `tools/remote`'s 61,171; the
+    `smith-census-m8*` tests and their §9.3 row.
+  - Decisions: the dot product stays "b unsigned, saturating" (§16
+    question 1's default, the lead's ruling) and is the user's to
+    confirm. The reference interpreter computes b signed and wrapping,
+    the deterministic profile; wg-3.0's `relaxed_dot_product.wast` and
+    the newer `ref/testsuite` copy both accept the chosen result. The
+    runner keeps one spec3 directory: the gate ran the newer relaxed
+    files by hand (§11.5). Unfused madd verified independently: no
+    fused instruction in any relaxed helper with `-ffp-contract=fast`
+    under GCC 16 and clang 23 arm64, mingw GCC 16 and clang x86-64
+    `-march=haswell` (the canary's in `swashm_load` aside).
+  - Glue: `tests/spec3.digest` and `spec3-canon.digest` re-recorded
+    (a4165b7, the 7 `relaxed-simd/` lines only); dispatch baselines
+    re-recorded (1707c58): Clang arm64 924, GNU-16 arm64 936, Clang
+    x86-64 937 (both CET keys and PE), Clang i386 694, GNU-15 917 (the
+    Ubuntu VM), GNU-16 pe-x86-64 921 and pe-i386 915; spills Clang
+    i386 1635 and pe-i386 3694, the others unchanged.
+  - Results. Eight fresh Mac trees, 0 warnings; ctest 3520 (clang),
+    3511 (GCC), 3522 (fuzz), ASan 3514/3520 (the six instrumented
+    static gates). Static gates 27/27 and 23/23 in the four normal
+    trees and both `-O0` trees: run() clang 144/1296, ppc32 320/3040,
+    i686 412/1180, armhf `-O0` 7160, test `-O0` 10880; GCC 112/192;
+    harden 2, verifier 507 lines, interfaces 61. spec2 52,893 and
+    spec3 61,171 (209 files) both ways in all eight trees, every
+    mode's digest equal, `tests/wast` relaxed scripts in every mode.
+    Load verdicts (masks 1, 3, 7, 15, 23, 31, 39, 71, 127) identical
+    to master's over 27,861 inputs (spec2, spec3, tests/wast, all of
+    fuzz/corpus and fuzz/regress); under the default mask the 34 that
+    differ are the relaxed spec and wast modules, master's "illegal
+    opcode". Ubuntu VM: ASan+UBSan GCC 3475/3475 and clang 3479/3479,
+    MSan, TSan interrupt x5 (22.6k-23.2k random stops) and api, `-O0`
+    GCC and clang (tailcall, extconst and relaxed 157/157), 0 runtime
+    errors; GNU-15 x86-64 dispatch 917/288. ppc32 UBSan: spec2 and
+    spec3 both ways, mem64, multimem, relaxed, relaxedcanon and
+    relaxedoff both ways, unit 451,846, api 1,061, 0 runtime errors.
+    G-det (matrix at 1707c58): mac 36/36, ubuntu 36/36, ppc 18/18, win
+    18/18, biron 18/18; spec2 `b4eb7053...2539` and spec3
+    `1eed59bc...30ac` over 14 configurations: relaxed results are
+    bit-identical on all five hosts. Smoke: 11 targets, 300 s each,
+    ASan+UBSan, relaxed SIMD generated, clean; fuzz-regress and
+    fuzz-corpus-digest pass.
+  - G-perf last, niceness 0, Mac load 2.6-10.6 (other sessions'
+    builds), biron on LP 10. M5's targets on the Mac: speed clang
+    0.84x / GCC 0.88x, fuel r61 1.012x / 1.020x (worst mandel 1.045x,
+    vm 1.085x), slice 0.998x / 1.005x, `-O0` 4.30x / 3.09x, load 89.4
+    and 86.0 MB/s, vshare 0 of 44: PASS. biron: speed 0.71x, slice
+    1.000x, `-O0` 4.08x, load 69.7 MB/s PASS; fuel FAIL (geomean
+    1.024x, sha256 1.161x). §10.3 against master, best of 25: clang
+    PASS at load 4.3 (worst hostcall 1.019x; 1.089x and matmul 1.053x
+    in the first session at load 9.8); simd 0.997x-1.008x everywhere.
+    GCC R1 FAIL (`--sessions`): hostcall 0/3 (1.134x, 1.168x,
+    1.220x), vm 1/3 (1.038x, 1.063x, 1.092x), every other kernel 3/3;
+    master against itself in the same hour: hostcall 1.018x, vm
+    0.978x. biron R1 FAIL: fib 0/3 (1.061x-1.065x), sha256 0/3
+    (1.139x-1.142x), steady to the third digit, so not noise; R2
+    fails with them. Owner relaxed: the six handlers cost GCC's 2.0
+    code (aarch64 and x86-64), as M7's 44 did before MEMXLATE.
+- **M8 gate round 1** (branch m8: merge 924cc09 of m8-fix-relaxed-r1
+  93893ae, glue c31b2a1, docs after): FAIL, on G-perf alone (§12.2's
+  M8 result; scratchpad `m8/gate-r1.md`, logs in `m8/gate/g1`). The
+  library tested everywhere is 924cc09's (c31b2a1 changes a test
+  reference file only).
+  - Contract changes, all accepted: five IR ops removed from
+    `irops_simd.inc` (`F32X4RELAXEDMADD`, `F32X4RELAXEDNMADD`,
+    `F64X2RELAXEDMADD`, `F64X2RELAXEDNMADD`,
+    `I32X4RELAXEDDOTI8X16I7X16ADDS`; later op numbers drop by 5, and
+    nothing outside the build depends on them);
+    `I16X8RELAXEDDOTI8X16I7X16S` stays. `wasmops_simd.inc` rows 261-264
+    and 275 name IROP `NONE`, and `xsimdseq` emits them as sequences of
+    2.0 ops through the deepest operand's home slot, one fuel tick per
+    wasm instruction, at most 64 bytes of IR (§6.12, §11.5 "As
+    built"). Edits outside the owner's files: `h_mem.inc`'s
+    `DOTMEMX`/`DOTENTRY` (on AArch64 GCC, `MEMXLATE` 0, the dot product
+    is a memx entry in `MEMXENTRIES`) and `interp.cpp`'s `memxop` case,
+    `XVA` and `#undef DOTENTRY`. No spec digest changes.
+  - Decisions: §11.5's "As built" rewritten for the sequences (madd is
+    now unfused by construction: the multiply and the add are separate
+    handlers that store their rounded results; no fused instruction
+    anywhere with `-ffp-contract=fast` under GCC 16 and clang 23 arm64
+    and clang x86-64 `-march=haswell`, the canary's aside). The dot
+    product stays "b unsigned, saturating", the user's to confirm.
+  - Glue: dispatch baselines re-recorded (c31b2a1): Clang arm64 919,
+    GNU-16 arm64 930, Clang x86-64 932 (both CET keys and PE), Clang
+    i386 692, GNU-15 912 (the Ubuntu VM), GNU-16 pe-x86-64 916 and
+    pe-i386 910; spills Clang i386 1622 and pe-i386 3684, the others
+    unchanged. `tests/spec3.digest` needs nothing: round 0's record
+    (`99048acf4bc6ae55`, canon `fa38066c678e1def`) holds.
+  - Results. Eight fresh Mac trees, 0 warnings; ctest 3520 (clang),
+    3511 (GCC), 3522 (fuzz), ASan 3514/3520 (the six instrumented
+    static gates). Static gates 27/27 and 23/23 in the four normal and
+    both `-O0` trees: run() clang 144/1296, ppc32 320/3040, i686
+    412/1180, armhf `-O0` 7160, test `-O0` 10752; GCC 112/192; harden
+    2, verifier 507 lines, interfaces 61. spec2 52,893 and spec3 61,171
+    (209 files) both ways, `--strict-text --strict-swaps`, 0 swaps, in
+    all eight trees; every mode's digest equal; `ref/testsuite`'s
+    relaxed files 79/79 optimized, `--plain`, `--canon` and `--canon
+    --plain`. Load verdicts (masks 1, 3, 7, 15, 23, 31, 39, 71, 127)
+    identical to master's over 27,861 inputs; the default mask's 34
+    differences are the relaxed modules, as in round 0. Ubuntu VM:
+    ASan+UBSan GCC 3475/3475 and clang 3479/3479, MSan, TSan interrupt
+    x5 (23.1k-23.3k random stops) and api, `-O0` GCC and clang, 0
+    runtime errors. ppc32 UBSan: spec2 and spec3 both ways, the five
+    M7/M8 scripts both ways, unit 485,670, api 1,061, 0 runtime errors.
+    G-det (matrix at c31b2a1): mac 36/36, ubuntu 36/36, ppc 18/18,
+    biron 18/18; win unreachable (the VM stopped, rechecked at the
+    end); spec2 `b4eb7053...2539` and spec3 `1eed59bc...30ac` over 12
+    configurations. Smoke 11 targets, 300 s each, clean.
+  - G-perf last, niceness 0, Mac load 2.3-7.6 (other sessions),
+    biron on LP 10 (another session's benchmark on LP 4 during the
+    first session's start). M5 on the Mac: speed GCC 0.86x PASS, clang
+    0.85x but vm 1.25x FAIL, rerun 1.22x PASS; fuel r61 1.018x / 1.018x
+    (worst clang matmul 1.056x, GCC vm 1.071x), slice 0.999x / 1.001x,
+    `-O0` 4.26x / 3.07x, load 95.9 / 88.2 MB/s, vshare 0 of 44: PASS.
+    biron: speed 0.71x, slice 1.000x, `-O0` 3.92x, load 69.2 MB/s PASS;
+    fuel FAIL (geomean 0.996x, matmul 1.113x, crc32 1.104x). §10.3
+    against master, best of 25: GCC R1 FAIL (vm 1.0632x, 1.0453x,
+    1.0545x; control vm 1.0181x; hostcall at most 1.0135x, round 0's
+    problem gone); clang FAIL (vm 1.0541x, 1.0449x, 1.0710x; control
+    1.0001x; round 0's clang vm was within 1%); biron R1 PASS (13
+    kernels 3/3) and R2 FAIL (fib 1.042x-1.048x, nbody 1.034x-1.038x,
+    sha256 1.028x-1.030x in all three sessions). simd 0.991x-1.001x.
+    Owner relaxed: the vm kernel under both Mac compilers, and biron's
+    fuel build 3-5% behind master's on fib, nbody and sha256.
+- **M8 gate round 2** (branch m8: merge ae0519a of m8-fix-relaxed-r2
+  db55ac4, glue b2d43d2, docs after): PASS on every reachable gating
+  host (§12.2's M8 result; scratchpad `m8/gate-r2.md`, logs in
+  `m8/gate/g2`). The library tested everywhere is ae0519a's (b2d43d2
+  changes a test reference file only). Both UTM VMs (ubuntu, Windows
+  11 ARM64) were stopped at the start and at the end (utmctl list), so
+  the ubuntu, ppc and win rows and §9.3's VM legs are unreachable, not
+  blocking; they are owed when the VMs are up.
+  - Contract changes, all accepted: `I16X8RELAXEDDOTI8X16I7X16S`
+    removed (its `irops_simd.inc` row, `h_simd.inc` handler and
+    `simd.cpp` helper), so M8 adds no IR op and `irops_simd.inc`,
+    `h_simd.inc` and `simd.cpp` are master's text but for one comment;
+    `h_mem.inc` and `interp.cpp` are master's text again (round 1's
+    `DOTMEMX`/`DOTENTRY` and `memxop` case gone, so §12.2's round 1
+    note on them is history). `wasmops_simd.inc` row 274 names IROP
+    `NONE`: all six non-alias rows are `xsimdseq` sequences (§11.5 "As
+    built"). `xlat.cpp` gains Xstate's `over` (i64), which the
+    test-build IR-bound affirm in `xfinish` adds: the dot sequences
+    emit 112 and 144 bytes for 3 input bytes, at worst 48 B per body
+    byte, within perm's 64 (§5.5, §6.12, §14's table). The sequences'
+    two scratch v128s (4 slots above the operands) count against
+    `SWASHM_MAXFRAME` as frame padding does: a dot product whose
+    operands' top is past 65,531 slots fails the load with LIMIT
+    "function frame too large", a verdict change only at the frame
+    limit and only with the bit set.
+  - Decisions: the dot products' cost moves to 3.0 code only (7 and 9
+    dispatches instead of 1 and 3); run() is instruction-for-instruction
+    master's under clang 23 arm64, GCC 16 arm64 and mingw GCC x86-64
+    (the fixer's disassembly), which settles round 1's vm and biron
+    regressions by construction. The dot product stays "b unsigned,
+    saturating", the user's to confirm (§16 question 1).
+  - Glue: dispatch baselines back to master's values (b2d43d2; reason:
+    no relaxed block in run()): Clang arm64 918, GNU-16 arm64 930,
+    Clang x86-64 931 (both CET keys and PE), Clang i386 692, GNU-16
+    pe-x86-64 915, pe-i386 909; spills Clang i386 1623 and pe-i386 3683;
+    every value measured (Mac gates, cross-compiles) but GNU-15's,
+    whose VM was stopped: master's 911/288 kept. `tests/spec3.digest`
+    needs nothing: round 0's record (`99048acf4bc6ae55`, canon
+    `fa38066c678e1def`) holds.
+  - Results. Eight fresh Mac trees, 0 warnings; ctest 3520 (clang
+    Debug, Release, `-O0`), 3511 (GCC, all three), fuzz 3522
+    (fuzz-regress, fuzz-corpus-digest), ASan+UBSan 3514/3520 (the six
+    instrumented static gates). Static gates 27/27 and 23/23 in the
+    four normal and both `-O0` trees: run() clang 144/1296, ppc32
+    320/3040, i686 412/1180, armhf `-O0` 7160, test `-O0` 10736; GCC
+    112/192; harden 2, verifier 507 lines, interfaces 61. spec2 52,893
+    and spec3 61,171 (209 of 241 files) both ways, `--strict-text
+    --strict-swaps`, 0 swaps, in all eight trees; digests as recorded;
+    every mode-digest and gate-oom test (112 per tree) passes;
+    `ref/testsuite`'s relaxed files 79/79 optimized, `--plain`,
+    `--canon` and `--canon --plain` in four trees. Load verdicts
+    (masks 1, 3, 7, 15, 23, 31, 39, 71, 127) identical to master's over
+    27,861 inputs; the default mask's 34 differences are the relaxed
+    modules. Unfused madd: with `-ffp-contract=fast`, GCC 16 arm64 0
+    fused instructions, clang 23 arm64 and x86-64 `-march=haswell` 1
+    each, the canary in `swashm_load`. G-det (matrix at b2d43d2): mac
+    36/36, biron 18/18; spec2 `b4eb7053...2539` and spec3
+    `1eed59bc...30ac` (round 0's) over 6 configurations. Smoke 11
+    targets, 300 s each, ASan+UBSan, relaxed SIMD generated, clean.
+  - G-perf last, niceness 0, Mac load 2.3-5.9 (other sessions), biron
+    on LP 10 (CPU 0-9%). M5 on the Mac: speed clang 0.84x (vm 1.19x) /
+    GCC 0.86x (sieve 1.10x); fuel r61 clang 1.007x (fib 1.045x) PASS,
+    GCC 1.015x FAIL by hostcall 1.140x, rerun alone 1.010x (hostcall
+    1.073x) PASS (master's own GCC fuel run in the same hour: 1.016x,
+    FAIL by vm 1.107x), and PASS by R2 as amended after the M8 review
+    (§10.2: R1's three sessions, PASS; the session after the failed run
+    failed the single-session R2 on vm 1.0411x); slice 0.998x /
+    0.998x, `-O0` 4.29x / 3.13x, load 96.5 / 85.0 MB/s, vshare 0 of
+    44: PASS. biron: speed 0.70x (vm 1.13x), fuel 1.019x (crc32
+    1.098x, at the 10% line: the M8 review's reruns gave
+    1.102x-1.104x, FAIL; PASS by R2, the fuel build within 1.5% of
+    master's on every kernel here, 0.3% at the review), slice 1.000x,
+    `-O0` 4.08x, load 65.6 MB/s: PASS. §10.3 against master 443c289, best
+    of 25: clang PASS in all three sessions (worst tailcall 1.008x,
+    matmul 1.042x, hostcall 1.046x; vm 1.002x, 0.999x, 0.994x); GCC R1
+    PASS, 13 kernels 3/3 (vm 1.0145x, 1.0411x, 0.9960x); biron R1
+    PASS, 13 kernels 3/3, every session within 1.5% (and within R2's
+    2%). simd 0.977x-1.003x everywhere. A fourth GCC session, the one
+    after the fuel rerun, put vm at 1.0694x (every other kernel within
+    1.5%): GCC's vm still moves about 5% between sessions of one
+    binary whose run() is master's code, as at M7 (§17, R1); R1 judges
+    the three. Controls, master against itself: clang vm 0.996x, GCC
+    vm 0.963x.
+- **M8 gate round 2, VM rows** (m8-fix-remote-v1, on 3cce714, the
+  library of ae0519a; scratchpad `m8/remote-v1`): the ubuntu VM was up
+  (utmctl list, 22:57), the Windows 11 ARM64 VM stopped, so round 2's
+  owed VM legs ran but for win, which stays unreachable, not blocking.
+  - G-det (`tools/remote/matrix.sh -r 3cce714 ubuntu ppc win`): ubuntu
+    36/36 (ctest 3506 GCC, 3515 clang), ppc 18/18 (ctest 3483), 0
+    warnings, spec2 52,893 and spec3 61,171 both ways; one spec2 digest
+    `b4eb7053...2539` and one spec3 digest `1eed59bc...30ac`, the Mac's
+    and biron's, so G-det now covers 12 configurations.
+  - §9.3 on the VM (GCC 15, clang 21): ASan+UBSan 3475/3475 and
+    3479/3479, spec2 and spec3 both ways, 0 runtime errors; MSan
+    Release unit, api, api-plain, interrupt, spec2/spec3; TSan
+    interrupt x5 (22.9k-23.2k random stops) and api, 0 reports; `-O0`
+    GCC and clang spec2/spec3 both ways and tailcall, extconst and
+    relaxed 157/157. ppc32 UBSan (GCC 15 dynamic, qemu-ppc): spec2 and
+    spec3, mem64, multimem, relaxed, relaxedcanon and relaxedoff both
+    ways, unit 502,151, api 1,061, 0 runtime errors.
+  - GNU-15 x86-64 dispatch (`x86_64-linux-gnu-g++` 15.2, the gate
+    flags, `tools/dispatch.cmake`): 911 indirect branches in 11,080
+    instructions, 288 spills, 771 endbr, the same counts as master
+    443c289's object built there, and run()'s disassembly matches
+    master's but for its `.LC` constants' numbering. Round 2's kept
+    baseline (911/288) is now a measurement; only its comment in
+    `tools/dispatch-baselines.txt` changes.
+- **M8 design fixes** (branch m8-fix-design-v1; the M8 review's
+  findings for owner design; PM-3 changes rule R2, the owner's to
+  confirm):
+  - det-1: §11.5 "As built" and `xlat_simd.cpp`'s comment state
+    madd's NaN choice with §7.8's aarch64 exception (a quiet earlier
+    NaN loses to a signaling later one, returned quieted), so without
+    canon mode the NaN bits differ between arm64 and x86-64, both
+    legal. `unit_simd_relaxed` gains a quiet-then-signaling vector for
+    madd and nmadd, f32 and f64, b after a and c after the product:
+    the later NaN on AArch64, the earlier on x86-64 SSE, either
+    elsewhere. Outside design's files: that comment and the test.
+  - PM-3: R2 under GCC on the M4 is judged over R1's three sessions
+    at R1's terms (§10.2 and R2 above). Byte-identical GCC arms put a
+    kernel 3.7-5.4% off in one session, and m8's GCC sessions failed
+    the single-session R2 in 5 of 9 with run() master's code, so 2%
+    in one session decided by noise. clang on the M4 and the pinned
+    biron keep R2 as written. No rerun-alone path: M8 round 2's GCC
+    fuel target passes by R2 so judged (R1 PASS, 13 kernels 3/3).
+  - PM-4: R1's reason (§10.3, R1 above) names the cause the review
+    measured, a rare fast mode in some GCC builds' vm time and best of
+    25 taking the minimum, not layout moving between sessions.
+  - PM-5: biron's fuel target at M8 passes by R2, not without it:
+    crc32 sits at the 10% line (the gate's 1.098x; 1.102x-1.104x in
+    three other best-of-61 runs) while the fuel build is within 1.5%
+    of master's on every kernel (0.3% at the review; §12.2's round 2
+    paragraph, round 2 above).
+- **M8 review and gate round v1** (branch m8: merges cb1b4b6 of
+  m8-fix-relaxed-v1 92b142b, 14a7c89 of m8-fix-design-v1 50830ca,
+  8c778f0 of m8-fix-fuzz-v1 5c2c619, 37278b0 of m8-fix-remote-v1
+  ee707b9 and aa14f40 of m8-fix-bench-v1 c81ac71, all `--no-ff`; glue
+  fd13348 and 0b20384; docs after): PASS on every reachable gating
+  host (§12.2's M8 result; scratchpad `m8/gate-v1.md`, logs in
+  `m8/gate/g3`). The library tested
+  everywhere is fd13348's (0b20384 changes a test).
+  - Review findings, all 21 confirmed, none refuted: semantics:sem-1;
+    determinism:det-1; verify-canon:VC-1, VC-2; fuzzing:F1, F2, F3,
+    F4; style-docs-open:SD1 through SD7; perf-method:PM-1 through
+    PM-6. Each was fixed by its owner's branch but SD3 (G-fuzz's 2
+    CPU-hours per target on the final library), which the fuzz fixer
+    rightly left to the integrator: it is owed, as below.
+  - Conflicts: `doc/design.md` twice (§11.5 "As built": relaxed's
+    frame-check text and design's aarch64 NaN text, both kept; §17:
+    remote's VM rows before design's fixes), `fuzz/corpusdigest.cpp`
+    (relaxed's `-8`/`checkexec` and fuzz's `-l`/`checklead`, both kept:
+    `exec` and `lead` flags, one usage line each) and
+    `tests/CMakeLists.txt` (`fuzz-regress-m8` and `fuzz-regress-lead`,
+    both kept).
+  - Glue: (1) semantic conflict: m8-fix-relaxed-v1's new m8-exec seeds
+    had lead-byte bits 5-7 set, which m8-fix-fuzz-v1 reserved the same
+    round, so `fuzz-regress-lead` failed on 48 regress inputs. Cleared
+    those bits in the 48 and in the 54 corpus inputs that had them
+    (renamed to their new SHA-1); smith reads the byte modulo 32 and
+    corpusdigest skips it, so every module and `fuzz/corpus.digest` are
+    unchanged (fd13348). (2) The gate's ppc32 UBSan run failed 4 unit
+    checks: design's new quiet-then-signaling test read the f64 lanes
+    as `SimdV.s[i]`, the little-endian image, byte-swapped on a
+    big-endian host; `simdlane(v, 8, i)` reads them in lane order
+    (0b20384). ppc32 then passes (unit 502,289, 0 failed).
+  - Accepted contract changes. relaxed: the dot products' scratch-slot
+    frame check moved from `xsimdseq` to the validator
+    (`valid_simd.cpp`'s `simdscratch`), so a relaxed dot product whose
+    operands' top passes 65,531 slots fails LIMIT "function frame too
+    large" in unreachable code too (bit set, frame limit only);
+    `defs.cpp` is unchanged, and its sentence that the translator
+    checks the slots it adds "the same way" should name the validator
+    for these at the next contract edit (the lead's). smith's relaxed
+    class weights (V_TERN 2 -> 11), the m8-exec seeds, `corpusdigest
+    -8`, CTest `fuzz-regress-m8`, the 8 relaxed spec3 modules in the
+    load-level corpora, and `fuzz/corpus.digest` as re-recorded by
+    relaxed. fuzz: lead-byte bits 5-7 reserved (`SMITH_LEADBITS` 5,
+    bit 5 earmarked for M9's FUNCREFS), 30 regress inputs cleared,
+    `corpusdigest -l` and CTest `fuzz-regress-lead`. design: rule R2
+    for GCC on the M4 judged over R1's three sessions (§10.2), still
+    the owner's to confirm; R1's stated cause (§10.3). bench: `--cost
+    master` writes a `# session:` line and `--sessions` refuses copied
+    sessions; a `--build-dir` is tied to its source tree as well as its
+    compiler (§10.1 now says so); biron's ssh ControlPath lives in a
+    short private directory. remote: none (VM rows, a baseline
+    comment).
+  - Decisions: M9 merges second and moves its FUNCREFS to lead bit 5
+    (`SMITH_LEADBITS` 6, its seeds re-derived to lead bytes 0x20-0x3f,
+    `corpus.digest` re-recorded); where its regress files conflict
+    with these, take m8's (bit 4 clear). M8 and M9 both edit
+    `src/xlat.cpp`, `tests/unit.cpp`, `tests/features.inc` and
+    `fuzz/smith.cpp`: the second merge resolves them, keeping both.
+    No dispatch baseline and no spec digest changes: run(), the
+    handlers and the verifier are as at round 2 (GNU-15 x86-64
+    measured again, 911/288, the same as master's object).
+  - Results. Eight fresh Mac trees, 0 warnings; ctest 3522 (clang
+    Debug, Release, `-O0`), 3513 (GCC, all three), fuzz 3524, ASan+UBSan
+    3516/3522 (the six instrumented static gates). Static gates 27/27
+    and 23/23 in the four normal and both `-O0` trees, at the recorded
+    baselines (Clang arm64 918/57, GNU-16 arm64 930/24, Clang x86-64
+    931/832, pe-x86-64 915/87, pe-i386 909/3683); run() clang 144/1296,
+    ppc32 320/3040, i686 412/1180, armhf `-O0` 7160, test `-O0` 10736;
+    GCC 112/192; harden 2, verifier 507 lines, interfaces 61. spec3 209
+    of 241 files, 61,171/61,171 (the 7 `relaxed-simd/` files included)
+    and spec2 52,893/52,893, optimized and `--plain`, `--strict-text
+    --strict-swaps`, 0 swaps, in all eight trees; digests as recorded
+    (spec2 `eb48a03ae5d0b094` / `89ef23981d16b0e7`, spec3
+    `99048acf4bc6ae55` / `fa38066c678e1def`); every mode-digest and
+    gate-oom test passes; `ref/testsuite`'s relaxed files 79/79
+    optimized, `--plain`, `--canon` and `--canon --plain` in four trees.
+    Load verdicts (masks 1, 3, 7, 15, 23, 31, 39, 71, 127) identical to
+    master's over 28,007 inputs; the default mask's 58 differences are
+    all relaxed modules master calls "illegal opcode" (34 now load, 24
+    now fail validation with "type mismatch"). Unfused madd: with
+    `-ffp-contract=fast`, GCC 16 arm64 0 fused instructions, clang 23
+    arm64 and x86-64 `-march=haswell` 1 each, the canary in
+    `swashm_load`. G-det (matrix at 0b20384): mac 36/36, ubuntu 36/36,
+    ppc 18/18, biron 18/18, win unreachable (VM stopped at the start,
+    00:27 and 03:15); one spec2 digest `b4eb7053...2539` and one spec3
+    digest `1eed59bc...30ac` over 12 configurations. §9.3 on the ubuntu
+    VM (GCC 15, clang 21): ASan+UBSan 3477/3477 and 3481/3481, spec2
+    and spec3 both ways, 0 runtime errors; MSan; TSan interrupt x5
+    (23.9k-24.2k random stops) and api, 0 reports; `-O0` GCC and clang
+    spec2/spec3 both ways and tailcall, extconst and relaxed 157/157.
+    ppc32 UBSan: spec2, spec3 and the mem64, multimem and three relaxed
+    scripts both ways, unit 502,289 (after glue 0b20384), api 1,061, 0
+    runtime errors. GNU-15 x86-64 dispatch 911/288 (771 endbr), as
+    master's. Smoke: 11 targets, 300 s each, ASan+UBSan, relaxed SIMD
+    generated, 0 findings.
+  - G-perf last, niceness 0, Mac load 1.1-2.4, shared run by run with
+    M9's gate perf (each waited for the other's run.py; biron after
+    M9's biron runs), biron on LP 10 (CPU 0-3%). M5 on the Mac: speed
+    clang 0.83x (vm 1.11x) / GCC 0.86x (sieve 1.09x); fuel r61 clang
+    1.005x (fib 1.044x) / GCC 1.007x (hostcall 1.060x); slice 0.994x /
+    1.002x; `-O0` 4.23x / 3.05x; load 102.7 / 94.3 MB/s; vshare 0 of 44:
+    PASS. biron: speed 0.70x (vm 1.12x), fuel 1.019x FAIL by crc32
+    1.102x (the 10% line again), PASS by R2 (the session after it, s2,
+    worst sieve 1.0065x; every kernel within 0.7% in all three
+    sessions), slice 0.999x, `-O0` 4.05x, load 69.7 MB/s: PASS. §10.3
+    against master 443c289, best of 25: clang PASS in three sessions
+    (worst memops 1.011x, matmul 1.027x, matmul 1.030x; vm 0.998x,
+    1.003x, 1.004x); GCC R1 PASS, 13 kernels 3/3 (vm 0.9931x, 1.0401x,
+    1.0170x; every other kernel within 1.5%); biron R1 PASS, 13 kernels
+    3/3, every kernel within 0.7%. simd 0.998x-1.004x everywhere.
+    Controls, master against itself: clang vm 1.034x, matmul 1.059x;
+    GCC vm 1.017x.
+  - Owed: G-fuzz, 2 CPU-hours per target on this library
+    (`fuzz/campaign.sh -t owed -j 2 -p 4 2`, then `-O 2` clean), when
+    the Mac is idle (SD3); the win row when its VM runs (not
+    blocking).
+
+- **M8 G-fuzz** (at 9461355, after gate round v1): 2 CPU-hours for each
+  of the eleven targets, ASan+UBSan, `-fork=2`, four targets at a time,
+  all exit 0 with no findings (fuzz/ledger.md's 2026-12-12 rows; corpora
+  of 1,142-10,709 inputs). `fuzz/campaign.sh -O 2` passes, so M8 is
+  done and squashes onto master. Open for the owner: the dot product's
+  b operand (unsigned here, signed in the deterministic profile) and
+  R2's three-session reading for GCC on the M4 (§10.2).

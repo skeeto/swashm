@@ -76,6 +76,10 @@
 #                    each memory access opcode naming a memory 1+ and on
 #                    an i64 memory, the other memory and table64 forms,
 #                    and the segments, at least 8 times
+#   smith-census-m8, smith-census-m8-diff, smith-census-m8-recurse
+#                    the same with M8's relaxed SIMD too (-z): its 20
+#                    opcodes, under config.diff its 14 aliases, each at
+#                    least 8 times in 3000
 #   fuzz-corpus-digest
 #                    smith's modules from fuzz/corpus against
 #                    fuzz/corpus.digest: the corpus keeps up with
@@ -83,6 +87,13 @@
 #   fuzz-regress-m7  every smith target's fuzz/regress/<target>/m7-exec-*
 #                    inputs exist and make M7 modules, so the
 #                    fuzz-regress replays execute M7's handlers
+#   fuzz-regress-m8  the same for M8: fuzz/regress/<target>/m8-exec-*
+#                    make relaxed SIMD modules (fuzz_stack aside), picked
+#                    so the replays execute all 20 relaxed opcodes
+#   fuzz-regress-lead
+#                    every smith target's fuzz/regress inputs keep the
+#                    lead byte's reserved bits clear, and smith ignores
+#                    them, so a later feature's bit changes no finding
 #   fuzz-seeds/<target>, fuzz-seeds/spec3/<target>
 #                    the converted spec2 and spec3 trees, every module
 #                    and script, replayed the same way
@@ -1003,9 +1014,15 @@ add_test(NAME smith-census-m6-recurse COMMAND swashm-smith -x -r -c 8 2000)
 add_test(NAME smith-census-m7 COMMAND swashm-smith -y -c 8 3000)
 add_test(NAME smith-census-m7-diff COMMAND swashm-smith -y -d -c 8 3000)
 add_test(NAME smith-census-m7-recurse COMMAND swashm-smith -y -r -c 8 3000)
+# M8 relaxed: with relaxed SIMD too (-z), its 20 opcodes at least 8 times
+# each (config.diff: the 14 that alias 2.0's; fuzz/smith_simd.cpp).
+add_test(NAME smith-census-m8 COMMAND swashm-smith -z -c 8 3000)
+add_test(NAME smith-census-m8-diff COMMAND swashm-smith -z -d -c 8 3000)
+add_test(NAME smith-census-m8-recurse COMMAND swashm-smith -z -r -c 8 3000)
 set_tests_properties(smith-census smith-census-diff smith-census-m6
   smith-census-m6-diff smith-census-m6-recurse smith-census-m7
-  smith-census-m7-diff smith-census-m7-recurse PROPERTIES
+  smith-census-m7-diff smith-census-m7-recurse smith-census-m8
+  smith-census-m8-diff smith-census-m8-recurse PROPERTIES
   LABELS fuzz-regress)
 
 # fuzz/corpus keeps up with smith's input format (owner fuzz, M6): the
@@ -1020,6 +1037,12 @@ set_tests_properties(fuzz-corpus-digest PROPERTIES LABELS fuzz-regress)
 add_test(NAME fuzz-regress-m7
          COMMAND swashm-corpusdigest -7 ${fuzzdir}/regress)
 set_tests_properties(fuzz-regress-m7 PROPERTIES LABELS fuzz-regress)
+add_test(NAME fuzz-regress-m8
+         COMMAND swashm-corpusdigest -8 ${fuzzdir}/regress)
+set_tests_properties(fuzz-regress-m8 PROPERTIES LABELS fuzz-regress)
+add_test(NAME fuzz-regress-lead
+         COMMAND swashm-corpusdigest -l ${fuzzdir}/regress)
+set_tests_properties(fuzz-regress-lead PROPERTIES LABELS fuzz-regress)
 
 # A replay that finds no input fails, rather than passing untested (as
 # 32-bit glibc's non-LFS readdir once made it).

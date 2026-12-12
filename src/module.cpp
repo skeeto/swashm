@@ -1968,11 +1968,13 @@ static Err verdict(Decode *d)
 }
 
 // Feature dependencies (§5.6), within what is implemented: 2.0, tail
-// calls and extended constants (M6), multi-memory and memory64 (M7).
+// calls and extended constants (M6), multi-memory and memory64 (M7),
+// relaxed SIMD (M8).
 static u32 features(u32 f)
 {
     u32 implemented = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
-                      SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64;
+                      SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
+                      SWASHM_F_RELAXEDSIMD;
     if (!f) {
         return implemented;
     }
