@@ -19,6 +19,10 @@
 # multi-memory and memory64 files' lines (202 files); no other line moved.
 # M8: the integration merge of m8-relaxed added the 7 relaxed-simd/ files'
 # lines (209 files); no other line moved.
+# M8 amendment (signed dot products, 2026-12-12): relaxed_dot_product's
+# line and the total moved, its results now the reference interpreter's
+# (a and b signed, i16 pair sums wrapping, the add form's sums exact);
+# no other line moved.
 address: digest: ace9aeb0ff3cc2e8 commands 259
 align: digest: c35d6330714e4afb commands 119
 binary-leb128: digest: a864802aa16622f2 commands 91
@@ -144,7 +148,7 @@ ref_func: digest: ce6fbda582e67887 commands 16
 relaxed-simd/i16x8_relaxed_q15mulr_s: digest: 6130a4eefedc2b6a commands 3
 relaxed-simd/i32x4_relaxed_trunc: digest: 96b125f4bb79ea75 commands 1
 relaxed-simd/i8x16_relaxed_swizzle: digest: fe7211bdfa0c89e5 commands 6
-relaxed-simd/relaxed_dot_product: digest: 20471400059f109e commands 11
+relaxed-simd/relaxed_dot_product: digest: 53f5f64cf12fde3d commands 11
 relaxed-simd/relaxed_laneselect: digest: 27dba9bbbb55de3a commands 12
 relaxed-simd/relaxed_madd_nmadd: digest: 80bb80ec203a3582 commands 19
 relaxed-simd/relaxed_min_max: digest: d71d90eb01c3032d commands 25
@@ -228,4 +232,4 @@ utf8-custom-section-id: digest: c0b576a30c0422af commands 176
 utf8-import-field: digest: 2a769fdd8d7f40e6 commands 176
 utf8-import-module: digest: 30bdd943f58664fa commands 176
 utf8-invalid-encoding: digest: 4606e51fac5ac546 commands 0
-total: digest fa38066c678e1def files 209
+total: digest ed0dbea4306874b7 files 209

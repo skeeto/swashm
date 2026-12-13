@@ -10,10 +10,12 @@
 ;; testsuite catches an f32 result rounded from the exact f64 sum. The
 ;; operands arrive as parameters, constants and locals, and the result
 ;; overwrites an operand's local, so every translation path is covered.
-;; The dot products take b unsigned and saturate the i16 pair sums
-;; (§16 question 1): the corners where b's top bit is set, the newer
-;; testsuite's included. The other relaxed ops run 2.0's handlers, one
-;; case each.
+;; The dot products take a and b signed, as the reference interpreter
+;; does (§11.5, §16 question 1): i16 pair sums wrap, and the add form
+;; sums its four products exactly. The corners where b's top bit is set,
+;; -128 * -128 twice, and the newer testsuite's, each with the reference
+;; interpreter's result, one of those its "either" lists. The other
+;; relaxed ops run 2.0's handlers, one case each.
 ;;
 ;; This is free and unencumbered software released into the public domain.
 
@@ -143,32 +145,43 @@
     (v128.const f64x2 1 inf))
   (v128.const f64x2 nan:canonical nan:canonical))
 
-;; The dot product, b unsigned: -128 * 255 twice saturates to -32768,
-;; 127 * 255 twice to 32767, -128 * 128 twice is -32768 exactly, b = 129
-;; is 129 and not -127, and the newer testsuite's four corners
+;; The dot product, a and b signed: -128 * -128 twice is 32768, the one
+;; pair sum past i16, which wraps to -32768; 127 * -128 and -128 * 127
+;; twice are -32512; b = -127 is -127, not 129; mixed signs, both
+;; maxima, and -128 * -1 + -128 * -128. Then the newer testsuite's four
+;; corners, its first "either" result (signed, wrapping)
 (assert_return
   (invoke "i16x8.relaxed_dot_i8x16_i7x16_s"
-    (v128.const i8x16 -128 -128 127 127 -128 -128 -128 127 1 -1 -128 -128 127 127 0 0)
-    (v128.const i8x16 -1 -1 -1 -1 -128 -128 -127 -127 -1 1 127 127 -128 -128 0 0))
-  (v128.const i16x8 -32768 32767 -32768 -129 254 -32512 32512 0))
+    (v128.const i8x16 -128 -128 127 127 -128 -128 -128 127 1 -1 -128 -128 127 127 -128 -128)
+    (v128.const i8x16 -128 -128 -128 -128 127 127 -127 -127 -1 1 -127 -127 127 127 -1 -128))
+  (v128.const i16x8 -32768 -32512 -32512 127 -2 32512 32258 16512))
 (assert_return
   (invoke "i16x8.relaxed_dot_i8x16_i7x16_s"
     (v128.const i8x16 -128 -128 -128 -128 127 127 127 127 -128 -128 -128 -128 127 127 127 127)
     (v128.const i8x16 -128 -128 -127 -127 -128 -128 -1 -1 -128 -128 -127 -127 -128 -128 -1 -1))
-  (v128.const i16x8 -32768 -32768 32512 32767 -32768 -32768 32512 32767))
-;; The add form: the saturated i16 sums, in pairs, plus c, wrapping
+  (v128.const i16x8 -32768 32512 -32512 -254 -32768 32512 -32512 -254))
+;; The add form: each four products' exact sum (lane 0 is 32768 - 32512
+;; + 1, no i16 sum between), plus c, wrapping both ways; the newer
+;; testsuite's corners, its third "either" result (signed, 32-bit); and
+;; -128 * -128 four times, 65536, plus c at the i32 limits
 (assert_return
   (invoke "i32x4.relaxed_dot_i8x16_i7x16_add_s"
-    (v128.const i8x16 -128 -128 127 127 -128 -128 -128 127 1 -1 -128 -128 127 127 0 0)
-    (v128.const i8x16 -1 -1 -1 -1 -128 -128 -127 -127 -1 1 127 127 -128 -128 0 0)
-    (v128.const i32x4 1 0x7fffffff 0x80000000 -1))
-  (v128.const i32x4 0 0x7fff7f7e 0x7fff81fe 0x7eff))
+    (v128.const i8x16 -128 -128 127 127 -128 -128 -128 127 1 -1 -128 -128 127 127 -128 -128)
+    (v128.const i8x16 -128 -128 -128 -128 127 127 -127 -127 -1 1 -127 -127 127 127 -1 -128)
+    (v128.const i32x4 1 0x80000000 0x7fffffff -1))
+  (v128.const i32x4 0x101 0x7fff817f 0x80007efd 0xbe81))
 (assert_return
   (invoke "i32x4.relaxed_dot_i8x16_i7x16_add_s"
-    (v128.const i8x16 -128 -128 -128 -128 127 127 127 127 -128 -128 -128 -128 127 127 127 127)
-    (v128.const i8x16 -128 -128 -128 -128 -128 -128 -128 -128 -127 -127 -127 -127 -1 -1 -1 -1)
+    (v128.const i8x16 -128 -128 -128 -128 -128 -128 -128 -128 127 127 127 127 127 127 127 127)
+    (v128.const i8x16 -128 -128 -128 -128 -127 -127 -127 -127 -128 -128 -128 -128 -1 -1 -1 -1)
     (v128.const i32x4 1 2 3 4))
-  (v128.const i32x4 -65535 65026 -65533 65538))
+  (v128.const i32x4 65537 65026 -65021 -504))
+(assert_return
+  (invoke "i32x4.relaxed_dot_i8x16_i7x16_add_s"
+    (v128.const i8x16 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128)
+    (v128.const i8x16 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128 -128)
+    (v128.const i32x4 0 0x7fffffff 0x80000000 -65536))
+  (v128.const i32x4 65536 0x8000ffff 0x80010000 0))
 
 ;; The aliases: 2.0's swizzle, trunc_sat, bitselect, min, max, q15mulr
 (assert_return

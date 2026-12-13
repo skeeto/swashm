@@ -40,8 +40,11 @@
 //   choice, so every choice means what it meant before.
 //   Under config.diff only the 14 that alias a 2.0 instruction (§11.5)
 //   take part: madd and nmadd are unfused in swashm and fused in wabt
-//   1.0.42, and wabt's dot products take b signed (and its add form
-//   differs further), so no reference engine agrees with those six.
+//   1.0.42, and wabt's i32x4 dot product's add form is wrong even on
+//   small inputs (all ones, c 0, give 0x00020402 a lane, not 4). Its
+//   i16x8 dot product agrees with swashm's (a and b signed, wrapping),
+//   but it stays out too, so smith's choices under config.diff mean
+//   what they meant at M8.
 //   Relaxed min and max have min's and max's open NaN, made comparable
 //   as theirs are.
 // The instrumented twin needs nothing here: every SIMD instruction costs

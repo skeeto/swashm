@@ -31,9 +31,10 @@
 //   plus k wraps at 2^32 before the bounds check.
 // - Relaxed SIMD (M8): madd and nmadd on inputs whose fused result
 //   differs, against a reference that rounds the product, and the dot
-//   products' unsigned b and saturation. All six are translator
-//   sequences of 2.0 IR ops (xsimdseq in xlat_simd.cpp), so these run
-//   through a loaded module, in both translations.
+//   products, a and b signed with wrapping i16 pair sums and exact
+//   i32 quad sums (the reference interpreter's, §11.5). All six are
+//   translator sequences of 2.0 IR ops (xsimdseq in xlat_simd.cpp), so
+//   these run through a loaded module, in both translations.
 // Owner: M3 simd; M8 relaxed adds the relaxed tests.
 //
 // This is free and unencumbered software released into the public domain.
@@ -1381,12 +1382,13 @@ static u64 refmadd64(u64 a, u64 b, u64 c, b32 neg)
     return dbits(p + bitsd(c));
 }
 
-// The i16x8 dot product's lane i: a signed, b unsigned, saturated
+// The i16x8 dot product's lane i before wrapping: a and b signed, the
+// pair's exact sum (the reference interpreter's; simdput wraps it to
+// the lane, and the add form sums two of them exactly)
 static i64 refdot(SimdV a, SimdV b, i32 i)
 {
-    i64 r = simdlanes(a, 1, 2*i)  *(i64)simdlane(b, 1, 2*i) +
-            simdlanes(a, 1, 2*i+1)*(i64)simdlane(b, 1, 2*i+1);
-    return clampi(r, -32768, 32767);
+    return simdlanes(a, 1, 2*i)  *simdlanes(b, 1, 2*i) +
+           simdlanes(a, 1, 2*i+1)*simdlanes(b, 1, 2*i+1);
 }
 
 // The relaxed ops, each (param v128 v128 v128) (result v128) from its
@@ -1475,9 +1477,10 @@ static SimdV simdrelaxed(SimdRelaxed *r, char const *name, SimdV a, SimdV b,
 }
 
 // madd and nmadd unfused, on inputs whose fused result differs; the
-// dot products with b unsigned, against the definitions on random lanes
-// and edges; NaNs through madd by the mul and add rules (§7.8); the
-// sequences also with their result set into an operand's local.
+// dot products with a and b signed, wrapping, against the definitions
+// on random lanes and edges; NaNs through madd by the mul and add rules
+// (§7.8); the sequences also with their result set into an operand's
+// local.
 static void unit_simd_relaxed()
 {
     static SimdRelaxed relax;
@@ -1573,20 +1576,35 @@ static void unit_simd_relaxed()
         }
     }
 
-    // The dot product's corners: -128 * 255 twice saturates low, 127 *
-    // 255 twice high, -128 * 128 twice is exactly -32768, and b = 129
-    // is 129, not -127; the add form sums those pairs, c's lanes wrap
+    // The dot product's corners: -128 * -128 twice, 32768, the one pair
+    // sum past i16, wraps to -32768; 127 * -128 and -128 * 127 twice are
+    // -32512; b = 0x81 is -127, not 129; then mixed signs and both
+    // extremes. The add form sums the pairs exactly (lane 0 is 32768 -
+    // 32512 + 1, not -32768 - 32512 + 1), and c's lanes wrap both ways
     SimdV da8 = simd8({0x80,0x80, 0x7f,0x7f, 0x80,0x80, 0x80,0x7f,
-                       0x01,0xff, 0x80,0x80, 0x7f,0x7f, 0x00,0x00});
-    SimdV db8 = simd8({0xff,0xff, 0xff,0xff, 0x80,0x80, 0x81,0x81,
-                       0xff,0x01, 0x7f,0x7f, 0x80,0x80, 0x00,0x00});
-    SimdV dot = simd16(0x8000, 0x7fff, 0x8000, 0xff7f,
-                       0x00fe, 0x8100, 0x7f00, 0x0000);
+                       0x01,0xff, 0x80,0x80, 0x7f,0x7f, 0x80,0x80});
+    SimdV db8 = simd8({0x80,0x80, 0x80,0x80, 0x7f,0x7f, 0x81,0x81,
+                       0xff,0x01, 0x81,0x81, 0x7f,0x7f, 0xff,0x80});
+    SimdV dot = simd16(0x8000, 0x8100, 0x8100, 0x007f,
+                       0xfffe, 0x7f00, 0x7e02, 0x4080);
     expect(simdeq(simdrelaxed(rx, "e", da8, db8), dot));
     expect(simdeq(simdrelaxed(rx, "j", da8, db8), dot));
-    SimdV c4 = simd32(1, 0x7fffffff, 0x80000000, 0xffffffff);
+    SimdV c4 = simd32(1, 0x80000000, 0x7fffffff, 0xffffffff);
     expect(simdeq(simdrelaxed(rx, "f", da8, db8, c4),
-                  simd32(0, 0x7fff7f7e, 0x7fff81fe, 0x00007eff)));
+                  simd32(0x101, 0x7fff817f, 0x80007efd, 0x0000be81)));
+    // All -128: each i16 lane wraps to -32768, and each add form lane is
+    // 65536 + c, past INT32_MAX and from INT32_MIN
+    SimdV m8 = simd8({0x80,0x80, 0x80,0x80, 0x80,0x80, 0x80,0x80,
+                      0x80,0x80, 0x80,0x80, 0x80,0x80, 0x80,0x80});
+    SimdV m16 = simd16(0x8000, 0x8000, 0x8000, 0x8000,
+                       0x8000, 0x8000, 0x8000, 0x8000);
+    expect(simdeq(simdrelaxed(rx, "e", m8, m8), m16));
+    expect(simdeq(simdrelaxed(rx, "k", m8, m8), m16));
+    SimdV mc = simd32(0, 0x7fffffff, 0x80000000, 0xffff0000);
+    expect(simdeq(simdrelaxed(rx, "f", m8, m8, mc),
+                  simd32(0x10000, 0x8000ffff, 0x80010000, 0)));
+    expect(simdeq(simdrelaxed(rx, "i", m8, m8, mc),
+                  simd32(0x10000, 0x8000ffff, 0x80010000, 0)));
 
     u64 rng = 0xd1342543de82ef95;
     for (i32 t = 0; t < 2000; t++) {

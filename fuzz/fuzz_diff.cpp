@@ -23,8 +23,8 @@
 //             defined globals out of constant expressions under
 //             config.diff, which wabt rejects, and of relaxed SIMD
 //             generates only the 14 instructions that alias 2.0's,
-//             since wabt fuses madd and takes the dot products' b
-//             signed, §11.5).
+//             since wabt fuses madd and gets the dot product's add
+//             form wrong, §11.5).
 // Each instantiates (the start function included), then makes the same
 // export calls, each with the budget reset. Oracles, each a trap after
 // both outcomes on stderr:

@@ -436,6 +436,19 @@ static char const *wabtwrong(swashm_Load *s, Verdict *w, u8 const *data,
         }
     }
 
+    // wabt reads a block type as an s32 LEB128, where the binary format
+    // reads s33: a type index from 2^31 to 2^32-1 is well-formed (and
+    // invalid, an unknown type), but wabt fails the read. Its offset is
+    // the field's start, and a nonnegative s33 of five bytes has the
+    // same strict form as a u32 (readleb).
+    if (s->status!=SWASHM_MALFORMED && w->status==WABT_READ &&
+        contains(w->message, "signature type") && w->offset>=0) {
+        Leb t = readleb(data, len, w->offset);
+        if (t.len && t.value>=((i64)1<<31)) {
+            return "wabt reads block types as s32";
+        }
+    }
+
     // wabt decodes wide arithmetic (0xfc 19 to 22) with the feature off,
     // leaving it to the validator; in 2.0 it is an illegal opcode.
     if (s->status==SWASHM_MALFORMED && w->status!=WABT_READ &&

@@ -27,7 +27,7 @@ static i32 simdlanes(u8 imm)
 }
 
 // Whether the row's translation takes frame slots past the pushes: the
-// relaxed dot products' two scratch v128s just above the operands
+// relaxed dot products' scratch v128 just above the operands
 // (xsimdseq, §11.5). Like a push, they're checked against
 // SWASHM_MAXFRAME live or not, so the verdict doesn't depend on
 // reachability.
@@ -127,7 +127,7 @@ static void validsimd(Xlat *x, Reader *r, u32 code)
     } else {
         b32 live = vbegin(x, wop);
         if (!x->err->status && simdscratch(wop) &&
-            x->top+4>SWASHM_MAXFRAME) {
+            x->top+2>SWASHM_MAXFRAME) {
             live = vframelimit(x);
         }
         if (live) {

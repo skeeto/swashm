@@ -133,7 +133,7 @@ All are adopted. These are adjusted or flagged:
 | About 205 frames by default | **16,384 frame records and a 1 MiB value stack.** 205 is the deepest legitimate recursion in the suite, a floor. Real programs recurse deeper. |
 | Fuel stop location deterministic | **Deterministic per `SWASHM_FUELVERSION`.** Regions are Wasm basic blocks, not IR artifacts, so fusion and other translator changes never move a stop. |
 | Instantiation never rolls back | **Strengthened:** never rewind an arena that long-lived structures link into. Load rewinds `*perm` on failure, which only its own private allocations reference. Instantiation never rewinds; it sizes first (§3.3). |
-| Relaxed SIMD per SI §3.5 | **Adopted, flagged.** The dot product choice (b unsigned, saturating) is the only one in both the spec's allowed set and the tests. It is not the deterministic profile's. See §16. |
+| Relaxed SIMD per SI §3.5 | **Adopted, with the reference interpreter's dot products.** They take a and b signed (the owner's decision, 2026-12-12, §16 question 1), as the OCaml reference interpreter computes them: i16 pair sums wrap, and the add form sums its four products exactly. The newest testsuite accepts those results. spec-3.0's numerics text (`ivdotsat`) would saturate, but the testsuite rejects that result. SI §3.5 took b unsigned. See §11.5. |
 | 3.0 EH tests are not a blocker | **Agreed for M6-M9, not for M10:** exceptions without `try_table` tests are untested. M10's gate needs those tests in some form: split and hand-encoded (§9.2), or converted by a tool the user allows (§16). |
 | Always-on vs load-time metering | **Always on.** Edge charging costs 0-2% (judge measurement), and one translation keeps one handler set and one test matrix. |
 | `-ffp-contract=off` mandatory | **Enforced three ways:** the CMake flag, in-source pragmas, and a load-time canary that fails load with `LIMIT` if contraction happens anyway (clang with an explicit `-ffp-contract=fast` ignores the pragma). |
@@ -1480,7 +1480,7 @@ locals, memory, references and prefixes have code of their own.
 | operand stack | ≤ 65,535 slots | slot = depth, and slots are u16 |
 | control stack | ≤ body bytes / 2 | each frame consumes ≥ 2 bytes (`block 0x40`) |
 | locals | ≤ 50,000 with params (LIMIT) | JS API limit |
-| IR per function | ≤ 32 B per body byte + 64, plus relaxed dot products' excess (≤ 16 B per byte) | §6.12; asserted after each function in test builds |
+| IR per function | ≤ 32 B per body byte + 64, plus relaxed dot_add's excess (≤ 16 B per byte) | §6.12; asserted after each function in test builds |
 | validation work | ≤ 16 × module bytes + 2^20 units | the work budget |
 | perm | ≤ 64 B per module byte + 64 KiB | the module's structures, the IR, the offset maps |
 | scratch | ≤ 96 B per byte of the largest body + 4 MiB | reset per function: the stacks and the translator's working state |
@@ -2207,12 +2207,11 @@ each function in test builds:
 - A conditional branch (2 bytes) is at most 24 bytes, a `br_table`
   target 8 bytes per byte, and a `FUEL` split 16 bytes per 65,535
   instructions.
-- The exception: relaxed SIMD's dot products (§11.5) are sequences of
-  2.0 ops, 112 bytes for the i16x8 one and 144 for the add form, each
-  for 3 input bytes, and their operands may cost nothing more (a call's
-  1000 results). `xfinish` adds their excess over 96 bytes to the
-  bound, so a body of them is at most 48 B per byte, within perm's 64
-  (§5.5).
+- The exception: relaxed SIMD's dot_add (§11.5) is a sequence of 2.0
+  ops, 144 bytes for 3 input bytes (the i16x8 dot product's 96 fit),
+  and its operands may cost nothing more (a call's 1000 results).
+  `xfinish` adds its excess over 96 bytes to the bound, so a body of
+  them is at most 48 B per byte, within perm's 64 (§5.5).
 
 ### 6.13 The verifier and the linker
 
@@ -2924,8 +2923,10 @@ The recipes are EX §1, verified there. Summary:
   `SWASHM_LOAD_CANONNAN`, the translator emits canonicalizing variants
   after add, sub, mul, div, sqrt, min, max, ceil, floor, trunc, nearest,
   promote and demote, scalar and SIMD (EX §7.7). This is the
-  deterministic profile, minus relaxed SIMD's dot product (§11.5). The
-  runner mode `spec2-canon` runs the whole suite with it.
+  deterministic profile, whose relaxed SIMD choices swashm always
+  makes, but for the dot products, which follow the reference
+  interpreter (§11.5). The runner mode `spec2-canon` runs the whole
+  suite with it.
 - **The FP contraction canary.** Every load first evaluates `a*b + c`
   through the same helpers the handlers use, on volatile inputs chosen
   so that a fused result differs. That costs nanoseconds, and keeps the
@@ -3655,20 +3656,20 @@ not a product, and a change can speed it alone; on biron at M7 gate
 round 8 m7's fuel build equalled master's (sha256 0.420 s against 0.419
 s) and only the nofuel build got faster, which failed the ratio.
 
-R2 under GCC on the M4 (M8 review; §17). There one session cannot
-decide R2: byte-identical arms, master against itself, put one kernel
-3.7-5.4% off (vm 0.963x and 0.946x, memops 1.040x, hostcall 0.950x),
-and m8's GCC sessions failed R2 in 5 of 9 while run() was master's
-instruction for instruction (§10.3's R1 reason says why). So for GCC
-builds on the M4, R2 is judged over R1's three sessions at R1's terms:
-the fuel target passes if the candidate, whose default build is its
-fuel build, passes R1 against master (`run.py --sessions`; each 2.0
-kernel within 5% in a majority, 3.0's in all three), and each
-session's single-session R2 line is advisory. clang on the M4 and the
-pinned biron keep one session at 2% (biron's R2 sessions sit within
-0.4-1.5%, clang's master-against-master vm 0.996x). A rerun of
-`--cost fuel` alone is not a rule: a gate may record one, but the
-verdict is the first run's or R2's.
+R2 under GCC on the M4 (M8 review; the owner accepted it on 2026-12-12;
+§17). There one session cannot decide R2: byte-identical arms, master
+against itself, put one kernel 3.7-5.4% off (vm 0.963x and 0.946x,
+memops 1.040x, hostcall 0.950x), and m8's GCC sessions failed R2 in 5
+of 9 while run() was master's instruction for instruction (§10.3's R1
+reason says why). So for GCC builds on the M4, R2 is judged over R1's
+three sessions at R1's terms: the fuel target passes if the candidate,
+whose default build is its fuel build, passes R1 against master
+(`run.py --sessions`; each 2.0 kernel within 5% in a majority, 3.0's in
+all three), and each session's single-session R2 line is advisory.
+clang on the M4 and the pinned biron keep one session at 2% (biron's R2
+sessions sit within 0.4-1.5%, clang's master-against-master vm 0.996x).
+A rerun of `--cost fuel` alone is not a rule: a gate may record one,
+but the verdict is the first run's or R2's.
 
 **M2's result**, `bench/run.py --reps 9` on the M4 with the fuzz
 campaign running (load average 11 to 14): clang 23 geomean 1.14x
@@ -4097,7 +4098,9 @@ compiles the shared path, as before.
 
 ### 11.5 Relaxed SIMD
 
-The choices are SI §3.5's, the same on every host:
+The choices are the deterministic profile's but for the dot products,
+which are the OCaml reference interpreter's, the same on every host
+(SI §3.5's but for the dot products, §16 question 1):
 
 | Instruction | Behaves as |
 |---|---|
@@ -4107,8 +4110,8 @@ The choices are SI §3.5's, the same on every host:
 | `relaxed_laneselect` (4) | `v128.bitselect` |
 | `relaxed_min`, `relaxed_max` | `min`, `max` |
 | `i16x8.relaxed_q15mulr_s` | `q15mulr_sat_s` |
-| `i16x8.relaxed_dot_i8x16_i7x16_s` | b unsigned, saturating i16 pair sums |
-| `i32x4.relaxed_dot_i8x16_i7x16_add_s` | `extadd_pairwise_s` of the above, plus c |
+| `i16x8.relaxed_dot_i8x16_i7x16_s` | a and b signed, i16 pair sums wrapping |
+| `i32x4.relaxed_dot_i8x16_i7x16_add_s` | a and b signed, each four products' exact sum, plus c, wrapping |
 
 - The decoder maps 14 of the 20 ops (256-260, 265-273) straight to 2.0
   IR ops. The other six, the four madd and nmadd ops (a multiply and an
@@ -4119,79 +4122,115 @@ The choices are SI §3.5's, the same on every host:
   and the add are separate handlers, each storing its rounded result,
   so nothing can fuse them, and the contraction guards (§7.8) cover
   those handlers as any other.
-- **The dot product** choice is the only one inside both the formal
-  definition and the newer testsuite (SI §3.3). It is not the
-  deterministic profile's "b signed". §16 asks the user to choose.
+- **The dot products** take a and b signed (the owner's decision,
+  2026-12-12; §16 question 1) and follow the reference interpreter
+  (`exec/v128.ml`), which the newest testsuite accepts: each i16 pair
+  sum wraps (`I16.add`), so -128 × -128 twice, 32,768, gives -32,768;
+  the add form sums each four products exactly in 32 bits, with no i16
+  sum between (four -128 × -128 give 65,536), and adds c, wrapping.
+  spec-3.0's numerics text, the deterministic profile's `ivdotsat`,
+  would saturate the pair sum to 32,767 and the add form would extend
+  those saturated pairs, but the newest `ref/testsuite` rejects that
+  result: its two corner assertions (lines 51 and 95) accept, for the
+  i16x8 form, only signed × signed wrapping or signed × unsigned
+  saturating, and for the add form signed 16-bit wrapping, unsigned
+  16-bit saturating, signed 32-bit exact or unsigned 32-bit exact.
+  swashm's results are the first i16x8 choice and the third add form
+  choice, so all 79 of its commands pass, and wg-3.0's
+  `relaxed_dot_product.wast` accepts them too. M8 first took b
+  unsigned, then a first amendment the saturating `ivdotsat`, which
+  failed those two assertions (§17's M8 amendment).
 - Under `SWASHM_LOAD_CANONNAN`, madd and nmadd canonicalize like add.
 - Tests: `relaxed-simd/` (7 files; `i32x4_relaxed_trunc` has no
   assertions). The newer `ref/testsuite` probes the dot product's corner
-  case, and the chosen behavior passes it as well.
+  cases, and the reference interpreter's results pass them (above).
 - **As built** (M8 relaxed; the M8 gate accepted it, §17). Twenty
   `wasmops_simd.inc` rows (`FEATURE RELAXEDSIMD`, so with the bit clear
-  the module scan's "illegal opcode" stays 2.0's and M7's verdict, as for
-  any unknown 0xFD code; `WOP_COUNT` 459). The 14 aliases name their 2.0
-  IR op in the row's IROP column and need no translator code. No IR op is
-  new. The other six rows (madd, nmadd, both dot products) name `NONE`,
-  and `xsimdseq` (`xlat_simd.cpp`) emits each as a sequence of 2.0 ops
-  through the deepest operand's home slot h: madd `MUL h = a*b; ADD h = h
-  + c`, nmadd `NEG h = -a` first; the i16x8 dot product through two
-  scratch v128s t and u just above the operands, `t = extend_low_s a; u =
-  extend_low_u b; t = i32x4.dot t, u; u = extend_high_u b; h =
-  extend_high_s a; h = i32x4.dot h, u; h = i16x8.narrow_s t, h` (each i32
-  lane a pair's exact sum, at most 65,280 in magnitude, which the
-  narrowing saturates), and the add form that, then `EXTADDPAIRWISEI16X8S
-  h; I32X4ADD h + c`. The wasm instruction is still one fuel tick (`xtick`
-  once), and its last step writes h as one op would, so a `local.set` may
-  retarget it; under `SWASHM_LOAD_CANONNAN` one `CANONF32X4`/`CANONF64X2`
-  follows madd's and nmadd's last step. madd and nmadd emit at most 64
-  bytes of IR for at least 3 input bytes; the dot products 112 and 144,
-  past §6.12's 32 per byte, and xfinish allows the excess (Xstate's
-  `over`; §6.12). The scratch slots t and u are frame slots past the
-  pushes, and the validator checks them as it checks pushes, live or not
-  (`valid_simd.cpp`'s `simdscratch`): a dot product whose operands' top
-  passes 65,531 slots fails the load with LIMIT "function frame too large"
-  (§5.5), after `unreachable` too. madd and nmadd take no slot past the
-  pushes. Each step is its own handler that stores its rounded result in a
-  slot, so madd is unfused by construction on every compiler and host
-  (x87's extended product included), and the 2.0 ops' NaN rules apply in
-  turn: a's NaN over b's, then the product's over c's (aarch64: unless
-  only the later one is signaling, which it returns quieted, as §7.8's
-  table says; so without `SWASHM_LOAD_CANONNAN` those NaN bits differ
-  between hosts, a NaN either way, while canon mode is identical
-  everywhere; `unit_simd_relaxed` pins both hosts' bits). The verifier is
-  format-driven and needs no rule of its own (`verify.cpp` unchanged). So
-  run() holds no relaxed block and compiles as master's does (M8 gate
-  round 1: the one dot product handler, inline or a memx entry, moved the
-  2.0 handlers' layout under clang and GCC on the M4 and GCC on the i9, vm
-  1.045x-1.071x, fib 1.042x-1.048x; §17). Relaxed min and max are 2.0's
-  ops and canonicalize as those do. Tests: `unit_simd.inc`'s
-  `unit_simd_relaxed` (madd, nmadd and both dots through a loaded module,
-  plain and optimized, hand vectors where fused and unfused differ, NaN
-  choice incl. quiet-then-signaling, every dot corner, 2000 random vectors
-  against references that round through a volatile, results set into an
-  operand's local, the dot product nested and of one local twice);
-  `unit_xlat_simd.inc`'s `unit_xsrelaxed` (the six sequences cell by cell
-  in eight modes: plain and optimized, canon, set into an operand local,
-  retarget, cost, frame slots), `unit_xsrelaxedframe` (the six sequences
-  at the frame limit, live and after `unreachable`: the dot products'
-  scratch slots past 65,531, madd and nmadd up to 65,535) and
-  `unit_xsbound` (the dot
-  products' excess over §6.12's bound, on a call's 1000 results);
-  `tests/wast/relaxed.wast` (unfused corners through parameters,
-  constants, chains and in-place operands, canonical NaNs where every
-  input NaN is canonical, the newer testsuite's dot corners, every alias,
-  the 20 opcodes' "type mismatch" and 276's "illegal opcode"),
-  `relaxedcanon.wast` (exact canonical bits, `--canon`), `relaxedoff.wast`
-  (level 2.0: the opcodes malformed). The runner has one spec3 directory,
-  so `ref/testsuite`'s newer relaxed files don't run under ctest; they
-  were converted by hand and pass both ways, and `relaxed.wast` carries
-  their corner cases. (The M8 gate converted all seven with wast2json
-  1.0.42's defaults, which include relaxed SIMD: 79 commands pass
-  optimized, `--plain`, `--canon` and `--canon --plain`; three of the
-  seven differ from wg-3.0's copies, the dot product and madd files among
-  them.) smith generates the 20 with `SMITH_RELAXEDSIMD` (lead byte bit
-  4), under `config.diff` only the 14 aliases: wabt 1.0.42 fuses madd and
-  takes the dot products' b signed.
+  the module scan's "illegal opcode" stays 2.0's and M7's verdict, as
+  for any unknown 0xFD code; `WOP_COUNT` 459). The 14 aliases name their
+  2.0 IR op in the row's IROP column and need no translator code. No IR
+  op is new. The other six rows (madd, nmadd, both dot products) name
+  `NONE`, and `xsimdseq` (`xlat_simd.cpp`) emits each as a sequence of
+  2.0 ops through the deepest operand's home slot h: madd `MUL h = a*b;
+  ADD h = h + c`, nmadd `NEG h = -a` first; both dot products through
+  one scratch v128 t just above the operands, starting with each pair's
+  exact sum, `t = i16x8.extmul_low_s a, b; t = i32x4.extadd_pairwise_s
+  t; h = i16x8.extmul_high_s a, b; h = i32x4.extadd_pairwise_s h` (each
+  i16 product fits, each i32 lane is a pair's sum in [-32,512,
+  32,768]). The i16x8 form then keeps each i32 lane's low half, the sum
+  wrapped: `h = i8x16.shuffle t, h` (bytes 0 1 4 5 ... 28 29). The add
+  form negates both, so they fit i16 and narrow exactly, sums those in
+  pairs and subtracts from c: `t = i32x4.neg t; h = i32x4.neg h; h =
+  i16x8.narrow_s t, h; h = i32x4.extadd_pairwise_s h; h = i32x4.sub c,
+  h`. Two shuffles deinterleaving t and h, then two adds, would take a
+  step fewer and run 13-15% faster on the M4, where a shuffle is `tbl`
+  and `tbx`, but 13% slower on the i9, where it is a byte loop, and
+  need a second scratch v128; the i16x8 form's one shuffle beats the
+  alternatives on both. Both sequences were checked against scalar
+  references through the real `simd.cpp` helpers: the i16x8 form on
+  all 2^32 (a pair, b pair) byte combinations, the add form on 2^33
+  (every a quad against b quads covering every byte value in each
+  position plus random ones, then every b quad likewise), c through
+  the i32 limits, 0 mismatches. The wasm instruction is still one fuel
+  tick (`xtick` once), and its last step writes h as one op would, so a
+  `local.set` may retarget it; under `SWASHM_LOAD_CANONNAN` one
+  `CANONF32X4`/`CANONF64X2` follows madd's and nmadd's last step. madd
+  and nmadd emit at most 64 bytes of IR for at least 3 input bytes, the
+  i16x8 dot product 96; the add form 144, past §6.12's 32 per byte, and
+  xfinish allows the excess (Xstate's `over`; §6.12). The scratch v128 t
+  is two frame slots past the pushes, and the validator checks them as
+  it checks pushes, live or not (`valid_simd.cpp`'s `simdscratch`): a
+  dot product whose operands' top passes 65,533 slots fails the load
+  with LIMIT "function frame too large" (§5.5), after `unreachable` too.
+  madd and nmadd take no slot past the pushes. Each step is its own
+  handler that stores its rounded result in a slot, so madd is unfused
+  by construction on every compiler and host (x87's extended product
+  included), and the 2.0 ops' NaN rules apply in turn: a's NaN over b's,
+  then the product's over c's (aarch64: unless only the later one is
+  signaling, which it returns quieted, as §7.8's table says; so without
+  `SWASHM_LOAD_CANONNAN` those NaN bits differ between hosts, a NaN
+  either way, while canon mode is identical everywhere;
+  `unit_simd_relaxed` pins both hosts' bits). The verifier is
+  format-driven and needs no rule of its own (`verify.cpp` unchanged).
+  So run() holds no relaxed block and compiles as master's does (M8 gate
+  round 1: the one dot product handler, inline or a memx entry, moved
+  the 2.0 handlers' layout under clang and GCC on the M4 and GCC on the
+  i9, vm 1.045x-1.071x, fib 1.042x-1.048x; §17). Relaxed min and max are
+  2.0's ops and canonicalize as those do. Tests: `unit_simd.inc`'s
+  `unit_simd_relaxed` (madd, nmadd and both dots through a loaded
+  module, plain and optimized, hand vectors where fused and unfused
+  differ, NaN choice incl. quiet-then-signaling, every dot corner, 2000
+  random vectors against references that round through a volatile,
+  results set into an operand's local, the dot product nested and of one
+  local twice); `unit_xlat_simd.inc`'s `unit_xsrelaxed` (the six
+  sequences cell by cell in eight modes: plain and optimized, canon, set
+  into an operand local, retarget, cost, frame slots),
+  `unit_xsrelaxedframe` (the six sequences at the frame limit, live and
+  after `unreachable`: the dot products' scratch slots past 65,533, madd
+  and nmadd up to 65,535) and `unit_xsbound` (dot_add's excess over
+  §6.12's bound, on a call's 1000 results); `tests/wast/relaxed.wast`
+  (unfused corners through parameters, constants, chains and in-place
+  operands, canonical NaNs where every input NaN is canonical, the dot
+  corners: -128 × -128 twice wrapping, negative b lanes, the add form's
+  exact sums, 65,536 + c and its wrap both ways, and the newer
+  testsuite's four with the reference interpreter's results, every
+  alias, the 20 opcodes' "type mismatch" and 276's "illegal opcode"),
+  `relaxedcanon.wast` (exact canonical bits, `--canon`),
+  `relaxedoff.wast` (level 2.0: the opcodes malformed). The runner has
+  one spec3 directory, so `ref/testsuite`'s newer relaxed files don't
+  run under ctest; they were converted by hand and pass both ways, and
+  `relaxed.wast` carries their corner cases. (The M8 gate converted all
+  seven with wast2json 1.0.42's defaults, which include relaxed SIMD:
+  79 commands pass optimized, `--plain`, `--canon` and `--canon
+  --plain`; three of the seven differ from wg-3.0's copies, the dot
+  product and madd files among them. The M8 amendment's results pass
+  all 79 too.) smith generates the 20 with `SMITH_RELAXEDSIMD` (lead
+  byte bit 4), under `config.diff` only the 14 aliases: wabt 1.0.42
+  fuses madd and computes the add form wrongly even on small inputs
+  (all ones and c 0 give 0x00020402 a lane, not 4). Its i16x8 dot
+  product agrees with swashm's (a million random and a million corner
+  inputs hash alike), but it stays out too, so smith's output under
+  `config.diff` is M8's, byte for byte.
 
 ### 11.6 Typed function references
 
@@ -5168,6 +5207,52 @@ exit 0 with no findings (fuzz/ledger.md's 2026-12-12 rows; corpora of
 The Windows 11 ARM64 VM stayed stopped through every M8 round: win's
 matrix row is unrun, not blocking.
 
+M8 amendment (m8-signed, 2026-12-12; §17): the dot products now take a
+and b signed and give the OCaml reference interpreter's results (the
+owner's decision; §11.5, §16 question 1), which the newest
+`ref/testsuite` accepts: i16 pair sums wrap, and the add form sums its
+four products exactly. They are 2.0 sequences of 5 and 9 steps through
+one scratch v128 (master's: 7 and 9 through two). Only
+`relaxed_dot_product`'s spec3 lines moved, and `ref/testsuite`'s
+relaxed files pass 79/79. A first attempt saturated the pair sums, as
+spec-3.0's numerics text (`ivdotsat`) reads, and passed its gate at
+50cc935, but that testsuite rejects the saturated result at its two dot
+corners (77/79), so it was dropped. G-fuzz is owed on the
+reimplementation.
+
+M8 amendment gate (at d4c506b; §17): PASS on every gating host, win
+included. Six fresh Mac trees, 0 warnings, ctest all pass (clang 3522,
+GCC 3513, fuzz 3524; ASan+UBSan all but the six instrumented static
+gates); static gates 27/27 and 23/23 at the recorded dispatch
+baselines (run() is master's). spec2 52,893 and spec3 61,171 commands,
+optimized and `--plain`, strict, in all six trees; spec2's digests
+unchanged, spec3's as re-recorded; `ref/testsuite`'s relaxed files
+79/79 in all four modes, on ppc32 too. G-det: one spec2 digest
+(`b4eb7053...`) and one spec3 digest (`98f2307d...`, the first
+attempt's) on mac, ubuntu, ppc, win and biron. §9.3 on the ubuntu VM
+and ppc32 UBSan clean. Smoke (0.5 CPU-hours each of `fuzz_run`,
+`fuzz_diff`, `fuzz_resume`, `fuzz_api`) clean. G-perf (niceness 0):
+§10.3 against master f00658f, clang PASS (two sessions started at
+load 1.7: worst fib 1.008x, then hostcall 1.021x; a first one under
+M9's load, 3.7 rising to 7, put hostcall at 1.056x with run()
+byte-identical at the same address, and master against itself gave
+1.024x), GCC R1 PASS 13/13; simd
+0.998x-1.002x. A dot loop, outside G-perf: the add form 1.28x
+master's under clang and 1.05x under GCC, the i16x8 form 0.98x and
+0.81x, as the builder measured.
+
+M8 amendment G-fuzz (at cd389d0, then be5e2a0; §17): 2 CPU-hours for
+each of the eleven targets, ASan+UBSan, `-fork=2`. Ten ran clean at
+cd389d0. `fuzz_validdiff` found, after 0.32 hours, a wabt bug that
+master's M8 build also hits: wabt reads a block type as an s32 LEB128,
+where the binary format reads s33, so a type index from 2^31 up is
+malformed to wabt and only invalid (an unknown type) to swashm.
+`wabtwrong` skips it, with the input as a regression
+(`blocktype-s33-2pow31.wasm`), and the rerun at be5e2a0 ran 1.99 hours
+clean. That build carried uncommitted ledger rows only, so its row is
+`+dirty` and `-O 2` still lists `fuzz_validdiff` owed; M9's G-fuzz,
+which owes it anyway, closes it. The amendment is done.
+
 **M9: typed function references.** Five agents.
 
 | Agent | Files |
@@ -5508,9 +5593,11 @@ Each record: what was chosen, over what, and why.
 41. **A non-resumable stop for a rethrow at a host call site that can't
     be paid**, over resuming, which would run the host function again
     (§16).
-42. **The relaxed dot product with b unsigned and saturating**, over
-    the deterministic profile's signed b: the only choice that both the
-    formal definition and the newer testsuite accept (§16).
+42. **The relaxed dot products as the reference interpreter's**, a
+    and b signed, i16 pair sums wrapping and the add form's four
+    products summed exactly (the owner's decision, 2026-12-12), over b
+    unsigned, which M8 first built (§16), and over spec-3.0's
+    saturating `ivdotsat`, which the newest testsuite rejects.
 43. **NaN canonicalization as a load flag**, over an exec flag: it
     changes the translation, and it makes NaN results identical across
     hosts.
@@ -5594,7 +5681,7 @@ the default):
 | type registry probes, per instantiation | 16 × type-section bytes + 2^16 | `LIMIT` "module too complex" |
 | perm | 64 bytes per module byte + 64 KiB | an `affirm` in test builds; hosts size arenas from it |
 | scratch | 96 bytes per byte of the largest body + 4 MiB | an `affirm` in test builds; hosts size arenas from it |
-| IR | 32 bytes per body byte + 64 per function, plus relaxed dot products' excess (§6.12) | an `affirm` in test builds |
+| IR | 32 bytes per body byte + 64 per function, plus relaxed dot_add's excess (§6.12) | an `affirm` in test builds |
 
 
 ## 15. The judges' flaws: fixed or rejected
@@ -5715,7 +5802,7 @@ Each has a default the design uses until the user decides.
 
 | # | Question | Default, and why |
 |---|---|---|
-| 1 | **The relaxed dot product.** The formal definition and the newer `ref/testsuite` both accept "b unsigned, saturating", which the design uses (SI §3.3). The deterministic profile's "b signed, saturating" fails two assertions of that testsuite; wg-3.0's copy doesn't probe the case. | Unsigned. If upstream settles otherwise, the change is two handlers; `ref/testsuite` is rechecked at each 3.0 milestone |
+| 1 | **The relaxed dot product.** The formal definition and the newer `ref/testsuite` both accept "b unsigned, saturating" (SI §3.3). The deterministic profile's "b signed, saturating" (`ivdotsat`) fails two assertions of that testsuite; wg-3.0's copy doesn't probe the case. | **Answered by the owner, 2026-12-12: signed**, as the reference interpreter computes it: i16 pair sums wrapping, the add form's four products summed exactly (§11.5; §17's M8 amendment). The newest testsuite accepts it, all 79 commands; `ivdotsat` would saturate, and the testsuite rejects that. The default was unsigned until then. `ref/testsuite` is still rechecked at each 3.0 milestone |
 | 2 | **Installing a converter** for the exception and rec-group tests: the OCaml reference interpreter or `wasm-tools`. Either means downloading and installing software. | Not installed: `wastsplit` plus hand-encoded binaries (§9.2). With permission, M9 and M10 would test those files exactly |
 | 3 | **The default fuel**: 2^62 (unlimited) or finite, such as 2^34. | 2^62. Hosts that care set fuel; one that forgets gets an ordinary interpreter |
 | 4 | **`const` in the API.** None, as in ariel.h, or east const for C++ callers with const buffers. | None |
@@ -5730,7 +5817,8 @@ Each has a default the design uses until the user decides.
 
 **The lead's rulings (2026-12-06).** Work proceeds on these until the
 user says otherwise:
-- Questions 1, 3-7, 9, 11 and 12: the defaults above.
+- Questions 1, 3-7, 9, 11 and 12: the defaults above (question 1's
+  until the owner chose signed on 2026-12-12).
 - Question 8: the XP laptop gates M3, M5 and M10 only. It is a single
   core on Wi-Fi at about 1 MB/s, so gating every milestone on it would
   dominate wall time. The other five hosts gate every milestone.
@@ -7690,7 +7778,8 @@ Additions from the review of this design, binding on implementers:
   - G-perf: GCC fails R1 on vm and hostcall (§12.2's M8 result); clang
     passes. Open for the gate, as M7's GCC layout was.
   - Open: the dot product's "b unsigned" against the deterministic
-    profile's "b signed" (§11.5, §16) is the user's to confirm; the
+    profile's "b signed" (§11.5, §16) is the user's to confirm
+    (answered 2026-12-12: signed, the M8 amendment below); the
     newer `ref/testsuite` relaxed files want a second testsuite
     directory in the runner to run under ctest.
 - **M8 gate round 0** (branch m8 from master 443c289: merge a1b23b8
@@ -7709,9 +7798,11 @@ Additions from the review of this design, binding on implementers:
     `smith-census-m8*` tests and their §9.3 row.
   - Decisions: the dot product stays "b unsigned, saturating" (§16
     question 1's default, the lead's ruling) and is the user's to
-    confirm. The reference interpreter computes b signed and wrapping,
-    the deterministic profile; wg-3.0's `relaxed_dot_product.wast` and
-    the newer `ref/testsuite` copy both accept the chosen result. The
+    confirm (answered 2026-12-12: signed, the M8 amendment below).
+    The reference interpreter computes b signed and wrapping (not the
+    deterministic profile's `ivdotsat`, which saturates); wg-3.0's
+    `relaxed_dot_product.wast` and the newer `ref/testsuite` copy both
+    accept the chosen result. The
     runner keeps one spec3 directory: the gate ran the newer relaxed
     files by hand (§11.5). Unfused madd verified independently: no
     fused instruction in any relaxed helper with `-ffp-contract=fast`
@@ -7786,7 +7877,8 @@ Additions from the review of this design, binding on implementers:
     handlers that store their rounded results; no fused instruction
     anywhere with `-ffp-contract=fast` under GCC 16 and clang 23 arm64
     and clang x86-64 `-march=haswell`, the canary's aside). The dot
-    product stays "b unsigned, saturating", the user's to confirm.
+    product stays "b unsigned, saturating", the user's to confirm
+    (answered 2026-12-12: signed, the M8 amendment below).
   - Glue: dispatch baselines re-recorded (c31b2a1): Clang arm64 919,
     GNU-16 arm64 930, Clang x86-64 932 (both CET keys and PE), Clang
     i386 692, GNU-15 912 (the Ubuntu VM), GNU-16 pe-x86-64 916 and
@@ -7859,7 +7951,8 @@ Additions from the review of this design, binding on implementers:
     master's under clang 23 arm64, GCC 16 arm64 and mingw GCC x86-64
     (the fixer's disassembly), which settles round 1's vm and biron
     regressions by construction. The dot product stays "b unsigned,
-    saturating", the user's to confirm (§16 question 1).
+    saturating", the user's to confirm (§16 question 1; answered
+    2026-12-12: signed, the M8 amendment below).
   - Glue: dispatch baselines back to master's values (b2d43d2; reason:
     no relaxed block in run()): Clang arm64 918, GNU-16 arm64 930,
     Clang x86-64 931 (both CET keys and PE), Clang i386 692, GNU-16
@@ -7937,8 +8030,8 @@ Additions from the review of this design, binding on implementers:
     baseline (911/288) is now a measurement; only its comment in
     `tools/dispatch-baselines.txt` changes.
 - **M8 design fixes** (branch m8-fix-design-v1; the M8 review's
-  findings for owner design; PM-3 changes rule R2, the owner's to
-  confirm):
+  findings for owner design; PM-3 changes rule R2, which the owner
+  accepted on 2026-12-12):
   - det-1: §11.5 "As built" and `xlat_simd.cpp`'s comment state
     madd's NaN choice with §7.8's aarch64 exception (a quiet earlier
     NaN loses to a signaling later one, returned quieted), so without
@@ -7999,21 +8092,21 @@ Additions from the review of this design, binding on implementers:
     (`valid_simd.cpp`'s `simdscratch`), so a relaxed dot product whose
     operands' top passes 65,531 slots fails LIMIT "function frame too
     large" in unreachable code too (bit set, frame limit only);
-    `defs.cpp` is unchanged, and its sentence that the translator
-    checks the slots it adds "the same way" should name the validator
-    for these at the next contract edit (the lead's). smith's relaxed
-    class weights (V_TERN 2 -> 11), the m8-exec seeds, `corpusdigest
-    -8`, CTest `fuzz-regress-m8`, the 8 relaxed spec3 modules in the
+    `defs.cpp` is unchanged, and its sentence that the translator checks
+    the slots it adds "the same way" should name the validator for these
+    at the next contract edit (the lead's). smith's relaxed class
+    weights (V_TERN 2 -> 11), the m8-exec seeds, `corpusdigest -8`,
+    CTest `fuzz-regress-m8`, the 8 relaxed spec3 modules in the
     load-level corpora, and `fuzz/corpus.digest` as re-recorded by
-    relaxed. fuzz: lead-byte bits 5-7 reserved (`SMITH_LEADBITS` 5,
-    bit 5 earmarked for M9's FUNCREFS), 30 regress inputs cleared,
-    `corpusdigest -l` and CTest `fuzz-regress-lead`. design: rule R2
-    for GCC on the M4 judged over R1's three sessions (§10.2), still
-    the owner's to confirm; R1's stated cause (§10.3). bench: `--cost
-    master` writes a `# session:` line and `--sessions` refuses copied
-    sessions; a `--build-dir` is tied to its source tree as well as its
-    compiler (§10.1 now says so); biron's ssh ControlPath lives in a
-    short private directory. remote: none (VM rows, a baseline
+    relaxed. fuzz: lead-byte bits 5-7 reserved (`SMITH_LEADBITS` 5, bit
+    5 earmarked for M9's FUNCREFS), 30 regress inputs cleared,
+    `corpusdigest -l` and CTest `fuzz-regress-lead`. design: rule R2 for
+    GCC on the M4 judged over R1's three sessions (§10.2), which the
+    owner accepted on 2026-12-12; R1's stated cause (§10.3). bench:
+    `--cost master` writes a `# session:` line and `--sessions` refuses
+    copied sessions; a `--build-dir` is tied to its source tree as well
+    as its compiler (§10.1 now says so); biron's ssh ControlPath lives
+    in a short private directory. remote: none (VM rows, a baseline
     comment).
   - Decisions: M9 merges second and moves its FUNCREFS to lead bit 5
     (`SMITH_LEADBITS` 6, its seeds re-derived to lead bytes 0x20-0x3f,
@@ -8086,4 +8179,175 @@ Additions from the review of this design, binding on implementers:
   of 1,142-10,709 inputs). `fuzz/campaign.sh -O 2` passes, so M8 is
   done and squashes onto master. Open for the owner: the dot product's
   b operand (unsigned here, signed in the deterministic profile) and
-  R2's three-session reading for GCC on the M4 (§10.2).
+  R2's three-session reading for GCC on the M4 (§10.2). The owner
+  answered both on 2026-12-12: signed (the M8 amendment below), and R2
+  so read is accepted.
+
+- **M8 amendment: signed dot products** (branch m8-signed from master
+  f00658f; the owner's decisions of 2026-12-12).
+  - The change: both dot products take a and b signed and give the
+    OCaml reference interpreter's results (`exec/v128.ml`), which the
+    newest `ref/testsuite` (2026-12-03) accepts:
+    `i16x8.relaxed_dot_i8x16_i7x16_s` lane k is a[2k]·b[2k] +
+    a[2k+1]·b[2k+1] wrapped to i16 (its `dot_s`, `I16.add`; -128 ×
+    -128 twice gives -32,768), and the add form's lane k is the exact
+    sum of a[4k+j]·b[4k+j] for j = 0-3, plus c, wrapped to i32 (its
+    `dot_add_s`; no i16 sum between, so four -128 × -128 give 65,536 +
+    c) (§11.5). M8 took b unsigned (§16 question 1's default until
+    then). spec-3.0's numerics text, the deterministic profile's
+    `ivdotsat`, would saturate each pair sum, but that testsuite
+    rejects the result: a first attempt built it and passed its gate
+    at 50cc935, then failed the testsuite's two dot corners (lines 51
+    and 95, 77/79), so it was dropped.
+  - The sequences (`xsimdseq`), one scratch v128 t, so the validator's
+    `simdscratch` check takes 2 slots past the pushes (master's took
+    4): a dot product loads with its operands' top up to 65,533 (65,531
+    on master). Both start with each pair's exact sum: extmul_low_s
+    into t, extadd_pairwise_s, extmul_high_s into h, extadd_pairwise_s.
+    The i16x8 form then shuffles each i32 lane's low half into h (5
+    steps, 96 bytes, within §6.12's bound); the add form negates t and
+    h, narrows them (exact: the negated sums lie in [-32,768,
+    32,512]), sums the pairs with extadd_pairwise_s and subtracts from
+    c (9 steps, 144 bytes, the excess in `over` as before). No IR op,
+    no handler: run() is master's code. A dot loop (`bench.wast`, 2e8
+    iterations, best of 3, user seconds), master / first attempt /
+    this, i16x8 form: clang 1.31 / 1.26 / 1.22, GCC 1.54 / 1.33 /
+    1.31; add form: clang 1.35 / 1.30 / 1.62, GCC 1.63 / 1.41 / 1.76;
+    on biron (mingw GCC, ms) i16x8 14,258 / 13,039 / 13,970, add form
+    16,522 / 15,185 / 15,977. The add form's alternatives: two
+    shuffles deinterleaving t and h, then two adds (8 steps, 160 bytes,
+    two scratch v128s), ran 1.41 and 1.54 on the M4 but 18,124 on
+    biron, where a shuffle is a byte loop; the i16x8 form's other
+    candidate, the add form's first seven steps and an i16x8.neg,
+    1.71 and 1.81. A scratch program (`m8s2/builder/dotcheck.cpp`) ran
+    both sequences through the real `simd.cpp` helpers against scalar
+    references: the i16x8 form on all 2^32 (a pair, b pair) byte
+    combinations, the add form on 2^33 (every a quad against b quads
+    covering every byte value in each position, corners and random
+    ones, then every b quad against such a quads), c cycling through
+    INT32_MIN, INT32_MAX, -1, 0, 1, their neighbours and random
+    values: 0 mismatches.
+  - Tests: `unit_simd_relaxed`'s reference is the exact pair sum (the
+    lane wraps it; the add form sums two exactly), with hand corners
+    (-128 × -128 twice wrapping to -32,768, -32,512 both ways, negative
+    b, the add form's lane 0 32,768 - 32,512 + 1, and all -128: i16x8
+    lanes -32,768, the add form 65,536 + c at 0, INT32_MAX and
+    INT32_MIN, in place too); `unit_xsrelaxed` checks the new steps
+    cell by cell, the shuffle's 16 bytes included; `unit_xsbound`
+    counts the shuffle, NARROW and SUB, the i16x8 form now within the
+    bound; `unit_xsrelaxedframe` tops 65,531, 65,533, 65,534, 65,535.
+    `tests/wast/relaxed.wast`: the dot assertions take the reference
+    interpreter's results, the newest testsuite's corner vectors
+    included (its first i16x8 choice, -32,768 32,512 -32,512 -254, and
+    its third add form choice, 65,537 65,026 -65,021 -504), plus the
+    all -128 add form with c at the i32 limits. Digests, against
+    master: `tests/spec3.digest`'s `relaxed-simd/relaxed_dot_product`
+    line 20471400059f109e to 53f5f64cf12fde3d and the total
+    99048acf4bc6ae55 to 8bda430714a1051d; `spec3-canon.digest`'s same
+    line and total fa38066c678e1def to ed0dbea4306874b7; no other line
+    moved, and spec2's are unchanged (`eb48a03ae5d0b094`). The first
+    attempt recorded the same values: wg-3.0's copy never sums -128 ×
+    -128 twice, so saturating and wrapping agree on it. No wast digest
+    is recorded. `ref/testsuite`'s relaxed files (wast2json 1.0.42):
+    79/79 optimized, `--plain`, `--canon` and `--canon --plain`.
+  - fuzz: wabt 1.0.42's i16x8 dot product now agrees with swashm's (a
+    and b signed, wrapping: a million random and a million corner
+    inputs hash alike), but its add form is still wrong even on small
+    inputs (0x00020402 a lane for all ones and c 0; 0x7f008001 where
+    the testsuite's corner wants 65,537), so `config.diff` keeps the
+    six own-sequence ops out; smith and `fuzz/corpus.digest` are
+    unchanged (comments only).
+  - Rule R2 for GCC on the M4, judged over R1's three sessions (§10.2):
+    accepted by the owner; the notes that left it to the owner say so.
+  - Builder's checks (scratchpad `m8s2/builder`): clang 23 and GCC
+    16, Debug and Release, rebuilt from clean, 0 compiler warnings
+    (GCC's links print four `ld` macOS-version warnings for the C test
+    objects). ctest 3522/3522 (clang) and 3513/3513 (GCC), the static
+    gates at the recorded dispatch baselines (`tools/` is master's);
+    unit 502,464 checks, 0 failed. spec2 52,893/52,893 and spec3
+    61,171/61,171, optimized and `--plain`, `--strict-text
+    --strict-swaps`, 0 swaps, in all four trees: spec2
+    `eb48a03ae5d0b094`, spec3 `8bda430714a1051d`. `ref/testsuite`'s
+    relaxed files 79/79 in all four modes in all four trees.
+  - Gate (at d4c506b, fresh trees; scratchpad `m8s2/gate`): PASS on
+    every gating host, the Windows 11 ARM64 VM running.
+    - Mac: six fresh trees (clang and GCC Debug and Release, clang
+      ASan+UBSan Debug, the fuzz tree with `SWASHM_FUZZ_WABT`), 0
+      warnings. ctest 3522/3522 (clang), 3513/3513 (GCC), 3524/3524
+      (fuzz: `fuzz-regress*` and `fuzz-corpus-digest` included),
+      ASan+UBSan 3516/3522 (the six instrumented static gates, as
+      always); in every tree all 111 digest, digest-ref, mode-digest
+      and gate-oom tests pass. spec2 52,893/52,893 (148 files) and
+      spec3 61,171/61,171 (209 of 241 files), optimized and `--plain`,
+      `--strict-text --strict-swaps`, 0 swaps, in all six trees; spec2
+      `eb48a03ae5d0b094` / `89ef23981d16b0e7` unchanged, spec3
+      `8bda430714a1051d` / `ed0dbea4306874b7` as re-recorded.
+      `ref/testsuite`'s relaxed files (wast2json 1.0.42) 79/79
+      optimized, `--plain`, `--canon` and `--canon --plain` in the
+      four plain trees, and so are seven hand corners of the target
+      (`m8s2/gate/sem`: all -128 both forms, c at the i32 limits, a,
+      b and c one local, the result stored back to it).
+    - Static gates 27/27 (clang) and 23/23 (GCC), Debug and Release,
+      at the recorded baselines, exact: Clang arm64 918/57, GNU-16
+      arm64 930/24, Clang x86-64 931/832, pe-x86-64 915/87, pe-i386
+      909/3683; harden 2, verifier 507 lines, interfaces 61.
+      `tools/` and run()'s sources are master's.
+    - G-det (`tools/remote/matrix.sh`, a clone with `m8s2g` work
+      names and 4 jobs; the Mac's six trees' digests run locally over
+      the same tarball): ubuntu 36/36, ppc 18/18, win 18/18, biron
+      18/18. One spec2 digest `b4eb7053...2539` and one spec3 digest
+      `98f2307d...b9ef` over 16 configurations (the Mac's six trees,
+      ubuntu's four, ppc's, win's and biron's two each): the first
+      attempt's, as the builder found.
+    - §9.3 on the ubuntu VM (GCC 15, clang 21): ASan+UBSan GCC
+      3477/3477 and clang 3481/3481, spec2 and spec3 both ways, 0
+      runtime errors. ppc32 UBSan: `tests/wast` relaxed, relaxedcanon
+      and relaxedoff and the seven spec3 `relaxed-simd/` files, both
+      ways; `ref/testsuite`'s relaxed files 79/79 and the hand corners,
+      both ways and `--canon`; unit 502,461 checks and api 1,061, 0
+      failed, 0 runtime errors.
+    - Smoke: `fuzz/campaign.sh -t fuzz_run,fuzz_diff,fuzz_resume,fuzz_api
+      -j 2 -p 4 0.5`, ASan+UBSan, nice 19: 0.50-0.53 CPU-hours each,
+      every round exit 0, no findings (75k-386k executions); its rows
+      went to the campaign directory, not `fuzz/ledger.md`.
+    - G-perf last, niceness 0, each run started after waiting for load
+      < 4 and no other run.py (M9's gate and perf shared the Mac; GCC's
+      third session ran after the hour's wait, at load 1.7). §10.3
+      `--cost master` against master f00658f, best of 25: clang PASS
+      in two sessions started at load 1.7-1.8 (worst fib 1.0075x, then
+      hostcall 1.0209x; simd 0.998x, 1.002x). A first clang session,
+      started at load 3.7 that rose to 7 under M9's ASan tests, read
+      FAIL (hostcall 1.0558x, all else within 1%); it is set aside:
+      run() disassembles identically at the same address in both
+      binaries (only its calls to stubs moved, 64 bytes), and master
+      against itself, between the two passing sessions, put hostcall
+      at 1.0241x. GCC R1 PASS, 13 kernels 3/3 (worst hostcall 1.0205x;
+      vm 0.949x, 0.944x, 1.008x; simd 0.998x, 0.998x, 1.000x).
+      `run.py simd`: 0.606 s clang, 0.724 s GCC (native 0.034 s and
+      0.035 s). The builder's dot loop (`m8s2/gate/dot`, 2e8
+      iterations, best of 5, alternating): i16x8 form clang 1.12 /
+      1.10 s, GCC 1.45 / 1.18 s; add form clang 1.12 / 1.43 s
+      (1.28x), GCC 1.46 / 1.53 s (1.05x), master / this. No G-perf
+      kernel runs a dot product; the add form's cost is the
+      trade the sequences' note above describes.
+  - G-fuzz (`fuzz/campaign.sh -t owed -j 2 -p 4 2`, ASan+UBSan,
+    `-fork=2`, nice 19; fuzz/ledger.md's 2026-12-12 rows): ten targets
+    ran 1.98-2.02 CPU-hours at cd389d0, exit 0, no findings (corpora of
+    1,131-10,566 inputs). `fuzz_validdiff` stopped after 0.32 hours on
+    "both reject, categories differ": swashm found the module invalid
+    (offset 18, the function section's type index 15, unknown), wabt
+    1.0.42 failed to read it ("i32 leb128 if signature type", offset
+    99). That `if`'s block type is the five-byte s33 0xd8f10383, at
+    least 2^31: well-formed, and wabt, reading s32, rejects it as
+    malformed; master's M8 build trips on the same input, so the bug is
+    wabt's. `wabtwrong` (be5e2a0) skips the case: a non-malformed swashm
+    verdict, a wabt read error on "signature type", and a LEB128 at
+    wabt's offset of 2^31 or more.
+    `fuzz/regress/fuzz_validdiff/blocktype-s33-2pow31.wasm` keeps the
+    input; the fuzz tree's `fuzz-regress*` and `fuzz-corpus-digest`
+    pass, 15/15. The rerun, 1.99 CPU-hours at be5e2a0 (corpus 4,136),
+    was clean, but its build carried the uncommitted ledger rows above,
+    so the row reads `+dirty` and never counts: `-O 2` lists
+    `fuzz_validdiff` owed. The ledger is not one of its inputs, and M9's
+    G-fuzz owes the target anyway (its validator changes), so it closes
+    there rather than in a second 2 hours here.

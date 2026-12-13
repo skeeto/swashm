@@ -833,7 +833,7 @@ static void unit_xsfuel()
 // also asserts in test builds: the densest SIMD bodies, an op and its
 // CANON per 2 input bytes, shuffles of v128 locals in plain mode, a
 // chain split by FUEL with exact fuel across the split, and the relaxed
-// dot products' allowed excess.
+// dot_add's allowed excess.
 static void unit_xsbound()
 {
     XT *x = &unit_xt;
@@ -921,9 +921,10 @@ static void unit_xsbound()
         expect(unit_xcount(x->codes + 1, IR_FUEL) == 1);
     }
 
-    // The relaxed dot products (§11.5) exceed 32 bytes per byte: 112 and
-    // 144 for 3, on operands that cost nothing more, a call's 1000
-    // results; xfinish allows their excess (t->over)
+    // The relaxed dot_add (§11.5) exceeds 32 bytes per byte, 144 for 3,
+    // and the i16x8 dot product, 96, doesn't, on operands that cost
+    // nothing more, a call's 1000 results; xfinish allows the excess
+    // (t->over)
     for (i32 add = 0; add < 2; add++) {
         unit_xinit(x);
         x->t.m.features |= SWASHM_F_RELAXEDSIMD;
@@ -947,8 +948,10 @@ static void unit_xsbound()
             Code *c = x->codes + 1;
             expect(unit_xcheck(c));
             expect(c->cost == (u32)(1 + n + add));
-            expect((i64)c->len*8 > 32*(i64)len + 64);
-            expect(unit_xcount(c, IR_I32X4DOTI16X8S) == 2*(n + add));
+            expect(((i64)c->len*8 > 32*(i64)len + 64) == add);
+            expect(unit_xcount(c, IR_I8X16SHUFFLE) == (add ? 1 : n));
+            expect(unit_xcount(c, IR_I16X8NARROWI32X4S) == add*n);
+            expect(unit_xcount(c, IR_I32X4SUB) == add*n);
         }
     }
 }
@@ -1128,17 +1131,18 @@ static void unit_xsfused()
 
 // The relaxed sequences (§11.5): madd as MUL and ADD, nmadd as NEG, MUL
 // and ADD, each through the deepest operand's home slot, with b and c
-// read where they are; the dot products as two extends and an i32x4 dot
-// per half into scratch slots t and u above the operands, then the
-// narrowing into home, and for the add form EXTADDPAIRWISE and ADD.
-// One unit of fuel each, as in plain mode; the CANON after madd's ADD
-// alone; the return or a local.set retargets the last step, even onto
-// a local the sequence reads after its first step; the frame covers t
-// and u.
+// read where they are; the dot products as a signed extmul and an
+// extadd_pairwise per half, the low into the scratch slot t above the
+// operands, the high into home; then the i16x8 form's shuffle of each
+// i32 lane's low half (its bytes checked too), the add form's NEG of
+// each, the narrowing, EXTADDPAIRWISE, and SUB from c. One unit of fuel
+// each, as in plain mode; the CANON after madd's ADD alone; the return
+// or a local.set retargets the last step, even onto a local the
+// sequence reads after its first step; the frame covers t.
 static void unit_xsrelaxed()
 {
     XT *x = &unit_xt;
-    enum { A = 0x7000, B, C, H, T, U, D };  // stand-ins for the slots
+    enum { A = 0x7000, B, C, H, T, D };     // stand-ins for the slots
     struct {
         u8  code;                           // the u32 after 0xfd: code+256
         i32 npop;
@@ -1156,22 +1160,20 @@ static void unit_xsrelaxed()
         {264-256, 3, 3, {{IR_F64X2NEG, H, A, 0},
                          {IR_F64X2MUL, H, H, B},
                          {IR_F64X2ADD, D, H, C}}, IR_CANONF64X2},
-        {274-256, 2, 7, {{IR_I16X8EXTENDLOWI8X16S,  T, A, 0},
-                         {IR_I16X8EXTENDLOWI8X16U,  U, B, 0},
-                         {IR_I32X4DOTI16X8S,        T, T, U},
-                         {IR_I16X8EXTENDHIGHI8X16U, U, B, 0},
-                         {IR_I16X8EXTENDHIGHI8X16S, H, A, 0},
-                         {IR_I32X4DOTI16X8S,        H, H, U},
-                         {IR_I16X8NARROWI32X4S,     D, T, H}}, -1},
-        {275-256, 3, 9, {{IR_I16X8EXTENDLOWI8X16S,  T, A, 0},
-                         {IR_I16X8EXTENDLOWI8X16U,  U, B, 0},
-                         {IR_I32X4DOTI16X8S,        T, T, U},
-                         {IR_I16X8EXTENDHIGHI8X16U, U, B, 0},
-                         {IR_I16X8EXTENDHIGHI8X16S, H, A, 0},
-                         {IR_I32X4DOTI16X8S,        H, H, U},
-                         {IR_I16X8NARROWI32X4S,     H, T, H},
+        {274-256, 2, 5, {{IR_I16X8EXTMULLOWI8X16S,      T, A, B},
+                         {IR_I32X4EXTADDPAIRWISEI16X8S, T, T, 0},
+                         {IR_I16X8EXTMULHIGHI8X16S,     H, A, B},
                          {IR_I32X4EXTADDPAIRWISEI16X8S, H, H, 0},
-                         {IR_I32X4ADD,              D, H, C}}, -1},
+                         {IR_I8X16SHUFFLE,              D, T, H}}, -1},
+        {275-256, 3, 9, {{IR_I16X8EXTMULLOWI8X16S,      T, A, B},
+                         {IR_I32X4EXTADDPAIRWISEI16X8S, T, T, 0},
+                         {IR_I16X8EXTMULHIGHI8X16S,     H, A, B},
+                         {IR_I32X4EXTADDPAIRWISEI16X8S, H, H, 0},
+                         {IR_I32X4NEG,                  T, T, 0},
+                         {IR_I32X4NEG,                  H, H, 0},
+                         {IR_I16X8NARROWI32X4S,         H, T, H},
+                         {IR_I32X4EXTADDPAIRWISEI16X8S, H, H, 0},
+                         {IR_I32X4SUB,                  D, C, H}}, -1},
     };
     for (i32 i = 0; i < countof(seqs); i++) {
         i32 npop = seqs[i].npop;
@@ -1215,7 +1217,7 @@ static void unit_xsrelaxed()
             expect(c->cost == (u32)(npop + 1 + (set ? 2 : 0)));
             i32 top = 6 + 2*npop;
             i32 dot = seqs[i].code >= 274-256;
-            expect(c->frameslots == (dot ? top+4 : 12));
+            expect(c->frameslots == (dot ? top+2 : 12));
 
             // Optimized, the operands are the parameters' slots; plain,
             // their home slots after the MOVEs
@@ -1226,7 +1228,7 @@ static void unit_xsrelaxed()
                                                 // slot 0 to return there
             u16 map[] = {
                 (u16)(plain ? 6 : 0), (u16)(plain ? 8 : 2),
-                (u16)(plain ? 10 : 4), h, (u16)top, (u16)(top + 2),
+                (u16)(plain ? 10 : 4), h, (u16)top,
                 cn ? h : d,                     // the last step's
             };
             for (i32 k = 0; k < n; k++) {
@@ -1238,8 +1240,15 @@ static void unit_xsrelaxed()
                 if (k<n-1 && f[0]==map[D-A]) {
                     f[0] = h;               // only the last is retargeted
                 }
-                expect(unit_xcell(ir+at, seqs[i].step[k].op,
-                                  f[0], f[1], f[2], 0));
+                i32 op = seqs[i].step[k].op;
+                expect(unit_xcell(ir+at, op, f[0], f[1], f[2], 0));
+                if (op == IR_I8X16SHUFFLE) {
+                    u8 *idx = (u8 *)(ir + at + 2);
+                    for (i32 j = 0; j < 16; j++) {
+                        expect(idx[j] == (j>>1)*4 + (j&1));
+                    }
+                    at += 2;
+                }
                 at += 2;
             }
             if (cn) {
@@ -1259,7 +1268,7 @@ static void unit_xsrelaxed()
 }
 
 // The dot products' scratch slots are frame slots past the pushes: with
-// the operands' top at 65,531 they fit, at 65,532 the load fails as a
+// the operands' top at 65,533 they fit, at 65,534 the load fails as a
 // push past SWASHM_MAXFRAME would, at the instruction, live or not
 // (after unreachable, where no hook runs). madd and nmadd write only
 // their home slot, so they take no slot past the pushes and load at
@@ -1272,14 +1281,14 @@ static void unit_xsrelaxedframe()
         i32 npop;
         i32 extra;                          // slots past the pushes
     } const ops[] = {
-        {0x92, 2, 4},                       // i16x8 dot
-        {0x93, 3, 4},                       // i32x4 dot_add
+        {0x92, 2, 2},                       // i16x8 dot
+        {0x93, 3, 2},                       // i32x4 dot_add
         {0x85, 3, 0},                       // f32x4.relaxed_madd
         {0x86, 3, 0},                       // f32x4.relaxed_nmadd
         {0x87, 3, 0},                       // f64x2.relaxed_madd
         {0x88, 3, 0},                       // f64x2.relaxed_nmadd
     };
-    static i32 const tops[] = {65531, 65532, 65535};
+    static i32 const tops[] = {65531, 65533, 65534, 65535};
     for (i32 i = 0; i < countof(ops); i++) {
         for (i32 j = 0; j < countof(tops); j++) {
             for (i32 dead = 0; dead < 2; dead++) {

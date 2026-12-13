@@ -40,9 +40,9 @@
 // bytes), or an op and its CANON. A lane memory op is 24 bytes for at
 // least 5 input bytes. A relaxed sequence takes at least 3 input bytes
 // (codes 256-275), 96 bytes of IR: madd and nmadd emit at most 64, three
-// ops and a CANON, but the dot products 112 and 144, which xfinish's
-// check allows as t->over (§6.12, §11.5). Materialized operands are
-// charged to their pushes, as in xlat.cpp.
+// ops and a CANON, and the i16x8 dot product 96, but the add form 144,
+// which xfinish's check allows as t->over (§6.12, §11.5). Materialized
+// operands are charged to their pushes, as in xlat.cpp.
 //
 // Translator-dead code needs no test of its own: xtick counts nothing
 // there, xemit writes to the sink, and no operand is an alias.
@@ -237,35 +237,48 @@ static void xsimdstep(Xlat *x, i32 op, u16 d, u16 a, u16 b)
 // then the product's over c's (AArch64: unless only the later one is
 // signaling, §7.8).
 //
-// The i16x8 dot product, b unsigned, of a and b, through two scratch
-// v128s above the operands, t and u (the frame's top and top + 2):
+// The dot products, a and b signed, as the reference interpreter
+// computes them (§11.5), through one scratch v128 t above the operands
+// (the frame's top). Both begin with each pair's exact sum:
 //
-//   t = extend_low_s a;   u = extend_low_u b;   t = i32x4.dot t, u
-//   u = extend_high_u b;  h = extend_high_s a;  h = i32x4.dot h, u
-//   h = i16x8.narrow_s t, h
+//   t = i16x8.extmul_low_s a, b;   t = i32x4.extadd_pairwise_s t
+//   h = i16x8.extmul_high_s a, b;  h = i32x4.extadd_pairwise_s h
 //
-// Each i32 lane of the dots is a pair's exact sum, at most 2*128*255 in
-// magnitude, and the narrowing saturates it to i16. The add form, with
-// c, follows it with EXTADDPAIRWISEI16X8S h and I32X4ADD h = h + c.
+// Each i16 product fits (-128*-128 = 16384 at most), so each i32 lane
+// is a pair's sum, in [-32512, 32768]. The i16x8 form keeps each lane's
+// low half, the sum wrapped to i16 (-128*-128 twice is -32768):
+//
+//   h = i8x16.shuffle t, h  (bytes 0 1 4 5 ... 28 29)
+//
+// The add form wants each four products' exact sum, plus c, wrapping in
+// i32. The negated pair sums, in [-32768, 32512], fit i16, so they
+// narrow exactly, and a pairwise sum of them is the negated quad's:
+//
+//   t = i32x4.neg t;  h = i32x4.neg h;  h = i16x8.narrow_s t, h
+//   h = i32x4.extadd_pairwise_s h;      h = i32x4.sub c, h
+//
+// Two shuffles deinterleaving t and h, then two adds, would do too: a
+// step fewer, faster on AArch64, where a shuffle is tbl and tbx, but
+// slower where it is a byte loop (x86), and a second scratch v128.
 //
 // Writing h early is safe: only a's value can be there, and a is read
 // by no later step; b and c are read where they are, an alias's local
-// or their own home slots above h, never h, t or u. The last step
-// writes h, as one op would, so a local.set may retarget it, or its
-// CANON under SWASHM_LOAD_CANONNAN, and no superinstruction fuses any
-// step: they are emitted as here in both modes. One Wasm instruction,
-// ticked once (§6.6). The dots' scratch slots extend the frame past the
+// or their own home slots above h, never h or t. The last step writes
+// h, as one op would, so a local.set may retarget it, or its CANON
+// under SWASHM_LOAD_CANONNAN, and no superinstruction fuses any step:
+// they are emitted as here in both modes. One Wasm instruction, ticked
+// once (§6.6). The dots' scratch slots extend the frame past the
 // pushes, so the validator checks them against SWASHM_MAXFRAME live or
-// not, as it checks pushes (simdscratch in valid_simd.cpp). Their IR
-// passes §6.12's 96 bytes for a 3-byte instruction, 112 and 144 bytes,
-// and the excess counts in t->over.
+// not, as it checks pushes (simdscratch in valid_simd.cpp). The i16x8
+// form's IR is §6.12's 96 bytes for a 3-byte instruction; the add
+// form's passes it, 144 bytes, and the excess counts in t->over.
 static void xsimdseq(Xlat *x)
 {
     b32 dot  = x->wop==WOP_I16X8RELAXEDDOTI8X16I7X16S ||
                x->wop==WOP_I32X4RELAXEDDOTI8X16I7X16ADDS;
     i32 npop = x->wop==WOP_I16X8RELAXEDDOTI8X16I7X16S ? 2 : 3;
     i32 top  = x->top;
-    affirm(!dot || top+4<=SWASHM_MAXFRAME);     // valid_simd.cpp checked
+    affirm(!dot || top+2<=SWASHM_MAXFRAME);     // valid_simd.cpp checked
     xpeak(x, top);
     xtick(x);
     i32 at   = xhere(x);
@@ -274,7 +287,6 @@ static void xsimdseq(Xlat *x)
     u16 b    = xread(x, npop-2);
     u16 c    = npop==3 ? xread(x, 0) : 0;
     u16 t    = (u16)top;
-    u16 u    = (u16)(top + 2);
     i32 add  = IR_NONE;                     // the last step, reading c
     switch (x->wop) {
     case WOP_F32X4RELAXEDNMADD:
@@ -295,16 +307,27 @@ static void xsimdseq(Xlat *x)
         break;
     case WOP_I16X8RELAXEDDOTI8X16I7X16S:
     case WOP_I32X4RELAXEDDOTI8X16I7X16ADDS:
-        xsimdstep(x, IR_I16X8EXTENDLOWI8X16S,  t,    a,    0);
-        xsimdstep(x, IR_I16X8EXTENDLOWI8X16U,  u,    b,    0);
-        xsimdstep(x, IR_I32X4DOTI16X8S,        t,    t,    u);
-        xsimdstep(x, IR_I16X8EXTENDHIGHI8X16U, u,    b,    0);
-        xsimdstep(x, IR_I16X8EXTENDHIGHI8X16S, home, a,    0);
-        xsimdstep(x, IR_I32X4DOTI16X8S,        home, home, u);
-        xsimdstep(x, IR_I16X8NARROWI32X4S,     home, t,    home);
-        if (npop == 3) {
+        xsimdstep(x, IR_I16X8EXTMULLOWI8X16S,      t,    a,    b);
+        xsimdstep(x, IR_I32X4EXTADDPAIRWISEI16X8S, t,    t,    0);
+        xsimdstep(x, IR_I16X8EXTMULHIGHI8X16S,     home, a,    b);
+        xsimdstep(x, IR_I32X4EXTADDPAIRWISEI16X8S, home, home, 0);
+        if (npop == 2) {
+            static u8 const low[16] = {             // each i32's low i16
+                0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29,
+            };
+            Cell *s = xemit(x, IR_I8X16SHUFFLE);
+            s[1].r.d = home;
+            s[1].r.a = t;
+            s[1].r.b = home;
+            for (i32 i = 0; i < 16; i++) {      // bytes, as xsimd's SHUF
+                ((u8 *)(s+2))[i] = low[i];
+            }
+        } else {
+            xsimdstep(x, IR_I32X4NEG,                  t,    t,    0);
+            xsimdstep(x, IR_I32X4NEG,                  home, home, 0);
+            xsimdstep(x, IR_I16X8NARROWI32X4S,         home, t,    home);
             xsimdstep(x, IR_I32X4EXTADDPAIRWISEI16X8S, home, home, 0);
-            add = IR_I32X4ADD;
+            xsimdstep(x, IR_I32X4SUB,                  home, c,    home);
         }
         break;
     default:
@@ -316,7 +339,7 @@ static void xsimdseq(Xlat *x)
     for (i32 k = 0; k < npop; k++) {
         xrelease(x, x->opd + x->nopd - 1 - k);
     }
-    xpeak(x, dot ? top+4 : home+2);
+    xpeak(x, dot ? top+2 : home+2);
     i32 bytes = 8*(xhere(x) - at);
     x->t->over += bytes>96 ? bytes-96 : 0;
     xsimdcanonat(x, add, home);

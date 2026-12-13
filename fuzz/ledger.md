@@ -180,6 +180,18 @@ coverage, findings.
 | 2026-12-12 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 94613555, exit 0, 1 rounds | 2.04 | 2297261 | cov 7144, ft 46078, corpus 9393 | none |
 | 2026-12-12 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 94613555, exit 0, 1 rounds | 2.03 | 1471025 | cov 6869, ft 42619, corpus 8433 | none |
 | 2026-12-12 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 94613555, exit 0, 1 rounds | 2.03 | 446220 | cov 7453, ft 44472, corpus 7848 | none |
+| 2026-12-12 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 1 rounds | 1.99 | 28996542 | cov 3365, ft 16295, corpus 4064 | none |
+| 2026-12-12 | fuzz_json | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 1 rounds | 1.99 | 60114776 | cov 823, ft 5037, corpus 1131 | none |
+| 2026-12-12 | fuzz_validdiff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 1 rounds | 0.32 | 17747843 | cov 3269, ft 16358, corpus 3320 | 1 in build/campaign-m8s/art/fuzz_validdiff: crash-e54483162bc4995885cca73a5c070bb6b7e57437  |
+| 2026-12-12 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 1 rounds | 2.01 | 4790540 | cov 6956, ft 39038, corpus 10420 | none |
+| 2026-12-12 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 1 rounds | 2.02 | 1111815 | cov 7064, ft 43042, corpus 8436 | none |
+| 2026-12-12 | fuzz_resume | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 1 rounds | 2.01 | 1817041 | cov 7229, ft 42141, corpus 8518 | none |
+| 2026-12-12 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 1 rounds | 2.00 | 266988 | cov 4741, ft 26553, corpus 3261 | none |
+| 2026-12-12 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 1 rounds | 1.98 | 2015228 | cov 8163, ft 52200, corpus 10566 | none |
+| 2026-12-12 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 1 rounds | 1.98 | 1929729 | cov 7148, ft 46040, corpus 9337 | none |
+| 2026-12-12 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 1 rounds | 2.00 | 1588936 | cov 6874, ft 42562, corpus 8310 | none |
+| 2026-12-12 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, cd389d0b, exit 0, 2 rounds | 2.02 | 426259 | cov 7460, ft 44289, corpus 6151 | none |
+| 2026-12-12 | fuzz_validdiff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, be5e2a06+dirty, exit 0, 1 rounds, dirty only in fuzz/ledger.md (not a fuzz_validdiff input) | 1.99 | 89443181 | cov 3290, ft 17467, corpus 4136 | none |
 
 The M2 G-fuzz rows are the full M2 campaign, which passes G-fuzz for
 every M2 target (2 CPU-hours each; most ran the old 24). Its one
