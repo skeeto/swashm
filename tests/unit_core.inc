@@ -3,7 +3,8 @@
 //
 // Included by unit.cpp, which provides expect and has included the whole
 // unity build. Owner: M2 core; M6 tail adds the tail calls, M7 memh the
-// M memory ops, the 64 table ops and CALLI64.
+// M memory ops, the 64 table ops and CALLI64, M9 refx the reference ops
+// (unit_coreref).
 //
 // The other handlers are still stubs here, so these programs compute
 // with host functions: dec and inc add -1 and +1 to an i32 in place,
@@ -33,9 +34,9 @@ struct Core {
     swashm_Instance inst, inst2;
     swashm_Func     funcs[CF_COUNT];
     swashm_Func    *fptrs[CF_COUNT];
-    CanonType       types[3];
-    CanonType      *tptrs[3];
-    u64             tvals[3][4];
+    CanonType       types[4];
+    CanonType      *tptrs[4];
+    u64             tvals[4][4];
     swashm_Table    table;
     swashm_Table   *tables[1];
     u64             elems[4];
@@ -137,6 +138,7 @@ static void coretype(i32 i, i32 np, i32 nr, u64 a, u64 b, u64 c)
     t->vals[1]  = b;
     t->vals[2]  = c;
     t->store    = &core.store;
+    t->supers   = core.tptrs + i;   // depth 0: its display is itself
     core.tptrs[i] = t;
 }
 
@@ -1317,6 +1319,121 @@ static void unit_corestale()
     }
 }
 
+// A host function may write its slots and then stop (swashm.h). With
+// more result slots than argument slots, a CALLI's index, or a CALLR's
+// reference (M9), lies among them, at base + P, and the rerun reads it
+// again: callhostfn keeps its word over a stop. Before, the rerun of
+// call_ref found h's result there, trapped INTERNAL, or in a release
+// build entered o, of another type, with the native pointer as its
+// argument; call_indirect's went to table[1], w. The words a stop may
+// leave: table[1]'s index, no function, and o.
+static u8 unit_corescribblewasm[] = {   // wasm-tools parse, strip, of:
+    // (type $h (func (result i64 i64)))
+    // (type $o (func (param i64) (result i64 i64)))
+    // (import "h" "h" (func $h (type $h)))
+    // (table 2 funcref)
+    // (elem (i32.const 0) func $h $w)
+    // (elem declare func $h)
+    // (func $w (type $h) (i64.const 98) (i64.const 99))
+    // (func (export "o") (type $o) (local.get 0) (i64.const 97))
+    // (func (export "r") (type $h) (call_ref $h (ref.func $h)))
+    // (func (export "tr") (type $h) (return_call_ref $h (ref.func $h)))
+    // (func (export "i") (type $h) (call_indirect (type $h) (i32.const 0)))
+    // (func (export "ti") (type $h)
+    //   (return_call_indirect (type $h) (i32.const 0)))
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x02, 0x60,
+    0x00, 0x02, 0x7e, 0x7e, 0x60, 0x01, 0x7e, 0x02, 0x7e, 0x7e, 0x02, 0x07,
+    0x01, 0x01, 0x68, 0x01, 0x68, 0x00, 0x00, 0x03, 0x07, 0x06, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x02, 0x07, 0x17,
+    0x05, 0x01, 0x6f, 0x00, 0x02, 0x01, 0x72, 0x00, 0x03, 0x02, 0x74, 0x72,
+    0x00, 0x04, 0x01, 0x69, 0x00, 0x05, 0x02, 0x74, 0x69, 0x00, 0x06, 0x09,
+    0x0c, 0x02, 0x00, 0x41, 0x00, 0x0b, 0x02, 0x00, 0x01, 0x03, 0x00, 0x01,
+    0x00, 0x0a, 0x30, 0x06, 0x08, 0x00, 0x42, 0xe2, 0x00, 0x42, 0xe3, 0x00,
+    0x0b, 0x07, 0x00, 0x20, 0x00, 0x42, 0xe1, 0x00, 0x0b, 0x06, 0x00, 0xd2,
+    0x00, 0x14, 0x00, 0x0b, 0x06, 0x00, 0xd2, 0x00, 0x15, 0x00, 0x0b, 0x07,
+    0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b, 0x07, 0x00, 0x41, 0x00, 0x13,
+    0x00, 0x00, 0x0b
+};
+
+struct CoreScribble {
+    u64 word;           // what h leaves in slot 0 when it stops
+    i32 status;         //   and the stop
+    i32 calls;
+    i32 resumed;
+};
+static CoreScribble corescribble;
+
+static i32 corescribbleh(swashm_Call *call)
+{
+    CoreScribble *h = &corescribble;
+    h->calls++;
+    if (call->resumed) {
+        h->resumed++;
+        call->slots[0] = 7;
+        call->slots[1] = 8;
+        return SWASHM_OK;
+    }
+    call->slots[0] = h->word;
+    call->slots[1] = 6;
+    return h->status;
+}
+
+static void unit_corescribble()
+{
+    CoreScribble     *h      = &corescribble;
+    swashm_Arena      region = storeregion(1<<20);
+    swashm_Store     *s      = swashm_newstore(&region, 0);
+    swashm_ExecConfig xc     = {};
+    xc.stack  = 64<<10;     // the pool has little room left
+    xc.frames = 64;
+    swashm_Exec      *x      = s ? swashm_newexec(s, &xc) : 0;
+    expect(x != 0);
+    if (!x) {
+        return;
+    }
+    swashm_Func  *hf  = swashm_newfunc(s, storetype(s, ":II"),
+                                       corescribbleh, 0);
+    swashm_Extern imp = extfunc(hf);
+    for (i32 plain = 0; plain < 2; plain++) {
+        testhooks.plain = plain;
+        swashm_Module *m = storeload(unit_corescribblewasm,
+                                     countof(unit_corescribblewasm));
+        testhooks.plain = 0;
+        expect(m != 0);
+        if (!m) {
+            return;
+        }
+        swashm_Result r = swashm_instantiate(x, m, &imp, 1);
+        expect(r.status == SWASHM_OK);
+        if (r.status != SWASHM_OK) {
+            return;
+        }
+        swashm_Instance *inst    = r.instance;
+        swashm_Func     *o       = swashm_export(inst, cstr("o")).as.func;
+        u64              words[] = {1, 5, (u64)(uptr)o};
+        i32              stops[] = {
+            SWASHM_YIELDED, SWASHM_OUTOFFUEL, SWASHM_INTERRUPTED
+        };
+        char const      *calls[] = {"r", "tr", "i", "ti"};
+        for (i32 n = 0; n < countof(calls); n++) {
+            for (i32 w = 0; w < countof(words); w++) {
+                *h        = CoreScribble{};
+                h->word   = words[w];
+                h->status = stops[w];
+                swashm_Func *f      = swashm_export(inst,
+                                                    cstr(calls[n])).as.func;
+                swashm_Val   out[2] = {};
+                r = swashm_call(x, f, 0, 0, out, 2);
+                expect(r.status==stops[w] && r.resumable);
+                r = swashm_resume(x);
+                expect(r.status == SWASHM_OK);
+                expect(out[0].as.i64==7 && out[1].as.i64==8);
+                expect(h->calls==2 && h->resumed==1);
+            }
+        }
+    }
+}
+
 // Tail calls (§11.1): the frame and its record are reused, so depth is
 // unbounded; the stack check is at fp and comes before the charge, and a
 // stop leaves the arguments in place; TCALLX and TCALLI switch instances,
@@ -2098,10 +2215,293 @@ static void unit_coretable64(void *const *labels)
     expect(coreprobe.calls==1 && coreprobe.top==core.stack);
 }
 
+// M9: typed function references (§11.6)
+
+// CALLR and TCALLR at base 1 of a (ref i32) -> (i32) function, its
+// reference in slot 0, then RET1 or RETN.
+static Cell *corecallr(i32 op)
+{
+    corecode(2, 1, 6, 2, 0, 1);
+    Cell *c = coreop(op, 3);
+    c[1].r.d  = 1;
+    c[1].r.a  = 0;
+    c[2].w.lo = 0;
+    if (op == IR_CALLR) {
+        coreret1(1);
+    } else {
+        coreretn(1, 1);
+    }
+    corecode(1, 1, 5, 1, 0, 2);             // code 1: inc, Wasm
+    corecallx(0, CF_INC);
+    coreop(IR_RETP, 1);
+    return c;
+}
+
+// call_ref and return_call_ref: null traps NULLFUNC, a word that is no
+// function of this store traps INTERNAL (§4.7), and a function is
+// entered as CALLX does, Wasm or host. A callee of another type traps
+// INTERNAL: TCALLR's check is in every build (h_ctl.inc), CALLR's in
+// test builds only, standing in for validation. The host
+// path keeps the reference slot from nested calls (callhostfn), and
+// resumecheck drops a resume mark once the slot changes. br_on_null and
+// br_on_non_null test all 64 bits and charge as br_if does;
+// ref.as_non_null traps NULLREF. call_indirect passes a declared
+// subtype of its type (canonsub), and nothing else.
+static void unit_coreref(void *const *labels)
+{
+    swashm_Exec *x = &core.x;
+    for (i32 tail = 0; tail < 2; tail++) {
+        i32 op = tail ? IR_TCALLR : IR_CALLR;
+        struct { i32 ref; u64 word; i32 status, trap; u64 result; } cs[] = {
+            {1,  0, SWASHM_OK,   0, 8},                     // Wasm
+            {2,  0, SWASHM_OK,   0, 6},                     // host
+            {0,  0, SWASHM_TRAP, SWASHM_TRAP_NULLFUNC, 0},
+            {-1, 4, SWASHM_TRAP, SWASHM_TRAP_INTERNAL, 0},  // misaligned
+            {-1, 0, SWASHM_TRAP, SWASHM_TRAP_INTERNAL, 0},  // the stack
+            {-1, 1, SWASHM_TRAP, SWASHM_TRAP_INTERNAL, 0},  // high bits
+            {-1, 2, SWASHM_TRAP, SWASHM_TRAP_INTERNAL, 0},  // elsewhere
+            {3,  0, SWASHM_TRAP, SWASHM_TRAP_INTERNAL, 0},  // other store
+            {4,  0, SWASHM_TRAP, SWASHM_TRAP_INTERNAL, 0},  // mistyped
+            {5,  0, SWASHM_OK,   0, 8},                     // a subtype
+            {6,  0, SWASHM_TRAP, SWASHM_TRAP_INTERNAL, 0},  // same sig
+        };
+        for (i32 k = 0; k < countof(cs); k++) {
+            CanonType *sub[2] = {core.types + 0, core.types + 3};
+            corereset(labels);
+            core.store.lo   = (uptr)&core;
+            core.store.span = sizeof(core);
+            Cell *cr = corecallr(op);
+            u64   w  = 0;
+            switch (cs[k].ref) {
+            case 1: w = (u64)(uptr)(core.funcs + 1);        break;
+            case 2: w = (u64)(uptr)(core.funcs + CF_DEC);   break;
+            case 3: w = (u64)(uptr)(core.funcs + 2);
+                    core.funcs[2].store = 0;                break;
+            case 4: w = (u64)(uptr)(core.funcs + CF_PROBE); break;
+            case 5:                                 // type 3, of type 0's
+            case 6: coretype(3, 1, 1, VT_I32, VT_I32, 0);   // signature,
+                    if (cs[k].ref == 5) {           //   a declared subtype
+                        core.types[3].depth  = 1;   //   of 0 or not
+                        core.types[3].supers = sub;
+                    }
+                    core.funcs[1].type = core.types + 3;
+                    w = (u64)(uptr)(core.funcs + 1);        break;
+            }
+            switch (cs[k].word) {
+            case 4: w = (u64)(uptr)(core.funcs + 1) + 4;   break;
+            case 0: w = cs[k].ref<0 ? (u64)(uptr)core.stack : w;  break;
+            case 1: w = (u64)(uptr)(core.funcs + 1) | (u64)1<<63;  break;
+            case 2: w = (u64)(uptr)(&core + 1) + 64;        break;
+            }
+            i32 status = corerun(0, w, 7, 0);
+            expect(status == cs[k].status);
+            if (status == SWASHM_OK) {
+                expect(core.stack[0] == cs[k].result);
+                expect(x->fuel == 1000 - 1 - (cs[k].result==8 ? 2 : 0));
+                expect(x->r.rec == core.recs);
+            } else {
+                expect(x->trap==cs[k].trap && x->r.ip==cr && x->fuel==999);
+                expect(core.stack[0]==w && core.stack[1]==7);
+            }
+        }
+
+        // A host callee: nested calls start past the reference slot,
+        // above the arguments, which a rerun reads again; resumecheck
+        // keeps the mark while the slot holds the host function. Without
+        // the label, callhostfn would put them right after the arguments
+        for (i32 label = 0; label < 2; label++) {
+            for (i32 moved = 0; moved < 2; moved++) {
+                corereset(labels);
+                core.store.lo   = (uptr)&core;
+                core.store.span = sizeof(core);
+                x->callr  = label ? labels[IR_CALLR] : 0;
+                x->tcallr = label ? labels[IR_TCALLR] : 0;
+                corecode(4, 1, 8, 4, 0, 1);
+                Cell *cr = coreop(op, 3);
+                cr[1].r.d  = 1;
+                cr[1].r.a  = 3;
+                cr[2].w.lo = 1;             // probe's type
+                if (tail) {
+                    coreretn(1, 1);
+                } else {
+                    coreret1(1);
+                }
+                corecode(1, 1, 5, 1, 0, 2);
+                corecallx(0, CF_INC);
+                coreop(IR_RETP, 1);
+                core.funcs[CF_PROBE].type = core.types + 1;
+                coreprobe.yields = 1;
+                core.stack[3] = (u64)(uptr)(core.funcs + CF_PROBE);
+                expect(corerun(0, 0, 40, 41) == SWASHM_YIELDED);
+                expect(x->r.ip==cr && x->fuel==999);
+                expect(coreprobe.top == core.stack+(label ? 4 : 3));
+                expect(x->resumeip==cr);
+                expect(x->resumehost==core.funcs+CF_PROBE);
+                if (!label) {
+                    continue;
+                }
+                if (moved) {                // now a call of Wasm inc(40),
+                    core.stack[3] = (u64)(uptr)(core.funcs + 1);
+                    core.funcs[1].type = core.types + 1;    // well typed
+                }
+                resumecheck(x);
+                expect((x->resumeip==0)==moved && (x->resumehost==0)==moved);
+                u64 fw = (u64)(uptr)(core.funcs + 1);   // probe's result
+                coreprobe.result = fw;
+                expect(run(x, 0) == SWASHM_OK);
+                expect(core.stack[0] == (moved ? 41u : fw));
+                expect(coreprobe.calls == 2-moved);
+                expect(moved || coreprobe.last.resumed);
+                expect(x->r.rec == core.recs);
+            }
+        }
+    }
+
+    // br_on_null, br_on_non_null: values move only on the taken edge,
+    // which charges its branch cell; the fall charges cell 2's w.lo
+    u64 words[] = {0, 1, (u64)1<<32, (u64)1<<63, ~(u64)0};
+    for (i32 nn = 0; nn < 2; nn++) {
+        for (i32 k = 0; k < countof(words); k++) {
+            corereset(labels);
+            corecode(2, 1, 6, 2, 0, 1);
+            Cell *b = coreop(nn ? IR_BRNONNULL : IR_BRNULL, 4);
+            b[1].r = {0, 1, 1, 0};          // ref in 0, the value in 1
+            b[2].w.lo = 2;
+            Cell *k99 = coreop(IR_CONST32, 2);
+            k99[1].ri.d = 0;
+            k99[1].ri.i = 99;
+            coreret1(0);
+            corebr(b+3, coreret1(0), 3);
+            b32 taken = !words[k] == !nn;
+            expect(corerun(0, words[k], 7, 0) == SWASHM_OK);
+            expect(core.stack[0] == (taken ? 7u : 99u));
+            expect(x->fuel == 1000 - 1 - (taken ? 3 : 2));
+
+            // A stop at either charge moves nothing, and reruns
+            corereset(labels);
+            corecode(2, 1, 6, 2, 0, 1);
+            b = coreop(nn ? IR_BRNONNULL : IR_BRNULL, 4);
+            b[1].r = {0, 1, 1, 0};
+            b[2].w.lo = 2;
+            coreop(IR_CONST32, 2)[1].ri.i = 99;
+            coreret1(0);
+            corebr(b+3, coreret1(0), 3);
+            x->fuel = 2;
+            expect(corerun(0, words[k], 7, 0) == SWASHM_OUTOFFUEL);
+            expect(x->r.ip==b && x->fuel==1 && x->need==(taken ? 3 : 2));
+            expect(core.stack[0]==words[k] && core.stack[1]==7);
+            x->fuel = 3;
+            expect(run(x, 0) == SWASHM_OK);
+            expect(core.stack[0] == (taken ? 7u : 99u));
+            expect(x->fuel == (taken ? 0 : 1));
+        }
+    }
+
+    // ref.as_non_null: the word stays as it is, but null traps
+    for (i32 k = 0; k < countof(words); k++) {
+        corereset(labels);
+        corecode(1, 1, 5, 1, 0, 1);
+        Cell *r = coreop(IR_REFASNN, 2);
+        r[1].r.a = 0;
+        coreret1(0);
+        i32 status = corerun(0, words[k], 0, 0);
+        expect(status == (words[k] ? SWASHM_OK : SWASHM_TRAP));
+        expect(core.stack[0]==words[k] && x->fuel==999);
+        expect(words[k] || (x->trap==SWASHM_TRAP_NULLREF && x->r.ip==r));
+    }
+
+    // call_indirect: type 3 is a declared subtype of type 0, the same
+    // signature, so a function of type 3 passes for 0, but not one of
+    // type 0 for 3, nor probe's (type 1, depth 0) for 0
+    i32 ops[] = {IR_CALLI, IR_TCALLI, IR_CALLI64, IR_TCALLI64};
+    for (i32 i = 0; i < countof(ops); i++) {
+        for (i32 k = 0; k < 4; k++) {
+            corereset(labels);
+            coretype(3, 1, 1, VT_I32, VT_I32, 0);
+            CanonType *sub[2] = {core.types + 0, core.types + 3};
+            core.types[3].depth  = 1;
+            core.types[3].supers = sub;
+            core.funcs[1].type   = core.types + (k==3 ? 0 : 3);
+            corecode(2, 1, 6, 2, 0, 1);
+            Cell *ci = coreop(ops[i], 3);
+            ci[1].r.d  = 1;
+            ci[1].r.a  = 0;
+            ci[2].w.lo = k==3 ? 3 : 0;
+            if (ops[i]==IR_TCALLI || ops[i]==IR_TCALLI64) {
+                coreretn(1, 1);
+            } else {
+                coreret1(1);
+            }
+            corecode(1, 1, 5, 1, 0, 2);
+            corecallx(0, CF_INC);
+            coreop(IR_RETP, 1);
+            core.elems[0] = (u64)(uptr)(core.funcs + 1);
+            core.elems[1] = (u64)(uptr)(core.funcs + CF_PROBE);
+            core.elems[2] = (u64)(uptr)(core.funcs + 1);
+            core.funcs[CF_PROBE].type = core.types + 1;
+            u64 idx[] = {0, 1, 2, 0};
+            i32 status = corerun(0, idx[k], 7, 0);
+            if (k==0 || k==2) {
+                expect(status==SWASHM_OK && core.stack[0]==8);
+                expect(x->fuel == 1000 - 3);
+            } else {
+                expect(status == SWASHM_TRAP);
+                expect(x->trap==SWASHM_TRAP_SIGNATURE && x->r.ip==ci);
+                expect(coreprobe.calls == 0);
+            }
+        }
+    }
+
+    // callhostfn bounds a host callee's span by the value stack: release
+    // CALLR trusts its type, so only a translator bug could hand probe
+    // more slots than the frame holds, which must trap INTERNAL rather
+    // than give probe slots past the stack. CALLX at base 1, the span
+    // from the stack's end, filling it and one past.
+    for (i32 past = 0; past < 2; past++) {
+        corereset(labels);
+        i32 span = countof(core.stack) - 1 + past;
+        core.types[1].pslots = span;
+        corecode(1, 1, 3, 1, 0, 1);
+        Cell *c = corecallx(1, CF_PROBE);
+        coreret1(1);
+        i32 status = corerun(0, 0, 0, 0);
+        if (past) {
+            expect(status==SWASHM_TRAP && x->trap==SWASHM_TRAP_INTERNAL);
+            expect(x->r.ip==c && coreprobe.calls==0);
+        } else {
+            expect(status==SWASHM_OK && coreprobe.calls==1);
+            expect(coreprobe.last.slots==core.stack+1);
+        }
+    }
+}
+
 static void unit_core()
 {
+    // run() starts where interp.cpp aligns it, which x86-64 GCC's
+    // handler placement depends on (256 bytes there, M9 fix refx w1)
+    expect(!((uptr)run & (RUNALIGN - 1)));
+    #if !defined(__clang__) && defined(__x86_64__)
+    expect(RUNALIGN == 256);
+    #endif
+
     void *const *labels = 0;
     run(0, &labels);
+
+    // Optimized AArch64 GCC builds start the handlers on 32-byte
+    // boundaries (CMakeLists.txt's SWASHM_BASEFLAGS), on which the M4's
+    // vm kernel depends (M9 fix refx w3). Without the flags about one in
+    // eight lands there; a few cold ones may stay off.
+    #if defined(__aarch64__) && !defined(__clang__) && \
+        defined(__OPTIMIZE__) && !defined(SWASHM_CHECKED)
+    {
+        i32 aligned = 0;
+        for (i32 i = 0; i < IR_COUNT; i++) {
+            aligned += !((uptr)labels[i] & 31);
+        }
+        expect(aligned >= IR_COUNT - IR_COUNT/10);
+    }
+    #endif
+
     unit_corebranch(labels);
     unit_corecall(labels);
     unit_corecalli(labels);
@@ -2112,6 +2512,8 @@ static void unit_core()
     unit_corehostapi();
     unit_corererun();
     unit_corestale();
+    unit_corescribble();
     unit_corememx(labels);
     unit_coretable64(labels);
+    unit_coreref(labels);
 }

@@ -13,7 +13,8 @@
 // fuzz/fuzz_verify.cpp and tests/unit_verify.inc. Scratch must hold 8
 // bytes per cell plus 8 per offset map byte; it traps otherwise, since
 // that is the harness's mistake. Owner: M2 verify; M6 tail adds the tail
-// call rules, M7 memx MEMX, LANEMEMX and TCALLI64.
+// call rules, M7 memx MEMX, LANEMEMX and TCALLI64, M9 refx TCALLR (CALLR,
+// BRNULL, BRNONNULL and REFASNN need nothing but their formats).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -398,8 +399,9 @@ static b32 slowhas(SlowMap map, i64 cell)
 }
 
 // The tail call rules at instruction k, if it is one (§11.1): the
-// callee's result slots are the function's, and TCALLX, TCALLI and
-// TCALLI64 are followed by RETN base, R. Its indexes are already checked.
+// callee's result slots are the function's, and TCALLX, TCALLI, TCALLI64
+// and TCALLR are followed by RETN base, R. Its indexes are already
+// checked.
 static b32 slowtail(SlowState *s, i32 k)
 {
     swashm_Module *m  = s->m;
@@ -411,6 +413,7 @@ static b32 slowtail(SlowState *s, i32 k)
     case IR_TCALLX: ty = m->functypes[ip[1].ri.i];                    break;
     case IR_TCALLI: ty = ip[2].w.lo;                                  break;
     case IR_TCALLI64: ty = ip[2].w.lo;                                break;
+    case IR_TCALLR: ty = ip[2].w.lo;                                  break;
     default:        return 1;
     }
     SlowType t = slowtype(m, (i64)ty);

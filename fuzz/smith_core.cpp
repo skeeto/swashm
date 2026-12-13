@@ -61,6 +61,18 @@ static void    tlen(Gen *, u8 t, i32 d);          // a table op's length
 static void    gentgrow64(Gen *, i32 ti, i32 d);  // table64's grow delta
 static void    putmemarg(Buf *, Ins *);
 
+// Typed function references, from smith_refs.cpp (M9)
+static b32  nonnull(u8);                    // (ref func) or (ref $t)
+static void genrefconst(Gen *, u8 t);       // ref.func or ref.null of t
+static void genrefzero(Gen *, u8 t);        //   the same without input
+static void initlocals(Gen *);              // set the non-null locals
+static void genasnn(Gen *, u8 t, i32 d);    // ref.as_non_null
+static void gencallref(Gen *, u8 t, i32 d); // call_ref yielding t
+static void gencallrefs(Gen *, i32 d);      // call_ref, a statement
+static void genbronnull(Gen *, b32 non, i32 d);    // br_on_(non_)null
+static void genretcallref(Gen *, i32 d);    // return_call_ref
+static void refprologue(Gen *, i32 index);  // the prologue's call_ref
+
 struct Frame {
     Type bt;                        // a function's params are locals
     i32  kind;
@@ -84,6 +96,7 @@ struct Gen {
     i32     nctl;
     i32     left;                   // instruction budget
     i32     loops;                  // counted loops open
+    u32     unset;                  // non-null locals not yet set
 };
 
 struct OpRange {
@@ -236,19 +249,22 @@ static u8 localtype(Gen *g, i32 i)
     return i<g->ft->np ? g->ft->p[i] : g->f->locals[i - g->ft->np];
 }
 
-// A local of type t (any type when t is 0), not a counter, or -1.
+// A local of type t (any type when t is 0), not a counter, nor a
+// non-null one still unset (smith_refs.cpp's initlocals), or -1.
 static i32 picklocal(Gen *g, u8 t)
 {
     i32 n = 0;
     for (i32 i = 0; i < g->nuser; i++) {
-        n += !t || localtype(g, i)==t;
+        n += (!t || localtype(g, i)==t) && !(g->unset>>i & 1);
     }
     if (!n) {
         return -1;
     }
     i32 k = choose(g->s, n);
     for (i32 i = 0; i < g->nuser; i++) {
-        if ((!t || localtype(g, i)==t) && !k--) return i;
+        if ((!t || localtype(g, i)==t) && !(g->unset>>i & 1) && !k--) {
+            return i;
+        }
     }
     return -1;
 }
@@ -298,6 +314,10 @@ static void genconst(Gen *g, u8 t)
 {
     Src *s = g->s;
     i32  i = 0;
+    if (istyped(t)) {
+        genrefconst(g, t);
+        return;
+    }
     switch (t) {
     case T_I32:
         i = choose(s, countof(i32pool) + 4);
@@ -340,6 +360,10 @@ static void genconst(Gen *g, u8 t)
 
 static void genzero(Gen *g, u8 t)
 {
+    if (istyped(t)) {
+        genrefzero(g, t);
+        return;
+    }
     switch (t) {
     case T_I32:  emit(g, 0x41);     break;
     case T_I64:  emit(g, 0x42);     break;
@@ -445,7 +469,7 @@ static i64 btcode(Gen *g, Type *bt)
 {
     if (!bt->np && !bt->nr) {
         return -64;
-    } else if (!bt->np && bt->nr==1) {
+    } else if (!bt->np && bt->nr==1 && !istyped(bt->r[0])) {
         return (i64)bt->r[0] - 0x80;
     }
     i32 i = addtype(g->m, *bt);
@@ -615,7 +639,7 @@ static void gencalli(Gen *g, u8 t, i32 d)
 enum {
     X_LEAF, X_NUM, X_TEE, X_SELECT, X_BLOCK, X_LOOP, X_IF, X_CALL, X_CALLI,
     X_LOAD, X_MEMSIZE, X_MEMGROW, X_TABSIZE, X_TABGROW, X_ISNULL, X_TABGET,
-    X_SIMD,
+    X_SIMD, X_ASNN, X_CALLREF,
 };
 
 static void genexpr(Gen *g, u8 t, i32 d)
@@ -669,6 +693,12 @@ static void genexpr(Gen *g, u8 t, i32 d)
     if (m->simd && !isref(t) && t!=T_V128) {
         opts[n++] = X_SIMD;         // lanes and tests (v128 has X_NUM)
     }
+    if (m->features & SMITH_FUNCREFS) {
+        opts[n++] = X_CALLREF;
+        if (nonnull(t)) {
+            opts[n++] = X_ASNN;
+        }
+    }
 
     Type bt = {};
     bt.nr   = 1;
@@ -710,6 +740,10 @@ static void genexpr(Gen *g, u8 t, i32 d)
         }
     } return;
     case X_BLOCK: case X_LOOP: case X_IF:
+        if (istyped(t) && addtype(m, bt)<0) {
+            genleaf(g, t);          // a typed result takes a type index
+            return;
+        }
         if (x == X_IF) {
             genexpr(g, T_I32, d-1);
         }
@@ -724,6 +758,12 @@ static void genexpr(Gen *g, u8 t, i32 d)
         return;
     case X_CALLI:
         gencalli(g, t, d);
+        return;
+    case X_CALLREF:
+        gencallref(g, t, d);
+        return;
+    case X_ASNN:
+        genasnn(g, t, d);
         return;
     case X_LOAD:
         if (t == T_V128) {
@@ -936,6 +976,9 @@ static Type genbt(Gen *g)
     case 1:
         bt.nr   = 1;
         bt.r[0] = valtype(g->m, g->s);
+        if (istyped(bt.r[0]) && addtype(g->m, bt)<0) {
+            bt = {};                // a typed result takes a type index
+        }
         break;
     default:
         bt.np = choose(g->s, 3);
@@ -1086,6 +1129,7 @@ enum {
     S_MEMINIT, S_DATADROP, S_TABSET, S_TABFILL, S_TABCOPY, S_TABINIT,
     S_ELEMDROP, S_BLOCK, S_LOOP, S_IF, S_BR, S_BRIF, S_BRTABLE, S_RETURN,
     S_UNREACHABLE, S_CALL, S_CALLI, S_VSTORE, S_RETCALL, S_RETCALLI,
+    S_CALLREF, S_BRONNULL, S_BRONNONNULL, S_RETCALLREF,
 };
 
 static void dropresults(Gen *g, Type *t)
@@ -1200,6 +1244,14 @@ static void genstmt(Gen *g, i32 d)
         opts[n++] = S_RETCALL;
         opts[n++] = S_RETCALL;
         opts[n++] = S_RETCALLI;
+    }
+    if (m->features & SMITH_FUNCREFS) {
+        opts[n++] = S_CALLREF;
+        opts[n++] = S_BRONNULL;
+        opts[n++] = S_BRONNONNULL;
+        if (m->features & SMITH_TAILCALL) {
+            opts[n++] = S_RETCALLREF;
+        }
     }
 
     i32 opt = opts[choose(s, n)];
@@ -1408,6 +1460,15 @@ static void genstmt(Gen *g, i32 d)
     case S_RETCALLI:
         genretcalli(g, d);
         break;
+    case S_CALLREF:
+        gencallrefs(g, d);
+        break;
+    case S_BRONNULL: case S_BRONNONNULL:
+        genbronnull(g, opt==S_BRONNONNULL, d);
+        break;
+    case S_RETCALLREF:
+        genretcallref(g, d);
+        break;
     }
 }
 
@@ -1489,6 +1550,9 @@ static void genfunc(Module *m, Src *s, i32 index)
     putmark(&g, fr.mark);
 
     genprologue(&g, index);
+    i32 live = g.f->len;            // with config.recurse, no body runs
+    initlocals(&g);                 // the non-null ones (FUNCREFS)
     genbody(&g, 5, 24);
     emit(&g, 0x0b);
+    g.f->live = m->cfg.recurse ? live : g.f->len;
 }

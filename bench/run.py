@@ -57,7 +57,11 @@
 #                     are three distinct sessions (files, "# session:"
 #                     ids and rows all differ), each best of 25 at
 #                     niceness 0, of one GCC build ("built by", host
-#                     included) against one master. Times nothing
+#                     included) of one candidate against one master:
+#                     the "# candidate:" and "# master:" lines name
+#                     each tree's commit and a hash of the sources
+#                     built, which must agree (outputs without them
+#                     get no verdict). Times nothing
 #   --load            load time over a ladder of smith-made modules from
 #                     about 1 KB to big.wasm's 10 MB (bench/bigwasm.cpp):
 #                     ns per byte, linear within 2x, and MB/s on big
@@ -161,6 +165,7 @@
 #
 # This is free and unencumbered software released into the public domain.
 import argparse
+import hashlib
 import math
 import os
 import re
@@ -853,6 +858,48 @@ def cost_builds(args, bd):
     return base, variant
 
 
+TREEFILES = ("swashm.h", "CMakeLists.txt", "bench/swashm-bench.cpp")
+
+
+def tree_id(tree):
+    """What --cost master built from a tree, for --sessions to tell
+    builds apart: "COMMIT[+dirty], sources HASH", HASH a SHA-256 prefix
+    over src/ (as stage_remote copies it: no dot files or objects) and
+    TREEFILES, paths included. The commit, from git when it can say, is
+    for people; the hash is what R1 compares, so a checkout moved to
+    another commit, or edited, between sessions is another build."""
+    rels = []
+    for d, dirs, files in os.walk(os.path.join(tree, "src")):
+        dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+        for f in files:
+            if not f.startswith(".") and not f.endswith(".o"):
+                rels.append(os.path.relpath(os.path.join(d, f), tree))
+    rels = sorted(r.replace(os.sep, "/") for r in rels)
+    rels += [f for f in TREEFILES if os.path.exists(os.path.join(tree, f))]
+    h = hashlib.sha256()
+    for rel in rels:
+        with open(os.path.join(tree, rel), "rb") as f:
+            data = f.read()
+        h.update(f"{rel}\0{len(data)}\0".encode())
+        h.update(data)
+    commit = "?"
+    try:
+        r = subprocess.run(["git", "-C", tree, "rev-parse", "--short=12",
+                            "HEAD"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            commit = r.stdout.strip()
+            r = subprocess.run(["git", "-C", tree, "status", "--porcelain",
+                                "--untracked-files=no", "--", "src",
+                                *TREEFILES], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True)
+            if r.returncode != 0 or r.stdout.strip():
+                commit += "+dirty"
+    except OSError:
+        pass
+    return f"{commit}, sources {h.hexdigest()[:16]}"
+
+
 def cost(args, names, table):
     """A cost mode: variant against base, per kernel."""
     bname, vname, gmax, kmax = COSTS[args.cost]
@@ -860,6 +907,9 @@ def cost(args, names, table):
     bargs, vargs = [], []
     if args.cost == "slice":
         bargs = ["--slice", str(2**62)]
+    if args.cost == "master":
+        # Before building: the sources the two builds are made from.
+        ids = (tree_id(ROOT), tree_id(args.against))
     if REMOTE:
         # The same arms, built on the host with g++, pinned by wintime.
         v = {"fuel": "nofuel", "slice": "", "O0": "O0",
@@ -887,7 +937,8 @@ def cost(args, names, table):
     print(f"# --cost {args.cost}: {vname} against {bname}, swashm built by "
           f"{compiler}; the two alternate run by run")
     if args.cost == "master":
-        print(f"# master: {args.against}")
+        print(f"# candidate: {ROOT} @ {ids[0]}")
+        print(f"# master: {args.against} @ {ids[1]}")
         # What tells sessions apart for --sessions: a copied file is
         # not a second session.
         print(f"# session: {time.strftime('%Y-%m-%dT%H:%M:%S')} pid "
@@ -954,17 +1005,21 @@ def cost(args, names, table):
 COSTROW = re.compile(r"^([a-z0-9]+)[*+^]? +\d+ +\S+ +\S+ +(?:([\d.]+)x|-)$")
 BESTLINE = re.compile(r"^# best of (\d+) .*; niceness (-?\d+)")
 COSTLINE = re.compile(r"^# --cost master: .*, swashm built by (.+?); the two")
+# "# candidate: PATH @ ID" and "# master: PATH @ ID", ID from tree_id;
+# outputs before tree_id name master by PATH alone.
+TREELINE = re.compile(r"^# (candidate|master): (.*?)"
+                      r"(?: @ \S+, sources ([0-9a-f]+))?$")
 
 
 def read_session(path):
     """A saved --cost master output: (its "# " header lines, its method
-    {reps, nice, compiler, master, session}, each None where the header
-    lacks it,
-    and {kernel: (candidate / master, decimals printed), or None where a
-    run failed})."""
+    {reps, nice, compiler, master, session, candidate_src, master_src},
+    each None where the header lacks it (the *_src from tree_id's
+    sources hash), and {kernel: (candidate / master, decimals printed),
+    or None where a run failed})."""
     head, rs = [], {}
     meta = {"reps": None, "nice": None, "compiler": None, "master": None,
-            "session": None}
+            "session": None, "candidate_src": None, "master_src": None}
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.rstrip("\n")
@@ -980,12 +1035,15 @@ def read_session(path):
             m = COSTLINE.match(line)
             if m:
                 meta["compiler"] = m[1]
-            if line.startswith("# master: "):
-                meta["master"] = line[len("# master: "):]
+            m = TREELINE.match(line)
+            if m:
+                if m[1] == "master":
+                    meta["master"] = m[2]
+                meta[f"{m[1]}_src"] = m[3]
             if line.startswith("# session: "):
                 meta["session"] = line[len("# session: "):]
             if line.startswith(("# best of", "# --cost", "# master:",
-                                "# session:")):
+                                "# session:", "# candidate:")):
                 head.append(line)
     if not any(h.startswith("# --cost master:") for h in head) or not rs:
         die(f"{path}: not the output of --cost master")
@@ -1006,7 +1064,12 @@ def r1_method(paths, metas, sessions):
     master, each best of R1REPS at niceness 0 (§10.3). Distinct: other
     files, other "# session:" ids where both have one (outputs before
     M8 have none), and other rows, since two sessions printing the same
-    ratio to 4 decimals on every kernel are one session copied."""
+    ratio to 4 decimals on every kernel are one session copied. One
+    candidate and one master: each session's "# candidate:" and
+    "# master:" lines carry tree_id's sources hash, and these agree, so
+    sessions of two candidate builds, or of one master path before and
+    after its checkout moved, are refused, as are outputs that predate
+    the hashes and so cannot show either."""
     why = []
     real = [os.path.realpath(p) for p in paths]
     if len(set(real)) != len(real):
@@ -1028,8 +1091,14 @@ def r1_method(paths, metas, sessions):
             why.append(f"s{i} was built by {m['compiler']}, not GCC")
         if m["master"] is None:
             why.append(f"s{i} names no master")
+        for t in ("candidate", "master"):
+            if m[f"{t}_src"] is None:
+                why.append(f"s{i} names no {t} sources hash (an output "
+                           f"from before run.py printed them)")
     for key, what in (("compiler", "compiler or host"),
-                      ("master", "master")):
+                      ("master", "master"),
+                      ("candidate_src", "candidate sources"),
+                      ("master_src", "master sources")):
         vals = {m[key] for m in metas}
         if len(vals) > 1:
             why.append(f"the sessions' {what} differ: "
@@ -1401,7 +1470,8 @@ def selftest():
         errs.append("within: 4 decimals")
     # R1's preconditions on the sessions' headers.
     good = {"reps": 25, "nice": 0, "compiler": "g++-16", "master": "/m",
-            "session": None}
+            "session": None, "candidate_src": "c0ffee",
+            "master_src": "beef"}
     rows = [s1, s2, s3]
     got = r1_method(["a", "b", "c"], [good] * 3, rows)
     if got:
@@ -1427,7 +1497,17 @@ def selftest():
             (["a", "b", "c"], {"compiler": "g++ on biron.local"},
              "compiler or host differ"),
             (["a", "b", "c"], {"master": "/n"}, "master differ"),
-            (["a", "b", "c"], {"master": None}, "names no master")):
+            (["a", "b", "c"], {"master": None}, "names no master"),
+            # Other candidate sources (round 2's build and round 3's),
+            # or master's checkout moved under one path.
+            (["a", "b", "c"], {"candidate_src": "c0ffef"},
+             "candidate sources differ"),
+            (["a", "b", "c"], {"master_src": "beee"},
+             "master sources differ"),
+            (["a", "b", "c"], {"candidate_src": None},
+             "s3 names no candidate sources hash"),
+            (["a", "b", "c"], {"master_src": None},
+             "s3 names no master sources hash")):
         got = r1_method(paths, [good, good, good | change], rows)
         want(got, part)
     for c, g in (("g++-16", True), ("g++ on biron.local", True),
@@ -1451,7 +1531,8 @@ def selftest():
                     "niceness 0; 1 swashm load per run\n"
                     "# --cost master: candidate against master, swashm "
                     "built by g++-16; the two alternate run by run\n"
-                    "# master: /m\n"
+                    "# candidate: /c @ 0123456789ab, sources c0ffee\n"
+                    "# master: /m @ ba9876543210+dirty, sources beef\n"
                     f"{'vm':<9} {30000:>8} {'1.243':>9} {'1.255':>9} "
                     f"{'1.010x':>8}\n"
                     f"{'fib':<9} {35:>8} {'0.080':>9} {'0.084':>9} "
@@ -1489,6 +1570,45 @@ def selftest():
         if read_session(paths[0])[1]["session"] != \
                 "2026-12-11T10:00:00 pid 1":
             errs.append("read_session: no session id")
+        # An output from before the hashes names master by path alone,
+        # and gets no verdict.
+        with open(path, encoding="utf-8") as f:
+            old = [x for x in f if not x.startswith("# candidate:")]
+        old = "".join(old).replace(" @ ba9876543210+dirty, sources beef",
+                                   "")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(old)
+        meta = read_session(path)[1]
+        if (meta["master"], meta["master_src"],
+                meta["candidate_src"]) != ("/m", None, None):
+            errs.append(f"read_session: an old output: {meta}")
+    # tree_id tells sources apart, whatever their path, and ignores
+    # what stage_remote would not copy.
+    with tempfile.TemporaryDirectory() as d:
+        trees = []
+        for n in "ab":
+            t = os.path.join(d, n)
+            os.makedirs(os.path.join(t, "src"))
+            for f, text in (("src/x.cpp", "int x;"), ("swashm.h", "")):
+                with open(os.path.join(t, f), "w") as fh:
+                    fh.write(text)
+            trees.append(t)
+        ia = tree_id(trees[0])
+        if not re.fullmatch(r"\S+, sources [0-9a-f]{16}", ia):
+            errs.append(f"tree_id: {ia!r}")
+        if tree_id(trees[1]) != ia:
+            errs.append("tree_id: one source tree, two ids")
+        with open(os.path.join(trees[1], "src", "x.o"), "w") as fh:
+            fh.write("obj")
+        if tree_id(trees[1]) != ia:
+            errs.append("tree_id: counted an object file")
+        with open(os.path.join(trees[1], "src", "x.cpp"), "w") as fh:
+            fh.write("int y;")
+        if tree_id(trees[1]) == ia:
+            errs.append("tree_id: an edit kept the id")
+        m = TREELINE.match(f"# candidate: {trees[0]} @ {ia}")
+        if not m or m[2] != trees[0] or m[3] != ia[-16:]:
+            errs.append("TREELINE: tree_id's line not read back")
     # A tree configured with clang refuses g++, and takes a new flag.
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "CMakeCache.txt"), "w") as f:

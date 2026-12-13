@@ -134,7 +134,7 @@ All are adopted. These are adjusted or flagged:
 | Fuel stop location deterministic | **Deterministic per `SWASHM_FUELVERSION`.** Regions are Wasm basic blocks, not IR artifacts, so fusion and other translator changes never move a stop. |
 | Instantiation never rolls back | **Strengthened:** never rewind an arena that long-lived structures link into. Load rewinds `*perm` on failure, which only its own private allocations reference. Instantiation never rewinds; it sizes first (§3.3). |
 | Relaxed SIMD per SI §3.5 | **Adopted, with the reference interpreter's dot products.** They take a and b signed (the owner's decision, 2026-12-12, §16 question 1), as the OCaml reference interpreter computes them: i16 pair sums wrap, and the add form sums its four products exactly. The newest testsuite accepts those results. spec-3.0's numerics text (`ivdotsat`) would saturate, but the testsuite rejects that result. SI §3.5 took b unsigned. See §11.5. |
-| 3.0 EH tests are not a blocker | **Agreed for M6-M9, not for M10:** exceptions without `try_table` tests are untested. M10's gate needs those tests in some form: split and hand-encoded (§9.2), or converted by a tool the user allows (§16). |
+| 3.0 EH tests are not a blocker | **Agreed for M6-M9, not for M10:** exceptions without `try_table` tests are untested. M10's gate needs those tests in some form: split and hand-encoded (§9.2), or converted by a tool the user allows (§16). Settled at M9: wasm-tools converts them exactly (§9.2, §16 question 2). |
 | Always-on vs load-time metering | **Always on.** Edge charging costs 0-2% (judge measurement), and one translation keeps one handler set and one test matrix. |
 | `-ffp-contract=off` mandatory | **Enforced three ways:** the CMake flag, in-source pragmas, and a load-time canary that fails load with `LIMIT` if contraction happens anyway (clang with an explicit `-ffp-contract=fast` ignores the pragma). |
 
@@ -208,10 +208,11 @@ tests/header.c          #include "../swashm.h", compiled as C99, C11, C++20
 tests/cconsumer/        project(LANGUAGES C) consuming swashm via FetchContent
 tests/unityhost/        house base.cpp, then swashm.cpp, in one TU
 tests/spectest.cpp      spec runner on the public API (§9.2)
-tests/json.cpp          arena JSON parser for wast2json output
+tests/json.cpp          arena JSON parser for the converters' output
 tests/main_posix.cpp    runner platform layer (files, memory, threads)
 tests/main_win32.cpp    the same for Windows, CRT-free
 tests/wast2json.cmake   converter wrapper (TE §6.3)
+tests/wasmtools.cmake   the same for wasm-tools json-from-wast (M9, §9.2)
 tests/specfiles.cmake   the spec suites' file and runner-line helpers
 tests/specfiles_test.cmake
                         their test on a scratch tree (M4)
@@ -220,10 +221,9 @@ tests/embedding.cmake   compiles doc/embedding.md's C blocks (M4)
 tests/embedding_main.c  runs the extracted blocks (doc-embedding-run, M4)
 tests/neonf32.cmake     no f32 NEON instruction in an armv7a build (§7.9)
 tests/features.inc      per-file feature needs for the spec runner
-tests/wastsplit.cmake   splits unconvertible .wast files by command (M10)
 tests/wast/*.wast       swashm's own scripts: fuel, limits, API behavior
-tests/wast/eh/          hand-encoded exception tests (M10)
-tests/wast/types/       hand-encoded rec-group tests (M9)
+tests/wast/types/       swashm's rec-group and subtyping scripts, in
+                          text, converted by wasm-tools (M9)
 
 fuzz/smith.cpp          generator of valid modules, with fuel twin;
 fuzz/smith_*.cpp          per-area fragments (core, simd, tail, mem,
@@ -249,6 +249,8 @@ tools/symfixture.cpp    the symbol gate's fixture, one of each violation
 tools/swashm-run.cpp    CLI: run an export with fuel and limits
 tools/swashm-run-test.wat
                         the module the run/* CTests run (M4)
+tools/swashm-run-refs.wat
+                        run/refs-*'s typed references, by wasm-tools (M9)
 tools/remote/           scripts for the remote host matrix (§9.6)
 doc/design.md           this document
 doc/embedding.md        host guide: arenas, the hook recipes, fuel (M4)
@@ -1463,7 +1465,7 @@ The algorithm is the spec appendix's, with BV §2.3's corrections:
 - **Labels**: index `l` is valid when `l < ctl depth`, else "unknown
   label".
 - **3.0 local initialization**: a bitset plus an undo log, restored at
-  each `end`.
+  each `else` and `end`.
 - **Unreachable code** is validated fully. Its frames are `dead`, and the
   translator emits nothing for them (§6.5).
 
@@ -1543,8 +1545,9 @@ use more than 25% of its budget.
   - `FUNCREFS` and `EXCEPTIONS` bring `POSTMVP`;
   - `return_call_ref` needs both `TAILCALL` and `FUNCREFS`.
 - **GC constructs** get `SWASHM_LIMIT` "unsupported feature: gc" when the
-  mask includes 3.0 typing (`FUNCREFS`): struct and array types, and the
-  0xFB prefix. Under a 2.0 mask they are MALFORMED, as 2.0 says.
+  mask includes 3.0 typing (`FUNCREFS`): struct and array types, the
+  0xFB prefix, and `ref.eq` (0xD3). Under a 2.0 mask they are
+  MALFORMED, as 2.0 says.
 - With `FUNCREFS`, rec groups and declared subtypes of *function* types
   are supported (M9), because the canonicalization machinery is the
   same.
@@ -1607,7 +1610,7 @@ last column says:
 | `BRTAB` | 3+k+1 | `r.a` index slot, `r.b` src, `r.c` value count; cell 2 `w.lo` = k targets; k+1 branch cells (the last is the default), each `x` = its dst | slot; a span per entry; targets |
 | `CALL` | 3 | `r.d` base; cell 2 = code index, then `Code *` | index < codes; base + max(P,R) ≤ frame |
 | `CALLX` | 2 | `ri.d` base, `ri.i` function index | index < functions; span |
-| `CALLI` | 3 | `r.d` base, `r.a` index slot; `w.lo` type, `w.hi` table | indexes; span |
+| `CALLI` | 3 | `r.d` base, `r.a` index slot; `w.lo` type, `w.hi` table | indexes; span; `CALLR` and `TCALLR` (M9): `r.a` the reference, `w.hi` = 0 |
 | `RET1`, `RETN` | 2 | `r.a` src, `r.b` n | span |
 | `FUEL` | 2 | `w.lo` cost | cost ≥ 1 |
 | `BULK` | 3 | `r.a`, `r.b`, `r.c` slots; `w.lo`, `w.hi` indexes | slots; indexes |
@@ -1873,8 +1876,10 @@ safe's 12.2% overhead on fib.
 | `call f`, f defined in the module | `CALL base, Code *` | code is shared, so the pointer is instance-independent |
 | `call f`, f imported | `CALLX base, funcidx` | through `inst->funcs`: another instance's Wasm, or a host |
 | `call_indirect t, tab` | `CALLI base, idx, t, tab` | bounds, null, then type check (EX §3.3 order) |
-| `return_call*` (3.0) | `TCALL`, `TCALLX`, `TCALLI` | reuses the frame (§11.1) |
+| `call_indirect` on a 64-bit table (M7) | `CALLI64 base, idx, t, tab` | as `CALLI` |
+| `return_call*` (3.0) | `TCALL`, `TCALLX`, `TCALLI`, `TCALLI64` (M7) | reuses the frame (§11.1) |
 | `call_ref` (3.0) | `CALLR base, ref` | null check, reference check, then as `CALLX` |
+| `return_call_ref` (3.0) | `TCALLR base, ref` | as `CALLR`, reusing the frame; then `RETN base, R` (§11.1, §11.6) |
 | `return`, final `end` | `RETP`, `RET1 src`, `RETN src, n` | |
 
 - **`call` is fused with function entry.** One handler checks the value
@@ -2346,10 +2351,15 @@ lists:
 - **Tables.** `CALLI`'s and `TCALLI`'s table holds function references
   (`XK_FTABLE`), as do `CALLI64`'s and `TCALLI64`'s (M7, §11.4).
 - **Tail calls** (M6, §11.1): a tail call's callee (`TCALL`, `TCALLX`,
-  `TCALLI`, and from M7 `TCALLI64`) has this function's result slots,
-  R, and `TCALLX`, `TCALLI` and `TCALLI64` are followed by `RETN base,
-  R`, which a host callee returns to. `TCALL*` are calls for I10, so a
-  self tail call pays its entry cost.
+  `TCALLI`, from M7 `TCALLI64`, and from M9 `TCALLR`) has this
+  function's result slots, R, and `TCALLX`, `TCALLI`, `TCALLI64` and
+  `TCALLR` are followed by `RETN base, R`, which a host callee returns
+  to. `TCALL*` are calls for I10, so a self tail call pays its entry
+  cost.
+- **References** (M9, §11.6): `CALLR` and `TCALLR` are checked as
+  `CALLI`, their base by cell 2's type, `r.a` a scalar slot and cell 2's
+  `w.hi` 0 (no table: the handler checks the word, §4.7); `BRNULL` and
+  `BRNONNULL` as `BRCM`; `REFASNN`'s `r.a` as `RET1`'s.
 - **The accumulator**, as above: an acc variant reads the field the
   `ACCPUT` op just before it wrote.
 - **The offset map**, as §6.14 says: pairs well formed, cells increasing
@@ -2684,8 +2694,16 @@ L_EXIT:
    past the index slot if that is higher (xlat puts the index above the
    arguments, and a stop's rerun reads it again; `TCALLI` from M6,
    §11.1; `CALLI64` and `TCALLI64` from M7, §11.4, whose resumed check
-   reads the index as u64), so nested calls start above everything
-   live.
+   reads the index as u64; `CALLR` and `TCALLR` from M9, §11.6, whose
+   reference slot a rerun reads again, and whose resumed check compares
+   that word with the marked host function), so nested calls start
+   above everything live. When R > P the index or reference slot lies
+   among the host's slots instead, at base + P, where the host may
+   write a result before it stops: `callhostfn` keeps its word and
+   puts it back on any failure, so the rerun finds the same callee
+   (M9 fix refx v1). It also traps `SWASHM_TRAP_INTERNAL` if
+   `max(P, R)` slots from the base would pass the stack's end, which
+   only a mistyped release `CALLR` could reach (§11.6).
 3. Builds a `swashm_Call` on the native stack and calls the function.
 4. Validates funcref results against the store (§4.7).
 5. Maps the return value.
@@ -3076,10 +3094,10 @@ A provided extern matches when its kind equals the import's and:
 
 | Kind | 2.0 | 3.0 |
 |---|---|---|
-| func | `f->type == inst->types[t]`: canonical identity | `f->type` is t or a declared subtype of it (the display, §4.3; M9) |
-| table | identical element types; limits match | element types equivalent; equal address types (M7) |
+| func | `f->type == inst->types[t]`: canonical identity | `f->type` is t or a declared subtype of it (`canonsub`, the display, §4.3; M9) |
+| table | identical element types; limits match | equal canonical element types (M9; the same as `cvsub` both ways, since canonical types are unique in a store); equal address types (M7) |
 | memory | limits match | equal address types (M7) |
-| global | equal mutability and identical value types | immutable: provided type is a subtype; mutable: equivalent (M9) |
+| global | equal mutability and identical value types | immutable: provided type is a subtype (`cvsub`); mutable: equivalent (M9) |
 | tag | n/a | identical canonical types; identity is the `swashm_Tag` object (M10) |
 
 - **Limits match** on the object's *current* size: the provided size is at
@@ -3088,7 +3106,10 @@ A provided extern matches when its kind equals the import's and:
   `lim` field, never the store's caps (TE §3.5: `imports.wast` links
   `(memory 0 3)` against spectest's max of 2).
 - **A type that phase 1 found nowhere** in the registry matches no
-  provided object, since every object's type is registered.
+  provided object, since every object's type is registered, except
+  that an immutable global of its hierarchy's nullable bottom type
+  (nullfuncref) matches a nullable import of it (M9: `cvmatch`, by
+  `htbelow` and the module's kind for the type).
 - **Identity, not copies.** An imported global, table, memory or tag *is*
   the provided object. Globals are shared cells (§4.6), and an imported
   tag catches exceptions thrown with the exporter's tag (EX §7.6).
@@ -3229,7 +3250,7 @@ house style). It handles every command of TE §3.2, including 3.0's
 - **Values** stay bits from JSON to the API and back. Patterns:
   `nan:canonical` and `nan:arithmetic` per lane, wabt's funcref `"0"` as
   "any non-null", externref `"0"` as a real payload, plus the other
-  converters' null spellings (TE §7).
+  converters' null spellings (TE §7), and wasm-tools' (M9, below).
 - **Fuel.** Each action gets `--fuel` (default 2^34) and fails if it runs
   out. A per-file feature table, `tests/features.inc` (TE Appendix B's
   "needs" column, and the mask of features implemented so far), makes
@@ -3280,6 +3301,8 @@ testable as ordinary `.wast` assertions.
 - the mode suites reuse the converted JSON with different runner
   arguments, so nothing converts twice;
 - `SWASHM_SPEC_EXCLUDE` defaults to `^gc/`;
+- spec3 files and `tests/wast/types/` are converted by wasm-tools
+  instead where `SWASHM_WASM_TOOLS_FILES` says (M9, below);
 - hosts without wabt (the Windows hosts) set `SWASHM_SPEC2_JSON_DIR` or
   `SWASHM_SPEC3_JSON_DIR` to a converted tree copied from a Unix build
   (TE §6.5), and `SWASHM_WAST_JSON_DIR` to a copy of a build's
@@ -3288,23 +3311,100 @@ testable as ordinary `.wast` assertions.
   dot (macOS tar's `._X.json`) is never a test;
 - nothing of this exists under FetchContent.
 
-**Exception-handling tests** (M10). wabt cannot convert
-`exceptions/try_table.wast` or `exceptions/tag.wast` (TE §5.4), so:
-1. `tests/wastsplit.cmake` splits such a file into top-level commands,
-   converts each module together with the commands that follow it,
-   drops the groups wast2json rejects, and records each dropped command
-   as a skip. Most of `try_table.wast` is plain exception handling and
-   survives.
-2. The dropped cases are rewritten by hand in `tests/wast/eh/` as
-   `(module binary ...)` scripts. Their bytes come from smith's module
-   encoder and are reviewed against the original text with swashm's
-   disassembler.
-3. The rec-group tests (`type-canon`, `type-equivalence`, `type-rec`)
-   get the same treatment at M9 in `tests/wast/types/`, limited to
-   function types.
-4. Converting with the reference interpreter (OCaml) or `wasm-tools`
-   would cover the files exactly. Both need software installed, which
-   is the user's decision (§16).
+**The second converter** (M9; the owner's decision of 2026-12-11, §16
+question 2). wabt's `wast2json` cannot convert seven spec3 files (the
+skip stubs since M6: `annotations`, `ref_null`, `type-canon`,
+`type-equivalence`, `type-rec`, `exceptions/tag` and
+`exceptions/try_table`), and converts 3.0's typed references
+inexactly: it encodes `(elem (i32.const 0) $f)` with `funcref`
+expressions, typed `funcref`, where 3.0's text means `func` indexes,
+typed `(ref func)` (14 of `elem`'s 114 modules, one each of `br_if`,
+`select`, `func` and `ref`, compared with wasm-tools' after stripping
+names). `wasm-tools json-from-wast` (1.264.0, Homebrew,
+`/opt/homebrew/bin/wasm-tools`) converts all of them exactly. The
+runner's wiring (tests, M9; `tests/CMakeLists.txt`, `wasmtools.cmake`,
+`specfiles*.cmake`, `features.inc`, `spectest.cpp`, `json.cpp`,
+`digest.cmake`):
+1. **Finding it.** `find_program(SWASHM_WASM_TOOLS NAMES wasm-tools)`,
+   a cache path, found on the Mac. The remote hosts need none:
+   `tools/remote/pack.sh` converts on the Mac with both converters, and
+   they take the tree through `SWASHM_SPEC3_JSON_DIR` and
+   `SWASHM_WAST_JSON_DIR` as before.
+2. **Which files.** `SWASHM_WASM_TOOLS_FILES`, a cache regex over spec3
+   paths relative to the tree, by default the seven above and every
+   spec3 file whose `features.inc` rows need `FUNCREFS` or
+   `EXCEPTIONS` by name: `br_if`, `br_on_non_null`, `br_on_null`,
+   `br_table`, `bulk-memory/table-sub`, `call_ref`, `elem`, `exports`,
+   `func`, `imports`, `instance`, `linking`, `local_init`, `local_tee`,
+   `ref`, `ref_as_non_null`, `ref_is_null`, `return_call_ref`,
+   `select`, `table`, `unreached-invalid`, `unreached-valid` and
+   `exceptions/`. `binary` needs both only through `SWASHM_F_V3` (all
+   of 3.0's binary changes) and stays with wast2json: its modules are
+   binary or quoted text, with no text typed references for wast2json
+   to mistype. No file outside it moves from wast2json, so the files
+   spec3 runs at M8 keep their conversions and digests; spec2 is wabt's
+   alone. In `tests/wast`, the `types/` directory is wasm-tools', and
+   its scripts carry `;; runner: --level 3.0`.
+3. **Converting.** `tests/wasmtools.cmake`, as `wast2json.cmake`:
+   `wasm-tools json-from-wast SRC -o OUT --wasm-dir DIR`, DIR the
+   JSON's directory, made first (wasm-tools requires it), so modules
+   land beside the JSON as `stem.N.wasm` (text modules `stem.N.wat`),
+   as wabt's do; a failure writes a stub with `"swashm_skip":
+   "wasm-tools: <its error line>"`.
+4. **Without wasm-tools** (a host with wabt only): each file of the
+   regex gets the stub `"swashm_skip": "wasm-tools not found"` at
+   build time, so the runner exits 77 and CTest reports it Skipped. It
+   is never converted with wast2json instead, nor left out of the
+   count, so spec3 stays 241 files outside `gc/`.
+5. **Digests.** A suite converted by both names both in CONVERTER,
+   `wast2json 1.0.42, wasm-tools 1.264.0`; the references' comments
+   name both, and `swashm_digest_ref_ok` requires both to match. A host
+   with wabt alone converts another set and gets no reference test, as
+   with another wabt version. A pre-converted tree is taken to be from
+   the converters the references name.
+6. **The JSON** is wast2json's format with these differences, which
+   the runner accepts beside wabt's spellings (anything else unknown is
+   still a bad command, never a silent pass):
+   - one line, no spaces; integers in decimal with a sign (`"-9"`,
+     where wabt writes `"4294967287"`), which `parsebits` reads already;
+   - `"type": "module_definition"` with a `"name"`: a module command
+     with `definition` set; `"type": "module_instance"` with
+     `"instance"` and `"module"`, the definition's name: wabt's
+     `instance` with `instance` and `definition`;
+   - references as 1.264.0 writes them: a null as the string `"null"`,
+     as wabt does (`{"type":"funcref","value":"null"}`, also for
+     `externref` and `exnref`, arguments and expected values alike);
+     `"refnull"`, `"nullref"`, `"nullfuncref"`, `"nullexternref"` and
+     `"nullexnref"` without a value for any null of that kind; an
+     expected `"funcref"` or `"externref"` without a value, for
+     `(ref.func)` and `(ref.extern)`, for any non-null; and
+     `{"type":"either","values":[...]}`. No M9 or M10 file's JSON holds
+     a JSON `null` value; the runner reads one as a null all the same,
+     a tolerance for other converters;
+   - a command with `"module_type": "text"` and a `"binary_filename"`
+     is a binary module: wasm-tools could encode the quoted text, and
+     the binary is what the reference decodes; without one it stays a
+     text module, skipped;
+   - `"action"` commands and `assert_exception`, as before;
+   - an `either` expectation is an `"expected"` list holding one
+     `{"type": "either", "values": [...]}`, read as wabt's top-level
+     `"either"` list of alternatives (`br_on_null`); an `either` among
+     several results is an unknown value type, a bad command;
+   - an argument's type is the JSON's, which loses non-nullness: a
+     non-null `externref` argument to a `(ref extern)` parameter takes
+     the parameter's type, as a null takes any reference parameter's
+     (`local_init`; M9 integration), since a `swashm_Val` must carry its
+     slot's type exactly.
+7. **features.inc.** `type-canon` and `type-equivalence` need
+   `FUNCREFS`; `type-rec` defines struct types in 27 of its 42 rec
+   groups, so it needs `GC` and stays skipped, its function-only
+   commands ported to `tests/wast/types/`; `ref_null` needs `GC`
+   (`anyref`); `annotations` needs nothing more and runs, its 64 text
+   modules skipped.
+
+**Exception-handling tests** (M10) need nothing more: wasm-tools
+converts `exceptions/` exactly, so the split-and-hand-encode plan of
+earlier drafts (`wastsplit.cmake`, `tests/wast/eh/`) is dropped.
 
 ### 9.3 Unit, API and build tests
 
@@ -3340,6 +3440,7 @@ testable as ordinary `.wast` assertions.
 | `smith-census-m6`, `smith-census-m6-diff`, `smith-census-m6-recurse` | with M6's features (`-x`), also `return_call`, `return_call_indirect`, extended constants and peer imports, and with `-r` tail-call prologues, each at least 8 times in 1500 modules: the CTest proof that smith generates M6's features (§11) |
 | `smith-census-m7`, `smith-census-m7-diff`, `smith-census-m7-recurse` | with M7's features too (`-y`), also each scalar and SIMD memory access naming a memory 1+ and on an i64 memory, `memory.*` with indexes and i64 operands, table64's operations, data and element segments with indexes and i64 offsets, memories of 0 pages and memory imports, each at least 8 times in 3000 modules: the CTest proof that smith generates M7's features (§11) |
 | `smith-census-m8`, `smith-census-m8-diff`, `smith-census-m8-recurse` | with M8's relaxed SIMD too (`-z`), also its 20 opcodes (under `config.diff` the 14 that alias 2.0's, §11.5) each at least 8 times in 3000 modules: the CTest proof that smith generates relaxed SIMD |
+| `smith-census-m9`, `smith-census-m9-recurse` | with M9's features too (`-w`, M8's included), also `call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null`, `br_on_non_null`, declared subtypes, explicit rec groups and non-null locals, each at least 8 times in 3000 modules: the CTest proof that smith generates M9's features (§11); no `-diff`, wasm3 having no typed references |
 | `gate-oom/spec2`, `gate-oom/spec3`, `gate-oom/wast` | G-oom (§9.7, M4; spec3 M6): `fuzz_oom`'s sweep over the converted spec2 and spec3 trees and `tests/wast`; not under a cross-compiling emulator |
 | `fuzz-seeds/*`, `fuzz-seeds/spec3/*` | `fuzz_load` and `fuzz_json` replaying every module and script of the converted spec2 and spec3 trees (spec3 M6) |
 | `fuzz-corpus-digest` | `fuzz/corpusdigest.cpp`: the modules smith makes from `fuzz/corpus` for each target on smith, as `fuzz/corpus.digest` records, so the corpus keeps up with smith's input format (M6) |
@@ -3572,7 +3673,11 @@ Each milestone's gate is a set of these (§12):
   kernel, printing and judging ratios to 4 decimals; `--sessions F...`
   reads three saved outputs of it and judges rule R1 (§10.3), a
   majority of sessions per 2.0 kernel and all three for `tailcall`. It
-  gives no verdict unless the files are three distinct sessions, each
+  gives no verdict unless the files are three distinct sessions (no
+  two with identical rows), each naming the same candidate and master
+  sources hash (`# candidate:` and `# master:` header lines, SHA-256 of
+  src/, swashm.h, CMakeLists.txt and the bench driver; M9 fix bench
+  v1), each
   best of 25 at niceness 0, of one GCC build on one host against one
   master: each output's `# session:` line (time and pid) must differ,
   and no two may print the same rows (a copied session). With `--host` the header samples the host's CPU load three
@@ -3645,16 +3750,18 @@ The geometric mean is 5.7x native.
 | M5 | `-O0` within 5x of `-O2` |
 | M5 | load time linear within 2x from 1 KB to 10 MB modules; at least 10 MB/s on `big`; the verifier at most 25% of load |
 | after M5 | stretch: geomean ≥ 1.25x faster than wasm3 |
-| after M5 | no change slows any kernel by more than 5% (§10.3; rule R1 for GCC) |
+| M6-M9 | no change slows any kernel by more than 5% (§10.3; rule R1 for GCC) |
+| from M10 | §10.3's regression gate: geomean at most 3% slower than master, each kernel's median of three sessions within 10%; M5's targets above once per milestone, judged against master (§10.3) |
 
-**Rule R2** (the owner's decision, 2026-12-10, M7; §17). After M5,
-M5's fuel target also passes if, in the same session as the failed
-`--cost fuel`, the candidate's fuel build is within 2% of master's fuel
-build on every kernel, best of 25 alternating (`run.py --cost master
---against MASTER`, §10.1). The reason: the nofuel build is a reference,
-not a product, and a change can speed it alone; on biron at M7 gate
-round 8 m7's fuel build equalled master's (sha256 0.420 s against 0.419
-s) and only the nofuel build got faster, which failed the ratio.
+**Rule R2** (the owner's decision, 2026-12-10, M7; §17; M6-M9, retired
+from M10 by §10.3). After M5, M5's fuel target also passes if, in the
+same session as the failed `--cost fuel`, the candidate's fuel build is
+within 2% of master's fuel build on every kernel, best of 25 alternating
+(`run.py --cost master --against MASTER`, §10.1). The reason: the nofuel
+build is a reference, not a product, and a change can speed it alone; on
+biron at M7 gate round 8 m7's fuel build equalled master's (sha256 0.420
+s against 0.419 s) and only the nofuel build got faster, which failed
+the ratio.
 
 R2 under GCC on the M4 (M8 review; the owner accepted it on 2026-12-12;
 §17). There one session cannot decide R2: byte-identical arms, master
@@ -3722,12 +3829,60 @@ It is not a feature, and the library has no switch to disable metering.
 - **3.0 must not slow 2.0.** New features add IR ops, handlers and
   translation rules. Dispatch, `CALL` and memory-0 access change only
   with G-perf evidence.
-- **Against master.** "No change slows any kernel by more than 5%"
+- **The regression gate, from M10** (the owner's decision, 2026-12-13;
+  §17). It replaces the three rules below, which judged M6 to M9.
+  - Sessions: one set of three independent sessions per compiler and
+    host (clang and GCC on the M4, GCC on biron), each best of 11, the
+    candidate's default build alternating run by run against master's
+    at niceness 0 (`run.py --cost master --against MASTER`, §10.1).
+    The set's verdict stands: later sessions of the same build are
+    reported, never counted, so no verdict turns on rerunning.
+  - Geomean: in each session, the geomean over the G-perf set is at
+    most 1.03x master's. This is the regression check proper: M9's 46
+    gate sessions on the M4 gave 0.993x-1.016x, while single kernels
+    moved 5-10% with code placement alone.
+  - Each kernel, 3.0's `tailcall` included: its median over the three
+    sessions is at most 1.10x master's. A median above 1.05x is a watch
+    item, recorded in §17, not a failure.
+  - Load: wait up to 30 minutes for a load average under 4 (and no
+    other `run.py`), then measure anyway and record the load.
+  - A perf-only fix (code placement, alignment or compiler flags, with
+    no change in behavior) is re-gated by the Mac's build trees, their
+    ctest and G-perf alone; the cross-host matrix, the sanitizers and
+    the smoke campaign run once more before the squash, not after each
+    such round.
+  - Best of 11, not 25 (the owner's decision, 2026-12-13, after M9's
+    merge gate): M9 round m1's three sessions per compiler and host
+    agreed within 1.2% on the geomean, so the extra runs bought
+    nothing the median of three does not.
+  - When G-perf runs: in a gate round only if the change touches the
+    execution path (`interp.cpp`, `xlat.cpp`, `xlat_simd.cpp`,
+    `simd.cpp`, `numeric.cpp`, `bulk.cpp`, the `h_*.inc`, `irops*.inc`,
+    `end.inc` and `limits.inc` fragments), the compiler flags, or the
+    bench kernels and `run.py`. A merge of master into a milestone
+    branch, both sides already gated, and a change confined to loading,
+    validation, the API, tests, fuzzing, tools or docs get the
+    functional gate alone. The release gate, the last before the
+    squash, runs G-perf whenever the milestone touched any of those.
+  - Overlap: biron's sessions start with the functional gate, since
+    they share nothing with the Mac; only the Mac's sessions wait for
+    its build trees, ctest and the load rule above.
+  - M5's targets of §10.2 (speed, fuel, slice, `-O0`, load) run once
+    per milestone, in the release gate, not in each round. They are
+    judged against master: a target fails only where the candidate's
+    reading is worse than master's, measured the same way in the same
+    run, by more than this gate's limits (1.03x on a geomean, 1.10x on
+    a kernel). A miss master shares, such as crc32's fuel ratio on
+    biron (1.102x at M8 and at M9), is a watch item recorded in §17.
+    Rule R2 is retired: the fuel build is the default build, so the
+    sessions above already compare it with master's.
+- **Against master** (M6-M9). "No change slows any kernel by more than 5%"
   (§10.2) is judged as best of 25, the candidate's default build
   alternating run by run against master's at niceness 0 (`run.py
   --cost master --against MASTER`, §10.1), on every kernel, 3.0's
-  `tailcall` included. clang is judged on one session.
-- **Rule R1, GCC** (the owner's decision, 2026-12-10, M7; §17). For
+  `tailcall` included. clang is judged on one session, or, where more
+  than one is run, by R1's rule below (question 13 of §16).
+- **Rule R1, GCC** (M6-M9; the owner's decision, 2026-12-10, M7; §17). For
   GCC builds on any host, a 2.0 kernel passes if it is within 5% of
   master in a majority of three independent sessions, each one as
   above (`run.py --sessions S1 S2 S3` combines their saved outputs).
@@ -3747,6 +3902,25 @@ It is not a feature, and the library has no switch to disable metering.
   binary has the fast mode; the minimum over a rare mode makes the
   swing. A per-arm median would measure what this section intends;
   `run.py` reports best of only, a tooling item for a later milestone.
+  Which three (M9 fix design w2; the default of §16's question 14
+  until the owner decides): the first three independent sessions a
+  gate or a reviewer runs on a build decide, as for clang below. Later
+  sessions of that build, a second set included, are reported, never
+  counted, so a verdict cannot be turned by running again. A new set
+  counts only for a different build (another library or master), and
+  then its first three decide.
+- **clang with several sessions** (M9 only; M9 fix design v1; the default of
+  §16's question 13 until the owner decides). A clang verdict comes
+  from one session or from three. When a gate or a review runs more
+  than one, the first three independent sessions decide, by R1's rule:
+  a 2.0 kernel passes if it is within 5% of master in two of the three,
+  and `tailcall` must pass in all three. Later sessions are reported,
+  never counted, so the verdict cannot depend on how many were run.
+  Sessions from different runners (a gate's and a reviewer's) are
+  judged separately, each set by this rule. The reason is the same
+  noise as GCC's: clang's master against itself reached 1.049x
+  (hostcall) in M9's reviews, so a single failing session among
+  several says nothing.
 - **Measure before fusing.** Each superinstruction needs a profile
   showing the pair among the hottest, and a kernel that gains. M2's
   G-perf work worked this way: dynamic op-pair profiles of the ten
@@ -3790,7 +3964,7 @@ Every 3.0 feature follows these rules:
 | M7 | multi-memory | `MULTIMEMORY` | memarg flag bit 6 and a memory index; memory indexes on `memory.size`, `grow`, `fill`, `copy`, `init` | `multi-memory/` (41), `simd/simd_memory-multi`, `align` |
 | M7 | memory64, table64 | `MEMORY64` | limits flags 0x04 and 0x05 with u64 bounds; i64 addresses and table indexes | `memory64/` (25) |
 | M8 | relaxed SIMD | `RELAXEDSIMD` | 0xFD 256-275 | `relaxed-simd/` (7) |
-| M9 | typed function references | `FUNCREFS` | `63`/`64` reference types; `call_ref` 0x14, `return_call_ref` 0x15, `ref.as_non_null` 0xD4, `br_on_null` 0xD5, `br_on_non_null` 0xD6; table initializers (`40 00`, decoded since M6 under `EXTCONST` with 2.0's types, §11.2); rec groups and `sub` of function types | new: `call_ref`, `return_call_ref`, `br_on_null`, `br_on_non_null`, `ref_as_non_null`, `local_init`, `ref`; changed: `br_if`, `br_table`, `elem`, `func`, `linking`, `local_tee`, `ref_is_null`, `select`, `table`, `unreached-invalid`, `unreached-valid`, `bulk-memory/table-sub`; the `type-*` files by hand (§9.2) |
+| M9 | typed function references | `FUNCREFS` | `63`/`64` reference types; `call_ref` 0x14, `return_call_ref` 0x15, `ref.as_non_null` 0xD4, `br_on_null` 0xD5, `br_on_non_null` 0xD6; table initializers (`40 00`, decoded since M6 under `EXTCONST` with 2.0's types, §11.2); rec groups and `sub` of function types | new: `call_ref`, `return_call_ref`, `br_on_null`, `br_on_non_null`, `ref_as_non_null`, `local_init`, `ref`; changed: `br_if`, `br_table`, `elem`, `func`, `linking`, `local_tee`, `ref_is_null`, `select`, `table`, `unreached-invalid`, `unreached-valid`, `bulk-memory/table-sub`; `type-canon` and `type-equivalence`; all through wasm-tools (§9.2), and `type-rec`'s function-only cases in `tests/wast/types/` (the rest needs GC) |
 | M10 | exception handling | `EXCEPTIONS` | tag section 13, extern kind 4, `throw` 0x08, `throw_ref` 0x0A, `try_table` 0x1F, `exnref` 0x69 | `exceptions/` (all four, §9.2); the tag cases of `exports`, `imports` and `instance` |
 
 ### 11.1 Tail calls
@@ -4239,7 +4413,7 @@ which are the OCaml reference interpreter's, the same on every host
   labels, call results, segments against tables, imports (§8.2).
 - **Validation.**
   - Non-defaultable locals: a bitset plus an undo log, restored at each
-    `end` (`Ctl.inits`), so each initialization is O(1).
+    `else` and `end` (`Ctl.inits`), so each initialization is O(1).
   - `br_on_null`, `br_on_non_null` (the label must end in a reference),
     `call_ref`, `return_call_ref`, `ref.as_non_null`, `ref.func` typed by
     its function, typed `select`.
@@ -4251,7 +4425,9 @@ which are the OCaml reference interpreter's, the same on every host
     is checked as a funcref from a slot (§4.7), then entered like
     `CALLX`. The static type needs no run-time check: validation
     guarantees it, and a translator bug would still only produce wrong
-    results, because the callee checks its own frame (I5).
+    results, because the callee checks its own frame (I5, or
+    `callhostfn`'s stack bound for a host function, §7.4). (`CALLR`
+    only; `TCALLR` checks it in every build: "As built", round 1.)
   - `REFASNN src`: null traps `SWASHM_TRAP_NULLREF`.
   - `BRNULL` and `BRNONNULL`: zero tests in the `BRC`/`BRCM` formats,
     carrying values like `br_if`.
@@ -4266,6 +4442,199 @@ which are the OCaml reference interpreter's, the same on every host
   module-relative indexes, which `swashm_modulesig` resolves.
 - Locals start zeroed, which is null, and validation forbids reading a
   non-nullable local before it is set, so execution needs no check.
+
+**The contract** (M9, frozen before its five agents start: types,
+valid, refx, embed and tests, §12.2; `defs.cpp`, `swashm.h`, the
+X-lists and the wasmops rows hold it):
+- **Types** (§4.1). `ValType` keeps its layout: a non-null abstract
+  reference is its code without `VT_NULLABLE` (`(ref func)` is
+  `HT_FUNC`), a concrete one `VT_CONCRETE | index << VT_INDEX`, with
+  `VT_NULLABLE` for `(ref null $t)`. `vtref(index, nullable)` makes
+  one; a decoder clamps an index past `VT_MAXINDEX` (2^20 - 1) to it,
+  which is "unknown type" wherever checked, since no module has that
+  many types and no message names an index past 9. `vtdefaultable`
+  says whether a local may start as zero bits. `DefType` keeps its
+  fields: `kind` `DT_FUNC` (a struct or array type is LIMIT
+  "unsupported feature: gc" under `FUNCREFS`, §5.6), `final` 1 for a
+  plain type or `sub final` (0x4f), 0 for `sub` (0x50); `super` the one
+  declared supertype or -1; `group` and `ngroup` from `rec` (0x4e);
+  `canon` from the group's form, as since M1; `sig` with module-relative
+  indexes (`swashm_modulesig`).
+- **Decoding.** Under `FUNCREFS` every reader of a type calls
+  `readvaltype`, `readreftype` or `readheaptype` (types.cpp, §12.3): the
+  type section, module.cpp's imports, tables, globals, segments and
+  constant expressions, valid.cpp's locals, block types, `select t` and
+  `ref.null`. Without the bit each keeps its 2.0 reader, whose messages
+  differ by context, so 2.0 verdicts and messages stay byte for byte
+  (§11). `call_ref` and `return_call_ref` take a type index
+  (`IMM_TYPE`); `return_call_ref` needs `TAILCALL` too (§5.6), which
+  its decoders check, "illegal opcode" otherwise.
+- **Subtyping.** `vtsub(m, a, b)` is the validator's one relation, and
+  every type equality of 2.0 becomes `vtsub(actual, expected)`:
+  operands, labels (each `br_table` target), call arguments and
+  results, block parameters, `local.set` and `tee`, `global.set`,
+  `select`, function results, constant expressions, element segments
+  against their tables, and table initializers. A declared supertype
+  must be an earlier, non-final function type that the subtype matches
+  (types.cpp, the reference's `check_subtype_sub`). Module subtyping
+  is one lookup, not a walk up the chain (M9 fix types v1): `typerecs`
+  gives each `DefType` its `depth` and, the first time a type is named
+  as a declared supertype, a display `supers` of depth+1 type indexes
+  on perm; `vtconcrete` compares canons first, then the canon of a's
+  ancestor at b's depth. Leaf types get no display. A chain `typerecs`
+  cannot show (a forward supertype in a section already invalid, or a
+  hand-built `DefType` in a unit test) falls back to the walk. In a store,
+  `canonsub(a, b)` (defs.cpp) is the display test between canonical
+  types and `cvsub` (types.cpp) subtyping of canonical value types;
+  `cvcheck` accepts `SWASHM_NONNULL` and `SWASHM_CONCRETE` with an id
+  below `s->ntypes` naming a function type; `cvword` (store.cpp) checks
+  a word against a canonical type.
+- **Validation** (valid.cpp; messages are the reference's): the five
+  instructions; non-defaultable locals through `LocalInits` (defs.cpp:
+  a bit per local, an undo log, `Ctl.inits` its length at each push,
+  undone at `else` and `end`; "uninitialized local"); `ref.func` typed
+  `(ref $t)` by its function's type; `ref.null ht`; typed `select` with
+  any reference type; `br_on_non_null`'s label must end in a reference
+  ("type mismatch"). module.cpp: element segments of kinds 0-3 are
+  `(ref func)`; a table whose element type is not defaultable needs an
+  initializer ("type mismatch", as the reference's implicit `ref.null`
+  fails `check_const`); and the module-level check order becomes 3.0's
+  `check_module` under `FUNCREFS` (§17, M6's open item for valid and
+  types: types before imports, imports left to right, then functions,
+  memories, tables, globals, data before elements, every export
+  resolved before `check_names`), 2.0's under every other mask.
+- **Hooks** (defs.cpp states them): `ref.as_non_null` is
+  `xsimple(x, IR_REFASNN, 1, 1, t)`, its result keeping the operand's
+  location; `call_ref` and `return_call_ref` are `xcall(x, WOP_CALLREF
+  or WOP_RETURNCALLREF, typeidx, 0)` with the reference on top of the
+  arguments; `br_on_null` and `br_on_non_null` are `xbr(x, WOP_BRONNULL
+  or WOP_BRONNONNULL, target)` with the reference on top, after which
+  the validator retypes or pops as defs.cpp's Control notes say;
+  `ref.func`, `ref.null`, `ref.is_null` and `select t` keep their hooks.
+
+  | Op | Format | Fields | Fuel |
+  |---|---|---|---|
+  | `CALLR` | `CALLI` | `r.d` base, `r.a` the reference above the arguments; cell 2 `w.lo` the type (X1), `w.hi` 0 | `CALLI`'s |
+  | `TCALLR` | `CALLI` | as `CALLR`, then `RETN base, R` | `TCALLI`'s |
+  | `BRNULL` | `BRCM` | `r.d` dst, `r.a` src, `r.b` n, `r.c` the reference; taken when its 64-bit word is 0 | `br_if`'s |
+  | `BRNONNULL` | `BRCM` | as `BRNULL`, taken when the word is not 0; the reference is the span's last slot | `br_if`'s |
+  | `REFASNN` | `A` | `r.a` the reference; the result stays in place | 1, as any instruction |
+
+  With nothing to move, `br_on_null` and `br_on_non_null` are `BRZ64`
+  and `BRNZ64`, whose tests are the same, null being the word 0.
+  `CALLR` and `TCALLR` trap `SWASHM_TRAP_NULLFUNC` on null, then check
+  the word as a funcref from a slot (§4.7, `funcword`), and enter as
+  `CALLX` and `TCALLX` do; `REFASNN` traps `SWASHM_TRAP_NULLREF`. No
+  handler checks a static type (validation guarantees it, and I5 and
+  `callhostfn`'s stack bound contain a translator bug), except `TCALLR`
+  since round 1 ("As built").
+- **call_indirect.** After `f->type != want`, `CALLI`, `TCALLI`,
+  `CALLI64` and `TCALLI64` trap only if `!canonsub(f->type, want)` too:
+  the slow path of a mismatch, so 2.0's hit path is unchanged.
+- **Host calls** (§7.4). `swashm_Exec.callr` and `tcallr` hold run()'s
+  labels (`swashm_newexec`). `callhostfn` keeps a `CALLR` or `TCALLR`
+  reference slot above nested calls as `CALLI`'s index, and
+  `resumecheck` compares the word in it with the marked host function.
+  `hostref`'s concrete case checks the function's type with `canonsub`
+  (`cvword`).
+- **Instantiation and the API** (§8.2): functions match by `canonsub`,
+  immutable globals by `cvsub`, mutable globals and table element types
+  by equal canonical types; table initializers are evaluated per
+  element (§11.2). `swashm.h` already has `SWASHM_F_FUNCREFS` (in
+  `SWASHM_F_V3`), `SWASHM_NONNULL`, `SWASHM_CONCRETE`,
+  `swashm_reftype` and `swashm_modulesig`: introspection
+  (`swashm_importinfo`, `swashm_exportinfo`, `swashm_modulesig`) reports
+  module-relative indexes, everything else store-relative ones. A
+  `swashm_Val` must carry exactly its slot's declared type, as in 2.0,
+  its word checked by `cvword`, so a `(ref $t)` argument holds a
+  function whose type is `$t` or a declared subtype of it.
+- **Fuel** (§6.6, frozen): as the table says; plain mode charges the
+  same.
+- **Stubs.** Until refx's handlers land, the five labels are one
+  `TRAP(SWASHM_TRAP_INTERNAL)` block at the end of `h_ctl.inc`, which
+  nothing reaches: no translator emits them, and `FUNCREFS` stays out
+  of `module.cpp`'s implemented mask until the integrator adds it. The
+  readers and `cvsub` are stubs in types.cpp.
+- **Tests** (§9.2): wasm-tools converts the M9 and M10 files and the
+  files wast2json fails on; `type-canon` and `type-equivalence` run
+  exactly; `type-rec` defines struct types in 27 of its 42 rec groups,
+  so it needs `GC` and its function-only cases move to
+  `tests/wast/types/`.
+- **As built** (M9 gate round 0, §17). The contract holds with these
+  refinements:
+  - `canonfind` takes the map of the module's earlier groups (§12.3):
+    instantiate's phase 1 fills it group by group, so a group naming an
+    earlier type, by a concrete value type or as its supertype, is
+    found; without the map such imports failed to link.
+  - The readers report a GC heap type (`any`, `eq`, `i31`, `struct`,
+    `array`, `none`) as LIMIT "unsupported feature: gc" themselves; a
+    `sub` with more than one supertype is LIMIT "too many supertypes"
+    (the reference accepts several, GC's concern), and a chain deeper
+    than `SWASHM_MAXSUBDEPTH` LIMIT "subtype depth too large", while
+    decoding. Type-section validation errors ("unknown type", "forward
+    use", "has final super type", "does not match super type") are
+    reported at the section's start.
+  - valid.cpp's bottom reference type for unreachable code is its own
+    `ValType` code `VBOTREF` (0x02), a subtype of every reference type
+    and nothing else; no hook ever sees it.
+  - `BRNULL` and `BRNONNULL` share one taken-edge block in `h_ctl.inc`,
+    which kept GNU-16 pe-x86-64's run() at 94 spills. In round 0,
+    under `SWASHM_TEST` only, `CALLR` and `TCALLR` trapped `INTERNAL`
+    unless the callee's type was the declared one or a `canonsub`
+    subtype: fuzzed IR can pair any checked function word with any
+    declared type, which the IR verifier, seeing no slot types, accepts.
+    Release builds trusted validation, which for `TCALLR` left a
+    translator bug able to copy up to the callee's P slots from past the
+    caller's frame. Superseded since round 1 (below): `TCALLR` checks in
+    every build, `CALLR` still under `SWASHM_TEST` only.
+  - Round 1 (§17, M9 fix refx r1 and fix embed r1). The five ops are
+    no longer whole handlers: each is a small entry, a macro defined in
+    `h_ctl.inc` (`REFCALLENTRIES`, `REFBRENTRIES`, `REFASNNENTRY`, and
+    `REFSUBENTRIES` for call_indirect's subtype test), that does its own
+    tests and jumps into the 2.0 handler doing the rest: `CALLR` into
+    `CALLI`'s callee code (`callijoin`), `TCALLR` into `TCALLI`'s
+    (`tcallijoin`), `BRNULL` and `BRNONNULL` into `BRCM`'s edges
+    (`brcmtaken`, `brcmfall`). `CALLI`'s and `TCALLI`'s subtype test
+    left their code for `callisub` and `tcallisub`. `REFPLACE` picks
+    where the entries expand, a layout choice only: AArch64 GCC's
+    places were measured on the M4, x86-64's (and clang's) chosen by
+    the 64-byte lines the hot handlers span. `h_ref.inc` `#undef`s the
+    macros at its end. Since fix refx w3, `REFPLACE 1` (AArch64 GCC)
+    expands all four groups together before `L_ELEMDROP` in
+    `h_ref.inc`, and AArch64 GCC builds start every jump-only label,
+    so each handler entry, on a 32-byte boundary (CMakeLists.txt's
+    `SWASHM_GCCARM64FLAGS`, `-falign-jumps=32
+    --param=align-threshold=1000`, which only CMake builds get;
+    `unit_core` checks 90% of entries aligned). Aligned, the M4's vm
+    runs the same at every load address and placement; unaligned it
+    depended on where ASLR put run() (§17, round w3). Cross-compiled
+    gate objects leave those flags out.
+  - `TCALLR` checks the callee's type in every build (equal, or a
+    `canonsub` subtype) and traps `INTERNAL` otherwise, since
+    `tailentry` copies the P slots cell 2's type sizes; this closes
+    round 0's open item. `CALLR` keeps the check under `SWASHM_TEST`
+    only (I5 bounds it). GNU-16 pe-x86-64's run() is at master's 87
+    stack-pointer operands.
+  - Host results (interp.cpp): `callhostfn`'s result loop only
+    zero-extends numbers. At the first reference result it returns
+    `hostresults(x, t, args, i, slot)` (noinline, a call in tail
+    position), which checks that result and every one after it through
+    `hostref(s, t, cv, w)`; `hostref` resolves `CV_REC` for
+    `VT_CONCRETE` and asks `cvword`. Nothing is live across a call in
+    the loop, so `callhost` keeps master's prologue and frame under
+    both compilers (round 1's `hostconcrete`, a call inside the loop,
+    cost clang four callee-saved registers and hostcall 3-9% on the
+    M4; fix embed r2). Both zero-extensions go through `hostzext(slot)`,
+    which loads the whole 8-byte slot behind an empty `asm` and stores
+    its low 32 bits: otherwise clang 23 and GCC 16 load only the low
+    half of the slot the host just stored with 8 bytes, a narrower load
+    the M4 forwards slowly, and clang's hostcall ran 1.02-1.07x master
+    (fix embed r3; `unit_storem9results` covers the loop's end).
+  - Table initializers are evaluated once per table, not per element:
+    the same for constant expressions (§8.3); GC will need one per
+    element.
+  - The runner gives a non-null reference argument the parameter's
+    `(ref extern)` type when the script's JSON says `externref` (§9.2).
 
 ### 11.7 Exceptions
 
@@ -4592,7 +4961,10 @@ for airtightness.
 - **Delivery.** Each agent works on its own branch and delivers when its
   unit fragment and its part of the milestone gate pass. The lead
   integrates in dependency order and runs the whole gate. A failure
-  goes back to the owner of the failing file.
+  goes back to the owner of the failing file. From M10, a gate round
+  that fails only G-perf, fixed by a perf-only change, is re-gated as
+  §10.3's regression gate says, not in full, and a merge of master is
+  gated without G-perf.
 
 ### 12.2 The milestones
 
@@ -5259,11 +5631,380 @@ which owes it anyway, closes it. The amendment is done.
 |---|---|
 | types | `types.cpp`, `module.cpp` |
 | valid | `valid.cpp` |
-| refx | `xlat.cpp`, `h_ctl.inc`, `h_ref.inc`, `irops_ctl.inc`, `irops_ref.inc`, `verify.cpp` |
-| embed | `store.cpp`, `instance.cpp`, `api.cpp` |
-| tests | `tests/wast/types/`, `fuzz/smith_refs.cpp` |
+| refx | `xlat.cpp`, `h_ctl.inc`, `h_ref.inc`, `irops_ctl.inc`, `irops_ref.inc`, `verify.cpp`; for M9 also `TCALLR` in `h_tail.inc`, `callhostfn` and `resumecheck` in `interp.cpp`, and `fuzz/slowverify.cpp` and `fuzz/fuzz_verify.cpp` with `verify.cpp` |
+| embed | `store.cpp`, `instance.cpp`, `api.cpp`; for M9 also `hostref` in `interp.cpp` |
+| tests | `tests/wast/types/`, `fuzz/smith_refs.cpp`; for M9 also the runner's converter wiring: `tests/CMakeLists.txt`, `wasmtools.cmake`, `specfiles*.cmake`, `features.inc`, `spectest.cpp`, `json.cpp`, `digest.cmake` and `tools/remote/pack.sh` (§9.2) |
 
-Gate: the files of §11's table for M9, and `tests/wast/types/`.
+The contract (§11.6) came first, on `m9-contract`, frozen before the
+five start: §17 records it.
+
+Gate: the files of §11's table for M9, converted by wasm-tools
+(§9.2), and `tests/wast/types/`.
+
+Round 0 (§17), 2026-12-11, at the integration of the five branches
+(library 4af8dbe): G-perf fails, the rest passes where it ran. 0
+warnings in the eight Mac trees (clang and GCC Debug, Release and -O0,
+ASan+UBSan, fuzz); ctest 3528 (clang), 3519 (GCC), fuzz 3530, ASan
+failing only the six instrumented static gates; static gates 27/27 and
+23/23 (run() frames as M7's: clang 144/1296, ppc32 320/3040, i686
+412/1180, armhf -O0 7208, test -O0 10752; GCC 112/192; harden 2;
+verifier 509 lines; interfaces 66); dispatch re-recorded for the five
+handlers (`tools/dispatch-baselines.txt`: Clang arm64 926/58, GNU-16
+arm64 939/18, Clang x86-64 937/365, i386 685/1732, pe-x86-64 939/167,
+GNU-16 pe-x86-64 922/94, pe-i386 915/3765). G-spec3: every M9 file of
+§11's table (21, all converted by wasm-tools) and every other runnable
+file, 224 of 241, 62,485/62,485 optimized and `--plain` with
+`--strict-text --strict-swaps`, 0 swaps, in all eight trees;
+`tests/wast/types/` 178/178 both ways; spec3 re-recorded,
+`56e50d8bb0bdb98e` (canon `7f4b5d927ec126fa`), 22 new lines and none
+moved. Skipped: `type-rec` and `ref_null` need `GC` (with `GC` forced,
+`type-rec` passes its 6 function-only commands and every other is LIMIT
+"unsupported feature: gc" or follows from one); `exports`, `imports`,
+`instance` and `binary` need `EXCEPTIONS` (and `binary` `RELAXEDSIMD`),
+so their M9 cases wait for M10; the 1,213 skipped commands are text
+modules, as before. spec2 52,893/52,893 both ways, digests unchanged
+(`eb48a03ae5d0b094`, canon `89ef23981d16b0e7`). G-modes and G-oom pass
+(`gate-oom/spec3` sweeps the M9 files). Load verdicts under masks 1, 3,
+7, 15, 23, 31, 63, 103 and 127 (`FUNCREFS` clear) are byte-identical to
+master's over 27,343 inputs (spec2, spec3 with the new conversions,
+`tests/wast`, `fuzz/corpus`, `fuzz/regress`). G-det: mac 36/36, ubuntu
+36/36, ppc 18/18 and biron 18/18, one spec2 digest (b4eb7053...2539, as
+at M7) and one spec3 digest (89f6c8a2...7bf0) over 6 configurations each
+on mac, biron, ubuntu and ppc (the Ubuntu VM was started during the
+round). §9.3's sanitizer rows on the Ubuntu VM (ASan+UBSan GCC 15 and
+clang 21, MSan, TSan, -O0) and ppc32 UBSan pass, spec2, spec3 and
+`tests/wast/types/` both ways with 0 runtime errors; GNU-15 x86-64
+dispatch 918 (911 before). The Windows ARM64 VM stayed stopped (utmctl,
+at the start and the end): its matrix row is owed. Smoke: 11 targets,
+300 s each, ASan+UBSan, clean; `fuzz_run`, `fuzz_resume`, `fuzz_stack`
+and `fuzz_chaos` generate typed function references.
+
+G-perf, last, at niceness 0 on a Mac shared with M8's agents (load
+1.8-6.9): M5 speed (clang 0.83x, worst vm 1.16x; GCC 0.87x), fuel r61
+(clang 1.006x, worst matmul 1.045x; GCC 1.019x, worst vm 1.061x), slice
+(1.002x, 1.007x), -O0 (worst sha256 4.27x, hostcall 4.15x), load (85.9
+and 81.1 MB/s) and vshare (0 of 44 over 25%) PASS. §10.3, best of 25
+against master 443c289 (`bench/run.py --cost master`): clang PASS
+(geomean 0.993x; fib 0.978x, vm 1.019x, hostcall 1.040x); GCC FAIL under
+R1: vm 1.074x, 1.078x and 1.023x, matmul 1.064x, 1.048x and 1.070x over
+the three sessions (`--sessions`: 1/3 each; fib 0.974x-0.997x, hostcall
+0.919x-0.960x), and a fourth session the same (vm 1.080x). The
+measurement holds: master against itself is within 0.4% on every kernel,
+and master against m9 gives vm 0.923x and matmul 0.947x. Bisected over
+the merges (vm and matmul, best of 25): vm is 1.062x at the contract's
+commit, then 1.070x, 1.018x, 1.036x and 1.087x after the types, valid,
+refx and embed merges; it comes with the contract's five labels in
+`run()` (§17), under GCC only, and moves with each layout. On the Mac R2
+does not apply (the fuel target passes). On biron (GCC 16 pe-x86-64, LP
+4, idle but for two sessions with another load at the start, after
+waiting an hour for M8's benchmarks there): speed 0.71x, slice 1.003x,
+-O0 worst nbody 3.92x and load 67.1 MB/s PASS; fuel r61 FAIL (geomean
+1.032x, hostcall 1.190x) and R2 FAIL with it (hostcall 1.188x); §10.3 R1
+FAIL: fib 1.118x, 1.123x, 1.121x, sha256 1.075x-1.091x, hostcall
+1.166x-1.188x and tailcall 1.089x-1.100x in all three sessions, vm
+within 0.5%. Bisected on biron the same way: fib (1.12x) and sha256
+(1.08x-1.11x) come with the contract's commit, tailcall with refx's
+merge (1.000x -> 1.067x), hostcall with embed's (1.025x -> 1.178x).
+G-perf FAILS; M9 is not done (§17).
+
+Round 1 (§17), 2026-12-11, after the fix branches of refx and embed
+(library 77650d0; glue 94693b6, baselines 1c9d96e and 85d7821): every item
+passes on every host reached but one, clang's §10.3 on the M4. 0
+warnings in the eight Mac trees; ctest 3528 (clang), 3519 (GCC), fuzz
+3530, ASan failing only the six instrumented static gates; static gates
+27/27 and 23/23 (run() frames as round 0; verifier 509 lines; harden 2;
+interfaces 66); dispatch re-recorded for the entries (Clang arm64 919/58,
+GNU-16 arm64 931/18, Clang x86-64 930/347, i386 693/1454, pe-x86-64
+932/158, GNU-15 912/288, GNU-16 pe-x86-64 916/87, pe-i386 910/3689).
+G-spec3 as round 0: 224 of 241 files, 62,485/62,485 both ways in all
+eight trees, the 21 M9 files by wasm-tools, `type-rec` forced through
+unchanged (6 function-only commands pass, 20 need GC); spec2
+52,893/52,893, digests unchanged; spec3's `56e50d8bb0bdb98e` (canon
+`7f4b5d927ec126fa`) unchanged by the fixes. G-modes, G-oom, load
+verdicts identical to master's (9 masks, 27,343 inputs). G-det: mac
+36/36, ubuntu 36/36, ppc 18/18, biron 18/18, one spec2 and one spec3
+digest (b4eb7053...2539, 89f6c8a2...7bf0); the Windows ARM64 VM stayed
+stopped (its row still owed). Sanitizers on the Ubuntu VM and ppc32
+UBSan clean, as round 0. Smoke 11 x 300 s clean.
+
+G-perf at niceness 0, Mac load 1.3-3.3 (after waiting for M8's
+benchmarks): GCC 16 §10.3 PASS under R1, every kernel 3/3 (vm 1.006x,
+0.997x, 1.000x; matmul 1.016x, 1.000x, 1.000x; fib 1.015x, 0.997x,
+0.998x; hostcall 1.001x, 0.983x, 1.003x; tailcall 0.965x-0.970x).
+biron (LP 4, after waiting for its WSL VM to idle): R1 PASS, every
+kernel 3/3 (fib 0.986x-0.998x, sha256 1.017x-1.019x, hostcall 0.99x,
+tailcall 0.97x); speed 0.70x, slice 1.010x, -O0 3.95x, load 66.9 MB/s;
+fuel r61 misses by crc32 alone (1.100x, geomean 0.995x) and passes by
+R2 in the sessions before and after it (worst sha256 1.017x, 1.018x).
+M5 on the M4: speed (clang 0.84x, GCC 0.87x), fuel r61 (clang 1.015x,
+worst fib 1.054x; GCC 1.011x, worst vm 1.063x), slice, -O0, load (96.2
+and 92.1 MB/s) and vshare (0 of 44) PASS. clang 23, §10.3 against
+443c289: FAIL, hostcall 1.091x in the first session (geomean 1.003x),
+then 1.037x and 1.033x, and 1.086x and 1.067x in two hostcall runs;
+master against itself 1.000x; round 0's m9 1.085x. A hostcall bisect
+over the merges (best of 25, load 1.5-2.4) gives 1.000x at the
+contract, 0.989x after refx, 1.036x after embed and 1.067x now: embed's
+`hostref` path under clang, which round 1's fix restored for GCC only.
+The third session's matmul 1.114x stands alone (1.012x, 1.048x and
+1.026x elsewhere). M9 is not done (§17).
+
+Round 2 (§17), 2026-12-12, after fix embed r2 (library cc25935e; refx r2
+changed nothing): every functional item passes on every host reached;
+clang's §10.3 on the M4 still fails in one session of three. 0 warnings
+in the eight Mac trees; ctest 3528 (clang), 3519 (GCC), fuzz 3530, ASan
+failing only the six instrumented static gates; static gates 27/27 and
+23/23 (run() frames, verifier 509 lines, harden 2, interfaces 66 as
+round 1); every dispatch count and spill count equal to round 1's
+baselines (GNU-15 912/288 included), so none was re-recorded. G-spec3:
+224 of 241 files, 62,485/62,485 optimized and `--plain` with
+`--strict-text --strict-swaps`, 0 swaps, in all eight trees, the 21 M9
+files by wasm-tools, `type-rec` forced through as before (6 function-only
+commands pass, the rest need GC); `tests/wast/types/` 178/178; spec2
+52,893/52,893; digests unchanged (spec2 `eb48a03ae5d0b094`, spec3
+`56e50d8bb0bdb98e`). G-modes, G-oom, load verdicts identical to
+master's (9 masks, 27,343 inputs). G-det: mac 36/36, ubuntu 36/36, ppc
+18/18, biron 18/18, one spec2 and one spec3 digest (b4eb7053...2539,
+89f6c8a2...7bf0); the Windows ARM64 VM stayed stopped (its row is still
+owed). Sanitizers on the Ubuntu VM and ppc32 UBSan clean (unit 403,919).
+Smoke 11 x 300 s clean.
+
+G-perf at niceness 0, Mac load 1.2-3.1 (after waiting for M8's
+benchmarks): M5 on the M4 (clang, GCC): speed 0.83x, 0.86x; fuel r61
+1.011x (worst fib 1.057x), 1.006x (worst hostcall 1.083x); slice 0.999x,
+0.997x; -O0 worst 4.17x, 3.02x; load 96.6, 92.5 MB/s; vshare 0 of 44:
+PASS. GCC §10.3 R1 PASS, every kernel 3/3 (vm 1.018x, 1.036x, 0.986x;
+hostcall 0.957x-1.008x). biron (LP 4, CPU 0-9%): R1 PASS, every kernel
+3/3 (sha256 1.018x, hostcall 0.97x, tailcall 0.96x); speed 0.70x, fuel
+r61 0.996x (worst crc32 1.097x), slice 0.992x, -O0 3.94x, load 67.6
+MB/s: PASS. clang 23 §10.3: FAIL, hostcall 1.067x in the first session
+(load 3.06), then 1.023x and 1.045x; two more sessions 1.010x and 1.014x;
+hostcall alone 1.044x, 1.070x and 1.032x, against master-against-master
+0.979x, 1.001x and 1.001x; vm 1.025x-1.031x in every clang run. `callhost`
+now has master's prologue and 0x80 frame under clang. M9 is not done
+(§17).
+
+Round 3 (§17), 2026-12-12, after fix embed r3 (library 28f0e2d:
+`hostzext`, §11.6): PASS, every item on all five gating hosts. 0
+warnings in the eight Mac trees; ctest 3528 (clang), 3519 (GCC), fuzz
+3530, ASan failing only the six instrumented static gates; static gates
+27/27 and 23/23 (run() frames, verifier 509 lines, harden 2, interfaces
+66 as round 2); every dispatch and spill count at its baseline (GNU-15
+x86-64 912/288 included), none re-recorded. G-spec3: 224 of 241 files,
+62,485/62,485 optimized and `--plain` with `--strict-text
+--strict-swaps`, 0 swaps, in all eight trees, the 21 M9 files by
+wasm-tools, `type-rec` forced through as before (6 function-only
+commands pass, the rest need GC); `tests/wast/types/` 178/178; spec2
+52,893/52,893; digests unchanged (spec2 `eb48a03ae5d0b094`, spec3
+`56e50d8bb0bdb98e`). G-modes, G-oom, load verdicts identical to
+master's (9 masks, 27,343 inputs). G-det: mac 36/36, ubuntu 36/36, ppc
+18/18, biron 18/18 and, the Windows ARM64 VM up at last, win 18/18 (the
+converted JSON from the Mac's pack): one spec2 and one spec3 digest
+(b4eb7053...2539, 89f6c8a2...7bf0) over 14 configurations. Sanitizers
+on the Ubuntu VM and ppc32 UBSan clean (unit 403,924). Smoke 11 x 300 s
+clean.
+
+G-perf at niceness 0, Mac load 2.1-3.9 at each run's start but the
+first (clang's session 1 at 7.5, after an hour's wait, beside M8's six
+nice-19 fuzzers): M5 on the M4 (clang, GCC): speed 0.83x, 0.85x; fuel
+r61 1.014x (worst fib 1.068x), 1.009x (worst memops 1.041x); slice
+1.001x, 1.001x; -O0 worst 4.20x, 3.10x; load 94.6, 90.0 MB/s; vshare 0
+of 44: PASS. §10.3 against 443c289, best of 25: clang PASS in all five
+sessions (geomean 0.993x-1.004x; hostcall 1.032x, 1.005x, 1.036x,
+1.040x, 1.006x; worst matmul 1.043x in session 1), hostcall alone
+1.002x, 1.023x, 1.013x, master against itself 1.025x and 0.978x; vm
+1.018x-1.039x in every clang run, as since round 0. GCC R1 PASS, every
+kernel 3/3 (vm 1.036x, 1.024x, 1.022x; hostcall 0.929x, 0.954x,
+0.893x). biron (LP 4, CPU 1-7%): R1 PASS, every kernel 3/3 (sha256
+1.016x-1.018x, hostcall 0.99x, tailcall 0.96x); speed 0.70x, fuel r61
+0.996x (worst crc32 1.096x), slice 1.003x, -O0 3.94x, load 68.1 MB/s:
+PASS. M9 is done once G-fuzz's hours pass (§17).
+
+Round v1 (§17), 2026-12-12, after round 3's reviews: nine fix branches
+merged (library 3a6a9e04), three glue commits to fuzz/ (8863015a): FAIL
+on G-perf alone, every other item on all five gating hosts. 0 warnings
+in the eight Mac trees; ctest 3557 (clang), 3548 (GCC), fuzz 3559, ASan
+failing only the six instrumented static gates (fuzz-corpus-digest
+failed everywhere until the glue's fuzz_api seeds, then passed); static
+gates 27/27 and 23/23 (run() frames as round 3, verifier 513 lines,
+harden 2, interfaces 66); every dispatch and spill count at its
+baseline (GNU-15 x86-64 912/288 included), none re-recorded. G-spec3:
+224 of 241 files, 62,485/62,485 optimized and `--plain` with
+`--strict-text --strict-swaps`, 0 swaps, in all eight trees, the 21 M9
+files by wasm-tools, `type-rec` forced through as round 3;
+`tests/wast/types/` 194/194 (imports.wast new); spec2 52,893/52,893;
+digests unchanged (spec2 `eb48a03ae5d0b094`, spec3 `56e50d8bb0bdb98e`).
+G-modes, G-oom, load verdicts identical to master's (9 masks, 27,343
+inputs and 221 new corpus inputs). G-det at 8863015a: mac 36/36, ubuntu
+36/36, ppc 18/18, win 18/18, biron 18/18, one spec2 and one spec3
+digest (b4eb7053...2539, 89f6c8a2...7bf0) over 14 configurations.
+Sanitizers on the Ubuntu VM and ppc32 UBSan clean (unit 409,762). Smoke
+11 x 300 s clean, fuzz_api again after its fix.
+
+G-perf at niceness 0, Mac load 1.5-3.9 at each run's start: M5 on the M4
+(clang, GCC): speed 0.85x, 0.87x; fuel r61 1.020x (worst fib 1.058x),
+1.006x (worst memops 1.044x); slice 0.994x, 1.005x; -O0 worst 4.20x,
+3.29x; load 94.8, 86.9 MB/s; vshare 0 of 44: PASS. §10.3 against
+443c289, best of 25: clang s1 PASS, s2 matmul 1.064x, s3 hostcall
+1.052x, so PASS by §16 question 13's default (each kernel in 2 or 3 of
+3; vm 1.029x-1.033x as since round 0). GCC R1 FAIL: vm 0.995x, 1.084x,
+1.078x (round 3: 1.036x, 1.024x, 1.022x). biron (LP 4, CPU 1-3%): R1
+FAIL, heapsort 1.107x, 1.104x, 1.086x (every other kernel 3/3); fuel r61
+FAIL, heapsort 1.104x (limit 1.10x); speed 0.71x, slice 1.001x, -O0
+3.98x, load 67.2 MB/s PASS. On biron the candidate against the tree just
+before m9-fix-refx-v1 (cebf40ca) gives heapsort 1.119x: run() is
+instruction-identical under GNU-16 pe-x86-64, 128 bytes later (refx's
+`HostCall` in interp.cpp), a placement effect. GNU-16 arm64's run() is
+likewise identical, 64 bytes later, but one session against cebf40ca
+(load 11, beside M8's fuzzers) gave vm 1.013x, so the Mac's vm is not
+attributed. M9 is not done (§17).
+
+Round w1 (§17), 2026-12-12/13: m9-fix-refx-w1 merged (library
+f0aa896b; run() aligned to 256 bytes under x86-64 GCC): FAIL on one
+item, Mac GCC 16's §10.3 R1 (vm), every other item passing on all five
+gating hosts. 0 warnings in the eight Mac trees; ctest 3557 (clang),
+3548 (GCC), fuzz 3559, ASan failing only the six instrumented static
+gates; static gates 27/27 and 23/23, run() frames, verifier 513 lines,
+harden 2, interfaces 66 and every dispatch and spill count as round v1
+(GNU-15 x86-64 912/288 included), none re-recorded. G-spec3 224 of 241
+files, 62,485/62,485 optimized and `--plain`, 0 swaps, all eight trees;
+`tests/wast/types/` 194/194; spec2 52,893/52,893; digests unchanged.
+G-modes, G-oom; load verdicts identical to master's (9 masks, 27,343
+inputs plus 233 corpus inputs). G-det: mac 36/36, ubuntu 36/36, ppc
+18/18, win 18/18, biron 18/18, one spec2 and one spec3 digest
+(b4eb7053...2539, 89f6c8a2...7bf0) over 14 configurations. Sanitizers
+on the Ubuntu VM and ppc32 UBSan clean (unit 409,763). Smoke 11 x 300 s
+clean.
+
+G-perf at niceness 0, Mac load 1.0-1.8 (clang s1 3.9): M5 on the M4
+(clang, GCC): speed 0.84x, 0.85x; fuel r61 1.009x (worst fib 1.076x),
+1.007x (worst vm 1.051x); slice 0.998x, 1.001x; -O0 worst 4.21x, 3.41x;
+load 96.7, 88.8 MB/s; vshare 0 of 44: PASS. §10.3 against 443c289, best
+of 25: clang s1 PASS, s2 hostcall 1.0503x, s3 PASS, so PASS by question
+13's default (vm 1.029x-1.035x). biron (LP 4, CPU 0-3%): R1 PASS, every
+kernel 3/3 (heapsort 0.976x-0.978x, hostcall 1.017x-1.023x, vm
+0.999x-1.001x); speed 0.70x, slice 0.991x, -O0 3.93x, load 67.4 MB/s
+PASS; fuel r61 misses by crc32 (1.102x, geomean 0.997x; crc32's fuel
+build 1.000x, 0.997x, 0.997x master's), PASS by R2 in the session
+before it (worst simd 1.018x) and the third (hostcall 1.020x), FAIL in
+the one after by hostcall alone (1.0225x), as M7 round 9. GCC on the M4:
+R1 FAIL, vm 1.051x, 1.065x, 1.074x (0/3). The same binaries
+(byte-identical, run() at 0x1eb80 against master's 0x1ba00) then gave
+vm 1.041x, 0.999x, 0.997x in three more full sessions (R1 PASS, every
+kernel 3/3) and 1.010x, 1.005x with four kernels; master against
+itself gave vm 0.951x-1.027x in five sessions, and the round-3 and
+pre-refx-v1 trees 0.984x-1.033x. By question 14's default (§10.3, M9
+fix design w2) the first three sessions decide and the second set is
+reported only: R1 FAIL, and refx buys vm back. M9 is not done (§17).
+
+Round w2 (§17), 2026-12-13: m9-fix-design-w2 merged (documentation
+only; library still f0aa896b's, bench sources 68a18b7cabbf7646, the
+GCC and GNU-15 x86-64 objects byte-identical to round w1's). Every item
+but one passes again on mac, ubuntu, ppc, win and biron, with round
+w1's numbers: 8 trees 0 warnings, ctest as round w1, static gates and
+every dispatch and spill count unchanged; spec3 224 of 241 files,
+62,485/62,485 both ways, 0 swaps; `tests/wast/types/` 194/194; spec2
+52,893/52,893; digests unchanged; G-modes, G-oom; load verdicts
+identical to master's (9 masks, 27,343 plus 233 inputs); G-det one
+spec2 and one spec3 digest over 14 configurations; sanitizers and
+ppc32 UBSan clean; smoke 11 x 300 s clean. G-perf at niceness 0, Mac
+load 1.2-1.7 (clang s1 3.1): M5 on the M4 (clang, GCC) speed 0.83x,
+0.86x; fuel r61 1.018x (worst fib 1.066x), 1.005x (worst memops
+1.043x); slice 0.989x, 1.010x; -O0 worst 4.19x, 3.19x; load 96.7, 88.4
+MB/s; vshare 0 of 44: PASS. §10.3 against 443c289, best of 25: clang
+every kernel 3/3 (vm 1.026x-1.032x, hostcall 1.024x-1.029x, fib
+1.000x-1.012x). biron (LP 4, CPU 0%): R1 PASS, every kernel 3/3
+(heapsort 0.976x-0.977x, vm 1.000x-1.001x, hostcall 1.019x-1.020x);
+speed 0.70x, slice 1.000x, -O0 3.93x, load 67.4 MB/s PASS; fuel r61
+misses by crc32 alone (1.103x, geomean 0.997x), PASS by R2 (the
+sessions before and after, worst hostcall 1.0197x and 1.0191x). GCC on
+the M4: R1 FAIL, vm 1.086x, 1.043x, 1.069x (1/3), every other kernel
+3/3. The build is round w1's, so by question 14's default round w1's
+first three sessions decide and these are reported only; they fail as
+well. Owner refx, as fix design w2 assigned. M9 is not done (§17).
+
+Round w3 (§17), 2026-12-13: m9-fix-refx-w3 merged (library 84f29ca6:
+AArch64 GCC aligns run()'s handler entries to 32 bytes, and its
+`REFPLACE 1` entries moved before `L_ELEMDROP`; the clang and x86 GCC
+objects byte-identical to round w2's), one glue commit (858ced8d: the
+cross-compiled gate objects leave the AArch64 GCC flags out). PASS on
+mac, ubuntu, ppc, win and biron: 8 trees 0 warnings, ctest as round
+w2, static gates 27/27 and 23/23, every dispatch branch and spill count
+unchanged (GNU-16 arm64's run() 13,780 instructions, was 10,664: the
+padding, no baseline); spec3 224 of 241 files, 62,485/62,485 both
+ways, 0 swaps; `tests/wast/types/` 194/194; spec2 52,893/52,893;
+digests unchanged; G-modes, G-oom; load verdicts identical to master's
+(9 masks, 27,343 plus 233 inputs); G-det one spec2 and one spec3
+digest over 14 configurations; sanitizers and ppc32 UBSan clean; smoke
+11 x 300 s clean. G-perf at niceness 0, Mac load 1.6-2.5 (clang s1
+4.0): M5 on the M4 (clang, GCC) speed 0.84x, 0.85x; fuel r61 1.011x
+(worst fib 1.067x), 1.004x (worst memops 1.034x); slice 1.000x,
+1.001x; -O0 worst 4.15x, 3.33x; load 100.3, 91.1 MB/s; vshare 0 of 44:
+PASS. §10.3 against 443c289, best of 25: GCC on the M4 R1 PASS, every
+kernel 3/3 (vm 0.953x, 0.994x, 1.006x; matmul 1.029x, 1.019x, 1.023x;
+hostcall 0.925x-0.950x; fib 0.993x-0.994x). biron (LP 4, CPU 0-1%): R1
+PASS, every kernel 3/3 (heapsort 0.976x-0.977x, matmul 0.997x-0.999x,
+vm 1.000x-1.001x, hostcall 1.016x-1.021x); speed 0.70x, slice 0.998x,
+-O0 3.93x, load 66.9 MB/s PASS; fuel r61 misses by crc32 alone
+(1.100x, geomean 0.996x), PASS by R2 (s1 and s2, worst simd 1.018x and
+1.017x). clang: the candidate and master swashm-bench binaries are
+byte-identical to rounds w1's and w2's, so by question 13's and 14's
+reading round w1's first three decide (PASS, hostcall 2/3); this
+round's three are reported only: hostcall 1.0510x, 1.0493x, 1.0501x
+(1/3), matmul 1.026x, 1.072x, 1.015x (2/3), vm 1.028x-1.032x, fib
+1.009x-1.022x. Over the binary's nine sessions hostcall sits at
+1.024x-1.051x (median 1.047x), 6 of 9 within 5%. M9 is done once
+G-fuzz's hours pass at 84f29ca6 (§17).
+
+M9 merge of master (§17), 2026-12-13: master 117d518 (M8 and its
+amendment) merged into m9 at a23c8b5, with follow-ups to 312ca50. Both
+features stay, each behind its own bit: `RELAXEDSIMD` and `FUNCREFS`
+are implemented, in `SPEC_LOADS` and `SPEC_RUNS`, and `WOP_COUNT` is
+464. Smith reads its 3.0 lead byte modulo 64 (`SMITH_LEADBITS` 6): bit
+4 relaxed SIMD, bit 5 typed function references; M9's 421 seeds and
+four `m9-exec-*` inputs moved from bit 4 to bit 5, and make the
+modules m9 made, while every input of master makes master's. On the
+Mac (clang Debug, GCC Release, the fuzz tree; 0 warnings): ctest all
+pass once the unit test's store pool grew to 96 MiB; spec2
+52,893/52,893 and spec3 62,562/62,562 (231 of 241 files) optimized and
+`--plain`, `--strict-text --strict-swaps`, 0 swaps; `ref/testsuite`'s
+relaxed files 79/79 in four modes; spec2's digests unchanged, spec3's
+lines each master's or m9's, only the totals new; every dispatch and
+spill count m9's; load verdicts identical to master's without
+`FUNCREFS` and to m9's without `RELAXEDSIMD` (9 masks each, 28,653
+inputs). Still owed: the full gate on the merged library and M9's
+G-fuzz there.
+
+M9 gate round m1 (§17), 2026-12-13: the full gate on the merged
+library, e0676336, G-perf by §10.3's regression gate. Every functional
+item passes on mac, ubuntu, ppc, win and biron: 8 fresh Mac trees, 0
+warnings; ctest 3604 (clang), 3595 (GCC), 3606 (fuzz), ASan+UBSan
+3598/3604 (the six instrumented static gates); static gates 27/27 and
+23/23 with every dispatch branch and spill count as round w3 (GNU-15
+x86-64 912/288); spec3 62,562/62,562 (231 of 241 files, M8's seven
+`relaxed-simd/` and M9's included) and spec2 52,893/52,893, optimized
+and `--plain`, `--strict-text --strict-swaps`, 0 swaps, in all eight
+trees; `tests/wast/types/` 194/194; `ref/testsuite`'s relaxed files
+79/79 in four modes; digests as recorded (spec2 `eb48a03ae5d0b094`,
+spec3 `f209d97c9e5f188d`); G-modes, G-oom; load verdicts identical to
+master 117d518's with `FUNCREFS` clear (14 masks) and to d6e033fc's
+with `RELAXEDSIMD` clear (9 masks), 28,645 inputs each; G-det one
+spec2 and one spec3 digest over 14 configurations; sanitizers and
+ppc32 UBSan clean; smoke 11 x 300 s clean. G-perf at niceness 0 (Mac
+load 2.4-3.3): §10.3's regression gate against master 117d518 PASS for
+clang, GCC and biron (session geomeans 1.008x, 1.008x, 1.009x;
+1.003x, 0.997x, 1.000x; 0.999x x3; worst median clang matmul 1.041x,
+no watch item); M5 on the M4 (clang, GCC) speed 0.83x, 0.86x; fuel r61
+1.016x (fib 1.065x), 1.005x (heapsort 1.036x); slice, `-O0`, load,
+vshare PASS; biron speed 0.70x, slice 1.002x, `-O0` 3.94x, load 67.1
+MB/s PASS, but fuel r61 FAILS by crc32 (1.102x, geomean 0.995x) and R2
+with it (the master sessions before and after, s1 and s2: hostcall
+1.0204x and 1.0241x). The owner accepted the round as it stands
+(§17).
+
+M9 G-fuzz (§17), 2026-12-13, at 3bcb88b: all eleven targets, 2
+CPU-hours each (1.99-2.02), clean: exit 0, no findings, and
+`campaign.sh -O 2` reports every target clean and unchanged since.
+This closes fuzz_validdiff's rerun from the M8 amendment. M9 is done.
 
 **M10: exceptions; the 3.0 release.** Four agents.
 
@@ -5272,12 +6013,13 @@ Gate: the files of §11's table for M9, and `tests/wast/types/`.
 | exnfront | `valid_exn.cpp`, `xlat_exn.cpp`, `wasmops_exn.inc`, and for M10 `verify.cpp` (catch and map rules) |
 | exnheap | `exn.cpp`, `h_exn.inc`, `irops_exn.inc`, `unit_exn.inc` |
 | embed | `store.cpp`, `instance.cpp`, `api.cpp` (tags, `swashm_newexn`, `swashm_throw`, `swashm_exn*`) |
-| tests | `tests/wastsplit.cmake`, `tests/wast/eh/`, `fuzz/fuzz_eh.cpp`, `fuzz/smith_exn.cpp` |
+| tests | `tests/wast/eh/` (swashm's own exception scripts, converted by wasm-tools), `fuzz/fuzz_eh.cpp`, `fuzz/smith_exn.cpp` |
 
 Gate:
-- spec3 complete: 234 files and 62,989 commands outside `gc/`, plus
-  the split groups of `try_table` and `tag`, `tests/wast/eh/` and
-  `tests/wast/types/`;
+- spec3 complete: 234 files and 62,989 commands outside `gc/` (the
+  research census, with wabt), `exceptions/` whole through wasm-tools
+  (§9.2: M9 dropped the split groups; the M10 integrator recounts with
+  both converters), plus `tests/wast/eh/` and `tests/wast/types/`;
 - spec2 under `SWASHM_F_V2` complete;
 - `unit_exn.inc`'s leak test, and `fuzz_eh` after 2 CPU-hours;
 - G-det over spec3, and G-modes over spec3;
@@ -5312,7 +6054,7 @@ static swashm_Str readname(Reader *);           // strict UTF-8
 static b32        vtsub(swashm_Module *, ValType a, ValType b);
 static i32        typegroups(Loader *, Reader *);   // the type section, §4.2
 static CanonType *canonfind(swashm_Store *, swashm_Module *, i32 group,
-                            i64 *budget);       // read-only: 0 if absent
+                            CanonType **map, i64 *budget);  // 0 if absent
 static iz         canonbytes(swashm_Store *, swashm_Module *); // sizing
 static CanonType *canonadd(swashm_Store *, swashm_Module *, i32 group,
                            CanonType **map);    // after sizing: infallible
@@ -5321,6 +6063,13 @@ static CanonType *canonhost(swashm_Store *, swashm_Type *params, i32 np,
 static swashm_Type cvpublic(u64 cv);            // canonical value types
 static u64        cvcheck(swashm_Store *, swashm_Type);
 static u64        cvfromvt(ValType, CanonType **types);
+// M9 (§11.6): 3.0's type decoders, for every reader under FUNCREFS; 0
+// and MALFORMED on error; a concrete index unchecked, clamped to
+// VT_MAXINDEX. cvsub: canonical subtyping in a store (§8.2).
+static ValType    readvaltype(Reader *, u32 features);
+static ValType    readreftype(Reader *, u32 features);
+static ValType    readheaptype(Reader *, u32 features); // (ref null ht)
+static b32        cvsub(swashm_Store *, u64 a, u64 b);
 
 // module.cpp: the whole of swashm_load past argument checks
 static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
@@ -5407,6 +6156,7 @@ static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1)
 static i64  memgrow(swashm_Store *, swashm_Memory *, u64 pages);  // -1 or old
 static i64  tablegrow(swashm_Store *, swashm_Table *, u64 n, u64 init);
 static b32  funcword(swashm_Store *, u64 w);    // a valid funcref word (§4.7)
+static b32  cvword(swashm_Store *, u64 cv, u64 w);  // of canonical type cv (M9)
 
 // instance.cpp
 static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
@@ -5431,7 +6181,7 @@ Between components:
 | valid → valid_simd, xlat_simd | `validsimd` and `xsimd`, one hook each; `vbegin`, `vdone`, `vmemarg`, and `xlat.cpp`'s internals above |
 | xlat → verify | `verify`, from `xfinish`; `linkcode` from `module.cpp` once every body is done; labels from `run(0, &labels)` |
 | xlat → interp | the IR format (§6.1), the X-lists, `Code` |
-| interp → store | `memgrow`, `tablegrow`, `funcword`; the structs of §4.5-§4.6 |
+| interp → store | `memgrow`, `tablegrow`, `funcword`, `cvword` (M9); the structs of §4.5-§4.6 |
 | api → interp | `invoke`; resume reloads `x->r` and calls `run` |
 | instance → interp | `invoke`, for the start function |
 | runner, fuzzers, bench → library | `swashm.h` only (except `fuzz_verify` and `unit.cpp`, which include the unity build) |
@@ -5803,7 +6553,7 @@ Each has a default the design uses until the user decides.
 | # | Question | Default, and why |
 |---|---|---|
 | 1 | **The relaxed dot product.** The formal definition and the newer `ref/testsuite` both accept "b unsigned, saturating" (SI §3.3). The deterministic profile's "b signed, saturating" (`ivdotsat`) fails two assertions of that testsuite; wg-3.0's copy doesn't probe the case. | **Answered by the owner, 2026-12-12: signed**, as the reference interpreter computes it: i16 pair sums wrapping, the add form's four products summed exactly (§11.5; §17's M8 amendment). The newest testsuite accepts it, all 79 commands; `ivdotsat` would saturate, and the testsuite rejects that. The default was unsigned until then. `ref/testsuite` is still rechecked at each 3.0 milestone |
-| 2 | **Installing a converter** for the exception and rec-group tests: the OCaml reference interpreter or `wasm-tools`. Either means downloading and installing software. | Not installed: `wastsplit` plus hand-encoded binaries (§9.2). With permission, M9 and M10 would test those files exactly |
+| 2 | **Installing a converter** for the exception and rec-group tests: the OCaml reference interpreter or `wasm-tools`. Either means downloading and installing software. | **Answered (the owner, 2026-12-11): wasm-tools**, installed with Homebrew (1.264.0, `/opt/homebrew/bin/wasm-tools`). It converts the files wast2json can't and the typed-reference files wast2json encodes inexactly; M9 and M10 test them exactly (§9.2). Hosts without it use converted trees from the Mac, or record those files as skipped |
 | 3 | **The default fuel**: 2^62 (unlimited) or finite, such as 2^34. | 2^62. Hosts that care set fuel; one that forgets gets an ordinary interpreter |
 | 4 | **`const` in the API.** None, as in ariel.h, or east const for C++ callers with const buffers. | None |
 | 5 | **The fixed-base hook as the recommended mode.** The library default must stay the store region (no OS calls in the library). Should `swashm-run` and `doc/embedding.md` default to the hook on 64-bit hosts? | Yes for `swashm-run`; the runner tests both (`--alloc`) |
@@ -5814,6 +6564,8 @@ Each has a default the design uses until the user decides.
 | 10 | **Release tags.** A signed tag at M5 (2.0 complete) and at M10 (3.0 features). Which version numbers? | `v1.0.0` at M5, `v2.0.0` at M10; the user signs and pushes |
 | 11 | **The element segment count limit**, which the JS API doesn't name. | 10,000,000; 100,000 would match data segments |
 | 12 | **A rethrow at a host call site that can't be paid.** Non-resumable now, since resuming would rerun the host function. Making it resumable means a pending-rethrow state in the exec. | Non-resumable |
+| 13 | **clang's §10.3 verdict over several sessions.** §10.3 judged clang "on one session", but M9's gate rounds ran several and read them differently (round 2 failed on one of three, round 3 passed on five of five), and a reviewer's three gave 0.972x, 1.056x and 1.004x on matmul. R1 covers GCC only. | **Answered by the owner, 2026-12-13.** For M9, the gate's reading stands: the first three sessions of a byte-identical binary decide, so round w1's PASS judged rounds w2 and w3 too (hostcall 1.0510x, 1.0493x, 1.0501x at w3 is accepted). From M10, §10.3's regression gate replaces it |
+| 14 | **Which GCC sessions R1 counts.** R1 (§10.3) says "a majority of three independent sessions" but not which three when more are run. M9's round w1 ran six on byte-identical binaries: vm 1.051x, 1.065x, 1.074x, then 1.041x, 0.999x, 0.997x; master against itself gave 0.951x-1.027x in five. | **Answered by the owner, 2026-12-13:** the first three of a build, for M9; from M10, §10.3's regression gate replaces R1, one set of three per build |
 
 **The lead's rulings (2026-12-06).** Work proceeds on these until the
 user says otherwise:
@@ -5822,7 +6574,8 @@ user says otherwise:
 - Question 8: the XP laptop gates M3, M5 and M10 only. It is a single
   core on Wi-Fi at about 1 MB/s, so gating every milestone on it would
   dominate wall time. The other five hosts gate every milestone.
-- Question 2 is asked when M9 starts, since only M9 and M10 need it.
+- Question 2 was asked when M9 started, since only M9 and M10 need it,
+  and is answered: wasm-tools (the owner's decision, 2026-12-11; §9.2).
 - Question 10: no tags. The project's standing rule is to commit at
   milestones and never push or tag unless the user asks. Until the user
   asks, the version stays 0.1.0, and M5's release commit is the 2.0
@@ -8351,3 +9104,619 @@ Additions from the review of this design, binding on implementers:
     `fuzz_validdiff` owed. The ledger is not one of its inputs, and M9's
     G-fuzz owes the target anyway (its validator changes), so it closes
     there rather than in a second 2 hours here.
+- **M9 contract** (`m9-contract`, from master 443c289, while M8 runs on
+  `m8`): before the five agents (types, valid, refx, embed, tests)
+  start, the interfaces they share are frozen in §11.6's contract,
+  §6.1, §6.13, §7.4, §8.2, §9.2 and §12.3. Its choices:
+  - **No new formats.** `CALLR` and `TCALLR` take `CALLI`'s, the
+    reference where `CALLI` has its index and cell 2's `w.hi` 0, so the
+    verifier's call-base rule (cell 2's type), slowverify's lengths and
+    callhostfn's slot comparison serve them unchanged; the type stays
+    in the IR for the base check only. `BRNULL` and `BRNONNULL` take
+    `BRCM`'s, with a 64-bit condition; without values to move the
+    translator emits the existing `BRZ64` and `BRNZ64`, which test the
+    same word, rather than two more ops. `REFASNN` is `A`, `RET1`'s
+    format: it writes nothing, and the result keeps the operand's
+    location, as a reinterpretation's does.
+  - **Rows.** The five IR rows follow `TCALLI64` and `REFASNN` ends
+    `irops_ref.inc`, so no existing op renumbers relative to its group
+    (`verify.cpp`'s static_assert on the tail calls holds). The five
+    wasmops rows (`WOP_COUNT` 444; M8's twenty relaxed rows make 464
+    after the merge) have `FEATURE` `FUNCREFS`, which `module.cpp`'s
+    implemented mask still leaves out, so no decoder reaches them, and
+    `IMM_TYPE` is new for `call_ref`'s type index (module.cpp's
+    `immediates` reads it as a u32). `unit.cpp`'s row count and feature
+    list follow, and conflict with M8's in the merge.
+  - **Shared helpers in defs.cpp**, fully written since they are small
+    and every agent needs the same answer: `vtref`, `vtdefaultable`,
+    `VT_MAXINDEX` (the clamp), `canonsub` (the display test), the
+    `LocalInits` struct for valid, and `swashm_Exec.callr` and
+    `tcallr`, which `swashm_newexec` (store.cpp) sets now so refx and
+    embed don't both edit it. `cvword` is written in store.cpp (embed's)
+    for the same reason.
+  - **Stubs**: the three type readers (LIMIT "not implemented") and
+    `cvsub` (equality, exact for every pre-M9 type) in types.cpp; the
+    five labels as one `TRAP(SWASHM_TRAP_INTERNAL)` block at the end of
+    `h_ctl.inc`. `callhostfn`, `resumecheck` and `hostref` are left to
+    refx and embed, measured against §10.3: M7's two extra label tests
+    there cost hostcall 4-6% until the slot comparison went first.
+  - **Readers.** One decoder per 3.0 grammar rule, in types.cpp, used
+    only under `FUNCREFS`; without it the three 2.0 readers (types.cpp's
+    `typeval`, module.cpp's `valtype` and `reftype`, valid.cpp's
+    `vvaltype`) stay, since their messages differ by context and 2.0's
+    must not move (§11).
+  - **The API** was already in `swashm.h` from M2 (`SWASHM_CONCRETE`,
+    `SWASHM_NONNULL`, `swashm_reftype`, `swashm_modulesig`, the bit in
+    `SWASHM_F_V3`); the contract documents it (exact value types, a
+    `(ref $t)` holding $t or a subtype, `return_call_ref`'s `TAILCALL`)
+    and aligns `SWASHM_CONCRETE`'s column.
+  - **The converter** (§9.2, §16 question 2, the owner's decision of
+    2026-12-11): wasm-tools takes the seven files wast2json fails on and
+    every file needing `FUNCREFS` or `EXCEPTIONS` by name (not
+    `binary`, whose `SWASHM_F_V3` row takes them along with the rest
+    and whose modules are binary), since wast2json's 3.0
+    element segments are typed `funcref` where the text means `(ref
+    func)`; files outside that set keep wast2json, so spec3's running
+    files keep their digests until the integrator re-records them with
+    M9's. `type-rec` needs `GC` (struct types in 27 of its 42 groups),
+    which narrows §11's "the `type-*` files": `type-canon` and
+    `type-equivalence` run exactly, `type-rec`'s function cases move to
+    `tests/wast/types/`. The wastsplit plan for M10 is dropped.
+  - Outside their §12.2 rows, accepted in advance: refx writes
+    `TCALLR`'s handler in `h_tail.inc`, `callhostfn`'s and
+    `resumecheck`'s labels in `interp.cpp`, and `fuzz/slowverify.cpp`
+    and `fuzz/fuzz_verify.cpp` with `verify.cpp`; embed `hostref` in
+    `interp.cpp`; tests the runner's converter wiring and
+    `tools/remote/pack.sh`.
+  - At the contract (clang Debug and GCC Release, the Mac): 2.0 IR and
+    fuel unchanged; spec2 `eb48a03ae5d0b094` (canon `89ef23981d16b0e7`)
+    and spec3 `f0b5771626ffa61e` (canon `d5d6b87b827fd377`) as master;
+    G-dispatch within every baseline (arm64 918 branches and 57 stack
+    operands, x64 931 and 774, pe64 915 and 87, pe32 906 and 3774).
+- **M9 gate round 0** (`m9`, the integration worktree; library
+  4af8dbe): types, valid, refx, embed and tests merged with `--no-ff`
+  in that order, without conflicts; glue 4af8dbe; docs and baselines
+  after it. Logs: scratchpad `m9/gate-0.md`, `m9/gate/g0`.
+  - Integration glue (4af8dbe): `FUNCREFS` in `module.cpp`'s
+    implemented mask and in `features.inc`'s `SPEC_LOADS` and
+    `SPEC_RUNS`, `testfeatures` removed; `canonfind` takes the map
+    (embed's blocker, types' code: phase 1 of instantiate found no
+    group naming an earlier type, so `type-equivalence`'s and
+    `api.c`'s concrete imports failed to link; §11.6 "As built",
+    §12.3); `unit_reader.inc`'s `MOD` pins M7's default features and
+    `unit_vextconst`'s third set is M7's (3.0's check order is
+    `unit_funcrefs`'); the runner types a non-null `externref`
+    argument as a `(ref extern)` parameter (`local_init`, §9.2);
+    `tests/wast/types/locals.wast` declares its `ref.func` targets
+    (wasm-tools and the reference say "undeclared function reference"
+    before "uninitialized local"; V8, which tests checked with, reports
+    neither message) and types three locals by their function's own
+    type; `fuzz_oom` calls with store-relative signatures and skips an
+    export taking a non-nullable reference (`gate-oom/spec3` trapped
+    on `BADCALL`); `smith-census-m9` and `smith-census-m9-recurse`
+    with §9.3's row; `spec3.digest` and its canon re-recorded (below);
+    `matrix.sh`'s `-E` 62485. After it: `tools/remote/hosts.sh`'s
+    `SWR_WORKSUFFIX` (the gate's remote directories end in `-m9`, apart
+    from M8's), and the dispatch baselines.
+  - Accepted contract changes: types' readers make GC heap types LIMIT
+    themselves, "too many supertypes" and "subtype depth too large"
+    LIMIT while decoding, type-section errors at the section's offset
+    (`defs.cpp`'s comment follows); valid's `VBOTREF` (0x02, valid.cpp
+    only); refx's shared `BRNULL`/`BRNONNULL` taken edge, its test-only
+    `CALLR`/`TCALLR` type check (`SWASHM_TEST`, fuzz_verify's finding),
+    and its tests in `unit_core.inc`, `unit_xlat.inc`,
+    `unit_verify.inc` and `fuzz_verify`'s `REFFUNC` insertion; embed's
+    `hostref(s, t, i, w)` with `CV_REC` resolution, `importmatch` and
+    `cvmatch` taking the store, and table initializers evaluated once
+    per table (identical for constant expressions; §11.6 "As built");
+    tests' CONVERTER string naming both tools, smith's lead-byte bit 4
+    (`SMITH_M9`, read only where a target configures it) with the
+    harness changes in `fuzz_run`, `fuzz_resume`, `fuzz_stack` and
+    `fuzz_chaos`, their seeds and `corpus.digest` lines, and the 11
+    regress inputs whose bit 4 was cleared (same modules as before).
+  - Decision, open item for refx: release builds keep trusting
+    validation for `CALLR`'s and `TCALLR`'s callee type, as the
+    contract says. `CALLR` is safe with any callee (I5 checks the
+    callee's frame where it lies), but a translator bug that pairs a
+    `TCALLR` with the wrong function type can make `tailentry` copy up
+    to the callee's P slots from past the caller's frame, which the IR
+    verifier does not bound; only IR the Wasm validator rejects
+    reaches it. refx measures a release type check in `TCALLR` (one
+    load and compare, `canonsub` on a mismatch, as `TCALLI`), against
+    GNU-16 pe-x86-64's spill limit (94 of 103 now) and §10.3, or
+    proposes a verifier rule; until then §11.6's I5 sentence holds for
+    `CALLR` only.
+  - Not configured for M9 (tests' report): `fuzz_oom` generates no
+    typed references (its value code knows no concrete types; it
+    sweeps the M9 spec files), and `fuzz_diff` has no oracle for them
+    (wasm3 has none; wabt's is unverified). §11's "done" asks
+    `fuzz_diff` "where an oracle supports it": none does. `fuzz_api`
+    configures SMITH_M9 since m9-fix-fuzz-v1: typed values in calls,
+    globals and tables, null and arity misfits refused, and host
+    functions of module types answering invalid references (regress
+    `m9-exec-*`, 48 bit-4 seeds).
+  - Results (§12.2): every functional item passes on the four hosts
+    reached (mac, ubuntu, ppc, biron), sanitizers and ppc32 UBSan
+    included; the Windows ARM64 VM was stopped, so its matrix row is
+    owed. G-perf fails, under GCC only (clang on the Mac passes §10.3,
+    geomean 0.993x), each failure real by an A/A run or the reversed
+    comparison and bisected over the merges with best of 25:
+    - Mac GCC 16 arm64, §10.3 R1 FAIL: vm 1.074x, 1.078x, 1.023x and
+      matmul 1.064x, 1.048x, 1.070x. Present at the contract's commit
+      (vm 1.062x), whose only `run()` change is the five `TRAP`
+      labels: GCC's layout of `run()`, not a handler's work.
+    - biron GCC 16 pe-x86-64, R1 FAIL: fib 1.12x and sha256 1.08x in
+      every session, also from the contract's commit (fib 1.122x,
+      sha256 1.106x there); tailcall 1.09x-1.10x from refx's merge
+      (TCALLR in `h_tail.inc`; 0.999x before it, 1.067x after);
+      hostcall 1.17x-1.19x from embed's merge (`hostref` in
+      `interp.cpp`; 1.025x before, 1.178x after), which also fails the
+      fuel target (hostcall 1.190x) and R2.
+    Owners: refx for the labels' placement and `TCALLR` (it owns
+    `h_ctl.inc`, `h_tail.inc` and `h_ref.inc` now; the contract's
+    labels are the start of the layout change), embed for `hostref`'s
+    cost on the host-call path (§11.6 warned that M7's two extra label
+    tests there cost hostcall 4-6% until the slot comparison went
+    first). Each measures with `bench/run.py --cost master` against
+    443c289, best of 25, on the Mac with GCC and on biron, and brings
+    the result to round 1. M9 is not done until G-perf passes, the win
+    row runs, and G-fuzz's two CPU-hours per target do.
+- **M9 gate round 1** (`m9`; library 77650d0): m9-fix-refx-r1
+  (1692e78) and m9-fix-embed-r1 (130d951) merged with `--no-ff`, no
+  conflicts. Logs: scratchpad `m9/gate-r1.md`, `m9/gate/g1`.
+  - Accepted contract changes: refx's five ops as entries (macros in
+    `h_ctl.inc`: `REFSUBENTRIES`, `REFCALLENTRIES`, `REFBRENTRIES`,
+    `REFASNNENTRY`) joining `CALLI`'s, `TCALLI`'s and `BRCM`'s code at
+    `callijoin`, `tcallijoin`, `brcmtaken` and `brcmfall`, placed by
+    `REFPLACE` (AArch64 GCC by measurement on the M4, other targets by
+    the 64-byte lines the hot handlers span; AArch64 GCC's places
+    replaced in round w3), with `h_ref.inc`
+    `#undef`ing them; call_indirect's subtype test out of line
+    (`callisub`, `tcallisub`); `TCALLR`'s callee type check in every
+    build (`INTERNAL` on a mismatch), `CALLR`'s under `SWASHM_TEST`
+    only, with two `unit_core.inc` cases (a declared subtype passes, a
+    same-signature non-subtype traps); `irops.inc`'s ownership comment.
+    embed's `hostref(s, t, cv, w)` taking the canonical value word, back
+    to master's inline form, with the cold `hostconcrete` for
+    `VT_CONCRETE` alone, and `unit_storem9`'s check of it against
+    `cvword` (interp.cpp, assigned to embed by round 0's item). §11.6
+    "As built" records them.
+  - Decision: round 0's open item is closed. A release `TCALLR` no
+    longer trusts validation for its callee's type (one compare,
+    `canonsub` on a mismatch); GNU-16 pe-x86-64's run() is at master's
+    87 stack-pointer operands. `CALLR` keeps trusting it (I5).
+  - Glue: `tools/remote/selftest.sh` unsets `SWR_WORKSUFFIX` (a matrix
+    run with `-m9` passed it through `host.sh` to ctest, where
+    `remote/selftest` then looked for the stub run in the suffixed
+    directory: the Mac row's ctest failed 4 of 4 until fixed, 36/36
+    after); dispatch baselines re-recorded for the entries
+    (`tools/dispatch-baselines.txt` says why).
+  - Results (§12.2): every functional item passes on mac, ubuntu, ppc
+    and biron (G-det one digest each); the Windows ARM64 VM was stopped
+    at the start and at the end, so its row is still owed. GCC's §10.3
+    failures of round 0 are gone: Mac GCC passes R1 with every kernel in
+    all three sessions (vm within 0.6%), biron the same (fib, sha256,
+    hostcall and tailcall fixed), and biron's fuel target passes by R2.
+    New this round: clang on the M4 fails §10.3 on hostcall (1.091x,
+    1.037x, 1.033x in three sessions; 1.086x and 1.067x alone), which
+    R1 does not cover (it is GCC's rule). Master against itself is
+    1.000x; the bisect puts the step at embed's merge (1.036x after it,
+    0.989x before). Owner: embed, to bring clang's host-call path back
+    within 5% as fix embed r1 did for GCC on biron, measured with clang
+    on the Mac, best of 25, against 443c289.
+- **M9 gate round 2** (`m9`; library cc25935e): m9-fix-embed-r2
+  (a6a21552) merged with `--no-ff`, no conflicts; m9-fix-refx-r2 was
+  m9's head unchanged (its fixer re-measured the watch item, clang's
+  matmul 1.114x of round 1's third session, and found 0.995x-1.023x).
+  Logs: scratchpad `m9/gate-r2.md`, `m9/gate/g2`.
+  - Accepted contract changes: `hostconcrete` removed; `callhostfn`'s
+    result loop zero-extends numbers only and returns
+    `hostresults(x, t, args, i, slot)` (noinline) at the first
+    reference result; `hostref(s, t, cv, w)` resolves `CV_REC` and asks
+    `cvword` (interp.cpp, as in round 1, §11.6 "As built");
+    `unit_hostm9res` and `unit_storem9results` in `unit_store.inc`.
+    No API, IR or message change.
+  - No glue this round. Every dispatch baseline held (none
+    re-recorded). The Ubuntu VM's tmpfs `/tmp` filled while M8's and
+    this gate's sanitizer trees shared it, and the ppc32 UBSan run's
+    first attempt wrote empty logs; it was rerun after removing round
+    1's directories, and passed.
+  - Results (§12.2): every functional item passes on mac, ubuntu, ppc
+    and biron; the Windows ARM64 VM was stopped at the start and at
+    the end (its row still owed). G-perf: GCC R1 PASS on the M4 and
+    biron, the M5 targets PASS on both, biron's fuel target without
+    R2 this time (0.996x, worst crc32 1.097x). clang 23 on the M4
+    improves on round 1 but still fails §10.3 by hostcall in one of
+    three sessions (1.067x; 1.023x and 1.045x in the others, 1.010x
+    and 1.014x in two more), and alone 1.044x, 1.070x and 1.032x, where
+    master against itself gives 0.979x-1.001x. `callhost`'s prologue
+    and frame now equal master's under clang, so the residual 1-7% is
+    on the path between `run()`'s host-call dispatch and
+    `callhostfn`; clang's vm runs 1.025x-1.031x in every session, the
+    same since round 0 (within the limit). Owner: embed, again with
+    clang on the Mac, best of 25 against 443c289, several sessions.
+- **M9 gate round 3** (`m9`; library 28f0e2d): m9-fix-embed-r3
+  (88a7a965) merged with `--no-ff`, no conflicts. Logs: scratchpad
+  `m9/gate-r3.md`, `m9/gate/g3`.
+  - Accepted contract change: `hostzext(u64 *slot)` in interp.cpp
+    (§11.6 "As built"), used by both of `callhostfn`'s and
+    `hostresults`' zero-extensions; `unit_storem9results` in
+    `unit_store.inc` drives `callhostfn`'s loop to its end with dirty
+    upper halves. No API, IR or message change.
+  - No glue this round. Every dispatch baseline held (none
+    re-recorded); spec3's digest unchanged, so not re-recorded.
+  - Results (§12.2): PASS on mac, ubuntu, ppc, biron and, for the
+    first time in M9, win (the Windows ARM64 VM was up from 07:39;
+    18/18 with the Mac's converted JSON). G-perf: clang 23's §10.3 on
+    the M4 passes in all five sessions; its hostcall is 1.002x-1.040x
+    (master against itself 0.978x-1.025x in the same window), not the
+    0.91x-0.97x the fixer measured beside M8's fuzzers, but within the
+    limit in every reading, where round 2's reached 1.070x. GCC R1 and
+    biron R1 PASS, M5's targets PASS on both machines.
+  - Decision: M9's gate passes. M9 is done, and squashes onto master,
+    once G-fuzz passes (2 CPU-hours per target, `fuzz/campaign.sh -O
+    2`, run when the Mac is idle), as for M7. Still open, not gating:
+    clang's vm at 1.02x-1.04x master in every M9 session since round
+    0 (refx's `REFPLACE` layout).
+- **M9 fix design v1** (`m9-fix-design-v1`, documentation only, after
+  round 3's reviews).
+  - §9.2 item 6 now lists the reference spellings wasm-tools 1.264.0
+    writes: a null as the string `"null"`, the valueless null types,
+    valueless `funcref` and `externref` for non-null, and `either`. It
+    writes no JSON `null`; the runner still reads one, a tolerance.
+    spectest.cpp's `parseval` comment and self-tests say the same, and
+    a self-test feeds the tool's real output for M9's nulls.
+  - §11.6: `type-rec` has struct types in 27 of its 42 rec groups (it
+    said 14); the undo log is restored at `else` as well as `end`, as
+    in §5 (valid.cpp's `velse` and `vend` both call `vuninit`); round
+    0's sentence on `CALLR` and `TCALLR` checks is past tense, with
+    round 1's `TCALLR` check in every build named as superseding it.
+  - §6.7's calls table lists `CALLI64`, `TCALLI64` and `TCALLR`
+    (`return_call_ref`).
+  - §10.3: how a clang verdict is read when several sessions are run
+    (the first three, by R1's majority), opened as §16's question 13
+    for the owner. Under it M9's round-3 verdict stands: the gate's
+    first three sessions pass every kernel, and the reviewer's three
+    pass by majority (matmul 0.972x, 1.056x, 1.004x). Round 2's clang
+    result (hostcall failing one of three) would have passed under it
+    as well; round 2 is not reopened, since round 3 superseded it.
+- **M9 gate round v1** (`m9`; library 3a6a9e04, unchanged since by
+  the gate's commits): after round 3's reviews, nine fix branches
+  merged with `--no-ff` in this order: m9-fix-valid-v1 (6883b752),
+  -embed-v1 (dc03b93c), -types-v1 (40e5ff9d), -refx-v1 (2a31d790),
+  -fuzz-v1 (141c59ce), -contract-v1 (af9e8a23), -tests-v1 (91261b86),
+  -design-v1 (7e335b2e) and -bench-v1 (487e106e). One conflict:
+  -tests-v1 against -fuzz-v1 in `fuzz/corpus.digest` (each re-recorded
+  its own targets' lines: fuzz_api's from -fuzz-v1, the other four
+  from -tests-v1) and in `fuzz/ledger.md`'s M9 smoke notes (both fixed
+  the same rows; -fuzz-v1's wording kept, it names fuzz_api's history).
+  Logs: scratchpad `m9/gate-v1.md`, `m9/gate/v1`.
+  - Review findings, all confirmed, none refuted: types-valid TV-1
+    (count-0 local runs), TV-2 (nullfuncref into `(ref null $u)`
+    imports), TV-3 (`ref.eq` LIMIT under FUNCREFS), TV-4 (module
+    subtyping by display); execution exec-1 (`callhostfn` keeps the
+    index or reference word over a failing host call); verifier-ir-1
+    (`callhostfn`'s stack bound), -2 (pass 1 reads `ip[1]` only for acc
+    variants), -3 (ownmap cases for `BRNULL`, `BRNONNULL`, `REFASNN`);
+    embedding embed-nofunc-global-link (TV-2's duplicate),
+    fuzz-api-no-m9, run-m9-types, hdr-concrete-lowbyte,
+    smith-attr-comment; fuzzing-runner FR-1 to FR-6; style-docs-open
+    SDO-1 to SDO-12; perf-method PM1 to PM3.
+  - Accepted contract changes: `DefType` gains `u8 depth` and `i32
+    *supers` (the module display, 56 bytes from 48; §11.6
+    Subtyping); `cvmatch` takes the module (nullfuncref into `(ref null
+    $u)` when phase 1 found no `$u`, §8.2); `callhostfn`'s `HostCall`
+    (the kept word beside `swashm_Call`, which is no longer zeroed
+    whole) and its `INTERNAL` stack bound (§7.4, §11.6); `ref.eq`
+    (0xD3) LIMIT "unsupported feature: gc" under FUNCREFS (§5.6), still
+    "illegal opcode" with the bit clear; `swashm.h`'s comments on the
+    concrete encoding (no API or ABI change); swashm-run's printing of
+    reference types; `bench/run.py`'s `# candidate:` and `# master:`
+    sources hashes, without which `--sessions` gives no verdict
+    (§10.1); §10.3's reading of several clang sessions (the first
+    three by R1's majority), pending the owner as §16's question 13.
+    §8.2's table row for tables now reads "equal canonical element
+    types" (types' SDO-3 suggestion), and round 0's sentence above
+    that §11.6's I5 holds "for `CALLR` only" is superseded:
+    `callhostfn`'s stack bound contains a mistyped `CALLR` to a host
+    callee, and `TCALLR` checks in every build since round 1.
+  - Glue (each committed on m9): (1) b205c292: fuzz_api's corpus had
+    `br_on_non_null` in code that may run in only 2 inputs once
+    -fuzz-v1 made fuzz_api a FUNCREFS target and -tests-v1 required
+    MINOPS (8) of each M9 instruction per such target, so
+    fuzz-corpus-digest failed in every tree; 12 seeds with a live
+    `br_on_non_null`, each replayed clean under ASan+UBSan, make 14,
+    and fuzz_api's `corpus.digest` line is re-recorded (1654
+    ff61353a48b25189). (2) 029bf95d: fuzz_api's `(swashm_Size)1 << 40`
+    overflowed a 32-bit `swashm_Size` (`-Werror` stopped the ppc row's
+    build); now `__PTRDIFF_MAX__`. (3) 8863015a: fuzz_api's `toraw`
+    and `fromraw` passed only `SWASHM_FUNCREF` as a pointer and every
+    other function reference through the union's `i64`, so on ppc32 a
+    concrete or nullfuncref argument reached the raw slot shifted into
+    its upper half and `swashm_callraw` said BADCALL where
+    `swashm_call` ran: fuzz-regress/fuzz_api failed on the ppc row
+    (three m9-exec regress inputs, 13 corpus inputs). Both now use
+    `isfunctype`. The library is untouched by all three; -fuzz-v1 had
+    not been built or replayed on a 32-bit host. Every remote row was
+    rerun at 8863015a.
+  - Every dispatch and spill count held its baseline (none
+    re-recorded); verifier 513 lines (509 before refx's pass-1 fix).
+    spec3's digest is unchanged with the M9 files running (recorded in
+    round 0), so not re-recorded.
+  - Results (§12.2): FAIL on G-perf alone; every other item passes on
+    mac, ubuntu, ppc, win and biron at 8863015a (G-det one spec2 and
+    one spec3 digest over 14 configurations). biron: R1 FAIL,
+    heapsort 1.107x, 1.104x, 1.086x, and M5 fuel r61 FAIL, heapsort
+    1.104x; against cebf40ca (before m9-fix-refx-v1) heapsort is
+    1.119x with run() instruction-identical and 128 bytes later. Mac
+    GCC 16: R1 FAIL, vm 0.995x, 1.084x, 1.078x (round 3: 1.036x,
+    1.024x, 1.022x), not attributed (vm 1.013x against cebf40ca in one
+    session at load 11). clang 23 passes by question 13's default
+    (matmul 1.064x in s2, hostcall 1.052x in s3, each kernel in 2 or 3
+    of 3).
+  - Decision: M9's gate does not pass. Owner refx: run()'s placement
+    after `callhostfn`'s `HostCall` costs biron's heapsort 10-12%;
+    bring it under 1.05x in a majority of three biron sessions and
+    1.10x in fuel r61 without losing exec-1 or verifier-ir-1. The Mac's
+    GCC sessions are rerun once the Mac is quiet (M8's G-fuzz held the
+    load at 7-13 from 17:50).
+- **M9 gate round w1** (`m9`; library f0aa896b): m9-fix-refx-w1
+  (6e7801c2) merged with `--no-ff`, clean. Logs: scratchpad
+  `m9/gate-w1.md`, `m9/gate/w1`.
+  - Accepted contract change: `interp.cpp` (outside refx's §12.2 list;
+    round v1's regression was there) defines `RUNALIGN`, 256 under
+    x86-64 GCC and 64 for every other build, and run() is
+    `[[gnu::aligned(RUNALIGN)]]`: `callhostfn`'s `HostCall` had moved an
+    instruction-identical run() from 0 to 128 mod 256 in mingw GCC 16's
+    image, and biron's heapsort ran 1.11x master's there, 0.98x aligned.
+    `unit_core` checks run()'s alignment (and 256 under x86-64 GCC).
+    The arm64 objects of both compilers are byte-identical to round
+    v1's. `HostCall` is untouched, so exec-1 and verifier-ir-1 hold.
+  - No glue. Every dispatch and spill count held its baseline; spec3's
+    digest is unchanged (recorded with the M9 files running since
+    round 0); neither re-recorded.
+  - Results (§12.2): every item passes on mac, ubuntu, ppc, win and
+    biron except Mac GCC 16's §10.3 R1. biron: R1 PASS (heapsort
+    0.976x-0.978x), fuel r61 PASS by R2 (crc32 1.102x on the nofuel
+    ratio alone, as M7 round 9). Mac GCC: R1 FAIL, vm 1.051x, 1.065x,
+    1.074x at load 1.1-1.6, a quiet Mac.
+  - The vm item has no code owner. The gate's binaries, byte-identical,
+    ran a second R1 set at load 1.3-1.8 right after: vm 1.041x, 0.999x,
+    0.997x, PASS with every kernel 3/3. Master against itself, same
+    method: vm 1.027x, 0.951x, 0.996x, 0.966x, 0.958x. Round 3's
+    library (28f0e2d) 1.031x, 1.030x; the tree before refx-v1
+    (cebf40ca) 1.033x, 0.984x. GCC's arm64 run() sits at 0x1eb80 (128
+    mod 256), against master's 0x1ba00 and 0x1eb40 in round 3 and
+    cebf40ca (refx-v1's `HostCall` moved it 64 bytes). So vm moves 5-8%
+    between sessions of one binary, R1's own reason, and three sessions
+    in a row can all land high.
+  - Decision pending: M9's gate does not pass by its first three GCC
+    sessions. The lead rules whether R1, like the clang rule, counts
+    only the first three sessions (then an owner must buy back vm, for
+    example by an arm64 placement sweep of run(), which refx-w1 found
+    moves the cost to matmul at 256), or whether the second set, run on
+    the same binaries, decides.
+- **M9 fix design w2** (`m9-fix-design-w2`, documentation only, after
+  round w1).
+  - §10.3 now says which three GCC sessions R1 counts: the first three
+    independent sessions a gate or a reviewer runs on one build, as
+    question 13's default reads clang. Later sessions of the build are
+    reported, never counted; a new set counts only for a different
+    build. Opened as §16's question 14 for the owner, whose rule R1 is.
+  - Why the first three: a verdict that a second set can turn is a
+    verdict by rerunning until one lands low, which R1's majority
+    exists to replace. `bench/run.py --sessions` already refuses any
+    count but three; which three it is given was the gate's choice,
+    and this fixes it. Nor does the evidence favor the second set: the
+    six sessions of one binary have median vm 1.046x and mean 1.038x,
+    against master's own 0.951x-1.027x (mean 0.980x), so vm under GCC
+    arm64 costs about 4-6%, not noise around 1.00x.
+  - Under it round w1's verdict is R1 FAIL on vm (0/3), and the item
+    goes to refx (run()'s placement in interp.cpp, as in round w1, or
+    the handlers vm leans on): bring Mac GCC 16's vm within 5% of
+    master in a majority of three fresh sessions without losing
+    biron's heapsort (R1 and fuel r61) or matmul. §12.2's M9 row says
+    so.
+  - The lead may still rule that the second set decides, for M9 alone
+    or for R1; question 14's answer then records it, and round w1's
+    second set (every kernel 3/3) passes M9's G-perf.
+- **M9 gate round w2** (`m9`; library f0aa896b, head 0f3e92ef):
+  m9-fix-design-w2 (b512a8e9) merged with `--no-ff`, clean. Logs:
+  scratchpad `m9/gate-w2.md`, `m9/gate/w2`.
+  - Accepted contract change: §10.3's R1 counts the first three
+    independent sessions of a build; later sessions are reported, never
+    counted (§16 question 14's default until the owner decides).
+  - No glue. No outcome or count moved: spec3's digest, the dispatch
+    and spill baselines and §11.6 unchanged, none re-recorded.
+  - Results (§12.2): every item passes on mac, ubuntu, ppc, win and
+    biron except Mac GCC 16's §10.3 R1. The library is round w1's
+    (bench sources 68a18b7cabbf7646; the Mac's GCC swashm-bench and the
+    GNU-15 x86-64 object byte-identical to round w1's), so by question
+    14's default round w1's first three sessions decide: R1 FAIL on vm
+    (0/3). This round's three, reported only, fail too: vm 1.086x,
+    1.043x, 1.069x (1/3) at load 1.2-1.6, every other kernel 3/3
+    (matmul 1.044x, 1.037x, 1.003x; hostcall 0.92x-0.95x). Across nine
+    GCC sessions of this binary vm has a median of 1.051x.
+  - biron's fuel r61 misses by crc32 alone (1.103x, geomean 0.997x)
+    and passes by R2 in both neighboring sessions, as round w1.
+  - Decision: M9's gate does not pass. Owner refx: bring Mac GCC 16's
+    vm within 5% of master in a majority of three fresh sessions of
+    the new build, without losing biron's heapsort (R1 and fuel r61),
+    matmul, or clang's vm (1.026x-1.032x now).
+- **M9 gate round w3** (`m9`; library 84f29ca6, head 858ced8d):
+  m9-fix-refx-w3 (9e577d48) merged with `--no-ff`, clean. Logs:
+  scratchpad `m9/gate-w3.md`, `m9/gate/w3`.
+  - Accepted contract changes: CMakeLists.txt's `SWASHM_GCCARM64`
+    check and, for AArch64 GCC, `-falign-jumps=32
+    --param=align-threshold=1000` in `SWASHM_BASEFLAGS` (every jump-only
+    label, so each handler entry, on a 32-byte boundary; labels with a
+    fallthrough stay unpadded, so no nop runs), lead-owned and
+    unavoidable (GCC's optimize pragma takes no `--param`, the
+    attribute on run() stops inlining into it, `-falign-labels` cost fib
+    4% and hostcall 25%). Builds of AArch64 GCC without CMake get
+    unaligned handlers: correct, vm slower. `REFPLACE 1` expands all
+    four M9 groups before `L_ELEMDROP` (§11.6). `tests/unit_core.inc`
+    checks 90% of run()'s labels 32-byte aligned in optimized,
+    unchecked AArch64 GCC builds (not refx's file; accepted as the
+    flag's regression test).
+  - The finding behind it, for later GCC vm gaps: on the M4 master
+    runs vm at 1.24 s at about one load address in 16 and 1.32 s at
+    the rest (ASLR off, 16 KiB apart), and best of 25 under ASLR
+    usually lands on the fast one; unaligned m9 ran 1.33-1.40 s at
+    every address and in each of 48 placements of its entries. So a
+    GCC vm gap under about 6% can be where ASLR put the code, not a
+    code change.
+  - Glue (858ced8d): the flags live in `SWASHM_GCCARM64FLAGS`, and
+    tools/CMakeLists.txt removes them from the cross-compiled pe64,
+    pe32 and armhf gate objects, which had inherited the Mac host's
+    flags (pe64 10,440 -> 11,970 and pe32 15,815 -> 18,325 instructions,
+    padded objects no Windows build makes). Back at round w2's counts.
+  - No outcome or count moved: spec3's digest and the dispatch and
+    spill baselines unchanged, none re-recorded (GNU-16 arm64's run()
+    grew to 13,780 instructions by the padding; instructions are not
+    baselined).
+  - Results (§12.2): PASS on mac, ubuntu, ppc, win and biron. Mac GCC
+    16 R1 PASS, every kernel 3/3 (vm 0.953x, 0.994x, 1.006x). biron
+    R1 PASS 3/3, fuel r61 by R2 as before.
+  - Decision on clang: its candidate and master binaries are
+    byte-identical to rounds w1 and w2 (swashm-bench 7926fbd1, master
+    d9331e77), so, as round w2 read GCC's byte-identical build, round
+    w1's first three sessions decide (PASS, hostcall 2/3), and this
+    round's (hostcall 1/3: 1.0510x, 1.0493x, 1.0501x; matmul 2/3) are
+    reported only. The library's sources changed, but nothing clang
+    compiles did. If the lead reads "build" as the sources rather than
+    the binary, this round's three fail clang hostcall by 0.0010x and
+    0.0001x, and the item goes to embed (host-call path); hostcall has
+    sat at 1.02x-1.05x since round w1.
+  - Still owed for "done": G-fuzz, 2 CPU-hours per target at
+    84f29ca6.
+
+- **M9's perf verdict and the regression gate** (the owner's decisions,
+  2026-12-13).
+  - M9 ran 49 hours, 46 of them in eight full gate rounds. Every
+    functional item passed from round 0 on; every failing round after
+    it failed G-perf alone, on kernels within a few percent of 1.05x
+    (GCC's vm on the M4 at 1.05x-1.09x, clang's hostcall at 1.05x),
+    and each fix, mostly code placement, re-ran the whole gate.
+  - M9: the owner accepted clang's §10.3 result. Gate round w3's clang
+    sessions (hostcall 1.0510x, 1.0493x, 1.0501x) ran a binary
+    byte-identical to rounds w1's and w2's (sha256 7926fbd1), whose
+    first three sessions passed, so §16 questions 13 and 14 are
+    answered as the gate read them, for M9.
+  - From M10, §10.3's regression gate replaces R1 and the clang rule:
+    geomean at most 1.03x per session, each kernel's median of three at
+    most 1.10x (above 1.05x a watch item), one set of three per build,
+    a 30-minute load wait, and a perf-only fix re-gated on the Mac alone
+    until the pre-squash full run. M5's targets and R2 stay. The reason:
+    M9's 46 gate sessions on the M4 put the geomean at 0.993x-1.016x,
+    while master against itself moved single kernels 0.95x-1.05x and
+    code placement 5-10%. Under these rules M9's rounds 0 (biron
+    hostcall 1.17x-1.19x) and v1 (biron heapsort 1.10x, at the line)
+    still fail, and round w1 passes.
+
+- **M9 merge of master** (`m9`: merge a23c8b5 of master 117d518, M8
+  and the M8 amendment; follow-ups 337581e to 312ca50, then these
+  notes). M8's decisions are followed: M9 merges second, takes lead
+  bit 5, and takes m8's regress files where they conflict.
+  - Resolution, 28 files. Each feature keeps its bit: `module.cpp`'s
+    implemented mask and `features.inc`'s `SPEC_LOADS`/`SPEC_RUNS`
+    carry both; `unit.cpp`'s `WOP_COUNT` is 464 (439 + 20 + 5) and
+    rows may be `RELAXEDSIMD` or `FUNCREFS`. Smith: `SMITH_RELAXEDSIMD`
+    bit 4 and `SMITH_FUNCREFS` bit 5 of a lead byte read modulo 64, no
+    longer depending on the configuration; `-z` stays M8's census and
+    M9's is `-w` (M6 to M9), so `smith-census-m9*` run with `-w`.
+    Targets: chaos, resume, run and stack configure M6 to M9, fuzz_api
+    all but the peer, fuzz_diff and fuzz_oom all but the peer and M9
+    (corpusdigest's `ALL3`, `API3`, `NOPEER`). The eight regress inputs
+    both sides had re-derived take master's (lead bits 4-7 clear).
+    `bench/run.py` is m9's, a superset of master's session code;
+    `tools/remote` expects 62,562 spec3 commands. Docs and the ledger
+    keep both sides' entries, master's first.
+  - Seeds: the lead byte b of M9's 421 corpus seeds and its four
+    `fuzz_api` `m9-exec-*` inputs became (b & 0x0f) | 0x20, the corpus
+    files renamed to their new SHA-1. Fourteen seeds had been added by
+    both sides with the same bytes; master's copies stay as M8 seeds
+    beside the bit-5 copies. A probe on each tree's `corpusdigest.cpp`
+    shows the merged smith making, under the merged configurations,
+    master's module, twin, features and choice count for all 12,972
+    corpus and regress inputs of master (none had bit 5 set), and m9's
+    for all 437 inputs m9 added or changed, re-derived.
+    `fuzz/corpus.digest` is master's lines plus exactly the hashes of
+    m9's seeds; `corpusdigest -7`, `-8`, `-l` pass.
+  - The eight conflicting regress inputs reproduce their cases: a
+    dispatch probe (counts at `memxop` and the call labels) gives the
+    same counts on master, m9 and the merge: `m7-exec-grow64`
+    MEMGROWM, the `m7-exec-table64` pair the TABLE*64 family and
+    MEMINITM, `m7-exec-calli64` CALLI64, `m7-exec-tcalli64` TCALLI64,
+    `tail-host-prologue` and `tail-peer-prologue` TCALLX;
+    `m7-mem-exports` exports three memories.
+  - Glue found by the merged tree: corpusdigest's `NOPEER | SMITH_M9`
+    mixed two unnamed enums (clang rejects it under `-Werror`), and
+    the unit test's 64 MiB store pool, which each side fits alone,
+    overflowed in clang Debug (68,292,672 bytes): 96 MiB now.
+  - Re-recorded: spec3's totals (`f209d97c9e5f188d`, canon
+    `968263bb2ca9c83a`, 231 files); every file's line is master's or
+    m9's. spec2's are unchanged. Dispatch: all nine keys re-measured,
+    each m9's; not re-recorded.
+  - Owed before the squash: the full gate (§9.7) on the merged library,
+    every host and G-perf under §10.3's rules for M9, and G-fuzz's 2
+    CPU-hours per target, which now also covers M8's relaxed SIMD
+    and the M8 amendment's open `fuzz_validdiff` line.
+
+- **M9 gate round m1** (`m9`; library e0676336, the merge of master
+  and its follow-ups, unchanged by this round). Logs: scratchpad
+  `m9m/gate-m1.md`, `m9m/gate/m1`. utmctl at 08:32: ubuntu and
+  Windows 11 (ARM64) started; XP does not gate M9; rat.local unused.
+  - Functional items PASS on mac, ubuntu, ppc, win and biron (§12.2's
+    paragraph has the numbers). No glue commit: nothing in the library,
+    the tests or the gates needed one. The ubuntu VM's `/tmp`, a tmpfs
+    with a per-user quota, filled up during the first matrix (scp and
+    the fetch failed with "Disk quota exceeded"); rounds w1 and w2's
+    VM directories were removed and the run repeated, all 54 steps ok.
+  - Load verdicts: with `FUNCREFS` clear, identical to master 117d518's
+    (status, function, offset, message) under masks 1, 3, 7, 15, 23,
+    31, 39, 63, 71, 103, 127, 135, 255 and 767; with `RELAXEDSIMD`
+    clear and `FUNCREFS` set, identical to m9 d6e033fc's under 257,
+    263, 265, 271, 287, 319, 351, 383 and 895; over 10,597 spec2, spec3
+    and `tests/wast` modules and 18,048 corpus and regress inputs.
+  - Nothing re-recorded: spec2's and spec3's digests, the dispatch and
+    spill baselines and `fuzz/corpus.digest` are as the merge left them.
+  - G-perf, the first gate under §10.3's regression gate (the owner's
+    decision of 2026-12-13, applied from this gate on): one set of
+    three sessions per compiler and host, best of 25 against master
+    117d518, niceness 0, no load wait ran out. PASS everywhere: clang
+    geomeans 1.008x, 1.008x, 1.009x, GCC 1.003x, 0.997x, 1.000x, biron
+    0.999x in all three; the worst medians clang matmul 1.041x (1.0406x,
+    1.0361x, 1.0805x) and hostcall 1.036x, biron hostcall 1.020x, GCC
+    matmul 1.024x; no median above 1.05x, so no watch item. M9's old
+    rules give the same: GCC and biron R1 PASS 13/13, clang by R1's
+    rule PASS (matmul 2/3).
+  - FAIL, M5's fuel target on biron (§10.2, unchanged by the new gate):
+    fuel r61 geomean 0.995x, crc32 1.102x (limit 1.10x; M8's gate read
+    1.102x and round w3 1.100x), and R2 fails with it: the master
+    sessions before and after the fuel run put hostcall at 1.0204x (s1)
+    and 1.0241x (s2), against R2's 2% (s3: tailcall 1.0223x). hostcall
+    on biron has sat at 1.016x-1.024x against master since round w1
+    (simd 1.017x here); round w3's R2 passed at 1.0183x. Per §10.2 the
+    verdict is the first run's or R2's, so no fuel rerun was made. A
+    perf-only item: G-perf alone fails, every functional item passes;
+    the owner of the host-call path (embed) or the owner's reading of
+    R2 decides it.
+  - Accepted by the owner, 2026-12-13: both misses are within a
+    fraction of a point of their limits and match readings master or
+    earlier rounds already had, so they are not M9's regressions. Fix
+    round m2 (code placement for x86-64 GCC in `h_ctl.inc`,
+    `h_ref.inc` and `interp.cpp`, branch `m9-fix-m2`) was stopped
+    unmeasured and is not merged.
+  - G-fuzz at 3bcb88b, 2 CPU-hours per target, all eleven clean (no
+    findings, exit 0; `campaign.sh -O 2` clean), closing the M8
+    amendment's +dirty fuzz_validdiff row. M9 is done.
+  - The gate's cost, and four cuts from M10 (the owner's decision,
+    2026-12-13; §10.3). The merge with its two reviews took 46
+    minutes, the functional gate 44, and G-perf 66, its three sessions
+    per compiler and host at best of 25 plus M5's targets; then a fix
+    round spent 1 h 45 on two kernels near their limits. From M10:
+    a merge of master, and any change off the execution path, skips
+    G-perf; sessions are best of 11; M5's targets run once, in the
+    release gate, judged against master, and R2 is retired; biron's
+    sessions overlap the functional gate.

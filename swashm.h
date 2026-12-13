@@ -158,12 +158,19 @@ swashm_Str swashm_statusname(int status);
 
 // Value types and values
 
-// A value type. The low byte is the binary encoding's code. Reference
-// types are nullable unless SWASHM_NONNULL is set, so SWASHM_FUNCREF is
-// funcref, (ref null func). A concrete reference type (3.0) has
-// SWASHM_CONCRETE set and a type index in the upper 32 bits: relative
-// to the module in module introspection, relative to the store
-// everywhere else (see swashm_reftype).
+// A value type. For a numeric, vector or abstract reference type the
+// low byte is the binary encoding's code. Reference types are nullable
+// unless SWASHM_NONNULL is set, so SWASHM_FUNCREF is funcref, (ref null
+// func), and SWASHM_FUNCREF | SWASHM_NONNULL is (ref func). A concrete
+// reference type (3.0, SWASHM_F_FUNCREFS) is not its binary code
+// (0x63/0x64 and an index): it is 0x201, SWASHM_CONCRETE with low byte
+// 0x01, plus SWASHM_NONNULL for (ref $t), and a function type's index
+// in the upper 32 bits, relative to the module in module introspection
+// (importinfo, exportinfo, modulesig) and to the store everywhere else.
+// Recognize one by (t & SWASHM_CONCRETE), and build one only with
+// swashm_reftype: other bits with SWASHM_CONCRETE are not a type. A
+// value's type must be its slot's declared type exactly; a (ref $t)
+// holds a function whose type is $t or a declared subtype of it.
 typedef unsigned long long swashm_Type;
 
 enum {
@@ -185,7 +192,7 @@ enum {
     SWASHM_ARRAYREF      = 0x6a,     // reserved for GC
     SWASHM_NULLREF       = 0x71,     // reserved for GC: (ref null none)
     SWASHM_NONNULL       = 0x100,    // flag: (ref ht), not (ref null ht)
-    SWASHM_CONCRETE     = 0x200,    // flag: concrete heap type, index above
+    SWASHM_CONCRETE      = 0x200,    // flag: concrete heap type, index above
 };
 
 // The 16-byte little-endian image of a v128, on every host.
@@ -194,8 +201,10 @@ typedef struct {
 } swashm_V128;
 
 // An untagged value. Integers are sign-agnostic: i32 and i64 hold the
-// bits. f32 and f64 hold IEEE encodings. A funcref is a function or 0.
-// An externref or exnref is a reference word, 0 for null (see below).
+// bits. f32 and f64 hold IEEE encodings. A funcref, nullfuncref or
+// concrete (ref null? $t) is a function or 0 in func, never in ref. An
+// externref or exnref is a reference word in ref, 0 for null (see
+// below).
 typedef union {
     int                i32;
     long long          i64;
@@ -239,7 +248,10 @@ enum {
     SWASHM_F_MEMORY64    = 1<<6,    // 3.0 64-bit memories and tables
     SWASHM_F_RELAXEDSIMD = 1<<7,    // 3.0 relaxed SIMD, deterministic;
                                     //   needs SWASHM_F_SIMD
-    SWASHM_F_FUNCREFS    = 1<<8,    // 3.0 typed function references
+    SWASHM_F_FUNCREFS    = 1<<8,    // 3.0 typed function references, rec
+                                    //   groups and subtypes of function
+                                    //   types; return_call_ref also
+                                    //   needs SWASHM_F_TAILCALL
     SWASHM_F_EXCEPTIONS  = 1<<9,    // 3.0 exception handling (exnref)
     SWASHM_F_GC          = 1<<10,   // reserved: GC modules get SWASHM_LIMIT
     SWASHM_F_V2 = SWASHM_F_MVP | SWASHM_F_POSTMVP | SWASHM_F_SIMD,
@@ -353,8 +365,8 @@ swashm_Port swashm_exportinfo(swashm_Module *, swashm_Size i);
 swashm_Size swashm_exportindex(swashm_Module *, swashm_Str name);
 
 // A function type of the module by type index, for resolving concrete
-// reference types (3.0) in introspection. Empty if out of range or not a
-// function type.
+// reference types (3.0) in introspection: its own concrete indexes are
+// module-relative too. Empty if out of range or not a function type.
 swashm_Signature swashm_modulesig(swashm_Module *, swashm_Size typeidx);
 
 // A custom section, kept with SWASHM_LOAD_CUSTOM.
@@ -446,7 +458,8 @@ swashm_FuncType *swashm_newfunctype(swashm_Store *,
 swashm_Signature swashm_signature(swashm_FuncType *);
 
 // A concrete reference type to a function type (3.0): (ref $t), or
-// (ref null $t) when nullable, relative to the type's store.
+// (ref null $t) when nullable, relative to the type's store. Host
+// function types, tables and globals may use it; 0 for a bad type.
 swashm_Type swashm_reftype(swashm_FuncType *, int nullable);
 
 // A host function invocation. Arguments arrive in slots, one 64-bit
@@ -455,7 +468,8 @@ swashm_Type swashm_reftype(swashm_FuncType *, int nullable);
 //   i32, f32   low 32 bits (upper bits zero in, ignored out)
 //   i64, f64   all 64 bits
 //   v128       two slots holding the 16-byte LE image: copy with memcpy
-//   funcref    a swashm_Func pointer converted to an integer, or 0
+//   funcref    a swashm_Func pointer converted to an integer, or 0;
+//              also nullfuncref (always 0) and concrete (ref null? $t)
 //   externref  an externref word (swashm_externref)
 //   exnref     an exnref word (3.0)
 typedef struct {

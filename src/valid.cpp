@@ -13,8 +13,16 @@
 // it checks or pushes beyond two, plus a br_table's targets and labels,
 // and the budget is checked after every instruction. The stacks grow by
 // doubling from the back of scratch, which is restored after the body.
+//
+// Typed function references (M9, FUNCREFS, §11.6): types decode with
+// types.cpp's 3.0 readers, every type equality is subtyping (vsub), and
+// non-defaultable locals are tracked in Vstate.inits, a bit per local
+// and an undo log restored at each else and end. In unreachable code
+// ref.as_non_null and br_on_null push the reference's (ref bot), VBOTREF
+// here, a subtype of every reference type and of nothing else. Without
+// the bit every reader, verdict and message is 2.0's.
 // Owner: M1 valid; M6 tail adds the tail calls; M7 memv memory indexes
-// and address types (§11.4).
+// and address types (§11.4); M9 valid typed references.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -32,6 +40,7 @@ struct Vstate {
     u32    ninstr;              // instructions so far: br_table's stamps
     ValType addr;               // the instruction's memory's address type,
                                 //   from vmemarg, for vbegin and vdone
+    LocalInits inits;           // M9: set is 0 without non-defaultable locals
 #ifdef SWASHM_TEST
     i32    nhooks;              // hooks run, xbegin and xfinish included
     Vtrace trace[32];           // the first of them
@@ -67,6 +76,12 @@ static char const *const vunknowns[][11] = {
 #undef VNUMBERED
 
 
+// The reference's (ref bot), its peek_ref of a missing operand made
+// non-null: a code no decoder produces, only in unreachable frames, so
+// no hook sees it.
+enum : u32 { VBOTREF = 0x02 };
+
+
 // Errors
 
 static b32 vinvalid(Xlat *x, char const *msg)
@@ -83,6 +98,12 @@ static b32 vmismatch(Xlat *x)
 static b32 vunknown(Xlat *x, i32 kind, u64 index)
 {
     return vinvalid(x, vunknowns[kind][index<10 ? index+1 : 0]);
+}
+
+static b32 vgclimit(Xlat *x)
+{
+    failat(x->err, x->at, SWASHM_LIMIT, "unsupported feature: gc");
+    return 0;
 }
 
 static b32 vframelimit(Xlat *x)
@@ -113,6 +134,84 @@ static void vbadtype(Reader *r, u8 *at)
 static iz vleft(Xlat *x, Reader *r)
 {
     return x->ld->base + x->ld->len - r->beg;
+}
+
+
+// Types (§4.1, §11.6)
+
+// a <: b: vtsub, plus VBOTREF below every reference type.
+static b32 vsub(Xlat *x, ValType a, ValType b)
+{
+    if (a == VBOTREF) {
+        return b==VBOTREF || vtisref(b);
+    }
+    return vtsub(x->m, a, b);
+}
+
+// A reference type as an operand: a module's, or VBOTREF.
+static b32 vrefish(ValType t)
+{
+    return vtisref(t) || t==VBOTREF;
+}
+
+// The non-null form of a reference operand of type t, VBOTREF when t is
+// unknown (VT_BOT) or bottom.
+static ValType vnonnull(ValType t)
+{
+    return t==VT_BOT || t==VBOTREF ? (ValType)VBOTREF : t & ~(u32)VT_NULLABLE;
+}
+
+// A decoded 3.0 type as the reference's check_valtype sees it: a
+// concrete index must name a type, and GC's abstract heap types are
+// LIMIT under FUNCREFS (§5.6). Every module type is a function type,
+// since struct and array types are LIMIT in the type section.
+static b32 vtypeok(Xlat *x, ValType t)
+{
+    switch (t & 0xff) {
+    case VT_CONCRETE: {
+        u32 i = (u32)vtindex(t);
+        return i<(u32)x->m->ntypes || vunknown(x, UK_TYPE, i);
+    }
+    case HT_ANY: case HT_EQ: case HT_I31: case HT_STRUCT: case HT_ARRAY:
+    case HT_NONE:
+        return vgclimit(x);
+    }
+    return 1;
+}
+
+
+// Non-defaultable locals (§11.6): Vstate.inits
+
+// Does local i hold a value?
+static b32 vlocalset(Xlat *x, u32 i)
+{
+    u32 *set = x->v->inits.set;
+    return !set || set[i>>5]>>(i&31) & 1;
+}
+
+// local.set or local.tee of local i. The log holds each local at most
+// once, since only an unset local enters it, so its capacity, the count
+// of non-defaultable locals, always suffices.
+static void vinitlocal(Xlat *x, u32 i)
+{
+    LocalInits *li = &x->v->inits;
+    if (vlocalset(x, i)) {
+        return;
+    }
+    affirm(li->nundo < li->capundo);
+    li->set[i>>5] |= 1u << (i&31);
+    li->undo[li->nundo++] = (i32)i;
+}
+
+// Forget the initializations since the log had length mark, at an else
+// or an end: they don't outlive their block.
+static void vuninit(Xlat *x, i32 mark)
+{
+    LocalInits *li = &x->v->inits;
+    while (li->nundo > mark) {
+        i32 i = li->undo[--li->nundo];
+        li->set[i>>5] &= ~(1u << (i&31));
+    }
 }
 
 
@@ -214,7 +313,7 @@ static b32 vcheck(Xlat *x, ValType *ts, i32 n, i32 skip)
     for (i32 i = 0; i < n; i++) {
         i32 depth = skip + n - 1 - i;
         if (depth < avail) {
-            if (!vtsub(x->m, x->opd[x->nopd-1-depth].type, ts[i])) {
+            if (!vsub(x, x->opd[x->nopd-1-depth].type, ts[i])) {
                 return vmismatch(x);
             }
         } else if (!c->unreachable) {
@@ -547,8 +646,13 @@ static ValType vvaltypeof(Xlat *x, u32 b)
     return VT_BOT;
 }
 
+// A value type: under FUNCREFS 3.0's, through types.cpp's reader, which
+// the caller checks with vtypeok; else 2.0's byte. VT_BOT on error.
 static ValType vvaltype(Xlat *x, Reader *r)
 {
+    if (x->m->features & SWASHM_F_FUNCREFS) {
+        return readvaltype(r, x->m->features);
+    }
     u8     *at = r->beg;
     ValType t  = vvaltypeof(x, readbyte(r));
     if (!t && !r->err->status) {
@@ -572,7 +676,9 @@ static b32 vblocktype(Xlat *x, Reader *r, Ctl *c)
         c->bt = BT_EMPTY;
         return 1;
     }
-    ValType t = vvaltypeof(x, *at);
+    u32     features = x->m->features;
+    b32     v3       = !!(features & SWASHM_F_FUNCREFS);
+    ValType t        = v3 ? VT_BOT : vvaltypeof(x, *at);
     if (t) {
         r->beg++;
         c->bt       = BT_VAL;
@@ -585,11 +691,21 @@ static b32 vblocktype(Xlat *x, Reader *r, Ctl *c)
     s.err = &e;
     i64 idx = reads33(&s);
     if (e.status || idx<0 || idx>0x7fffffff ||
-        !(x->m->features & SWASHM_F_POSTMVP)) {
+        !(features & SWASHM_F_POSTMVP)) {
         // multi-value is POSTMVP; the reference wraps the s33 to an i32,
         // so an index of 2^31 and up is negative to it, hence malformed
-        vbadtype(r, at);
-        return 0;
+        if (!v3) {
+            vbadtype(r, at);
+            return 0;
+        }
+        t = readvaltype(r, features);       // 3.0: its error, if any
+        if (!t || !vtypeok(x, t)) {
+            return 0;
+        }
+        c->bt       = BT_VAL;
+        c->type     = t;
+        c->nresults = 1;
+        return 1;
     }
     r->beg = s.beg;
     if (idx >= x->m->ntypes) {
@@ -704,6 +820,9 @@ static void vparam(Xlat *x, Reader *r, i32 wop)
             vinvalid(x, "invalid result arity");
             return;
         }
+        if (!vtypeok(x, t)) {
+            return;
+        }
         ValType ts[3] = {t, t, VT_I32};
         if (!vcheck(x, ts, 3, 0)) {
             return;
@@ -719,7 +838,7 @@ static void vparam(Xlat *x, Reader *r, i32 wop)
         x->v->moved += 2;
         t = vtypeat(x, 1);
         ValType u = vtypeat(x, 2);
-        if (t && (vtisref(t) || (t&0xff)==VT_CONCRETE)) {
+        if (t && vrefish(t)) {
             vmismatch(x);
             return;
         }
@@ -750,6 +869,10 @@ static void vlocal(Xlat *x, Reader *r, i32 wop)
         vunknown(x, UK_LOCAL, i);
         return;
     }
+    if (wop==WOP_LOCALGET && !vlocalset(x, i)) {
+        vinvalid(x, "uninitialized local");
+        return;
+    }
     Vsig s = {};
     if (wop != WOP_LOCALGET) {
         s.pop[s.npop++] = x->locals[i];
@@ -762,6 +885,9 @@ static void vlocal(Xlat *x, Reader *r, i32 wop)
         xlocal(x, wop, i);
     }
     vdonesig(x, &s);
+    if (wop!=WOP_LOCALGET && !x->err->status) {
+        vinitlocal(x, i);                   // reachable or not, as 3.0
+    }
 }
 
 static void vglobal(Xlat *x, Reader *r, i32 wop)
@@ -996,23 +1122,33 @@ static b32 vdeclared(Xlat *x, u32 f)
     return refs && refs[f>>3]>>(f&7) & 1;
 }
 
-// ref.null, ref.is_null, ref.func
+// ref.null, ref.is_null, ref.func, and ref.as_non_null (M9). Under
+// FUNCREFS ref.null takes any heap type, and ref.func is (ref $t), t
+// its function's type.
 static void vref(Xlat *x, Reader *r, i32 wop)
 {
     Vsig s = {};
     u32  f = 0;
     switch (wop) {
     case WOP_REFNULL: {
-        u8 *at = r->beg;
-        u8  b  = readbyte(r);
-        if (x->err->status) {
-            return;
-        }
-        ValType t = b==HT_FUNC   ? VT_FUNCREF   :
-                    b==HT_EXTERN ? VT_EXTERNREF : VT_BOT;
-        if (!t) {
-            vbadtype(r, at);
-            return;
+        ValType t = VT_BOT;
+        if (x->m->features & SWASHM_F_FUNCREFS) {
+            t = readheaptype(r, x->m->features);    // (ref null ht)
+            if (x->err->status || !vtypeok(x, t)) {
+                return;
+            }
+        } else {
+            u8 *at = r->beg;
+            u8  b  = readbyte(r);
+            if (x->err->status) {
+                return;
+            }
+            t = b==HT_FUNC   ? VT_FUNCREF   :
+                b==HT_EXTERN ? VT_EXTERNREF : VT_BOT;
+            if (!t) {
+                vbadtype(r, at);
+                return;
+            }
         }
         if (!vroom(x, 0, &t, 1)) {
             return;
@@ -1030,7 +1166,7 @@ static void vref(Xlat *x, Reader *r, i32 wop)
             return;
         }
         ValType t = vtypeat(x, 0);
-        if (t && !vtisref(t)) {
+        if (t && !vrefish(t)) {
             vmismatch(x);
             return;
         }
@@ -1059,27 +1195,55 @@ static void vref(Xlat *x, Reader *r, i32 wop)
             return;
         }
         s = Vsig{0, 1, {}, VT_FUNCREF};
+        if (x->m->features & SWASHM_F_FUNCREFS) {
+            s.push = vtref(x->m->functypes[f], 0);
+        }
         if (vbeginsig(x, wop, &s)) {
             xmisc(x, wasmops[wop].irop, f, 0);
         }
         vdonesig(x, &s);
         return;
+
+    case WOP_REFASNONNULL: {
+        // The reference peeks: [(ref null ht)] -> [(ref ht)]
+        x->v->moved++;
+        if (!vhas(x, 1)) {
+            return;
+        }
+        ValType t = vtypeat(x, 0);
+        if (t && !vrefish(t)) {
+            vmismatch(x);
+            return;
+        }
+        s = Vsig{1, 1, {t}, vnonnull(t)};
+        if (!vroom(x, 1, &s.push, 1)) {
+            return;
+        }
+        if (vhook(x, wop)) {
+            xsimple(x, IR_REFASNN, 1, 1, s.push);
+        }
+        vdonesig(x, &s);
+        return;
+    }
     }
     affirm(0);
 }
 
-// call, call_indirect, and the tail calls return_call and
-// return_call_indirect (§11.1): the callee's results must match the
-// function's, checked before its parameters as the reference does, and
-// then the frame becomes unreachable. 3.0's match is subtyping, which
-// is equality until typed references (M9).
+// call, call_indirect, call_ref (M9), and the tail calls return_call,
+// return_call_indirect (§11.1) and return_call_ref: the callee's results
+// must match the function's, checked before its parameters as the
+// reference does, and then the frame becomes unreachable. 3.0's match
+// is subtyping. call_indirect's index and call_ref's (ref null $t) are
+// on top of the arguments.
 static void vcall(Xlat *x, Reader *r, i32 wop)
 {
     swashm_Module *m        = x->m;
     i32            indirect = wop==WOP_CALLINDIRECT ||
                               wop==WOP_RETURNCALLINDIRECT;
+    i32            ref      = wop==WOP_CALLREF || wop==WOP_RETURNCALLREF;
     i32            tail     = wop==WOP_RETURNCALL ||
-                              wop==WOP_RETURNCALLINDIRECT;
+                              wop==WOP_RETURNCALLINDIRECT ||
+                              wop==WOP_RETURNCALLREF;
     u32            index    = readu32(r);
     u32            table    = 0;
     if (indirect) {
@@ -1094,7 +1258,13 @@ static void vcall(Xlat *x, Reader *r, i32 wop)
     }
 
     DefType *d = 0;
-    if (!indirect) {
+    if (ref) {
+        if (index >= (u32)m->ntypes) {
+            vunknown(x, UK_TYPE, index);
+            return;
+        }
+        d = m->types + index;
+    } else if (!indirect) {
         if (index >= (u32)m->nfuncs) {
             vunknown(x, UK_FUNC, index);
             return;
@@ -1125,7 +1295,7 @@ static void vcall(Xlat *x, Reader *r, i32 wop)
             return;
         }
         for (i32 i = 0; i < nr; i++) {
-            if (!vtsub(m, d->vals[np+i], want[i])) {
+            if (!vsub(x, d->vals[np+i], want[i])) {
                 vmismatch(x);
                 return;
             }
@@ -1133,10 +1303,11 @@ static void vcall(Xlat *x, Reader *r, i32 wop)
         x->v->extra += nr>2 ? nr-2 : 0;
     }
 
-    i32     npop = indirect + np;
-    ValType cond = indirect ? tableaddr(m, table) : VT_I32;  // the index
-    if ((indirect && !vcheck(x, &cond, 1, 0)) ||
-        !vcheck(x, d->vals, np, indirect) ||
+    i32     top  = indirect || ref;
+    i32     npop = top + np;
+    ValType cond = indirect ? tableaddr(m, table) : vtref(index, 1);
+    if ((top && !vcheck(x, &cond, 1, 0)) ||
+        !vcheck(x, d->vals, np, top) ||
         !vroom(x, npop, d->vals+np, nr)) {
         return;
     }
@@ -1160,7 +1331,8 @@ static void vcall(Xlat *x, Reader *r, i32 wop)
 static void vblock(Xlat *x, Reader *r, i32 wop)
 {
     Ctl c = {};
-    c.op = wop==WOP_LOOP ? CTL_LOOP : wop==WOP_IF ? CTL_IF : CTL_BLOCK;
+    c.op    = wop==WOP_LOOP ? CTL_LOOP : wop==WOP_IF ? CTL_IF : CTL_BLOCK;
+    c.inits = x->v->inits.nundo;
     if (!vblocktype(x, r, &c)) {
         return;
     }
@@ -1236,6 +1408,7 @@ static void velse(Xlat *x, Reader *r, u8 *at)
     x->top  = c->base;
     c->op          = CTL_ELSE;
     c->unreachable = 0;
+    vuninit(x, c->inits);
     ValType *ps = vparams(x, c);
     for (i32 i = 0; i<c->nparams && vpush(x, ps[i]); i++) {}
 }
@@ -1252,7 +1425,7 @@ static void vend(Xlat *x)
         ValType *ps = vparams(x, c);
         b32      ok = c->nparams == c->nresults;
         for (i32 i = 0; ok && i<c->nparams; i++) {
-            ok = ps[i] == rs[i];
+            ok = vsub(x, ps[i], rs[i]);
         }
         if (!ok) {
             vmismatch(x);
@@ -1265,6 +1438,7 @@ static void vend(Xlat *x)
     Ctl f = x->ctl[--x->nctl];
     x->nopd = f.height;
     x->top  = f.base;
+    vuninit(x, f.inits);
     if (x->nctl) {
         rs = vresults(x, &f);
         for (i32 i = 0; i<f.nresults && vpush(x, rs[i]); i++) {}
@@ -1279,6 +1453,70 @@ static Ctl *vtarget(Xlat *x, u32 l)
         return 0;
     }
     return x->ctl + x->nctl - 1 - l;
+}
+
+// The top n entries become ts, the label's types, after a conditional
+// branch: retyped in place, keeping their locations, or in unreachable
+// code popped (those there are) and pushed afresh. A nonzero top keeps
+// one more entry above them, which becomes that type (br_on_null).
+static void vrelabel(Xlat *x, ValType *ts, i32 n, ValType top)
+{
+    i32 k = top ? 1 : 0;
+    if (vframe(x)->unreachable) {
+        vdrop(x, n+k);
+        for (i32 i = 0; i<n && vpush(x, ts[i]); i++) {}
+        if (top) {
+            vpush(x, top);
+        }
+    } else {
+        for (i32 i = 0; i < n; i++) {
+            x->opd[x->nopd-k-n+i].type = ts[i];
+        }
+        if (top) {
+            x->opd[x->nopd-1].type = top;
+        }
+        x->v->moved += n;
+    }
+}
+
+// br_on_null (M9): [ts (ref null ht)] -> [ts (ref ht)], taken on null.
+// The reference peeks for ht, a mismatch if the top is no reference. A
+// retyped entry keeps its width, so only the unreachable case's fresh
+// pushes can grow the frame, and vpush checks those.
+static void vbronnull(Xlat *x, Ctl *t, ValType *ts, i32 n)
+{
+    x->v->moved++;
+    ValType ref = vtypeat(x, 0);
+    if (ref && !vrefish(ref)) {
+        vmismatch(x);
+        return;
+    }
+    if (!vhas(x, 1) || !vcheck(x, ts, n, 1)) {
+        return;
+    }
+    if (vhook(x, WOP_BRONNULL)) {
+        xbr(x, WOP_BRONNULL, t);
+    }
+    vrelabel(x, ts, n, vnonnull(ref));
+}
+
+// br_on_non_null (M9): the label's types end in a reference (ref? ht),
+// and [ts (ref null ht)] -> [ts], taken when not null, carrying it.
+static void vbronnonnull(Xlat *x, Ctl *t, ValType *ts, i32 n)
+{
+    if (!n || !vtisref(ts[n-1])) {
+        vmismatch(x);
+        return;
+    }
+    ValType want = ts[n-1] | VT_NULLABLE;
+    if (!vcheck(x, &want, 1, 0) || !vcheck(x, ts, n-1, 1)) {
+        return;
+    }
+    if (vhook(x, WOP_BRONNONNULL)) {
+        xbr(x, WOP_BRONNONNULL, t);
+    }
+    vdrop(x, 1);
+    vrelabel(x, ts, n-1, 0);
 }
 
 static void vbr(Xlat *x, Reader *r, i32 wop)
@@ -1306,6 +1544,14 @@ static void vbr(Xlat *x, Reader *r, i32 wop)
         return;
     }
 
+    if (wop == WOP_BRONNULL) {
+        vbronnull(x, t, ts, n);
+        return;
+    } else if (wop == WOP_BRONNONNULL) {
+        vbronnonnull(x, t, ts, n);
+        return;
+    }
+
     // br_if: the values stay, retyped to the label's
     if (!vcheck(x, &cond, 1, 0) || !vcheck(x, ts, n, 1) ||
         !vroom(x, n+1, ts, n)) {
@@ -1315,15 +1561,7 @@ static void vbr(Xlat *x, Reader *r, i32 wop)
         xbr(x, wop, t);
     }
     vdrop(x, 1);
-    if (vframe(x)->unreachable) {
-        vdrop(x, n);
-        for (i32 i = 0; i<n && vpush(x, ts[i]); i++) {}
-    } else {
-        for (i32 i = 0; i < n; i++) {
-            x->opd[x->nopd-n+i].type = ts[i];
-        }
-        x->v->moved += n;
-    }
+    vrelabel(x, ts, n, 0);
 }
 
 // br_table: check a label's types against the operands below the index,
@@ -1341,7 +1579,7 @@ static b32 vbrlabel(Xlat *x, Ctl *t, i32 arity)
     x->v->extra += n;
     for (i32 i = 0; i < n; i++) {
         i32 depth = n - i;
-        if (depth<avail && !vtsub(x->m, x->opd[x->nopd-1-depth].type, ts[i])) {
+        if (depth<avail && !vsub(x, x->opd[x->nopd-1-depth].type, ts[i])) {
             return vmismatch(x);
         }
     }
@@ -1431,6 +1669,8 @@ static void vcontrol(Xlat *x, Reader *r, i32 wop, u8 *at)
         return;
     case WOP_BR:
     case WOP_BRIF:
+    case WOP_BRONNULL:
+    case WOP_BRONNONNULL:
         vbr(x, r, wop);
         return;
     case WOP_BRTABLE:
@@ -1476,7 +1716,13 @@ static void vinstr(Xlat *x, Reader *r)
     }
 
     i32 wop = wasmoprow(prefix, code);
-    if (wop<0 || !(wasmops[wop].feature & features)) {
+    if (!prefix && (code==0xfb || code==0xd3) &&     // 0xfb, ref.eq: §5.6
+        (features & SWASHM_F_FUNCREFS)) {
+        failat(r, at, SWASHM_LIMIT, "unsupported feature: gc");
+        return;
+    }
+    if (wop<0 || !(wasmops[wop].feature & features) ||
+        (wop==WOP_RETURNCALLREF && !(features & SWASHM_F_TAILCALL))) {
         failat(r, at, SWASHM_MALFORMED, "illegal opcode");
         return;
     }
@@ -1532,8 +1778,36 @@ static void vstep(Xlat *x, Reader *r)
     }
 }
 
+// Under FUNCREFS, with any local that is not defaultable: Vstate.inits,
+// every parameter and every defaultable local set.
+static b32 vlocalinits(Xlat *x, i32 nparams)
+{
+    i32 nondefault = 0;
+    for (i32 i = nparams; i < x->nlocals; i++) {
+        nondefault += !vtdefaultable(x->locals[i]);
+    }
+    if (!nondefault) {
+        return 1;
+    }
+    LocalInits *li = &x->v->inits;
+    li->set  = makeback<u32>(x->scratch, (x->nlocals + 31)/32);
+    li->undo = makeback<i32>(x->scratch, nondefault);
+    if (!li->set || !li->undo) {
+        return voom(x);
+    }
+    li->capundo = nondefault;
+    for (i32 i = 0; i < x->nlocals; i++) {
+        if (i<nparams || vtdefaultable(x->locals[i])) {
+            li->set[i>>5] |= 1u << (i&31);
+        }
+    }
+    return 1;
+}
+
 // The locals: a vector of (count, type) runs, summed in 64 bits, then
-// expanded after the parameters into x->locals. Sets x->stackbase.
+// expanded after the parameters into x->locals, each run's type checked
+// as the reference's check_local does (3.0). Sets x->stackbase, and
+// under FUNCREFS Vstate.inits.
 static b32 vlocals(Xlat *x, Reader *r, DefType *type)
 {
     u8 *at    = r->beg;
@@ -1575,6 +1849,9 @@ static b32 vlocals(Xlat *x, Reader *r, DefType *type)
     for (u32 i = 0; i < nruns; i++) {
         u32     count = readu32(&runs);
         ValType t     = vvaltype(x, &runs);
+        if (count && !vtypeok(x, t)) {     // an empty run has no local
+            return 0;
+        }
         for (u32 j = 0; j < count; j++) {
             locals[k++] = t;
         }
@@ -1582,7 +1859,11 @@ static b32 vlocals(Xlat *x, Reader *r, DefType *type)
     x->locals    = locals;
     x->nlocals   = n;
     x->stackbase = vslots(locals, n);
-    return x->stackbase<=SWASHM_MAXFRAME || vframelimit(x);
+    if (x->stackbase > SWASHM_MAXFRAME) {
+        return vframelimit(x);
+    }
+    return !(x->m->features & SWASHM_F_FUNCREFS) ||
+           vlocalinits(x, type->nparams);
 }
 
 // Set up the Xlat for a body: the locals, ctl[0], then xbegin.

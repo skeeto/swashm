@@ -4,9 +4,10 @@
 // function first counts its entry in the global "entries" and calls
 // another, so any call recurses until a stack runs out; with tail
 // calls, the call is sometimes a return_call, and goes now and then
-// through a table, through the peer instance and back, or to a host
-// function that traps (smith_tail.cpp's altprologue), so that the stack
-// runs out on each call path, tail calls' included. Then the
+// through a table, through the peer instance and back, to a host
+// function that traps, or with typed function references through
+// call_ref (smith_tail.cpp's altprologue), so that the stack runs out
+// on each call path, tail calls' included. Then the
 // harness's: the value stack size and frame record count of the exec,
 // the slicing, and the export to call. The module loads once, optimized,
 // and runs in fresh stores with that exec configuration, reentering on
@@ -122,7 +123,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     SmithConfig    cfg = {};
     cfg.recurse  = 1;
-    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9;
     Smith          sm  = smith(&a, input, len, cfg);
     Stream         st  = newstream(input, len, sm.used);
     swashm_Module *m   = loadsmith(&a, sm.wasm, sm.len, 0);

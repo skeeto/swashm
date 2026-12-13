@@ -11,11 +11,11 @@
 //     function of a built-in module (below), and then the mutations;
 //     after a "\0M7\0" prefix, of the M7 built-in module, with an i64
 //     memory, a second and a third memory and a table64.
-// The generator knows the tail calls' rules (§11.1): TCALLX, TCALLI and
-// TCALLI64 are usually followed by RETN base, R, and a tail callee's results
-// usually take the function's R slots, so variants of both pass and
-// their mutants test the rules. Every variant is checked in its
-// function's place in m->codes, where it runs.
+// The generator knows the tail calls' rules (§11.1): TCALLX, TCALLI,
+// TCALLI64 and TCALLR are usually followed by RETN base, R, and a tail
+// callee's results usually take the function's R slots, so variants of
+// both pass and their mutants test the rules. Every variant is checked
+// in its function's place in m->codes, where it runs.
 // Rounds of random mutations follow: bits, fields set to boundary
 // values, ops, displacements, Code fields, lengths, offset map bytes.
 // Oracles, each an abort after a message and a disassembly on stderr:
@@ -31,7 +31,10 @@
 // Any outcome but a crash or a sanitizer report passes. Inputs over 64 KiB
 // are ignored. Owner: M2 verify; M6 tail adds the tail calls, M7 memx
 // MEMX and LANEMEMX (cell 2 any offset, often near 2^32 or 2^64, cell 3
-// a memory), TCALLI64 and the M7 built-in module.
+// a memory), TCALLI64 and the M7 built-in module, M9 refx TCALLR. CALLR,
+// TCALLR, BRNULL, BRNONNULL and REFASNN come up as any op does; run, they
+// meet the chaos hook's slot values, which their handlers must check
+// (§4.7: a word called from a slot).
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -443,7 +446,7 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
             ip[3].w.lo = fvindex(r, m, x1);
             break;
         }
-        b32 tail = op-(u32)IR_TCALL<3 || op==IR_TCALLI64;
+        b32 tail = op-(u32)IR_TCALL<3 || op==IR_TCALLI64 || op==IR_TCALLR;
         if (tail && rdbyte(r)%4) {                  // a callee R can take
             if (in.format == FMT_CALLX) {
                 ip[1].ri.i = (i32)fvtailee(r, m, x1, c->rslots,
@@ -514,7 +517,23 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         }
         n += cells;
 
-        // TCALLX, TCALLI and TCALLI64 are followed by RETN base, R
+        // CALLR and TCALLR usually call a function: a REFFUNC moved in
+        // ahead of them puts one in their reference slot (M9)
+        if ((op==IR_CALLR || op==IR_TCALLR) && rdbyte(r)%4) {
+            i32 rf = irformats[irinfo[IR_REFFUNC].format].cells;
+            for (i32 i = cells-1; i >= 0; i--) {
+                ip[rf+i] = ip[i];
+            }
+            ip[0].k = ip[1].k = 0;
+            ip[0].op   = (u64)IR_REFFUNC;
+            ip[1].ri.d = ip[rf+1].r.a;
+            ip[1].ri.i = (i32)fvindex(r, m, XK_FUNC);
+            starts[nstarts++] = n - cells + rf;
+            ip += rf;
+            n  += rf;
+        }
+
+        // TCALLX, TCALLI, TCALLI64 and TCALLR are followed by RETN base, R
         // (§11.1), else verify rejects them, and their rules go untested.
         // Usually more instructions follow, past the pair.
         if (tail && op!=IR_TCALL && rdbyte(r)%8) {

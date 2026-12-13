@@ -8,7 +8,7 @@
 // loop at the end compares the two on thousands more. Also irlen,
 // linkcode's variants, and the disassembler on §6.11's examples.
 // Owner: M2 verify; M6 tail adds the tail calls, M7 memx the M and 64
-// forms.
+// forms, M9 refx the reference ops.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -896,6 +896,37 @@ static void unit_verify_bigbody()
     }
 }
 
+// A function's IR may end exactly at the end of the caller's perm arena,
+// as it does here, where nothing follows it, and verify reads no cell
+// past it: it once read cell 1 of every op, 1-cell ones too, so past
+// the last, a RETP. The arena ends at the end of a static array, which
+// AddressSanitizer guards, and starts as late as still loads.
+alignas(16) static byte uvtightperm[1<<14];
+
+static void unit_verify_tightperm()
+{
+    static u8 wasm[] = {    // (module (func (export "f")))
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01,
+        0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01,
+        0x66, 0x00, 0x00, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
+    };
+    byte *end = uvtightperm + countof(uvtightperm);
+    b32   ok  = 0;
+    for (iz n = 1; !ok && n<=countof(uvtightperm); n++) {
+        swashm_Arena perm = {end - n, end};
+        swashm_Arena scr  = {uvscratch, uvscratch + countof(uvscratch)};
+        swashm_Load  r    = swashm_load(&perm, scr,
+                                        swashm_Str{wasm, countof(wasm)}, 0);
+        ok = r.status == SWASHM_OK;
+        expect(ok || r.status==SWASHM_OOM);
+        if (ok) {
+            Code *c = r.module->codes;
+            expect((byte *)(c->ir + c->len) == end);
+        }
+    }
+    expect(ok);
+}
+
 static void unit_verify_irlen()
 {
     Cell ir[8] = {};
@@ -1425,7 +1456,7 @@ static void unit_verify_tail()
             switch (r>>40 & 3) {
             case 0:  f->ir[cell].r.a  = (u16)(r>>24 & 7);           break;
             case 1:  f->ir[cell].r.b  = (u16)(r>>24 & 3);           break;
-            case 2:  f->ir[cell].op   = (u64)IR_TCALL + (r>>24)%6;  break;
+            case 2:  f->ir[cell].op   = (u64)IR_TCALL + (r>>24)%7;  break;
             case 3:  f->ir[cell].w.lo = (u32)(r>>24 & 7);           break;
             }
         }
@@ -1560,6 +1591,99 @@ static void unit_verify_memx()
     uvmod.m.nmems = 1;
 }
 
+// M9 (§11.6): CALLR and TCALLR are CALLI's format without a table: a
+// function type in cell 2's w.lo, w.hi 0, the base checked by the type,
+// r.a a scalar slot; TCALLR has TCALLI's tail rules. BRNULL and
+// BRNONNULL are checked as BRCM, REFASNN's r.a as RET1's.
+static void unit_verify_ref()
+{
+    Cell *ip = uvone(IR_CALLR);
+    ip[1].r = {15, 15, 0, 0};
+    ip[2].w = {1, 0};                           UVOK;
+    ip[2].w = {1, 1};                           UVBAD;  // no table
+    ip[2].w = {1, 3};                           UVBAD;
+    ip[2].w = {6, 0};                           UVBAD;  // a struct type
+    ip[2].w = {10, 0};                          UVBAD;  // no such type
+    ip[2].w = {3, 0};                           UVBAD;  // P = 6 at 15
+    ip[1].r = {10, 15, 0, 0};                   UVOK;
+    ip[1].r = {10, 16, 0, 0};                   UVBAD;  // past the frame
+    ip[1].r = {10, 15, 1, 0};                   UVBAD;  // unused fields
+    ip[1].r = {10, 15, 0, 1};                   UVBAD;
+    ip[1].r = {10, 15, 0, 0};
+    uvfn.code.cost = 0;                         UVBAD;  // I10
+    uvfn.code.cost = 1;                         UVOK;
+    uvfn.code.noffmap = 0;
+    uvfn.code.offmap  = 0;
+    uvfn.ownmap       = 1;                      UVBAD;  // no map entry
+    uvfn.ownmap       = 0;
+
+    // TCALLR: the callee's results are R, then RETN base, R
+    uvmod.functypes[1] = 1;
+    UvFn *f = uvbegin1(16);
+    ip = uvemit(f, IR_TCALLR);
+    ip[1].r = {5, 4, 0, 0};
+    ip[2].w = {1, 0};
+    Cell *rt = uvemit(f, IR_RETN);
+    rt[1].r = {0, 5, 1, 0};                     UVOK;
+    rt[1].r.a = 6;                              UVBAD;  // not the base
+    rt[1].r.a = 5;  rt[1].r.b = 2;              UVBAD;  // not R
+    rt[1].r.b = 1;
+    ip[2].w = {4, 0};                           UVBAD;  // R = 7
+    ip[2].w = {3, 0};                           UVOK;   // P = 6, R = 1
+    ip[2].w = {2, 0};                           UVOK;   // f32
+    ip[2].w = {0, 0};                           UVBAD;  // R = 0
+    ip[2].w = {1, 1};                           UVBAD;  // no table
+    ip[2].w = {1, 0};
+    rt[0].op = IR_RETP;  rt[1].r = {};          UVBAD;
+    rt[0].op = IR_RETN;  rt[1].r = {0, 5, 1, 0}; UVOK;
+    f->code.cost = 0;                           UVBAD;  // I10
+    f->code.cost = 1;
+    f->len -= 2;                                UVBAD;  // TCALLR last
+    f->len += 2;
+    rt[0].op = IR_I32ADD;                       UVBAD;  // only RETN
+    rt[0].op = IR_CALLR;                        UVBAD;  // CALLR: no tail
+    f  = uvbegin1(16);
+    ip = uvemit(f, IR_CALLR);
+    ip[1].r = {5, 4, 0, 0};
+    ip[2].w = {4, 0};                           // R = 7: not a tail call
+    uvemit(f, IR_RETP);                         UVOK;
+    uvmod.functypes[1] = 0;
+
+    // BRNULL and BRNONNULL: BRCM's spans, condition and fall cost
+    for (i32 op = IR_BRNULL; op <= IR_BRNONNULL; op++) {
+        ip = uvone(op);
+        ip[1].r = {8, 0, 8, 15};
+        ip[2].w = {0x7fffffff, 0};              UVOK;
+        ip[2].w = {0x80000000, 0};              UVBAD;
+        ip[2].w = {0, 1};                       UVBAD;
+        ip[2].w = {0, 0};                       UVOK;
+        ip[1].r = {8, 0, 8, 16};                UVBAD;
+        ip[1].r = {8, 9, 8, 0};                 UVBAD;
+        ip[1].r = {8, 0, 8, 0};
+        ip[3].br.x = 1;                         UVBAD;
+        ip[3].br.x = 0;
+        uvto(&uvfn, ip+3, 0);                   UVBAD;  // backward, free
+        ip[3].br.cost = 1;                      UVOK;
+        uvfn.code.noffmap = 0;                  // they charge: a refuel
+        uvfn.code.offmap  = 0;                  //   there needs its pair
+        uvfn.ownmap       = 1;                  UVBAD;  // no map entry
+        uvfn.ownmap       = 0;
+    }
+
+    // REFASNN: r.a a slot, nothing else
+    ip = uvone(IR_REFASNN);
+    ip[1].r = {0, 15, 0, 0};                    UVOK;
+    ip[1].r = {0, 16, 0, 0};                    UVBAD;
+    ip[1].r = {1, 15, 0, 0};                    UVBAD;
+    ip[1].r = {0, 15, 1, 0};                    UVBAD;
+    ip[1].r = {0, 15, 0, 1};                    UVBAD;
+    ip[1].r = {0, 15, 0, 0};
+    uvfn.code.noffmap = 0;                      // it traps NULLREF
+    uvfn.code.offmap  = 0;
+    uvfn.ownmap       = 1;                      UVBAD;  // no map entry
+    uvfn.ownmap       = 0;
+}
+
 static void unit_verify()
 {
     uvinit();
@@ -1572,6 +1696,7 @@ static void unit_verify()
     unit_verify_offmap();
     unit_verify_windows();
     unit_verify_bigbody();
+    unit_verify_tightperm();
     unit_verify_irlen();
     unit_verify_link();
     unit_verify_disasm();
@@ -1579,4 +1704,5 @@ static void unit_verify()
     unit_verify_mutations();
     unit_verify_tail();
     unit_verify_memx();
+    unit_verify_ref();
 }

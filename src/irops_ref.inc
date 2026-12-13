@@ -2,7 +2,7 @@
 //
 // Rows IR(NAME, FORMAT, WIDTH, FLAGS); irops.inc explains the columns
 // and the names. Owner: M2 memref, then M7 memh (the rows from M7's
-// contract, §11.4).
+// contract, §11.4), then M9 refx (REFASNN, from M9's contract, §11.6).
 //
 // The 64 rows (M7) serve tables with i64 addresses, which irpick in
 // defs.cpp picks; the 2.0 rows keep their (u32) reads for i32 tables,
@@ -53,3 +53,8 @@ IR(TABLEGROW64, BULK, 1, PRODUCES|CHARGES|TRAPS|X1TABLE)
 IR(TABLEFILL64, BULK, 1, CHARGES|TRAPS|X1TABLE)
 IR(TABLECOPY64, BULK, 1, CHARGES|TRAPS|X1TABLE|X2TABLE)
 IR(TABLEINIT64, BULK, 1, CHARGES|TRAPS|X1ELEM|X2TABLE)
+
+// M9: ref.as_non_null. r.a the reference, which stays where it is: the
+// result keeps the operand's location, as a reinterpretation does. Null
+// traps SWASHM_TRAP_NULLREF
+IR(REFASNN,     A,    1, TRAPS)

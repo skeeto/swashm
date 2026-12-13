@@ -87,15 +87,37 @@
 # branches in 11080 instructions, 288 spills, 771 endbr, the same as
 # master 443c289's object there; run()'s disassembly is master's but
 # for the numbering of its .LC constants. Kept, now measured.
-918 Clang-23 mach-o arm64 cet=0
-930 GNU-16 mach-o arm64 cet=0
-931 Clang-23 elf64-x86-64 cet=0
-931 Clang-23 elf64-x86-64 cet=1
-692 Clang-23 elf32-i386 cet=0
-931 Clang-23 pe-x86-64 cet=0
-911 GNU-15 elf64-x86-64 cet=1
-915 GNU-16 pe-x86-64 cet=0
-909 GNU-16 pe-i386 cet=0
+# M9 (typed function references; M9 gate round 0, 2026-12-11): five
+# handlers, CALLR and BRNULL/BRNONNULL (one shared taken edge) in
+# h_ctl.inc, TCALLR in h_tail.inc, REFASNN in h_ref.inc; re-recorded the
+# same way (Clang x86 rows cross-compiled on the Mac, both mingw rows by
+# the gate trees' cross objects): Clang arm64 918 -> 926, GNU-16 arm64
+# 930 -> 939, Clang x86-64 931 -> 937, Clang i386 692 -> 685, Clang
+# pe-x86-64 931 -> 939, GNU-16 pe-x86-64 915 -> 922, pe-i386 909 -> 915;
+# none collapsed. GNU-15 911 -> 918 on the Ubuntu VM (x86_64-linux-gnu-g++
+# 15.2, later the same day).
+# M9 gate round 1 (2026-12-11, fix refx r1): the five M9 handlers are
+# now small entries that join CALLI's, TCALLI's and BRCM's code (h_ctl.inc
+# REFPLACE), which moves every count: Clang arm64 926 -> 919, GNU-16
+# arm64 939 -> 931, Clang x86-64 937 -> 930 (both cet rows), Clang i386
+# 685 -> 693, Clang pe-x86-64 939 -> 932, GNU-16 pe-x86-64 922 -> 916,
+# pe-i386 915 -> 910; recorded the same way, none collapsed. GNU-15
+# 918 -> 912 on the Ubuntu VM (x86_64-linux-gnu-g++ 15.2).
+# M9 merge of master (M8 and its amendment, 2026-12-13): M8 left no
+# relaxed block in run(), so the merged run() is m9's; re-measured the
+# same way (the four Clang x86 keys cross-compiled on the Mac, both
+# mingw rows by the merged trees' cross objects, GNU-15 on the Ubuntu
+# VM): every count and spill count is m9's (above and below), none
+# collapsed. Not re-recorded.
+919 Clang-23 mach-o arm64 cet=0
+931 GNU-16 mach-o arm64 cet=0
+930 Clang-23 elf64-x86-64 cet=0
+930 Clang-23 elf64-x86-64 cet=1
+693 Clang-23 elf32-i386 cet=0
+932 Clang-23 pe-x86-64 cet=0
+912 GNU-15 elf64-x86-64 cet=1
+916 GNU-16 pe-x86-64 cet=0
+910 GNU-16 pe-i386 cet=0
 # M5 spills (m5b core r1, 2026-12): "spills COUNT KEY", run()'s
 # stack-pointer operands, the check on ACCKILL (dispatch.cmake), on m5
 # as the gate ran it, recorded the same way as the counts (Clang x86
@@ -148,12 +170,24 @@
 # M8 fix r2 (gate round 2), no relaxed block: master's values again,
 # Clang i386 1623 and GNU-16 pe-i386 3683 (GNU-15 288, measured by
 # M8 fix remote v1, as above).
-spills 57 Clang-23 mach-o arm64 cet=0
-spills 24 GNU-16 mach-o arm64 cet=0
-spills 832 Clang-23 elf64-x86-64 cet=0
-spills 832 Clang-23 elf64-x86-64 cet=1
-spills 1623 Clang-23 elf32-i386 cet=0
-spills 155 Clang-23 pe-x86-64 cet=0
+# M9 spills (M9 gate round 0), recorded the same way: Clang arm64
+# 57 -> 58, GNU-16 arm64 24 -> 18, Clang x86-64 832 -> 365 (master's
+# library cross-compiled the same day: 832; fewer passes the gate, and
+# G-perf judges the code; not analysed further), Clang i386 1623 ->
+# 1732, Clang pe-x86-64 155 -> 167, GNU-16 pe-x86-64 87 -> 94 (refx
+# shared BRNULL's and BRNONNULL's taken edge to stay within the old
+# limit of 95), pe-i386 3683 -> 3765, GNU-15 288 -> 297 (Ubuntu VM).
+# M9 spills, round 1 (the same objects): Clang arm64 58 and GNU-16
+# arm64 18 unchanged, Clang x86-64 365 -> 347, Clang i386 1732 -> 1454,
+# Clang pe-x86-64 167 -> 158, GNU-16 pe-x86-64 94 -> 87 (master's 87;
+# TCALLR's release type check included), pe-i386 3765 -> 3689; GNU-15
+# 297 -> 288 (Ubuntu VM).
+spills 58 Clang-23 mach-o arm64 cet=0
+spills 18 GNU-16 mach-o arm64 cet=0
+spills 347 Clang-23 elf64-x86-64 cet=0
+spills 347 Clang-23 elf64-x86-64 cet=1
+spills 1454 Clang-23 elf32-i386 cet=0
+spills 158 Clang-23 pe-x86-64 cet=0
 spills 288 GNU-15 elf64-x86-64 cet=1
 spills 87 GNU-16 pe-x86-64 cet=0
-spills 3683 GNU-16 pe-i386 cet=0
+spills 3689 GNU-16 pe-i386 cet=0

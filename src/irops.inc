@@ -61,9 +61,11 @@
 // adding its handler L_NAME to one of run()'s h_*.inc, or the label
 // table in run() fails to compile: usually the matching one, but the acc
 // ops are in h_int.inc, the tail calls (TCALLI64 too) in h_tail.inc,
-// CALLI64 and TABLE*64 in h_ref.inc, and the M entries are h_mem.inc's
-// MEMXENTRIES, expanded where MEMXLATE says (§11.4). The order of rows
-// is the op numbering, which nothing outside one build depends on.
+// CALLI64 and TABLE*64 in h_ref.inc, M9's five entries where h_ctl.inc's
+// REFPLACE expands them (h_ctl.inc or h_ref.inc), and the M entries are
+// h_mem.inc's MEMXENTRIES, expanded where MEMXLATE says (§11.4). The
+// order of rows is the op numbering, which nothing outside one build
+// depends on.
 //
 // This is free and unencumbered software released into the public domain.
 #include "irops_ctl.inc"

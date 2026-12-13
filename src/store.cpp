@@ -20,6 +20,14 @@
 // funcref must be a function of this store (funcword), an externref a
 // tagged word (§4.7). Owner: M2 embed.
 //
+// M9 (§11.6, embed): every reference word crossing the API is checked
+// against its exact declared type in canonical form by cvword, which
+// cvcheck makes from the public type: null only where nullable, and a
+// concrete (ref $t) only a function whose type is $t or a declared
+// subtype (canonsub). A value's own type must equal the slot's, as in
+// 2.0; concrete indexes are store-relative, as swashm_reftype makes
+// them.
+//
 // M7 (§11.4, memh): memories and tables of either address type. An i64
 // memory's type allows 2^48 pages and an i64 table's any u64 max, but
 // mempages and tableelems cap both as they do i32 ones (memmax,
@@ -233,15 +241,29 @@ static b32 funcword(swashm_Store *s, u64 w)
     return f->magic==M_FUNC && f->store==s;
 }
 
-// Is w a valid word of reference type t (public encoding) in store s?
-static b32 refok(swashm_Store *s, swashm_Type t, u64 w)
+// Is w a valid word of canonical type cv in s (§4.7, M9)? A concrete
+// function reference needs a function whose type is cv's or a declared
+// subtype of it.
+static b32 cvword(swashm_Store *s, u64 cv, u64 w)
 {
-    if (!w) {
-        return !(t & SWASHM_NONNULL);
+    u32 code = (u32)(cv & 0xff);
+    if (!vtisref(code)) {
+        return 1;
+    } else if (!w) {
+        return (cv & VT_NULLABLE) != 0;
     }
-    switch (t & 0xff) {
-    case SWASHM_FUNCREF:   return funcword(s, w);
-    case SWASHM_EXTERNREF: return (w & 3) == 2;
+    switch (code) {
+    case HT_FUNC:
+        return funcword(s, w);
+    case VT_CONCRETE: {
+        u64 id = cv >> CV_INDEX;
+        if (!funcword(s, w) || id>=(u64)s->ntypes) {
+            return 0;
+        }
+        return canonsub(((swashm_Func *)(uptr)w)->type, s->byid[id]);
+    }
+    case HT_EXTERN:
+        return (w & 3) == 2;
     }
     return 0;
 }
@@ -251,9 +273,32 @@ static b32 typeisref(swashm_Type t)
     return vtisref((u32)t & 0xff);
 }
 
+// Does a value of reference type t carry a swashm_Func pointer in
+// swashm_Value's func, rather than a word in ref? funcref, a concrete
+// function type (M9) and nofunc, whose only value is null.
+static b32 typeisfunc(swashm_Type t)
+{
+    switch (t & 0xff) {
+    case SWASHM_FUNCREF:
+    case SWASHM_NULLFUNCREF:
+    case VT_CONCRETE:        return 1;
+    }
+    return 0;
+}
+
 static i32 typewidth(swashm_Type t)
 {
     return t==SWASHM_V128 ? 2 : 1;
+}
+
+// Is w a valid word of reference type t (public encoding) in store s?
+// Its canonical form decides (cvword), so a (ref $t) word must be a
+// function of $t or a declared subtype (M9), and null needs a nullable
+// type; 0 for a type the store does not take (cvcheck).
+static b32 refok(swashm_Store *s, swashm_Type t, u64 w)
+{
+    u64 cv = cvcheck(s, t);
+    return cv && cvword(s, cv, w);
 }
 
 struct RefWord {
@@ -262,11 +307,11 @@ struct RefWord {
 };
 
 // The word of v, a reference of type t, checked: ok is 0 unless t is a
-// reference type and the word is valid for it.
+// reference type, v's type is exactly t, and the word is valid for it.
 static RefWord refword(swashm_Store *s, swashm_Type t, swashm_Val v)
 {
     RefWord r = {};
-    u64     w = (t & 0xff)==SWASHM_FUNCREF ? (u64)(uptr)v.as.func : v.as.ref;
+    u64     w = typeisfunc(t) ? (u64)(uptr)v.as.func : v.as.ref;
     if (v.type==t && typeisref(t) && refok(s, t, w)) {
         r.word = w;
         r.ok   = 1;
@@ -305,7 +350,7 @@ static swashm_Val fromslots(swashm_Type t, u64 *slots)
     case SWASHM_F64:  v.as.f64 = slots[0];            return v;
     case SWASHM_V128: xcpy(v.as.v128.bytes, slots, 16);  return v;
     }
-    if ((t & 0xff) == SWASHM_FUNCREF) {
+    if (typeisfunc(t)) {
         v.as.func = (swashm_Func *)(uptr)slots[0];
     } else {
         v.as.ref = slots[0];
@@ -457,6 +502,8 @@ swashm_Exec *swashm_newexec(swashm_Store *s, swashm_ExecConfig *config)
     x->tcalli    = labels[IR_TCALLI];
     x->calli64   = labels[IR_CALLI64];      // M7: i64 tables
     x->tcalli64  = labels[IR_TCALLI64];
+    x->callr     = labels[IR_CALLR];        // M9: call_ref
+    x->tcallr    = labels[IR_TCALLR];
     execreset(x);
     x->stop      = x->r;
     x->next      = s->execs;

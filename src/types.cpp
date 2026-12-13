@@ -18,9 +18,16 @@
 // singleton final group of the same signature are one CanonType, and
 // call_indirect and import matching compare pointers. canonadd takes
 // space without failpoint(), since instantiate sized it with canonbytes
-// and checked it in one comparison (§8.1). canonfind resolves no outside
-// reference, having no map: such groups are reported absent, and
-// canonadd, which has the map, finds them if they are there (3.0, M9).
+// and checked it in one comparison (§8.1). canonfind and canonadd resolve
+// outside references (3.0, M9) through the map of the module's earlier
+// groups; with no map, or no entry, such a group is reported absent.
+//
+// Under FUNCREFS (M9, §11.6) the type section is 3.0's: rec groups of
+// sub types, function types only (struct and array are LIMIT), decoded
+// with 3.0's readers, readvaltype, readreftype and readheaptype, which
+// every other reader of a type uses under that bit too. module.cpp's
+// typecheck then validates the groups as the reference's check_rectype.
+// cvsub is the store's subtyping, cvcheck admits 3.0's host types.
 // Owner: M1 reader, then M9 types.
 //
 // This is free and unencumbered software released into the public domain.
@@ -35,7 +42,17 @@ static i32 vtkind(swashm_Module *m, ValType t)
     return m && i<m->ntypes ? m->types[i].kind : -1;
 }
 
+// Is t's chain of declared supertypes in the displays, valid as far as
+// typerecs could tell? Every 2.0 type is, as a root.
+static b32 vtshown(swashm_Module *m, DefType *t)
+{
+    return t->super<0 || (t->depth && m->types[t->super].supers);
+}
+
 // Concrete a <: b: equal canons, or b up a's declared supertypes (3.0).
+// Equivalent types have equivalent supertypes, so on shown chains b's
+// canon can only be the ancestor's at b's depth, an O(1) test of the
+// display; other chains, in a type section already invalid, walk.
 static b32 vtconcrete(swashm_Module *m, ValType a, ValType b)
 {
     i32 i = vtindex(a);
@@ -43,7 +60,18 @@ static b32 vtconcrete(swashm_Module *m, ValType a, ValType b)
     if (!m || i>=m->ntypes || j>=m->ntypes) {
         return i == j;
     }
-    i32 want = m->types[j].canon;
+    DefType *ta   = m->types + i;
+    DefType *tb   = m->types + j;
+    i32      want = tb->canon;
+    if (ta->canon == want) {
+        return 1;
+    } else if (vtshown(m, ta) && vtshown(m, tb)) {
+        if (ta->depth <= tb->depth) {
+            return 0;
+        }
+        i32 up = m->types[ta->super].supers[tb->depth];
+        return m->types[up].canon == want;
+    }
     for (i32 n = 0; i>=0 && i<m->ntypes && n<=SWASHM_MAXSUBDEPTH; n++) {
         if (m->types[i].canon == want) {
             return 1;
@@ -53,28 +81,29 @@ static b32 vtconcrete(swashm_Module *m, ValType a, ValType b)
     return 0;
 }
 
-// Is reference a's heap type a subtype of b's?
-static b32 vtheap(swashm_Module *m, ValType a, ValType b)
+// Is a concrete type of this kind (-1: none) a subtype of abstract hb?
+static b32 htabove(i32 kind, u32 hb)
 {
-    u32 ha = a & 0xff;
-    u32 hb = b & 0xff;
-    if (ha==VT_CONCRETE && hb==VT_CONCRETE) {
-        return vtconcrete(m, a, b);
-    } else if (ha == VT_CONCRETE) {
-        i32 kind = vtkind(m, a);
-        switch (hb) {
-        case HT_FUNC:   return kind == DT_FUNC;
-        case HT_ANY:
-        case HT_EQ:     return kind==DT_STRUCT || kind==DT_ARRAY;
-        case HT_STRUCT: return kind == DT_STRUCT;
-        case HT_ARRAY:  return kind == DT_ARRAY;
-        }
-        return 0;
-    } else if (hb == VT_CONCRETE) {
-        i32 kind = vtkind(m, b);
-        return (ha==HT_NOFUNC && kind==DT_FUNC) ||
-               (ha==HT_NONE   && (kind==DT_STRUCT || kind==DT_ARRAY));
+    switch (hb) {
+    case HT_FUNC:   return kind == DT_FUNC;
+    case HT_ANY:
+    case HT_EQ:     return kind==DT_STRUCT || kind==DT_ARRAY;
+    case HT_STRUCT: return kind == DT_STRUCT;
+    case HT_ARRAY:  return kind == DT_ARRAY;
     }
+    return 0;
+}
+
+// Is abstract ha a subtype of a concrete type of this kind (-1: none)?
+static b32 htbelow(u32 ha, i32 kind)
+{
+    return (ha==HT_NOFUNC && kind==DT_FUNC) ||
+           (ha==HT_NONE   && (kind==DT_STRUCT || kind==DT_ARRAY));
+}
+
+// Is abstract heap type ha a subtype of abstract hb?
+static b32 htsub(u32 ha, u32 hb)
+{
     if (ha == hb) {
         return 1;
     }
@@ -91,6 +120,21 @@ static b32 vtheap(swashm_Module *m, ValType a, ValType b)
     case HT_EXN:    return ha == HT_NOEXN;
     }
     return 0;
+}
+
+// Is reference a's heap type a subtype of b's?
+static b32 vtheap(swashm_Module *m, ValType a, ValType b)
+{
+    u32 ha = a & 0xff;
+    u32 hb = b & 0xff;
+    if (ha==VT_CONCRETE && hb==VT_CONCRETE) {
+        return vtconcrete(m, a, b);
+    } else if (ha == VT_CONCRETE) {
+        return htabove(vtkind(m, a), hb);
+    } else if (hb == VT_CONCRETE) {
+        return htbelow(ha, vtkind(m, b));
+    }
+    return htsub(ha, hb);
 }
 
 // Is a a subtype of b (§4.1)? VT_BOT, the validator's unknown, is a
@@ -135,9 +179,22 @@ static swashm_Type cvpublic(u64 cv)
     return t;
 }
 
-// A host's type in a store: in M1 the 2.0 types alone, since 3.0's
-// references wait for their milestones (M9, M10).
-static u64 cvcheck(swashm_Store *, swashm_Type t)
+// The registered type a concrete canonical value type names, or 0.
+static CanonType *cvtype(swashm_Store *s, u64 cv)
+{
+    u64 id = cv >> CV_INDEX;
+    if (!s || (cv & 0xff)!=VT_CONCRETE || (cv & CV_REC) ||
+        id>=(u64)s->ntypes) {
+        return 0;
+    }
+    return s->byid[id];
+}
+
+// A host's type in a store: the 2.0 types, and from M9 (FUNCREFS) the
+// non-null references, the bottom types nofunc and noextern, and
+// concrete references to the store's function types. exn and noexn
+// wait for M10, the GC types for GC.
+static u64 cvcheck(swashm_Store *s, swashm_Type t)
 {
     switch (t) {
     case SWASHM_I32:
@@ -145,8 +202,20 @@ static u64 cvcheck(swashm_Store *, swashm_Type t)
     case SWASHM_F32:
     case SWASHM_F64:
     case SWASHM_V128:      return t;
-    case SWASHM_FUNCREF:   return VT_FUNCREF;
-    case SWASHM_EXTERNREF: return VT_EXTERNREF;
+    }
+    u64 nullable = t&SWASHM_NONNULL ? 0 : (u64)VT_NULLABLE;
+    u32 low      = (u32)t & ~(u32)SWASHM_NONNULL;
+    switch (low) {
+    case SWASHM_FUNCREF:
+    case SWASHM_EXTERNREF:
+    case SWASHM_NULLFUNCREF:
+    case SWASHM_NULLEXTERNREF:
+        return t>>32 ? 0 : low | nullable;
+    case (u32)VT_CONCRETE | (u32)SWASHM_CONCRETE: {
+        u64        cv = VT_CONCRETE | nullable | (t>>32)<<CV_INDEX;
+        CanonType *c  = cvtype(s, cv);
+        return c && c->kind==DT_FUNC ? cv : 0;
+    }
     }
     return 0;
 }
@@ -170,9 +239,13 @@ static u64 typemix(u64 h, u64 w)
 
 // A value type as the reference reads one: a 1-byte s7, so a byte with
 // its top bit set is "integer representation too long", and an unknown
-// type is the last alternative's error (BV §1.5).
+// type is the last alternative's error (BV §1.5). Under FUNCREFS, 3.0's
+// readvaltype.
 static ValType typeval(Loader *ld, Reader *r)
 {
+    if (ld->features & SWASHM_F_FUNCREFS) {
+        return readvaltype(r, ld->features);
+    }
     u8 *at = r->beg;
     u32 b  = readbyte(r);
     if (r->err->status) {
@@ -205,10 +278,10 @@ static ValType typeval(Loader *ld, Reader *r)
                                                   : "malformed value type");
 }
 
-// A function type's two result types, after its 0x60. Its vals are
-// contiguous, params then results, since nothing else takes perm while
-// they are read.
-static void typefunc(Loader *ld, Reader *r, DefType *t)
+// A function type's two result types, after its 0x60, into t, or only
+// decoded when !store. Its vals are contiguous, params then results,
+// since nothing else takes perm while they are read.
+static void typefunc(Loader *ld, Reader *r, DefType *t, b32 store)
 {
     for (i32 part = 0; part < 2; part++) {
         u8 *at = r->beg;
@@ -227,14 +300,19 @@ static void typefunc(Loader *ld, Reader *r, DefType *t)
             return;
         }
         ValType *vals = 0;
-        if (n) {
+        if (n && store) {
             vals = make<ValType>(ld->perm, n);
             if (!vals) {
                 fail(&ld->err, SWASHM_OOM, "out of memory");
                 return;
             }
         }
-        if (!part) {
+        if (!store) {
+            for (u32 i = 0; i < n; i++) {
+                typeval(ld, r);
+            }
+            continue;
+        } else if (!part) {
             t->vals    = vals;
             t->nparams = (i32)n;
         } else {
@@ -248,7 +326,7 @@ static void typefunc(Loader *ld, Reader *r, DefType *t)
     }
 
     i32 n = t->nparams + t->nresults;
-    if (n && !r->err->status) {
+    if (n && store && !r->err->status) {
         t->sig = make<swashm_Type>(ld->perm, n);
         if (!t->sig) {
             fail(&ld->err, SWASHM_OOM, "out of memory");
@@ -384,11 +462,200 @@ static i32 typecanon(Loader *ld)
     return !ld->err.status;
 }
 
+// One 3.0 sub type into t, or only decoded when !store (BV §1.5): sub
+// (0x50) or sub final (0x4f) with its supertypes, or neither (final),
+// then a composite type. Function types are supported; struct and array
+// types are GC's, and more than one supertype is a future version's
+// (valid/types.rst), so both are LIMIT. A supertype index is clamped as
+// a concrete type's (VT_MAXINDEX) and checked by module.cpp's typecheck.
+static void typesub(Loader *ld, Reader *r, DefType *t, b32 store)
+{
+    u8 *at = r->beg;
+    if (r->beg<r->end && (*r->beg==0x50 || *r->beg==0x4f)) {
+        t->final = *r->beg++ == 0x4f;
+        u8 *vat = r->beg;
+        u32 n   = readu32(r);
+        if (r->err->status) {
+            return;
+        } else if (n > (uz)(r->end - vat)) {
+            failat(r, vat, SWASHM_MALFORMED, "length out of bounds");
+            return;
+        }
+        for (u32 i = 0; i < n; i++) {
+            u8 *xat = r->beg;
+            u32 x   = readu32(r);
+            if (r->err->status) {
+                return;
+            } else if (x > 0x7fffffff) {        // negative as the i32 it is
+                failat(r, xat, SWASHM_MALFORMED, "malformed type index");
+                return;
+            }
+            if (!i) {
+                t->super = (i32)(x<VT_MAXINDEX ? x : (u32)VT_MAXINDEX);
+            }
+        }
+        if (n > 1) {
+            failat(r, at, SWASHM_LIMIT, "too many supertypes");
+            return;
+        }
+    }
+
+    u8 *cat = r->beg;
+    u32 b   = readbyte(r);
+    if (r->err->status) {
+        return;
+    } else if (b & 0x80) {
+        failat(r, cat+1, SWASHM_MALFORMED, "integer representation too long");
+    } else if (b == 0x60) {
+        typefunc(ld, r, t, store);
+    } else if (b==0x5f || b==0x5e) {
+        failat(r, cat, SWASHM_LIMIT, "unsupported feature: gc");
+    } else {
+        failat(r, cat, SWASHM_MALFORMED, "malformed definition type");
+    }
+}
+
+// The rec groups of a 3.0 type section (BV §1.5): each a rec (0x4e) of
+// sub types or a single one. With store, type k goes to types[k] while
+// k < cap, else to a spare, and charges a work unit, and a supertype
+// chain longer than SWASHM_MAXSUBDEPTH, through earlier types, is LIMIT;
+// without, the types are only decoded. Returns the types begun, which
+// may include one that failed; *ngroups gets the group count.
+static iz typerecs(Loader *ld, Reader *r, DefType *types, iz cap,
+                   b32 store, u32 *ngroups)
+{
+    u8 *at = r->beg;
+    u32 n  = readu32(r);
+    if (r->err->status) {
+        return 0;
+    } else if (n > (uz)(r->end - at)) {
+        failat(r, at, SWASHM_MALFORMED, "length out of bounds");
+        return 0;
+    }
+    *ngroups = n;
+
+    iz      ntypes = 0;                 // below the module's size
+    DefType spare  = {};
+    for (u32 i = 0; i < n; i++) {
+        u32 size = 1;
+        if (r->beg<r->end && *r->beg==0x4e) {
+            r->beg++;
+            u8 *vat = r->beg;
+            size = readu32(r);
+            if (r->err->status) {
+                return ntypes;
+            } else if (size > (uz)(r->end - vat)) {
+                failat(r, vat, SWASHM_MALFORMED, "length out of bounds");
+                return ntypes;
+            }
+        }
+        for (u32 k = 0; k < size; k++) {
+            iz       x = ntypes++;
+            DefType *t = x<cap ? types+x : &spare;
+            *t = {};
+            t->kind   = DT_FUNC;
+            t->final  = 1;
+            t->group  = (i32)(x - k);
+            t->ngroup = (i32)size;
+            t->super  = -1;
+            t->canon  = (i32)x;
+
+            u8 *tat = r->beg;
+            typesub(ld, r, t, store);
+            if (r->err->status) {
+                return ntypes;
+            } else if (!store) {
+                continue;
+            } else if (--ld->work < 0) {
+                failat(r, tat, SWASHM_LIMIT, "module too complex");
+                return ntypes;
+            }
+
+            // The display's bound: the chain's length, while it is valid
+            i32 depth = 1;
+            for (i32 j = t->super; j>=0 && j<x && x<cap;) {
+                i32 up = types[j].super;
+                if (up<0 || up>=j) {
+                    break;
+                } else if (++depth > SWASHM_MAXSUBDEPTH) {
+                    failat(r, tat, SWASHM_LIMIT, "subtype depth too large");
+                    return ntypes;
+                } else if (--ld->work < 0) {
+                    failat(r, tat, SWASHM_LIMIT, "module too complex");
+                    return ntypes;
+                }
+                j = up;
+            }
+
+            // An earlier supertype whose own chain is shown gets its
+            // display, once, and t its depth below it
+            i32 y = t->super;
+            if (y<0 || y>=x || x>=cap || !vtshown(ld->m, types+y)) {
+                continue;
+            }
+            DefType *u = types + y;
+            if (!u->supers) {
+                u->supers = make<i32>(ld->perm, u->depth+1);
+                if (!u->supers) {
+                    fail(&ld->err, SWASHM_OOM, "out of memory");
+                    return ntypes;
+                }
+                if (u->depth) {
+                    i32 *up = types[u->super].supers;
+                    xcpy(u->supers, up, u->depth*(iz)sizeof(*up));
+                }
+                u->supers[u->depth] = y;
+            }
+            t->depth = (u8)(u->depth + 1);
+        }
+    }
+    return ntypes;
+}
+
+// The type section under FUNCREFS. The group count doesn't say how many
+// types there are, so a first pass over a copy of the reader counts
+// them, with its own error, then the second decodes them into an array
+// of exactly that many, and the groups get their canons.
+static i32 typegroups3(Loader *ld, Reader *r)
+{
+    swashm_Module *m       = ld->m;
+    u8            *at      = r->beg;
+    Err            e       = {};
+    Reader         count   = *r;
+    u32            ngroups = 0;
+    count.err = &e;
+    iz n = typerecs(ld, &count, 0, 0, 0, &ngroups);
+    if (!e.status && (n>SWASHM_MAXTYPES || ngroups>SWASHM_MAXTYPES)) {
+        failat(r, at, SWASHM_LIMIT, "too many types");
+        return 0;
+    }
+
+    DefType *types = 0;
+    if (n) {
+        types = make<DefType>(ld->perm, n);
+        if (!types) {
+            fail(&ld->err, SWASHM_OOM, "out of memory");
+            return 0;
+        }
+    }
+    m->types  = types;
+    m->ntypes = (i32)n;
+    typerecs(ld, r, types, n, 1, &ngroups);
+    if (r->err->status) {
+        return 0;
+    }
+    return typecanon(ld);
+}
+
 // The type section's contents, from r, which may run past the section
 // as the reference's stream does: m->types gets every function type, a
 // singleton final group each in 2.0, with vals and sig, then canons.
+// Under FUNCREFS, typegroups3's rec groups and sub types.
 static i32 typegroups(Loader *ld, Reader *r)
 {
+    if (ld->features & SWASHM_F_FUNCREFS) {
+        return typegroups3(ld, r);
+    }
     swashm_Module *m  = ld->m;
     u8            *at = r->beg;
     u32            n  = readu32(r);
@@ -442,7 +709,7 @@ static i32 typegroups(Loader *ld, Reader *r)
             failat(r, tat, SWASHM_MALFORMED, "malformed function type");
             return 0;
         }
-        typefunc(ld, r, t);
+        typefunc(ld, r, t, 1);
         if (r->err->status) {
             return 0;
         }
@@ -616,9 +883,9 @@ static CanonType **canonslot(swashm_Store *s, CanonForm *f, u64 hash,
 }
 
 static CanonType *canonfind(swashm_Store *s, swashm_Module *m, i32 group,
-                            i64 *budget)
+                            CanonType **map, i64 *budget)
 {
-    CanonForm f = canonmodule(m, group, 0);
+    CanonForm f = canonmodule(m, group, map);
     CanonHash h = canonhash(&f);
     if (!h.ok) {
         return 0;
@@ -814,4 +1081,155 @@ static CanonType *canonhost(swashm_Store *s, swashm_Type *params, i32 np,
     }
     a->end = end;
     return c;
+}
+
+
+// 3.0's type decoders (M9, §11.6)
+
+// The abstract heap type of a code byte as (ref null ht), or 0 if the
+// features have none. Every code but exn and noexn is a FUNCREFS type,
+// the GC ones included, which are refused once decoded (gcheap).
+static ValType heapcode(u32 b, u32 features)
+{
+    b32 refs = features & SWASHM_F_FUNCREFS;
+    switch (b) {
+    case HT_FUNC:
+    case HT_EXTERN:
+        return features&SWASHM_F_POSTMVP ? b|VT_NULLABLE : 0;
+    case HT_EXN:
+    case HT_NOEXN:
+        return features&SWASHM_F_EXCEPTIONS ? b|VT_NULLABLE : 0;
+    case HT_NOFUNC:
+    case HT_NOEXTERN:
+    case HT_ANY:
+    case HT_EQ:
+    case HT_I31:
+    case HT_STRUCT:
+    case HT_ARRAY:
+    case HT_NONE:
+        return refs ? b|VT_NULLABLE : 0;
+    }
+    return 0;
+}
+
+// A decoded heap type at at, or LIMIT "unsupported feature: gc" for the
+// GC hierarchy's, which swashm does not implement (§5.6).
+static ValType gcheap(Reader *r, u8 *at, ValType t, u32 features)
+{
+    switch (t & 0xff) {
+    case HT_ANY:
+    case HT_EQ:
+    case HT_I31:
+    case HT_STRUCT:
+    case HT_ARRAY:
+    case HT_NONE:
+        if (!(features & SWASHM_F_GC)) {
+            return failat(r, at, SWASHM_LIMIT, "unsupported feature: gc");
+        }
+    }
+    return t;
+}
+
+// The reference's heaptype: a type index, a non-negative s33 that is
+// non-negative as an i32 too, else an s7 code, whose error is reported.
+static ValType readheaptype(Reader *r, u32 features)
+{
+    if (r->err->status) {
+        r->beg = r->end;
+        return 0;
+    }
+    u8 *at = r->beg;
+    if (features & SWASHM_F_FUNCREFS) {
+        Err    e = {};
+        Reader s = *r;
+        s.err = &e;
+        i64 x = reads33(&s);
+        if (!e.status && x>=0 && x<=0x7fffffff) {
+            r->beg = s.beg;
+            return vtref((u32)x, 1);
+        }
+    }
+    u32 b = readbyte(r);
+    if (r->err->status) {
+        return 0;
+    } else if (b & 0x80) {
+        return failat(r, at+1, SWASHM_MALFORMED,
+                      "integer representation too long");
+    }
+    ValType t = heapcode(b, features);
+    if (!t) {
+        return failat(r, at, SWASHM_MALFORMED, "malformed heap type");
+    }
+    return gcheap(r, at, t, features);
+}
+
+// The reference's reftype: an s7 code, the shorthand for a nullable
+// abstract type, or 0x64 (ref ht) or 0x63 (ref null ht).
+static ValType readreftype(Reader *r, u32 features)
+{
+    u8 *at = r->beg;
+    u32 b  = readbyte(r);
+    if (r->err->status) {
+        return 0;
+    } else if (b & 0x80) {
+        return failat(r, at+1, SWASHM_MALFORMED,
+                      "integer representation too long");
+    } else if ((b==0x63 || b==0x64) && (features & SWASHM_F_FUNCREFS)) {
+        ValType t = readheaptype(r, features);
+        return b==0x64 ? t & ~(u32)VT_NULLABLE : t;
+    }
+    ValType t = heapcode(b, features);
+    if (!t) {
+        return failat(r, at, SWASHM_MALFORMED, "malformed reference type");
+    }
+    return gcheap(r, at, t, features);
+}
+
+// The reference's valtype: a number type, a vector type, then a
+// reference type, the last alternative, whose error is reported.
+static ValType readvaltype(Reader *r, u32 features)
+{
+    if (!r->err->status && r->beg<r->end) {
+        u32 b = *r->beg;
+        switch (b) {
+        case VT_I32:
+        case VT_I64:
+        case VT_F32:
+        case VT_F64:
+            r->beg++;
+            return b;
+        case VT_V128:
+            if (features & SWASHM_F_SIMD) {
+                r->beg++;
+                return b;
+            }
+        }
+    }
+    return readreftype(r, features);
+}
+
+// Canonical subtyping in s (§8.2): as vtsub, with concrete types by the
+// display. An id s doesn't hold matches only itself.
+static b32 cvsub(swashm_Store *s, u64 a, u64 b)
+{
+    if (a == b) {
+        return 1;
+    }
+    u32 ha = (u32)a & 0xff;
+    u32 hb = (u32)b & 0xff;
+    if (!vtisref(ha) || !vtisref(hb)) {
+        return 0;
+    } else if ((a & VT_NULLABLE) && !(b & VT_NULLABLE)) {
+        return 0;
+    }
+    CanonType *ta = cvtype(s, a);
+    CanonType *tb = cvtype(s, b);
+    if (ha==VT_CONCRETE && hb==VT_CONCRETE) {
+        return ta && tb && canonsub(ta, tb);
+    } else if (ha == VT_CONCRETE) {
+        return htabove(ta ? ta->kind : -1, hb);
+    } else if (hb == VT_CONCRETE) {
+        return htbelow(ha, tb ? tb->kind : -1);
+    }
+    return htsub(ha, hb);
 }

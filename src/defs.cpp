@@ -71,6 +71,29 @@ enum : u32 {
     return (i32)(t >> VT_INDEX);
 }
 
+// Typed function references (M9, §11.6). VT_MAXINDEX is the largest
+// index a ValType holds: a decoder clamps a larger one to it, which is
+// "unknown type" wherever it is checked, since no module has that many
+// types, and the messages name no index past 9 (valid.cpp, module.cpp).
+enum : u32 { VT_MAXINDEX = (1u<<(32 - VT_INDEX)) - 1 };
+static_assert(SWASHM_MAXTYPES < VT_MAXINDEX, "type indexes fit a ValType");
+
+// (ref $index), or (ref null $index) when nullable. ref.func's type,
+// call_ref's operand and a concrete heap type's ValType.
+[[maybe_unused]] static ValType vtref(u32 index, b32 nullable)
+{
+    index = index<VT_MAXINDEX ? index : (u32)VT_MAXINDEX;
+    return VT_CONCRETE | index<<VT_INDEX | (nullable ? (u32)VT_NULLABLE : 0);
+}
+
+// Does a local of type t start out valid, as zero bits? A number, a
+// vector or a nullable reference does; a non-nullable reference must be
+// set before it is read (local_init, Ctl.inits).
+[[maybe_unused]] static b32 vtdefaultable(ValType t)
+{
+    return !vtisref(t) || (t & VT_NULLABLE);
+}
+
 
 // Cells and IR ops (§6.1, §6.2)
 
@@ -358,6 +381,7 @@ enum : u8 {                     // how an opcode's immediates decode
     IMM_LABEL,                  // label index
     IMM_BRTABLE,                // vec(label) label
     IMM_FUNC,                   // function index
+    IMM_TYPE,                   // type index (call_ref, return_call_ref)
     IMM_CALLI,                  // type index, table index
     IMM_SELECTT,                // vec(valtype), exactly one
     IMM_LOCAL, IMM_GLOBAL, IMM_TABLE,
@@ -464,6 +488,8 @@ enum : u8 { DT_FUNC, DT_STRUCT, DT_ARRAY };     // STRUCT, ARRAY: GC, reserved
 struct DefType {                // a type section entry
     u8           kind;
     u8           final;         // every 2.0 type is final
+    u8           depth;         // declared supertypes above it, when they
+                                //   are in supers (3.0, below)
     i32          group;         // index of its rec group's first type
     i32          ngroup;        // types in that group
     i32          super;         // declared supertype index, -1 if none (3.0)
@@ -472,8 +498,12 @@ struct DefType {                // a type section entry
     i32          nresults;
     ValType     *vals;          // params, then results
     swashm_Type *sig;           // the same in the public encoding, concrete
-};                              //   indexes module-relative: the arrays of
+                                //   indexes module-relative: the arrays of
                                 //   swashm_modulesig, importinfo, exportinfo
+    i32         *supers;        // the display of a declared supertype:
+};                              //   supers[d] its ancestor at depth d,
+                                //   itself at depth, for O(1) subtyping in
+                                //   the module (§4.3); 0 for other types
 
 struct Limits    { u64 min, max; u32 flags; };      // SWASHM_HASMAX, ADDR64
 struct ConstExpr { u8 *beg; i32 len; i32 depth; };  // validated; peak slots
@@ -734,6 +764,16 @@ struct CanonType {              // one canonical defined type, per store
     swashm_Store *store;
 };
 
+// Is a, or one of its declared supertypes, b (§4.3)? The display test,
+// O(1): b's depth indexes a's ancestors, a's own entry last. For the
+// call_indirect handlers' slow path after a failed f->type == want (M9:
+// only a non-final want can pass it), import matching (§8.2) and host
+// references (cvword). Every 2.0 type has depth 0.
+[[maybe_unused]] static b32 canonsub(CanonType *a, CanonType *b)
+{
+    return a->depth>=b->depth && a->supers[b->depth]==b;
+}
+
 struct Frame {                  // one per active Wasm call: 24 B, 12 on 32-bit
     Cell            *ret;       // where the caller continues
     u64             *fp;        // the caller's frame
@@ -875,6 +915,8 @@ struct swashm_Exec {
     void            *tcalli;    // run()'s TCALLI label (callhostfn)
     void            *calli64;   // run()'s CALLI64 and TCALLI64 labels
     void            *tcalli64;  //   (M7): their index slots likewise
+    void            *callr;     // run()'s CALLR and TCALLR labels (M9):
+    void            *tcallr;    //   the reference slot r.a likewise
     // swashm_Call.resumed: hoststatus records the host function whose
     // status ended or stopped the activation, and its call instruction.
     // The next callhost reports resumed if both match, then clears them,
@@ -1026,7 +1068,7 @@ struct Ctl {
                                 //   nparams 0 (its params are locals)
     u32  type;                  // BT_VAL: a ValType; BT_TYPE: a type index
     u32  stamp;                 // br_table: last instruction that checked it
-    i32  inits;                 // 3.0: local-initialization undo mark
+    i32  inits;                 // M9: LocalInits.nundo at the push
     i32  xframe;                // translator: index of its own state for
                                 //   the frame (label, if-site, 3.0 reftop
                                 //   and Catch entry), 0 for none yet
@@ -1034,6 +1076,23 @@ struct Ctl {
 static_assert(sizeof(Ctl) <= 32);
 static_assert(SWASHM_MAXPARAMS<=65535 && SWASHM_MAXRESULTS<=65535,
               "Ctl counts are u16");
+
+// Non-defaultable locals (M9, §11.6): the validator's, a Vstate member
+// (valid.cpp). set has one bit per local, on once the local holds a
+// value: from the start for parameters and defaultable locals
+// (vtdefaultable), else at a local.set or local.tee. A local whose bit
+// turns on is appended to undo. Each frame records undo's length at its
+// push (Ctl.inits); its else and its end clear the bits of the entries
+// above that mark and truncate undo to it, since an initialization
+// inside a block does not outlive it. Each set and each undo is O(1),
+// and undo holds at most one entry per local.set or local.tee. local.get
+// of a local whose bit is off is INVALID "uninitialized local". Both
+// arrays live in scratch with the stacks; nothing else reads them.
+struct LocalInits {
+    u32 *set;                   // (nlocals + 31)/32 words
+    i32 *undo;                  // local indexes, in the order set
+    i32  nundo, capundo;
+};
 
 struct Xlat {                   // one function body, validator and translator
     Loader        *ld;
@@ -1094,7 +1153,9 @@ struct Xlat {                   // one function body, validator and translator
 
 // types.cpp (M1 reader; M9 types adds concrete types). typegroups reads
 // the type section (§4.2), filling each DefType's vals and sig, and
-// returns 1, or 0 on error. canonfind is read-only, 0 if absent.
+// returns 1, or 0 on error. canonfind is read-only, 0 if absent, its
+// outside references resolved through map (the earlier groups' canons,
+// 0 where unknown; map may be 0).
 // canonbytes bounds the region bytes canonadd takes for all of a
 // module's groups, each counted as new: the CanonTypes, displays, vals,
 // sig, byid growth and alignment. canonadd runs after that sizing (§8.1)
@@ -1108,7 +1169,8 @@ struct Xlat {                   // one function body, validator and translator
 [[maybe_unused]] static b32 vtsub(swashm_Module *, ValType a, ValType b);
 [[maybe_unused]] static i32 typegroups(Loader *, Reader *);
 [[maybe_unused]] static CanonType *canonfind(swashm_Store *, swashm_Module *,
-                                             i32 group, i64 *budget);
+                                             i32 group,
+                                             CanonType **map, i64 *budget);
 [[maybe_unused]] static iz canonbytes(swashm_Store *, swashm_Module *);
 [[maybe_unused]] static CanonType *canonadd(swashm_Store *, swashm_Module *,
                                             i32 group, CanonType **map);
@@ -1118,6 +1180,35 @@ struct Xlat {                   // one function body, validator and translator
 [[maybe_unused]] static swashm_Type cvpublic(u64 cv);
 [[maybe_unused]] static u64         cvcheck(swashm_Store *, swashm_Type);
 [[maybe_unused]] static u64         cvfromvt(ValType, CanonType **types);
+
+// types.cpp, M9 (§11.6). readvaltype, readreftype and readheaptype
+// decode 3.0's valtype, reftype and heaptype (BV §1.5) as the
+// reference's decode.ml does, s7 and s33 included, for every reader of a
+// type under FUNCREFS: types.cpp's type section; module.cpp's imports,
+// tables, globals, element segments and constant expressions;
+// valid.cpp's locals, block types, select t and ref.null. A heap type
+// comes back as (ref null ht). An error is MALFORMED with the
+// reference's message, recorded in *r->err, and returns 0. A concrete
+// type's index is not checked (each caller reports "unknown type" in its
+// own phase); one past VT_MAXINDEX is clamped to it. exn and noexn need
+// EXCEPTIONS in features; GC heap types (any, eq, i31, struct, array,
+// none) are LIMIT "unsupported feature: gc" (§5.6) in the readers
+// themselves, without GC in features. Without FUNCREFS, callers keep
+// their own 2.0 readers, whose messages differ by context, so 2.0's
+// verdicts and messages stay exactly as they are (§11). In types,
+// cvcheck accepts from M9 a reference with SWASHM_NONNULL, and
+// SWASHM_CONCRETE with an id below s->ntypes naming a function type.
+// cvsub is subtyping of canonical value types in store s: equal codes
+// and ids, VT_NULLABLE only where b has it, the abstract hierarchy as in
+// vtsub, and concrete function types by canonsub (s->byid). For import
+// matching of an immutable global's type (§8.2). Table element types
+// and mutable globals compare canonical types for equality, the same
+// as cvsub both ways since canonical types are unique in a store, and
+// host values go through cvword and canonsub.
+[[maybe_unused]] static ValType readvaltype(Reader *, u32 features);
+[[maybe_unused]] static ValType readreftype(Reader *, u32 features);
+[[maybe_unused]] static ValType readheaptype(Reader *, u32 features);
+[[maybe_unused]] static b32     cvsub(swashm_Store *, u64 a, u64 b);
 
 // module.cpp: the whole of swashm_load past argument checks: on failure
 // *perm is unchanged. It sets m->ndatas from the data count section,
@@ -1209,6 +1300,10 @@ struct Memarg { u64 offset; u32 mem; };
 //                            reinterpretations, whose result may keep the
 //                            operand's location
 //   ref.is_null            xsimple(x, IR_I64EQZ, 1, 1, VT_I32)
+//   ref.as_non_null (M9)   xsimple(x, IR_REFASNN, 1, 1, the operand's type
+//                            made non-null): the translator emits REFASNN
+//                            on the operand, and the result may keep the
+//                            operand's location, as IR_RETYPE's does
 //   *.const                xconst(x, type, lo, hi): lo the slot bits (i32
 //                            and f32 zero-extended); a v128's 16 LE bytes
 //                            are lo (bytes 0-7) and hi (8-15)
@@ -1225,7 +1320,9 @@ struct Memarg { u64 offset; u32 mem; };
 //   table.init             xmisc(x, IR_TABLEINIT, elem, table)
 //   table.copy             xmisc(x, IR_TABLECOPY, dst table, src table)
 //   data.drop, elem.drop   xmisc(x, IR_DATADROP or IR_ELEMDROP, index, 0)
-//   ref.func               xmisc(x, IR_REFFUNC, funcidx, 0)
+//   ref.func               xmisc(x, IR_REFFUNC, funcidx, 0); under
+//                            FUNCREFS its result is (ref $t), t the
+//                            function's type (vtref), else funcref
 //   unreachable            xmisc(x, IR_TRAP, SWASHM_TRAP_UNREACHABLE, 0),
 //                            then the frame becomes unreachable
 //   call                   xcall(x, WOP_CALL, funcidx, 0): the arguments
@@ -1238,10 +1335,18 @@ struct Memarg { u64 offset; u32 mem; };
 //                            WOP_RETURNCALLINDIRECT, ...) as call and
 //                            call_indirect; then the frame becomes
 //                            unreachable
+//   call_ref, return_call_ref (M9)
+//                          xcall(x, WOP_CALLREF or WOP_RETURNCALLREF,
+//                            typeidx, 0): the arguments, then the
+//                            (ref null $t) on top; results as call's;
+//                            return_call_ref then makes the frame
+//                            unreachable
 //   block, loop, if        xblock(x, ctl), below
 //   else                   xelse(x, ctl), below
 //   end                    xend(x, ctl), below
 //   br, br_if              xbr(x, WOP_BR or WOP_BRIF, target)
+//   br_on_null, br_on_non_null (M9)
+//                          xbr(x, WOP_BRONNULL or WOP_BRONNONNULL, target)
 //   br_table               xbrtable(x, targets, n)
 //   return                 xreturn(x)
 //   0xFD, but v128.const   xsimd(x, row irop, imm, memidx, offset), as
@@ -1273,6 +1378,15 @@ struct Memarg { u64 offset; u32 mem; };
 // - br_if: xbr with the condition on top, the values below; then the
 //   validator pops the condition. The values stay, retyped to the label's
 //   types, keeping their locations.
+// - br_on_null (M9): xbr with the reference on top, the label's values
+//   below it; the branch is taken on null. Then the validator retypes
+//   the values to the label's types and the reference to its non-null
+//   type, all in place, keeping their locations: the fall-through.
+// - br_on_non_null (M9): xbr with the reference on top, which is also
+//   the label's last value (the label ends in a non-null reference);
+//   the branch is taken on non-null. Then the validator pops the
+//   reference and retypes the values below it to the label's other
+//   types, in place.
 // - br_table: xbrtable with targets[0 .. n), the default last, repeats
 //   allowed, and the i32 index on top; then the frame becomes unreachable.
 // - return: xreturn with the function's results on top; then unreachable.
@@ -1299,7 +1413,8 @@ struct Memarg { u64 offset; u32 mem; };
 // - The translator charges its alias scans to x->ld->work (§5.5), which
 //   the validator checks after every instruction.
 // - x->plain selects plain translation (§6.12).
-// - In 3.0, xblock also serves try_table, and xbr the br_on_* family.
+// - In 3.0, xblock also serves try_table (M10), and xbr the br_on_*
+//   family (br_on_null and br_on_non_null from M9).
 [[maybe_unused]] static void xbegin(Xlat *, Code *, DefType *,
                                     ValType *locals, i32 nlocals);
 [[maybe_unused]] static void xsimple(Xlat *, i32 irop, i32 npop, i32 npush,
@@ -1377,11 +1492,16 @@ static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1)
 // allocate, repeating the limit check as a backstop, and never charge:
 // the MEMGROW and TABLEGROW handlers check the limits (the maximum, the
 // conf caps) first, then charge (§6.6), then call them. funcword says
-// whether w is a valid funcref word (§4.7).
+// whether w is a valid funcref word (§4.7). cvword says whether w is a
+// valid word of canonical type cv in s (M9): null only where nullable,
+// a funcref word of a function whose type is a subtype of a concrete cv
+// (canonsub), an externref in its encoding; for callhostfn's results
+// (interp.cpp's hostref) and the API's values.
 [[maybe_unused]] static i64 memgrow(swashm_Store *, swashm_Memory *, u64 pages);
 [[maybe_unused]] static i64 tablegrow(swashm_Store *, swashm_Table *, u64 n,
                                       u64 init);
 [[maybe_unused]] static b32 funcword(swashm_Store *, u64 w);
+[[maybe_unused]] static b32 cvword(swashm_Store *, u64 cv, u64 w);
 
 // instance.cpp
 [[maybe_unused]]

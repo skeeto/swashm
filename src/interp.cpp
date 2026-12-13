@@ -430,8 +430,16 @@ register u64  *fp asm("x20");
 // the unity build puts before it. M6 grew the code before it, which
 // moved run() by 2512 B in mingw GCC's object (16 mod 64): unaligned,
 // fib on biron ran 1.06x master's, aligned 1.01x, and master itself ran
-// as fast aligned as unaligned (§10.3, §17).
-[[gnu::noinline, gnu::used, gnu::aligned(64)]]
+// as fast aligned as unaligned (§10.3, §17). x86-64 GCC aligns it to
+// 256 bytes: M9's HostCall (callhostfn) moved an instruction-identical
+// run() from 0 to 128 mod 256, and biron's heapsort ran 1.11x master's
+// there, 0.98x at 0 mod 256, 512, 2048 or 4096 (M9 fix refx w1).
+#if !defined(__clang__) && defined(__x86_64__)
+#  define RUNALIGN 256
+#else
+#  define RUNALIGN 64
+#endif
+[[gnu::noinline, gnu::used, gnu::aligned(RUNALIGN)]]
 static i32 run(swashm_Exec *x, void *const **labels)
 {
     static void *const table[] = {
@@ -759,29 +767,77 @@ static void hostmsg(swashm_Exec *x, swashm_Str s)
     xcpy(x->msg, s.data, s.len);
 }
 
-// May a host function return word w for a result of canonical type cv?
-// Null needs a nullable type. Function references must be valid funcref
-// words of this store (§4.7), and externrefs words in the externref
-// encoding, as at every other API entry: low bits 10, the others being
-// reserved for GC references. No word is a bottom type's, nor yet an
-// exnref's (M10). 3.0 adds the subtype check of concrete function
-// references (M9) and exnref handles (M10).
-static b32 hostref(swashm_Store *s, u64 cv, u64 w)
+// May a host function return word w for a result of canonical type cv,
+// value of its type t? Null needs a nullable type. Function references
+// must be valid funcref words of this store (§4.7), a concrete (ref $u)
+// a function of $u or a declared subtype (M9), and externrefs words in
+// the externref encoding, as at every other API entry: low bits 10, the
+// others being reserved for GC references. No word is a bottom type's,
+// nor yet an exnref's (M10). cvword decides, once a reference into t's
+// own rec group (CV_REC, a type the host took from a module) has its
+// id: the group's ids are contiguous from its first type's.
+static b32 hostref(swashm_Store *s, CanonType *t, u64 cv, u64 w)
 {
-    u32 code = (u32)(cv & 0xff);
-    if (!vtisref(code)) {
-        return 1;
+    if ((cv & CV_REC) && (cv & 0xff)==VT_CONCRETE) {
+        u64 id = t->group->id + (cv >> CV_INDEX);
+        cv = (cv & 0xffffffff & ~(u64)CV_REC) | id<<CV_INDEX;
     }
-    if (!w) {
-        return (cv & VT_NULLABLE) != 0;
-    }
-    switch (code) {
-    case HT_FUNC:
-    case VT_CONCRETE: return funcword(s, w);
-    case HT_EXTERN:   return (w & 3) == 2;
-    }
-    return 0;
+    return cvword(s, cv, w);
 }
+
+// Zero-extend an i32 or f32 host result in its slot (I12). The empty asm
+// makes the load the whole 8-byte slot, as the host function just
+// stored it. Otherwise clang 23 and GCC 16 load only its low half, a
+// load narrower than that store, which the M4 forwards slowly: clang's
+// hostcall kernel ran 1.02-1.07x master, whose clang happened to load
+// all 8 bytes, with the same instructions otherwise (M9 fix embed r3).
+// With it, the round-3 gate measured clang's hostcall at 1.00-1.04x
+// master (master against itself 0.98-1.03x; the fixer's 0.91-0.97x was
+// at load ~10), GCC's 0.89-0.95x, and on x86-64 (biron), where it adds
+// one instruction, 0.99x.
+static void hostzext(u64 *slot)
+{
+    u64 v = *slot;
+    asm ("" : "+r"(v));
+    *slot = (u32)v;
+}
+
+// callhostfn's result check from result i, at slot, on: the first
+// reference result and all after it. Out of line, and reached by a call
+// in tail position, so that callhostfn's own loop, which only
+// zero-extends numbers, holds nothing across a call and keeps master's
+// registers. With a reference check, or a call to one, in that loop,
+// clang saved four more callee-saved registers on every host call and
+// the M4's hostcall kernel ran 1.03-1.09x master (M9 gate 1), and GCC
+// two more (biron's hostcall 1.17-1.19x, M9 gate 0).
+[[gnu::noinline]]
+static i32 hostresults(swashm_Exec *x, CanonType *t, u64 *args,
+                       i32 i, i32 slot)
+{
+    for (; i < t->nresults; i++) {
+        u64 cv   = t->vals[t->nparams+i];
+        u32 code = (u32)(cv & 0xff);
+        if (code==VT_I32 || code==VT_F32) {
+            hostzext(args + slot);
+        } else if (!hostref(x->store, t, cv, args[slot])) {
+            x->trap = SWASHM_TRAP_HOST;
+            hostmsg(x, cstr("host function returned an invalid "
+                            "reference"));
+            return SWASHM_TRAP;
+        }
+        slot += code==VT_V128 ? 2 : 1;
+    }
+    return SWASHM_OK;
+}
+
+// The call, and the word callhostfn keeps over a stop beside it in
+// memory, so that nothing more lives in registers across the host
+// function: in them, GCC's hostcall ran 1.34x on the M4.
+struct HostCall {
+    swashm_Call call;
+    u64        *keep;
+    u64         kept;
+};
 
 // A host function call from run() (§7.4): x->r is synced and the fuel
 // folded, args points at the arguments on the value stack, and the
@@ -804,35 +860,57 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     }
     swashm_Store *s = x->store;
     i32 nslots = t->pslots>t->rslots ? t->pslots : t->rslots;
+    // The caller's frame holds the verified span of the call's type.
+    // CALLR trusts its type outside test builds (h_ctl.inc), so a
+    // translator bug could hand a host function of another type a span
+    // past the value stack: bound it here, where a Wasm callee has I5.
+    if (x->stackend-args < nslots) {
+        x->trap = SWASHM_TRAP_INTERNAL;
+        return SWASHM_TRAP;
+    }
     u64 *top   = args + nslots;
     Cell *ip   = x->r.ip;
     // CALLI's index sits above its arguments (xlat), and a stop reruns
     // CALLI, which reads it again: nested calls go above it. TCALLI's
-    // likewise, when its callee is a host function, and the i64 table
-    // forms' (M7). The slot is compared before the four labels: a CALLX
-    // has r.a 0, so it passes only at base 0 with no slots, and a host
-    // call through CALLX skips the label loads. The four labels tested
-    // first, where master tested two, cost the hostcall kernel 4-6% on
-    // the M4 under both compilers (§10.3; memh, M7 round 3).
+    // likewise, when its callee is a host function, the i64 table forms'
+    // (M7), and CALLR's and TCALLR's reference (M9). The slot is compared
+    // before the labels: a CALLX has r.a 0, so it passes only at base 0
+    // with no slots, and a host call through CALLX skips the label loads.
+    // The four labels tested first, where master tested two, cost the
+    // hostcall kernel 4-6% on the M4 under both compilers (§10.3; memh,
+    // M7 round 3). With more result slots than argument slots the index
+    // lies among the slots, at base + P, where the host may write a
+    // result before it stops: keep its word, restored on any failure, so
+    // the rerun finds the same callee. A CALLX at base 0 tests the
+    // labels here too, and only then.
+    HostCall hc;
+    hc.keep = 0;                // hc.call is filled in below
     uptr index = (uptr)x->r.fp + ((uptr)ip[1].r.a + 1)*sizeof(u64);
     if (index > (uptr)top) {
         if (ip->h==x->calli || ip->h==x->tcalli ||
-            ip->h==x->calli64 || ip->h==x->tcalli64) {
+            ip->h==x->calli64 || ip->h==x->tcalli64 ||
+            ip->h==x->callr || ip->h==x->tcallr) {
             top = (u64 *)index;
+        }
+    } else if (index > (uptr)args) {
+        if (ip->h==x->calli || ip->h==x->tcalli ||
+            ip->h==x->calli64 || ip->h==x->tcalli64 ||
+            ip->h==x->callr || ip->h==x->tcallr) {
+            hc.keep = x->r.fp + ip[1].r.a;
+            hc.kept = *hc.keep;
         }
     }
     x->r.top = top;
 
-    swashm_Call call = {};
-    call.exec     = x;
-    call.caller   = x->r.inst==&s->hostinst ? 0 : x->r.inst;
-    call.func     = f;
-    call.type     = (swashm_FuncType *)t;
-    call.user     = f->user;
-    call.slots    = args;
-    call.nparams  = t->pslots;
-    call.nresults = t->rslots;
-    call.resumed  = x->resumehost==f && x->resumeip==x->r.ip;
+    hc.call.exec     = x;
+    hc.call.caller   = x->r.inst==&s->hostinst ? 0 : x->r.inst;
+    hc.call.func     = f;
+    hc.call.type     = (swashm_FuncType *)t;
+    hc.call.user     = f->user;
+    hc.call.slots    = args;
+    hc.call.nparams  = t->pslots;
+    hc.call.nresults = t->rslots;
+    hc.call.resumed  = x->resumehost==f && x->resumeip==x->r.ip;
     x->resumehost = 0;
     x->resumeip   = 0;
     x->trap       = 0;          // so a bare SWASHM_TRAP is told apart
@@ -848,8 +926,11 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->stopdepth  = 0;
     swashm_Func *target = x->r.target;
     x->r.target = f;
-    i32 status = f->fn(&call);
+    i32 status = f->fn(&hc.call);
     x->r.target = target;
+    if (status!=SWASHM_OK && hc.keep) {
+        *hc.keep = hc.kept;
+    }
     if (status==SWASHM_OK && !x->stopdepth) {
         x->stopdepth = stopdepth;
     } else if (status!=SWASHM_OK && status!=x->stopstatus) {
@@ -865,13 +946,10 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
         for (i32 i = 0, slot = 0; i < t->nresults; i++) {
             u64 cv   = t->vals[t->nparams+i];
             u32 code = (u32)(cv & 0xff);
-            if (code==VT_I32 || code==VT_F32) {
-                args[slot] = (u32)args[slot];
-            } else if (!hostref(s, cv, args[slot])) {
-                x->trap = SWASHM_TRAP_HOST;
-                hostmsg(x, cstr("host function returned an invalid "
-                                "reference"));
-                return SWASHM_TRAP;
+            if (vtisref(code)) {
+                return hostresults(x, t, args, i, slot);
+            } else if (code==VT_I32 || code==VT_F32) {
+                hostzext(args + slot);
             }
             slot += code==VT_V128 ? 2 : 1;
         }
@@ -909,7 +987,9 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
 // marked host function, the rerun goes elsewhere and never reaches
 // callhostfn, and the marker would outlive it, telling a later fresh
 // call at the same instruction it was resumed (§7.4). swashm_resume
-// drops it here, before run() reruns the call, so no handler pays.
+// drops it here, before run() reruns the call, so no handler pays. A
+// rerun CALLR or TCALLR (M9) reads its reference slot again, which
+// callhostfn kept from nested calls: it must still hold the function.
 static void resumecheck(swashm_Exec *x)
 {
     Cell        *ip = x->resumeip;
@@ -927,6 +1007,10 @@ static void resumecheck(swashm_Exec *x)
             i = (u32)i;         // the i64 table forms (M7) read all 64
         }
         if (i>=tab->size || (swashm_Func *)(uptr)tab->elems[(uz)i]!=f) {
+            f = 0;
+        }
+    } else if (ip->h==x->callr || ip->h==x->tcallr) {
+        if (x->r.fp[ip[1].r.a] != (u64)(uptr)f) {
             f = 0;
         }
     }

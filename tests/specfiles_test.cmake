@@ -91,6 +91,97 @@ endforeach()
 specfiles_ref("${dir}/bare.digest" "1:")
 specfiles_ref("${dir}/bare.digest" "0:" CONVERTER "wast2json 1.0.42")
 
+# M9: a suite converted in part by wasm-tools names both converters,
+# and a reference applies only to exactly those it names, wherever its
+# comment lines wrap; a host with wabt alone matches neither.
+set(both "wast2json 1.0.42, wasm-tools 1.264.0")
+file(WRITE "${dir}/both.digest"
+  "# tests/x.digest: made from y, 241 files outside gc/, converted by\n"
+  "# wast2json 1.0.42 with the 3.0 flags and wasm-tools\n"
+  "#   1.264.0 (tests/wasmtools.cmake).\nfile a.json 0123\n")
+foreach(c "${both};1:${both}"
+          "wast2json 1.0.42;0:${both}"
+          "wast2json 1.0.42, wasm-tools 1.265.0;0:${both}"
+          "-;1:${both}")
+  list(GET c 0 conv)
+  list(GET c 1 expect)
+  if(conv STREQUAL "-")
+    specfiles_ref("${dir}/both.digest" "${expect}")
+  else()
+    specfiles_ref("${dir}/both.digest" "${expect}" CONVERTER "${conv}")
+  endif()
+endforeach()
+specfiles_ref("${dir}/ref.digest" "0:wast2json 1.0.42" CONVERTER "${both}")
+
+# Which files wasm-tools converts: spec3's by the regex, tests/wast's
+# types/, never spec2's
+set(re "^(ref|type-canon)\\.wast$|^exceptions/")
+foreach(c "spec3;ref.wast;1" "spec3;ref_null.wast;0"
+          "spec3;type-canon.wast;1" "spec3;exceptions/tag.wast;1"
+          "spec3;simd/simd_lane.wast;0" "spec2;ref.wast;0"
+          "wast;types/rec.wast;1" "wast;fuel.wast;0" "wast;ref.wast;0")
+  list(GET c 0 suite)
+  list(GET c 1 rel)
+  list(GET c 2 expect)
+  swashm_wasm_tools_file("${suite}" "${rel}" "${re}" got)
+  if(NOT got STREQUAL expect)
+    message(STATUS "specfiles: wasm-tools file ${suite} ${rel}: got ${got}")
+    math(EXPR failed "${failed} + 1")
+  endif()
+endforeach()
+swashm_wasm_tools_file(spec3 ref.wast "" got)
+if(NOT got STREQUAL "0")
+  message(STATUS "specfiles: wasm-tools file with no regex: got ${got}")
+  math(EXPR failed "${failed} + 1")
+endif()
+
+# wasmtools.cmake without wasm-tools writes the skip stub, never a
+# conversion
+file(WRITE "${dir}/w.wast" "(module)\n")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -DWASM_TOOLS= "-DSRC=${dir}/w.wast"
+          "-DOUT=${dir}/wt/w.json"
+          -P "${CMAKE_CURRENT_LIST_DIR}/wasmtools.cmake"
+  RESULT_VARIABLE rc OUTPUT_QUIET)
+file(READ "${dir}/wt/w.json" got)
+if(NOT rc EQUAL 0 OR NOT got MATCHES "\"swashm_skip\": \"wasm-tools not found\"")
+  message(STATUS "specfiles: wasmtools.cmake without wasm-tools: ${got}")
+  math(EXPR failed "${failed} + 1")
+endif()
+
+# With wasm-tools (WASM_TOOLS, when the build found it): the modules
+# beside the JSON, named after it, and a stub with its error line for a
+# script it cannot convert
+if(NOT "${WASM_TOOLS}" STREQUAL "")
+  file(REMOVE_RECURSE "${dir}/wt")
+  file(WRITE "${dir}/w.wast"
+    "(module (func (export \"f\") (result i32) (i32.const -9)))\n"
+    "(assert_return (invoke \"f\") (i32.const -9))\n")
+  file(WRITE "${dir}/bad.wast" "(module (func (i32.const)\n")
+  foreach(stem w bad)
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" "-DWASM_TOOLS=${WASM_TOOLS}"
+              "-DSRC=${dir}/${stem}.wast" "-DOUT=${dir}/wt/${stem}.json"
+              -P "${CMAKE_CURRENT_LIST_DIR}/wasmtools.cmake"
+      RESULT_VARIABLE rc OUTPUT_QUIET)
+    if(NOT rc EQUAL 0)
+      message(STATUS "specfiles: wasmtools.cmake on ${stem}.wast: ${rc}")
+      math(EXPR failed "${failed} + 1")
+    endif()
+  endforeach()
+  file(READ "${dir}/wt/w.json" got)
+  if(NOT EXISTS "${dir}/wt/w.0.wasm" OR got MATCHES "swashm_skip" OR
+     NOT got MATCHES "\"filename\": *\"w\\.0\\.wasm\"")
+    message(STATUS "specfiles: wasm-tools conversion: ${got}")
+    math(EXPR failed "${failed} + 1")
+  endif()
+  file(READ "${dir}/wt/bad.json" got)
+  if(NOT got MATCHES "\"swashm_skip\": \"wasm-tools: [^\"]+\"")
+    message(STATUS "specfiles: wasm-tools failure stub: ${got}")
+    math(EXPR failed "${failed} + 1")
+  endif()
+endif()
+
 if(failed GREATER 0)
   message(FATAL_ERROR "specfiles: ${failed} check(s) failed")
 endif()

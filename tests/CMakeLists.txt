@@ -19,10 +19,14 @@
 #                    -O3 has no f32 NEON instruction (neonf32.cmake)
 #   spec2/..., spec3/..., wast/...
 #                    one test per .wast, converted at build time by
-#                    wast2json.cmake (TE §6.3); exit 77 is Skipped;
-#                    wast/ is tests/wast/, swashm's own scripts, run
-#                    with the arguments of a script's ";; runner: ARGS"
-#                    lines; all three with --strict-text --strict-swaps
+#                    wast2json.cmake (TE §6.3), or by wasmtools.cmake
+#                    for the spec3 files SWASHM_WASM_TOOLS_FILES names
+#                    and tests/wast/types/ (M9, §9.2); exit 77 is
+#                    Skipped, as for a stub of a converter that failed
+#                    or is missing; wast/ is tests/wast/, swashm's own
+#                    scripts, run with the arguments of a script's
+#                    ";; runner: ARGS" lines; all three with
+#                    --strict-text --strict-swaps
 #   <suite>-<mode>/...
 #                    the same JSON through a runner mode, one suite per
 #                    entry of SWASHM_SPEC_MODES (§9.2): by default plain,
@@ -80,6 +84,14 @@
 #                    the same with M8's relaxed SIMD too (-z): its 20
 #                    opcodes, under config.diff its 14 aliases, each at
 #                    least 8 times in 3000
+#   smith-census-m9, smith-census-m9-recurse
+#                    the same with M9's too (-w), and call_ref,
+#                    return_call_ref, ref.as_non_null, br_on_null,
+#                    br_on_non_null, declared subtypes, rec groups and
+#                    non-null locals at least 8 times; with -r the
+#                    instructions in the prologues, the code that runs,
+#                    prologues through call_ref too, and no peer
+#                    prologue passing a function of a declared type
 #   fuzz-corpus-digest
 #                    smith's modules from fuzz/corpus against
 #                    fuzz/corpus.digest: the corpus keeps up with
@@ -105,15 +117,17 @@
 # targets are built likewise as swashm-replay-load and -json, with
 # fuzz/main_fuzz.cpp's replayer, which take files and directories.
 #
-# Cache variables: SWASHM_WAST2JSON, SWASHM_SPEC2_DIR, SWASHM_SPEC3_DIR,
-# SWASHM_SPEC_EXCLUDE (TE §6.2); SWASHM_SPEC2_JSON_DIR and
-# SWASHM_SPEC3_JSON_DIR, pre-converted trees for hosts without wabt,
-# which replace conversion for their suite (TE §6.5), and likewise
-# SWASHM_WAST_JSON_DIR for tests/wast (a copy of a build's tests/wast/
-# JSON; the scripts' runner lines are read from tests/wast); a file or
-# directory whose name starts with a dot is never a test; SWASHM_SPEC_MODES;
-# SWASHM_SPEC_ARGS, arguments for every spec test's runner: empty since
-# M2, "--load" for M1's decode-and-validate runs.
+# Cache variables: SWASHM_WAST2JSON, SWASHM_WASM_TOOLS (M9: the second
+# converter) and SWASHM_WASM_TOOLS_FILES (the spec3 files it converts),
+# SWASHM_SPEC2_DIR, SWASHM_SPEC3_DIR, SWASHM_SPEC_EXCLUDE (TE §6.2);
+# SWASHM_SPEC2_JSON_DIR and SWASHM_SPEC3_JSON_DIR, pre-converted trees
+# for hosts without wabt, which replace conversion for their suite (TE
+# §6.5), and likewise SWASHM_WAST_JSON_DIR for tests/wast (a copy of a
+# build's tests/wast/ JSON; the scripts' runner lines are read from
+# tests/wast); a file or directory whose name starts with a dot is never
+# a test; SWASHM_SPEC_MODES; SWASHM_SPEC_ARGS, arguments for every spec
+# test's runner: empty since M2, "--load" for M1's decode-and-validate
+# runs.
 #
 # This is free and unencumbered software released into the public domain.
 
@@ -353,6 +367,22 @@ endif()
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/specfiles.cmake)
 find_program(SWASHM_WAST2JSON NAMES wast2json DOC "wabt's wast2json")
+# The second converter (M9, §9.2): wasm-tools json-from-wast converts the
+# files wast2json cannot, and 3.0's typed references exactly, where
+# wast2json types (elem (i32.const 0) $f) funcref, not (ref func).
+find_program(SWASHM_WASM_TOOLS NAMES wasm-tools
+             DOC "wasm-tools, the converter of SWASHM_WASM_TOOLS_FILES")
+# The spec3 files wasm-tools converts, relative to the tree: the seven
+# wast2json fails on, and every file whose features.inc rows need
+# FUNCREFS or EXCEPTIONS by name. binary needs them only through
+# SWASHM_F_V3 (all of 3.0's binary changes) and stays with wast2json:
+# its modules are binary or quoted text, with no text typed references
+# for wast2json to mistype (design §9.2). No other file moves, so the
+# files spec3 ran before M9 keep their conversions and digests.
+# tests/wast/types/ is wasm-tools' too.
+set(SWASHM_WASM_TOOLS_FILES
+    "^(annotations|ref_null|type-canon|type-equivalence|type-rec|br_if|br_on_non_null|br_on_null|br_table|bulk-memory/table-sub|call_ref|elem|exports|func|imports|instance|linking|local_init|local_tee|ref|ref_as_non_null|ref_is_null|return_call_ref|select|table|unreached-invalid|unreached-valid)\\.wast$|^exceptions/"
+    CACHE STRING "Regex of spec3 .wast paths that wasm-tools converts (M9)")
 set(SWASHM_SPEC2_DIR "${PROJECT_SOURCE_DIR}/ref/spec-2.0/test/core"
     CACHE PATH "Wasm 2.0 .wast tree (empty: no 2.0 spec tests)")
 set(SWASHM_SPEC3_DIR "${PROJECT_SOURCE_DIR}/ref/spec-3.0/test/core"
@@ -404,6 +434,18 @@ function(swashm_wast2json_flags level out)
     endif()
   endforeach()
   set(${out} "${flags}" PARENT_SCOPE)
+endfunction()
+
+# "wasm-tools VERSION" for the CONVERTER names (§9.2), or empty when
+# SWASHM_WASM_TOOLS is not found
+function(swashm_wasm_tools_version out)
+  set(name "")
+  if(SWASHM_WASM_TOOLS)
+    execute_process(COMMAND "${SWASHM_WASM_TOOLS}" --version
+                    OUTPUT_VARIABLE v ERROR_QUIET)
+    string(REGEX MATCH "wasm-tools [0-9.]+" name "${v}")
+  endif()
+  set(${out} "${name}" PARENT_SCOPE)
 endfunction()
 
 # Spec test timeouts, in seconds: a file's tests, and a whole suite's
@@ -525,13 +567,15 @@ endfunction()
 #                         trap message or in a NaN's bits fails even when
 #                         every mode and host agree; only for the whole
 #                         tree (spec2's 148 files, spec3's 241 outside
-#                         gc/, 7 of them skip stubs), and when
-#                         converting, only with the wast2json version the
-#                         reference names (a pre-converted tree is taken
-#                         to be from it, as tools/remote/pack.sh makes on
-#                         the same machine)
+#                         gc/), and when converting, only with the
+#                         converters and versions the reference names,
+#                         spec3 wast2json's and wasm-tools' (M9; a
+#                         pre-converted tree is taken to be from them, as
+#                         tools/remote/pack.sh makes on the same machine)
 # Arguments after ARGS go to every run (a wast script's runner lines);
-# CONVERTER is "wast2json VERSION" when this build converts the suite.
+# CONVERTER is "wast2json VERSION" when this build converts the suite,
+# "wast2json VERSION, wasm-tools VERSION" when wasm-tools converted
+# some of its files (swashm_digest_ref_ok).
 function(swashm_add_spec_digests name level jsons)
   cmake_parse_arguments(PARSE_ARGV 3 opt "" "CONVERTER" "ARGS")
   if(NOT name MATCHES "^(spec2|spec3|wast)(-|$)")
@@ -726,10 +770,13 @@ function(swashm_add_spec_suite name dir level)
   execute_process(COMMAND "${SWASHM_WAST2JSON}" --version
                   OUTPUT_VARIABLE version OUTPUT_STRIP_TRAILING_WHITESPACE
                   ERROR_QUIET)
+  set(converter "wast2json ${version}")
+  swashm_wasm_tools_version(wtversion)
   swashm_spec_files("${dir}" .wast wasts)
   set(jsons "")
   set(top "")
   set(wastfiles "")
+  set(nwt 0)                        # files for wasm-tools
   foreach(rel IN LISTS wasts)
     if(NOT SWASHM_SPEC_EXCLUDE STREQUAL "" AND
        rel MATCHES "${SWASHM_SPEC_EXCLUDE}")
@@ -739,6 +786,10 @@ function(swashm_add_spec_suite name dir level)
     # Mirror the tree: wast2json names modules after the JSON file, and
     # 3.0 has both memory_grow.wast and multi-memory/memory_grow.wast.
     set(json "${CMAKE_CURRENT_BINARY_DIR}/${name}/${stem}.json")
+    # wasm-tools converts the spec3 files of SWASHM_WASM_TOOLS_FILES and
+    # tests/wast's types/ (specfiles.cmake)
+    swashm_wasm_tools_file("${name}" "${rel}" "${SWASHM_WASM_TOOLS_FILES}"
+                           wt)
     # A script of swashm's own may ask for runner arguments, such as
     # --fuel, with lines ";; runner: ARGS"; editing them reconfigures.
     # One that asks for --level 3.0 is converted at that level (M6).
@@ -751,15 +802,34 @@ function(swashm_add_spec_suite name dir level)
         swashm_wast2json_flags(3.0 fileflags)
       endif()
     endif()
-    add_custom_command(
-      OUTPUT "${json}"
-      COMMAND "${CMAKE_COMMAND}" "-DWAST2JSON=${SWASHM_WAST2JSON}"
-              "-DFLAGS=${fileflags}" "-DSRC=${dir}/${rel}" "-DOUT=${json}"
-              -P "${CMAKE_CURRENT_SOURCE_DIR}/wast2json.cmake"
-      DEPENDS "${dir}/${rel}" "${CMAKE_CURRENT_SOURCE_DIR}/wast2json.cmake"
-              "${SWASHM_WAST2JSON}"
-      COMMENT "wast2json ${name}/${rel}"
-      VERBATIM)
+    if(wt)
+      # wasm-tools has no feature flags: it converts all of 3.0. Without
+      # it, wasmtools.cmake writes a stub that the runner skips (77).
+      math(EXPR nwt "${nwt} + 1")
+      set(tool "")
+      if(SWASHM_WASM_TOOLS)
+        set(tool "${SWASHM_WASM_TOOLS}")
+      endif()
+      add_custom_command(
+        OUTPUT "${json}"
+        COMMAND "${CMAKE_COMMAND}" "-DWASM_TOOLS=${tool}"
+                "-DSRC=${dir}/${rel}" "-DOUT=${json}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/wasmtools.cmake"
+        DEPENDS "${dir}/${rel}" "${CMAKE_CURRENT_SOURCE_DIR}/wasmtools.cmake"
+                ${tool}
+        COMMENT "wasm-tools ${name}/${rel}"
+        VERBATIM)
+    else()
+      add_custom_command(
+        OUTPUT "${json}"
+        COMMAND "${CMAKE_COMMAND}" "-DWAST2JSON=${SWASHM_WAST2JSON}"
+                "-DFLAGS=${fileflags}" "-DSRC=${dir}/${rel}" "-DOUT=${json}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/wast2json.cmake"
+        DEPENDS "${dir}/${rel}" "${CMAKE_CURRENT_SOURCE_DIR}/wast2json.cmake"
+                "${SWASHM_WAST2JSON}"
+        COMMENT "wast2json ${name}/${rel}"
+        VERBATIM)
+    endif()
     list(APPEND jsons "${json}")
     if(NOT rel MATCHES "/")
       list(APPEND top "${json}")
@@ -775,11 +845,21 @@ function(swashm_add_spec_suite name dir level)
   endforeach()
   add_custom_target(swashm-${name}-json ALL DEPENDS ${jsons})
   swashm_add_spec_count(${name} "${level}" "${top}")
+  # A suite converted by both names both; with wasm-tools missing, its
+  # files are stubs and the suite is wast2json's alone, another set of
+  # conversions, which no reference digest names (§9.2)
+  if(nwt GREATER 0 AND SWASHM_WASM_TOOLS)
+    message(STATUS "swashm: ${name}: ${nwt} files by ${wtversion}")
+    string(APPEND converter ", ${wtversion}")
+  elseif(nwt GREATER 0)
+    message(STATUS "swashm: ${name}: wasm-tools not found: ${nwt} files "
+                   "are skip stubs")
+  endif()
   if(name STREQUAL "wast")
-    swashm_wast_digests("${level}" "${wastfiles}" "wast2json ${version}")
+    swashm_wast_digests("${level}" "${wastfiles}" "${converter}")
   else()
     swashm_add_spec_digests(${name} "${level}" "${jsons}"
-                            CONVERTER "wast2json ${version}")
+                            CONVERTER "${converter}")
   endif()
 endfunction()
 
@@ -868,9 +948,14 @@ set_tests_properties(runner/expect-unrunnable-report PROPERTIES
     "unrunnable 1 errors 0 [^\n]*\ntotal: expected 1 commands, got 0\n"
   FAIL_REGULAR_EXPRESSION "error:|usage:")
 
-# specfiles.cmake's helpers themselves
+# specfiles.cmake's helpers themselves, and wasmtools.cmake
+set(wt "")
+if(SWASHM_WASM_TOOLS)
+  set(wt "${SWASHM_WASM_TOOLS}")
+endif()
 add_test(NAME runner/specfiles
          COMMAND ${CMAKE_COMMAND} "-DWORK=${CMAKE_CURRENT_BINARY_DIR}"
+                 "-DWASM_TOOLS=${wt}"
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/specfiles_test.cmake)
 set_tests_properties(runner/specfiles PROPERTIES LABELS runner)
 
@@ -964,7 +1049,8 @@ endforeach()
 # converted spec2 and spec3 trees and of tests/wast, failing each
 # allocation of load, instantiate and calls in turn (fuzz/fuzz_oom.cpp),
 # the spec3 modules under the default features, so with tail calls and
-# extended constants (M6). Not under an emulator: the sweep takes over
+# extended constants (M6), multi-memory and memory64 (M7) and typed
+# function references (M9). Not under an emulator: the sweep takes over
 # 30 minutes per suite in QEMU (rat's ppc32, M4 gate), and G-oom is
 # judged on native trees.
 if(NOT seeddir STREQUAL "" AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
@@ -1019,10 +1105,19 @@ add_test(NAME smith-census-m7-recurse COMMAND swashm-smith -y -r -c 8 3000)
 add_test(NAME smith-census-m8 COMMAND swashm-smith -z -c 8 3000)
 add_test(NAME smith-census-m8-diff COMMAND swashm-smith -z -d -c 8 3000)
 add_test(NAME smith-census-m8-recurse COMMAND swashm-smith -z -r -c 8 3000)
+# M9 smith: with typed function references too (-w, M8's included), the
+# five new instructions, declared subtypes, explicit rec groups and
+# non-null locals (smith_refs.cpp), each at least 8 times in 3000
+# modules; with -r, the instructions counted in the prologues alone,
+# since no body runs, and prologues through call_ref. No -d: wasm3,
+# config.diff's oracle, has no typed references.
+add_test(NAME smith-census-m9 COMMAND swashm-smith -w -c 8 3000)
+add_test(NAME smith-census-m9-recurse COMMAND swashm-smith -w -r -c 8 3000)
 set_tests_properties(smith-census smith-census-diff smith-census-m6
   smith-census-m6-diff smith-census-m6-recurse smith-census-m7
   smith-census-m7-diff smith-census-m7-recurse smith-census-m8
-  smith-census-m8-diff smith-census-m8-recurse PROPERTIES
+  smith-census-m8-diff smith-census-m8-recurse smith-census-m9
+  smith-census-m9-recurse PROPERTIES
   LABELS fuzz-regress)
 
 # fuzz/corpus keeps up with smith's input format (owner fuzz, M6): the

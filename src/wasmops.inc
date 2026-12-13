@@ -17,7 +17,8 @@
 //            drop, select); the class's own code types those. A memory
 //            or table operand typed i here is i64 for a 64-bit memory or
 //            table (3.0, M7)
-//   FEATURE  the SWASHM_F_ bit that enables it: MVP, POSTMVP or SIMD
+//   FEATURE  the SWASHM_F_ bit that enables it: MVP, POSTMVP, SIMD, or a
+//            3.0 bit (TAILCALL, FUNCREFS; RELAXEDSIMD under 0xFD)
 //   IROP     the IR op the translator emits for it (IR_IROP), NONE when
 //            its hook chooses (control, calls, locals, constants), or
 //            RETYPE for a reinterpretation, which needs no IR

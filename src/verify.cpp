@@ -29,12 +29,18 @@
 //   r.d is the field it reads from acc, and is no branch target. Not
 //   the entry either, and no call returns to it, since nothing comes
 //   before the entry and no call is ACCPUT.
-// - A tail call's callee (TCALL, TCALLX, TCALLI, TCALLI64) has this
-//   function's result slots, R: run() moves P arguments to fp[0..P) of
-//   this frame, and the callee returns to this function's caller.
-//   TCALLX, TCALLI and TCALLI64 are followed by RETN base, R, which a
-//   host callee returns to (§11.1).
+// - A tail call's callee (TCALL, TCALLX, TCALLI, TCALLI64, TCALLR) has
+//   this function's result slots, R: run() moves P arguments to
+//   fp[0..P) of this frame, and the callee returns to this function's
+//   caller. TCALLX, TCALLI, TCALLI64 and TCALLR are followed by RETN
+//   base, R, which a host callee returns to (§11.1).
 //   TCALL* are calls for I10: a self tail call pays its entry cost.
+// - References (M9, §11.6): CALLR and TCALLR are CALLI's format with no
+//   table, so cell 2's w.hi is 0, r.a a scalar slot (the reference,
+//   whose word the handler checks, §4.7) and the base checked by cell
+//   2's type; BRNULL and BRNONNULL are BRCM's, REFASNN's r.a RET1's.
+//   The formats and flags say all of it: no op needs a rule of its own
+//   but TCALLR's tail-call rules.
 // - The Code's pslots and rslots equal its type's slot counts, its
 //   funcidx is a defined function's whose type is typeidx, and zfrom + 4
 //   <= frameslots, for CALLZ4's four stores. 3.0's tables (catches,
@@ -107,10 +113,11 @@ static i32 vfcallspan(Vf *v, u64 t)
 }
 
 static_assert(IR_TCALLX==IR_TCALL+1 && IR_TCALLI==IR_TCALL+2 &&
-              IR_TCALLI64==IR_TCALL+4, "tail calls");
+              IR_TCALLI64==IR_TCALL+4 && IR_TCALLR==IR_TCALL+6,
+              "tail calls");
 
-// The callee type of tail call ip, whose index vfinsn has checked, and
-// its base.
+// The callee type of tail call ip, whose index vfinsn has checked: the
+// function's, or TCALLI's, TCALLI64's or TCALLR's cell 2 w.lo.
 static u64 vftailtype(swashm_Module *m, Cell *ip)
 {
     switch (ip->op) {
@@ -478,7 +485,7 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
     b32   calls = 0;
     i32   last  = 0;
     i32   put   = -1;                   // the ACCPUT op just before, its r.d
-    i32   ret   = -1;                   // TCALLX/TCALLI just before: base
+    i32   ret   = -1;                   // TCALLX/I/I64/R just before: base
     Vf    v     = {m, c, tgt, n, ~(u64)0, -1};
     for (i32 i = 0, len; i < n; i += len) {
         Cell *ip = c->ir + i;
@@ -506,14 +513,15 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
             return 0;
         }
         // A tail call: the callee's results are this function's, and a
-        // TCALLX, TCALLI or TCALLI64 is followed by RETN base, R for a
-        // host callee
+        // TCALLX, TCALLI, TCALLI64 or TCALLR is followed by RETN base, R
+        // for a host callee
         if (ret>=0 && (ip->op!=IR_RETN || ip[1].r.a!=ret ||
                        ip[1].r.b!=c->rslots)) {
             return 0;
         }
         ret = -1;
-        if (ip->op-(u64)IR_TCALL<3 || ip->op==IR_TCALLI64) {
+        if (ip->op-(u64)IR_TCALL<3 || ip->op==IR_TCALLI64 ||
+            ip->op==IR_TCALLR) {
             if (vfslots(m, vftailtype(m, ip)).r != c->rslots) {
                 return 0;
             }
@@ -521,11 +529,15 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
         }
         // An acc variant reads the slot the op just before wrote, and
         // left in acc: it is no start, so no branch lands on it, and
-        // neither does a call return, nor the entry
-        i32 k     = accfield(flags);
-        i32 fd[4] = {ip[1].r.d, ip[1].r.a, ip[1].r.b, ip[1].r.c};
-        if (k>=0 && put!=fd[k&3]) {
-            return 0;
+        // neither does a call return, nor the entry. Its fields are read
+        // only then: a 1-cell op has no cell 1, and the last one's would
+        // lie past the IR, maybe past the caller's arena.
+        i32 k = accfield(flags);
+        if (k >= 0) {
+            i32 fd[4] = {ip[1].r.d, ip[1].r.a, ip[1].r.b, ip[1].r.c};
+            if (put != fd[k&3]) {
+                return 0;
+            }
         }
         put    = flags&ACCPUT ? ip[1].r.d : -1;
         calls |= (flags & CALLS) != 0;

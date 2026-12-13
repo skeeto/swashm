@@ -28,8 +28,10 @@ and digests copied back, and the digests compared (G-det, §9.7).
    `.wast` trees (`-s`, `-t`; spec3 without `gc/`) and `tests/wast`
    converted to JSON by the archived tree's own CMake rules (targets
    `swashm-spec2-json`, `swashm-spec3-json`, `swashm-wast-json`, so the
-   2.0 and 3.0 wast2json flags are tests/CMakeLists.txt's; spec3's 7
-   files wast2json cannot convert are skip stubs, counted in `STAMP`),
+   2.0 and 3.0 wast2json flags are tests/CMakeLists.txt's, and the
+   spec3 files `SWASHM_WASM_TOOLS_FILES` names and `tests/wast/types/`
+   go through `wasm-tools json-from-wast`, so pack.sh needs both tools;
+   a file a converter refuses is a skip stub, counted in `STAMP`),
    and these scripts, as one gzipped tarball. Every host gets the same
    JSON, so hosts without wast2json (the Windows hosts) need nothing
    more (§9.2, `SWASHM_SPEC2_JSON_DIR`, `SWASHM_SPEC3_JSON_DIR` and
@@ -78,7 +80,7 @@ Release`), `host.sh` runs:
 | spec2 | `swashm-spectest` over all 148 files in one process, with `--expect-commands N --expect-passed N` (`-e`, default 52893) |
 | plain | the same through `swashm-spectest-test --plain` |
 | digest | `swashm-spectest $DIGEST` over the same files: the SHA-256 of its whole output |
-| spec3, spec3-plain, spec3-digest | the same three over spec3's 241 files with `--level 3.0`, `-E` (default 61171: from M8, 209 files run and the rest exit 77, as `tests/features.inc` says) |
+| spec3, spec3-plain, spec3-digest | the same three over spec3's 241 files with `--level 3.0`, `-E` (default 62562: from M9 and M8, 231 files run and the rest exit 77, as `tests/features.inc` says) |
 
 | Host | Profile | Configurations | Jobs | Notes |
 |---|---|---|---|---|

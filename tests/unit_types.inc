@@ -1,10 +1,12 @@
 // unit_types.inc: unit tests for types.cpp: canonicalization, rec groups,
-// the display, the registry budget (§9.3)
+// the display, the registry budget (§9.3); from M9, 3.0's type decoders,
+// the type section's rec groups and sub types under FUNCREFS, and
+// canonical subtyping (cvsub, cvcheck)
 //
 // Included by unit.cpp, which provides expect and has included the whole
 // unity build, after unit_reader.inc, whose loading helpers it uses. The
 // registry is tested on a hand-built swashm_Store over a provided arena.
-// Owner: M1 reader.
+// Owner: M1 reader; M9 types adds 3.0.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -179,7 +181,7 @@ static void unit_registry()
     // Bad types change nothing
     front = s->region.beg;
     byte *back = s->region.end;
-    swashm_Type bad[3] = {SWASHM_ANYREF, SWASHM_FUNCREF|SWASHM_NONNULL, 0};
+    swashm_Type bad[3] = {SWASHM_ANYREF, SWASHM_EXNREF|SWASHM_NONNULL, 0};
     for (i32 i = 0; i < 3; i++) {
         expect(!canonhost(s, bad+i, 1, 0, 0));
         expect(!canonhost(s, 0, 0, bad+i, 1));
@@ -244,11 +246,11 @@ static void unit_canonmodule()
         return;
     }
     i64 budget = 100;
-    expect(canonfind(s, m, 0, &budget)==h && budget<100 && budget>90);
-    expect(!canonfind(s, m, 1, &budget));
-    expect(canonfind(s, m, 2, &budget) == h);
+    expect(canonfind(s, m, 0, 0, &budget)==h && budget<100 && budget>90);
+    expect(!canonfind(s, m, 1, 0, &budget));
+    expect(canonfind(s, m, 2, 0, &budget) == h);
     budget = 0;
-    expect(!canonfind(s, m, 0, &budget));
+    expect(!canonfind(s, m, 0, 0, &budget));
 
     // canonbytes bounds what canonadd takes, every group counted new
     iz         need = canonbytes(s, m);
@@ -263,8 +265,8 @@ static void unit_canonmodule()
     expect(map[3]->pslots==3 && map[3]->sig[0]==SWASHM_V128);
     expect(map[3]->vals[1] == VT_FUNCREF);
     budget = 100;
-    expect(canonfind(s, m, 1, &budget)==map[1]);
-    expect(canonfind(s, m, 3, &budget)==map[3]);
+    expect(canonfind(s, m, 1, 0, &budget)==map[1]);
+    expect(canonfind(s, m, 3, 0, &budget)==map[3]);
 
     // Adding again finds them: nothing new
     beg = s->region.beg;
@@ -313,7 +315,7 @@ static void unit_cv()
     expect(cvcheck(0, SWASHM_FUNCREF) == VT_FUNCREF);
     expect(cvcheck(0, SWASHM_EXTERNREF) == VT_EXTERNREF);
     expect(!cvcheck(0, SWASHM_EXNREF) && !cvcheck(0, 0));
-    expect(!cvcheck(0, SWASHM_FUNCREF | SWASHM_NONNULL));
+    expect(cvcheck(0, SWASHM_FUNCREF | SWASHM_NONNULL) == HT_FUNC);
     expect(!cvcheck(0, SWASHM_CONCRETE | 1));
     expect(!cvcheck(0, (u64)1<<40 | SWASHM_I32));
 
@@ -335,6 +337,515 @@ static void unit_cv()
            (VT_CONCRETE | (u64)7<<CV_INDEX));
 }
 
+// 3.0's readers: valtype, reftype, heaptype (M9).
+static void unit_readers()
+{
+    UnitIn      u;
+    u32         f3    = SWASHM_F_V2 | SWASHM_F_FUNCREFS;
+    u32         fexn  = f3 | SWASHM_F_EXCEPTIONS;
+    char const *rlong = "integer representation too long";
+    char const *eof   = "unexpected end of section or function";
+    char const *mref  = "malformed reference type";
+    char const *mheap = "malformed heap type";
+    char const *gc    = "unsupported feature: gc";
+    ValType     nn    = 0;              // non-null: no VT_NULLABLE
+
+    // Number and vector types, then the shorthands
+    expect(readvaltype(UNITIN(&u, "\x7f"), f3)==VT_I32 && u.r.beg==u.r.end);
+    expect(readvaltype(UNITIN(&u, "\x7c"), f3) == VT_F64);
+    expect(readvaltype(UNITIN(&u, "\x7b"), f3) == VT_V128);
+    readvaltype(UNITIN(&u, "\x7b"), SWASHM_F_MVP | SWASHM_F_POSTMVP |
+                                    SWASHM_F_FUNCREFS);
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, mref));
+    expect(readvaltype(UNITIN(&u, "\x70"), f3) == VT_FUNCREF);
+    expect(readvaltype(UNITIN(&u, "\x6f"), f3) == VT_EXTERNREF);
+    expect(readvaltype(UNITIN(&u, "\x73"), f3) == (HT_NOFUNC|VT_NULLABLE));
+    expect(readvaltype(UNITIN(&u, "\x72"), f3) == (HT_NOEXTERN|VT_NULLABLE));
+    readvaltype(UNITIN(&u, "\x69"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, mref));
+    expect(readvaltype(UNITIN(&u, "\x69"), fexn) == VT_EXNREF);
+    expect(readvaltype(UNITIN(&u, "\x74"), fexn) == (HT_NOEXN|VT_NULLABLE));
+    readvaltype(UNITIN(&u, "\x7a"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, mref));
+    readvaltype(UNITIN(&u, "\x40"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, mref));
+    readvaltype(UNITIN(&u, "\xff\x7f"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 1, rlong));
+    readvaltype(UNITIN(&u, ""), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, eof));
+
+    // (ref ht) and (ref null ht)
+    expect(readvaltype(UNITIN(&u, "\x64\x70"), f3) == (HT_FUNC|nn));
+    expect(readvaltype(UNITIN(&u, "\x63\x70"), f3) == VT_FUNCREF);
+    expect(readreftype(UNITIN(&u, "\x64\x6f"), f3) == HT_EXTERN);
+    expect(readreftype(UNITIN(&u, "\x63\x72"), f3) ==
+           (HT_NOEXTERN|VT_NULLABLE));
+    expect(readreftype(UNITIN(&u, "\x64\x05"), f3) == vtref(5, 0));
+    expect(readreftype(UNITIN(&u, "\x63\x05"), f3) == vtref(5, 1));
+    expect(vtref(5, 1) == (VT_CONCRETE | VT_NULLABLE | 5u<<VT_INDEX));
+    expect(vtref(VT_MAXINDEX+1, 0) == vtref(VT_MAXINDEX, 0));
+    expect(readreftype(UNITIN(&u, "\x64\x80\x01"), f3) == vtref(128, 0));
+    expect(readreftype(UNITIN(&u, "\x64\x85\x80\x80\x80\x00"), f3) ==
+           vtref(5, 0) && u.r.beg==u.r.end);    // padded
+    expect(readreftype(UNITIN(&u, "\x64\x00"), f3) == vtref(0, 0));
+    ValType big = readreftype(UNITIN(&u, "\x64\xff\xff\xff\xff\x07"), f3);
+    expect(big==vtref(VT_MAXINDEX, 0) && vtindex(big)==VT_MAXINDEX);
+
+    // An index of 2^31 and up is negative as an i32, and a bad s33
+    // falls back to the s7 codes, whose error is reported
+    readreftype(UNITIN(&u, "\x64\x80\x80\x80\x80\x08"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 2, rlong));
+    readreftype(UNITIN(&u, "\x64\x80\x80\x80\x80\x10"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 2, rlong));
+    readreftype(UNITIN(&u, "\x64\x7a"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 1, mheap));
+    readreftype(UNITIN(&u, "\x63\x40"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 1, mheap));
+    readreftype(UNITIN(&u, "\x64\x69"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 1, mheap));
+    expect(readreftype(UNITIN(&u, "\x64\x69"), fexn) == HT_EXN);
+    readreftype(UNITIN(&u, "\x63"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 1, eof));
+    readreftype(UNITIN(&u, "\x7f"), f3);       // a reftype isn't a number
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, mref));
+
+    // GC's heap types decode, then are LIMIT
+    readvaltype(UNITIN(&u, "\x6e"), f3);
+    expect(uniterr(&u, SWASHM_LIMIT, 0, gc));
+    readreftype(UNITIN(&u, "\x64\x6b"), f3);
+    expect(uniterr(&u, SWASHM_LIMIT, 1, gc));
+    readheaptype(UNITIN(&u, "\x71"), f3);
+    expect(uniterr(&u, SWASHM_LIMIT, 0, gc));
+
+    // Heap types are (ref null ht)
+    expect(readheaptype(UNITIN(&u, "\x70"), f3) == VT_FUNCREF);
+    expect(readheaptype(UNITIN(&u, "\x73"), f3) == (HT_NOFUNC|VT_NULLABLE));
+    expect(readheaptype(UNITIN(&u, "\x07"), f3) == vtref(7, 1));
+    readheaptype(UNITIN(&u, "\x7f"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, mheap));
+    readheaptype(UNITIN(&u, "\x64"), f3);
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, mheap));
+
+    // Without FUNCREFS (M10's EXCEPTIONS alone): no prefixes, no bottom
+    // types, no indexes
+    u32 f2 = SWASHM_F_V2 | SWASHM_F_EXCEPTIONS;
+    readreftype(UNITIN(&u, "\x64\x70"), f2);
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, mref));
+    readreftype(UNITIN(&u, "\x73"), f2);
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, mref));
+    readheaptype(UNITIN(&u, "\x00"), f2);
+    expect(uniterr(&u, SWASHM_MALFORMED, 0, mheap));
+    expect(readreftype(UNITIN(&u, "\x69"), f2) == VT_EXNREF);
+
+    // After an error, zeros and the reader ended
+    Reader *r = UNITIN(&u, "\x00\x70\x7f");
+    readbytes(r, 9);
+    r->beg = u.bytes + 1;
+    expect(!readheaptype(r, f3) && r->beg==r->end);
+    r->beg = u.bytes + 1;
+    expect(!readreftype(r, f3) && r->beg==r->end);
+    r->beg = u.bytes + 2;
+    expect(!readvaltype(r, f3) && r->beg==r->end);
+}
+
+#define F3        (SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST | \
+                   SWASHM_F_FUNCREFS)
+#define MOD3(...) unitmod(F3, 0, __VA_ARGS__, -1)
+
+// Concrete a <: b by walking a's declared supertypes, as vtconcrete
+// did before its displays: the oracle for them.
+static b32 unit_subwalk(swashm_Module *m, i32 a, i32 b)
+{
+    for (i32 n = 0; a>=0 && n<=SWASHM_MAXSUBDEPTH; n++) {
+        if (m->types[a].canon == m->types[b].canon) {
+            return 1;
+        }
+        a = m->types[a].super;
+    }
+    return 0;
+}
+
+// Module subtyping by the display, O(1) however deep the chain, so the
+// work budget bounds load time (§5.5): a chain at the depth limit, an
+// equivalent copy of its top, a sibling, a final leaf, a supertype in
+// its own rec group, and a sub type matched through the display, all
+// against the walk.
+static void unit_subdisplay()
+{
+    static u8 sec[1024];
+    iz n = 0;
+    sec[n++] = 72;                                  // groups
+    for (i32 i = 0; i <= SWASHM_MAXSUBDEPTH; i++) {  // 0 .. 63: the chain
+        sec[n++] = 0x50;
+        if (i) {
+            sec[n++] = 1;
+            sec[n++] = (u8)(i - 1);
+        } else {
+            sec[n++] = 0;
+        }
+        sec[n++] = 0x60;
+        sec[n++] = 0;
+        sec[n++] = 0;
+    }
+    static u8 const tail[] = {
+        0x50, 0x00, 0x60, 0x00, 0x00,               // 64: as 0
+        0x50, 0x01, 64, 0x60, 0x00, 0x00,           // 65 <: 64: as 1
+        0x50, 0x01, 1, 0x60, 0x00, 0x00,            // 66 <: 1: as 2
+        0x4f, 0x01, 62, 0x60, 0x00, 0x00,           // 67 <: 62, final
+        0x4e, 0x02,
+          0x50, 0x01, 5, 0x60, 0x00, 0x00,          // 68 <: 5
+          0x50, 0x01, 68, 0x60, 0x00, 0x00,         // 69 <: 68, in group
+        0x50, 0x01, 69, 0x60, 0x00, 0x00,           // 70 <: 69
+        0x50, 0x00, 0x60, 0x01, 0x64, 63, 0x00,     // 71: (ref 63)->()
+        0x50, 0x01, 71, 0x60, 0x01, 0x64, 0, 0x00,  // 72 <: 71: (ref 0)->()
+    };
+    for (iz i = 0; i < countof(tail); i++) {
+        sec[n++] = tail[i];
+    }
+    swashm_Load r = unitmod(F3, 0, 1, sec, (i32)n, -1);
+    expect(unitverdict(r, SWASHM_OK, ""));
+    swashm_Module *m = r.module;
+    if (!m) {
+        return;
+    }
+    DefType *t = m->types;
+    expect(m->ntypes == 73);
+    expect(t[63].depth==63 && t[67].depth==63 && t[65].depth==1);
+    expect(t[68].depth==6 && t[69].depth==7 && t[70].depth==8);
+    expect(t[64].canon==t[0].canon && t[65].canon==t[1].canon);
+    expect(t[66].canon==t[2].canon && t[67].canon!=t[63].canon);
+    expect(t[62].supers && t[62].supers[0]==0 && t[62].supers[62]==62);
+    expect(!t[63].supers && !t[67].supers && !t[72].supers);
+    for (i32 a = 0; a < m->ntypes; a++) {
+        expect(vtshown(m, t+a));
+        for (i32 b = 0; b < m->ntypes; b++) {
+            b32 want = unit_subwalk(m, a, b);
+            expect(vtsub(m, vtref((u32)a, 0), vtref((u32)b, 1)) == want);
+        }
+    }
+    expect(vtsub(m, vtref(63, 0), vtref(64, 0)));
+    expect(vtsub(m, vtref(70, 0), vtref(4, 0)));
+    expect(vtsub(m, vtref(66, 0), vtref(65, 0)));
+    expect(!vtsub(m, vtref(65, 0), vtref(66, 0)));
+    expect(!vtsub(m, vtref(4, 0), vtref(70, 0)));
+}
+
+// The type section under FUNCREFS: rec groups, sub types, their
+// validation (M9).
+static void unit_rectypes()
+{
+
+    // A group of two types naming each other, then a plain one
+    swashm_Load r = MOD3(SEC(1, "\x02"
+        "\x4e\x02"
+          "\x60\x01\x64\x01\x00"         // 0: (ref 1)->()
+          "\x60\x01\x63\x00\x00"         // 1: (ref null 0)->()
+        "\x60\x00\x00"));                // 2: ()->()
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        DefType *t = r.module->types;
+        expect(r.module->ntypes == 3);
+        expect(t[0].group==0 && t[0].ngroup==2 && t[1].group==0);
+        expect(t[1].ngroup==2 && t[2].group==2 && t[2].ngroup==1);
+        expect(t[0].final && t[1].final && t[0].super==-1);
+        expect(t[0].vals[0]==vtref(1, 0) && t[1].vals[0]==vtref(0, 1));
+        expect(t[0].canon==0 && t[1].canon==1 && t[2].canon==2);
+        swashm_Type c = (u64)VT_CONCRETE | SWASHM_CONCRETE;
+        expect(t[0].sig[0] == (c | SWASHM_NONNULL | 1ull<<32));  // module's
+        swashm_Signature sg = swashm_modulesig(r.module, 1);
+        expect(sg.nparams==1 && sg.params[0]==c);
+    }
+
+    // Iso-recursive equivalence: a self-referencing group equals another
+    // one, but not a type naming the first from outside
+    r = MOD3(SEC(1, "\x04"
+        "\x4e\x01\x60\x01\x64\x00\x00"     // 0: rec (ref 0)->()
+        "\x4e\x01\x60\x01\x64\x01\x00"     // 1: rec (ref 1)->(), as 0
+        "\x60\x01\x64\x00\x00"             // 2: (ref 0)->(), outside
+        "\x60\x01\x64\x01\x00"));          // 3: (ref 1)->(), as 2
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        DefType *t = r.module->types;
+        expect(t[1].canon==t[0].canon && t[2].canon!=t[0].canon);
+        expect(t[3].canon == t[2].canon);   // 0 and 1 are one type
+        expect(vtsub(r.module, vtref(1, 0), vtref(0, 0)));
+        expect(vtsub(r.module, vtref(3, 0), vtref(2, 1)));
+        expect(!vtsub(r.module, vtref(2, 0), vtref(0, 0)));
+    }
+    // ... and groups differ by size, order and finality
+    r = MOD3(SEC(1, "\x03"
+        "\x4e\x02\x60\x00\x00\x60\x00\x01\x7f"   // 0, 1
+        "\x4e\x02\x60\x00\x01\x7f\x60\x00\x00"   // 2, 3: swapped
+        "\x4e\x02\x60\x00\x00\x60\x00\x01\x7f"));// 4, 5: as 0, 1
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        DefType *t = r.module->types;
+        expect(t[2].canon!=t[1].canon && t[3].canon!=t[0].canon);
+        expect(t[4].canon==t[0].canon && t[5].canon==t[1].canon);
+    }
+    r = MOD3(SEC(1, "\x03" "\x60\x00\x00" "\x4f\x00\x60\x00\x00"
+                     "\x50\x00\x60\x00\x00"));
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        DefType *t = r.module->types;
+        expect(t[1].canon==t[0].canon && t[2].canon!=t[0].canon);
+        expect(t[1].final && !t[2].final && t[2].super==-1);
+    }
+
+    // Declared supertypes: non-final, earlier, matched
+    r = MOD3(SEC(1, "\x06"
+        "\x50\x00\x60\x00\x01\x70"             // 0: () -> funcref
+        "\x50\x01\x00\x60\x00\x01\x64\x70"     // 1 <: 0: () -> (ref func)
+        "\x4f\x01\x01\x60\x00\x01\x64\x01"     // 2 <: 1: () -> (ref 1)
+        "\x50\x00\x60\x01\x64\x70\x00"         // 3: (ref func) -> ()
+        "\x50\x01\x03\x60\x01\x70\x00"         // 4 <: 3: funcref -> ()
+        "\x60\x00\x01\x70"));                  // 5: as 0, but final
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        swashm_Module *m = r.module;
+        DefType       *t = m->types;
+        expect(t[1].super==0 && !t[1].final && t[2].super==1 && t[2].final);
+        expect(vtsub(m, vtref(2, 0), vtref(0, 0)));
+        expect(vtsub(m, vtref(2, 0), vtref(1, 1)));
+        expect(!vtsub(m, vtref(0, 0), vtref(1, 0)));
+        expect(!vtsub(m, vtref(5, 0), vtref(0, 0)));
+        expect(!vtsub(m, vtref(1, 0), vtref(5, 0)));
+        expect(vtsub(m, vtref(4, 0), vtref(3, 0)) && vtsub(m, vtref(4, 0),
+                                                        HT_FUNC));
+        expect(t[5].canon != t[0].canon);
+    }
+    INV(MOD3(SEC(1, "\x02" "\x60\x00\x00" "\x50\x01\x00\x60\x00\x00")),
+        "sub type 1 has final super type 0");
+    INV(MOD3(SEC(1, "\x02" "\x4f\x00\x60\x00\x00"
+                     "\x4f\x01\x00\x60\x00\x00")),
+        "sub type 1 has final super type 0");
+    INV(MOD3(SEC(1, "\x02" "\x50\x00\x60\x01\x7f\x00"
+                     "\x50\x01\x00\x60\x01\x7e\x00")),
+        "sub type 1 does not match super type 0");
+    INV(MOD3(SEC(1, "\x02" "\x50\x00\x60\x00\x01\x64\x70"
+                     "\x50\x01\x00\x60\x00\x01\x70")),
+        "sub type 1 does not match super type 0");      // results covary
+    INV(MOD3(SEC(1, "\x02" "\x50\x00\x60\x01\x70\x00"
+                     "\x50\x01\x00\x60\x01\x64\x70\x00")),
+        "sub type 1 does not match super type 0");      // params contravary
+    INV(MOD3(SEC(1, "\x02" "\x50\x00\x60\x00\x00"
+                     "\x50\x01\x00\x60\x01\x7f\x00")),
+        "sub type 1 does not match super type 0");      // arity
+    INV(MOD3(SEC(1, "\x01" "\x4e\x02" "\x50\x01\x01\x60\x00\x00"
+                             "\x50\x00\x60\x00\x00")),
+        "forward use of type 1 in sub type definition");
+    INV(MOD3(SEC(1, "\x01" "\x50\x01\x00\x60\x00\x00")),
+        "forward use of type 0 in sub type definition");
+    INV(MOD3(SEC(1, "\x01" "\x50\x01\x05\x60\x00\x00")),
+        "unknown type 5");
+    INV(MOD3(SEC(1, "\x01" "\x60\x01\x64\x03\x00")), "unknown type 3");
+    INV(MOD3(SEC(1, "\x02" "\x60\x01\x64\x01\x00" "\x60\x00\x00")),
+        "unknown type 1");                          // the next group's
+    INV(MOD3(SEC(1, "\x01" "\x60\x00\x01\x63\x80\x80\x04")),
+        "unknown type");                            // 65536: no number
+    // A group's unknown types come before its supertypes' errors, and an
+    // earlier group's errors before a later one's
+    INV(MOD3(SEC(1, "\x01" "\x4e\x02" "\x50\x01\x01\x60\x00\x00"
+                             "\x60\x01\x64\x09\x00")),
+        "unknown type 9");
+    INV(MOD3(SEC(1, "\x02" "\x60\x00\x00" "\x50\x01\x00\x60\x00\x00"),
+             SEC(2, "\x01\x01" "m" "\x01" "f" "\x00\x07")),
+        "sub type 1 has final super type 0");      // types before imports
+
+    // Indexes of ten and more have no number in the message
+    static u8 ten[64];
+    iz        n = 0;
+    ten[n++] = 12;
+    for (i32 i = 0; i < 11; i++) {
+        ten[n++] = 0x60;
+        ten[n++] = 0;
+        ten[n++] = 0;
+    }
+    ten[n++] = 0x50;
+    ten[n++] = 1;
+    ten[n++] = 10;
+    ten[n++] = 0x60;
+    ten[n++] = 0;
+    ten[n++] = 0;
+    INV(unitmod(F3, 0, 1, ten, (i32)n, -1), "sub type");
+
+    // Decoding: GC's composite types, many supertypes, bad bytes
+    LIM(MOD3(SEC(1, "\x01\x5f\x00")), "unsupported feature: gc");
+    LIM(MOD3(SEC(1, "\x01\x4e\x01\x5e\x7f\x00")),
+        "unsupported feature: gc");
+    LIM(MOD3(SEC(1, "\x01\x60\x01\x6d\x00")), "unsupported feature: gc");
+    LIM(MOD3(SEC(1, "\x03\x50\x00\x60\x00\x00\x50\x00\x60\x00\x00"
+                     "\x50\x02\x00\x01\x60\x00\x00")),
+        "too many supertypes");
+    MAL(MOD3(SEC(1, "\x01\x61\x00\x00")), "malformed definition type");
+    MAL(MOD3(SEC(1, "\x01\x4e\x01\x50\x00\x40")),
+        "malformed definition type");
+    MAL(MOD3(SEC(1, "\x01\xe0\x7f\x00\x00")),
+        "integer representation too long");
+    MAL(MOD3(SEC(1, "\x01\x50\x01\x80\x80\x80\x80\x08\x60\x00\x00")),
+        "malformed type index");
+    MAL(MOD3(SEC(1, "\x01\x4e\x05\x60\x00\x00")), "length out of bounds");
+    MAL(MOD3(SEC(1, "\x01\x50\x09\x60\x00\x00")), "length out of bounds");
+    MAL(MOD3(SEC(1, "\x01\x60\x01\x64\x7a\x00")), "malformed heap type");
+    MAL(MOD3(SEC(1, "\x02\x4e\x02\x60\x00\x00")),
+        "unexpected end of section or function");
+    MAL(MOD3(SEC(1, "\x01\x4e\x01\x60\x00\x00\x00")),
+        "section size mismatch");
+    MAL(MODX(SWASHM_F_V2, 0, SEC(1, "\x01\x4e\x01\x60\x00\x00")),
+        "malformed function type");             // 2.0: no rec groups
+    MAL(MODX(SWASHM_F_V2, 0, SEC(1, "\x01\x60\x01\x64\x70\x00")),
+        "malformed reference type");
+    r = MOD3(SEC(1, "\x03\x4e\x00\x4e\x00\x60\x00\x00"));  // empty groups
+    expect(unitverdict(r, SWASHM_OK, "") && r.module->ntypes==1);
+    expect(r.module && r.module->types[0].group==0);
+
+    // The display's bound: a chain of SWASHM_MAXSUBDEPTH supertypes
+    static u8 chain[1024];
+    for (i32 len = SWASHM_MAXSUBDEPTH; len <= SWASHM_MAXSUBDEPTH+1; len++) {
+        n = 0;
+        chain[n++] = (u8)(len + 1);
+        chain[n++] = 0x50;
+        chain[n++] = 0;
+        chain[n++] = 0x60;
+        chain[n++] = 0;
+        chain[n++] = 0;
+        for (i32 i = 1; i <= len; i++) {
+            chain[n++] = 0x50;
+            chain[n++] = 1;
+            chain[n++] = (u8)(i - 1);
+            chain[n++] = 0x60;
+            chain[n++] = 0;
+            chain[n++] = 0;
+        }
+        r = unitmod(F3, 0, 1, chain, (i32)n, -1);
+        if (len == SWASHM_MAXSUBDEPTH) {
+            expect(unitverdict(r, SWASHM_OK, ""));
+            expect(r.module && vtsub(r.module, vtref((u32)len, 0),
+                                                vtref(0, 0)));
+        } else {
+            LIM(r, "subtype depth too large");
+        }
+    }
+
+    unit_subdisplay();
+}
+
+// The canonical registry with rec groups and declared supertypes, and
+// cvsub, cvcheck between modules and hosts (M9).
+static void unit_cvsub()
+{
+    alignas(16) static byte mem[1<<16];
+    swashm_Store *s = unitstore(mem, countof(mem));
+    swashm_Type   empty = 0;
+    CanonType    *h     = canonhost(s, &empty, 0, 0, 0);    // ()->(), final
+
+    swashm_Load r = MOD3(SEC(1, "\x04"                // groups
+        "\x50\x00\x60\x01\x64\x73\x00"           // 0: sub (ref nofunc)->()
+        "\x4e\x02"
+          "\x50\x01\x00\x60\x01\x64\x02\x00"    // 1 <: 0: (ref 2)->()
+          "\x60\x01\x64\x01\x00"                 // 2: (ref 1)->()
+        "\x60\x00\x00"                           // 3: ()->(), the host's
+        "\x4f\x01\x01\x60\x01\x64\x02\x00"));   // 4 <: 1, final
+    expect(unitverdict(r, SWASHM_OK, ""));
+    swashm_Module *m = r.module;
+    if (!m) {
+        return;
+    }
+    iz         need = canonbytes(s, m);
+    byte      *beg  = s->region.beg;
+    CanonType *map[5] = {};
+    for (i32 g = 0; g < m->ntypes; g += m->types[g].ngroup) {
+        canonadd(s, m, g, map);
+    }
+    expect(s->region.beg-beg <= need);
+    expect(map[3]==h && map[0]!=h && s->ntypes==5);
+    expect(map[1]->group==map[1] && map[2]->group==map[1]);
+    expect(map[2]->ingroup==1 && map[1]->depth==1 && map[4]->depth==2);
+    expect(map[1]->supers[0]==map[0] && map[4]->supers[1]==map[1]);
+    swashm_Type pc = (u64)VT_CONCRETE | SWASHM_CONCRETE;
+    expect(map[1]->vals[0] == ((u64)VT_CONCRETE | CV_REC | 1ull<<CV_INDEX));
+    expect(map[1]->sig[0] == (pc | SWASHM_NONNULL | (u64)map[2]->id<<32));
+    expect(map[4]->vals[0] == (VT_CONCRETE | (u64)map[2]->id<<CV_INDEX));
+    expect(canonsub(map[4], map[0]) && canonsub(map[4], map[1]));
+    expect(canonsub(map[1], map[1]) && !canonsub(map[0], map[1]));
+    expect(!canonsub(map[2], map[1]) && !canonsub(map[3], map[0]));
+
+    // Another module's equal groups are the same canonical types
+    alignas(16) static byte perm2[1<<16];
+    swashm_Arena      p2   = {perm2, perm2 + countof(perm2)};
+    swashm_LoadConfig conf = {F3, 0};
+    swashm_Load       r2   = swashm_load(&p2, swashm_Arena{},
+                                         swashm_Str{unitbuf, unitlen}, &conf);
+    expect(r2.module != 0);
+    if (r2.module) {
+        i64 budget = 1000;
+        expect(canonfind(s, r2.module, 0, 0, &budget) == map[0]);
+        expect(!canonfind(s, r2.module, 1, 0, &budget));  // names 0: no map
+        CanonType *found[5] = {map[0]};     // instantiate's phase 1
+        expect(canonfind(s, r2.module, 1, found, &budget) == map[1]);
+        found[1] = map[1];
+        found[2] = map[2];
+        expect(canonfind(s, r2.module, 4, found, &budget) == map[4]);
+        beg = s->region.beg;
+        CanonType *map2[5] = {};
+        for (i32 g = 0; g < 5; g += r2.module->types[g].ngroup) {
+            canonadd(s, r2.module, g, map2);
+        }
+        expect(s->region.beg==beg && s->ntypes==5);
+        for (i32 i = 0; i < 5; i++) {
+            expect(map2[i] == map[i]);
+        }
+    }
+
+    // cvsub: by the display, nullability, the abstract hierarchy
+    u64 c0 = VT_CONCRETE | (u64)map[0]->id<<CV_INDEX;
+    u64 c1 = VT_CONCRETE | (u64)map[1]->id<<CV_INDEX;
+    u64 c3 = VT_CONCRETE | (u64)map[3]->id<<CV_INDEX;
+    u64 c4 = VT_CONCRETE | (u64)map[4]->id<<CV_INDEX;
+    u64 nl = VT_NULLABLE;
+    expect(cvsub(s, c4, c0) && cvsub(s, c4, c1|nl) && cvsub(s, c1, c1));
+    expect(!cvsub(s, c0, c4) && !cvsub(s, c1|nl, c1) && !cvsub(s, c3, c0));
+    expect(cvsub(s, c0, HT_FUNC) && cvsub(s, c0|nl, VT_FUNCREF));
+    expect(!cvsub(s, c0|nl, HT_FUNC) && !cvsub(s, c0, VT_EXTERNREF));
+    expect(!cvsub(s, HT_FUNC, c0) && !cvsub(s, VT_FUNCREF, VT_EXTERNREF));
+    expect(cvsub(s, HT_NOFUNC|nl, c0|nl) && !cvsub(s, HT_NOFUNC|nl, c0));
+    expect(cvsub(s, HT_NOFUNC, c0) && !cvsub(s, HT_NOEXTERN, c0));
+    expect(cvsub(s, HT_NOEXTERN|nl, VT_EXTERNREF));
+    expect(cvsub(s, HT_FUNC, VT_FUNCREF) && !cvsub(s, VT_FUNCREF, HT_FUNC));
+    expect(cvsub(s, VT_I32, VT_I32) && !cvsub(s, VT_I32, VT_I64));
+    expect(!cvsub(s, VT_I32, VT_FUNCREF) && !cvsub(s, VT_FUNCREF, VT_V128));
+    u64 gone = VT_CONCRETE | (u64)99<<CV_INDEX;     // no such id
+    expect(cvsub(s, gone, gone) && !cvsub(s, gone, c0) && !cvsub(s, c0, gone));
+    expect(!cvsub(s, gone, HT_FUNC) && !cvsub(s, HT_NOFUNC, gone));
+    expect(!cvsub(0, c4, c0) && cvsub(0, c0, c0));
+
+    // cvcheck: 3.0's host types, cvpublic their inverse
+    swashm_Type tf  = SWASHM_FUNCREF | SWASHM_NONNULL;
+    swashm_Type t4  = pc | (u64)map[4]->id<<32;
+    swashm_Type t4n = t4 | SWASHM_NONNULL;
+    expect(cvcheck(s, tf) == HT_FUNC);
+    expect(cvcheck(s, SWASHM_EXTERNREF|SWASHM_NONNULL) == HT_EXTERN);
+    expect(cvcheck(s, SWASHM_NULLFUNCREF) == (HT_NOFUNC|VT_NULLABLE));
+    expect(cvcheck(s, SWASHM_NULLEXTERNREF|SWASHM_NONNULL) == HT_NOEXTERN);
+    expect(cvcheck(s, t4) == (c4|nl) && cvcheck(s, t4n) == c4);
+    expect(cvpublic(cvcheck(s, t4)) == t4 && cvpublic(c4) == t4n);
+    expect(cvpublic(cvcheck(s, tf)) == tf);
+    expect(!cvcheck(s, pc | 5ull<<32));
+    expect(!cvcheck(0, t4) && !cvcheck(s, t4 & ~(u64)SWASHM_CONCRETE));
+    expect(!cvcheck(s, pc | 99ull<<32));
+    expect(!cvcheck(s, SWASHM_FUNCREF | SWASHM_CONCRETE));
+    expect(!cvcheck(s, SWASHM_FUNCREF | (u64)1<<32));
+    expect(!cvcheck(s, SWASHM_I32 | SWASHM_NONNULL));
+    expect(!cvcheck(s, SWASHM_NULLEXNREF) && !cvcheck(s, SWASHM_EXNREF));
+    expect(!cvcheck(s, SWASHM_ANYREF) && !cvcheck(s, SWASHM_NULLREF));
+    expect(!cvcheck(s, SWASHM_FUNCREF | 0x400));
+
+    // A host type naming a module's: interned, found again
+    CanonType *ht = canonhost(s, &t4n, 1, 0, 0);
+    expect(ht && ht->vals[0]==c4 && ht->sig[0]==t4n);
+    expect(canonhost(s, &t4n, 1, 0, 0) == ht);
+}
+
 static void unit_types()
 {
     unit_vtsub();
@@ -342,4 +853,7 @@ static void unit_types()
     unit_registry();
     unit_canonmodule();
     unit_cv();
+    unit_readers();
+    unit_rectypes();
+    unit_cvsub();
 }

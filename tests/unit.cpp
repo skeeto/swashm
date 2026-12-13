@@ -80,14 +80,16 @@ static void unit_tables()
     expect(irinfo[IR_TRAP].format == FMT_TRAP);
     expect(irformats[FMT_D].cells + irformats[FMT_N].cells == 3);   // the stub
 
-    expect(WOP_COUNT == 459);
+    // M8: 20 relaxed SIMD rows; M9: call_ref ... br_on_non_null
+    expect(WOP_COUNT == 464);
     for (i32 w = 0; w < WOP_COUNT; w++) {
         WasmOp op = wasmops[w];
         expect(wasmoprow(op.prefix, op.code) == w);     // found, and unique
         expect(op.prefix==0 || op.prefix==0xfc || op.prefix==0xfd);
         expect(op.feature==SWASHM_F_MVP || op.feature==SWASHM_F_POSTMVP ||
                op.feature==SWASHM_F_SIMD || op.feature==SWASHM_F_TAILCALL ||
-               op.feature==SWASHM_F_RELAXEDSIMD);
+               op.feature==SWASHM_F_RELAXEDSIMD ||
+               op.feature==SWASHM_F_FUNCREFS);
         expect((op.irop>=0 && op.irop<IR_COUNT) || op.irop==IR_NONE ||
                op.irop==IR_RETYPE);
         expect((op.immop>=0 && op.immop<IR_COUNT) || op.immop==IR_NONE);

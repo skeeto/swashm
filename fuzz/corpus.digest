@@ -1,7 +1,7 @@
-fuzz_api 1738 849eeecc75094db0
-fuzz_chaos 2152 9a18b6c979a81d5f
+fuzz_api 1798 3f3ee6eff9f3140a
+fuzz_chaos 2241 fd2a43d3964f27b8
 fuzz_diff 1398 c6acb74e6dc03c01
 fuzz_oom 4620 82a8d87f504a8427
-fuzz_resume 1442 5a5f8904c043f666
-fuzz_run 1069 86b61c446697b894
-fuzz_stack 380 c3de39dd1d647e62
+fuzz_resume 1538 0e1894f3fb2d2970
+fuzz_run 1162 b55403f26224a26d
+fuzz_stack 463 9f0fa6d1a78c8f11

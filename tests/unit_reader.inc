@@ -2,12 +2,13 @@
 // order and messages, UTF-8 (§9.3); and module.cpp and the loading half
 // of api.cpp: sections, constant expressions, segments, the verdict
 // order, custom and name sections, introspection, OOM injection and the
-// perm bound on its worst shapes
+// perm bound on its worst shapes; from M9, module.cpp under FUNCREFS
 //
 // Included by unit.cpp, which provides expect and has included the whole
 // unity build. Modules here have no function bodies, so the verdicts
 // don't depend on the validator, except in unit_bodies, which is about
-// the bodies that are decoded but not validated. Owner: M1 reader.
+// the bodies that are decoded but not validated. Owner: M1 reader;
+// M9 types adds FUNCREFS.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -210,9 +211,13 @@ static swashm_Load unitload(char const *s, iz len, u32 features = 0,
 #define UNITLOAD(s, ...)  unitload(s, countof(s)-1, ##__VA_ARGS__)
 
 // Load a module from sections, each an (id, payload, length) triple of
-// SEC, sized here; id -1 ends them.
+// SEC, sized here; id -1 ends them. MOD pins the verdicts of M7's
+// default features, which keep 2.0's check order; FUNCREFS (M9) has
+// 3.0's, tested with MODX in unit_funcrefs.
+#define UNITM7      (SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST | \
+                     SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64)
 #define SEC(id, s)  (i32)(id), (char const *)(s), (i32)(countof(s) - 1)
-#define MOD(...)    unitmod(0, 0, __VA_ARGS__, -1)
+#define MOD(...)    unitmod(UNITM7, 0, __VA_ARGS__, -1)
 #define MODX(features, flags, ...) \
     unitmod(features, flags, __VA_ARGS__, -1)
 
@@ -1169,6 +1174,197 @@ static void unit_bodies()
     expect(unitverdict(r, SWASHM_MALFORMED, size));
 }
 
+// module.cpp under FUNCREFS (M9): 3.0's types in imports, tables,
+// globals, segments and constant expressions; table initializers; 3.0's
+// check order; bodies decoded only.
+static void unit_funcrefs()
+{
+    u32 f3  = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
+              SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 | SWASHM_F_FUNCREFS;
+    u32 f2x = f3 & ~(u32)SWASHM_F_FUNCREFS;     // M7's: 2.0's order
+    char const *mis = "type mismatch";
+    char const *req = "constant expression required";
+
+    // Imports: concrete types must exist; checked left to right
+    INV(MODX(f3, 0, T_EMPTY, SEC(2, "\x01\x01" "m" "\x01" "t"
+                                    "\x01\x63\x05\x00\x00")),
+        "unknown type 5");
+    INV(MODX(f3, 0, T_EMPTY, SEC(2, "\x01\x01" "m" "\x01" "t"
+                                    "\x01\x63\x05\x01\x02\x01")),
+        "unknown type 5");                  // before the limits
+    INV(MODX(f3, 0, T_EMPTY, SEC(2, "\x01\x01" "m" "\x01" "g"
+                                    "\x03\x64\x07\x00")),
+        "unknown type 7");
+    swashm_Load r = MODX(f3, 0, T_EMPTY,
+        SEC(2, "\x02\x01" "m" "\x01" "g" "\x03\x64\x00\x00"
+                    "\x01" "m" "\x01" "t" "\x01\x64\x70\x00\x00"));
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        expect(r.module->globals[0].type == vtref(0, 0));
+        expect(r.module->tables[0].type == HT_FUNC);
+    }
+    static char const two[] = "\x02\x01" "m" "\x01" "f" "\x00\x05"
+                            "\x01" "m" "\x01" "g" "\x00\x06";
+    INV(MODX(f3, 0, T_EMPTY, SEC(2, two)), "unknown type 5");
+    INV(MODX(f2x, 0, T_EMPTY, SEC(2, two)), "unknown type 6");
+
+    // Tables: a non-defaultable element type needs an initializer
+    INV(MODX(f3, 0, SEC(4, "\x01\x64\x70\x00\x01")), mis);
+    INV(MODX(f3, 0, T_EMPTY, SEC(4, "\x01\x64\x00\x00\x01")), mis);
+    OK(MODX(f3, 0, T_EMPTY, SEC(4, "\x01\x63\x00\x00\x01")));
+    INV(MODX(f3, 0, T_EMPTY, SEC(4, "\x01\x63\x05\x01\x02\x01")),
+        "unknown type 5");
+    r = MODX(f3, 0, T_EMPTY, I_FUNC,
+             SEC(4, "\x01\x40\x00\x64\x00\x00\x01\xd2\x00\x0b"));
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        TableDef *t = r.module->tables;
+        expect(t->type==vtref(0, 0) && t->init.len==3 && t->init.beg[0]==0xd2);
+    }
+    INV(MODX(f3, 0, T_EMPTY, I_FUNC,
+             SEC(4, "\x01\x40\x00\x64\x00\x00\x01\xd0\x00\x0b")), mis);
+    OK(MODX(f3, 0, T_EMPTY, I_FUNC,
+            SEC(4, "\x01\x40\x00\x64\x70\x00\x01\xd2\x00\x0b")));
+    OK(MODX(SWASHM_F_V2 | SWASHM_F_FUNCREFS, 0, T_EMPTY, I_FUNC,
+            SEC(4, "\x01\x40\x00\x64\x70\x00\x01\xd2\x00\x0b")));
+    MAL(MODX(SWASHM_F_V2, 0, T_EMPTY, I_FUNC,
+             SEC(4, "\x01\x40\x00\x70\x00\x01\xd2\x00\x0b")),
+        "malformed reference type");
+    INV(MODX(f3, 0, SEC(4, "\x01\x40\x00\x70\x00\x01\xd0\x07\x0b")),
+        "unknown type 7");
+    MAL(MODX(f3, 0, SEC(4, "\x01\x40\x00\x70\x00\x01\xd0\x7a\x0b")),
+        "malformed reference type");        // the plain form's error
+    MAL(MODX(f3, 0, SEC(4, "\x01\x64\x7a\x00\x01")),
+        "malformed heap type");
+
+    // Globals: types, ref.func typed by its function, subtyping
+    INV(MODX(f3, 0, T_EMPTY, SEC(6, "\x01\x63\x03\x00\xd0\x70\x0b")),
+        "unknown type 3");
+    INV(MODX(f3, 0, T_EMPTY, SEC(6, "\x01\x63\x00\x00\xd0\x03\x0b")),
+        "unknown type 3");
+    OK(MODX(f3, 0, T_EMPTY, I_FUNC, SEC(6, "\x01\x64\x00\x00\xd2\x00\x0b")));
+    OK(MODX(f3, 0, T_EMPTY, I_FUNC, SEC(6, "\x01\x64\x70\x00\xd2\x00\x0b")));
+    OK(MODX(f3, 0, T_EMPTY, I_FUNC, SEC(6, "\x01\x70\x00\xd2\x00\x0b")));
+    OK(MODX(f3, 0, T_EMPTY, SEC(6, "\x01\x63\x00\x00\xd0\x00\x0b")));
+    OK(MODX(f3, 0, T_EMPTY, SEC(6, "\x01\x63\x00\x00\xd0\x73\x0b")));
+    INV(MODX(f3, 0, T_EMPTY, SEC(6, "\x01\x64\x00\x00\xd0\x00\x0b")), mis);
+    INV(MODX(f3, 0, T_EMPTY, SEC(6, "\x01\x63\x00\x00\xd0\x70\x0b")), mis);
+    INV(MODX(f3, 0, T_I32, I_FUNC, SEC(6, "\x01\x64\x01\x00\xd2\x00\x0b")),
+        mis);
+    static char const subs[] = "\x02\x50\x00\x60\x00\x00"
+                                    "\x50\x01\x00\x60\x00\x00";
+    static char const imp1[] = "\x01\x01" "m" "\x01" "f" "\x00\x01";
+    OK(MODX(f3, 0, SEC(1, subs), SEC(2, imp1),
+            SEC(6, "\x01\x64\x00\x00\xd2\x00\x0b")));
+    OK(MODX(f3, 0, SEC(1, subs), SEC(2, imp1),
+            SEC(6, "\x02\x64\x01\x00\xd2\x00\x0b"
+                        "\x63\x00\x00\x23\x00\x0b")));
+    INV(MODX(f3, 0, SEC(1, subs), SEC(2, imp1),
+             SEC(6, "\x01\x63\x01\x00\x23\x00\x0b")),
+        "unknown global 0");                // 2.0's imported globals only
+    INV(MODX(f3, 0, SEC(1, subs), SEC(2, "\x01\x01" "m" "\x01" "f" "\x00\x00"),
+             SEC(6, "\x01\x64\x01\x00\xd2\x00\x0b")), mis);
+    MAL(MODX(f3, 0, SEC(6, "\x01\x70\x00\xd0\x7a\x0b")),
+        "malformed heap type");
+    LIM(MODX(f3, 0, SEC(6, "\x01\x70\x00\xd0\x6e\x0b")),
+        "unsupported feature: gc");
+    MAL(MODX(SWASHM_F_V2 | SWASHM_F_FUNCREFS, 0,
+             SEC(6, "\x01\x70\x00\x15\x00\x0b")), "illegal opcode");
+    INV(MODX(f3, 0, SEC(6, "\x01\x70\x00\x15\x00\x0b")), req);
+    INV(MODX(f3, 0, SEC(6, "\x01\x70\x00\x14\x00\x0b")), req);
+    INV(MODX(f3, 0, SEC(6, "\x01\x70\x00\xd4\x0b")), req);
+    MAL(MODX(f2x, 0, SEC(6, "\x01\x70\x00\x14\x00\x0b")), "illegal opcode");
+    MAL(MODX(f2x, 0, SEC(6, "\x01\x70\x00\xd5\x00\x0b")), "illegal opcode");
+
+    // Element segments: kinds 0-3 are (ref func), the type comes first
+    static char const seg0[] = "\x01\x00\x41\x00\x0b\x01\x00";
+    r = MODX(f3, 0, T_EMPTY, I_FUNC, D_TABLE, SEC(9, seg0));
+    expect(unitverdict(r, SWASHM_OK, ""));
+    expect(r.module && r.module->elems[0].type==HT_FUNC);
+    r = MODX(f2x, 0, T_EMPTY, I_FUNC, D_TABLE, SEC(9, seg0));
+    expect(r.module && r.module->elems[0].type==VT_FUNCREF);
+    r = MODX(f3, 0, T_EMPTY, I_FUNC, SEC(9, "\x01\x01\x00\x01\x00"));
+    expect(r.module && r.module->elems[0].type==HT_FUNC);
+    r = MODX(f3, 0, T_EMPTY, I_FUNC, D_TABLE,
+             SEC(9, "\x01\x04\x41\x00\x0b\x01\xd0\x70\x0b"));
+    expect(r.module && r.module->elems[0].type==VT_FUNCREF);
+    INV(MODX(f3, 0, T_EMPTY, I_FUNC, SEC(4, "\x01\x63\x00\x00\x01"),
+             SEC(9, seg0)), mis);
+    OK(MODX(f3, 0, T_EMPTY, I_FUNC, SEC(4, "\x01\x63\x00\x00\x01"),
+            SEC(9, "\x01\x06\x00\x41\x00\x0b\x63\x00\x01\xd2\x00\x0b")));
+    INV(MODX(f3, 0, T_EMPTY, SEC(9, "\x01\x05\x63\x09\x01\xd2\x05\x0b")),
+        "unknown type 9");
+    OK(MODX(f3, 0, T_EMPTY, I_FUNC,
+            SEC(9, "\x01\x05\x64\x00\x01\xd2\x00\x0b")));
+    INV(MODX(f3, 0, T_EMPTY, I_FUNC,
+             SEC(9, "\x01\x05\x64\x00\x01\xd0\x00\x0b")), mis);
+    INV(MODX(f3, 0, T_EMPTY, I_FUNC,
+             SEC(9, "\x01\x05\x64\x70\x01\xd0\x70\x0b")), mis);
+    OK(MODX(f3, 0, T_EMPTY, I_FUNC, SEC(9, "\x01\x05\x70\x01\xd2\x00\x0b")));
+
+    // 3.0's order: data before elements, memories before tables before
+    // globals, every export index before the names
+    static char const baddata[] = "\x01\x00\x41\x00\x0b\x00";
+    INV(MODX(f3, 0, T_EMPTY, I_FUNC, SEC(9, seg0), SEC(11, baddata)),
+        "unknown memory 0");
+    INV(MODX(f2x, 0, T_EMPTY, I_FUNC, SEC(9, seg0), SEC(11, baddata)),
+        "unknown table 0");
+    char const *bigmem = "memory size must be at most 2^16 pages (4 GiB) "
+                         "for i32";
+    char const *minmax = "size minimum must not be greater than maximum";
+    INV(MODX(f3, 0, SEC(4, "\x01\x70\x01\x02\x01"),
+             SEC(5, "\x01\x00\x80\x80\x08")), bigmem);
+    INV(MODX(f2x, 0, SEC(4, "\x01\x70\x01\x02\x01"),
+             SEC(5, "\x01\x00\x80\x80\x08")), minmax);
+    INV(MODX(f3, 0, SEC(4, "\x01\x70\x01\x02\x01"),
+             SEC(6, "\x01\x7f\x00\x42\x00\x0b")), minmax);
+    INV(MODX(f2x, 0, SEC(4, "\x01\x70\x01\x02\x01"),
+             SEC(6, "\x01\x7f\x00\x42\x00\x0b")), mis);
+    static char const dupx[] = "\x03\x01" "a" "\x00\x00" "\x01" "a" "\x00\x00"
+                                    "\x01" "b" "\x00\x05";
+    INV(MODX(f3, 0, T_EMPTY, I_FUNC, SEC(7, dupx)), "unknown function 5");
+    INV(MODX(f2x, 0, T_EMPTY, I_FUNC, SEC(7, dupx)), "duplicate export name");
+
+    // unit_valid's unit_vextconst cases, which pin 2.0's order without
+    // FUNCREFS, flipped (design §17, M6's open item)
+    INV(MODX(f3, 0, SEC(5, "\x01\x01\x02\x01"),
+             SEC(6, "\x01\x7f\x00\x23\x00\x0b")), minmax);
+    INV(MODX(f3, 0, SEC(4, "\x01\x70\x01\x02\x01"),
+             SEC(5, "\x01\x01\x02\x01")), minmax);
+    INV(MODX(f3, 0, SEC(4, "\x01\x70\x00\x01"), D_MEMORY,
+             SEC(9, "\x01\x00\x41\x00\x0b\x01\x07"),
+             SEC(11, "\x01\x00\x42\x00\x0b\x00")), mis);
+    INV(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x00"),
+             SEC(7, "\x03\x01" "a" "\x00\x00\x01" "a" "\x00\x00"
+                    "\x01" "b" "\x00\x63"),
+             SEC(10, "\x01\x02\x00\x0b")), "unknown function");
+
+    // Bodies only decoded, for an unknown function type, with 3.0's
+    // types and instructions
+    INV(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x05"), SEC(10, "\x01\x13"
+        "\x01\x01\x63\x00"                  // a (ref null 0) local
+        "\x02\x00\xd0\x00\xd4\xd5\x00\x14\x00\x1c\x01\x63\x00\x0b\x0b")),
+        "unknown type 5");
+    MAL(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x05"), SEC(10, "\x01\x13"
+        "\x01\x01\x63\x00"
+        "\x02\x00\xd0\x7a\xd4\xd5\x00\x14\x00\x1c\x01\x63\x00\x0b\x0b")),
+        "malformed heap type");
+    LIM(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x05"),
+             SEC(10, "\x01\x05\x01\x01\x64\x6e\x0b")),
+        "unsupported feature: gc");
+    MAL(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x05"),
+             SEC(10, "\x01\x09\x00\x02\x80\x80\x80\x80\x08\x0b\x0b")),
+        "integer representation too long");
+    INV(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x05"),
+             SEC(10, "\x01\x04\x00\x15\x00\x0b")), "unknown type 5");
+    MAL(MODX(SWASHM_F_V2 | SWASHM_F_FUNCREFS, 0, T_EMPTY, SEC(3, "\x01\x05"),
+             SEC(10, "\x01\x04\x00\x15\x00\x0b")), "illegal opcode");
+    INV(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x00"),
+             SEC(4, "\x01\x63\x05\x00\x00"), SEC(10, "\x01\x02\x00\x0b")),
+        "unknown type 5");
+
+}
+
 static void unit_reader()
 {
     unit_leb();
@@ -1183,4 +1379,5 @@ static void unit_reader()
     unit_permbound();
     unit_loadoom();
     unit_bodies();
+    unit_funcrefs();
 }

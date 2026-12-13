@@ -59,16 +59,42 @@ function(swashm_runner_skips wast out)
   set(${out} "${skips}" PARENT_SCOPE)
 endfunction()
 
+# Whether a suite's file, rel (relative to the suite's tree), is
+# converted by wasm-tools rather than wast2json (§9.2, M9): in spec3,
+# when rel matches regex (SWASHM_WASM_TOOLS_FILES); in wast, swashm's
+# own scripts, every file under types/. Never in spec2, which is
+# wabt's alone.
+function(swashm_wasm_tools_file suite rel regex out)
+  set(r 0)
+  if(suite STREQUAL "spec3" AND NOT regex STREQUAL "" AND
+     rel MATCHES "${regex}")
+    set(r 1)
+  elseif(suite STREQUAL "wast" AND rel MATCHES "^types/")
+    set(r 1)
+  endif()
+  set(${out} ${r} PARENT_SCOPE)
+endfunction()
+
 # Whether a reference digest file, ref, applies to a suite converted by
-# converter ("wast2json VERSION"), into out: it does when it names that
-# converter in a "# ... wast2json VERSION" comment line, or when
-# converter is empty, a tree converted elsewhere, taken to be from the
-# converter the reference names (tools/remote/pack.sh converts on the
-# machine that made the references). made gets the name the reference
-# gives, empty when none.
+# converter, into out. converter is "wast2json VERSION", or for a suite
+# that wasm-tools converted in part, "wast2json VERSION, wasm-tools
+# VERSION" (M9). The reference names its converters in "#" comment
+# lines, anywhere in them ("converted by wast2json 1.0.42 ... and
+# wasm-tools 1.264.0", wrapped as it may be), and applies when they are
+# exactly converter's: both, or wast2json's alone. An empty converter,
+# a tree converted elsewhere, is taken to be from the converters the
+# reference names (tools/remote/pack.sh converts on the machine that
+# made the references). made gets the name the reference gives, in
+# converter's form, empty when none.
 function(swashm_digest_ref_ok ref converter out made)
-  file(STRINGS "${ref}" line REGEX "^#.* wast2json [0-9.]+")
-  string(REGEX MATCH "wast2json [0-9.]+" name "${line}")
+  file(STRINGS "${ref}" lines REGEX "^#")
+  list(JOIN lines " " text)
+  string(REGEX REPLACE "[ \t#]+" " " text "${text}")
+  string(REGEX MATCH "wast2json [0-9.]*[0-9]" name "${text}")
+  string(REGEX MATCH "wasm-tools [0-9.]*[0-9]" wt "${text}")
+  if(NOT name STREQUAL "" AND NOT wt STREQUAL "")
+    string(APPEND name ", ${wt}")
+  endif()
   set(ok 0)
   if("${converter}" STREQUAL "" OR "${converter}" STREQUAL "${name}")
     set(ok 1)

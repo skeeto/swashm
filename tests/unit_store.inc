@@ -8,7 +8,8 @@
 // verify), so the call tests overwrite the start of a function's IR with
 // linked EXIT or TRAP cells (storepatch): that exercises invoke, stops,
 // resume, nesting and the start function on run()'s M0 handlers alone.
-// Owner: M2 embed; M7 memh adds the i64 memories, tables and offsets.
+// Owner: M2 embed; M7 memh adds the i64 memories, tables and offsets;
+// M9 embed the concrete reference types, subtyped imports and cvword.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -141,9 +142,11 @@ static u8 wextconst[] = {
 };
 
 // Regions and modules for the tests: regions from one static pool,
-// modules loaded into one perm.
+// modules loaded into one perm. The pool is never reused: M8's and M9's
+// tests together take 65 MiB of it in a Debug build (M9 merge of
+// master), so it has room to grow.
 
-static byte  unit_storepool[64<<20];
+static byte  unit_storepool[96<<20];
 static iz    unit_storeused;
 static byte  unit_storeperm[2<<20];
 static Arena unit_storepermarena;
@@ -1714,6 +1717,387 @@ static void unit_storem7hook()
     expect(sw->region.beg==beg && sw->region.end==end);
 }
 
+
+// M9 (§11.6): typed function references at the store's boundary
+
+// Register a function type of the given values in s as a module's
+// (sub final? $super (func ...)) is: a host-form singleton group whose
+// declared supertype comes through the map, non-final unless final.
+// Values may hold CV_REC, a reference into the group itself.
+static CanonType *storesub(swashm_Store *s, CanonType *super, b32 final,
+                           u64 *vals, i32 nparams, i32 nresults)
+{
+    CanonType *map[2] = {0, super};
+    DefType    d      = {};
+    d.kind     = DT_FUNC;
+    d.final    = (u8)final;
+    d.ngroup   = 1;
+    d.super    = super ? 1 : -1;
+    d.nparams  = nparams;
+    d.nresults = nresults;
+    CanonForm f = {};
+    f.n    = 1;
+    f.host = &d;
+    f.vals = vals;
+    f.map  = map;
+    u64         h      = canonhash(&f).hash;
+    i64         budget = 1<<16;
+    CanonType **slot   = canonslot(s, &f, h, &budget);
+    return *slot ? *slot : canonnew(s, &f, h, slot);
+}
+
+static u64 storecv(CanonType *t, b32 nullable)
+{
+    return VT_CONCRETE | (u64)t->id<<CV_INDEX |
+           (nullable ? (u64)VT_NULLABLE : 0);
+}
+
+// The words unit_hostm9res returns, one per result slot.
+static u64 unit_m9res[6];
+
+static int unit_hostm9res(swashm_Call *call)
+{
+    unit_hostcalls++;
+    for (i32 i = 0; i < call->nresults; i++) {
+        call->slots[i] = unit_m9res[i];
+    }
+    return SWASHM_OK;
+}
+
+// callhostfn's result check through a call (M9 fix embed r2): its own
+// loop zero-extends numbers up to the first reference result, then
+// hands the rest, from that result and slot on, to hostresults, which
+// checks the references, concrete ones by subtyping, and zero-extends
+// the numbers after them. fb's type is a subtype of a, fc's is not; fr
+// returns (ref $r), a reference into its own rec group.
+static void unit_storem9results(swashm_Store *s, CanonType *a,
+                                swashm_Func *fb, swashm_Func *fc,
+                                swashm_Func *fr)
+{
+    swashm_ExecConfig xc = {};          // within the store's 256 KiB
+    xc.stack  = 4<<10;
+    xc.frames = 16;
+    swashm_Exec *x = swashm_newexec(s, &xc);
+    expect(x != 0);
+    if (!x) {
+        return;
+    }
+    u64 dirty = 0xdeadbeef00000000u;
+    u64 wb = (u64)(uptr)fb, wc = (u64)(uptr)fc, wr = (u64)(uptr)fr;
+
+    // (func (result i32 v128 (ref $a) i32 f32)): slots 0, 1-2, 3, 4, 5
+    u64 v1[5] = {VT_I32, VT_V128, storecv(a, 0), VT_I32, VT_F32};
+    CanonType *t1 = storesub(s, 0, 1, v1, 0, 5);
+    // (func (result (ref null $a) i32))
+    u64 v2[2] = {storecv(a, 1), VT_I32};
+    CanonType *t2 = storesub(s, 0, 1, v2, 0, 2);
+    expect(t1 && t2);
+    if (!t1 || !t2) {
+        return;
+    }
+    swashm_Func *h1 = swashm_newfunc(s, (swashm_FuncType *)t1,
+                                     unit_hostm9res, 0);
+    swashm_Func *h2 = swashm_newfunc(s, (swashm_FuncType *)t2,
+                                     unit_hostm9res, 0);
+    expect(h1 && h2);
+    if (!h1 || !h2) {
+        return;
+    }
+
+    u64 good[6] = {dirty|1, dirty|2, dirty|3, wb, dirty|4, dirty|5};
+    __builtin_memcpy(unit_m9res, good, sizeof(good));
+    u64 slots[6] = {};
+    swashm_Result r = swashm_callraw(x, h1, slots, 6);
+    expect(r.status == SWASHM_OK);
+    expect(slots[0]==1 && slots[1]==(dirty|2) && slots[2]==(dirty|3));
+    expect(slots[3]==wb && slots[4]==4 && slots[5]==5);
+
+    // No reference at all: callhostfn's own loop runs to the end,
+    // zero-extending through hostzext (fix embed r3), its whole-slot
+    // load. (func (result f32 v128 i64 i32 i32)): slots 0, 1-2, 3, 4, 5
+    u64 vn[5] = {VT_F32, VT_V128, VT_I64, VT_I32, VT_I32};
+    CanonType   *tn = storesub(s, 0, 1, vn, 0, 5);
+    swashm_Func *hn = tn ? swashm_newfunc(s, (swashm_FuncType *)tn,
+                                          unit_hostm9res, 0) : 0;
+    expect(hn != 0);
+    if (!hn) {
+        return;
+    }
+    u64 nums[6] = {dirty|0x3f800000, dirty|2, dirty|3, dirty|4,
+                   0xffffffff00000000u, dirty|0xffffffff};
+    __builtin_memcpy(unit_m9res, nums, sizeof(nums));
+    r = swashm_callraw(x, hn, slots, 6);
+    expect(r.status == SWASHM_OK);
+    expect(slots[0]==0x3f800000 && slots[1]==(dirty|2));
+    expect(slots[2]==(dirty|3) && slots[3]==(dirty|4));
+    expect(slots[4]==0 && slots[5]==0xffffffff);
+
+    // a reference of another type, or null where non-nullable, traps
+    u64 bad[2] = {wc, 0};
+    for (i32 i = 0; i < countof(bad); i++) {
+        unit_m9res[3] = bad[i];
+        r = swashm_callraw(x, h1, slots, 6);
+        expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST);
+        expect(streq(r.message,
+                     cstr("host function returned an invalid reference")));
+    }
+
+    // the first result a reference: null passes where nullable, and
+    // the i32 after it is still zero-extended
+    unit_m9res[0] = 0;
+    unit_m9res[1] = dirty|7;
+    r = swashm_callraw(x, h2, slots, 2);
+    expect(r.status==SWASHM_OK && slots[0]==0 && slots[1]==7);
+    unit_m9res[0] = wb;
+    r = swashm_callraw(x, h2, slots, 2);
+    expect(r.status==SWASHM_OK && slots[0]==wb && slots[1]==7);
+    unit_m9res[0] = wc;
+    r = swashm_callraw(x, h2, slots, 2);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST);
+
+    // a CV_REC result resolves to its group's id through the call too
+    swashm_Func *h3 = swashm_newfunc(s, (swashm_FuncType *)fr->type,
+                                     unit_hostm9res, 0);
+    expect(h3 != 0);
+    if (!h3) {
+        return;
+    }
+    unit_m9res[0] = wr;
+    r = swashm_callraw(x, h3, slots, 1);
+    expect(r.status==SWASHM_OK && slots[0]==wr);
+    unit_m9res[0] = (u64)(uptr)h3;
+    r = swashm_callraw(x, h3, slots, 1);
+    expect(r.status==SWASHM_OK && slots[0]==(u64)(uptr)h3);
+    unit_m9res[0] = wb;
+    r = swashm_callraw(x, h3, slots, 1);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST);
+}
+
+static void unit_storem9()
+{
+    swashm_Arena  r1 = storeregion(1<<18);
+    swashm_Arena  r2 = storeregion(1<<18);
+    swashm_Store *s  = swashm_newstore(&r1, 0);
+    swashm_Store *s2 = swashm_newstore(&r2, 0);
+    expect(s && s2);
+    if (!s || !s2) {
+        return;
+    }
+
+    // a: (sub (func)); b: (sub $a (func)); c: (func), final, the host's;
+    // r: (sub final (func (result (ref $r)))), a reference to itself
+    CanonType *a  = storesub(s, 0, 0, 0, 0, 0);
+    CanonType *b  = storesub(s, a, 0, 0, 0, 0);
+    CanonType *c  = (CanonType *)storetype(s, ":");
+    u64        rv = (u64)VT_CONCRETE | CV_REC;
+    CanonType *r  = storesub(s, 0, 1, &rv, 0, 1);
+    expect(a && b && c && r && a!=b && a!=c && b!=c);
+    if (!a || !b || !c || !r) {
+        return;
+    }
+    expect(b->depth==1 && b->supers[0]==a && !a->final && c->final);
+    expect(canonsub(a, a) && canonsub(b, a) && canonsub(c, c));
+    expect(!canonsub(a, b) && !canonsub(c, a) && !canonsub(b, c));
+    expect(storesub(s, a, 0, 0, 0, 0) == b);            // interned
+    expect(r->vals[0] & CV_REC);
+    expect(r->sig[0] == swashm_reftype((swashm_FuncType *)r, 0));
+
+    swashm_Func *fa = swashm_newfunc(s, (swashm_FuncType *)a, unit_hostnop, 0);
+    swashm_Func *fb = swashm_newfunc(s, (swashm_FuncType *)b, unit_hostnop, 0);
+    swashm_Func *fc = swashm_newfunc(s, (swashm_FuncType *)c, unit_hostnop, 0);
+    swashm_Func *fr = swashm_newfunc(s, (swashm_FuncType *)r, unit_hostnop, 0);
+    swashm_Func *fo = swashm_newfunc(s2, storetype(s2, ":"), unit_hostnop, 0);
+    expect(fa && fb && fc && fr && fo);
+    if (!fa || !fb || !fc || !fr || !fo) {
+        return;
+    }
+    u64 wa = (u64)(uptr)fa, wb = (u64)(uptr)fb, wc = (u64)(uptr)fc;
+    u64 wr = (u64)(uptr)fr, wo = (u64)(uptr)fo;
+
+    // cvword: a concrete type takes its own functions and its declared
+    // subtypes' (b <: a), never a structurally equal but distinct type
+    // (c), another store's function, or null unless nullable
+    u64 cva = storecv(a, 0);
+    expect(cvword(s, cva, wa) && cvword(s, cva, wb));
+    expect(!cvword(s, cva, wc) && !cvword(s, cva, wo) && !cvword(s, cva, 0));
+    expect(!cvword(s, cva, wa+8) && !cvword(s, cva, swashm_externref(1)));
+    expect(cvword(s, storecv(a, 1), 0) && cvword(s, storecv(a, 1), wb));
+    expect(!cvword(s, storecv(b, 0), wa) && cvword(s, storecv(b, 0), wb));
+    expect(!cvword(s, VT_CONCRETE | (u64)s->ntypes<<CV_INDEX, wa));
+    expect(cvword(s, HT_FUNC, wc) && !cvword(s, HT_FUNC, 0));
+    expect(cvword(s, VT_FUNCREF, 0) && !cvword(s, VT_FUNCREF, wo));
+    expect(cvword(s, HT_NOFUNC|VT_NULLABLE, 0));
+    expect(!cvword(s, HT_NOFUNC|VT_NULLABLE, wa));
+    expect(cvword(s, VT_EXTERNREF, swashm_externref(7)));
+    expect(!cvword(s, VT_EXTERNREF, wa) && !cvword(s, HT_EXTERN, 0));
+    expect(cvword(s, VT_I64, ~0ull));
+
+    // hostref: a result type referring into its own rec group (CV_REC)
+    // resolves to the group's id before the check
+    expect(hostref(s, r, rv, wr) && !hostref(s, r, rv, 0));
+    expect(!hostref(s, r, rv, wa) && !hostref(s, r, rv, wc));
+    expect(hostref(s, r, rv|VT_NULLABLE, 0));
+    expect(!hostref(s, r, rv|VT_NULLABLE, wa));
+
+    // hostref agrees with cvword on every type and word but CV_REC's
+    u64 cvs[] = {
+        VT_I32, VT_I64, VT_F32, VT_F64, VT_V128, VT_FUNCREF, HT_FUNC,
+        VT_EXTERNREF, HT_EXTERN, HT_NOFUNC|VT_NULLABLE, HT_NOFUNC,
+        HT_NOEXTERN|VT_NULLABLE, cva, storecv(a, 1), storecv(b, 0),
+        storecv(b, 1), storecv(c, 0), VT_CONCRETE | (u64)s->ntypes<<CV_INDEX,
+    };
+    u64 ws[] = {
+        0, wa, wb, wc, wr, wo, wa+8, swashm_externref(0),
+        swashm_externref(7), 1, 3, ~0ull,
+    };
+    for (iz i = 0; i < countof(cvs); i++) {
+        for (iz j = 0; j < countof(ws); j++) {
+            expect(hostref(s, r, cvs[i], ws[j]) == cvword(s, cvs[i], ws[j]));
+        }
+    }
+
+    // Import matching (§8.2): functions by declared subtyping; tables'
+    // element types and mutable globals' types exactly; immutable
+    // globals' by cvsub. Module type 0 is a in the map, 1 is unfound.
+    CanonType    *map[2] = {a, 0};
+    GlobalDef     gd[2]  = {};
+    TableDef      td[1]  = {};
+    swashm_Module m      = {};
+    m.globals = gd;
+    m.tables  = td;
+    Import imp = {};
+    imp.kind  = SWASHM_EXTERN_FUNC;
+    expect(importmatch(s, &m, &imp, extfunc(fa), map));
+    expect(importmatch(s, &m, &imp, extfunc(fb), map));
+    expect(!importmatch(s, &m, &imp, extfunc(fc), map));
+    map[0] = b;
+    expect(!importmatch(s, &m, &imp, extfunc(fa), map));
+    map[0] = a;
+    imp.index = 1;
+    expect(!importmatch(s, &m, &imp, extfunc(fa), map));
+
+    swashm_ExternType tt = tabletype(SWASHM_FUNCREF, 1, 0, 0);
+    swashm_Table *t = swashm_newtable(s, &tt, valtyped(SWASHM_FUNCREF));
+    swashm_ExternType gt = globaltype(SWASHM_FUNCREF, 0);
+    swashm_Global *g = swashm_newglobal(s, &gt, valtyped(SWASHM_FUNCREF));
+    expect(t && g);
+    if (!t || !g) {
+        return;
+    }
+    imp.kind  = SWASHM_EXTERN_TABLE;
+    imp.index = 0;
+    td[0].type = vtref(0, 1);
+    t->type = storecv(a, 1);
+    expect(importmatch(s, &m, &imp, exttable(t), map));
+    t->type = storecv(b, 1);
+    expect(!importmatch(s, &m, &imp, exttable(t), map));
+    t->type = storecv(a, 0);
+    expect(!importmatch(s, &m, &imp, exttable(t), map));
+    td[0].type = vtref(1, 1);
+    t->type = storecv(a, 1);
+    expect(!importmatch(s, &m, &imp, exttable(t), map));
+
+    imp.kind = SWASHM_EXTERN_GLOBAL;
+    gd[0].type = vtref(0, 1);
+    u64 provided[] = {storecv(a, 1), storecv(a, 0), storecv(b, 0),
+                      storecv(b, 1), storecv(c, 0), VT_FUNCREF};
+    for (i32 i = 0; i < countof(provided); i++) {
+        g->type = provided[i];
+        g->mut  = 0;
+        gd[0].mut = 0;
+        b32 sub = cvsub(s, provided[i], storecv(a, 1));
+        expect(importmatch(s, &m, &imp, extglobal(g), map) == sub);
+        g->mut = gd[0].mut = 1;
+        b32 eq = provided[i] == storecv(a, 1);
+        expect(importmatch(s, &m, &imp, extglobal(g), map) == eq);
+        gd[0].mut = 0;
+        expect(!importmatch(s, &m, &imp, extglobal(g), map));
+    }
+    expect(!cvsub(s, storecv(c, 0), storecv(a, 1)));
+    gd[0].type = vtref(1, 0);
+    g->type = storecv(b, 0);
+    g->mut  = 0;
+    expect(!importmatch(s, &m, &imp, extglobal(g), map));
+
+    // Values at the API (cvcheck, types): exact types, store-relative
+    // indexes, words checked by cvword. Before M9 types' cvcheck takes
+    // concrete and non-null types, the store refuses them all.
+    swashm_Type ta  = swashm_reftype((swashm_FuncType *)a, 0);
+    swashm_Type tan = swashm_reftype((swashm_FuncType *)a, 1);
+    swashm_Type tb  = swashm_reftype((swashm_FuncType *)b, 0);
+    swashm_Type ida = (swashm_Type)a->id<<32 | SWASHM_CONCRETE | VT_CONCRETE;
+    expect(ta==(ida | SWASHM_NONNULL) && tan==ida);
+    expect(!swashm_reftype(0, 0) && !swashm_reftype((swashm_FuncType *)fa, 0));
+    swashm_Val va = valtyped(ta);
+    va.as.func = fb;
+    u64 slot[2] = {};
+    if (!cvcheck(s, ta)) {
+        expect(!toslots(s, ta, va, slot) && !refword(s, ta, va).ok);
+        expect(!slotok(s, ta, wa));
+        return;
+    }
+    expect(cvcheck(s, ta)==cva && cvcheck(s, tan)==storecv(a, 1));
+    expect(s2->ntypes==1 && !cvcheck(s2, tb));     // ids are per store
+    expect(toslots(s, ta, va, slot) && slot[0]==wb);
+    va.as.func = fc;
+    expect(!toslots(s, ta, va, slot));
+    va.as.func = 0;
+    expect(!toslots(s, ta, va, slot));
+    va.type = tan;
+    expect(toslots(s, tan, va, slot) && !slot[0]);
+    va.type = tb;                           // a b value is not an a value:
+    va.as.func = fb;                        //   types are exact
+    expect(!toslots(s, ta, va, slot));
+    expect(slotok(s, ta, wb) && !slotok(s, ta, 0) && !slotok(s, tb, wa));
+    swashm_Val fv = fromslots(ta, &wb);
+    expect(fv.type==ta && fv.as.func==fb);
+
+    // Host-made tables and globals of concrete types: a non-null table
+    // needs a non-null init, and growth likewise
+    swashm_ExternType ct = tabletype(ta, 2, 4, 1);
+    expect(!swashm_newtable(s, &ct, valtyped(ta)));
+    va = valtyped(ta);
+    va.as.func = fb;
+    swashm_Table *ctab = swashm_newtable(s, &ct, va);
+    expect(ctab && ctab->type==cva && ctab->elems[1]==wb);
+    if (ctab) {
+        expect(swashm_tablegrow(ctab, 1, valtyped(ta)) == -1);
+        va.as.func = fa;
+        expect(swashm_tablegrow(ctab, 1, va) == 2);
+        expect(swashm_tableget(ctab, 2).as.func == fa);
+        expect(swashm_tableget(ctab, 2).type == ta);
+        va.as.func = fc;
+        expect(swashm_tableset(ctab, 0, va) == SWASHM_BADCALL);
+        expect(swashm_externtype(exttable(ctab)).type == ta);
+    }
+    swashm_ExternType cg = globaltype(tan, 1);
+    swashm_Val vn = valtyped(tan);
+    swashm_Global *cgl = swashm_newglobal(s, &cg, vn);
+    expect(cgl && cgl->type==storecv(a, 1) && !cgl->val[0]);
+    if (cgl) {
+        vn.as.func = fb;
+        expect(swashm_globalset(cgl, vn)==SWASHM_OK && cgl->val[0]==wb);
+        vn.as.func = fo;
+        expect(swashm_globalset(cgl, vn) == SWASHM_BADCALL);
+        expect(swashm_globalget(cgl).as.func == fb);
+        expect(swashm_globalget(cgl).type == tan);
+    }
+    swashm_Type nf = SWASHM_FUNCREF | SWASHM_NONNULL;
+    if (cvcheck(s, nf)) {
+        swashm_ExternType ng = globaltype(nf, 0);
+        expect(!swashm_newglobal(s, &ng, valtyped(nf)));
+        swashm_Val vc = valtyped(nf);
+        vc.as.func = fc;
+        expect(swashm_newglobal(s, &ng, vc) != 0);
+    }
+
+    // A host function type taking and returning (ref $a)
+    swashm_FuncType *ht = swashm_newfunctype(s, &ta, 1, &ta, 1);
+    expect(ht && swashm_signature(ht).params[0]==ta);
+
+    unit_storem9results(s, a, fb, fc, fr);
+}
+
 static void unit_store()
 {
     unit_storenew();
@@ -1729,6 +2113,7 @@ static void unit_store()
     unit_storeextconst();
     unit_storem7();
     unit_storem7hook();
+    unit_storem9();
 }
 
 #undef LOADW

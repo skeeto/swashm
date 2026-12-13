@@ -14,7 +14,10 @@
 //      fresh store, instantiating again in the same store after an OOM.
 //   C. If it instantiated, call every exported function with zero
 //      arguments, each under SWEEPFUEL, in a fresh store as the
-//      reference; then sweep k over the same calls likewise.
+//      reference; then sweep k over the same calls likewise. An export
+//      taking a non-nullable reference (M9) is not called, zero being
+//      no value of its type, and concrete imports, typed relative to
+//      the module, mostly fail to link: both the same in every store.
 // Whether the k-th failure fired is learned by probing the rest of the
 // countdown with swashm_newstore, which allocates once (fired). Any
 // other input is one case, a mode byte, failure indexes and arena
@@ -429,14 +432,23 @@ static void rawcalls(Raw *r, swashm_Instance *inst, swashm_Module *m,
         if (p.type.kind != SWASHM_EXTERN_FUNC) {
             continue;
         }
+        // Store-relative types (M9): introspection's are the module's
         Arena            tmp  = scratch;
-        swashm_Signature s    = p.type.sig;
+        swashm_Func     *f    = swashm_exportat(inst, i).as.func;
+        swashm_Signature s    = swashm_signature(swashm_functypeof(f));
         swashm_Val      *args = alloc<swashm_Val>(&tmp, s.nparams);
         swashm_Val      *res  = alloc<swashm_Val>(&tmp, s.nresults);
+        b32              skip = 0;
         for (i32 k = 0; k < s.nparams; k++) {
             args[k].type = s.params[k];
+            skip |= !!(s.params[k] & SWASHM_NONNULL);
         }
-        swashm_Func *f = swashm_exportat(inst, i).as.func;
+        if (skip) {
+            if (out) {
+                out[i] = {};
+            }
+            continue;
+        }
         swashm_setfuel(r->x, fuel);
         swashm_Result cr = swashm_call(r->x, f, args, s.nparams,
                                        res, s.nresults);

@@ -18,21 +18,30 @@
 // failing --strict-text and --strict-swaps. align needs MEMORY64 too:
 // its "offset out of range" cases have u64 offsets (§11.4). tests/wast's
 // 3.0 scripts (runner: --level 3.0) have rows here too, by stem: mem64
-// and multimem (M7), relaxed and relaxedcanon (M8). Owner: M1 runner;
-// M7 memv adds the M7 bits, M8 relaxed the M8 bit and rows.
+// and multimem (M7), relaxed and relaxedcanon (M8), and the directory
+// types/ (M9: rec groups, subtyping and non-defaultable locals,
+// converted by wasm-tools).
+// M9 (§9.2): type-canon and type-equivalence need FUNCREFS; type-rec
+// defines struct types in 27 of its 42 rec groups and ref_null uses
+// anyref, so both need GC; annotations, which wasm-tools converts (its
+// 64 text modules skipped), needs nothing more. FUNCREFS joined
+// SPEC_LOADS and SPEC_RUNS with the M9 library (the integration merge).
+// Owner: M1 runner; M7 memv adds the M7 bits, M8 relaxed the M8 bit and
+// rows; M9 tests the M9 rows.
 //
 // This is free and unencumbered software released into the public domain.
 
 enum : u32 {
     // M1: decoding and validation of 2.0; M6: tail calls, extended
-    // constants; M7: multi-memory, memory64; M8: relaxed SIMD
+    // constants; M7: multi-memory, memory64; M8: relaxed SIMD; M9: typed
+    // function references
     SPEC_LOADS = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
                  SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
-                 SWASHM_F_RELAXEDSIMD,
-    // M2: MVP | POSTMVP; M3: SIMD; M6, M7, M8: as for loads
+                 SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS,
+    // M2: MVP | POSTMVP; M3: SIMD; M6, M7, M8, M9: as for loads
     SPEC_RUNS  = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
                  SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
-                 SWASHM_F_RELAXEDSIMD,
+                 SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS,
 };
 
 static SpecNeed specneeds[] = {
@@ -50,6 +59,7 @@ static SpecNeed specneeds[] = {
     {30, "relaxed-simd/",           SWASHM_F_RELAXEDSIMD | SWASHM_F_SIMD},
     {30, "simd/",                   SWASHM_F_SIMD},
     {30, "simd/simd_memory-multi",  SWASHM_F_MULTIMEMORY},
+    {30, "types/",                  SWASHM_F_FUNCREFS},
     {30, "align",                   SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64},
     {30, "binary",                  SWASHM_F_V3},
     {30, "binary-leb128",           SWASHM_F_MEMORY64},
@@ -77,12 +87,16 @@ static SpecNeed specneeds[] = {
     {30, "relaxed",                 SWASHM_F_RELAXEDSIMD | SWASHM_F_SIMD},
     {30, "relaxedcanon",            SWASHM_F_RELAXEDSIMD | SWASHM_F_SIMD},
     {30, "ref_as_non_null",         SWASHM_F_FUNCREFS},
+    {30, "ref_null",                SWASHM_F_FUNCREFS | SWASHM_F_GC},
     {30, "ref_is_null",             SWASHM_F_FUNCREFS},
     {30, "return_call",             SWASHM_F_TAILCALL},
     {30, "return_call_indirect",    SWASHM_F_TAILCALL},
     {30, "return_call_ref",         SWASHM_F_TAILCALL | SWASHM_F_FUNCREFS},
     {30, "select",                  SWASHM_F_FUNCREFS},
     {30, "table",                   SWASHM_F_FUNCREFS},
+    {30, "type-canon",              SWASHM_F_FUNCREFS},
+    {30, "type-equivalence",        SWASHM_F_FUNCREFS},
+    {30, "type-rec",                SWASHM_F_FUNCREFS | SWASHM_F_GC},
     {30, "unreached-invalid",       SWASHM_F_FUNCREFS},
     {30, "unreached-valid",         SWASHM_F_FUNCREFS},
 };

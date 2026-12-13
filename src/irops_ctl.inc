@@ -2,7 +2,24 @@
 //
 // Rows IR(NAME, FORMAT, WIDTH, FLAGS); irops.inc explains the columns
 // and the names. Owner: M2 core; M6 tail adds the tail calls, M7 memh
-// CALLI64 and TCALLI64 (rows from M7's contract), M9 call_ref.
+// CALLI64 and TCALLI64 (rows from M7's contract), M9 refx call_ref and
+// the null branches (rows from M9's contract, §11.6).
+//
+// M9's rows, after TCALLI64 (verify.cpp's tail-call ranges):
+//   CALLR, TCALLR    call_ref and return_call_ref: CALLI's format and
+//                    fuel, r.d the base, r.a the reference's slot above
+//                    the arguments (a stop reruns the call, so callhostfn
+//                    keeps it above nested calls, as CALLI's index);
+//                    cell 2 w.lo the type index, w.hi 0 (no table). Null
+//                    traps SWASHM_TRAP_NULLFUNC, then the word is checked
+//                    as a funcref from a slot (§4.7). TCALLR is followed
+//                    by RETN base, R, as TCALLI is
+//   BRNULL           br_on_null with values to move: BRCM's format and
+//                    fuel, taken when r.c's 64-bit word is 0 (null)
+//   BRNONNULL        br_on_non_null likewise, taken when it is not 0; the
+//                    reference itself is the moved span's last slot
+// With nothing to move, br_on_null and br_on_non_null are BRZ64 and
+// BRNZ64, whose tests are these (null is the word 0, §4.7).
 //
 // This is free and unencumbered software released into the public domain.
 //  name     format width flags
@@ -24,6 +41,10 @@ IR(TCALLX,  CALLX, 1, CALLS|CHARGES|TRAPS|X1FUNC)          // then RETN base, R,
 IR(TCALLI,  CALLI, 1, CALLS|CHARGES|TRAPS|X1TYPE|X2FTABLE) //   host callee returns
 IR(CALLI64, CALLI, 1, CALLS|CHARGES|TRAPS|X1TYPE|X2FTABLE) // M7: CALLI and TCALLI on an
 IR(TCALLI64,CALLI, 1, CALLS|CHARGES|TRAPS|X1TYPE|X2FTABLE) //   i64 table, the index u64
+IR(CALLR,   CALLI, 1, CALLS|CHARGES|TRAPS|X1TYPE)          // M9: call_ref, r.a the ref
+IR(TCALLR,  CALLI, 1, CALLS|CHARGES|TRAPS|X1TYPE)          //   then RETN base, R
+IR(BRNULL,  BRCM,  1, BRANCH|CHARGES)                      // M9: r.c == 0 (u64), moving
+IR(BRNONNULL,BRCM, 1, BRANCH|CHARGES)                      //   r.c != 0 (u64), moving
 IR(RETP,    N,     1, TERMINATOR)                          // results already in fp[0..R)
 IR(RET1,    A,     1, TERMINATOR)                          // fp[0] = r.a
 IR(RETN,    RETN,  1, TERMINATOR)                          // move r.b slots from r.a to fp[0]

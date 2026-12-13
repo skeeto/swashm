@@ -19,8 +19,8 @@
 //   - the same globals after each call, and the same hash of memory,
 //     globals and tables at the end.
 // Smith's 3.0 features are on (config.features: tail calls, extended
-// constants, peer imports, multi-memory, memory64, relaxed SIMD). Seeds:
-// any bytes.
+// constants, peer imports, multi-memory, memory64, relaxed SIMD, typed
+// function references). Seeds: any bytes.
 // Owner: M2 smith.
 //
 // This is free and unencumbered software released into the public domain.
@@ -65,7 +65,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig    cfg = {};
-    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, 0);

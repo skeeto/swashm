@@ -2,7 +2,8 @@
 // numeric, reference and 0xFC
 //
 // Rows WASMOP(NAME, PREFIX, CODE, TEXT, IMM, SIG, FEATURE, IROP, IMMOP,
-// CLASS); wasmops.inc explains the columns. Owner: M1 valid.
+// CLASS); wasmops.inc explains the columns. Owner: M1 valid; M9's
+// contract adds ref.as_non_null (§11.6).
 //
 // This is free and unencumbered software released into the public domain.
 //     name               prefix code  text                   imm        sig     feature  irop             immop         class
@@ -176,6 +177,7 @@ WASMOP(I64EXTEND32S,      0,     0xc4, "i64.extend32_s",      NONE,      "I:I", 
 WASMOP(REFNULL,           0,     0xd0, "ref.null",            REFTYPE,   "",     POSTMVP, NONE,            NONE,         REF)
 WASMOP(REFISNULL,         0,     0xd1, "ref.is_null",         NONE,      "",     POSTMVP, I64EQZ,          NONE,         REF)
 WASMOP(REFFUNC,           0,     0xd2, "ref.func",            FUNC,      "",     POSTMVP, REFFUNC,         NONE,         REF)
+WASMOP(REFASNONNULL,      0,     0xd4, "ref.as_non_null",     NONE,      "",     FUNCREFS, REFASNN,        NONE,         REF)
 WASMOP(I32TRUNCSATF32S,   0xfc,  0,    "i32.trunc_sat_f32_s", NONE,      "f:i",  POSTMVP, I32TRUNCSATF32S, NONE,         SIMPLE)
 WASMOP(I32TRUNCSATF32U,   0xfc,  1,    "i32.trunc_sat_f32_u", NONE,      "f:i",  POSTMVP, I32TRUNCSATF32U, NONE,         SIMPLE)
 WASMOP(I32TRUNCSATF64S,   0xfc,  2,    "i32.trunc_sat_f64_s", NONE,      "F:i",  POSTMVP, I32TRUNCSATF64S, NONE,         SIMPLE)

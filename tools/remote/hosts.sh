@@ -18,7 +18,9 @@
 #             polls in a row before giving up, attempts per copy;
 #             SWR_POLL, SWR_TIMEOUT and SWR_DETACH, when set, override
 #             POLL, TIMEOUT and DETACH for every host, and SWR_PROFILE
-#             the profile host.sh runs (selftest.sh)
+#             the profile host.sh runs (selftest.sh); SWR_WORKSUFFIX,
+#             when set, is appended to every WORK, so that two
+#             milestones' runs on one host keep apart (M9: "-m9")
 # Edit this file when a host's address or toolchain changes
 # (~/.claude/test-hosts.md is the authority).
 #
@@ -104,6 +106,7 @@ hostinfo() {
     POLL=${SWR_POLL:-$POLL}
     TIMEOUT=${SWR_TIMEOUT:-$TIMEOUT}
     DETACH=${SWR_DETACH:-$DETACH}
+    WORK=$WORK${SWR_WORKSUFFIX-}
 }
 
 # retry N CMD...: run CMD up to N times, a minute apart

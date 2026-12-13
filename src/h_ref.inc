@@ -17,7 +17,8 @@
 //
 // M7 (§11.4) adds the entries to the out-of-line M ops and their shared
 // block memx before COPY (but in AArch64 GCC builds, h_mem.inc), and the
-// 64 forms and CALLI64 after MOVE (owner: M7 memh).
+// 64 forms and CALLI64 after MOVE (owner: M7 memh). Most of M9's
+// entries (h_ctl.inc) expand here, where REFPLACE says (owner: M9 refx).
 //
 // Globals are fixed cells: val[0], and val[1] for a v128, whose two slots
 // and two words hold the same 16-byte little-endian image. ref.null is
@@ -39,6 +40,11 @@ L_TABLESET:                                 // ri.d value, ri.a i; ri.i table
     if (badref(inst->store, tab, OD)) TRAP(SWASHM_TRAP_INTERNAL);
     tab->elems[(uptr)t0] = OD;
     NEXT(2);
+
+#if REFPLACE == 0                           // M9 (h_ctl.inc)
+REFSUBENTRIES
+#endif
+
 L_TABLESIZE:                                // ri.d size; ri.i table
     OD = (u32)inst->tables[ip[1].ri.i]->size;
     NEXT(2);
@@ -58,6 +64,10 @@ L_TABLEGROW:                                // r.d old size or -1, r.a init,
     }
     OD = (u32)t1;                           // -1 becomes 0xffffffff
     NEXT(3);
+#if REFPLACE == 0
+REFCALLENTRIES
+#endif
+
 L_TABLEFILL:                                // r.a i, r.b value, r.c n;
     tab = inst->tables[ip[2].w.lo];         //   w.lo table
     t0  = (u32)OA;
@@ -67,6 +77,7 @@ L_TABLEFILL:                                // r.a i, r.b value, r.c n;
     CHARGE((i64)(t1 / 4));
     tablefill(tab, t0, OB, t1);
     NEXT(3);
+
 L_TABLECOPY:                                // r.a d, r.b s, r.c n;
     tab = inst->tables[ip[2].w.lo];         //   w.lo dst, w.hi src
     if (reffamily(tab->type) != reffamily(inst->tables[ip[2].w.hi]->type)) {
@@ -98,6 +109,13 @@ L_TABLEINIT:                                // r.a d, r.b s, r.c n;
         TRAP(SWASHM_TRAP_INTERNAL);
     }
     NEXT(3);
+#if REFPLACE == 1                           // M9 (h_ctl.inc)
+REFSUBENTRIES
+REFCALLENTRIES
+REFBRENTRIES
+REFASNNENTRY
+#endif
+
 L_ELEMDROP:                                 // ri.i elem
     segdrop(inst->elemdropped, (u32)ip[1].ri.i);
     NEXT(2);
@@ -144,6 +162,10 @@ L_CONST32:                                  // ri.i, zero-extended
 L_CONST64:                                  // cell 2: k
     OD = ip[2].k;
     NEXT(3);
+#if REFPLACE == 0
+REFBRENTRIES
+#endif
+
 L_CONSTV:                                   // cells 2-3: the LE image
     OD = ip[2].k;
     fp[ip[1].r.d+1] = ip[3].k;
@@ -159,6 +181,7 @@ MEMXENTRIES
 L_COPY:
     OD = OA;
     NEXT(2);
+
 L_MOVE:                                     // r.b slots from r.a to r.d
     xmov(fp + ip[1].r.d, fp + ip[1].r.a, ip[1].r.b*(iz)sizeof(u64));
     NEXT(2);
@@ -183,3 +206,10 @@ L_TABLEINIT64:      t0 = IR_TABLEINIT64;        goto memx;
 L_CALLI64:                                  // r.d base, r.a index slot;
     if (OA > 0xffffffff) TRAP(SWASHM_TRAP_UNDEFINED);  // cell 2 as CALLI's
     goto L_CALLI;
+
+#undef REFPLACE
+#undef REFCALLRTYPED
+#undef REFSUBENTRIES
+#undef REFCALLENTRIES
+#undef REFBRENTRIES
+#undef REFASNNENTRY

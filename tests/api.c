@@ -2,12 +2,14 @@
 // instantiation, segments, globals, tables, the memory hook, calls,
 // v128 through host function slots and raw calls, backtraces (with
 // those after 3.0 tail calls), i64 memories and tables and memories by
-// index (3.0, M7), and every function's misuse
+// index (3.0, M7), typed function references (3.0, M9), and every
+// function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
 // tailwasm, which uses tail calls (in the default load mask), and
-// m7wasm, multi-memory and memory64. The
+// m7wasm, multi-memory and memory64, and the m9 modules, from
+// wasm-tools, which test_m9 skips until typed references load. The
 // execution tests (test_exec) need the translator, the linker and the
 // interpreter; -DSWASHM_API_EXEC=0 leaves them out, for a library whose
 // M2 parts have not all landed. -DSWASHM_API_PLAIN=1, linked with the
@@ -1412,6 +1414,21 @@ static void test_misc(void)
     EXPECT(swashm_reftype(ii, 0) == (rt | SWASHM_NONNULL));
     EXPECT(swashm_reftype(vv, 1)>>32 != rt>>32);
     EXPECT(swashm_reftype(0, 1) == 0);
+    // The documented encoding: low byte 0x01 under SWASHM_CONCRETE, not
+    // the binary code, and only swashm_reftype's form is a type
+    EXPECT((rt & 0xffffffff) == 0x201);
+    EXPECT((swashm_reftype(ii, 0) & 0xffffffff) == 0x301);
+    if (rt) {
+        swashm_Type bad[] = {
+            SWASHM_CONCRETE | (rt>>32<<32),
+            (rt & ~(swashm_Type)0xff) | 0x63,
+            (rt & ~(swashm_Type)0xff) | 0x64,
+        };
+        for (swashm_Size i = 0; i < COUNT(bad); i++) {
+            EXPECT(!swashm_newfunctype(s, bad+i, 1, 0, 0));
+        }
+        EXPECT(swashm_newfunctype(s, &rt, 1, 0, 0) != 0);
+    }
 
     // Host fuel: an OUTOFFUEL that consumed nothing, then the rerun
     swashm_Func  *cf = swashm_newfunc(s, vv, charger, 0);
@@ -2713,6 +2730,417 @@ static void test_m7(void)
     #endif
 }
 
+
+// M9: typed function references (3.0). Concrete reference types cross
+// the API store-relative (swashm_reftype), introspection reports them
+// module-relative (swashm_modulesig), imports match by subtyping, and
+// every reference value is checked against its exact declared type.
+// Until a library implements SWASHM_F_FUNCREFS, the modules don't load
+// and the test says it skipped. From wasm-tools 1.264 (parse, strip):
+//   m9expwasm:
+//     (type $a (sub (func (result i32))))
+//     (type $b (sub final $a (func (result i32))))
+//     (func $ka (export "ka") (type $a) (i32.const 5))
+//     (func $kb (export "kb") (type $b) (i32.const 7))
+//     (global (export "gb") (ref $b) (ref.func $kb))
+//   m9impwasm:
+//     (type $a (sub (func (result i32))))
+//     (import "e" "f" (func $f (type $a)))
+//     (import "e" "g" (global $g (ref null $a)))
+//     (table $t (export "t") 2 (ref $a) (ref.func $f))
+//     (func (export "callref") (param (ref null $a)) (result i32)
+//       (call_ref $a (local.get 0)))
+//     (func (export "tget") (param i32) (result i32)
+//       (call_ref $a (table.get $t (local.get 0))))
+//     (func (export "gget") (result i32)
+//       (call_ref $a (global.get $g)))
+//     (func (export "asnn") (param (ref null $a)) (result (ref $a))
+//       (ref.as_non_null (local.get 0)))
+//   m9hostwasm:
+//     (type $a (sub (func (result i32))))
+//     (type $h (func (param (ref null $a)) (result (ref $a))))
+//     (import "env" "h" (func $h (type $h)))
+//     (func (export "viahost") (param (ref null $a)) (result i32)
+//       (call_ref $a (call $h (local.get 0))))
+
+static unsigned char m9expwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x02, 0x50,
+    0x00, 0x60, 0x00, 0x01, 0x7f, 0x4f, 0x01, 0x00, 0x60, 0x00, 0x01, 0x7f,
+    0x03, 0x03, 0x02, 0x00, 0x01, 0x06, 0x07, 0x01, 0x64, 0x01, 0x00, 0xd2,
+    0x01, 0x0b, 0x07, 0x10, 0x03, 0x02, 0x6b, 0x61, 0x00, 0x00, 0x02, 0x6b,
+    0x62, 0x00, 0x01, 0x02, 0x67, 0x62, 0x03, 0x00, 0x0a, 0x0b, 0x02, 0x04,
+    0x00, 0x41, 0x05, 0x0b, 0x04, 0x00, 0x41, 0x07, 0x0b,
+};
+
+static unsigned char m9impwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x1d, 0x05, 0x50,
+    0x00, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x63, 0x00, 0x01, 0x7f, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x63, 0x00,
+    0x01, 0x64, 0x00, 0x02, 0x0f, 0x02, 0x01, 0x65, 0x01, 0x66, 0x00, 0x00,
+    0x01, 0x65, 0x01, 0x67, 0x03, 0x63, 0x00, 0x00, 0x03, 0x05, 0x04, 0x01,
+    0x02, 0x03, 0x04, 0x04, 0x0a, 0x01, 0x40, 0x00, 0x64, 0x00, 0x00, 0x02,
+    0xd2, 0x00, 0x0b, 0x07, 0x24, 0x05, 0x01, 0x74, 0x01, 0x00, 0x07, 0x63,
+    0x61, 0x6c, 0x6c, 0x72, 0x65, 0x66, 0x00, 0x01, 0x04, 0x74, 0x67, 0x65,
+    0x74, 0x00, 0x02, 0x04, 0x67, 0x67, 0x65, 0x74, 0x00, 0x03, 0x04, 0x61,
+    0x73, 0x6e, 0x6e, 0x00, 0x04, 0x0a, 0x1e, 0x04, 0x06, 0x00, 0x20, 0x00,
+    0x14, 0x00, 0x0b, 0x08, 0x00, 0x20, 0x00, 0x25, 0x00, 0x14, 0x00, 0x0b,
+    0x06, 0x00, 0x23, 0x00, 0x14, 0x00, 0x0b, 0x05, 0x00, 0x20, 0x00, 0xd4,
+    0x0b,
+};
+
+static unsigned char m9hostwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x14, 0x03, 0x50,
+    0x00, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x63, 0x00, 0x01, 0x64, 0x00,
+    0x60, 0x01, 0x63, 0x00, 0x01, 0x7f, 0x02, 0x09, 0x01, 0x03, 0x65, 0x6e,
+    0x76, 0x01, 0x68, 0x00, 0x01, 0x03, 0x02, 0x01, 0x02, 0x07, 0x0b, 0x01,
+    0x07, 0x76, 0x69, 0x61, 0x68, 0x6f, 0x73, 0x74, 0x00, 0x01, 0x0a, 0x0a,
+    0x01, 0x08, 0x00, 0x20, 0x00, 0x10, 0x00, 0x14, 0x00, 0x0b,
+};
+
+static swashm_Func *m9ka;
+static swashm_Func *m9kb;
+static swashm_Func *m9other;            // ()->i32 final: not an $a
+static int          m9mode;
+
+// env.h: (ref null $a) -> (ref $a), by m9mode: 0 its argument, or ka
+// for null; 1 null; 2 a function of another type; 3 kb, a subtype's
+static int m9host(swashm_Call *call)
+{
+    swashm_Func *f = (swashm_Func *)(size_t)call->slots[0];
+    switch (m9mode) {
+    case 0: f = f ? f : m9ka;  break;
+    case 1: f = 0;             break;
+    case 2: f = m9other;       break;
+    case 3: f = m9kb;          break;
+    }
+    call->slots[0] = (unsigned long long)(size_t)f;
+    return SWASHM_OK;
+}
+
+static swashm_Val refv(swashm_Type t, swashm_Func *f)
+{
+    swashm_Val r = typed(t);
+    r.as.func = f;
+    return r;
+}
+
+// A module-relative concrete type: (ref null? $index)
+static int ismodref(swashm_Type t, unsigned index, int nullable)
+{
+    return (t & SWASHM_CONCRETE) && (t>>32)==index &&
+           !(t & SWASHM_NONNULL)==!!nullable;
+}
+
+#if SWASHM_API_EXEC
+static swashm_Result m9call(swashm_Exec *x, swashm_Instance *inst,
+                            char const *name, swashm_Val *arg, int nargs,
+                            swashm_Val *result)
+{
+    return swashm_call(x, exportfunc(inst, name), arg, nargs, result, 1);
+}
+#endif
+
+static void test_m9(void)
+{
+    // Under the 2.0 mask a sub type is 2.0's verdict
+    swashm_Arena      scratch = {0, 0};
+    swashm_LoadConfig lc;
+    memset(&lc, 0, sizeof(lc));
+    lc.features = SWASHM_F_V2;
+    swashm_Str  in = {m9expwasm, COUNT(m9expwasm)};
+    swashm_Load ld = swashm_load(&perm, scratch, in, &lc);
+    EXPECT(ld.status == SWASHM_MALFORMED);
+    ld = swashm_load(&perm, scratch, in, 0);
+    if (!ld.module) {
+        printf("api: M9 skipped, no typed function references: %.*s\n",
+               (int)ld.message.len, (char *)ld.message.data);
+        return;
+    }
+    swashm_Module *me = ld.module;
+    swashm_Module *mi = LOAD(m9impwasm);
+    swashm_Module *mh = LOAD(m9hostwasm);
+    if (!mi || !mh) {
+        return;
+    }
+
+    // Introspection: module-relative concrete indexes
+    swashm_Port p = swashm_exportinfo(me, 2);
+    EXPECT(p.type.kind==SWASHM_EXTERN_GLOBAL && ismodref(p.type.type, 1, 0));
+    swashm_Signature sig = swashm_modulesig(me, 1);
+    EXPECT(sig.nparams==0 && sig.nresults==1 && sig.results[0]==SWASHM_I32);
+    EXPECT(!swashm_modulesig(me, 2).nresults);
+    EXPECT(!swashm_modulesig(me, -1).nresults);
+    p = swashm_importinfo(mi, 1);
+    EXPECT(p.type.kind==SWASHM_EXTERN_GLOBAL && ismodref(p.type.type, 0, 1));
+    p = swashm_exportinfo(mi, 4);           // asnn
+    EXPECT(p.type.sig.nparams==1 && ismodref(p.type.sig.params[0], 0, 1));
+    EXPECT(ismodref(p.type.sig.results[0], 0, 0));
+    p = swashm_exportinfo(mi, 0);           // the table
+    EXPECT(p.type.kind==SWASHM_EXTERN_TABLE && ismodref(p.type.type, 0, 0));
+    sig = swashm_modulesig(mh, 1);
+    EXPECT(sig.nparams==1 && ismodref(sig.params[0], 0, 1));
+    EXPECT(sig.nresults==1 && ismodref(sig.results[0], 0, 0));
+
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 64<<10;
+    xc.frames = 64;
+    swashm_Arena  r = region(1<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = swashm_newexec(s, &xc);
+    swashm_Result res = swashm_instantiate(x, me, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    if (!res.instance) {
+        return;
+    }
+    swashm_Instance *ie = res.instance;
+    m9ka = exportfunc(ie, "ka");
+    m9kb = exportfunc(ie, "kb");
+    swashm_Global   *gb = swashm_export(ie, S("gb")).as.global;
+    swashm_FuncType *fa = swashm_functypeof(m9ka);
+    swashm_FuncType *fb = swashm_functypeof(m9kb);
+    swashm_Type      ta  = swashm_reftype(fa, 0);
+    swashm_Type      tan = swashm_reftype(fa, 1);
+    swashm_Type      tb  = swashm_reftype(fb, 0);
+    swashm_Type      tbn = swashm_reftype(fb, 1);
+    EXPECT(fa && fb && fa!=fb && ta && tb);
+    EXPECT((ta & SWASHM_CONCRETE) && (ta & SWASHM_NONNULL));
+    EXPECT(tan == (ta & ~(swashm_Type)SWASHM_NONNULL) && tb>>32!=ta>>32);
+    EXPECT(swashm_externtype(ext(SWASHM_EXTERN_GLOBAL, gb)).type == tb);
+    swashm_Val v = swashm_globalget(gb);
+    EXPECT(v.type==tb && v.as.func==m9kb);
+    swashm_Type i32 = SWASHM_I32;
+    m9other = swashm_newfunc(s, swashm_newfunctype(s, 0, 0, &i32, 1), nop, 0);
+    EXPECT(m9other != 0);
+
+    // Linking: a function of a declared subtype, an immutable global of
+    // a subtype; never a structurally equal type that isn't declared a
+    // subtype, a mutable global of another type, nor a supertype
+    swashm_ExternType gt = limits(SWASHM_EXTERN_GLOBAL, tan, 0, 0, 0);
+    swashm_Global *gnull = swashm_newglobal(s, &gt, typed(tan));
+    gt.flags = SWASHM_MUTABLE;
+    swashm_Global *gmut  = swashm_newglobal(s, &gt, typed(tan));
+    gt = limits(SWASHM_EXTERN_GLOBAL, SWASHM_FUNCREF, 0, 0, 0);
+    swashm_Global *gfref = swashm_newglobal(s, &gt,
+                                            refv(SWASHM_FUNCREF, m9kb));
+    EXPECT(gnull && gmut && gfref);
+    gt = limits(SWASHM_EXTERN_GLOBAL, ta, 0, 0, 0);
+    EXPECT(!swashm_newglobal(s, &gt, typed(ta)));     // null, non-null type
+    EXPECT(!swashm_newglobal(s, &gt, refv(ta, m9other)));
+    EXPECT(!swashm_newglobal(s, &gt, refv(tb, m9kb)));  // inexact type
+    struct { void *f, *g; int ok, at; } links[] = {
+        {0, 0, 1, -1},
+        {0, 0, 1, -1},
+        {0, 0, 0, 0},
+        {0, 0, 0, 1},
+        {0, 0, 0, 1},
+        {0, 0, 1, -1},
+    };
+    links[0].f = m9kb;     links[0].g = gb;
+    links[1].f = m9ka;     links[1].g = gnull;
+    links[2].f = m9other;  links[2].g = gb;
+    links[3].f = m9kb;     links[3].g = gmut;
+    links[4].f = m9kb;     links[4].g = gfref;
+    links[5].f = m9ka;     links[5].g = gb;
+    swashm_Instance *ii = 0;
+    swashm_Instance *inull = 0;
+    for (int i = 0; i < (int)COUNT(links); i++) {
+        swashm_Extern imp[2];
+        imp[0] = ext(SWASHM_EXTERN_FUNC, links[i].f);
+        imp[1] = ext(SWASHM_EXTERN_GLOBAL, links[i].g);
+        res = swashm_instantiate(x, mi, imp, 2);
+        EXPECT(res.status == (links[i].ok ? SWASHM_OK : SWASHM_LINKERR));
+        EXPECT(res.import == links[i].at);
+        if (!links[i].ok) {
+            EXPECT(streq(res.message, "incompatible import type"));
+        }
+        ii    = i==0 ? res.instance : ii;
+        inull = i==1 ? res.instance : inull;
+    }
+    if (!ii || !inull) {
+        return;
+    }
+
+    // A non-nullable table, its initializer in every element: values of
+    // exactly its type, non-null, of $a or a subtype
+    swashm_Table *t = swashm_export(ii, S("t")).as.table;
+    EXPECT(swashm_tablesize(t) == 2);
+    EXPECT(swashm_externtype(ext(SWASHM_EXTERN_TABLE, t)).type == ta);
+    v = swashm_tableget(t, 1);
+    EXPECT(v.type==ta && v.as.func==m9kb);
+    EXPECT(swashm_tableset(t, 0, typed(ta)) == SWASHM_BADCALL);
+    EXPECT(swashm_tableset(t, 0, refv(ta, m9other)) == SWASHM_BADCALL);
+    EXPECT(swashm_tableset(t, 0, refv(tb, m9ka)) == SWASHM_BADCALL);
+    EXPECT(swashm_tableset(t, 0, refv(tan, m9ka)) == SWASHM_BADCALL);
+    EXPECT(swashm_tableset(t, 0, refv(ta, m9ka)) == SWASHM_OK);
+    EXPECT(swashm_tablegrow(t, 1, typed(ta)) == -1);
+    EXPECT(swashm_tablegrow(t, 1, refv(ta, m9kb)) == 2);
+    EXPECT(swashm_tableget(t, 0).as.func == m9ka);
+
+    #if SWASHM_API_EXEC
+    swashm_Val arg, out;
+    arg = i32v(0);
+    res = m9call(x, ii, "tget", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5);
+    arg = i32v(2);
+    res = m9call(x, ii, "tget", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==7);
+    arg = refv(tan, m9kb);
+    res = m9call(x, ii, "callref", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==7);
+    arg = refv(tan, 0);
+    res = m9call(x, ii, "callref", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_NULLFUNC);
+    arg = refv(tbn, m9kb);                  // the declared type exactly
+    EXPECT(m9call(x, ii, "callref", &arg, 1, &out).status == SWASHM_BADCALL);
+    arg = refv(ta, m9kb);
+    EXPECT(m9call(x, ii, "callref", &arg, 1, &out).status == SWASHM_BADCALL);
+    arg = refv(tan, m9other);
+    EXPECT(m9call(x, ii, "callref", &arg, 1, &out).status == SWASHM_BADCALL);
+    res = m9call(x, ii, "gget", 0, 0, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==7);
+    res = m9call(x, inull, "gget", 0, 0, &out);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_NULLFUNC);
+    arg = refv(tan, m9ka);
+    res = m9call(x, ii, "asnn", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.type==ta && out.as.func==m9ka);
+    arg = refv(tan, 0);
+    res = m9call(x, ii, "asnn", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_NULLREF);
+    unsigned long long slots[1] = {(unsigned long long)(size_t)m9other};
+    swashm_Func *callref = exportfunc(ii, "callref");
+    EXPECT(swashm_callraw(x, callref, slots, 1).status == SWASHM_BADCALL);
+    slots[0] = (unsigned long long)(size_t)m9ka;
+    res = swashm_callraw(x, callref, slots, 1);
+    EXPECT(res.status==SWASHM_OK && (int)slots[0]==5);
+    #endif
+
+    // A host function taking and returning concrete references, of the
+    // module's type exactly: functions are final, so no other matches
+    swashm_FuncType *ht = swashm_newfunctype(s, &tan, 1, &ta, 1);
+    swashm_FuncType *hn = swashm_newfunctype(s, &tan, 1, &tan, 1);
+    EXPECT(ht && hn && ht!=hn);
+    EXPECT(swashm_signature(ht).params[0] == tan);
+    swashm_Extern hext;
+    hext = ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s, hn, m9host, 0));
+    res  = swashm_instantiate(x, mh, &hext, 1);
+    EXPECT(res.status==SWASHM_LINKERR && res.import==0);
+    hext = ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s, ht, m9host, 0));
+    res = swashm_instantiate(x, mh, &hext, 1);
+    EXPECT(res.status == SWASHM_OK);
+    #if SWASHM_API_EXEC
+    if (res.instance) {
+        swashm_Instance *ih = res.instance;
+        int want[] = {7, 5, -1, -1, 7};
+        for (int i = 0; i < (int)COUNT(want); i++) {
+            m9mode = i<2 ? 0 : i-1;
+            arg = refv(tan, i ? 0 : m9kb);
+            res = m9call(x, ih, "viahost", &arg, 1, &out);
+            if (want[i] < 0) {
+                EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+                EXPECT(streq(res.message,
+                             "host function returned an invalid reference"));
+            } else {
+                EXPECT(res.status==SWASHM_OK && out.as.i32==want[i]);
+            }
+        }
+    }
+    #endif
+
+    // Region sizes from too small upward: phase 2 never fails after its
+    // one check, and every instance's table starts non-null
+    static char sweep[48<<10];
+    int done = 0;
+    for (swashm_Size n = 1<<10; n <= (swashm_Size)sizeof(sweep); n += 256) {
+        swashm_Arena  rs = {sweep, sweep + n};
+        swashm_Store *ss = swashm_newstore(&rs, 0);
+        swashm_ExecConfig sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.stack  = 512;
+        sc.frames = 4;
+        swashm_Exec *xs = ss ? swashm_newexec(ss, &sc) : 0;
+        if (!xs) {
+            continue;
+        }
+        res = swashm_instantiate(xs, me, 0, 0);
+        EXPECT(res.status==SWASHM_OK || res.status==SWASHM_OOM);
+        if (!res.instance) {
+            continue;
+        }
+        swashm_Extern imp[2];
+        imp[0] = swashm_export(res.instance, S("kb"));
+        imp[1] = swashm_export(res.instance, S("gb"));
+        res = swashm_instantiate(xs, mi, imp, 2);
+        EXPECT(res.status==SWASHM_OK || res.status==SWASHM_OOM);
+        if (res.instance) {
+            swashm_Table *st = swashm_export(res.instance, S("t")).as.table;
+            EXPECT(swashm_tableget(st, 0).as.func == imp[0].as.func);
+            EXPECT(swashm_tableget(st, 1).as.func == imp[0].as.func);
+            done++;
+        }
+    }
+    EXPECT(done > 0);
+}
+
+// (type $t (func (result i32))) (import "m" "g" (global (ref null $t))),
+// with bytes M9NF_NULL (0x63, or 0x64 for (ref $t)) and M9NF_MUT
+static unsigned char m9nfwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x02, 0x09, 0x01, 0x01, 0x6d, 0x01, 0x67, 0x03, 0x63,
+    0x00, 0x00,
+};
+enum { M9NF_NULL = 23, M9NF_MUT = 25 };
+
+// An immutable global of type nullfuncref matches an import of type
+// (ref null $t) in a fresh store, before anything registers $t, and
+// still after; never a (ref $t) or a mutable import
+static void test_m9nofunc(void)
+{
+    struct { int null, mut, gmut, ok; } cases[] = {
+        {0x63, 0, 0, 1}, {0x64, 0, 0, 0}, {0x63, 1, 1, 0},
+    };
+    for (int reg = 0; reg < 2; reg++) {
+        for (int i = 0; i < (int)COUNT(cases); i++) {
+            m9nfwasm[M9NF_NULL] = (unsigned char)cases[i].null;
+            m9nfwasm[M9NF_MUT]  = (unsigned char)cases[i].mut;
+            swashm_Arena      scratch = {0, 0};
+            swashm_Str        in = {m9nfwasm, COUNT(m9nfwasm)};
+            swashm_Load       ld = swashm_load(&perm, scratch, in, 0);
+            if (!ld.module) {
+                printf("api: M9 nofunc skipped: %.*s\n",
+                       (int)ld.message.len, (char *)ld.message.data);
+                return;
+            }
+            swashm_ExecConfig xc;
+            memset(&xc, 0, sizeof(xc));
+            xc.stack  = 4<<10;
+            xc.frames = 4;
+            swashm_Arena  r = region(64<<10);
+            swashm_Store *s = swashm_newstore(&r, 0);
+            swashm_Exec  *x = swashm_newexec(s, &xc);
+            swashm_Type   i32 = SWASHM_I32;
+            if (reg) {
+                EXPECT(swashm_newfunctype(s, 0, 0, &i32, 1) != 0);
+            }
+            swashm_ExternType gt = limits(SWASHM_EXTERN_GLOBAL,
+                                          SWASHM_NULLFUNCREF, 0, 0,
+                                          cases[i].gmut ? SWASHM_MUTABLE : 0);
+            swashm_Global *g = swashm_newglobal(s, &gt,
+                                                typed(SWASHM_NULLFUNCREF));
+            EXPECT(g != 0);
+            swashm_Extern imp = ext(SWASHM_EXTERN_GLOBAL, g);
+            swashm_Result res = swashm_instantiate(x, ld.module, &imp, 1);
+            if (cases[i].ok) {
+                EXPECT(res.status == SWASHM_OK);
+            } else {
+                EXPECT(res.status==SWASHM_LINKERR && res.import==0);
+            }
+        }
+    }
+    m9nfwasm[M9NF_NULL] = 0x63;
+    m9nfwasm[M9NF_MUT]  = 0;
+}
+
 int main(void)
 {
     #if SWASHM_API_PLAIN
@@ -2726,6 +3154,8 @@ int main(void)
     test_init();
     test_hook();
     test_m7();
+    test_m9();
+    test_m9nofunc();
     #if SWASHM_API_EXEC
     test_exec();
     test_v128();

@@ -267,6 +267,10 @@ int main(void) { return 0; }
   # mingw GCC once collapsed run()'s dispatch to one indirect branch on
   # PE (M3: inlined v128 constants in the shared goto block), which only
   # Windows hosts saw. Where the cross compilers exist, check it here.
+  # The host's AArch64 GCC handler alignment (SWASHM_GCCARM64FLAGS) is
+  # not theirs: those builds compile without it (M9 gate round w3).
+  set(crossflags ${SWASHM_BASEFLAGS})
+  list(REMOVE_ITEM crossflags ${SWASHM_GCCARM64FLAGS})
   file(GLOB gatedeps ${PROJECT_SOURCE_DIR}/src/*.cpp
                      ${PROJECT_SOURCE_DIR}/src/*.inc
                      ${PROJECT_SOURCE_DIR}/swashm.h)
@@ -286,7 +290,7 @@ int main(void) { return 0; }
     string(REGEX MATCH "^[0-9]+" major "${version}")
     set(obj ${CMAKE_CURRENT_BINARY_DIR}/gate-dispatch-${name}.o)
     add_custom_command(OUTPUT ${obj}
-      COMMAND ${SWASHM_${name}_CXX} -std=c++20 ${SWASHM_BASEFLAGS} ${extra}
+      COMMAND ${SWASHM_${name}_CXX} -std=c++20 ${crossflags} ${extra}
               -O2 -c ${PROJECT_SOURCE_DIR}/src/swashm.cpp -o ${obj}
       DEPENDS ${gatedeps} VERBATIM)
     add_custom_target(swashm-gate-dispatch-${name} ALL DEPENDS ${obj})
@@ -307,7 +311,7 @@ int main(void) { return 0; }
   find_program(SWASHM_ARMHF_CXX
                NAMES arm-linux-gnueabihf-g++ arm-linux-musleabihf-g++)
   if(SWASHM_ARMHF_CXX)
-    set(armflags ${SWASHM_BASEFLAGS})
+    set(armflags ${crossflags})
     list(REMOVE_ITEM armflags -msse2 -mfpmath=sse)
     foreach(lim "O0;${armhfO0};${armhfO0}" "O2;512;3840")
       list(GET lim 0 level)
@@ -418,4 +422,37 @@ if(SWASHM_TOOLS AND SWASHM_TESTS AND SWASHM_WAT2WASM)
   swashm_runtest(stack-small 2 "${usage}" -s 7 ${w} add 1 2)
   swashm_runtest(stack-region 2 "swashm-run: store region too small for the stack [(]-R, -s[)]\n"
                  -R 4 -s 0x10000000 ${w} add 1 2)
+
+  # Typed references (M9): names, module-relative indexes, null
+  # arguments, never a host pointer. wat2wasm can't convert them.
+  find_program(SWASHM_WASM_TOOLS NAMES wasm-tools
+               DOC "wasm-tools, the converter of SWASHM_WASM_TOOLS_FILES")
+  if(SWASHM_WASM_TOOLS)
+    set(refswasm ${CMAKE_CURRENT_BINARY_DIR}/swashm-run-refs.wasm)
+    add_custom_command(OUTPUT ${refswasm}
+      COMMAND ${SWASHM_WASM_TOOLS} parse
+              ${CMAKE_CURRENT_SOURCE_DIR}/swashm-run-refs.wat -o ${refswasm}
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/swashm-run-refs.wat VERBATIM)
+    add_custom_target(swashm-run-refs-wasm ALL DEPENDS ${refswasm})
+    set(w ${refswasm})
+    swashm_runtest(refs-nt 0 "[(]ref [$]1[)] func\n" ${w} nt)
+    swashm_runtest(refs-nn 0 "[(]ref null [$]1[)] null\n" ${w} nn)
+    swashm_runtest(refs-nf 0 "[(]ref func[)] func\n" ${w} nf)
+    swashm_runtest(refs-nofunc 0 "nullfuncref null\n" ${w} nofunc)
+    swashm_runtest(refs-null 0 "i32 -1\n" ${w} callr null)
+    swashm_runtest(refs-nonnull 2 "swashm-run: argument \"null\" is not [(]ref [$]1[)]\n"
+                   ${w} nonnull null)
+    swashm_runtest(refs-badarg 2 "swashm-run: argument \"x\" is not [(]ref null [$]1[)]\n"
+                   ${w} callr x)
+    swashm_runtest(refs-badcount 2 "swashm-run: \"callr\" takes [[][(]ref null [$]1[)][]] -> [[]i32[]]\n"
+                   ${w} callr)
+    swashm_runtest(refs-extern 0 "[(]ref extern[)] 42\n" ${w} ext 42)
+    swashm_runtest(refs-extern-null 2 "swashm-run: argument \"null\" is not [(]ref extern[)]\n"
+                   ${w} ext null)
+    swashm_runtest(refs-nullextern 0 "i32 1\n" ${w} next null)
+    swashm_runtest(refs-list 0 "export \"nt\" func [[][]] -> [[][(]ref [$]1[)][]]\n(export [^\n]*\n)*export \"nofunc\" func [[][]] -> [[]nullfuncref[]]\nexport \"callr\" func [[][(]ref null [$]1[)][]] -> [[]i32[]]\n(export [^\n]*\n)*"
+                   -l ${w})
+  else()
+    message(STATUS "swashm: no wasm-tools, no run/refs-* tests")
+  endif()
 endif()

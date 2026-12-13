@@ -22,9 +22,11 @@
 // function. Arguments are parsed by the export's parameter types:
 // integers in decimal (signed or unsigned) or 0x hex; floats in decimal
 // or as 0x bits; v128 as 0x and 32 hex digits, most significant first;
-// references as null, or for externref a payload integer. Each result
-// prints on its own line, as its type and value: floats with their
-// bits, so "f32 1.5 0x3fc00000".
+// references as null where nullable, or for extern references a payload
+// integer. Each result prints on its own line, as its type and value:
+// floats with their bits, so "f32 1.5 0x3fc00000"; function references
+// as func or null, so "(ref null $0) func". Types print as -l lists
+// them, concrete indexes relative to the module.
 //
 // Imports from the module "host" are provided:
 //   print: [i32 ptr, i32 len] -> []   write caller memory 0 to stdout
@@ -303,7 +305,26 @@ static Int parseint(Str s, i32 bits)
     return r;
 }
 
-// An argument of type t, or type 0 if it doesn't parse.
+// A reference type's heap type as printtype writes it, a concrete one
+// as "$" before its index; a null Str for any other type.
+static Str heapname(swashm_Type t)
+{
+    if (t & SWASHM_CONCRETE) {
+        return "$";
+    }
+    switch (t & ~(swashm_Type)SWASHM_NONNULL) {
+    case SWASHM_FUNCREF:       return "func";
+    case SWASHM_EXTERNREF:     return "extern";
+    case SWASHM_EXNREF:        return "exn";
+    case SWASHM_NULLFUNCREF:   return "nofunc";
+    case SWASHM_NULLEXTERNREF: return "noextern";
+    case SWASHM_NULLEXNREF:    return "noexn";
+    }
+    return {};
+}
+
+// An argument of type t, or type 0 if it doesn't parse: references as
+// null where t is nullable, an extern reference also as its payload.
 static swashm_Val parsearg(Arena scratch, Str s, swashm_Type t)
 {
     swashm_Val v = {};
@@ -352,40 +373,77 @@ static swashm_Val parsearg(Arena scratch, Str s, swashm_Type t)
             v.as.v128.bytes[15-i] = (u8)(hi<<4 | lo);
         }
     } break;
-    case SWASHM_FUNCREF:
-        v.type = s==Str("null") ? t : 0;
-        break;
-    case SWASHM_EXTERNREF:
-        if (!(s == Str("null"))) {
+    default:
+        v.type = 0;
+        if (!heapname(t).data) {
+            break;
+        } else if (s == Str("null")) {
+            v.type = t&SWASHM_NONNULL ? 0 : t;
+        } else if ((t & ~(swashm_Type)SWASHM_NONNULL) == SWASHM_EXTERNREF) {
             Int n = parseint(s, 62);
             v.as.ref = swashm_externref(n.bits);
             v.type   = n.ok ? t : 0;
         }
-        break;
-    default:
-        v.type = 0;
     }
     return v;
 }
 
+// A value type as the text format writes it, with the shorthands for
+// nullable abstract references. A concrete index is whatever t holds:
+// module-relative from module introspection (-l, the export's
+// signature), store-relative elsewhere (swashm.h).
 static void printtype(Buf *b, swashm_Type t)
 {
     switch (t) {
-    case SWASHM_I32:       print(b, "i32");        return;
-    case SWASHM_I64:       print(b, "i64");        return;
-    case SWASHM_F32:       print(b, "f32");        return;
-    case SWASHM_F64:       print(b, "f64");        return;
-    case SWASHM_V128:      print(b, "v128");       return;
-    case SWASHM_FUNCREF:   print(b, "funcref");    return;
-    case SWASHM_EXTERNREF: print(b, "externref");  return;
+    case SWASHM_I32:           print(b, "i32");            return;
+    case SWASHM_I64:           print(b, "i64");            return;
+    case SWASHM_F32:           print(b, "f32");            return;
+    case SWASHM_F64:           print(b, "f64");            return;
+    case SWASHM_V128:          print(b, "v128");           return;
+    case SWASHM_FUNCREF:       print(b, "funcref");        return;
+    case SWASHM_EXTERNREF:     print(b, "externref");      return;
+    case SWASHM_EXNREF:        print(b, "exnref");         return;
+    case SWASHM_NULLFUNCREF:   print(b, "nullfuncref");    return;
+    case SWASHM_NULLEXTERNREF: print(b, "nullexternref");  return;
+    case SWASHM_NULLEXNREF:    print(b, "nullexnref");     return;
     }
-    print(b, "type");
-    printhex(b, t, 16);
+    Str heap = heapname(t);
+    if (!heap.data) {
+        print(b, "type");
+        printhex(b, t, 16);
+        return;
+    }
+    print(b, t&SWASHM_NONNULL ? Str("(ref ") : "(ref null ");
+    print(b, heap);
+    if (t & SWASHM_CONCRETE) {
+        printu64(b, t>>32);
+    }
+    print(b, ")");
 }
 
-static void printval(Buf *b, Arena scratch, swashm_Val v)
+// A reference value: func or null for function references (never the
+// host's pointer, which varies from run to run), an externref's payload
+static void printref(Buf *b, swashm_Val v)
 {
-    printtype(b, v.type);
+    swashm_Type heap = v.type & ~(swashm_Type)SWASHM_NONNULL;
+    if (heap==SWASHM_EXTERNREF || heap==SWASHM_NULLEXTERNREF) {
+        if (v.as.ref) {
+            printu64(b, swashm_externpayload(v.as.ref));
+        } else {
+            print(b, "null");
+        }
+    } else if (heap==SWASHM_EXNREF || heap==SWASHM_NULLEXNREF) {
+        print(b, v.as.ref ? Str("exn") : "null");
+    } else {
+        print(b, v.as.func ? Str("func") : "null");
+    }
+}
+
+// A value, its type printed as shown: the declared type, which a
+// result's type equals exactly but with a module-relative index.
+static void printval(Buf *b, Arena scratch, swashm_Type shown, swashm_Val v)
+{
+    printtype(b, shown);
     print(b, " ");
     switch (v.type) {
     case SWASHM_I32:
@@ -414,18 +472,12 @@ static void printval(Buf *b, Arena scratch, swashm_Val v)
         print(b, "0x");
         print(b, {tmp, 32});
     } break;
-    case SWASHM_FUNCREF:
-        print(b, v.as.func ? Str("func") : Str("null"));
-        break;
-    case SWASHM_EXTERNREF:
-        if (v.as.ref) {
-            printu64(b, swashm_externpayload(v.as.ref));
-        } else {
-            print(b, "null");
-        }
-        break;
     default:
-        printhex(b, v.as.i64, 16);
+        if (heapname(v.type).data) {
+            printref(b, v);
+        } else {
+            printhex(b, v.as.i64, 16);
+        }
     }
     print(b, "\n");
 }
@@ -517,7 +569,7 @@ static i32 hostprintval(swashm_Call *c)
     case SWASHM_F32: v.as.f32 = (u32)c->slots[0];       break;
     default:         v.as.f64 = c->slots[0];            // i64 too
     }
-    printval(h->out, h->scratch, v);
+    printval(h->out, h->scratch, v.type, v);
     return SWASHM_OK;
 }
 
@@ -893,12 +945,23 @@ static i32 run(Arena a, Str *argv, i32 argc)
         swashm_release(s);
         return 2;
     }
-    swashm_Signature sig = swashm_signature(swashm_functypeof(f));
+    // Its types as -l lists them, module-relative, for messages and
+    // results; the store's for the call
+    swashm_Signature sig  = swashm_signature(swashm_functypeof(f));
+    swashm_Signature msig = sig;
+    for (iz i = 0; i < swashm_exportcount(m); i++) {
+        swashm_Port port = swashm_exportinfo(m, i);
+        if (port.type.kind==SWASHM_EXTERN_FUNC &&
+            fromswashm(port.name)==opt.name) {
+            msig = port.type.sig;
+            break;
+        }
+    }
     if (opt.nargs != sig.nparams) {
         print(err, "swashm-run: ");
         printquoted(err, opt.name);
         print(err, " takes ");
-        printsig(err, sig);
+        printsig(err, msig);
         print(err, "\n");
         flush(err);
         swashm_release(s);
@@ -912,7 +975,7 @@ static i32 run(Arena a, Str *argv, i32 argc)
             print(err, "swashm-run: argument ");
             printquoted(err, opt.args[i]);
             print(err, " is not ");
-            printtype(err, sig.params[i]);
+            printtype(err, msig.params[i]);
             print(err, "\n");
             flush(err);
             swashm_release(s);
@@ -923,7 +986,7 @@ static i32 run(Arena a, Str *argv, i32 argc)
     r = swashm_call(x, f, args, sig.nparams, results, sig.nresults);
     if (r.status == SWASHM_OK) {
         for (i32 i = 0; i < sig.nresults; i++) {
-            printval(out, a, results[i]);
+            printval(out, a, msig.results[i], results[i]);
         }
     } else {
         printfailure(err, "", r);

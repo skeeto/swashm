@@ -43,7 +43,9 @@
 #   -k        keep going after a finding (-ignore_crashes and friends);
 #             by default a target stops at its first crash (with -fork,
 #             libFuzzer records timeouts and OOMs and goes on)
-#   -c TEXT   a note for the configuration column
+#   -c TEXT   a note for the configuration column of every target's row:
+#             a feature it says was generated must be one each target
+#             configures (the ledger's M9 rows once claimed otherwise)
 #   -l FILE   the ledger (fuzz/ledger.md), or - for none
 #   -n        print the commands instead of running them
 #   -s DIR    the source tree, a git checkout (the script's own)

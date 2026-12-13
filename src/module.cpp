@@ -35,6 +35,17 @@
 // INVALID body's bytes past its error. Owner: M1 reader; M7 memv adds
 // memory64's limits, memory indexes and address types (§11.4).
 //
+// Under FUNCREFS (M9, §11.6) every type is read with types.cpp's 3.0
+// readers; a concrete type naming no type is "unknown type" in its
+// phase, and leaves the bodies only decoded, as an unknown function type
+// does; typecheck validates the type section's rec groups and sub
+// types; element segments of kinds 0-3 are (ref func), ref.func is
+// typed (ref $t) by its function, a table without an initializer needs a
+// defaultable element type; and the pending errors take 3.0's
+// check_module order: types, imports left to right, functions,
+// memories, tables, globals, data, elements, then the bodies, start,
+// and exports with every index resolved before any name is compared.
+//
 // This is free and unencumbered software released into the public domain.
 
 enum {                          // pending validation errors, in verdict order
@@ -70,6 +81,38 @@ static char const *const munknowns[][11] = {
 static char const *unknownmsg(i32 kind, u64 index)
 {
     return munknowns[kind][index<10 ? index+1 : 0];
+}
+
+// check_subtype_sub's messages (FUNCREFS), likewise: "sub type x has
+// final super type y" and "sub type x does not match super type y" when
+// both are below 10, else "sub type"; "forward use of type y in sub type
+// definition" when y is, else its prefix.
+#define MDIGITS(f, x) f(x, "0"), f(x, "1"), f(x, "2"), f(x, "3"), f(x, "4"), \
+                      f(x, "5"), f(x, "6"), f(x, "7"), f(x, "8"), f(x, "9")
+#define MROWS(f)      {MDIGITS(f, "0")}, {MDIGITS(f, "1")}, {MDIGITS(f, "2")}, \
+                      {MDIGITS(f, "3")}, {MDIGITS(f, "4")}, {MDIGITS(f, "5")}, \
+                      {MDIGITS(f, "6")}, {MDIGITS(f, "7")}, {MDIGITS(f, "8")}, \
+                      {MDIGITS(f, "9")}
+#define MFINAL(x, y)    "sub type " x " has final super type " y
+#define MMATCH(x, y)    "sub type " x " does not match super type " y
+#define MFORWARD(x, y)  "forward use of type " y " in sub type definition"
+enum { MS_FINAL, MS_MATCH };
+static char const *const msubs[2][10][10] = {{MROWS(MFINAL)}, {MROWS(MMATCH)}};
+static char const *const mforward[10] = {MDIGITS(MFORWARD, "")};
+#undef MFORWARD
+#undef MMATCH
+#undef MFINAL
+#undef MROWS
+#undef MDIGITS
+
+static char const *submsg(i32 kind, i32 x, i32 y)
+{
+    return x<10 && y<10 ? msubs[kind][x][y] : "sub type";
+}
+
+static char const *forwardmsg(i32 y)
+{
+    return y<10 ? mforward[y] : "forward use of type";
 }
 
 struct Sec {                    // a section's contents, found by the skim
@@ -237,9 +280,13 @@ static void setref(Decode *d, u32 func)
 
 // Types, limits and immediates (BV §1.5)
 
-// A value type as the reference reads one, as types.cpp's typeval.
+// A value type as the reference reads one, as types.cpp's typeval: 2.0's
+// reader, 3.0's readvaltype under FUNCREFS.
 static ValType valtype(Decode *d, Reader *r)
 {
+    if (d->ld.features & SWASHM_F_FUNCREFS) {
+        return readvaltype(r, d->ld.features);
+    }
     u8 *at = r->beg;
     u32 b  = readbyte(r);
     if (r->err->status) {
@@ -272,9 +319,13 @@ static ValType valtype(Decode *d, Reader *r)
                                                     : "malformed value type");
 }
 
-// A reference type: funcref, or externref with reference types.
+// A reference type: funcref, or externref with reference types; 3.0's
+// readreftype under FUNCREFS.
 static ValType reftype(Decode *d, Reader *r)
 {
+    if (d->ld.features & SWASHM_F_FUNCREFS) {
+        return readreftype(r, d->ld.features);
+    }
     u8 *at = r->beg;
     u32 b  = readbyte(r);
     if (r->err->status) {
@@ -288,6 +339,19 @@ static ValType reftype(Decode *d, Reader *r)
         return b | VT_NULLABLE;
     }
     return failat(r, at, SWASHM_MALFORMED, "malformed reference type");
+}
+
+// A concrete reference type naming no type of the module (FUNCREFS): its
+// "unknown type" message, else 0. One marks the module as one whose
+// bodies are only decoded, as an unknown function type does, so the
+// validator never meets an index past m->ntypes.
+static char const *typeunknown(Decode *d, ValType t)
+{
+    if ((t & 0xff)!=VT_CONCRETE || vtindex(t)<d->ld.m->ntypes) {
+        return 0;
+    }
+    d->typeerror = 1;
+    return unknownmsg(MK_TYPE, (u64)vtindex(t));
 }
 
 // Limits. 2.0's flag is a u1 LEB128 and its bounds u32s, as in the
@@ -432,14 +496,17 @@ static void memidx(Decode *d, Reader *r)
 }
 
 // A block type, the reference's three alternatives in turn: a type
-// index (a non-negative s33, multi-value being POSTMVP), 0x40, then a
-// value type, whose error is the one reported.
+// index (a non-negative s33, multi-value being POSTMVP; under FUNCREFS
+// also non-negative as the i32 3.0's typeuse wraps it to, as valid.cpp
+// reads one), 0x40, then a value type, whose error is the one reported.
 static void blocktype(Decode *d, Reader *r)
 {
-    Err    e = {};
-    Reader t = {r->beg, r->end, r->base, &e};
-    i64    x = reads33(&t);
-    if (!e.status && x>=0 && (d->ld.features & SWASHM_F_POSTMVP)) {
+    Err    e  = {};
+    Reader t  = {r->beg, r->end, r->base, &e};
+    i64    x  = reads33(&t);
+    b32    v3 = d->ld.features & SWASHM_F_FUNCREFS;
+    if (!e.status && x>=0 && (!v3 || x<=0x7fffffff) &&
+        (d->ld.features & SWASHM_F_POSTMVP)) {
         r->beg = t.beg;
     } else if (r->beg<r->end && *r->beg==0x40) {
         r->beg++;
@@ -477,6 +544,7 @@ static u64 immediates(Decode *d, Reader *r, u8 imm)
         return 0;
     case IMM_LABEL:
     case IMM_FUNC:
+    case IMM_TYPE:
     case IMM_LOCAL:
     case IMM_GLOBAL:
     case IMM_TABLE:
@@ -538,7 +606,10 @@ static u64 immediates(Decode *d, Reader *r, u8 imm)
     case IMM_F64:
         readbytes(r, 8);
         return 0;
-    case IMM_REFTYPE:
+    case IMM_REFTYPE:                   // ref.null's heap type
+        if (d->ld.features & SWASHM_F_FUNCREFS) {
+            return readheaptype(r, d->ld.features);
+        }
         return reftype(d, r);
     case IMM_MEMINIT:
         readu32(r);
@@ -670,7 +741,8 @@ static Instr walkstep(Decode *d, Reader *r, Walk *w)
     } else {
         row = wasmoprow(0, op);
     }
-    if (row<0 || !(d->ld.features & wasmops[row].feature)) {
+    if (row<0 || !(d->ld.features & wasmops[row].feature) ||
+        (row==WOP_RETURNCALLREF && !(d->ld.features & SWASHM_F_TAILCALL))) {
         failat(r, in.at, SWASHM_MALFORMED, "illegal opcode");
         return in;
     }
@@ -738,7 +810,9 @@ static b32 ctset(Decode *d, Reader *r, ConstTypes *s, iz i, i32 code)
 // globals, then typing, which must leave exactly a want. With EXTCONST
 // constness admits i32 and i64 add, sub and mul, and typing tracks the
 // operand types. ConstExpr.depth is the peak of the slots the values
-// take; evaluation (instance.cpp) never needs more.
+// take; evaluation (instance.cpp) never needs more. Under FUNCREFS
+// ref.null's heap type must exist and ref.func is (ref $t), its
+// function's type.
 static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
 {
     Const          c    = {};
@@ -785,6 +859,7 @@ static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
             case WOP_V128CONST: t = VT_V128;  break;
             case WOP_REFNULL:
                 t = (ValType)x;
+                note(&typeerr, inputoff(d, at), typeunknown(d, t));
                 c.item.op = ITEM_NULL;
                 break;
             case WOP_REFFUNC:
@@ -794,6 +869,9 @@ static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
                          unknownmsg(MK_FUNC, x));
                 } else {
                     setref(d, (u32)x);
+                    if (d->ld.features & SWASHM_F_FUNCREFS) {
+                        t = vtref(m->functypes[x], 0);  // (ref $t)
+                    }
                 }
                 c.item.op    = ITEM_FUNC;
                 c.item.index = (u32)x;
@@ -1046,7 +1124,8 @@ static void allockinds(Decode *d)
 
 // The import section, twice: pass 0 decodes, validates and counts each
 // kind; pass 1, after allockinds, stores. Imports are validated right
-// to left, so the last bad one's error is the one pending.
+// to left, so the last bad one's error is the one pending; under
+// FUNCREFS left to right, as 3.0's check_list, so the first one's.
 static void importsection(Decode *d, Reader *r, i32 pass)
 {
     swashm_Module *m  = d->ld.m;
@@ -1093,6 +1172,7 @@ static void importsection(Decode *d, Reader *r, i32 pass)
         case 1:
             tab.type = reftype(d, r);
             tab.lim  = limits(d, r);
+            note(&p, inputoff(d, iat), typeunknown(d, tab.type));
             note(&p, inputoff(d, iat), checktable(d, tab.lim));
             break;
         case 2:
@@ -1102,6 +1182,7 @@ static void importsection(Decode *d, Reader *r, i32 pass)
         case 3:
             glo.type = valtype(d, r);
             glo.mut  = mutability(r);
+            note(&p, inputoff(d, iat), typeunknown(d, glo.type));
             if (glo.mut && !(d->ld.features & SWASHM_F_POSTMVP)) {
                 note(&p, inputoff(d, iat),
                      "mutable globals cannot be imported");
@@ -1118,7 +1199,10 @@ static void importsection(Decode *d, Reader *r, i32 pass)
 
         if (!pass) {
             d->nimp[imp.kind]++;
-            if (p.msg) {
+            if (p.msg && (d->ld.features & SWASHM_F_FUNCREFS)) {
+                note(&d->pend[P_IMPORT], p.offset, p.msg);
+                d->typeerror |= !kind;
+            } else if (p.msg) {
                 d->pend[P_IMPORT] = p;      // the last bad import's
                 d->typeerror |= !kind;
             }
@@ -1183,6 +1267,10 @@ static void functionsection(Decode *d, Reader *r)
     }
 }
 
+// Tables, with 3.0's initializers (40 00 tabletype expr) under EXTCONST
+// or FUNCREFS. Under FUNCREFS a table without one is checked as if it
+// had ref.null of its heap type, as the reference decodes it: an element
+// type that isn't defaultable is a "type mismatch".
 static void tablesection(Decode *d, Reader *r)
 {
     swashm_Module *m  = d->ld.m;
@@ -1199,8 +1287,9 @@ static void tablesection(Decode *d, Reader *r)
         u8      *tat  = r->beg;
         TableDef t    = {};
         Const    c    = {};
+        u32      ext  = SWASHM_F_EXTCONST | SWASHM_F_FUNCREFS;
         b32      init = r->beg<r->end && *r->beg==0x40 &&
-                        (d->ld.features & SWASHM_F_EXTCONST);
+                        (d->ld.features & ext);
         if (init) {
             r->beg++;
             u8 *zat = r->beg;
@@ -1226,12 +1315,15 @@ static void tablesection(Decode *d, Reader *r)
         if (r->err->status || !charge(d, r, tat, 1)) {
             return;
         }
-        char const *msg = checktable(d, t.lim);
+        char const *msg = typeunknown(d, t.type);
+        msg = msg ? msg : checktable(d, t.lim);
         if (msg) {
             note(&d->pend[P_TABLE], inputoff(d, tat), msg);
         }
         if (c.err.msg) {
             note(&d->pend[P_TABLE], c.err.offset, c.err.msg);
+        } else if (!init && !vtdefaultable(t.type)) {
+            note(&d->pend[P_TABLE], inputoff(d, tat), "type mismatch");
         }
         if (i < (u32)cap) {
             m->tables[m->ntableimports+i] = t;
@@ -1297,7 +1389,10 @@ static void globalsection(Decode *d, Reader *r)
             return;
         }
         g.init = c.expr;
-        if (c.err.msg) {
+        char const *msg = typeunknown(d, g.type);
+        if (msg) {
+            note(&d->pend[P_GLOBAL], inputoff(d, gat), msg);
+        } else if (c.err.msg) {
             note(&d->pend[P_GLOBAL], c.err.offset, c.err.msg);
         }
         if (i < (u32)cap) {
@@ -1317,7 +1412,8 @@ static b32 exportbefore(ExportKey *a, ExportKey *b)
 }
 
 // Exports: each index must exist, then each name must be new, in module
-// order, as the reference folds over them. byname sorts by name.
+// order, as the reference folds over them; under FUNCREFS every index
+// before any name, as 3.0's check_module. byname sorts by name.
 static void exportsection(Decode *d, Reader *r)
 {
     swashm_Module *m  = d->ld.m;
@@ -1423,7 +1519,8 @@ static void exportsection(Decode *d, Reader *r)
 #endif
     d->ld.perm->beg = mark;
 
-    if (unknown>=0 && (dup<0 || unknown<=dup)) {
+    b32 v3 = d->ld.features & SWASHM_F_FUNCREFS;
+    if (unknown>=0 && (v3 || dup<0 || unknown<=dup)) {
         note(&d->pend[P_EXPORT], unknownat, badmsg);
     } else if (dup >= 0) {
         // The export's own offset isn't kept: the section's will do
@@ -1454,7 +1551,9 @@ static void startsection(Decode *d, Reader *r)
 }
 
 // One element segment (BV §1.8): items are checked first, then the
-// table, its type and the offset, as the reference's check_elem.
+// table, its type and the offset, as the reference's check_elem. Under
+// FUNCREFS the segment's type comes first, and kinds 0-3, a vector of
+// function indexes, are (ref func).
 static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
 {
     swashm_Module *m   = d->ld.m;
@@ -1471,7 +1570,11 @@ static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
             : (flag & 2)  ? SEG_DECLARATIVE
             :               SEG_PASSIVE;
     s->type = VT_FUNCREF;
+    if (!exprs && (d->ld.features & SWASHM_F_FUNCREFS)) {
+        s->type = HT_FUNC;
+    }
 
+    Pend typeerr  = {};
     Pend tableerr = {};
     Pend offseterr = {};
     if (s->mode == SEG_ACTIVE) {
@@ -1493,7 +1596,9 @@ static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
     }
     if (flag & 3) {
         if (exprs) {
+            u8 *rat = r->beg;
             s->type = reftype(d, r);
+            note(&typeerr, inputoff(d, rat), typeunknown(d, s->type));
         } else {
             u8 *kat = r->beg;
             u32 k   = readbyte(r);
@@ -1553,7 +1658,10 @@ static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
         return;
     }
 
-    Pend *p = itemerr.msg ? &itemerr : tableerr.msg ? &tableerr : &offseterr;
+    Pend *p = typeerr.msg  ? &typeerr
+            : itemerr.msg  ? &itemerr
+            : tableerr.msg ? &tableerr
+            :                &offseterr;
     if (p->msg) {
         note(&d->pend[P_ELEM], p->offset, p->msg);
     }
@@ -1789,6 +1897,77 @@ static void customsection(Decode *d, Reader *r, u8 *beg, u32 size)
     }
 }
 
+// Does sub type t match its declared supertype u? Function types match
+// with parameters contravariant and results covariant (the reference's
+// match_comptype). A work unit per value.
+static b32 typematch(Decode *d, DefType *t, DefType *u)
+{
+    swashm_Module *m = d->ld.m;
+    if (t->kind!=u->kind || t->nparams!=u->nparams ||
+        t->nresults!=u->nresults) {
+        return 0;
+    }
+    d->ld.work -= t->nparams + t->nresults;
+    for (i32 i = 0; i < t->nparams; i++) {
+        if (!vtsub(m, u->vals[i], t->vals[i])) {
+            return 0;
+        }
+    }
+    for (i32 i = t->nparams; i < t->nparams+t->nresults; i++) {
+        if (!vtsub(m, t->vals[i], u->vals[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// The type section's validation under FUNCREFS, once typegroups has
+// decoded and canonicalized it, as the reference's check_rectype for
+// each group in order: every type the group's types name, supertypes
+// first, must exist by the group's end (check_subtype), then each
+// declared supertype must come before its subtype, not be final, and be
+// matched by it (check_subtype_sub). The first error is pending in
+// P_TYPE, at the section's start, and leaves the bodies only decoded, as
+// an unknown function type does.
+static void typecheck(Decode *d, u8 *beg)
+{
+    swashm_Module *m  = d->ld.m;
+    Pend          *p  = &d->pend[P_TYPE];
+    iz             at = inputoff(d, beg);
+    for (i32 g = 0; g<m->ntypes && !p->msg; g += m->types[g].ngroup) {
+        i32 end = g + m->types[g].ngroup;
+        for (i32 x = g; x<end && !p->msg; x++) {
+            DefType *t = m->types + x;
+            if (t->super >= end) {
+                note(p, at, unknownmsg(MK_TYPE, (u64)t->super));
+            }
+            for (i32 i = 0; i<t->nparams+t->nresults && !p->msg; i++) {
+                ValType v = t->vals[i];
+                if ((v & 0xff)==VT_CONCRETE && vtindex(v)>=end) {
+                    note(p, at, unknownmsg(MK_TYPE, (u64)vtindex(v)));
+                }
+            }
+        }
+        for (i32 x = g; x<end && !p->msg; x++) {
+            DefType *t = m->types + x;
+            i32      y = t->super;
+            if (y < 0) {
+                // no supertype
+            } else if (y >= x) {
+                note(p, at, forwardmsg(y));
+            } else if (m->types[y].final) {
+                note(p, at, submsg(MS_FINAL, x, y));
+            } else if (!typematch(d, t, m->types+y)) {
+                note(p, at, submsg(MS_MATCH, x, y));
+            }
+        }
+    }
+    d->typeerror |= p->msg != 0;
+    if (d->ld.work < 0) {
+        failat(&d->ld.err, at, SWASHM_LIMIT, "module too complex");
+    }
+}
+
 // Every section in order, each decoded with a reader running to the
 // module's end, then checked against its size.
 static void sections(Decode *d)
@@ -1851,7 +2030,9 @@ static void sections(Decode *d)
             failat(&r, beg, SWASHM_MALFORMED, "section size mismatch");
             return;
         }
-        if (id == 1) {
+        if (id==1 && (ld->features & SWASHM_F_FUNCREFS)) {
+            typecheck(d, beg);
+        } else if (id == 1) {
             swashm_Module *m = ld->m;
             for (i32 i = 0; i < m->ntypes; i++) {
                 if (m->types[i].nresults>1 &&
@@ -1945,16 +2126,28 @@ static void endchecks(Decode *d)
     }
 }
 
-// The first error by the reference's order (see the top).
+// The first error by the reference's order (see the top); under
+// FUNCREFS by 3.0's check_module: types, imports, functions, memories,
+// tables, globals, data, elements, then the bodies and the rest.
 static Err verdict(Decode *d)
 {
     if (d->ld.err.status) {
         return d->ld.err;
     }
+    static u8 const v2[P_COUNT] = {
+        P_IMPORT, P_FUNC, P_TYPE, P_GLOBAL, P_TABLE, P_MEMORY, P_ELEM,
+        P_DATA, P_START, P_EXPORT, P_TABCOUNT, P_MEMCOUNT,
+    };
+    static u8 const v3[P_COUNT] = {
+        P_TYPE, P_IMPORT, P_FUNC, P_MEMORY, P_TABLE, P_GLOBAL, P_DATA,
+        P_ELEM, P_START, P_EXPORT, P_TABCOUNT, P_MEMCOUNT,
+    };
+    u8 const *order = d->ld.features&SWASHM_F_FUNCREFS ? v3 : v2;
     Err e = {};
     e.status = SWASHM_INVALID;
     e.func   = -1;
-    for (i32 k = 0; k < P_COUNT; k++) {
+    for (i32 i = 0; i < P_COUNT; i++) {
+        i32 k = order[i];
         if (k==P_EARLY && d->bodyerr.status) {
             return d->bodyerr;
         }
@@ -1969,12 +2162,12 @@ static Err verdict(Decode *d)
 
 // Feature dependencies (§5.6), within what is implemented: 2.0, tail
 // calls and extended constants (M6), multi-memory and memory64 (M7),
-// relaxed SIMD (M8).
+// relaxed SIMD (M8), typed function references (M9).
 static u32 features(u32 f)
 {
     u32 implemented = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
                       SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
-                      SWASHM_F_RELAXEDSIMD;
+                      SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS;
     if (!f) {
         return implemented;
     }

@@ -9,17 +9,21 @@
 #                which touches neither the stash list nor the tree)
 #   json/spec2/  SPEC2DIR's .wast files converted with the 2.0 flags
 #   json/spec3/  SPEC3DIR's, with the 3.0 flags, gc/ left out
-#                (SWASHM_SPEC_EXCLUDE's default); the files wast2json
-#                cannot convert are skip stubs, as in any build
+#                (SWASHM_SPEC_EXCLUDE's default), and the files
+#                SWASHM_WASM_TOOLS_FILES names by wasm-tools json-from-wast
+#                instead (M9, §9.2); a file a converter refuses is a skip
+#                stub, as in any build
 #   json/wast/   the archive's tests/wast scripts, converted likewise
+#                (types/ by wasm-tools)
 #   remote/      this directory's scripts, as checked out (not REV's)
-#   STAMP        the commit, its date and the time packed
+#   STAMP        the commit, its date, the time packed and both
+#                converters' versions
 # The conversion is tests/CMakeLists.txt's own (swashm-spec2-json,
 # swashm-spec3-json and swashm-wast-json targets in a build of the
-# archived tree), so the hosts without wast2json (the Windows hosts)
-# run exactly the JSON a Unix build would make (§9.2, TE §6.5). Every
-# host gets the same JSON, so the digests (G-det) compare like with
-# like.
+# archived tree), so the hosts without wast2json or wasm-tools (the
+# Windows hosts) run exactly the JSON a Unix build would make (§9.2,
+# TE §6.5). Every host gets the same JSON, so the digests (G-det)
+# compare like with like.
 #
 # SPEC2DIR defaults to $SWASHM_SPEC2_DIR, else the main checkout's
 # ref/spec-2.0/test/core, and SPEC3DIR to $SWASHM_SPEC3_DIR, else
@@ -77,6 +81,14 @@ if [ -z "$W2J" ]; then
     echo "pack.sh: wast2json not found" >&2
     exit 1
 fi
+WT=$(command -v wasm-tools || true)
+if [ -z "$WT" ] && [ -x /opt/homebrew/bin/wasm-tools ]; then
+    WT=/opt/homebrew/bin/wasm-tools
+fi
+if [ -z "$WT" ]; then
+    echo "pack.sh: wasm-tools not found" >&2
+    exit 1
+fi
 
 DIRTY=
 if [ $WORKTREE -eq 1 ]; then
@@ -104,6 +116,7 @@ cp "$HERE"/*.sh "$S/remote/"
     echo "spec2 $SPEC2"
     echo "spec3 $SPEC3"
     echo "wast2json $("$W2J" --version)"
+    echo "$("$WT" --version)"
 } > "$S/STAMP"
 
 # Convert with the archived tree's own CMake rules. The build directory
@@ -114,7 +127,8 @@ rm -rf "$B/tests/wast"
 cmake -G Ninja -S "$S/swashm" -B "$B" -DCMAKE_BUILD_TYPE=Release \
       -DSWASHM_SPEC2_DIR="$SPEC2" -DSWASHM_SPEC3_DIR="$SPEC3" \
       -DSWASHM_SPEC3_JSON_DIR= -DSWASHM_SPEC_EXCLUDE='^gc/' \
-      -DSWASHM_WAST2JSON="$W2J" > "$P/conf.log" 2>&1 ||
+      -DSWASHM_WAST2JSON="$W2J" -DSWASHM_WASM_TOOLS="$WT" \
+      > "$P/conf.log" 2>&1 ||
     { echo "pack.sh: cmake failed, see $P/conf.log" >&2; exit 1; }
 ninja -C "$B" swashm-spec2-json swashm-spec3-json swashm-wast-json \
       > "$P/convert.log" 2>&1 ||
@@ -122,7 +136,7 @@ ninja -C "$B" swashm-spec2-json swashm-spec3-json swashm-wast-json \
 cp -R "$B/tests/spec2" "$S/json/spec2"
 cp -R "$B/tests/spec3" "$S/json/spec3"
 cp -R "$B/tests/wast" "$S/json/wast"
-# Stubs mean a file wast2json refused: every host would skip it
+# Stubs mean a file a converter refused: every host would skip it
 if grep -l swashm_skip "$S"/json/spec2/*.json 2>/dev/null; then
     echo "pack.sh: warning: spec2 files above are skip stubs" >&2
 fi

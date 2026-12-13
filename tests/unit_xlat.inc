@@ -13,7 +13,8 @@
 //   as run() does (§6.6), so every body runs in both modes with results
 //   and fuel compared (§6.12). It knows the ops these bodies use.
 // Owner: M2 xlat; M6 tail adds the tail calls, M7 memx the M and 64
-// forms, through the hooks (unit_xmhook) until the validator has them.
+// forms, through the hooks (unit_xmhook) until the validator has them,
+// and M9 refx the reference ops likewise (unit_xref).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -483,16 +484,42 @@ static i32 unit_xexec(XRun *r, Code *c, u64 *fp)
                 xmov(fp+e->br.x, fp+c1.r.b, c1.r.c*8);
                 i = (i32)(e - ir) + e->br.disp;
             } continue;
-            case IR_CALL: {
+            case IR_REFFUNC:                // a reference: function + 1
+                fp[c1.ri.d] = (u64)imm + 1;
+                break;
+            case IR_REFASNN:
+                if (!a) return SWASHM_TRAP_NULLREF;
+                break;
+            case IR_BRNULL:
+            case IR_BRNONNULL:
+                if (!fp[c1.r.c] == (op==IR_BRNULL)) {
+                    if (!unit_xcharge(r, ip[3].br.cost)) return UNIT_XSTOP;
+                    xmov(fp+c1.r.d, fp+c1.r.a, c1.r.b*8);
+                    i += 3 + ip[3].br.disp;
+                    continue;
+                }
+                if (!unit_xcharge(r, ip[2].w.lo)) return UNIT_XSTOP;
+                break;
+            case IR_CALL:
+            case IR_CALLR: {                // a reference is function + 1
                 i32 f = (i32)ip[2].w.lo + r->x->t.m.nfuncimports;
+                if (op == IR_CALLR) {
+                    if (!a) return SWASHM_TRAP_NULLFUNC;
+                    f = a<=5 ? (i32)a - 1 : 5;
+                }
                 if (f >= 5 || !r->x->codes[f].ir) return UNIT_XBAD;
                 r->depth++;
                 i32 s = unit_xexec(r, r->x->codes + f, fp + c1.r.d);
                 r->depth--;
                 if (s) return s;
             } break;
-            case IR_TCALL: {                // the frame reused (§11.1)
+            case IR_TCALL:                  // the frame reused (§11.1)
+            case IR_TCALLR: {
                 i32 f = (i32)ip[2].w.lo + r->x->t.m.nfuncimports;
+                if (op == IR_TCALLR) {
+                    if (!a) return SWASHM_TRAP_NULLFUNC;
+                    f = a<=5 ? (i32)a - 1 : 5;
+                }
                 if (f >= 5 || !r->x->codes[f].ir) return UNIT_XBAD;
                 Code *callee = r->x->codes + f;
                 if (fp+callee->frameslots > r->stack+countof(r->stack)) {
@@ -1834,7 +1861,7 @@ struct XM {
 
 static XM unit_xm;
 
-enum { XM_MEM, XM_SIMD, XM_MISC, XM_CALL };
+enum { XM_MEM, XM_SIMD, XM_MISC, XM_CALL, XM_BR, XM_SIMPLE };
 
 // Start translating function f of x, in mode plain.
 static XM *unit_xmbegin(XT *x, i32 f, b32 plain)
@@ -1897,13 +1924,20 @@ static void unit_xmhook(XM *h, i32 hook, i32 wop, u32 a, u64 b, i32 npop,
         case XM_CALL:
             xcall(x, wop, a, (u32)b);
             break;
+        case XM_BR:                         // a: the label's depth
+            xbr(x, wop, x->ctl + x->nctl - 1 - (i32)a);
+            break;
+        case XM_SIMPLE:                     // irop's result is push
+            xsimple(x, irop, npop, push!=VT_BOT, push);
+            break;
         }
     }
     vdrop(x, npop);
     if (push != VT_BOT) {
         vpushout(x, push);
     }
-    if (wop==WOP_RETURNCALL || wop==WOP_RETURNCALLINDIRECT) {
+    if (wop==WOP_RETURNCALL || wop==WOP_RETURNCALLINDIRECT ||
+        wop==WOP_RETURNCALLREF) {
         vunreachable(x);
     }
 }
@@ -2281,6 +2315,249 @@ static void unit_xmemx()
     unit_xmemxtable();
 }
 
+// M9 (§11.6): call_ref, return_call_ref, br_on_null, br_on_non_null and
+// ref.as_non_null through their hooks, until the validator has them. A
+// reference here is a function index + 1 (unit_xexec). Each body runs
+// in both modes on every case: the same status, result and fuel.
+
+struct XRefCase {
+    u64 args[3];
+    i32 status;
+    u64 result;
+};
+
+// Run function 1, the last translated, on each case; rec[k] keeps case
+// k's fuel, which the other mode's run must match.
+static void unit_xrefrun(XT *x, XRefCase *cs, i32 n, i32 nargs, u64 *rec,
+                         b32 plain)
+{
+    for (i32 k = 0; k < n; k++) {
+        i32 status = unit_xcall(x, 1, cs[k].args, nargs, 0);
+        expect(status == cs[k].status);
+        expect(status || unit_xr.stack[0]==cs[k].result);
+        if (plain) {
+            expect(unit_xr.fuel == rec[k]);
+        }
+        rec[k] = unit_xr.fuel;
+    }
+}
+
+// call_ref: f(r, n) = n ? f(r, n-1) + 2 : 100, the arguments and the
+// reference aliases of the locals (CALLR's r.a local 0), materialized
+// in plain mode. return_call_ref: g(r, n, a) = n ? g(r, n-1, a+3) : a,
+// TCALLR then RETN base, R.
+static void unit_xrefcall()
+{
+    XT *x = &unit_xt;
+    XRefCase cs[] = {
+        {{2, 5, 0}, 0, 110},
+        {{2, 0, 0}, 0, 100},
+        {{0, 0, 0}, 0, 100},
+        {{0, 3, 0}, SWASHM_TRAP_NULLFUNC, 0},
+    };
+    u64 rec[4] = {};
+    for (i32 plain = 0; plain < 2; plain++) {
+        unit_xinit(x);
+        unit_vtype(&x->t, 0, "ri:i");
+        XFUNC(x, 1,
+            0x00,
+            0x20, 0x01,                     // local.get 1
+            0x04, 0x7f,                     // if (result i32)
+            0x20, 0x00,                     //   local.get 0
+            0x20, 0x01, 0x41, 0x7f, 0x6a,   //   local.get 1 i32.const -1 add
+            0x20, 0x00,                     //   local.get 0 [call_ref 0]
+            0x41, 0x02, 0x6a,               //   i32.const 2 i32.add
+            0x05,                           // else
+            0x41, 0xe4, 0x00,               //   i32.const 100
+            0x0b,                           // end
+            0x0b);
+        XM *h = unit_xmbegin(x, 1, plain);
+        unit_xmstep(h, 7);
+        unit_xmhook(h, XM_CALL, WOP_CALLREF, 0, 0, 3, VT_I32);
+        expect(unit_xok(unit_xmend(h, x, 1)));
+        Code *c  = x->codes + 1;
+        i32   at = unit_xmfind(c, IR_CALLR, 0);
+        expect(at>=0 && unit_xcount(c, IR_CALLR)==1);
+        expect(c->ir[at+2].w.lo==0 && c->ir[at+2].w.hi==0);
+        expect(c->ir[at+1].r.d==2 && c->ir[at+1].r.a==(plain ? 4 : 0));
+        unit_xrefrun(x, cs, countof(cs), 2, rec, plain);
+    }
+
+    XRefCase ts[] = {
+        {{2, 4, 1}, 0, 13},
+        {{2, 0, 7}, 0, 7},
+        {{0, 2, 1}, SWASHM_TRAP_NULLFUNC, 0},
+    };
+    for (i32 plain = 0; plain < 2; plain++) {
+        unit_xinit(x);
+        x->t.m.features |= SWASHM_F_TAILCALL;
+        unit_vtype(&x->t, 0, "rii:i");
+        XFUNC(x, 1,
+            0x00,
+            0x20, 0x01,                     // local.get 1
+            0x04, 0x40,                     // if
+            0x20, 0x00,                     //   local.get 0
+            0x20, 0x01, 0x41, 0x7f, 0x6a,   //   local.get 1 i32.const -1 add
+            0x20, 0x02, 0x41, 0x03, 0x6a,   //   local.get 2 i32.const 3 add
+            0x20, 0x00,                     //   local.get 0
+            0x0b,                           //   [return_call_ref 0] end
+            0x20, 0x02,                     // local.get 2
+            0x0b);
+        XM *h = unit_xmbegin(x, 1, plain);
+        unit_xmstep(h, 10);
+        unit_xmhook(h, XM_CALL, WOP_RETURNCALLREF, 0, 0, 4, VT_BOT);
+        expect(unit_xok(unit_xmend(h, x, 1)));
+        Code *c  = x->codes + 1;
+        i32   at = unit_xmfind(c, IR_TCALLR, 0);
+        expect(at>=0 && unit_xcount(c, IR_TCALLR)==1);
+        expect(c->ir[at+1].r.d==3 && c->ir[at+1].r.a==(plain ? 6 : 0));
+        expect(unit_xcell(c->ir+at+3, IR_RETN, 0, 3, 1, 0));
+        unit_xrefrun(x, ts, countof(ts), 3, rec, plain);
+    }
+}
+
+// br_on_null and br_on_non_null: BRNULL and BRNONNULL where values move,
+// else BRZ64 and BRNZ64; the fall path keeps br_on_null's reference and
+// the values below it in place. Plain mode copies the locals to their
+// home slots, so where the optimized IR moves values it may not.
+static void unit_xrefbr()
+{
+    XT *x = &unit_xt;
+    struct {
+        u8         *body;
+        iz          len;
+        char const *sig;
+        i32         steps, wop, depth, npop, op[2];
+        XRefCase    cs[2];
+    } bs[5];
+    static u8 b0[] = {                      // value or value + 1000
+        0x00,
+        0x02, 0x7f,                         // block (result i32)
+        0x20, 0x01,                         //   local.get 1
+        0x20, 0x00,                         //   local.get 0 [br_on_null 0]
+        0x1a,                               //   drop
+        0x41, 0xe8, 0x07, 0x6a,             //   i32.const 1000 i32.add
+        0x0b,                               // end
+        0x0b,
+    };
+    static u8 b1[] = {                      // 0 if null, else 1
+        0x00,
+        0x02, 0x40,                         // block
+        0x20, 0x00,                         //   local.get 0 [br_on_null 0]
+        0x1a,                               //   drop
+        0x41, 0x01, 0x0f,                   //   i32.const 1 return
+        0x0b,                               // end
+        0x41, 0x00,                         // i32.const 0
+        0x0b,
+    };
+    static u8 b2[] = {                      // ref.is_null, by the label
+        0x00,
+        0x02, 0x70,                         // block (result funcref)
+        0x20, 0x00,                         //   local.get 0 [br_on_non_null 0]
+        0xd0, 0x70,                         //   ref.null func
+        0x0b,                               // end
+        0xd1,                               // ref.is_null
+        0x0b,
+    };
+    static u8 b3[] = {                      // value, or 9 + 1 if null
+        0x00,
+        0x02, 0x03,                         // block (type 3: [i32 funcref])
+        0x41, 0x09,                         //   i32.const 9
+        0x02, 0x40,                         //   block
+        0x20, 0x01,                         //     local.get 1
+        0x20, 0x00,                         //     local.get 0
+        0x1a,                               //     [br_on_non_null 1] drop
+        0x0b,                               //   end
+        0xd0, 0x70,                         //   ref.null func
+        0x0b,                               // end
+        0xd1, 0x6a,                         // ref.is_null i32.add
+        0x0b,
+    };
+    static u8 b4[] = {                      // once more after a null
+        0x00,
+        0x03, 0x40,                         // loop
+        0x20, 0x01, 0x41, 0x01, 0x6a,       //   local.get 1 i32.const 1 add
+        0x21, 0x01,                         //   local.set 1
+        0x20, 0x00,                         //   local.get 0
+        0xd2, 0x02, 0x21, 0x00,             //   ref.func 2 local.set 0
+        0x1a,                               //   [br_on_null 0] drop
+        0x0b,                               // end
+        0x20, 0x01,                         // local.get 1
+        0x0b,
+    };
+    bs[0] = {b0, countof(b0), "ri:i", 3, WOP_BRONNULL, 0, 0,
+             {IR_BRNULL, IR_BRZ64}, {{{0, 5}, 0, 5}, {{2, 5}, 0, 1005}}};
+    bs[1] = {b1, countof(b1), "r:i", 2, WOP_BRONNULL, 0, 0,
+             {IR_BRZ64, IR_BRZ64}, {{{0}, 0, 0}, {{2}, 0, 1}}};
+    bs[2] = {b2, countof(b2), "r:i", 2, WOP_BRONNONNULL, 0, 1,
+             {IR_BRNONNULL, IR_BRNZ64}, {{{0}, 0, 1}, {{2}, 0, 0}}};
+    bs[3] = {b3, countof(b3), "ri:i", 5, WOP_BRONNONNULL, 1, 1,
+             {IR_BRNONNULL, IR_BRNONNULL},
+             {{{0, 7}, 0, 10}, {{2, 7}, 0, 7}}};
+    bs[4] = {b4, countof(b4), "ri:i", 8, WOP_BRONNULL, 0, 0,
+             {IR_BRZ64, IR_BRZ64}, {{{0, 5}, 0, 7}, {{2, 5}, 0, 6}}};
+    for (i32 b = 0; b < countof(bs); b++) {
+        u64 rec[2] = {};
+        for (i32 plain = 0; plain < 2; plain++) {
+            unit_xinit(x);
+            unit_vtype(&x->t, 0, bs[b].sig);
+            unit_vtype(&x->t, 3, ":ir");
+            x->bodies[1] = bs[b].body;
+            x->lens[1]   = bs[b].len;
+            XM *h = unit_xmbegin(x, 1, plain);
+            unit_xmstep(h, bs[b].steps);
+            unit_xmhook(h, XM_BR, bs[b].wop, (u32)bs[b].depth, 0,
+                        bs[b].npop, VT_BOT);
+            expect(unit_xok(unit_xmend(h, x, 1)));
+            Code *c  = x->codes + 1;
+            i32   op = bs[b].op[plain];
+            i32   at = unit_xmfind(c, op, 0);
+            expect(at >= 0);
+            if (op==IR_BRNULL || op==IR_BRNONNULL) {
+                expect(c->ir[at+1].r.b == (b==3 ? 2 : 1));
+            }
+            unit_xrefrun(x, bs[b].cs, 2, 2, rec, plain);
+        }
+    }
+}
+
+// ref.as_non_null: REFASNN on the operand where it is, a local's alias
+// in the optimized IR; null traps NULLREF.
+static void unit_xrefasnn()
+{
+    XT *x = &unit_xt;
+    XRefCase cs[] = {
+        {{2}, 0, 0},
+        {{(u64)1<<40}, 0, 0},
+        {{0}, SWASHM_TRAP_NULLREF, 0},
+    };
+    u64 rec[3] = {};
+    for (i32 plain = 0; plain < 2; plain++) {
+        unit_xinit(x);
+        unit_vtype(&x->t, 0, "r:i");
+        XFUNC(x, 1,
+            0x00,
+            0x20, 0x00,                     // local.get 0 [ref.as_non_null]
+            0xd1,                           // ref.is_null
+            0x0b);
+        XM *h = unit_xmbegin(x, 1, plain);
+        unit_xmstep(h, 1);
+        unit_xmhook(h, XM_SIMPLE, WOP_REFASNONNULL, 0, 0, 1, VT_FUNCREF);
+        expect(unit_xok(unit_xmend(h, x, 1)));
+        Code *c  = x->codes + 1;
+        i32   at = unit_xmfind(c, IR_REFASNN, 0);
+        expect(at>=0 && unit_xcell(c->ir+at, IR_REFASNN, 0, (u16)plain, 0, 0));
+        unit_xrefrun(x, cs, countof(cs), 1, rec, plain);
+    }
+}
+
+static void unit_xref()
+{
+    unit_xrefcall();
+    unit_xrefbr();
+    unit_xrefasnn();
+}
+
 static void unit_xlat()
 {
     unit_xsum();
@@ -2299,4 +2576,5 @@ static void unit_xlat()
     unit_xacc();
     unit_xtail();
     unit_xmemx();
+    unit_xref();
 }

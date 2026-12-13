@@ -898,6 +898,79 @@ While a host function runs, its exec is running: `swashm_resume` and
 not call into the store at all.
 
 
+### Typed function references (3.0)
+
+With `SWASHM_F_FUNCREFS` a module may use `(ref $t)` and `(ref null $t)`,
+references to functions of a type `$t`, and declare function types as
+subtypes of others (`sub`, `sub final`, `rec`). At the API:
+
+- **Concrete types are store-relative.** `swashm_reftype(ft, nullable)`
+  makes `(ref $t)`, or `(ref null $t)`, for a function type of the
+  store; build them only this way. `ft` may come from
+  `swashm_newfunctype` or, for a type only a module defines (a `sub`
+  type, a recursive one), from `swashm_functypeof` on one of its
+  functions. Host function types, `swashm_newtable` and
+  `swashm_newglobal` take them, and `swashm_externtype`,
+  `swashm_signature`, `swashm_globalget` and `swashm_tableget` report
+  them so. `(ref func)` is `SWASHM_FUNCREF | SWASHM_NONNULL`.
+- **Module introspection is module-relative.** `swashm_importinfo`,
+  `swashm_exportinfo` and `swashm_modulesig` give a concrete type's
+  index in the module's type section (`type >> 32`), the same type in
+  another module or store being another index. `swashm_modulesig`
+  reads that type's own signature, module-relative too.
+- **Values have exactly their slot's type.** A `swashm_Val` for a
+  `(ref null $t)` parameter has that type, not `funcref` nor a
+  subtype's, and its `as.func` is null or a function of this store whose
+  type is `$t` or a declared subtype of it; null needs a nullable type.
+  Anything else is `BADCALL` (`swashm_call`, `swashm_callraw`,
+  `swashm_globalset`, `swashm_tableset`), -1 (`swashm_tablegrow`) or 0
+  (`swashm_newtable`, `swashm_newglobal`). In slots a concrete
+  reference is a `swashm_Func` pointer, as a funcref is.
+- **Host results are checked.** A host function returning a null or a
+  function of the wrong type for a `(ref $t)` result traps, "host
+  function returned an invalid reference".
+- **Imports match by subtyping where 3.0 does:** a function whose type
+  is the import's or a declared subtype of it, an immutable global of a
+  subtype of its type; a mutable global's type and a table's element
+  type must be equal. Types made by `swashm_newfunctype` are final and
+  have no supertypes, so a host function matches an import of exactly
+  its signature, written as a plain `(func ...)`; for a `sub` type, make
+  the host function with that type, from `swashm_functypeof`.
+- **Non-nullable tables** start with every element set: a module's by
+  its initializer, a host's by `swashm_newtable`'s `init`, which must
+  then be non-null, as must `swashm_tablegrow`'s.
+
+```c
+// env.apply(f: (ref null $t)) -> i32, where $t is the type of a
+// module's (func (result i32)) passed as proto: call f, trapping on null
+int hostapply(swashm_Call *call)
+{
+    swashm_Func *f = (swashm_Func *)(uintptr_t)call->slots[0];
+    if (!f) {
+        return swashm_trap(call, swashm_str("apply: null function"));
+    }
+    swashm_Val    v;                    // $t or a subtype: one result
+    swashm_Result r = swashm_call(call->exec, f, 0, 0, &v, 1);
+    if (r.status) {
+        return r.status;
+    }
+    call->slots[0] = (unsigned)v.as.i32;
+    return SWASHM_OK;
+}
+
+// The host function for an import (func (param (ref null $t)) (result
+// i32)), $t being proto's type; 0 on OOM or a bad proto
+swashm_Func *newapply(swashm_Store *s, swashm_Func *proto)
+{
+    swashm_Type      param  = swashm_reftype(swashm_functypeof(proto), 1);
+    swashm_Type      result = SWASHM_I32;
+    swashm_FuncType *type   = param ? swashm_newfunctype(s, &param, 1,
+                                                         &result, 1) : 0;
+    return type ? swashm_newfunc(s, type, hostapply, 0) : 0;
+}
+```
+
+
 ## 8. Traps and backtraces
 
 Every call, resume and instantiation returns a `swashm_Result`.

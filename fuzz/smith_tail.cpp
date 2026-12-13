@@ -215,6 +215,17 @@ static void tableslots(Module *m, i32 ti, i32 *slot)
     }
 }
 
+// Whether defined function f has the plain type [] -> [], the peer's
+// f7's (type (func)): with FUNCREFS, one of a declared type, (sub 1
+// (func)) or in a rec group, is neither that type nor a subtype of it,
+// and f7's return_call_indirect would trap.
+static b32 plainvoid(Module *m, i32 f)
+{
+    i32   t  = m->funcs[f].type;
+    Type *ft = m->types + t;
+    return !ft->np && !ft->nr && plaindecl(m->decls+t);
+}
+
 // With config.recurse and tail calls, maybe call some other way than
 // the direct call to a defined function, so that fuzz_stack runs out of
 // stack (and fuel) on the other call paths too, a tail call where the
@@ -222,23 +233,31 @@ static void tableslots(Module *m, i32 ti, i32 *slot)
 //   PRO_INDIRECT  through a table slot holding a defined function, at
 //                 its own type (TCALLI, CALLI);
 //   PRO_PEER      to the peer's f7 (P_BOUNCE) with a reference to a
-//                 defined function of type [] -> [], which f7 stores in
-//                 its own table and tail calls through it: both ways
-//                 switch instances (TCALLX to a Wasm import, then TCALLI);
+//                 defined function of plain type [] -> [] (plainvoid),
+//                 which f7 stores in its own table and tail calls
+//                 through it: both ways switch instances (TCALLX to a
+//                 Wasm import, then TCALLI);
 //   PRO_HOST      to the host's trap, with 1 so that it traps: a host
 //                 function never recurses, but the stack can still run
-//                 out at the call (the host path of TCALLX).
+//                 out at the call (the host path of TCALLX);
+//   PRO_REF       with FUNCREFS, through call_ref (smith_refs.cpp's
+//                 refprologue: CALLR, TCALLR).
 // Each keeps the recursion unconditional and the arguments constant.
-// Returns whether it emitted the call.
+// Returns whether it emitted the call. Without FUNCREFS the input it
+// consumes, and so the module, are what they were before M9.
 static b32 altprologue(Gen *g, i32 index)
 {
     Module *m = g->m;
     if (!(m->features & SMITH_TAILCALL)) {
         return 0;
     }
-    i32 c = choose(g->s, 20);
+    b32 refs = !!(m->features & SMITH_FUNCREFS);
+    i32 c    = choose(g->s, refs ? 24 : 20);
     if (c < 10) {
         return 0;                   // the direct call, half the time
+    } else if (c >= 20) {
+        refprologue(g, index);
+        return 1;
     }
 
     if (c < 15) {
@@ -300,8 +319,7 @@ static b32 altprologue(Gen *g, i32 index)
         i32 bounce = findimport(m, (i32)NHOSTS + P_BOUNCE);
         i32 n      = 0;
         for (i32 i = 0; i < m->nfuncs; i++) {
-            Type *ft = functype(m, m->nhosts + i);
-            n += !ft->np && !ft->nr;
+            n += plainvoid(m, i);
         }
         if (bounce<0 || !n) {
             return 0;
@@ -309,8 +327,7 @@ static b32 altprologue(Gen *g, i32 index)
         i32 pick   = choose(g->s, n);
         i32 callee = 0;
         for (;; callee++) {
-            Type *ft = functype(m, m->nhosts + callee);
-            if (!ft->np && !ft->nr && !pick--) break;
+            if (plainvoid(m, callee) && !pick--) break;
         }
         emit(g, 0xd2, m->nhosts + callee);
         push(g, T_FUNCREF);

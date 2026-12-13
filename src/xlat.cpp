@@ -31,7 +31,8 @@
 // the br_if's or if's offset.
 //
 // Owner: M2 xlat; M6 tail adds the tail calls, M7 memx the M and 64
-// forms of memory and table ops (§11.4).
+// forms of memory and table ops (§11.4), M9 refx call_ref, the null
+// branches and ref.as_non_null (§11.6).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -895,7 +896,8 @@ static void xbegin(Xlat *x, Code *c, DefType *type, ValType *locals,
     }
 }
 
-// nop, drop, select, the fixed-signature rows, ref.is_null.
+// nop, drop, select, the fixed-signature rows, ref.is_null, and from M9
+// ref.as_non_null.
 static void xbinary(Xlat *x, i32 irop, i32 home);
 
 static void xsimple(Xlat *x, i32 irop, i32 npop, i32, ValType result)
@@ -913,8 +915,12 @@ static void xsimple(Xlat *x, i32 irop, i32 npop, i32, ValType result)
         }
         return;
     }
-    if (irop == IR_RETYPE) {                // the same bits, where they are
-        Operand *e = xopd(x, 0);
+    if (irop==IR_RETYPE || irop==IR_REFASNN) {  // the same bits, where
+        Operand *e = xopd(x, 0);                //   they are
+        if (irop == IR_REFASNN) {               // ref.as_non_null checks
+            u16 a = xloc(x, e);                 //   them (M9)
+            xemit(x, IR_REFASNN)[1].r.a = a;
+        }
         x->out.kind  = e->kind;
         x->out.local = e->local;
         x->out.imm   = e->imm;
@@ -1366,6 +1372,39 @@ static Cell *xbrcopy(Xlat *x)
     return c + 2;
 }
 
+// br_on_null, or br_on_non_null if nonnull (M9, §11.6), the reference
+// on top: br_if's shape with a 64-bit test of the reference, BRNULL or
+// BRNONNULL when values move, else BRZ64 or BRNZ64. br_on_null's label
+// takes the values below the reference, which stays, now non-null, for
+// the fall path. br_on_non_null's label ends with the reference itself,
+// which the validator pops after, so its alias goes.
+static void xbrnull(Xlat *x, b32 nonnull, Ctl *target)
+{
+    Operand *ref  = xopd(x, 0);
+    Xmove    mv   = xcarry(x, target, !nonnull);
+    u16      s    = xloc(x, ref);
+    Site    *fall = 0;
+    if (mv.n && mv.src!=mv.dst) {
+        Cell *c = xemit(x, nonnull ? IR_BRNONNULL : IR_BRNULL);
+        c[1].r.d = mv.dst;
+        c[1].r.a = mv.src;
+        c[1].r.b = mv.n;
+        c[1].r.c = s;
+        xedge(x, c+3, target);
+        fall = xsite(x, c+2, SITE_FUEL);
+    } else {
+        Cell *c = xemit(x, nonnull ? IR_BRNZ64 : IR_BRZ64);
+        c[1].r.a = s;
+        xedge(x, c+2, target);
+        fall = xsite(x, c+1, SITE_FALL);
+    }
+    if (nonnull) {
+        xrelease(x, ref);
+    }
+    xclose(x);
+    xopen(x, fall);
+}
+
 static void xbr(Xlat *x, i32 wasmop, Ctl *target)
 {
     Xstate *t = x->t;
@@ -1392,6 +1431,11 @@ static void xbr(Xlat *x, i32 wasmop, Ctl *target)
         }
         xdiscard(x);
         xtransfer(x);
+        return;
+    }
+
+    if (wasmop==WOP_BRONNULL || wasmop==WOP_BRONNONNULL) {
+        xbrnull(x, wasmop==WOP_BRONNONNULL, target);
         return;
     }
 
@@ -1463,7 +1507,9 @@ static void xreturn(Xlat *x)
 // follows them, of the R result slots, at the base, that the callee and
 // this function share. An i64 table's call_indirect and
 // return_call_indirect are CALLI64 and TCALLI64 (§11.4), alike but for
-// the index's width.
+// the index's width. call_ref and return_call_ref (M9, §11.6) are CALLR
+// and TCALLR, in CALLI's format: the reference where CALLI has its
+// index, the type in cell 2's w.lo, and no table.
 static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
 {
     Xstate *t = x->t;
@@ -1473,10 +1519,13 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
     xpeak(x, x->top);
     xtick(x);
     swashm_Module *m        = x->m;
+    i32            byref    = wasmop==WOP_CALLREF ||
+                              wasmop==WOP_RETURNCALLREF;
     i32            indirect = wasmop==WOP_CALLINDIRECT ||
-                              wasmop==WOP_RETURNCALLINDIRECT;
+                              wasmop==WOP_RETURNCALLINDIRECT || byref;
     i32            tail     = wasmop==WOP_RETURNCALL ||
-                              wasmop==WOP_RETURNCALLINDIRECT;
+                              wasmop==WOP_RETURNCALLINDIRECT ||
+                              wasmop==WOP_RETURNCALLREF;
     u32            typeidx  = indirect ? index : m->functypes[index];
     DefType       *d        = m->types + typeidx;
     i32            np       = d->nparams;
@@ -1487,10 +1536,11 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
     }
     b32 local = 0;
     if (indirect) {
-        Operand *e = xopd(x, 0);
-        u16      s = xloc(x, e);
-        Cell    *c = xemit(x, irpick(m, tail ? IR_TCALLI : IR_CALLI,
-                                     table, 0));
+        Operand *e  = xopd(x, 0);
+        u16      s  = xloc(x, e);
+        i32      op = byref ? (tail ? IR_TCALLR : IR_CALLR) :
+                      irpick(m, tail ? IR_TCALLI : IR_CALLI, table, 0);
+        Cell    *c  = xemit(x, op);
         c[1].r.d  = (u16)base;
         c[1].r.a  = s;
         c[2].w.lo = typeidx;

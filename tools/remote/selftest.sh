@@ -21,6 +21,9 @@
 # This is free and unencumbered software released into the public domain.
 
 HERE=$(cd "$(dirname "$0")" && pwd)
+# The checks expect hosts.sh's own work directories: a matrix run with
+# SWR_WORKSUFFIX (hosts.sh) passes it down to this test through host.sh
+unset SWR_WORKSUFFIX
 T=${1:-${TMPDIR:-/tmp}/swashm-remote-selftest}
 rm -rf "$T"
 mkdir -p "$T" || exit 2

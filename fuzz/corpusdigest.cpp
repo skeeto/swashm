@@ -18,10 +18,16 @@
 // compares them with that file's lines and exits 1 on any difference.
 // With DIGESTS it also checks that each 3.0 feature a target configures
 // (tail calls, the peer, extended constants, multi-memory, memory64,
-// relaxed SIMD) is used by the modules of at least MINUSES of its
-// inputs, and exits 1 if not: a campaign starts from these seeds, so a
-// feature without them is left to mutations of the lead byte (M7's
-// corpus had none for its two features). The counts go to stderr.
+// relaxed SIMD, typed function references) is used by the modules of
+// at least MINUSES of its inputs, and exits 1 if not: a campaign starts
+// from these seeds, so a feature without them is left to mutations of
+// the lead byte (M7's corpus had none for its two features). Using
+// typed function references counts declarations too, so for a target
+// configured with them each of the five new instructions must also
+// appear, in code that may run (smith_refs.cpp's liverefops: with
+// config.recurse, the prologues), in at least MINOPS inputs' modules
+// (M9's corpora had 48 inputs using them, and none that ran
+// br_on_non_null). The counts go to stderr.
 //
 // A change to smith's input format, such as M6's lead byte (0 is the
 // 2.0 generator, byte for byte), must carry the corpus along: prefixed
@@ -55,10 +61,10 @@
 //
 // -l checks the lead byte of every input in REGRESS/<target>/: its
 // reserved bits (SMITH_LEADBITS up) are clear, and setting them changes
-// nothing in the module, so that a feature claiming the next bit (M9's
-// FUNCREFS, bit 5) leaves every finding making the module it made
-// (fuzz-regress-lead, label fuzz-regress). A new finding with any set
-// clears them first: smith reads them as 0.
+// nothing in the module, so that a feature claiming the next bit (bit
+// 6, after M9's FUNCREFS took bit 5) leaves every finding making the
+// module it made (fuzz-regress-lead, label fuzz-regress). A new finding
+// with any set clears them first: smith reads them as 0.
 // Owner: M6 fuzz; -7, M7 smith; relaxed SIMD and -8, M8 relaxed; -l, M8 fuzz.
 //
 // This is free and unencumbered software released into the public domain.
@@ -76,7 +82,14 @@
 enum {
     MAXFILE = 1<<20,                // larger inputs are an error
     MINUSES = 32,                   // inputs using each 3.0 feature
+    MINOPS  = 8,                    // inputs with each M9 instruction
 };
+
+static char const *refopnames[] = {
+    "call_ref", "return_call_ref", "ref.as_non_null", "br_on_null",
+    "br_on_non_null",
+};
+static_assert(countof(refopnames) == countof(refopcodes));
 
 // The 3.0 features a target's corpus must use, checked with DIGESTS
 static struct {
@@ -89,6 +102,7 @@ static struct {
     {SMITH_MULTIMEMORY, "multimemory"},
     {SMITH_MEMORY64,    "memory64"},
     {SMITH_RELAXEDSIMD, "relaxedsimd"},
+    {SMITH_FUNCREFS,    "funcrefs"},
 };
 
 // Kinds of target input
@@ -106,14 +120,17 @@ struct Target {
 };
 
 // The targets on smith's modules and their configurations: every 3.0
-// feature, or all but the peer
+// feature, all but the peer (fuzz_api), or all but the peer and M9's
+// (fuzz_diff has no oracle for them, and fuzz_oom's values know no
+// concrete types)
 enum : u32 {
-    ALL3   = SMITH_M6 | SMITH_M7 | SMITH_M8,
+    ALL3   = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9,
     NOPEER = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8,
+    API3   = NOPEER | SMITH_M9,
 };
 
 static Target targets[] = {
-    {"fuzz_api",    IN_SMITH, 0, 0, NOPEER},
+    {"fuzz_api",    IN_SMITH, 0, 0, API3},
     {"fuzz_chaos",  IN_SMITH, 0, 0, ALL3},
     {"fuzz_diff",   IN_SMITH, 1, 0, NOPEER},
     {"fuzz_oom",    IN_OOM,   0, 0, NOPEER},
@@ -145,6 +162,7 @@ static iz smithoffset(Target *t, u8 *data, iz len)
 struct Hashed {
     u64 hash;
     u32 features;                   // SMITH_*: the 3.0 ones the module uses
+    u32 refops;                     // Smith.refops
 };
 
 // One input's hash: smith's module from data[off..len), and the input
@@ -162,6 +180,7 @@ static Hashed hashinput(Arena a, Target *t, b32 legacy, u8 *data, iz len)
         cfg.features = legacy ? 0 : t->features;
         Smith sm = smith(&a, data+off, len-off, cfg);
         r.features = sm.features;
+        r.refops   = sm.refops;
         h = hashbytes(h, sm.wasm, sm.len);
         if (cfg.features && len>off) {
             h = hashbytes(h, data, off);
@@ -179,6 +198,7 @@ struct Digest {
     i64 count;
     u64 sum;
     i64 uses[countof(checked)];     // inputs whose module uses each
+    i64 ops[countof(refopcodes)];   // inputs whose module has each
 };
 
 // A file's bytes into buf (MAXFILE+1 bytes), exiting on error.
@@ -224,6 +244,9 @@ static Digest digestdir(Arena a, Target *t, b32 legacy, char const *corpus)
         r.sum += h.hash;
         for (i32 i = 0; i < countof(checked); i++) {
             r.uses[i] += h.features&checked[i].bit ? 1 : 0;
+        }
+        for (i32 i = 0; i < countof(refopcodes); i++) {
+            r.ops[i] += h.refops>>i & 1;
         }
     }
     closedir(dir);
@@ -421,6 +444,16 @@ int main(int argc, char **argv)
                     few ? " (too few)" : "");
             lacking |= few;
         }
+        for (i32 k = 0; want && !legacy && k<countof(refopcodes); k++) {
+            if (!(t->features & SMITH_FUNCREFS)) {
+                break;
+            }
+            b32 few = d.ops[k] < MINOPS;
+            fprintf(stderr, "corpusdigest: %s: %lld inputs have %s in code "
+                    "that may run%s\n", t->name, (long long)d.ops[k],
+                    refopnames[k], few ? " (too few)" : "");
+            lacking |= few;
+        }
     }
     if (!want) {
         fputs(got, stdout);
@@ -450,7 +483,8 @@ int main(int argc, char **argv)
     }
     if (lacking) {
         fprintf(stderr, "corpusdigest: a 3.0 feature has fewer than %d "
-                "inputs in its target's corpus\n", (i32)MINUSES);
+                "inputs in its target's corpus, or an M9 instruction "
+                "fewer than %d\n", (i32)MINUSES, (i32)MINOPS);
         return 1;
     }
     return 0;

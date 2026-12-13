@@ -2,7 +2,8 @@
 //
 // Included by run() in interp.cpp, after h_mem.inc. Handlers use run()'s
 // registers, its scratch variables and its macros only, and follow §7.7,
-// as h_ctl.inc's do. Owner: M6 tail.
+// as h_ctl.inc's do. Owner: M6 tail, then M9 refx, whose TCALLR (an
+// entry h_ctl.inc defines) joins TCALLI's block here (§11.6).
 //
 // Their own file, and that place among the handlers, for §10.3: inline
 // in h_ctl.inc, ahead of every hot handler, they moved all of run()'s
@@ -100,7 +101,8 @@ L_TCALLI:                                   // r.d base, r.a index slot;
     if (t0 >= tab->size) TRAP(SWASHM_TRAP_UNDEFINED);
     f = (swashm_Func *)(uptr)tab->elems[(uz)t0];    // checked words
     if (!f) TRAP(SWASHM_TRAP_UNINITIALIZED);
-    if (f->type != inst->types[ip[2].w.lo]) TRAP(SWASHM_TRAP_SIGNATURE);
+    if (f->type != inst->types[ip[2].w.lo]) goto tcallisub;
+  tcallijoin:                               // tcallisub and TCALLR join
     if (__builtin_expect(f->host, 0)) {
         e = ip + 3;                         // RETN base, R
         goto TAILHOST;

@@ -16,6 +16,10 @@
 // Dropped segments are one bit each, segment i at bit i&7 of byte i>>3.
 // Owner: M2 embed.
 //
+// M9 (§11.6, embed): imports match by subtyping where 3.0 allows it
+// (importmatch, §8.2), and a table initializer fills every element of
+// its own table, which is how a non-nullable table starts out non-null.
+//
 // This is free and unencumbered software released into the public domain.
 
 struct Plan {
@@ -42,14 +46,23 @@ static i64 typebudget(swashm_Module *m)
     return 16*bytes + (1<<16);
 }
 
-// Does the canonical value type of a module ValType match cv? A concrete
-// type phase 1 did not find matches nothing.
-static b32 cvmatch(ValType t, CanonType **map, u64 cv)
+// Does canonical value type cv match a module's ValType t: equal, the
+// same type, or with sub a subtype of it (cvsub, M9)? A concrete type
+// phase 1 did not find equals no provided type, and a concrete type
+// below it would have registered it as a supertype, but the abstract
+// bottom of its hierarchy (nofunc) is below it without registering
+// anything: with sub, that alone may match, by its kind in m.
+static b32 cvmatch(swashm_Store *s, swashm_Module *m, ValType t,
+                   CanonType **map, u64 cv, b32 sub)
 {
     if ((t & 0xff)==VT_CONCRETE && !map[vtindex(t)]) {
-        return 0;
+        if (!sub || ((cv & VT_NULLABLE) && !(t & VT_NULLABLE))) {
+            return 0;
+        }
+        return htbelow((u32)cv & 0xff, vtkind(m, t));
     }
-    return cvfromvt(t, map) == cv;
+    u64 want = cvfromvt(t, map);
+    return sub ? cvsub(s, cv, want) : cv==want;
 }
 
 // Do an object's current size and declared max match an import's
@@ -66,17 +79,25 @@ static b32 limitsmatch(u64 size, Limits have, Limits want)
     return have.flags&SWASHM_HASMAX && have.max<=want.max;
 }
 
-// Does extern e match import imp of m (§8.2)? The kinds are equal.
-static b32 importmatch(swashm_Module *m, Import *imp, swashm_Extern e,
-                       CanonType **map)
+// Does extern e of store s match import imp of m (§8.2)? The kinds are
+// equal. Canonical types are unique in a store, so equal types are the
+// same pointer or word. From M9 a function may have a declared subtype
+// of the import's type (canonsub), and an immutable global a subtype of
+// its value type (cvsub); a mutable global's and a table's element type
+// must be equal, as reads and writes both reach them. Every 2.0 type
+// has depth 0 and no subtypes but itself, so 2.0's identity is kept.
+static b32 importmatch(swashm_Store *s, swashm_Module *m, Import *imp,
+                       swashm_Extern e, CanonType **map)
 {
     switch (imp->kind) {
-    case SWASHM_EXTERN_FUNC:
-        return map[imp->index] && e.as.func->type==map[imp->index];
+    case SWASHM_EXTERN_FUNC: {
+        CanonType *want = map[imp->index];
+        return want && canonsub(e.as.func->type, want);
+    }
     case SWASHM_EXTERN_TABLE: {
         TableDef     *d = m->tables + imp->index;
         swashm_Table *t = e.as.table;
-        return cvmatch(d->type, map, t->type) &&
+        return cvmatch(s, m, d->type, map, t->type, 0) &&
                limitsmatch(t->size, t->lim, d->lim);
     }
     case SWASHM_EXTERN_MEMORY: {
@@ -86,7 +107,8 @@ static b32 importmatch(swashm_Module *m, Import *imp, swashm_Extern e,
     case SWASHM_EXTERN_GLOBAL: {
         GlobalDef     *d = m->globals + imp->index;
         swashm_Global *g = e.as.global;
-        return !d->mut==!g->mut && cvmatch(d->type, map, g->type);
+        return !d->mut==!g->mut && cvmatch(s, m, d->type, map, g->type,
+                                             !d->mut);
     }
     case SWASHM_EXTERN_TAG:
         return map[imp->index] && e.as.tag->type==map[imp->index];
@@ -170,7 +192,7 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
     }
     i64 budget = typebudget(m);
     for (i32 g = 0; g < m->ntypes; g = groupend(m, g)) {
-        CanonType *c = canonfind(s, m, g, &budget);
+        CanonType *c = canonfind(s, m, g, p.map, &budget);
         if (budget < 0) {
             p.r = outcome(SWASHM_LIMIT, swashm_str("module too complex"));
             return p;
@@ -186,7 +208,7 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
         swashm_Str    msg = {};
         if (!e.kind) {
             msg = swashm_str("unknown import");
-        } else if (e.kind!=imp->kind || !importmatch(m, imp, e, p.map)) {
+        } else if (e.kind!=imp->kind || !importmatch(s, m, imp, e, p.map)) {
             msg = swashm_str("incompatible import type");
         }
         if (msg.data) {
@@ -436,6 +458,11 @@ static void dropbit(u8 *bits, i32 i)
 // EXTCONST; else only the imported ones). Then the table initializers
 // (3.0), which validation lets see only the imported globals. Neither
 // can fail: phase 1 checked that m->constdepth slots fit above x->r.top.
+// An initializer is evaluated once for all of its table's elements:
+// that equals evaluating it per element (§11.6), as the passive segments
+// rely on (§8.3), since a constant expression reads only immutable
+// globals and ref.func always yields the same function. GC's allocating
+// initializers will need one evaluation each (§11.8).
 static void initglobals(swashm_Exec *x, swashm_Instance *inst)
 {
     swashm_Module *m   = inst->module;

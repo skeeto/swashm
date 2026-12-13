@@ -1,10 +1,11 @@
 // spectest.cpp: the spec test runner (§9.2), on the public API
 //
-// Runs the JSON scripts that wabt's wast2json makes from the spec
-// suite's .wast files (TE §2) against swashm, through swashm.h alone,
-// plus swashm_test.h in the test build (swashm-spectest-test, linked to
-// swashm-testlib). Each file starts from nothing: a fresh store, exec,
-// linker and spectest module (§8.5); one run may take many files.
+// Runs the JSON scripts that wabt's wast2json, or wasm-tools'
+// json-from-wast (M9, §9.2), makes from the spec suite's .wast files
+// (TE §2) against swashm, through swashm.h alone, plus swashm_test.h in
+// the test build (swashm-spectest-test, linked to swashm-testlib).
+// Each file starts from nothing: a fresh store, exec, linker and
+// spectest module (§8.5); one run may take many files.
 // A platform layer includes this file and supplies the platform API:
 // main_posix.cpp, main_win32.cpp, and fuzz/fuzz_json.cpp.
 //
@@ -762,7 +763,9 @@ static u8 nanpattern(Str s, b32 expect)
 
 // A value object. In expected values (expect), floats may be NaN
 // patterns and references "any non-null". wabt's spellings come first,
-// then other converters' (TE §7). An unknown type marks the command
+// then other converters' (TE §7). wasm-tools 1.264.0 writes a null as
+// the string "null", as wabt does (§9.2); a JSON null, which no tool
+// here writes, is read as a null too. An unknown type marks the command
 // unsupported, which skips it.
 static Val parseval(Cmd *c, Json *j, b32 expect)
 {
@@ -848,7 +851,9 @@ static Val parseval(Cmd *c, Json *j, b32 expect)
         v.type = type[0]=='e' && type[1]=='x' && type[2]=='t'
                     ? SWASHM_EXTERNREF
                     : type[0]=='f' ? SWASHM_FUNCREF : SWASHM_EXNREF;
-        if (value && !s.data) {
+        if (value && value->type==JSON_NULL) {
+            v.ref = REF_NULL;       // a tolerance; no converter's (§9.2)
+        } else if (value && !s.data) {
             badcmd(c, "reference value is not a string:", type);
         } else if (s == "null") {
             v.ref = REF_NULL;
@@ -933,8 +938,30 @@ static Action parseaction(Cmd *c, Arena *a, Json *j)
     return r;
 }
 
+// A module command's file: filename, binary or text by module_type
+// (else by its extension). wasm-tools (§9.2) gives a text module it
+// could encode a binary_filename too: the binary is what the reference
+// decodes, so it is a binary module.
+static void modulefile(Cmd *c, Json *j)
+{
+    c->filename = getstr(c, j, "filename", 1);
+    Str mt  = getstr(c, j, "module_type", 0);
+    Str bin = getstr(c, j, "binary_filename", 0);
+    if (mt.data && !(mt=="binary") && !(mt=="text")) {
+        badcmd(c, "bad module_type:", mt);
+    }
+    c->istext = mt.data ? mt=="text" : endswith(c->filename, ".wat");
+    if (c->istext && bin.data) {
+        c->filename = bin;
+        c->istext   = 0;
+    }
+}
+
 // Read a command's fields by its type. Unknown types keep CMD_UNKNOWN,
 // a malformed command gets bad, and an unknown value type unsupported.
+// wasm-tools' spellings (§9.2) are wabt's commands: "module_definition"
+// a module with definition set, "module_instance" an instance whose
+// "module" names the definition.
 static Cmd parsecmd(Arena *a, Json *j)
 {
     Cmd c  = {};
@@ -955,26 +982,35 @@ static Cmd parsecmd(Arena *a, Json *j)
             c.kind = k;
         }
     }
+    b32 wtdef = c.type == "module_definition";
+    if (wtdef) {
+        c.kind = CMD_MODULE;
+    } else if (c.type == "module_instance") {
+        c.kind = CMD_INSTANCE;
+    }
 
     switch (c.kind) {
     case CMD_MODULE: {
-        c.name     = getstr(&c, j, "name", 0);
-        c.filename = getstr(&c, j, "filename", 1);
-        Json *def  = jsonget(j, "definition");
-        if (def && (def->type==JSON_TRUE ||
+        c.name    = getstr(&c, j, "name", 0);
+        Json *def = jsonget(j, "definition");
+        modulefile(&c, j);
+        if (wtdef) {
+            c.isdef = 1;
+        } else if (def && (def->type==JSON_TRUE ||
                     (def->type==JSON_STRING && def->str=="true"))) {
             c.isdef = 1;
         } else if (def && def->type!=JSON_FALSE &&
                    !(def->type==JSON_STRING && def->str=="false")) {
             badcmd(&c, "bad field", "definition");
         }
-        Str mt   = getstr(&c, j, "module_type", 0);
-        c.istext = mt.data ? mt=="text" : endswith(c.filename, ".wat");
     } break;
 
     case CMD_INSTANCE:
         c.instance   = getstr(&c, j, "instance", 0);
         c.definition = getstr(&c, j, "definition", 0);
+        if (!c.definition.data) {
+            c.definition = getstr(&c, j, "module", 0);     // wasm-tools'
+        }
         break;
 
     case CMD_REGISTER:
@@ -998,10 +1034,20 @@ static Cmd parsecmd(Arena *a, Json *j)
         Json *expected = jsonget(j, "expected");
         Json *either   = jsonget(j, "either");
         Json *list     = expected ? expected : either;
+        c.either       = !expected;
+        // wasm-tools' either is the one expected value, its alternatives
+        // in "values"; one among several results is unsupported, as an
+        // unknown value type
+        Json *one = list && list->type==JSON_ARRAY && list->len==1
+                  ? list->child : 0;
+        Json *ot  = one && one->type==JSON_OBJECT ? jsonget(one, "type") : 0;
+        if (ot && ot->type==JSON_STRING && ot->str=="either") {
+            list     = jsonget(one, "values");
+            c.either = 1;
+        }
         if (!list || list->type!=JSON_ARRAY) {
             badcmd(&c, "missing or bad field", "expected");
         } else {
-            c.either    = !expected;
             c.expected  = parsevals(&c, a, list, 1);
             c.nexpected = list->len;
         }
@@ -1011,13 +1057,8 @@ static Cmd parsecmd(Arena *a, Json *j)
     case CMD_INVALID:
     case CMD_UNLINKABLE:
     case CMD_UNINSTANTIABLE: {
-        c.filename = getstr(&c, j, "filename", 1);
-        c.text     = getstr(&c, j, "text", 1);
-        Str mt     = getstr(&c, j, "module_type", 0);
-        if (mt.data && !(mt=="binary") && !(mt=="text")) {
-            badcmd(&c, "bad module_type:", mt);
-        }
-        c.istext = mt.data ? mt=="text" : endswith(c.filename, ".wat");
+        modulefile(&c, j);
+        c.text = getstr(&c, j, "text", 1);
     } break;
     }
     return c;
@@ -2656,8 +2697,14 @@ static Outcome perform(File *f, Cmd *c, Arena *a)
         Val *v = ac->args + i;
         args[i].type = v->type;
         args[i].as   = v->as;
-        // A null takes the parameter's type, whatever its spelling
+        // A null takes the parameter's type, whatever its spelling, and a
+        // non-null reference the non-null parameter of its heap type,
+        // (ref extern) for an externref (M9: the script's value is typed
+        // (ref extern), a subtype of both, but the JSON says externref)
         if (v->ref==REF_NULL && i<sig.nparams && reffamily(sig.params[i])) {
+            args[i].type = sig.params[i];
+        } else if (v->ref==REF_HOST && reffamily(v->type) && i<sig.nparams &&
+                   sig.params[i]==(v->type | SWASHM_NONNULL)) {
             args[i].type = sig.params[i];
         }
     }
@@ -3725,6 +3772,110 @@ static void testcommands(Checks *k, Arena a)
     c = testcmd(&a,
         "{\"type\":\"assert_return_canonical_nan\",\"line\":13}");
     check(k, c.kind==CMD_UNKNOWN && !c.bad.data, "unknown command type");
+
+    // wasm-tools' spellings (M9, §9.2), as it writes them: compact
+    c = testcmd(&a,
+        "{\"type\":\"module_definition\",\"line\":3,\"name\":\"M\","
+        "\"filename\":\"x.0.wasm\",\"module_type\":\"binary\"}");
+    check(k, c.kind==CMD_MODULE && c.isdef && c.name=="M" && !c.istext &&
+             c.filename=="x.0.wasm" && !c.bad.data,
+          "wasm-tools: module_definition");
+    c = testcmd(&a,
+        "{\"type\":\"module_definition\",\"line\":8,"
+        "\"filename\":\"x.5.wasm\",\"module_type\":\"binary\"}");
+    check(k, c.kind==CMD_MODULE && c.isdef && !c.name.data,
+          "wasm-tools: an unnamed module_definition");
+    c = testcmd(&a,
+        "{\"type\":\"module_instance\",\"line\":10,\"instance\":\"I1\","
+        "\"module\":\"M\"}");
+    check(k, c.kind==CMD_INSTANCE && c.instance=="I1" &&
+             c.definition=="M" && !c.bad.data, "wasm-tools: module_instance");
+    c = testcmd(&a,
+        "{\"type\":\"module\",\"line\":83,\"filename\":\"x.4.wat\","
+        "\"module_type\":\"text\",\"binary_filename\":\"x.4.wasm\"}");
+    check(k, c.kind==CMD_MODULE && !c.isdef && !c.istext &&
+             c.filename=="x.4.wasm", "wasm-tools: a text module encoded");
+    c = testcmd(&a,
+        "{\"type\":\"assert_invalid\",\"line\":214,\"filename\":"
+        "\"x.1.wat\",\"module_type\":\"text\",\"binary_filename\":"
+        "\"x.1.wasm\",\"text\":\"offset out of range\"}");
+    check(k, c.kind==CMD_INVALID && !c.istext && c.filename=="x.1.wasm" &&
+             c.text=="offset out of range",
+          "wasm-tools: an invalid text module encoded");
+    c = testcmd(&a,
+        "{\"type\":\"assert_malformed\",\"line\":5,\"filename\":"
+        "\"x.2.wat\",\"module_type\":\"text\",\"text\":\"unknown operator\"}");
+    check(k, c.kind==CMD_MALFORMED && c.istext && c.filename=="x.2.wat",
+          "wasm-tools: a text module it could not encode");
+    c = testcmd(&a,
+        "{\"type\":\"module\",\"line\":1,\"filename\":\"x.0.wasm\","
+        "\"module_type\":\"quote\"}");
+    check(k, c.bad.data != 0, "an unknown module_type is bad");
+    c = testcmd(&a,
+        "{\"type\":\"assert_return\",\"line\":95,\"action\":{\"type\":"
+        "\"invoke\",\"field\":\"run\",\"args\":[{\"type\":\"i32\","
+        "\"value\":\"3\"}]},\"expected\":[{\"type\":\"i32\","
+        "\"value\":\"-9\"}]}");
+    check(k, c.kind==CMD_RETURN && c.nexpected==1 && !c.bad.data &&
+             c.expected[0].as.f32==0xfffffff7,
+          "wasm-tools: a signed integer");
+    c = testcmd(&a,
+        "{\"type\":\"assert_return\",\"line\":27,\"action\":{\"type\":"
+        "\"invoke\",\"field\":\"f\",\"args\":[]},\"expected\":[{\"type\":"
+        "\"either\",\"values\":[{\"type\":\"i32\",\"value\":\"1\"},"
+        "{\"type\":\"i32\",\"value\":\"2\"},{\"type\":\"i32\","
+        "\"value\":\"3\"}]}]}");
+    check(k, c.kind==CMD_RETURN && c.either && c.nexpected==3 &&
+             !c.bad.data && !c.unsupported.data &&
+             c.expected[2].as.f32==3, "wasm-tools: either");
+    c = testcmd(&a,
+        "{\"type\":\"assert_return\",\"line\":28,\"action\":{\"type\":"
+        "\"invoke\",\"field\":\"f\",\"args\":[]},\"expected\":[{\"type\":"
+        "\"either\",\"values\":[{\"type\":\"i32\",\"value\":\"1\"}]},"
+        "{\"type\":\"i32\",\"value\":\"2\"}]}");
+    check(k, c.kind==CMD_RETURN && !c.either && c.unsupported=="either",
+          "wasm-tools: either among results is unsupported");
+    c = testcmd(&a,
+        "{\"type\":\"assert_return\",\"line\":29,\"action\":{\"type\":"
+        "\"invoke\",\"field\":\"f\",\"args\":[]},\"expected\":[{\"type\":"
+        "\"either\",\"values\":7}]}");
+    check(k, c.bad.data != 0, "wasm-tools: either without values is bad");
+    c = testcmd(&a,
+        "{\"type\":\"assert_return\",\"line\":30,\"action\":{\"type\":"
+        "\"invoke\",\"field\":\"f\",\"args\":[{\"type\":\"funcref\","
+        "\"value\":null},{\"type\":\"externref\",\"value\":null}]},"
+        "\"expected\":[{\"type\":\"funcref\",\"value\":null},"
+        "{\"type\":\"funcref\"},{\"type\":\"refnull\"}]}");
+    check(k, c.kind==CMD_RETURN && !c.bad.data && !c.unsupported.data &&
+             c.action.nargs==2 && c.action.args[0].ref==REF_NULL &&
+             c.action.args[1].ref==REF_NULL && c.nexpected==3 &&
+             c.expected[0].ref==REF_NULL && c.expected[1].ref==REF_NONNULL &&
+             c.expected[2].ref==REF_NULL,
+          "JSON null references (a tolerance, §9.2)");
+    // wasm-tools 1.264.0's own output for (ref.null func), (ref.null
+    // extern), (ref.null) and (ref.null noextern), as it writes them
+    c = testcmd(&a,
+        "{\"type\":\"assert_return\",\"line\":4,\"action\":{\"type\":"
+        "\"invoke\",\"field\":\"f\",\"args\":[{\"type\":\"funcref\","
+        "\"value\":\"null\"},{\"type\":\"externref\",\"value\":\"null\"}]},"
+        "\"expected\":[{\"type\":\"funcref\",\"value\":\"null\"},"
+        "{\"type\":\"externref\",\"value\":\"null\"},{\"type\":\"refnull\"},"
+        "{\"type\":\"nullexternref\"}]}");
+    check(k, c.kind==CMD_RETURN && !c.bad.data && !c.unsupported.data &&
+             c.action.nargs==2 && c.action.args[0].ref==REF_NULL &&
+             c.action.args[0].type==SWASHM_FUNCREF &&
+             c.action.args[1].ref==REF_NULL &&
+             c.action.args[1].type==SWASHM_EXTERNREF && c.nexpected==4 &&
+             c.expected[0].ref==REF_NULL && c.expected[1].ref==REF_NULL &&
+             c.expected[2].ref==REF_NULL &&
+             c.expected[3].type==SWASHM_NULLEXTERNREF &&
+             c.expected[3].ref==REF_NULL,
+          "wasm-tools: \"null\" references");
+    c = testcmd(&a,
+        "{\"type\":\"assert_return\",\"line\":31,\"action\":{\"type\":"
+        "\"invoke\",\"field\":\"f\",\"args\":[]},\"expected\":[{\"type\":"
+        "\"funcref\",\"value\":false}]}");
+    check(k, c.bad.data != 0, "a reference value of false is bad");
 }
 
 static void testtraps(Checks *k)

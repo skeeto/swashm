@@ -42,6 +42,11 @@ check_cxx_source_compiles("
 #  error not i686
 #endif
 int swashm_i686;" SWASHM_I686)
+check_cxx_source_compiles("
+#if !defined(__aarch64__) || defined(__clang__)
+#  error not AArch64 GCC
+#endif
+int swashm_gccarm64;" SWASHM_GCCARM64)
 set(CMAKE_TRY_COMPILE_TARGET_TYPE "${swashm_trytype}")
 
 # Every translation unit that compiles swashm.cpp needs these (§1.5): no
@@ -51,6 +56,22 @@ set(SWASHM_BASEFLAGS
   -ffp-contract=off -fno-math-errno)
 if(SWASHM_I686)
   list(APPEND SWASHM_BASEFLAGS -msse2 -mfpmath=sse)
+endif()
+# AArch64 GCC: each of run()'s handlers starts on a 32-byte boundary.
+# GCC aligns a label reached only by jumps, as handlers are, when its
+# block runs often enough, and spread over 800 indirect targets almost
+# none does at the default threshold. Unaligned, the M4's vm kernel ran
+# 1.33-1.45 s in each of 48 placements of M9's entries (h_ctl.inc's
+# REFPLACE), and aligned 1.25-1.27 s in each of them, at every load
+# address tried; master runs 1.32 s, or 1.24 s at one load address in
+# 16, which ASLR finds within 25 runs, so R1 had failed on vm alone.
+# Labels with a fallthrough stay unaligned: -falign-labels pads those
+# too, and fib and hostcall ran 4% and 25% slower. A performance choice
+# only, unit_core checks it (M9 fix refx w3, §17).
+# Cross-compiled gate objects (tools/CMakeLists.txt) leave these out.
+set(SWASHM_GCCARM64FLAGS -falign-jumps=32 --param=align-threshold=1000)
+if(SWASHM_GCCARM64)
+  list(APPEND SWASHM_BASEFLAGS ${SWASHM_GCCARM64FLAGS})
 endif()
 
 set(SWASHM_WARNINGS -Wall -Wextra -Wconversion -Wno-sign-conversion -Wvla)
