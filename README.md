@@ -1,0 +1,34 @@
+# Swashm: Wasm 3.0 runtime, interpreted, stdlib-free C++, C API
+
+Swashm is interpreted, not JIT, and typically runs Wasm programs ~3–11x
+slower than native. Wasm program are safely contained, optionally limited
+by fuel, and cannot access outside its linear memory. The runtime is C++
+but does not use the C++ standard library, and it requires only `memcpy`,
+`memmove`, and `memset` from the C standard library. Its C API allocates
+from caller-supplied memory regions.
+
+Supports the entire Wasm 3.0 specification except for garbage collection.
+
+## Build
+
+Only a C++20 compiler is required, but CMake makes it simpler:
+
+    $ cmake -B build
+    $ cmake --build build/
+
+Or just compile `src/swashm.cpp` directly. For example in [w64devkit][]:
+
+    $ cc -shared -nostartfiles -O2 -fno-math-errno -o swashmd.dll src/swashm.cpp
+
+## Notes
+
+At least up to LLVM 23 defaults to pre-standard Wasm exceptions. If your
+Wasm program uses exceptions then you must opt into Wasm 3.0 exceptions
+when building it with LLVM:
+
+    -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false
+
+Otherwise you will get a "malformed module" error on load.
+
+
+[w64devkit]: https://github.com/skeeto/w64devkit
