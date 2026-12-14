@@ -8,7 +8,8 @@
 // loop at the end compares the two on thousands more. Also irlen,
 // linkcode's variants, and the disassembler on §6.11's examples.
 // Owner: M2 verify; M6 tail adds the tail calls, M7 memx the M and 64
-// forms, M9 refx the reference ops.
+// forms, M9 refx the reference ops, M10 exnfront THROW, THROWREF and the
+// exception tables (unit_verify_exn).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -25,6 +26,7 @@ struct UvMod {
     u32           functypes[6];
     TableDef      tables[6];
     Code          codes[5];
+    u32           tagtypes[5];
 };
 
 static UvMod uvmod;
@@ -1684,6 +1686,252 @@ static void unit_verify_ref()
     uvfn.ownmap       = 0;
 }
 
+// M10: THROW's tag and span, THROWREF's slot; then the tables: catch
+// ranges and nesting, clauses, nodes, maps and their presence, and
+// reflocals. Tags 0 [], 1 [i32], 2 [v128 v128 v128] (P = 6), 3 a struct;
+// the array holds a fifth, a function type, so the bound alone rejects 4.
+static void unit_verify_exn()
+{
+    u32 tagtypes[] = {0, 1, 3, 6, 0};
+    for (i32 i = 0; i < 5; i++) {
+        uvmod.tagtypes[i] = tagtypes[i];
+    }
+    uvmod.m.tagtypes = uvmod.tagtypes;
+    uvmod.m.ntags    = 4;
+
+    Cell *ip = uvone(IR_THROW);
+    ip[1].ri.d = 16;                            UVOK;   // P = 0
+    ip[1].ri.i = 1;                             UVBAD;
+    ip[1].ri.d = 15;                            UVOK;
+    ip[1].ri.i = 2;                             UVBAD;  // P = 6
+    ip[1].ri.d = 10;                            UVOK;
+    ip[1].ri.a = 1;                             UVBAD;
+    ip[1].ri.a = 0;
+    ip[1].ri.i = 3;                             UVBAD;  // a struct type
+    ip[1].ri.i = 4;                             UVBAD;  // no such tag
+    ip[1].ri.i = -1;                            UVBAD;
+    ip[1].ri.i = 0;                             UVOK;
+    uvfn.code.noffmap = 0;
+    uvfn.code.offmap  = 0;
+    uvfn.ownmap       = 1;                      UVBAD;  // no map entry
+    uvfn.ownmap       = 0;
+    ip = uvone(IR_THROWREF);
+    ip[1].r = {0, 15, 0, 0};                    UVOK;
+    ip[1].r = {0, 16, 0, 0};                    UVBAD;
+    ip[1].r = {1, 15, 0, 0};                    UVBAD;
+    ip[1].r = {0, 15, 1, 0};                    UVBAD;
+
+    // THROW 0..2, RETP at 2: one catch_all over the THROW
+    static Catch  ks[3];
+    static Clause qs[3];
+    UvFn *f = uvbegin(16);
+    uvemit(f, IR_THROW);
+    uvemit(f, IR_RETP);
+    ks[0] = Catch{0, 2, -1, 0, 1};
+    qs[0] = Clause{};
+    qs[0].kind      = CL_CATCHALL;
+    qs[0].br.br.disp = 2;
+    f->code.catches  = ks;
+    f->code.ncatches = 1;
+    f->code.clauses  = qs;
+    f->code.nclauses = 1;                       UVOK;
+    Catch  k = ks[0];
+    Clause q = qs[0];
+    qs[0].br.br.disp = 1;                       UVBAD;  // no start
+    qs[0].br.br.disp = 3;                       UVBAD;
+    qs[0].br.br.disp = -1;                      UVBAD;
+    qs[0].br.br.disp = 0;                       UVBAD;  // backward, free
+    qs[0].br.br.cost = 1;                       UVOK;
+    qs[0].br.br.disp = 1;                       UVBAD;  // no start, paid
+    qs[0].br.br.disp = -1;                      UVBAD;
+    qs[0].br.br.disp = 3;                       UVBAD;
+    qs[0] = q;
+    qs[0].kind = 4;                             UVBAD;
+    qs[0].kind = CL_CATCHALL;  qs[0].tag = 1;   UVBAD;
+    qs[0].kind = CL_CATCH;     qs[0].tag = 2;
+    qs[0].br.br.x = 10;                         UVOK;
+    qs[0].br.br.x = 11;                         UVBAD;
+    qs[0].kind = CL_CATCHREF;                   UVBAD;
+    qs[0].br.br.x = 10;                         UVBAD;  // the handle
+    qs[0].br.br.x = 9;                          UVOK;
+    qs[0].tag = 3;                              UVBAD;  // a struct type
+    qs[0].tag = 4;                              UVBAD;
+    qs[0] = q;
+    qs[0].kind = CL_CATCHALLREF;
+    qs[0].br.br.x = 15;                         UVOK;
+    qs[0].br.br.x = 16;                         UVBAD;
+    qs[0] = q;
+    ks[0].end = 3;                              UVBAD;  // inside, free
+    ks[0].end = 4;                              UVBAD;
+    qs[0].br.br.cost = 1;
+    ks[0].end = 3;                              UVOK;   // inside, paid
+    ks[0].end = 4;                              UVBAD;  // past the end
+    ks[0] = Catch{3, 2, -1, 0, 1};              UVBAD;  // start > end
+    ks[0] = k;
+    f->code.clauses = 0;                        UVBAD;
+    f->code.clauses = qs;
+    qs[0] = q;
+    ks[0] = Catch{2, 2, -1, 0, 1};              UVBAD;  // lands at start
+    qs[0].br.br.cost = 1;                       UVOK;
+    qs[0] = q;
+    ks[0] = Catch{3, 2, -1, 0, 1};              UVBAD;
+    ks[0] = Catch{-1, 2, -1, 0, 1};             UVBAD;
+    ks[0] = Catch{0, 2, 0, 0, 1};               UVBAD;  // its own parent
+    ks[0] = Catch{0, 2, -1, 1, 1};              UVBAD;
+    ks[0] = Catch{0, 2, -1, 0, 2};              UVBAD;
+    ks[0] = Catch{0, 2, -1, 0, 0};              UVBAD;  // a clause left
+    f->code.nclauses = 0;                       UVOK;
+    f->code.nclauses = 1;
+    ks[0] = k;
+    qs[0].br.br.cost = 1;
+    f->code.ncatches = -1;                      UVBAD;
+    f->code.ncatches = 2;
+    ks[1] = Catch{0, 2, 0, 1, 0};               UVOK;   // nested
+    ks[1] = Catch{0, 0, 0, 1, 0};               UVOK;
+    ks[1] = Catch{0, 2, -1, 1, 0};              UVBAD;  // overlaps
+    ks[1] = Catch{2, 2, -1, 1, 0};              UVOK;   // a sibling
+    ks[1] = Catch{2, 3, 0, 1, 0};               UVBAD;  // past its parent
+    ks[0].end = 3;                              UVOK;
+    ks[1] = Catch{1, 2, -1, 1, 0};              UVBAD;
+    ks[0] = Catch{2, 3, -1, 0, 1};
+    ks[1] = Catch{2, 3, 0, 1, 0};               UVOK;
+    ks[1] = Catch{0, 3, 0, 1, 0};               UVBAD;  // before its parent
+    ks[0] = k;
+    ks[0].end = 3;
+    f->code.ncatches = 3;
+    ks[1] = Catch{0, 1, 0, 1, 0};
+    ks[2] = Catch{1, 3, 0, 1, 0};               UVOK;   // closed, then
+    ks[2] = Catch{0, 3, 0, 1, 0};               UVBAD;  //   not
+    ks[2] = Catch{1, 2, 1, 1, 0};               UVBAD;  // closed already
+    ks[0] = Catch{0, 1, -1, 0, 1};
+    ks[1] = Catch{1, 1, -1, 1, 0};
+    ks[2] = Catch{1, 1, 1, 1, 0};               UVOK;
+    ks[2] = Catch{1, 1, 0, 1, 0};               UVBAD;  // 0 is closed
+    static Catch kx[4];                     // the same after a decoy, which
+    kx[0] = Catch{0, 0, 0, 0, 0};           //   a chain past -1 would find
+    for (i32 i = 0; i < 3; i++) {
+        kx[i+1] = ks[i];
+    }
+    f->code.catches = kx + 1;                   UVBAD;
+    f->code.catches = ks;
+    f->code.ncatches = 0;
+    f->code.nclauses = 0;
+
+    // A clause landing on an acc variant, paid: THROW 0..2, I32ADD 2..4
+    // putting slot 5, its variant reading it at 4, RETP. And a clause
+    // table that one entry overruns by one, read past its end without
+    // the bound (an ASan build sees it).
+    static Clause qend[1];
+    i32 op = 0;
+    for (; op<IR_COUNT && accfield(irinfo[op].flags)<0; op++) {}
+    expect(op < IR_COUNT);
+    f = uvbegin(16);
+    uvemit(f, IR_THROW);
+    Cell *p = uvemit(f, IR_I32ADD);
+    p[1].r = {5, 1, 2, 0};
+    Cell *v = uvemit(f, op);
+    u16  *fv[] = {&v[1].r.d, &v[1].r.a, &v[1].r.b, &v[1].r.c};
+    *fv[accfield(irinfo[op].flags)] = 5;
+    uvemit(f, IR_RETP);
+    ks[0] = Catch{0, 2, -1, 0, 1};
+    qend[0] = Clause{};
+    qend[0].kind       = CL_CATCHALL;
+    qend[0].br.br.disp = (i32)(p - f->ir);
+    qend[0].br.br.cost = 1;
+    f->code.catches  = ks;
+    f->code.ncatches = 1;
+    f->code.clauses  = qend;
+    f->code.nclauses = 1;                       UVOK;
+    qend[0].br.br.disp = (i32)(v - f->ir);      UVBAD;  // on the variant
+    qend[0].br.br.disp = (i32)(p - f->ir);
+    ks[0].nclauses = 2;                         UVBAD;  // past the table
+    f->code.ncatches = 0;
+    f->code.nclauses = 0;
+
+    // FUEL at 0, CALL at 2 (function 4, (i32) -> (i32)), RETP at 5:
+    // with a node, maps at 0, 2 and the return cell 5
+    static RefNode ns[2];
+    static RefMap  ms[4];
+    static RefSpan ls[2];
+    f  = uvbegin(16);
+    ip = uvemit(f, IR_FUEL);
+    ip[1].w.lo = 1;
+    ip = uvemit(f, IR_CALL);
+    ip[1].r.d  = 5;
+    ip[2].w.lo = 3;
+    uvemit(f, IR_RETP);                         UVOK;
+    ns[0] = RefNode{3, 1, -1};
+    ms[0] = RefMap{0, -1};
+    ms[1] = RefMap{2, 0};
+    ms[2] = RefMap{5, 0};
+    f->code.refnodes  = ns;
+    f->code.nrefnodes = 1;                      UVBAD;  // no maps
+    f->code.refmaps   = ms;
+    f->code.nrefmaps  = 3;                      UVOK;
+    f->code.nrefmaps  = 2;                      UVBAD;  // the return cell
+    f->code.nrefmaps  = 3;
+    f->code.nrefnodes = 0;                      UVBAD;  // maps, no nodes
+    f->code.nrefmaps  = 0;                      UVOK;
+    f->code.nrefnodes = 1;
+    f->code.nrefmaps  = 3;
+    ms[0].cell = 1;                             UVBAD;  // none at 0
+    ms[0].cell = 0;
+    ms[1].cell = 0;                             UVBAD;  // twice
+    ms[1].cell = 1;                             UVBAD;  // none at 2
+    ms[1].cell = 2;
+    ms[2].cell = 6;                             UVBAD;  // past the end
+    ms[2].cell = 5;
+    ms[3] = RefMap{4, -1};
+    ms[2].cell = 3;
+    ms[3].cell = 5;
+    f->code.nrefmaps = 4;                       UVOK;   // one more
+    ms[3].cell = 3;                             UVBAD;
+    ms[3].cell = 5;
+    ms[1].top = 1;                              UVBAD;
+    ms[1].top = -2;                             UVBAD;
+    ms[1].top = 0;
+    ns[0].slot = 15;                            UVOK;
+    ns[0].slot = 16;                            UVBAD;
+    ns[0].slot = 14;
+    ns[0].n    = 2;                             UVOK;   // a span
+    ns[0].n    = 3;                             UVBAD;  //   past the frame
+    ns[0].n    = 0;                             UVBAD;  //   empty
+    ns[0].n    = 1;
+    ns[0].slot = 3;
+    ns[0].up = 0;                               UVBAD;
+    ns[0].up = -2;                              UVBAD;
+    ns[0].up = -1;
+    ns[1] = RefNode{4, 1, 0};
+    f->code.nrefnodes = 2;
+    ms[3].top = 1;                              UVOK;
+    ns[1].up = 1;                               UVBAD;
+    ns[1].up = 0;
+    f->code.nrefnodes = -1;                     UVBAD;
+    f->code.nrefnodes = 2;
+    ls[0] = RefSpan{0, 1};
+    ls[1] = RefSpan{15, 1};
+    f->code.reflocals  = ls;
+    f->code.nreflocals = 2;                     UVOK;
+    ls[1].slot = 16;                            UVBAD;
+    ls[1].slot = 0;                             UVBAD;  // not increasing
+    ls[0].slot = 1;                             UVBAD;
+    ls[0].slot = 0;  ls[1].slot = 1;            UVOK;
+    ls[1].n = 15;                               UVOK;   // to the frame's end
+    ls[1].n = 16;                               UVBAD;
+    ls[1].n = 0;                                UVBAD;
+    ls[1].n = 1;  ls[0].n = 2;                  UVBAD;  // overlapping
+    ls[0].n = 1;                                UVOK;
+    f->code.reflocals = 0;                      UVBAD;
+    f->code.reflocals = ls;                     UVOK;
+    f->code.refmaps   = 0;                      UVBAD;
+    f->code.refmaps   = ms;
+    f->code.refnodes  = 0;                      UVBAD;
+    f->code.refnodes  = ns;                     UVOK;
+
+    uvmod.m.tagtypes = 0;
+    uvmod.m.ntags    = 0;
+}
+
 static void unit_verify()
 {
     uvinit();
@@ -1705,4 +1953,5 @@ static void unit_verify()
     unit_verify_tail();
     unit_verify_memx();
     unit_verify_ref();
+    unit_verify_exn();
 }

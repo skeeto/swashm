@@ -43,8 +43,22 @@
 //   but TCALLR's tail-call rules.
 // - The Code's pslots and rslots equal its type's slot counts, its
 //   funcidx is a defined function's whose type is typeidx, and zfrom + 4
-//   <= frameslots, for CALLZ4's four stores. 3.0's tables (catches,
-//   clauses, ref maps) must be empty until M10 checks them.
+//   <= frameslots, for CALLZ4's four stores.
+// - Exceptions (M10, §11.7): Catch ranges lie in [0, len], each its
+//   parent's (an earlier entry) or within it, after every entry since
+//   that the range follows, in clause order: entry i's clauses come
+//   right after entry i-1's. A clause's kind is CL_*, its tag a tag's
+//   for the catch kinds and 0 for the others, its landing an
+//   instruction start, costing at least 1 at or before the range's
+//   start or inside it, and x plus its values (the tag's parameter
+//   slots, plus 1 for the handle) within the frame. THROW's 't' is a
+//   'b', the span its tag type's parameter slots. Nodes' spans (n >= 1)
+//   lie in the frame and up names an earlier node or -1; maps have cells
+//   increasing below len and tops naming a node or -1; reflocals' spans
+//   (n >= 1) ascend, disjoint, within the frame. A Code without nodes
+//   has no maps; one with nodes has a map at every CHARGES or CALLS
+//   instruction's start and every non-TERMINATOR CALLS instruction's
+//   return cell.
 // - A Code in m->codes sits at its own function's place: CALL and TCALL
 //   name code k, checked against function nfuncimports + k's type, and
 //   run() takes the callee's slot counts from m->codes[k]. A tail call
@@ -171,11 +185,11 @@ enum : i32 {                        // classes of the roles letters
 };
 
 // The class of a roles letter, branch-free: (r*9>>3) & 15 is a perfect
-// hash of the nine letters, and the letter in its slot confirms a match.
+// hash of the ten letters, and the letter in its slot confirms a match.
 static constexpr i32 vfrole(char r)
 {
     i32 h = (u8)r*9>>3 & 15;
-    return "ds?.v?i??l?n??bc"[h]==r ? (i32)(0x6577476776710723u>>4*h & 15)
+    return "dst.v?i??l?n??bc"[h]==r ? (i32)(0x6577476776710523u>>4*h & 15)
                                     : VR_BAD;
 }
 
@@ -198,12 +212,13 @@ static constexpr u32 vfpack(i32 f)
     u64 bit  = (u64)1 << f;
     u64 none = VF_BIT(N) | VF_BIT(BR) | VF_BIT(FUEL) | VF_BIT(TRAP);
     u64 two  = VF_BIT(DAI) | VF_BIT(SAI) | VF_BIT(DI) | VF_BIT(DX) |
-               VF_BIT(CALLX);
+               VF_BIT(CALLX) | VF_BIT(THROW);
     u64 more = VF_BIT(N) | VF_BIT(FUEL) | VF_BIT(TRAP) | VF_BIT(DX) |
                VF_BIT(CALLX) | VF_BIT(CALL) | VF_BIT(CALLI) |
                VF_BIT(BULK) | VF_BIT(BRCM) | VF_BIT(BRTAB) |
                VF_BIT(LANEMEM) | VF_BIT(DASI) | VF_BIT(BRAI) |
-               VF_BIT(BRAS) | VF_BIT(MEMX) | VF_BIT(LANEMEMX);
+               VF_BIT(BRAS) | VF_BIT(MEMX) | VF_BIT(LANEMEMX) |
+               VF_BIT(THROW);
     i32 nf = bit&none ? 0 : bit&two ? 2 : 4;    // fields roles describe
     u32 r  = (bit&more ? (u32)VP_SPECIAL : 0u) |
              (u32)irformats[f].cells<<VP_CELLS |
@@ -284,6 +299,11 @@ static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
             ok   = x==XK_FUNC && vfindex(m, x, (u32)ip[1].ri.i);
             base = ok ? vfcallspan(v, m->functypes[ip[1].ri.i]) : -1;
             break;
+        case FMT_THROW: {
+            ok = x==XK_TAG && vfindex(m, x, (u32)ip[1].ri.i);
+            VfSlots s = vfslots(m, ok ? m->tagtypes[ip[1].ri.i] : ~0ull);
+            base = s.ok ? s.p : -1;
+        } break;
         case FMT_CALL:
             ok   = x==XK_CODE && !ip[2].w.hi &&     // vfindex, inline
                    ip[2].w.lo < (i64)m->nfuncs-m->nfuncimports;
@@ -424,6 +444,71 @@ static iz vfneed(i32 n)
     return 16*(((iz)n + 63)/64) + 7;
 }
 
+// 3.0's tables (§11.7, the readings above), but the maps' presence,
+// which pass 1 checks. Clause landings are marked in v->tgt.
+static b32 vfexn(Vf *v)
+{
+    swashm_Module *m = v->m;
+    Code          *c = v->c;
+    i32 n = c->len, frame = c->frameslots, j = 0;
+    if ((c->ncatches|c->nclauses|c->nrefmaps|c->nrefnodes|c->nreflocals)<0 ||
+        (c->ncatches && !c->catches) || (c->nclauses && !c->clauses) ||
+        (c->nrefmaps && !c->refmaps) || (c->nrefnodes && !c->refnodes) ||
+        (c->nreflocals && !c->reflocals) || (c->nrefmaps && !c->nrefnodes)) {
+        return 0;
+    }
+    for (i32 i = 0; i < c->ncatches; i++) {
+        Catch *k = c->catches + i;
+        i32    p = k->parent;
+        if (p<-1 || p>=i || k->start<0 || k->start>k->end || k->end>n ||
+            (p>=0 && (k->start<c->catches[p].start ||
+                      k->end>c->catches[p].end))) {
+            return 0;
+        }
+        for (i32 q = i-1; q != p; q = c->catches[q].parent) {
+            if (q<0 || c->catches[q].end>k->start) {
+                return 0;                   // p is no open entry
+            }
+        }
+        if (k->clause!=j || k->nclauses<0 || k->nclauses>c->nclauses-j) {
+            return 0;
+        }
+        for (i32 e = j + k->nclauses; j < e; j++) {
+            Clause *q    = c->clauses + j;
+            i64     t    = q->br.br.disp;
+            i32     span = q->kind==CL_CATCHREF || q->kind==CL_CATCHALLREF;
+            if (q->kind < CL_CATCHALL) {
+                b32     ok = vfindex(m, XK_TAG, q->tag);
+                VfSlots s  = vfslots(m, ok ? m->tagtypes[q->tag] : ~0ull);
+                span = s.ok ? span + s.p : frame + 1;
+            } else if (q->kind>CL_CATCHALLREF || q->tag) {
+                return 0;
+            }
+            if (t<0 || t>=n || q->br.br.x>frame-span ||
+                (!q->br.br.cost && (t<=k->start || t<k->end))) {
+                return 0;
+            }
+            v->tgt[t>>6] |= (u64)1 << (t&63);
+        }
+    }
+    b32 ok = j == c->nclauses;
+    for (i32 i = 0; i < c->nrefnodes; i++) {
+        RefNode *r = c->refnodes + i;
+        ok &= r->n>=1 && r->slot<=frame-r->n && r->up>=-1 && r->up<i;
+    }
+    for (i32 i = 0; i < c->nrefmaps; i++) {
+        RefMap *p = c->refmaps + i;
+        ok &= p->cell>=(i ? p[-1].cell+1 : 0) && p->cell<n &&
+              p->top>=-1 && p->top<c->nrefnodes;
+    }
+    for (i32 i = 0; i < c->nreflocals; i++) {
+        RefSpan *r = c->reflocals + i;
+        ok &= r->n>=1 && r->slot<=frame-r->n &&
+              (!i || r[-1].slot+r[-1].n<=r->slot);
+    }
+    return ok;
+}
+
 // Check the invariants run() relies on, for one function, before linking.
 static b32 verify(swashm_Module *m, Code *c, Arena scratch)
 {
@@ -431,10 +516,6 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
     i32 frame = c->frameslots;
     if (!m || n<1 || !c->ir) {
         return 0;
-    }
-    if (c->ncatches || c->nclauses || c->nrefmaps || c->nrefnodes ||
-        c->nreflocals) {
-        return 0;                           // 3.0: checked from M10
     }
     if (c->zfrom>frame-4 || c->zcount>frame-c->zfrom ||
         c->cost>VF_MAXCOST) {
@@ -481,12 +562,17 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
     }
 
     // Pass 1: decode, check fields and the offset map, mark starts
-    VfMap map   = {c->offmap, c->offmap+c->noffmap, -1, 0, 0};
-    b32   calls = 0;
-    i32   last  = 0;
-    i32   put   = -1;                   // the ACCPUT op just before, its r.d
-    i32   ret   = -1;                   // TCALLX/I/I64/R just before: base
-    Vf    v     = {m, c, tgt, n, ~(u64)0, -1};
+    VfMap   map   = {c->offmap, c->offmap+c->noffmap, -1, 0, 0};
+    b32     calls = 0;
+    i32     last  = 0;
+    i32     put   = -1;                 // the ACCPUT op just before, its r.d
+    i32     ret   = -1;                 // TCALLX/I/I64/R just before: base
+    Vf      v     = {m, c, tgt, n, ~(u64)0, -1};
+    RefMap *rm    = c->refmaps;         // the next map, if maps are needed
+    b32     wait  = 0;                  // a call returns here: a map
+    if (!vfexn(&v)) {
+        return 0;
+    }
     for (i32 i = 0, len; i < n; i += len) {
         Cell *ip = c->ir + i;
         if (ip->op >= (u64)IR_COUNT) {
@@ -512,6 +598,15 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
         if ((flags & (TRAPS|CHARGES|CALLS)) && !vfmapped(&map, i, n)) {
             return 0;
         }
+        if (c->nrefnodes && ((flags & (CHARGES|CALLS)) || wait)) {
+            while (rm<c->refmaps+c->nrefmaps && rm->cell<i) {
+                rm++;
+            }
+            if (rm==c->refmaps+c->nrefmaps || rm->cell!=i) {
+                return 0;
+            }
+        }
+        wait = (flags & CALLS) && !(flags & TERMINATOR);
         // A tail call: the callee's results are this function's, and a
         // TCALLX, TCALLI, TCALLI64 or TCALLR is followed by RETN base, R
         // for a host callee

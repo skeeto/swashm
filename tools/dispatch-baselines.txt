@@ -109,15 +109,15 @@
 # mingw rows by the merged trees' cross objects, GNU-15 on the Ubuntu
 # VM): every count and spill count is m9's (above and below), none
 # collapsed. Not re-recorded.
-919 Clang-23 mach-o arm64 cet=0
-931 GNU-16 mach-o arm64 cet=0
-930 Clang-23 elf64-x86-64 cet=0
+920 Clang-23 mach-o arm64 cet=0
+933 GNU-16 mach-o arm64 cet=0
+933 Clang-23 elf64-x86-64 cet=0
 930 Clang-23 elf64-x86-64 cet=1
 693 Clang-23 elf32-i386 cet=0
 932 Clang-23 pe-x86-64 cet=0
-912 GNU-15 elf64-x86-64 cet=1
-916 GNU-16 pe-x86-64 cet=0
-910 GNU-16 pe-i386 cet=0
+914 GNU-15 elf64-x86-64 cet=1
+918 GNU-16 pe-x86-64 cet=0
+911 GNU-16 pe-i386 cet=0
 # M5 spills (m5b core r1, 2026-12): "spills COUNT KEY", run()'s
 # stack-pointer operands, the check on ACCKILL (dispatch.cmake), on m5
 # as the gate ran it, recorded the same way as the counts (Clang x86
@@ -182,12 +182,22 @@
 # Clang pe-x86-64 167 -> 158, GNU-16 pe-x86-64 94 -> 87 (master's 87;
 # TCALLR's release type check included), pe-i386 3765 -> 3689; GNU-15
 # 297 -> 288 (Ubuntu VM).
-spills 58 Clang-23 mach-o arm64 cet=0
+spills 56 Clang-23 mach-o arm64 cet=0
 spills 18 GNU-16 mach-o arm64 cet=0
-spills 347 Clang-23 elf64-x86-64 cet=0
+spills 285 Clang-23 elf64-x86-64 cet=0
 spills 347 Clang-23 elf64-x86-64 cet=1
 spills 1454 Clang-23 elf32-i386 cet=0
 spills 158 Clang-23 pe-x86-64 cet=0
-spills 288 GNU-15 elf64-x86-64 cet=1
-spills 87 GNU-16 pe-x86-64 cet=0
-spills 3689 GNU-16 pe-i386 cet=0
+spills 292 GNU-15 elf64-x86-64 cet=1
+spills 89 GNU-16 pe-x86-64 cet=0
+spills 3706 GNU-16 pe-i386 cet=0
+# M10 (gate round r0, the integration merge): THROW's and THROWREF's
+# handlers and run()'s unwinding exit add a few dispatch branches:
+# Clang arm64 919 -> 920, GNU-16 arm64 931 -> 933, Clang x86-64 930 ->
+# 933, GNU-15 x86-64 912 -> 914 (Ubuntu VM), GNU-16 pe-x86-64 916 ->
+# 918, pe-i386 910 -> 911. Spills: Clang arm64 58 -> 56, Clang x86-64
+# 347 -> 285 (the exit reloads inst and the memory pair only when the
+# instance changes; with an unconditional reload, 459), GNU-16 arm64 18
+# unchanged, GNU-15 288 -> 292, GNU-16 pe-x86-64 87 -> 89, pe-i386 3689
+# -> 3706. Not measured this round, so unchanged: Clang x86-64 cet=1,
+# Clang i386 and Clang pe-x86-64.

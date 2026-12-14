@@ -20,6 +20,13 @@
 // (importmatch, §8.2), and a table initializer fills every element of
 // its own table, which is how a non-nullable table starts out non-null.
 //
+// M10 (§11.7, embed): a tag is an object, its own identity, which
+// imports share; a tag import matches a tag of the identical canonical
+// type. A module's own exnref globals and tables are registered with
+// the exception heap as roots for life (exnroot), in phase 2, sized
+// with the rest (exnrootbytes); imported ones were registered by their
+// maker.
+//
 // This is free and unencumbered software released into the public domain.
 
 struct Plan {
@@ -129,6 +136,25 @@ static u64 satadd(u64 a, u64 b)
     return b>~a ? ~(u64)0 : a+b;
 }
 
+// How many of a module's own globals and tables hold exnrefs (M10), the
+// exception heap's roots.
+struct Traced {
+    i32 nglobals;
+    i32 ntables;
+};
+
+static Traced tracedof(swashm_Module *m)
+{
+    Traced r = {};
+    for (i32 i = m->nglobalimports; i < m->nglobals; i++) {
+        r.nglobals += vttraced(m->globals[i].type);
+    }
+    for (i32 i = m->ntableimports; i < m->ntables; i++) {
+        r.ntables += vttraced(m->tables[i].type);
+    }
+    return r;
+}
+
 // An upper bound of the region bytes phase 2 takes, the hooked bases
 // excepted (§8.1).
 static u64 planbytes(swashm_Store *s, swashm_Module *m)
@@ -160,6 +186,10 @@ static u64 planbytes(swashm_Store *s, swashm_Module *m)
         for (i32 i = m->nmemimports; i < m->nmems; i++) {
             b = satadd(b, sizeof_(m->mems[i].min, PAGE));
         }
+    }
+    Traced tr = tracedof(m);
+    if (tr.nglobals || tr.ntables) {
+        b = satadd(b, (u64)exnrootbytes(s, tr.nglobals, tr.ntables));
     }
     return satadd(b, (u64)canonbytes(s, m));
 }
@@ -314,6 +344,10 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
         u64          *e = take<u64>(a, (iz)d->lim.min);
         tableinit(s, t, cvfromvt(d->type, inst->types), d->lim, e, 0);
         inst->tables[i] = t;
+        if (vttraced(d->type)) {
+            b32 ok = exnroot(s, 0, t);      // sized: cannot fail
+            affirm(ok);
+        }
     }
 
     swashm_Memory *mems = take<swashm_Memory>(a, m->nmems - nm);
@@ -337,6 +371,10 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
         g->magic = M_GLOBAL;
         g->store = s;
         inst->globals[i] = g;
+        if (vttraced(m->globals[i].type)) {
+            b32 ok = exnroot(s, g, 0);      // sized: cannot fail
+            affirm(ok);
+        }
     }
 
     swashm_Tag *tags = take<swashm_Tag>(a, m->ntags - ntag);

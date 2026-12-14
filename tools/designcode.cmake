@@ -15,10 +15,17 @@
 #   - §6.13 names verify.cpp's constexpr tables and every defs.cpp
 #     function that verify() itself calls; its linker paragraph every op
 #     linkcode() names, and its Tables item every op whose flags in
-#     src/irops_*.inc hold X2FTABLE (M6: TCALL and TCALLI);
+#     src/irops_*.inc hold X2FTABLE (M6: TCALL and TCALLI); an item
+#     "**Name** (Mn" for each "// - Name (Mn, §" item of verify.cpp's
+#     header, and no "until Mk" for a k up to the latest such n (M10);
 #   - §7.3 names every other host-call block in src/h_*.inc (a label
 #     ending in "host:", M6's tailhost), and §7.4's step 2 every op
-#     whose label callhostfn() tests for the index slot (M6: TCALLI);
+#     whose label callhostfn() tests for the index slot (M6: TCALLI),
+#     and its hoststatus list every status but OK that callhostfn()'s
+#     switch handles with a case of its own (M10: BADCALL);
+#   - §11.7's size classes start at exnclasses[0], its step 1 names
+#     every op exntailcall() tests, and the function it says saves the
+#     pin count is an interp.cpp function touching npins (M10);
 #   - §9.2's --strict-text row names every suite run with it, and its
 #     CTest wiring every spec timeout in tests/CMakeLists.txt; §9.3's
 #     table every smith-census test there (M6);
@@ -218,6 +225,35 @@ foreach(op IN LISTS fops)
   endif()
 endforeach()
 
+# §6.13: an item for each of verify.cpp's header items that names its
+# milestone, and no promise left for a milestone already reached
+string(REGEX MATCHALL "\n// - [A-Z][A-Za-z ]* \\(M[0-9]+, §" vitems
+       "${verifycpp}")
+if(NOT vitems)
+  message(FATAL_ERROR "designcode: no milestone items in verify.cpp's header")
+endif()
+set(latest 0)
+foreach(it IN LISTS vitems)
+  string(REGEX MATCH "// - ([A-Z][A-Za-z ]*) \\(M([0-9]+)," ignored "${it}")
+  set(name "${CMAKE_MATCH_1}")
+  set(num "${CMAKE_MATCH_2}")
+  if(num GREATER latest)
+    set(latest "${num}")
+  endif()
+  string(FIND "${s613}" "**${name}** (M${num}" at)
+  if(at LESS 0)
+    string(REPLACE " " "-" n "${name}")
+    list(APPEND missing "6.13:item:${n}")
+  endif()
+endforeach()
+string(REGEX MATCHALL "until M[0-9]+" promises "${s613}")
+foreach(p IN LISTS promises)
+  string(REGEX MATCH "[0-9]+$" num "${p}")
+  if(NOT num GREATER latest)
+    list(APPEND missing "6.13:stale:M${num}")
+  endif()
+endforeach()
+
 # §7.3: host-call blocks besides hostcall; §7.4: callhostfn's index slot
 section(s73 7.3)
 file(GLOB hfiles "${ROOT}/src/h_*.inc")
@@ -244,6 +280,69 @@ foreach(op IN LISTS slotops)
     list(APPEND missing "7.4:step2:${up}")
   endif()
 endforeach()
+
+# §7.4: each status callhostfn() handles on its own; a case followed by
+# a statement ends its group
+between(chs "${chf}" "switch (status) {" "\n    }\n" "callhostfn()'s switch")
+string(REPLACE ";" "," chs "${chs}")
+string(REGEX MATCHALL "case SWASHM_[A-Z]+:[^\n]*\n +[^c \n][^\n]*" own
+       "${chs}")
+if(NOT own)
+  message(FATAL_ERROR "designcode: no status cases in callhostfn()")
+endif()
+between(s74s "${s74}\n" "At `hoststatus`" "\n\n" "the hoststatus list in 7.4")
+foreach(c IN LISTS own)
+  string(REGEX MATCH "^case SWASHM_([A-Z]+):" ignored "${c}")
+  set(st "${CMAKE_MATCH_1}")
+  if(NOT st STREQUAL "OK" AND NOT s74s MATCHES "`${st}`")
+    list(APPEND missing "7.4:status:${st}")
+  endif()
+endforeach()
+
+# §11.7: the size classes, the tail calls a host throw looks past, and
+# who saves the pin count
+need(src/exn.cpp)
+file(READ "${ROOT}/src/exn.cpp" exncpp)
+section(s117 11.7)
+if(NOT defscpp MATCHES "exnclasses\\[[A-Z_]+\\] = {[ \n]*([0-9]+),")
+  message(FATAL_ERROR "designcode: no exnclasses in defs.cpp")
+endif()
+set(class0 "${CMAKE_MATCH_1}")
+if(NOT s117 MATCHES "\\*\\*Size classes\\*\\* run from ([0-9]+) B")
+  message(FATAL_ERROR "designcode: no size classes in 11.7")
+endif()
+if(NOT CMAKE_MATCH_1 STREQUAL class0)
+  list(APPEND missing "11.7:classes:${CMAKE_MATCH_1}")
+endif()
+between(etc "${exncpp}" "\nstatic b32 exntailcall(" "\n}\n" "exntailcall() in exn.cpp")
+string(REGEX MATCHALL "labels\\[IR_[A-Z0-9_]+\\]" tops "${etc}")
+if(NOT tops)
+  message(FATAL_ERROR "designcode: no ops in exntailcall()")
+endif()
+between(s1171 "${s117}" "\n1. " "\n2. " "step 1 of 11.7")
+foreach(op IN LISTS tops)
+  string(REGEX REPLACE "^labels\\[IR_|\\]$" "" op "${op}")
+  if(NOT s1171 MATCHES "`${op}`")
+    list(APPEND missing "11.7:tail:${op}")
+  endif()
+endforeach()
+if(NOT s117 MATCHES "`([a-z_]+)` saves the[ \n]+pin[ \n]+count")
+  message(FATAL_ERROR "designcode: no pin count saver in 11.7")
+endif()
+set(saver "${CMAKE_MATCH_1}")
+string(FIND "${interp}" "\nstatic i32 ${saver}(" at)
+set(ok 0)
+if(at GREATER_EQUAL 0)
+  string(SUBSTRING "${interp}" ${at} -1 rest)
+  string(FIND "${rest}" "\n}\n" e)
+  string(SUBSTRING "${rest}" 0 ${e} body)
+  if(body MATCHES "npins")
+    set(ok 1)
+  endif()
+endif()
+if(NOT ok)
+  list(APPEND missing "11.7:pins:${saver}")
+endif()
 
 # §9.2: the strict suites and the timeouts; §9.3: the census tests
 need(tests/CMakeLists.txt)

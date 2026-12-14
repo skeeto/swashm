@@ -94,6 +94,17 @@ static_assert(SWASHM_MAXTYPES < VT_MAXINDEX, "type indexes fit a ValType");
     return !vtisref(t) || (t & VT_NULLABLE);
 }
 
+// Is a value of type t traced (M10, §11.7): an exnref or (ref exn),
+// whose word is an exception heap handle the collector must see? Only
+// the exn hierarchy is: noexn holds nothing but null. For the
+// translator's traced locals and temps (Code.reflocals, refnodes), the
+// verifier, and with cvtraced the collector (payloads by tag type) and
+// the store's traced globals and tables (exnroot).
+[[maybe_unused]] static b32 vttraced(ValType t)
+{
+    return (t & 0xff) == HT_EXN;
+}
+
 
 // Cells and IR ops (§6.1, §6.2)
 
@@ -142,6 +153,8 @@ enum IrOp : i32 {
 //      relations too; in DABI and DASI a shift or rotate count, which
 //      the handler masks to the operand width
 //   l  a lane index, which the handler masks to the shape's lane count
+//   t  a throw base (M10, §11.7): base + P lies in the frame, P being
+//      the parameter slots of the tag's type, m->types[m->tagtypes[X1]]
 // A field an op doesn't use holds 0, which passes any of these checks,
 // since every frame has at least 4 slots (§6.7): DATADROP's ri.d and
 // ri.a, MEMSIZE's ri.a, BRZ's r.b, BULK's r.d for ops that produce
@@ -218,7 +231,9 @@ enum IrOp : i32 {
     F(MEMX,    4, 0, "vs..")    /* r.d loaded or stored value, r.a     */   \
                                 /*   address; cell 2: k offset; cell 3: */  \
                                 /*   w.lo memory (X1), w.hi 0 */            \
-    F(LANEMEMX, 4, 0, "vsvl")   /* LANEMEM's cell 1; cells 2-3 as MEMX */
+    F(LANEMEMX, 4, 0, "vsvl")   /* LANEMEM's cell 1; cells 2-3 as MEMX */ \
+    F(THROW,   2, 0, "t...")    /* ri.d the payload's base, ri.i the    */  \
+                                /*   tag (X1); M10, §11.7 */
 
 enum IrFormat : u8 {
     #define F(name, ...) FMT_##name,
@@ -401,6 +416,8 @@ enum : u8 {                     // how an opcode's immediates decode
     IMM_SHUFFLE,                // 16 lane bytes, each below 32
     IMM_LANE16, IMM_LANE8, IMM_LANE4, IMM_LANE2,    // a lane byte below N
     IMM_MEMLANE0, IMM_MEMLANE1, IMM_MEMLANE2, IMM_MEMLANE3, // memarg, lane
+    IMM_TAG,                    // tag index (throw; M10)
+    IMM_TRYTABLE,               // block type, vec(catch) (try_table; M10)
 };
 
 enum : u8 {                     // which code validates an opcode (§5.4)
@@ -417,7 +434,8 @@ enum : u8 {                     // which code validates an opcode (§5.4)
     WC_BULK,                    // init, copy, fill, drop: xmisc
     WC_REF,                     // ref.null, ref.is_null, ref.func
     WC_LANE,                    // 0xFD lane immediates: xsimd
-};
+    WC_EXN,                     // throw, throw_ref, try_table: validexn
+};                              //   (valid_exn.cpp, M10)
 
 struct WasmOp {
     char const *text;           // the mnemonic
@@ -524,6 +542,18 @@ struct ElemSeg   { u8 mode; ValType type; u32 table; ConstExpr offset;
                    i32 count; ElemItem *items; };
 struct DataSeg   { u8 mode; u32 memory; ConstExpr offset; swashm_Str bytes; };
 
+// Exception handling tables (M10, §11.7's contract). The translator
+// (xlat_exn.cpp) builds them in scratch and copies them to perm with the
+// offset map; the verifier checks them; unwind and collect (exn.cpp)
+// read them. A function without try_table has no catches and clauses,
+// and one that never holds a traced temp no refmaps and refnodes.
+//
+// Catches are in the order their try_tables open, so start never
+// decreases, and a parent comes before its children. Ranges nest
+// properly: a child lies within its parent, siblings don't overlap, and
+// an empty range (a try_table whose body emitted nothing) is allowed.
+// The innermost entry holding cell k is found by catchat: the last entry
+// with start <= k, then parent links until one has k < end.
 struct Catch {                  // 3.0: one try_table, the IR it covers
     i32  start, end;            // cells [start, end)
     i32  parent;                // enclosing try_table's entry, -1 if none
@@ -532,6 +562,13 @@ struct Catch {                  // 3.0: one try_table, the IR it covers
 
 enum : u8 { CL_CATCH, CL_CATCHREF, CL_CATCHALL, CL_CATCHALLREF };
 
+// A clause's br is a branch cell outside the IR, patched by its label
+// like any branch (§6.5, §6.6): disp is the landing's cell index from
+// the start of the IR (origin 0, Patch.origin 0), x the label's base
+// slot, where the values land, and cost the landing's charge. The
+// values: CL_CATCH the tag's parameters from x; CL_CATCHREF those, then
+// the handle; CL_CATCHALL none; CL_CATCHALLREF the handle at x. tag is
+// 0 for the catch_all kinds.
 struct Clause {                 // 3.0
     u8   kind;                  // CL_*
     u32  tag;                   // tag index, for CL_CATCH and CL_CATCHREF
@@ -539,10 +576,30 @@ struct Clause {                 // 3.0
 };                              //   landing's cell index (origin 0), x the
                                 //   label's base slot, then the cost
 
-// 3.0: RefNode is a traced temp, up the one below it or -1. RefMap is a
-// frame paused at cell, its temps from top down.
-struct RefNode { u16 slot; i32 up; };
+// Reference maps. Traced temps form a persistent stack of RefNodes, each
+// a span of n >= 1 slots from slot and the node below it (up, -1 at the
+// bottom). A RefMap says that a frame paused at cell holds the traced
+// temps of the chain from top (-1: none). Maps are sorted by cell, one
+// per cell at most. A Code with refnodes has a map at every pause point:
+// the start of each CHARGES or CALLS instruction (a stop, a throw, a host
+// call in progress), and each CALLS instruction's return cell, the cell
+// after it, where a caller waits (its map includes the call's traced
+// results). A Code without refnodes has no maps, and its frames' traced
+// slots are its reflocals alone. Traced locals (params included) are
+// scanned at every pause point, whatever the map. refmapat finds the map
+// at a cell.
+//
+// Spans keep the tables within §5.5's perm row: a node per traced push,
+// or a slot per traced local, would be O(arity) or O(locals) per input
+// byte. So a span may cover untraced slots too: those words are scanned
+// conservatively, which, every candidate going through exnget, can only
+// keep an object alive longer (§11.7, as a return cell's map does).
+// Nodes: the translator extends its newest node until a map names it.
+// Reflocals: one span covers every traced param, then a span per run of
+// traced declared locals, ascending and disjoint.
+struct RefNode { u16 slot, n; i32 up; };
 struct RefMap  { i32 cell; i32 top; };
+struct RefSpan { u16 slot, n; };
 
 struct Code {                   // one translated function, shared by instances
     Cell    *ir;                // linked IR
@@ -558,7 +615,8 @@ struct Code {                   // one translated function, shared by instances
     Clause  *clauses;   i32 nclauses;
     RefMap  *refmaps;   i32 nrefmaps;   // 3.0 (§11.7): sorted by cell
     RefNode *refnodes;  i32 nrefnodes;  //   traced-temp stacks maps point into
-    u16     *reflocals; i32 nreflocals; //   traced locals, always scanned
+    RefSpan *reflocals; i32 nreflocals; //   traced params and locals, spans
+                                        //   ascending, always scanned
 };
 
 struct swashm_Module {
@@ -774,6 +832,12 @@ struct CanonType {              // one canonical defined type, per store
     return a->depth>=b->depth && a->supers[b->depth]==b;
 }
 
+// vttraced for a canonical value type (M10): exnref or (ref exn).
+[[maybe_unused]] static b32 cvtraced(u64 cv)
+{
+    return (cv & 0xff) == HT_EXN;
+}
+
 struct Frame {                  // one per active Wasm call: 24 B, 12 on 32-bit
     Cell            *ret;       // where the caller continues
     u64             *fp;        // the caller's frame
@@ -799,19 +863,83 @@ struct Activation {             // one nested run() activation
     swashm_Func     *host;      // the host function in between
 };
 
+// The exception heap (M10, §11.7). Objects live in EXN_BLOCK-byte
+// blocks taken from the store region, one size class per block. An
+// object of n payload slots takes EXN_HEADER + 8n bytes, its size, in
+// the smallest class holding that (exnclass): sizes, classes, the
+// collection trigger and the fuel are the same on every host. The
+// handle of the object in slot i with generation g is
+// g << 32 | i << 2 | 3 (exnhandle, §4.7), i at most EXN_MAXSLOT; every
+// word goes through exnget before anything follows it. Freeing an
+// object increments its slot's generation; a slot whose generation
+// would wrap past 2^32 - 1 is retired, never reused.
+//
+// Fuel (§6.6, §16 question 6): a new object costs size / EXN_BYTEFUEL,
+// a collection work / EXN_WORKFUEL, rounded down, as debt (x->debt) that
+// the throw which caused it pays with the rest of its charge. Work
+// counts words examined: root slots, table elements, payload slots
+// traced, objects and slots swept.
+//
+// The trigger: an allocation of a class of b bytes first collects when
+// allocated + b would pass threshold. After a collection, allocated is
+// 0 and threshold max(EXN_MINTHRESH, live, EXN_ROOTWORDS x the root
+// words it scanned), live being the class bytes of the objects it kept.
+// A zero threshold, a new store's, means EXN_MINTHRESH. A forced
+// collection runs when the region has no block left, which only then
+// depends on the host. swashm_newexn never collects (exnnew), but its
+// objects count in allocated, so every throw that makes no object
+// collects when allocated has passed threshold, paying it likewise:
+// otherwise host-made exceptions thrown and dropped would never be
+// collected.
+enum : i32 {
+    EXN_BLOCK     = 16384,      // bytes per block
+    EXN_HEADER    = 16,         // an object's header; payload slots follow
+    EXN_NCLASS    = 20,         // size classes, exnclasses
+    EXN_MINTHRESH = 65536,      // the threshold's floor, in bytes
+    EXN_ROOTWORDS = 8,          // threshold >= this x root words scanned
+    EXN_BYTEFUEL  = 32,         // an object costs size / this
+    EXN_WORKFUEL  = 8,          // a collection costs work / this
+    EXN_MAXSLOT   = (1<<30) - 1,    // the largest handle index
+};
+
+[[maybe_unused]] static constexpr i32 exnclasses[EXN_NCLASS] = {
+    16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536,
+    2048, 3072, 4096, 6144, 8192, 12288, 16384,
+};
+static_assert(exnclasses[EXN_NCLASS-1] == EXN_BLOCK);
+static_assert(EXN_HEADER + 16*SWASHM_MAXPARAMS <= EXN_BLOCK,
+              "the largest exception fits a block");
+
+// The size class of an object of size bytes, or -1 past EXN_BLOCK.
+[[maybe_unused]] static i32 exnclass(iz size)
+{
+    for (i32 i = 0; i < EXN_NCLASS; i++) {
+        if (size <= exnclasses[i]) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 struct Exn {                    // 3.0: an exception object: a 16-byte header
     swashm_Tag *tag;            //   on every host (32-bit hosts pad it),
     u32         slot;           //   then nslots payload slots at offset 16;
     u32         nslots;         //   slot: its handle's index
 };
+static_assert(sizeof(Exn) <= EXN_HEADER);
+
+// An object's payload: nslots slots, the tag's parameters in the call
+// slot encoding (v128 in two).
+[[maybe_unused]] static u64 *exnpayload(Exn *o)
+{
+    return (u64 *)((u8 *)o + EXN_HEADER);
+}
 
 struct ExnSlot {                // 3.0: what a handle index names
     u32  gen;                   // handles must carry this generation
     i32  next;                  // the next free slot, when free
     Exn *obj;                   // 0 when free or retired
 };
-
-enum : i32 { EXN_NCLASS = 20 }; // 3.0: size classes, 32 B to 16 KiB
 
 struct ExnHeap {                // 3.0: the store's exception heap (§11.7)
     ExnSlot        *slots;   i32 nslots, capslots;  i32 freeslot;
@@ -821,11 +949,43 @@ struct ExnHeap {                // 3.0: the store's exception heap (§11.7)
     u8             *class_;         // per block: size class + 1, 0 = empty
     i32            *empty;   i32 nempty;           // reusable empty blocks
     Exn            *free[EXN_NCLASS];              // per size class
-    i64             allocated;      // bytes since the last collection
+    i64             allocated;      // class bytes since the last collection
     i64             threshold;      // collect when allocated would pass it
+    i64             live;           // class bytes the last collection kept
+    i64             ncollect;       // collections so far (swashm_testcollect)
     swashm_Global **globals; i32 nglobals, capglobals;  // traced, store-wide
     swashm_Table  **tables;  i32 ntables,  captables;
     u64            *pins;    i32 npins,    cappins;     // host-made
+};
+
+// The handle of slot index's object at generation gen.
+[[maybe_unused]] static u64 exnhandle(u32 gen, i32 index)
+{
+    return (u64)gen<<32 | (u64)(u32)index<<2 | 3;
+}
+
+// The live exception a word names, or 0 for null, stale or forged words
+// (§11.7). Every use of an exnref word goes through it: handlers, the
+// collector's candidates, the API.
+[[maybe_unused]] static Exn *exnget(ExnHeap *h, u64 w)
+{
+    u32 i = (u32)w >> 2;
+    if ((w & 3) != 3 || i >= (u32)h->nslots) {
+        return 0;
+    }
+    return h->slots[i].gen==(u32)(w >> 32) ? h->slots[i].obj : 0;
+}
+
+// Where a throw lands, as unwind's search found it (exn.cpp): the
+// landing frame's registers, its Code and the matching clause (0:
+// uncaught), and the work, frames passed plus clauses examined.
+struct ExnLanding {
+    i64              work;
+    Frame           *rec;
+    u64             *fp;
+    swashm_Instance *inst;
+    Code            *code;
+    Clause          *clause;
 };
 
 enum : u32 { MEM_HOOKED = 1u<<8 };  // swashm_Memory.flags: from the hook
@@ -931,8 +1091,31 @@ struct swashm_Exec {
     Regs             stop;      // backtrace snapshot of the last trap or stop
     i32              stopdepth;
     i32              stopstatus;    // the status the snapshot was taken for
-    u64              exn;       // 3.0: exception in flight or uncaught
-    i64              debt;      // 3.0: collector work not yet charged
+    u64              exn;       // 3.0: exception in flight or uncaught, a
+                                //   root: swashm_throw's, a nested call's
+                                //   uncaught, Result.exn. Cleared by a
+                                //   call or resume (invoke, resume), a
+                                //   host function returning OK
+                                //   (callhostfn) and a catch (unwind)
+    i64              debt;      // 3.0: collection fuel not yet charged
+                                //   (work / EXN_WORKFUEL), paid by the
+                                //   charge of the throw that caused it,
+                                //   kept only over a resumable stop
+    b32              noresume;  // 3.0: run()'s stop ends the call even in
+                                //   the bottom activation: unwind's rethrow
+                                //   at a host call that fuel can't pay
+                                //   (§16 question 12). enter clears it
+    // 3.0: unwind's search, kept over a resumable stop at the throw at
+    // landip (its frame at landfp and landrec), so that the resume
+    // charges without searching again; landip 0 when none. execreset
+    // clears it, with the debt that stop kept
+    ExnLanding       landing;
+    Cell            *landip;
+    u64             *landfp;
+    Frame           *landrec;
+    i64              intwait;   // 3.0: fuel unwind charged at host throws
+                                //   since it found an interrupt pending;
+                                //   whatever consumes it clears this
     swashm_Exec     *next;      // the store's list
 };
 
@@ -1070,8 +1253,8 @@ struct Ctl {
     u32  stamp;                 // br_table: last instruction that checked it
     i32  inits;                 // M9: LocalInits.nundo at the push
     i32  xframe;                // translator: index of its own state for
-                                //   the frame (label, if-site, 3.0 reftop
-                                //   and Catch entry), 0 for none yet
+                                //   the frame (label, if-site and 3.0
+                                //   Catch entry), 0 for none yet
 };
 static_assert(sizeof(Ctl) <= 32);
 static_assert(SWASHM_MAXPARAMS<=65535 && SWASHM_MAXRESULTS<=65535,
@@ -1252,7 +1435,7 @@ struct Memarg { u64 offset; u32 mem; };
 //   home slot (slot = depth, §6.3), in unreachable code too.
 // - The translator owns locations: Operand.kind, local and imm, and
 //   Ctl.xframe, which indexes the translator's own state for the frame
-//   (label, if-site, reftop, Catch entry); xblock may also set its
+//   (label, if-site, Catch entry); xblock may also set its
 //   frame's dead. At any hook it may rewrite the location of any entry,
 //   for example when it materializes aliases, but never a type, a slot
 //   or a stack height.
@@ -1349,6 +1532,12 @@ struct Memarg { u64 offset; u32 mem; };
 //                          xbr(x, WOP_BRONNULL or WOP_BRONNONNULL, target)
 //   br_table               xbrtable(x, targets, n)
 //   return                 xreturn(x)
+//   try_table (M10)        xtry(x, ctl, clauses, n), below, instead of
+//                            xblock; its end is xend's, ctl->op CTL_TRY
+//   throw (M10)            xthrow(x, WOP_THROW, tag): the tag's params on
+//                            top; then the frame becomes unreachable
+//   throw_ref (M10)        xthrow(x, WOP_THROWREF, 0): the exnref on top;
+//                            then the frame becomes unreachable
 //   0xFD, but v128.const   xsimd(x, row irop, imm, memidx, offset), as
 //                            xsimple: imm points at the lane byte or the
 //                            16 shuffle bytes, else 0
@@ -1413,8 +1602,9 @@ struct Memarg { u64 offset; u32 mem; };
 // - The translator charges its alias scans to x->ld->work (§5.5), which
 //   the validator checks after every instruction.
 // - x->plain selects plain translation (§6.12).
-// - In 3.0, xblock also serves try_table (M10), and xbr the br_on_*
-//   family (br_on_null and br_on_non_null from M9).
+// - In 3.0, xbr also serves the br_on_* family (br_on_null and
+//   br_on_non_null from M9); try_table has its own hook, xtry, and
+//   throw and throw_ref xthrow (M10, valid_exn.cpp below).
 [[maybe_unused]] static void xbegin(Xlat *, Code *, DefType *,
                                     ValType *locals, i32 nlocals);
 [[maybe_unused]] static void xsimple(Xlat *, i32 irop, i32 npop, i32 npush,
@@ -1436,6 +1626,35 @@ struct Memarg { u64 offset; u32 mem; };
 // xlat_simd.cpp: the hook for every 0xFD instruction but v128.const.
 [[maybe_unused]] static void xsimd(Xlat *, i32 irop, u8 *imm, u32 memidx,
                                    u64 offset);
+
+// valid.cpp → valid_exn.cpp (M10, §11.7): throw, throw_ref and
+// try_table, after the opcode byte, under EXCEPTIONS (wasmops rows of
+// class WC_EXN). It decodes the immediates, checks them and the operand
+// types, and calls the hooks below, with the timing above.
+//
+// try_table: the validator decodes the block type and the clauses,
+// resolving each clause's label in the context outside the try_table
+// (as the spec does: label 0 is the try_table's parent), checks each
+// clause's values against its label's types (the tag's params, then for
+// the _ref kinds (ref exn)), then pushes the Ctl as for a block, op
+// CTL_TRY, and unless the frame is dead calls xtry with the clauses in
+// order, each target as an index into x->ctl. clauses lives in scratch
+// and is valid during the hook only. xtry may emit the materialization a
+// block's entry needs, opens the frame's label, and records the Catch
+// entry, its start the cell after anything it emitted, and the clauses'
+// branch cells, linked into their labels' patch chains (Patch.origin 0).
+// xend on a CTL_TRY frame closes the entry's range at the end of the
+// body's IR, before anything xend emits for the frame's own label.
+// throw and throw_ref: xthrow emits THROW base, tag, its payload
+// materialized from base like call arguments, or THROWREF src.
+struct TryClause {
+    u8  kind;                   // CL_*
+    u32 tag;                    // CL_CATCH, CL_CATCHREF: the tag index
+    i32 target;                 // the label's frame: an index into x->ctl
+};
+[[maybe_unused]] static void validexn(Xlat *, Reader *, i32 wop);
+[[maybe_unused]] static void xtry(Xlat *, Ctl *, TryClause *clauses, i32 n);
+[[maybe_unused]] static void xthrow(Xlat *, i32 wasmop, u32 tag);
 
 // xlat.cpp → xlat_simd.cpp: the translator internals xsimd uses (M2 xlat
 // writes them, M3 simdx calls them). xtick counts one non-free
@@ -1495,8 +1714,9 @@ static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1)
 // whether w is a valid funcref word (§4.7). cvword says whether w is a
 // valid word of canonical type cv in s (M9): null only where nullable,
 // a funcref word of a function whose type is a subtype of a concrete cv
-// (canonsub), an externref in its encoding; for callhostfn's results
-// (interp.cpp's hostref) and the API's values.
+// (canonsub), an externref in its encoding, and from M10 an exnref or
+// (ref exn) word that exnget accepts in s's heap (noexn: null only); for
+// callhostfn's results (interp.cpp's hostref) and the API's values.
 [[maybe_unused]] static i64 memgrow(swashm_Store *, swashm_Memory *, u64 pages);
 [[maybe_unused]] static i64 tablegrow(swashm_Store *, swashm_Table *, u64 n,
                                       u64 init);
@@ -1512,11 +1732,68 @@ static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
 // as f->inst for a Wasm function, &store->hostinst for a host function.
 [[maybe_unused]] static i32  invoke(swashm_Exec *, swashm_Func *, u64 *args);
 
-// exn.cpp (M10), declared when it arrives, since an undefined static
-// function warns:
-//   static Exn *exnget(ExnHeap *, u64 w);
-//   static i32  unwind(swashm_Exec *, i32 how);    // UW_THROW, UW_THROWREF,
-//                                                  //   UW_HOST, UW_HOSTTAIL
-//   static u64  exnnew(swashm_Store *, swashm_Tag *, u64 *payload,
-//                      b32 collect);
-//   static i64  collect(swashm_Store *);           // returns its work
+// exn.cpp (M10, §11.7): the exception heap, the throw routine and the
+// collector. exnget, exnclass, exnhandle and exnpayload are above, with
+// the heap.
+//
+// unwind is the one throw routine: run() reaches it at its unwinding
+// exit for THROW (UW_THROW: the payload at fp + ri.d, the tag
+// inst->tags[ri.i]), THROWREF (UW_THROWREF: the word at fp[r.a]) and a
+// host function's SWASHM_EXCEPTION (UW_HOST: the word in x->exn), with
+// x->r synced, ip at the throwing instruction or the host call, and
+// run()'s fuel register folded into x->fuel. It searches, makes room,
+// charges and commits, in that order (§11.7), and only the commit
+// changes program state. A host call made by a tail call (the label at
+// x->r.ip is TCALLX's, TCALLI's, TCALLI64's or TCALLR's, from run(0,
+// &labels)) searches from the caller's frame. It returns:
+//   SWASHM_OK          caught: x->r.ip, fp, rec and inst are the
+//                      landing's, the clause's values written, x->exn 0;
+//                      run() reloads its registers and the memory pair
+//                      from them and dispatches
+//   SWASHM_EXCEPTION   uncaught: x->exn holds the handle
+//   SWASHM_OUTOFFUEL   the charge can't be paid: x->need set, nothing
+//                      changed; at a host call also x->noresume
+//   SWASHM_INTERRUPTED an interrupt was pending: at THROW or THROWREF,
+//                      nothing changed; at a host call only once host
+//                      throws charged a slice (x->intwait) since it was
+//                      found, and with x->noresume
+//   SWASHM_TRAP        x->trap: NULLEXN for a null throw_ref, INTERNAL
+//                      for a word exnget rejects
+//   SWASHM_OOM         no room for an object, even after collecting
+// For every status but OK, x->r is as run() synced it, at the throw.
+// The charge is taken from x->fuel directly, as a refill. A resumable
+// stop (OUTOFFUEL or INTERRUPTED at a throw in the bottom activation)
+// keeps x->debt and the search (x->landing), which the rerun reuses;
+// any other outcome drops both.
+//
+// exnnew makes an object of tag t holding t's parameter slots from
+// payload, already checked, and returns its handle, or 0 when the heap
+// has no room without collecting: it never collects, so no word the
+// host holds is invalidated (swashm_newexn). collect runs a whole
+// collection of s's heap from its exact roots and returns its work
+// (unwind adds work / EXN_WORKFUEL to the throwing exec's debt). Every
+// frame of every exec in s must be at a pause point: true inside unwind
+// and inside any host function. exnpin appends a host-made handle to
+// the pins, which are roots; callhostfn saves the pin count before a
+// host function runs and restores it after. exnroot registers a traced
+// global or table (exactly one of g and t nonzero) as a store-wide root
+// for life: store.cpp's swashm_newglobal and swashm_newtable, and
+// instance.cpp for a module's own traced globals and tables (imported
+// ones were registered by their maker). exnpin and exnroot return 0 on
+// a full region, changing nothing; exnrootbytes is the region space
+// exnroot needs for ng more globals and nt more tables, for
+// instantiate's one-shot sizing (§8.1), after which they cannot fail.
+// catchat is the innermost Catch of c holding cell, or 0; refmapat the
+// map of c at cell, or 0 (§11.7's tables, above). swashm_testcollect
+// (swashm_test.h) is exn.cpp's too.
+enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
+[[maybe_unused]] static i32     unwind(swashm_Exec *, i32 how);
+[[maybe_unused]] static u64     exnnew(swashm_Store *, swashm_Tag *,
+                                       u64 *payload);
+[[maybe_unused]] static i64     collect(swashm_Store *);
+[[maybe_unused]] static b32     exnpin(swashm_Store *, u64 w);
+[[maybe_unused]] static b32     exnroot(swashm_Store *, swashm_Global *g,
+                                        swashm_Table *t);
+[[maybe_unused]] static iz      exnrootbytes(swashm_Store *, i32 ng, i32 nt);
+[[maybe_unused]] static Catch  *catchat(Code *, i32 cell);
+[[maybe_unused]] static RefMap *refmapat(Code *, i32 cell);

@@ -30,10 +30,14 @@
 # M9 merge of master (M8 and its amendment): every file's line is
 # master's (the 7 relaxed-simd/ files) or m9's (its 22), and only the
 # total moved (231 files).
+# M10: the integration merge of exnfront, exnheap, embed and tests added
+# the lines of the 4 exceptions/ files and of binary, exports, imports
+# and instance, which need EXCEPTIONS (239 files); no other line moved.
 address: digest: ace9aeb0ff3cc2e8 commands 259
 align: digest: c35d6330714e4afb commands 119
 annotations: digest: 24222ce1f0c6d75e commands 10
 binary-leb128: digest: a864802aa16622f2 commands 91
+binary: digest: 47f165cd6c5cbf6d commands 127
 block: digest: 69e35160dfad434f commands 208
 br: digest: fdd1825618b18f42 commands 97
 br_if: digest: 3e61f4f17944918a commands 119
@@ -58,6 +62,11 @@ custom: digest: 7d851f684343d355 commands 11
 data: digest: 0b2e2d7925d340fd commands 65
 elem: digest: f56a1d997de7f0c5 commands 148
 endianness: digest: d31ae3ea4afd7938 commands 69
+exceptions/tag: digest: 3241b47a7c2041bd commands 8
+exceptions/throw: digest: c85d4de7e9257b5b commands 13
+exceptions/throw_ref: digest: 983aa012ddac6173 commands 15
+exceptions/try_table: digest: 0759aa94313b348c commands 59
+exports: digest: f1c5fca5343bc145 commands 97
 f32: digest: 7505f66b7d2c8cf4 commands 2512
 f32_bitwise: digest: b2056b29cd8c8673 commands 364
 f32_cmp: digest: c95fdc2ac7f3b7f9 commands 2407
@@ -77,7 +86,9 @@ i32: digest: 1283e0c8b8bdd32c commands 458
 i64: digest: 7e0a75c815df6b9f commands 414
 id: digest: 750edfbbe9b87f4a commands 1
 if: digest: 00cf948d8b617446 commands 217
+imports: digest: 980ced36b98a5fee commands 196
 inline-module: digest: 4235f34862a9729f commands 1
+instance: digest: 96c98b60f73fbe65 commands 20
 int_exprs: digest: cd3e0c44261b2d46 commands 108
 int_literals: digest: 567aefb97376d7dc commands 31
 labels: digest: 14e48bd5c7b4bffc commands 29
@@ -261,4 +272,4 @@ utf8-custom-section-id: digest: c0b576a30c0422af commands 176
 utf8-import-field: digest: 2a769fdd8d7f40e6 commands 176
 utf8-import-module: digest: 30bdd943f58664fa commands 176
 utf8-invalid-encoding: digest: 4606e51fac5ac546 commands 0
-total: digest 968263bb2ca9c83a files 231
+total: digest b851bd76ce2271da files 239

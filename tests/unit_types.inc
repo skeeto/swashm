@@ -181,7 +181,7 @@ static void unit_registry()
     // Bad types change nothing
     front = s->region.beg;
     byte *back = s->region.end;
-    swashm_Type bad[3] = {SWASHM_ANYREF, SWASHM_EXNREF|SWASHM_NONNULL, 0};
+    swashm_Type bad[3] = {SWASHM_ANYREF, SWASHM_EQREF|SWASHM_NONNULL, 0};
     for (i32 i = 0; i < 3; i++) {
         expect(!canonhost(s, bad+i, 1, 0, 0));
         expect(!canonhost(s, 0, 0, bad+i, 1));
@@ -314,7 +314,8 @@ static void unit_cv()
     expect(cvcheck(0, SWASHM_V128) == VT_V128);
     expect(cvcheck(0, SWASHM_FUNCREF) == VT_FUNCREF);
     expect(cvcheck(0, SWASHM_EXTERNREF) == VT_EXTERNREF);
-    expect(!cvcheck(0, SWASHM_EXNREF) && !cvcheck(0, 0));
+    expect(cvcheck(0, SWASHM_EXNREF) == VT_EXNREF && !cvcheck(0, 0));
+    expect(cvcheck(0, SWASHM_NULLEXNREF|SWASHM_NONNULL) == HT_NOEXN);
     expect(cvcheck(0, SWASHM_FUNCREF | SWASHM_NONNULL) == HT_FUNC);
     expect(!cvcheck(0, SWASHM_CONCRETE | 1));
     expect(!cvcheck(0, (u64)1<<40 | SWASHM_I32));
@@ -684,6 +685,20 @@ static void unit_rectypes()
         "integer representation too long");
     MAL(MOD3(SEC(1, "\x01\x50\x01\x80\x80\x80\x80\x08\x60\x00\x00")),
         "malformed type index");
+    // A function import's type is 3.0's typeuse too, as a tag's; 2.0
+    // reads a plain var, so there an index from 2^31 is only unknown
+    MAL(MOD3(SEC(1, "\x01\x60\x00\x00"),
+             SEC(2, "\x01\x01m\x01" "f\x00\x80\x80\x80\x80\x08")),
+        "malformed type index");
+    MAL(MODX(0, 0, SEC(1, "\x01\x60\x00\x00"),
+             SEC(2, "\x01\x01m\x01" "f\x00\x80\x80\x80\x80\x08")),
+        "malformed type index");
+    INV(MODX(SWASHM_F_V2, 0, SEC(1, "\x01\x60\x00\x00"),
+             SEC(2, "\x01\x01m\x01" "f\x00\x80\x80\x80\x80\x08")),
+        "unknown type");
+    INV(MOD3(SEC(1, "\x01\x60\x00\x00"),
+             SEC(2, "\x01\x01m\x01" "f\x00\xff\xff\xff\xff\x07")),
+        "unknown type");
     MAL(MOD3(SEC(1, "\x01\x4e\x05\x60\x00\x00")), "length out of bounds");
     MAL(MOD3(SEC(1, "\x01\x50\x09\x60\x00\x00")), "length out of bounds");
     MAL(MOD3(SEC(1, "\x01\x60\x01\x64\x7a\x00")), "malformed heap type");
@@ -836,7 +851,7 @@ static void unit_cvsub()
     expect(!cvcheck(s, SWASHM_FUNCREF | SWASHM_CONCRETE));
     expect(!cvcheck(s, SWASHM_FUNCREF | (u64)1<<32));
     expect(!cvcheck(s, SWASHM_I32 | SWASHM_NONNULL));
-    expect(!cvcheck(s, SWASHM_NULLEXNREF) && !cvcheck(s, SWASHM_EXNREF));
+    expect(!cvcheck(s, SWASHM_EXNREF | (u64)1<<32));          // M10
     expect(!cvcheck(s, SWASHM_ANYREF) && !cvcheck(s, SWASHM_NULLREF));
     expect(!cvcheck(s, SWASHM_FUNCREF | 0x400));
 

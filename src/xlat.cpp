@@ -41,7 +41,13 @@ struct Xframe {                 // the translator's state for a Ctl
                                 //   its end
     Label   els;                // IF: the false edge's, the else arm
     Xframe *nextloop;           // loops bound in the current chain
+    i32     catchx;             // CTL_TRY: its Catch entry (M10)
 };
+
+struct Xcatch {                 // a Catch entry being built (M10)
+    Catch   k;                  // its clause field is set by xfinish
+    Clause *clauses;            // in scratch, never moved: patches and
+};                              //   sites point at their branch cells
 
 struct Xstate {
     Cell     *ir;               // the body's first cell, at perm->beg
@@ -73,7 +79,37 @@ struct Xstate {
     u8       *map;              // the offset map, in scratch
     i32       nmap, capmap;
     i32       mapcell, mapat;   // its last entry
+
+    // Exception handling (M10, xlat_exn.cpp), all in scratch
+    Xcatch   *catches;          // try_tables, in the order they open
+    i32       ncatches, capcatches;
+    i32       nclauses;         // their clauses, in all
+    i32       trycur;           // the innermost open entry, -1 if none
+    RefNode  *nodes;            // the traced temps' persistent stack
+    i32       nnodes, capnodes;
+    i32       reftop;           // its top: the stack's traced temps, but
+                                //   for nodes at or above x->top
+    i32       refnew;           // the newest node if no map names it yet,
+                                //   free to grow or shrink, else -1
+    i32       refgrp, refat;    // the node of instruction refat's traced
+                                //   pushes, -1 for none
+    RefMap   *maps;             // sorted by cell, once nnodes > 0
+    i32       nmaps, capmaps;
+    i32       retcell;          // a call's return cell awaiting its map,
+                                //   -1 for none
+    RefSpan  *reflocals;        // traced params and locals, spans
+    i32       nreflocals;
 };
+
+// xlat_exn.cpp: the reference map at an op's start and return cell, the
+// clause edges, and the tables' copy to perm.
+static void xrefop(Xlat *, i32 cell);
+static void xrefunmap(Xlat *, i32 cell);
+static void xrefstep(Xlat *);
+static void xrefloop(Xlat *, Ctl *);
+static void xexnbegin(Xlat *, ValType *locals, i32 nlocals, i32 nparams);
+static void xexnend(Xlat *, Ctl *);
+static b32  xexnfinish(Xlat *);
 
 
 // Emission
@@ -133,6 +169,7 @@ static void xmapadd(Xlat *x, i32 cell)
     xuleb(t, (u32)(x->at - t->mapat));
     t->mapcell = cell;
     t->mapat   = x->at;
+    xrefop(x, cell);
 }
 
 // The last instruction is final: no fusion rewrites it any more. If the
@@ -386,13 +423,14 @@ static void xbindloop(Xlat *x, Xframe *f)
 
 // Point branch cell br at label l: backward to a bound loop label, with
 // its cost now, else a forward patch and a site waiting for the cost.
-static void xedgeto(Xlat *x, Cell *br, Label *l, b32 backward)
+// Its displacement counts from cell at: br's own, or for a try_table's
+// clause, outside the IR, 0 (xlat_exn.cpp).
+static void xedgeat(Xlat *x, Cell *br, i32 at, Label *l, b32 backward)
 {
     Xstate *t = x->t;
     if (x->err->status || t->dead) {
         return;
     }
-    i32 at = (i32)(br - t->ir);
     if (backward) {
         u32 cost = l->closed ? l->chain : t->acc - l->base;
         affirm(cost>=1 && cost<=65535);
@@ -411,6 +449,11 @@ static void xedgeto(Xlat *x, Cell *br, Label *l, b32 backward)
     l->patches = p;
     s->next    = l->sites;
     l->sites   = s;
+}
+
+static void xedgeto(Xlat *x, Cell *br, Label *l, b32 backward)
+{
+    xedgeat(x, br, (i32)(br - x->t->ir), l, backward);
 }
 
 static Xframe *xframeof(Xlat *x, Ctl *c)
@@ -449,6 +492,7 @@ static Xframe *xframenew(Xlat *x, Ctl *c)
     *f = Xframe{};
     f->label.pos = -1;
     f->els.pos   = -1;
+    f->catchx    = -1;
     t->frames[depth] = f;
     c->xframe = depth + 1;
     return f;
@@ -697,6 +741,7 @@ static Cell *xaddbr(Xlat *x, Cell *br, XmapAt m)
     }
     u16 src = c[1].ri.a;
     u32 k   = (u32)c[1].ri.i;
+    xrefunmap(x, t->last);                  // the branch moves to the add
     x->perm->beg = (byte *)(c + 4);         // 2 + 3 cells become 4
     xset(c, 0, 4*(iz)sizeof(Cell));
     c[0].op   = (u64)fo;
@@ -894,6 +939,7 @@ static void xbegin(Xlat *x, Code *c, DefType *type, ValType *locals,
     if (xframenew(x, x->ctl)) {
         xopen(x, xsite(x, 0, SITE_CODE));
     }
+    xexnbegin(x, locals, nlocals, type->nparams);
 }
 
 // nop, drop, select, the fixed-signature rows, ref.is_null, and from M9
@@ -1163,9 +1209,10 @@ static void xlocal(Xlat *x, i32 wasmop, u32 index)
     xtick(x);
     i32 l = t->lslot ? t->lslot[index] : (i32)index;
     i32 w = vtwidth(x->locals[index]);
-    if (wasmop == WOP_LOCALGET) {
+    b32 r = vttraced(x->locals[index]);     // a traced temp is never an
+    if (wasmop == WOP_LOCALGET) {           //   alias (M10, §11.7)
         xpeak(x, x->top + w);
-        if (x->plain) {
+        if (x->plain || r) {
             xcopy(x, x->top, l, w);
         } else {
             xalias(x, l);
@@ -1185,11 +1232,18 @@ static void xlocal(Xlat *x, i32 wasmop, u32 index)
         xinvalidate(x, l);
         if (kind == E_CONST) {
             xconstto(x, l, imm);
-        } else if (kind==E_LOCAL || !xretarget(x, e, l)) {
+        } else if (kind==E_LOCAL || (r && wasmop==WOP_LOCALTEE) ||
+                   !xretarget(x, e, l)) {
             xcopy(x, l, src, w);
         }
+        if (kind==E_CONST && r && wasmop==WOP_LOCALTEE) {
+            x->out.kind = E_CONST;          // still pending, for its home
+            x->out.imm  = imm;
+        } else if (r) {
+            t->last = -1;   // no BRCOPY: the popped temp is live until
+        }                   //   the COPY, but the br's map won't say so
     }
-    if (wasmop==WOP_LOCALTEE && !x->plain) {
+    if (wasmop==WOP_LOCALTEE && !x->plain && !r) {
         xalias(x, l);                       // plain: still in its home slot
     }
 }
@@ -1267,6 +1321,7 @@ static void xblock(Xlat *x, Ctl *c)
         for (i32 k = 0; k < c->nparams; k++) {
             xmat(x, xopd(x, k));
         }
+        xrefloop(x, c);                     // M10: its label writes them
         xbindloop(x, f);
         return;
     }
@@ -1322,6 +1377,9 @@ static void xend(Xlat *x, Ctl *c)
     Xstate *t = x->t;
     Xframe *f = xframeof(x, c);
     xpeak(x, x->top);
+    if (c->op == CTL_TRY) {
+        xexnend(x, c);                      // the range closes here
+    }
     if (c->op == CTL_FUNC) {
         if (!t->dead) {
             xreturnop(x);
@@ -1785,6 +1843,7 @@ static void xfinish(Xlat *x)
 {
     Xstate *t = x->t;
     Code   *c = x->code;
+    xrefstep(x);
     affirm(!t->open && !t->naliases);
     i32 frame = c->zfrom + (c->zcount>4 ? c->zcount : 4);
     frame = frame>t->peak ? frame : t->peak;
@@ -1810,6 +1869,9 @@ static void xfinish(Xlat *x)
         xcpy(map, t->map, t->nmap);
         c->offmap  = map;
         c->noffmap = t->nmap;
+    }
+    if (!xexnfinish(x)) {
+        return;
     }
     if (vfneed(c->len) > x->scratch->end-x->scratch->beg) {
         fail(x->err, SWASHM_OOM, "out of memory");  // verify's bitmaps

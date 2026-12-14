@@ -25,8 +25,8 @@
 #   -b BUILDS   build types (default "Debug Release")
 #   -e N        spec2 runs must pass exactly N commands (default 52893,
 #               the 148 files of G-spec2; "" for no check)
-#   -E N        spec3 runs likewise (default 62562, the 231 runnable files
-#               of the 241 outside gc/ with M8's and M9's; "" for no check)
+#   -E N        spec3 runs likewise (default 63097, the 239 runnable files
+#               of the 241 outside gc/ with M10's; "" for no check)
 #   -d DIGEST   the digest step's runner arguments (host.sh): default
 #               --digest; "none" skips the step
 #
@@ -62,7 +62,7 @@ SPEC2=
 SPEC3=
 BUILDS="Debug Release"
 EXPECT=52893
-EXPECT3=62562
+EXPECT3=63097
 DIGEST=--digest
 while getopts o:r:wk:s:t:b:e:E:d: opt; do
     case $opt in

@@ -14,7 +14,8 @@
 //   and fuel compared (§6.12). It knows the ops these bodies use.
 // Owner: M2 xlat; M6 tail adds the tail calls, M7 memx the M and 64
 // forms, through the hooks (unit_xmhook) until the validator has them,
-// and M9 refx the reference ops likewise (unit_xref).
+// and M9 refx the reference ops likewise (unit_xref); M10 exnfront the
+// exception tables, translated and verified but not run (unit_xexn).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -2558,6 +2559,396 @@ static void unit_xref()
     unit_xrefasnn();
 }
 
+// Exception handling (M10): each body in unit_vexninit's module,
+// translated in both modes, verified, and its tables inspected.
+static Code *unit_xexnload(XT *x, b32 plain)
+{
+    x->plain = plain;
+    Err e = unit_xload(x);
+    expect(unit_xok(e));
+    if (!unit_xok(e)) {
+        fprintf(stderr, "unit_xexn: %d \"%.*s\" at %d\n", e.status,
+                (int)e.message.len, (char *)e.message.data, (int)e.offset);
+        return 0;
+    }
+    expect(unit_xcheck(x->codes + 1));
+    return x->codes + 1;
+}
+
+static b32 unit_xmapis(Code *c, i32 i, i32 cell, i32 top)
+{
+    return i<c->nrefmaps && c->refmaps[i].cell==cell &&
+           c->refmaps[i].top==top;
+}
+
+// The words a Code's maps cover, summed: what collections scan of its
+// frames, which plain and optimized translations must agree on.
+static i32 unit_xmapwords(Code *c)
+{
+    i32 n = 0;
+    for (i32 i = 0; i < c->nrefmaps; i++) {
+        for (i32 j = c->refmaps[i].top; j >= 0; j = c->refnodes[j].up) {
+            n += c->refnodes[j].n;
+        }
+    }
+    return n;
+}
+
+static void unit_xexn()
+{
+    XT *x = &unit_xt;
+    i32 words[2][3] = {};
+    for (b32 plain = 0; plain < 2; plain++) {
+        // A caught throw: the range covers THROW, the clause lands after
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x00, 0x02,0x40, 0x1f,0x40,0x01, 0x02,0x00,
+              0x08,0x00, 0x0b, 0x0b, 0x0b);
+        Code *c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->ncatches==1 && c->nclauses==1 && !c->nrefnodes &&
+                   !c->nrefmaps && !c->nreflocals);
+            Catch k = c->catches[0];
+            expect(k.start==0 && k.end==2 && k.parent==-1 && !k.clause &&
+                   k.nclauses==1);
+            expect(c->ir[0].op==IR_THROW && c->ir[1].ri.d==0 &&
+                   !c->ir[1].ri.i);
+            Clause q = c->clauses[0];
+            expect(q.kind==CL_CATCHALL && !q.tag && q.br.br.disp==2 &&
+                   !q.br.br.x);
+        }
+
+        // A loop's clause is backward and costs its chain; an empty
+        // range's 0 becomes 1
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x00, 0x03,0x40, 0x1f,0x40,0x01, 0x02,0x00,
+              0x41,0x01, 0x1a, 0x08,0x00, 0x0b, 0x0b, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            Clause q = c->clauses[0];
+            expect(q.br.br.disp==0 && q.br.br.cost==3);
+        }
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x00, 0x03,0x40, 0x1f,0x40,0x01, 0x02,0x00, 0x0b,
+              0x0b, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            Catch  k = c->catches[0];
+            Clause q = c->clauses[0];
+            expect(k.start==0 && k.end==0);
+            expect(q.br.br.disp==0 && q.br.br.cost==1);
+        }
+
+        // Nested: the inner entry's parent, and labels outside each;
+        // a catch's values at its label's base
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x00, 0x41,0x07, 0x02,0x7f, 0x1f,0x40,0x01,
+              0x02,0x01, 0x1f,0x40,0x01, 0x00,0x01,0x01, 0x41,0x05,
+              0x08,0x01, 0x0b, 0x0b, 0x41,0x00, 0x0b, 0x1a, 0x1a, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->ncatches==2 && c->nclauses==2);
+            expect(c->catches[0].parent==-1 && c->catches[1].parent==0);
+            expect(c->catches[1].clause==1 &&
+                   c->catches[0].start<=c->catches[1].start &&
+                   c->catches[1].end<=c->catches[0].end);
+            Clause q = c->clauses[1];
+            expect(q.kind==CL_CATCH && q.tag==1 && q.br.br.x==1);
+        }
+
+        // A try_table's params go home before its range
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x01,0x01,0x7f, 0x20,0x00, 0x1f,0x07,0x00, 0x1a,
+              0x0b, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->ncatches==1 && c->catches[0].start==2 &&
+                   c->ir[0].op==IR_COPY);
+        }
+
+        // An exnref local: copied, never aliased, then THROWREF; the
+        // temp's node and the map at the throw
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x01,0x01,0x69, 0x20,0x00, 0x0a, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->nreflocals==1 && !c->reflocals[0].slot &&
+                   c->reflocals[0].n==1);
+            expect(c->ir[0].op==IR_COPY && c->ir[1].r.d==1 &&
+                   !c->ir[1].r.a);
+            expect(c->ir[2].op==IR_THROWREF && c->ir[3].r.a==1);
+            expect(c->nrefnodes==1 && c->refnodes[0].slot==1 &&
+                   c->refnodes[0].n==1 && c->refnodes[0].up==-1);
+            expect(c->nrefmaps==1 && unit_xmapis(c, 0, 2, 0));
+        }
+
+        // local.tee of an exnref keeps it home; local.set may retarget
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x01,0x02,0x69, 0x20,0x00, 0x22,0x01, 0x21,0x00,
+              0x20,0x01, 0x0a, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->nreflocals==1 && !c->reflocals[0].slot &&
+                   c->reflocals[0].n==2);
+            expect(unit_xcount(c, IR_THROWREF) == 1);
+        }
+
+        // Calls returning exnrefs: maps at each call's start and return
+        // cell, the earlier ones empty, filled in at the first node
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        x->t.functypes[1] = 26;
+        x->t.functypes[2] = 26;
+        XFUNC(x, 1, 0x00, 0x10,0x02, 0x10,0x02, 0x1a, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->ir[0].op==IR_CALL && c->ir[3].op==IR_CALL);
+            expect(c->nrefnodes==2 && c->refnodes[1].up==0);
+            expect(c->nrefmaps==3 && unit_xmapis(c, 0, 0, -1) &&
+                   unit_xmapis(c, 1, 3, 0) && unit_xmapis(c, 2, 6, 1));
+        }
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        x->t.functypes[2] = 26;
+        XFUNC(x, 1, 0x00, 0x41,0x00, 0x04,0x40, 0x0b, 0x10,0x02, 0x1a,
+              0x10,0x02, 0x1a, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {                        // a map at every pause point
+            expect(c->nrefnodes == 2);
+            for (i32 i = 0, m = 0; i < c->len; i += unit_xlen(c, i)) {
+                u32 f = irinfo[c->ir[i].op].flags;
+                if (f & (CHARGES|CALLS)) {
+                    for (; m<c->nrefmaps && c->refmaps[m].cell<i; m++) {}
+                    expect(m<c->nrefmaps && c->refmaps[m].cell==i);
+                }
+            }
+        }
+
+        // Reflocals are spans (§5.5): one over every traced param, a
+        // gap among them included, then runs of traced declared locals
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        unit_vtype(&x->t, 0, "xix:");
+        XFUNC(x, 1, 0x03, 0x01,0x69, 0x01,0x7f, 0x02,0x69, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->nreflocals == 2);
+            expect(c->reflocals[0].slot==0 && c->reflocals[0].n==4);
+            expect(c->reflocals[1].slot==5 && c->reflocals[1].n==2);
+        }
+
+        // A call's traced results are one node, spanning an untraced
+        // one; a pop into a node a map names shrinks a copy, and the
+        // next call's results start a node over it
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        unit_vtype(&x->t, 26, ":xixx");
+        x->t.functypes[2] = 26;
+        XFUNC(x, 1, 0x00, 0x10,0x02, 0x1a, 0x1a, 0x10,0x02, 0x1a, 0x1a,
+              0x1a, 0x1a, 0x1a, 0x1a, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->ir[0].op==IR_CALL && c->ir[3].op==IR_CALL);
+            expect(c->nrefnodes == 3);
+            RefNode *n = c->refnodes;
+            expect(n[0].slot==0 && n[0].n==4 && n[0].up==-1);
+            expect(n[1].slot==0 && n[1].n==2 && n[1].up==-1);
+            expect(n[2].slot==2 && n[2].n==4 && n[2].up==1);
+            expect(c->nrefmaps==3 && unit_xmapis(c, 0, 0, -1) &&
+                   unit_xmapis(c, 1, 3, 1) && unit_xmapis(c, 2, 6, 2));
+        }
+
+        // ref.null exn gets a node, in both modes alike (M10 fix round
+        // v1: plain's temp had one and optimized's pending constant
+        // none, so collection fuel differed)
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x00, 0xd0,0x69, 0x0a, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->nrefnodes==1 && !c->refnodes[0].slot &&
+                   c->refnodes[0].n==1);
+            expect(c->nrefmaps==1 && !c->refmaps[0].top);
+            words[plain][0] = unit_xmapwords(c);
+        }
+
+        // A loop's traced param gets a node as it opens, whatever it
+        // entered as, nullexnref or ref.null exn over an i32: its label's
+        // edges and landings write it with no push to follow (VX-1)
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x00, 0xd0,0x74, 0x03,0x18, 0x0a, 0x0b, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->nrefnodes==1 && !c->refnodes[0].slot &&
+                   c->refnodes[0].n==1);
+            expect(c->nrefmaps==1 && !c->refmaps[0].top);
+            words[plain][1] = unit_xmapwords(c);
+        }
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x00, 0x41,0x00, 0xd0,0x69, 0x03,0x18, 0x0a, 0x0b,
+              0x1a, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            i32 i = 0;
+            while (i<c->len && c->ir[i].op!=IR_THROWREF) {
+                i += unit_xlen(c, i);
+            }
+            i32 m = 0;
+            for (; m<c->nrefmaps && c->refmaps[m].cell!=i; m++) {}
+            expect(m < c->nrefmaps);
+            i32 top = m<c->nrefmaps ? c->refmaps[m].top : -1;
+            expect(top>=0 && c->refnodes[top].slot==1 &&
+                   c->refnodes[top].n==1);
+            words[plain][2] = unit_xmapwords(c);
+        }
+    }
+    for (i32 i = 0; i < 3; i++) {
+        expect(words[0][i] == words[1][i]);
+    }
+    unit_xinit(x);
+}
+
+// The traced tables' amplified shapes within §5.5's perm row, loaded at
+// exactly the documented perm and scratch: many traced locals from one
+// local entry, a call's many traced results pushed again and again,
+// and a type of alternating traced params shared by many functions, the
+// latter two with untraced values between (the gate's M10 r0 repros).
+enum { UX_LOCALS, UX_RESULTS, UX_PARAMS };
+
+static UnitMod unit_xexnshape(i32 shape, i32 n, i32 k)
+{
+    UnitMod b = {};
+    b.buf = unitbuf;
+    b.cap = countof(unitbuf);
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&b, (u8)WASMHDR[i]);
+    }
+    switch (shape) {
+    case UX_LOCALS: {
+        umvec(&b, 1, 1, "\x60\x00\x00", 3);
+        umvec(&b, 3, 1, "\x00", 1);
+        umbegin(&b, 10);
+        umbyte(&b, 1);
+        iz at = b.len;
+        umbyte(&b, 0);              // body size, patched
+        umbyte(&b, 1);
+        umu32(&b, (u32)n);
+        umbyte(&b, 0x69);
+        umbyte(&b, 0x0b);
+        b.buf[at] = (u8)(b.len - at - 1);
+        umend(&b);
+    } break;
+    case UX_RESULTS:                // f: () -> r^n, g: r^n -> r^n, h: f's
+        umbegin(&b, 1);
+        umbyte(&b, 2);
+        for (i32 t = 0; t < 2; t++) {
+            umbyte(&b, 0x60);
+            umu32(&b, (u32)(t ? n : 0));
+            for (i32 i = 0; t && i < n; i++) {
+                umbyte(&b, i%2 ? 0x7f : 0x69);
+            }
+            umu32(&b, (u32)n);
+            for (i32 i = 0; i < n; i++) {
+                umbyte(&b, i%2 ? 0x7f : 0x69);
+            }
+        }
+        umend(&b);
+        umvec(&b, 3, 3, "\x00", 1);
+        b.buf[b.len-2] = 1;         // f, g, h: types 0, 1, 0
+        umbegin(&b, 10);
+        umbyte(&b, 3);
+        for (i32 i = 0; i < 2; i++) {
+            umbyte(&b, 3);
+            umbyte(&b, 0);
+            umbyte(&b, 0x00);
+            umbyte(&b, 0x0b);
+        }
+        umu32(&b, (u32)(4 + 2*k));
+        umbyte(&b, 0);
+        umbyte(&b, 0x10);
+        umbyte(&b, 0);
+        for (i32 i = 0; i < k; i++) {
+            umbyte(&b, 0x10);
+            umbyte(&b, 1);
+        }
+        umbyte(&b, 0x0b);
+        umend(&b);
+        break;
+    case UX_PARAMS:                 // k functions of (exnref i32)^n -> ()
+        umbegin(&b, 1);
+        umbyte(&b, 1);
+        umbyte(&b, 0x60);
+        umu32(&b, (u32)(2*n));
+        for (i32 i = 0; i < n; i++) {
+            umbyte(&b, 0x69);
+            umbyte(&b, 0x7f);
+        }
+        umbyte(&b, 0);
+        umend(&b);
+        umbegin(&b, 3);
+        umu32(&b, (u32)k);
+        for (i32 i = 0; i < k; i++) {
+            umbyte(&b, 0);
+        }
+        umend(&b);
+        umvec(&b, 10, k, "\x02\x00\x0b", 3);
+        break;
+    }
+    return b;
+}
+
+static void unit_xexnperm()
+{
+    struct { i32 shape, n, k; } cases[] = {
+        {UX_LOCALS,  40000, 0},
+        {UX_LOCALS,  SWASHM_MAXLOCALS, 0},
+        {UX_RESULTS, 1000,  100},
+        {UX_PARAMS,  250,   1000},
+    };
+    for (i32 i = 0; i < countof(cases); i++) {
+        UnitMod b = unit_xexnshape(cases[i].shape, cases[i].n, cases[i].k);
+        expect(b.len < b.cap);
+        iz pcap = SWASHM_LOAD_PERM_PER_BYTE*b.len + SWASHM_LOAD_PERM_FIXED;
+        iz scap = SWASHM_LOAD_SCRATCH_PER_BYTE*b.len +
+                  SWASHM_LOAD_SCRATCH_FIXED;
+        expect(pcap+scap <= countof(unit_vmem));
+        swashm_Arena      perm    = {unit_vmem, unit_vmem+pcap};
+        swashm_Arena      scratch = {unit_vmem+pcap, unit_vmem+pcap+scap};
+        swashm_LoadConfig conf    = {SWASHM_F_V3, 0};
+        swashm_Load r = swashm_load(&perm, scratch,
+                                    swashm_Str{b.buf, b.len}, &conf);
+        expect(unitverdict(r, SWASHM_OK, ""));
+        if (r.status) {
+            fprintf(stderr, "unit_xexnperm: case %d, %d \"%.*s\"\n",
+                    (int)i, r.status, (int)r.message.len,
+                    (char *)r.message.data);
+        }
+        if (r.module) {
+            Code *c = r.module->codes + (cases[i].shape==UX_RESULTS ? 2 : 0);
+            switch (cases[i].shape) {
+            case UX_LOCALS:
+                expect(c->nreflocals==1 && c->reflocals[0].n==cases[i].n);
+                break;
+            case UX_RESULTS:
+                expect(c->nrefnodes <= 2*(cases[i].k + 1));
+                break;
+            case UX_PARAMS:
+                expect(c->nreflocals==1 && !c->reflocals[0].slot &&
+                       c->reflocals[0].n==2*cases[i].n-1);
+                break;
+            }
+        }
+    }
+}
+
 static void unit_xlat()
 {
     unit_xsum();
@@ -2577,4 +2968,8 @@ static void unit_xlat()
     unit_xtail();
     unit_xmemx();
     unit_xref();
+    if (unit_vreaders()) {
+        unit_xexn();
+        unit_xexnperm();
+    }
 }

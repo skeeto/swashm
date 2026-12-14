@@ -28,6 +28,14 @@
 // 2.0; concrete indexes are store-relative, as swashm_reftype makes
 // them.
 //
+// M10 (§11.7, embed): exnref words are handles into the store's
+// exception heap, and cvword accepts one exactly when exnget finds a
+// live exception (noexn: null only), so every exnref the host passes,
+// as an argument, a result, a global or a table element, is checked
+// there. An exnref global or table is registered as a heap root for
+// life (exnroot) when made. A tag is an object of a function type with
+// no results.
+//
 // M7 (§11.4, memh): memories and tables of either address type. An i64
 // memory's type allows 2^48 pages and an i64 table's any u64 max, but
 // mempages and tableelems cap both as they do i32 ones (memmax,
@@ -243,7 +251,8 @@ static b32 funcword(swashm_Store *s, u64 w)
 
 // Is w a valid word of canonical type cv in s (§4.7, M9)? A concrete
 // function reference needs a function whose type is cv's or a declared
-// subtype of it.
+// subtype of it. An exnref (M10) needs a live exception of s's heap,
+// exactly what exnget accepts; the bottom types hold null alone.
 static b32 cvword(swashm_Store *s, u64 cv, u64 w)
 {
     u32 code = (u32)(cv & 0xff);
@@ -264,6 +273,8 @@ static b32 cvword(swashm_Store *s, u64 cv, u64 w)
     }
     case HT_EXTERN:
         return (w & 3) == 2;
+    case HT_EXN:
+        return exnget(&s->exns, w) != 0;
     }
     return 0;
 }
@@ -439,7 +450,8 @@ void swashm_release(swashm_Store *s)
     s->magic  = 0;
 }
 
-// Return an idle exec to its base: no frames, nothing running.
+// Return an idle exec to its base: no frames, nothing running. A throw's
+// kept search and unpaid collection debt (unwind) go with the frames.
 static void execreset(swashm_Exec *x)
 {
     x->r        = Regs{};
@@ -449,6 +461,8 @@ static void execreset(swashm_Exec *x)
     x->r.inst   = &x->store->hostinst;
     x->r.top    = x->stack;
     x->depth    = 0;
+    x->landip   = 0;
+    x->debt     = 0;
 }
 
 swashm_Exec *swashm_newexec(swashm_Store *s, swashm_ExecConfig *config)
@@ -842,13 +856,19 @@ swashm_Table *swashm_newtable(swashm_Store *s, swashm_ExternType *type,
     u64           avail = (u64)(a->end - a->beg);
 
     // Elements 8-aligned, as tablegrow's new blocks are, even where
-    // alignof(u64) is 4 (i686 SysV): growing in place needs it
+    // alignof(u64) is 4 (i686 SysV): growing in place needs it. A table
+    // of exnrefs is a root of the exception heap for life (M10), and
+    // registering it changes nothing when it fails
     byte *e = t && lim.min<=avail/8 ? makebytes(a, (iz)(lim.min*8), 8) : 0;
     if (!e) {
         a->beg = mark;
         return 0;
     }
     tableinit(s, t, cv, lim, (u64 *)e, w.word);
+    if (cvtraced(cv) && !exnroot(s, 0, t)) {
+        a->beg = mark;              // nothing points at it yet
+        return 0;
+    }
     return t;
 }
 
@@ -907,7 +927,9 @@ swashm_Global *swashm_newglobal(swashm_Store *s, swashm_ExternType *type,
     if (!cv || !toslots(s, type->type, init, val)) {
         return 0;
     }
-    swashm_Global *g = make<swashm_Global>(&s->region);
+    Arena         *a    = &s->region;
+    byte          *mark = a->beg;
+    swashm_Global *g    = make<swashm_Global>(a);
     if (!g) {
         return 0;
     }
@@ -917,6 +939,10 @@ swashm_Global *swashm_newglobal(swashm_Store *s, swashm_ExternType *type,
     g->mut    = !!(type->flags & SWASHM_MUTABLE);
     g->magic  = M_GLOBAL;
     g->store  = s;
+    if (cvtraced(cv) && !exnroot(s, g, 0)) {
+        a->beg = mark;              // an exnref global is a root (M10);
+        return 0;                   //   nothing points at it yet
+    }
     return g;
 }
 

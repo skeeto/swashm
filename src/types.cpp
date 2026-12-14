@@ -192,8 +192,9 @@ static CanonType *cvtype(swashm_Store *s, u64 cv)
 
 // A host's type in a store: the 2.0 types, and from M9 (FUNCREFS) the
 // non-null references, the bottom types nofunc and noextern, and
-// concrete references to the store's function types. exn and noexn
-// wait for M10, the GC types for GC.
+// concrete references to the store's function types; from M10 exn and
+// noexn (exnref words, checked against the store's exception heap by
+// cvword). The GC types wait for GC.
 static u64 cvcheck(swashm_Store *s, swashm_Type t)
 {
     switch (t) {
@@ -210,6 +211,8 @@ static u64 cvcheck(swashm_Store *s, swashm_Type t)
     case SWASHM_EXTERNREF:
     case SWASHM_NULLFUNCREF:
     case SWASHM_NULLEXTERNREF:
+    case SWASHM_EXNREF:
+    case SWASHM_NULLEXNREF:
         return t>>32 ? 0 : low | nullable;
     case (u32)VT_CONCRETE | (u32)SWASHM_CONCRETE: {
         u64        cv = VT_CONCRETE | nullable | (t>>32)<<CV_INDEX;

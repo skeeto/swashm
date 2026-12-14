@@ -1236,3 +1236,33 @@ against 0.14 s.
 
 Every M5 target still passes on every Mac setup, and no 2.0 kernel is
 more than 5% slower than at M5 by best-of.
+
+## The throw kernel (M10)
+
+`bench/kernels/throw.wat`, design §10.1's "throw/catch and
+throw/`catch_ref` loops", hand-written since C has no Wasm exceptions
+and assembled by `wasm-tools parse` (337 bytes); `throw.c` computes the
+same checksum natively, without throwing. Each round of `run(n)` throws
+twice: `$e` from one frame below a `try_table` whose `catch` lands the
+payload, on odd rounds only, and `$f` from four frames down to a
+`catch_ref`, which makes an exception object that every 16th round
+rethrows with `throw_ref` and the rest drop, for the heap to collect.
+`run.py --build-kernels` checks it with `wasm-tools validate`: 2.0 plus
+exceptions, and not 2.0 alone. Neither wasm3 nor wabt runs exceptions,
+so it runs on swashm and natively only.
+
+The checksum at n 1000000 is 289610752, and at the smoke n 1000 it is
+2587413856, which the `bench/throw` CTest checks like every other
+kernel's. Until master has exceptions, `--cost master` leaves it out:
+master's build skips it (`--skip-internal`, a MALFORMED load), its row
+reads n/a and no verdict covers it.
+
+The kernel is marked `throw!`: outside every geomean and the §10.2
+targets, like `simd*`, and counted in each cost mode's "every kernel".
+Its seconds, timed by hand in M10's gate rounds before it joined
+`run.py`'s set (design §17, best of the round's runs; no wasm3 column):
+
+| kernel | n | Mac clang 23 | Mac GCC 16 |
+|---|---:|---:|---:|
+| throw! | 1000000 | 0.066-0.069 s | 0.068-0.074 s |
+| throw! | 3000000 | 0.197-0.203 s | 0.208-0.220 s |

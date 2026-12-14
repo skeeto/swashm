@@ -10,7 +10,8 @@
 //   - any other input drives a generator of mostly well-formed IR for a
 //     function of a built-in module (below), and then the mutations;
 //     after a "\0M7\0" prefix, of the M7 built-in module, with an i64
-//     memory, a second and a third memory and a table64.
+//     memory, a second and a third memory and a table64; after a
+//     "\0EH\0" prefix, of the M10 built-in module, with tags.
 // The generator knows the tail calls' rules (§11.1): TCALLX, TCALLI,
 // TCALLI64 and TCALLR are usually followed by RETN base, R, and a tail
 // callee's results usually take the function's R slots, so variants of
@@ -34,7 +35,12 @@
 // a memory), TCALLI64 and the M7 built-in module, M9 refx TCALLR. CALLR,
 // TCALLR, BRNULL, BRNONNULL and REFASNN come up as any op does; run, they
 // meet the chaos hook's slot values, which their handlers must check
-// (§4.7: a word called from a slot).
+// (§4.7: a word called from a slot). M10 exnfront: the exception tables
+// (catches, clauses, ref maps and nodes, reflocals) are copied for each
+// variant, generated now and then for a generated function (nested
+// catch entries with clauses of every kind, a node and the maps it
+// needs), and mutated; with the M10 built-in module's tags, generated
+// THROWs and tagged clauses pass too (M10 fix round v1).
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -53,6 +59,7 @@ enum : i32 {
     MAXINPUT  = 1<<16,
     MAXCELLS  = 1<<16,              // per generated or mutated function
     MAXMAP    = 1<<17,
+    MAXTAB    = 1<<16,              // entries per exception table
     ROUNDS    = 24,                 // mutation rounds per input
     MAXRUNS   = 2,                  // accepted variants run per input
 };
@@ -128,6 +135,48 @@ static u8 builtin7[] = {
     0x41, 0x00, 0x0b, 0x00
 };
 
+// The M10 built-in module (wasm-tools 1.264.0, stripped): the built-in
+// module plus tags 0 [], 1 [i32], 2 [v128 v128 v128] and 3 [exnref i32]
+// (types 0, 4, 5, 6), and a seventh function, f6, with nested
+// try_tables, every clause kind, throw and throw_ref, so that unlinking
+// it gives real tables. For an input with its prefix (fveh), fvgen
+// emits THROW of these tags and fvgenexn tagged clauses.
+static u8 builtineh[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x34, 0x09, 0x60,
+    0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x04, 0x7f, 0x7e, 0x7d,
+    0x7c, 0x01, 0x7e, 0x60, 0x02, 0x7b, 0x7f, 0x03, 0x7f, 0x7f, 0x7f, 0x60,
+    0x01, 0x7f, 0x00, 0x60, 0x03, 0x7b, 0x7b, 0x7b, 0x00, 0x60, 0x02, 0x69,
+    0x7f, 0x00, 0x60, 0x00, 0x02, 0x69, 0x7f, 0x60, 0x00, 0x04, 0x7b, 0x7b,
+    0x7b, 0x69, 0x03, 0x08, 0x07, 0x00, 0x01, 0x02, 0x03, 0x01, 0x00, 0x00,
+    0x04, 0x07, 0x02, 0x70, 0x00, 0x04, 0x6f, 0x00, 0x02, 0x05, 0x04, 0x01,
+    0x01, 0x01, 0x02, 0x0d, 0x09, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x05,
+    0x00, 0x06, 0x06, 0x36, 0x06, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7e, 0x01,
+    0x42, 0x00, 0x0b, 0x7c, 0x01, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x0b, 0x7f, 0x00, 0x41, 0x07, 0x0b, 0x70, 0x01, 0xd0, 0x70,
+    0x0b, 0x7b, 0x01, 0xfd, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07, 0x24,
+    0x07, 0x02, 0x66, 0x30, 0x00, 0x00, 0x02, 0x66, 0x31, 0x00, 0x01, 0x02,
+    0x66, 0x32, 0x00, 0x02, 0x02, 0x66, 0x33, 0x00, 0x03, 0x02, 0x66, 0x34,
+    0x00, 0x04, 0x02, 0x66, 0x35, 0x00, 0x05, 0x02, 0x66, 0x36, 0x00, 0x06,
+    0x09, 0x13, 0x03, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x01, 0x02, 0x03,
+    0x01, 0x00, 0x02, 0x04, 0x00, 0x03, 0x00, 0x01, 0x04, 0x0c, 0x01, 0x02,
+    0x0a, 0x90, 0x01, 0x07, 0x02, 0x00, 0x0b, 0x10, 0x06, 0x01, 0x7f, 0x01,
+    0x7e, 0x01, 0x7d, 0x01, 0x7c, 0x01, 0x7b, 0x01, 0x7f, 0x20, 0x00, 0x0b,
+    0x06, 0x01, 0x02, 0x7f, 0x42, 0x00, 0x0b, 0x0a, 0x01, 0x01, 0x7e, 0x41,
+    0x00, 0x41, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x20, 0x00, 0x0b, 0x0f,
+    0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xfc, 0x08, 0x01, 0x00, 0xfc,
+    0x09, 0x00, 0x0b, 0x53, 0x01, 0x01, 0x69, 0x02, 0x69, 0x1f, 0x40, 0x01,
+    0x03, 0x00, 0x41, 0x01, 0x08, 0x01, 0x0b, 0x00, 0x0b, 0x21, 0x00, 0x02,
+    0x7f, 0x02, 0x40, 0x1f, 0x40, 0x02, 0x00, 0x01, 0x01, 0x02, 0x00, 0x20,
+    0x00, 0x0a, 0x0b, 0x0b, 0x41, 0x00, 0x0b, 0x1a, 0x02, 0x07, 0x02, 0x08,
+    0x1f, 0x40, 0x02, 0x01, 0x02, 0x00, 0x00, 0x03, 0x01, 0x02, 0x40, 0x1f,
+    0x40, 0x01, 0x00, 0x00, 0x00, 0x20, 0x00, 0x41, 0x02, 0x08, 0x03, 0x0b,
+    0x0b, 0x08, 0x00, 0x0b, 0x00, 0x0b, 0x1a, 0x1a, 0x1a, 0x1a, 0x0f, 0x0b,
+    0x1a, 0x1a, 0x0b, 0x0b, 0x14, 0x02, 0x00, 0x41, 0x08, 0x0b, 0x05, 0x68,
+    0x65, 0x6c, 0x6c, 0x6f, 0x01, 0x07, 0x70, 0x61, 0x73, 0x73, 0x69, 0x76,
+    0x65
+};
+
 struct Fv {                         // the process-wide work areas
     byte *perm;     iz nperm;       // the module
     byte *scratch;  iz nscratch;    // loads and checks
@@ -136,6 +185,11 @@ struct Fv {                         // the process-wide work areas
     Cell *ir;                       // a variant
     Cell *keep;                     // the variant's IR before verify
     u8   *basemap, *map;
+    Catch   *catches[2];            // the exception tables: the base's,
+    Clause  *clauses[2];            //   then the variant's
+    RefMap  *maps[2];
+    RefNode *nodes[2];
+    RefSpan *locals[2];
 };
 
 static Fv fv;
@@ -156,6 +210,17 @@ static void fvinit()
     fv.keep     = (Cell *)malloc(MAXCELLS * sizeof(Cell));
     fv.basemap  = (u8 *)malloc(MAXMAP);
     fv.map      = (u8 *)malloc(MAXMAP);
+    for (i32 i = 0; i < 2; i++) {
+        fv.catches[i] = (Catch *)malloc(MAXTAB * sizeof(Catch));
+        fv.clauses[i] = (Clause *)malloc(MAXTAB * sizeof(Clause));
+        fv.maps[i]    = (RefMap *)malloc(MAXTAB * sizeof(RefMap));
+        fv.nodes[i]   = (RefNode *)malloc(MAXTAB * sizeof(RefNode));
+        fv.locals[i]  = (RefSpan *)malloc(MAXTAB * sizeof(RefSpan));
+        if (!fv.catches[i] || !fv.clauses[i] || !fv.maps[i] ||
+            !fv.nodes[i] || !fv.locals[i]) {
+            abort();
+        }
+    }
     if (!fv.perm || !fv.scratch || !fv.region || !fv.base || !fv.ir ||
         !fv.keep || !fv.basemap || !fv.map) {
         abort();
@@ -278,6 +343,20 @@ static i32 fvrslots(swashm_Module *m, u32 t)
     return n;
 }
 
+// Slots tag t's params take, or -1 for no such tag (M10).
+static i32 fvtagslots(swashm_Module *m, u32 t)
+{
+    if (t>=(u32)m->ntags || m->tagtypes[t]>=(u32)m->ntypes) {
+        return -1;
+    }
+    DefType *d = m->types + m->tagtypes[t];
+    i32 n = 0;
+    for (i32 i = 0; i < d->nparams; i++) {
+        n += vtwidth(d->vals[i]);
+    }
+    return n;
+}
+
 // A tail call's callee index of kind k (XK_CODE, XK_FUNC or XK_TYPE),
 // from a random start, whose type's results take R slots, as verify
 // requires; or i when there is none.
@@ -385,6 +464,9 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
     i32  nstarts = 0;
     for (i32 t = 0; t <= ninsn; t++) {
         i32 op = rdbelow(r, IR_COUNT);
+        if (m->ntags && rdbyte(r)%8==0) {   // the M10 module: throws
+            op = rdbyte(r)%4 ? IR_THROW : IR_THROWREF;
+        }
         if (t == ninsn) {
             i32 ends[] = {IR_RETP, IR_RET1, IR_RETN, IR_TRAP, IR_BR,
                           IR_BRTABLE, IR_BRM, IR_BRCOPY};
@@ -445,6 +527,9 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
             ip[2].k    = fvoffset(r);
             ip[3].w.lo = fvindex(r, m, x1);
             break;
+        case FMT_THROW:
+            ip[1].ri.i = (i32)fvindex(r, m, x1);
+            break;
         }
         b32 tail = op-(u32)IR_TCALL<3 || op==IR_TCALLI64 || op==IR_TCALLR;
         if (tail && rdbyte(r)%4) {                  // a callee R can take
@@ -467,6 +552,9 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         case FMT_CALLI:
             base = fvspan(m, ip[2].w.lo);
             break;
+        case FMT_THROW:
+            base = fvtagslots(m, (u32)ip[1].ri.i);
+            break;
         }
 
         // Cell 1 by roles, where they apply
@@ -479,9 +567,10 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
             nf = 0;
             break;
         case FMT_DAI: case FMT_SAI: case FMT_DI: case FMT_DX: case FMT_CALLX:
+        case FMT_THROW:
             nf = 2;
-            ip[1].ri.i = in.format==FMT_DX || in.format==FMT_CALLX ?
-                         ip[1].ri.i : (i32)rdu32(r);
+            ip[1].ri.i = in.format==FMT_DX || in.format==FMT_CALLX ||
+                         in.format==FMT_THROW ? ip[1].ri.i : (i32)rdu32(r);
             break;
         }
         i32 v[4]  = {};
@@ -496,7 +585,8 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
             case 'v': v[j] = rdbelow(r, frame - in.width + 1);      break;
             case 's': v[j] = rdbelow(r, frame);                     break;
             case 'd': v[j] = rdbelow(r, frame - span + 1);          break;
-            case 'b': v[j] = base<0 ? 0 : rdbelow(r, frame - base + 1);
+            case 'b': case 't':
+                      v[j] = base<0 ? 0 : rdbelow(r, frame - base + 1);
                       break;
             case 'c': case 'i': case 'l': v[j] = (i32)(rdu32(r) & 0xffff);
                       break;
@@ -565,6 +655,229 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
 }
 
 
+// The exception tables (M10)
+
+// Copy src's tables into work area w for dst. Returns 0 if one is too
+// big, or negative, when dst keeps none.
+static b32 fvtables(Code *dst, Code *src, i32 w)
+{
+    i32 n[] = {src->ncatches, src->nclauses, src->nrefmaps,
+               src->nrefnodes, src->nreflocals};
+    for (i32 i = 0; i < 5; i++) {
+        if (n[i]<0 || n[i]>MAXTAB) {
+            dst->ncatches = dst->nclauses = dst->nrefmaps = 0;
+            dst->nrefnodes = dst->nreflocals = 0;
+            return 0;
+        }
+    }
+    if (src->ncatches) {
+        memcpy(fv.catches[w], src->catches, (uz)n[0]*sizeof(Catch));
+    }
+    if (src->nclauses) {
+        memcpy(fv.clauses[w], src->clauses, (uz)n[1]*sizeof(Clause));
+    }
+    if (src->nrefmaps) {
+        memcpy(fv.maps[w], src->refmaps, (uz)n[2]*sizeof(RefMap));
+    }
+    if (src->nrefnodes) {
+        memcpy(fv.nodes[w], src->refnodes, (uz)n[3]*sizeof(RefNode));
+    }
+    if (src->nreflocals) {
+        memcpy(fv.locals[w], src->reflocals, (uz)n[4]*sizeof(RefSpan));
+    }
+    dst->catches   = fv.catches[w];
+    dst->clauses   = fv.clauses[w];
+    dst->refmaps   = fv.maps[w];
+    dst->refnodes  = fv.nodes[w];
+    dst->reflocals = fv.locals[w];
+    return 1;
+}
+
+// Sometimes give a generated function tables that pass: nested catch
+// entries over instruction starts, each with up to three clauses of any
+// kind landing on starts (tagged ones only with the M10 module's tags),
+// a traced span as a node and another as a local, and a map at each
+// pause point.
+static void fvgenexn(Rd *r, swashm_Module *m, Code *c)
+{
+    if (rdbyte(r)%4 || c->frameslots<1) {
+        return;
+    }
+    i32 *starts  = (i32 *)fv.keep;      // free until the variant exists
+    i32  nstarts = 0;
+    for (i32 i = 0; i < c->len;) {
+        i32 l = irlen(c->ir+i, c->len-i);
+        if (!l) {
+            break;
+        }
+        starts[nstarts++] = i;
+        i += l;
+    }
+    starts[nstarts] = c->len;
+    if (!nstarts) {
+        return;
+    }
+
+    // Entries in start order: each opens at or after the last one's
+    // start and the ends of those closed since, within its parent, the
+    // innermost open one. Ranges are start indexes, [a, b].
+    Catch  *ks    = fv.catches[0];
+    Clause *qs    = fv.clauses[0];
+    i32     nk    = 0;
+    i32     nq    = 0;
+    i32     want  = 1 + rdbelow(r, 8);
+    i32     at    = 0;
+    i32     ends[8];
+    i32     open[8];
+    i32     nopen = 0;
+    for (; nk < want; nk++) {
+        while (nopen && (nopen==8 || rdbyte(r)%2 ||
+                         at>ends[open[nopen-1]])) {
+            i32 o = open[--nopen];
+            at = at>ends[o] ? at : ends[o];
+        }
+        i32 hi = nopen ? ends[open[nopen-1]] : nstarts;
+        i32 a  = at + rdbelow(r, hi - at + 1);
+        i32 b  = a + rdbelow(r, hi - a + 1);
+        i32 nc = rdbelow(r, 4);
+        Catch *k = ks + nk;
+        *k = Catch{starts[a], starts[b], nopen ? open[nopen-1] : -1, nq, nc};
+        for (i32 i = 0; i < nc; i++) {
+            Clause *q    = qs + nq++;
+            u8      kind = (u8)(rdbyte(r) % 4);
+            kind = m->ntags || kind>=CL_CATCHALL ? kind : kind + 2;
+            *q = Clause{};
+            q->kind = kind;
+            i32 span = kind==CL_CATCHREF || kind==CL_CATCHALLREF;
+            if (kind < CL_CATCHALL) {
+                q->tag = fvindex(r, m, XK_TAG);
+                i32 p  = fvtagslots(m, q->tag);
+                span  += p<0 ? 0 : p;
+            }
+            i32 t = starts[rdbelow(r, nstarts)];
+            q->br.br.disp = t;
+            q->br.br.cost = (u16)(rdbelow(r, 2) + (t<=k->start || t<k->end));
+            q->br.br.x    = (u16)(span>c->frameslots ? 0 :
+                                  rdbelow(r, c->frameslots - span + 1));
+        }
+        ends[nk]      = b;
+        open[nopen++] = nk;
+        at            = a;
+    }
+    c->ncatches = nk;
+    c->nclauses = nq;
+    u16 ns = (u16)rdbelow(r, c->frameslots);
+    u16 nn = (u16)(1 + rdbelow(r, c->frameslots-ns));
+    u16 ls = (u16)rdbelow(r, c->frameslots);
+    u16 ln = (u16)(1 + rdbelow(r, c->frameslots-ls));
+    fv.nodes[0][0]  = RefNode{ns, nn, -1};
+    fv.locals[0][0] = RefSpan{ls, ln};
+    c->nrefnodes  = 1;
+    c->nreflocals = 1;
+    c->nrefmaps   = 0;
+    b32 wait = 0;
+    for (i32 i = 0; i<c->len && c->nrefmaps<MAXTAB;) {
+        i32 l = irlen(c->ir+i, c->len-i);
+        if (!l) {
+            break;
+        }
+        u32 fl = irinfo[c->ir[i].op].flags;
+        if ((fl & (CHARGES|CALLS)) || wait || rdbyte(r)%16==0) {
+            fv.maps[0][c->nrefmaps++] = RefMap{i, rdbyte(r)%2 ? 0 : -1};
+        }
+        wait = (fl & CALLS) && !(fl & TERMINATOR);
+        i += l;
+    }
+    c->catches   = fv.catches[0];
+    c->clauses   = fv.clauses[0];
+    c->refmaps   = fv.maps[0];
+    c->refnodes  = fv.nodes[0];
+    c->reflocals = fv.locals[0];
+}
+
+static i32 fvnudge(Rd *r, i32 v)
+{
+    return (i32)((u32)v + (u32)rdbelow(r, 5) - 2);
+}
+
+static void fvmutexn(Rd *r, Code *c)
+{
+    switch (rdbyte(r) % 8) {
+    case 0:
+        if (c->ncatches) {
+            Catch *k = c->catches + rdbelow(r, c->ncatches);
+            i32   *f[] = {&k->start, &k->end, &k->parent, &k->clause,
+                          &k->nclauses};
+            i32   *p = f[rdbelow(r, 5)];
+            *p = fvnudge(r, *p);
+        }
+        break;
+    case 1:
+        if (c->nclauses) {
+            Clause *q = c->clauses + rdbelow(r, c->nclauses);
+            switch (rdbyte(r) % 5) {
+            case 0: q->kind = (u8)rdbelow(r, 5);                    break;
+            case 1: q->tag  = rdedge(r, rdbelow(r, 4));             break;
+            case 2: q->br.br.disp = fvnudge(r, q->br.br.disp);      break;
+            case 3: q->br.br.cost = (u16)rdbelow(r, 2);             break;
+            case 4: q->br.br.x = (u16)rdedge(r, c->frameslots);     break;
+            }
+        }
+        break;
+    case 2:
+        if (c->nrefnodes) {
+            RefNode *n = c->refnodes + rdbelow(r, c->nrefnodes);
+            switch (rdbyte(r) % 3) {
+            case 0: n->slot = (u16)rdedge(r, c->frameslots);        break;
+            case 1: n->n    = (u16)rdedge(r, c->frameslots);        break;
+            case 2: n->up   = fvnudge(r, n->up);                    break;
+            }
+        }
+        break;
+    case 3:
+        if (c->nrefmaps) {
+            RefMap *p = c->refmaps + rdbelow(r, c->nrefmaps);
+            if (rdbyte(r) % 2) {
+                p->cell = fvnudge(r, p->cell);
+            } else {
+                p->top = fvnudge(r, p->top);
+            }
+        }
+        break;
+    case 4:
+        if (c->nreflocals) {
+            RefSpan *l = c->reflocals + rdbelow(r, c->nreflocals);
+            if (rdbyte(r) % 2) {
+                l->slot = (u16)rdedge(r, c->frameslots);
+            } else {
+                l->n    = (u16)rdedge(r, c->frameslots);
+            }
+        }
+        break;
+    case 5:
+        switch (rdbyte(r) % 5) {
+        case 0: c->ncatches   -= c->ncatches   > 0;                 break;
+        case 1: c->nclauses   -= c->nclauses   > 0;                 break;
+        case 2: c->nrefmaps   -= c->nrefmaps   > 0;                 break;
+        case 3: c->nrefnodes  -= c->nrefnodes  > 0;                 break;
+        case 4: c->nreflocals -= c->nreflocals > 0;                 break;
+        }
+        break;
+    case 6:
+        if (c->nrefmaps > 1) {              // one map goes from the middle
+            i32 i = rdbelow(r, c->nrefmaps);
+            memmove(c->refmaps+i, c->refmaps+i+1,
+                    (uz)(c->nrefmaps-i-1)*sizeof(RefMap));
+            c->nrefmaps--;
+        }
+        break;
+    case 7:
+        c->nrefnodes = c->nrefnodes ? 0 : c->nrefnodes;
+        break;
+    }
+}
+
+
 // Mutation
 
 static void fvmutate(Rd *r, Code *c, i32 cap)
@@ -629,6 +942,9 @@ static void fvmutate(Rd *r, Code *c, i32 cap)
         *p = *q;
         *q = t;
     } break;
+    }
+    if (rdbyte(r)%4 == 0) {
+        fvmutexn(r, c);                 // and the exception tables
     }
 }
 
@@ -801,8 +1117,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     Rd  r    = {};
     r.rng = fvhash((u8 *)data, (iz)size);
     b32 fvm7 = !wasm && size>=4 && !memcmp(data, "\0M7\0", 4);
+    b32 fveh = !wasm && size>=4 && !memcmp(data, "\0EH\0", 4);
     if (!wasm) {
-        r.p   = (u8 *)data + (fvm7 ? 4 : 0);
+        r.p   = (u8 *)data + (fvm7||fveh ? 4 : 0);
         r.end = (u8 *)data + size;
     }
 
@@ -811,6 +1128,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
                             (char *)fv.scratch + fv.nscratch};
     swashm_Str   input   = wasm ? swashm_Str{(u8 *)data, (iz)size} :
                            fvm7 ? swashm_Str{builtin7, countof(builtin7)} :
+                           fveh ? swashm_Str{builtineh, countof(builtineh)} :
                                   swashm_Str{builtin, countof(builtin)};
     swashm_Load  ld      = swashm_load(&perm, scratch, input, 0);
     swashm_Module *m     = ld.module;
@@ -825,6 +1143,10 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
                  memaddr(m, 1)!=VT_I64 || memaddr(m, 2)!=VT_I32 ||
                  tableaddr(m, 2)!=VT_I64)) {
         fvsay("fuzz_verify: the M7 built-in module lost its shape\n");
+        abort();
+    }
+    if (fveh && (m->ntags!=4 || m->nfuncs!=7)) {
+        fvsay("fuzz_verify: the M10 built-in module lost its shape\n");
         abort();
     }
     i32 ncodes = m->nfuncs - m->nfuncimports;
@@ -847,8 +1169,10 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             memcpy(fv.basemap, base.offmap, (uz)base.noffmap);
         }
         base.offmap = base.noffmap ? fv.basemap : 0;
+        fvtables(&base, m->codes+k, 0);
     } else {
         fvgen(&r, m, k, &base, fv.base, fv.basemap);
+        fvgenexn(&r, m, &base);
     }
     i32 runs = 0;
     if (fvcheck(m, k, &base) && runs<MAXRUNS) {
@@ -864,6 +1188,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
                (uz)base.noffmap);
         v.ir     = fv.ir;
         v.offmap = base.noffmap ? fv.map : 0;
+        fvtables(&v, &base, 1);
         i32 nmut = 1 + rdbelow(&r, 4);
         for (i32 i = 0; i < nmut; i++) {
             fvmutate(&r, &v, MAXCELLS);

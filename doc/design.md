@@ -332,11 +332,14 @@ Why this split:
 #include "module.cpp"
 #include "xlat.cpp"
 #include "xlat_simd.cpp"
+#include "xlat_exn.cpp"
 #include "valid.cpp"
 #include "valid_simd.cpp"
+#include "valid_exn.cpp"
 #include "verify.cpp"
 #include "interp.cpp"
 #include "store.cpp"
+#include "exn.cpp"
 #include "instance.cpp"
 #include "api.cpp"
 #include "end.inc"
@@ -1091,7 +1094,7 @@ struct Code {                   // one translated function, shared by instances
     Clause  *clauses;   i32 nclauses;
     RefMap  *refmaps;   i32 nrefmaps;   // 3.0 (§11.7): sorted by cell
     RefNode *refnodes;  i32 nrefnodes;  //   traced-temp stacks maps point into
-    u16     *reflocals; i32 nreflocals; //   traced locals, always scanned
+    RefSpan *reflocals; i32 nreflocals; //   traced params and locals, spans
 };
 
 struct swashm_Module {
@@ -1441,7 +1444,6 @@ struct Ctl {                    // a control frame
     Label    label;             // §6.5
     Site     ifbranch;          // IF: the false edge, bound at else or end
     i32      inits;             // 3.0: local-initialization undo mark
-    i32      reftop;            // 3.0: traced-temp stack at entry (§11.7)
     i32      tryidx;            // 3.0 TRY_TABLE: its Catch entry
     u32      stamp;             // br_table: last instruction that checked it
 };
@@ -1542,7 +1544,9 @@ use more than 25% of its budget.
   (TE §5.6).
 - **Dependencies are normalized at load**:
   - `RELAXEDSIMD` brings `SIMD`;
-  - `FUNCREFS` and `EXCEPTIONS` bring `POSTMVP`;
+  - `FUNCREFS` and `EXCEPTIONS` bring `POSTMVP`, and `EXCEPTIONS`
+    brings `FUNCREFS` (M10's contract: exnref and `(ref exn)` decode
+    with 3.0's type readers);
   - `return_call_ref` needs both `TAILCALL` and `FUNCREFS`.
 - **GC constructs** get `SWASHM_LIMIT` "unsupported feature: gc" when the
   mask includes 3.0 typing (`FUNCREFS`): struct and array types, the
@@ -2328,8 +2332,9 @@ What it guarantees, independently of the translator:
   call has an entry cost of at least 1, and every `FUEL` costs at least 1.
 
 Together these mean every cycle in the IR, through loops or recursion,
-consumes fuel. From M10 the verifier also checks the catch tables
-(§11.7) like branch cells; until then it requires them empty.
+consumes fuel. The verifier also checks the catch tables and reference
+maps (§11.7, M10) like branch cells, as the Exceptions item below says;
+with `SWASHM_F_EXCEPTIONS` clear they are empty.
 
 It also checks the contract's details, which `verify.cpp`'s header
 lists:
@@ -2341,7 +2346,7 @@ lists:
   nfuncimports` (M6): a tail call copies the callee's `pslots` from
   `m->codes[k]` out of the caller's frame, checked against function
   `nfuncimports + k`'s type. 3.0's tables (catches, clauses, ref maps)
-  stay empty until M10 checks them.
+  are checked as the Exceptions item says.
 - **Costs.** The u32 costs (`FUEL`, `BRCM`'s fall, `Code.cost`) stay
   below 2^31, so no handler's arithmetic on them overflows.
 - **Zeros.** A field a format leaves unused holds 0, as does a branch
@@ -2360,6 +2365,22 @@ lists:
   `CALLI`, their base by cell 2's type, `r.a` a scalar slot and cell 2's
   `w.hi` 0 (no table: the handler checks the word, §4.7); `BRNULL` and
   `BRNONNULL` as `BRCM`; `REFASNN`'s `r.a` as `RET1`'s.
+- **Exceptions** (M10, §11.7): `Catch` ranges lie in [0, `len`], each
+  its parent's (an earlier entry) or within it, after every entry since
+  that the range follows, and in clause order: entry i's clauses come
+  right after entry i-1's. A clause's kind is a `CL_*`, its tag a tag's
+  index for the catch kinds and 0 for `catch_all` and `catch_all_ref`;
+  its landing is an instruction start, costing at least 1 when it lies
+  at or before the range's start or inside the range; and `x` plus its
+  values (the tag's parameter slots, plus 1 for the handle) lie within
+  the frame. `THROW`'s `t` role is a `b` whose span is its tag type's
+  parameter slots. Nodes' spans (n >= 1) lie in the frame, and `up`
+  names an earlier node or -1; maps' cells increase below `len`, and
+  their tops name a node or -1; reflocals' spans (n >= 1) ascend,
+  disjoint, within the frame. A `Code` without nodes has no maps; one
+  with nodes has a map at every `CHARGES` or `CALLS` instruction's
+  start and at every non-`TERMINATOR` `CALLS` instruction's return
+  cell, the pause points a collection or a throw walks (§11.7).
 - **The accumulator**, as above: an acc variant reads the field the
   `ACCPUT` op just before it wrote.
 - **The offset map**, as §6.14 says: pairs well formed, cells increasing
@@ -2705,7 +2726,9 @@ L_EXIT:
    `max(P, R)` slots from the base would pass the stack's end, which
    only a mistyped release `CALLR` could reach (§11.6).
 3. Builds a `swashm_Call` on the native stack and calls the function.
-4. Validates funcref results against the store (§4.7).
+4. Validates reference results with `hostref` (§4.7): funcrefs against
+   the store, and concrete (M9, §11.6) and exnref (M10, §11.7) results
+   as their types require. A bad one traps `SWASHM_TRAP_HOST`.
 5. Maps the return value.
 
 At `hoststatus`:
@@ -2713,8 +2736,10 @@ At `hoststatus`:
 - `EXCEPTION` (3.0) rethrows at the call site.
 - `YIELDED`, `OUTOFFUEL` and `INTERRUPTED` stop with `ip` at the call. The
   stop is resumable when `x->depth == 1`.
-- Any other status from a nested call passes through and ends the
-  activation.
+- `BADCALL` after a bad `swashm_throw` traps `SWASHM_TRAP_HOST`, "host
+  function threw an invalid exception" (M10, §11.7).
+- Any other status from a nested call, `BADCALL` from other misuse
+  included, passes through and ends the activation.
 - A value that is not a status becomes `SWASHM_TRAP_HOST`, "host function
   returned an invalid status".
 
@@ -3264,7 +3289,11 @@ or I/O).
 **Modes.** Each one replays the whole suite through another path and
 must pass everything. Each mode of `SWASHM_SPEC_MODES` gets one suite
 per converted suite, `spec2-MODE/...` and `wast-MODE/...` (a script in
-`tests/wast/` leaves a mode out with `;; runner skips: MODE`), and from
+`tests/wast/` leaves a mode out with `;; runner skips: MODE`, and from
+M10 a script that imports `swashm.collect`, whose forced collections
+exist only in `swashm-spectest-test`, carries `;; runner digests: test`:
+it is its own digest group, every mode of it, the reference included,
+run by the test runner), and from
 M6 `spec3-MODE/...`, with `spec3-digest`, its modes and
 `spec3-canon-digest` named as spec2's below (the files whose features
 have landed; `tests/spec3.digest` is its reference):
@@ -3404,7 +3433,10 @@ runner's wiring (tests, M9; `tests/CMakeLists.txt`, `wasmtools.cmake`,
 
 **Exception-handling tests** (M10) need nothing more: wasm-tools
 converts `exceptions/` exactly, so the split-and-hand-encode plan of
-earlier drafts (`wastsplit.cmake`, `tests/wast/eh/`) is dropped.
+earlier drafts (`wastsplit.cmake`) is dropped. `tests/wast/eh/` holds
+swashm's own exception scripts instead (fuel, host throws, the heap),
+converted by wasm-tools like `types/` and needing `EXCEPTIONS`
+(`features.inc`'s `eh/` row; M10's contract).
 
 ### 9.3 Unit, API and build tests
 
@@ -3441,6 +3473,7 @@ earlier drafts (`wastsplit.cmake`, `tests/wast/eh/`) is dropped.
 | `smith-census-m7`, `smith-census-m7-diff`, `smith-census-m7-recurse` | with M7's features too (`-y`), also each scalar and SIMD memory access naming a memory 1+ and on an i64 memory, `memory.*` with indexes and i64 operands, table64's operations, data and element segments with indexes and i64 offsets, memories of 0 pages and memory imports, each at least 8 times in 3000 modules: the CTest proof that smith generates M7's features (§11) |
 | `smith-census-m8`, `smith-census-m8-diff`, `smith-census-m8-recurse` | with M8's relaxed SIMD too (`-z`), also its 20 opcodes (under `config.diff` the 14 that alias 2.0's, §11.5) each at least 8 times in 3000 modules: the CTest proof that smith generates relaxed SIMD |
 | `smith-census-m9`, `smith-census-m9-recurse` | with M9's features too (`-w`, M8's included), also `call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null`, `br_on_non_null`, declared subtypes, explicit rec groups and non-null locals, each at least 8 times in 3000 modules: the CTest proof that smith generates M9's features (§11); no `-diff`, wasm3 having no typed references |
+| `smith-census-m10`, `smith-census-m10-recurse` | with M10's too (`-v`, M9's included), also `throw`, `throw_ref`, `try_table`, each clause kind and `ref.is_null` of an exnref in code that may run, and modules with exnref locals, globals, tables and params, defined tags, the host's tag and `tag<k>` imports, and each exception host (smith_exn.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone, since no body runs; no `-diff`, as for M9 |
 | `gate-oom/spec2`, `gate-oom/spec3`, `gate-oom/wast` | G-oom (§9.7, M4; spec3 M6): `fuzz_oom`'s sweep over the converted spec2 and spec3 trees and `tests/wast`; not under a cross-compiling emulator |
 | `fuzz-seeds/*`, `fuzz-seeds/spec3/*` | `fuzz_load` and `fuzz_json` replaying every module and script of the converted spec2 and spec3 trees (spec3 M6) |
 | `fuzz-corpus-digest` | `fuzz/corpusdigest.cpp`: the modules smith makes from `fuzz/corpus` for each target on smith, as `fuzz/corpus.digest` records, so the corpus keeps up with smith's input format (M6) |
@@ -3490,7 +3523,7 @@ exactly when the tree took the armhf limit.
 | verifier size | `tools/verifiersize.cmake` | the verifier part of `verify.cpp`, from the line `// The verifier` to `// The linker`, ≤ 600 lines; a missing heading fails |
 | interfaces | `tools/interfaces.cmake` | every cross-file prototype in `defs.cpp`, under `[[maybe_unused]]` or another attribute list such as `[[gnu::noinline]]` (M6), is named in §12.3's code block |
 | design files | `tools/designfiles.cmake` (`gate-design`, M4) | §1.1 names every `tests/*.{c,cpp,cmake}`, `fuzz/*.{cpp,sh}` and `tools/*.{cpp,cmake,wat}` (by path or glob) and every unit fragment's area; §9.3 every `unit_*.inc`; §9.5 every `fuzz_*` target; §17 `spectest.cpp`'s digest constants |
-| design code | `tools/designcode.cmake` (`gate-design-code`, M5) | the version agrees in `swashm.h`, `CMakeLists.txt`, §1.4 and `doc/embedding.md`'s `GIT_TAG` (§16 question 10); §7.1 names every macro of `run()`'s vocabulary; §7.4's host-call listing is `interp.cpp`'s, comments aside, and so is `h_tail.inc`'s copy `tailhost` but for its label (§11.1, M6); §6.13 names `verify.cpp`'s constexpr tables and the `defs.cpp` functions `verify()` calls, its linker paragraph every op `linkcode()` names, and its Tables item every `X2FTABLE` op; §7.3 names every other host-call block (`tailhost`) and §7.4's step 2 every op `callhostfn()` gives the index slot (M6); §9.2's `--strict-text` row names every strict suite and its CTest wiring every spec timeout, §9.3 every `smith-census*` test (M6); §9.5 says of no target with regress inputs that it has none; §12.1 or §12.2 names every `src/*.{cpp,inc}`, and a milestone's §12.2 table has a row for every agent its result names (M6); no experiment-report phrases; each "N runs, worst ..." in `bench/baseline.md` lists N ratios |
+| design code | `tools/designcode.cmake` (`gate-design-code`, M5) | the version agrees in `swashm.h`, `CMakeLists.txt`, §1.4 and `doc/embedding.md`'s `GIT_TAG` (§16 question 10); §7.1 names every macro of `run()`'s vocabulary; §7.4's host-call listing is `interp.cpp`'s, comments aside, and so is `h_tail.inc`'s copy `tailhost` but for its label (§11.1, M6); §6.13 names `verify.cpp`'s constexpr tables and the `defs.cpp` functions `verify()` calls, its linker paragraph every op `linkcode()` names, and its Tables item every `X2FTABLE` op; §7.3 names every other host-call block (`tailhost`) and §7.4's step 2 every op `callhostfn()` gives the index slot (M6); §9.2's `--strict-text` row names every strict suite and its CTest wiring every spec timeout, §9.3 every `smith-census*` test (M6); §9.5 says of no target with regress inputs that it has none; §12.1 or §12.2 names every `src/*.{cpp,inc}`, and a milestone's §12.2 table has a row for every agent its result names (M6); §6.13 has an item for each milestone item of `verify.cpp`'s header and no "until Mk" for a milestone reached, §7.4's `hoststatus` list names every status but `OK` that `callhostfn()`'s switch handles on its own, and §11.7's first size class, step 1's tail calls and pin-count saver agree with `exnclasses`, `exntailcall()` and `interp.cpp` (M10 fix design v1); no experiment-report phrases; each "N runs, worst ..." in `bench/baseline.md` lists N ratios |
 | self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden, verifier size, interfaces, design files and design code fail on fixtures past their limits; the dispatch gate reads canned `objdump` output of each toolchain right |
 | warnings | CI flags | `-Wall -Wextra -Werror` for the library and tests |
 | build cost | nightly | compile time and peak memory of `swashm.cpp` at `-O2`: growth over 25% needs review, against the baseline last accepted in §17 (M3's) |
@@ -3542,7 +3575,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | Target | Input | Oracle |
 |---|---|---|
 | `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error" |
-| `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed |
+| `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), the counter plus the throws is at most it |
 | `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run; fuel never increases |
 | `fuzz_stack` | a recursion-heavy smith module | exhaustion at the same depth under any slicing; `EXHAUSTED` and `OUTOFFUEL` never stand in for each other |
 | `fuzz_oom` | any module, a failure index k, an arena size | the k-th allocation fails: always `OOM` with `*perm` restored exactly; a larger arena never fails where a smaller one succeeded |
@@ -3565,7 +3598,13 @@ so agents extend it in parallel) turns input bytes into a valid module:
   every region, where k counts the region's original non-free
   instructions under §6.6's rules. smith computes k from the Wasm
   structure, sharing no code with `xlat.cpp`. For a completed call the
-  twin's counter must equal the fuel the original consumed.
+  twin's counter must equal the fuel the original consumed. When
+  anything threw (3.0: the twin counts its throws in an exported
+  `throws` global, the harness the host's), a throw's charge beyond
+  its landing's region (§11.7: frames passed, clauses examined, object
+  bytes, collection debt) is not the twin's to count, but each throw's
+  search costs at least a unit, so the counter plus the throws must be
+  at most the fuel consumed.
 - smith also encodes modules for the hand-written binary tests (§9.2).
 
 **Infrastructure:**
@@ -3684,7 +3723,12 @@ Each milestone's gate is a set of these (§12):
   times, 3 s apart after staging, and warns when every sample read is
   above 10% (LoadPercentage averages all 24 logical processors).
   `--load` times `swashm_load` over a ladder of bigwasm modules from
-  781 B to 10 MB, for linearity and MB/s on big. A verdict judges a geomean only when
+  781 B to 10 MB, for linearity and MB/s on big. `throw` (M10) is
+  marked `!` and, like `simd`, runs on swashm and natively only,
+  outside the geomeans and the targets; `--cost master` first asks
+  master's build to load each 3.0 kernel, and one it cannot load
+  (`swashm-bench --skip-internal` exits 77) prints an `n/a` row and is
+  neither timed nor judged (M10 fix bench v1). A verdict judges a geomean only when
   all ten G-perf kernels ran, and a kernel that failed in either arm
   fails it. Each `--build-dir` keeps the compiler and the source tree
   it was configured with: run.py stops if `--cxx` or `--cc` names
@@ -4665,7 +4709,8 @@ struct Clause {
 };                              //   landing's cell index (origin 0), x the
                                 //   label's base slot, then the cost
 
-struct RefNode { u16 slot; i32 up; };   // a traced temp; up: the one below, or -1
+struct RefNode { u16 slot, n; i32 up; };  // n >= 1 slots; up: the one below, or -1
+struct RefSpan { u16 slot, n; };          // reflocals: ascending, disjoint
 struct RefMap  { i32 cell; i32 top; };  // a frame paused at cell: temps from top down
 ```
 
@@ -4693,11 +4738,35 @@ struct RefMap  { i32 cell; i32 top; };  // a frame paused at cell: temps from to
   of a traced temp adds a `RefNode` pointing at the one below, and a map
   is just the top node at its cell. To keep pushes at the top, a
   `local.get` of an exnref local always emits `COPY` instead of an
-  alias, and a materialized `ref.null` needs no node. `else` and `end`
-  rebuild the stack from the node saved in their `Ctl`, adding nodes for
-  the traced params (`else`) or results (`end`). Nodes and maps are at
-  most 8 bytes per charging instruction or traced push, inside the IR
-  bound of §6.12.
+  alias. Nothing is saved per `Ctl`: each push, and each map against
+  the stack's top, first pops the nodes at or above its slot, shrinking
+  one that straddles it (in place while no map names it, else as a
+  copy), so after `else` and `end` the stack follows from the params
+  and results pushed there. Only pushes and loops make nodes (M10 fix
+  round v1):
+  - **every traced push gets one, whatever its kind**: a pending
+    constant (`ref.null exn`, or a `local.tee` of one) is materialized
+    first, as plain mode already has it, so both translations build the
+    same nodes (a node in plain mode alone had moved collection fuel);
+  - **a loop's traced params get one when it opens**, whatever they
+    entered as (a constant, or `nullexnref` retyped): branches to its
+    label and clauses landing there write those slots with no push to
+    follow, unlike every other label, whose results are pushed at its
+    `end`.
+
+  Nodes and maps are at most 8 bytes per charging instruction or traced
+  push, inside the IR bound of §6.12.
+- **Spans keep the tables within §5.5's perm row** (M10 round r1). A
+  node or a slot per traced value is O(arity) or O(locals) per input
+  byte, so both tables hold spans: a `RefNode` covers `n` slots, one
+  node for all of one instruction's traced pushes (the newest node is
+  extended in place until a map names it, then copied), and
+  `reflocals` are `RefSpan`s, one covering every traced param and one
+  per run of traced declared locals, ascending and disjoint. A span may
+  cover untraced slots between traced ones; those words are scanned
+  conservatively, as a return cell's map already is. Spans depend only
+  on pushes and pops, never on where maps fall, so both translations
+  (§6.12) build the same ones and fuel agrees.
 - **Code fields**, §4.4: `catches`, `clauses`, `refmaps`, `refnodes` and
   `reflocals`, all built in scratch and copied to perm with the offset
   map.
@@ -4746,7 +4815,7 @@ static Exn *exnget(ExnHeap *h, u64 w)
   increments its slot's generation. A slot whose generation would wrap
   is retired and never reused, so no handle can ever name a later object
   in its slot.
-- **Size classes** run from 32 B to 16 KiB in steps of about 1.25-1.5x,
+- **Size classes** run from 16 B to 16 KiB in steps of about 1.25-1.5x,
   about 20 classes, one class per block. The largest exception (1,000
   v128 parameters: 16 + 16,000 bytes) fits one block. Sizes are the same
   on every host.
@@ -4754,6 +4823,11 @@ static Exn *exnget(ExnHeap *h, u64 w)
   block from the region, else `SWASHM_OOM`. Before that, **a collection
   runs when the bytes allocated since the last one would pass the
   threshold**, and a forced one runs when the region has no block left.
+  `swashm_newexn`'s objects count toward the threshold but never
+  collect, so every throw that makes no object collects when the
+  threshold is already passed, and pays for it as below (M10 fix HT1:
+  a loop throwing host-made exceptions and dropping them filled the
+  region).
 - **The threshold** after a collection is
   `max(64 KiB, live bytes, 8 × root words scanned)`. So collection work
   is amortized O(1) per allocated byte, even beside a 10-million-entry
@@ -4780,9 +4854,9 @@ only the last changes program state:
    `catch_all` always matches. The search stops at the activation's
    bottom record, the one returning to the stub's `EXIT`. It counts its
    work: frames passed plus clauses examined. When a host function
-   reached through `TCALLX`, `TCALLI` or `TCALLR` throws, the search
-   starts at the caller's frame instead, because Wasm has already
-   replaced the frame that made the tail call (§11.1).
+   reached through `TCALLX`, `TCALLI`, `TCALLI64` or `TCALLR` throws,
+   the search starts at the caller's frame instead, because Wasm has
+   already replaced the frame that made the tail call (§11.1).
 2. **Make room.** An object is needed when the clause is a `_ref` kind,
    or the exception is uncaught, and the exception has no object yet
    (`throw` creates none). Allocation may collect, which changes no
@@ -4791,10 +4865,15 @@ only the last changes program state:
 3. **Charge** work + the clause's cost + (an object's bytes / 32 when
    one is needed) + `x->debt`, all at once. If the fuel can't pay, the
    exec stops with `SWASHM_OUTOFFUEL`, `need` set, and `ip` still at the
-   throw. Resuming searches again, finds the room already made, and
-   charges the same total. A rethrow at a host call site cannot be
-   resumable, because resuming would run the host function again, so
-   there the call ends with a non-resumable `SWASHM_OUTOFFUEL`.
+   throw. The stop keeps the search's result and the debt in the exec,
+   so resuming charges without searching again (a failed attempt costs
+   O(1) after the first, however small the fuel steps: M10 fix HT5),
+   finds the room already made, and charges the same total. Every other
+   outcome drops both, as does abandoning the stopped call, so no later
+   call pays an abandoned throw's collections (HT4). A rethrow at a host
+   call site cannot be resumable, because resuming would run the host
+   function again, so there the call ends with a non-resumable
+   `SWASHM_OUTOFFUEL`.
 4. **Commit.** Allocate the object if needed, copying the payload into
    it. Pop the records, set `fp`, `inst` and the memory pair to the
    handler frame's, `memmove` the payload to the clause's slots (`catch`,
@@ -4809,6 +4888,17 @@ only the last changes program state:
 - **The work is paid**: every frame passed and every clause examined
   costs a unit, so deep stacks and long clause chains cannot amplify
   time per unit of fuel. That fixes safe's and embed's uncharged scans.
+- **Interrupts** (M10 fix HT2). The throw's charge is a refill: it
+  takes from `x->fuel` and leaves the register empty. A landing that
+  only throws again never reaches a charge, so `THROW` and `THROWREF`
+  look for a pending interrupt first, as `refuel` does, and stop with
+  `SWASHM_INTERRUPTED` before anything changes, resumable. A host
+  call's rethrow can't stop resumably, so there the interrupt waits for
+  the landing's next charge, and once host throws have charged a slice
+  since it was found (`x->intwait`) the call ends, not resumable, as an
+  unpayable rethrow there does. Whatever takes the interrupt, that stop
+  or `refuel`'s, clears the count, so the next interrupt counts afresh
+  (M10 G-fuzz, §17).
 
 **Collection** is a non-moving, stop-the-world mark and sweep. Its roots
 are exact:
@@ -4834,7 +4924,12 @@ funcrefs never die.
 The sweep frees unmarked objects (incrementing generations), rebuilds the
 free lists, and returns blocks with no live object to the empty list.
 Collection work is counted in words examined: root slots, table
-elements, payload slots traced, objects and slots swept. Its fuel is work
+elements, payload slots traced, objects and slots swept. A frame's root
+slots are the slots its spans cover (reflocals and the map's nodes); a
+payload's, and an activation's arguments not yet in a frame (one at
+`ENTER`), count traced slots only, so untraced arguments never change
+collection fuel (M10 round r1: `--reenter`'s trampoline activation had
+moved the debt). Its fuel is work
 / 8, as debt, charged by the throw that caused it (§6.6). Work is
 host-independent, so fuel stays deterministic.
 
@@ -4842,12 +4937,15 @@ host-independent, so fuel stays deterministic.
 - **`swashm_newexn`** checks the tag and the typed arguments
   (references included), allocates, and returns the handle, or 0. It
   never collects, so it can never invalidate a word the host holds.
-  Inside a host function the object is pinned: `callhost` saves the pin
-  count and restores it when the host function returns.
+  Inside a host function the object is pinned: `callhostfn` saves the
+  pin count and restores it when the host function returns.
 - **`swashm_throw(call, exn)`** checks the word, stores it in
   `x->exn` and returns `SWASHM_EXCEPTION`. A bad word returns
   `SWASHM_BADCALL`, which becomes a host trap if the host function
-  returns it.
+  returns it: `swashm_throw` records `SWASHM_TRAP_HOST` "host function
+  threw an invalid exception", and `callhostfn` traps on a `BADCALL`
+  only when exactly that trap is pending (M10 embed; any other
+  `BADCALL` passes through as before).
 - **A host function returning `SWASHM_EXCEPTION`** rethrows `x->exn` at
   its call site. After a nested call on the same exec ended uncaught,
   `x->exn` already holds that exception, so passing the status through
@@ -4875,13 +4973,96 @@ host-independent, so fuel stays deterministic.
    (`unit_exn.inc` runs 10^7 rounds with no region growth after
    warm-up).
 5. An uncaught exception lives until its exec runs again, a host-made one
-   until its host function returns.
+   until its host function returns when its store is running that
+   function (a host function of another store pins nothing here).
 
-**The verifier** (§6.13) adds: catch ranges inside the function and
-properly nested; clause targets on instruction starts, backward ones
-costing at least 1; label spans plus payload (plus the handle) within
-`frameslots`; tag indexes below the module's count; map cells sorted and
-map and local slots below `frameslots`.
+**The verifier** (§6.13's Exceptions item, which governs) adds: catch
+ranges inside the function, properly nested and in clause order; clause
+targets on instruction starts, those at or before the range's start or
+inside it costing at least 1; label spans plus payload (plus the handle)
+within `frameslots`; tag indexes below the module's count; `THROW`'s
+`t` span the tag's parameter slots; map cells sorted, map, node and
+local slots below `frameslots`; and a map at every pause point.
+
+**Contract** (M10's, frozen in `defs.cpp`, `swashm.h`,
+`swashm_test.h` and the stub files; §17's "M10 contract" has the
+reasons). Where it is more exact than the text above, it governs.
+- **Feature.** `EXCEPTIONS` brings `FUNCREFS` (§5.6), so exnref and
+  `(ref exn)` decode with 3.0's readers. It joins `module.cpp`'s
+  implemented mask, `features()`'s normalization, `SPEC_LOADS` and
+  `SPEC_RUNS` with the integration merge; until then no decoder
+  reaches anything below. Legacy exception handling stays "illegal
+  opcode" (§0.1).
+- **Opcodes.** `wasmops_exn.inc`: `throw` 0x08 (`IMM_TAG`), `throw_ref`
+  0x0A, `try_table` 0x1F (`IMM_TRYTABLE`), class `WC_EXN`, which
+  `valid.cpp` hands to `validexn` (`valid_exn.cpp`). `WOP_COUNT` is
+  467. `module.cpp`'s walker decodes both immediates and counts
+  `try_table` as a block opener.
+- **Hooks.** `try_table` calls `xtry(x, ctl, clauses, n)` instead of
+  `xblock`, its clauses resolved by the validator in the context
+  outside it, each a `TryClause {kind, tag, target}` with the target's
+  `x->ctl` index; its `end` is `xend` on `CTL_TRY`, which closes the
+  `Catch` range before emitting for the label. `throw` and `throw_ref`
+  call `xthrow(x, WOP_THROW, tag)` and `xthrow(x, WOP_THROWREF, 0)`,
+  then the frame becomes unreachable.
+- **IR.** `irops_exn.inc`, after the acc variants so no op renumbers:
+  `THROW` (format `THROW`: `ri.d` the payload's base, `ri.i` the tag,
+  X1TAG; role `t`, base + the tag's parameter slots within the frame)
+  and `THROWREF` (format `A`, `r.a` the exnref), both `TRAPS | CHARGES
+  | TERMINATOR`, handlers in `h_exn.inc`, which jump to run()'s
+  `unwinding` exit with `t0 = UW_THROW` or `UW_THROWREF`.
+- **Tables.** `Catch` entries in try_table order (start never
+  decreasing, a parent before its children, ranges nested, empty ones
+  allowed), found by `catchat`; each `Clause.br` a branch cell outside
+  the IR whose `disp` is the landing's absolute cell, `x` the label's
+  base, `cost` the landing's charge; values at `x`: the tag's params
+  (`catch`), then the handle (`catch_ref`), nothing (`catch_all`), the
+  handle (`catch_all_ref`). `RefMap`s sorted by cell, one per cell,
+  at every `CHARGES` or `CALLS` instruction's start and every `CALLS`
+  instruction's return cell, in a Code with `refnodes`; a Code without
+  has no maps, its traced slots being `reflocals` alone. Nodes have
+  `n` >= 1 and `slot + n` within the frame; reflocal spans have `n` >=
+  1, fit the frame, ascend and do not overlap.
+- **The heap's numbers.** `EXN_BLOCK` 16 KiB; 20 size classes from 16 B
+  (an exception without arguments) to 16 KiB; an object's size is
+  `EXN_HEADER` (16) + 8 per slot, its class the smallest holding it;
+  the trigger counts class bytes; threshold `max(EXN_MINTHRESH 64 KiB,
+  live class bytes, EXN_ROOTWORDS 8 × root words)`, zero meaning the
+  floor; fuel `size / 32` per object and `work / 8` per collection, both
+  rounded down, the latter as `x->debt` in fuel units. Handle indexes
+  are at most `EXN_MAXSLOT` (2^30 - 1).
+- **run()'s exit.** `unwinding`: `SYNC`, fold the fuel register, call
+  `unwind(x, t0)`; anything but `SWASHM_OK` is returned as is, `x->r`
+  at the throw; `SWASHM_OK` clears the resume marker, reloads `ip`,
+  `fp` and `rec` from `x->r`, and `inst` and the memory pair only when
+  the landing's instance differs, as `RETURN` does (M10 integration:
+  `hostcall` has already reloaded the pair, and a throw grows no
+  memory; clang x86-64 run() 459 -> 285 stack operands), and dispatches,
+  with an empty fuel register. `hoststatus` sends `SWASHM_EXCEPTION`
+  there with `UW_HOST`; `unwind` tells a host call made by a tail call
+  by its label (`run(0, &labels)`).
+- **Unpayable rethrow at a host call** (§16 question 12): `unwind`
+  returns `SWASHM_OUTOFFUEL` with `x->noresume` set, and `enter` ends
+  the call instead of suspending, then clears it.
+- **Roots outside frames.** `exnroot` registers each traced global and
+  table for life (`swashm_newglobal`, `swashm_newtable`, and
+  `instance.cpp` for a module's own; `exnrootbytes` sizes it, §8.1);
+  `exnpin` pins `swashm_newexn`'s objects inside a host function of
+  the same store (its `depth` above 0), and
+  `callhostfn` restores the pin count after it; `x->exn` is cleared by
+  `invoke`, `swashm_resume`, a host function returning `SWASHM_OK`, and
+  a catch.
+- **Host words.** `cvword` accepts an exn-typed word exactly when
+  `exnget` does (noexn: null only), for host results, call arguments,
+  globals and tables; `swashm_throw` checks the word the same way.
+- **Tests.** `swashm_testcollect(store)` (SWASHM_TEST builds): a forced
+  collection, no fuel or debt, reporting live objects and bytes, its
+  work, the collection count and the blocks. smith's lead byte bit 6
+  is `SMITH_EXCEPTIONS` (`SMITH_M10`; `SMITH_LEADBITS` 7), with
+  `smith_exn.cpp`'s `gentags`, `puttags` (section 13, between memory
+  and global) and `genexn` (a statement). `fuzz_eh` is registered with
+  its replay; `tests/wast/eh/` is wasm-tools' (`specfiles.cmake`) and
+  needs `EXCEPTIONS` (`features.inc`).
 
 ### 11.8 GC on the same machinery
 
@@ -6010,10 +6191,10 @@ This closes fuzz_validdiff's rerun from the M8 amendment. M9 is done.
 
 | Agent | Files |
 |---|---|
-| exnfront | `valid_exn.cpp`, `xlat_exn.cpp`, `wasmops_exn.inc`, and for M10 `verify.cpp` (catch and map rules) |
+| exnfront | `valid_exn.cpp`, `xlat_exn.cpp`, `wasmops_exn.inc`, and for M10 `verify.cpp` (catch and map rules, the `t` role), `valid.cpp`, `xlat.cpp` (reference maps, `CTL_TRY` in `xend`) and `module.cpp` (the tag section, tag imports and exports, `try_table`'s immediates, the implemented mask), `fuzz/slowverify.cpp` and `fuzz/fuzz_verify.cpp` with `verify.cpp`, `unit_valid.inc`, `unit_xlat.inc` and `unit_verify.inc`'s exception cases |
 | exnheap | `exn.cpp`, `h_exn.inc`, `irops_exn.inc`, `unit_exn.inc` |
-| embed | `store.cpp`, `instance.cpp`, `api.cpp` (tags, `swashm_newexn`, `swashm_throw`, `swashm_exn*`) |
-| tests | `tests/wast/eh/` (swashm's own exception scripts, converted by wasm-tools), `fuzz/fuzz_eh.cpp`, `fuzz/smith_exn.cpp` |
+| embed | `store.cpp`, `instance.cpp`, `api.cpp` (tags, `swashm_newexn`, `swashm_throw`, `swashm_exn*`, exnref values, traced roots, `enter`'s `noresume`), and for M10 `interp.cpp`'s `callhostfn` and `hostref` (pins, exnref results, `x->exn`), `tests/api.c` and `unit_store.inc`'s exception cases |
+| tests | `tests/wast/eh/` (swashm's own exception scripts, converted by wasm-tools), `fuzz/fuzz_eh.cpp`, `fuzz/smith_exn.cpp`, and for M10 the exception parts of `fuzz/smith.cpp` and `fuzz/smith_core.cpp`, `fuzz/corpusdigest.cpp`, `fuzz/campaign.sh`, `tests/spectest.cpp`, `tests/features.inc` and `tools/remote` |
 
 Gate:
 - spec3 complete: 234 files and 62,989 commands outside `gc/` (the
@@ -6024,6 +6205,140 @@ Gate:
 - `unit_exn.inc`'s leak test, and `fuzz_eh` after 2 CPU-hours;
 - G-det over spec3, and G-modes over spec3;
 - the user tags the release.
+
+M10 gate round r0 (§17), 2026-12-13: the integration merge of exnfront,
+exnheap, embed and tests, with glue (aea5669b, cbd7f772, a4ab6bdb). FAIL
+on functional items. Passing: 8 fresh Mac trees, 0 warnings; static
+gates 27/27 and 23/23; spec3 complete with `--strict-text --strict-swaps`,
+optimized and `--plain`, 0 failed, 0 swaps, in all eight trees: 239 of
+241 files (`ref_null` and `type-rec` need `GC`) and 63,097 commands
+(1,231 text modules skipped), `exceptions/` 95/95 through wasm-tools,
+`tests/wast/eh/` 177/177, `tests/wast/types/` 194/194; recounted with
+wast2json alone, 234 files and 62,989 commands (the research census; 7
+files refused), and with wasm-tools alone, 239 and 63,100, both 0
+failed; spec2 52,893/52,893 both ways, digests unchanged; spec3
+re-recorded (8 new lines, none moved); `unit_exn.inc`'s 10^7-round
+leak test passes; load verdicts with `EXCEPTIONS` clear identical to
+master 57338f0's under 22 masks over 29,049 inputs; G-oom; G-det one
+spec2 (`b4eb7053...2539`) and one spec3 (`69a59211...c983`) digest
+over mac, ubuntu, ppc, win and biron; sanitizers and ppc32 UBSan clean
+apart from the items below. Failing: the `tests/wast/eh/` mode digests
+(`heap` and `exnref` under `--plain`, `heap` under `--reenter`), so
+G-modes; an `OOM` within §5.5's perm bound from exnref locals and
+traced pushes; and three smoke findings, all one harness bug (tag
+imports of concrete types). G-perf: biron PASS with watch items (fib,
+heapsort, nbody medians 1.06x); the M4 PASS, clang geomeans 0.999x,
+0.995x, 0.997x and GCC 0.996x, 0.990x, 0.997x, hostcall a watch item
+(medians 1.082x and 1.089x). The `throw` kernel (outside run.py's set):
+1,000,000 rounds in 0.066 s (clang) and 0.070 s (GCC).
+
+M10 gate round r1 (§17), 2026-12-13: the merges of the three r1 fixes
+(tests 573ec73, exnheap 078c8d5, exnfront 3be74dd; library 9ee52019)
+and one glue commit (335c438a, smith's `MAXIMPORTS`). PASS on every
+item, on mac, ubuntu, ppc, win and biron (utmctl: ubuntu and Windows
+11 ARM64 started). 8 fresh Mac trees, 0 warnings; ctest 3709 (clang),
+3700 (GCC), 3711 (fuzz), ASan+UBSan 3703/3709 (the six instrumented
+static gates); static gates 27/27 and 23/23, every dispatch and spill
+count r0's re-recorded baseline (GNU-15 x86-64 914/292), the verifier
+594 lines; spec3 complete, `--strict-text --strict-swaps`, optimized
+and `--plain`, 0 failed, 0 swaps, in all eight trees: 239 of 241 files
+and 63,097 commands, `exceptions/` 95/95 through wasm-tools,
+`tests/wast/eh/` 177/177, `tests/wast/types/` 194/194; recounted with
+wast2json alone 234 files and 62,989 commands (the research census),
+with wasm-tools alone 239 and 63,100, 0 failed; spec2 52,893/52,893
+both ways; digests as recorded (spec2 `eb48a03ae5d0b094`, canon
+`89ef23981d16b0e7`; spec3 as r0 re-recorded it, nothing moved); every
+mode digest equal, `eh/`'s collecting scripts digested by the test
+runner; `unit_exn.inc`'s leak test; load verdicts with `EXCEPTIONS`
+clear identical to master 57338f0's (22 masks, 29,052 inputs); G-oom;
+§5.5's repros load within the perm row (40,000 exnref locals: 428 of
+67,328 bytes; 100 calls of 1,000 exnrefs: 41,060 of 273,216); G-det
+one spec2 (`b4eb7053...2539`) and one spec3 (`69a59211...c983`)
+digest over 14 configurations; ASan+UBSan GCC and clang, MSan, TSan
+interrupt x5, `-O0` specs and ppc32 UBSan clean; smoke 12 x 300 s
+clean once `fuzz_eh`'s one finding, smith's import bound, was fixed
+and `fuzz_eh` rerun. G-perf (`exn.cpp`, `xlat*.cpp` changed): §10.3's
+regression gate against master 57338f0 PASS: biron 1.030x (1.0297),
+1.027x, 1.028x, watch items fib 1.069x, sha256 1.055x, heapsort
+1.063x, nbody 1.071x; the M4 (loads 1.6-3.0) clang 0.998x, 1.001x,
+1.002x and GCC 1.005x, 0.993x, 0.992x, hostcall a watch item (medians
+1.066x and 1.077x). `throw`: 1,000,000 rounds in 0.066 s (clang) and
+0.068-0.074 s (GCC). Still owed: G-fuzz (`fuzz_eh` 2 CPU-hours) and
+the user's tag.
+
+M10 gate round v1, the release gate (§17), 2026-12-14: the merges of
+the ten v1 fixes after the review (head e6eb0be0) and one glue commit
+(0061ca1d, `fuzz_api` on 32-bit hosts). Every functional item passes
+on mac, ubuntu, ppc, win, biron and the XP laptop (utmctl: ubuntu and
+Windows 11 ARM64 started): 8 fresh Mac trees, 0 warnings; ctest 3726
+(clang), 3717 (GCC), 3728 (fuzz), ASan+UBSan 3720/3726 (the six
+instrumented static gates); static gates 27/27 and 23/23, every
+dispatch and spill count as r1, the verifier 594 lines; spec3
+complete, `--strict-text --strict-swaps`, optimized and `--plain`, 0
+failed, 0 swaps, in all eight trees: 239 of 241 files and 63,097
+commands, `exceptions/` 95/95 through wasm-tools, `tests/wast/eh/`
+185/185, `tests/wast/types/` 194/194; recounted with wast2json alone
+234 files and 62,989 commands (the research census; 7 refused:
+`annotations`, `exceptions/tag`, `exceptions/try_table`, `ref_null`,
+`type-canon`, `type-equivalence`, `type-rec`), with wasm-tools alone
+239 and 63,100 (`ref_null` and `type-rec` need `GC`), 0 failed; spec2
+52,893/52,893 both ways; digests as recorded (spec2
+`eb48a03ae5d0b094`, canon `89ef23981d16b0e7`; spec3
+`13d933383fd7c22d`, nothing re-recorded); every mode digest equal;
+`unit_exn.inc`'s leak test; load verdicts with `EXCEPTIONS` clear
+identical to master 57338f0's (22 masks, 29,183 inputs); G-oom; G-det
+one spec2 (`b4eb7053...2539`) and one spec3 (`69a59211...c983`) digest
+over 16 configurations, the XP laptop's two (i686, 26/26 steps)
+included; ASan+UBSan GCC and clang, MSan, TSan interrupt x5, `-O0`
+specs and ppc32 UBSan clean; smoke 12 x 300 s clean. G-perf
+(`exn.cpp`, `xlat*.cpp`, `run.py` changed): §10.3's regression gate
+against master 57338f0 PASS: biron 1.027x, 1.026x, 1.027x, watch items
+fib 1.076x, heapsort 1.065x, nbody 1.057x; the M4 (loads 1.1-2.7)
+clang 0.998x, 0.998x, 0.994x and GCC 0.997x, 0.995x, 0.994x, hostcall
+a watch item (medians 1.055x and 1.058x). `throw` (now in `run.py`'s
+set, outside the geomeans): 1,000,000 rounds in 0.063-0.066 s (clang)
+and 0.070-0.071 s (GCC). M5's targets against master, the same run:
+on the M4 clang and GCC pass every target (speed 0.83x and 0.85x,
+master 0.84x and 0.87x; fuel r61 0.993x and 1.002x, master 1.018x and
+1.007x; slice, `-O0`, load 92.2 and 85.3 MB/s against master's 95.5
+and 88.8, vshare at most 19.0% against 18.6%); biron passes speed
+(0.72x, master 0.70x), slice, `-O0` and load (64.1 MB/s, master 67.0),
+but fuel r61 FAILS: 1.044x, fib 1.140x, sha256 1.079x, heapsort
+1.077x, where master reads 0.995x, fib 1.001x (worse than master by
+1.049x on the geomean and 1.139x on fib). The functional gate passes;
+the release gate fails on biron's fuel target alone, and the owner
+accepted the round as it stands, the regression a watch item (§17).
+Still owed: G-fuzz (`fuzz_eh` 2 CPU-hours) and the user's tag.
+
+M10 G-fuzz (13f098ec, §17): nine targets clean at 2 CPU-hours, three
+traps. `fuzz_eh` found a library defect (`refuel` took an interrupt
+without clearing `x->intwait`, so a later interrupt's first host throw
+ended the call not resumable); `fuzz_resume` and `fuzz_chaos` found
+oracles that did not know M10's non-resumable rethrow stop. Gate round
+gf1 (§17), 2026-12-14, merged the three fixes (head 674ef6b1): every
+functional item passes on mac, ubuntu, ppc, win and biron (utmctl:
+ubuntu and Windows 11 ARM64 started; the XP laptop and M5's targets
+not run, release-gate items): 8 fresh Mac trees, 0 warnings; ctest
+3727 (clang), 3718 (GCC), 3729 (fuzz), ASan+UBSan 3721/3727 (the six
+instrumented static gates); static gates, dispatch and spill counts
+as v1; spec3 63,097 and spec2 52,893 both ways in every tree,
+`exceptions/` 95/95, `tests/wast/eh/` 185/185, `types/` 194/194;
+recount 234 files and 62,989 commands (wast2json), 239 and 63,100
+(wasm-tools); digests as recorded, nothing re-recorded; load verdicts
+with `EXCEPTIONS` clear identical to 57338f0's (22 masks, 29,193
+inputs); G-det one spec2 and one spec3 digest over 14 configurations;
+sanitizers and ppc32 UBSan clean; the three crash inputs replay clean;
+smoke 12 x 300 s clean. G-perf ran (`interp.cpp`): the M4 passes
+(clang 0.991x, 0.997x, 0.991x; GCC 0.999x, 0.990x, 0.995x; hostcall
+under clang a watch item, median 1.062x), biron FAILS on one session's
+geomean, 1.028x, 1.028x and 1.031x, every kernel median within 1.10x
+(fib 1.091x, heapsort 1.077x, nbody 1.052x watch). Not rerun. The
+owner accepted the round as it stands (§17).
+
+M10 G-fuzz, rerun after gf1 (at a533a068; §17): 2 CPU-hours for each
+of the twelve targets, `fuzz_eh` included, ASan+UBSan, `-fork=2`, all
+exit 0 with no findings, and `-O 2` lists none owed. M10 is done; the
+owner tags v2.0.0.
 
 ### 12.3 Interfaces
 
@@ -6114,7 +6429,7 @@ static void xsimple(Xlat *, i32 irop, i32 npop, i32 npush, ValType result);
 static void xlocal(Xlat *, i32 wasmop, u32 index);      // get, set, tee
 static void xglobal(Xlat *, i32 wasmop, u32 index);
 static void xconst(Xlat *, ValType, u64 lo, u64 hi);    // hi: v128 only
-static void xblock(Xlat *, Ctl *);       // block, loop, if, try_table
+static void xblock(Xlat *, Ctl *);       // block, loop, if
 static void xelse(Xlat *, Ctl *);
 static void xend(Xlat *, Ctl *);
 static void xbr(Xlat *, i32 wasmop, Ctl *target);       // br, br_if, br_on_*
@@ -6127,6 +6442,13 @@ static void xfinish(Xlat *);             // verify, finish the Code
 
 // xlat_simd.cpp: the hook for every 0xFD instruction but v128.const
 static void xsimd(Xlat *, i32 irop, u8 *imm, u32 memidx, u64 offset);
+
+// valid.cpp → valid_exn.cpp → xlat_exn.cpp (M10, §11.7): throw,
+// throw_ref and try_table; try_table's hook instead of xblock, with its
+// clauses resolved, and throw's and throw_ref's
+static void validexn(Xlat *, Reader *, i32 wop);
+static void xtry(Xlat *, Ctl *, TryClause *clauses, i32 n);
+static void xthrow(Xlat *, i32 wasmop, u32 tag);
 
 // xlat.cpp → xlat_simd.cpp: translator internals xsimd uses (§17, M2
 // and M3). xtick counts the instruction, xread gives operand k's slot
@@ -6165,12 +6487,18 @@ static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
 // api.cpp: the one way into run() from the host side
 static i32  invoke(swashm_Exec *, swashm_Func *, u64 *args);
 
-// exn.cpp (M10)
-static Exn *exnget(ExnHeap *, u64 w);
-static i32  unwind(swashm_Exec *, i32 how);     // UW_THROW, UW_THROWREF,
-                                                //   UW_HOST, UW_HOSTTAIL
-static u64  exnnew(swashm_Store *, swashm_Tag *, u64 *payload, b32 collect);
-static i64  collect(swashm_Store *);            // returns its work
+// exn.cpp (M10, §11.7's contract); exnget, exnhandle, exnpayload and
+// exnclass are defs.cpp's own, with the heap
+static i32     unwind(swashm_Exec *, i32 how);  // UW_THROW, UW_THROWREF,
+                                                //   UW_HOST
+static u64     exnnew(swashm_Store *, swashm_Tag *, u64 *payload);
+                                                // never collects; 0: no room
+static i64     collect(swashm_Store *);         // returns its work
+static b32     exnpin(swashm_Store *, u64 w);   // a host-made root
+static b32     exnroot(swashm_Store *, swashm_Global *g, swashm_Table *t);
+static iz      exnrootbytes(swashm_Store *, i32 ng, i32 nt);  // sizing
+static Catch  *catchat(Code *, i32 cell);       // innermost, or 0
+static RefMap *refmapat(Code *, i32 cell);      // exactly at cell, or 0
 ```
 
 Between components:
@@ -6181,6 +6509,8 @@ Between components:
 | valid → valid_simd, xlat_simd | `validsimd` and `xsimd`, one hook each; `vbegin`, `vdone`, `vmemarg`, and `xlat.cpp`'s internals above |
 | xlat → verify | `verify`, from `xfinish`; `linkcode` from `module.cpp` once every body is done; labels from `run(0, &labels)` |
 | xlat → interp | the IR format (§6.1), the X-lists, `Code` |
+| interp → exn (M10) | `unwind`, from `run()`'s unwinding exit; `callhostfn` saves and restores the pin count |
+| store, instance, api → exn (M10) | `exnnew`, `exnpin`, `exnroot`, `exnrootbytes`, `exnget` |
 | interp → store | `memgrow`, `tablegrow`, `funcword`, `cvword` (M9); the structs of §4.5-§4.6 |
 | api → interp | `invoke`; resume reloads `x->r` and calls `run` |
 | instance → interp | `invoke`, for the start function |
@@ -9720,3 +10050,456 @@ Additions from the review of this design, binding on implementers:
     G-perf; sessions are best of 11; M5's targets run once, in the
     release gate, judged against master, and R2 is retired; biron's
     sessions overlap the functional gate.
+
+- **M10 contract** (`m10-contract`, from master 57338f0): before the
+  four agents (exnfront, exnheap, embed, tests) start, the interfaces
+  they share are frozen in §11.7's contract, `defs.cpp`, `swashm.h`,
+  `swashm_test.h` and the stubs, with §12.2's table, §12.3 and §9.2.
+  Its choices:
+  - **`EXCEPTIONS` brings `FUNCREFS`** (§5.6): exnref, `(ref exn)` and
+    the block types `try_table` takes decode with 3.0's readers, which
+    already know exn and noexn under `EXCEPTIONS`; a second set of
+    2.0-style readers for exnref alone would duplicate them for a mask
+    nobody uses. The normalization goes into `features()` with the
+    implemented mask at integration, not now: mask 767 (bit 9 without
+    bit 8), which M9's verdict comparisons used, keeps its verdicts
+    until `EXCEPTIONS` is implemented.
+  - **Owners beyond §12.2's first table**, accepted in advance: M10 has
+    no valid, xlat or reader agent, and exceptions need all three, so
+    exnfront owns `valid.cpp`, `xlat.cpp` and `module.cpp` for M10 (the
+    tag section, tag imports and exports, `try_table`'s immediates and
+    walker nesting, the implemented mask), and `verify.cpp` with
+    `fuzz/slowverify.cpp` and `fuzz/fuzz_verify.cpp`; embed
+    `interp.cpp`'s `callhostfn` and `hostref`; tests the exception
+    parts of `smith.cpp`, `smith_core.cpp`, `corpusdigest.cpp`,
+    `campaign.sh`, `spectest.cpp`, `features.inc` and `tools/remote`.
+    exnheap's files are its own. `interp.cpp`'s `unwinding` exit and
+    `hoststatus` line are the contract's and change only through the
+    lead.
+  - **One throw format.** `THROW` gets a format of its own, `t...`,
+    since no role says "base plus the tag's parameters"; `THROWREF`
+    takes `A`, `RET1`'s. Both are `TRAPS | CHARGES | TERMINATOR`:
+    CHARGES puts a reference map and an offset map entry at them, and a
+    stop reruns them whole. The rows follow the acc variants, so no op
+    renumbers (2.0 IR byte-identical). The verifier's `vfrole` does not
+    know `t` yet (it reads as bad, and no IR holds `THROW`): exnfront's.
+  - **Handlers are two lines.** `THROW` and `THROWREF` jump to run()'s
+    `unwinding` exit with `t0 = UW_*`; `unwind` reads the operands from
+    the IR at `x->r.ip`, so the handlers hold nothing across the call.
+    The exit reloads the registers from `x->r` on a catch, as `RETURN`
+    does, and leaves the fuel register empty, so the next charge
+    refuels: a throw is rare, and folding then refilling inline would
+    change run()'s registers (E19). `hoststatus` sends `SWASHM_EXCEPTION`
+    there; until M10 `unwind`'s stub passes it through, as before.
+  - **`UW_HOSTTAIL` is dropped.** `tailhost` shares `hoststatus`, so
+    run() can't tell the two apart without another label or a field;
+    `unwind` tells a tail call's host call by its label, from `run(0,
+    &labels)`, on its rare path.
+  - **`exnnew` never collects.** Its one caller outside `unwind` is
+    `swashm_newexn`, which must not collect; `unwind`'s make-room step
+    (§11.7 step 2) is `exn.cpp`'s own and needs no prototype. `exnget`,
+    `exnhandle`, `exnpayload` and `exnclass` are written in `defs.cpp`,
+    as M9's small helpers were, since every agent needs the same
+    answer; `catchat` and `refmapat` are written in `exn.cpp` already,
+    to fix the orderings the verifier must check.
+  - **Size classes from 16 B.** §11.7 said 32 B, but an exception
+    without arguments, the commonest, is a 16-byte header; twenty
+    classes of 1.33x-1.5x steps, 16 B to 16 KiB, cover the largest
+    (1,000 v128 arguments, 16,016 B), a static assertion keeping
+    `SWASHM_MAXPARAMS` within a block. Trigger and threshold count
+    class bytes; fuel counts the object's size, both rounded down.
+  - **The unpayable rethrow** (§16 question 12) is `x->noresume`, which
+    `enter` reads: the stop ends the call even in the bottom
+    activation. No other state is added to the exec.
+  - **Roots outside frames** are registered, not scanned for: every
+    traced global and table (`exnroot`, sized by `exnrootbytes` for
+    instantiate's one-shot check), and `swashm_newexn`'s objects
+    inside a host function (`exnpin`, whose count `callhostfn` saves
+    and restores).
+  - **swashm.h** keeps its M2 API (55 functions; nothing added): the
+    contract documents exnref words and their lifetimes, the host
+    function's `SWASHM_EXCEPTION` (a nested call's on the same exec
+    rethrows; another exec's goes through `swashm_throw`), the throw's
+    fuel, `swashm_newtag`'s identity and `EXCEPTIONS`' dependency.
+    `swashm_test.h` adds `swashm_testcollect`, a forced collection
+    that reports live objects and bytes, work, collections and blocks,
+    for `unit_exn.inc` and `fuzz_eh`'s oracle (§9.5).
+  - **Tests.** smith's lead bit 6 is `SMITH_EXCEPTIONS` (`SMITH_M10`,
+    `SMITH_LEADBITS` 7): with no target configuring it yet and
+    `smith_exn.cpp`'s `gentags`, `puttags` and `genexn` empty, every
+    input makes the module it made, and the reserved bit is now bit 7.
+    `gentags` and `puttags` are called under the bit; `genexn` waits
+    for tests to give it a place in `genstmt`'s choices. `fuzz_eh` is
+    registered, with its replay built in every test build. The runner
+    plan: `exceptions/` was wasm-tools' from M9 and needs no change;
+    `tests/wast/eh/` is wasm-tools' too (`specfiles.cmake`) and needs
+    `EXCEPTIONS` (`features.inc`), and its scripts carry `;; runner:
+    --level 3.0`. `EXCEPTIONS` joins `SPEC_LOADS` and `SPEC_RUNS` at
+    integration, when spec3's digests are re-recorded.
+  - At the contract (clang Debug and GCC Release, the Mac): spec2
+    `eb48a03ae5d0b094` (canon `89ef23981d16b0e7`) and spec3
+    `f209d97c9e5f188d` as master; G-dispatch within every baseline
+    (arm64 919 branches and 58 stack operands, x64 930 and 352, pe64
+    916 and 88, pe32 910 and 3689): the two labels and the exit's one
+    dispatch add a branch where they add any.
+
+- **M10 integration and gate round r0** (`m10`: merges 6b10c8a,
+  4f1d498, 9ea31db, 87418e1 of exnfront 7af8a86, exnheap ffc10fe,
+  embed 81e2ec7 and tests 8b5475c, in that order, no conflicts; glue
+  aea5669, cbd7f77, a4ab6bd). Logs: scratchpad `m10/gate-r0.md`,
+  `m10/gate/r0`. utmctl at 17:28: ubuntu and Windows 11 (ARM64)
+  started; XP and M5's targets are release-gate items; rat.local
+  unused.
+  - **Contract changes accepted.** exnfront: `xedgeat` under
+    `xedgeto` (a clause cell outside the IR measures its displacement
+    from cell 0); `vpush`/`vpushout`/`vstep` calling `xrefpush` and
+    `xrefstep`, and `vblock` split into `vopen`; `Xframe.catchx` and
+    Xstate's exception and map fields. exnheap: `unwind` is
+    `[[gnu::noinline]]` (inlined, clang arm64 run() went from 58 to 206
+    stack operands); OOM injection reaches only block allocation, so
+    `exnroot` cannot fail once `exnrootbytes` sized it. embed:
+    `types.cpp`'s `cvcheck` admits `SWASHM_EXNREF` and
+    `SWASHM_NULLEXNREF` (outside §12.2's table, needed for any host
+    exnref type); `HostCall.npins`; `swashm_throw`'s bad word records
+    the host trap "host function threw an invalid exception", which
+    `callhostfn` raises on a `BADCALL` only when exactly it is pending
+    (§11.7 now says so). tests: §9.3's census row, smith's `Tag`,
+    `T_EXNREF`, exception hosts and the twin's exported `throws`
+    global, `corpusdigest`'s `fuzz_eh` target and its bit-7 check.
+  - **Glue.** `EXCEPTIONS` joins the implemented mask (bringing
+    `FUNCREFS`) and `SPEC_LOADS`/`SPEC_RUNS`. run()'s `unwinding` exit
+    reloads `inst` and the memory pair only when the landing's
+    instance differs (exnheap's proposal; the lead's line): with the
+    unconditional reload clang x86-64 run() had 459 stack operands
+    against a limit of 381; now 285. `xexnfinish` allocates no empty
+    table (an injected failure fired there and was ignored:
+    gate-oom). `fuzz_oom` accepts `EXCEPTION`, and `OOM` under
+    injection. The runner matches the reference's long forms
+    "type mismatch: instruction requires ..." (two asserts in
+    `exceptions/throw`) and "illegal opcode ff" (`binary`, which runs
+    from M10) by their first words, swashm's messages staying 2.0's.
+    `unit_reader` checks section id 13 under `V2` and 14 by default;
+    `api.c`'s bad low-bits word clears bit 0, not bits 0-1 (the first
+    handle, slot 0 generation 0, is 3, so `w & ~3` was null). smith's
+    `tagid` counts tag exports only (the twin's extra exports shifted
+    export indexes; four `fuzz_run` seeds failed). `tools/remote`
+    expects 63,097 spec3 commands.
+  - **Re-recorded:** `tests/spec3.digest` and `spec3-canon.digest` (8
+    new lines: the four `exceptions/` files, `binary`, `exports`,
+    `imports`, `instance`; none moved; 239 files); the measured
+    dispatch and spill baselines (the file says which and why).
+  - **Failures** (owners in the gate report): (1) `tests/wast/eh/`'s
+    mode digests: `swashm.collect` forces collections only in the test
+    runner, so `--plain` differs from the default for `heap` and
+    `exnref` (a forced collection moves later collections' timing and
+    work); and `--reenter` differs for `heap` because the trampoline
+    activation's arguments count as root work (`exnmarktyped` adds
+    `pslots`, untraced slots included). Counting only traced slots
+    makes `--reenter` agree and `unit` still pass (measured, not
+    applied); the `collect` host needs the tests owner and the lead.
+    (2) §5.5's perm row: 2 B per traced local and 8 B per traced push
+    exceed 64 B per byte: a 28-byte module with 40,000 exnref locals,
+    and 1,000-exnref calls repeated 100 times in 3,245 bytes, load as
+    `OOM` within the bounds. (3) smith imports tags whose types hold
+    concrete references, which the harness cannot make
+    (`swashm_newfunctype` of a module's type), so `fuzz_eh`,
+    `fuzz_stack` and `fuzz_chaos` fail at setup.
+  - A process note: an experiment on `exn.cpp` in the worktree (not
+    committed) was compiled into four trees (gcc-debug, asan, fuzz,
+    gcc-O0) by the running build; they were rebuilt from the committed
+    source and their ctest and spec runs repeated before the smoke.
+  - The Windows ARM64 matrix died once during gcc-Release's ctest
+    (the host script vanished, nothing logged); its rerun of Release
+    passed every step but the four `eh/` digests.
+  - G-perf ran (the execution path changed: `interp.cpp`, `xlat*.cpp`,
+    `exn.cpp`, `h_exn.inc`), §10.3's regression gate, best of 11
+    against master 57338f0, niceness 0. biron (LP 4, CPU 1%, during
+    the functional gate as §10.3 says): geomeans 1.028x, 1.024x,
+    1.023x; medians fib 1.061x, heapsort 1.065x, nbody 1.065x, watch
+    items. The M4, after every other item (loads 2.7-4.0, no wait ran
+    out): clang 0.999x, 0.995x, 0.997x, GCC 0.996x, 0.990x, 0.997x;
+    hostcall's medians 1.082x (clang) and 1.089x (GCC) are watch
+    items: embed's pin count saved and restored and `x->exn` cleared
+    around every host call, as embed predicted. PASS on all three.
+    The `throw` kernel, absolute (not in run.py's set): n = 1,000,000
+    in 0.066-0.069 s (clang) and 0.070-0.074 s (GCC), n = 3,000,000 in
+    0.200-0.203 s and 0.211-0.220 s, checksums 289610752 and
+    1301947392.
+  - Not done here: the `throw` kernel in `bench/run.py`'s set and
+    `kernels.txt` (the lead's; its row is `throw 1000000 289610752
+    1000 2587413856`); `fuzz_api` without M10; G-fuzz's 2 CPU-hours
+    per target.
+
+- **M10 gate round r1** (`m10`: merges a1747a5, ad916c7, 9ee5201 of
+  tests 573ec73, exnheap 078c8d5 and exnfront 3be74dd, in that order,
+  no conflicts; glue 335c438). Logs: scratchpad `m10/gate-r1.md`,
+  `m10/gate/r1`. utmctl at 19:22: ubuntu and Windows 11 (ARM64)
+  started. PASS on every item (§12.2).
+  - **Decisions and contract changes accepted.** (1) tests: a
+    `tests/wast` script that imports `swashm.collect` carries `;;
+    runner digests: test` and is its own digest group, every mode and
+    the reference run by `swashm-spectest-test` (§9.2 now lists it);
+    `swashm_add_spec_digests` takes `TESTLIB` and `swashm_wast_entry`
+    a fifth field. Dropping `collect` would lose the stale-handle
+    coverage, and a fuel-neutral forced collection cannot exist (it
+    changes later collections' live bytes), so this is the right
+    option of the three. smith's imported tags have no concrete
+    reference params (`hostvaltype`); `fuzz/corpus.digest`
+    re-recorded for `fuzz_eh` and `fuzz_stack`. (2) exnheap: the fuel
+    definition. Collection work counts traced payload and argument
+    slots only, not a type's every parameter slot, so `--reenter`'s
+    trampoline activation no longer moves the debt (§11.7's work
+    paragraph says so); no recorded digest moved. (3) exnfront: the
+    traced tables are spans (§11.7's new item, §4.4's `Code`):
+    `RefNode` {slot, n, up}, still 8 B, one per instruction's traced
+    pushes, and `Code.reflocals` `RefSpan`s; a span may cover untraced
+    slots, scanned conservatively; frame work is the slots covered.
+    `exn.cpp`, `slowverify.cpp`, `fuzz_verify.cpp` and `unit_exn.inc`
+    were touched minimally for it; the verifier's span rules leave it
+    at 594 lines. With (2) and (3) together, the two `exn.cpp` hunks
+    merged cleanly and every digest is as at r0.
+  - **Glue.** smith's `MAXIMPORTS` omitted the up to `MAXTAGS` tag
+    imports `gentags` makes, so `setup` aborted ("too many imports"):
+    the smoke's one finding, in `fuzz_eh`, after r0's setup failure no
+    longer masked it. The bound only sizes arrays (smith's output and
+    `corpus.digest` unchanged); the input, its reserved lead bit
+    cleared, is `fuzz/regress/fuzz_eh/m10-tag-imports`; `fuzz_eh`'s
+    smoke was rerun clean (57,500 runs).
+  - **Not re-recorded:** spec2, spec3 (r0's lines, with the M10 files
+    running, are unchanged: the `-ref` gates pass), dispatch and spill
+    baselines (every count r0's), `corpus.digest` beyond tests' own.
+  - The first launch of the Mac perf waiter inherited zsh's background
+    niceness 5; it was stopped before measuring anything and restarted
+    at niceness 0 (every Mac session says niceness 0). biron's
+    driver ran at 5 on the Mac, which does not touch the pinned
+    process on biron.
+  - G-perf ran (`exn.cpp` and `xlat*.cpp` changed): biron's sessions
+    1.030x (1.0297), 1.027x, 1.028x, within 1.03x but closer than
+    r0's (1.028x, 1.024x, 1.023x): fib, sha256, heapsort and nbody
+    medians 1.055x-1.071x are watch items. The M4: clang 0.998x,
+    1.001x, 1.002x, GCC 1.005x, 0.993x, 0.992x, hostcall's medians
+    1.066x and 1.077x watch items as at r0. PASS. `throw`: n =
+    1,000,000 in 0.066-0.067 s (clang), 0.068-0.074 s (GCC); n =
+    3,000,000 in 0.197-0.201 s and 0.208-0.216 s.
+  - Still owed: G-fuzz's 2 CPU-hours per target (`fuzz_eh` the
+    gate's), the `throw` kernel in `run.py`'s set, and the user's tag.
+
+- **M10 review, round v1** (the reviews of `m10` at 8b7d92e3, after
+  gate round r1; ten fix branches, merged in gate round v1 below).
+  - Findings, all confirmed, none refuted: validation-xlat VX-1 (a
+    loop's traced params had no node: branches and clause landings
+    write them with no push after), VX-2 (a function import's type
+    index above 2^31 read as INVALID, not MALFORMED, under
+    `FUNCREFS`), VX-3 (§11.7's "maps stay linear" described a
+    per-`Ctl` saved node the code does not keep); heap-throw HT1 (a
+    throw that makes no object never collected, so host-made garbage
+    grew the region), HT2 (a throw/catch loop ignored
+    `swashm_interrupt`), HT3 (a pending `ref.null exn` got no node in
+    optimized mode, so collection fuel differed from `--plain`), HT4
+    (`x->debt` outlived a stop that was not resumed), HT5 (each rerun
+    of a throw stopped for fuel searched the frames again), HT6 (a
+    word of another store was promised `SWASHM_BADCALL`); embedding
+    emb-1 (HT6's twin), emb-2 (`api.c`'s M9 and M10 skip paths
+    passed silently), emb-3 (`fuzz_api` without exceptions), emb-4
+    (pins promised for any host function, not only its own store's);
+    verifier V1-V3 (unit and `fuzz_verify` coverage of the catch and
+    map rules: 11 of 12 mutants now die, the clause overrun by one
+    only under ASan), V4 (§6.13 had no exceptions item), V5 (a
+    comment); fuzzing-runner FR1 (HT3 as `fuzz_run` and `fuzz_eh`
+    found it), FR2 (`fuzz_oom` without exceptions), FR3 (no
+    collection while Wasm frames are live), FR4 (no throw from depth
+    under `fuzz_stack`), FR5 (`fuzz_run`'s twin bound ignored throws),
+    FR6 (r1's smoke rows claimed exceptions for targets without
+    `SMITH_M10`), FR7 (`tools/remote` comments); style-docs-open
+    SDO-1 to SDO-7.
+  - Accepted contract changes. exnfront: every traced push gets a
+    `RefNode` whatever its kind, a pending `ref.null exn` materialized
+    first in optimized mode too (one `CONST`, no fuel, 3.0 code only),
+    and `xrefloop` gives a loop's traced params a node as it opens
+    (§11.7); `slowverify` enforces `try_table` order as `verify`
+    already did. core: `importsection` reads a function import's type
+    index as `tagtype` and `types.cpp` do (MALFORMED "malformed type
+    index" under `FUNCREFS`, 2.0's INVALID under `V2`). exnheap:
+    `ExnLanding` moves to `defs.cpp`; the exec keeps a resumable stop's
+    search (`landing`, `landip`, `landfp`, `landrec`) and debt, and
+    every other outcome drops both (`execreset` too); a throw that
+    makes no object collects once past the threshold, the thrown
+    object a root; `unwind` polls `x->interrupt` first and stops
+    `INTERRUPTED`, resumable, at `THROW`/`THROWREF`, and a host
+    rethrow loop ends not resumable after a slice (`x->intwait`;
+    `swashm_interrupt`'s comment). contract and embed (HT6, emb-1):
+    documentation, not encoding: a word carries no store identity and
+    means something only in the store that made it; another store's
+    word is a misuse, never followed, that may name an unrelated
+    exception there (`swashm.h`, embedding.md §7). The two branches
+    rewrote the same `swashm.h` lines; the merge keeps contract's
+    text. emb-4: pins only inside a host function of the exception's
+    own store while that store runs it. tests: `fuzz_api` and
+    `fuzz_oom` configure `SMITH_M10`; smith's `Host.collect` and
+    `Slicer.collect`; `PRO_THROW` for recursion targets;
+    `fuzz/corpus.digest` re-recorded for `fuzz_api`, `fuzz_oom` and
+    `fuzz_stack`. design: §6.13's Exceptions item and the
+    `gate-design-code` checks that keep §6.13, §7.4 and §11.7 in step
+    with `verify.cpp`, `callhostfn` and `exn.cpp`. fuzz:
+    `campaign.sh -c` refuses a note claiming a feature its targets do
+    not configure. bench: `throw` (marked `!`) joins `run.py`'s set
+    and `kernels.txt`, outside the geomeans; `--cost master` prints
+    `n/a` for a 3.0 kernel master's build cannot load (§10.1).
+  - Decisions. SDO-3: `fuzz_api` now covers M10 (emb-3), so no
+    exemption is recorded. SDO-5: G-fuzz (2 CPU-hours per target,
+    `fuzz_eh` the gate's) runs once m10 is final and the machine is
+    idle (`campaign.sh -t owed 2`, then `-O 2` clean); r1's "PASS on
+    every item" above means every item of the round, G-fuzz being
+    owed by §12.2 since r0. SDO-7(b) stays as written: with an empty
+    `try_table` body (start = end) `to<=start || to<end` is not
+    `to<end`, so the backward edge still pays.
+
+- **M10 gate round v1, the release gate** (`m10`: merges e9ed328,
+  813cebb, 51be4b9, bb90d04, 2b65f47, 780f5e5, 75337b1, 7dbfa1b,
+  3342836, e6eb0be of exnfront eae8844b, core 9331298c, exnheap
+  2cbe0c1e, contract 5c1eaa53, embed d507c3a8, tests 1005f64e, design
+  b0ac61c4, fuzz 580b9209, remote a2fbc4da and bench cf8e509d, in that
+  order; glue 0061ca1d). Logs: scratchpad `m10/gate-v1.md`,
+  `m10/gate/v1`. utmctl at 22:55: ubuntu and Windows 11 (ARM64)
+  started; the XP laptop answered; rat.local unused.
+  - One conflict: embed against contract in `swashm.h`'s exceptions
+    block and `swashm_throw` (both rewrote HT6/emb-1's sentence; the
+    contract's text is kept, embed's emb-4 lines merged cleanly) and
+    in `xlat_exn.cpp`'s header comment (exnfront's rewrite kept, which
+    already has embed's refill).
+  - **Glue.** `fuzz_api`'s `opmisobj` reads the instance as a
+    `swashm_Global`, a table and the other kinds; on ppc32 the
+    instance may be 4-aligned, so Debug's UBSan trapped in `isglobal`
+    on the new regress input `m10-exn-dead-throw` (fuzz-regress/
+    fuzz_api, the ppc row's one failure). A misaligned choice is now
+    null; 64-bit hosts never take the branch. All 1,890 `fuzz_api`
+    regress and corpus inputs replay clean in ppc-Debug, and its row
+    reran 9/9 at 0061ca1d. The library is untouched; a host passing
+    an object of the wrong kind is outside the contract, and Release
+    refuses it as before.
+  - **Not re-recorded:** spec2, spec3 (with the M10 files running the
+    `-ref` gates pass at `13d933383fd7c22d`), dispatch and spill
+    baselines (every count r1's), `corpus.digest` beyond tests' own.
+  - Load verdicts with `EXCEPTIONS` clear stay byte-identical to
+    master's under every mask; core's VX-2 changes only an index
+    above 2^31 under `FUNCREFS`, which no corpus input holds.
+  - The fuzz smoke's first launch was refused by fuzz's new
+    `campaign.sh -c` check: the chain script had started with r1's
+    note, which claims exceptions for every target, before the note
+    was corrected. It ran with the corrected note (seven targets named)
+    and was clean. The Mac perf waiter, released by that refusal,
+    was stopped during its first session (no row finished; kept as
+    `aborted-clang-s1.txt`) and restarted after the smoke.
+  - G-perf ran (`exn.cpp`, `xlat*.cpp` and `run.py` changed): biron
+    1.027x, 1.026x, 1.027x (fib, heapsort and nbody medians 1.057x to
+    1.076x, watch items as since r0); the M4 at loads 1.1-2.7 clang
+    0.998x, 0.998x, 0.994x and GCC 0.997x, 0.995x, 0.994x, hostcall
+    medians 1.055x and 1.058x (watch). PASS. biron's driver ran at
+    niceness 5 on the Mac, which does not touch the pinned process.
+  - M5's targets (release gate), each candidate run followed by
+    master's, the same way: the M4 passes all (load on big 3.5% and
+    3.9% below master's, a watch item); biron passes speed, slice,
+    `-O0` and load (load 4.3% below master's throughout the ladder, a
+    watch item), and fails fuel r61: 1.044x (fib 1.140x, crc32
+    1.090x, sha256 1.079x, heapsort 1.077x) against master's 0.995x
+    (fib 1.001x, crc32 1.099x). The nofuel arm is faster than
+    master's (fib 0.094 s against 0.100 s) and the fuel build slower
+    (0.108 s against 0.100 s): the same fib, heapsort and nbody
+    regression the sessions show as watch items, now past the fuel
+    target's 1.10x. Not rerun.
+  - M10's release gate does not pass on biron's fuel target alone;
+    every functional item and §10.3's regression gate pass.
+  - **Accepted by the owner, 2026-12-14**, with no perf fix: biron's
+    fuel r61 at 1.049x master's geomean and 1.139x on fib stays a
+    watch item for the next change to run() (likely run()'s layout
+    with M10's handlers and `unwinding` exit under GCC on x86-64,
+    unconfirmed; the nofuel arm is faster than master's). G-fuzz
+    follows.
+
+- **M10 G-fuzz findings** (the campaign at 13f098ec, d983b101: nine
+  targets clean at 2 CPU-hours, three traps on a resumability check;
+  fixes m10-fix-fuzz-gf1 d0806e25 and ad89572f, m10-fix-core-gf1
+  6506991e and fa0ec904, m10-fix-tests-gf1 329cc59e, merged in gate
+  round gf1).
+  - **`fuzz_eh` (library, core).** `run()`'s `refuel` took a pending
+    interrupt (a resumable `SWASHM_INTERRUPTED` stop) and cleared
+    `x->interrupt` but not `x->intwait`, so host-throw charges made
+    under an interrupt already taken counted toward the next one. With
+    a slice of 1 the first host throw after a new `swashm_interrupt`
+    ended the call `SWASHM_INTERRUPTED`, not resumable, where the
+    unsliced runs ended it `SWASHM_EXCEPTION`, against HT2 (§11.7) and
+    `unwind`'s contract ("since it was found"). Fix: `refuel`'s
+    interrupt stop clears `x->intwait` (one store on a cold branch;
+    fuel unchanged); `defs.cpp`'s comment now says whatever consumes
+    the interrupt clears it. Tests: `unit_coreintwait`
+    (`unit_core.inc`) and an HT2 case in `unit_exn.inc`, both failing
+    without the line; regress `fuzz_eh/m10-intwait-stale-refuel{,-min}`
+    and `fuzz_resume/m10-interrupt-stale-hostthrow-slice{,-orig}`.
+    Not zeroed in `execreset`.
+  - **`fuzz_resume` and `fuzz_chaos` (harness, fuzz).** `checktop` and
+    `hostreenter`'s check required `resumable` exactly for a stop in
+    the bottom activation (§2.2, from M4) and never learned M10's
+    rethrow stop: a rethrow at a host call site that fuel can't pay
+    (`SWASHM_OUTOFFUEL`, §16 question 12) or that waited a slice under
+    an interrupt (`SWASHM_INTERRUPTED`, HT2) ends the call not
+    resumable (`x->noresume`). `smith.cpp`'s `rethrowstop` now excuses
+    it narrowly: only when the exec's latest host function returned
+    `SWASHM_EXCEPTION` (`hostthrew` at every host throw site), and only
+    an `OUTOFFUEL` with `need` > 0 and the fuel as the host left it, or
+    an `INTERRUPTED` after at least two host throws since the harness's
+    interrupt (`interrupt()` replaces `swashm_interrupt` at every
+    harness site). `checktop(x, res)` takes the exec. `fuzz_resume`
+    stops comparing at B's non-resumable stop, where A goes on. Notes
+    are keyed by exec and dropped when a region is reused
+    (`forgetregion`, test `fuzz-regress/fuzz_eh-order`). Regress
+    `fuzz_chaos/m10-side-host-rethrow-unpayable{,-orig}`.
+  - **`fuzz_eh` and `fuzz_stack` at the rethrow stop (tests).** With
+    the library fixed the stop stays legitimate, so `fuzz_eh` drops S
+    and C for good there (`sgone`) and compares P and O alone;
+    `fuzz_stack` returns once B ends with it. `Host.throwints` (half
+    of `fuzz_eh`'s inputs with interrupts) makes the throw host
+    interrupt as it throws, from its own stream; regress
+    `fuzz_eh/m10-interrupt-host-throws{,-orig}`.
+  - No contract change beyond `defs.cpp`'s comment: the fix makes
+    `run()` do what §11.7 and `unwind`'s contract already said.
+    The G-fuzz campaign is rerun by the lead after gate round gf1.
+
+- **M10 gate round gf1** (`m10`: merges 356245d, 84b406e, 674ef6b of
+  m10-fix-fuzz-gf1 ad89572f, m10-fix-core-gf1 fa0ec904 and
+  m10-fix-tests-gf1 329cc59e, in that order, no conflict: both
+  branches carry `refuel`'s `x->intwait = 0` line in the same text).
+  Logs: scratchpad `m10/gate-gf1.md`, `m10/gate/gf1`. utmctl at 13:46:
+  ubuntu and Windows 11 (ARM64) started; rat.local unused. Scoped to
+  the fixes: the XP laptop and M5's targets (release-gate items) and
+  G-fuzz's 2 CPU-hours (the lead's, after this round) not run.
+  - Every functional item passes on mac, ubuntu, ppc, win and biron;
+    the three G-fuzz crash inputs replay clean in the fuzz tree, and
+    `fuzz-regress` runs the ten new inputs and `fuzz_eh-order`.
+  - **Not re-recorded:** spec2, spec3 and their canon digests (the M10
+    files already run: `13d933383fd7c22d`, `b851bd76ce2271da`),
+    dispatch and spill baselines (every count v1's, GNU-15 x86-64 914
+    and 292 on the VM). No glue.
+  - G-perf ran: `interp.cpp` changed (one store on `refuel`'s cold
+    interrupt branch). The M4 at niceness 0, loads 1.2-2.0 after a
+    3-minute wait: clang 0.991x, 0.997x, 0.991x, GCC 0.999x, 0.990x,
+    0.995x, PASS; hostcall's clang median 1.062x is a watch item.
+    biron (LP 4, at the start of the round): 1.028x, 1.028x, 1.031x
+    (1.0306 from the ratios), so the third session's geomean exceeds
+    1.03x and the set FAILS; every kernel median is within 1.10x (fib
+    1.091x, heapsort 1.077x, nbody 1.052x, watch items as since r0).
+    Not rerun: the set's verdict stands. v1's set on the same host
+    read 1.027x, 1.026x, 1.027x; the only execution-path change is a
+    store off the hot path, so the round sits at the limit the biron
+    regression already approached (v1's fuel target). `throw` absolute,
+    1,000,000 rounds: 0.065-0.073 s (clang), 0.068-0.075 s (GCC), as
+    v1's.
+  - Verdict: functional PASS; G-perf FAIL on biron's geomean alone
+    (owner core, the same fib, heapsort and nbody regression).
+  - **Accepted by the owner, 2026-12-14**, with no perf fix, as v1's
+    fuel target was: biron's 1.031x stays a watch item for the next
+    change to run().
+- **M10 G-fuzz, rerun after gate round gf1** (at a533a068,
+  `fuzz/campaign.sh -t owed -j 2 -p 4 2`, ASan+UBSan, `-fork=2`, nice
+  19; fuzz/ledger.md's rows): all twelve targets 1.98-2.02 CPU-hours,
+  exit 0, no findings. `fuzz/campaign.sh -O 2` lists every target
+  clean. M10 is done.

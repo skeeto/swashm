@@ -1,7 +1,8 @@
-fuzz_api 1798 3f3ee6eff9f3140a
-fuzz_chaos 2241 fd2a43d3964f27b8
+fuzz_api 1846 f6a4942cad801b7d
+fuzz_chaos 2289 8ee3fcdb6b7ba9f7
 fuzz_diff 1398 c6acb74e6dc03c01
-fuzz_oom 4620 82a8d87f504a8427
-fuzz_resume 1538 0e1894f3fb2d2970
-fuzz_run 1162 b55403f26224a26d
-fuzz_stack 463 9f0fa6d1a78c8f11
+fuzz_eh 192 4479785c78d68ea2
+fuzz_oom 4668 2a59ed5f31efd205
+fuzz_resume 1586 44d3287920a03723
+fuzz_run 1210 265820e4663c4316
+fuzz_stack 526 ddf4fd5c04579130

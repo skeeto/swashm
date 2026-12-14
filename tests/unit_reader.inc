@@ -301,7 +301,10 @@ static void unit_framing()
     OK(UNITLOAD(WASMHDR "\x00\x01\x00"));       // an empty-named custom
 
     // Ids, order, sizes
-    r = UNITLOAD(WASMHDR "\x0d\x00");
+    r = UNITLOAD(WASMHDR "\x0d\x00", SWASHM_F_V2);  // 13: tags from M10
+    expect(unitverdict(r, SWASHM_MALFORMED, "malformed section id"));
+    expect(r.offset == 8);
+    r = UNITLOAD(WASMHDR "\x0e\x00");
     expect(unitverdict(r, SWASHM_MALFORMED, "malformed section id"));
     expect(r.offset == 8);
     MAL(UNITLOAD(WASMHDR "\x7f\x00"), "malformed section id");

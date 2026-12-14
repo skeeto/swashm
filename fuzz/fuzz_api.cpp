@@ -1,8 +1,9 @@
 // fuzz_api.cpp: the embedding API two ways, and its misuse (§2, §9.5)
 //
 // Input: smith's bytes (fuzz/smith.cpp; tail calls, extended constants,
-// multi-memory, memory64, relaxed SIMD and typed function references
-// on, no peer imports, which Q could not resolve), then the harness's:
+// multi-memory, memory64, relaxed SIMD, typed function references and
+// exceptions on, no peer imports, which Q could not resolve), then the
+// harness's:
 // reentry on the caller's exec or a side exec, whether yields stop, and
 // a sequence of API operations. The module loads once, optimized, and
 // instantiates in three stores, each with smith's host functions:
@@ -33,6 +34,18 @@
 // reference type, and met again from Wasm through those tables.
 // Operations only those modules draw, so a 2.0 or M7 input makes the
 // choices it made before M9.
+// With exceptions (M10) in the module, Q imports its tags and exception
+// hosts through the linker as smith's setup makes them; values of the
+// exnref types are drawn from a ring of words P and Q both hold (made,
+// read from globals and tables, results, exceptions: keepexn), live,
+// stale or forged, so globals, tables and call arguments meet each;
+// an uncaught exception must be live, of the same tag and arguments in
+// P and Q; and opexn drives swashm_newtag, swashm_newexn,
+// swashm_exntag, swashm_exnargs and swashm_throw (from a host function
+// called directly, with live, stale, forged and F's words), misused
+// too (counts, types, F's tags, tags with results, wrong objects, a
+// null call), and collects both heaps, after which every kept word
+// lives in P exactly when it lives in Q.
 // Oracles, each a trap after a message on stderr:
 //   - P and Q agree on every operation: status, trap code, resumability,
 //     need, results (funcrefs by export), remaining fuel, backtraces
@@ -55,7 +68,7 @@
 // multi-function modules the oracles need. P's region holds its memories
 // and never frees, so instantiation stops at MAXINSTS new instances,
 // before P alone runs out. Owner: M4 fuzz; M7's features, M7 smith;
-// M9's, M9 fuzz.
+// M9's, M9 fuzz; M10's, M10 tests.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -71,6 +84,7 @@ enum {
     MAXFRAMES = 64,
     MAXINSTS  = 3,                  // opinstantiate's new instances
     MAXHOSTS  = 8,                  // ophostfunc's host functions
+    MAXEXNS   = 8,                  // the exnref pairs kept (M10)
 };
 
 // P's region holds every memory (Q's come from the hook) and frees
@@ -136,6 +150,7 @@ static void setupq(Run *r, u8 *block, swashm_Module *m, RunConfig *rc,
     r->module = m;
     swashm_Arena  region = {(char *)block, (char *)block + REGION};
     swashm_Config conf   = {};
+    forgetregion(region);
     conf.mempages   = SMITH_MEMPAGES;
     conf.tableelems = SMITH_TABLEELEMS;
     conf.alloc      = hookalloc;
@@ -145,6 +160,8 @@ static void setupq(Run *r, u8 *block, swashm_Module *m, RunConfig *rc,
     r->x    = swashm_newexec(r->store, &rc->exec);
     r->side = swashm_newexec(r->store, 0);
     check(r->x && r->side, "Q's execs failed");
+    check(!rethrowof(r->x, 0) && !rethrowof(r->side, 0), "stale note");
+    r->host.store     = r->store;
     r->host.main      = r->x;
     r->host.side      = r->side;
     r->host.sameexec  = rc->sameexec;
@@ -179,15 +196,52 @@ static void setupq(Run *r, u8 *block, swashm_Module *m, RunConfig *rc,
             }
             r->externs[i] = e;
             continue;
+        } else if (p.type.kind == SWASHM_EXTERN_TAG) {
+            // smith_exn.cpp's, as smith's setup makes them: "tag" the
+            // harness's, another name one tag per name, defined once
+            swashm_Extern e = {};
+            for (swashm_Size j = 0; j<i && !e.kind; j++) {
+                swashm_Port q = swashm_importinfo(m, j);
+                if (r->externs[j].kind==SWASHM_EXTERN_TAG &&
+                    q.name.len==p.name.len &&
+                    !memcmp(q.name.data, p.name.data, (uz)q.name.len)) {
+                    e = r->externs[j];
+                }
+            }
+            if (!e.kind) {
+                swashm_Signature s = p.type.sig;
+                swashm_Tag      *t = 0;
+                if (samestr(p.name, "tag")) {
+                    t = hosttag(r);
+                } else {
+                    swashm_FuncType *ft = swashm_newfunctype(
+                        r->store, s.params, s.nparams, 0, 0);
+                    t = ft ? swashm_newtag(r->store, ft) : 0;
+                }
+                check(!!t, "Q's tag failed");
+                e.kind   = SWASHM_EXTERN_TAG;
+                e.as.tag = t;
+                check(swashm_define(l, p.module, p.name, e) == SWASHM_OK,
+                      "define failed");
+            }
+            r->externs[i] = e;
+            continue;
         }
-        i32 h = 0;
-        for (; h<NHOSTS && !samestr(p.name, hostspecs[h].name); h++) {}
-        check(h<NHOSTS && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
+        swashm_HostFunc fn = 0;
+        for (i32 h = 0; h<NHOSTS && !fn; h++) {
+            fn = samestr(p.name, hostspecs[h].name) ? hostfuncs[h] : 0;
+        }
+        for (i32 h = 0; h<NXHOSTS && !fn; h++) {      // M10
+            if (samestr(p.name, exnhostspecs[h].name)) {
+                fn = exnhostfuncs[h];
+                check(!!hosttag(r), "Q's tag failed");
+            }
+        }
+        check(fn && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
         swashm_Signature s  = p.type.sig;
         swashm_FuncType *ft = swashm_newfunctype(r->store, s.params, s.nparams,
                                                  s.results, s.nresults);
-        swashm_Func *f = ft ? swashm_newfunc(r->store, ft, hostfuncs[h],
-                                             &r->host) : 0;
+        swashm_Func *f = ft ? swashm_newfunc(r->store, ft, fn, &r->host) : 0;
         check(!!f, "Q's host function failed");
         swashm_Extern e = {};
         e.kind    = SWASHM_EXTERN_FUNC;
@@ -240,6 +294,11 @@ struct HostRef {
     b32  unsure;                    //   or one only subtyping decides
 };
 
+// opexn's host function's user data (M10): the word it throws.
+struct Thrower {
+    u64 word;
+};
+
 struct Pair {
     Run             *p;
     Run             *q;
@@ -257,6 +316,11 @@ struct Pair {
     u64              qslots[MAXSLOTS];      // Q's arguments and results
     i32              op;            // the operation, for messages
     i32              insts;         // opinstantiate's, at most MAXINSTS
+    b32              m10;           // the module uses exceptions
+    u64              exns[2][MAXEXNS];      // P's and Q's words: keepexn
+    i32              nexns;
+    swashm_Func     *thrower[2];    // opexn's, P's and Q's
+    Thrower          throwers[2];
 };
 
 static void differ(Pair *pr, char const *what)
@@ -335,9 +399,16 @@ static b32 isreftype(swashm_Type t)
     switch (t & 0xff) {
     case SWASHM_FUNCREF: case SWASHM_EXTERNREF:
     case SWASHM_NULLFUNCREF: case SWASHM_NULLEXTERNREF:
+    case SWASHM_EXNREF: case SWASHM_NULLEXNREF:
         return 1;
     }
     return !!(t & SWASHM_CONCRETE);
+}
+
+// Is t exnref, (ref exn) or nullexnref (M10)? Its values are words.
+static b32 isexntype(swashm_Type t)
+{
+    return (t & 0xff)==SWASHM_EXNREF || (t & 0xff)==SWASHM_NULLEXNREF;
 }
 
 static b32 isfunctype(swashm_Type t)
@@ -406,6 +477,9 @@ static swashm_Val randref(Stream *s, Run *r, swashm_Type t)
     switch (t & 0xff) {
     case SWASHM_EXTERNREF: case SWASHM_NULLEXTERNREF:
         v.as.ref = below(s, 3) ? swashm_externref(drawbits(s, 2)) : 0;
+        return v;
+    case SWASHM_EXNREF: case SWASHM_NULLEXNREF:     // forged (M10)
+        v.as.ref = below(s, 3) ? drawbits(s, 8) : 0;
         return v;
     case SWASHM_NULLFUNCREF:
         v.as.func = below(s, 3) ? 0 : randfunc(s, r);
@@ -502,6 +576,8 @@ static i32 fits(Run *r, swashm_Type t, swashm_Val v)
         u64 w = v.as.ref;
         if (!w) {
             return nullable;
+        } else if ((t & 0xff) == SWASHM_EXNREF) {
+            return !!swashm_exntag(r->store, w);    // live in r's store
         }
         return (t & 0xff)==SWASHM_EXTERNREF && (w&3)==2;
     }
@@ -539,15 +615,118 @@ static void checkfit(i32 fit, i32 status, char const *what)
     }
 }
 
-// P's value as Q's: the function of the same export.
+// P's value as Q's: the function of the same export, and for an exnref
+// (M10) Q's word of the pair keepexn kept, else the same word.
 static swashm_Val toq(Pair *pr, swashm_Val v)
 {
+    if (isexntype(v.type)) {
+        for (i32 i = 0; v.as.ref && i<pr->nexns && i<MAXEXNS; i++) {
+            if (pr->exns[0][i] == v.as.ref) {
+                v.as.ref = pr->exns[1][i];
+                break;
+            }
+        }
+        return v;
+    }
     if (isfunctype(v.type) && v.as.func) {
         i64 id = funcid(pr->p, v.as.func);
         check(id>=0 && id<MAXEXPORTS, "a value of no export");
         v.as.func = pr->q->funcs[id];
     }
     return v;
+}
+
+// Keep an exnref word of P's and Q's alike (M10): from swashm_newexn,
+// globals, tables, results and Result.exn, so that a value drawn for P
+// has its twin for Q (toq). A ring of the latest MAXEXNS.
+static void keepexn(Pair *pr, u64 pw, u64 qw)
+{
+    if (!pw || !qw) {
+        return;
+    }
+    for (i32 i = 0; i<pr->nexns && i<MAXEXNS; i++) {
+        if (pr->exns[0][i] == pw) {
+            pr->exns[1][i] = qw;
+            return;
+        }
+    }
+    i32 i = pr->nexns++ % MAXEXNS;
+    pr->exns[0][i] = pw;
+    pr->exns[1][i] = qw;
+}
+
+// An exnref value of type t for P (M10): null, a kept word (live,
+// stale or another store's), its generation changed, or forged bits.
+static swashm_Val randexn(Pair *pr, Stream *st, swashm_Type t)
+{
+    swashm_Val v;
+    memset(&v, 0, sizeof(v));
+    v.type = t;
+    i32 n = pr->nexns<MAXEXNS ? pr->nexns : MAXEXNS;
+    switch (below(st, 6)) {
+    case 0:
+        break;
+    case 1:
+        v.as.ref = drawbits(st, 8);
+        break;
+    case 2:
+        v.as.ref = n ? pr->exns[0][below(st, n)] ^ (u64)1<<32 : 3;
+        break;
+    default:
+        v.as.ref = n ? pr->exns[0][below(st, n)] : 0;
+    }
+    return v;
+}
+
+// A value of type t for P: randval's, or randexn's for an exnref.
+static swashm_Val randvalp(Pair *pr, Stream *st, swashm_Type t)
+{
+    return isexntype(t) ? randexn(pr, st, t) : randval(st, pr->p, t);
+}
+
+// A value type, randtype's, or with exceptions (M10) now and then an
+// exnref type, a draw only then.
+static swashm_Type randtypep(Pair *pr, Stream *st)
+{
+    static swashm_Type exntypes[] = {
+        SWASHM_EXNREF, SWASHM_EXNREF|SWASHM_NONNULL, SWASHM_NULLEXNREF,
+    };
+    if (pr->m10 && !below(st, 4)) {
+        return exntypes[below(st, countof(exntypes))];
+    }
+    return randtype(st, pr->p, pr->m9);
+}
+
+// An uncaught exception (M10) in P and Q alike: live in each store
+// until its exec runs again, the same tag (by export, the harness's,
+// or neither) and arguments. Its words are kept.
+static void sameexn(Pair *pr, swashm_Result a, swashm_Result b)
+{
+    if (a.status!=SWASHM_EXCEPTION || b.status!=SWASHM_EXCEPTION) {
+        return;
+    }
+    swashm_Tag *ta = swashm_exntag(pr->p->store, a.exn);
+    swashm_Tag *tb = swashm_exntag(pr->q->store, b.exn);
+    check(ta && tb, "Result.exn names no live exception");
+    if (tagid(pr->p, ta) != tagid(pr->q, tb)) {
+        differ(pr, "exception tags differ");
+    }
+    swashm_Val x[MAXPARAMS], y[MAXPARAMS];
+    i32 na = swashm_exnargs(pr->p->store, a.exn, x, MAXPARAMS);
+    i32 nb = swashm_exnargs(pr->q->store, b.exn, y, MAXPARAMS);
+    if (na != nb) {
+        differ(pr, "exception argument counts differ");
+    }
+    check(na>=0 && na<=MAXPARAMS, "an exception's argument count");
+    for (i32 i = 0; i < na; i++) {
+        if (!sameval(pr->p, x[i], pr->q, y[i])) {
+            differ(pr, "exception arguments differ");
+        }
+        if (isexntype(x[i].type)) {
+            keepexn(pr, x[i].as.ref, y[i].as.ref);
+        }
+    }
+    keepexn(pr, a.exn, b.exn);
 }
 
 // A function's parameters and results in its store's types.
@@ -581,6 +760,7 @@ enum {
     OP_TABLE, OP_TABLEGROW, OP_MEMORY, OP_EXTERNS, OP_MISCALL,
     OP_MISOBJ, OP_INSTANTIATE,
     OP_HOSTFUNC,                    // M9 modules only: their draws
+    OP_EXN,                         // M10 modules only: their draws
     NOPS,
 };
 
@@ -596,7 +776,10 @@ static void sameresults(Pair *pr)
             differ(pr, "call results differ");
         }
         check(fits(pr->p, sig.results[i], pr->pres[i]) != 0,
-              "a result doesn't fit its type");
+              "a result doesn't fit its type");    // an exnref live
+        if (isexntype(sig.results[i])) {
+            keepexn(pr, pr->pres[i].as.ref, qv.as.ref);
+        }
     }
 }
 
@@ -616,6 +799,17 @@ static void opcall(Pair *pr, Stream *st)
     swashm_Val pargs[MAXPARAMS], qargs[MAXPARAMS];
     typedargs(pr->p, pf, &a, pargs);
     typedargs(pr->q, qf, &a, qargs);
+    for (i32 i = 0; pr->m10 && i < a.n; i++) {
+        // An exnref argument (smith's are null): a kept word, when it
+        // fits, so that the call stays a correct one
+        if (isexntype(pargs[i].type)) {
+            swashm_Val v = randexn(pr, st, pargs[i].type);
+            if (fits(pr->p, v.type, v) == 1) {
+                pargs[i] = v;
+                qargs[i] = toq(pr, v);
+            }
+        }
+    }
     if (pr->suspended) {
         swashm_Val res[MAXRESULTS];
         u64        slots[MAXSLOTS] = {};
@@ -642,7 +836,8 @@ static void opcall(Pair *pr, Stream *st)
                                    sig.nresults);
     swashm_Result rq = swashm_callraw(pr->q->x, qf, pr->qslots, n);
     sameres(pr, rp, rq, "calls differ");
-    checktop(rp);                   // a correct call while idle
+    checktop(pr->p->x, rp);         // a correct call while idle
+    sameexn(pr, rp, rq);
     pr->sig  = sig;
     pr->qsig = storesig(qf);
     if (rp.status == SWASHM_OK) {
@@ -663,7 +858,8 @@ static void opresume(Pair *pr)
         check(rp.status == SWASHM_BADCALL, "a resume while idle");
         return;
     }
-    checktop(rp);
+    checktop(pr->p->x, rp);
+    sameexn(pr, rp, rq);
     if (rp.status != SWASHM_OK) {
         sametrace(pr);
     } else if (pr->pending) {
@@ -711,8 +907,8 @@ static void opglobal(Pair *pr, Stream *st)
     swashm_Global *pg = swashm_exportat(pr->p->inst, i).as.global;
     swashm_Global *qg = swashm_exportat(pr->q->inst, i).as.global;
     swashm_ExternType t = swashm_externtype(swashm_exportat(pr->p->inst, i));
-    swashm_Type ty = below(st, 4) ? t.type : randtype(st, pr->p, pr->m9);
-    swashm_Val  v  = randval(st, pr->p, ty);
+    swashm_Type ty = below(st, 4) ? t.type : randtypep(pr, st);
+    swashm_Val  v  = randvalp(pr, st, ty);
     swashm_Val  w  = toq(pr, v);
     swashm_Val before = swashm_globalget(pg);
     i32 sp = swashm_globalset(pg, v);
@@ -726,8 +922,12 @@ static void opglobal(Pair *pr, Stream *st)
     swashm_Val after = swashm_globalget(pg);
     check(sameval(pr->p, after, pr->p, ok ? v : before),
           "a global doesn't read back");
-    if (!sameval(pr->p, after, pr->q, swashm_globalget(qg))) {
+    swashm_Val qafter = swashm_globalget(qg);
+    if (!sameval(pr->p, after, pr->q, qafter)) {
         differ(pr, "globals differ");
+    }
+    if (isexntype(after.type)) {
+        keepexn(pr, after.as.ref, qafter.as.ref);
     }
 }
 
@@ -742,8 +942,8 @@ static void optable(Pair *pr, Stream *st, b32 grow)
     swashm_ExternType t = swashm_externtype(swashm_exportat(pr->p->inst, i));
     u64 size = swashm_tablesize(pt);
     check(size==t.min && size==swashm_tablesize(qt), "table sizes");
-    swashm_Type ty = below(st, 4) ? t.type : randtype(st, pr->p, pr->m9);
-    swashm_Val  v  = randval(st, pr->p, ty);
+    swashm_Type ty = below(st, 4) ? t.type : randtypep(pr, st);
+    swashm_Val  v  = randvalp(pr, st, ty);
     swashm_Val  w  = toq(pr, v);
     i32 fit = fits(pr->p, t.type, v);
     if (grow) {
@@ -776,6 +976,9 @@ static void optable(Pair *pr, Stream *st, b32 grow)
               "a table element doesn't read back");
         if (!sameval(pr->p, gp, pr->q, gq)) {
             differ(pr, "table elements differ");
+        }
+        if (isexntype(gp.type)) {
+            keepexn(pr, gp.as.ref, gq.as.ref);
         }
     }
     samestate(pr);
@@ -928,7 +1131,7 @@ static void opmiscall(Pair *pr, Stream *st)
             break;
         }
         i32 i = below(st, a.n);
-        swashm_Type t = randtype(st, pr->p, pr->m9);
+        swashm_Type t = randtypep(pr, st);
         if (t == args[i].type) {
             t = t==SWASHM_I32 ? SWASHM_I64 : SWASHM_I32;
         }
@@ -1019,7 +1222,9 @@ static void opmisobj(Pair *pr, Stream *st)
     memset(&v, 0, sizeof(v));
     v.type = SWASHM_I32;
     void *wrong = below(st, 2) ? (void *)p->inst : (void *)p->store;
-    if (!below(st, 3)) {
+    if (!below(st, 3) || ((uz)wrong & 7)) {
+        // A 32-bit host's instance may be 4-aligned: read as a global
+        // or a table, it is misaligned, and Debug's UBSan traps
         wrong = 0;
     }
     void *notinst  = wrong==(void *)p->inst  ? (void *)p->x : wrong;
@@ -1092,6 +1297,38 @@ static void opmisobj(Pair *pr, Stream *st)
         check(!swashm_newfunc(p->store, ft, hostfuncs[0], 0),
               "newfunc of a foreign type");
     }
+    // The exception API (M10), on wrong objects, a foreign tag, a tag
+    // with results, a null or zeroed call, and bad counts: refused
+    swashm_Store *ws = (swashm_Store *)notstore;
+    u64           w  = drawbits(st, 8);
+    swashm_Val    a1[1];
+    check(!swashm_exntag(ws, w), "exntag of a wrong object");
+    check(swashm_exnargs(ws, w, a1, 1) == -1, "exnargs of a wrong object");
+    check(swashm_exnargs(p->store, w, 0, 1) == -1, "exnargs into null");
+    check(swashm_exnargs(p->store, w, a1, -1) == -1, "exnargs of -1");
+    check(!swashm_newexn(ws, (swashm_Tag *)wrong, 0, 0), "newexn");
+    check(!swashm_newexn(p->store, (swashm_Tag *)wrong, 0, 0),
+          "newexn of a wrong tag");
+    swashm_Tag *ftag = hosttag(pr->f);
+    if (ftag) {
+        swashm_Val v = {SWASHM_I32, {}};
+        check(!swashm_newexn(p->store, ftag, &v, 1),
+              "newexn of a foreign tag");
+    }
+    swashm_Type      i32t = SWASHM_I32;
+    swashm_FuncType *fft  = swashm_newfunctype(pr->f->store, &i32t, 1, 0, 0);
+    swashm_FuncType *rft  = swashm_newfunctype(p->store, 0, 0, &i32t, 1);
+    swashm_newfunctype(pr->q->store, 0, 0, &i32t, 1);   // types in step
+    check(!swashm_newtag(ws, rft), "newtag in a wrong object");
+    check(!swashm_newtag(p->store, (swashm_FuncType *)wrong),
+          "newtag of a wrong type");
+    check(!fft || !swashm_newtag(p->store, fft), "newtag of a foreign type");
+    check(!rft || !swashm_newtag(p->store, rft), "newtag of a type with "
+          "results");
+    swashm_Call call;
+    memset(&call, 0, sizeof(call));
+    check(swashm_throw(0, w) == SWASHM_BADCALL, "throw with no call");
+    check(swashm_throw(&call, w) == SWASHM_BADCALL, "throw with no exec");
     check(statehash(pr->p) == hp, "a misused object changed the state");
 }
 
@@ -1125,11 +1362,12 @@ static void opinstantiate(Pair *pr)
     swashm_Result rq = swashm_instantiate(pr->q->x, pr->q->module, qimp,
                                           pr->q->nimports);
     sameres(pr, rp, rq, "instantiations differ");
+    sameexn(pr, rp, rq);
     if (pr->suspended) {
         check(rp.status == SWASHM_BADCALL, "instantiate while suspended");
         return;
     }
-    checktop(rp);
+    checktop(pr->p->x, rp);
     pr->suspended = rp.resumable;
     pr->pending   = 0;
     if (rp.status != SWASHM_OK) {
@@ -1137,6 +1375,192 @@ static void opinstantiate(Pair *pr)
     }
     check(swashm_instancestate(rp.instance)==swashm_instancestate(rq.instance),
           "instance states differ");
+}
+
+// opexn's host function, of type [] -> []: throws its word as it is,
+// so that one not live in the store traps.
+static int hostthrower(swashm_Call *c)
+{
+    return swashm_throw(c, ((Thrower *)c->user)->word);
+}
+
+// The exception API (M10), in P and Q alike. A tag: an exported one,
+// the harness's, or a new one of drawn parameters. An exception of it,
+// made with arguments of its types (functions of each store's own,
+// exnrefs kept or forged), or misused: a count off by one, a wrong
+// type, a tag of F. It must be made exactly when everything fits, read
+// back by swashm_exntag and swashm_exnargs, and is kept. Then maybe a
+// host function throws a word, this one, a kept, forged or F's: a word
+// live in the store ends the call with SWASHM_EXCEPTION and that word,
+// any other traps. Then maybe both heaps collect (swashm_testcollect):
+// the same live count, and every kept word live in P exactly when it is
+// in Q.
+static void opexn(Pair *pr, Stream *st)
+{
+    static swashm_Type ptypes[] = {
+        SWASHM_I32, SWASHM_I64, SWASHM_F32, SWASHM_F64, SWASHM_V128,
+        SWASHM_FUNCREF, SWASHM_EXTERNREF, SWASHM_EXNREF,
+    };
+    Run *runs[2] = {pr->p, pr->q};
+
+    swashm_Tag *tags[2] = {};
+    i32 how = below(st, 3);
+    i32 ti  = how ? -1 : pickexport(pr, st, SWASHM_EXTERN_TAG);
+    swashm_Type ps[MAXPARAMS];
+    i32 np = below(st, 4);
+    for (i32 i = 0; i < np; i++) {
+        ps[i] = ptypes[below(st, countof(ptypes))];
+    }
+    for (i32 j = 0; j < 2; j++) {
+        Run *r = runs[j];
+        if (ti >= 0) {
+            tags[j] = swashm_exportat(r->inst, ti).as.tag;
+        } else if (how == 1) {
+            tags[j] = hosttag(r);
+        } else {
+            swashm_FuncType *ft = swashm_newfunctype(r->store, ps, np, 0, 0);
+            tags[j] = ft ? swashm_newtag(r->store, ft) : 0;
+        }
+        check(!!tags[j], "no tag");
+    }
+    swashm_Extern te = {};
+    te.kind   = SWASHM_EXTERN_TAG;
+    te.as.tag = tags[0];
+    swashm_Signature sig = swashm_externtype(te).sig;
+    te.as.tag = tags[1];
+    swashm_Signature qsig = swashm_externtype(te).sig;
+    check(sig.nparams==qsig.nparams && !sig.nresults && !qsig.nresults,
+          "tag types differ");
+    check(sig.nparams <= MAXPARAMS, "a long tag type");
+
+    // The arguments, and the misuse
+    swashm_Val args[2][MAXPARAMS+1];
+    memset(args, 0, sizeof(args));
+    i32 fit = 1;
+    for (i32 i = 0; i < sig.nparams; i++) {
+        swashm_Type t = sig.params[i];
+        if (isfuncval(t)) {
+            i64 from = below(st, MAXEXPORTS + 1) - 1;
+            for (i32 j = 0; j < 2; j++) {
+                swashm_Type tj = j ? qsig.params[i] : t;
+                args[j][i].type    = tj;
+                args[j][i].as.func = funcarg(runs[j]->inst, tj, from);
+            }
+        } else {
+            args[0][i] = randvalp(pr, st, t);
+            args[1][i] = toq(pr, args[0][i]);
+        }
+        i32 f = fits(pr->p, t, args[0][i]);
+        fit = f==0 || fit==0 ? 0 : f==2 || fit==2 ? 2 : 1;
+    }
+    i32 nargs = sig.nparams;
+    switch (below(st, 8)) {
+    case 0:
+        nargs = nargs ? nargs-1 : 1;
+        fit   = 0;
+        break;
+    case 1: {
+        if (!nargs) {
+            nargs = 1;
+            args[0][0].type = args[1][0].type = SWASHM_I32;
+        } else {
+            i32 i = below(st, nargs);
+            swashm_Type t = args[0][i].type==SWASHM_I64 ? SWASHM_I32
+                                                         : SWASHM_I64;
+            args[0][i] = randval(st, pr->p, t);
+            args[1][i] = args[0][i];
+        }
+        fit = 0;
+    } break;
+    case 2:
+        tags[0] = tags[1] = hosttag(pr->f);
+        fit = 0;
+        break;
+    }
+    u64 wp = swashm_newexn(pr->p->store, tags[0], args[0], nargs);
+    u64 wq = swashm_newexn(pr->q->store, tags[1], args[1], nargs);
+    if (!wp != !wq) {
+        differ(pr, "newexn differs");
+    }
+    if (fit != 2) {
+        check(!wp == !fit, "newexn's result");
+    }
+    if (wp) {
+        swashm_Val got[MAXPARAMS];
+        check(swashm_exntag(pr->p->store, wp) == tags[0], "a new tag");
+        check(swashm_exntag(pr->q->store, wq) == tags[1], "a new tag");
+        i32 n = swashm_exnargs(pr->p->store, wp, got, MAXPARAMS);
+        check(n == sig.nparams, "a new exception's argument count");
+        for (i32 i = 0; i < n; i++) {
+            check(sameval(pr->p, got[i], pr->p, args[0][i]),
+                  "a new exception's argument doesn't read back");
+        }
+        check(swashm_exnargs(pr->p->store, wp, got, 0) == n,
+              "exnargs of none");
+        keepexn(pr, wp, wq);
+    }
+
+    // A host function throws
+    if (!pr->suspended && below(st, 2)) {
+        u64 word = wp;
+        switch (below(st, 4)) {
+        case 0:
+            word = randexn(pr, st, SWASHM_EXNREF).as.ref;
+            break;
+        case 1: {
+            swashm_Val v = {SWASHM_I32, {}};
+            swashm_Tag *ft = hosttag(pr->f);
+            word = ft ? swashm_newexn(pr->f->store, ft, &v, 1) : 0;
+        } break;
+        }
+        swashm_Val wv;
+        memset(&wv, 0, sizeof(wv));
+        wv.type   = SWASHM_EXNREF;
+        wv.as.ref = word;
+        swashm_Result rs[2];
+        for (i32 j = 0; j < 2; j++) {
+            Run *r = runs[j];
+            if (!pr->thrower[j]) {
+                swashm_FuncType *ft = swashm_newfunctype(r->store, 0, 0, 0, 0);
+                pr->thrower[j] = ft ? swashm_newfunc(r->store, ft,
+                                                     hostthrower,
+                                                     pr->throwers+j) : 0;
+                check(!!pr->thrower[j], "newfunc failed");
+            }
+            pr->throwers[j].word = j ? toq(pr, wv).as.ref : word;
+            rs[j] = swashm_call(r->x, pr->thrower[j], 0, 0, 0, 0);
+        }
+        sameres(pr, rs[0], rs[1], "host throws differ");
+        if (isstop(rs[0].status)) {     // fuel 0, or a pending interrupt
+            checktop(pr->p->x, rs[0]);
+            swashm_abandon(pr->p->x);
+            swashm_abandon(pr->q->x);
+        } else if (swashm_exntag(pr->p->store, word)) {
+            check(rs[0].status==SWASHM_EXCEPTION && rs[0].exn==word,
+                  "a host throw of a live word");
+            sameexn(pr, rs[0], rs[1]);
+        } else {
+            check(rs[0].status==SWASHM_TRAP && rs[0].trap==SWASHM_TRAP_HOST,
+                  "a host throw of a dead word didn't trap");
+        }
+    }
+
+    // Both heaps collect
+    if (!below(st, 4)) {
+        swashm_TestExn a = swashm_testcollect(pr->p->store);
+        swashm_TestExn b = swashm_testcollect(pr->q->store);
+        if (a.live!=b.live || a.livebytes!=b.livebytes) {
+            differ(pr, "heaps differ after a collection");
+        }
+        for (i32 i = 0; i<pr->nexns && i<MAXEXNS; i++) {
+            b32 lp = !!swashm_exntag(pr->p->store, pr->exns[0][i]);
+            b32 lq = !!swashm_exntag(pr->q->store, pr->exns[1][i]);
+            if (lp != lq) {
+                differ(pr, "a kept word lives in one store");
+            }
+        }
+    }
+    samestate(pr);
 }
 
 // ophostfunc's host function: each result answers by two bits of the
@@ -1274,11 +1698,11 @@ static void ophostfunc(Pair *pr, Stream *st)
     if (!argsfit) {
         check(rp.status == SWASHM_BADCALL, "a host call with misfits");
     } else if (isstop(rp.status)) {
-        checktop(rp);               // a pending interrupt: not resumed,
+        checktop(pr->p->x, rp);     // a pending interrupt: not resumed,
         swashm_abandon(pr->p->x);   //   as res is this frame's
         swashm_abandon(pr->q->x);
     } else {
-        checktop(rp);
+        checktop(pr->p->x, rp);
         if (!hp->unsure && hp->bad) {
             check(rp.status==SWASHM_TRAP && rp.trap==SWASHM_TRAP_HOST,
                   "a host's invalid reference didn't trap");
@@ -1388,7 +1812,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     SmithConfig    cfg = {};
     cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 |  // no peer
-                   SMITH_M8 | SMITH_M9;
+                   SMITH_M8 | SMITH_M9 | SMITH_M10;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, 0);
@@ -1414,11 +1838,13 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     pr.e       = exportsof(m);
     pr.wasmlen = sm.len;
     pr.m9      = !!(sm.features & SMITH_FUNCREFS);
+    pr.m10     = !!(sm.features & SMITH_EXCEPTIONS);
     pr.op      = -1;
     p.init = settle(&p, p.init);
     q.init = settle(&q, q.init);
     f.init = settle(&f, f.init);
     sameres(&pr, p.init, q.init, "instantiations differ");
+    sameexn(&pr, p.init, q.init);
     if (p.init.status != SWASHM_OK) {
         sametrace(&pr);
     }
@@ -1443,7 +1869,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     i32 nops = 1 + below(&st, MAXOPS);
     for (pr.op = 0; pr.op < nops; pr.op++) {
-        switch (below(&st, pr.m9 ? NOPS : OP_HOSTFUNC)) {
+        i32 op = below(&st, OP_HOSTFUNC + pr.m9 + pr.m10);
+        op = op==OP_HOSTFUNC && !pr.m9 ? (i32)OP_EXN : op;
+        switch (op) {
         case OP_CALL:        opcall(&pr, &st);                  break;
         case OP_RESUME:      opresume(&pr);                     break;
         case OP_ABANDON:     opabandon(&pr);                    break;
@@ -1457,8 +1885,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             samestate(&pr);
         } break;
         case OP_INTERRUPT:
-            swashm_interrupt(p.x);
-            swashm_interrupt(q.x);
+            interrupt(p.x);
+            interrupt(q.x);
             break;
         case OP_GLOBAL:      opglobal(&pr, &st);                break;
         case OP_TABLE:       optable(&pr, &st, 0);              break;
@@ -1468,7 +1896,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         case OP_MISCALL:     opmiscall(&pr, &st);               break;
         case OP_MISOBJ:      opmisobj(&pr, &st);                break;
         case OP_INSTANTIATE: opinstantiate(&pr);                break;
-        case OP_HOSTFUNC:    ophostfunc(&pr, &st);             break;
+        case OP_HOSTFUNC:    ophostfunc(&pr, &st);              break;
+        case OP_EXN:         opexn(&pr, &st);                   break;
         }
     }
     samestate(&pr);

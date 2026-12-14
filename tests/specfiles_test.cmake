@@ -59,6 +59,38 @@ if(NOT got STREQUAL "")
   math(EXPR failed "${failed} + 1")
 endif()
 
+# M10: ";; runner digests: test" puts a script's digests on the test
+# runner; neither other runner lines nor its absence do
+file(WRITE "${dir}/collect.wast"
+  ";; runner: --level 3.0\n;; runner digests: test\n(module)\n")
+foreach(c "collect;1" "nan;0" "fuel;0" "missing;0")
+  list(GET c 0 stem)
+  list(GET c 1 expect)
+  swashm_runner_testdigests("${dir}/${stem}.wast" got)
+  if(NOT got STREQUAL expect)
+    message(STATUS "specfiles: runner digests of ${stem}: got \"${got}\"")
+    math(EXPR failed "${failed} + 1")
+  endif()
+endforeach()
+swashm_runner_args("${dir}/collect.wast" got)
+if(NOT got STREQUAL "--level;3.0")
+  message(STATUS "specfiles: runner args beside digests: got \"${got}\"")
+  math(EXPR failed "${failed} + 1")
+endif()
+
+# The scripts that force collections (swashm.collect) say so: their
+# --plain digests would differ from the release runner's otherwise
+file(GLOB_RECURSE ehs "${CMAKE_CURRENT_LIST_DIR}/wast/*.wast")
+foreach(wast IN LISTS ehs)
+  file(STRINGS "${wast}" uses REGEX "\"swashm\" \"collect\"")
+  swashm_runner_testdigests("${wast}" got)
+  if(NOT uses STREQUAL "" AND NOT got)
+    message(STATUS "specfiles: ${wast} calls swashm.collect without "
+                   "\";; runner digests: test\"")
+    math(EXPR failed "${failed} + 1")
+  endif()
+endforeach()
+
 # A reference digest applies to its own converter and to a pre-converted
 # tree, which names none: swashm_add_spec_digests passes an omitted
 # CONVERTER, an unset variable, as "${opt_CONVERTER}", which must read
@@ -114,12 +146,13 @@ endforeach()
 specfiles_ref("${dir}/ref.digest" "0:wast2json 1.0.42" CONVERTER "${both}")
 
 # Which files wasm-tools converts: spec3's by the regex, tests/wast's
-# types/, never spec2's
+# types/ and eh/ (M10), never spec2's
 set(re "^(ref|type-canon)\\.wast$|^exceptions/")
 foreach(c "spec3;ref.wast;1" "spec3;ref_null.wast;0"
           "spec3;type-canon.wast;1" "spec3;exceptions/tag.wast;1"
           "spec3;simd/simd_lane.wast;0" "spec2;ref.wast;0"
-          "wast;types/rec.wast;1" "wast;fuel.wast;0" "wast;ref.wast;0")
+          "wast;types/rec.wast;1" "wast;eh/throw.wast;1"
+          "wast;fuel.wast;0" "wast;ref.wast;0")
   list(GET c 0 suite)
   list(GET c 1 rel)
   list(GET c 2 expect)

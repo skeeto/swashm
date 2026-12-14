@@ -24,7 +24,8 @@
 # own libFuzzer-compatible driver instead, which works as well.
 #
 # CTests: fuzz-regress/<target> replays fuzz/regress/<target>/, every
-# finding, when it exists at configure time (label fuzz-regress), and
+# finding, when it exists at configure time (label fuzz-regress),
+# fuzz-regress/fuzz_eh-order two of its inputs in one process, and
 # fuzz-campaign-selftest tests campaign.sh's G-fuzz check (-T); builds
 # without SWASHM_FUZZ replay it through tests/CMakeLists.txt instead,
 # every target but fuzz_validdiff, which needs libwabt. A new target
@@ -114,6 +115,9 @@ swashm_add_fuzzer(fuzz_diff fuzz_diff.cpp)
 # M4 fuzz: the embedding API two ways, and its misuse
 swashm_add_fuzzer(fuzz_api fuzz_api.cpp)
 
+# M10 tests: exceptions and the exception heap
+swashm_add_fuzzer(fuzz_eh fuzz_eh.cpp)
+
 # fuzz_diff against wasm3: off by default; libm3.a built out of tree
 # from a wasm3 checkout with -Dd_m3GuardedMemory=0 (fuzz/fuzz_diff.cpp).
 option(SWASHM_FUZZ_WASM3 "Build fuzz_diff against wasm3" OFF)
@@ -131,7 +135,7 @@ if(SWASHM_FUZZ_WASM3)
 endif()
 
 foreach(t fuzz_load fuzz_json fuzz_verify fuzz_run fuzz_resume fuzz_stack
-          fuzz_oom fuzz_chaos fuzz_diff fuzz_api)
+          fuzz_oom fuzz_chaos fuzz_diff fuzz_api fuzz_eh)
   set(regress ${CMAKE_CURRENT_SOURCE_DIR}/regress/${t})
   if(IS_DIRECTORY ${regress})
     if(SWASHM_HAVE_LIBFUZZER)
@@ -142,6 +146,13 @@ foreach(t fuzz_load fuzz_json fuzz_verify fuzz_run fuzz_resume fuzz_stack
     set_tests_properties(fuzz-regress/${t} PROPERTIES LABELS fuzz-regress)
   endif()
 endforeach()
+
+# Two fuzz_eh inputs in one process, in this order (tests/CMakeLists.txt)
+set(regress ${CMAKE_CURRENT_SOURCE_DIR}/regress/fuzz_eh)
+add_test(NAME fuzz-regress/fuzz_eh-order
+         COMMAND fuzz_eh ${regress}/m10-order-1 ${regress}/m10-order-2)
+set_tests_properties(fuzz-regress/fuzz_eh-order PROPERTIES
+  LABELS fuzz-regress)
 
 # G-fuzz's check, campaign.sh -O (which targets owe their budget, from
 # the ledger and git), on its fixture repository; skipped without git

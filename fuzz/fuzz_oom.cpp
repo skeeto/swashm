@@ -22,8 +22,14 @@
 // countdown with swashm_newstore, which allocates once (fired). Any
 // other input is one case, a mode byte, failure indexes and arena
 // sizes, then a module: smith's bytes (mode even; tail calls, extended
-// constants, multi-memory, memory64 and relaxed SIMD on, no peer
-// imports) or raw module bytes (mode odd). Mode bits 1-3 add the
+// constants, multi-memory, memory64, relaxed SIMD and exceptions on, no
+// peer imports, no typed function references, whose concrete types the
+// value code here doesn't know) or raw module bytes (mode odd). With
+// exceptions (M10), smith's modules throw and catch, keep exnrefs in
+// globals and tables, and call the exception hosts (smith.cpp's setup
+// makes the tags), so injection reaches the exception heap's block
+// allocation (§11.7: unwind collects and retries before OOM), and the
+// load bounds see exnref locals and traced pushes. Mode bits 1-3 add the
 // NAMES, CUSTOM and CANONNAN flags to steps 1-3. Steps:
 //   1. Load with arenas at the §5.5 bounds, no failure: the reference.
 //   2. Load again with the k-th allocation failing.
@@ -66,7 +72,7 @@
 // one case each, or as they are for a sweep. fuzz/regress/fuzz_oom has
 // modules for the sweep that its other inputs lack: a name section,
 // and grows that only fit the region without doubling, so the fallback
-// allocations fail. Owner: M2 smith; M4 fuzz.
+// allocations fail. Owner: M2 smith; M4 fuzz; exceptions, M10 tests.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -345,10 +351,14 @@ static void judgeinst(Raw *r, swashm_Module *m, b32 start, Inst want,
     }
 }
 
-static void checkcall(swashm_Result r)
+// An uncaught exception (3.0) is an ordinary end; under injection a
+// throw may find no room for its object (§11.7), and ends with OOM.
+static void checkcall(swashm_Result r, b32 injected)
 {
     check(r.status==SWASHM_OK || r.status==SWASHM_TRAP ||
-          r.status==SWASHM_EXHAUSTED || r.status==SWASHM_OUTOFFUEL,
+          r.status==SWASHM_EXHAUSTED || r.status==SWASHM_OUTOFFUEL ||
+          r.status==SWASHM_EXCEPTION ||
+          (injected && r.status==SWASHM_OOM),
           "a call ended with an unexpected status");
     if (r.status == SWASHM_TRAP) {
         check(r.trap>=SWASHM_TRAP_UNREACHABLE && r.trap<SWASHM_TRAP_INTERNAL,
@@ -422,9 +432,9 @@ static Effect effect(swashm_Instance *inst, swashm_Module *m,
 
 // Call every exported function with zero arguments, each under fuel,
 // abandoning stops, and record each call's effect when given out, one
-// per export.
+// per export. injected: a failure may be injected.
 static void rawcalls(Raw *r, swashm_Instance *inst, swashm_Module *m,
-                     Arena scratch, i64 fuel, Effect *out)
+                     Arena scratch, i64 fuel, Effect *out, b32 injected)
 {
     swashm_Size ne = swashm_exportcount(m);
     for (swashm_Size i = 0; i < ne; i++) {
@@ -452,7 +462,7 @@ static void rawcalls(Raw *r, swashm_Instance *inst, swashm_Module *m,
         swashm_setfuel(r->x, fuel);
         swashm_Result cr = swashm_call(r->x, f, args, s.nparams,
                                        res, s.nresults);
-        checkcall(cr);
+        checkcall(cr, injected);
         if (cr.resumable) {
             swashm_abandon(r->x);
         }
@@ -560,7 +570,7 @@ static void sweep(Arena a, swashm_Str wasm)
             failresult("instantiation differs", want.res, got.res);
         }
         inject(k);                  // k = 0: the reference
-        rawcalls(&r, got.res.instance, m, tmp, SWEEPFUEL, k ? outs : ref);
+        rawcalls(&r, got.res.instance, m, tmp, SWEEPFUEL, k ? outs : ref, k);
         b32 hit = k && fired(k-prev);
         swashm_testset(0);
         if (k) {
@@ -611,9 +621,9 @@ static void rawcase(Arena a, swashm_Module *m, b32 start, i32 k2, i32 k3,
         if (!sameresult(want.res, again.res)) {
             failresult("instantiation differs", want.res, again.res);
         }
-        rawcalls(&r1, again.res.instance, m, tmp1, CALLFUEL, ref);
+        rawcalls(&r1, again.res.instance, m, tmp1, CALLFUEL, ref, 0);
         inject(k3);
-        rawcalls(&r0, want.res.instance, m, tmp, CALLFUEL, outs);
+        rawcalls(&r0, want.res.instance, m, tmp, CALLFUEL, outs, 1);
         judgecalls(m, ref, outs, fired(k3));
     }
 }
@@ -742,7 +752,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         wasm = {body, blen};
     } else {
         SmithConfig cfg = {};
-        cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8;
+        cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8 |
+                       SMITH_M10;
         Smith sm = smith(&a, body, blen, cfg);
         wasm = {sm.wasm, sm.len};
     }

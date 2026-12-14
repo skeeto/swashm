@@ -3,7 +3,8 @@
 // The runner, fuzzers and benchmarks reach the library through swashm.h
 // alone (design §12.3). Their oracles need a little more: the plain
 // translation (§6.12), OOM injection (§9.5), the chaos hook (§9.5) and
-// each load's work (§5.5). These functions exist only in a library built
+// each load's work (§5.5), and from M10 a forced collection of the
+// exception heap (§11.7). These functions exist only in a library built
 // with SWASHM_TEST (CMake's swashm-testlib), which, unlike a normal
 // build, keeps this process-wide state. Owner: the lead.
 //
@@ -35,6 +36,23 @@ typedef struct {
 
 // The work of the latest swashm_load, whatever its status.
 swashm_TestWork swashm_testwork(void);
+
+struct swashm_Store;        // swashm.h's swashm_Store
+
+typedef struct {            // 3.0 (M10): a store's exception heap
+    long long live;         // objects live after the collection
+    long long livebytes;    // their size-class bytes
+    long long work;         // the collection's work units
+    long long collections;  // collections in the store so far, this one
+                            //   included
+    long long blocks;       // heap blocks taken from the region
+} swashm_TestExn;
+
+// Collect the store's exception heap now, from its exact roots, and
+// report. Charges no fuel and adds no debt. Call it from the host
+// between calls or from inside a host function, never from another
+// thread. Zero for anything but a store.
+swashm_TestExn swashm_testcollect(struct swashm_Store *);
 
 #ifdef __cplusplus
 }

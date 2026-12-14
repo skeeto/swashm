@@ -51,7 +51,7 @@ static i32 unit_failures;
 // The X-list tables and the format table agree with each other.
 static void unit_tables()
 {
-    swashm_Str roles = cstr(".vsdnbcil");
+    swashm_Str roles = cstr(".vsdnbcilt");
     for (i32 f = 0; f < FMT_COUNT; f++) {
         IrFormatInfo info = irformats[f];
         expect(info.cells>=1 && info.cells<=4);
@@ -80,8 +80,9 @@ static void unit_tables()
     expect(irinfo[IR_TRAP].format == FMT_TRAP);
     expect(irformats[FMT_D].cells + irformats[FMT_N].cells == 3);   // the stub
 
-    // M8: 20 relaxed SIMD rows; M9: call_ref ... br_on_non_null
-    expect(WOP_COUNT == 464);
+    // M8: 20 relaxed SIMD rows; M9: call_ref ... br_on_non_null; M10:
+    // throw, throw_ref, try_table
+    expect(WOP_COUNT == 467);
     for (i32 w = 0; w < WOP_COUNT; w++) {
         WasmOp op = wasmops[w];
         expect(wasmoprow(op.prefix, op.code) == w);     // found, and unique
@@ -89,7 +90,8 @@ static void unit_tables()
         expect(op.feature==SWASHM_F_MVP || op.feature==SWASHM_F_POSTMVP ||
                op.feature==SWASHM_F_SIMD || op.feature==SWASHM_F_TAILCALL ||
                op.feature==SWASHM_F_RELAXEDSIMD ||
-               op.feature==SWASHM_F_FUNCREFS);
+               op.feature==SWASHM_F_FUNCREFS ||
+               op.feature==SWASHM_F_EXCEPTIONS);
         expect((op.irop>=0 && op.irop<IR_COUNT) || op.irop==IR_NONE ||
                op.irop==IR_RETYPE);
         expect((op.immop>=0 && op.immop<IR_COUNT) || op.immop==IR_NONE);

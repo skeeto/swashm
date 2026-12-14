@@ -9,7 +9,8 @@
 // linked EXIT or TRAP cells (storepatch): that exercises invoke, stops,
 // resume, nesting and the start function on run()'s M0 handlers alone.
 // Owner: M2 embed; M7 memh adds the i64 memories, tables and offsets;
-// M9 embed the concrete reference types, subtyped imports and cvword.
+// M9 embed the concrete reference types, subtyped imports and cvword;
+// M10 embed the exception boundary (unit_storem10).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -279,6 +280,9 @@ static swashm_FuncType *storetype(swashm_Store *s, char const *sig)
         case 'F': t = SWASHM_F64;      break;
         case 'v': t = SWASHM_V128;     break;
         case 'r': t = SWASHM_FUNCREF;  break;
+        case 'x': t = SWASHM_EXNREF;   break;   // M10
+        case 'X': t = SWASHM_EXNREF | SWASHM_NONNULL;  break;
+        case 'n': t = SWASHM_NULLEXNREF;  break;
         }
         if (results) {
             r[nr++] = t;
@@ -2098,6 +2102,302 @@ static void unit_storem9()
     unit_storem9results(s, a, fb, fc, fr);
 }
 
+
+// M10 (§11.7): exceptions at the store's boundary. These cases need no
+// exception heap code beyond defs.cpp's exnget: a store's heap is built
+// by hand, one live object in slot 1 at generation 5 beside a retired
+// slot 0, and nothing that allocates or collects runs in that store.
+// Cases that need exnnew skip while it is a stub.
+
+struct UnitExn {
+    swashm_Store *s;
+    swashm_Tag   *tag;          // (i32 exnref v128)
+    Exn          *obj;
+    u64           w;            // its handle
+};
+
+// A store's heap holding one object of tag, payload copied in.
+static UnitExn unit_fakeexn(swashm_Store *s, swashm_Tag *tag, u64 *payload)
+{
+    UnitExn r = {};
+    r.s   = s;
+    r.tag = tag;
+    i32      n  = tag->type->pslots;
+    ExnHeap *h  = &s->exns;
+    h->slots    = make<ExnSlot>(&s->region, 2);
+    h->nslots   = h->capslots = 2;
+    h->freeslot = -1;
+    h->slots[0].gen = 2;                    // retired: no object
+    h->slots[1].gen = 5;
+    r.obj = (Exn *)makebytes(&s->region, EXN_HEADER + 8*n, 8);
+    r.obj->tag    = tag;
+    r.obj->slot   = 1;
+    r.obj->nslots = (u32)n;
+    xcpy(exnpayload(r.obj), payload, 8*n);
+    h->slots[1].obj = r.obj;
+    r.w = exnhandle(5, 1);
+    return r;
+}
+
+static i32 unit_m10mode;
+static u64 unit_m10word;
+
+// By unit_m10mode: 0 return OK, after throwing unit_m10word; 1 throw it;
+// 2 return EXCEPTION with nothing pending; 3 return the word as a result;
+// 4 stop with OUTOFFUEL marked noresume, as unwind's unpayable rethrow at
+// a host call; 5 yield, unless resumed. Every mode takes three pins
+// first, as swashm_newexn would.
+static int unit_hostm10(swashm_Call *call)
+{
+    unit_hostcalls++;
+    swashm_Exec *x = call->exec;
+    x->store->exns.npins += 3;
+    switch (unit_m10mode) {
+    case 0:
+        expect(swashm_throw(call, unit_m10word) == SWASHM_EXCEPTION);
+        return SWASHM_OK;
+    case 1:
+        return swashm_throw(call, unit_m10word);
+    case 2:
+        return SWASHM_EXCEPTION;
+    case 3:
+        call->slots[0] = unit_m10word;
+        return SWASHM_OK;
+    case 4:
+        x->noresume = 1;
+        x->fuel     = 0;
+        x->need     = 1;
+        return SWASHM_OUTOFFUEL;
+    case 5:
+        return call->resumed ? SWASHM_OK : SWASHM_YIELDED;
+    }
+    return SWASHM_OK;
+}
+
+static void unit_storem10()
+{
+    swashm_Arena  region = storeregion(1<<20);
+    swashm_Store *s      = swashm_newstore(&region, 0);
+    swashm_Arena  region2 = storeregion(1<<16);
+    swashm_Store *s2      = swashm_newstore(&region2, 0);
+    expect(s && s2);
+    if (!s || !s2) {
+        return;
+    }
+
+    // Host types of exn and noexn; tags take no results
+    swashm_FuncType *tt = storetype(s, "ixv:");
+    swashm_FuncType *tn = storetype(s, "n:");
+    expect(tt && tn && storetype(s, ":x") && storetype(s, ":X"));
+    expect(swashm_signature(tt).params[1] == SWASHM_EXNREF);
+    swashm_Tag *tag  = swashm_newtag(s, tt);
+    swashm_Tag *tag2 = swashm_newtag(s2, storetype(s2, "ixv:"));
+    expect(tag && tag2 && tag->type==(CanonType *)tt);
+    expect(!swashm_newtag(s, storetype(s, ":x")));
+    expect(!swashm_newtag(s, storetype(s2, "i:")));
+
+    u64     pay[4] = {7, 0, 0x1111, 0x2222};
+    UnitExn e      = unit_fakeexn(s, tag, pay);
+    u64     w      = e.w;
+    e.obj->tag = tag;
+    exnpayload(e.obj)[1] = w;               // an exnref argument: itself
+
+    // cvword: live words of this heap only; noexn holds null alone
+    u64 stale[] = {
+        exnhandle(4, 1), exnhandle(6, 1),   // other generations
+        exnhandle(2, 0),                    // a retired slot
+        exnhandle(5, 2), exnhandle(5, EXN_MAXSLOT),   // past the slots
+        w & ~(u64)1, w ^ 2, w + 4, (u64)(uptr)tag,
+    };
+    expect(cvword(s, VT_EXNREF, w) && cvword(s, HT_EXN, w));
+    expect(cvword(s, VT_EXNREF, 0) && !cvword(s, HT_EXN, 0));
+    for (iz i = 0; i < countof(stale); i++) {
+        expect(!cvword(s, VT_EXNREF, stale[i]));
+        expect(!swashm_exntag(s, stale[i]));
+        expect(swashm_exnargs(s, stale[i], 0, 0) == -1);
+    }
+    expect(!cvword(s, HT_NOEXN | VT_NULLABLE, w));
+    expect(cvword(s, HT_NOEXN | VT_NULLABLE, 0) && !cvword(s, HT_NOEXN, 0));
+    expect(!cvword(s2, VT_EXNREF, w));      // another store's heap
+    expect(!cvword(s, VT_FUNCREF, w) && !cvword(s, VT_EXTERNREF, w));
+    expect(hostref(s, (CanonType *)tt, VT_EXNREF, w));
+    expect(!hostref(s, (CanonType *)tt, HT_EXN, 0));
+    expect(refok(s, SWASHM_EXNREF | SWASHM_NONNULL, w));
+    expect(!refok(s, SWASHM_NULLEXNREF, w) && refok(s, SWASHM_NULLEXNREF, 0));
+
+    // The accessors
+    expect(swashm_exntag(s, w)==tag && !swashm_exntag(s, 0));
+    expect(!swashm_exntag(0, w) && !swashm_exntag(s2, w));
+    swashm_Val args[4] = {};
+    args[1].type = SWASHM_F64;              // untouched past n
+    expect(swashm_exnargs(s, w, args, 1) == 3);
+    expect(args[0].type==SWASHM_I32 && args[0].as.i32==7);
+    expect(args[1].type == SWASHM_F64);
+    expect(swashm_exnargs(s, w, args, 4) == 3);
+    expect(args[1].type==SWASHM_EXNREF && args[1].as.ref==w);
+    expect(args[2].type == SWASHM_V128);
+    u64 lanes[2];
+    xcpy(lanes, args[2].as.v128.bytes, 16);
+    expect(lanes[0]==0x1111 && lanes[1]==0x2222);
+    expect(args[3].type == 0);
+    expect(swashm_exnargs(s, w, 0, 0) == 3);
+    expect(swashm_exnargs(s, w, 0, 1) == -1);
+    expect(swashm_exnargs(s, w, args, -1) == -1);
+    expect(swashm_exnargs(0, w, args, 4) == -1);
+
+    // swashm_newexn's checks, which fail before anything is made
+    byte *front = s->region.beg;
+    byte *back  = s->region.end;
+    swashm_Val good[3] = {args[0], args[1], args[2]};
+    swashm_Val bad[3]  = {args[0], args[1], args[2]};
+    expect(!swashm_newexn(0, tag, good, 3));
+    expect(!swashm_newexn(s, 0, good, 3));
+    expect(!swashm_newexn(s, tag2, good, 3));       // another store's tag
+    expect(!swashm_newexn(s, tag, good, 2));
+    expect(!swashm_newexn(s, tag, good, -1));
+    expect(!swashm_newexn(s, tag, 0, 3));
+    bad[1].as.ref = stale[0];
+    expect(!swashm_newexn(s, tag, bad, 3));         // a stale argument
+    bad[1].as.ref = w;
+    bad[1].type   = SWASHM_EXTERNREF;
+    expect(!swashm_newexn(s, tag, bad, 3));         // the wrong type
+    expect(s->region.beg==front && s->region.end==back);
+    expect(!swashm_newexn(s2, tag2, good, 3));      // w is not s2's
+
+    // swashm_throw checks the word and sets the pending exception
+    swashm_ExecConfig xc = {};
+    xc.stack  = 4<<10;
+    xc.frames = 16;
+    swashm_Exec *x = swashm_newexec(s, &xc);
+    expect(x != 0);
+    if (!x) {
+        return;
+    }
+    swashm_Call call = {};
+    call.exec = x;
+    expect(swashm_throw(0, w) == SWASHM_BADCALL);
+    expect(swashm_throw(&call, 0) == SWASHM_BADCALL);
+    expect(swashm_throw(&call, stale[0]) == SWASHM_BADCALL && !x->exn);
+    expect(swashm_throw(&call, w)==SWASHM_EXCEPTION && x->exn==w);
+    expect(swashm_throw(&call, stale[2]) == SWASHM_BADCALL && x->exn==w);
+    x->exn = 0;
+
+    // Host functions, called at depth 0: the pins they take go when they
+    // return; OK ends a pending exception; EXCEPTION needs one
+    swashm_FuncType *hv = storetype(s, ":");
+    swashm_FuncType *hx = storetype(s, ":x");
+    swashm_FuncType *hX = storetype(s, ":X");
+    swashm_Func *fv = swashm_newfunc(s, hv, unit_hostm10, 0);
+    swashm_Func *fx = swashm_newfunc(s, hx, unit_hostm10, 0);
+    swashm_Func *fX = swashm_newfunc(s, hX, unit_hostm10, 0);
+    expect(fv && fx && fX);
+    i32 npins = s->exns.npins = 2;
+    unit_m10word = w;
+    unit_m10mode = 0;
+    swashm_Result r = swashm_call(x, fv, 0, 0, 0, 0);
+    expect(r.status==SWASHM_OK && !r.exn && !x->exn);
+    expect(s->exns.npins == npins);
+
+    unit_m10mode = 1;
+    r = swashm_call(x, fv, 0, 0, 0, 0);
+    expect(r.status==SWASHM_EXCEPTION && r.exn==w && x->exn==w);
+    expect(s->exns.npins==npins && x->state==EXEC_IDLE && !r.resumable);
+    expect(swashm_exntag(s, r.exn) == tag);
+
+    unit_m10mode = 2;                       // the call cleared x->exn
+    r = swashm_call(x, fv, 0, 0, 0, 0);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST && !r.exn);
+    expect(streq(r.message, cstr("host function returned an invalid "
+                                 "status")));
+    expect(s->exns.npins == npins);
+
+    unit_m10word = stale[1];                // swashm_throw's BADCALL
+    unit_m10mode = 1;
+    r = swashm_call(x, fv, 0, 0, 0, 0);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST);
+    expect(streq(r.message, cstr("host function threw an invalid "
+                                 "exception")));
+
+    // Exnref results, checked like funcrefs
+    swashm_Val v = {};
+    unit_m10mode = 3;
+    unit_m10word = w;
+    r = swashm_call(x, fx, 0, 0, &v, 1);
+    expect(r.status==SWASHM_OK && v.type==SWASHM_EXNREF && v.as.ref==w);
+    r = swashm_call(x, fX, 0, 0, &v, 1);
+    expect(r.status==SWASHM_OK && v.as.ref==w);
+    unit_m10word = 0;
+    r = swashm_call(x, fx, 0, 0, &v, 1);
+    expect(r.status==SWASHM_OK && v.type==SWASHM_EXNREF && !v.as.ref);
+    for (iz i = -1; i < countof(stale); i++) {
+        unit_m10word = i<0 ? 0 : stale[i];
+        r = swashm_call(x, i<0 ? fX : fx, 0, 0, &v, 1);
+        expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST);
+        expect(streq(r.message, cstr("host function returned an invalid "
+                                     "reference")));
+    }
+    expect(s->exns.npins == npins);
+
+    // Exnref arguments: checked at call and callraw
+    swashm_FuncType *ha = storetype(s, "x:");
+    swashm_Func     *fa = swashm_newfunc(s, ha, unit_hostnop, 0);
+    swashm_Val       av = {};
+    av.type   = SWASHM_EXNREF;
+    av.as.ref = w;
+    expect(swashm_call(x, fa, &av, 1, 0, 0).status == SWASHM_OK);
+    av.as.ref = stale[0];
+    expect(swashm_call(x, fa, &av, 1, 0, 0).status == SWASHM_BADCALL);
+    u64 raw = w;
+    expect(swashm_callraw(x, fa, &raw, 1).status == SWASHM_OK);
+    raw = stale[3];
+    expect(swashm_callraw(x, fa, &raw, 1).status == SWASHM_BADCALL);
+
+    // A call or resume ends the life of the last uncaught exception
+    x->exn = w;
+    expect(swashm_call(x, fa, &av, 1, 0, 0).status==SWASHM_BADCALL &&
+           x->exn==w);                      // misuse: nothing ran
+    av.as.ref = 0;
+    expect(swashm_call(x, fa, &av, 1, 0, 0).status==SWASHM_OK && !x->exn);
+    unit_m10mode = 5;                       // a stop: resumable
+    r = swashm_call(x, fv, 0, 0, 0, 0);
+    expect(r.status==SWASHM_YIELDED && r.resumable);
+    x->exn = w;
+    r = swashm_resume(x);
+    expect(r.status==SWASHM_OK && !x->exn && s->exns.npins==npins);
+
+    // An unpayable rethrow at a host call ends the call even in the
+    // bottom activation: not resumable, and the mark goes
+    unit_m10mode = 4;
+    r = swashm_call(x, fv, 0, 0, 0, 0);
+    expect(r.status==SWASHM_OUTOFFUEL && !r.resumable && r.need==1);
+    expect(x->state==EXEC_IDLE && !x->noresume);
+    expect(s->exns.npins == npins);
+    expect(swashm_resume(x).status == SWASHM_BADCALL);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+
+    // Without a heap, swashm_newexn makes one if exnnew does
+    u64 w2 = swashm_newexn(s2, tag2, 0, 0);
+    expect(!w2);                            // 3 arguments needed
+    swashm_Tag *t0 = swashm_newtag(s2, storetype(s2, ":"));
+    w2 = t0 ? swashm_newexn(s2, t0, 0, 0) : 0;
+    if (w2) {
+        expect(swashm_exntag(s2, w2)==t0 && !s2->exns.npins);
+        expect(swashm_exnargs(s2, w2, 0, 0) == 0);
+        swashm_Val a2[3] = {};
+        a2[0] = valtyped(SWASHM_I32);
+        a2[0].as.i32 = -3;
+        a2[1] = valtyped(SWASHM_EXNREF);
+        a2[1].as.ref = w2;
+        a2[2] = valtyped(SWASHM_V128);
+        a2[2].as.v128.bytes[15] = 9;
+        u64 w3 = swashm_newexn(s2, tag2, a2, 3);
+        swashm_Val b2[3] = {};
+        expect(w3 && w3!=w2 && swashm_exnargs(s2, w3, b2, 3)==3);
+        expect(b2[0].as.i32==-3 && b2[1].as.ref==w2);
+        expect(b2[2].as.v128.bytes[15] == 9);
+    }
+}
+
 static void unit_store()
 {
     unit_storenew();
@@ -2114,6 +2414,7 @@ static void unit_store()
     unit_storem7();
     unit_storem7hook();
     unit_storem9();
+    unit_storem10();
 }
 
 #undef LOADW

@@ -49,8 +49,8 @@
 // This is free and unencumbered software released into the public domain.
 
 enum {                          // pending validation errors, in verdict order
-    P_IMPORT, P_FUNC, P_TYPE, P_GLOBAL, P_TABLE, P_MEMORY, P_ELEM, P_DATA,
-    P_EARLY,                    // the bodies' errors come here
+    P_IMPORT, P_TAG, P_FUNC, P_TYPE, P_GLOBAL, P_TABLE, P_MEMORY, P_ELEM,
+    P_DATA, P_EARLY,            // the bodies' errors come here
     P_START = P_EARLY, P_EXPORT, P_TABCOUNT, P_MEMCOUNT,
     P_COUNT
 };
@@ -61,7 +61,7 @@ struct Pend {                   // a validation error waiting for its turn
 };
 
 enum {                          // index kinds, for unknownmsg
-    MK_TYPE, MK_FUNC, MK_TABLE, MK_MEMORY, MK_GLOBAL,
+    MK_TYPE, MK_FUNC, MK_TABLE, MK_MEMORY, MK_GLOBAL, MK_TAG,
 };
 
 // The reference's "unknown <kind> <index>" messages must be static, so
@@ -75,6 +75,7 @@ static char const *const munknowns[][11] = {
     MNUMBERED("unknown table"),
     MNUMBERED("unknown memory"),
     MNUMBERED("unknown global"),
+    MNUMBERED("unknown tag"),
 };
 #undef MNUMBERED
 
@@ -123,15 +124,15 @@ struct Sec {                    // a section's contents, found by the skim
 
 struct Decode {                 // one load: the Loader, and module.cpp's own
     Loader     ld;
-    Sec        secs[13];        // by section id
+    Sec        secs[14];        // by section id
     i32        capcustoms;      // custom sections the skim saw
     Pend       pend[P_COUNT];
     Err        bodyerr;         // the first body's INVALID
     iz         secend;          // the current section's end offset
     b32        typeerror;       // an unknown function type: no bodies
     b32        kinds;           // allockinds has run
-    i32        nimp[5];         // imports by SWASHM_EXTERN_* kind
-    i32        cap[5];          // defined entries the arrays hold, by kind
+    i32        nimp[6];         // imports by SWASHM_EXTERN_* kind
+    i32        cap[6];          // defined entries the arrays hold, by kind
     i32        ndefined;        // the function section's count
     i32        ncodes;          // the code section's count
     i32        ndatasec;        // the data section's count
@@ -636,6 +637,33 @@ static u64 immediates(Decode *d, Reader *r, u8 imm)
         memop(d, r);
         readbyte(r);
         return 0;
+    case IMM_TAG:                       // throw (M10)
+        return readu32(r);
+    case IMM_TRYTABLE: {                // the block type and vec(catch),
+        blocktype(d, r);                //   as decode.ml does (M10)
+        u8 *at = r->beg;
+        u32 n  = readu32(r);
+        if (r->err->status) {
+            return 0;
+        } else if (n > (uz)(r->end - at)) {
+            failat(r, at, SWASHM_MALFORMED, "length out of bounds");
+            return 0;
+        } else if (!charge(d, r, at, n)) {
+            return 0;
+        }
+        for (u32 i = 0; i<n && !r->err->status; i++) {
+            u8 *kat  = r->beg;
+            u32 kind = readbyte(r);
+            if (!r->err->status && kind>3) {
+                failat(r, kat, SWASHM_MALFORMED, "malformed catch clause");
+            }
+            if (kind < 2) {
+                readu32(r);             // the tag
+            }
+            readu32(r);                 // the label
+        }
+        return 0;
+    }
     }
     affirm(0);
     return 0;
@@ -751,7 +779,7 @@ static Instr walkstep(Decode *d, Reader *r, Walk *w)
         return in;
     }
     in.depth = w->depth;
-    if (op>=0x02 && op<=0x04) {
+    if ((op>=0x02 && op<=0x04) || op==0x1f) {       // try_table too (M10)
         if (!nestset(d, r, &w->nest, w->depth, op==0x04)) {
             return in;
         }
@@ -1030,8 +1058,14 @@ static void skimbody(Decode *d, Reader *r)
 // A section id's place in the order: custom 0, then 1-13 (tag 6, 3.0).
 static i32 sectionrank(u32 id)
 {
-    static u8 const ranks[13] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11};
-    return id<13 ? ranks[id] : -1;
+    static u8 const ranks[14] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11, 6};
+    return id<14 ? ranks[id] : -1;
+}
+
+// The last section id: the tag section's 13 under EXCEPTIONS (M10).
+static u32 lastsecid(Decode *d)
+{
+    return d->ld.features&SWASHM_F_EXCEPTIONS ? 13 : 12;
 }
 
 // Section headers up to the first framing or order problem, which the
@@ -1043,7 +1077,7 @@ static void skim(Decode *d)
     i32 last = 0;
     while (p < end) {
         u32 id = *p;
-        if (id > 12) {
+        if (id > lastsecid(d)) {
             return;
         }
         i32 rank = sectionrank(id);
@@ -1102,25 +1136,58 @@ static void allockinds(Decode *d)
     d->cap[SWASHM_EXTERN_TABLE]  = veccap(d, 4, 3);
     d->cap[SWASHM_EXTERN_MEMORY] = veccap(d, 5, 2);
     d->cap[SWASHM_EXTERN_GLOBAL] = veccap(d, 6, 3);
+    d->cap[SWASHM_EXTERN_TAG]    = veccap(d, 13, 2);
 
     i32 nf = d->nimp[SWASHM_EXTERN_FUNC];
     i32 nt = d->nimp[SWASHM_EXTERN_TABLE];
     i32 nm = d->nimp[SWASHM_EXTERN_MEMORY];
     i32 ng = d->nimp[SWASHM_EXTERN_GLOBAL];
+    i32 nx = d->nimp[SWASHM_EXTERN_TAG];
     m->nfuncs   = m->nfuncimports   = nf;
     m->ntables  = m->ntableimports  = nt;
     m->nmems    = m->nmemimports    = nm;
     m->nglobals = m->nglobalimports = ng;
+    m->ntags    = m->ntagimports    = nx;
     m->functypes = alloc<u32>(d, nf + d->cap[SWASHM_EXTERN_FUNC]);
     m->tables    = alloc<TableDef>(d, nt + d->cap[SWASHM_EXTERN_TABLE]);
     m->mems      = alloc<Limits>(d, nm + d->cap[SWASHM_EXTERN_MEMORY]);
     m->globals   = alloc<GlobalDef>(d, ng + d->cap[SWASHM_EXTERN_GLOBAL]);
+    m->tagtypes  = alloc<u32>(d, nx + d->cap[SWASHM_EXTERN_TAG]);
     d->nrefs     = nf + d->cap[SWASHM_EXTERN_FUNC];
     d->ld.refs   = alloc<u8>(d, (d->nrefs + 7)/8);
 }
 
 
 // Sections (BV §1.7)
+
+// A tag type (M10): a zero byte, then a type index, 3.0's typeuse, which
+// is malformed from 2^31; its error, if any, goes to p: an unknown type,
+// or one with results, as the reference's check_tagtype. Every module
+// type is a function type (vtypeok). An error also stops the bodies,
+// whose throws would read the type.
+static u32 tagtype(Decode *d, Reader *r, Pend *p, iz offset)
+{
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
+    if (readbyte(r) && !r->err->status) {
+        failat(r, at, SWASHM_MALFORMED, "zero byte expected");
+    }
+    at = r->beg;
+    u32 x = readu32(r);
+    if (r->err->status) {
+        return 0;
+    } else if (x > 0x7fffffff) {
+        failat(r, at, SWASHM_MALFORMED, "malformed type index");
+        return 0;
+    }
+    if (x >= (u32)m->ntypes) {
+        note(p, offset, unknownmsg(MK_TYPE, x));
+    } else if (m->types[x].nresults) {
+        note(p, offset, "non-empty tag result type");
+    }
+    d->typeerror |= p->msg != 0;
+    return x;
+}
 
 // The import section, twice: pass 0 decodes, validates and counts each
 // kind; pass 1, after allockinds, stores. Imports are validated right
@@ -1145,7 +1212,7 @@ static void importsection(Decode *d, Reader *r, i32 pass)
         m->imports = alloc<Import>(d, cap);
     }
 
-    i32 next[5] = {};               // pass 1: the next entry of each kind
+    i32 next[6] = {};               // pass 1: the next entry of each kind
     for (u32 i = 0; i < n; i++) {
         u8        *iat  = r->beg;
         swashm_Str mod  = readname(r);
@@ -1165,7 +1232,14 @@ static void importsection(Decode *d, Reader *r, i32 pass)
         case 0: {
             u8 *xat = r->beg;
             imp.index = readu32(r);
-            if (imp.index >= (u32)m->ntypes) {
+            if (r->err->status) {
+                return;
+            } else if ((d->ld.features & SWASHM_F_FUNCREFS) &&
+                       imp.index > 0x7fffffff) {
+                // 3.0's typeuse, as tagtype; 2.0 reads a plain var
+                failat(r, xat, SWASHM_MALFORMED, "malformed type index");
+                return;
+            } else if (imp.index >= (u32)m->ntypes) {
                 note(&p, inputoff(d, xat), unknownmsg(MK_TYPE, imp.index));
             }
         } break;
@@ -1188,6 +1262,12 @@ static void importsection(Decode *d, Reader *r, i32 pass)
                      "mutable globals cannot be imported");
             }
             break;
+        case 4:
+            if (d->ld.features & SWASHM_F_EXCEPTIONS) {
+                imp.index = tagtype(d, r, &p, inputoff(d, iat));
+                break;
+            }
+            [[fallthrough]];
         default:
             failat(r, kat, SWASHM_MALFORMED, "malformed import kind");
             return;
@@ -1221,8 +1301,9 @@ static void importsection(Decode *d, Reader *r, i32 pass)
         case SWASHM_EXTERN_TABLE:  m->tables[entry]    = tab;        break;
         case SWASHM_EXTERN_MEMORY: m->mems[entry]      = mem;        break;
         case SWASHM_EXTERN_GLOBAL: m->globals[entry]   = glo;        break;
+        case SWASHM_EXTERN_TAG:    m->tagtypes[entry]  = imp.index;  break;
         }
-        if (imp.kind != SWASHM_EXTERN_FUNC) {
+        if (imp.kind!=SWASHM_EXTERN_FUNC && imp.kind!=SWASHM_EXTERN_TAG) {
             imp.index = (u32)entry;
         }
         imp.module = keep(d, mod.data, mod.len);
@@ -1235,6 +1316,31 @@ static void importsection(Decode *d, Reader *r, i32 pass)
     } else if (!pass && (d->ld.features & SWASHM_F_MULTIMEMORY) &&
                d->nimp[SWASHM_EXTERN_MEMORY]>SWASHM_MAXMEMORIES) {
         failat(r, at, SWASHM_LIMIT, "too many memories");
+    }
+}
+
+// The tag section (M10, id 13, between memory and global).
+static void tagsection(Decode *d, Reader *r)
+{
+    swashm_Module *m  = d->ld.m;
+    u8            *at = r->beg;
+    u32            n  = veccount(d, r, 2).n;
+    i32 cap = d->cap[SWASHM_EXTERN_TAG];
+    if (r->err->status || overlimit(r, at, n, n<=(u32)cap ? (i32)n : -1,
+                                    SWASHM_MAXTAGS - m->ntagimports,
+                                    "too many tags")) {
+        return;
+    }
+    m->ntags = m->ntagimports + (i32)(n<=(u32)cap ? n : (u32)cap);
+    for (u32 i = 0; i < n; i++) {
+        u8 *tat = r->beg;
+        u32 x   = tagtype(d, r, &d->pend[P_TAG], inputoff(d, tat));
+        if (r->err->status || !charge(d, r, tat, 1)) {
+            return;
+        }
+        if (i < (u32)cap) {
+            m->tagtypes[m->ntagimports+i] = x;
+        }
     }
 }
 
@@ -1442,7 +1548,8 @@ static void exportsection(Decode *d, Reader *r)
         u32        kind = readbyte(r);
         u32        x    = 0;
         if (!r->err->status) {
-            if (kind > 3) {
+            u32 last = d->ld.features&SWASHM_F_EXCEPTIONS ? 4 : 3;
+            if (kind > last) {
                 failat(r, kat, SWASHM_MALFORMED, "malformed export kind");
             }
             x = readu32(r);
@@ -1473,6 +1580,9 @@ static void exportsection(Decode *d, Reader *r)
                        !(d->ld.features & SWASHM_F_POSTMVP)) {
                 msg = "mutable globals cannot be exported";
             }
+            break;
+        case 4:
+            msg = x>=(u32)m->ntags ? unknownmsg(MK_TAG, x) : 0;
             break;
         }
         if (msg && unknown<0) {
@@ -1978,7 +2088,7 @@ static void sections(Decode *d)
     i32     last = 0;
     while (p<end && !ld->err.status) {
         u32 id = *p;
-        if (id > 12) {
+        if (id > lastsecid(d)) {
             failat(&ld->err, p - ld->base, SWASHM_MALFORMED,
                    "malformed section id");
             return;
@@ -2022,6 +2132,7 @@ static void sections(Decode *d)
         case 10: codesection(d, &r);               break;
         case 11: datasection(d, &r);               break;
         case 12: datacountsection(d, &r);          break;
+        case 13: tagsection(d, &r);                break;
         }
         if (ld->err.status) {
             return;
@@ -2135,12 +2246,12 @@ static Err verdict(Decode *d)
         return d->ld.err;
     }
     static u8 const v2[P_COUNT] = {
-        P_IMPORT, P_FUNC, P_TYPE, P_GLOBAL, P_TABLE, P_MEMORY, P_ELEM,
-        P_DATA, P_START, P_EXPORT, P_TABCOUNT, P_MEMCOUNT,
+        P_IMPORT, P_TAG, P_FUNC, P_TYPE, P_GLOBAL, P_TABLE, P_MEMORY,
+        P_ELEM, P_DATA, P_START, P_EXPORT, P_TABCOUNT, P_MEMCOUNT,
     };
     static u8 const v3[P_COUNT] = {
-        P_TYPE, P_IMPORT, P_FUNC, P_MEMORY, P_TABLE, P_GLOBAL, P_DATA,
-        P_ELEM, P_START, P_EXPORT, P_TABCOUNT, P_MEMCOUNT,
+        P_TYPE, P_IMPORT, P_TAG, P_FUNC, P_MEMORY, P_TABLE, P_GLOBAL,
+        P_DATA, P_ELEM, P_START, P_EXPORT, P_TABCOUNT, P_MEMCOUNT,
     };
     u8 const *order = d->ld.features&SWASHM_F_FUNCREFS ? v3 : v2;
     Err e = {};
@@ -2162,18 +2273,23 @@ static Err verdict(Decode *d)
 
 // Feature dependencies (§5.6), within what is implemented: 2.0, tail
 // calls and extended constants (M6), multi-memory and memory64 (M7),
-// relaxed SIMD (M8), typed function references (M9).
+// relaxed SIMD (M8), typed function references (M9), exceptions (M10),
+// which bring typed function references.
 static u32 features(u32 f)
 {
     u32 implemented = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
                       SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
-                      SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS;
+                      SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS |
+                      SWASHM_F_EXCEPTIONS;
     if (!f) {
         return implemented;
     }
     f |= SWASHM_F_MVP;
     if (f & SWASHM_F_RELAXEDSIMD) {
         f |= SWASHM_F_SIMD;
+    }
+    if (f & SWASHM_F_EXCEPTIONS) {
+        f |= SWASHM_F_FUNCREFS;
     }
     if (f & (SWASHM_F_FUNCREFS | SWASHM_F_EXCEPTIONS)) {
         f |= SWASHM_F_POSTMVP;

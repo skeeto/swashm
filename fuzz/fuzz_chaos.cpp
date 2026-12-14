@@ -14,10 +14,15 @@
 // follows), every status a known one but BADCALL (the harness misuses
 // nothing), resumable exactly for a stop, every trap code a known one,
 // and fuel never above what was set. Smith's 3.0 features are on
-// (config.features: M6's, M7's, M8's and M9's), so scribbles reach i64
-// addresses and lengths, memory indexes, table64 indexes and typed
-// references too. Seeds: any bytes.
-// Owner: M2 smith.
+// (config.features: M6's to M10's), so scribbles reach i64 addresses
+// and lengths, memory indexes, table64 indexes, typed references and
+// exnref handles too (§11.7: each checked on use, never followed).
+// With exceptions in the module, every 16th host function call first
+// collects the exception heap (smith.cpp's maybecollect), so that
+// collections scan the scribbled slots of the frames below it, the
+// traced ones through exnget (§11.7: garbage there can only fail the
+// check). Seeds: any bytes. Owner: M2 smith; host collections, M10
+// tests.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -57,7 +62,7 @@ static void scribble(void *ctx, unsigned long long *slots, int n)
 
 static void checkresult(swashm_Result r, i64 fuel, Run *run)
 {
-    checktop(r);                    // a known status, never BADCALL
+    checktop(run->x, r);            // a known status, never BADCALL
     if (r.status == SWASHM_TRAP) {
         check(r.trap>=SWASHM_TRAP_UNREACHABLE &&
               r.trap<=SWASHM_TRAP_INTERNAL, "unknown trap code");
@@ -78,7 +83,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig    cfg = {};
-    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, below(&st, 2));
@@ -98,6 +103,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     rc.yields    = below(&st, 2);
     rc.fuel      = CALLFUEL;
     rc.sidefuel  = SIDEFUEL;
+    rc.collect   = sm.features & SMITH_EXCEPTIONS ? 16 : 0;
     static Run r;
     swashm_testset(&t);
     check(setup(&r, regionblock(0), m, &rc) == SETUP_OK, "setup failed");

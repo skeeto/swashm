@@ -643,6 +643,7 @@ static i32 run(swashm_Exec *x, void *const **labels)
     #include "h_ref.inc"
     #include "h_simd.inc"
     #include "h_fused.inc"
+    #include "h_exn.inc"
     #if MEMXLATE == 2           // x86-64 GCC's M entries (h_mem.inc)
     MEMXENTRIES
     #endif
@@ -667,8 +668,34 @@ static i32 run(swashm_Exec *x, void *const **labels)
     x->resumeip   = ip;         //   nested call) ends the activation.
     if (status == SWASHM_TRAP) {//   Backtraces show f (§7.6)
         goto trap;
+    } else if (status == SWASHM_EXCEPTION) {
+        t0 = UW_HOST;           // 3.0: rethrow x->exn at the call
+        goto unwinding;
     }
-    goto stop;                  // EXCEPTION (3.0) rethrows here at M10
+    goto stop;
+  unwinding:                    // t0: UW_*; ip at the throw or host call
+    SYNC;                       // (M10, §11.7): unwind searches, makes
+    x->fuel += fuel;            //   room, charges from x->fuel, commits
+    fuel   = 0;                 //   only if caught; the next charge
+    status = unwind(x, (i32)t0);//   refuels
+    if (status != SWASHM_OK) {  // x->r at the throw, fuel folded
+        O0RESTORE;
+        return status;
+    }
+    x->resumehost = 0;          // caught at a host call: no rerun marker
+    x->resumeip   = 0;
+    ip      = x->r.ip;          // the landing's frame
+    fp      = x->r.fp;
+    rec     = x->r.rec;
+    if (x->r.inst != inst) {    // as RETURN: same instance, same memory
+        inst    = x->r.inst;    //   (hostcall reloaded the pair, and a
+        mem     = inst->mem0->base; // throw never grows memory)
+        memsize = inst->mem0->size;
+    }
+    TESTFRAME(testframe(inst, ip));
+    ACCKILL;
+    CHAOS;
+    goto *ip->h;
   unimplemented: __attribute((unused)); // reserved: no handler jumps
     TRAP(SWASHM_TRAP_INTERNAL);         //   here since M3 (§17)
 
@@ -676,6 +703,7 @@ static i32 run(swashm_Exec *x, void *const **labels)
     t0 = (u64)(x->fuel + fuel);             // the total: at most 2^62
     if (__atomic_load_n(&x->interrupt, __ATOMIC_RELAXED)) {
         __atomic_store_n(&x->interrupt, 0, __ATOMIC_RELAXED);
+        x->intwait = 0;            // 3.0: the next interrupt starts afresh
         x->fuel = (i64)t0;
         status  = SWASHM_INTERRUPTED;
         goto stop;
@@ -767,15 +795,29 @@ static void hostmsg(swashm_Exec *x, swashm_Str s)
     xcpy(x->msg, s.data, s.len);
 }
 
+// swashm_throw's trap for a bad word (M10), which it records before
+// returning SWASHM_BADCALL: a host function returning that traps with it.
+static swashm_Str badthrowmsg()
+{
+    return swashm_str("host function threw an invalid exception");
+}
+
+static b32 badthrow(swashm_Exec *x)
+{
+    return x->trap==SWASHM_TRAP_HOST &&
+           streq(swashm_Str{x->msg, x->msglen}, badthrowmsg());
+}
+
 // May a host function return word w for a result of canonical type cv,
 // value of its type t? Null needs a nullable type. Function references
 // must be valid funcref words of this store (§4.7), a concrete (ref $u)
 // a function of $u or a declared subtype (M9), and externrefs words in
 // the externref encoding, as at every other API entry: low bits 10, the
-// others being reserved for GC references. No word is a bottom type's,
-// nor yet an exnref's (M10). cvword decides, once a reference into t's
-// own rec group (CV_REC, a type the host took from a module) has its
-// id: the group's ids are contiguous from its first type's.
+// others being reserved for GC references, and exnrefs live exceptions
+// of the store's heap, as exnget finds them (M10). No word is a bottom
+// type's. cvword decides, once a reference into t's own rec group
+// (CV_REC, a type the host took from a module) has its id: the group's
+// ids are contiguous from its first type's.
 static b32 hostref(swashm_Store *s, CanonType *t, u64 cv, u64 w)
 {
     if ((cv & CV_REC) && (cv & 0xff)==VT_CONCRETE) {
@@ -832,11 +874,13 @@ static i32 hostresults(swashm_Exec *x, CanonType *t, u64 *args,
 
 // The call, and the word callhostfn keeps over a stop beside it in
 // memory, so that nothing more lives in registers across the host
-// function: in them, GCC's hostcall ran 1.34x on the M4.
+// function: in them, GCC's hostcall ran 1.34x on the M4. Likewise the
+// exception heap's pin count (M10), restored when the host returns.
 struct HostCall {
     swashm_Call call;
     u64        *keep;
     u64         kept;
+    i32         npins;
 };
 
 // A host function call from run() (§7.4): x->r is synced and the fuel
@@ -848,9 +892,14 @@ struct HostCall {
 // bits ignored out"); SWASHM_TRAP with x->trap set; a stop (YIELDED,
 // OUTOFFUEL, INTERRUPTED), which run() turns into a stop at the call; or
 // any other status, which a nested call may pass through, and which ends
-// the activation (EXCEPTION only while one is pending). A value that is
-// not a status is SWASHM_TRAP_HOST "host function returned an invalid
-// status", and a bad reference result likewise traps.
+// the activation; EXCEPTION only while one is pending in x->exn
+// (swashm_throw's, or an uncaught nested call's), which run() rethrows
+// at the call (M10). A value that is not a status is SWASHM_TRAP_HOST
+// "host function returned an invalid status", and a bad reference
+// result likewise traps, as does BADCALL from a swashm_throw of a bad
+// word, which set up the trap. The exceptions f made (swashm_newexn) are
+// pinned while it runs, and the pins go when it returns, however it
+// returns; returning OK also ends the life of a pending exception.
 static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
 {
     CanonType *t = f->type;
@@ -926,7 +975,9 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->stopdepth  = 0;
     swashm_Func *target = x->r.target;
     x->r.target = f;
+    hc.npins = s->exns.npins;
     i32 status = f->fn(&hc.call);
+    s->exns.npins = hc.npins;
     x->r.target = target;
     if (status!=SWASHM_OK && hc.keep) {
         *hc.keep = hc.kept;
@@ -943,6 +994,7 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     }
     switch (status) {
     case SWASHM_OK:
+        x->exn = 0;
         for (i32 i = 0, slot = 0; i < t->nresults; i++) {
             u64 cv   = t->vals[t->nparams+i];
             u32 code = (u32)(cv & 0xff);
@@ -964,6 +1016,8 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
             return status;
         }
         break;
+    case SWASHM_BADCALL:        // swashm_throw's traps (M10); other
+        return badthrow(x) ? SWASHM_TRAP : status;  //   misuse passes on
     case SWASHM_MALFORMED:
     case SWASHM_INVALID:
     case SWASHM_LIMIT:
@@ -973,7 +1027,6 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     case SWASHM_OUTOFFUEL:
     case SWASHM_INTERRUPTED:
     case SWASHM_YIELDED:
-    case SWASHM_BADCALL:
         return status;
     }
     x->trap = SWASHM_TRAP_HOST;

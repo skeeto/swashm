@@ -252,7 +252,9 @@ enum {
                                     //   groups and subtypes of function
                                     //   types; return_call_ref also
                                     //   needs SWASHM_F_TAILCALL
-    SWASHM_F_EXCEPTIONS  = 1<<9,    // 3.0 exception handling (exnref)
+    SWASHM_F_EXCEPTIONS  = 1<<9,    // 3.0 exception handling: tags,
+                                    //   throw, throw_ref, try_table,
+                                    //   exnref; needs SWASHM_F_FUNCREFS
     SWASHM_F_GC          = 1<<10,   // reserved: GC modules get SWASHM_LIMIT
     SWASHM_F_V2 = SWASHM_F_MVP | SWASHM_F_POSTMVP | SWASHM_F_SIMD,
     SWASHM_F_V3 = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
@@ -443,7 +445,11 @@ long long swashm_fuel(swashm_Exec *);
 // within about one slice of instructions. The one call that may come
 // from another thread. Only that stop clears the request: one still
 // pending at another stop, or when a call returns, stops a later resume
-// or call at its first refill. Anything but an exec is ignored.
+// or call at its first refill. A throw (3.0) counts as a refill. A loop
+// that catches what a host function throws can't stop there, since a
+// resume would call the host function again: after about a slice, the
+// call ends with SWASHM_INTERRUPTED, not resumable. Anything but an exec
+// is ignored.
 void swashm_interrupt(swashm_Exec *);
 
 
@@ -491,7 +497,13 @@ typedef struct {
 // of: swashm_trap's value; swashm_throw's value (3.0); SWASHM_YIELDED,
 // SWASHM_OUTOFFUEL or SWASHM_INTERRUPTED to stop the exec before this
 // call, which reruns it on resume (see swashm_Call.resumed). Any status
-// from a nested call may be passed through. Other values become traps.
+// from a nested call may be passed through: SWASHM_EXCEPTION from an
+// uncaught nested call on this exec rethrows that exception at the call
+// site, where Wasm may catch it; from a call on another exec, pass it on
+// with swashm_throw(call, result.exn). SWASHM_EXCEPTION with no
+// exception pending, and other values, become traps. An exnref result
+// must be a live exception of this store, as with swashm_exntag, or the
+// call traps.
 typedef int (*swashm_HostFunc)(swashm_Call *);
 
 // Create a host function. Returns 0 on OOM or a type from another store.
@@ -523,8 +535,11 @@ swashm_Table *swashm_newtable(swashm_Store *, swashm_ExternType *,
 swashm_Global *swashm_newglobal(swashm_Store *, swashm_ExternType *,
                                 swashm_Val init);
 
-// An exception tag (3.0) with a function type of no results. Each call
-// makes a distinct tag.
+// An exception tag (3.0) with a function type of no results: the types
+// of its exceptions' arguments. Each call makes a distinct tag; a tag is
+// its own identity, which imports share, and catch clauses and
+// swashm_exntag compare. Returns 0 on OOM, or for a type of another
+// store or with results. swashm_externtype gives its signature.
 swashm_Tag *swashm_newtag(swashm_Store *, swashm_FuncType *);
 
 
@@ -686,29 +701,59 @@ swashm_Result swashm_resume(swashm_Exec *);
 void swashm_abandon(swashm_Exec *);
 
 
-// Exceptions (3.0)
+// Exceptions (3.0, SWASHM_F_EXCEPTIONS)
 
-// Exception references held by the host are words checked on every use.
-// One stays valid until Wasm next runs in its store, unless Wasm can
-// still reach it (a global, a table, an exception in flight); a stale
-// word is rejected, never followed. The exn in a swashm_Result stays
-// valid until its exec runs again.
+// An exception is an object of a store's exception heap, named by an
+// exnref word: a value of type SWASHM_EXNREF (or with SWASHM_NONNULL,
+// (ref exn)) in swashm_Value.ref, a slot, a global or a table, 0 for
+// null. The heap collects exceptions nothing can reach, so the words
+// the host holds are checked on every use, never followed blindly: a
+// stale or forged word is rejected (0, -1 or SWASHM_BADCALL below; an
+// argument, global or table value: SWASHM_BADCALL), and none can ever
+// name a later exception. A word carries no store identity, so it
+// means something only in the store that made it: in another store it
+// is rejected or names an unrelated exception of that store (memory
+// safe, but meaningless; don't mix stores). A word stays valid while
+// Wasm can reach its exception (a global, a table, a live frame, an
+// exception in flight), and otherwise:
+//   - swashm_Result.exn: until its exec runs again (a call or resume);
+//   - one swashm_newexn made inside a host function: until that host
+//     function returns;
+//   - any other: until Wasm next runs in the store.
+// Copy what is needed (swashm_exntag, swashm_exnargs) before then.
+//
+// An uncaught exception ends a call with SWASHM_EXCEPTION and the
+// exception in swashm_Result.exn, discarding the call's frames like a
+// trap; it is never resumable. Traps are never caught. Fuel: a throw
+// pays a unit for every frame it passes and every catch clause it
+// examines, the landing's cost, an exception object's bytes / 32 when
+// one is made (a catch_ref, catch_all_ref or uncaught throw), and the
+// collections it caused, work / 8; then it continues at the catch. One
+// fuel can't pay stops with SWASHM_OUTOFFUEL before anything changes,
+// resumable as any stop, except a rethrow at a host call site, which
+// can't rerun the host function and so ends the call, not resumable.
 
-// A new exception with a tag and typed arguments, or 0 on OOM or a type
-// mismatch. Inside a host function it lives until that function returns.
+// A new exception with a tag of this store and typed arguments, as the
+// tag's type says, references checked; or 0 on OOM, misuse, or a type
+// mismatch. It never collects, so it invalidates no word the host
+// holds. Made inside a host function, it lives until that function
+// returns.
 unsigned long long swashm_newexn(swashm_Store *, swashm_Tag *,
                                  swashm_Val *args, int nargs);
 
-// Throw an exception from a host function: returns SWASHM_EXCEPTION for
-// the host function to return, or SWASHM_BADCALL for a null or stale
-// word.
+// Throw an exception from a host function: stores it as the exec's
+// pending exception and returns SWASHM_EXCEPTION for the host function
+// to return, which throws it at the call site. Returns SWASHM_BADCALL
+// for a null or stale word (see above for another store's word); a
+// host function returning that traps.
 int swashm_throw(swashm_Call *, unsigned long long exn);
 
 // An exception's tag, or 0 for a null or stale word.
 swashm_Tag *swashm_exntag(swashm_Store *, unsigned long long exn);
 
-// Copy up to n of an exception's arguments, typed. Returns the argument
-// count, or -1 for a null or stale word.
+// Copy up to n of an exception's arguments, typed by its tag's type
+// (an exnref argument as a word, checked like any other). Returns the
+// argument count, or -1 for a null or stale word.
 int swashm_exnargs(swashm_Store *, unsigned long long exn,
                    swashm_Val *args, int n);
 

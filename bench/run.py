@@ -34,6 +34,14 @@
 # like hostcall it reports its ratio outside the geomeans and the target.
 # Its CTest, bench/tailcall, checks its smoke checksum like the others'.
 #
+# throw (M10, marked "!") is throw.wat, hand-written (C has no Wasm
+# exceptions), assembled by wasm-tools; throw.c is its native reference.
+# wasm3 has no exception handling, so like simd it runs on swashm and
+# natively only, outside the geomeans and the target, and wabt cannot
+# check it. Its CTest, bench/throw, checks its smoke checksum. Until
+# master has exceptions, --cost master leaves it out: master's build
+# skips it (a MALFORMED load), so the row reads n/a and nothing judges it.
+#
 # Modes besides the comparison (design §10.2's M5 targets):
 #
 #   --cost fuel       swashm against a benchmark-only build without fuel
@@ -123,7 +131,10 @@
 #                     a wasm32 clang and wasm-ld) instead of timing; with
 #                     wabt installed, wasm-validate checks each for 2.0
 #                     (without SIMD, or for a SIMD kernel that it does
-#                     use SIMD) and wasm-interp checks its smoke checksum
+#                     use SIMD) and wasm-interp checks its smoke checksum.
+#                     throw needs wasm-tools, which assembles throw.wat
+#                     and checks that it is 2.0 plus exceptions, using
+#                     them
 #   --wasm-cc CC      the wasm32 clang (Homebrew clang when present)
 #   --reps N          best of N runs per engine and kernel (5; 61 for
 #                     the per-kernel fuel cost on the M4, as above)
@@ -185,7 +196,7 @@ KDIR = os.path.join(HERE, "kernels")
 # the others' native range (0.02-0.2 s). wabt's wasm-interp takes 24 s
 # on it, against about 37 s on nbody, so an interpreter's time should
 # land in the others' range too. hostcall's n makes wasm3 take about
-# 0.3 s on the M4.
+# 0.3 s on the M4. throw's n takes swashm about 0.07 s on the M4 (§17).
 KERNELS = [
     ("fib",      35,       20),
     ("sieve",    30,       1),
@@ -200,6 +211,7 @@ KERNELS = [
     ("simd",     4000,     4),
     ("hostcall", 20000000, 1000),
     ("tailcall", 200000,   100),
+    ("throw",    1000000,  1000),
 ]
 
 # Kernels that use SIMD (design §10.1's simd: a -msimd128 dot product and
@@ -215,8 +227,13 @@ HOST_KERNELS = {"hostcall"}
 # them, but like hostcall they stay outside the geomeans and the target.
 TAIL_KERNELS = {"tailcall"}
 
+# Kernels that use 3.0 exception handling (M10): assembled from .wat by
+# wasm-tools. Neither wasm3 nor wabt runs them.
+EXN_KERNELS = {"throw"}
+
 # The kernels outside the G-perf set, by their mark in the tables.
-OUTSIDE = (("*", SIMD_KERNELS), ("+", HOST_KERNELS), ("^", TAIL_KERNELS))
+OUTSIDE = (("*", SIMD_KERNELS), ("+", HOST_KERNELS), ("^", TAIL_KERNELS),
+           ("!", EXN_KERNELS))
 
 # Wasm 2.0 without SIMD: the MVP plus exactly 2.0's other features
 # (SIMD_KERNELS add -msimd128, never -mrelaxed-simd; TAIL_KERNELS add
@@ -258,9 +275,9 @@ R1SESSIONS = 3
 # --cost master prints its ratios to RDIGITS decimals, the value judged.
 R1REPS = 25
 RDIGITS = 4
-# Kernels outside 2.0 (3.0's tailcall): R1's majority is the owner's
-# rule for 2.0 kernels, so these must pass in every session.
-NOT20_KERNELS = TAIL_KERNELS
+# Kernels outside 2.0 (3.0's tailcall and throw): R1's majority is the
+# owner's rule for 2.0 kernels, so these must pass in every session.
+NOT20_KERNELS = TAIL_KERNELS | EXN_KERNELS
 
 # --load's ladder: bigwasm's function counts, about 1 KB to 10 MB. The
 # last is big.wasm, the "big" module of §10.1.
@@ -409,6 +426,11 @@ def build_swashm(build, cxx, extra=None, targets=("swashm-bench",),
 
 def is_simd(kernel):
     return kernel in SIMD_KERNELS
+
+
+def no_wasm3(kernel):
+    """wasm3 cannot run it: SIMD or exception handling."""
+    return kernel in SIMD_KERNELS or kernel in EXN_KERNELS
 
 
 def in_gset(kernel):
@@ -620,10 +642,28 @@ def build_kernels(args, names):
         out = os.path.join(KDIR, f"{k}.wasm")
         simd = ["-msimd128"] if is_simd(k) else []
         tail = k in TAIL_KERNELS
+        exn = k in EXN_KERNELS
         wabt = WABT_TAIL if tail else WABT_V2
-        check([wasm_cc] + WASM_FLAGS + simd + (["-mtail-call"] if tail else [])
-              + ["-o", out, src])
-        if validate and tail:
+        if exn:
+            # Hand-written: wasm-tools assembles it and checks that it
+            # is 2.0 plus exceptions, and uses them.
+            tools = shutil.which("wasm-tools")
+            if not tools:
+                die(f"{k}: wasm-tools assembles {k}.wat: not found")
+            check([tools, "parse", "-o", out,
+                   os.path.join(KDIR, f"{k}.wat")])
+            check([tools, "validate", "-f", "wasm2,exceptions", out])
+            r = subprocess.run([tools, "validate", "-f", "wasm2", out],
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            if not r.returncode:
+                die(f"{k}: no exception handling in {out}")
+        else:
+            check([wasm_cc] + WASM_FLAGS + simd +
+                  (["-mtail-call"] if tail else []) + ["-o", out, src])
+        if exn:
+            pass        # wabt cannot read it: wasm-tools checked it
+        elif validate and tail:
             # 2.0 with tail calls, and it must use them.
             check([validate] + WABT_TAIL + ["--disable-simd", out])
             r = subprocess.run([validate] + WABT_V2 + ["--disable-simd", out],
@@ -650,7 +690,7 @@ def build_kernels(args, names):
             if not isinstance(c, int):
                 die(f"{k}: native: {c}")
             sums.append(c)
-        if interp and k not in HOST_KERNELS:
+        if interp and k not in HOST_KERNELS and not exn:
             r = subprocess.run([interp] + wabt +
                                [out, "-r", "run", "-a", f"i32:{sn}"],
                                stdout=subprocess.PIPE, text=True)
@@ -759,14 +799,14 @@ def compare(args, cmds, names, table):
     for k in names:
         n, want = table[k][0], table[k][1]
         kcmds = {e: c for e, c in cmds.items()
-                 if not (e == "wasm3" and is_simd(k))}
+                 if not (e == "wasm3" and no_wasm3(k))}
         best = measure(kcmds, k, n, want, args.reps, errors)
         row = {}
         cell = {}
         for e in ("native", "wasm3", "swashm"):
             row[e] = best.get(e)
             cell[e] = fmt(row[e])
-            if e == "wasm3" and is_simd(k):
+            if e == "wasm3" and no_wasm3(k):
                 cell[e] = "n/a"
             elif row[e] is not None:
                 if in_gset(k):
@@ -783,7 +823,7 @@ def compare(args, cmds, names, table):
                 rs3[k] = r3
             if rn is not None:
                 natratios.append(rn)
-        rs = "n/a" if is_simd(k) else rfmt(r3)
+        rs = "n/a" if no_wasm3(k) else rfmt(r3)
         if args.markdown:
             print(f"| {label(k)} | {n} | {cell['native']} | "
                   f"{cell['wasm3']} | {cell['swashm']} | {rs} | "
@@ -821,6 +861,10 @@ def compare(args, cmds, names, table):
     if any(k in TAIL_KERNELS for k in names):
         print("# ^ tail-call kernel (3.0, M6): not in the geomeans or the "
               "target, which stay\n#   over the ten G-perf kernels")
+    if any(k in EXN_KERNELS for k in names):
+        print("# ! exception kernel (3.0, M10): wasm3 has no exception "
+              "handling, so swashm\n#   against native only; not in the "
+              "geomeans or the target")
     for err in errors:
         print(f"run.py: {err}", file=sys.stderr)
     if REMOTE:
@@ -900,6 +944,21 @@ def tree_id(tree):
     return f"{commit}, sources {h.hexdigest()[:16]}"
 
 
+# swashm-bench --skip-internal's status on a MALFORMED load: CTest's skip.
+SKIPPED = 77
+
+
+def predates(run, names, table):
+    """--cost master's kernels outside 2.0 that master's build cannot
+    load: run(k, n) is its command with --skip-internal, which exits
+    SKIPPED on a MALFORMED load, here at the smoke n. Such a kernel is
+    newer than master's features (throw until M10 is on master): it has
+    no ratio, and is left out, said so, rather than failed. 2.0 kernels
+    are not asked: on one of those, a master that fails is a failure."""
+    return [k for k in names if k in NOT20_KERNELS
+            and run_cpu(run(k, table[k][2]))[1] == SKIPPED]
+
+
 def cost(args, names, table):
     """A cost mode: variant against base, per kernel."""
     bname, vname, gmax, kmax = COSTS[args.cost]
@@ -932,6 +991,10 @@ def cost(args, names, table):
     def cmd(exe, a):
         return lambda k, n: [exe] + a + extra + [kpath(k), str(n)]
     cmds = {"base": cmd(base, bargs), "variant": cmd(variant, vargs)}
+    absent = []
+    if args.cost == "master":
+        absent = predates(cmd(base, ["--skip-internal"] + bargs), names,
+                          table)
 
     header(args)
     print(f"# --cost {args.cost}: {vname} against {bname}, swashm built by "
@@ -956,6 +1019,15 @@ def cost(args, names, table):
     digits = RDIGITS if args.cost == "master" else 3
     for k in names:
         n, want = table[k][0], table[k][1]
+        if k in absent:
+            # No ratio, so COSTROW leaves the row out of --sessions.
+            cells = (label(k), n, "n/a", "n/a", "n/a")
+            if args.markdown:
+                print("| " + " | ".join(map(str, cells)) + " |")
+            else:
+                print(f"{cells[0]:<9} {cells[1]:>8} {cells[2]:>9} "
+                      f"{cells[3]:>9} {cells[4]:>8}", flush=True)
+            continue
         best = measure(cmds, k, n, want, args.reps, errors)
         r = ratio(best["variant"], best["base"])
         if r is None:
@@ -979,6 +1051,9 @@ def cost(args, names, table):
     else:
         print(f"{'geomean':<9} {'':>8} {'':>9} {'':>9} {gs:>8}")
     print(cost_footer(gset))
+    for k in absent:
+        print(f"# {k}: master's build cannot load it (a feature newer "
+              f"than master), so it\n#   is not timed or judged")
     if args.cost == "fuel" and args.reps < 61 and not REMOTE:
         print(f"# below best of 61, per-kernel ratios on the M4 swing by "
               f"about as much as the\n#   10% margin: §10.1 judges the "
@@ -987,10 +1062,11 @@ def cost(args, names, table):
         print(f"run.py: {err}", file=sys.stderr)
     if REMOTE:
         check_core()
+    names = [k for k in names if k not in absent]
     failed = [k for k in names if k not in rs]
     if args.cost == "master":
-        # Both rules judge every kernel, 3.0's tailcall included, in
-        # this one session. (R1 over three takes a majority for 2.0
+        # Both rules judge every kernel master can run, 3.0's included,
+        # in this one session. (R1 over three takes a majority for 2.0
         # kernels only: see majority.)
         print(judge("§10.3", rs, names, failed, None, kmax, digits))
         print(judge("R2 (M5 fuel against master's fuel build)", rs, names,
@@ -1002,7 +1078,7 @@ def cost(args, names, table):
     return 0 if ok else 1
 
 
-COSTROW = re.compile(r"^([a-z0-9]+)[*+^]? +\d+ +\S+ +\S+ +(?:([\d.]+)x|-)$")
+COSTROW = re.compile(r"^([a-z0-9]+)[*+^!]? +\d+ +\S+ +\S+ +(?:([\d.]+)x|-)$")
 BESTLINE = re.compile(r"^# best of (\d+) .*; niceness (-?\d+)")
 COSTLINE = re.compile(r"^# --cost master: .*, swashm built by (.+?); the two")
 # "# candidate: PATH @ ID" and "# master: PATH @ ID", ID from tree_id;
@@ -1642,6 +1718,36 @@ def selftest():
         ctl = sshctl()
         if "%C" not in ctl or len(ctl) - 2 + 40 + 17 >= 104:
             errs.append(f"sshctl: {ctl!r} too long for a socket")
+    # Every kernel has a kernels.txt row, so a CTest (bench/<kernel>)
+    # checks its smoke checksum, and every committed .wasm is a kernel.
+    rows = read_kernels()
+    for k, n, sn in KERNELS:
+        if k not in rows:
+            errs.append(f"{k}: no kernels.txt row, so no CTest runs it")
+        elif rows[k][0] != n or rows[k][2] != sn:
+            errs.append(f"{k}: kernels.txt's n {rows[k][0]}, {rows[k][2]} "
+                        f"differ from KERNELS' {n}, {sn}")
+    known = {k for k, _, _ in KERNELS}
+    for k in sorted(set(rows) - known):
+        errs.append(f"{k}: a kernels.txt row, not in KERNELS")
+    for f in sorted(os.listdir(KDIR)):
+        if f.endswith(".wasm") and f[:-5] not in known:
+            errs.append(f"kernels/{f}: not in KERNELS")
+    # --cost master leaves out a 3.0 kernel master's build skips (77),
+    # and asks no 2.0 kernel.
+    if os.name == "posix":
+        fake = ("import sys\n"
+                "sys.exit(77 if 'throw' in sys.argv[1] else 0)\n")
+        run = lambda k, n: [sys.executable, "-c", fake, k, str(n)]
+        tab = {k: (n, 0, sn, 0) for k, n, sn in KERNELS}
+        got = predates(run, ["fib", "tailcall", "throw"], tab)
+        if got != ["throw"]:
+            errs.append(f"predates: {got!r}, expected ['throw']")
+        if predates(run, ["fib", "tailcall"], tab):
+            errs.append("predates: left out a kernel master runs")
+        if predates(lambda k, n: [sys.executable, "-c", "exit(77)"],
+                    ["fib", "sieve"], tab):
+            errs.append("predates: asked a 2.0 kernel")
     # Every kernel outside the G-perf set has a mark, which both cost
     # footers and a comparison note explain.
     with open(os.path.join(HERE, "run.py"), encoding="utf-8") as fh:
@@ -1670,7 +1776,7 @@ def selftest():
     with open(os.path.join(HERE, "baseline.md"), encoding="utf-8") as fh:
         last = fh.read().split("\n## swashm at ")[-1]
     for k, _, _ in KERNELS:
-        if not re.search(rf"^\| {k}[*+^]? ", last, re.M):
+        if not re.search(rf"^\| {k}[*+^!]? ", last, re.M):
             errs.append(f"baseline.md: the last \"swashm at\" section has "
                         f"no {k} row")
     # The house style's 80 columns, in bench's own sources (the kernels

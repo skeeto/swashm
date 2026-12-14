@@ -56,7 +56,7 @@ struct Vsig {
 
 enum {                          // index kinds, for the messages below
     UK_TYPE, UK_FUNC, UK_TABLE, UK_MEMORY, UK_GLOBAL, UK_ELEM, UK_DATA,
-    UK_LOCAL, UK_LABEL, UK_REF,
+    UK_LOCAL, UK_LABEL, UK_REF, UK_TAG,
 };
 
 #define VNUMBERED(s) {s, s " 0", s " 1", s " 2", s " 3", s " 4", \
@@ -72,6 +72,7 @@ static char const *const vunknowns[][11] = {
     VNUMBERED("unknown local"),
     VNUMBERED("unknown label"),
     VNUMBERED("undeclared function reference"),
+    VNUMBERED("unknown tag"),
 };
 #undef VNUMBERED
 
@@ -262,11 +263,12 @@ static b32 vpushctl(Xlat *x, Ctl *c)
 
 // Push an entry of type t, E_TEMP in its home slot. Records LIMIT when
 // the frame would pass SWASHM_MAXFRAME slots, live code or not.
-static b32 vpush(Xlat *x, ValType t)
+static Operand *vpushe(Xlat *x, ValType t)
 {
     i32 top = x->top + vtwidth(t);
     if (top > SWASHM_MAXFRAME) {
-        return vframelimit(x);
+        vframelimit(x);
+        return 0;
     }
     if (!vgrowopd(x)) {
         return 0;
@@ -277,17 +279,32 @@ static b32 vpush(Xlat *x, ValType t)
     e->slot = (u16)x->top;
     x->top  = top;
     x->v->moved++;
-    return 1;
+    return e;
+}
+
+// Each push tells the translator, which tracks traced temps (M10).
+static void xrefpush(Xlat *, Operand *);    // xlat_exn.cpp
+
+static b32 vpush(Xlat *x, ValType t)
+{
+    Operand *e = vpushe(x, t);
+    if (e && x->t) {
+        xrefpush(x, e);
+    }
+    return e != 0;
 }
 
 // Push a hook's single result, located where the hook left x->out.
 static void vpushout(Xlat *x, ValType t)
 {
-    if (vpush(x, t)) {
-        Operand *e = x->opd + x->nopd - 1;
+    Operand *e = vpushe(x, t);
+    if (e) {
         e->kind  = x->out.kind;
         e->local = x->out.local;
         e->imm   = x->out.imm;
+        if (x->t) {
+            xrefpush(x, e);
+        }
     }
 }
 
@@ -1327,22 +1344,21 @@ static void vcall(Xlat *x, Reader *r, i32 wop)
 
 // Control
 
-// block, loop, if
-static void vblock(Xlat *x, Reader *r, i32 wop)
+// Push frame c, its type read: check its params, and the i32 condition
+// of an `if` above them, then retype them in place, keeping their
+// locations. Returns 1 when the caller runs the hook: the parent is
+// reachable and the frame was pushed. In an unreachable parent the
+// params are pushed afresh instead, as E_TEMP. block, loop, if, and
+// try_table (M10, valid_exn.cpp).
+static b32 vopen(Xlat *x, Ctl c)
 {
-    Ctl c = {};
-    c.op    = wop==WOP_LOOP ? CTL_LOOP : wop==WOP_IF ? CTL_IF : CTL_BLOCK;
-    c.inits = x->v->inits.nundo;
-    if (!vblocktype(x, r, &c)) {
-        return;
-    }
     ValType *ps     = vparams(x, &c);
     i32      np     = c.nparams;
     i32      isif   = c.op == CTL_IF;
     ValType  cond   = VT_I32;
     Ctl     *parent = vframe(x);
     if ((isif && !vcheck(x, &cond, 1, 0)) || !vcheck(x, ps, np, isif)) {
-        return;
+        return 0;
     }
     c.dead = parent->unreachable || parent->dead;
     // The frame checks below scan the results: charge for the wide ones,
@@ -1358,12 +1374,12 @@ static void vblock(Xlat *x, Reader *r, i32 wop)
         x->v->moved += np;
         if (c.base + vslots(vresults(x, &c), c.nresults) > SWASHM_MAXFRAME) {
             vframelimit(x);
-            return;
+            return 0;
         }
         if (vpushctl(x, &c)) {
             for (i32 i = 0; i<np && vpush(x, ps[i]); i++) {}
         }
-        return;
+        return 0;
     }
 
     // The params stay where they are, retyped to the block's
@@ -1372,19 +1388,28 @@ static void vblock(Xlat *x, Reader *r, i32 wop)
     c.base   = h<x->nopd ? x->opd[h].slot : (u16)x->top;
     if (c.base + vslots(vresults(x, &c), c.nresults) > SWASHM_MAXFRAME) {
         vframelimit(x);
-        return;
+        return 0;
     }
     for (i32 i = 0; i < np; i++) {
         x->opd[h+i].type = ps[i];
     }
     x->v->moved += np;
-    if (!vpushctl(x, &c)) {
+    return vpushctl(x, &c);
+}
+
+// block, loop, if
+static void vblock(Xlat *x, Reader *r, i32 wop)
+{
+    Ctl c = {};
+    c.op    = wop==WOP_LOOP ? CTL_LOOP : wop==WOP_IF ? CTL_IF : CTL_BLOCK;
+    c.inits = x->v->inits.nundo;
+    if (!vblocktype(x, r, &c) || !vopen(x, c)) {
         return;
     }
     if (vhook(x, wop)) {
         xblock(x, vframe(x));
     }
-    if (isif) {
+    if (c.op == CTL_IF) {
         x->nopd--;
         x->top = x->opd[x->nopd].slot;
     }
@@ -1738,6 +1763,7 @@ static void vinstr(Xlat *x, Reader *r)
     case WC_TABLE:   vtable(x, r, wop);        return;
     case WC_BULK:    vbulk(x, r, wop);         return;
     case WC_REF:     vref(x, r, wop);          return;
+    case WC_EXN:     validexn(x, r, wop);      return;
     }
     affirm(0);
 }
@@ -1758,11 +1784,18 @@ static void vtruncated(Xlat *x, Reader *r)
 }
 
 // Decode, validate and translate one instruction, then charge its work.
+// Before it, the last one's results are on the stack: a call's return
+// cell takes its reference map then (M10).
+static void xrefstep(Xlat *);           // xlat_exn.cpp
+
 static void vstep(Xlat *x, Reader *r)
 {
     if (r->beg == r->end) {
         vtruncated(x, r);
         return;
+    }
+    if (x->t) {
+        xrefstep(x);
     }
     Vstate *v = x->v;
     x->at = (i32)(r->beg - r->base);

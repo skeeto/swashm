@@ -19,7 +19,8 @@
 // nested call, which failed, keeps the nested call's (§7.6). Calls into
 // a store from its swashm_Alloc hook are misuse (store.cpp's hookcall).
 // Owners: M1 reader (loading and module introspection), M2 embed (the
-// rest).
+// rest); M10 embed the exception functions, tags in introspection, and
+// x->exn's and x->noresume's rules in invoke, enter and swashm_resume.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -41,7 +42,10 @@ static b32 isstop(i32 st)
 // which stays: the stack the failure came from (§7.6). Any activation
 // that ends OK drops the snapshot, so a failure a host function swallowed
 // never shows under a later one. A nested activation's stop can never be
-// resumed, so its resume marker goes with it.
+// resumed, so its resume marker goes with it. Nor can a stop unwind
+// marked noresume, a rethrow at a host call that fuel can't pay (M10,
+// §16 question 12): resuming would run the host function again, so it
+// ends the call in the bottom activation too.
 static i32 enter(swashm_Exec *x, i32 d)
 {
     swashm_Store *s = x->store;
@@ -60,7 +64,7 @@ static i32 enter(swashm_Exec *x, i32 d)
     if (st == SWASHM_OK) {
         x->stopdepth = 0;           // a nested failure some host swallowed
     }
-    if (!d && isstop(st)) {
+    if (!d && isstop(st) && !x->noresume) {
         x->state = EXEC_SUSPENDED;
         x->depth = 0;
     } else if (d) {
@@ -72,13 +76,15 @@ static i32 enter(swashm_Exec *x, i32 d)
         execreset(x);
         x->state = EXEC_IDLE;
     }
+    x->noresume = 0;
     return st;
 }
 
 // Call f on x with arguments in args, which also receives the results
 // (the swashm_Call slot encoding). args is x->r.top, with room for the
 // arguments and results. x->r.inst starts as f->inst, or for a host
-// function &store->hostinst.
+// function &store->hostinst. Running again ends the life of the last
+// uncaught exception (x->exn, swashm_Result.exn; M10).
 static i32 invoke(swashm_Exec *x, swashm_Func *f, u64 *args)
 {
     swashm_Store *s = x->store;
@@ -103,6 +109,7 @@ static i32 invoke(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->trap       = 0;
     x->msglen     = 0;
     x->need       = 0;
+    x->exn        = 0;
     x->stopdepth  = 0;              // the last failure is this call's
     return enter(x, d);
 }
@@ -187,14 +194,16 @@ static swashm_Signature typesig(swashm_Module *m, u64 typeidx)
     return s;
 }
 
-// The type of an extern of the module: for a function its type index,
-// otherwise its index among the tables, memories or globals.
+// The type of an extern of the module: for a function or a tag (M10)
+// its type index, otherwise its index among the tables, memories or
+// globals.
 static swashm_ExternType externof(swashm_Module *m, i32 kind, u32 index)
 {
     swashm_ExternType t = {};
     t.kind = kind;
     switch (kind) {
     case SWASHM_EXTERN_FUNC:
+    case SWASHM_EXTERN_TAG:
         t.sig = typesig(m, index);
         break;
     case SWASHM_EXTERN_TABLE: {
@@ -247,9 +256,12 @@ swashm_Port swashm_exportinfo(swashm_Module *m, swashm_Size i)
     if (ismodule(m) && i>=0 && i<m->nexports) {
         Export *e = m->exports + i;
         u32     x = e->index;
+        switch (e->kind) {
+        case SWASHM_EXTERN_FUNC: x = m->functypes[x];  break;
+        case SWASHM_EXTERN_TAG:  x = m->tagtypes[x];   break;
+        }
         p.name = e->name;
-        p.type = externof(m, e->kind,
-                          e->kind==SWASHM_EXTERN_FUNC ? m->functypes[x] : x);
+        p.type = externof(m, e->kind, x);
     }
     return p;
 }
@@ -703,6 +715,7 @@ swashm_Result swashm_resume(swashm_Exec *x)
     x->trap      = 0;
     x->msglen    = 0;
     x->need      = 0;
+    x->exn       = 0;
     x->stopdepth = 0;
     resumecheck(x);
 
@@ -746,27 +759,90 @@ void swashm_abandon(swashm_Exec *x)
 }
 
 
-// Exceptions, 3.0 (M10)
+// Exceptions, 3.0 (M10 embed, §11.7)
+//
+// Every word from the host goes through exnget in its store's heap
+// before anything follows it, so a stale or forged word is rejected.
+// Words carry no store identity: another store's word is checked like
+// any other, so at worst it names a live exception of this store.
+// swashm_newexn never collects, so making one invalidates no word the
+// host holds; inside a host function (s->depth > 0) it pins the new
+// exception, and callhostfn drops the pins when that function returns.
 
-unsigned long long swashm_newexn(swashm_Store *, swashm_Tag *, swashm_Val *,
-                                 int)
+unsigned long long swashm_newexn(swashm_Store *s, swashm_Tag *tag,
+                                 swashm_Val *args, int nargs)
 {
-    return 0;
+    if (!isstore(s) || !istag(tag, s) || nargs<0 || (nargs && !args)) {
+        return 0;
+    }
+    CanonType *t = tag->type;
+    if (nargs != t->nparams) {
+        return 0;
+    }
+
+    // The payload in the call slot encoding, its references checked;
+    // a large one briefly at the region's back
+    u64    local[32];
+    Arena *a       = &s->region;
+    byte  *end     = a->end;
+    u64   *payload = local;
+    if (t->pslots > countof(local)) {
+        payload = makeback<u64>(a, t->pslots);
+        if (!payload) {
+            return 0;
+        }
+    }
+    u64 *slot = payload;
+    for (i32 i = 0; i < nargs; i++) {
+        if (!toslots(s, t->sig[i], args[i], slot)) {
+            a->end = end;
+            return 0;
+        }
+        slot += typewidth(t->sig[i]);
+    }
+    u64 w = exnnew(s, tag, payload);
+    a->end = end;
+    if (!w || (s->depth>0 && !exnpin(s, w))) {
+        return 0;                   // unpinned, it is garbage
+    }
+    return w;
 }
 
-int swashm_throw(swashm_Call *, unsigned long long)
+int swashm_throw(swashm_Call *call, unsigned long long exn)
 {
-    return SWASHM_BADCALL;
+    if (!call || !isexec(call->exec) || !isstore(call->exec->store)) {
+        return SWASHM_BADCALL;
+    }
+    swashm_Exec *x = call->exec;
+    if (!exnget(&x->store->exns, exn)) {
+        x->trap = SWASHM_TRAP_HOST;     // returned, BADCALL traps with
+        hostmsg(x, badthrowmsg());      //   this (callhostfn)
+        return SWASHM_BADCALL;
+    }
+    x->exn = exn;                   // a root until it is thrown, caught,
+    return SWASHM_EXCEPTION;        //   or the exec runs again
 }
 
-swashm_Tag *swashm_exntag(swashm_Store *, unsigned long long)
+swashm_Tag *swashm_exntag(swashm_Store *s, unsigned long long exn)
 {
-    return 0;
+    Exn *o = isstore(s) ? exnget(&s->exns, exn) : 0;
+    return o ? o->tag : 0;
 }
 
-int swashm_exnargs(swashm_Store *, unsigned long long, swashm_Val *, int)
+int swashm_exnargs(swashm_Store *s, unsigned long long exn,
+                   swashm_Val *args, int n)
 {
-    return -1;
+    Exn *o = isstore(s) ? exnget(&s->exns, exn) : 0;
+    if (!o || n<0 || (n && !args)) {
+        return -1;
+    }
+    CanonType *t    = o->tag->type;
+    u64       *slot = exnpayload(o);
+    for (i32 i = 0; i < t->nparams && i < n; i++) {
+        args[i] = fromslots(t->sig[i], slot);
+        slot += typewidth(t->sig[i]);
+    }
+    return t->nparams;
 }
 
 

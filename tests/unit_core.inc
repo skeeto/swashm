@@ -2475,6 +2475,48 @@ static void unit_coreref(void *const *labels)
     }
 }
 
+// refuel consumes an interrupt, so it also clears the fuel host throws
+// charged since that interrupt was found (x->intwait): otherwise the
+// next interrupt ends a call at its first host throw, not resumable,
+// though host throws had charged nothing since (M10 G-fuzz fix gf1).
+// Built on unit_exn.inc's harness, included before this file.
+static void unit_coreintwait()
+{
+    eureset();
+    swashm_Exec *x    = eu.x;
+    i32          host = euhostfunc(euhost);
+    i32 fv = eufunc(EU_TII, 4, 1);      // an uncaught host throw
+    Cell *ip = euop(IR_CALLX, 2);    ip[1].ri.d = 2;  ip[1].ri.i = host;
+    ip = euop(IR_TRAP, 2);           ip[1].w.lo = SWASHM_TRAP_UNREACHABLE;
+    i32 fw = eufunc(EU_TII, 4, 1);      // charges, no throw
+    ip = euop(IR_FUEL, 2);           ip[1].w.lo = 1;
+    ip = euop(IR_RET1, 2);           ip[1].r.a = 0;
+
+    i64 slice = x->slice;
+    x->slice  = 1;
+    x->fuel   = 1000;
+
+    // The host throws with an interrupt pending: under a slice, so the
+    // call ends with the exception, the interrupt still pending
+    eu.mode = 7;
+    expect(eucall(fv) == SWASHM_EXCEPTION);
+    expect(x->interrupt && x->intwait>0);
+    x->exn = 0;
+
+    // A charge consumes it, resumable, and starts the count over
+    expect(eucall(fw, 5) == SWASHM_INTERRUPTED);
+    expect(!x->interrupt && x->intwait==0);
+    swashm_Result rr = swashm_resume(x);
+    expect(rr.status==SWASHM_OK && x->stack[0]==5);
+
+    // A new interrupt: the first host throw since doesn't end the call
+    expect(eucall(fv) == SWASHM_EXCEPTION);
+    expect(x->interrupt && x->intwait>0);
+    x->exn = 0;
+
+    x->slice = slice;
+}
+
 static void unit_core()
 {
     // run() starts where interp.cpp aligns it, which x86-64 GCC's
@@ -2516,4 +2558,5 @@ static void unit_core()
     unit_corememx(labels);
     unit_coretable64(labels);
     unit_coreref(labels);
+    unit_coreintwait();
 }

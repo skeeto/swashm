@@ -86,6 +86,7 @@ must return normally: no C++ exception or `longjmp` may cross swashm.
 | `swashm_membytes` data | the region, or the hook | Wasm next runs or the memory grows; with a hook, the store's life |
 | `swashm_Result.message` | static, or the exec | a host's trap text: the exec runs again |
 | backtrace frames | the exec | the exec runs again |
+| an exnref word (3.0) | the store's exception heap | see §7, Exceptions |
 
 A module is immutable once loaded and may be instantiated in any number
 of stores, on any threads; it must outlive them all. A store owns its
@@ -967,6 +968,99 @@ swashm_Func *newapply(swashm_Store *s, swashm_Func *proto)
     swashm_FuncType *type   = param ? swashm_newfunctype(s, &param, 1,
                                                          &result, 1) : 0;
     return type ? swashm_newfunc(s, type, hostapply, 0) : 0;
+}
+```
+
+
+### Exceptions (3.0)
+
+With `SWASHM_F_EXCEPTIONS` (which brings `SWASHM_F_FUNCREFS`) a module
+may declare, import and export tags, and throw and catch exceptions
+(`throw`, `throw_ref`, `try_table`). At the API:
+
+- **Tags are objects.** `swashm_newtag(s, type)` makes a tag of a
+  function type with no results, its parameters the exception's
+  arguments. Each call makes a distinct tag, and a module makes one per
+  `tag` it defines in each instance: a tag is its own identity, which
+  imports and exports share, and `catch` compares. A tag import takes a
+  tag of the identical type (`LINKERR` "incompatible import type"
+  otherwise). `swashm_externtype` and module introspection report a
+  tag's type in `sig`, kind `SWASHM_EXTERN_TAG`.
+- **Exceptions are words.** An exnref, type `SWASHM_EXNREF` (or with
+  `SWASHM_NONNULL`, `(ref exn)`), is a handle into the store's
+  exception heap, 0 for null. The heap collects exceptions nothing can
+  reach, so every word the host passes in is checked first: a stale or
+  forged word is refused (`BADCALL`, 0 or -1, as each function says),
+  never followed, and can never name a later exception. A word means
+  something only in the store that made it: passing it to another
+  store is a misuse, still never followed, but it may name an
+  unrelated exception there.
+  `swashm_exntag` and `swashm_exnargs` read one.
+- **How long a word stays valid.** As long as Wasm can reach its
+  exception (a global, a table, a frame, an exception in flight), and
+  otherwise: `swashm_Result.exn` until its exec runs again; one that
+  `swashm_newexn` made inside a host function of the same store, while
+  that store runs it, until that function returns; any other until Wasm next runs in the store. Copy out what
+  you need before then, or store the word in an exnref global or table,
+  which keeps it alive.
+- **Uncaught** exceptions end a call with `SWASHM_EXCEPTION` and the
+  exception in `swashm_Result.exn`. Like a trap, it discards the call's
+  frames and is never resumable; a trap is never caught.
+- **Throwing from a host function.** `swashm_newexn(s, tag, args, n)`
+  makes an exception, its arguments checked against the tag's type
+  (it never collects, so it invalidates no word you hold), and
+  `return swashm_throw(call, exn)` throws it at the call site, where
+  Wasm may catch it. A stale word makes `swashm_throw` return
+  `BADCALL`, which traps if returned. A nested call on the same exec
+  that ends with `SWASHM_EXCEPTION` may be passed on by returning its
+  status: the exception is rethrown at the call, as it is. One on
+  another exec must go through `swashm_throw(call, r.exn)`. Returning
+  `SWASHM_EXCEPTION` with nothing pending traps.
+- **Host results** of type exnref are checked like references: a stale
+  word, or null for `(ref exn)`, traps "host function returned an
+  invalid reference".
+- **Fuel.** A throw pays a unit for every frame it unwinds and every
+  catch clause it examines, plus the landing's cost; making an
+  exception object costs its size / 32 (an object is made only for
+  `catch_ref`, `catch_all_ref` or an uncaught `throw`), and the
+  collections the throw needed their work / 8. A throw the fuel can't
+  pay stops with `SWASHM_OUTOFFUEL` before anything changes, resumable,
+  except a rethrow at a host function's call site: resuming would run
+  the host function again, so that call ends, not resumable.
+
+```c
+typedef struct {
+    swashm_Store *store;
+    swashm_Tag   *tag;              // (param i32)
+} FailTag;
+
+// env.fail(code: i32): throw an exception of the tag in user, a
+// FailTag, with code as its argument, for Wasm to catch
+int hostfail(swashm_Call *call)
+{
+    FailTag   *ft  = (FailTag *)call->user;
+    swashm_Val arg = {SWASHM_I32, {0}};
+    arg.as.i32 = (int)(unsigned)call->slots[0];
+    unsigned long long exn = swashm_newexn(ft->store, ft->tag, &arg, 1);
+    if (!exn) {
+        return swashm_trap(call, swashm_str("fail: out of memory"));
+    }
+    return swashm_throw(call, exn);
+}
+
+// Call f; if it ends with an uncaught exception of tag, return its i32
+// argument in *code, and SWASHM_EXCEPTION
+int callcatching(swashm_Exec *x, swashm_Func *f, swashm_Tag *tag,
+                 swashm_Store *s, int *code)
+{
+    swashm_Result r = swashm_call(x, f, 0, 0, 0, 0);
+    if (r.status==SWASHM_EXCEPTION && swashm_exntag(s, r.exn)==tag) {
+        swashm_Val arg;
+        if (swashm_exnargs(s, r.exn, &arg, 1) == 1) {
+            *code = arg.as.i32;     // copied out: r.exn dies on the next call
+        }
+    }
+    return r.status;
 }
 ```
 

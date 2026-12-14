@@ -20,7 +20,14 @@
 //     globals and tables at the end.
 // Smith's 3.0 features are on (config.features: tail calls, extended
 // constants, peer imports, multi-memory, memory64, relaxed SIMD, typed
-// function references). Seeds: any bytes.
+// function references, exceptions). A host function that throws, or
+// passes a nested call's exception on, first grants B's exec the rest
+// of its budget (smith.cpp's unpool): a rethrow at a host call site
+// that fuel can't pay ends the call (§11.7), where A goes on. An
+// interrupt can't stop resumably at such a rethrow either: once host
+// throws have charged a slice since it was found, B's call ends
+// INTERRUPTED, not resumable (§11.7, smith.cpp's rethrowstop), where A,
+// never interrupted, goes on; comparing ends there. Seeds: any bytes.
 // Owner: M2 smith.
 //
 // This is free and unencumbered software released into the public domain.
@@ -53,6 +60,12 @@ static void compare(Outcome *a, i64 ca, Outcome *b, i64 cb, i32 call)
     }
 }
 
+// B's call ended by an interrupt at a host rethrow, where A goes on.
+static b32 interruptended(swashm_Result res)
+{
+    return res.status==SWASHM_INTERRUPTED && !res.resumable;
+}
+
 extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 {
     fuzzname = "fuzz_resume";
@@ -65,7 +78,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig    cfg = {};
-    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, 0);
@@ -95,6 +108,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (sl.interruptpct) {
         sb.host.interrupts = &hs;
     }
+    sb.host.slicer = &sl;           // host throws unpool (smith.cpp)
 
     Outcome oa = outcome(&ua, ua.init, 0, 0);
     if (ua.init.resumable) {
@@ -107,6 +121,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     sl.last  = 0;
     swashm_Result rbi = drive(&sl, &sb, sb.init);
     Outcome ob = outcome(&sb, rbi, 0, 0);
+    if (interruptended(rbi)) {
+        return 0;
+    }
     if (rbi.resumable) {
         swashm_abandon(sb.x);
     }
@@ -141,6 +158,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         swashm_Val    vb[MAXRESULTS] = {};
         swashm_Result rb2 = drive(&sl, &sb, startcall(&sb, &e, &args, vb));
         ob = outcome(&sb, rb2, vb, nres);
+        if (interruptended(rb2)) {
+            return 0;
+        }
         if (rb2.resumable) {
             swashm_abandon(sb.x);
         }

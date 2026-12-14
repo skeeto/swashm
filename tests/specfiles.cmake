@@ -59,17 +59,43 @@ function(swashm_runner_skips wast out)
   set(${out} "${skips}" PARENT_SCOPE)
 endfunction()
 
+# Whether a script of swashm's own has its mode digests made by the
+# runner with the test hooks, swashm-spectest-test, in every mode, with
+# a line ";; runner digests: test" (M10): one whose swashm.collect
+# forces collections there alone, which move later collections' work
+# and so its fuel, would otherwise differ between --plain, which needs
+# the hooks, and the others. out is 1 or 0.
+function(swashm_runner_testdigests wast out)
+  set(r 0)
+  if(EXISTS "${wast}")
+    file(STRINGS "${wast}" lines REGEX "^;; runner digests: ")
+    foreach(line IN LISTS lines)
+      string(REGEX REPLACE "^;; runner digests: " "" line "${line}")
+      separate_arguments(words UNIX_COMMAND "${line}")
+      foreach(w IN LISTS words)
+        if(w STREQUAL "test")
+          set(r 1)
+        else()
+          message(FATAL_ERROR "swashm: ${wast}: unknown runner digests "
+                              "word: ${w}")
+        endif()
+      endforeach()
+    endforeach()
+  endif()
+  set(${out} ${r} PARENT_SCOPE)
+endfunction()
+
 # Whether a suite's file, rel (relative to the suite's tree), is
 # converted by wasm-tools rather than wast2json (§9.2, M9): in spec3,
 # when rel matches regex (SWASHM_WASM_TOOLS_FILES); in wast, swashm's
-# own scripts, every file under types/. Never in spec2, which is
-# wabt's alone.
+# own scripts, every file under types/ (M9) and eh/ (M10). Never in
+# spec2, which is wabt's alone.
 function(swashm_wasm_tools_file suite rel regex out)
   set(r 0)
   if(suite STREQUAL "spec3" AND NOT regex STREQUAL "" AND
      rel MATCHES "${regex}")
     set(r 1)
-  elseif(suite STREQUAL "wast" AND rel MATCHES "^types/")
+  elseif(suite STREQUAL "wast" AND rel MATCHES "^(types|eh)/")
     set(r 1)
   endif()
   set(${out} ${r} PARENT_SCOPE)

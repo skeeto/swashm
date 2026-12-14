@@ -7,10 +7,11 @@
 // the smallest option: fewer items, a leaf instead of an expression, the
 // end of a block. With config.features (SMITH_*, M6: tail calls and
 // extended constants, and the peer; M7: multi-memory and memory64; M8:
-// relaxed SIMD; M9: typed function references), the first choice is
-// which of them the module may use, 0 for none, M6's in its low two
-// bits, M7's in the next two, M8's in the fifth and M9's in the sixth
-// (the byte modulo 64); the next choice (the first without) is whether
+// relaxed SIMD; M9: typed function references; M10: exceptions,
+// smith_exn.cpp), the first choice is which of them the module may use,
+// 0 for none, M6's in its low two bits, M7's in the next two, M8's in
+// the fifth, M9's in the sixth and M10's in the seventh (the byte
+// modulo 128); the next choice (the first without) is whether
 // it may use SIMD (smith_simd.cpp). Without a
 // feature, every later choice means what it meant before the feature,
 // so a 0 byte in front of an older input gives that input's module: 2.0
@@ -41,7 +42,10 @@
 //     M9 typed function references: (ref $t) and (ref func) values,
 //     rec groups and declared subtypes, typed and non-null tables,
 //     non-null locals, call_ref, return_call_ref, br_on_null,
-//     br_on_non_null and ref.as_non_null (smith_refs.cpp);
+//     br_on_non_null and ref.as_non_null (smith_refs.cpp), and with
+//     M10 exceptions: tags defined and imported, throw, throw_ref,
+//     try_table with every clause kind, exnref values everywhere a type
+//     goes, exnref tables, and the exception hosts (smith_exn.cpp);
 //   - with extended constants (EXTCONST), global initializers and
 //     segment offsets of i32 and i64 add, sub and mul over constants
 //     and global.get, global initializers of any type that read an
@@ -106,13 +110,15 @@
 // stream, recording outcomes, hashing memories, globals and tables.
 // Every result the harness gets checks against §2.2: never BADCALL, and
 // resumable exactly for a stop in an exec's bottom activation (checktop
-// at the top level, hostreenter for reentrant calls).
+// at the top level, hostreenter for reentrant calls), but for M10's
+// rethrow stop: a stop at the rethrow of a host function's exception at
+// its call site ends the call, not resumable (§11.7, rethrowstop).
 //
 // Built alone, smith writes modules for checking with other tools:
 //   $ c++ -std=c++20 -DSMITH_MAIN -o smith fuzz/smith.cpp
-//   $ ./smith [-t] [-r] [-d] [-3] [-x|-y|-z|-w] <input >module.wasm  one
-//   $ ./smith [-r] [-d] [-3] [-x|-y|-z|-w] -n 5000 DIR  DIR/N.wasm, N.twin.wasm
-//   $ ./smith [-r] [-d] [-3] [-x|-y|-z|-w] -c 8 1500  each SIMD opcode 8+ times
+//   $ ./smith [-t] [-r] [-d] [-3] [-x|-y|-z|-w|-v] <input >module.wasm  one
+//   $ ./smith [-r] [-d] [-3] [-x|-y|-z|-w|-v] -n 5000 DIR  DIR/N.wasm, N.twin.wasm
+//   $ ./smith [-r] [-d] [-3] [-x|-y|-z|-w|-v] -c 8 1500  each SIMD opcode 8+ times
 //   $ ./smith [-t] -p >peer.wasm                the peer, or its twin
 //   $ flags="--disable-exceptions --disable-tail-call --disable-memory64"
 //   $ flags="$flags --disable-multi-memory --disable-extended-const"
@@ -134,7 +140,8 @@
 // census then counts too (smith-census-m8). -w adds M9's too, SMITH_M9,
 // whose modules wabt does not validate: check them with wasm-tools
 // validate --features all instead, and its census items
-// (smith-census-m9).
+// (smith-census-m9). -v adds M10's, SMITH_M10 (wasm-tools too), and
+// smith_exn.cpp's census items (smith-census-m10).
 //
 // The targets on smith's modules, each documented in its own header:
 //   fuzz_run     plain, optimized and twin agree; fuel matches the twin
@@ -143,6 +150,8 @@
 //   fuzz_oom     allocation failures and small arenas fail cleanly
 //   fuzz_chaos   scribbled frame slots never break the sandbox
 //   fuzz_diff    swashm, wasm3 and wabt's interpreter agree
+//   fuzz_eh      exceptions: plain, optimized and sliced agree; the heap
+//                keeps no more than the roots reach (M10)
 // Configure with -DSWASHM_FUZZ=ON (fuzz_diff's engines: SWASHM_FUZZ_WASM3
 // with SWASHM_WASM3_INCLUDE and SWASHM_WASM3_LIB, SWASHM_FUZZ_WABT), then
 // run a target on a corpus directory of its own:
@@ -157,7 +166,8 @@
 // Owner: M2 smith; SIMD (smith_simd.cpp), M3 smith; tail calls
 // (smith_tail.cpp) and extended constants, M6 smith; multi-memory and
 // memory64 (smith_mem.cpp), M7 smith; relaxed SIMD, M8 relaxed; typed
-// function references (smith_refs.cpp), M9 tests.
+// function references (smith_refs.cpp), M9 tests; exceptions
+// (smith_exn.cpp), M10 tests.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -181,6 +191,7 @@ enum : u8 {
     T_V128      = 0x7b,
     T_FUNCREF   = 0x70,
     T_EXTERNREF = 0x6f,
+    T_EXNREF    = 0x69,             // exnref (EXCEPTIONS, smith_exn.cpp)
     T_FUNCNN    = 0x40,             // (ref func), and with the index t
     T_REF       = 0x80,             //   below 64, T_REF | t (ref $t) and
     T_REFNULL   = 0xc0,             //   T_REFNULL | t (ref null $t), M9
@@ -251,25 +262,28 @@ enum : u32 {
     SMITH_MEMORY64    = 1u<<6,
     SMITH_RELAXEDSIMD = 1u<<7,
     SMITH_FUNCREFS    = 1u<<8,
+    SMITH_EXCEPTIONS  = 1u<<9,
     SMITH_PEER        = 1u<<16,
     SMITH_M6          = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_PEER,
     SMITH_M7          = SMITH_MULTIMEMORY | SMITH_MEMORY64,
     SMITH_M8          = SMITH_RELAXEDSIMD,
     SMITH_M9          = SMITH_FUNCREFS,
+    SMITH_M10         = SMITH_EXCEPTIONS,
 };
 
 // The low bits of smith's 3.0 lead byte that mean anything (genmodule):
-// M6's two, M7's two, M8's one, M9's one. The bits above are reserved,
-// read as 0, and the next feature takes bit 6. fuzz/regress keeps them
+// M6's two, M7's two, M8's one, M9's one, M10's one (bit 6). The bit
+// above is reserved, read as 0, and the next feature takes bit 7. fuzz/regress keeps them
 // clear (corpusdigest -l), so that its inputs make the same modules
 // once a feature claims one.
 enum {
-    SMITH_LEADBITS = 6,
+    SMITH_LEADBITS = 7,
 };
 
 enum {
     MAXCOPS = 15,                   // a constant expression's operations
     MAXMEMS = 4,                    // with M7, imported ones included
+    MAXTAGS = 4,                    // with M10, imported ones included
 };
 
 
@@ -564,20 +578,54 @@ static HostSpec peerspecs[NPEERS+1] = {
     {"f7", {T_FUNCREF},                 1, {},                          0},
 };
 
-// Function imports (hosts, then peers), one more, and with M7 up to
-// MAXMEMS memory imports (smith_mem.cpp)
-enum { MAXIMPORTS = (i32)NHOSTS + NPEERS + 1 + MAXMEMS };
+// With EXCEPTIONS, the host functions on exceptions a module may import
+// from "host" (smith_exn.cpp), after the peers in the catalog, so that
+// the 2.0 hosts' choices stay as they were: throw (an exception of the
+// harness's tag, "host" "tag" of type [i32], when the argument is odd),
+// rethrow (swashm_throw of the word, null or not) and newexn (a new
+// exception of that tag, made by the host).
+enum { XH_THROW, XH_RETHROW, XH_NEWEXN, NXHOSTS };
+enum { XHBASE = (i32)NHOSTS + NPEERS + 1 };
+
+static HostSpec exnhostspecs[NXHOSTS] = {
+    {"throw",   {T_I32},    1, {},         0},
+    {"rethrow", {T_EXNREF}, 1, {},         0},
+    {"newexn",  {T_I32},    1, {T_EXNREF}, 1},
+};
+
+// Function imports (hosts, then peers), one more, with M7 up to MAXMEMS
+// memory imports (smith_mem.cpp), and with M10 the exception hosts and
+// up to MAXTAGS tag imports (smith_exn.cpp's gentags)
+enum { MAXIMPORTS = (i32)NHOSTS + NPEERS + 1 + MAXMEMS + NXHOSTS + MAXTAGS };
 
 // With config.recurse, the ways a prologue calls (smith_tail.cpp's
 // altprologue): directly, through a table, through the peer, to a host
-// function that traps, or with FUNCREFS through call_ref.
-enum { PRO_DIRECT, PRO_INDIRECT, PRO_PEER, PRO_HOST, PRO_REF };
+// function that traps, with FUNCREFS through call_ref, or with
+// EXCEPTIONS a call that throws from a depth (smith_exn.cpp).
+enum { PRO_DIRECT, PRO_INDIRECT, PRO_PEER, PRO_HOST, PRO_REF, PRO_THROW };
 
 // An import's spec by its catalog index: the hosts, then the peers.
 static HostSpec *importspec(i32 i)
 {
+    if (i >= XHBASE) {
+        return exnhostspecs + (i - XHBASE);
+    }
     return i<NHOSTS ? hostspecs+i : peerspecs+(i - NHOSTS);
 }
+
+// Whether the catalog index is a peer's
+static b32 ispeer(i32 i)
+{
+    return i>=NHOSTS && i<XHBASE;
+}
+
+// With EXCEPTIONS, a tag (smith_exn.cpp): its type, of no results, and
+// how it comes: defined, or imported from "host" as "tag" (the
+// harness's, of type [i32]) or "tag<k>" (one tag per name).
+struct Tag {
+    i32 type;
+    i32 import;                     // -1 defined, 0 "tag", 1+k "tag<k>"
+};
 
 struct Module {
     SmithConfig cfg;
@@ -614,6 +662,9 @@ struct Module {
     Data        datas[MAXDATAS];
     i32         ndatas;
     i32         start;              // function index, or -1
+    Tag         tags[MAXTAGS];      // with EXCEPTIONS (smith_exn.cpp):
+    i32         ntags;              //   the imported ones first
+    i32         ntagimp;
 };
 
 static b32 sametype(Type *a, Type *b)
@@ -670,6 +721,9 @@ static u8 refvaltype(Module *, Src *);  // smith_refs.cpp
 // make it a typed reference instead.
 static u8 valtype(Module *m, Src *s)
 {
+    if ((m->features & SMITH_EXCEPTIONS) && chance(s, 8)) {
+        return T_EXNREF;
+    }
     if ((m->features & SMITH_FUNCREFS) && chance(s, 20)) {
         return refvaltype(m, s);
     }
@@ -688,7 +742,7 @@ static i32 slots(u8 t)
 
 static b32 isref(u8 t)
 {
-    return t==T_FUNCREF || t==T_EXTERNREF || istyped(t);
+    return t==T_FUNCREF || t==T_EXTERNREF || t==T_EXNREF || istyped(t);
 }
 
 static u64 memcap(Module *m)
@@ -721,6 +775,7 @@ static void addimport(Module *m, i32 catalog)
 #include "smith_tail.cpp"
 #include "smith_mem.cpp"
 #include "smith_refs.cpp"
+#include "smith_exn.cpp"
 
 
 // Extended constant expressions (EXTCONST)
@@ -892,10 +947,10 @@ static void genmodule(Module *m, Src *s, Arena *a)
         // The first choice with any 3.0 feature configured: which the
         // module may use, 0 for none, so that a 0 byte in front of an
         // older input gives that input's module. Its low two bits pick
-        // M6's, the next two M7's, the next M8's and the next M9's, so
-        // that without M7, M8 or M9 configured the byte means what it
-        // meant before them; the bits from SMITH_LEADBITS up are
-        // reserved (see there).
+        // M6's, the next two M7's, the next M8's, the next M9's and the
+        // next M10's, so that without M7 to M10 configured the byte
+        // means what it meant before them; the bits from SMITH_LEADBITS
+        // up are reserved (see there).
         static u32 sets[] = {
             0, SMITH_TAILCALL, SMITH_EXTCONST,
             SMITH_TAILCALL|SMITH_EXTCONST,
@@ -908,11 +963,12 @@ static void genmodule(Module *m, Src *s, Arena *a)
             SMITH_M7, SMITH_M7|SMITH_TAILCALL, SMITH_M7|SMITH_EXTCONST,
             SMITH_M7|SMITH_TAILCALL|SMITH_EXTCONST,
         };
-        static_assert(4*countof(sets) == 1<<SMITH_LEADBITS);
+        static_assert(8*countof(sets) == 1<<SMITH_LEADBITS);
         i32 k = choose(s, 1<<SMITH_LEADBITS);
         m->features  = sets[k % countof(sets)];
         m->features |= k & countof(sets)   ? (u32)SMITH_M8 : 0;
         m->features |= k & 2*countof(sets) ? (u32)SMITH_M9 : 0;
+        m->features |= k & 4*countof(sets) ? (u32)SMITH_M10 : 0;
         if (m->features & SMITH_TAILCALL) {
             m->features |= SMITH_PEER;
         }
@@ -920,6 +976,9 @@ static void genmodule(Module *m, Src *s, Arena *a)
     }
     m->simd = chance(s, m->cfg.wasm3 ? 50 : 75);
     genrectypes(m, s);              // with FUNCREFS, types up front
+    if (m->features & SMITH_EXCEPTIONS) {
+        gentags(m, s);              // smith_exn.cpp
+    }
 
     if (!m->cfg.diff) {
         for (i32 i = 0; i < NHOSTS; i++) {
@@ -929,6 +988,9 @@ static void genmodule(Module *m, Src *s, Arena *a)
         }
         if (m->features & SMITH_PEER) {
             genpeers(m, s);
+        }
+        if (m->features & SMITH_EXCEPTIONS) {
+            genexnhosts(m, s);      // smith_exn.cpp
         }
     }
 
@@ -944,6 +1006,10 @@ static void genmodule(Module *m, Src *s, Arena *a)
     for (i32 i = 0; i < m->ntables; i++) {
         Table *t  = m->tables + i;
         t->type   = chance(s, 30) ? T_EXTERNREF : T_FUNCREF;
+        if (t->type==T_EXTERNREF && (m->features & SMITH_EXCEPTIONS) &&
+            chance(s, 50)) {
+            t->type = T_EXNREF;     // smith_exn.cpp
+        }
         t->min    = (u32)choose(s, 17);
         t->hasmax = m->cfg.diff || chance(s, 50);
         t->max    = t->min + (u32)choose(s, 9);
@@ -997,8 +1063,13 @@ static void genmodule(Module *m, Src *s, Arena *a)
             e->type  = m->tables[e->table].type;
         } else {
             e->type  = chance(s, 30) ? T_EXTERNREF : T_FUNCREF;
+            if (e->type==T_EXTERNREF && (m->features & SMITH_EXCEPTIONS) &&
+                chance(s, 50)) {
+                e->type = T_EXNREF;
+            }
         }
-        e->exprs = e->type==T_EXTERNREF || chance(s, 40);
+        b32 nulls = e->type==T_EXTERNREF || e->type==T_EXNREF;
+        e->exprs = nulls || chance(s, 40);
         e->n     = choose(s, MAXELEMLEN+1);
         if (e->mode == SEG_ACTIVE) {
             u32 min = m->tables[e->table].min;
@@ -1009,7 +1080,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
             }
         }
         for (i32 k = 0; k < e->n; k++) {
-            b32 null = e->type==T_EXTERNREF || (e->exprs && chance(s, 25));
+            b32 null = nulls || (e->exprs && chance(s, 25));
             e->items[k] = null ? -1 : choose(s, nallfuncs(m));
             if (e->exprs && (m->features & SMITH_EXTCONST) && chance(s, 20)) {
                 i32 j = pickreadable(m, s, e->type, m->nusergl);
@@ -1159,6 +1230,13 @@ static void putins(Buf *b, Func *f, Ins *in)
         putbyte(b, 1);
         putvaltype(b, (u8)in->a);
         return;
+    case 0x08:                      // throw (EXCEPTIONS)
+        putbyte(b, op);
+        putuleb(b, (u32)in->a);
+        return;
+    case 0x1f:                      // try_table (smith_exn.cpp)
+        puttrytable(b, f, in);
+        return;
     case 0x3f: case 0x40:
         putbyte(b, op);
         putuleb(b, (u32)in->a);     // the memory, 0 but with M7
@@ -1180,19 +1258,23 @@ static void putins(Buf *b, Func *f, Ins *in)
 }
 
 // Whether the instruction costs fuel: every one but block, loop, else,
-// end and the pseudo-ops (§6.6).
+// end, try_table (which emits no IR, §11.7) and the pseudo-ops (§6.6).
 static b32 nonfree(i32 op)
 {
-    return op>=0 && op!=0x02 && op!=0x03 && op!=0x05 && op!=0x0b;
+    return op>=0 && op!=0x02 && op!=0x03 && op!=0x05 && op!=0x0b &&
+           op!=0x1f;
 }
 
 // Whether the instruction ends a region (§6.6): with FUNCREFS also
-// return_call_ref, br_on_null and br_on_non_null (§11.6).
+// return_call_ref, br_on_null and br_on_non_null (§11.6), and with
+// EXCEPTIONS throw and throw_ref (§11.7). A catch clause's landing
+// starts one after its label's end, as a branch's does.
 static b32 endsregion(i32 op)
 {
     switch (op) {
     case 0x00: case 0x04: case 0x05: case 0x0c: case 0x0d: case 0x0e:
     case 0x0f: case 0x12: case 0x13: case 0x15: case 0xd5: case 0xd6:
+    case 0x08: case 0x0a:
         return 1;
     }
     return 0;
@@ -1327,6 +1409,9 @@ static void putbody(Buf *out, Module *m, Func *f, b32 twin, Arena scratch)
                 putdyn(&body, in, count, tmp);
             }
         } else {
+            if (twin && (in->op==0x08 || in->op==0x0a)) {
+                putcount(&body, count+1, 1);    // "throws" (EXCEPTIONS)
+            }
             putins(&body, f, in);
         }
     }
@@ -1381,15 +1466,16 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
     }
     putsection(&out, 1, &sec);
 
-    if (m->nhosts || m->nmemimp) {
-        putuleb(&sec, (u64)(m->nhosts + m->nmemimp));
+    if (m->nhosts || m->nmemimp || m->ntagimp) {
+        putuleb(&sec, (u64)(m->nhosts + m->nmemimp + m->ntagimp));
         for (i32 i = 0; i < m->nhosts; i++) {
-            putname(&sec, m->hosts[i]<NHOSTS ? "host" : "peer", -1);
+            putname(&sec, ispeer(m->hosts[i]) ? "peer" : "host", -1);
             putname(&sec, importspec(m->hosts[i])->name, -1);
             putbyte(&sec, 0);
             putuleb(&sec, (u64)m->hosttype[i]);
         }
         putmemimports(&sec, m);
+        puttagimports(&sec, m);     // smith_exn.cpp
         putsection(&out, 2, &sec);
     }
 
@@ -1425,8 +1511,12 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
         putlimits(&sec, m->memhasmax, m->memmin, m->memmax);
         putsection(&out, 5, &sec);
     }
+    if (m->features & SMITH_EXCEPTIONS) {
+        puttags(m, &out);           // id 13, smith_exn.cpp
+    }
 
-    putuleb(&sec, (u64)(m->nglobals + (twin ? 1 : 0)));
+    b32 throws = twin && m->ntags;  // the twin's "throws" (EXCEPTIONS)
+    putuleb(&sec, (u64)(m->nglobals + (twin ? 1 : 0) + throws));
     for (i32 i = 0; i < m->nglobals; i++) {
         Global *g = m->globals + i;
         putvaltype(&sec, g->type);
@@ -1439,7 +1529,7 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
             putinit(&sec, g->initop, g->initk);
         }
     }
-    if (twin) {
+    for (i32 i = 0; i < twin+throws; i++) {
         putbyte(&sec, T_I64);
         putbyte(&sec, 1);
         putinit(&sec, 0x42, 0);
@@ -1447,7 +1537,8 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
     putsection(&out, 6, &sec);
 
     i32 nmems    = m->features&SMITH_M7 ? m->nmems : m->hasmem;
-    i32 nexports = m->nfuncs + m->nglobals + m->ntables + nmems + twin;
+    i32 nexports = m->nfuncs + m->nglobals + m->ntables + nmems + twin +
+                   throws + m->ntags;
     putuleb(&sec, (u64)nexports);
     for (i32 i = 0; i < m->nfuncs; i++) {
         putname(&sec, "f", i);
@@ -1478,6 +1569,12 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
         putbyte(&sec, 3);
         putuleb(&sec, (u64)m->nglobals);
     }
+    if (throws) {
+        putname(&sec, "throws", -1);
+        putbyte(&sec, 3);
+        putuleb(&sec, (u64)m->nglobals + 1);
+    }
+    puttagexports(&sec, m);         // smith_exn.cpp
     putsection(&out, 7, &sec);
 
     if (m->start >= 0) {
@@ -1580,6 +1677,7 @@ struct Smith {
     u32 features;                   // SMITH_*: the 3.0 ones it uses
     u32 tailonly;                   // config.recurse: see tailonly()
     u32 refops;                     // FUNCREFS: see liverefops()
+    u32 exnops;                     // EXCEPTIONS: see liveexnops()
 };
 
 // The 3.0 features the module uses: SMITH_TAILCALL for any tail call,
@@ -1590,8 +1688,9 @@ static u32 usesfeatures(Module *m)
 {
     u32 r = usesmems(m);
     for (i32 i = 0; i < m->nhosts; i++) {
-        r |= m->hosts[i]>=NHOSTS ? (u32)SMITH_PEER : 0;
+        r |= ispeer(m->hosts[i]) ? (u32)SMITH_PEER : 0;
     }
+    r |= m->ntags ? (u32)SMITH_EXCEPTIONS : 0;  // a tag needs the feature
     for (i32 i = 0; i < m->nfuncs; i++) {
         Func *f = m->funcs + i;
         for (i32 k = 0; k < f->len; k++) {
@@ -1636,6 +1735,7 @@ static Smith smith(Arena *a, u8 *data, iz len, SmithConfig cfg)
     r.features = usesfeatures(m);
     r.tailonly = tailonly(m);
     r.refops   = liverefops(m);
+    r.exnops   = liveexnops(m);
     r.wasm     = alloc<u8>(a, MAXOUT);
     r.len      = encode(r.wasm, m, 0, *a);
     r.twin     = alloc<u8>(a, MAXOUT);
@@ -1654,8 +1754,9 @@ enum : i64 {
     SIDEFUEL  = 1<<20,              // the side exec's fuel per call
     TWINSCALE = 8,                  // the twin's fuel, relative
     MAXCALLS  = 16,                 // export calls per input
-    MAXEXPORTS = MAXFUNCS + MAXGLOBALS + MAXTABLES + 4 + MAXMEMS-1,  // M7:
-                                    //   mem1, mem2, mem3
+    MAXEXPORTS = MAXFUNCS + MAXGLOBALS + MAXTABLES + 4 + MAXMEMS-1 +
+                 MAXTAGS + 1,       // M7: mem1, mem2, mem3; M10: the
+                                    //   tags and the twin's "throws"
 };
 
 static char const *fuzzname    = "smith";
@@ -1743,7 +1844,13 @@ static i32 below(Stream *s, i32 n)
 
 // Host functions
 
+struct Slicer;
+
 struct Host {
+    swashm_Store *store;
+    swashm_Tag   *tag;              // "host" "tag", [i32], once imported
+    i64           throws;           // host functions that threw (M10)
+    Slicer       *slicer;           // the sliced run's, for unpool
     swashm_Exec *main;
     swashm_Exec *side;              // reentry target unless sameexec
     b32          sameexec;
@@ -1755,19 +1862,165 @@ struct Host {
     i32          sidedepth;         // side exec calls in progress
     b32          nestedstop;        // a nested call stopped
     Stream      *interrupts;        // nonzero: interrupt main at random
+    Stream      *throwints;         //   also as throw throws (fuzz_eh)
+    i32          collect;           // collect on entry every collect-th
+                                    //   call, 0 never: see maybecollect
+    i64          collected;         //   collections made so far
+    i64          entries;           //   host calls counted for it
 };
+
+// M10's rethrow stop (§11.7, §16 question 12): when a host function's
+// exception is rethrown at its call site, a rerun would call the host
+// function again, so a stop there ends the call, not resumable, even in
+// the exec's bottom activation: OUTOFFUEL when fuel can't pay the
+// rethrow, which changes nothing, so its need exceeds the fuel left as
+// the host function returned; INTERRUPTED once host throws have charged
+// a slice since an interrupt was found, so not at the first host throw
+// after the harness interrupted (interrupt) while none was pending (an
+// INTERRUPTED result takes it). The harness notes each
+// exec whose latest host function returned SWASHM_EXCEPTION (hostthrew),
+// and forgets it when a host function starts on it (maybecollect) or a
+// result on it is anything else (rethrowstop): only then is a stop that
+// isn't resumable excused. A host exception that Wasm catches, followed
+// by an INTERRUPTED from refuel in the same activation with no host
+// call between, is excused too, and host throws count from when the
+// interrupt was made, not found: the oracle is that much weaker than
+// the library's rule.
+struct Rethrow {
+    swashm_Exec *x;
+    b32          rethrown;          // the latest host function threw
+    i64          fuel;              //   as it returned
+    i64          throws;            // host throws since interrupt(x)
+    b32          pending;           //   made it, no INTERRUPTED since
+};
+enum { MAXRETHROWS = 16 };
+static Rethrow rethrows[MAXRETHROWS];
+static i32     nextrethrow;
+
+// x's note, made when make is set, else 0 when it has none.
+static Rethrow *rethrowof(swashm_Exec *x, b32 make)
+{
+    Rethrow *t = 0;
+    for (i32 i = 0; i<MAXRETHROWS && !t; i++) {
+        t = rethrows[i].x==x ? rethrows+i : 0;
+    }
+    for (i32 i = 0; i<MAXRETHROWS && !t && make; i++) {
+        t = !rethrows[i].x ? rethrows+i : 0;
+    }
+    if (!t && make) {
+        t = rethrows + nextrethrow;         // an old one, round robin
+        nextrethrow = (nextrethrow + 1) % MAXRETHROWS;
+    }
+    if (t && t->x!=x) {
+        *t   = Rethrow{};
+        t->x = x;
+    }
+    return t;
+}
+
+// Forget every note on an exec in region, where a new store goes. The
+// notes are keyed by address, and setup reuses the same blocks from one
+// input to the next, so a new exec could otherwise take an old one's
+// note: an interrupt the library never took would stay pending, and
+// throws counted for another input would excuse a stop on this one.
+[[maybe_unused]]
+static void forgetregion(swashm_Arena region)
+{
+    uz beg = (uz)region.beg;
+    uz end = (uz)region.end;
+    for (i32 i = 0; i < MAXRETHROWS; i++) {
+        uz x = (uz)rethrows[i].x;
+        if (x>=beg && x<end) {
+            rethrows[i] = Rethrow{};
+        }
+    }
+}
+
+static void forgetrethrow(swashm_Exec *x)
+{
+    Rethrow *t = rethrowof(x, 0);
+    if (t) {
+        t->rethrown = 0;
+    }
+}
+
+// Interrupt x, as the harness always does.
+[[maybe_unused]]
+static void interrupt(swashm_Exec *x)
+{
+    Rethrow *t = rethrowof(x, 1);
+    if (!t->pending) {
+        t->pending = 1;
+        t->throws  = 0;
+    }
+    swashm_interrupt(x);
+}
+
+// A host function on x returns status: rethrown at the call when
+// SWASHM_EXCEPTION.
+[[maybe_unused]]
+static i32 hostthrew(swashm_Exec *x, i32 status)
+{
+    if (status == SWASHM_EXCEPTION) {
+        Rethrow *t = rethrowof(x, 1);
+        t->rethrown = 1;
+        t->fuel     = swashm_fuel(x);
+        t->throws++;
+    }
+    return status;
+}
+
+// Whether res, a result on x, is the rethrow stop; forgets x otherwise.
+// A result may be checked more than once (drive, then outcome).
+[[maybe_unused]]
+static b32 rethrowstop(swashm_Exec *x, swashm_Result res)
+{
+    Rethrow *t = rethrowof(x, 0);
+    b32 r = t && t->rethrown && !res.resumable &&
+            ((res.status==SWASHM_INTERRUPTED && t->throws>=2) ||
+             (res.status==SWASHM_OUTOFFUEL && res.need>0 &&
+              swashm_fuel(x)==t->fuel && t->fuel<res.need));
+    if (!r) {
+        forgetrethrow(x);
+    }
+    if (t && res.status==SWASHM_INTERRUPTED) {
+        t->pending = 0;
+    }
+    return r;
+}
+
+// With Host.collect (fuzz_eh's, fuzz_chaos's choice), a host function
+// first collects its store's exception heap (swashm_testcollect, which
+// charges nothing), while the Wasm frames below it are live, so that
+// collection scans their reference maps, the host call's pinned
+// arguments and any exec's x->exn: roots no collection between calls
+// sees. A collection walks every frame, so a target may have only
+// every Host.collect-th call collect, the first included. Resumed calls
+// don't count, so a run that stops in the host function collects when
+// one that doesn't does (nothing ran in between).
+[[maybe_unused]]
+static void maybecollect(swashm_Call *c)
+{
+    Host *h = (Host *)c->user;
+    forgetrethrow(c->exec);         // a host function runs on it now
+    if (h->collect && !c->resumed && !(h->entries++ % h->collect)) {
+        swashm_testcollect(h->store);
+        h->collected++;
+    }
+}
 
 [[maybe_unused]]
 static void maybeinterrupt(Host *h)
 {
     if (h->interrupts && !below(h->interrupts, 4)) {
-        swashm_interrupt(h->main);
+        interrupt(h->main);
     }
 }
 
 [[maybe_unused]]
 static int hosttrap(swashm_Call *c)
 {
+    maybecollect(c);
     maybeinterrupt((Host *)c->user);
     if (c->slots[0] & 1) {
         return swashm_trap(c, swashm_str("host trap"));
@@ -1778,6 +2031,7 @@ static int hosttrap(swashm_Call *c)
 [[maybe_unused]]
 static int hostyield(swashm_Call *c)
 {
+    maybecollect(c);
     Host *h = (Host *)c->user;
     maybeinterrupt(h);
     return h->yields && !h->depth && !c->resumed ? SWASHM_YIELDED : SWASHM_OK;
@@ -1788,6 +2042,19 @@ static b32 isstop(i32 status)
 {
     return status==SWASHM_OUTOFFUEL || status==SWASHM_INTERRUPTED ||
            status==SWASHM_YIELDED;
+}
+
+// Before a host function throws: a sliced run (fuzz_resume) grants the
+// main exec the rest of its budget, since a rethrow at a host call site
+// that fuel can't pay ends the call (§11.7), where the unsliced run,
+// with all of it, would go on.
+static void unpool(Host *, swashm_Exec *);
+
+// An exnref's type, nullable or not: its words are compared by
+// nullness alone, since heaps may differ in their handles.
+static b32 isexnval(swashm_Type t)
+{
+    return (t & 0xff) == SWASHM_EXNREF;
 }
 
 // A v128 as one word: both halves of its image, mixed.
@@ -1840,6 +2107,8 @@ static u64 valbits(swashm_Val v)
 {
     if (isfuncval(v.type)) {
         return !!v.as.func;
+    } else if (isexnval(v.type)) {
+        return !!v.as.ref;
     }
     switch (v.type) {
     case SWASHM_I32: case SWASHM_F32: return (u32)v.as.i32;
@@ -1863,6 +2132,7 @@ static u64 valbits(swashm_Val v)
 [[maybe_unused]]
 static int hostreenter(swashm_Call *c)
 {
+    maybecollect(c);
     enum { RESUMES = 2, REFUEL = SIDEFUEL/4 };
     Host *h   = (Host *)c->user;
     u32   arg = (u32)c->slots[0];
@@ -1933,7 +2203,9 @@ static int hostreenter(swashm_Call *c)
     for (i32 n = 0;; n++) {
         check(r.status>=SWASHM_OK && r.status<SWASHM_BADCALL,
               "a reentrant call's status is unknown or BADCALL");
-        check(r.resumable == (isstop(r.status) && outer),
+        b32 rethrown = rethrowstop(x, r);
+        check(r.resumable == (isstop(r.status) && outer) ||
+              (outer && rethrown),
               "a reentrant stop's resumability breaks §2.2");
         stopped |= isstop(r.status);
         if (!r.resumable || !resume || n==RESUMES) {
@@ -1957,6 +2229,14 @@ static int hostreenter(swashm_Call *c)
         }
         return swashm_trap(c, swashm_str("nested stop"));
     }
+    if (r.status == SWASHM_EXCEPTION) {
+        // Rethrown at the call site (§11.7): pending on this exec
+        // already, or passed on from the side's
+        h->throws++;
+        unpool(h, c->exec);
+        return hostthrew(c->exec, x==c->exec ? SWASHM_EXCEPTION
+                                             : swashm_throw(c, r.exn));
+    }
     if (r.status != SWASHM_OK) {
         return r.status;
     }
@@ -1971,6 +2251,7 @@ static int hostreenter(swashm_Call *c)
 [[maybe_unused]]
 static int hostgrow(swashm_Call *c)
 {
+    maybecollect(c);
     maybeinterrupt((Host *)c->user);
     swashm_Memory *mem = c->caller ? swashm_memoryof(c->caller, 0) : 0;
     i64 r = mem ? swashm_memgrow(mem, c->slots[0] & 3) : -1;
@@ -1981,6 +2262,7 @@ static int hostgrow(swashm_Call *c)
 [[maybe_unused]]
 static int hostcharge(swashm_Call *c)
 {
+    maybecollect(c);
     Host *h = (Host *)c->user;
     maybeinterrupt(h);
     i64 n = (i64)(c->slots[0] & 255);
@@ -1994,6 +2276,7 @@ static int hostcharge(swashm_Call *c)
 [[maybe_unused]]
 static int hostmix(swashm_Call *c)
 {
+    maybecollect(c);
     u64 a  = c->slots[0];
     u64 b  = c->slots[1];
     u32 f  = (u32)c->slots[2];
@@ -2007,6 +2290,7 @@ static int hostmix(swashm_Call *c)
 [[maybe_unused]]
 static int hostrefs(swashm_Call *c)
 {
+    maybecollect(c);
     u64 ext  = c->slots[0];
     c->slots[0] = c->slots[1];
     c->slots[1] = ext;
@@ -2015,6 +2299,63 @@ static int hostrefs(swashm_Call *c)
 
 static swashm_HostFunc hostfuncs[NHOSTS] = {
     hosttrap, hostyield, hostreenter, hostgrow, hostcharge, hostmix, hostrefs,
+};
+
+// The exception hosts (exnhostspecs). throw: an exception of the
+// harness's tag with the argument when it is odd. rethrow: the word,
+// as it is, so that null or stale is BADCALL, which traps.
+// newexn: a new exception of the harness's tag, 0 if none fits.
+[[maybe_unused]]
+static int hostexnthrow(swashm_Call *c)
+{
+    maybecollect(c);
+    Host *h = (Host *)c->user;
+    if (!(c->slots[0] & 1)) {
+        return SWASHM_OK;
+    }
+    swashm_Val v = {SWASHM_I32, {}};
+    v.as.i32 = (i32)c->slots[0];
+    u64 e = swashm_newexn(h->store, h->tag, &v, 1);
+    if (!e) {
+        return swashm_trap(c, swashm_str("host throw: no room"));
+    }
+    h->throws++;
+    unpool(h, c->exec);
+    if (h->throwints && !below(h->throwints, 2)) {
+        interrupt(h->main);         // §11.7's interrupt at a host throw
+    }
+    return hostthrew(c->exec, swashm_throw(c, e));
+}
+
+[[maybe_unused]]
+static int hostexnrethrow(swashm_Call *c)
+{
+    Host *h = (Host *)c->user;
+    // Its argument is a root while it runs: live before maybecollect's
+    // collection, live after (forged ones, fuzz_chaos's, too)
+    b32 live = !!swashm_exntag(h->store, c->slots[0]);
+    maybecollect(c);
+    check(!live || swashm_exntag(h->store, c->slots[0]),
+          "a host function's exnref argument collected");
+    unpool(h, c->exec);
+    i32 s = swashm_throw(c, c->slots[0]);
+    h->throws += s == SWASHM_EXCEPTION;
+    return hostthrew(c->exec, s);   // fuzz_chaos forges words: no check
+}
+
+[[maybe_unused]]
+static int hostexnnew(swashm_Call *c)
+{
+    maybecollect(c);
+    Host *h = (Host *)c->user;
+    swashm_Val v = {SWASHM_I32, {}};
+    v.as.i32 = (i32)c->slots[0];
+    c->slots[0] = swashm_newexn(h->store, h->tag, &v, 1);
+    return SWASHM_OK;
+}
+
+static swashm_HostFunc exnhostfuncs[NXHOSTS] = {
+    hostexnthrow, hostexnrethrow, hostexnnew,
 };
 
 
@@ -2038,6 +2379,9 @@ struct Run {
 
 enum { SETUP_OK, SETUP_FAIL };
 
+// The harness's tag, of type [i32], made on first use; 0 if no room.
+static swashm_Tag *hosttag(Run *r);
+
 struct RunConfig {
     swashm_ExecConfig exec;
     b32               sameexec;
@@ -2045,6 +2389,7 @@ struct RunConfig {
     i64               fuel;         // for the start function
     i64               sidefuel;
     i64               region;       // bytes, or REGION
+    i32               collect;      // Host.collect: see maybecollect
 };
 
 [[maybe_unused]]
@@ -2107,6 +2452,7 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     iz size = (iz)(rc->region ? rc->region : REGION);
     swashm_Arena  region = {(char *)block, (char *)block + size};
     swashm_Config conf   = {};
+    forgetregion(region);
     conf.mempages   = SMITH_MEMPAGES;
     conf.tableelems = SMITH_TABLEELEMS;
     r->store = swashm_newstore(&region, &conf);
@@ -2118,11 +2464,14 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     if (!r->x || !r->side) {
         return SETUP_FAIL;
     }
+    check(!rethrowof(r->x, 0) && !rethrowof(r->side, 0), "stale note");
+    r->host.store     = r->store;
     r->host.main      = r->x;
     r->host.side      = r->side;
     r->host.sameexec  = rc->sameexec;
     r->host.yields    = rc->yields;
     r->host.sidescale = rc->sidefuel / SIDEFUEL;
+    r->host.collect   = rc->collect;
 
     swashm_Extern imports[MAXIMPORTS] = {};
     swashm_Size   n = swashm_importcount(m);
@@ -2156,15 +2505,53 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
                 }
             }
             continue;
+        } else if (p.type.kind == SWASHM_EXTERN_TAG) {
+            // smith_exn.cpp's: "tag" is the harness's, and another name
+            // imports one tag per name, of the first import's type
+            for (swashm_Size j = 0; j<i && !imports[i].kind; j++) {
+                swashm_Str q = swashm_importinfo(m, j).name;
+                if (imports[j].kind==SWASHM_EXTERN_TAG &&
+                    q.len==p.name.len && !memcmp(q.data, p.name.data,
+                                                 (uz)q.len)) {
+                    imports[i] = imports[j];
+                }
+            }
+            if (!imports[i].kind) {
+                swashm_Signature s  = p.type.sig;
+                swashm_FuncType *ft = 0;
+                swashm_Tag      *t  = 0;
+                if (samestr(p.name, "tag")) {
+                    t = hosttag(r);
+                } else {
+                    ft = swashm_newfunctype(r->store, s.params, s.nparams,
+                                            0, 0);
+                    t  = ft ? swashm_newtag(r->store, ft) : 0;
+                }
+                if (!t) {
+                    return SETUP_FAIL;
+                }
+                imports[i].kind   = SWASHM_EXTERN_TAG;
+                imports[i].as.tag = t;
+            }
+            continue;
         }
-        i32 h = 0;
-        for (; h<NHOSTS && !samestr(p.name, hostspecs[h].name); h++) {}
-        check(h<NHOSTS && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
+        swashm_HostFunc fn = 0;
+        for (i32 h = 0; h<NHOSTS && !fn; h++) {
+            fn = samestr(p.name, hostspecs[h].name) ? hostfuncs[h] : 0;
+        }
+        for (i32 h = 0; h<NXHOSTS && !fn; h++) {      // M10
+            if (samestr(p.name, exnhostspecs[h].name)) {
+                fn = exnhostfuncs[h];
+                if (!hosttag(r)) {
+                    return SETUP_FAIL;
+                }
+            }
+        }
+        check(fn && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
         swashm_Signature s  = p.type.sig;
         swashm_FuncType *ft = swashm_newfunctype(r->store, s.params, s.nparams,
                                                  s.results, s.nresults);
-        swashm_Func *f = ft ? swashm_newfunc(r->store, ft, hostfuncs[h],
-                                             &r->host) : 0;
+        swashm_Func *f = ft ? swashm_newfunc(r->store, ft, fn, &r->host) : 0;
         if (!f) {
             return SETUP_FAIL;
         }
@@ -2182,6 +2569,16 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     r->init = swashm_instantiate(r->x, m, imports, n);
     r->inst = r->init.instance;
     return SETUP_OK;
+}
+
+static swashm_Tag *hosttag(Run *r)
+{
+    if (!r->host.tag) {
+        swashm_Type      t  = SWASHM_I32;
+        swashm_FuncType *ft = swashm_newfunctype(r->store, &t, 1, 0, 0);
+        r->host.tag = ft ? swashm_newtag(r->store, ft) : 0;
+    }
+    return r->host.tag;
 }
 
 // Finish setup once instantiate is done, resumed or not: the exports.
@@ -2215,6 +2612,8 @@ static u64 valkey(Run *r, swashm_Val v)
 {
     if (isfuncval(v.type)) {
         return (u64)funcid(r, v.as.func);
+    } else if (isexnval(v.type)) {
+        return !!v.as.ref;
     }
     switch (v.type) {
     case SWASHM_I32: case SWASHM_F32: return (u32)v.as.i32;
@@ -2222,6 +2621,28 @@ static u64 valkey(Run *r, swashm_Val v)
     case SWASHM_FUNCREF:              return (u64)funcid(r, v.as.func);
     }
     return (u64)v.as.i64;
+}
+
+// A tag's identity across runs: its index among the tag exports (the
+// twin's extra exports, "count" and "throws", shift export indexes),
+// 1000 for the harness's, or -2 when unknown.
+[[maybe_unused]]
+static i64 tagid(Run *r, swashm_Tag *t)
+{
+    if (t && t==r->host.tag) {
+        return 1000;
+    }
+    swashm_Size ne = swashm_exportcount(r->module);
+    for (swashm_Size i = 0, k = 0; i < ne; i++) {
+        swashm_Extern e = swashm_exportat(r->inst, i);
+        if (e.kind != SWASHM_EXTERN_TAG) {
+            continue;
+        } else if (e.as.tag == t) {
+            return (i64)k;
+        }
+        k++;
+    }
+    return -2;
 }
 
 // Export indexes of the module's functions, in export order.
@@ -2232,6 +2653,7 @@ struct Exports {
     i32              budget;        // export index, or -1
     i32              entries;
     i32              count;         // the twin's
+    i32              throws;        //   with tags (M10)
     i32              mem;
 };
 
@@ -2239,7 +2661,7 @@ struct Exports {
 static Exports exportsof(swashm_Module *m)
 {
     Exports e = {};
-    e.budget = e.entries = e.count = e.mem = -1;
+    e.budget = e.entries = e.count = e.throws = e.mem = -1;
     swashm_Size ne = swashm_exportcount(m);
     for (swashm_Size i = 0; i<ne && i<MAXEXPORTS; i++) {
         swashm_Port p = swashm_exportinfo(m, i);
@@ -2252,6 +2674,8 @@ static Exports exportsof(swashm_Module *m)
             e.entries = (i32)i;
         } else if (samestr(p.name, "count")) {
             e.count = (i32)i;
+        } else if (samestr(p.name, "throws")) {
+            e.throws = (i32)i;
         } else if (samestr(p.name, "mem")) {
             e.mem = (i32)i;
         }
@@ -2334,8 +2758,9 @@ struct Outcome {
     i32 resumable;
     i64 need;
     i64 fuel;                       // remaining
-    u64 results[MAXRESULTS];
+    u64 results[MAXRESULTS];        // EXCEPTION: the arguments (M10)
     i32 nresults;
+    i64 exntag;                     // EXCEPTION: tagid's
 };
 
 [[maybe_unused]]
@@ -2343,7 +2768,7 @@ static b32 sameoutcome(Outcome *a, Outcome *b)
 {
     if (a->status!=b->status || a->trap!=b->trap ||
         a->resumable!=b->resumable || a->need!=b->need ||
-        a->nresults!=b->nresults) {
+        a->nresults!=b->nresults || a->exntag!=b->exntag) {
         return 0;
     }
     for (i32 i = 0; i < a->nresults; i++) {
@@ -2356,8 +2781,9 @@ static b32 sameoutcome(Outcome *a, Outcome *b)
 static void sayoutcome(char const *name, Outcome *o)
 {
     fprintf(stderr, "  %s: status %d trap %d resumable %d need %lld"
-            " fuel %lld results", name, o->status, o->trap, o->resumable,
-            (long long)o->need, (long long)o->fuel);
+            " fuel %lld tag %lld results", name, o->status, o->trap,
+            o->resumable, (long long)o->need, (long long)o->fuel,
+            (long long)o->exntag);
     for (i32 i = 0; i < o->nresults; i++) {
         fprintf(stderr, " %llx", (unsigned long long)o->results[i]);
     }
@@ -2411,20 +2837,21 @@ static swashm_Result startcall(Run *r, Exports *e, Args *a, swashm_Val *res)
 // at the top level, correctly: a known status, never BADCALL (which
 // only misuse earns, such as a call on an exec left suspended), and
 // resumable exactly for a stop, since a stop at the top level is in the
-// exec's bottom activation (§2.2).
+// exec's bottom activation (§2.2), but for the rethrow stop on x.
 [[maybe_unused]]
-static void checktop(swashm_Result res)
+static void checktop(swashm_Exec *x, swashm_Result res)
 {
     check(res.status>=SWASHM_OK && res.status<SWASHM_BADCALL,
           "a top-level status is unknown or BADCALL");
-    check(res.resumable == isstop(res.status),
+    b32 rethrown = rethrowstop(x, res);
+    check(res.resumable == isstop(res.status) || rethrown,
           "a top-level stop isn't resumable, or a non-stop is");
 }
 
 [[maybe_unused]]
 static Outcome outcome(Run *r, swashm_Result res, swashm_Val *vals, i32 n)
 {
-    checktop(res);
+    checktop(r->x, res);
     Outcome o   = {};
     o.status    = res.status;
     o.trap      = res.trap;
@@ -2435,6 +2862,19 @@ static Outcome outcome(Run *r, swashm_Result res, swashm_Val *vals, i32 n)
         o.nresults = n;
         for (i32 i = 0; i < n; i++) {
             o.results[i] = valkey(r, vals[i]);
+        }
+    } else if (res.status == SWASHM_EXCEPTION) {
+        // The uncaught exception, live until the exec runs again: its
+        // tag and its arguments (§11.7)
+        swashm_Tag *tag = swashm_exntag(r->store, res.exn);
+        check(!!tag, "Result.exn names no live exception");
+        o.exntag = tagid(r, tag);
+        swashm_Val args[MAXPARAMS] = {};
+        i32 na = swashm_exnargs(r->store, res.exn, args, MAXPARAMS);
+        check(na>=0 && na<=MAXRESULTS, "an uncaught exception's arguments");
+        o.nresults = na;
+        for (i32 i = 0; i < na; i++) {
+            o.results[i] = valkey(r, args[i]);
         }
     }
     return o;
@@ -2460,7 +2900,7 @@ static u64 statehash(Run *r)
     for (swashm_Size i = 0; i < ne; i++) {
         swashm_Port   p = swashm_exportinfo(r->module, i);
         swashm_Extern e = swashm_exportat(r->inst, i);
-        if (samestr(p.name, "count")) {
+        if (samestr(p.name, "count") || samestr(p.name, "throws")) {
             continue;               // the twin's alone
         }
         switch (e.kind) {
@@ -2527,7 +2967,8 @@ static swashm_Module *loadsmith(Arena *a, u8 *wasm, iz len, b32 plain)
     swashm_LoadConfig conf = {};
     conf.features = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
                     SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
-                    SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS;
+                    SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS |
+                    SWASHM_F_EXCEPTIONS;
     swashm_Load ld = swashm_load(&perm, swashm_Arena{}, {wasm, len}, &conf);
     swashm_testset(0);
     if (!ld.module) {
@@ -2543,10 +2984,10 @@ static swashm_Module *loadsmith(Arena *a, u8 *wasm, iz len, b32 plain)
 [[maybe_unused]]
 static swashm_Result settle(Run *r, swashm_Result res)
 {
-    checktop(res);
+    checktop(r->x, res);
     while (res.status==SWASHM_YIELDED && res.resumable) {
         res = swashm_resume(r->x);
-        checktop(res);
+        checktop(r->x, res);
     }
     return res;
 }
@@ -2559,7 +3000,19 @@ struct Slicer {
     i64     given;
     i64     last;                   // the fuel after the latest setfuel
     i32     interruptpct;
+    b32     collect;                // collect the heap at every stop (M10)
 };
+
+static void unpool(Host *h, swashm_Exec *x)
+{
+    Slicer *sl = h->slicer;
+    if (sl && x==h->main && sl->given<sl->budget) {
+        i64 fuel = swashm_fuel(x) + (sl->budget - sl->given);
+        sl->given = sl->budget;
+        swashm_setfuel(x, fuel);
+        sl->last  = swashm_fuel(x);
+    }
+}
 
 [[maybe_unused]]
 static i64 chunk(Stream *s)
@@ -2582,7 +3035,7 @@ static void startslices(Slicer *sl, Run *r)
     sl->last  = sl->given;
     swashm_setfuel(r->x, sl->given);
     if (below(sl->s, 100) < sl->interruptpct) {
-        swashm_interrupt(r->x);
+        interrupt(r->x);
     }
 }
 
@@ -2592,7 +3045,7 @@ static void startslices(Slicer *sl, Run *r)
 [[maybe_unused]]
 static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
 {
-    checktop(res);
+    checktop(r->x, res);
     while (res.resumable) {
         i64 fuel = swashm_fuel(r->x);
         check(fuel <= sl->last, "fuel increased");
@@ -2611,13 +3064,23 @@ static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
                   res.status==SWASHM_YIELDED, "a resumable non-stop");
         }
         if (below(sl->s, 100) < sl->interruptpct) {
-            swashm_interrupt(r->x);
+            interrupt(r->x);
+        }
+        if (sl->collect) {
+            swashm_testcollect(r->store);   // the stopped frames are roots
         }
         res = swashm_resume(r->x);
-        checktop(res);
+        checktop(r->x, res);
     }
     check(swashm_fuel(r->x) <= sl->last, "fuel increased");
     return res;
+}
+
+// The twin's throws (M10), 0 without tags.
+[[maybe_unused]]
+static u64 twinthrows(Run *r, Exports *e)
+{
+    return e->throws<0 ? 0 : globalkey(r, e->throws);
 }
 
 // The twin's count, its peer's added.
@@ -2662,9 +3125,11 @@ static void writefile(char const *path, u8 *p, iz len)
 // with -r, the prologues'), modules with declared subtypes, explicit
 // rec groups, non-null locals and non-null tables, and (-r) prologues
 // calling through call_ref; and never a peer prologue passing a
-// function of a declared type.
+// function of a declared type. With M10's (-v), also smith_exn.cpp's
+// exncensus items.
 static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
 {
+    i64 m10[NEXNCENSUS] = {};
     static i64 counts[276];
     static i64 m7[NMEMCENSUS];
     i64 m9[10] = {};                // 0x14 0x15 0xd4 0xd5 0xd6, modules,
@@ -2729,6 +3194,7 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         m9[6] += rec;
         m9[7] += loc;
         m9[8] += tab;
+        exncensus(m, m10);
     }
     i32 low = 0;
     static char const *what[] = {
@@ -2773,6 +3239,13 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
             low++;
         }
     }
+    for (i32 i = 0; (cfg.features & SMITH_M10) && i < NEXNCENSUS; i++) {
+        if (m10[i]<min && (!cfg.recurse || exncensusmodule(i))) {
+            printf("smith: %s appear %lld times, below %d\n",
+                   exncensusname(i), (long long)m10[i], min);
+            low++;
+        }
+    }
     Module *cm = alloc<Module>(&perm);  // vallowed's view of cfg
     cm->cfg      = cfg;
     cm->features = cfg.features;
@@ -2810,6 +3283,9 @@ int main(int argc, char **argv)
             cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8;
         } else if (!strcmp(argv[i], "-w")) {
             cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9;
+        } else if (!strcmp(argv[i], "-v")) {
+            cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 |
+                           SMITH_M10;
         } else if (!strcmp(argv[i], "-p")) {
             peer = 1;
         } else if (!strcmp(argv[i], "-r")) {
@@ -2826,7 +3302,7 @@ int main(int argc, char **argv)
             n   = atoi(argv[++i]);
         } else {
             fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] "
-                    "[-x | -y | -z | -w] [-p | -n N DIR | -c MIN N]\n");
+                    "[-x | -y | -z | -w | -v] [-p | -n N DIR | -c MIN N]\n");
             return 1;
         }
     }

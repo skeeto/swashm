@@ -265,7 +265,7 @@ static Names namesof(swashm_Module *m, Exports *e)
 
 static Res swashmres(Run *r, swashm_Result res, swashm_Val *vals, i32 n)
 {
-    checktop(res);
+    checktop(r->x, res);
     Res o = {};
     switch (res.status) {
     case SWASHM_OK:

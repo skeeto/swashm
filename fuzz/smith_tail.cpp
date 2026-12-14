@@ -241,10 +241,14 @@ static b32 plainvoid(Module *m, i32 f)
 //                 function never recurses, but the stack can still run
 //                 out at the call (the host path of TCALLX);
 //   PRO_REF       with FUNCREFS, through call_ref (smith_refs.cpp's
-//                 refprologue: CALLR, TCALLR).
-// Each keeps the recursion unconditional and the arguments constant.
-// Returns whether it emitted the call. Without FUNCREFS the input it
-// consumes, and so the module, are what they were before M9.
+//                 refprologue: CALLR, TCALLR);
+//   PRO_THROW     with EXCEPTIONS, a call that throws once "entries"
+//                 reaches a depth (smith_exn.cpp's exnprologue).
+// Each keeps the recursion unconditional and the arguments constant
+// (PRO_THROW's up to its depth). Returns whether it emitted the call.
+// Without FUNCREFS and EXCEPTIONS the input it consumes, and so the
+// module, are what they were before M9, and without EXCEPTIONS before
+// M10.
 static b32 altprologue(Gen *g, i32 index)
 {
     Module *m = g->m;
@@ -252,9 +256,13 @@ static b32 altprologue(Gen *g, i32 index)
         return 0;
     }
     b32 refs = !!(m->features & SMITH_FUNCREFS);
-    i32 c    = choose(g->s, refs ? 24 : 20);
+    b32 exn  = (m->features & SMITH_EXCEPTIONS) && m->ntags;
+    i32 c    = choose(g->s, (refs ? 24 : 20) + (exn ? 4 : 0));
     if (c < 10) {
         return 0;                   // the direct call, half the time
+    } else if (c >= (refs ? 24 : 20)) {
+        exnprologue(g, index);
+        return 1;
     } else if (c >= 20) {
         refprologue(g, index);
         return 1;

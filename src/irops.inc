@@ -62,8 +62,9 @@
 // table in run() fails to compile: usually the matching one, but the acc
 // ops are in h_int.inc, the tail calls (TCALLI64 too) in h_tail.inc,
 // CALLI64 and TABLE*64 in h_ref.inc, M9's five entries where h_ctl.inc's
-// REFPLACE expands them (h_ctl.inc or h_ref.inc), and the M entries are
-// h_mem.inc's MEMXENTRIES, expanded where MEMXLATE says (§11.4). The
+// REFPLACE expands them (h_ctl.inc or h_ref.inc), the M entries are
+// h_mem.inc's MEMXENTRIES, expanded where MEMXLATE says (§11.4), and
+// M10's THROW and THROWREF are h_exn.inc's (irops_exn.inc, last). The
 // order of rows is the op numbering, which nothing outside one build
 // depends on.
 //
@@ -78,3 +79,4 @@
 #define ACC(op, f, format, flags) IR(op##_A##f, format, 1, flags|ACC##f)
 #include "irops_acc.inc"
 #undef ACC
+#include "irops_exn.inc"

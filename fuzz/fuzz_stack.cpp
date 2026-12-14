@@ -7,7 +7,14 @@
 // through a table, through the peer instance and back, to a host
 // function that traps, or with typed function references through
 // call_ref (smith_tail.cpp's altprologue), so that the stack runs out
-// on each call path, tail calls' included. Then the
+// on each call path, tail calls' included. With exceptions (M10), the
+// module items (tags, imported ones too, exnref globals, tables and
+// params) come in, and a prologue may throw once "entries" reaches a
+// depth of 1 to 2^14 (smith_exn.cpp's exnprologue), its call inside a
+// try_table whose clause catches another tag: the throw passes every
+// frame below it, examining each clause, and ends the call uncaught
+// (or traps, landing on another prologue's), unless the stack or the
+// fuel runs out first. Then the
 // harness's: the value stack size and frame record count of the exec,
 // the slicing, and the export to call. The module loads once, optimized,
 // and runs in fresh stores with that exec configuration, reentering on
@@ -20,17 +27,22 @@
 //   C  when R was EXHAUSTED, sliced, with one unit less than R's main
 //      exec consumed.
 // Oracles, each a trap after a message on stderr:
-//   - R doesn't complete: every function recurses unconditionally;
+//   - R doesn't complete: every function recurses unconditionally (or
+//     throws, which ends the call with EXCEPTION, never OK);
 //   - B ends as R does (status, trap code, need, results), with the same
 //     entries and the same fuel consumed, main and side: exhaustion at
-//     the same depth;
+//     the same depth, and a throw's unwinding (a unit per frame passed
+//     and clause examined, §11.7) costs the same in slices; unless an
+//     interrupt at a host function's rethrow ends B's call, not
+//     resumable (§11.7, smith.cpp's rethrowstop), where R goes on;
 //   - C stops with OUTOFFUEL, never EXHAUSTED, at no more entries than
 //     R: running out of fuel and of stack never stand in for each other;
+//     or, as B may, with that interrupt;
 //   - when every prologue call from the export on is a return_call
 //     (Smith.tailonly, config.features), R stops with OUTOFFUEL, or
 //     EXHAUSTED with no more entries than functions: a tail call cycle
 //     runs in constant stack.
-// Seeds: any bytes. Owner: M2 smith.
+// Seeds: any bytes. Owner: M2 smith; exceptions, M10 tests.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -97,6 +109,13 @@ static Result onerun(Run *r, swashm_Module *m, RunConfig *rc, Exports *e,
     return res;
 }
 
+// A sliced call ended by an interrupt at a host function's rethrow
+// (§11.7), which checktop excused: R, never interrupted, goes on.
+static b32 interruptended(Result *r)
+{
+    return r->o.status==SWASHM_INTERRUPTED && !r->o.resumable;
+}
+
 static void differ(char const *what, Result *a, Result *b)
 {
     fprintf(stderr, "fuzz_stack: %s\n", what);
@@ -123,7 +142,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     SmithConfig    cfg = {};
     cfg.recurse  = 1;
-    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10;
     Smith          sm  = smith(&a, input, len, cfg);
     Stream         st  = newstream(input, len, sm.used);
     swashm_Module *m   = loadsmith(&a, sm.wasm, sm.len, 0);
@@ -173,14 +192,17 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     Result rb = onerun(&r, m, &rs, &e, &args, &sl,
                        exhausted ? rr.consumed : STACKFUEL);
-    if (!sameoutcome(&rr.o, &rb.o) || rr.entries!=rb.entries ||
+    if (interruptended(&rb)) {
+        return 0;
+    } else if (!sameoutcome(&rr.o, &rb.o) || rr.entries!=rb.entries ||
         rr.consumed!=rb.consumed || rr.side!=rb.side) {
         differ("a sliced run ends differently", &rr, &rb);
     }
 
     if (exhausted && rr.consumed>0) {
         Result rc2 = onerun(&r, m, &rs, &e, &args, &sl, rr.consumed - 1);
-        if (rc2.o.status!=SWASHM_OUTOFFUEL || rc2.entries>rr.entries) {
+        if ((rc2.o.status!=SWASHM_OUTOFFUEL && !interruptended(&rc2)) ||
+            rc2.entries>rr.entries) {
             differ("one unit less fuel doesn't stop for fuel", &rr, &rc2);
         }
     }

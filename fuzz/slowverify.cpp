@@ -14,7 +14,8 @@
 // bytes per cell plus 8 per offset map byte; it traps otherwise, since
 // that is the harness's mistake. Owner: M2 verify; M6 tail adds the tail
 // call rules, M7 memx MEMX, LANEMEMX and TCALLI64, M9 refx TCALLR (CALLR,
-// BRNULL, BRNONNULL and REFASNN need nothing but their formats).
+// BRNULL, BRNONNULL and REFASNN need nothing but their formats), M10
+// exnfront THROW and the exception tables (slowexn).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -195,7 +196,8 @@ static b32 slowinsn(SlowState *s, i64 at, i64 len)
     }
     // Which formats may carry indexes, and where: MEMX and LANEMEMX
     // name a memory in cell 3, whose w.hi is 0, and cell 2 is any offset
-    b32 xri = in.format==FMT_DX || in.format==FMT_CALLX;
+    b32 xri = in.format==FMT_DX || in.format==FMT_CALLX ||
+              in.format==FMT_THROW;
     b32 xw  = in.format==FMT_CALL || in.format==FMT_CALLI ||
               in.format==FMT_BULK;
     if ((x1 && !xri && !xw && !mx) || (x2 && !xw) || (xri && (!x1 || x2))) {
@@ -331,6 +333,11 @@ static b32 slowinsn(SlowState *s, i64 at, i64 len)
         return slowval(s, d, w) && slowval(s, a, w) && slowval(s, b, w);
     case FMT_DASI:                      // r.b a count, masked; lo offset
         return slowval(s, d, w) && slowval(s, a, 1) && cc==0 && hi==0;
+    case FMT_THROW: {                   // d the payload's base, imm a tag
+        if (x1 != XK_TAG) return 0;
+        SlowType t = slowtype(m, m->tagtypes[imm]);
+        return t.ok && slowspan(s, d, t.p) && a==0;
+    }
     }
     return 0;                           // a format this checker doesn't know
 }
@@ -431,6 +438,137 @@ static b32 slowtail(SlowState *s, i32 k)
            next[1].r.b==c->rslots;
 }
 
+// Whether the RefMap at cell exists, by a scan.
+static b32 slowrefmap(Code *c, i64 cell)
+{
+    for (i32 i = 0; i < c->nrefmaps; i++) {
+        if (c->refmaps[i].cell == cell) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The exception tables (M10, §11.7), by verify's readings, pairwise.
+static b32 slowexn(SlowState *s)
+{
+    swashm_Module *m = s->m;
+    Code          *c = s->c;
+    if (c->ncatches<0 || c->nclauses<0 || c->nrefmaps<0 ||
+        c->nrefnodes<0 || c->nreflocals<0) {
+        return 0;
+    }
+    if ((c->ncatches && !c->catches) || (c->nclauses && !c->clauses) ||
+        (c->nrefmaps && !c->refmaps) || (c->nrefnodes && !c->refnodes) ||
+        (c->nreflocals && !c->reflocals)) {
+        return 0;
+    }
+    if (!c->nrefnodes && c->nrefmaps) {
+        return 0;
+    }
+    i64 next = 0;                       // the next entry's first clause
+    for (i32 i = 0; i < c->ncatches; i++) {
+        Catch *k = c->catches + i;
+        if (k->start<0 || k->end<k->start || k->end>c->len ||
+            k->parent<-1 || k->parent>=i) {
+            return 0;
+        }
+        // Every earlier entry is an ancestor, holding it, or ends before
+        for (i32 j = 0; j < i; j++) {
+            b32 anc = 0;
+            for (i32 p = k->parent; p >= 0; p = c->catches[p].parent) {
+                anc |= p == j;
+            }
+            Catch *o = c->catches + j;
+            if (anc ? o->start>k->start || o->end<k->end
+                    : o->end>k->start) {
+                return 0;
+            }
+        }
+        // and every entry between its parent and it descends from the
+        // parent: try_table order, which the above alone misses for an
+        // empty range at its parent's end, after a sibling of the parent
+        for (i32 j = k->parent + 1; j < i; j++) {
+            i32 p = c->catches[j].parent;
+            for (; p > k->parent; p = c->catches[p].parent) {}
+            if (p != k->parent) {
+                return 0;
+            }
+        }
+        if (k->clause!=next || k->nclauses<0 ||
+            (i64)k->clause+k->nclauses > c->nclauses) {
+            return 0;
+        }
+        for (i64 q = next; q < next+k->nclauses; q++) {
+            Clause *cl = c->clauses + q;
+            i64     n  = 0;
+            if (cl->kind==CL_CATCH || cl->kind==CL_CATCHREF) {
+                if (!slowindex(m, XK_TAG, cl->tag)) {
+                    return 0;
+                }
+                SlowType t = slowtype(m, m->tagtypes[cl->tag]);
+                if (!t.ok) {
+                    return 0;
+                }
+                n = t.p + (cl->kind == CL_CATCHREF);
+            } else if (cl->kind==CL_CATCHALL || cl->kind==CL_CATCHALLREF) {
+                if (cl->tag) {
+                    return 0;
+                }
+                n = cl->kind == CL_CATCHALLREF;
+            } else {
+                return 0;
+            }
+            i64 t = cl->br.br.disp;
+            if (!slowisstart(s, t) || slowaccop(c->ir[t].op) ||
+                !slowspan(s, cl->br.br.x, n)) {
+                return 0;
+            }
+            if ((t<=k->start || t<k->end) && cl->br.br.cost==0) {
+                return 0;
+            }
+        }
+        next += k->nclauses;
+    }
+    if (next != c->nclauses) {
+        return 0;
+    }
+    for (i32 i = 0; i < c->nrefnodes; i++) {
+        RefNode *n = c->refnodes + i;
+        if (n->n<1 || !slowval(s, n->slot, n->n) || n->up<-1 ||
+            n->up>=i) {
+            return 0;
+        }
+    }
+    for (i32 i = 0; i < c->nrefmaps; i++) {
+        RefMap *p = c->refmaps + i;
+        if (p->cell<0 || p->cell>=c->len || p->top<-1 ||
+            p->top>=c->nrefnodes || (i && p[-1].cell>=p->cell)) {
+            return 0;
+        }
+    }
+    for (i32 i = 0; i < c->nreflocals; i++) {
+        RefSpan *r = c->reflocals + i;
+        if (r->n<1 || !slowval(s, r->slot, r->n) ||
+            (i && (i64)r[-1].slot+r[-1].n>r->slot)) {
+            return 0;
+        }
+    }
+    if (!c->nrefnodes) {
+        return 1;
+    }
+    for (i32 k = 0; k < s->nstarts; k++) {  // the pause points' maps
+        u32 fl = irinfo[c->ir[s->starts[k]].op].flags;
+        u32 pf = k ? irinfo[c->ir[s->starts[k-1]].op].flags : 0;
+        b32 ret = (pf & CALLS) && !(pf & TERMINATOR);
+        if (((fl & CHARGES) || (fl & CALLS) || ret) &&
+            !slowrefmap(c, s->starts[k])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // The oracle: whether verify should accept c.
 static b32 slowverify(swashm_Module *m, Code *c, Arena scratch)
 {
@@ -438,10 +576,6 @@ static b32 slowverify(swashm_Module *m, Code *c, Arena scratch)
         return 0;
     }
     i64 frame = c->frameslots;
-    if (c->ncatches!=0 || c->nclauses!=0 || c->nrefmaps!=0 ||
-        c->nrefnodes!=0 || c->nreflocals!=0) {
-        return 0;
-    }
     if ((i64)c->zfrom + 4 > frame || (i64)c->zfrom + c->zcount > frame) {
         return 0;
     }
@@ -528,5 +662,5 @@ static b32 slowverify(swashm_Module *m, Code *c, Arena scratch)
             }
         }
     }
-    return !calls || c->cost>=1;
+    return (!calls || c->cost>=1) && slowexn(&s);
 }

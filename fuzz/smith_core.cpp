@@ -73,6 +73,11 @@ static void genbronnull(Gen *, b32 non, i32 d);    // br_on_(non_)null
 static void genretcallref(Gen *, i32 d);    // return_call_ref
 static void refprologue(Gen *, i32 index);  // the prologue's call_ref
 
+// Exceptions, from smith_exn.cpp (M10)
+static void genexn(Gen *, i32 d);           // a statement on exceptions
+static void genexnexpr(Gen *, u8 t, i32 d); // t from a caught exception
+static void exnprologue(Gen *, i32 index);  // the prologue's throw
+
 struct Frame {
     Type bt;                        // a function's params are locals
     i32  kind;
@@ -639,7 +644,7 @@ static void gencalli(Gen *g, u8 t, i32 d)
 enum {
     X_LEAF, X_NUM, X_TEE, X_SELECT, X_BLOCK, X_LOOP, X_IF, X_CALL, X_CALLI,
     X_LOAD, X_MEMSIZE, X_MEMGROW, X_TABSIZE, X_TABGROW, X_ISNULL, X_TABGET,
-    X_SIMD, X_ASNN, X_CALLREF,
+    X_SIMD, X_ASNN, X_CALLREF, X_EXN,
 };
 
 static void genexpr(Gen *g, u8 t, i32 d)
@@ -697,6 +702,12 @@ static void genexpr(Gen *g, u8 t, i32 d)
         opts[n++] = X_CALLREF;
         if (nonnull(t)) {
             opts[n++] = X_ASNN;
+        }
+    }
+    if ((m->features & SMITH_EXCEPTIONS) && m->ntags && g->nctl<MAXDEPTH-2) {
+        opts[n++] = X_EXN;
+        if (t == T_EXNREF) {
+            opts[n++] = X_EXN;
         }
     }
 
@@ -765,6 +776,9 @@ static void genexpr(Gen *g, u8 t, i32 d)
     case X_ASNN:
         genasnn(g, t, d);
         return;
+    case X_EXN:
+        genexnexpr(g, t, d);
+        return;
     case X_LOAD:
         if (t == T_V128) {
             genvload(g, d);
@@ -823,8 +837,11 @@ static void genexpr(Gen *g, u8 t, i32 d)
     } return;
     case X_ISNULL: {
         u8 rt = chance(g->s, 50) ? T_EXTERNREF : T_FUNCREF;
+        if ((m->features & SMITH_EXCEPTIONS) && chance(g->s, 30)) {
+            rt = T_EXNREF;
+        }
         genexpr(g, rt, d-1);
-        emit(g, 0xd1);
+        emit(g, 0xd1, rt);          // a: the census's (smith_exn.cpp)
         pop(g, rt);
         push(g, T_I32);
     } return;
@@ -1129,7 +1146,7 @@ enum {
     S_MEMINIT, S_DATADROP, S_TABSET, S_TABFILL, S_TABCOPY, S_TABINIT,
     S_ELEMDROP, S_BLOCK, S_LOOP, S_IF, S_BR, S_BRIF, S_BRTABLE, S_RETURN,
     S_UNREACHABLE, S_CALL, S_CALLI, S_VSTORE, S_RETCALL, S_RETCALLI,
-    S_CALLREF, S_BRONNULL, S_BRONNONNULL, S_RETCALLREF,
+    S_CALLREF, S_BRONNULL, S_BRONNONNULL, S_RETCALLREF, S_EXN,
 };
 
 static void dropresults(Gen *g, Type *t)
@@ -1252,6 +1269,11 @@ static void genstmt(Gen *g, i32 d)
         if (m->features & SMITH_TAILCALL) {
             opts[n++] = S_RETCALLREF;
         }
+    }
+    if ((m->features & SMITH_EXCEPTIONS) && m->ntags) {
+        opts[n++] = S_EXN;
+        opts[n++] = S_EXN;
+        opts[n++] = S_EXN;
     }
 
     i32 opt = opts[choose(s, n)];
@@ -1468,6 +1490,9 @@ static void genstmt(Gen *g, i32 d)
         break;
     case S_RETCALLREF:
         genretcallref(g, d);
+        break;
+    case S_EXN:
+        genexn(g, d);
         break;
     }
 }

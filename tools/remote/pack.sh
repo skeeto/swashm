@@ -14,7 +14,7 @@
 #                instead (M9, §9.2); a file a converter refuses is a skip
 #                stub, as in any build
 #   json/wast/   the archive's tests/wast scripts, converted likewise
-#                (types/ by wasm-tools)
+#                (types/ and eh/ by wasm-tools)
 #   remote/      this directory's scripts, as checked out (not REV's)
 #   STAMP        the commit, its date, the time packed and both
 #                converters' versions

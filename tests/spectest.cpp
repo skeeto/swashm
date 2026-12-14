@@ -113,7 +113,29 @@
 //             reenter: [funcref, i32] -> [i32], calls the function, of
 //               type [i32] -> [i32], through a nested swashm_call; a
 //               trap passes on as a host trap with its message, any
-//               other status as itself
+//               other status as itself (an uncaught exception is
+//               rethrown at the call site, 3.0)
+//             3.0, for exceptions (tests/wast/eh/), where swashm makes
+//             tags:
+//             tag: a tag of type [i32], the host's own
+//             throw: [i32] -> [], throws a new exception of tag with
+//               the argument (swashm_newexn, swashm_throw)
+//             newexn: [i32] -> [exnref], returns one, or null
+//             rethrow: [exnref] -> [], throws the word's exception
+//               (swashm_throw), whoever made it; for a bad word, a
+//               host trap "swashm.rethrow: bad word"
+//             exnarg: [exnref] -> [i32], tag's argument as the host
+//               reads it, -2 for another tag, -1 for a null or stale
+//               word (swashm_exnargs, swashm_exntag)
+//             collect: [] -> [], a forced collection in the test build
+//               (swashm_testcollect), nothing otherwise; it moves later
+//               collections and their fuel, so a script calling it has
+//               ";; runner digests: test" (tests/specfiles.cmake)
+//             A host's throw is a rethrow at its call site, which no
+//             stop there can resume (swashm.h), so throw and rethrow
+//             first give the exec the budget's rest, as before a
+//             nested call: under --chunk the action runs unchunked
+//             from there.
 //
 // Output, all on standard output (usage errors go to standard error):
 //
@@ -1605,6 +1627,7 @@ struct File {
     swashm_Store         *store;    // null under --load
     swashm_Exec          *exec;     // null unless the store is complete
     swashm_Linker        *linker;
+    swashm_Tag           *tag;      // swashm.tag (3.0), or null
     Map<swashm_Module *> *defs;     // modules by $id
     swashm_Module        *lastdef;  // the latest, for an unnamed instance
     Map<Inst *>          *insts;    // instances by $id
@@ -2165,6 +2188,88 @@ static i32 hostreenter(swashm_Call *call)
     return r.status;
 }
 
+// swashm.throw: [i32] -> [], throws a new exception of swashm.tag with
+// the argument (3.0). A host's throw is a rethrow at its call site,
+// which can't stop resumably (swashm.h), so before it the exec gets the
+// budget's rest, as before a nested call, and under --chunk the action
+// runs unchunked from there.
+static i32 hostthrow(swashm_Call *call)
+{
+    File      *f   = (File *)call->user;
+    swashm_Val arg = {};
+    arg.type   = SWASHM_I32;
+    arg.as.i32 = (i32)call->slots[0];
+    u64 exn = f->tag ? swashm_newexn(f->store, f->tag, &arg, 1) : 0;
+    if (!exn) {
+        return swashm_trap(call, swashm_str("swashm.throw: no exception"));
+    } else if (call->exec == f->exec) {
+        unpool(f, call->exec);
+    }
+    return swashm_throw(call, exn);
+}
+
+// swashm.newexn: [i32] -> [exnref], a new exception of swashm.tag with
+// the argument, returned (3.0); null if it could not be made.
+static i32 hostnewexn(swashm_Call *call)
+{
+    File      *f   = (File *)call->user;
+    swashm_Val arg = {};
+    arg.type   = SWASHM_I32;
+    arg.as.i32 = (i32)call->slots[0];
+    call->slots[0] = f->tag ? swashm_newexn(f->store, f->tag, &arg, 1) : 0;
+    return SWASHM_OK;
+}
+
+// swashm.rethrow: [exnref] -> [], throws the exception the word names,
+// whatever made it (3.0); for a null or stale word, swashm_throw's
+// BADCALL, it traps "swashm.rethrow: bad word". The budget as for
+// swashm.throw.
+static i32 hostrethrow(swashm_Call *call)
+{
+    File *f = (File *)call->user;
+    if (call->exec == f->exec) {
+        unpool(f, call->exec);
+    }
+    i32 r = swashm_throw(call, call->slots[0]);
+    if (r == SWASHM_BADCALL) {
+        return swashm_trap(call, swashm_str("swashm.rethrow: bad word"));
+    }
+    return r;
+}
+
+// swashm.exnarg: [exnref] -> [i32], what the host reads of an exception
+// (3.0): the argument of one of swashm.tag, -2 for another tag, -1 for
+// a null or stale word.
+static i32 hostexnarg(swashm_Call *call)
+{
+    File      *f   = (File *)call->user;
+    u64        w   = call->slots[0];
+    swashm_Val arg = {};
+    i32        n   = swashm_exnargs(f->store, w, &arg, 1);
+    i32        r   = -1;
+    if (n >= 0) {
+        r = swashm_exntag(f->store, w)!=f->tag || n!=1 ? -2 : arg.as.i32;
+    }
+    call->slots[0] = (u32)r;
+    return SWASHM_OK;
+}
+
+// swashm.collect: [] -> [], a forced collection of the store's exception
+// heap in the test build (swashm_testcollect, 3.0), nothing otherwise:
+// no fuel itself, but later collections' timing and work, so their
+// fuel, follow it (";; runner digests: test" digests such a script on
+// this build alone).
+static i32 hostcollect(swashm_Call *call)
+{
+    #ifdef SWASHM_TEST
+    File *f = (File *)call->user;
+    swashm_testcollect(f->store);
+    #else
+    (void)call;
+    #endif
+    return SWASHM_OK;
+}
+
 // --reenter's trampoline, of the callee's type: calls f->target nested,
 // through swashm_callraw on its own slots, records the outcome, and
 // passes it on as §7.4 says. A nested stop can't resume, so the yields
@@ -2241,22 +2346,33 @@ struct HostFunc {
     i32             nresults;
     swashm_Type     params[2];
     swashm_Type     results[1];
-};
+    b32             exn;            // of exnref: left out where swashm
+};                                  //   can't make its type (3.0)
 
 static HostFunc hostfuncs[] = {
-    {"spectest", "print",         hostprint, 0, 0, {}, {}},
-    {"spectest", "print_i32",     hostprint, 1, 0, {SWASHM_I32}, {}},
-    {"spectest", "print_i64",     hostprint, 1, 0, {SWASHM_I64}, {}},
-    {"spectest", "print_f32",     hostprint, 1, 0, {SWASHM_F32}, {}},
-    {"spectest", "print_f64",     hostprint, 1, 0, {SWASHM_F64}, {}},
-    {"spectest", "print_i32_f32", hostprint, 2, 0, {SWASHM_I32, SWASHM_F32}, {}},
-    {"spectest", "print_f64_f64", hostprint, 2, 0, {SWASHM_F64, SWASHM_F64}, {}},
-    {"swashm",   "fuel",          hostfuel,  0, 1, {}, {SWASHM_I64}},
-    {"swashm",   "yield",         hostyield, 0, 0, {}, {}},
-    {"swashm",   "trap",          hosttrap,  2, 0, {SWASHM_I32, SWASHM_I32}, {}},
+    {"spectest", "print",         hostprint, 0, 0, {}, {}, 0},
+    {"spectest", "print_i32",     hostprint, 1, 0, {SWASHM_I32}, {}, 0},
+    {"spectest", "print_i64",     hostprint, 1, 0, {SWASHM_I64}, {}, 0},
+    {"spectest", "print_f32",     hostprint, 1, 0, {SWASHM_F32}, {}, 0},
+    {"spectest", "print_f64",     hostprint, 1, 0, {SWASHM_F64}, {}, 0},
+    {"spectest", "print_i32_f32", hostprint, 2, 0, {SWASHM_I32, SWASHM_F32},
+                                  {}, 0},
+    {"spectest", "print_f64_f64", hostprint, 2, 0, {SWASHM_F64, SWASHM_F64},
+                                  {}, 0},
+    {"swashm",   "fuel",          hostfuel,  0, 1, {}, {SWASHM_I64}, 0},
+    {"swashm",   "yield",         hostyield, 0, 0, {}, {}, 0},
+    {"swashm",   "trap",          hosttrap,  2, 0, {SWASHM_I32, SWASHM_I32},
+                                  {}, 0},
     {"swashm",   "reenter",       hostreenter,
                                   2, 1, {SWASHM_FUNCREF, SWASHM_I32},
-                                  {SWASHM_I32}},
+                                  {SWASHM_I32}, 0},
+    {"swashm",   "throw",         hostthrow, 1, 0, {SWASHM_I32}, {}, 0},
+    {"swashm",   "newexn",        hostnewexn, 1, 1, {SWASHM_I32},
+                                  {SWASHM_EXNREF}, 1},
+    {"swashm",   "rethrow",       hostrethrow, 1, 0, {SWASHM_EXNREF}, {}, 1},
+    {"swashm",   "exnarg",        hostexnarg, 1, 1, {SWASHM_EXNREF},
+                                  {SWASHM_I32}, 1},
+    {"swashm",   "collect",       hostcollect, 0, 0, {}, {}, 0},
 };
 
 struct HostGlobal {
@@ -2442,8 +2558,25 @@ static Setup setupstore(File *f)
         swashm_Extern e = {};
         e.kind    = SWASHM_EXTERN_FUNC;
         e.as.func = t ? swashm_newfunc(s, t, h->fn, f) : 0;
-        if (!definehost(f, h->module, h->name, e)) {
+        if (!t && h->exn) {
+            continue;               // a store without exnref (3.0)
+        } else if (!definehost(f, h->module, h->name, e)) {
             r.what = h->name;
+            return r;
+        }
+    }
+
+    // swashm.tag (3.0): [i32], the tag of swashm.throw's and
+    // swashm.newexn's exceptions; defined where swashm makes tags
+    swashm_Type      ti32 = SWASHM_I32;
+    swashm_FuncType *tt0  = swashm_newfunctype(s, &ti32, 1, 0, 0);
+    f->tag = tt0 ? swashm_newtag(s, tt0) : 0;
+    if (f->tag) {
+        swashm_Extern e = {};
+        e.kind   = SWASHM_EXTERN_TAG;
+        e.as.tag = f->tag;
+        if (!definehost(f, "swashm", "tag", e)) {
+            r.what = "tag";
             return r;
         }
     }
@@ -3031,9 +3164,21 @@ static void runexception(File *f, Cmd *c, Arena tmp)
 // expected text, else a text mismatch, counted under text and passed,
 // or failed under --strict-text. Returns the open report line of a
 // mismatch, for the caller to finish with ": got X, want TEXT\n", or 0.
+//
+// Two of the reference interpreter's long forms, quoted whole by asserts
+// that run from M10 while every other file quotes their first words, are
+// matched by those words: a type mismatch's operand types (two asserts
+// in exceptions/throw) and an illegal opcode's hex byte (binary, whose
+// 0xff case needs every 3.0 feature). swashm's messages stay 2.0's.
 static Output *categorymatch(File *f, Cmd *c, Str message)
 {
-    if (startswith(message, c->text)) {
+    Str mismatch = "type mismatch";
+    Str longtype = "type mismatch: instruction requires ";
+    Str illegal  = "illegal opcode";
+    Str longop   = "illegal opcode ";
+    if (startswith(message, c->text) ||
+        (startswith(c->text, longtype) && message==mismatch) ||
+        (startswith(c->text, longop) && message==illegal)) {
         passed(f, c);
         return 0;
     }

@@ -2,14 +2,15 @@
 // instantiation, segments, globals, tables, the memory hook, calls,
 // v128 through host function slots and raw calls, backtraces (with
 // those after 3.0 tail calls), i64 memories and tables and memories by
-// index (3.0, M7), typed function references (3.0, M9), and every
-// function's misuse
+// index (3.0, M7), typed function references (3.0, M9), exceptions
+// (3.0, M10), and every function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
 // tailwasm, which uses tail calls (in the default load mask), and
-// m7wasm, multi-memory and memory64, and the m9 modules, from
-// wasm-tools, which test_m9 skips until typed references load. The
+// m7wasm, multi-memory and memory64, and the m9 and m10 modules, from
+// wasm-tools, which test_m9 and test_m10 skip until typed references and
+// exception handling load. The
 // execution tests (test_exec) need the translator, the linker and the
 // interpreter; -DSWASHM_API_EXEC=0 leaves them out, for a library whose
 // M2 parts have not all landed. -DSWASHM_API_PLAIN=1, linked with the
@@ -364,7 +365,7 @@ static int failures;
 #define COUNT(a)  ((swashm_Size)(sizeof(a) / sizeof(*(a))))
 
 static char permmem[1<<21];
-static char poolmem[74<<20];
+static char poolmem[76<<20];
 static swashm_Size poolused;
 
 static swashm_Arena region(swashm_Size len)
@@ -1460,11 +1461,11 @@ static void test_misc(void)
     v.as.ref = 5;
     EXPECT(swashm_tableset(t, 0, v) == SWASHM_BADCALL);
 
-    // Tags exist at M2; exceptions are stubs until M10
+    // Tags exist at M2; exceptions from M10 (test_m10)
     swashm_Tag *tag = swashm_newtag(s, vv);
     EXPECT(tag && swashm_newtag(s, vv)!=tag);
     EXPECT(!swashm_newtag(s, ii) && !swashm_newtag(0, vv));
-    EXPECT(swashm_newexn(s, tag, 0, 0) == 0);
+    EXPECT(swashm_newexn(s, tag, 0, 1) == 0);
     EXPECT(swashm_throw(0, 0) == SWASHM_BADCALL);
     EXPECT(swashm_exntag(s, 0) == 0);
     EXPECT(swashm_exnargs(s, 0, 0, 0) == -1);
@@ -2735,8 +2736,8 @@ static void test_m7(void)
 // the API store-relative (swashm_reftype), introspection reports them
 // module-relative (swashm_modulesig), imports match by subtyping, and
 // every reference value is checked against its exact declared type.
-// Until a library implements SWASHM_F_FUNCREFS, the modules don't load
-// and the test says it skipped. From wasm-tools 1.264 (parse, strip):
+// SWASHM_F_FUNCREFS is implemented, so a module that fails to load is
+// a failure. From wasm-tools 1.264 (parse, strip):
 //   m9expwasm:
 //     (type $a (sub (func (result i32))))
 //     (type $b (sub final $a (func (result i32))))
@@ -2851,8 +2852,9 @@ static void test_m9(void)
     swashm_Load ld = swashm_load(&perm, scratch, in, &lc);
     EXPECT(ld.status == SWASHM_MALFORMED);
     ld = swashm_load(&perm, scratch, in, 0);
+    EXPECT(ld.module);
     if (!ld.module) {
-        printf("api: M9 skipped, no typed function references: %.*s\n",
+        printf("api: M9 modules fail to load: %.*s\n",
                (int)ld.message.len, (char *)ld.message.data);
         return;
     }
@@ -3106,8 +3108,9 @@ static void test_m9nofunc(void)
             swashm_Arena      scratch = {0, 0};
             swashm_Str        in = {m9nfwasm, COUNT(m9nfwasm)};
             swashm_Load       ld = swashm_load(&perm, scratch, in, 0);
+            EXPECT(ld.module);
             if (!ld.module) {
-                printf("api: M9 nofunc skipped: %.*s\n",
+                printf("api: M9 nofunc fails to load: %.*s\n",
                        (int)ld.message.len, (char *)ld.message.data);
                 return;
             }
@@ -3141,6 +3144,359 @@ static void test_m9nofunc(void)
     m9nfwasm[M9NF_MUT]  = 0;
 }
 
+
+// M10: exceptions (3.0). Tags are objects, their own identity; host
+// exceptions are exnref words, checked on every use; host functions
+// throw with swashm_throw or pass on a nested call's SWASHM_EXCEPTION;
+// an uncaught exception ends a call with it in swashm_Result.exn.
+// SWASHM_F_EXCEPTIONS is implemented, so an exception heap that makes
+// nothing, or a module that fails to load, is a failure. From
+// wasm-tools 1.264 (parse, strip --all):
+//   (import "env" "h" (func $h (param i32)))
+//   (import "env" "t" (tag $t (param i32)))
+//   (tag $e (export "e") (param i32))
+//   (global $g (export "g") (mut exnref) (ref.null exn))
+//   (table $tab (export "tab") 2 exnref)
+//   (func (export "catchhost") (param i32) (result i32)
+//     (block $c (result i32)
+//       (try_table (catch $t $c) (call $h (local.get 0)))
+//       (i32.const -1)))
+//   (func (export "throw") (param i32) (throw $e (local.get 0)))
+//   (func (export "keep") (param i32)
+//     (global.set $g
+//       (block $c (result exnref)
+//         (try_table (catch_all_ref $c) (throw $e (local.get 0)))
+//         (unreachable))))
+//   (func (export "rethrow") (throw_ref (global.get $g)))
+//   (func (export "tabrethrow") (param i32)
+//     (throw_ref (table.get $tab (local.get 0))))
+//   (func (export "id") (param exnref) (result exnref) (local.get 0))
+static unsigned char m10wasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x12, 0x04, 0x60,
+    0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x00, 0x60,
+    0x01, 0x69, 0x01, 0x69, 0x02, 0x12, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x01,
+    0x68, 0x00, 0x00, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x74, 0x04, 0x00, 0x00,
+    0x03, 0x07, 0x06, 0x01, 0x00, 0x00, 0x02, 0x00, 0x03, 0x04, 0x04, 0x01,
+    0x69, 0x00, 0x02, 0x0d, 0x03, 0x01, 0x00, 0x00, 0x06, 0x06, 0x01, 0x69,
+    0x01, 0xd0, 0x69, 0x0b, 0x07, 0x46, 0x09, 0x01, 0x65, 0x04, 0x01, 0x01,
+    0x67, 0x03, 0x00, 0x03, 0x74, 0x61, 0x62, 0x01, 0x00, 0x09, 0x63, 0x61,
+    0x74, 0x63, 0x68, 0x68, 0x6f, 0x73, 0x74, 0x00, 0x01, 0x05, 0x74, 0x68,
+    0x72, 0x6f, 0x77, 0x00, 0x02, 0x04, 0x6b, 0x65, 0x65, 0x70, 0x00, 0x03,
+    0x07, 0x72, 0x65, 0x74, 0x68, 0x72, 0x6f, 0x77, 0x00, 0x04, 0x0a, 0x74,
+    0x61, 0x62, 0x72, 0x65, 0x74, 0x68, 0x72, 0x6f, 0x77, 0x00, 0x05, 0x02,
+    0x69, 0x64, 0x00, 0x06, 0x0a, 0x41, 0x06, 0x12, 0x00, 0x02, 0x7f, 0x1f,
+    0x40, 0x01, 0x00, 0x00, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0b, 0x41, 0x7f,
+    0x0b, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x08, 0x01, 0x0b, 0x12, 0x00, 0x02,
+    0x69, 0x1f, 0x40, 0x01, 0x03, 0x00, 0x20, 0x00, 0x08, 0x01, 0x0b, 0x00,
+    0x0b, 0x24, 0x00, 0x0b, 0x05, 0x00, 0x23, 0x00, 0x0a, 0x0b, 0x07, 0x00,
+    0x20, 0x00, 0x25, 0x00, 0x0a, 0x0b, 0x04, 0x00, 0x20, 0x00, 0x0b,
+};
+
+// A stale word for an exnref word: its slot at a later generation.
+static unsigned long long m10stale(unsigned long long w)
+{
+    return w + (1ull<<32);
+}
+
+static swashm_Store    *m10store;
+static swashm_Tag      *m10tag;         // env.t: (param i32)
+static swashm_Tag      *m10other;       // another (param i32) tag
+static swashm_Exec     *m10x2;          // another exec of the store
+static swashm_Instance *m10inst;
+static int              m10mode;
+static unsigned long long m10made;      // the last exception m10host made
+
+// env.h(i32), by m10mode: 0 throw a new env.t exception of the argument
+// plus one; 1 the same of m10other; 2 return; 3 pass on a nested call
+// of the export "throw" on this exec; 4 the same on m10x2, thrown on
+// with swashm_throw; 5 throw a stale word; 6 run out of fuel, then
+// throw, which the rethrow can't pay
+static int m10host(swashm_Call *call)
+{
+    swashm_Val    arg = i32v((int)(unsigned)call->slots[0] + 1);
+    swashm_Func  *f   = 0;
+    swashm_Result r;
+    switch (m10mode) {
+    case 0:
+    case 6:
+        m10made = swashm_newexn(m10store, m10tag, &arg, 1);
+        if (m10mode == 6) {
+            swashm_setfuel(call->exec, 0);
+        }
+        return swashm_throw(call, m10made);
+    case 1:
+        m10made = swashm_newexn(m10store, m10other, &arg, 1);
+        return swashm_throw(call, m10made);
+    case 2:
+        return SWASHM_OK;
+    case 3:
+        f = swashm_export(m10inst, S("throw")).as.func;
+        r = swashm_call(call->exec, f, &arg, 1, 0, 0);
+        m10made = r.exn;
+        return r.status;
+    case 4:
+        f = swashm_export(m10inst, S("throw")).as.func;
+        r = swashm_call(m10x2, f, &arg, 1, 0, 0);
+        m10made = r.exn;
+        return r.status==SWASHM_EXCEPTION ? swashm_throw(call, r.exn)
+                                          : r.status;
+    case 5:
+        return swashm_throw(call, m10stale(m10made));
+    }
+    return SWASHM_OK;
+}
+
+// The tag of an exception and its one i32 argument, or -1.
+static int m10arg(unsigned long long w, swashm_Tag *tag)
+{
+    swashm_Val v = typed(0);
+    if (swashm_exntag(m10store, w)!=tag ||
+        swashm_exnargs(m10store, w, &v, 1)!=1 || v.type!=SWASHM_I32) {
+        return -1;
+    }
+    return v.as.i32;
+}
+
+static swashm_Val exnv(unsigned long long w)
+{
+    swashm_Val r = typed(SWASHM_EXNREF);
+    r.as.ref = w;
+    return r;
+}
+
+static void test_m10(void)
+{
+    swashm_Arena  r  = region(1<<20);
+    swashm_Arena  r2 = region(1<<16);
+    swashm_Store *s  = swashm_newstore(&r, 0);
+    swashm_Store *s2 = swashm_newstore(&r2, 0);
+    m10store = s;
+
+    // Tags: no results, each its own identity
+    swashm_Type      ti  = SWASHM_I32;
+    swashm_Type      tx  = SWASHM_EXNREF;
+    swashm_FuncType *fi  = swashm_newfunctype(s, &ti, 1, 0, 0);
+    swashm_FuncType *fx  = swashm_newfunctype(s, &tx, 1, 0, 0);
+    swashm_FuncType *fxx = swashm_newfunctype(s, &tx, 1, &tx, 1);
+    EXPECT(fi && fx && fxx);
+    m10tag   = swashm_newtag(s, fi);
+    m10other = swashm_newtag(s, fi);
+    swashm_Tag *tagx = swashm_newtag(s, fx);
+    EXPECT(m10tag && m10other && m10tag!=m10other && tagx);
+    EXPECT(!swashm_newtag(s, fxx) && !swashm_newtag(s2, fi));
+    swashm_ExternType et = swashm_externtype(ext(SWASHM_EXTERN_TAG, m10tag));
+    EXPECT(et.kind==SWASHM_EXTERN_TAG && et.sig.nparams==1);
+    EXPECT(et.sig.params[0]==SWASHM_I32 && !et.sig.nresults);
+
+    swashm_Val a = i32v(41);
+    unsigned long long w = swashm_newexn(s, m10tag, &a, 1);
+    EXPECT(w);
+    if (!w) {
+        printf("api: M10 swashm_newexn made nothing\n");
+        return;
+    }
+    EXPECT(m10arg(w, m10tag) == 41);
+    EXPECT(!swashm_newexn(s, m10tag, 0, 1) && !swashm_newexn(s, 0, &a, 1));
+    EXPECT(!swashm_newexn(s, m10tag, &a, 0));
+    EXPECT(!swashm_newexn(s2, m10tag, &a, 1));
+    swashm_Val bad = typed(SWASHM_I64);
+    EXPECT(!swashm_newexn(s, m10tag, &bad, 1));
+    swashm_Val xv = exnv(w);
+    unsigned long long wx = swashm_newexn(s, tagx, &xv, 1);
+    swashm_Val got = typed(0);
+    EXPECT(wx && wx!=w && swashm_exnargs(s, wx, &got, 1)==1);
+    EXPECT(got.type==SWASHM_EXNREF && got.as.ref==w);
+    xv.as.ref = m10stale(w);                // stale
+    EXPECT(!swashm_newexn(s, tagx, &xv, 1));
+    EXPECT(!swashm_exntag(s, m10stale(w)) && !swashm_exntag(s, 0));
+    // A word means something only in its own store; s2 has made no
+    // exception, so s's word names nothing there and is refused (where
+    // s2 had one at that slot and generation, it would name that one).
+    EXPECT(!swashm_exntag(s2, w) && !swashm_exntag(0, w));
+    EXPECT(swashm_exnargs(s, m10stale(w), &got, 1) == -1);
+    EXPECT(swashm_exnargs(s, w, 0, 0) == 1);
+
+    // Words carry no store identity (swashm.h): another store's word
+    // is checked in this store's heap, so here it names this store's
+    // own exception, never s's (swashm_throw checks it the same way)
+    {
+        swashm_Arena  r3  = region(1<<16);
+        swashm_Store *s3  = swashm_newstore(&r3, 0);
+        swashm_Type   t3  = SWASHM_I32;
+        swashm_Tag   *tg3 = swashm_newtag(s3,
+                                swashm_newfunctype(s3, &t3, 1, 0, 0));
+        swashm_Val    a3  = i32v(7);
+        unsigned long long w3 = swashm_newexn(s3, tg3, &a3, 1);
+        swashm_Val    g3  = typed(0);
+        EXPECT(tg3 && w3==w);                   // both a fresh slot 0
+        EXPECT(swashm_exntag(s3, w) == tg3);
+        EXPECT(swashm_exnargs(s3, w, &g3, 1)==1 && g3.as.i32==7);
+        EXPECT(m10arg(w, m10tag) == 41);        // s's is untouched
+    }
+
+    // Exnref globals and tables take live words of the store only
+    swashm_ExternType gt = limits(SWASHM_EXTERN_GLOBAL, SWASHM_EXNREF,
+                                  0, 0, SWASHM_MUTABLE);
+    swashm_Global *g = swashm_newglobal(s, &gt, exnv(w));
+    EXPECT(g && swashm_globalget(g).as.ref==w);
+    EXPECT(swashm_globalget(g).type == SWASHM_EXNREF);
+    EXPECT(!swashm_newglobal(s, &gt, exnv(m10stale(w))));
+    EXPECT(!swashm_newglobal(s2, &gt, exnv(w)));
+    EXPECT(swashm_globalset(g, exnv(w & ~1ull)) == SWASHM_BADCALL);
+    EXPECT(swashm_globalset(g, exnv(0))==SWASHM_OK &&
+           !swashm_globalget(g).as.ref);
+    gt.type = SWASHM_EXNREF | SWASHM_NONNULL;
+    EXPECT(!swashm_newglobal(s, &gt, exnv(0)));
+    swashm_Val nn = exnv(w);
+    nn.type = gt.type;
+    EXPECT(swashm_newglobal(s, &gt, nn) != 0);
+    gt.type = SWASHM_NULLEXNREF;
+    swashm_Val nv = exnv(w);
+    nv.type = SWASHM_NULLEXNREF;
+    EXPECT(!swashm_newglobal(s, &gt, nv));
+    nv.as.ref = 0;
+    EXPECT(swashm_newglobal(s, &gt, nv) != 0);
+
+    swashm_ExternType tt = limits(SWASHM_EXTERN_TABLE, SWASHM_EXNREF,
+                                  1, 4, SWASHM_HASMAX);
+    swashm_Table *t = swashm_newtable(s, &tt, exnv(w));
+    EXPECT(t && swashm_tableget(t, 0).as.ref==w);
+    EXPECT(!swashm_newtable(s, &tt, exnv(m10stale(w))));
+    EXPECT(swashm_tableset(t, 0, exnv(m10stale(w))) == SWASHM_BADCALL);
+    EXPECT(swashm_tableset(t, 0, exnv(wx)) == SWASHM_OK);
+    EXPECT(swashm_tablegrow(t, 1, exnv(m10stale(w))) == -1);
+    EXPECT(swashm_tablegrow(t, 1, exnv(w)) == 1);
+    EXPECT(swashm_tableget(t, 1).as.ref == w);
+
+    // A host function called directly throws; its exception comes back
+    // in Result.exn
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 64<<10;
+    xc.frames = 64;
+    swashm_Exec *x = swashm_newexec(s, &xc);
+    m10x2 = swashm_newexec(s, &xc);
+    swashm_Func *h = swashm_newfunc(s, fi, m10host, 0);
+    EXPECT(x && m10x2 && h);
+    m10mode = 0;
+    swashm_Result res = swashm_call(x, h, &a, 1, 0, 0);
+    EXPECT(res.status==SWASHM_EXCEPTION && !res.resumable);
+    EXPECT(res.exn==m10made && m10arg(res.exn, m10tag)==42);
+    EXPECT(streq(res.message, "uncaught exception"));
+    m10mode = 5;
+    res = swashm_call(x, h, &a, 1, 0, 0);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST && !res.exn);
+    EXPECT(streq(res.message, "host function threw an invalid exception"));
+
+    #if SWASHM_API_EXEC
+    // The module half
+    swashm_Arena      scratch = {0, 0};
+    swashm_LoadConfig lc;
+    memset(&lc, 0, sizeof(lc));
+    lc.features = SWASHM_F_V2;
+    swashm_Str  in = {m10wasm, COUNT(m10wasm)};
+    swashm_Load ld = swashm_load(&perm, scratch, in, &lc);
+    EXPECT(ld.status == SWASHM_MALFORMED);
+    ld = swashm_load(&perm, scratch, in, 0);
+    EXPECT(ld.module);
+    if (!ld.module) {
+        printf("api: M10 module fails to load: %.*s\n",
+               (int)ld.message.len, (char *)ld.message.data);
+        return;
+    }
+    swashm_Module *m = ld.module;
+    swashm_Port    p = swashm_importinfo(m, 1);
+    EXPECT(p.type.kind==SWASHM_EXTERN_TAG && p.type.sig.nparams==1);
+    EXPECT(p.type.sig.params[0]==SWASHM_I32 && streq(p.name, "t"));
+    p = swashm_exportinfo(m, 0);
+    EXPECT(p.type.kind==SWASHM_EXTERN_TAG && p.type.sig.nparams==1);
+    EXPECT(streq(p.name, "e") && !p.type.sig.nresults);
+
+    // Tags import by identical types
+    swashm_Extern imp[2];
+    imp[0] = ext(SWASHM_EXTERN_FUNC, h);
+    imp[1] = ext(SWASHM_EXTERN_TAG, tagx);
+    res = swashm_instantiate(x, m, imp, 2);
+    EXPECT(res.status==SWASHM_LINKERR && res.import==1);
+    EXPECT(streq(res.message, "incompatible import type"));
+    imp[1] = ext(SWASHM_EXTERN_FUNC, h);
+    res = swashm_instantiate(x, m, imp, 2);
+    EXPECT(res.status==SWASHM_LINKERR && res.import==1);
+    imp[1] = ext(SWASHM_EXTERN_TAG, m10tag);
+    res = swashm_instantiate(x, m, imp, 2);
+    EXPECT(res.status == SWASHM_OK);
+    m10inst = res.instance;
+    if (!m10inst) {
+        return;
+    }
+    res = swashm_instantiate(x, m, imp, 2);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Tag *e  = swashm_export(m10inst, S("e")).as.tag;
+    swashm_Tag *e2 = res.instance ? swashm_export(res.instance,
+                                                  S("e")).as.tag : 0;
+    EXPECT(e && e2 && e!=e2 && e!=m10tag);  // one per instance
+
+    // A host exception caught by Wasm, or not
+    swashm_Func *catchhost = exportfunc(m10inst, "catchhost");
+    swashm_Val   v = typed(0);
+    m10mode = 0;
+    res = swashm_call(x, catchhost, &a, 1, &v, 1);
+    EXPECT(res.status==SWASHM_OK && v.as.i32==42 && !res.exn);
+    m10mode = 2;
+    res = swashm_call(x, catchhost, &a, 1, &v, 1);
+    EXPECT(res.status==SWASHM_OK && v.as.i32==-1);
+    m10mode = 1;
+    res = swashm_call(x, catchhost, &a, 1, &v, 1);
+    EXPECT(res.status==SWASHM_EXCEPTION && res.exn==m10made);
+    EXPECT(m10arg(res.exn, m10other) == 42);
+    m10mode = 3;                            // a nested uncaught passes on
+    res = swashm_call(x, catchhost, &a, 1, &v, 1);
+    EXPECT(res.status==SWASHM_EXCEPTION && res.exn==m10made);
+    EXPECT(m10arg(res.exn, e) == 42);
+    m10mode = 4;                            // another exec's, rethrown
+    res = swashm_call(x, catchhost, &a, 1, &v, 1);
+    EXPECT(res.status==SWASHM_EXCEPTION && res.exn==m10made);
+    EXPECT(m10arg(res.exn, e) == 42);
+    m10mode = 5;
+    res = swashm_call(x, catchhost, &a, 1, &v, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+
+    // A rethrow at the host call that fuel can't pay is no resumable stop
+    m10mode = 6;
+    res = swashm_call(x, catchhost, &a, 1, &v, 1);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && !res.resumable);
+    EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+
+    // Wasm's exceptions: identity kept through globals and tables
+    res = swashm_call(x, exportfunc(m10inst, "throw"), &a, 1, 0, 0);
+    EXPECT(res.status==SWASHM_EXCEPTION && m10arg(res.exn, e)==41);
+    res = swashm_call(x, exportfunc(m10inst, "keep"), &a, 1, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Global     *mg = swashm_export(m10inst, S("g")).as.global;
+    unsigned long long kw = mg ? swashm_globalget(mg).as.ref : 0;
+    EXPECT(kw && m10arg(kw, e)==41);
+    res = swashm_call(x, exportfunc(m10inst, "rethrow"), 0, 0, 0, 0);
+    EXPECT(res.status==SWASHM_EXCEPTION && res.exn==kw);
+    swashm_Table *mt = swashm_export(m10inst, S("tab")).as.table;
+    EXPECT(mt && swashm_tableset(mt, 1, exnv(kw))==SWASHM_OK);
+    EXPECT(swashm_tableset(mt, 1, exnv(m10stale(kw))) == SWASHM_BADCALL);
+    swashm_Val one = i32v(1);
+    res = swashm_call(x, exportfunc(m10inst, "tabrethrow"), &one, 1, 0, 0);
+    EXPECT(res.status==SWASHM_EXCEPTION && res.exn==kw);
+    swashm_Val zero = i32v(0);
+    res = swashm_call(x, exportfunc(m10inst, "tabrethrow"), &zero, 1, 0, 0);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_NULLEXN);
+    EXPECT(streq(res.message, "null exception reference"));
+    swashm_Val in1 = exnv(kw);
+    res = swashm_call(x, exportfunc(m10inst, "id"), &in1, 1, &v, 1);
+    EXPECT(res.status==SWASHM_OK && v.type==SWASHM_EXNREF && v.as.ref==kw);
+    in1.as.ref = m10stale(kw);
+    res = swashm_call(x, exportfunc(m10inst, "id"), &in1, 1, &v, 1);
+    EXPECT(res.status == SWASHM_BADCALL);
+    #endif
+}
+
 int main(void)
 {
     #if SWASHM_API_PLAIN
@@ -3156,6 +3512,7 @@ int main(void)
     test_m7();
     test_m9();
     test_m9nofunc();
+    test_m10();
     #if SWASHM_API_EXEC
     test_exec();
     test_v128();

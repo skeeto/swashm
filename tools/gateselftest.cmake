@@ -13,8 +13,9 @@
 # tree's files, areas and targets, and fail one losing any of them, the
 # digest constants or §9.5, and a tree with no unit fragment.
 # designcode.cmake must pass a design agreeing with a small tree, and
-# fail each disagreement it checks, a design without §7.4 and a tree
-# without swashm.h.
+# fail each disagreement it checks (M10: a missing §6.13 item, a stale
+# "until Mk", §7.4's status list, §11.7's classes, tail calls and pin
+# count), a design without §7.4 and a tree without swashm.h.
 # The harden fixture also holds what must not count: the #define, an
 # identifier ending in harden, and a .h file outside the glob.
 #
@@ -184,7 +185,14 @@ file(WRITE "${croot}/src/interp.cpp"
   "  hostcall:                     // f\n    SYNC;\n"
   "    fuel = (i64)t0;   // the next slice\n    ip = e;\n    goto *ip->h;\n"
   "static i32 callhostfn(swashm_Exec *x)\n{\n"
-  "    if (ip->h==x->calli) {\n    }\n}\n")
+  "    if (ip->h==x->calli) {\n    }\n    hc.npins = s->exns.npins;\n"
+  "    switch (status) {\n    case SWASHM_OK:\n        return 0;\n"
+  "    case SWASHM_BADCALL:    // a\n        return status;\n"
+  "    case SWASHM_OOM:\n    case SWASHM_TRAP:\n        return status;\n"
+  "    }\n}\n")
+file(WRITE "${croot}/src/exn.cpp"
+  "// exn.cpp\nstatic b32 exntailcall(Cell *ip)\n{\n"
+  "    return ip->h==labels[IR_TCALLX] || ip->h==labels[IR_TCALLR];\n}\n")
 file(WRITE "${croot}/src/h_x.inc" "  otherhost:   // a copy\n    goto *ip->h;\n")
 file(WRITE "${croot}/src/h_tail.inc"
   "#if TAILHOSTCOPY\n  tailhost:    // a copy\n    SYNC;\n"
@@ -196,6 +204,7 @@ file(WRITE "${croot}/tests/CMakeLists.txt"
   "    list(APPEND specargs --strict-text --strict-swaps)\n"
   "add_test(NAME smith-census COMMAND swashm-smith)\n")
 file(WRITE "${croot}/src/verify.cpp"
+  "// The rules:\n// - Things (M3, §1.1): they hold.\n"
   "static constexpr Packs packs{mkpacks()};\n"
   "static b32 verify(swashm_Module *m, Code *c)\n{\n"
   "    return accfield(c->n) && local(c);\n}\n"
@@ -203,16 +212,19 @@ file(WRITE "${croot}/src/verify.cpp"
   "    if (op==IR_CALL || op==IR_TCALL) {\n    }\n}\n")
 file(WRITE "${croot}/src/defs.cpp"
   "// The contract\n"
-  "[[maybe_unused]] static constexpr i32 accfield(u32 flags)\n{\n}\n")
+  "[[maybe_unused]] static constexpr i32 accfield(u32 flags)\n{\n}\n"
+  "static constexpr i32 exnclasses[EXN_NCLASS] = {\n    16, 32,\n};\n")
 file(WRITE "${croot}/fuzz/regress/fuzz_t/x" "")
 file(WRITE "${croot}/bench/baseline.md"
   "Runs: clang 2 runs, worst 1.1x (a 0.5 s arm)\nand 1.2x. GCC 1 runs, worst 1.0x; done.\n")
 set(c71 "### 7.1 Dispatch\n\n`OA`, `NEXT`, `PUT` and `TRAP`.\n\n")
 string(CONCAT c74 "### 7.4 Host calls\n\n```cpp\n  hostcall:\n    SYNC;\n"
         "    fuel = (i64)t0;\n    ip = e;   // resume\n    goto *ip->h;\n```\n\n"
-        "1. Folds.\n2. For `CALLI` the slot.\n3. Calls.\n\n")
+        "1. Folds.\n2. For `CALLI` the slot.\n3. Calls.\n\n"
+        "At `hoststatus`:\n- `TRAP` traps.\n- `BADCALL` too.\n\n")
 string(CONCAT c613 "### 6.13 The verifier\n\n`packs` and `accfield(flags)`.\n"
-        "- **Tables.** `CALLI`'s.\n- **The rest.**\n\n"
+        "- **Tables.** `CALLI`'s.\n- **Things** (M3, §1.1): hold.\n"
+        "- **The rest.**, until M4\n\n"
         "**The linker** rewrites `CALL` and `TCALL`.\n\n")
 string(CONCAT c95 "### 7.3 Calls\n\n`otherhost` and `tailhost` copy it.\n\n"
         "### 9.2 Runner\n\n| `--strict-text` | `spec2/` and `wast/` |\n\n"
@@ -220,8 +232,12 @@ string(CONCAT c95 "### 7.3 Calls\n\n`otherhost` and `tailhost` copy it.\n\n"
         "### 9.3 Tests\n\n| `smith-census` | it |\n\n"
         "### 9.5 Fuzzing\n\n`fuzz_t` has some.\n\n")
 string(CONCAT c12 "### 12.1 Rules\n\n`src/interp.cpp`\n\n### 12.2 M\n\n"
-        "| `verify.cpp`, `defs.cpp` |\n\n**M6: x.**\n\n| a | `h_x.inc`, `h_tail.inc` |\n"
+        "| `verify.cpp`, `defs.cpp`, `exn.cpp` |\n\n**M6: x.**\n\n| a | `h_x.inc`, `h_tail.inc` |\n"
         "| b | `irops_x.inc` |\n\nResult: two agents (a, b).\n\n")
+string(CONCAT c117 "### 11.7 Exceptions\n\n1. Search, past `TCALLX` or `TCALLR`.\n"
+        "2. Room.\n\n- **Size classes** run from 16 B.\n"
+        "`callhostfn` saves the\n  pin count.\n\n")
+string(APPEND c12 "${c117}")
 set(c14 "### 1.4 CMake\n\nproject(swashm VERSION 1.2.3 LANGUAGES CXX)\n\n")
 file(WRITE "${DIR}/cok.md" "${c14}${c613}${c71}${c74}${c95}${c12}")
 string(REPLACE "1.2.3" "1.2.4" cver "${c14}")
@@ -257,6 +273,18 @@ string(REPLACE "`smith-census`" "census" c93 "${c95}")
 file(WRITE "${DIR}/c93.md" "${c14}${c613}${c71}${c74}${c93}${c12}")
 string(REPLACE "| b |" "| c |" c122 "${c12}")
 file(WRITE "${DIR}/c122.md" "${c14}${c613}${c71}${c74}${c95}${c122}")
+string(REPLACE "**Things** (M3" "**Things** (M2" c613i "${c613}")
+file(WRITE "${DIR}/c613i.md" "${c14}${c613i}${c71}${c74}${c95}${c12}")
+string(REPLACE "until M4" "until M3" c613u "${c613}")
+file(WRITE "${DIR}/c613u.md" "${c14}${c613u}${c71}${c74}${c95}${c12}")
+string(REPLACE "`BADCALL`" "BADCALL" c74s "${c74}")
+file(WRITE "${DIR}/c74s.md" "${c14}${c613}${c71}${c74s}${c95}${c12}")
+string(REPLACE "from 16 B" "from 32 B" c117c "${c12}")
+file(WRITE "${DIR}/c117c.md" "${c14}${c613}${c71}${c74}${c95}${c117c}")
+string(REPLACE " or `TCALLR`" "" c117t "${c12}")
+file(WRITE "${DIR}/c117t.md" "${c14}${c613}${c71}${c74}${c95}${c117t}")
+string(REPLACE "`callhostfn` saves" "`callhost` saves" c117p "${c12}")
+file(WRITE "${DIR}/c117p.md" "${c14}${c613}${c71}${c74}${c95}${c117p}")
 set(cargs "-DROOT=${croot}")
 expect(designcode.cmake pass ${cargs} "-DDESIGN=${DIR}/cok.md")
 expect(designcode.cmake "disagrees: version:design:1.2.4\n"
@@ -291,6 +319,18 @@ expect(designcode.cmake "disagrees: 9.3:smith-census\n"
        ${cargs} "-DDESIGN=${DIR}/c93.md")
 expect(designcode.cmake "disagrees: 12.2:M6:b\n"
        ${cargs} "-DDESIGN=${DIR}/c122.md")
+expect(designcode.cmake "disagrees: 6.13:item:Things\n"
+       ${cargs} "-DDESIGN=${DIR}/c613i.md")
+expect(designcode.cmake "disagrees: 6.13:stale:M3\n"
+       ${cargs} "-DDESIGN=${DIR}/c613u.md")
+expect(designcode.cmake "disagrees: 7.4:status:BADCALL\n"
+       ${cargs} "-DDESIGN=${DIR}/c74s.md")
+expect(designcode.cmake "disagrees: 11.7:classes:32\n"
+       ${cargs} "-DDESIGN=${DIR}/c117c.md")
+expect(designcode.cmake "disagrees: 11.7:tail:TCALLR\n"
+       ${cargs} "-DDESIGN=${DIR}/c117t.md")
+expect(designcode.cmake "disagrees: 11.7:pins:callhost\n"
+       ${cargs} "-DDESIGN=${DIR}/c117p.md")
 file(COPY "${croot}/" DESTINATION "${DIR}/codetree3")
 file(WRITE "${DIR}/codetree3/src/h_tail.inc"
   "#if 1\n  tailhost:\n    SYNC;\n    fuel = (i64)t0;\n    goto *ip->h;\n")
