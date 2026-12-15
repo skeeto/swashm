@@ -31,7 +31,8 @@
 // heaps and the fuel of later collections stay in step). For half the
 // inputs (a harness bit), every host function also collects on entry
 // (smith.cpp's maybecollect), with Wasm frames live below it: their
-// reference maps, the call's arguments and x->exn are then the roots.
+// reference maps, the call's arguments and x->exn are then the roots
+// (Host.collect 1: unlike fuzz_chaos's, with no backoff).
 // Oracles, each a trap after a message on stderr:
 //   - C ends each instantiation and call as S does, but for fuel, with
 //     the same globals and state, while it tracks S (tracks);
@@ -49,20 +50,23 @@
 //     (smith.cpp's hostexnrethrow), so a frame root the collector
 //     missed shows as a freed reachable exception, a dead result, a
 //     dead argument, or runs that differ;
-//   - the reachable set: the exnrefs in exported globals and tables,
-//     Result.exn, and the exnref arguments of each of those, to a fixed
-//     point. Every one is live after the collection (swashm_exntag
-//     nonzero), and the heap keeps no more live objects than the set
-//     holds plus SLACK, one per exec for an exception its exec may still
-//     hold (x->exn: a caught host throw, or a nested call's uncaught
-//     exception on the side exec, until the exec runs again);
+//   - the reachable set: the exnrefs in the instance's globals and
+//     tables, in any state (swashm_testglobal, swashm_testtable: a
+//     failed start's are roots too), Result.exn, and the exnref
+//     arguments of each of those, to a fixed point. Every one is
+//     live after the collection (swashm_exntag nonzero), and the heap
+//     keeps no more live objects than the set holds plus the maybe
+//     set: the exception each exec may still hold in x->exn until it
+//     runs again (smith.cpp's holds: a host throw, or a nested call's
+//     uncaught exception, as on the side exec), when live and not
+//     reachable, and its arguments, transitively;
 //   - the collection count grows with each collection, and live bytes
 //     are 0 exactly when nothing is live;
 //   - stale and forged words are rejected (swashm_exntag 0,
 //     swashm_exnargs -1), never followed: every reachable word with its
-//     generation changed or its tag bits cleared; and once the heap
-//     holds no more than the set, every word reachable at the previous
-//     collection and no longer, freed by this one; and at the end, an
+//     generation changed or its tag bits cleared; and every word
+//     reachable at the previous collection and now in neither set,
+//     freed by this one; and at the end, an
 //     exception the host made outside any host function, which no root
 //     holds, after a collection.
 // Seeds: any bytes; fuzz/corpus/fuzz_eh's have the lead byte's bit 6
@@ -78,7 +82,6 @@
 #include "smith.cpp"
 
 enum {
-    SLACK   = 2,                    // execs that may hold an exception
     SETBITS = 16,                   // the reachable set's table
     MAXSET  = 1<<(SETBITS-1),
 };
@@ -144,6 +147,7 @@ struct EhRun {
     Run      r;
     WordSet  reach;                 // at the latest collection
     WordSet  prev;                  //   and the one before
+    WordSet  maybe;                 // the latest's maybe set
     i64      collections;
 };
 
@@ -168,19 +172,17 @@ static void reachable(EhRun *e, u64 exn)
     if (exn) {
         addset(s, exn);
     }
-    if (r->inst) {                      // ready or not: its globals and
-                                        //   tables are roots either way
-        swashm_Size ne = swashm_exportcount(r->module);
-        for (swashm_Size i = 0; i < ne; i++) {
-            swashm_Extern x = swashm_exportat(r->inst, i);
-            if (x.kind == SWASHM_EXTERN_GLOBAL) {
-                addval(s, swashm_globalget(x.as.global));
-            } else if (x.kind == SWASHM_EXTERN_TABLE) {
-                u64 size = swashm_tablesize(x.as.table);
-                for (u64 k = 0; k<size && k<SMITH_TABLEELEMS; k++) {
-                    addval(s, swashm_tableget(x.as.table, k));
-                }
-            }
+    // Ready or not, its globals and tables are roots, so not through
+    // swashm_exportat, which sees only a ready instance's: a start
+    // function may store an exception, then trap or throw.
+    for (i32 i = 0; r->inst && swashm_testglobal(r->inst, i); i++) {
+        addval(s, swashm_globalget(swashm_testglobal(r->inst, i)));
+    }
+    for (i32 i = 0; r->inst && swashm_testtable(r->inst, i); i++) {
+        swashm_Table *t = swashm_testtable(r->inst, i);
+        u64 size = swashm_tablesize(t);
+        for (u64 k = 0; k<size && k<SMITH_TABLEELEMS; k++) {
+            addval(s, swashm_tableget(t, k));
         }
     }
     for (i32 i = 0; i < s->n; i++) {    // the arguments, transitively
@@ -204,6 +206,37 @@ static void rejected(Run *r, u64 w, char const *what)
     }
 }
 
+// Add the arguments of s's words, transitively, when not in reach.
+static void closure(Run *r, WordSet *s, WordSet *reach)
+{
+    for (i32 i = 0; i < s->n; i++) {
+        swashm_Val args[MAXPARAMS] = {};
+        i32 na = swashm_exnargs(r->store, s->list[i], args, MAXPARAMS);
+        check(na>=0 && na<=MAXPARAMS, "a held exception's arguments");
+        for (i32 k = 0; k < na; k++) {
+            if (isexnval(args[k].type) && args[k].as.ref &&
+                !inset(reach, args[k].as.ref)) {
+                addset(s, args[k].as.ref);
+            }
+        }
+    }
+}
+
+// The maybe set (see the header) into e->maybe.
+static void maybeheld(EhRun *e)
+{
+    Run     *r = &e->r;
+    WordSet *s = &e->maybe;
+    clearset(s);
+    for (i32 i = 0; i < countof(r->host.held); i++) {
+        u64 w = r->host.held[i];
+        if (w && swashm_exntag(r->store, w) && !inset(&e->reach, w)) {
+            addset(s, w);
+        }
+    }
+    closure(r, s, &e->reach);
+}
+
 // Collect, then check the heap against the roots (see the header). exn:
 // the latest result's exception, or 0.
 static void heapcheck(EhRun *e, u64 exn)
@@ -222,17 +255,16 @@ static void heapcheck(EhRun *e, u64 exn)
         rejected(r, w ^ (u64)1<<32, "a forged generation's");
         rejected(r, w & ~(u64)3, "an untagged");
     }
-    if (t.live > s->n + SLACK) {
+    maybeheld(e);
+    if (t.live > s->n + e->maybe.n) {
         fprintf(stderr, "fuzz_eh: %lld live after a collection, %d "
-                "reachable\n", t.live, s->n);
+                "reachable, %d maybe held\n", t.live, s->n, e->maybe.n);
         __builtin_trap();
     }
-    if (t.live <= s->n) {               // no exec holds one besides
-        for (i32 i = 0; i < e->prev.n; i++) {
-            u64 w = e->prev.list[i];
-            if (!inset(s, w)) {
-                rejected(r, w, "a freed exception's");
-            }
+    for (i32 i = 0; i < e->prev.n; i++) {
+        u64 w = e->prev.list[i];
+        if (!inset(s, w) && !inset(&e->maybe, w)) {
+            rejected(r, w, "a freed exception's");
         }
     }
 }
@@ -324,7 +356,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         if (!runs[i]->reach.slots) {
             static Arena sets;          // the sets live across inputs
             static u8 *volatile setmem;
-            iz cap = 8 * (((iz)8<<SETBITS) + 8*(iz)MAXSET) + 4096;
+            iz cap = 12 * (((iz)8<<SETBITS) + 8*(iz)MAXSET) + 4096;
             if (!setmem) {
                 setmem = (u8 *)malloc((uz)cap);
                 check(!!setmem, "out of memory");
@@ -332,9 +364,11 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             }
             runs[i]->reach = newset(&sets);
             runs[i]->prev  = newset(&sets);
+            runs[i]->maybe = newset(&sets);
         }
         clearset(&runs[i]->reach);
         clearset(&runs[i]->prev);
+        clearset(&runs[i]->maybe);
         runs[i]->collections = 0;
     }
     Stream hc  = hs;                    // C's host interrupts, as S's

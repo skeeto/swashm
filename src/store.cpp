@@ -379,24 +379,43 @@ static b32 slotok(swashm_Store *s, swashm_Type t, u64 w)
 
 // Stores and execs (§3.3, §4.5)
 
+// A store config with its defaults filled in, or ok 0 if newstore
+// refuses it. Shared with the sizing functions (§3.8).
+struct StoreConf {
+    swashm_Config c;
+    b32           ok;
+};
+
+static StoreConf storeconf(swashm_Config *config)
+{
+    StoreConf r = {};
+    if (config) {
+        r.c = *config;
+    }
+    swashm_Config *c = &r.c;
+    if (c->reentry < 0) {
+        return r;
+    }
+    c->mempages   = c->mempages   ? c->mempages   : SWASHM_DEFMEMPAGES;
+    c->tableelems = c->tableelems ? c->tableelems : SWASHM_DEFTABLEELEMS;
+    c->reentry    = c->reentry    ? c->reentry    : SWASHM_DEFREENTRY;
+    if (!c->alloc) {
+        c->allocctx = 0;
+    }
+    r.ok = 1;
+    return r;
+}
+
 swashm_Store *swashm_newstore(swashm_Arena *region, swashm_Config *config)
 {
     if (!region || !region->beg || region->beg>region->end) {
         return 0;
     }
-    swashm_Config c = {};
-    if (config) {
-        c = *config;
-    }
-    if (c.reentry < 0) {
+    StoreConf sc = storeconf(config);
+    if (!sc.ok) {
         return 0;
     }
-    c.mempages   = c.mempages   ? c.mempages   : SWASHM_DEFMEMPAGES;
-    c.tableelems = c.tableelems ? c.tableelems : SWASHM_DEFTABLEELEMS;
-    c.reentry    = c.reentry    ? c.reentry    : SWASHM_DEFREENTRY;
-    if (!c.alloc) {
-        c.allocctx = 0;
-    }
+    swashm_Config c = sc.c;
 
     // The region is the caller's again: an earlier store's abandoned
     // blocks in it are no longer stale
@@ -465,24 +484,44 @@ static void execreset(swashm_Exec *x)
     x->debt     = 0;
 }
 
-swashm_Exec *swashm_newexec(swashm_Store *s, swashm_ExecConfig *config)
+// An exec config with its defaults filled in, or ok 0 if newexec
+// refuses it. Shared with swashm_execbytes (§3.8).
+struct ExecConf {
+    iz  stack;
+    i32 frames;
+    i64 slice;
+    b32 ok;
+};
+
+static ExecConf execconf(swashm_ExecConfig *config)
 {
-    if (!isstore(s)) {
-        return 0;
-    }
+    ExecConf          r = {};
     swashm_ExecConfig c = {};
     if (config) {
         c = *config;
     }
     if (c.stack<0 || c.frames<0 || c.slice<0) {
+        return r;
+    }
+    r.stack  = c.stack  ? c.stack  : SWASHM_DEFSTACK;
+    r.frames = c.frames ? c.frames : SWASHM_DEFFRAMES;
+    r.slice  = c.slice  ? c.slice  : SWASHM_DEFSLICE;
+    r.ok     = r.stack >= (iz)sizeof(u64);
+    return r;
+}
+
+swashm_Exec *swashm_newexec(swashm_Store *s, swashm_ExecConfig *config)
+{
+    if (!isstore(s)) {
         return 0;
     }
-    iz  stack  = c.stack  ? c.stack  : SWASHM_DEFSTACK;
-    i32 frames = c.frames ? c.frames : SWASHM_DEFFRAMES;
-    i64 slice  = c.slice  ? c.slice  : SWASHM_DEFSLICE;
-    if (stack < (iz)sizeof(u64)) {
+    ExecConf c = execconf(config);
+    if (!c.ok) {
         return 0;
     }
+    iz  stack  = c.stack;
+    i32 frames = c.frames;
+    i64 slice  = c.slice;
 
     // Nothing points into these until the exec is linked in, so a
     // failure gives the space back
@@ -685,7 +724,7 @@ static void hookfree(swashm_Store *s, u8 *base, Limits lim)
 // Is a memory type acceptable to this store: valid limits for its
 // address type (i64 from M7) within the cap, and a min size that fits
 // an iz?
-static b32 memtypeok(swashm_Store *s, Limits lim)
+static b32 memtypeok(swashm_Config *c, Limits lim)
 {
     if (lim.flags & ~(u32)(SWASHM_HASMAX | SWASHM_ADDR64)) {
         return 0;
@@ -693,7 +732,7 @@ static b32 memtypeok(swashm_Store *s, Limits lim)
     b32 hasmax = lim.flags & SWASHM_HASMAX;
     u64 top    = lim.flags&SWASHM_ADDR64 ? SWASHM_MAXPAGES64
                                          : SWASHM_MAXPAGES32;
-    return lim.min<=top && lim.min<=s->conf.mempages &&
+    return lim.min<=top && lim.min<=c->mempages &&
            (!hasmax || (lim.max>=lim.min && lim.max<=top)) &&
            lim.min <= (u64)maxsize()/PAGE;
 }
@@ -706,7 +745,7 @@ swashm_Memory *swashm_newmemory(swashm_Store *s, swashm_ExternType *type)
     u32    fl  = (u32)type->flags & (SWASHM_HASMAX | SWASHM_ADDR64);
     Limits lim = {type->min, type->max, fl};
     if (type->flags & ~(SWASHM_HASMAX | SWASHM_ADDR64) ||
-        !memtypeok(s, lim)) {
+        !memtypeok(&s->conf, lim)) {
         return 0;
     }
     if (!(lim.flags & SWASHM_HASMAX)) {
@@ -825,24 +864,34 @@ static void tableinit(swashm_Store *s, swashm_Table *t, u64 type, Limits lim,
     }
 }
 
+// Are a table type's flags and limits acceptable to a store of config
+// c? The element type is the caller's to check.
+static b32 tabletypeok(swashm_Config *c, swashm_ExternType *type)
+{
+    if (type->flags & ~(SWASHM_HASMAX | SWASHM_ADDR64)) {
+        return 0;
+    }
+    b32 hasmax = type->flags & SWASHM_HASMAX;
+    b32 addr64 = type->flags & SWASHM_ADDR64;   // any u64 max, M7
+    u64 min    = type->min;
+    u64 max    = type->max;
+    return min<=0xffffffff && min<=c->tableelems &&
+           (!hasmax || (max>=min && (addr64 || max<=0xffffffff)));
+}
+
 swashm_Table *swashm_newtable(swashm_Store *s, swashm_ExternType *type,
                               swashm_Val init)
 {
-    if (!isstore(s) || !type ||
-        type->flags&~(SWASHM_HASMAX | SWASHM_ADDR64)) {
+    if (!isstore(s) || !type || !tabletypeok(&s->conf, type)) {
         return 0;
     }
     u64    cv  = cvcheck(s, type->type);
     u32    fl  = (u32)type->flags & (SWASHM_HASMAX | SWASHM_ADDR64);
     Limits lim = {type->min, type->max, fl};
-    b32 hasmax = lim.flags & SWASHM_HASMAX;
-    b32 addr64 = lim.flags & SWASHM_ADDR64;   // any u64 max, M7
-    if (!cv || !typeisref(type->type) || lim.min>0xffffffff ||
-        lim.min>s->conf.tableelems ||
-        (hasmax && (lim.max<lim.min || (!addr64 && lim.max>0xffffffff)))) {
+    if (!cv || !typeisref(type->type)) {
         return 0;
     }
-    if (!hasmax) {
+    if (!(lim.flags & SWASHM_HASMAX)) {
         lim.max = 0;
     }
     RefWord w = refword(s, type->type, init);
@@ -959,6 +1008,114 @@ swashm_Tag *swashm_newtag(swashm_Store *s, swashm_FuncType *ft)
     t->type  = (CanonType *)ft;
     t->store = s;
     return t;
+}
+
+
+// Region sizing (§3.8)
+//
+// Each function repeats its constructor's allocations term by term,
+// every make's alignment pad counted, so it changes with them. The
+// store's lists that double (byid and the exception heap's traced
+// lists) are amortized: 4 entries per entry added, charged to the step
+// that adds it, plus a one-time slack here for the first 16 entries and
+// every doubling's pad.
+
+// n objects of size bytes, with make's alignment pad.
+static u64 objbytes(u64 n, u64 size, u64 align)
+{
+    return satadd(satmul(n, size), align - 1);
+}
+
+static u64 growslack(u64 size)
+{
+    return 16*size + 512;
+}
+
+swashm_Size swashm_storebytes(void)
+{
+    u64 r = objbytes(1, sizeof(swashm_Store), alignof(swashm_Store));
+    r += growslack(sizeof(CanonType *));
+    r += growslack(sizeof(swashm_Global *));
+    r += growslack(sizeof(swashm_Table *));
+    return (iz)r;
+}
+
+swashm_Size swashm_execbytes(swashm_ExecConfig *config, swashm_Config *store)
+{
+    ExecConf  ec = execconf(config);
+    StoreConf sc = storeconf(store);
+    if (!ec.ok || !sc.ok) {
+        return -1;
+    }
+    u64 slots = (u64)(ec.stack / (iz)sizeof(u64));
+    u64 r = objbytes(1, sizeof(swashm_Exec), alignof(swashm_Exec));
+    r = satadd(r, objbytes(slots, sizeof(u64), alignof(u64)));
+    r = satadd(r, objbytes((u64)ec.frames, sizeof(Frame), alignof(Frame)));
+    r = satadd(r, objbytes((u64)sc.c.reentry, sizeof(Activation),
+                           alignof(Activation)));
+    return satsize(r);
+}
+
+swashm_Size swashm_externbytes(swashm_ExternType *type, swashm_Config *store)
+{
+    StoreConf sc = storeconf(store);
+    if (!type || !sc.ok) {
+        return -1;
+    }
+    swashm_Signature sig    = type->sig;
+    b32              traced = (type->type & 0xff) == HT_EXN;
+    u64              r      = 0;
+    switch (type->kind) {
+    case SWASHM_EXTERN_FUNC:
+    case SWASHM_EXTERN_TAG:             // as canonhost, newfunc and newtag
+        if (sig.nparams<0 || sig.nresults<0 ||
+            sig.nparams>SWASHM_MAXPARAMS || sig.nresults>SWASHM_MAXRESULTS ||
+            (sig.nparams && !sig.params) || (sig.nresults && !sig.results) ||
+            (type->kind==SWASHM_EXTERN_TAG && sig.nresults)) {
+            return -1;
+        }
+        for (i32 i = 0; i < sig.nparams+sig.nresults; i++) {
+            swashm_Type t = i<sig.nparams ? sig.params[i]
+                                          : sig.results[i-sig.nparams];
+            if (!cvform(t)) {
+                return -1;
+            }
+        }
+        r = (u64)canonhostbytes(sig.nparams + sig.nresults);
+        r += type->kind==SWASHM_EXTERN_FUNC
+             ? objbytes(1, sizeof(swashm_Func), alignof(swashm_Func))
+             : objbytes(1, sizeof(swashm_Tag), alignof(swashm_Tag));
+        return (iz)r;
+    case SWASHM_EXTERN_TABLE:           // elements 8-aligned (newtable)
+        if (!tabletypeok(&sc.c, type) || !cvform(type->type) ||
+            !typeisref(type->type)) {
+            return -1;
+        }
+        r = objbytes(1, sizeof(swashm_Table), alignof(swashm_Table));
+        r += type->min*8 + 7;
+        r += (u64)exnrootbound(0, traced);
+        return satsize(r);
+    case SWASHM_EXTERN_GLOBAL:
+        if (type->flags&~SWASHM_MUTABLE || !cvform(type->type)) {
+            return -1;
+        }
+        r = objbytes(1, sizeof(swashm_Global), alignof(swashm_Global));
+        return (iz)(r + (u64)exnrootbound(traced, 0));
+    case SWASHM_EXTERN_MEMORY: {        // pages 16-aligned (takebytes)
+        u32    fl  = (u32)type->flags & (SWASHM_HASMAX | SWASHM_ADDR64);
+        Limits lim = {type->min, type->max, fl};
+        if (type->flags & ~(SWASHM_HASMAX | SWASHM_ADDR64) ||
+            !memtypeok(&sc.c, lim)) {
+            return -1;
+        }
+        r = objbytes(1, sizeof(swashm_Memory), alignof(swashm_Memory));
+        if (!sc.c.alloc) {
+            r = satadd(r, satadd(satmul(type->min, PAGE), 15));
+        }
+        return satsize(r);
+    }
+    }
+    return -1;
 }
 
 

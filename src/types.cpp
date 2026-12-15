@@ -194,8 +194,10 @@ static CanonType *cvtype(swashm_Store *s, u64 cv)
 // non-null references, the bottom types nofunc and noextern, and
 // concrete references to the store's function types; from M10 exn and
 // noexn (exnref words, checked against the store's exception heap by
-// cvword). The GC types wait for GC.
-static u64 cvcheck(swashm_Store *s, swashm_Type t)
+// cvword). The GC types wait for GC. cvform is the store-free part, for
+// the sizing functions (swashm_externbytes): a concrete reference's
+// index unchecked.
+static u64 cvform(swashm_Type t)
 {
     switch (t) {
     case SWASHM_I32:
@@ -214,13 +216,20 @@ static u64 cvcheck(swashm_Store *s, swashm_Type t)
     case SWASHM_EXNREF:
     case SWASHM_NULLEXNREF:
         return t>>32 ? 0 : low | nullable;
-    case (u32)VT_CONCRETE | (u32)SWASHM_CONCRETE: {
-        u64        cv = VT_CONCRETE | nullable | (t>>32)<<CV_INDEX;
-        CanonType *c  = cvtype(s, cv);
-        return c && c->kind==DT_FUNC ? cv : 0;
-    }
+    case (u32)VT_CONCRETE | (u32)SWASHM_CONCRETE:
+        return VT_CONCRETE | nullable | (t>>32)<<CV_INDEX;
     }
     return 0;
+}
+
+static u64 cvcheck(swashm_Store *s, swashm_Type t)
+{
+    u64 cv = cvform(t);
+    if ((cv & 0xff) == VT_CONCRETE) {
+        CanonType *c = cvtype(s, cv);
+        return c && c->kind==DT_FUNC ? cv : 0;
+    }
+    return cv;
 }
 
 static u64 cvfromvt(ValType t, CanonType **types)
@@ -929,20 +938,45 @@ static iz canongrowth(i32 ntypes, i32 cap, i64 n)
     return bytes;
 }
 
-static iz canonbytes(swashm_Store *s, swashm_Module *m)
+// canonnew's space for every type of m, each counted as new, without
+// the registry's growth.
+static i64 canonsizes(swashm_Module *m)
 {
-    if (!m) {
-        return 0;
-    }
-    iz bytes = 0;
+    i64 bytes = 0;
     for (i32 i = 0; i < m->ntypes; i++) {
         DefType *t = m->types + i;
         i32 displays = t->super<0 ? 1 : SWASHM_MAXSUBDEPTH+1;
         bytes += canonsize(1, t->nparams+t->nresults, displays);
     }
+    return bytes;
+}
+
+static iz canonbytes(swashm_Store *s, swashm_Module *m)
+{
+    if (!m) {
+        return 0;
+    }
     i32 ntypes = s ? s->ntypes   : 0;
     i32 cap    = s ? s->captypes : 0;
-    return bytes + canongrowth(ntypes, cap, m->ntypes);
+    u64 grow   = (u64)canongrowth(ntypes, cap, m->ntypes);
+    return satsize((u64)canonsizes(m) + grow);
+}
+
+// The registry's share of a store-independent bound (§3.8): canonbytes'
+// per-type space, and byid's growth amortized at 4 entries per type,
+// which with swashm_storebytes' slack covers byid's whole history.
+static iz canonbound(swashm_Module *m)
+{
+    u64 grow = 4*sizeof(CanonType *)*(u64)m->ntypes;
+    return satsize((u64)canonsizes(m) + grow);
+}
+
+// The same for one canonhost of nvals values: its type, byid's amortized
+// growth, and the values it borrows at the region's back.
+static iz canonhostbytes(i32 nvals)
+{
+    return canonsize(1, nvals, 1) + 4*(iz)sizeof(CanonType *) +
+           nvals*(iz)sizeof(u64) + 8;
 }
 
 // Register the form's group at slot, the empty child canonslot found,

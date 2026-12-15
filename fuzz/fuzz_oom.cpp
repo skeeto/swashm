@@ -12,6 +12,8 @@
 //      and instantiate, the start function under CALLFUEL, as the
 //      reference; then sweep k over instantiate likewise, each in a
 //      fresh store, instantiating again in the same store after an OOM.
+//   S. If it loaded, O2 below, unhooked and hooked, at offsets from the
+//      module's length.
 //   C. If it instantiated, call every exported function with zero
 //      arguments, each under SWEEPFUEL, in a fresh store as the
 //      reference; then sweep k over the same calls likewise. An export
@@ -43,6 +45,7 @@
 //   5. Set up stores in regions of size Z and 2Z (from the input).
 //   6. Call the exports in a fresh store as the reference, then in the
 //      first store with the k3-th allocation failing.
+//   7. O2, unhooked and hooked, at offsets from k3 and k2.
 // Oracles, each a trap after a message on stderr:
 //   - a load whose injected failure fired fails with OOM, *perm exactly
 //     as it was, and loading again into the same arena gives the
@@ -67,7 +70,11 @@
 //     exported globals, memory 0's bytes) and the sizes they left
 //     (memory 0, exported memories and tables); once one fired, calls
 //     agree up to the first that computed differently, and none
-//     computes the same but leaves different sizes (see judgecalls).
+//     computes the same but leaves different sizes (see judgecalls);
+//   - O2: a store in a region of exactly the sizing functions' sum (§3.8)
+//     for itself, an exec, the imports and the instance, at the given
+//     offset, instantiates at fuel 0 as one in REGION does: never OOM
+//     (see sizedcheck).
 // Seeds: any bytes; the suites' .wasm files with a leading odd byte for
 // one case each, or as they are for a sweep. fuzz/regress/fuzz_oom has
 // modules for the sweep that its other inputs lack: a name section,
@@ -497,6 +504,122 @@ static void judgecalls(swashm_Module *m, Effect *want, Effect *got,
 }
 
 
+// O2: a region of exactly the sizing functions' sum (§3.8) holds the
+// store, an exec, imports matching the module's types (tags too) and the
+// instance, hooked or not. Instantiation runs at fuel 0, so a start
+// function, whose grows the bounds don't count, stops before its first
+// step. The reference is the same in a REGION-sized region.
+
+// A swashm_Alloc hook reserving each memory at its max, zeroed.
+static void *callochook(void *, void *ptr, iz, iz size, iz max)
+{
+    if (!ptr) {
+        return size<=max ? calloc((uz)(max ? max : 1), 1) : 0;
+    } else if (!size) {
+        free(ptr);
+    }
+    return size ? ptr : 0;
+}
+
+struct Sized {
+    swashm_Result res;
+    b32           skip;             // a bound was -1, or too large
+};
+
+// Instantiate m in a store in the first size bytes of block, or, for
+// size 0, in exactly the sum of the bounds.
+static Sized sizedrun(Arena a, swashm_Module *m, u8 *block, iz size,
+                      b32 hooked)
+{
+    Sized             r    = {};
+    swashm_Config     conf = {};
+    swashm_ExecConfig ec   = {};
+    conf.mempages = RAWMEMPAGES;
+    conf.alloc    = hooked ? callochook : 0;
+    ec.stack      = 1<<16;
+    ec.frames     = 1<<10;
+    swashm_Size n = swashm_importcount(m);
+    if (!size) {
+        iz parts[] = {swashm_storebytes(), swashm_execbytes(&ec, &conf),
+                      swashm_instancebytes(m, &conf)};
+        for (i32 i = 0; i < countof(parts) && !r.skip; i++) {
+            r.skip = parts[i]<0 || parts[i]>REGION-16-size;
+            size  += r.skip ? 0 : parts[i];
+        }
+        for (swashm_Size i = 0; i < n && !r.skip; i++) {
+            swashm_ExternType t = swashm_importinfo(m, i).type;
+            iz e = swashm_externbytes(&t, &conf);
+            r.skip = e<0 || e>REGION-16-size;
+            size  += r.skip ? 0 : e;
+        }
+        if (r.skip) {
+            return r;
+        }
+    }
+
+    swashm_Arena  region = {(char *)block, (char *)block + size};
+    swashm_Store *s      = swashm_newstore(&region, &conf);
+    swashm_Exec  *x      = s ? swashm_newexec(s, &ec) : 0;
+    check(!!x, "a store or exec didn't fit its bounds");
+    swashm_Extern *imports = alloc<swashm_Extern>(&a, (iz)n);
+    for (swashm_Size i = 0; i < n; i++) {
+        swashm_ExternType t = swashm_importinfo(m, i).type;
+        swashm_Signature  g = t.sig;
+        swashm_Val        zero;
+        swashm_Extern    *e = imports + i;
+        swashm_FuncType  *ft = 0;
+        memset(&zero, 0, sizeof(zero));
+        zero.type = t.type;
+        switch (t.kind) {
+        case SWASHM_EXTERN_FUNC:
+        case SWASHM_EXTERN_TAG:
+            ft = swashm_newfunctype(s, g.params, g.nparams, g.results,
+                                    g.nresults);
+            if (ft && t.kind==SWASHM_EXTERN_FUNC) {
+                e->as.func = swashm_newfunc(s, ft, hostzero, 0);
+            } else if (ft) {
+                e->as.tag = swashm_newtag(s, ft);
+            }
+            break;
+        case SWASHM_EXTERN_TABLE:
+            e->as.table = swashm_newtable(s, &t, zero);
+            break;
+        case SWASHM_EXTERN_MEMORY:
+            e->as.memory = swashm_newmemory(s, &t);
+            break;
+        case SWASHM_EXTERN_GLOBAL:
+            e->as.global = swashm_newglobal(s, &t, zero);
+            break;
+        }
+        e->kind = e->as.ptr ? t.kind : 0;
+    }
+    swashm_setfuel(x, 0);
+    r.res = swashm_instantiate(x, m, imports, n);
+    if (r.res.resumable) {
+        swashm_abandon(x);
+    }
+    if (hooked) {
+        swashm_release(s);
+    }
+    return r;
+}
+
+// The O2 oracle, at off bytes into the region block.
+static void sizedcheck(Arena a, swashm_Module *m, b32 hooked, i32 off)
+{
+    Sized want = sizedrun(a, m, regionblock(0), REGION, hooked);
+    if (want.res.status == SWASHM_OOM) {
+        return;                     // more than REGION
+    }
+    Sized got = sizedrun(a, m, regionblock(1)+off, 0, hooked);
+    if (!got.skip && (got.res.status==SWASHM_OOM ||
+                      !sameresult(want.res, got.res))) {
+        failresult("a region of the bounds' sum changed instantiation",
+                   want.res, got.res);
+    }
+}
+
+
 // The sweep
 
 // The sweep tries every k up to STRIDEFROM, then steps by k/1024, so a
@@ -555,6 +678,8 @@ static void sweep(Arena a, swashm_Str wasm)
             break;
         }
     }
+    sizedcheck(a, m, 0, (i32)(wasm.len & 15));    // O2
+    sizedcheck(a, m, 1, (i32)(wasm.len>>4 & 15));
 
     if (want.res.status != SWASHM_OK) {
         return;
@@ -585,7 +710,7 @@ static void sweep(Arena a, swashm_Str wasm)
 
 // One case
 
-// Steps 4-6 for a raw module.
+// Steps 4-7 for a raw module.
 static void rawcase(Arena a, swashm_Module *m, b32 start, i32 k2, i32 k3,
                     u8 zsel)
 {
@@ -626,6 +751,8 @@ static void rawcase(Arena a, swashm_Module *m, b32 start, i32 k2, i32 k3,
         rawcalls(&r0, want.res.instance, m, tmp, CALLFUEL, outs, 1);
         judgecalls(m, ref, outs, fired(k3));
     }
+    sizedcheck(a, m, 0, k3 & 15);                  // 7, O2
+    sizedcheck(a, m, 1, k2 & 15);
 }
 
 // Instantiate in a fresh store with the failafter-th allocation failing,
@@ -646,8 +773,8 @@ static Inst instantiateonce(Run *r, u8 *block, swashm_Module *m,
     return i;
 }
 
-// Steps 4-6 for a smith module.
-static void smithcase(swashm_Module *m, b32 start, i32 k2, i32 k3,
+// Steps 4-7 for a smith module.
+static void smithcase(Arena a, swashm_Module *m, b32 start, i32 k2, i32 k3,
                       u8 zsel, Stream *st)
 {
     RunConfig rc = {};
@@ -721,6 +848,8 @@ static void smithcase(swashm_Module *m, b32 start, i32 k2, i32 k3,
         }
         swashm_testset(0);
     }
+    sizedcheck(a, m, 0, k3 & 15);                  // 7, O2
+    sizedcheck(a, m, 1, k2 & 15);
 }
 
 extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
@@ -800,7 +929,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (mode & 1) {
         rawcase(a, m, hasstart(wasm), k2, k3, zsel);
     } else {
-        smithcase(m, hasstart(wasm), k2, k3, zsel, &st);
+        smithcase(a, m, hasstart(wasm), k2, k3, zsel, &st);
     }
     return 0;
 }

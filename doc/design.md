@@ -197,11 +197,12 @@ src/h_exn.inc           3.0 (M10): THROW, THROWREF; included by run()
 
 tests/CMakeLists.txt    unit, API, header, consumer, unityhost, spec suites
 tests/unit.cpp          white-box tests: #include "../src/swashm.cpp", then
-                        the fragments below
+                        the fragments below; with the argument
+                        "steady", the long steady-state run alone (§3.8)
 tests/unit_*.inc        one fragment per area and owner (§9.3): alloc,
                         reader, valid, simdv, numeric, types, xlat,
                         xlat_simd, verify, fuel, store, memref, simd,
-                        core, exn
+                        core, exn, region
 tests/api.c             every API function, C99 -pedantic
 tests/interrupt.c       swashm_interrupt from another thread (TSan, M4)
 tests/header.c          #include "../swashm.h", compiled as C99, C11, C++20
@@ -653,10 +654,11 @@ host function that makes a reentrant call must fetch it again afterwards.
 | access | `export`, `exportat`, `memoryof`, `externtype`, `functypeof`, `membytes`, `memgrow`, `globalget`, `globalset`, `tablesize`, `tableget`, `tableset`, `tablegrow` |
 | calls | `call`, `callraw`, `resume`, `abandon` |
 | exceptions (3.0) | `newexn`, `throw`, `exntag`, `exnargs` |
+| region sizing (§3.8) | `storebytes`, `execbytes`, `instancebytes`, `externbytes`, `linkerbytes`, `exnbytes` |
 | diagnostics | `backtrace`, `statusname` |
 
-That is 55 functions. The exception functions return `BADCALL` or 0 until
-M10.
+That is 61 functions. The exception functions returned `BADCALL` or 0
+until M10; the sizing functions came with Prospero's requests (§17).
 
 
 
@@ -780,7 +782,7 @@ function returns.
 | Table | `instantiate`, `newtable`, growth | 64 B + 8 B per element; doubles on growth |
 | Global, Tag | `instantiate`, `newglobal`, `newtag` | 48 B, 32 B |
 | Linker entry | `define` | about 64 B + names |
-| exception objects (3.0) | catch with `_ref` | 16 B + 8 B per payload slot |
+| exception objects (3.0) | catch with `_ref`, an uncaught throw, `newexn` | 16 B + 8 B per payload slot, in 16 KiB blocks reused after collections, within `swashm_exnbytes` |
 
 **Instantiation sizes before it allocates** (§8.1):
 - It computes an upper bound of every byte it will take: the sum of
@@ -796,6 +798,13 @@ function returns.
 So the store region is never rewound. This fixes embed's flaw, where
 types were registered and then the region was rewound, leaving dangling
 trie nodes.
+
+**Sizing a region** (§3.8): `swashm_storebytes`, `swashm_execbytes`,
+`swashm_instancebytes`, `swashm_externbytes` and `swashm_linkerbytes`
+bound these rows from configurations and modules alone, and
+`swashm_exnbytes` bounds the exception heap. Their sum holds
+everything, made in any order, and calls add nothing beyond the
+exception heap's bound.
 
 ### 3.4 OOM handling, without longjmp or scattered checks
 
@@ -833,6 +842,12 @@ trie nodes.
     refuses, which the spec always allows.
   - Exception objects (3.0) that don't fit even after collection end the
     call with `SWASHM_OOM`, a status distinct from `SWASHM_EXHAUSTED`.
+  - Nothing else: calls, resumes and abandons take no region of their
+    own, whatever their outcome, and the exception heap's use is a
+    high-water mark within `swashm_exnbytes` (§3.8). After an `OOM` the
+    exec is idle and the store usable.
+  - A start function out of region is `SWASHM_TRAP_HOST` (§8.4), not
+    `OOM`, which would mean nothing was created.
   - Host-facing constructors return 0.
 
 Rejected: `longjmp` and `__builtin_setjmp`, which are libc or a builtin
@@ -940,6 +955,158 @@ Rejected alternatives:
 | exnref words (3.0) | store | Wasm next runs in the store, unless Wasm can reach them | |
 | backtrace frames | exec | the exec runs again | |
 | arrays of a suspended call | host | the call completes or is abandoned | yes |
+
+### 3.8 Region bounds and the steady state
+
+A long-lived store (Prospero's: one per document, calls for its whole
+life) needs two things from the region (§17, 2026-12-14): a size known
+before `swashm_newstore`, and no creep once it runs.
+
+**The guarantee.**
+- Calls, resumes and abandons, whatever their outcome (any status, a
+  host function's passed on and `BADCALL` included), take no region
+  beyond the exception heap's bound. Region is taken at run time only
+  by `memory.grow` of an unhooked memory, `table.grow`, the exception
+  heap, and API calls a host function makes that take region outside
+  a call (constructors, `swashm_newexn`, `swashm_tablegrow`,
+  `swashm_memgrow` of an unhooked memory, `swashm_instantiate`,
+  linkers).
+- The exception heap's use is a high-water mark within
+  `swashm_exnbytes(live, slots, roots)`. There is no cap on the heap of
+  its own; the region is the cap.
+- Running out of region stays a clean `SWASHM_OOM`: a throw that finds
+  no room even after a collection ends the call, not resumable, the
+  exec idle and the store usable (§3.4, §11.7).
+
+**The sizing functions** are pure upper bounds: no store, no
+allocation, cheap, and -1 for a null or invalid argument or one the
+constructor would refuse whatever the store holds, saturating at the
+largest `swashm_Size`. `swashm_externbytes` checks every value type
+with `cvform`, `cvcheck`'s store-free part, so a concrete reference's
+index is taken to name a function type of the store; `swashm_instancebytes`
+checks the module's own memories and tables against the config's
+`mempages` and `tableelems` (`instancefits`, `plan()`'s `LIMIT`
+checks). What depends on the imports, the exec (its stack for the
+initializers) or the store's types (`module too complex`) isn't
+predicted.
+
+| Function | Bounds |
+|---|---|
+| `swashm_storebytes()` | the Store, and one-time slack for the three shared lists below |
+| `swashm_execbytes(xc, conf)` | `newexec`: the Exec, `stack / 8` slots, `frames` Frame records, `reentry` Activations, each with its alignment pad |
+| `swashm_instancebytes(m, conf)` | one `swashm_instantiate` that returns an instance (`plan()`'s terms, §8.1), types counted as new, the back temporaries `plan()` borrows, unhooked memories at their min |
+| `swashm_externbytes(type, conf)` | one host extern by kind: a function or tag with its `newfunctype` (`canonhost`'s type and borrowed values), a table at min elements, a global, a memory at min pages unless hooked |
+| `swashm_linkerbytes(entries, namebytes)` | `newlinker`, then a LinkEntry and the copied names per new name |
+| `swashm_exnbytes(live, slots, roots)` | the exception heap over the store's life |
+
+A region of `storebytes`, plus `execbytes` per exec, `instancebytes`
+per instance, `externbytes` per host extern and `linkerbytes` per
+linker, all with one config, holds all of them, made in any order:
+none fails with `OOM` for lack of region (a `swashm_Alloc` hook may
+still refuse). A function type made for anything else (`swashm_reftype`,
+say) counts as a `SWASHM_EXTERN_FUNC` extern of its signature, and a
+type shared by several externs counts for each. An instantiation that
+returns no instance (`LINKERR`, a sizing `OOM`) takes nothing; one that
+does (`OK`, `TRAP` and the other outcomes of §8.4) keeps what its bound
+covers, so it counts.
+
+**Why the bounds hold only summed.** Each function repeats its
+constructor's allocations term by term, every `make`'s pad included,
+except for three lists every step shares: the type registry's `byid`
+(§4.3) and the exception heap's traced globals and tables (§11.7). They
+double, so one step may copy a whole list. Each bound charges 4 entries
+per entry it adds, and `storebytes` adds `16 × size + 512` bytes per list
+for its first 16 entries and every doubling's pad. A list of N entries
+has copied capacities 16, 32, ... below 2N, under 4N + 16 entries in
+all, so the sum covers every copy ever made; a single step's own bound
+does not cover its doubling. Instantiation's one check (§8.1) asks for
+its doubling in full, which the slack and the earlier steps' charges
+already paid for. The type registry counts every canonical type as new
+(§4.3), so a module whose types are already registered takes less.
+
+**The exception heap's bound.** With l = `live`, the threshold after
+any collection is at most t = max(64 KiB, l, 8 × (roots + l / 32)), the
+pins (one root per 32 live bytes at most) counted with the roots. A
+throw collects before it would pass the threshold (§11.7), and where
+the host's own `swashm_newexn` objects have passed it, the return of a
+host function called from Wasm and an outermost call of a Wasm function
+collect, so resident object bytes stay within b = l + t.
+A block of size class k (unit U_k, the class bytes a block holds) is
+taken only when every block of the class is full and none is empty, so
+there are at most Σ (b / U_k + 1) blocks over the classes up to
+`slots`' class. Resident objects number at most l / 32 + t / 16, which
+bounds the slot table, its marks and the pins; each doubling list takes
+at most (4n + 32) elements and 15 bytes of pad per copy. `live` counts
+32 + 16n bytes per exception of n payload slots, twice its class bytes
+at most, and includes what `swashm_newexn` made since Wasm last ran:
+within one host function call (with what the host makes while it is
+suspended) or between two outermost calls, the stretches between two
+of those collection points; `roots` counts every exnref word a collection
+scans (§11.7's roots: execs, exnref globals, table elements at their
+largest, frames). Typical for Prospero, (1024, 1, 0): 10 blocks (160 KiB) and room for
+the slot table and its marks to double up to a threshold's worth of
+smallest objects, about 490 KiB in all.
+Not counted: slots retired at a spent generation (§11.7), about 40 bytes
+per 2^32 exceptions made.
+
+**The entry collection.** `invoke` (api.cpp) calls `exnsettle` when an
+outermost call (no activation running in the store) of a Wasm function
+starts, which collects when `allocated` has passed the threshold.
+Without it, a host that only made and dropped exceptions between calls
+would grow the heap until a throw happened to collect. It charges no
+fuel: the host made the garbage. It runs only at an outermost
+`swashm_call` or `swashm_callraw`, never at `swashm_resume`, so sliced
+and unsliced runs collect at the same points and pay the same fuel
+(`fuzz_resume`); a resume continues a call that already passed its
+entry. Not at an outermost call of a host function: no Wasm runs there,
+and swashm.h promises the host's own words until Wasm next runs.
+
+**The host-return collection.** Within one call, nothing else would
+collect a plugin's garbage when it loops over a host import that
+returns fresh exceptions and drops them without throwing: the heap
+would grow with the number of host calls (review, 2026-12-14: 74 MB
+over a million). So `callhostfn` (interp.cpp) calls `exnhostret` when a
+host function returns, whatever its status, once `allocated` is past
+the threshold's floor: it collects when past the threshold, with the
+results (on `OK`) as roots beside the caller's frame, paused at the
+call, whose map holds the arguments (§11.7). It charges no fuel either,
+and skips a host function run by the stub's `ENTER` (an outermost or
+nested `swashm_call` of a host function), where no Wasm runs. A resume
+reruns the host call, so a yield-and-resume loop passes through it
+too. Sliced and unsliced runs return from the same host calls, so they
+still collect at the same points.
+
+**Failed growth gives back what it took.** `exnroom` takes the slot
+table and its marks as a pair, and the block list, classes and empty
+list as a triple; a group that doesn't fit whole is rewound, so a
+failed attempt keeps only completed doublings and the next one starts
+from a consistent heap.
+
+**Start functions.** `instancebytes` covers instantiation up to the
+start function, which runs as a call: its `memory.grow`, `table.grow`
+and throws take region as any call's do. A start function out of region
+is `SWASHM_TRAP_HOST` "out of memory in the start function" (§8.4):
+`OOM` from instantiate means nothing was created.
+
+**Tests.** `unit_region.inc`: the functions' contracts, refusals and
+exact sizes, exact-sum regions at all 16 base offsets for 7 modules,
+hooked and not, the exec made first or last; 341 distinct host types,
+exnref globals and tables, instances and a linker interleaved in one
+exact region; a fragmenting adversary (exceptions of four sizes kept
+sparsely in a 4096-entry table) within `swashm_exnbytes`; `exnroom`'s
+rewind; the entry collection and its fuel. CTest `unit-steady`
+(`swashm-unit steady`): a million mixed calls of every outcome (`OK`,
+traps, exceptions, `LIMIT` and other statuses passed on, `EXHAUSTED` by
+frames and by reentry through a nested resume, every stop with resumes
+and abandons, `BADCALL`, stale and forged words, host-made garbage) in
+a region of exactly the bounds' sum, with no `OOM`; four worker stores
+at other offsets; the use settling (at most three growths after step
+100,000, none in the last 400,000: garbage a host function makes can
+pass the threshold within one call, so the high-water mark arrives
+late); and a replay up to sampled growth steps with the region then
+full, which ends in `OOM` or success, the exec idle and the store usable.
+`fuzz_oom`'s O2 (§9.5), `tests/api.c`'s `test_region` and
+`doc/embedding.md`'s `sizedstore`.
 
 
 ## 4. Internal data structures
@@ -3068,6 +3235,11 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
    new (§3.3), growth of the traced-object lists (3.0, §11.7), and 16
    bytes of alignment slack per allocation. One comparison with the
    region's free space decides `SWASHM_OOM`.
+   `plan()` borrows its temporaries (the canonical map, and when hooked
+   the memory bases) from the region's back first, so the free space it
+   compares with is what is left. `swashm_instancebytes` is the
+   store-independent form (§3.8): the same terms, the shared lists
+   amortized, and the temporaries added.
 2. **Hooked memories** are requested next, through `swashm_Alloc`. If the
    hook refuses one, the memories already obtained are released through
    it, and the result is `SWASHM_OOM`.
@@ -3164,7 +3336,8 @@ A provided extern matches when its kind equals the import's and:
 | a cap, the type budget, the initializer stack | `LIMIT` | 0 | none | none |
 | region or hook refused | `OOM` | 0 | none | none |
 | segment out of bounds | `TRAP` | set | `FAILED` | earlier segments stay written |
-| start traps, throws, exhausts, runs out of memory | `TRAP`, `EXCEPTION`, `EXHAUSTED`, `OOM` | set | `FAILED` | all segments written |
+| start traps, throws, exhausts | `TRAP`, `EXCEPTION`, `EXHAUSTED` | set | `FAILED` | all segments written |
+| start runs out of region (a throw with no room), or a host function passes on `LINKERR`, `OOM`, `LIMIT`, `BADCALL` or a load status | `TRAP`, `SWASHM_TRAP_HOST` ("out of memory in the start function" for `OOM`) | set | `FAILED` | all segments written |
 | start stops, exec not nested | `OUTOFFUEL`, `INTERRUPTED`, `YIELDED`, `resumable` | set | `INITIALIZING` | `swashm_resume` ends `READY` or `FAILED`; `swashm_abandon` makes it `FAILED` |
 | start stops in a nested exec | the same, `resumable` 0 | set | `FAILED` | |
 | success | `OK` | set | `READY` | |
@@ -3311,6 +3484,9 @@ have landed; `tests/spec3.digest` is its reference):
 The digest hashes a NaN result as its pattern class, because hardware
 NaN payloads differ between architectures. Under `--canon` it hashes
 exact bits.
+The outermost call's entry collection (§3.8) moved no digest: it
+charges no fuel, and the runner's host-made exceptions never pass the
+threshold between calls.
 
 The runner also provides a host module named "swashm" for swashm's own
 scripts in `tests/wast/`: `fuel` (remaining fuel as i64), `yield`
@@ -3458,7 +3634,8 @@ converted by wasm-tools like `types/` and needing `EXCEPTIONS`
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
 | `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots |
-| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
+| `unit_region.inc` | §3.8: the sizing functions' contracts, refusals and exact sizes; regions of exactly the bounds' sum at all 16 offsets, hooked and not; the shared lists' amortization; a fragmenting exception adversary; `exnroom`'s rewind; the entry collection. CTest `unit-steady` (`swashm-unit steady`): a million mixed calls of every outcome in an exact region, worker stores, the use settling, and an OOM replay at growth steps |
+| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
 | `tests/interrupt.c` | CTest `interrupt` (M4, POSIX threads): `swashm_interrupt` from another thread, the TSan row below |
 | `doc-embedding`, `doc-embedding-win32` | `tests/embedding.cmake` compiles `doc/embedding.md`'s C blocks, the Win32 ones with a MinGW cross compiler when there is one (M4) |
 | `doc-embedding-run` | `tests/embedding_main.c` links the extracted blocks and runs them: `runonce`, the sandbox, `runquanta`, the host functions, the hook recipes, `report` (M4) |
@@ -3578,7 +3755,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), the counter plus the throws is at most it |
 | `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run; fuel never increases |
 | `fuzz_stack` | a recursion-heavy smith module | exhaustion at the same depth under any slicing; `EXHAUSTED` and `OUTOFFUEL` never stand in for each other |
-| `fuzz_oom` | any module, a failure index k, an arena size | the k-th allocation fails: always `OOM` with `*perm` restored exactly; a larger arena never fails where a smaller one succeeded |
+| `fuzz_oom` | any module, a failure index k, an arena size | the k-th allocation fails: always `OOM` with `*perm` restored exactly; a larger arena never fails where a smaller one succeeded; O2 (§3.8): a region of exactly the sizing functions' sum, hooked and not, at an offset from the input, instantiates at fuel 0 as a 48 MiB one does, never `OOM`, in the gate-oom sweeps and every case |
 | `fuzz_chaos` | a smith module and a chaos stream | a test hook writes arbitrary values into live slots between instructions: any outcome but a crash or sanitizer report |
 | `fuzz_verify` | a smith module, then random IR mutations | `verify()` and an independent slow checker (`fuzz/slowverify.cpp`, sharing only the format table) agree; accepted IR runs under ASan in chaos mode without a crash |
 | `fuzz_diff` | a smith module | results equal wasm3's (2.0 without SIMD; built out of tree) and libwabt's interpreter (in process, linked from `/opt/homebrew/opt/wabt/lib`), NaNs compared by class |
@@ -4828,6 +5005,11 @@ static Exn *exnget(ExnHeap *h, u64 w)
   threshold is already passed, and pays for it as below (M10 fix HT1:
   a loop throwing host-made exceptions and dropping them filled the
   region).
+  An outermost call of a Wasm function also collects at entry when
+  they have passed it, and so does the return of a host function
+  called from Wasm, both free of fuel (§3.8), so a host that makes and
+  drops exceptions between calls or within one, with no throw to
+  collect them, stays within the bound.
 - **The threshold** after a collection is
   `max(64 KiB, live bytes, 8 × root words scanned)`. So collection work
   is amortized O(1) per allocated byte, even beside a 10-million-entry
@@ -4839,7 +5021,13 @@ static Exn *exnget(ExnHeap *h, u64 w)
   of the region, depends on the host.
 - Slot table, block list, mark array and traced lists grow by doubling
   into new region space, abandoning the old copies (at most 2x, as for
-  tables).
+  tables). The slot table and its marks double as a pair, and the block
+  list, classes and empty list as a triple; a group that doesn't fit
+  whole gives back the part that did, so a failed attempt keeps only
+  completed doublings (§3.8).
+- **The heap's region use** is a high-water mark within
+  `swashm_exnbytes(live, slots, roots)` (§3.8), whose argument follows
+  from the threshold rule above.
 
 **Throwing.** `THROW`, `THROWREF` and a host function returning
 `SWASHM_EXCEPTION` all call one out-of-line routine, after `SYNC` and
@@ -4937,6 +5125,10 @@ host-independent, so fuel stays deterministic.
 - **`swashm_newexn`** checks the tag and the typed arguments
   (references included), allocates, and returns the handle, or 0. It
   never collects, so it can never invalidate a word the host holds.
+  The next outermost call of a Wasm function, or the return of a host
+  function called from Wasm, may (§3.8), which ends no word the header
+  doesn't already end there: Wasm runs. An outermost call of a host
+  function doesn't, since no Wasm runs.
   Inside a host function the object is pinned: `callhostfn` saves the
   pin count and restores it when the host function returns.
 - **`swashm_throw(call, exn)`** checks the word, stores it in
@@ -5057,7 +5249,9 @@ reasons). Where it is more exact than the text above, it governs.
   globals and tables; `swashm_throw` checks the word the same way.
 - **Tests.** `swashm_testcollect(store)` (SWASHM_TEST builds): a forced
   collection, no fuel or debt, reporting live objects and bytes, its
-  work, the collection count and the blocks. smith's lead byte bit 6
+  work, the collection count and the blocks; `swashm_testtable` and
+  `swashm_testglobal` (instance, module index) reach an instance's
+  roots in any state, a failed start's too. smith's lead byte bit 6
   is `SMITH_EXCEPTIONS` (`SMITH_M10`; `SMITH_LEADBITS` 7), with
   `smith_exn.cpp`'s `gentags`, `puttags` (section 13, between memory
   and global) and `genexn` (a statement). `fuzz_eh` is registered with
@@ -6371,11 +6565,14 @@ static i32        typegroups(Loader *, Reader *);   // the type section, §4.2
 static CanonType *canonfind(swashm_Store *, swashm_Module *, i32 group,
                             CanonType **map, i64 *budget);  // 0 if absent
 static iz         canonbytes(swashm_Store *, swashm_Module *); // sizing
+static iz         canonbound(swashm_Module *);  // store-independent (§3.8)
+static iz         canonhostbytes(i32 nvals);    // one canonhost, likewise
 static CanonType *canonadd(swashm_Store *, swashm_Module *, i32 group,
                            CanonType **map);    // after sizing: infallible
 static CanonType *canonhost(swashm_Store *, swashm_Type *params, i32 np,
                             swashm_Type *results, i32 nr);
 static swashm_Type cvpublic(u64 cv);            // canonical value types
+static u64        cvform(swashm_Type);              // store-free (§3.8)
 static u64        cvcheck(swashm_Store *, swashm_Type);
 static u64        cvfromvt(ValType, CanonType **types);
 // M9 (§11.6): 3.0's type decoders, for every reader under FUNCREFS; 0
@@ -6483,6 +6680,8 @@ static b32  cvword(swashm_Store *, u64 cv, u64 w);  // of canonical type cv (M9)
 // instance.cpp
 static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
                                  swashm_Extern *imports, iz nimports);
+static iz instancebound(swashm_Module *, b32 hooked);   // §3.8
+static b32 instancefits(swashm_Module *, swashm_Config *);  // plan's LIMIT
 
 // api.cpp: the one way into run() from the host side
 static i32  invoke(swashm_Exec *, swashm_Func *, u64 *args);
@@ -6497,6 +6696,12 @@ static i64     collect(swashm_Store *);         // returns its work
 static b32     exnpin(swashm_Store *, u64 w);   // a host-made root
 static b32     exnroot(swashm_Store *, swashm_Global *g, swashm_Table *t);
 static iz      exnrootbytes(swashm_Store *, i32 ng, i32 nt);  // sizing
+static iz      exnrootbound(i32 ng, i32 nt);   // store-independent (§3.8)
+static iz      exnbound(i64 live, i32 slots, i64 roots);  // swashm_exnbytes
+static void    exnsettle(swashm_Store *, CanonType *t, u64 *args);
+                                                // an outermost call's entry
+static void    exnhostret(swashm_Exec *, CanonType *t, u64 *args,
+                          i32 status);          // a host function's return
 static Catch  *catchat(Code *, i32 cell);       // innermost, or 0
 static RefMap *refmapat(Code *, i32 cell);      // exactly at cell, or 0
 ```
@@ -6510,9 +6715,11 @@ Between components:
 | xlat → verify | `verify`, from `xfinish`; `linkcode` from `module.cpp` once every body is done; labels from `run(0, &labels)` |
 | xlat → interp | the IR format (§6.1), the X-lists, `Code` |
 | interp → exn (M10) | `unwind`, from `run()`'s unwinding exit; `callhostfn` saves and restores the pin count |
-| store, instance, api → exn (M10) | `exnnew`, `exnpin`, `exnroot`, `exnrootbytes`, `exnget` |
+| store, instance, api → exn (M10) | `exnnew`, `exnpin`, `exnroot`, `exnrootbytes`, `exnget`; `exnrootbound`, `exnbound` and `exnsettle` (§3.8) |
+| interp → exn (M10) | `exnhostret`, at a host function's return (§3.8) |
 | interp → store | `memgrow`, `tablegrow`, `funcword`, `cvword` (M9); the structs of §4.5-§4.6 |
 | api → interp | `invoke`; resume reloads `x->r` and calls `run` |
+| api, store → types, instance (§3.8) | `canonbound`, `canonhostbytes`, `instancebound`, for the sizing functions |
 | instance → interp | `invoke`, for the start function |
 | runner, fuzzers, bench → library | `swashm.h` only (except `fuzz_verify` and `unit.cpp`, which include the unity build) |
 | smith → fuzzers | `fuzz/smith.cpp`: bytes in, a module and its twin out |
@@ -6762,6 +6969,7 @@ the default):
 | perm | 64 bytes per module byte + 64 KiB | an `affirm` in test builds; hosts size arenas from it |
 | scratch | 96 bytes per byte of the largest body + 4 MiB | an `affirm` in test builds; hosts size arenas from it |
 | IR | 32 bytes per body byte + 64 per function, plus relaxed dot_add's excess (§6.12) | an `affirm` in test builds |
+| store region | `swashm_storebytes` + the sizing functions' bounds for every exec, instance, extern and linker + `swashm_exnbytes` (§3.8) | `OOM` from a constructor or instantiation, or from a throw, cleanly; hosts size regions from it |
 
 
 ## 15. The judges' flaws: fixed or rejected
@@ -6891,7 +7099,7 @@ Each has a default the design uses until the user decides.
 | 7 | **Interrupts across execs.** `swashm_interrupt` stops one exec. While a host function on exec A runs a nested call on exec B, interrupting A has no effect until B returns. A store-wide interrupt would add one load per refill. | Per exec only; hosts interrupt the exec they started |
 | 8 | **The XP laptop as a gate host.** It is the only i686 and the oldest Windows, but slow and on Wi-Fi. Gate every milestone, or only M3 (the first floating-point-complete build) and releases? | Every milestone, as §9.7 says, until its link makes that impractical |
 | 9 | **The CG4 experiment** after M5 (§10.3): worth an agent? | Yes, once, behind the gates |
-| 10 | **Release tags.** A signed tag at M5 (2.0 complete) and at M10 (3.0 features). Which version numbers? | `v1.0.0` at M5, `v2.0.0` at M10; the user signs and pushes |
+| 10 | **Release tags.** A signed tag at M5 (2.0 complete) and at M10 (3.0 features). Which version numbers? | **Answered by the owner, 2026-12-14: no `v1.0.0` or `v2.0.0` tags.** The version stays 0.1.0 and is tagged `v0.1.0` when Prospero first uses swashm, then `v1.0.0` once it is stable; the user signs and pushes each. Until then the milestones are commits, not versions. The default was `v1.0.0` at M5 and `v2.0.0` at M10 |
 | 11 | **The element segment count limit**, which the JS API doesn't name. | 10,000,000; 100,000 would match data segments |
 | 12 | **A rethrow at a host call site that can't be paid.** Non-resumable now, since resuming would rerun the host function. Making it resumable means a pending-rethrow state in the exec. | Non-resumable |
 | 13 | **clang's §10.3 verdict over several sessions.** §10.3 judged clang "on one session", but M9's gate rounds ran several and read them differently (round 2 failed on one of three, round 3 passed on five of five), and a reviewer's three gave 0.972x, 1.056x and 1.004x on matmul. R1 covers GCC only. | **Answered by the owner, 2026-12-13.** For M9, the gate's reading stands: the first three sessions of a byte-identical binary decide, so round w1's PASS judged rounds w2 and w3 too (hostcall 1.0510x, 1.0493x, 1.0501x at w3 is accepted). From M10, §10.3's regression gate replaces it |
@@ -6906,12 +7114,13 @@ user says otherwise:
   dominate wall time. The other five hosts gate every milestone.
 - Question 2 was asked when M9 started, since only M9 and M10 need it,
   and is answered: wasm-tools (the owner's decision, 2026-12-11; §9.2).
-- Question 10: no tags. The project's standing rule is to commit at
-  milestones and never push or tag unless the user asks. Until the user
-  asks, the version stays 0.1.0, and M5's release commit is the 2.0
-  feature set, not a version. The release step is the user's: when they
-  ask, the version is bumped in a commit of its own to the number they
-  choose (the default `1.0.0`), in `swashm.h`'s `SWASHM_VERSION`,
+- Question 10, answered by the owner on 2026-12-14: no tags at the
+  milestones. The project's standing rule is to commit at milestones and
+  never push or tag unless the user asks. The version stays 0.1.0, and
+  M5's and M10's commits are feature sets, not versions. It is tagged
+  `v0.1.0` when Prospero first uses swashm, and `v1.0.0` once that is
+  stable. The release step is the user's: the version is bumped, when
+  it changes, in a commit of its own, in `swashm.h`'s `SWASHM_VERSION`,
   `CMakeLists.txt`'s and §1.4's `project(swashm VERSION ...)` and
   `doc/embedding.md`'s `GIT_TAG`, and they sign the tag on it. The
   `gate-design-code` test fails unless those four agree.
@@ -10503,3 +10712,248 @@ Additions from the review of this design, binding on implementers:
   19; fuzz/ledger.md's rows): all twelve targets 1.98-2.02 CPU-hours,
   exit 0, no findings. `fuzz/campaign.sh -O 2` lists every target
   clean. M10 is done.
+- **Region bounds for long-lived stores (Prospero's requests,
+  2026-12-14)**, on branch `region`. Prospero keeps one store per
+  document for the document's life, so it asked for (1) a steady-state
+  guarantee and (2) a way to size the region before making the store.
+  - **The guarantee** (§3.8, `swashm.h`'s "Region use"): calls,
+    resumes and abandons take no region beyond the exception heap's
+    bound, whatever their outcome; the heap is a high-water mark within
+    `swashm_exnbytes`, with no cap but the region; running out stays a
+    clean `OOM`. Two changes made it true: an outermost call collects
+    host-made garbage at entry once past the threshold (`exnsettle`,
+    free of fuel, never at resume, so `fuzz_resume`'s sliced and
+    unsliced runs agree), and `exnroom` rewinds a pair or triple of
+    arrays that doesn't fit whole. Before, a host making and dropping
+    exceptions between calls grew the heap until some throw collected.
+  - **The sizing functions** (§2.6 now 61): `swashm_storebytes`,
+    `swashm_execbytes`, `swashm_instancebytes`, `swashm_externbytes`,
+    `swashm_linkerbytes` and `swashm_exnbytes`, pure upper bounds that
+    hold summed, in any order. `swashm_linkerbytes` and the counting of
+    bare function types as `SWASHM_EXTERN_FUNC` externs came from the
+    skeptics' review, as did the cumulative wording: the store's shared
+    lists double, so no step's bound covers its own doubling alone, and
+    a per-step check (first planned for `fuzz_oom` and `fuzz_api`) is
+    not a valid oracle. Refactors for them: `storeconf`, `execconf` and
+    `tabletypeok` share the constructors' defaults and checks;
+    `planfixed` and `canonsizes` share `plan()`'s and `canonbytes`'
+    terms; the internal `exnbytes` is now `exntake`.
+  - **Start functions**: an `OOM` passed on in a start function was
+    already `SWASHM_TRAP_HOST`; its message is now "out of memory in the
+    start function", and §8.4's table, which said `OOM`, says so.
+  - **Tests**: `unit_region.inc`, CTest `unit-steady`, `fuzz_oom`'s O2
+    (in the gate-oom sweeps and every case), `tests/api.c`'s
+    `test_region`, `tests/header.c`, and `doc/embedding.md`'s
+    `sizedstore`. The digests did not move (spec2 `eb48a03ae5d0b094`,
+    canon `89ef23981d16b0e7`, spec3 `13d933383fd7c22d`).
+  - **§16 question 10 answered** the same day: no `v1.0.0`/`v2.0.0`
+    tags; 0.1.0 until Prospero first uses swashm, `v0.1.0` then,
+    `v1.0.0` once stable, signed and pushed by the user.
+  - **Review fixes**, the same day:
+    - The heap's bound held only with `live` counting every exception
+      the host made in one outermost call: a plugin looping over a host
+      import that returns fresh exceptions grew the region with the
+      loop count (74 MB over a million host calls), and so did yield
+      and resume cycles. A host function called from Wasm now collects
+      at its return once past the threshold (`exnhostret`, free of
+      fuel), so `live` counts only what the host made since Wasm last
+      ran. `regionhostloop` tests both shapes.
+    - The entry collection ran at an outermost call of a host function
+      too, where no Wasm runs, ending host-made words that swashm.h
+      promises until Wasm next runs. It now runs only for a Wasm
+      function (`regionsettle` checks both call forms).
+    - `swashm_externbytes` now checks value types (`cvform`, store-free),
+      and `swashm_instancebytes` returns -1 for a module whose memory
+      or table minimum exceeds the config's limits (`instancefits`), as
+      the header's -1 promises; the header says which refusals are
+      predicted.
+    - "Region use" names `swashm_tablegrow` and an unhooked
+      `swashm_memgrow` among the host's API calls that take region.
+    - `unit-steady` now also covers `swashm_callraw`, `EXHAUSTED` at
+      `swashm_call`'s stack check and at a resume at reentry depth (the
+      exec stays suspended), and `OUTOFFUEL` and `INTERRUPTED` at a
+      throw; a region allocation planted on each path fails it.
+- **Region gate round g1** (branch `region` at 7acc276a, then the glue
+  below; logs: scratchpad `region/gate`, round gf1's method). utmctl at
+  21:28: ubuntu and Windows 11 (ARM64) started; rat.local and the XP
+  laptop unused; M5's targets not run (release gate).
+  - **Glue, three test-only commits** (no library change):
+    - 311e50d9: `steadycall` passed a local results array to
+      `swashm_call`, and x2, held at a yield, was resumed after the
+      frame had gone, so `putresults` wrote through a dangling pointer
+      (swashm.h: results stay valid until the resume completes).
+      ubuntu clang Debug segfaulted in `unit` and `unit-steady`, the
+      Mac's -O0 pair likewise, and ASan reported stack-use-after-return
+      on the Mac and the VM. The buffer now lives in `Steady`. Also
+      `-Wconversion` errors in `unit_region.inc` on ppc32 (sizes as i64
+      where `swashm_Size` is 32 bits), which stopped ppc's build.
+    - 19eea9cd: the same for `swashm_callraw`'s slots (case 16, a
+      block-scoped array; ASan stack-use-after-scope).
+    - 32b8d242: on ppc32 `swashm_exnbytes` saturates at 2^31-1, so
+      `regionexnbound`'s reference saturates too, and `regionexnroom`'s
+      "no room for empty" region counted 8-byte block pointers; ppc32's
+      `unit` failed 11 checks. 64-bit hosts compute the same as before.
+  - Mac (built at 7acc276a; unit and unit-steady rebuilt and rerun in
+    all eight trees at 32b8d242): 0 warnings; ctest clang 3728/3728,
+    GCC 3719/3719, fuzz tree 3730/3730 (fuzz-regress, gate-oom), ASan
+    3722/3728 (the six instrumented static gates); static gates 27/27
+    and 23/23 in six trees; spec2 52,893 and spec3 63,097 (239 of 241
+    files), optimized and `--plain`, `--strict-text --strict-swaps`,
+    exceptions/ 95, tests/wast/types 194 and eh 185, in all eight trees.
+  - **Not re-recorded:** spec2 `eb48a03ae5d0b094`, canon
+    `89ef23981d16b0e7`, spec3 `13d933383fd7c22d` (digest tests pass);
+    dispatch and spill counts are gf1's: Clang arm64 920/56, GNU-16
+    arm64 933/18, Clang x86-64 933/285, pe64 918/89, pe32 911/3706,
+    GNU-15 x86-64 914/292 (VM).
+  - G-det: spec2 `b4eb7053...2539`, spec3 `69a59211...c983` on mac 4
+    (311e50d9), ubuntu 4 (311e50d9), ppc 2 (32b8d242), win 2 and biron
+    2 (7acc276a; their `unit` passed with the latent bug): 14
+    configurations, every row ok. The glue touches tests only.
+  - Sanitizers at 32b8d242 on the ubuntu VM: ASan+UBSan GCC 3671/3671,
+    clang 3675/3675, specs, types and eh both ways, 0 errors; MSan
+    4/4 and the specs; TSan interrupt x5 (23.2k-23.5k stops, 0
+    reports), api 1962; -O0 specs and subset 378/378; ppc32 UBSan
+    specs, mem64, multimem, relaxed*, types and eh both ways, unit
+    518,905/0, api 1997, 0 errors. The first sanitizer pass, at the
+    unfixed head, found the dangling results too and was discarded.
+  - Fuzz smoke at 32b8d242: twelve targets x 300 s, ASan+UBSan, -p6,
+    all clean.
+  - G-perf ran (`interp.cpp`: `callhostfn`'s `exnhostret` check), the
+    candidate 7acc276a (library as at 32b8d242) against ec2184bd.
+    biron (at the round's start, CPU 2%): 1.002x, 1.001x, 1.000x, every
+    median within 1.010x. The M4 at niceness 0, loads 1.7-3.4: clang
+    1.001x, 0.995x, 0.999x; GCC 1.001x, 0.999x, 0.999x; GCC's hostcall
+    median 1.057x (1.016x, 1.109x, 1.057x) is a watch item, the
+    likeliest cost being the new threshold check at each host return;
+    clang's hostcall 1.014x. PASS.
+  - Verdict: PASS, after the glue. Wall ~75 minutes (setup 9, Mac
+    builds 7 and ctest 14, glue 25 alongside, VM 9 + 19 + 6, win 8,
+    biron 18, Mac matrix 13, smoke 11, Mac perf 13, docs 10).
+- **Region G-fuzz findings** (the campaign at ebbd0104: ten targets
+  clean at 2 CPU-hours, a `fuzz_eh` trap and a `fuzz_chaos` slow unit;
+  both harness gaps present on master ec2184bd, neither a region
+  regression; no library change, digests unchanged).
+  - **`fuzz_eh` (harness).** `heapcheck` trapped with "3 live after a
+    collection, 0 reachable" (the original: 6 and 3). A nested call on
+    the side exec ended in an uncaught exception whose payload held
+    two more exnrefs; the side exec stayed idle, so its `x->exn` kept
+    that exception, a documented root (swashm.h: `Result.exn` lives
+    until its exec runs again; §11.7's root list), across later calls
+    on main. The oracle allowed such holds only as a flat SLACK of 2,
+    one object per exec, ignoring the held exception's arguments. The
+    collector kept exactly the closure of its roots (two skeptics
+    confirmed by seeding the roots from the library's `x->exn` with
+    SLACK 0). Fix: `smith.cpp`'s `holds` notes, per Host exec, the
+    exception it may hold in `x->exn` (cleared as a call starts on it,
+    set at each `swashm_throw` returning `SWASHM_EXCEPTION` and at
+    each reentrant call's `SWASHM_EXCEPTION`); `heapcheck`'s maybe set
+    is each noted word still live and not reachable, with its
+    arguments transitively, never added to the reachable set (an exec
+    may have dropped it). SLACK is gone: live <= reachable + maybe,
+    and the freed-word check now runs at every collection for every
+    word previously reachable and in neither set (it ran only when
+    live <= reachable). Regress `fuzz_eh/region-side-held-exn-args`
+    (178 bytes) and `-orig`, their lead bytes' reserved bit 7 cleared
+    (fuzz-regress-lead; both still trap at ebbd0104).
+  - **`fuzz_chaos` (harness; slow unit, not a library bug).** 21 s
+    (26.5 s minimized), over libFuzzer's 25 s timeout, on master too.
+    Chaos lifted a recursion budget, so a function recursed ~6,500
+    frames deep making five host calls per frame; with `rc.collect`
+    16, `maybecollect` ran `swashm_testcollect` (test-only, charges
+    nothing, no threshold) on every 16th host entry, each walking every
+    frame: 36,000 collections, 220M frame scans. 98% of the time was
+    there; none in the library's own collections (`exnalloc`'s
+    threshold, `exnsettle`, `exnhostret`, which stay amortized by host
+    allocation as accepted in §3.8), and the heap held no garbage. A
+    fixed period cannot bound collections x depth, which fuel and the
+    value stack only bound separately. Decision: the library is right
+    (`swashm_testcollect` is "collect now, charge nothing"), and the
+    harness's own unpaid work is bounded instead: of the k-th
+    every-`Host.collect`-th entry, only k < 64 and k a power of two
+    collect, under 128 per run. The schedule follows the entry count
+    alone (resumed calls still skipped), so `fuzz_eh`'s runs collect
+    as many times as each other, and the early, mid-stack collections
+    over scribbled slots remain. The input now runs in 0.6 s. Regress
+    `fuzz_chaos/region-deep-host-collections` (591 bytes) and `-orig`.
+  - **Review of that fix** (two findings, both in the harness).
+    (1) Removing SLACK exposed a hole it had hidden: `reachable` read
+    the instance's globals and tables through `swashm_exportat`,
+    which sees only a READY instance, so a start function that stored
+    an exnref in a table or global and then trapped or threw left a
+    real root (the store's traced tables and globals) outside both
+    sets, and `heapcheck` trapped right after instantiation. The
+    library is unchanged and right. Fix: `swashm_test.h` adds
+    `swashm_testtable` and `swashm_testglobal`, an instance's table or
+    global by module index in any state (`build` makes them all
+    before any phase can fail), and `reachable` walks every one of
+    them, so unexported ones count too. `api-plain` checks them on
+    `elemoobwasm`'s failed instance. Regress
+    `fuzz_eh/region-failed-instance-roots` (201 bytes) and `-orig`
+    (1,314), both trapping on the previous fix's harness. (2) The
+    backoff also thinned `fuzz_eh`'s collections (Host.collect 1),
+    past its 64th host entry, against its header's "every host
+    function". The backoff now applies only above 1 (`fuzz_chaos`'s
+    16): without chaos, smith's call budget keeps `fuzz_eh`'s stacks
+    shallow, and it collected on every entry through the whole
+    G-fuzz campaign with no slow unit.
+- **Region gate round g2** (branch `region` at 27e69c12, after the
+  G-fuzz fixes; logs: scratchpad `region/gf/g2`, round g1's method
+  scoped to those fixes: `fuzz_eh`, `smith.cpp`'s collections and
+  held-exception notes, `fuzz_chaos`'s header, and test-only
+  `swashm_testtable`/`swashm_testglobal` under `SWASHM_TEST`). utmctl
+  at 02:38: ubuntu and Windows 11 (ARM64) started; rat.local and the
+  XP laptop unused. No glue was needed.
+  - Mac (eight fresh trees): 0 warnings; ctest clang 3728/3728, GCC
+    3719/3719, fuzz tree 3730/3730 (fuzz-regress 32, gate-oom 3), ASan
+    3722/3728 (the six instrumented static gates, as always); static
+    gates 27/27 and 23/23 in six trees; spec2 52,893 and spec3 63,097
+    (239 of 241 files), optimized and `--plain`, `--strict-text
+    --strict-swaps`, exceptions/ 95, tests/wast/types 194 and eh 185,
+    in all eight trees. Digests unchanged (digest tests pass): spec2
+    `eb48a03ae5d0b094`, canon `89ef23981d16b0e7`, spec3
+    `13d933383fd7c22d`.
+  - G-det: spec2 `b4eb7053...2539`, spec3 `69a59211...c983` on mac 4,
+    ubuntu 4, ppc 2 and win 2: 12 configurations, every row ok.
+    biron.local was unreachable throughout (02:38-03:27: its .local
+    name did not resolve; retried each minute for 15 minutes), so its
+    row did not run: the one item of this round left open.
+  - Sanitizers on the ubuntu VM: ASan+UBSan GCC 3671/3671, clang
+    3675/3675, specs, types and eh both ways, 0 errors; MSan 4/4 and
+    the specs; TSan interrupt x5 (23.4k-23.6k stops, 0 reports), api
+    1962; -O0 specs and subset 378/378; ppc32 UBSan specs, mem64,
+    multimem, relaxed*, types and eh both ways, unit 518,905/0, api
+    1997, 0 errors.
+  - G-fuzz inputs on the fresh fuzz tree: `fuzz_eh.crash` and its
+    minimized 178 bytes exit 0; `fuzz_chaos.slow` 0.61 s and its
+    minimized 0.51 s (they took 21 s and 26.5 s), both exit 0; the six
+    new regress files pass.
+  - Fuzz smoke at 27e69c12: twelve targets x 300 s, ASan+UBSan, -p6,
+    all clean, no artifacts.
+  - G-perf: not run. No execution-path change: the library diff since
+    g1 is two functions under `SWASHM_TEST` only.
+  - Verdict: every item that ran passes, with no glue;
+    biron's G-det row is outstanding (host down, not a failure),
+    so the round is not a full PASS until it runs. Wall ~50 minutes.
+- **Region: the owner's decisions** (2026-12-14 and 15).
+  - **Fuel-free collections, accepted.** The two collections of
+    host-made garbage (`exnsettle` at an outermost call into Wasm,
+    `exnhostret` when a host function returns to Wasm) charge no fuel,
+    an exception to §11.7's "every unit of work is paid in fuel,
+    collection included": they run only past the threshold, which is
+    at least the live set, so their work is amortized by the host's own
+    allocations, which Wasm alone can't make; charging them would make
+    a call's fuel depend on what the host did between calls, and sliced
+    and unsliced runs disagree.
+  - **G-fuzz after g2, accepted** (at a7296e05; fuzz/ledger.md's rows):
+    eleven targets 2 CPU-hours clean; `fuzz_eh`'s one slow unit (19 s,
+    under the 25 s timeout) spends its time in the harness's own
+    every-entry collections (`maybecollect` with `Host.collect` 1)
+    under a deep stack, none in the library's. The owner accepted it
+    as harness work and merged; `campaign.sh -O` lists `fuzz_eh` owed
+    until its next clean run. Open for the harness: `fuzz_eh`'s
+    collections need the backoff `fuzz_chaos`'s have, after a longer
+    every-entry prefix (g2's premise that smith's call budget keeps
+    `fuzz_eh`'s stacks shallow does not hold).
+  - **biron.local's G-det row** for g2 did not run (the host was
+    down); the owner merged without it. The library change since its
+    g1 pass is two `SWASHM_TEST` accessors.

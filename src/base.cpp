@@ -152,6 +152,28 @@ static T *makeback(Arena *a, iz count = 1)
 }
 
 
+// Saturating sizes, for bounds that no region could hold (§3.8)
+
+// a + b, saturating at all ones: several memory64 memories can sum past
+// 2^64 bytes (M7), and a saturated plan always fails the sizing check.
+[[maybe_unused]] static u64 satadd(u64 a, u64 b)
+{
+    return b>~a ? ~(u64)0 : a+b;
+}
+
+[[maybe_unused]] static u64 satmul(u64 a, u64 b)
+{
+    return a && b>~(u64)0/a ? ~(u64)0 : a*b;
+}
+
+// A u64 size as an iz, saturated at the largest: no region holds that.
+[[maybe_unused]] static iz satsize(u64 n)
+{
+    u64 max = (uz)-1 >> 1;
+    return (iz)(n<max ? n : max);
+}
+
+
 // Strings: swashm_Str, never the house Str
 
 // A null-terminated string, such as a static message, as a swashm_Str.

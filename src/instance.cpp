@@ -123,17 +123,10 @@ static b32 importmatch(swashm_Store *s, swashm_Module *m, Import *imp,
     return 0;
 }
 
-// Bytes for n objects of size each, with alignment slack.
+// Bytes for n objects of size each, with alignment slack, saturating.
 static u64 sizeof_(u64 n, u64 size)
 {
-    return n*size + 16;
-}
-
-// a + b, saturating at all ones: several memory64 memories can sum past
-// 2^64 bytes (M7), and a saturated plan always fails the sizing check.
-static u64 satadd(u64 a, u64 b)
-{
-    return b>~a ? ~(u64)0 : a+b;
+    return satadd(satmul(n, size), 16);
 }
 
 // How many of a module's own globals and tables hold exnrefs (M10), the
@@ -155,9 +148,9 @@ static Traced tracedof(swashm_Module *m)
     return r;
 }
 
-// An upper bound of the region bytes phase 2 takes, the hooked bases
-// excepted (§8.1).
-static u64 planbytes(swashm_Store *s, swashm_Module *m)
+// The store-independent part of planbytes: every object phase 2 builds,
+// with its memories' pages unless hooked.
+static u64 planfixed(swashm_Module *m, b32 hooked)
 {
     i32 ownfuncs  = m->nfuncs   - m->nfuncimports;
     i32 owntables = m->ntables  - m->ntableimports;
@@ -182,16 +175,60 @@ static u64 planbytes(swashm_Store *s, swashm_Module *m)
     for (i32 i = m->ntableimports; i < m->ntables; i++) {
         b = satadd(b, sizeof_(m->tables[i].lim.min, sizeof(u64)));
     }
-    if (!s->conf.alloc) {
+    if (!hooked) {
         for (i32 i = m->nmemimports; i < m->nmems; i++) {
             b = satadd(b, sizeof_(m->mems[i].min, PAGE));
         }
     }
+    return b;
+}
+
+// An upper bound of the region bytes phase 2 takes, the hooked bases
+// excepted (§8.1): planfixed, the traced lists' growth, and the types.
+static u64 planbytes(swashm_Store *s, swashm_Module *m)
+{
+    u64    b  = planfixed(m, s->conf.alloc != 0);
     Traced tr = tracedof(m);
     if (tr.nglobals || tr.ntables) {
         b = satadd(b, (u64)exnrootbytes(s, tr.nglobals, tr.ntables));
     }
     return satadd(b, (u64)canonbytes(s, m));
+}
+
+// A store-independent upper bound of one instantiation's region bytes
+// (§3.8, swashm_instancebytes): planbytes with the store's shared lists
+// amortized (canonbound, exnrootbound), plus what plan borrows at the
+// back, the type map and, hooked, the bases. Summed with swashm_storebytes
+// and the other bounds, it covers every sizing check's need too.
+static iz instancebound(swashm_Module *m, b32 hooked)
+{
+    Traced tr = tracedof(m);
+    u64    b  = planfixed(m, hooked);
+    b = satadd(b, (u64)canonbound(m));
+    b = satadd(b, (u64)exnrootbound(tr.nglobals, tr.ntables));
+    b = satadd(b, sizeof_(m->ntypes, sizeof(CanonType *)));
+    if (hooked) {
+        b = satadd(b, sizeof_(m->nmems - m->nmemimports, sizeof(u8 *)));
+    }
+    return satsize(b);
+}
+
+// Does a store of config c take m's own memories and tables, by plan's
+// SWASHM_LIMIT checks of their initial sizes? For swashm_instancebytes.
+static b32 instancefits(swashm_Module *m, swashm_Config *c)
+{
+    for (i32 i = m->nmemimports; i < m->nmems; i++) {
+        if (m->mems[i].min > c->mempages) {
+            return 0;
+        }
+    }
+    for (i32 i = m->ntableimports; i < m->ntables; i++) {
+        u64 min = m->tables[i].lim.min;
+        if (min>c->tableelems || min>0xffffffff) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 // Phase 1: every check that needs no change, and the temporary arrays
@@ -248,7 +285,7 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
         }
     }
 
-    for (i32 i = m->nmemimports; i < m->nmems; i++) {
+    for (i32 i = m->nmemimports; i < m->nmems; i++) {   // instancefits
         if (m->mems[i].min > s->conf.mempages) {
             p.r = outcome(SWASHM_LIMIT,
                           swashm_str("memory size exceeds the store's limit"));
@@ -578,7 +615,8 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
 // A host function may pass on any status of a nested call (§7.4), but
 // LINKERR, OOM and LIMIT mean nothing was created, and the others are
 // no outcome of instantiation: the start failed, so they become a host
-// trap. Also for swashm_resume of a start function.
+// trap. OOM, a throw with no room for its exception or a host passing it
+// on, says so (§8.4). Also for swashm_resume of a start function.
 static i32 startstatus(swashm_Exec *x, i32 st)
 {
     switch (st) {
@@ -590,8 +628,10 @@ static i32 startstatus(swashm_Exec *x, i32 st)
     case SWASHM_BADCALL:
         x->trap       = SWASHM_TRAP_HOST;
         x->stopstatus = SWASHM_TRAP;    // so a host passing it on keeps it
-        hostmsg(x, cstr("host function passed on a status in a start "
-                        "function"));
+        hostmsg(x, st==SWASHM_OOM
+                   ? cstr("out of memory in the start function")
+                   : cstr("host function passed on a status in a start "
+                          "function"));
         return SWASHM_TRAP;
     }
     return st;

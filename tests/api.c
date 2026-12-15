@@ -3,7 +3,7 @@
 // v128 through host function slots and raw calls, backtraces (with
 // those after 3.0 tail calls), i64 memories and tables and memories by
 // index (3.0, M7), typed function references (3.0, M9), exceptions
-// (3.0, M10), and every function's misuse
+// (3.0, M10), region sizing (§3.8), and every function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
@@ -723,6 +723,16 @@ static void test_init(void)
     EXPECT(!swashm_tableget(t, 2).as.func);
     EXPECT(!swashm_export(res.instance, S("f")).kind);
     EXPECT(!swashm_membytes(mem).data[0]);
+    #if SWASHM_API_PLAIN
+    // The test hooks still see a failed instance's tables, the
+    // exception heap's roots, by module index: here only the import
+    EXPECT(!swashm_exportat(res.instance, 0).kind);
+    EXPECT(swashm_testtable(res.instance, 0) == t);
+    EXPECT(!swashm_testtable(res.instance, 1));
+    EXPECT(!swashm_testtable(res.instance, -1));
+    EXPECT(!swashm_testglobal(res.instance, 0));
+    EXPECT(!swashm_testtable(0, 0) && !swashm_testglobal(0, 0));
+    #endif
 
     swashm_Module *dm = LOAD(dataoobwasm);
     swashm_Extern dimp = ext(SWASHM_EXTERN_MEMORY, mem);
@@ -3497,6 +3507,90 @@ static void test_m10(void)
     #endif
 }
 
+#if SWASHM_API_EXEC
+// Region sizing (§3.8), through the header alone: a region of exactly
+// the bounds' sum holds a store, an exec, the host's externs made at
+// importswasm's import types, a linker defining them, and two
+// instances, the second made after a thousand calls, which take nothing.
+static void test_region(void)
+{
+    swashm_Module *m = LOAD(importswasm);
+    if (!m) {
+        return;
+    }
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 256;
+    swashm_Size n     = swashm_importcount(m);
+    swashm_Size names = 0;
+    swashm_Size need  = swashm_storebytes() + swashm_execbytes(&xc, 0) +
+                        2*swashm_instancebytes(m, 0);
+    for (swashm_Size i = 0; i < n; i++) {
+        swashm_Port p = swashm_importinfo(m, i);
+        need  += swashm_externbytes(&p.type, 0);
+        names += p.module.len + p.name.len;
+    }
+    need += swashm_linkerbytes(n, names);
+
+    swashm_Arena   r = region(need);
+    swashm_Store  *s = swashm_newstore(&r, 0);
+    swashm_Exec   *x = swashm_newexec(s, &xc);
+    swashm_Linker *l = swashm_newlinker(s);
+    EXPECT(s && x && l && n==5);
+    if (!l || n!=5) {
+        return;
+    }
+    for (swashm_Size i = 0; i < n; i++) {
+        swashm_Port       p = swashm_importinfo(m, i);
+        swashm_ExternType t = p.type;
+        swashm_Signature  g = t.sig;
+        swashm_Extern     e = ext(t.kind, 0);
+        switch (t.kind) {
+        case SWASHM_EXTERN_FUNC:
+            e.as.func = swashm_newfunc(s, swashm_newfunctype(s, g.params,
+                                       g.nparams, g.results, g.nresults),
+                                       nop, 0);
+            break;
+        case SWASHM_EXTERN_TABLE:
+            e.as.table = swashm_newtable(s, &t, typed(t.type));
+            break;
+        case SWASHM_EXTERN_MEMORY:
+            e.as.memory = swashm_newmemory(s, &t);
+            break;
+        case SWASHM_EXTERN_GLOBAL:
+            e.as.global = swashm_newglobal(s, &t, typed(t.type));
+            break;
+        }
+        EXPECT(e.as.ptr && swashm_define(l, p.module, p.name, e)==SWASHM_OK);
+    }
+    swashm_Extern imports[5];
+    EXPECT(swashm_resolve(l, m, imports, 5).status == SWASHM_OK);
+    swashm_Result res = swashm_instantiate(x, m, imports, 5);
+    EXPECT(res.status==SWASHM_OK && res.instance);
+    swashm_Func *callf = res.instance ? exportfunc(res.instance, "callf") : 0;
+    int failed = 0;
+    for (int i = 0; callf && i < 1000; i++) {
+        swashm_Val arg = i32v(i);
+        swashm_Val out;
+        failed += swashm_call(x, callf, &arg, 1, &out, 1).status != SWASHM_OK;
+    }
+    EXPECT(callf && !failed);
+    EXPECT(swashm_instantiate(x, m, imports, 5).status == SWASHM_OK);
+
+    // Refusals
+    swashm_ExecConfig neg = xc;
+    neg.frames = -1;
+    EXPECT(swashm_execbytes(&neg, 0) == -1);
+    EXPECT(swashm_instancebytes(0, 0) == -1);
+    EXPECT(swashm_externbytes(0, 0) == -1);
+    EXPECT(swashm_linkerbytes(-1, 0) == -1);
+    EXPECT(swashm_exnbytes(-1, 0, 0) == -1);
+    EXPECT(swashm_exnbytes(1024, 1, 0) > 0);
+}
+#endif
+
+
 int main(void)
 {
     #if SWASHM_API_PLAIN
@@ -3527,6 +3621,7 @@ int main(void)
     test_tailbt();
     test_misuse();
     test_suspendother();
+    test_region();
     #endif
     printf("api%s: %d checks, %d failed\n", SWASHM_API_PLAIN ? "-plain" : "",
            checks, failures);

@@ -68,3 +68,22 @@ int header_check(swashm_Arena *perm, swashm_Arena scratch, swashm_Arena *region)
            (int)swashm_statusname(SWASHM_OK).len + (SWASHM_VERSION[0] == '0') +
            SWASHM_FUELVERSION;
 }
+
+int header_sizes(swashm_Module *, swashm_FuncType *);
+int header_sizes(swashm_Module *m, swashm_FuncType *type)
+{
+    swashm_Config     conf = {0, 0, 0, 0, 0};
+    swashm_ExecConfig xc   = {0, 0, 0};
+    swashm_ExternType et;
+    swashm_Size       need;
+    et.kind  = SWASHM_EXTERN_FUNC;
+    et.flags = 0;
+    et.type  = 0;
+    et.min   = 0;
+    et.max   = 0;
+    et.sig   = swashm_signature(type);
+    need = swashm_storebytes() + swashm_execbytes(&xc, &conf) +
+           swashm_instancebytes(m, &conf) + swashm_externbytes(&et, &conf) +
+           swashm_linkerbytes(1, 4) + swashm_exnbytes(1024, 1, 0);
+    return need > 0;
+}

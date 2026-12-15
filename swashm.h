@@ -453,6 +453,64 @@ long long swashm_fuel(swashm_Exec *);
 void swashm_interrupt(swashm_Exec *);
 
 
+// Region sizing
+
+// Upper bounds of store region bytes, for sizing a region before
+// swashm_newstore. A region of swashm_storebytes, plus swashm_execbytes
+// for each exec, swashm_instancebytes for each swashm_instantiate that
+// returns an instance (OK, TRAP, EXCEPTION, EXHAUSTED or a stop; one
+// that returns none takes nothing), swashm_externbytes for each extern
+// the host makes and swashm_linkerbytes for each linker, all with one
+// config, holds all of them, made in any order: none fails with
+// SWASHM_OOM for lack of region, though a swashm_Alloc hook may still
+// refuse. The bounds hold for the sum, not for each step alone: the
+// store's growing lists (its type registry, the exception heap's root
+// lists) double now and then, and every bound pays its share ahead.
+// Not counted: what code does once it runs (see "Region use" at
+// swashm_call), including the exception heap (swashm_exnbytes). Each
+// function is pure and cheap, and allocates nothing. A null config
+// means the defaults. The result is -1 for a null or invalid argument,
+// or one its constructor refuses whatever the store holds: an extern
+// type the constructor rejects (a concrete reference type's index, as
+// from swashm_reftype, is taken to name a function type of the store),
+// or a module with a memory or table whose initial size exceeds the
+// config's limits (SWASHM_LIMIT); refusals that depend on the imports,
+// the exec or the store's contents aren't predicted. It saturates at
+// the largest swashm_Size, which no region holds.
+
+// The store itself, and one-time slack for its growing lists.
+swashm_Size swashm_storebytes(void);
+
+// An exec made with this config in a store made with that one, whose
+// reentry it uses: its value stack, frame records and nested runs.
+swashm_Size swashm_execbytes(swashm_ExecConfig *, swashm_Config *store);
+
+// One instantiation of the module: the instance, its functions, its
+// tables at their initial sizes, its globals and tags, segment
+// bookkeeping, its types (each counted as new) and what instantiation
+// borrows while it runs. Its memories count at their initial sizes,
+// unless the config has a swashm_Alloc hook, which then provides them
+// outside the region. The start function takes what a call takes (see
+// swashm_call).
+swashm_Size swashm_instancebytes(swashm_Module *, swashm_Config *);
+
+// One extern the host makes, by kind:
+//   SWASHM_EXTERN_FUNC    swashm_newfunctype and swashm_newfunc (sig)
+//   SWASHM_EXTERN_TAG     swashm_newfunctype and swashm_newtag (sig)
+//   SWASHM_EXTERN_TABLE   swashm_newtable, at min elements
+//   SWASHM_EXTERN_GLOBAL  swashm_newglobal
+//   SWASHM_EXTERN_MEMORY  swashm_newmemory, at min pages unless hooked
+// A function type made for anything else, such as swashm_reftype,
+// counts as a SWASHM_EXTERN_FUNC of its signature, and one shared by
+// several externs counts for each.
+swashm_Size swashm_externbytes(swashm_ExternType *, swashm_Config *);
+
+// A linker with entries names defined (swashm_defineinstance defines
+// each export), namebytes their module and field names' lengths summed.
+// Defining a name again takes nothing.
+swashm_Size swashm_linkerbytes(swashm_Size entries, swashm_Size namebytes);
+
+
 // Host functions
 
 // Intern a function type in the store. Returns 0 on OOM or a bad type.
@@ -584,7 +642,9 @@ typedef struct {
 //                       segment writes stay, as the spec requires, and
 //                       the instance is failed (no exports); so is a
 //                       host function in it passing on a nested call's
-//                       BADCALL, LINKERR, OOM, LIMIT or load status
+//                       BADCALL, LINKERR, OOM, LIMIT or load status, and
+//                       a start function out of region: OOM would mean
+//                       nothing was created
 //   EXHAUSTED, or a     the start function ended so, as a trap would
 //   stop not resumable    (a stop in a nested call)
 //   a resumable stop    the start function is suspended and the
@@ -678,6 +738,25 @@ long long swashm_tablegrow(swashm_Table *, unsigned long long n,
 
 // Calls
 
+// Region use. Calls take nothing from the store region for themselves.
+// swashm_call, swashm_callraw, swashm_resume and swashm_abandon keep
+// arguments, results, frames, host calls, stops and interrupts in the
+// exec, whatever the outcome: any status, a host function's passed on
+// and BADCALL from a failed check included. Region is taken only for
+// what the running code asks:
+//   - memory.grow of a memory without a swashm_Alloc hook, and
+//     table.grow, which return -1 once the region is full;
+//   - the exception heap (3.0), a high-water mark within
+//     swashm_exnbytes;
+//   - API calls made by host functions that take region outside a call:
+//     constructors, swashm_newexn, swashm_tablegrow, swashm_memgrow of
+//     a memory without a hook, swashm_instantiate and linkers.
+// So when code uses none of these, a store's region use stays fixed
+// over any number of calls once its execs and instances exist. A throw
+// that finds no room for its exception, even after a collection, ends
+// the call with SWASHM_OOM, not resumable; the exec is idle again and
+// the store usable.
+
 // Call a function on the exec with typed arguments, checked against its
 // type, and receive typed results. From a host function this is a
 // reentrant call: it nests inside the current one. On a resumable stop
@@ -756,6 +835,32 @@ swashm_Tag *swashm_exntag(swashm_Store *, unsigned long long exn);
 // argument count, or -1 for a null or stale word.
 int swashm_exnargs(swashm_Store *, unsigned long long exn,
                    swashm_Val *args, int n);
+
+// An upper bound of the region bytes a store's exception heap takes over
+// the store's life, from:
+//   live   the most exception bytes reachable at once, counting 32 + 16n
+//          for an exception of n payload slots (v128 counts as two).
+//          Reachable includes swashm_Result.exn until its exec runs
+//          again, exceptions in flight, in frames, globals and tables,
+//          and those swashm_newexn made since Wasm last ran: within one
+//          host function call (with what the host makes while that call
+//          is suspended), or between two outermost calls;
+//   slots  the most payload slots of any tag that makes exceptions;
+//   roots  the most exnref words a collection scans: one per exec, per
+//          exnref global, per element of exnref tables at their largest,
+//          and per exnref local or operand in live frames. Up to
+//          8192 - live/32 change nothing.
+// The heap takes 16 KiB blocks and small tables from the region, keeps
+// them, and reuses them after collections, so its use is a high-water
+// mark that grows only while live exceptions and the garbage since the
+// last collection exceed what it holds. Exceptions swashm_newexn made
+// and dropped are collected, once past a threshold, by a throw or, free
+// of fuel, where a host function called from Wasm returns and at the
+// next outermost call of a Wasm function. Beyond the bound the heap grows
+// about 40 bytes per 2^32 exceptions made, as slots whose generations
+// are spent retire. -1 for a negative argument, or slots over twice the
+// parameter limit (2000 by default).
+swashm_Size swashm_exnbytes(swashm_Size live, int slots, swashm_Size roots);
 
 
 // Diagnostics

@@ -899,7 +899,8 @@ struct HostCall {
 // result likewise traps, as does BADCALL from a swashm_throw of a bad
 // word, which set up the trap. The exceptions f made (swashm_newexn) are
 // pinned while it runs, and the pins go when it returns, however it
-// returns; returning OK also ends the life of a pending exception.
+// returns, when the heap collects if they passed the threshold
+// (exnhostret); returning OK also ends the life of a pending exception.
 static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
 {
     CanonType *t = f->type;
@@ -981,6 +982,9 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->r.target = target;
     if (status!=SWASHM_OK && hc.keep) {
         *hc.keep = hc.kept;
+    }
+    if (s->exns.allocated > EXN_MINTHRESH) {    // every threshold's floor
+        exnhostret(x, t, args, status);
     }
     if (status==SWASHM_OK && !x->stopdepth) {
         x->stopdepth = stopdepth;

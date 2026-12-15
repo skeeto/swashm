@@ -71,7 +71,7 @@ static RefMap *refmapat(Code *c, i32 cell)
 
 // len bytes from the front of s's region, 16-aligned and not zeroed, or
 // 0 if they don't fit (or, with inject, OOM injection fails them).
-static byte *exnbytes(swashm_Store *s, i64 len, b32 inject)
+static byte *exntake(swashm_Store *s, i64 len, b32 inject)
 {
     Arena *a     = &s->region;
     iz     pad   = -(uptr)a->beg & 15;
@@ -104,7 +104,7 @@ static b32 exnreserve(swashm_Store *s, T **p, i32 n, i32 *cap)
         return 0;
     }
     i32 want = exndouble(*cap);
-    T  *q    = (T *)exnbytes(s, want*(i64)sizeof(T), 0);
+    T  *q    = (T *)exntake(s, want*(i64)sizeof(T), 0);
     if (!q) {
         return 0;
     }
@@ -140,7 +140,9 @@ static void exnpush(Exn **list, Exn *o)
 // Make sure that an object of class k can be made without touching the
 // region: a free cell of the class, from an empty or new block if
 // needed, and a slot. Changes no program state, only the heap's spare
-// capacity. Returns 0 when the region has no room for either.
+// capacity. Returns 0 when the region has no room for either. A pair or
+// triple of arrays that doesn't fit whole gives back the part that did,
+// so a failed attempt takes only completed doublings (§11.7).
 static b32 exnroom(swashm_Store *s, i32 k)
 {
     ExnHeap *h = &s->exns;
@@ -148,20 +150,22 @@ static b32 exnroom(swashm_Store *s, i32 k)
         if (h->capslots > EXN_MAXSLOT) {
             return 0;                       // index EXN_MAXSLOT reached
         }
+        byte    *at    = s->region.beg;
         i32      want  = exndouble(h->capslots);
-        ExnSlot *slots = (ExnSlot *)exnbytes(s, want*(i64)sizeof(ExnSlot), 0);
-        u32     *mark  = slots ? (u32 *)exnbytes(s, want*(i64)sizeof(u32), 0)
+        ExnSlot *slots = (ExnSlot *)exntake(s, want*(i64)sizeof(ExnSlot), 0);
+        u32     *marks = slots ? (u32 *)exntake(s, want*(i64)sizeof(u32), 0)
                                : 0;
-        if (!mark) {
+        if (!marks) {
+            s->region.beg = at;
             return 0;
         }
         xcpy(slots, h->slots, h->nslots*(iz)sizeof(ExnSlot));
         abandon(h->slots, (u64)h->capslots*sizeof(ExnSlot));
         abandon(h->mark, (u64)h->capslots*sizeof(u32));
         xset(slots+h->nslots, 0, (want - h->nslots)*(iz)sizeof(ExnSlot));
-        xset(mark, 0, want*(iz)sizeof(u32));    // all clear between
+        xset(marks, 0, want*(iz)sizeof(u32));   // all clear between
         h->slots    = slots;                    //   collections
-        h->mark     = mark;
+        h->mark     = marks;
         h->capslots = want;
     }
     if (h->free[k]) {
@@ -173,13 +177,15 @@ static b32 exnroom(swashm_Store *s, i32 k)
         b = h->empty[--h->nempty];
     } else {
         if (h->nblocks == h->capblocks) {
+            byte *at    = s->region.beg;
             i32  want   = exndouble(h->capblocks);
             iz   n      = h->nblocks;
-            u8 **blocks = (u8 **)exnbytes(s, want*(i64)sizeof(u8 *), 0);
-            u8  *cls    = blocks ? (u8 *)exnbytes(s, want, 0) : 0;
-            i32 *empty  = cls ? (i32 *)exnbytes(s, want*(i64)sizeof(i32), 0)
+            u8 **blocks = (u8 **)exntake(s, want*(i64)sizeof(u8 *), 0);
+            u8  *cls    = blocks ? (u8 *)exntake(s, want, 0) : 0;
+            i32 *empty  = cls ? (i32 *)exntake(s, want*(i64)sizeof(i32), 0)
                               : 0;
             if (!empty) {
+                s->region.beg = at;
                 return 0;
             }
             xcpy(blocks, h->blocks, n*(iz)sizeof(u8 *));
@@ -193,7 +199,7 @@ static b32 exnroom(swashm_Store *s, i32 k)
             h->empty     = empty;           // nempty is 0 here
             h->capblocks = want;
         }
-        byte *p = exnbytes(s, EXN_BLOCK, 1);
+        byte *p = exntake(s, EXN_BLOCK, 1);
         if (!p) {
             return 0;
         }
@@ -274,7 +280,7 @@ static b32 exnroot(swashm_Store *s, swashm_Global *g, swashm_Table *t)
 }
 
 // The region bytes that n more elements of size bytes need, by
-// exnreserve's doublings from len and cap, each with exnbytes' padding.
+// exnreserve's doublings from len and cap, each with exntake's padding.
 static i64 exngrowbytes(i32 len, i32 cap, i32 n, iz size)
 {
     i64 r = 0;
@@ -294,6 +300,61 @@ static iz exnrootbytes(swashm_Store *s, i32 ng, i32 nt)
                          (iz)sizeof(swashm_Table *));
     iz  max = (iz)((uz)-1 >> 1);
     return r<max ? (iz)r : max;     // saturated: no region holds it
+}
+
+// The store-independent share of exnrootbytes (§3.8): the traced lists'
+// growth amortized at 4 entries per global or table, which with
+// swashm_storebytes' slack covers each list's whole history.
+static iz exnrootbound(i32 ng, i32 nt)
+{
+    return 4*(iz)sizeof(swashm_Global *)*ng +
+           4*(iz)sizeof(swashm_Table *)*nt;
+}
+
+// Every copy a doubling array ever takes when it holds at most n
+// elements of size bytes: capacities 16, 32, ... up to 2n sum to under
+// 4n + 32 elements, plus exntake's padding for each of at most 32.
+static u64 exngrowbound(u64 n, u64 size)
+{
+    return satadd(satmul(satadd(satmul(4, n), 32), size), 15*32);
+}
+
+// An upper bound of the region bytes s's heap takes over the store's
+// life (§3.8, swashm_exnbytes), from live, the most exception bytes
+// reachable at once at 32 + 16 per payload slot (with what swashm_newexn
+// makes in one outermost call), slots, the largest payload, and roots,
+// the most root words a collection scans. Pins add one root per 32
+// live bytes. Every threshold is at most t, so resident object bytes
+// stay within b: those live at the last collection plus those allocated
+// since. A block of a class is taken only when every block of that class
+// is full, so a class holds at most b / unit + 1 blocks, and the heap
+// takes a new one only when none is empty. Every object takes at least
+// 16 class bytes, and at least 32 in live's count. Slots retired at a
+// spent generation are not counted. -1 for a bad argument.
+static iz exnbound(i64 live, i32 slots, i64 roots)
+{
+    if (live<0 || roots<0 || slots<0 || slots>2*SWASHM_MAXPARAMS) {
+        return -1;
+    }
+    u64 l = (u64)live;
+    u64 t = satmul(EXN_ROOTWORDS, satadd((u64)roots, l/32));
+    t = t>l ? t : l;
+    t = t>(u64)EXN_MINTHRESH ? t : (u64)EXN_MINTHRESH;
+    u64 b  = satadd(l, t);              // resident object bytes
+    u64 nb = 0;                         // blocks
+    for (i32 k = 0; k <= exnclass(exnsize(slots)); k++) {
+        u64 unit = (u64)(EXN_BLOCK/exnclasses[k]*exnclasses[k]);
+        nb = satadd(nb, b/unit + 1);
+    }
+    u64 n = satadd(l/32, t/16);         // resident objects, so slots
+    u64 r = satmul(nb, EXN_BLOCK + 15);
+    r = satadd(r, exngrowbound(n,    sizeof(ExnSlot)));
+    r = satadd(r, exngrowbound(n,    sizeof(u32)));
+    r = satadd(r, exngrowbound(nb,   sizeof(u8 *)));
+    r = satadd(r, exngrowbound(nb,   1));
+    r = satadd(r, exngrowbound(nb,   sizeof(i32)));
+    r = satadd(r, exngrowbound(l/32, sizeof(u64)));     // pins
+    return satsize(r);
 }
 
 
@@ -319,16 +380,21 @@ static void exnmark(ExnMark *m, u64 w)
 // Mark the traced words among t's parameters in slots. Work counts the
 // traced slots only (§11.7), so untraced arguments, such as those of an
 // activation still at ENTER, never change collection fuel.
-static void exnmarktyped(ExnMark *m, CanonType *t, u64 *slots)
+static void exnmarkvals(ExnMark *m, u64 *vals, i32 n, u64 *slots)
 {
-    for (i32 i = 0, k = 0; i < t->nparams; i++) {
-        u64 cv = t->vals[i];
+    for (i32 i = 0, k = 0; i < n; i++) {
+        u64 cv = vals[i];
         if (cvtraced(cv)) {
             exnmark(m, slots[k]);
             m->work++;
         }
         k += (cv & 0xff)==VT_V128 ? 2 : 1;
     }
+}
+
+static void exnmarktyped(ExnMark *m, CanonType *t, u64 *slots)
+{
+    exnmarkvals(m, t->vals, t->nparams, slots);
 }
 
 // A frame of c at fp paused at cell: its traced locals, and the traced
@@ -403,11 +469,12 @@ struct ExnCollected {
 
 // A whole collection of s's heap (§11.7), with the traced words among
 // t's parameters at extra as more roots (a THROW's payload, which no
-// object holds yet), if t is nonzero, and the object keep names, if any
-// (the exception a throw carries, a root already: marked uncounted, so
-// that work, and fuel, are the same with or without it).
+// object holds yet), or with results among its results (a host
+// function's), if t is nonzero, and the object keep names, if any (the
+// exception a throw carries, a root already: marked uncounted, so that
+// work, and fuel, are the same with or without it).
 static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
-                               u64 keep)
+                               u64 keep, b32 results = 0)
 {
     ExnCollected r = {};
     ExnHeap     *h = &s->exns;
@@ -425,7 +492,9 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
             exnmarkregs(&m, x, &x->acts[d].outer);
         }
     }
-    if (t) {
+    if (t && results) {
+        exnmarkvals(&m, t->vals+t->nparams, t->nresults, extra);
+    } else if (t) {
         exnmarktyped(&m, t, extra);
     }
     exnmark(&m, keep);
@@ -524,6 +593,40 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
 static i64 collect(swashm_Store *s)
 {
     return exncollect(s, 0, 0, 0).work;
+}
+
+// At an outermost call's entry, with nothing running in s: collect when
+// allocated has passed the threshold, which only swashm_newexn's
+// objects can do, since every throw collects before passing it. The
+// call's arguments, typed by t, are roots. Charges no fuel: the host
+// made the garbage. Never at a resume, so that sliced and unsliced runs
+// collect at the same points and pay the same fuel.
+static void exnsettle(swashm_Store *s, CanonType *t, u64 *args)
+{
+    ExnHeap *h         = &s->exns;
+    i64      threshold = h->threshold ? h->threshold : (i64)EXN_MINTHRESH;
+    if (h->allocated > threshold) {
+        exncollect(s, t, args, 0);
+    }
+}
+
+// Where a host function called from Wasm returns, with status: collect
+// when allocated has passed the threshold, which only swashm_newexn's
+// objects can do, so that a call looping over a host function that
+// makes exceptions keeps the heap within peak live exceptions plus the
+// threshold (§3.8). The results, with OK, are roots, and the caller's
+// frame, paused at the call, holds the rest. Charges no fuel, as
+// exnsettle. Not where a host function runs as an activation's target
+// (the stub's ENTER): no Wasm runs there, and the host's words live
+// until it does (swashm.h).
+static void exnhostret(swashm_Exec *x, CanonType *t, u64 *args, i32 status)
+{
+    swashm_Store *s         = x->store;
+    ExnHeap      *h         = &s->exns;
+    i64           threshold = h->threshold ? h->threshold : (i64)EXN_MINTHRESH;
+    if (x->r.ip!=x->stub && h->allocated>threshold) {
+        exncollect(s, status==SWASHM_OK ? t : 0, args, 0, 1);
+    }
 }
 
 #ifdef SWASHM_TEST

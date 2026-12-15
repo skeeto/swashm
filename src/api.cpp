@@ -84,7 +84,11 @@ static i32 enter(swashm_Exec *x, i32 d)
 // (the swashm_Call slot encoding). args is x->r.top, with room for the
 // arguments and results. x->r.inst starts as f->inst, or for a host
 // function &store->hostinst. Running again ends the life of the last
-// uncaught exception (x->exn, swashm_Result.exn; M10).
+// uncaught exception (x->exn, swashm_Result.exn; M10). An outermost call
+// of a Wasm function, nothing running in the store, first collects the
+// exceptions the host made and dropped once they pass the threshold
+// (exnsettle, §3.8). Not of a host function: no Wasm runs, and the
+// host's words live until it does (swashm.h).
 static i32 invoke(swashm_Exec *x, swashm_Func *f, u64 *args)
 {
     swashm_Store *s = x->store;
@@ -111,6 +115,9 @@ static i32 invoke(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->need       = 0;
     x->exn        = 0;
     x->stopdepth  = 0;              // the last failure is this call's
+    if (!d && !s->depth && !f->host) {
+        exnsettle(s, f->type, args);
+    }
     return enter(x, d);
 }
 
@@ -318,6 +325,15 @@ swashm_Result swashm_instantiate(swashm_Exec *x, swashm_Module *m,
     return instantiate(x, m, imports, n);
 }
 
+swashm_Size swashm_instancebytes(swashm_Module *m, swashm_Config *config)
+{
+    StoreConf sc = storeconf(config);
+    if (!m || m->magic!=M_MODULE || !sc.ok || !instancefits(m, &sc.c)) {
+        return -1;
+    }
+    return instancebound(m, sc.c.alloc != 0);
+}
+
 static b32 islinker(swashm_Linker *l)
 {
     return l && l->magic==M_LINKER && isstore(l->store);
@@ -362,6 +378,19 @@ swashm_Linker *swashm_newlinker(swashm_Store *s)
         l->store = s;
     }
     return l;
+}
+
+// newlinker, then swashm_define's entry and copied names per new name
+// (§3.8): store.cpp's objbytes, as for the other constructors.
+swashm_Size swashm_linkerbytes(swashm_Size entries, swashm_Size namebytes)
+{
+    if (entries<0 || namebytes<0) {
+        return -1;
+    }
+    u64 r = objbytes(1, sizeof(swashm_Linker), alignof(swashm_Linker));
+    r = satadd(r, satmul((u64)entries, objbytes(1, sizeof(LinkEntry),
+                                                alignof(LinkEntry))));
+    return satsize(satadd(r, (u64)namebytes));
 }
 
 int swashm_define(swashm_Linker *l, swashm_Str module, swashm_Str name,
@@ -479,6 +508,26 @@ swashm_Extern swashm_exportat(swashm_Instance *inst, swashm_Size i)
     }
     return exportext(inst, i);
 }
+
+#ifdef SWASHM_TEST
+// build makes every table and global before any phase can fail, so a
+// failed or suspended instance has them all.
+swashm_Table *swashm_testtable(swashm_Instance *inst, int index)
+{
+    if (!isinstance(inst) || index<0 || index>=inst->module->ntables) {
+        return 0;
+    }
+    return inst->tables[index];
+}
+
+swashm_Global *swashm_testglobal(swashm_Instance *inst, int index)
+{
+    if (!isinstance(inst) || index<0 || index>=inst->module->nglobals) {
+        return 0;
+    }
+    return inst->globals[index];
+}
+#endif
 
 swashm_Memory *swashm_memoryof(swashm_Instance *inst, int index)
 {
@@ -843,6 +892,11 @@ int swashm_exnargs(swashm_Store *s, unsigned long long exn,
         slot += typewidth(t->sig[i]);
     }
     return t->nparams;
+}
+
+swashm_Size swashm_exnbytes(swashm_Size live, int slots, swashm_Size roots)
+{
+    return exnbound(live, slots, roots);
 }
 
 

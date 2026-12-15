@@ -1867,7 +1867,27 @@ struct Host {
                                     //   call, 0 never: see maybecollect
     i64          collected;         //   collections made so far
     i64          entries;           //   host calls counted for it
+    u64          held[2];           // main's, side's x->exn, maybe: see
+                                    //   holds
 };
+
+// Note w as the exception x may still hold in x->exn (swashm.h: until
+// it runs again), 0 when it holds none. x->exn changes only as a call
+// starts on x (cleared), a host function's swashm_throw on x returns
+// SWASHM_EXCEPTION, or Wasm on x throws past a host call or the exec's
+// bottom, which the harness sees as a reentrant call's SWASHM_EXCEPTION
+// (the outermost call's is its Result.exn). A catch clears it unseen,
+// so a noted word is only one the exec may hold: fuzz_eh's heapcheck
+// counts it, and its arguments, as maybe live, never as reachable.
+[[maybe_unused]]
+static void holds(Host *h, swashm_Exec *x, u64 w)
+{
+    if (x == h->main) {
+        h->held[0] = w;
+    } else if (x == h->side) {
+        h->held[1] = w;
+    }
+}
 
 // M10's rethrow stop (§11.7, §16 question 12): when a host function's
 // exception is rethrown at its call site, a rerun would call the host
@@ -1995,17 +2015,31 @@ static b32 rethrowstop(swashm_Exec *x, swashm_Result res)
 // collection scans their reference maps, the host call's pinned
 // arguments and any exec's x->exn: roots no collection between calls
 // sees. A collection walks every frame, so a target may have only
-// every Host.collect-th call collect, the first included. Resumed calls
-// don't count, so a run that stops in the host function collects when
-// one that doesn't does (nothing ran in between).
+// every Host.collect-th call collect, the first included, and even
+// then, with fuel for hundreds of thousands of host calls and stacks
+// thousands of frames deep, an input could cost billions of frame scans
+// that nothing pays for (fuzz_chaos's slow units). So with Host.collect
+// above 1, of the k-th such call, only the first COLLECTS and then each
+// k a power of two collect: under COLLECTS + 64 collections per run.
+// With 1 (fuzz_eh's), every call collects, so that every host call's
+// frame roots are checked: without chaos, smith's call budget global
+// (SMITH_BUDGET entries per call) keeps the stack shallow, so each
+// collection's walk stays short. Resumed calls don't count, so a run
+// that stops in the host function collects when one that doesn't does
+// (nothing ran in between), and the schedule follows the entry count
+// alone, alike in every run a target compares.
 [[maybe_unused]]
 static void maybecollect(swashm_Call *c)
 {
+    enum { COLLECTS = 64 };
     Host *h = (Host *)c->user;
     forgetrethrow(c->exec);         // a host function runs on it now
     if (h->collect && !c->resumed && !(h->entries++ % h->collect)) {
-        swashm_testcollect(h->store);
-        h->collected++;
+        i64 k = (h->entries - 1) / h->collect;
+        if (h->collect==1 || k<COLLECTS || !(k & (k-1))) {
+            swashm_testcollect(h->store);
+            h->collected++;
+        }
     }
 }
 
@@ -2198,6 +2232,7 @@ static int hostreenter(swashm_Call *c)
     }
     h->depth++;
     h->sidedepth += x == h->side;
+    holds(h, x, 0);                         // a call clears x->exn
     swashm_Result r = swashm_call(x, f, args, sig.nparams,
                                   results, sig.nresults);
     for (i32 n = 0;; n++) {
@@ -2208,6 +2243,9 @@ static int hostreenter(swashm_Call *c)
               (outer && rethrown),
               "a reentrant stop's resumability breaks §2.2");
         stopped |= isstop(r.status);
+        if (r.status == SWASHM_EXCEPTION) {
+            holds(h, x, r.exn);
+        }
         if (!r.resumable || !resume || n==RESUMES) {
             break;
         }
@@ -2234,8 +2272,14 @@ static int hostreenter(swashm_Call *c)
         // already, or passed on from the side's
         h->throws++;
         unpool(h, c->exec);
-        return hostthrew(c->exec, x==c->exec ? SWASHM_EXCEPTION
-                                             : swashm_throw(c, r.exn));
+        if (x == c->exec) {
+            return hostthrew(c->exec, SWASHM_EXCEPTION);
+        }
+        i32 s = swashm_throw(c, r.exn);
+        if (s == SWASHM_EXCEPTION) {
+            holds(h, c->exec, r.exn);
+        }
+        return hostthrew(c->exec, s);
     }
     if (r.status != SWASHM_OK) {
         return r.status;
@@ -2324,7 +2368,11 @@ static int hostexnthrow(swashm_Call *c)
     if (h->throwints && !below(h->throwints, 2)) {
         interrupt(h->main);         // §11.7's interrupt at a host throw
     }
-    return hostthrew(c->exec, swashm_throw(c, e));
+    i32 s = swashm_throw(c, e);
+    if (s == SWASHM_EXCEPTION) {
+        holds(h, c->exec, e);
+    }
+    return hostthrew(c->exec, s);
 }
 
 [[maybe_unused]]
@@ -2340,6 +2388,9 @@ static int hostexnrethrow(swashm_Call *c)
     unpool(h, c->exec);
     i32 s = swashm_throw(c, c->slots[0]);
     h->throws += s == SWASHM_EXCEPTION;
+    if (s == SWASHM_EXCEPTION) {
+        holds(h, c->exec, c->slots[0]);
+    }
     return hostthrew(c->exec, s);   // fuzz_chaos forges words: no check
 }
 
@@ -2830,6 +2881,7 @@ static swashm_Result startcall(Run *r, Exports *e, Args *a, swashm_Val *res)
         }
     }
     swashm_Signature sig = e->sig[a->func];
+    holds(&r->host, r->x, 0);       // a call clears x->exn
     return swashm_call(r->x, f, args, a->n, res, sig.nresults);
 }
 

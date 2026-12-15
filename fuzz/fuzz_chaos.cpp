@@ -18,7 +18,8 @@
 // and lengths, memory indexes, table64 indexes, typed references and
 // exnref handles too (§11.7: each checked on use, never followed).
 // With exceptions in the module, every 16th host function call first
-// collects the exception heap (smith.cpp's maybecollect), so that
+// collects the exception heap (smith.cpp's maybecollect, which backs
+// off after its first 64 to a bounded number per run), so that
 // collections scan the scribbled slots of the frames below it, the
 // traced ones through exnget (§11.7: garbage there can only fail the
 // check). Seeds: any bytes. Owner: M2 smith; host collections, M10

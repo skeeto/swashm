@@ -45,6 +45,7 @@ static i32 unit_failures;
 #include "unit_memref.inc"
 #include "unit_simd.inc"
 #include "unit_exn.inc"
+#include "unit_region.inc"
 #include "unit_core.inc"
 
 
@@ -454,8 +455,14 @@ static void unit_zeroslots()
     expect(buf[0] == ~0ull);
 }
 
-int main()
+int main(int argc, char **argv)
 {
+    if (argc>1 && streq(cstr(argv[1]), cstr("steady"))) {
+        unit_steady();         // the long run, CTest unit-steady
+        printf("unit steady: %d checks, %d failed\n", unit_checks,
+               unit_failures);
+        return unit_failures != 0;
+    }
     unit_alloc();
     unit_tables();
     unit_run();
@@ -475,6 +482,7 @@ int main()
     unit_memref();
     unit_simd();
     unit_exn();
+    unit_region();
     unit_core();
     printf("unit: %d checks, %d failed\n", unit_checks, unit_failures);
     return unit_failures != 0;

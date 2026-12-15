@@ -4,8 +4,8 @@
 // embedding.cmake extracts the guide's blocks into embedding.c, which
 // this file includes. Each recipe then runs on a small module, built
 // with wat2wasm and the 2.0 flags from the wat beside its bytes:
-// runonce, loadsized and the sandbox, runquanta against a bulk
-// operation larger than its budget, hostprint and report, hostforeach,
+// runonce, loadsized and the sandbox, sizedstore, runquanta against a
+// bulk operation larger than its budget, hostprint and report, hostforeach,
 // the memory hooks (mmap or VirtualAlloc, and the buffer pool), and on
 // POSIX calltimed. Prints what the recipes print, then a count of the
 // checks; exits nonzero if any failed.
@@ -154,6 +154,35 @@ static void testrunonce(void)
     EXPECT(runonce(&perm, scratch, WASM(needswasm), &region, "f", 7) ==
            SWASHM_BADCALL);
     free(mem);
+}
+
+// sizedstore: a region of exactly the bounds' sum holds the store, an
+// exec and the instance, and a hundred thousand calls need nothing more
+static void testsized(void)
+{
+    Loaded     ld = loadsized(WASM(squarewasm));
+    SizedStore ss;
+    memset(&ss, 0, sizeof(ss));
+    if (ld.module) {
+        ss = sizedstore(ld.module, 1024);
+    }
+    EXPECT(ss.store && ss.exec && ss.inst);
+    if (!ss.inst) {
+        free(ss.mem);
+        free(ld.mem);
+        return;
+    }
+    swashm_Func *f      = exportfn(ss.inst, "f");
+    int          failed = 0;
+    for (int i = 0; i < 100000; i++) {
+        swashm_Val a = i32val(i & 0xff);
+        swashm_Val v;
+        swashm_Result r = swashm_call(ss.exec, f, &a, 1, &v, 1);
+        failed += r.status!=SWASHM_OK || v.as.i32!=(i&0xff)*(i&0xff);
+    }
+    EXPECT(!failed);
+    free(ss.mem);
+    free(ld.mem);
 }
 
 // runquanta keeps to its budget even when one step needs more than a
@@ -353,6 +382,7 @@ static void testcalltimed(void)
 int main(void)
 {
     testrunonce();
+    testsized();
     testrunquanta();
     testhost();
     testhooks();

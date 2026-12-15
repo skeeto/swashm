@@ -151,6 +151,7 @@ enable_language(C)
 add_executable(swashm-unit unit.cpp)
 swashm_flags(swashm-unit)
 add_test(NAME unit COMMAND swashm-unit)
+add_test(NAME unit-steady COMMAND swashm-unit steady)
 
 # The public API from C (embed's tests/api.c), on the library itself,
 # as strict C99 (§9.3). api-c99 checks the same flags on their own, so

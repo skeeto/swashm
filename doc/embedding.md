@@ -343,6 +343,95 @@ Discarding a region discards the store and everything in it. Nothing in
 swashm keeps a pointer to a store elsewhere, so this is the whole
 teardown, plus `swashm_release` when there is a hook.
 
+**Sizing a store exactly.** A store that lives long, such as one per
+document, can be sized before it exists, and then never runs out. The
+sizing functions in `swashm.h` are upper bounds, computed from
+configurations and modules alone without allocating:
+
+| Function | For |
+|---|---|
+| `swashm_storebytes()` | the store itself |
+| `swashm_execbytes(xc, conf)` | each exec |
+| `swashm_instancebytes(m, conf)` | each instantiation that returns an instance, its memories at their min size unless hooked |
+| `swashm_externbytes(type, conf)` | each extern the host makes (`swashm_newfunc` with its `swashm_newfunctype`, `swashm_newtable`, `swashm_newglobal`, `swashm_newmemory`, `swashm_newtag`), at its type |
+| `swashm_linkerbytes(entries, namebytes)` | each linker, by the names it defines |
+| `swashm_exnbytes(live, slots, roots)` | the exception heap (3.0), from the most exception bytes reachable at once, the largest payload and the exnref words a collection scans |
+
+Their sum, with one config, holds all of these made in any order, and
+calls add nothing beyond the exception heap's bound, whatever their
+outcome. So a region of exactly that size never fails with `OOM`
+except where the program asks for more: `memory.grow` or `table.grow`
+(which then return -1, so cap them with `mempages` and `tableelems`),
+the same from your host functions (`swashm_tablegrow`, `swashm_memgrow`
+without a hook, constructors), or more live exceptions than `live`
+said. Count as live the exceptions your host makes with `swashm_newexn`
+while no Wasm runs in between: in one host function call (with what
+you make while it is suspended), or between two calls. A sizing
+function returns -1 for what the constructor or `swashm_instantiate`
+would refuse whatever the store holds, such as a bad value type, or a
+module whose memory or table starts above `mempages` or `tableelems`.
+The bounds hold summed, not
+one by one, and they are generous: the store's shared lists are charged
+ahead for their doublings.
+
+```c
+typedef struct {
+    char            *mem;       // the region, for the host to free
+    swashm_Store    *store;
+    swashm_Exec     *exec;
+    swashm_Instance *inst;
+    swashm_Result    init;      // the instantiation's outcome
+} SizedStore;
+
+// A store for one instance of m, which imports nothing, in a region of
+// exactly the bounds' sum: the store, an exec with a 64 KiB stack, the
+// instance, and an exception heap for up to live bytes of exceptions
+// reachable at once, of at most 16 payload slots each (32 + 16 per
+// slot bytes apiece). Calls never need more region, however long the
+// store lives, unless the module grows a memory or a table.
+SizedStore sizedstore(swashm_Module *m, swashm_Size live)
+{
+    SizedStore        r;
+    swashm_Config     conf;
+    swashm_ExecConfig xc;
+    memset(&r, 0, sizeof(r));
+    memset(&conf, 0, sizeof(conf));
+    memset(&xc, 0, sizeof(xc));
+    conf.mempages = 1024;               // 64 MiB at most per memory
+    xc.stack      = 1<<16;
+    xc.frames     = 1024;
+
+    swashm_Size parts[] = {
+        swashm_storebytes(),
+        swashm_execbytes(&xc, &conf),
+        swashm_instancebytes(m, &conf),
+        swashm_exnbytes(live, 16, 64),  // 64 exnref words in roots
+    };
+    swashm_Size len = 0;
+    for (int i = 0; i < (int)(sizeof(parts)/sizeof(*parts)); i++) {
+        if (parts[i]<0 || parts[i]>PTRDIFF_MAX-len) {
+            return r;                   // refused, or too large
+        }
+        len += parts[i];
+    }
+    r.mem = malloc((size_t)len);
+    if (!r.mem) {
+        return r;
+    }
+    swashm_Arena region = {r.mem, r.mem + len};
+    r.store = swashm_newstore(&region, &conf);
+    r.exec  = swashm_newexec(r.store, &xc);    // these fit: no OOM
+    r.init  = swashm_instantiate(r.exec, m, 0, 0);
+    r.inst  = r.init.status==SWASHM_OK ? r.init.instance : 0;
+    return r;
+}
+```
+
+A host that makes host functions or other externs adds
+`swashm_externbytes` for each, at the type it makes it with, and
+`swashm_linkerbytes` for a linker. With a memory hook, pass the config
+with the hook: memories then count only their records.
+
 `swashm-run` uses one fixed-size region (`-R`, in MiB), takes the store
 from it, and reports a store region too small for its setup.
 
@@ -1027,6 +1116,14 @@ may declare, import and export tags, and throw and catch exceptions
   pay stops with `SWASHM_OUTOFFUEL` before anything changes, resumable,
   except a rethrow at a host function's call site: resuming would run
   the host function again, so that call ends, not resumable.
+- **Region.** The heap takes 16 KiB blocks from the store region and
+  reuses them, so its use is a high-water mark within
+  `swashm_exnbytes(live, slots, roots)` (§3, "Sizing a store exactly").
+  Exceptions you make with `swashm_newexn` and drop are collected by a
+  later throw or, free of fuel, when a host function called from Wasm
+  returns or the next outermost call of a Wasm function starts. A
+  throw that finds no room even after collecting ends the call with
+  `SWASHM_OOM`, not resumable; the exec is idle and the store usable.
 
 ```c
 typedef struct {

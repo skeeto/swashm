@@ -4,9 +4,10 @@
 // alone (design §12.3). Their oracles need a little more: the plain
 // translation (§6.12), OOM injection (§9.5), the chaos hook (§9.5) and
 // each load's work (§5.5), and from M10 a forced collection of the
-// exception heap (§11.7). These functions exist only in a library built
-// with SWASHM_TEST (CMake's swashm-testlib), which, unlike a normal
-// build, keeps this process-wide state. Owner: the lead.
+// exception heap (§11.7) and an instance's roots of it in any state.
+// These functions exist only in a library built with SWASHM_TEST
+// (CMake's swashm-testlib), which, unlike a normal build, keeps this
+// process-wide state. Owner: the lead.
 //
 // This is free and unencumbered software released into the public domain.
 #ifndef SWASHM_TEST_H
@@ -53,6 +54,18 @@ typedef struct {            // 3.0 (M10): a store's exception heap
 // between calls or from inside a host function, never from another
 // thread. Zero for anything but a store.
 swashm_TestExn swashm_testcollect(struct swashm_Store *);
+
+struct swashm_Instance;     // swashm.h's swashm_Instance
+struct swashm_Table;        // swashm.h's swashm_Table
+struct swashm_Global;       // swashm.h's swashm_Global
+
+// The instance's table or global at a module index, imports first, in
+// any state: unlike swashm_exportat, also when instantiation failed
+// (its start function trapped or threw) or is suspended, whose tables
+// and globals stay in the store, roots of its exception heap. Null for
+// anything but an instance or an index out of range.
+struct swashm_Table  *swashm_testtable(struct swashm_Instance *, int index);
+struct swashm_Global *swashm_testglobal(struct swashm_Instance *, int index);
 
 #ifdef __cplusplus
 }

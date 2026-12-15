@@ -1349,18 +1349,25 @@ struct Xlat {                   // one function body, validator and translator
 // store-relative ids, from one without CV_REC; cvcheck from a host's
 // swashm_Type, 0 if it is not valid in the store; cvfromvt from a
 // module's ValType, through inst->types.
+// canonbound and canonhostbytes are the store-independent bounds of the
+// region sizing functions (§3.8): canonbytes' per-type space with
+// byid's growth amortized at 4 entries per type, for a module's types
+// and for one host type of nvals values (with what canonhost borrows).
 [[maybe_unused]] static b32 vtsub(swashm_Module *, ValType a, ValType b);
 [[maybe_unused]] static i32 typegroups(Loader *, Reader *);
 [[maybe_unused]] static CanonType *canonfind(swashm_Store *, swashm_Module *,
                                              i32 group,
                                              CanonType **map, i64 *budget);
 [[maybe_unused]] static iz canonbytes(swashm_Store *, swashm_Module *);
+[[maybe_unused]] static iz canonbound(swashm_Module *);
+[[maybe_unused]] static iz canonhostbytes(i32 nvals);
 [[maybe_unused]] static CanonType *canonadd(swashm_Store *, swashm_Module *,
                                             i32 group, CanonType **map);
 [[maybe_unused]] static CanonType *canonhost(swashm_Store *,
                                              swashm_Type *params, i32 np,
                                              swashm_Type *results, i32 nr);
 [[maybe_unused]] static swashm_Type cvpublic(u64 cv);
+[[maybe_unused]] static u64         cvform(swashm_Type);
 [[maybe_unused]] static u64         cvcheck(swashm_Store *, swashm_Type);
 [[maybe_unused]] static u64         cvfromvt(ValType, CanonType **types);
 
@@ -1727,6 +1734,14 @@ static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1)
 [[maybe_unused]]
 static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
                                  swashm_Extern *imports, iz nimports);
+// instancebound: a store-independent upper bound of one instantiation's
+// region bytes (§3.8): planbytes with the store's shared lists amortized
+// and plan's back temporaries; never below planbytes plus them, summed
+// with swashm_storebytes and every earlier bound in the store.
+// instancefits: whether a store of that config takes the module's own
+// memories and tables at their initial sizes (plan's SWASHM_LIMIT).
+[[maybe_unused]] static iz instancebound(swashm_Module *, b32 hooked);
+[[maybe_unused]] static b32 instancefits(swashm_Module *, swashm_Config *);
 
 // api.cpp: the one way into run() from the host side. x->r.inst starts
 // as f->inst for a Wasm function, &store->hostinst for a host function.
@@ -1783,6 +1798,15 @@ static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
 // a full region, changing nothing; exnrootbytes is the region space
 // exnroot needs for ng more globals and nt more tables, for
 // instantiate's one-shot sizing (§8.1), after which they cannot fail.
+// exnrootbound is exnrootbytes' store-independent bound, amortized at 4
+// entries per global and table (§3.8). exnbound bounds the region a
+// heap takes over the store's life, for swashm_exnbytes: -1 for a bad
+// argument. exnsettle collects, charging nothing, when allocated has
+// passed the threshold; api.cpp's invoke calls it at an outermost call
+// of a Wasm function with nothing running in the store, the call's
+// arguments typed by t. exnhostret likewise, where a host function
+// called from Wasm returns with status (interp.cpp's callhostfn), its
+// results at args, typed by t, roots when status is OK.
 // catchat is the innermost Catch of c holding cell, or 0; refmapat the
 // map of c at cell, or 0 (§11.7's tables, above). swashm_testcollect
 // (swashm_test.h) is exn.cpp's too.
@@ -1795,5 +1819,11 @@ enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
 [[maybe_unused]] static b32     exnroot(swashm_Store *, swashm_Global *g,
                                         swashm_Table *t);
 [[maybe_unused]] static iz      exnrootbytes(swashm_Store *, i32 ng, i32 nt);
+[[maybe_unused]] static iz      exnrootbound(i32 ng, i32 nt);
+[[maybe_unused]] static iz      exnbound(i64 live, i32 slots, i64 roots);
+[[maybe_unused]] static void    exnsettle(swashm_Store *, CanonType *t,
+                                          u64 *args);
+[[maybe_unused]] static void    exnhostret(swashm_Exec *, CanonType *t,
+                                           u64 *args, i32 status);
 [[maybe_unused]] static Catch  *catchat(Code *, i32 cell);
 [[maybe_unused]] static RefMap *refmapat(Code *, i32 cell);
