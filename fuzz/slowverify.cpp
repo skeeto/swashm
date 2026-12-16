@@ -191,7 +191,7 @@ static b32 slowinsn(SlowState *s, i64 at, i64 len)
     i64 imm = ip[1].ri.i;
     b32 mx  = in.format==FMT_MEMX || in.format==FMT_LANEMEMX;
 
-    if (in.flags & STUB) {
+    if (in.flags & (STUB|LINKED)) {
         return 0;
     }
     // Which formats may carry indexes, and where: MEMX and LANEMEMX

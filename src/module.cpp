@@ -2360,7 +2360,7 @@ static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
     }
     if (!e.status) {
         for (i32 i = 0; i < d.ndefined; i++) {
-            linkcode(m, m->codes+i, ld->labels);
+            linkcode(m, m->codes+i, ld->labels, ld->plain);
         }
         #ifdef SWASHM_TEST
         affirm(perm->beg - (byte *)m <= (iz)SWASHM_LOAD_PERM_PER_BYTE*wasm.len + SWASHM_LOAD_PERM_FIXED);

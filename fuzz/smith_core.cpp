@@ -1554,6 +1554,50 @@ static void genprologue(Gen *g, i32 index)
     emit(g, 0x24, b);
 }
 
+// Sets to declared locals at entry, before the prologue, while the
+// translator has emitted nothing: a zero is design §6.4 rule 7's skip
+// (the local already holds entry's zero), and a nonzero first, set back
+// to zero after, is its guard (a cell is there, so the zero is kept).
+// Each set leaves the local as entry made it, so the function computes
+// what it did without them, and plain and optimized must agree (the
+// twin). No input byte chooses: the budget's low bits pick, and the
+// budget is restored, so every input keeps its choices, the harness's
+// stream included, and gains only these sets. Func.entry records them
+// for the census.
+static void entrysets(Gen *g)
+{
+    i32 left = g->left;
+    if (left%4 != 1) {
+        return;
+    }
+    i32 n     = 1 + left/4%4;
+    b32 guard = left/16%2;
+    for (i32 i = 0; i<g->f->nuser && n>0; i++) {
+        i32 l = g->ft->np + i;
+        u8  t = localtype(g, l);
+        if (istyped(t)) {
+            continue;                   // non-null, or no plain null
+        }
+        if (guard && t>=T_F64 && t<=T_I32) {
+            switch (t) {                // -0.0: nonzero bits
+            case T_I32: emit(g, 0x41, 0, 0, 1);                     break;
+            case T_I64: emit(g, 0x42, 0, 0, 1);                     break;
+            case T_F32: emit(g, 0x43, 0, 0, 0x80000000);            break;
+            case T_F64: emit(g, 0x44, 0, 0, (i64)((u64)1 << 63));   break;
+            }
+            emit(g, 0x21, l);
+            guard       = 0;
+            g->f->entry = 2;
+        }
+        genzero(g, t);
+        emit(g, 0x21, l);
+        pop(g, t);
+        g->f->entry += !g->f->entry;
+        n--;
+    }
+    g->left = left;
+}
+
 static void genfunc(Module *m, Src *s, i32 index)
 {
     Gen g   = {};
@@ -1574,6 +1618,7 @@ static void genfunc(Module *m, Src *s, i32 index)
     g.ctl[g.nctl++] = fr;
     putmark(&g, fr.mark);
 
+    entrysets(&g);
     genprologue(&g, index);
     i32 live = g.f->len;            // with config.recurse, no body runs
     initlocals(&g);                 // the non-null ones (FUNCREFS)

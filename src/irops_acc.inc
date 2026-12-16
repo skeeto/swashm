@@ -22,7 +22,9 @@
 //
 // The ops are the 36 hottest consumers of the kernels' profiles, without
 // SELECT (its fusion is §10.3's queue item 2), and I64STORE2, whose
-// first store memops feeds from acc. Owner: M5 fused.
+// first store memops feeds from acc. Owner: M5 fused. Last, SELECT_AC
+// (speed review 2026-12-15): heapsort's selects follow the compare
+// that makes their condition. It keeps SELECT's branch.
 //
 // This is free and unencumbered software released into the public domain.
 //  op            field format flags
@@ -84,3 +86,4 @@ ACC(F64MULSUBR,  A, DABC, PRODUCES|ACCPUT)
 ACC(F64MULSUBR,  B, DABC, PRODUCES|ACCPUT)
 ACC(F64MULSUBR,  C, DABC, PRODUCES|ACCPUT)
 ACC(I64STORE2,   D, SAI,  TRAPS)
+ACC(SELECT,      C, SEL,  PRODUCES|ACCPUT)

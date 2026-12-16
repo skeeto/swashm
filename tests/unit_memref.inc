@@ -997,6 +997,100 @@ static void unit_memref_helpers()
     expect(segdropped(bits, 9) && !segdropped(bits, 8));
 }
 
+// I32LOAD8UBRTABLE (§6.13), hand-linked before its BRTABLE: in-range
+// and default edges, the value left in its slot, a trapping load that
+// writes nothing, a stop at the table that resumes from the slot even
+// when memory changed meanwhile, and a jump straight to the table.
+static Cell *mrbrtable(MrEnv *e)
+{
+    mrclear(e);
+    mrri(e, IR_I32LOAD8UBRTABLE, 5, 3, 1);   // stack[3] + 1
+    Cell *t = e->ir + e->len;
+    e->len += 3 + 3;                        // k = 2: 0, 1, the default
+    for (i32 i = 0; i < 6; i++) {
+        t[i].k = 0;
+    }
+    t[0].h    = e->labels[IR_BRTABLE];
+    t[1].r.a  = 5;
+    t[2].w.lo = 2;
+    i32   at[3];
+    Cell *br[2];
+    for (i32 k = 0; k < 3; k++) {           // arm k: stack[7] = 100*(k+1)
+        at[k] = e->len;
+        mrri(e, IR_CONST32, 7, 0, 100*(k+1));
+        if (k < 2) {
+            br[k] = mrop(e, IR_BR);         // to the end, mrgo's EXIT
+        }
+    }
+    for (i32 k = 0; k < 2; k++) {
+        br[k][1].br.disp = (i32)(e->ir + e->len - (br[k] + 1));
+    }
+    for (i32 k = 0; k < 3; k++) {
+        t[3+k].br.disp = (i32)(at[k] - (t+3+k - e->ir));
+        t[3+k].br.cost = (u16)(k + 1);
+    }
+    return t;
+}
+
+static void unit_memref_brtable(MrEnv *e)
+{
+    swashm_Exec *x = &e->x;
+    for (i32 v = 0; v < 5; v++) {
+        mrreset(e);
+        mrbrtable(e);
+        mrmembuf[101] = (u8)v;
+        e->stack[3]   = 100;
+        expect(mrgo(e) == SWASHM_OK);
+        i32 k = v<2 ? v : 2;
+        expect(e->stack[5]==(u64)v && e->stack[7]==(u64)(100*(k+1)));
+        expect(x->fuel == 1000-(k+1));
+    }
+
+    // The table reads (u32) of the slot: a byte is never out of range
+    // here, so the 255 edge takes the default
+    mrreset(e);
+    mrbrtable(e);
+    mrmembuf[101] = 255;
+    e->stack[3]   = 100;
+    expect(mrgo(e)==SWASHM_OK && e->stack[5]==255 && e->stack[7]==300);
+
+    // Out of bounds: a trap at the load, before the table, writing nothing
+    mrreset(e);
+    mrbrtable(e);
+    e->stack[3] = 65535;
+    expect(mrgo(e) == SWASHM_TRAP);
+    expect(x->trap==SWASHM_TRAP_MEMORY && x->r.ip==e->ir);
+    expect(e->stack[5]==0xdeadbeef && e->stack[7]==0xdeadbeef);
+    expect(x->fuel == 1000);
+
+    // A stop at the table: the load is done and in its slot, so the host
+    // may rewrite the byte, and the resume still takes the loaded arm
+    mrreset(e);
+    Cell *t = mrbrtable(e);
+    mrmembuf[101] = 1;
+    e->stack[3]   = 100;
+    x->fuel       = 1;
+    expect(mrgo(e) == SWASHM_OUTOFFUEL);
+    expect(x->r.ip==t && x->need==2 && x->fuel==1);
+    expect(e->stack[5]==1 && e->stack[7]==0xdeadbeef);
+    mrmembuf[101] = 0;
+    x->fuel = 10;
+    expect(mrresume(e) == SWASHM_OK);
+    expect(e->stack[7]==200 && x->fuel==8);
+
+    // A jump to the table itself reads its slot
+    mrreset(e);
+    t = mrbrtable(e);
+    mrop(e, IR_EXIT);
+    e->code.len = e->len;
+    e->stack[5] = 0;
+    x->r.ip   = t;
+    x->r.fp   = e->stack;
+    x->r.rec  = e->recs;
+    x->r.inst = &e->inst;
+    expect(run(x, 0)==SWASHM_OK && e->stack[7]==100 && x->fuel==999);
+}
+
 static void unit_memref()
 {
     static MrEnv env;
@@ -1014,4 +1108,5 @@ static void unit_memref()
     unit_memref_bulk(&env);
     unit_memref_table(&env);
     unit_memref_misc(&env);
+    unit_memref_brtable(&env);
 }

@@ -472,7 +472,7 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
                           IR_BRTABLE, IR_BRM, IR_BRCOPY};
             op = ends[rdbelow(r, countof(ends))];
         }
-        if (irinfo[op].flags & STUB) {
+        if (irinfo[op].flags & (STUB|LINKED)) {
             continue;
         }
         IrInfo       in  = irinfo[op];
@@ -991,7 +991,7 @@ static void fvrun(swashm_Module *m, i32 k, Code *v, u64 seed)
     if (fit) {
         void *const *labels = 0;
         run(0, &labels);
-        linkcode(m, m->codes+k, labels);
+        linkcode(m, m->codes+k, labels, 0);
 
         swashm_Arena region = {(char *)a.beg, (char *)a.end};
         swashm_Store *s = swashm_newstore(&region, 0);
@@ -1090,6 +1090,9 @@ static i32 fvunlink(swashm_Module *m, Code *c, Cell *ir)
         }
         if (op < 0) {
             return -1;
+        }
+        if (op == IR_I32LOAD8UBRTABLE) {
+            op = IR_I32LOAD8U;              // LINKED: the op it came from
         }
         ir[i].k = 0;
         ir[i].op = (u64)op;

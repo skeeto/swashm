@@ -1346,6 +1346,137 @@ static void unit_xplain()
     expect(unit_xcount(c, IR_CANONF32) == 0);
 }
 
+// A zero set to a declared local before anything is emitted at the top
+// level emits nothing: entry zeroed it (§6.4 rule 7). Parameters, -0.0,
+// a set after a write, a block or an if, and a set in a loop that starts
+// at cell zero keep their CONST; plain mode keeps every one. Each body
+// runs in both modes for identical results and fuel.
+static void unit_xentryzero()
+{
+    XT *x = &unit_xt;
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "i:i");
+    XFUNC(x, 1,
+        0x03, 0x01, 0x7f, 0x01, 0x7e, 0x01, 0x7c,   // (local i32 i64 f64)
+        0x41, 0x00, 0x21, 0x01,             // i32.const 0 local.set 1
+        0x42, 0x00, 0x21, 0x02,             // i64.const 0 local.set 2
+        0x41, 0x00, 0x21, 0x01,             // i32.const 0 local.set 1
+        0x44, 0,0,0,0,0,0,0,0x80, 0x21, 0x03,   // f64.const -0 local.set 3
+        0x20, 0x01,                         // local.get 1
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    Code *c  = x->codes + 1;
+    Cell *ir = c->ir;
+    expect(ir[0].op==IR_CONST64 && ir[1].r.d==3);
+    expect(ir[2].k == 0x8000000000000000);
+    expect(unit_xcell(ir+3, IR_RET1, 0, 1, 0, 0) && c->len==5);
+    x->plain = 1;
+    expect(unit_xok(unit_xload(x)));
+    expect(unit_xcount(c, IR_CONST32)==3 && unit_xcount(c, IR_CONST64)==1);
+    u64 a[1] = {7};
+    u64 w[1] = {0};
+    u64 one[1] = {1};
+    unit_xboth(x, 1, a, 1, 0, w, 1, -1);
+
+    // A parameter is live on entry
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "i:i");
+    XFUNC(x, 1,
+        0x00,
+        0x41, 0x00, 0x21, 0x00,             // i32.const 0 local.set 0
+        0x20, 0x00,                         // local.get 0
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    ir = c->ir;
+    expect(ir[0].op==IR_CONST32 && ir[1].ri.d==0 && ir[1].ri.i==0);
+    unit_xboth(x, 1, a, 1, 0, w, 1, -1);
+
+    // A loop at cell zero: each iteration needs its zero
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "i:i");
+    XFUNC(x, 1,
+        0x01, 0x03, 0x7f,                   // (local i32 i32 i32)
+        0x03, 0x40,                         // loop
+        0x41, 0x00, 0x21, 0x01,             //   i32.const 0 local.set 1
+        0x20, 0x01, 0x41, 0x07, 0x6a,       //   local.get 1 i32.const 7
+        0x21, 0x01,                         //   i32.add local.set 1
+        0x20, 0x03, 0x20, 0x01, 0x6a,       //   local.get 3 local.get 1
+        0x21, 0x03,                         //   i32.add local.set 3
+        0x20, 0x02, 0x41, 0x01, 0x6a,       //   local.get 2 i32.const 1
+        0x22, 0x02,                         //   i32.add local.tee 2
+        0x41, 0x03, 0x49, 0x0d, 0x00,       //   i32.const 3 i32.lt_u br_if 0
+        0x0b,                               // end
+        0x20, 0x03,                         // local.get 3
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    ir = c->ir;
+    expect(ir[0].op==IR_CONST32 && ir[1].ri.d==1 && ir[1].ri.i==0);
+    u64 w21[1] = {21};
+    unit_xboth(x, 1, a, 1, 0, w21, 1, -1);
+
+    // A tee's result is used: still nothing emitted for the zero
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "i:i");
+    XFUNC(x, 1,
+        0x01, 0x01, 0x7f,                   // (local i32)
+        0x41, 0x00, 0x22, 0x01,             // i32.const 0 local.tee 1
+        0x41, 0x01, 0x6a,                   // i32.const 1 i32.add
+        0x20, 0x01, 0x6a,                   // local.get 1 i32.add
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    expect(!unit_xcount(c, IR_CONST32));
+    unit_xboth(x, 1, a, 1, 0, one, 1, -1);
+
+    // A nonzero, then a zero: both emitted
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "i:i");
+    XFUNC(x, 1,
+        0x01, 0x01, 0x7f,                   // (local i32)
+        0x41, 0x05, 0x21, 0x01,             // i32.const 5 local.set 1
+        0x41, 0x00, 0x21, 0x01,             // i32.const 0 local.set 1
+        0x20, 0x01,                         // local.get 1
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    expect(unit_xcount(c, IR_CONST32) == 2);
+    unit_xboth(x, 1, a, 1, 0, w, 1, -1);
+
+    // A block, or an if, that writes the local first
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "i:i");
+    XFUNC(x, 1,
+        0x01, 0x01, 0x7f,                   // (local i32)
+        0x02, 0x40,                         // block
+        0x41, 0x03, 0x21, 0x01,             //   i32.const 3 local.set 1
+        0x0b,                               // end
+        0x41, 0x00, 0x21, 0x01,             // i32.const 0 local.set 1
+        0x20, 0x01,                         // local.get 1
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    expect(unit_xcount(c, IR_CONST32) == 2);
+    unit_xboth(x, 1, a, 1, 0, w, 1, -1);
+
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "i:i");
+    XFUNC(x, 1,
+        0x01, 0x01, 0x7f,                   // (local i32)
+        0x20, 0x00, 0x04, 0x40,             // local.get 0 if
+        0x41, 0x09, 0x21, 0x01,             //   i32.const 9 local.set 1
+        0x0b,                               // end
+        0x41, 0x00, 0x21, 0x01,             // i32.const 0 local.set 1
+        0x20, 0x01,                         // local.get 1
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    expect(unit_xcount(c, IR_CONST32) == 2);
+    unit_xboth(x, 1, a, 1, 0, w, 1, -1);
+}
+
 // A COPY then a br fuse into BRCOPY, which takes the br's offset map
 // entry and charges what BR would; plain mode keeps COPY and BR, with
 // the same fuel, and a stop at the BRCOPY writes nothing.
@@ -1726,7 +1857,36 @@ static void unit_xacc()
     u64 c1[2] = {5, 0xffffffff};
     u64 w3[1] = {0};
     unit_xboth(x, 1, c1, 2, 0, w3, 1, 7*5 + 1);
+
+    // select of a compare, then an add: the select reads its condition
+    // from acc, and the add the select's result
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "iiii:i");
+    XFUNC(x, 1,
+        0x00,
+        0x20, 0x00, 0x20, 0x01,         // local.get 0 local.get 1
+        0x20, 0x02, 0x20, 0x03, 0x49,   // local.get 2 local.get 3 i32.lt_u
+        0x1b,                           // select
+        0x20, 0x03, 0x6a,               // local.get 3 i32.add
+        0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    ir = x->codes[1].ir;
+    expect(unit_xcell(ir+0, IR_I32LTU, 6, 2, 3, 0));
+    expect(unit_xcell(ir+2, IR_SELECT_AC, 4, 0, 1, 6));
+    expect(unit_xcell(ir+4, IR_I32ADD_AA, 0, 4, 3, 0));
+    x->plain = 1;
+    expect(unit_xok(unit_xload(x)));
+    expect(!unit_xhasacc(x->codes + 1));
+    u64 d1[4] = {10, 20, 1, 2};
+    u64 w4[1] = {12};
+    unit_xboth(x, 1, d1, 4, 0, w4, 1, 8);
+    u64 d2[4] = {10, 20, 2, 2};
+    u64 w5[1] = {22};
+    unit_xboth(x, 1, d2, 4, 0, w5, 1, 8);
 }
+
+static i32 unit_xmfind(Code *, i32 irop, i32 nth);
 
 // Tail calls (§11.1): TCALL for a function of the module, TCALLX and
 // TCALLI followed by RETN base, R for a host callee; each ends its chain,
@@ -1846,6 +2006,88 @@ static void unit_xtail()
     expect(unit_xcell(ir+0, IR_TCALLI, 1, 0, 0, 0));
     expect(ir[2].w.lo==6 && ir[2].w.hi==0);
     expect(unit_xcell(ir+3, IR_RETN, 0, 1, 1, 0));
+
+    // Arguments already in place (§6.4 rule 8): local.get 0 1, in order,
+    // to a function of the module is TCALL base 0 with no COPY. Plain
+    // mode copies them to the home base. Each function dirties its local
+    // 2, which the callee's entry must zero again: f1 adds 3 and f2 adds
+    // 5, so 10 calls give 40
+    unit_xinit(x);
+    x->t.m.features |= SWASHM_F_TAILCALL;
+    unit_vtype(&x->t, 0, "Ii:i");
+    x->t.functypes[2] = 0;
+    XFUNC(x, 1,
+        0x01, 0x01, 0x7f,               // (local i32)
+        0x20, 0x00, 0x50, 0x04, 0x7f,   // local.get 0 i64.eqz if (result i32)
+        0x20, 0x01,                     //   local.get 1
+        0x05,                           // else
+        0x20, 0x00, 0x42, 0x01, 0x7d,   //   local.get 0 i64.const 1 i64.sub
+        0x21, 0x00,                     //   local.set 0
+        0x20, 0x01, 0x20, 0x02, 0x6a,   //   local.get 1 local.get 2 i32.add
+        0x41, 0x03, 0x6a, 0x21, 0x01,   //   i32.const 3 i32.add local.set 1
+        0x41, 0x07, 0x21, 0x02,         //   i32.const 7 local.set 2
+        0x20, 0x00, 0x20, 0x01,         //   local.get 0 local.get 1
+        0x12, 0x02,                     //   return_call 2
+        0x0b,                           // end
+        0x0b);
+    XFUNC(x, 2,
+        0x01, 0x01, 0x7f,
+        0x20, 0x00, 0x50, 0x04, 0x7f, 0x20, 0x01, 0x05,
+        0x20, 0x00, 0x42, 0x01, 0x7d, 0x21, 0x00,
+        0x20, 0x01, 0x20, 0x02, 0x6a, 0x41, 0x05, 0x6a, 0x21, 0x01,
+        0x41, 0x07, 0x21, 0x02,
+        0x20, 0x00, 0x20, 0x01, 0x12, 0x01, 0x0b, 0x0b);
+    for (i32 plain = 0; plain < 2; plain++) {
+        x->plain = plain;
+        expect(unit_xok(unit_xload(x)));
+        for (i32 f = 1; f <= 2; f++) {
+            c = x->codes + f;
+            expect(unit_xcount(c, IR_TCALL) == 1);
+            expect(plain || unit_xcount(c, IR_COPY)==1);   // then's result
+            i32 at = unit_xmfind(c, IR_TCALL, 0);
+            expect(at>=0 && c->ir[at+1].r.d==(plain ? 3 : 0));
+        }
+    }
+    u64 m[2] = {10, 0};
+    u64 wm[1] = {40};
+    unit_xboth(x, 1, m, 2, 0, wm, 1, -1);
+    u64 m2[2] = {0, 9};
+    u64 wm2[1] = {9};
+    unit_xboth(x, 1, m2, 2, 0, wm2, 1, -1);
+
+    // Reordered or repeated aliases, or an import, are not in place
+    unit_xinit(x);
+    x->t.m.features |= SWASHM_F_TAILCALL;
+    unit_vtype(&x->t, 0, "ii:i");
+    x->t.functypes[2] = 0;
+    XFUNC(x, 1,
+        0x00,
+        0x20, 0x01, 0x20, 0x00,         // local.get 1 local.get 0
+        0x12, 0x02,                     // return_call 2
+        0x0b);
+    XFUNC(x, 2,
+        0x00,
+        0x20, 0x00, 0x20, 0x01, 0x6b,   // local.get 0 local.get 1 i32.sub
+        0x0b);
+    XFUNC(x, 3,
+        0x00,
+        0x20, 0x00, 0x20, 0x00,         // local.get 0 local.get 0
+        0x12, 0x02,                     // return_call 2
+        0x0b);
+    x->t.functypes[3] = 0;
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    for (i32 f = 1; f <= 3; f += 2) {
+        c = x->codes + f;
+        i32 at = unit_xmfind(c, IR_TCALL, 0);
+        expect(at>=0 && c->ir[at+1].r.d==2);
+        expect(unit_xcount(c, IR_COPY) == 2);
+    }
+    u64 r[2] = {7, 3};
+    u64 wr[1] = {(u32)-4};
+    unit_xboth(x, 1, r, 2, 0, wr, 1, -1);
+    u64 wp[1] = {0};
+    unit_xboth(x, 3, r, 2, 0, wp, 1, -1);
 }
 
 // M7's forms (§11.4) through the hooks. The instructions whose
@@ -2959,6 +3201,7 @@ static void unit_xlat()
     unit_xbrtable();
     unit_xdeep();
     unit_xplain();
+    unit_xentryzero();
     unit_xbrcopy();
     unit_xstore2();
     unit_xmisc();

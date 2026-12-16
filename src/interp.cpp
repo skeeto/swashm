@@ -1120,12 +1120,16 @@ static i64 callhost(swashm_Exec *x, swashm_Func *f, u64 *args, i64 fuel)
 // value live across a call, which on arm64 cost clang registers in every
 // handler (§6.10, the dispatch gate's spill count). The empty asm keeps
 // the loops from becoming memmove or memset calls, as in zeroslots().
+// Base 0, src == fp, has the arguments in place (§6.4 rule 8): nothing
+// moves, but the locals are still zeroed.
 [[gnu::noinline]]
 static void tailentry(u64 *fp, u64 *src, Code *c)
 {
-    for (i32 i = 0; i < c->pslots; i++) {
-        fp[i] = src[i];
-        asm ("" : "+r"(fp));
+    if (src != fp) {
+        for (i32 i = 0; i < c->pslots; i++) {
+            fp[i] = src[i];
+            asm ("" : "+r"(fp));
+        }
     }
     u64 *p = fp + c->zfrom;
     for (i32 i = 0; i < c->zcount; i++) {

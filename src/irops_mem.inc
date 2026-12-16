@@ -53,6 +53,11 @@ IR(MEMCOPY,    BULK, 1, CHARGES|TRAPS|X1MEM|X2MEM)   // r.a d, r.b s, r.c n; w.l
 IR(MEMINIT,    BULK, 1, CHARGES|TRAPS|X1DATA|X2MEM)  // r.a d, r.b s, r.c n
 IR(DATADROP,   DX,   1, X1DATA)
 
+// Linked only (LINKED, §6.13): linkcode's pick for an I32LOAD8U whose
+// next instruction is a BRTABLE indexed by its r.d. Its cells are the
+// load's: it loads and writes r.d, then runs that BRTABLE on the value
+IR(I32LOAD8UBRTABLE, DAI, 1, PRODUCES|TRAPS|LINKED)
+
 // M7: the M forms, as the header says; each 2.0 row's comment holds
 IR(I32LOADM,          MEMX,     1, PRODUCES|TRAPS|X1MEM)
 IR(I64LOADM,          MEMX,     1, PRODUCES|TRAPS|X1MEM)

@@ -8,8 +8,8 @@
 //   WIDTH   slots per value field (the format's 'v' roles): 1, or 2 for
 //           a v128; scalar ('s') fields are always one slot
 //   FLAGS   0, or an | of PRODUCES, TRAPS, CHARGES, BRANCH, TERMINATOR,
-//           CALLS, STUB, ACCPUT, ACC<field>, and the kinds of the index
-//           immediates, X1<kind> and X2<kind> (defs.cpp)
+//           CALLS, STUB, ACCPUT, ACC<field>, LINKED, and the kinds of
+//           the index immediates, X1<kind> and X2<kind> (defs.cpp)
 //
 // Names. An op that implements one Wasm instruction takes its mnemonic,
 // uppercased, with '.' and '_' removed: i32.add is I32ADD, and
@@ -36,6 +36,8 @@
 // an i32.add k) and <mem>X (after an i32.shl k): I32LOAD8UA, I64LOADX.
 // The acc variants (irops_acc.inc) add _A and the field read from acc,
 // one of A, B, C and D: I32ADD_AB, I32STORE_AD.
+// A LINKED op, the linker's pick (§6.13), joins its two ops' names:
+// I32LOAD8UBRTABLE.
 // There is no SUBI: x - k is ADDI with -k. Ops with
 // no single Wasm counterpart have descriptive names: MEMSIZE, MEMGROW,
 // MEMFILL, MEMCOPY, MEMINIT, DATADROP, TABLE*, CONST32, CONST64, CONSTV,

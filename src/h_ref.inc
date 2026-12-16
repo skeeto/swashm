@@ -139,9 +139,13 @@ L_GLOBALSETV:
     NEXT(2);
 
 L_SELECT:                                   // r.c != 0 ? r.a : r.b
-    if ((u32)OC) { OD = OA; NEXT(2); }      // a branch, not a csel: the
-    OD = OB;                                // condition predicts well
-    NEXT(2);
+    if ((u32)OC) { PUT(OA); PUTNEXT(2); }   // a branch, not a csel: the
+    PUT(OB);                                // condition predicts well
+    PUTNEXT(2);
+L_SELECT_AC:                                // the condition from acc
+    if ((u32)AC) { PUT(OA); PUTNEXT(2); }
+    PUT(OB);
+    PUTNEXT(2);
 L_SELECTV:                                  // both halves read, then written
     if ((u32)OC) {
         t0 = OA;

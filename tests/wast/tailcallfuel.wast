@@ -5,7 +5,8 @@
 ;; Every action gets 50 units, as in fuelout.wast. A tail call charges
 ;; its callee's entry cost before it moves anything, so endless tail
 ;; recursion stops with OUTOFFUEL, never exhaustion, and a chain of tail
-;; calls costing exactly 50 returns while one costing more stops.
+;; calls costing exactly 50 returns while one costing more stops, also
+;; when the arguments are in place.
 ;;
 ;; This is free and unencumbered software released into the public domain.
 
@@ -36,7 +37,19 @@
     (nop) (nop)
     (return_call_indirect (type $i-i) (local.get 0) (i32.const 0)))
   (func (export "left") (result i64)        ;; 1, then the host reads
-    (return_call $fuel)))
+    (return_call $fuel))
+  ;; Arguments in place (§6.4 rule 8), TCALL base 0: the same charges
+  (func $spin-p (export "spin-p") (param i32)   ;; 2 per call
+    (return_call $spin-p (local.get 0)))
+  (func $tp (param i32) (result i32)        ;; 8n + 3
+    (if (result i32) (local.get 0)
+      (then
+        (local.set 0 (i32.sub (local.get 0) (i32.const 1)))
+        (return_call $tp (local.get 0)))
+      (else (i32.const 0))))
+  (func (export "tp") (param i32) (result i32)  ;; 8n + 10
+    (nop) (nop) (nop) (nop) (nop)
+    (return_call $tp (local.get 0))))
 
 (assert_exhaustion (invoke "spin") "out of fuel")
 (assert_exhaustion (invoke "spin-i") "out of fuel")
@@ -45,3 +58,6 @@
 (assert_return (invoke "ti" (i32.const 6)) (i32.const 0))
 (assert_trap (invoke "ti" (i32.const 7)) "out of fuel")
 (assert_return (invoke "left") (i64.const 49))
+(assert_exhaustion (invoke "spin-p" (i32.const 0)) "out of fuel")
+(assert_return (invoke "tp" (i32.const 5)) (i32.const 0))
+(assert_trap (invoke "tp" (i32.const 6)) "out of fuel")

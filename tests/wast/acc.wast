@@ -175,6 +175,64 @@
     (i64.add (i64.load (local.get 0)) (i64.load offset=8 (local.get 0))))
   (func (export "peek") (param i32) (result i64)
     (i64.load (local.get 0)))
+  ;; select after the compare that makes its condition (SELECT_AC, the
+  ;; speed review of 2026-12-15): the condition from acc, and the result
+  ;; written through to acc for the next instruction.
+  (func (export "select.ac") (param i32 i32 i32 i32) (result i32)  ;; I32LTU, then SELECT_AC
+    (select (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3))))
+  (func (export "select.ac.nonbool") (param i32 i32 i32 i32) (result i32)  ;; I32AND, then SELECT_AC
+    (select (local.get 0) (local.get 1) (i32.and (local.get 2) (local.get 3))))
+  ;; the destination is an operand: a, b, or c
+  (func (export "select.ac.alias.a") (param i32 i32 i32 i32) (result i32)
+    (local.set 0 (select (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3))))
+    (i32.add (local.get 0) (i32.mul (local.get 1) (i32.const 1000))))
+  (func (export "select.ac.alias.b") (param i32 i32 i32 i32) (result i32)
+    (local.set 1 (select (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3))))
+    (i32.add (local.get 1) (i32.mul (local.get 0) (i32.const 1000))))
+  (func (export "select.ac.alias.c") (param i32 i32 i32 i32) (result i32)
+    (local.set 2 (select (local.get 0) (local.get 1) (local.tee 2 (i32.lt_u (local.get 2) (local.get 3)))))
+    (i32.add (local.get 2) (i32.mul (local.get 3) (i32.const 1000))))
+  ;; a consumer reads the result from acc, and a select its condition
+  (func (export "select.ac.then.add") (param i32 i32 i32 i32) (result i32)  ;; SELECT_AC, then I32ADD_AA
+    (i32.add (select (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3))) (local.get 3)))
+  (func (export "select.ac.chain") (param i32 i32 i32 i32) (result i32)  ;; SELECT_AC, then SELECT_AC
+    (select (local.get 2) (local.get 3)
+      (select (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3)))))
+  ;; a label between: on the else path acc holds local 3 + 1, not the
+  ;; condition, so the select reads its slot
+  (func (export "select.join") (param i32 i32 i32 i32) (result i32)
+    (select (local.get 0) (local.get 1)
+      (if (result i32) (local.get 2)
+        (then (i32.lt_u (local.get 2) (local.get 3)))
+        (else
+          (i32.and (local.get 3) (i32.const 0))
+          (local.set 3 (i32.add (local.get 3) (i32.const 1)))))))
+  ;; typed selects: every scalar width-1 type
+  (func (export "select.ac.i64") (param i64 i64 i32 i32) (result i64)
+    (select (result i64) (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3))))
+  (func (export "select.ac.i64.mul") (param i64 i64 i32 i32) (result i64)  ;; SELECT_AC, then I64MUL_AA
+    (i64.mul (select (result i64) (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3))) (local.get 1)))
+  (func (export "select.ac.f32") (param f32 f32 i32 i32) (result f32)
+    (select (result f32) (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3))))
+  (func (export "select.ac.f64") (param f64 f64 i32 i32) (result f64)
+    (select (result f64) (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3))))
+  (func (export "select.ac.f64.add") (param f64 f64 i32 i32) (result f64)  ;; SELECT_AC, then F64ADD_AA
+    (f64.add (select (result f64) (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3))) (local.get 1)))
+  (func (export "select.ac.ref") (param externref externref i32 i32) (result externref)
+    (select (result externref) (local.get 0) (local.get 1) (i32.lt_u (local.get 2) (local.get 3))))
+  ;; max over a countdown, as heapsort's selects: fuel is the plain schedule's
+  (func $selmax (param i32 i32) (result i32)
+    (loop $l
+      (local.set 1 (select (local.get 0) (local.get 1) (i32.lt_u (local.get 1) (local.get 0))))
+      (br_if $l (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+    (local.get 1))
+  (func (export "selmax") (param i32 i32) (result i32)
+    (call $selmax (local.get 0) (local.get 1)))
+  (func (export "selmax.fuel") (param i32 i32) (result i64)
+    (local i64)
+    (local.set 2 (call $fuel))
+    (drop (call $selmax (local.get 0) (local.get 1)))
+    (i64.sub (local.get 2) (call $fuel)))
 )
 
 (assert_return (invoke "i32.add.aa" (i32.const 5) (i32.const 9) (i32.const -2147483647)) (i32.const -2147483635))
@@ -375,3 +433,46 @@
 (assert_return (invoke "chain" (i32.const 100) (i32.const 305419896)) (i32.const -559153380))
 (assert_return (invoke "chain.fuel" (i32.const 1) (i32.const 7)) (i64.const 19))
 (assert_return (invoke "chain.fuel" (i32.const 10) (i32.const 7)) (i64.const 181))
+
+;; select from acc
+(assert_return (invoke "select.ac" (i32.const 11) (i32.const 22) (i32.const 1) (i32.const 2)) (i32.const 11))
+(assert_return (invoke "select.ac" (i32.const 11) (i32.const 22) (i32.const 2) (i32.const 1)) (i32.const 22))
+(assert_return (invoke "select.ac" (i32.const 11) (i32.const 22) (i32.const 5) (i32.const 5)) (i32.const 22))
+(assert_return (invoke "select.ac" (i32.const -1) (i32.const 0) (i32.const 0) (i32.const -1)) (i32.const -1))
+(assert_return (invoke "select.ac.nonbool" (i32.const 11) (i32.const 22) (i32.const 2) (i32.const 3)) (i32.const 11))
+(assert_return (invoke "select.ac.nonbool" (i32.const 11) (i32.const 22) (i32.const 0x80000000) (i32.const -1)) (i32.const 11))
+(assert_return (invoke "select.ac.nonbool" (i32.const 11) (i32.const 22) (i32.const 0x80000000) (i32.const 0x7fffffff)) (i32.const 22))
+(assert_return (invoke "select.ac.nonbool" (i32.const 11) (i32.const 22) (i32.const -1) (i32.const 0)) (i32.const 22))
+(assert_return (invoke "select.ac.alias.a" (i32.const 3) (i32.const 4) (i32.const 1) (i32.const 2)) (i32.const 4003))
+(assert_return (invoke "select.ac.alias.a" (i32.const 3) (i32.const 4) (i32.const 2) (i32.const 1)) (i32.const 4004))
+(assert_return (invoke "select.ac.alias.b" (i32.const 3) (i32.const 4) (i32.const 1) (i32.const 2)) (i32.const 3003))
+(assert_return (invoke "select.ac.alias.b" (i32.const 3) (i32.const 4) (i32.const 2) (i32.const 1)) (i32.const 3004))
+(assert_return (invoke "select.ac.alias.c" (i32.const 3) (i32.const 4) (i32.const 1) (i32.const 2)) (i32.const 2003))
+(assert_return (invoke "select.ac.alias.c" (i32.const 3) (i32.const 4) (i32.const 2) (i32.const 1)) (i32.const 1004))
+(assert_return (invoke "select.ac.then.add" (i32.const 10) (i32.const 20) (i32.const 1) (i32.const 2)) (i32.const 12))
+(assert_return (invoke "select.ac.then.add" (i32.const 10) (i32.const 20) (i32.const 3) (i32.const 2)) (i32.const 22))
+(assert_return (invoke "select.ac.chain" (i32.const 7) (i32.const 0) (i32.const 1) (i32.const 2)) (i32.const 1))
+(assert_return (invoke "select.ac.chain" (i32.const 7) (i32.const 0) (i32.const 3) (i32.const 2)) (i32.const 2))
+(assert_return (invoke "select.ac.chain" (i32.const 0) (i32.const 7) (i32.const 3) (i32.const 2)) (i32.const 3))
+(assert_return (invoke "select.join" (i32.const 11) (i32.const 22) (i32.const 0) (i32.const 5)) (i32.const 22))
+(assert_return (invoke "select.join" (i32.const 11) (i32.const 22) (i32.const 1) (i32.const 5)) (i32.const 11))
+(assert_return (invoke "select.join" (i32.const 11) (i32.const 22) (i32.const 6) (i32.const 5)) (i32.const 22))
+(assert_return (invoke "select.ac.i64" (i64.const 0x123456789abcdef0) (i64.const -2) (i32.const 1) (i32.const 2)) (i64.const 0x123456789abcdef0))
+(assert_return (invoke "select.ac.i64" (i64.const 0x123456789abcdef0) (i64.const -2) (i32.const 2) (i32.const 1)) (i64.const -2))
+(assert_return (invoke "select.ac.i64.mul" (i64.const 0x100000001) (i64.const 3) (i32.const 1) (i32.const 2)) (i64.const 0x300000003))
+(assert_return (invoke "select.ac.i64.mul" (i64.const 0x100000001) (i64.const 3) (i32.const 2) (i32.const 1)) (i64.const 9))
+(assert_return (invoke "select.ac.f32" (f32.const -0.0) (f32.const 1.5) (i32.const 1) (i32.const 2)) (f32.const -0.0))
+(assert_return (invoke "select.ac.f32" (f32.const -0.0) (f32.const 1.5) (i32.const 2) (i32.const 1)) (f32.const 1.5))
+(assert_return (invoke "select.ac.f32" (f32.const inf) (f32.const -0x1p-149) (i32.const 2) (i32.const 1)) (f32.const -0x1p-149))
+(assert_return (invoke "select.ac.f64" (f64.const -0.0) (f64.const 0x1.fffffffffffffp+1023) (i32.const 1) (i32.const 2)) (f64.const -0.0))
+(assert_return (invoke "select.ac.f64" (f64.const -0.0) (f64.const 0x1.fffffffffffffp+1023) (i32.const 2) (i32.const 1)) (f64.const 0x1.fffffffffffffp+1023))
+(assert_return (invoke "select.ac.f64.add" (f64.const 0.25) (f64.const 2.0) (i32.const 1) (i32.const 2)) (f64.const 2.25))
+(assert_return (invoke "select.ac.f64.add" (f64.const 0.25) (f64.const 2.0) (i32.const 2) (i32.const 1)) (f64.const 4.0))
+(assert_return (invoke "select.ac.ref" (ref.extern 1) (ref.null extern) (i32.const 1) (i32.const 2)) (ref.extern 1))
+(assert_return (invoke "select.ac.ref" (ref.extern 1) (ref.null extern) (i32.const 2) (i32.const 1)) (ref.null extern))
+(assert_return (invoke "select.ac.ref" (ref.null extern) (ref.extern 0) (i32.const 2) (i32.const 1)) (ref.extern 0))
+(assert_return (invoke "selmax" (i32.const 10) (i32.const 3)) (i32.const 10))
+(assert_return (invoke "selmax" (i32.const 4) (i32.const 77)) (i32.const 77))
+(assert_return (invoke "selmax" (i32.const 1) (i32.const 0x80000000)) (i32.const 0x80000000))
+(assert_return (invoke "selmax.fuel" (i32.const 1) (i32.const 7)) (i64.const 13))
+(assert_return (invoke "selmax.fuel" (i32.const 10) (i32.const 7)) (i64.const 121))

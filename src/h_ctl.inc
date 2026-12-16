@@ -242,9 +242,10 @@ L_BRCM:                                     // r.c cond; cell 2 w.lo fall; cell 
 
 L_BRTABLE:                                  // r.a index, r.b src, r.c n;
     t0 = (u32)OA;                           //   cell 2 w.lo k; k+1 branch
-    t1 = ip[2].w.lo;                        //   cells, the default last,
-    e  = ip + 3 + (iz)(t0<t1 ? t0 : t1);    //   each x its dst
-    CHARGE(e->br.cost);
+brtable:                                    //   cells, the default last,
+    t1 = ip[2].w.lo;                        //   each x its dst. brtable is
+    e  = ip + 3 + (iz)(t0<t1 ? t0 : t1);    //   I32LOAD8UBRTABLE's way in,
+    CHARGE(e->br.cost);                     //   t0 the index (h_mem.inc)
     if (ip[1].r.c) {
         MOVESLOTS(e->br.x, ip[1].r.b, ip[1].r.c);
     }

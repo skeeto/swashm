@@ -149,6 +149,17 @@ L_DATADROP:                                 // ri.i data
     segdrop(inst->datadropped, (u32)ip[1].ri.i);
     NEXT(2);
 
+// Linked only (§6.13): I32LOAD8U, then the BRTABLE after it, entered past
+// its index read with the value. The value is also in the slot, so a
+// refuel at the table, or a jump to it, reads the slot, never memory.
+L_I32LOAD8UBRTABLE:                         // ri.d, ri.a, ri.i: I32LOAD8U's
+    MEMADDR(OA, 1);
+    PUT(mem[(uptr)t0]);
+    ip += 2;
+    CHAOS;
+    t0 = (u32)AA;                           // the BRTABLE's r.a is our r.d
+    goto brtable;
+
 // Acc variants (irops_acc.inc): AA reads r.a from acc, AD the stored value;
 // I64STORE2_AD is h_fused.inc's I64STORE2 reading acc, here for GCC's
 // layout of run() off AArch64; clang's and AArch64 GCC's keep it there

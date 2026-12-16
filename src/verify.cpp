@@ -592,7 +592,7 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
             }
             len = (i32)full;
         }
-        if ((flags & STUB) || !vfinsn(&v, i, len, pk)) {
+        if ((flags & (STUB|LINKED)) || !vfinsn(&v, i, len, pk)) {
             return 0;
         }
         if ((flags & (TRAPS|CHARGES|CALLS)) && !vfmapped(&map, i, n)) {
@@ -673,9 +673,11 @@ static i32 irlen(Cell *ir, i32 avail)
 // The linker
 
 // Rewrite op numbers to handler labels and CALL and TCALL code indexes
-// to Code *, and pick call variants by the callee's locals (§6.7). Runs
+// to Code *, and pick call variants by the callee's locals (§6.7), and
+// unless plain the LINKED ops (§6.13), from the unlinked op after. Runs
 // on verified IR once every body is translated, so it cannot fail.
-static void linkcode(swashm_Module *m, Code *c, void *const *labels)
+static void linkcode(swashm_Module *m, Code *c, void *const *labels,
+                     b32 plain)
 {
     i32  ncodes = m->nfuncs - m->nfuncimports;
     uptr at     = (uptr)c;
@@ -700,6 +702,9 @@ static void linkcode(swashm_Module *m, Code *c, void *const *labels)
             affirm(callee->funcidx == (u32)m->nfuncimports + ip[2].w.lo);
             ip[2]   = Cell{};
             ip[2].p = callee;
+        } else if (op==IR_I32LOAD8U && !plain && len<c->len-i &&
+                   ip[len].op==IR_BRTABLE && ip[len+1].r.a==ip[1].ri.d) {
+            op = IR_I32LOAD8UBRTABLE;       // a verified BRTABLE: 3+ cells
         }
         ip[0]   = Cell{};
         ip[0].h = labels[op];

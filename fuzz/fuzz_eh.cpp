@@ -32,7 +32,7 @@
 // inputs (a harness bit), every host function also collects on entry
 // (smith.cpp's maybecollect), with Wasm frames live below it: their
 // reference maps, the call's arguments and x->exn are then the roots
-// (Host.collect 1: unlike fuzz_chaos's, with no backoff).
+// (Host.collect 1: every entry for the first 1024, then powers of two).
 // Oracles, each a trap after a message on stderr:
 //   - C ends each instantiation and call as S does, but for fuel, with
 //     the same globals and state, while it tracks S (tracks);

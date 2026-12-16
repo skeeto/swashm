@@ -992,7 +992,7 @@ static void unit_verify_link()
         k[2].k  = 0x1234;
         uvemit(f, IR_RETP);
         expect(uvrun(f));
-        linkcode(&uvmod.m, &f->code, labels);
+        linkcode(&uvmod.m, &f->code, labels, 0);
         i32 want[] = {IR_CALLZ0, IR_CALLZ4, IR_CALLZ4, IR_CALL, IR_CALL};
         for (i32 i = 0; i < 5; i++) {
             expect(calls[i][0].h == labels[want[i]]);
@@ -1016,6 +1016,46 @@ static void unit_verify_link()
             "15  CONST64 s0, 0x0000000000001234\n"
             "18  RETP\n")));
     }
+
+    // The LINKED op (§6.13): an I32LOAD8U before a BRTABLE indexed by its
+    // r.d links to I32LOAD8UBRTABLE, the table keeping its own label;
+    // not in plain mode, nor for another index slot. Input IR holding it
+    // fails both checkers.
+    for (i32 mode = 0; mode < 3; mode++) {
+        UvFn *f  = uvbegin(16);
+        Cell *ld = uvemit(f, IR_I32LOAD8U);
+        ld[1].ri = {5, 3, 7};
+        Cell *bt = uvemitk(f, IR_BRTABLE, 1);
+        bt[1].r  = {0, (u16)(mode==2 ? 6 : 5), 0, 0};
+        i32   at = f->len;
+        uvemit(f, IR_RETP);
+        uvto(f, bt+3, at);
+        uvto(f, bt+4, at);
+        expect(uvrun(f));
+        linkcode(&uvmod.m, &f->code, fakelabels, mode==1);
+        i32 want = mode ? IR_I32LOAD8U : IR_I32LOAD8UBRTABLE;
+        expect(ld[0].h==fakelabels[want] && bt[0].h==fakelabels[IR_BRTABLE]);
+        expect(ld[1].ri.d==5 && ld[1].ri.a==3 && ld[1].ri.i==7);
+        if (!mode) {
+            Arena a = {uvscratch, uvscratch + countof(uvscratch)};
+            swashm_Str s = disasm(&a, &uvmod.m, &f->code, fakelabels);
+            expect(streq(s, cstr(
+                " 0  I32LOAD8UBRTABLE s5, s3, 7\n"
+                " 2  BRTABLE idx s5, src s0, n 0\n"
+                " 4    count 1\n"
+                " 5    → 7   dst s0  fuel 0\n"
+                " 6    → 7   dst s0  fuel 0\n"
+                " 7  RETP\n")));
+        }
+    }
+    UvFn *f  = uvbegin(16);
+    Cell *ld = uvemit(f, IR_I32LOAD8U);
+    ld[1].ri = {5, 3, 7};
+    Cell *bt = uvemitk(f, IR_BRTABLE, 0);
+    bt[1].r  = {0, 5, 0, 0};
+    uvemit(f, IR_RETP);
+    uvto(f, bt+3, f->len-1);                    UVOK;
+    ld[0].op = IR_I32LOAD8UBRTABLE;             UVBAD;
 }
 
 // §6.11's examples, disassembled from the IR the text shows.
@@ -1179,7 +1219,7 @@ static void unit_verify_acc()
         v = uvemit(f, op);
         uvemit(f, IR_RETP);                     UVBAD;
     }
-    expect(nvariants == 58);
+    expect(nvariants == 59);
 
     // A chain: a variant is ACCPUT too
     UvFn *f = uvbegin(16);
@@ -1430,7 +1470,7 @@ static void unit_verify_tail()
     expect(uvrun(f));
     void *const *labels = 0;
     run(0, &labels);
-    linkcode(&uvmod.m, &f->code, labels);
+    linkcode(&uvmod.m, &f->code, labels, 0);
     expect(ip[0].h==labels[IR_TCALL] && ip[2].p==uvmod.codes+3);
 
     // Random corruptions of a function with both shapes: both checkers

@@ -467,7 +467,8 @@ struct Func {
     b32  vscratch;                  // diff's v128 NaN scratch is used
     i32  live;                      // the code that may run: len, or
                                     //   the prologue's (config.recurse)
-};
+    i32  entry;                     // entrysets: 0 none, 1 zeros, 2 a
+};                                  //   nonzero first too
 
 // An extended constant expression (3.0): consts, global.get and the
 // i32 and i64 add, sub and mul, in order; empty for the 2.0 forms.
@@ -2021,22 +2022,24 @@ static b32 rethrowstop(swashm_Exec *x, swashm_Result res)
 // that nothing pays for (fuzz_chaos's slow units). So with Host.collect
 // above 1, of the k-th such call, only the first COLLECTS and then each
 // k a power of two collect: under COLLECTS + 64 collections per run.
-// With 1 (fuzz_eh's), every call collects, so that every host call's
-// frame roots are checked: without chaos, smith's call budget global
-// (SMITH_BUDGET entries per call) keeps the stack shallow, so each
-// collection's walk stays short. Resumed calls don't count, so a run
+// With 1 (fuzz_eh's), the first EVERY calls collect, so that ordinary
+// runs check every host call's frame roots, and then each k a power of
+// two: smith's call budget does not keep the stack shallow (recursion
+// thousands of frames deep made slow units of 19-60 s at region's g2
+// and the speed review's G-fuzz). Resumed calls don't count, so a run
 // that stops in the host function collects when one that doesn't does
 // (nothing ran in between), and the schedule follows the entry count
 // alone, alike in every run a target compares.
 [[maybe_unused]]
 static void maybecollect(swashm_Call *c)
 {
-    enum { COLLECTS = 64 };
+    enum { COLLECTS = 64, EVERY = 1024 };
     Host *h = (Host *)c->user;
     forgetrethrow(c->exec);         // a host function runs on it now
     if (h->collect && !c->resumed && !(h->entries++ % h->collect)) {
         i64 k = (h->entries - 1) / h->collect;
-        if (h->collect==1 || k<COLLECTS || !(k & (k-1))) {
+        i64 n = h->collect==1 ? EVERY : COLLECTS;
+        if (k<n || !(k & (k-1))) {
             swashm_testcollect(h->store);
             h->collected++;
         }
@@ -3167,7 +3170,8 @@ static void writefile(char const *path, u8 *p, iz len)
 }
 
 // The census (-c): how often each SIMD opcode appears in the modules,
-// before encoding; reports and fails on every one below min. With 3.0
+// before encoding, and functions with entry sets (entrysets: zeros, and
+// a nonzero first); reports and fails on every one below min. With 3.0
 // features (-x), also return_call, return_call_indirect, and modules
 // with extended constants, with peer imports, and (-r) prologues with
 // a tail call, and calling through a table, the peer and a host. With
@@ -3188,6 +3192,7 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
                                     //   ref prologues
     i64 m6[8] = {};                 // 0x12, 0x13, ext, peer, prologues
     i64 badpeer = 0;                // peer prologues, callee not plain
+    i64 entry[2] = {};              // entrysets: zeros, a nonzero first
     u64 rng = 1;
     for (i32 i = 0; i < n; i++) {
         Arena a   = perm;
@@ -3215,6 +3220,8 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
                     m9[4] += op == 0xd6;
                 }
             }
+            entry[0] += m->funcs[f].entry >= 1;
+            entry[1] += m->funcs[f].entry == 2;
             m6[4] += m->ptail[f];
             m6[5] += m->pkind[f] == PRO_INDIRECT;
             m6[6] += m->pkind[f] == PRO_PEER;
@@ -3249,6 +3256,16 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         exncensus(m, m10);
     }
     i32 low = 0;
+    static char const *whatentry[] = {
+        "entry zero sets", "entry sets with a nonzero first",
+    };
+    for (i32 i = 0; i < countof(entry); i++) {
+        if (entry[i] < min) {
+            printf("smith: %s appear %lld times, below %d\n",
+                   whatentry[i], (long long)entry[i], min);
+            low++;
+        }
+    }
     static char const *what[] = {
         "return_call", "return_call_indirect", "extended constants",
         "peer imports", "tail call prologues", "indirect prologues",

@@ -1902,6 +1902,40 @@ The rules:
 6. **Results in place (`RETP`).** When the last producer feeds the final
    `end` or `return` directly, under the same conditions as rule 5, and
    R ≤ P, it is retargeted to slot 0 and the return moves nothing.
+7. **Entry's zeros stand** (speed review 2026-12-15). `local.set` or
+   `local.tee` of a pending constant whose slot bits are all zero emits
+   nothing when the local is a declared one (slot ≥ `zfrom`), the
+   function's own block is the only one open (`nctl == 1`) and no cell
+   has been emitted yet. Entry zeroed the local (§6.7: every call kind,
+   the exec stub's `ENTER` and `tailentry`), and with no cell emitted
+   nothing has written it since and no edge leads back to cell zero (a
+   loop at cell zero leaves `nctl` above 1 while open, and any edge is
+   an emitted branch); a materialized alias would have emitted its
+   `COPY` first. Parameters are live on entry; `-0.0` is
+   not zero; `ref.null` is (its slot bits are 0). Fuel is unchanged:
+   the instruction's tick stays, only its cell goes. Plain mode keeps
+   the `CONST`. `fib`'s second function began with one, run on every
+   call.
+8. **Tail-call arguments in place** (speed review 2026-12-15). A
+   `return_call` to a function of the module (`TCALL`) whose `P > 0`
+   arguments are, in order, aliases of the locals at slots 0, 1, ...
+   (advancing by each one's width, so a `v128` takes two) releases the
+   aliases, emits no `COPY`, and names base 0: the arguments already sit
+   in `fp[0..P)`, where the callee wants them, and `tailentry` moves
+   nothing when its source is `fp`, though it still zeroes the callee's
+   locals (§11.1). Nothing runs between the aliases' reads and the
+   `TCALL`, and a stop there changes nothing, so the rerun finds them.
+   A reordered, repeated or partial match materializes every argument
+   as before, as do imports, `return_call_indirect` and
+   `return_call_ref`, whose callee may be a host function returning
+   through `RETN base, R`. A traced argument is
+   never an alias (M10), so its call never qualifies, and the reference
+   maps are unchanged. The frame's peak keeps the home base, so every
+   frame size and stack check is unchanged; fuel is too, since a `COPY`
+   charges nothing. Plain mode has no aliases. `tailcall`'s `step`,
+   `even` and `odd` pass their four parameters on this way; before, each
+   call copied them out with four `COPY`s and `tailentry` copied them
+   back.
 
 ### 6.5 Control flow
 
@@ -2179,14 +2213,18 @@ last-instruction soundness argument, and it would need to prove that no
 other consumer reads the intermediate value.
 
 Row 8f, the write-through accumulator (M5 E1, §17):
-33 hot width-1 producers that do not charge carry `ACCPUT` and write
-their result to `acc`, then to their slot (`PUT(expr)`: `acc = expr;`
-then slot r.d `= acc`; on GCC x86-64 it loads r.d first, through
-`ACCPIN`, since a late store address cost sieve 12% on biron).
-58 variants of hot consumers, `<op>_A<field>` (`I32ADD_AA`,
-`I32STORE_AD`, `F64MULADDR_AC`, `I64STORE2_AD`), read one field from `acc` instead of
-the frame; each has its base op's format and flags plus `ACC<field>`,
-and never charges. `defs.cpp`'s `accops` maps a base op and field to its
+34 width-1 producers that do not charge (33 hot ones and `SELECT`)
+carry `ACCPUT` and write their result to `acc`, then to their slot
+(`PUT(expr)`: `acc = expr;` then slot r.d `= acc`; on GCC x86-64 it
+loads r.d first, through `ACCPIN`, since a late store address cost
+sieve 12% on biron). 59 variants of hot consumers, `<op>_A<field>`
+(`I32ADD_AA`, `I32STORE_AD`, `F64MULADDR_AC`, `I64STORE2_AD`,
+`SELECT_AC`), read one field from `acc` instead of the frame; each has
+its base op's format and flags plus `ACC<field>`, and never charges.
+`SELECT` and `SELECT_AC` keep the branch of M5 E2 (§10.3): they test
+the condition, then `PUT` the chosen operand, so a select's result
+reaches the next instruction through `acc` too; `SELECTV` (width 2)
+is unchanged. `defs.cpp`'s `accops` maps a base op and field to its
 variant and back, and `accsound()` checks the table at compile time.
 - The translator picks the variant lazily (`xaccpick`): when the next
   instruction is emitted, or a label binds, it finalizes the last one,
@@ -2569,10 +2607,40 @@ linker", stays within 600 lines, for review, which a gate checks (§9.4).
 - it rewrites `CALL` and `TCALL` code indexes to `Code *` (`TCALL`
   from M6, §11.1);
 - it picks the call variant by the callee's `zcount` (`CALLZ0` for none,
-  `CALLZ4` up to four, else `CALL`, §6.7).
+  `CALLZ4` up to four, else `CALL`, §6.7);
+- outside plain mode (§6.12), it picks the `LINKED` ops, below:
+  `I32LOAD8UBRTABLE` for an `I32LOAD8U` before the `BRTABLE` it indexes.
 
 It runs from `module.cpp` once every body is translated, not from
 `xfinish`, since a call variant depends on a callee that may come later.
+
+**`LINKED` ops** are the linker's picks alone: rows in `irops_*.inc`
+for their labels, never emitted by the translator, and rejected by the
+verifier in input IR as a `STUB` op is (`fuzz/slowverify.cpp` too). The
+one so far, from the speed review of 2026-12-15 (§17), is
+`I32LOAD8UBRTABLE`: an `I32LOAD8U` whose next instruction is a
+`BRTABLE` with `r.a` its `ri.d` takes that label, with its cells
+unchanged, and the `BRTABLE` keeps its own. Its handler does the
+checked byte load and the write to `ri.d` as `I32LOAD8U` does, then
+steps to the `BRTABLE` and enters its handler just past the index read,
+with the loaded value as the index, from acc (from the slot on the
+hosts and builds where acc variants read it, §6.10). So:
+- a trap at the load is at the load, with nothing written;
+- the `BRTABLE` charges, moves and branches as itself, and a stop
+  there leaves `ip` at it, with the value in its slot: the resume runs
+  the plain `BRTABLE`, which reads the slot, never memory, so a host
+  that writes memory while the exec is stopped changes nothing;
+- a jump to the `BRTABLE` runs its own handler, from the slot;
+- fuel is the base's on every input: `I32LOAD8U` charges nothing, and
+  the table charges as it did.
+Only the 2.0 row is linked: `I32LOAD8UM` (another memory or an i64
+memory 0), the acc variant `I32LOAD8U_AA` and the address forms
+`I32LOAD8UA` and `I32LOAD8UX` stay as they are, as does an
+`i64.load8_u` wrapped before the table. Plain mode links none, so
+`fuzz_run`'s twin and the `--plain` suites compare it against the two
+separate handlers. The disassembler names the op from its label, and
+the chaos hook runs between the two halves, as between any two
+instructions. `vm` executes it for about a tenth of its dispatches.
 
 ### 6.14 Offset maps
 
@@ -3645,7 +3713,7 @@ converted by wasm-tools like `types/` and needing `EXCEPTIONS`
 | `tests/unityhost/` | the unity inclusion test (§1.3) |
 | `cross-syntax/*`, `cross-neonf32` | clang only: `swashm.cpp` for armv7a and mips with `-fsyntax-only`; no f32 NEON instruction for armv7a (§7.9) |
 | `runner/*` | the runner's self-tests, `tests/specfiles.cmake`'s helpers, and the failure paths of `--expect`, the census and an empty replay |
-| `smith-census`, `smith-census-diff` | every SIMD opcode at least 8 times in smith's 1500 modules, plain and with `config.diff` |
+| `smith-census`, `smith-census-diff` | every SIMD opcode at least 8 times in smith's 1500 modules, plain and with `config.diff`; in every census, also functions with entry sets of zero before the prologue, and with a nonzero set first (`entrysets`, §6.4 rule 7) |
 | `smith-census-m6`, `smith-census-m6-diff`, `smith-census-m6-recurse` | with M6's features (`-x`), also `return_call`, `return_call_indirect`, extended constants and peer imports, and with `-r` tail-call prologues, each at least 8 times in 1500 modules: the CTest proof that smith generates M6's features (§11) |
 | `smith-census-m7`, `smith-census-m7-diff`, `smith-census-m7-recurse` | with M7's features too (`-y`), also each scalar and SIMD memory access naming a memory 1+ and on an i64 memory, `memory.*` with indexes and i64 operands, table64's operations, data and element segments with indexes and i64 offsets, memories of 0 pages and memory imports, each at least 8 times in 3000 modules: the CTest proof that smith generates M7's features (§11) |
 | `smith-census-m8`, `smith-census-m8-diff`, `smith-census-m8-recurse` | with M8's relaxed SIMD too (`-z`), also its 20 opcodes (under `config.diff` the 14 that alias 2.0's, §11.5) each at least 8 times in 3000 modules: the CTest proof that smith generates relaxed SIMD |
@@ -4153,7 +4221,7 @@ After M5, in order:
 | # | Item | Gate |
 |---|---|---|
 | 1 | a frame constant pool for f64 constants in loops | nbody/mandel gain ≥ 5% |
-| 2 | compare + `select` fusion | profile |
+| 2 | compare + `select` fusion (the condition through `acc` since the speed review of 2026-12-15: `SELECT_AC`, §6.10 row 8f) | profile |
 | 3 | store of an immediate | profile |
 | 4 | **CG4**: 16-byte instructions whose handler is a 4-byte offset from an anchor (perf) | the dispatch gate on both compilers, with the compare-first charge; ≥ 5% geomean gain on the M4 and the i9 |
 | 5 | more profile-picked pairs (IN §4.11, priority 3), beyond M2's | profile |
@@ -4210,8 +4278,9 @@ L_TCALL:                                    // r.d base; cell 2: Code *
 
 `tailentry()` (interp.cpp, next to `zeroslots()`) is out of line, a
 forward copy of the `P` argument slots (overlap-safe, since the base is
-above `fp`) and then the locals' zeroing, each loop behind an empty asm
-so that neither becomes a libc call. Inline, the move and zeroing cost
+at or above `fp`; at base 0 the arguments are in place, §6.4 rule 8,
+and nothing moves) and then the locals' zeroing, each loop behind an
+empty asm so that neither becomes a libc call. Inline, the move and zeroing cost
 clang arm64 registers in every handler (179 stack-pointer operands in
 run() against 50), so the tail calls have no `Z0`/`Z4` variants.
 
@@ -10957,3 +11026,224 @@ Additions from the review of this design, binding on implementers:
   - **biron.local's G-det row** for g2 did not run (the host was
     down); the owner merged without it. The library change since its
     g1 pass is two `SWASHM_TEST` accessors.
+- **Speed review 2026-12-15: skip a zero already written on function
+  entry** (§6.4 rule 7; the review's first patch, base 1fd4528b).
+  `xlocal` emits nothing for an all-bits-zero constant set to a
+  declared local while `nctl == 1` and no cell has been emitted; plain
+  mode, parameters, `-0.0`, sets after any cell (a write, a block, an
+  if, a `FUEL` split) and sets inside a loop at cell zero keep their
+  `CONST`. Fuel, entry zeroing and its charge are unchanged: every
+  kernel's checksum and `fuel:` equal the base's (clang Release), and
+  spec2/spec3 digests, plain included, are unchanged. `fib`'s callee
+  loses its first `CONST32` on every call. Readings (`run.py --cost
+  master --reps 11`, all 14 kernels): Homebrew clang 23 on the M4
+  (load 3.5-3.7) `fib` 0.955x, ten-kernel geomean 0.990x; GCC 16 on
+  the M4 (load 3.3-3.5) `fib` 0.959x, geomean 0.994x; GCC 16 on
+  biron.local pinned to CPU 4 `fib` 0.912x, geomean 0.990x. No kernel
+  above 1.02x in any reading (worst `memops` 1.017x, GCC M4). Kept:
+  the target is over 3% faster in all three, no geomean above 1.005x.
+  Tests: `unit_xentryzero` (IR shape and both modes' fuel) and
+  tests/wast/entryzero.wast (every runner mode). Review fix: smith's
+  `entrysets` puts sets of zero to declared locals before the
+  prologue in about a quarter of its functions, some after a nonzero
+  set to the same local (the guard), so fuzz_run's twin compares this
+  path; every census counts both (each at least its minimum). No
+  input byte chooses them (the budget's low bits do), so every input
+  keeps its choices and harness stream, and each set leaves the local
+  as entry did; the modules change, so `fuzz/corpus.digest` was
+  re-recorded. With `xhere`'s guard removed, `fuzz/corpus/fuzz_run`
+  replays now fail, where before they passed.
+- **Speed review 2026-12-15: forward the condition into scalar
+  `select` through the accumulator, and the result out** (§6.10 row
+  8f; the review's third patch, base 9857343d). `SELECT` is `ACCPUT`,
+  and `SELECT_AC`, its 59th acc variant, reads the condition r.c from
+  `acc` when the instruction just before produced it, as each of
+  `heapsort`'s selects follows its `I32LTU`. Both keep M5 E2's branch
+  and `PUT` the chosen operand, so the next instruction may read the
+  result from `acc`; `SELECTV` is unchanged. The review's arm64 `asm`
+  hint (select values, not addresses) is not taken: it is
+  compiler-specific and slowed `hostcall`. Fuel is unchanged (no op
+  charges differently, plain mode picks no variant): every kernel's
+  checksum and `fuel:` equal the base's (clang Release), and spec2 and
+  spec3 digests, plain included, are unchanged. Readings (`run.py
+  --cost master --reps 11`, all 14 kernels): Homebrew clang 23 on the
+  M4 (load 1.3-2.6) `heapsort` 0.983x, ten-kernel geomean 0.998x,
+  `hostcall` 1.004x; GCC 16 on the M4 (load 1.5-1.6) `heapsort`
+  0.966x, geomean 0.998x, `hostcall` 0.981x; GCC 16 on biron.local
+  pinned to CPU 4 `heapsort` 0.906x, geomean 0.995x, `hostcall`
+  0.997x. Above 1.05x, in biron's reading only: `sha256` 1.146x,
+  `tailcall` 1.090x, `throw` 1.063x, none of which executes a
+  `select` (handler placement, not the mechanism). Kept: the target
+  is over 3% faster in two readings and slower in none, no geomean
+  above 1.005x, no kernel above 1.05x in two. Clang on the M4 gains
+  far less than the review's 13% with Apple clang. Tests:
+  `unit_xacc` (IR shape, both modes' fuel), tests/wast/acc.wast
+  (both outcomes, conditions 2 and 0x80000000, destinations aliasing
+  a, b or c, a following consumer and a chain of two, a label between
+  compare and select, typed i64, f32, f64 and externref selects, and
+  a loop's fuel), and `unit_verify_acc`'s variant count.
+- **Speed review 2026-12-15: pass tail-call arguments in place**
+  (§6.4 rule 8, §11.1; the review's "mutual tail recursion" patch,
+  base f9283aaa). A `TCALL` whose arguments are the aliases of locals
+  0, 1, ... in order (a `v128` advancing two) releases them, emits no
+  `COPY` and names base 0, and `tailentry` skips its copy when the
+  source is `fp`, still zeroing the callee's locals; the frame's peak
+  keeps the home base, so frames and stack checks are unchanged.
+  Imports, indirect and reference calls, traced arguments (never
+  aliases) and any reordered, repeated or partial match copy as
+  before. Fuel is unchanged (a `COPY` charges nothing): every kernel's
+  checksum and `fuel:` equal the base's (clang Release), and spec2 and
+  spec3 digests, plain included, are unchanged; clang's run() is
+  byte-identical to the base's. Readings (`run.py --cost master --reps
+  11`, all 14 kernels): Homebrew clang 23 on the M4 (load 2.5-1.8)
+  `tailcall` 0.736x, ten-kernel geomean 1.006x (`crc32` 1.030x); GCC
+  16 on the M4 (load 1.8-1.5) `tailcall` 0.710x, geomean 0.991x; GCC 16
+  on biron.local pinned to CPU 4 `tailcall` 0.787x, geomean 1.000x.
+  Above 1.05x, in GCC M4's reading only: `hostcall` 1.062x, which runs
+  no tail call (placement; `vm` was 0.918x in the same reading). Clang's
+  geomean is 0.001 over the limit with run() unchanged; one focused
+  check, `crc32` best of 21 alternating on clang M4, gave 1.001x (a
+  best-of on one kernel, a different estimator from the readings'
+  medians, so no substitute for the reading's geomean). Kept as an
+  exception to the geomean bound, for the owner to confirm: the target
+  is over 20% faster in all three, clang's run() is byte-identical, and
+  no kernel that runs a tail call regressed. The review's third
+  part, four argument slots loaded before any is stored, measured on
+  top (three readings against this patch): `tailcall` 1.074x clang M4,
+  0.998x GCC M4, 0.941x biron, GCC M4's geomean 1.009x. Dropped.
+  Tests: `unit_xtail` (base 0 and no `COPY` in place, the home base in
+  plain mode and for reordered and repeated aliases, both modes'
+  results and fuel), tests/wast/tailinplace.wast (four-slot mutual
+  recursion with its fuel pinned, `v128` arguments, dirtied callee
+  locals, not-in-place shapes and an `exnref`, overlapping arguments,
+  a throw through in-place frames, the stack exhausted at an in-place
+  call; every runner mode, the chunked ones stopping and resuming at
+  each tail call's charge), and tailcallfuel.wast's in-place
+  `OUTOFFUEL` cases.
+- **Speed review 2026-12-15: link a byte load directly to the
+  `br_table` it indexes** (§6.13's `LINKED` ops; the review's
+  "bytecode interpreters" patch, base b72af776). After verification,
+  outside plain mode, the linker gives an `I32LOAD8U` followed by a
+  `BRTABLE` whose `r.a` is its `ri.d` the label `I32LOAD8UBRTABLE`:
+  the checked load and `PUT`, then into `BRTABLE`'s handler past its
+  index read, one dispatch fewer. The verifier and `slowverify` reject
+  the op in input IR, the translator never emits it, and a stop at the
+  table resumes the plain `BRTABLE` from the slot, never memory. Fuel
+  is unchanged (the load charges nothing): every kernel's checksum and
+  `fuel:` equal the base's (clang Release), and spec2 (eb48a03ae5d0b094)
+  and spec3 (13d933383fd7c22d) digests, plain included, are unchanged.
+  Clang's arm64 run() grows 13 instructions and no dispatch.
+  Readings (`run.py --cost master --reps 11`, all 14 kernels): Homebrew
+  clang 23 on the M4 (load 2.3-1.7) `vm` 0.770x, ten-kernel geomean
+  0.972x; GCC 16 on the M4 (load 1.8-3.6) `vm` 0.912x, geomean 0.997x;
+  GCC 16 on biron.local pinned to CPU 4 `vm` 0.849x, geomean 0.982x.
+  Above 1.05x, each in one reading only: `crc32` 1.075x (GCC M4) and
+  `fib` 1.131x (biron), neither of which runs a `br_table` (placement,
+  not the mechanism; biron's `sha256` moved the other way, 0.831x).
+  Kept: the target is over 8% faster in all three, no geomean above
+  1.005x, no kernel above 1.05x in two. Tests: `unit_memref_brtable`
+  (hand-linked: in-range, default and 255 edges, the value left in its
+  slot, an out-of-bounds load that writes and charges nothing, a stop
+  at the table that resumes on the loaded value after the host rewrote
+  the byte, a jump straight to the table), `unit_verify_link` (linked
+  only before a table indexed by its result, not in plain mode,
+  disassembly, input IR rejected by both checkers), and
+  tests/wast/loadbrtable.wast (edges, an offset, traps, the value also
+  carried to the target, a loop back to the load and a `br` straight
+  to the table from a loop parameter (the table's own handler, from
+  the slot), `i64.load8_u`
+  wrapped and a memory 1 load not linked; every runner mode, plain
+  linking none and the chunked ones stopping at the table's charge).
+- **Speed review gate round s1** (branch `perf` at c3d7934c against
+  master 1fd4528b; logs: scratchpad `perf/gate-s1`, the region gate's
+  method plus M10 v1's M5 runs). utmctl at 00:05: ubuntu and Windows
+  11 (ARM64) started; rat.local and the XP laptop unused. No glue.
+  - Mac: eight fresh trees, 0 warnings; ctest clang 3779/3779, GCC
+    3770/3770, fuzz tree 3781/3781 (fuzz-regress, fuzz-corpus-digest,
+    gate-oom), ASan+UBSan 3773/3779 (the six instrumented static
+    gates); static gates 27/27 and 23/23 in six trees; spec2 52,893 and
+    spec3 63,097 (239 of 241 files), optimized and `--plain`,
+    `--strict-text --strict-swaps`, exceptions/ 95, tests/wast/types
+    194 and eh 185, in all eight trees. Digests not re-recorded:
+    spec2 `eb48a03ae5d0b094`, spec3 `13d933383fd7c22d` (every mode's
+    digest test passes). Dispatch/spill: Clang arm64 922/56, GNU-16
+    arm64 935/18, Clang x86-64 935/263, pe64 922/89, pe32 913/3712,
+    GNU-15 x86-64 918/294 on the VM (baseline 914/292, within);
+    verifier 594/600.
+  - Load verdicts: 29,202 inputs (spec2, spec3, tests/wast,
+    fuzz/corpus, fuzz/regress) x 24 feature masks, byte-identical to
+    master; 511 against 1023 differ on 107 inputs.
+  - Fuel and stops: every kernel's checksum and `fuel:` at its
+    benchmark n equal master's (clang Release). The review's stop
+    record (slice 1, zero initial fuel; at each `SWASHM_OUTOFFUEL` the
+    remaining fuel, `need`, backtrace depth, top function and byte
+    offset; refuel to `need + 1021` and resume) over the 14 kernels'
+    smoke inputs: 306,612 records, identical to master's in the default
+    library and in the `SWASHM_TEST` one, optimized and plain, with
+    the same checksums and total fuel.
+  - G-det: spec2 `b4eb7053...2539`, spec3 `69a59211...c983` on mac 4,
+    ubuntu 4, ppc 2, win 2, biron 2: 14 configurations, every row ok.
+    The VM's first matrix failed to unpack (tmpfs quota: earlier
+    gates' directories in /tmp, removed, then rerun).
+  - Sanitizers (ubuntu VM): ASan+UBSan GCC 3722/3722, clang 3726/3726,
+    specs, types and eh both ways, 0 errors; MSan 4/4 and the specs;
+    TSan interrupt x5 (23.1k-23.3k stops, 0 reports), api 1962; -O0
+    specs both ways and subset 378/378; ppc32 UBSan specs, mem64,
+    multimem, relaxed*, types and eh both ways, unit 519,161/0, api
+    1997, 0 errors.
+  - Fuzz smoke: twelve targets x 300 s, ASan+UBSan, -p6, all clean.
+  - G-perf, §10.3's regression gate: PASS. biron (at the round's
+    start): 0.963x, 0.966x, 0.969x; the M4 at niceness 0 (loads
+    2.2-3.6): clang 0.970x, 0.969x, 0.966x; GCC 0.976x, 0.984x,
+    0.983x. Medians (clang M4, GCC M4, biron): fib 0.949x, 0.951x,
+    1.005x; sieve 1.010x, 0.996x, 1.002x; matmul 1.011x, 1.028x,
+    0.993x; crc32 1.003x, 1.008x, 1.010x; sha256 1.001x, 1.005x,
+    0.952x; mandel 1.004x, 1.005x, 1.004x; heapsort 0.984x, 0.971x,
+    0.909x; vm 0.768x, 0.861x, 0.848x; nbody 0.997x, 0.997x, 0.954x;
+    memops 0.991x, 0.993x, 1.008x; simd 0.999x, 0.999x, 1.000x;
+    hostcall 1.004x, 1.038x, 1.002x; tailcall 0.705x, 0.709x, 0.847x;
+    throw 1.010x, 0.977x, 1.034x. No median above 1.05x. Of the
+    expected gains, sieve shows none anywhere and fib none on biron
+    (the p1 reading's 0.912x there is not reproduced).
+  - M5's targets, once, candidate then master in the same run: every
+    absolute target passes in the candidate on all three but biron's
+    fuel, which master shares (speed 0.80x clang, 0.84x GCC, 0.70x
+    biron against master's 0.83x, 0.85x, 0.72x; fuel r61 geomean
+    0.991x, 1.015x, 1.003x, biron's fib 1.145x against master's
+    1.155x; slice; `-O0` within 5x; load 94.2, 87.5, 63.7 MB/s against
+    93.3, 87.5, 64.3; vshare at most 18.2% against master's 19.7%).
+    Judged against master as §10.3 says, four per-kernel ratio
+    readings are worse than master's by more than
+    1.10x, each where the candidate's -O2 (or fuel) arm, the ratio's
+    denominator, got faster: `-O0` vm on clang 2.560x against 1.886x
+    (1.357x; the -O0 build itself 1.048x slower, 2.822 s against
+    2.692 s, while -O2 is 0.772x), which also lifts clang's `-O0`
+    geomean to 1.039x; `-O0` vm on biron 2.576x against 2.334x
+    (1.104x; -O0 3.233 s against master's 3.460 s); `-O0` hostcall on
+    GCC 2.719x against 2.466x (1.103x; -O0 0.940x, -O2 0.857x); and
+    fuel tailcall on clang 1.055x against 0.950x (1.111x; the fuel
+    build 0.216 s against master's 0.306 s). By the rule's letter the
+    M5 targets FAIL on all three hosts (biron's fuel passes against
+    master, 0.960x, worst throw 1.095x); every miss is a ratio whose
+    arms both improved or held, except clang's -O0 vm (+4.8%). For
+    the owner.
+  - Verdict: FAIL, perf only (M5's ratio readings above); every
+    functional item and §10.3's G-perf pass.
+- **Speed review: the owner's decisions** (2026-12-16).
+  - **M5's ratio misses of round s1, accepted as watch items** with no
+    perf fix: clang `-O0` vm 1.357x master's ratio (the one absolute
+    loss: the `-O0` vm build 4.8% slower, 2.822 s against 2.692 s),
+    clang fuel tailcall 1.111x, GCC M4 `-O0` hostcall 1.103x, biron
+    `-O0` vm 1.104x. Each ratio's denominator (`-O2` or the no-fuel
+    build) got faster; every absolute M5 target still passes.
+  - **G-fuzz at 89b07891**: eleven targets 2 CPU-hours clean;
+    `fuzz_eh`'s four slow units (28-60 s standalone) were the
+    harness's own every-entry collections under deep recursion, as at
+    region's g2. Fixed in the harness, as that entry left open:
+    `maybecollect` with `Host.collect` 1 now collects on the first 1024
+    host entries, then at powers of two (the five slow inputs now run
+    in 0.6-5.6 s; fuzz/regress/fuzz_eh's `*-deep-host-collections*`).
+    Only `fuzz_eh` sets `Host.collect` 1, so every other target's
+    behavior is unchanged by construction; `fuzz_eh` alone was
+    re-fuzzed, and `campaign.sh -O` lists the others owed by file
+    until their next campaign.

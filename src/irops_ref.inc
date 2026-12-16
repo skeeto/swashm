@@ -38,7 +38,7 @@ IR(GLOBALGET,  DX,   1, PRODUCES|X1GLOBAL)
 IR(GLOBALSET,  DX,   1, X1GLOBAL)                        // ri.d value (a source)
 IR(GLOBALGETV, DX,   2, PRODUCES|X1GLOBAL)
 IR(GLOBALSETV, DX,   2, X1GLOBAL)
-IR(SELECT,     SEL,  1, PRODUCES)                        // r.c != 0 ? r.a : r.b
+IR(SELECT,     SEL,  1, PRODUCES|ACCPUT)                 // r.c != 0 ? r.a : r.b
 IR(SELECTV,    SEL,  2, PRODUCES)
 IR(CONST32,    DI,   1, PRODUCES)                        // ri.i, zero-extended
 IR(CONST64,    DK,   1, PRODUCES)

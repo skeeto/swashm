@@ -109,15 +109,15 @@
 # mingw rows by the merged trees' cross objects, GNU-15 on the Ubuntu
 # VM): every count and spill count is m9's (above and below), none
 # collapsed. Not re-recorded.
-920 Clang-23 mach-o arm64 cet=0
-933 GNU-16 mach-o arm64 cet=0
-933 Clang-23 elf64-x86-64 cet=0
+922 Clang-23 mach-o arm64 cet=0
+935 GNU-16 mach-o arm64 cet=0
+935 Clang-23 elf64-x86-64 cet=0
 930 Clang-23 elf64-x86-64 cet=1
 693 Clang-23 elf32-i386 cet=0
 932 Clang-23 pe-x86-64 cet=0
 914 GNU-15 elf64-x86-64 cet=1
-918 GNU-16 pe-x86-64 cet=0
-911 GNU-16 pe-i386 cet=0
+922 GNU-16 pe-x86-64 cet=0
+913 GNU-16 pe-i386 cet=0
 # M5 spills (m5b core r1, 2026-12): "spills COUNT KEY", run()'s
 # stack-pointer operands, the check on ACCKILL (dispatch.cmake), on m5
 # as the gate ran it, recorded the same way as the counts (Clang x86
@@ -184,13 +184,13 @@
 # 297 -> 288 (Ubuntu VM).
 spills 56 Clang-23 mach-o arm64 cet=0
 spills 18 GNU-16 mach-o arm64 cet=0
-spills 285 Clang-23 elf64-x86-64 cet=0
+spills 263 Clang-23 elf64-x86-64 cet=0
 spills 347 Clang-23 elf64-x86-64 cet=1
 spills 1454 Clang-23 elf32-i386 cet=0
 spills 158 Clang-23 pe-x86-64 cet=0
 spills 292 GNU-15 elf64-x86-64 cet=1
 spills 89 GNU-16 pe-x86-64 cet=0
-spills 3706 GNU-16 pe-i386 cet=0
+spills 3712 GNU-16 pe-i386 cet=0
 # M10 (gate round r0, the integration merge): THROW's and THROWREF's
 # handlers and run()'s unwinding exit add a few dispatch branches:
 # Clang arm64 919 -> 920, GNU-16 arm64 931 -> 933, Clang x86-64 930 ->
@@ -201,3 +201,22 @@ spills 3706 GNU-16 pe-i386 cet=0
 # unchanged, GNU-15 288 -> 292, GNU-16 pe-x86-64 87 -> 89, pe-i386 3689
 # -> 3706. Not measured this round, so unchanged: Clang x86-64 cet=1,
 # Clang i386 and Clang pe-x86-64.
+# Speed review 2026-12-15, SELECT_AC (design §6.10 row 8f, §17): one
+# more handler, the select whose condition comes from acc, with its two
+# dispatches (SELECT's branch kept, both arms PUTNEXT). Re-measured on
+# the Mac by the gate trees (Clang x86-64 cet=0 and both mingw rows
+# cross-compiled there): Clang arm64 920 -> 922, GNU-16 arm64 933 ->
+# 935, Clang x86-64 933 -> 935, GNU-16 pe-x86-64 918 -> 920, pe-i386
+# 911 -> 913; spills pe-i386 3706 -> 3708, every other spill count
+# unchanged. Not measured, so unchanged (each within 2%): Clang x86-64
+# cet=1, Clang i386, Clang pe-x86-64 and GNU-15.
+# Speed review 2026-12-15, I32LOAD8UBRTABLE (design §6.13, §17): one
+# more handler, the LINKED byte load that enters BRTABLE's handler past
+# its index read by a direct goto, so it adds no dispatch of its own on
+# most targets. Measured against the base (b72af776) on the Mac, the
+# same way as SELECT_AC: Clang arm64 922 and GNU-16 arm64 935
+# unchanged, Clang x86-64 cet=0 935 unchanged, GNU-16 pe-x86-64 920 ->
+# 922, pe-i386 913 unchanged; spills Clang x86-64 cet=0 285 -> 263,
+# pe-i386 3708 -> 3712, the arm64 and pe-x86-64 spill counts unchanged.
+# Not measured, so unchanged (each within 2%): Clang x86-64 cet=1,
+# Clang i386, Clang pe-x86-64 and GNU-15.

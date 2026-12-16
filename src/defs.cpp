@@ -287,6 +287,8 @@ enum : u32 {
     ACCA        = 1u<<9,        //   b or c from acc, which the instruction
     ACCB        = 1u<<10,       //   just before (ACCPUT) wrote along with
     ACCC        = 1u<<11,       //   that slot; never a branch target
+    LINKED      = 1u<<12,       // only linkcode's pick, never in input IR,
+                                //   which verify() rejects (§6.13)
     X1FUNC   = XK_FUNC<<16,   X1CODE   = XK_CODE<<16,   X1TYPE = XK_TYPE<<16,
     X1TABLE  = XK_TABLE<<16,  X1FTABLE = XK_FTABLE<<16, X1MEM  = XK_MEM<<16,
     X1GLOBAL = XK_GLOBAL<<16, X1ELEM   = XK_ELEM<<16,   X1DATA = XK_DATA<<16,
@@ -1484,7 +1486,9 @@ struct Memarg { u64 offset; u32 mem; };
 //   nop                    xsimple(x, IR_NONE, 0, 0, VT_BOT)
 //   drop                   xsimple(x, IR_NONE, 1, 0, VT_BOT)
 //   select, select t       xsimple(x, IR_SELECT, or IR_SELECTV for v128,
-//                            3, 1, t)
+//                            3, 1, t); SELECT is ACCPUT, and SELECT_AC
+//                            reads r.c from acc after a producer of it
+//                            (§6.10 row 8f)
 //   SIMPLE rows            xsimple(x, row irop, npop, npush, result type,
 //                            VT_BOT when none); IR_RETYPE for the
 //                            reinterpretations, whose result may keep the
@@ -1499,7 +1503,10 @@ struct Memarg { u64 offset; u32 mem; };
 //                            are lo (bytes 0-7) and hi (8-15)
 //   ref.null               xconst(x, reference type, 0, 0)
 //   local.get, set, tee    xlocal(x, WOP_LOCALGET/SET/TEE, index); tee's
-//                            result may be E_LOCAL or E_TEMP
+//                            result may be E_LOCAL or E_TEMP; a zero
+//                            constant set to a declared local before the
+//                            first cell, at the top level, emits nothing
+//                            (entry zeroed it, §6.4 rule 7)
 //   global.get, set        xglobal(x, WOP_GLOBALGET/SET, index)
 //   memarg loads, stores   xmem(x, row irop, memidx, offset)
 //   memory.size, grow      xmisc(x, IR_MEMSIZE or IR_MEMGROW, memidx, 0)
@@ -1524,7 +1531,9 @@ struct Memarg { u64 offset; u32 mem; };
 //                          xcall(x, WOP_RETURNCALL or
 //                            WOP_RETURNCALLINDIRECT, ...) as call and
 //                            call_indirect; then the frame becomes
-//                            unreachable
+//                            unreachable. A TCALL whose arguments are
+//                            the aliases of locals 0, 1, ... in order
+//                            names base 0 and copies none (§6.4 rule 8)
 //   call_ref, return_call_ref (M9)
 //                          xcall(x, WOP_CALLREF or WOP_RETURNCALLREF,
 //                            typeidx, 0): the arguments, then the
@@ -1688,11 +1697,15 @@ struct TryClause {
 // verify.cpp: verify checks one function before linking (§6.13); irlen
 // is an instruction's length in cells, 0 if malformed or past avail;
 // linkcode rewrites op numbers to labels[op], CALL code indexes to
-// Code *, and picks call variants (CALLZ0, CALLZ4) by the callee.
+// Code *, and picks call variants (CALLZ0, CALLZ4) by the callee and,
+// unless plain (§6.12), the LINKED ops: I32LOAD8UBRTABLE for an
+// I32LOAD8U followed by a BRTABLE indexed by its r.d. Such an op runs
+// its load, then the BRTABLE after it on the loaded value, which also
+// stays in r.d: a jump to the BRTABLE, or a refuel there, reads the slot.
 [[maybe_unused]] static b32  verify(swashm_Module *, Code *, Arena scratch);
 [[maybe_unused]] static i32  irlen(Cell *, i32 avail);
 [[maybe_unused]] static void linkcode(swashm_Module *, Code *,
-                                      void *const *labels);
+                                      void *const *labels, b32 plain);
 
 // numeric.cpp: the FP contraction canary (§7.8): nonzero if a*b + c
 // fused in the helpers the handlers use.
@@ -1712,7 +1725,8 @@ static i64  callhost(swashm_Exec *, swashm_Func *, u64 *args, i64 fuel);
 [[gnu::noinline]]
 static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
 [[gnu::noinline]]
-static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1)
+static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1);
+                                                // src == fp moves nothing
 
 // store.cpp: memgrow and tablegrow return the old size, or -1. They only
 // allocate, repeating the limit check as a backstop, and never charge:

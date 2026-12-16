@@ -1231,7 +1231,13 @@ static void xlocal(Xlat *x, i32 wasmop, u32 index)
         xrelease(x, e);
         xinvalidate(x, l);
         if (kind == E_CONST) {
-            xconstto(x, l, imm);
+            // A declared local still holds entry's zero while nothing is
+            // emitted at the top level: no write yet, nor any label a
+            // loop could return to (§6.7). Plain mode keeps the CONST.
+            if (x->plain || imm || l<x->code->zfrom || x->nctl!=1 ||
+                xhere(x)) {
+                xconstto(x, l, imm);
+            }
         } else if (kind==E_LOCAL || (r && wasmop==WOP_LOCALTEE) ||
                    !xretarget(x, e, l)) {
             xcopy(x, l, src, w);
@@ -1568,6 +1574,26 @@ static void xreturn(Xlat *x)
 // the index's width. call_ref and return_call_ref (M9, §11.6) are CALLR
 // and TCALLR, in CALLI's format: the reference where CALLI has its
 // index, the type in cell 2's w.lo, and no table.
+//
+// A TCALL whose np arguments are, in order, aliases of the locals at
+// slots 0, 1, ... (a v128 taking two) has them already where the callee
+// wants them: it releases the aliases, emits no COPY, and names base 0,
+// which tailentry moves nothing from (§6.4 rule 8). Anything else, as a
+// reordered or partial match, materializes them all. The peak keeps the
+// home base, so the frame, and with it each stack check, is unchanged.
+static b32 xinplace(Xlat *x, i32 np)
+{
+    i32 slot = 0;
+    for (i32 k = np-1; k >= 0; k--) {
+        Operand *e = xopd(x, k);
+        if (e->kind!=E_LOCAL || e->local!=slot) {
+            return 0;
+        }
+        slot += vtwidth(e->type);
+    }
+    return 1;
+}
+
 static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
 {
     Xstate *t = x->t;
@@ -1589,6 +1615,14 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
     i32            np       = d->nparams;
     i32            base     = np       ? xopd(x, indirect+np-1)->slot :
                               indirect ? xopd(x, 0)->slot : x->top;
+    i32            home     = base;
+    if (tail && np && !indirect && index>=(u32)m->nfuncimports &&
+        !x->plain && xinplace(x, np)) {
+        for (i32 k = 0; k < np; k++) {
+            xrelease(x, xopd(x, k));
+        }
+        base = 0;
+    }
     for (i32 k = 0; k < np; k++) {
         xmat(x, xopd(x, indirect+k));
     }
@@ -1622,7 +1656,7 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
     for (i32 i = 0; i < d->nresults; i++) {
         rs += vtwidth(d->vals[d->nparams+i]);
     }
-    xpeak(x, base + (ps>rs ? ps : rs));
+    xpeak(x, home + (ps>rs ? ps : rs));
     if (tail) {
         if (!local) {
             Cell *c = xemit(x, IR_RETN);
