@@ -1,0 +1,54 @@
+# On a vX.Y.Z tag, publish a GitHub release of that tag with its source
+# tarball, swashm-X.Y.Z.tar.gz, attached. The tarball is the committed
+# tree (git archive). The tag must match both version declarations,
+# project(VERSION) in CMakeLists.txt and SWASHM_VERSION in swashm.h, and
+# the release notes are the annotated tag's message.
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build source tarball
+        run: |
+          # checkout leaves the tag lightweight; fetch the annotated tag
+          # for its message, the release notes.
+          git fetch --force origin "+$GITHUB_REF:$GITHUB_REF"
+          version=${GITHUB_REF_NAME#v}
+          cmake=$(sed -n 's/^project(swashm VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
+          header=$(sed -n 's/^#define SWASHM_VERSION *"\(.*\)"$/\1/p' swashm.h)
+          if [ "$version" != "$cmake" ] || [ "$version" != "$header" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match CMakeLists.txt \"$cmake\" and swashm.h \"$header\""
+              exit 1
+          fi
+          name=swashm-$version
+          git archive --prefix="$name/" -o "$name.tar.gz" "$GITHUB_SHA"
+          tar -tzf "$name.tar.gz" "$name/swashm.h" "$name/CMakeLists.txt" >/dev/null
+          echo "TARBALL=$name.tar.gz" >>"$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ env.TARBALL }}
+          path: ${{ env.TARBALL }}
+          compression-level: 0
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # the annotated tag's message (sans subject and signature)
+          git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" >notes.md
+          gh release create "$GITHUB_REF_NAME" "$TARBALL" \
+              --verify-tag --notes-file notes.md \
+              --title "swashm ${GITHUB_REF_NAME#v}"
