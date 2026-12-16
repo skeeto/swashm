@@ -511,7 +511,7 @@ error whatever its name.
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
-project(swashm VERSION 0.1.0 LANGUAGES CXX)
+project(swashm VERSION 0.1.1 LANGUAGES CXX)
 
 if(NOT DEFINED PROJECT_IS_TOP_LEVEL)                      # CMake < 3.21
   string(COMPARE EQUAL "${CMAKE_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}"

@@ -58,7 +58,7 @@
 extern "C" {
 #endif
 
-#define SWASHM_VERSION      "0.1.0"
+#define SWASHM_VERSION      "0.1.1"
 #define SWASHM_FUELVERSION  1                       // the fuel cost schedule
 #define SWASHM_FUELMAX      0x4000000000000000LL    // 2^62, "unlimited" fuel
 

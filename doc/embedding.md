@@ -47,7 +47,7 @@ With CMake, through FetchContent or `add_subdirectory`:
 include(FetchContent)
 FetchContent_Declare(swashm
   GIT_REPOSITORY https://example.com/swashm.git   # or URL, or SOURCE_DIR
-  GIT_TAG        v0.1.0)
+  GIT_TAG        v0.1.1)
 FetchContent_MakeAvailable(swashm)
 
 add_executable(app main.c)
