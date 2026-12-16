@@ -69,7 +69,13 @@ link the object into the host:
 
 On i686 add `-msse2 -mfpmath=sse`. Never use `-ffast-math`. A host in the
 house style can include `src/swashm.cpp` into its own unity build
-(`doc/design.md` §1.3).
+(`doc/design.md` §1.3). Either way, only `swashm.h`'s names are global:
+everything else is in `namespace swashm_internal`. A host that links
+swashm may have its own types named like swashm's (an `Arena`, a
+`Code`): they never meet, including under LTO. A host that includes
+`src/swashm.cpp` may not, but for the base types it shares with swashm
+under `SWASHM_HOSTBASE`: a global `Arena` makes swashm's public
+function bodies ambiguous, so such a host links swashm instead.
 
 The calling thread must be in the default floating point mode: round to
 nearest even, no flush to zero, no FP exception traps. Host functions

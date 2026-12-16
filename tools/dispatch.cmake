@@ -140,9 +140,9 @@ function(locate name out)
   set(${out}_STOP "${stop}" PARENT_SCOPE)
 endfunction()
 
-locate("_ZL3runP11swashm_ExecPPKPv" run)
-locate("_ZL9zeroslotsP[A-Za-z0-9_]*" zero)
-locate("_ZL9tailentryP[A-Za-z0-9_]*" tail)
+locate("_ZN15swashm_internalL3runEP11swashm_ExecPPKPv" run)
+locate("_ZN15swashm_internalL9zeroslotsEP[A-Za-z0-9_]*" zero)
+locate("_ZN15swashm_internalL9tailentryEP[A-Za-z0-9_]*" tail)
 
 # One located function's disassembly, with relocations
 function(disassemble fn out)

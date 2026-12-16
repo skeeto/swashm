@@ -52,10 +52,11 @@ int main()
         return 2;
     }
 
-    // The internals are visible too, as in any unity build, on the
-    // host's Arena
+    // The internals are reachable too, in their namespace, and work on
+    // the host's Arena, which swashm uses from the global scope
     Arena a = perm;
-    Cell *c = make<Cell>(&a, 2);
+    using swashm_internal::Cell;
+    Cell *c = swashm_internal::make<Cell>(&a, 2);
     if (!c || (byte *)c<perm.beg || a.beg>perm.end) {
         return 3;
     }

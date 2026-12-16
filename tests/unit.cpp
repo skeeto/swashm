@@ -15,6 +15,7 @@
 #include <stdio.h>
 #define SWASHM_TEST
 #include "../src/swashm.cpp"
+using namespace swashm_internal;
 
 // end.inc undefined swashm's countof; the tests use it again
 #define countof(a)  (iz)(sizeof(a) / sizeof(*(a)))

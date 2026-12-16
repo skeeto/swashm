@@ -2,7 +2,8 @@
 //
 // The guarded block is the house base. A host that includes swashm.cpp
 // into its own unity build defines SWASHM_HOSTBASE and provides those
-// names itself (§1.3). Nothing else here uses a name from the house base:
+// names itself, at global scope, where lookup from swashm_internal
+// finds them (§1.3). Nothing else here uses a name from the house base:
 // allocation is make/makeback/makebytes, which return null on failure
 // instead of calling a host's os_oom, and strings are swashm_Str.
 //
@@ -18,11 +19,16 @@ using u64  = decltype(0ull);
 using iz   = decltype((u8 *)0 - (u8 *)0);
 using uz   = decltype(sizeof(0));
 using byte = decltype('0');
-template<typename T> void *operator new(uz, T *p) noexcept { return p; }
 struct Arena { byte *beg = {}; byte *end = {}; };
+}   // global, as operator new must be; a template, not a type for -Wodr
+template<typename T> void *operator new(swashm_internal::uz, T *p) noexcept
+{
+    return p;
+}
+namespace swashm_internal {
 #endif
-using i8   = signed char;           // identical redeclarations are legal
-using u16  = unsigned short;        // C++, so these need no guard
+using i8   = signed char;           // in the namespace, so no guard:
+using u16  = unsigned short;        // a HOSTBASE host's own are shadowed
 using i16  = short;
 using f32  = float;
 using f64  = double;
@@ -59,16 +65,20 @@ static b32 failpoint()
     return failcountdown>0 && !--failcountdown;
 }
 
+}   // namespace swashm_internal
 void swashm_testset(swashm_Test *t)
 {
+    using namespace swashm_internal;
     testhooks = t ? *t : swashm_Test{};
     failcountdown = testhooks.failafter;
 }
 
 swashm_TestWork swashm_testwork()
 {
+    using namespace swashm_internal;
     return testwork;
 }
+namespace swashm_internal {
 #else
 static b32 failpoint()
 {

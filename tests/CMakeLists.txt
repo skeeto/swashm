@@ -9,6 +9,12 @@
 #   cconsumer        a project(LANGUAGES C) that fetches swashm, built by
 #                    ctest --build-and-test for the same target; its
 #                    binary may not need a C++ runtime
+#   odr              GCC with LTO only: a C++ program with its own Arena,
+#                    Patch, Code, ..., linked with swashm under LTO and
+#                    -Werror=odr, built by ctest --build-and-test (§17)
+#   globaltypes      every compiler: swashm.cpp, then a global struct
+#                    named after each type src/ defines; none may clash
+#                    (globaltypes.cmake, §1.3)
 #   unityhost        ssg's base.cpp, then SWASHM_HOSTBASE and swashm.cpp,
 #                    in one TU with ssg's flags and -Werror (§1.3)
 #   unityhost-alone  swashm.cpp alone with -Wall -Wextra -Werror
@@ -217,6 +223,41 @@ add_test(NAME cconsumer
     --build-options ${cconsumer_options}
     --test-command ${CMAKE_CTEST_COMMAND} --output-on-failure)
 set_tests_properties(cconsumer PROPERTIES LABELS build TIMEOUT 600)
+
+# swashm's internal types are in a namespace, so a host's same-named
+# types never meet them under LTO (§1.3). Only GCC diagnoses ODR
+# violations, and only where its LTO links; odr/'s own canary then
+# checks that a violation fails the link. globaltypes, for every
+# compiler, checks that no internal type of any name is global.
+add_test(NAME globaltypes
+  COMMAND ${CMAKE_COMMAND} -DCXX=${CMAKE_CXX_COMPILER}
+          -DSRC=${PROJECT_SOURCE_DIR}
+          -DOUT=${CMAKE_CURRENT_BINARY_DIR}/globaltypes
+          "-DFLAGS=${SWASHM_BASEFLAGS}"
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/globaltypes.cmake)
+set_tests_properties(globaltypes PROPERTIES LABELS build)
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  message(STATUS "swashm: odr: not GCC, skipping")
+else()
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT SWASHM_HAVE_IPO OUTPUT why LANGUAGES C CXX)
+  if(NOT SWASHM_HAVE_IPO)
+    string(REGEX REPLACE "\n.*" "" why "${why}")
+    message(STATUS "swashm: odr: no LTO (${why}), skipping")
+  else()
+    list(TRANSFORM cconsumer_options REPLACE "^-DCMAKE_BUILD_TYPE=.*"
+         "-DCMAKE_BUILD_TYPE=Release" OUTPUT_VARIABLE odr_options)
+    add_test(NAME odr
+      COMMAND ${CMAKE_CTEST_COMMAND}
+        --build-and-test ${CMAKE_CURRENT_SOURCE_DIR}/odr
+                         ${CMAKE_CURRENT_BINARY_DIR}/odr
+        --build-generator ${CMAKE_GENERATOR}
+        --build-makeprogram ${CMAKE_MAKE_PROGRAM}
+        --build-options ${odr_options}
+        --test-command ${CMAKE_CTEST_COMMAND} --output-on-failure)
+    set_tests_properties(odr PROPERTIES LABELS build TIMEOUT 600)
+  endif()
+endif()
 
 
 # Inclusion into a house-style unity build (§1.3). The host links without

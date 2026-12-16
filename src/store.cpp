@@ -406,8 +406,10 @@ static StoreConf storeconf(swashm_Config *config)
     return r;
 }
 
+}   // namespace swashm_internal
 swashm_Store *swashm_newstore(swashm_Arena *region, swashm_Config *config)
 {
+    using namespace swashm_internal;
     if (!region || !region->beg || region->beg>region->end) {
         return 0;
     }
@@ -457,6 +459,7 @@ swashm_Store *swashm_newstore(swashm_Arena *region, swashm_Config *config)
 
 void swashm_release(swashm_Store *s)
 {
+    using namespace swashm_internal;
     if (!isstore(s)) {
         return;
     }
@@ -468,6 +471,7 @@ void swashm_release(swashm_Store *s)
     s->hooked = 0;
     s->magic  = 0;
 }
+namespace swashm_internal {
 
 // Return an idle exec to its base: no frames, nothing running. A throw's
 // kept search and unpaid collection debt (unwind) go with the frames.
@@ -510,8 +514,10 @@ static ExecConf execconf(swashm_ExecConfig *config)
     return r;
 }
 
+}   // namespace swashm_internal
 swashm_Exec *swashm_newexec(swashm_Store *s, swashm_ExecConfig *config)
 {
+    using namespace swashm_internal;
     if (!isstore(s)) {
         return 0;
     }
@@ -566,6 +572,7 @@ swashm_Exec *swashm_newexec(swashm_Store *s, swashm_ExecConfig *config)
 
 void swashm_setfuel(swashm_Exec *x, long long fuel)
 {
+    using namespace swashm_internal;
     if (isexec(x)) {
         x->fuel = fuel<0 ? 0 : fuel>SWASHM_FUELMAX ? SWASHM_FUELMAX : fuel;
     }
@@ -573,6 +580,7 @@ void swashm_setfuel(swashm_Exec *x, long long fuel)
 
 long long swashm_fuel(swashm_Exec *x)
 {
+    using namespace swashm_internal;
     return isexec(x) ? x->fuel : 0;
 }
 
@@ -580,6 +588,7 @@ long long swashm_fuel(swashm_Exec *x)
 // the exec is handed out, so the check is safe from any thread.
 void swashm_interrupt(swashm_Exec *x)
 {
+    using namespace swashm_internal;
     if (isexec(x)) {
         __atomic_store_n(&x->interrupt, 1, __ATOMIC_RELAXED);
     }
@@ -592,11 +601,13 @@ swashm_FuncType *swashm_newfunctype(swashm_Store *s,
                                     swashm_Type *params, int nparams,
                                     swashm_Type *results, int nresults)
 {
+    using namespace swashm_internal;
     return (swashm_FuncType *)canonhost(s, params, nparams, results, nresults);
 }
 
 swashm_Signature swashm_signature(swashm_FuncType *ft)
 {
+    using namespace swashm_internal;
     swashm_Signature r = {};
     if (istype(ft, 0)) {
         CanonType *t = (CanonType *)ft;
@@ -610,6 +621,7 @@ swashm_Signature swashm_signature(swashm_FuncType *ft)
 
 swashm_Type swashm_reftype(swashm_FuncType *ft, int nullable)
 {
+    using namespace swashm_internal;
     if (!istype(ft, 0)) {
         return 0;
     }
@@ -621,6 +633,7 @@ swashm_Type swashm_reftype(swashm_FuncType *ft, int nullable)
 swashm_Func *swashm_newfunc(swashm_Store *s, swashm_FuncType *ft,
                             swashm_HostFunc fn, void *user)
 {
+    using namespace swashm_internal;
     if (!isstore(s) || !istype(ft, s) || !fn) {
         return 0;
     }
@@ -639,6 +652,7 @@ swashm_Func *swashm_newfunc(swashm_Store *s, swashm_FuncType *ft,
 
 int swashm_trap(swashm_Call *call, swashm_Str message)
 {
+    using namespace swashm_internal;
     if (!call || !isexec(call->exec)) {
         return SWASHM_TRAP;
     }
@@ -653,6 +667,7 @@ int swashm_trap(swashm_Call *call, swashm_Str message)
 
 int swashm_charge(swashm_Call *call, long long fuel)
 {
+    using namespace swashm_internal;
     if (!call || !isexec(call->exec) || fuel<0) {
         return SWASHM_BADCALL;
     }
@@ -664,6 +679,7 @@ int swashm_charge(swashm_Call *call, long long fuel)
     x->fuel -= fuel;
     return SWASHM_OK;
 }
+namespace swashm_internal {
 
 
 // Memories (§3.5)
@@ -737,8 +753,10 @@ static b32 memtypeok(swashm_Config *c, Limits lim)
            lim.min <= (u64)maxsize()/PAGE;
 }
 
+}   // namespace swashm_internal
 swashm_Memory *swashm_newmemory(swashm_Store *s, swashm_ExternType *type)
 {
+    using namespace swashm_internal;
     if (!isstore(s) || !type) {
         return 0;
     }
@@ -775,6 +793,7 @@ swashm_Memory *swashm_newmemory(swashm_Store *s, swashm_ExternType *type)
     }
     return m;
 }
+namespace swashm_internal {
 
 // Grow a memory by pages: the old size in pages, or -1. Allocation only:
 // the MEMGROW handler has checked the limits and charged (§6.6), so this
@@ -879,9 +898,11 @@ static b32 tabletypeok(swashm_Config *c, swashm_ExternType *type)
            (!hasmax || (max>=min && (addr64 || max<=0xffffffff)));
 }
 
+}   // namespace swashm_internal
 swashm_Table *swashm_newtable(swashm_Store *s, swashm_ExternType *type,
                               swashm_Val init)
 {
+    using namespace swashm_internal;
     if (!isstore(s) || !type || !tabletypeok(&s->conf, type)) {
         return 0;
     }
@@ -920,6 +941,7 @@ swashm_Table *swashm_newtable(swashm_Store *s, swashm_ExternType *type,
     }
     return t;
 }
+namespace swashm_internal {
 
 // Grow a table by n elements set to init: the old size, or -1.
 static i64 tablegrow(swashm_Store *s, swashm_Table *t, u64 n, u64 init)
@@ -965,9 +987,11 @@ static i64 tablegrow(swashm_Store *s, swashm_Table *t, u64 n, u64 init)
 
 // Globals and tags
 
+}   // namespace swashm_internal
 swashm_Global *swashm_newglobal(swashm_Store *s, swashm_ExternType *type,
                                 swashm_Val init)
 {
+    using namespace swashm_internal;
     if (!isstore(s) || !type || type->flags&~SWASHM_MUTABLE) {
         return 0;
     }
@@ -997,6 +1021,7 @@ swashm_Global *swashm_newglobal(swashm_Store *s, swashm_ExternType *type,
 
 swashm_Tag *swashm_newtag(swashm_Store *s, swashm_FuncType *ft)
 {
+    using namespace swashm_internal;
     if (!isstore(s) || !istype(ft, s) || ((CanonType *)ft)->nresults) {
         return 0;
     }
@@ -1009,6 +1034,7 @@ swashm_Tag *swashm_newtag(swashm_Store *s, swashm_FuncType *ft)
     t->store = s;
     return t;
 }
+namespace swashm_internal {
 
 
 // Region sizing (§3.8)
@@ -1031,8 +1057,10 @@ static u64 growslack(u64 size)
     return 16*size + 512;
 }
 
+}   // namespace swashm_internal
 swashm_Size swashm_storebytes(void)
 {
+    using namespace swashm_internal;
     u64 r = objbytes(1, sizeof(swashm_Store), alignof(swashm_Store));
     r += growslack(sizeof(CanonType *));
     r += growslack(sizeof(swashm_Global *));
@@ -1042,6 +1070,7 @@ swashm_Size swashm_storebytes(void)
 
 swashm_Size swashm_execbytes(swashm_ExecConfig *config, swashm_Config *store)
 {
+    using namespace swashm_internal;
     ExecConf  ec = execconf(config);
     StoreConf sc = storeconf(store);
     if (!ec.ok || !sc.ok) {
@@ -1058,6 +1087,7 @@ swashm_Size swashm_execbytes(swashm_ExecConfig *config, swashm_Config *store)
 
 swashm_Size swashm_externbytes(swashm_ExternType *type, swashm_Config *store)
 {
+    using namespace swashm_internal;
     StoreConf sc = storeconf(store);
     if (!type || !sc.ok) {
         return -1;
@@ -1117,6 +1147,7 @@ swashm_Size swashm_externbytes(swashm_ExternType *type, swashm_Config *store)
     }
     return -1;
 }
+namespace swashm_internal {
 
 
 // Results

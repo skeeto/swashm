@@ -39,9 +39,10 @@ foreach(line IN LISTS lines)
   if(kind STREQUAL "dynamic")
     list(APPEND bad "unbounded frame: ${func}")
   endif()
-  # run(): clang's _ZL3run..., or GCC's "i32 run(", clones included
-  if(func MATCHES ":_ZL3runP11swashm_Exec" OR
-     func MATCHES "[: ]run\\(swashm_Exec")
+  # run(): clang's _ZN15swashm_internalL3run..., or GCC's
+  # "swashm_internal::run(", clones included
+  if(func MATCHES ":_ZN15swashm_internalL3runEP11swashm_Exec" OR
+     func MATCHES " swashm_internal::run\\(swashm_Exec")
     set(run "${bytes}")
     message(STATUS "stackusage: run(): ${bytes} bytes (limit ${RUNMAX})")
     if(bytes GREATER RUNMAX)

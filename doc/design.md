@@ -208,6 +208,9 @@ tests/interrupt.c       swashm_interrupt from another thread (TSan, M4)
 tests/header.c          #include "../swashm.h", compiled as C99, C11, C++20
 tests/cconsumer/        project(LANGUAGES C) consuming swashm via FetchContent
 tests/unityhost/        house base.cpp, then swashm.cpp, in one TU
+tests/odr/              GCC+LTO: host types named like swashm's, linked
+                        with -Werror=odr (§1.3, §17)
+tests/globaltypes.cmake no internal type at global scope, any compiler
 tests/spectest.cpp      spec runner on the public API (§9.2)
 tests/json.cpp          arena JSON parser for the converters' output
 tests/main_posix.cpp    runner platform layer (files, memory, threads)
@@ -323,6 +326,7 @@ Why this split:
 #pragma push_macro("countof")
 #undef countof
 
+namespace swashm_internal {             // §1.3
 #include "base.cpp"
 #include "limits.inc"
 #include "defs.cpp"
@@ -343,6 +347,7 @@ Why this split:
 #include "exn.cpp"
 #include "instance.cpp"
 #include "api.cpp"
+}   // namespace swashm_internal
 #include "end.inc"
 ```
 
@@ -360,11 +365,16 @@ using u64  = decltype(0ull);
 using iz   = decltype((u8 *)0 - (u8 *)0);
 using uz   = decltype(sizeof(0));
 using byte = decltype('0');
-template<typename T> void *operator new(uz, T *p) noexcept { return p; }
 struct Arena { byte *beg = {}; byte *end = {}; };
+}   // global, as operator new must be; a template, not a type for -Wodr
+template<typename T> void *operator new(swashm_internal::uz, T *p) noexcept
+{
+    return p;
+}
+namespace swashm_internal {
 #endif
-using i8   = signed char;           // identical redeclarations are legal
-using u16  = unsigned short;        // C++, so these need no guard
+using i8   = signed char;           // in the namespace, so no guard:
+using u16  = unsigned short;        // a HOSTBASE host's own are shadowed
 using i16  = short;
 using f32  = float;
 using f64  = double;
@@ -410,9 +420,44 @@ Supported for hosts written in the house style:
 ```
 
 The contract:
+- **Internals are in `namespace swashm_internal`** (0.1.1, §17), opened
+  by `swashm.cpp` around every file it includes but `end.inc`; each
+  file starts and ends inside it. Only
+  `swashm.h`'s names (and `swashm_test.h`'s under `SWASHM_TEST`) are at
+  global scope, so no internal type has a global name with external
+  linkage. Under LTO, GCC merges types across TUs by their mangled
+  names and checks them with `-Wodr`: a host's `struct Arena` or
+  `struct Patch` would otherwise meet swashm's and violate the ODR.
+  Three things cross the boundary:
+  - The header's opaque structs are completed at global scope, each as
+    an empty struct deriving from its layout in the namespace: `struct
+    swashm_Store : swashm_internal::StoreObj {};` (`defs.cpp`, which
+    closes and reopens the namespace around them). Members are found
+    through the base, so the code is unchanged.
+  - The header's functions are defined at global scope, the namespace
+    closed around each run of them, and each body begins with `using
+    namespace swashm_internal;`. Not `extern "C"` definitions inside
+    the namespace, which C++ makes the same functions ([dcl.link]):
+    GCC keeps the global declaration as a second decl whose "body is
+    not available", so it stopped inlining public functions into
+    their callers (`swashm_statusname` into `outcome`), and the code
+    changed.
+  - The placement-new template stays global (a global operator new
+    can't be in a namespace); it is a function template, not a type.
+
+  Code that includes `swashm.cpp` reaches the internals qualified, or
+  with `using namespace swashm_internal;` after the include (the white
+  box tests, `fuzz_verify`, `bench/vshare.cpp`). The gates that find
+  functions by symbol look for the namespaced names
+  (`_ZN15swashm_internalL3runEP11swashm_ExecPPKPv`, GCC's
+  `swashm_internal::run(`).
 - With `SWASHM_HOSTBASE`, the host already defines `u8 b32 i32 u32 i64
   u64 iz uz byte` with the house meanings, the placement-new template,
-  and an `Arena` with `byte *beg, *end`.
+  and an `Arena` with `byte *beg, *end`, all at global scope. swashm
+  then defines none of these in its namespace, and uses the host's
+  through ordinary lookup from inside it: one program, one `Arena`, so
+  there is nothing to violate. The rest of swashm's types stay in the
+  namespace.
 - Outside that block, swashm defines no name from the house base:
   `Str`, `Slice`, `Map`, `Buf`, `push`, `alloc`, `new`, `hash`, `clone`,
   `concat`, `print` and the rest. It uses `swashm_Str` for strings and
@@ -420,21 +465,47 @@ The contract:
   failure, so they never clash with a host `alloc` that calls `os_oom`.
 - Public names carry the prefix: `swashm_` functions, `swashm_Type`
   types, `SWASHM_` constants. Internal names stay short, per the house
-  rule. A host whose own names collide with them (`Code`, `Cell`,
-  `Frame`, ...) compiles `swashm.cpp` as its own translation unit.
+  rule, in the namespace. A host that links swashm may have its own
+  `Arena`, `Code`, `Cell`, `Frame`, ...: they never meet swashm's. A
+  host that includes `swashm.cpp` may not, beyond the `SWASHM_HOSTBASE`
+  base names above. Inside the namespace swashm's own names win, but
+  the public functions' bodies, at global scope, reach the internals
+  through a using-directive, and there a global `Arena` and
+  `swashm_internal::Arena` are equally visible: `reference to 'Arena'
+  is ambiguous` (as with 0.1.0's redefinition error, before the
+  namespace). Such a host links swashm instead, or renames its type.
+  Qualifying every internal name in those bodies would lift this, at
+  the cost of churn and a fresh code-identity check (§17); no host has
+  asked. Code after the include that writes `using namespace
+  swashm_internal;` must likewise qualify its own colliding names.
 - `end.inc` undefines every internal macro (`OA`, `NEXT`, `CHARGE`,
   `harden`, ...), undefines `affirm` if swashm defined it, pops
   `countof`, and pops the FP pragmas. Code after the include sees its own
   definitions again.
 - Public functions keep external linkage, with no API macro, as in
-  ariel. In a unity build they are prefixed and harmless.
+  ariel. In a unity build they are prefixed and harmless. Every other
+  function is static.
 - The host must satisfy the `#error` guards. The pragmas protect it from
   FP contraction, except clang with an explicit `-ffp-contract=fast`,
   which the load-time canary turns into a loud `LIMIT` failure (§7.8).
 
 The `unityhost` CTest compiles two TUs with `-Wall -Wextra -Werror`:
 ssg's `base.cpp` (copied verbatim into `tests/unityhost/`) followed by
-`SWASHM_HOSTBASE` and `swashm.cpp`; and `swashm.cpp` alone.
+`SWASHM_HOSTBASE` and `swashm.cpp`, whose host code calls
+`swashm_internal::make` on its own `Arena`; and `swashm.cpp` alone.
+With GCC where LTO links, the `odr` CTest (`tests/odr/`) builds a C++
+program with its own `Arena`, `Patch`, `Code`, `Reader`, `Err`, `Label`,
+`Frame`, `Site` and `Loader` against swashm, the whole project with
+`CMAKE_INTERPROCEDURAL_OPTIMIZATION` and the link with `-Werror=odr
+-Werror=lto-type-mismatch`, then runs it; elsewhere configure prints
+`swashm: odr: ..., skipping`. That test knows nine names. The
+`globaltypes` CTest (`tests/globaltypes.cmake`), for every compiler,
+knows them all: it scans `src/` for every struct, union, enum, class
+and alias name, then compiles `swashm.cpp` followed by a global struct
+of each (but `swashm_*`) with `-fsyntax-only`, plain and under
+`SWASHM_TEST`. A type left at global scope, in one of `defs.cpp`'s
+windows or after `swashm.cpp` closes the namespace, is a redefinition
+error whatever its name.
 
 ### 1.4 CMake
 
@@ -3711,6 +3782,8 @@ converted by wasm-tools like `types/` and needing `EXCEPTIONS`
 | `tests/header.c` | `swashm.h` alone, as C99, C11 and C++20, with `-Wall -Wextra -Wconversion -pedantic -Werror` |
 | `tests/cconsumer/` | `project(app LANGUAGES C)` fetching swashm, linked by the C driver, running a tiny embedded module |
 | `tests/unityhost/` | the unity inclusion test (§1.3) |
+| `tests/odr/` | GCC where LTO links: a C++ program with its own `Arena`, `Patch`, `Code`, ... linked with swashm under `-Werror=odr`, after a canary (§1.3, §17) |
+| `globaltypes` | every compiler: `swashm.cpp`, then a global struct named after each type `src/` defines, `-fsyntax-only`; none may clash (§1.3) |
 | `cross-syntax/*`, `cross-neonf32` | clang only: `swashm.cpp` for armv7a and mips with `-fsyntax-only`; no f32 NEON instruction for armv7a (§7.9) |
 | `runner/*` | the runner's self-tests, `tests/specfiles.cmake`'s helpers, and the failure paths of `--expect`, the census and an empty replay |
 | `smith-census`, `smith-census-diff` | every SIMD opcode at least 8 times in smith's 1500 modules, plain and with `config.diff`; in every census, also functions with entry sets of zero before the prologue, and with a nonzero set first (`entrysets`, §6.4 rule 7) |
@@ -6824,10 +6897,15 @@ Each record: what was chosen, over what, and why.
    safety and style.
 2. **One translation unit, built STATIC**, over several objects or a
    shared library. The house unity build gives internal linkage to all
-   but `swashm_*`, and a shared build linked libc++ (judge-verified).
+   functions but `swashm_*`, and a shared build linked libc++
+   (judge-verified). Not to types, which kept external linkage at
+   global scope until 0.1.1's namespace (§17).
 3. **Prefixes and a `SWASHM_HOSTBASE` guard** over an internal
    namespace. The user's code has no namespaces, and the unityhost test
-   proves the inclusion works.
+   proves the inclusion works. Revised in 0.1.1 (§17): the internals
+   are in `namespace swashm_internal` too, since their global types met
+   an embedder's same-named ones under LTO (`-Wodr`); the prefixes stay
+   for the public names, and the guard for a shared base.
 4. **No `const` in the API**, over east or west const: ariel.h has none.
    C++ callers holding const bytes cast once (§16).
 5. **Structural limits fixed at compile time** (`limits.inc`) over
@@ -11247,3 +11325,56 @@ Additions from the review of this design, binding on implementers:
     behavior is unchanged by construction; `fuzz_eh` alone was
     re-fuzzed, and `campaign.sh -O` lists the others owed by file
     until their next campaign.
+- **Namespace for internals (0.1.1).** Reported by Prospero, building
+  with x86_64-w64-mingw32 GCC 16.2 and
+  `CMAKE_INTERPROCEDURAL_OPTIMIZATION`, against swashm's static library:
+  `type 'struct Arena' violates the C++ One Definition Rule [-Wodr]`
+  (Prospero's `src/base.cpp:107` against swashm's `src/base.cpp:22`),
+  and the same for `struct Patch` (`src/defs.cpp:1201`). Every swashm
+  function was static, but its types were at global scope with
+  external linkage, and GCC's LTO merges types by mangled name across
+  TUs, so the warning is a real defect: the optimizer may treat the two
+  `Arena`s as one type. The fix (§1.3): everything internal is in
+  `namespace swashm_internal`, not an anonymous one, which would trip
+  GCC's `-Wsubobject-linkage` with the global opaque structs deriving
+  from internal layouts in an included file. The header's structs
+  derive from `swashm_internal::ModuleObj` and its siblings; its
+  functions are defined at global scope, each body with a
+  using-directive; the placement-new template stays global. Under `SWASHM_HOSTBASE` swashm
+  uses the host's global base types by lookup from the namespace. The
+  white-box TUs add `using namespace swashm_internal;`; `unityhost`
+  qualifies; `stackusage.cmake`, `dispatch.cmake` and its self-test
+  match the namespaced symbols. Code identity, 0.1.0's `swashm.cpp`
+  against this one, each compiled alike: under clang (arm64 `-O2`, with
+  `SWASHM_TEST` too, x86-64 ELF and COFF `-O2`) the text section is
+  byte-identical and the relocations differ only in symbol names; so
+  is GCC's at `-O0` (arm64; x86-64 mingw up to COMDAT section names).
+  GCC at `-O2` keeps every function's instructions but two: `verify()`
+  and one other (`importsection` on arm64, a dropped `jmp` in
+  `typerecs` on x86-64 mingw), `run()` included among the identical
+  (the rest differ only by alignment padding, `-falign-jumps=32` on
+  arm64, as `verify()` moved them). The cause is GCC's
+  `fold_truth_andor`: it merges `a || b` range tests on one non-simple
+  operand (`ip->op-(u64)IR_TCALL<3 || ip->op==IR_TCALLI64`) into
+  branch-free form through a `SAVE_EXPR`, "unless we are at top level",
+  and the C++ front end counts a function body folded in the global
+  namespace as top level, one in any namespace (or class) as not; a
+  10-line reproducer shows it. `verify()` runs once per function at
+  load, so this is load time only, never a call's.
+  The `odr` CTest (§1.3) is the regression test: on 0.1.0's
+  sources its link fails with `-Werror=odr` for all nine of its types
+  (`Arena` from `base.cpp`, the rest from `defs.cpp`); with the fix it
+  links and runs. Shown with Homebrew GCC 16.2 on the Mac (linking
+  swashm's object: on Darwin the archive's member skipped LTO) and
+  GCC 15.2 on the ubuntu VM (linking `libswashm.a`, as Prospero does).
+  w64devkit's GCC, on biron and the ARM64 VM, is built with
+  `--disable-lto`, so the reporter's mingw toolchain wasn't run.
+  Review: `odr` knows nine names and runs only with GCC's LTO, so
+  `globaltypes` (§1.3) checks every type name `src/` defines, with any
+  compiler; it fails on a struct added in a `defs.cpp` global window.
+  The `odr` canary had matched `-Wodr`, which a failed link's logged
+  command line holds whatever the failure; it now matches GCC's
+  diagnostic text. The docs had promised an including host its own
+  `Arena`, `Code`, ...; the public bodies' using-directive makes those
+  ambiguous, so §1.3 and `embedding.md` now promise that only to a
+  host that links swashm.

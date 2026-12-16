@@ -124,8 +124,10 @@ static i32 invoke(swashm_Exec *x, swashm_Func *f, u64 *args)
 
 // Status and traps
 
+}   // namespace swashm_internal
 swashm_Str swashm_statusname(int status)
 {
+    using namespace swashm_internal;
     switch (status) {
     case SWASHM_OK:          return swashm_str("ok");
     case SWASHM_MALFORMED:   return swashm_str("malformed module");
@@ -150,6 +152,7 @@ swashm_Str swashm_statusname(int status)
 swashm_Load swashm_load(swashm_Arena *perm, swashm_Arena scratch,
                         swashm_Str wasm, swashm_LoadConfig *config)
 {
+    using namespace swashm_internal;
     swashm_LoadConfig conf = {};
     if (config) {
         conf = *config;
@@ -171,6 +174,7 @@ swashm_Load swashm_load(swashm_Arena *perm, swashm_Arena scratch,
     }                               //   was by construction
     return r;
 }
+namespace swashm_internal {
 
 
 // Module introspection (M1 reader)
@@ -235,13 +239,16 @@ static swashm_ExternType externof(swashm_Module *m, i32 kind, u32 index)
     return t;
 }
 
+}   // namespace swashm_internal
 swashm_Size swashm_importcount(swashm_Module *m)
 {
+    using namespace swashm_internal;
     return ismodule(m) ? m->nimports : 0;
 }
 
 swashm_Port swashm_importinfo(swashm_Module *m, swashm_Size i)
 {
+    using namespace swashm_internal;
     swashm_Port p = {};
     if (ismodule(m) && i>=0 && i<m->nimports) {
         Import *imp = m->imports + i;
@@ -254,11 +261,13 @@ swashm_Port swashm_importinfo(swashm_Module *m, swashm_Size i)
 
 swashm_Size swashm_exportcount(swashm_Module *m)
 {
+    using namespace swashm_internal;
     return ismodule(m) ? m->nexports : 0;
 }
 
 swashm_Port swashm_exportinfo(swashm_Module *m, swashm_Size i)
 {
+    using namespace swashm_internal;
     swashm_Port p = {};
     if (ismodule(m) && i>=0 && i<m->nexports) {
         Export *e = m->exports + i;
@@ -275,6 +284,7 @@ swashm_Port swashm_exportinfo(swashm_Module *m, swashm_Size i)
 
 swashm_Size swashm_exportindex(swashm_Module *m, swashm_Str name)
 {
+    using namespace swashm_internal;
     if (!ismodule(m) || name.len<0 || (!name.data && name.len)) {
         return -1;
     }
@@ -297,6 +307,7 @@ swashm_Size swashm_exportindex(swashm_Module *m, swashm_Str name)
 
 swashm_Signature swashm_modulesig(swashm_Module *m, swashm_Size typeidx)
 {
+    using namespace swashm_internal;
     if (!ismodule(m) || typeidx<0) {
         return swashm_Signature{};
     }
@@ -305,11 +316,13 @@ swashm_Signature swashm_modulesig(swashm_Module *m, swashm_Size typeidx)
 
 swashm_Size swashm_customcount(swashm_Module *m)
 {
+    using namespace swashm_internal;
     return ismodule(m) ? m->ncustoms : 0;
 }
 
 swashm_Custom swashm_customat(swashm_Module *m, swashm_Size i)
 {
+    using namespace swashm_internal;
     if (!ismodule(m) || i<0 || i>=m->ncustoms) {
         return swashm_Custom{};
     }
@@ -322,17 +335,20 @@ swashm_Custom swashm_customat(swashm_Module *m, swashm_Size i)
 swashm_Result swashm_instantiate(swashm_Exec *x, swashm_Module *m,
                                  swashm_Extern *imports, swashm_Size n)
 {
+    using namespace swashm_internal;
     return instantiate(x, m, imports, n);
 }
 
 swashm_Size swashm_instancebytes(swashm_Module *m, swashm_Config *config)
 {
+    using namespace swashm_internal;
     StoreConf sc = storeconf(config);
     if (!m || m->magic!=M_MODULE || !sc.ok || !instancefits(m, &sc.c)) {
         return -1;
     }
     return instancebound(m, sc.c.alloc != 0);
 }
+namespace swashm_internal {
 
 static b32 islinker(swashm_Linker *l)
 {
@@ -367,8 +383,10 @@ static LinkEntry **linkslot(swashm_Linker *l, swashm_Str module,
     return e;
 }
 
+}   // namespace swashm_internal
 swashm_Linker *swashm_newlinker(swashm_Store *s)
 {
+    using namespace swashm_internal;
     if (!isstore(s)) {
         return 0;
     }
@@ -384,6 +402,7 @@ swashm_Linker *swashm_newlinker(swashm_Store *s)
 // (§3.8): store.cpp's objbytes, as for the other constructors.
 swashm_Size swashm_linkerbytes(swashm_Size entries, swashm_Size namebytes)
 {
+    using namespace swashm_internal;
     if (entries<0 || namebytes<0) {
         return -1;
     }
@@ -396,6 +415,7 @@ swashm_Size swashm_linkerbytes(swashm_Size entries, swashm_Size namebytes)
 int swashm_define(swashm_Linker *l, swashm_Str module, swashm_Str name,
                   swashm_Extern e)
 {
+    using namespace swashm_internal;
     if (!islinker(l) || !strok(module) || !strok(name) ||
         !externok(l->store, e)) {
         return SWASHM_BADCALL;
@@ -421,6 +441,7 @@ int swashm_define(swashm_Linker *l, swashm_Str module, swashm_Str name,
     *slot = n;
     return SWASHM_OK;
 }
+namespace swashm_internal {
 
 // Export i of an instance as an extern.
 static swashm_Extern exportext(swashm_Instance *inst, iz i)
@@ -439,9 +460,11 @@ static swashm_Extern exportext(swashm_Instance *inst, iz i)
     return e;
 }
 
+}   // namespace swashm_internal
 int swashm_defineinstance(swashm_Linker *l, swashm_Str module,
                           swashm_Instance *inst)
 {
+    using namespace swashm_internal;
     if (!islinker(l) || !strok(module) || !isinstance(inst) ||
         inst->store!=l->store || inst->state!=SWASHM_READY) {
         return SWASHM_BADCALL;
@@ -460,6 +483,7 @@ int swashm_defineinstance(swashm_Linker *l, swashm_Str module,
 swashm_Result swashm_resolve(swashm_Linker *l, swashm_Module *m,
                              swashm_Extern *imports, swashm_Size cap)
 {
+    using namespace swashm_internal;
     if (!islinker(l) || !ismodule(m) || cap<m->nimports ||
         (m->nimports && !imports)) {
         return badcall();
@@ -480,11 +504,13 @@ swashm_Result swashm_resolve(swashm_Linker *l, swashm_Module *m,
 
 int swashm_instancestate(swashm_Instance *inst)
 {
+    using namespace swashm_internal;
     return isinstance(inst) ? inst->state : SWASHM_FAILED;
 }
 
 swashm_Module *swashm_moduleof(swashm_Instance *inst)
 {
+    using namespace swashm_internal;
     return isinstance(inst) ? inst->module : 0;
 }
 
@@ -493,6 +519,7 @@ swashm_Module *swashm_moduleof(swashm_Instance *inst)
 
 swashm_Extern swashm_export(swashm_Instance *inst, swashm_Str name)
 {
+    using namespace swashm_internal;
     if (!isinstance(inst) || inst->state!=SWASHM_READY) {
         return swashm_Extern{};
     }
@@ -502,18 +529,22 @@ swashm_Extern swashm_export(swashm_Instance *inst, swashm_Str name)
 
 swashm_Extern swashm_exportat(swashm_Instance *inst, swashm_Size i)
 {
+    using namespace swashm_internal;
     if (!isinstance(inst) || inst->state!=SWASHM_READY ||
         i<0 || i>=inst->module->nexports) {
         return swashm_Extern{};
     }
     return exportext(inst, i);
 }
+namespace swashm_internal {
 
 #ifdef SWASHM_TEST
+}   // namespace swashm_internal
 // build makes every table and global before any phase can fail, so a
 // failed or suspended instance has them all.
 swashm_Table *swashm_testtable(swashm_Instance *inst, int index)
 {
+    using namespace swashm_internal;
     if (!isinstance(inst) || index<0 || index>=inst->module->ntables) {
         return 0;
     }
@@ -522,15 +553,19 @@ swashm_Table *swashm_testtable(swashm_Instance *inst, int index)
 
 swashm_Global *swashm_testglobal(swashm_Instance *inst, int index)
 {
+    using namespace swashm_internal;
     if (!isinstance(inst) || index<0 || index>=inst->module->nglobals) {
         return 0;
     }
     return inst->globals[index];
 }
+namespace swashm_internal {
 #endif
 
+}   // namespace swashm_internal
 swashm_Memory *swashm_memoryof(swashm_Instance *inst, int index)
 {
+    using namespace swashm_internal;
     if (!isinstance(inst) || index<0 || index>=inst->module->nmems) {
         return 0;
     }
@@ -539,6 +574,7 @@ swashm_Memory *swashm_memoryof(swashm_Instance *inst, int index)
 
 swashm_ExternType swashm_externtype(swashm_Extern e)
 {
+    using namespace swashm_internal;
     swashm_ExternType t = {};
     if (!externok(0, e)) {
         return t;
@@ -574,11 +610,13 @@ swashm_ExternType swashm_externtype(swashm_Extern e)
 
 swashm_FuncType *swashm_functypeof(swashm_Func *f)
 {
+    using namespace swashm_internal;
     return isfunc(f, 0) ? (swashm_FuncType *)f->type : 0;
 }
 
 swashm_Str swashm_membytes(swashm_Memory *m)
 {
+    using namespace swashm_internal;
     if (!ismemory(m, 0)) {
         return swashm_Str{};
     }
@@ -587,6 +625,7 @@ swashm_Str swashm_membytes(swashm_Memory *m)
 
 long long swashm_memgrow(swashm_Memory *m, unsigned long long pages)
 {
+    using namespace swashm_internal;
     if (!ismemory(m, 0) || !isstore(m->store)) {
         return -1;
     }
@@ -595,6 +634,7 @@ long long swashm_memgrow(swashm_Memory *m, unsigned long long pages)
 
 swashm_Val swashm_globalget(swashm_Global *g)
 {
+    using namespace swashm_internal;
     if (!isglobal(g, 0)) {
         return swashm_Val{};
     }
@@ -603,6 +643,7 @@ swashm_Val swashm_globalget(swashm_Global *g)
 
 int swashm_globalset(swashm_Global *g, swashm_Val v)
 {
+    using namespace swashm_internal;
     u64 val[2] = {};
     if (!isglobal(g, 0) || !g->mut ||
         !toslots(g->store, cvpublic(g->type), v, val)) {
@@ -615,11 +656,13 @@ int swashm_globalset(swashm_Global *g, swashm_Val v)
 
 unsigned long long swashm_tablesize(swashm_Table *t)
 {
+    using namespace swashm_internal;
     return istable(t, 0) ? t->size : 0;
 }
 
 swashm_Val swashm_tableget(swashm_Table *t, unsigned long long i)
 {
+    using namespace swashm_internal;
     if (!istable(t, 0) || i>=t->size) {
         return swashm_Val{};
     }
@@ -628,6 +671,7 @@ swashm_Val swashm_tableget(swashm_Table *t, unsigned long long i)
 
 int swashm_tableset(swashm_Table *t, unsigned long long i, swashm_Val v)
 {
+    using namespace swashm_internal;
     if (!istable(t, 0) || i>=t->size) {
         return SWASHM_BADCALL;
     }
@@ -642,6 +686,7 @@ int swashm_tableset(swashm_Table *t, unsigned long long i, swashm_Val v)
 long long swashm_tablegrow(swashm_Table *t, unsigned long long n,
                            swashm_Val init)
 {
+    using namespace swashm_internal;
     if (!istable(t, 0) || !isstore(t->store)) {
         return -1;
     }
@@ -651,6 +696,7 @@ long long swashm_tablegrow(swashm_Table *t, unsigned long long n,
     }
     return tablegrow(t->store, t, n, w.word);
 }
+namespace swashm_internal {
 
 
 // Calls (M2 embed)
@@ -671,10 +717,12 @@ static void putresults(CanonType *t, u64 *slots, swashm_Val *results)
     }
 }
 
+}   // namespace swashm_internal
 swashm_Result swashm_call(swashm_Exec *x, swashm_Func *f,
                           swashm_Val *args, int nargs,
                           swashm_Val *results, int nresults)
 {
+    using namespace swashm_internal;
     if (!isexec(x) || !isstore(x->store) || x->state==EXEC_SUSPENDED ||
         !isfunc(f, x->store)) {
         return badcall();
@@ -710,6 +758,7 @@ swashm_Result swashm_call(swashm_Exec *x, swashm_Func *f,
 swashm_Result swashm_callraw(swashm_Exec *x, swashm_Func *f,
                              unsigned long long *slots, int nslots)
 {
+    using namespace swashm_internal;
     if (!isexec(x) || !isstore(x->store) || x->state==EXEC_SUSPENDED ||
         !isfunc(f, x->store)) {
         return badcall();
@@ -751,6 +800,7 @@ swashm_Result swashm_callraw(swashm_Exec *x, swashm_Func *f,
 
 swashm_Result swashm_resume(swashm_Exec *x)
 {
+    using namespace swashm_internal;
     if (!isexec(x) || !isstore(x->store) || x->state!=EXEC_SUSPENDED) {
         return badcall();
     }
@@ -794,6 +844,7 @@ swashm_Result swashm_resume(swashm_Exec *x)
 
 void swashm_abandon(swashm_Exec *x)
 {
+    using namespace swashm_internal;
     if (!isexec(x) || !isstore(x->store) || x->state!=EXEC_SUSPENDED) {
         return;
     }
@@ -821,6 +872,7 @@ void swashm_abandon(swashm_Exec *x)
 unsigned long long swashm_newexn(swashm_Store *s, swashm_Tag *tag,
                                  swashm_Val *args, int nargs)
 {
+    using namespace swashm_internal;
     if (!isstore(s) || !istag(tag, s) || nargs<0 || (nargs && !args)) {
         return 0;
     }
@@ -859,6 +911,7 @@ unsigned long long swashm_newexn(swashm_Store *s, swashm_Tag *tag,
 
 int swashm_throw(swashm_Call *call, unsigned long long exn)
 {
+    using namespace swashm_internal;
     if (!call || !isexec(call->exec) || !isstore(call->exec->store)) {
         return SWASHM_BADCALL;
     }
@@ -874,6 +927,7 @@ int swashm_throw(swashm_Call *call, unsigned long long exn)
 
 swashm_Tag *swashm_exntag(swashm_Store *s, unsigned long long exn)
 {
+    using namespace swashm_internal;
     Exn *o = isstore(s) ? exnget(&s->exns, exn) : 0;
     return o ? o->tag : 0;
 }
@@ -881,6 +935,7 @@ swashm_Tag *swashm_exntag(swashm_Store *s, unsigned long long exn)
 int swashm_exnargs(swashm_Store *s, unsigned long long exn,
                    swashm_Val *args, int n)
 {
+    using namespace swashm_internal;
     Exn *o = isstore(s) ? exnget(&s->exns, exn) : 0;
     if (!o || n<0 || (n && !args)) {
         return -1;
@@ -896,8 +951,10 @@ int swashm_exnargs(swashm_Store *s, unsigned long long exn,
 
 swashm_Size swashm_exnbytes(swashm_Size live, int slots, swashm_Size roots)
 {
+    using namespace swashm_internal;
     return exnbound(live, slots, roots);
 }
+namespace swashm_internal {
 
 
 // Diagnostics (M2 embed)
@@ -970,9 +1027,11 @@ static b32 tracewasm(Trace *t, swashm_Instance *inst, Cell *ip, b32 ret)
     return 1;
 }
 
+}   // namespace swashm_internal
 swashm_Size swashm_backtrace(swashm_Exec *x, swashm_Frame *frames,
                              swashm_Size cap)
 {
+    using namespace swashm_internal;
     if (!isexec(x) || cap<0 || (cap && !frames)) {
         return 0;
     }
@@ -1014,3 +1073,4 @@ swashm_Size swashm_backtrace(swashm_Exec *x, swashm_Frame *frames,
     }
     return t.n;
 }
+namespace swashm_internal {

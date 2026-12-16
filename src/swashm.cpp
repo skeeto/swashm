@@ -62,6 +62,12 @@
 #pragma push_macro("countof")
 #undef countof
 
+// Everything internal is in swashm_internal, so that no internal type is
+// at global scope with external linkage, where it would meet a host's
+// same-named type under LTO (§1.3). Each file starts and ends inside the
+// namespace, and leaves it only for swashm.h's names: its opaque structs
+// (defs.cpp) and its functions, whose bodies begin with a using-directive.
+namespace swashm_internal {
 #include "base.cpp"
 #include "limits.inc"
 #include "defs.cpp"
@@ -83,4 +89,5 @@
 #include "exn.cpp"
 #include "instance.cpp"
 #include "api.cpp"
+}   // namespace swashm_internal
 #include "end.inc"

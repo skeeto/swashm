@@ -67,7 +67,7 @@ if(NOT DISPATCH OR NOT WORK)
     "usage: cmake -DDISPATCH=dispatch.cmake -DWORK=dir -P dispatchselftest.cmake")
 endif()
 
-set(run _ZL3runP11swashm_ExecPPKPv)
+set(run _ZN15swashm_internalL3runEP11swashm_ExecPPKPv)
 set(gnu "GNU objdump (GNU Binutils) 2.45\n")
 set(llvm "LLVM (http://llvm.org/):\n  LLVM version 23.0.0\n")
 
@@ -130,7 +130,7 @@ function(expect name okrc)
 endfunction()
 
 set(zero "\nx.o:     file format elf64-x86-64\n\n    4e30:\tmov    %rdi,%rax\n    4e33:\tret\n")
-set(tail _ZL9tailentryPyS_P4Code)
+set(tail _ZN15swashm_internalL9tailentryEPyS0_PNS_4CodeE)
 
 # gnu-cold: the .cold clone, listed after run(), must not stand in for it.
 body(hot elf64-x86-64 300 endbr64 "mov    (%rbx),%rax" "add    $0x8,%rbx"
@@ -140,7 +140,7 @@ set(baselines "300 GNU-16 elf64-x86-64 cet=1\n")
 runcase(gnu-cold
   version.txt "${gnu}"
   syms.txt "0000000000000000 l     F .text\t0000000000004e27 ${run}
-0000000000004e30 l     F .text\t0000000000000021 _ZL9zeroslotsPyi
+0000000000004e30 l     F .text\t0000000000000021 _ZN15swashm_internalL9zeroslotsEPyi
 0000000000004e60 l     F .text\t0000000000000030 ${tail}
 0000000000000000 l     F .text.unlikely\t0000000000000002 ${run}.cold
 "
@@ -160,7 +160,7 @@ set(baselines "")
 runcase(collapse
   version.txt "${gnu}"
   syms.txt "0000000000000000 l     F .text\t0000000000004e27 ${run}
-0000000000004e30 l     F .text\t0000000000000021 _ZL9zeroslotsPyi
+0000000000004e30 l     F .text\t0000000000000021 _ZN15swashm_internalL9zeroslotsEPyi
 0000000000004e60 l     F .text\t0000000000000030 ${tail}
 "
   "dis.text@0x0.txt" "${flat}"
@@ -177,11 +177,11 @@ set(baselines "300 Clang-23 pe-x86-64 cet=0\n")
 runcase(llvm-coff
   version.txt "${llvm}"
   syms.txt "[17](sec  1)(fl 0x00)(ty  20)(scl   3) (nx 0) 0x00000000 ${run}
-[19](sec  1)(fl 0x00)(ty  20)(scl   3) (nx 0) 0x00004b20 _ZL9zeroslotsPyi
+[19](sec  1)(fl 0x00)(ty  20)(scl   3) (nx 0) 0x00004b20 _ZN15swashm_internalL9zeroslotsEPyi
 [21](sec  1)(fl 0x00)(ty  20)(scl   3) (nx 0) 0x00004b60 ${tail}
 "
   "dis-${run}.txt" "${coff}"
-  "dis-_ZL9zeroslotsPyi.txt" "${zero}"
+  "dis-_ZN15swashm_internalL9zeroslotsEPyi.txt" "${zero}"
   "dis-${tail}.txt" "${zero}")
 expect(llvm-coff TRUE "300 indirect branches in 1200 instructions"
        "within 2% of the baseline 300 for \"Clang-23 pe-x86-64 cet=0\"")
@@ -192,7 +192,7 @@ set(baselines "")
 runcase(ppc64-opd
   version.txt "${llvm}"
   syms.txt "0000000000000018 l     F .opd\t0000000000005c70 ${run}
-0000000000000030 l     F .opd\t0000000000000034 _ZL9zeroslotsPyi
+0000000000000030 l     F .opd\t0000000000000034 _ZN15swashm_internalL9zeroslotsEPyi
 0000000000000048 l     F .opd\t0000000000000040 ${tail}
 "
   relocs.txt "
@@ -220,7 +220,7 @@ string(APPEND s390 "    10a0:\tbr %r14\n")
 runcase(s390x
   version.txt "${llvm}"
   syms.txt "0000000000000000 l     F .text\t0000000000006f5c ${run}
-0000000000006f60 l     F .text\t0000000000000026 _ZL9zeroslotsPyi
+0000000000006f60 l     F .text\t0000000000000026 _ZN15swashm_internalL9zeroslotsEPyi
 0000000000006fa0 l     F .text\t0000000000000030 ${tail}
 "
   "dis.text@0x0.txt" "${s390}"
@@ -240,22 +240,22 @@ set(baselines "300 Clang-23 mach-o arm64 cet=0\n")
 runcase(tail-memmove
   version.txt "${llvm}"
   syms.txt "0000000000000000 l     F __TEXT,__text ${run}
-0000000000004e30 l     F __TEXT,__text _ZL9zeroslotsPyi
+0000000000004e30 l     F __TEXT,__text _ZN15swashm_internalL9zeroslotsEPyi
 0000000000004e60 l     F __TEXT,__text ${tail}
 "
   "dis-${run}.txt" "${arm}"
-  "dis-_ZL9zeroslotsPyi.txt" "${zero}"
+  "dis-_ZN15swashm_internalL9zeroslotsEPyi.txt" "${zero}"
   "dis-${tail}.txt" "${memmove}")
 expect(tail-memmove FALSE "zeroslots\\(\\): no calls"
        "tailentry\\(\\) calls out")
 runcase(tail-missing
   version.txt "${llvm}"
   syms.txt "0000000000000000 l     F __TEXT,__text ${run}
-0000000000004e30 l     F __TEXT,__text _ZL9zeroslotsPyi
+0000000000004e30 l     F __TEXT,__text _ZN15swashm_internalL9zeroslotsEPyi
 "
   "dis-${run}.txt" "${arm}"
-  "dis-_ZL9zeroslotsPyi.txt" "${zero}")
-expect(tail-missing FALSE "_ZL9tailentryP.* missing from x.o")
+  "dis-_ZN15swashm_internalL9zeroslotsEPyi.txt" "${zero}")
+expect(tail-missing FALSE "_ZN15swashm_internalL9tailentryEP.* missing from x.o")
 
 # spills: 300 handlers, N of them with an [sp operand, against "spills
 # 150": 165 passes, 166 fails with the dispatch count unchanged, and
@@ -278,11 +278,11 @@ foreach(case "spills-ok;165;TRUE;within 165 \\(the baseline 150"
   runcase(${name}
     version.txt "${llvm}"
     syms.txt "0000000000000000 l     F __TEXT,__text ${run}
-0000000000004e30 l     F __TEXT,__text _ZL9zeroslotsPyi
+0000000000004e30 l     F __TEXT,__text _ZN15swashm_internalL9zeroslotsEPyi
 0000000000004e60 l     F __TEXT,__text ${tail}
 "
     "dis-${run}.txt" "${a}${b}"
-    "dis-_ZL9zeroslotsPyi.txt" "${zero}"
+    "dis-_ZN15swashm_internalL9zeroslotsEPyi.txt" "${zero}"
     "dis-${tail}.txt" "${zero}")
   expect(${name} ${okrc} "300 indirect branches in 1200 instructions"
          "run\\(\\): ${nsp} stack-pointer operands" "${re}")

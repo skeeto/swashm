@@ -621,7 +621,7 @@ struct Code {                   // one translated function, shared by instances
                                         //   ascending, always scanned
 };
 
-struct swashm_Module {
+struct ModuleObj {
     u32         magic;          // M_MODULE
     u32         features;       // normalized SWASHM_F_* mask
     u32         flags;          // SWASHM_LOAD_*
@@ -644,6 +644,12 @@ struct swashm_Module {
     swashm_Str *funcnames;                         // SWASHM_LOAD_NAMES
     i32         ncustoms;   swashm_Custom *customs;
 };
+
+// swashm.h's opaque structs are global, so each completes the header's
+// struct around a layout in the namespace (§1.3).
+}   // namespace swashm_internal
+struct swashm_Module : swashm_internal::ModuleObj {};
+namespace swashm_internal {
 
 // The Code whose IR holds ip, or 0 (the exec stub, or no module). Each
 // body's IR is built at perm->beg in turn, so codes[i].ir increases with
@@ -992,7 +998,7 @@ struct ExnLanding {
 
 enum : u32 { MEM_HOOKED = 1u<<8 };  // swashm_Memory.flags: from the hook
 
-struct swashm_Memory {
+struct MemoryObj {
     u32              magic;     // M_MEM
     u32              flags;     // SWASHM_ADDR64, SWASHM_HASMAX, MEM_HOOKED
     u8              *base;      // never null: a size-0 memory has a sentinel
@@ -1005,7 +1011,7 @@ struct swashm_Memory {
     swashm_Memory   *next;      // hooked list
 };
 
-struct swashm_Table {
+struct TableObj {
     u32              magic;     // M_TABLE
     u32              flags;     // SWASHM_ADDR64, SWASHM_HASMAX
     u64             *elems;     // reference words; moves on growth
@@ -1015,7 +1021,7 @@ struct swashm_Table {
     swashm_Store    *store;
 };
 
-struct swashm_Global {
+struct GlobalObj {
     u64              val[2];    // v128 uses both
     u64              type;      // canonical value type
     b32              mut;
@@ -1023,13 +1029,13 @@ struct swashm_Global {
     swashm_Store    *store;
 };
 
-struct swashm_Tag {             // the object is the identity; imports share it
+struct TagObj {                 // the object is the identity; imports share it
     u32              magic;     // M_TAG
     CanonType       *type;
     swashm_Store    *store;
 };
 
-struct alignas(8) swashm_Func { // 8-aligned on every host: funcword checks
+struct alignas(8) FuncObj {     // 8-aligned on every host: funcword checks
     u32              magic;     // M_FUNC
     b32              host;
     CanonType       *type;
@@ -1039,9 +1045,8 @@ struct alignas(8) swashm_Func { // 8-aligned on every host: funcword checks
     swashm_HostFunc  fn;        // host
     void            *user;      // host
 };
-static_assert(alignof(swashm_Func) >= 8);
 
-struct swashm_Instance {
+struct InstanceObj {
     u32              magic;     // M_INSTANCE
     i32              state;     // SWASHM_READY, INITIALIZING, FAILED
     swashm_Module   *module;
@@ -1057,7 +1062,7 @@ struct swashm_Instance {
     u8              *datadropped;
 };
 
-struct swashm_Exec {
+struct ExecObj {
     u32              magic;     // M_EXEC
     i32              state;     // EXEC_*
     swashm_Store    *store;
@@ -1121,7 +1126,18 @@ struct swashm_Exec {
     swashm_Exec     *next;      // the store's list
 };
 
-struct swashm_Store {
+}   // namespace swashm_internal
+struct swashm_Memory   : swashm_internal::MemoryObj {};
+struct swashm_Table    : swashm_internal::TableObj {};
+struct swashm_Global   : swashm_internal::GlobalObj {};
+struct swashm_Tag      : swashm_internal::TagObj {};
+struct swashm_Func     : swashm_internal::FuncObj {};
+struct swashm_Instance : swashm_internal::InstanceObj {};
+struct swashm_Exec     : swashm_internal::ExecObj {};
+namespace swashm_internal {
+static_assert(alignof(swashm_Func) >= 8);
+
+struct StoreObj {
     u32             magic;      // M_STORE
     Arena           region;     // objects from the front, temporary work
                                 //   from the back
@@ -1141,6 +1157,10 @@ struct swashm_Store {
     ExnHeap         exns;       // 3.0 (§11.7)
 };
 
+}   // namespace swashm_internal
+struct swashm_Store : swashm_internal::StoreObj {};
+namespace swashm_internal {
+
 struct LinkEntry {              // one (module, name) definition: a hash trie
     swashm_Str     module;      //   keyed by both names (M2 may revise)
     swashm_Str     name;
@@ -1148,11 +1168,15 @@ struct LinkEntry {              // one (module, name) definition: a hash trie
     LinkEntry     *child[4];
 };
 
-struct swashm_Linker {
+struct LinkerObj {
     u32            magic;       // M_LINKER
     swashm_Store  *store;
     LinkEntry     *root;
 };
+
+}   // namespace swashm_internal
+struct swashm_Linker : swashm_internal::LinkerObj {};
+namespace swashm_internal {
 
 
 // Loading and translation (§3.2, §5.4, §6.4, §6.5)

@@ -630,8 +630,10 @@ static void exnhostret(swashm_Exec *x, CanonType *t, u64 *args, i32 status)
 }
 
 #ifdef SWASHM_TEST
+}   // namespace swashm_internal
 swashm_TestExn swashm_testcollect(swashm_Store *s)
 {
+    using namespace swashm_internal;
     swashm_TestExn r = {};
     if (!isstore(s)) {
         return r;
@@ -644,6 +646,7 @@ swashm_TestExn swashm_testcollect(swashm_Store *s)
     r.blocks      = s->exns.nblocks;
     return r;
 }
+namespace swashm_internal {
 #endif
 
 

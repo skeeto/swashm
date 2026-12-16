@@ -50,6 +50,7 @@
 #  define SWASHM_TEST
 #endif
 #include "../src/swashm.cpp"
+using namespace swashm_internal;
 
 #define countof(a)  (iz)(sizeof(a) / sizeof(*(a)))
 

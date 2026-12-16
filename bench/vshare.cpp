@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include "src/swashm.cpp"
+using namespace swashm_internal;
 
 static double vsnow()
 {
