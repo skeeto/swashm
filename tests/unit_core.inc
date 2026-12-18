@@ -209,6 +209,7 @@ static void corereset(void *const *labels)
     core.table.size  = countof(core.elems);
     core.table.cap   = countof(core.elems);
     core.table.type  = VT_FUNCREF;
+    core.table.flags = (u32)RF_FUNC << TABLE_FAMSHIFT;     // as tableinit
     core.tables[0]   = &core.table;
 
     swashm_Exec *x = &core.x;
@@ -954,8 +955,11 @@ static void unit_corehostapi()
     if (!x) {
         return;
     }
-    swashm_Module *m  = storeload(unit_corehostwasm,
-                                  countof(unit_corehostwasm));
+    // Without GC: M10's externref words (a GC module's extern words may
+    // also be externalized i31 and object words)
+    swashm_Module *m  = storeloadf(unit_corehostwasm,
+                                   countof(unit_corehostwasm),
+                                   SWASHM_F_V3 & ~SWASHM_F_GC);
     swashm_Type    xr = SWASHM_EXTERNREF;
     swashm_Func   *fa = swashm_newfunc(s, storetype(s, ""), corehosta, 0);
     swashm_Func   *fb = swashm_newfunc(s, storetype(s, ""), corehostb, 0);
@@ -1985,7 +1989,8 @@ static void coretablereset(void *const *labels)
     corereset(labels);
     core.store.lo    = (uptr)&core;
     core.store.span  = sizeof(core);
-    core.table.flags = SWASHM_ADDR64;
+    core.store.region.beg = (byte *)(&core + 1);   // all allocated
+    core.table.flags = SWASHM_ADDR64 | (u32)RF_FUNC << TABLE_FAMSHIFT;
 }
 
 // The 64 table ops and CALLI64: full 64-bit indexes, out of bounds at
@@ -2062,7 +2067,7 @@ static void unit_coretable64(void *const *labels)
     u64           e32[4] = {};
     swashm_Table *tabs[2] = {&core.table, &t32};
     t32.elems = e32;
-    t32.flags = 0;
+    t32.flags = (u32)RF_FUNC << TABLE_FAMSHIFT;   // i32 addresses
     core.inst.tables = tabs;
     u64 w = (u64)(uptr)(core.funcs + 3);
     corecode(3, 0, 4, 3, 0, 1);
@@ -2270,6 +2275,7 @@ static void unit_coreref(void *const *labels)
             corereset(labels);
             core.store.lo   = (uptr)&core;
             core.store.span = sizeof(core);
+            core.store.region.beg = (byte *)(&core + 1);   // all allocated
             Cell *cr = corecallr(op);
             u64   w  = 0;
             switch (cs[k].ref) {
@@ -2314,6 +2320,7 @@ static void unit_coreref(void *const *labels)
                 corereset(labels);
                 core.store.lo   = (uptr)&core;
                 core.store.span = sizeof(core);
+                core.store.region.beg = (byte *)(&core + 1);   // all allocated
                 x->callr  = label ? labels[IR_CALLR] : 0;
                 x->tcallr = label ? labels[IR_TCALLR] : 0;
                 corecode(4, 1, 8, 4, 0, 1);
@@ -2517,6 +2524,576 @@ static void unit_coreintwait()
     x->slice = slice;
 }
 
+// M11: a fake cage for the GC handlers. Module types: 0 struct A
+// {i64, i64} (24 bytes, depth 0, not final), 1 struct B {i64, i64, i32}
+// (32, depth 1, A's subtype), 2 array i32, 3 array i64, 4 struct {i8,
+// i16, i32, v128} (32), 5 a function type, 0 (no record). The table:
+// A at 16, B at 32, the arrays at 48 and 56, 4 at 64.
+struct CoreGc {
+    alignas(16) u8 cage[GC_PAD + 4096 + 16384]; // + gcreserve's room
+    u32         tab[128 + GC_TABSLACK];
+    u32         recs[6];
+    DefType     types[6];
+    FieldType   fields[5][4];
+};
+static CoreGc coregcst;
+
+static void coregcrec(u32 r, u32 kind, u32 depth, u32 size, u32 count,
+                      u32 super)
+{
+    u32 *t = coregcst.tab + r;
+    t[GT_INFO]  = kind | depth<<8;
+    t[GT_SIZE]  = size;
+    t[GT_COUNT] = count;
+    if (depth) {
+        t[GT_DISPLAY] = super;
+    }
+    t[GT_DISPLAY+depth] = r;
+}
+
+static FieldType coregcfield(u8 kind, u32 off)
+{
+    FieldType f = {};
+    f.kind = kind;
+    f.mut  = 1;
+    f.off  = off;
+    return f;
+}
+
+static void coregcreset(void *const *labels)
+{
+    corereset(labels);
+    CoreGc *g = &coregcst;
+    *g = CoreGc{};
+    coregcrec(16, GR_STRUCT, 0, 24, 2, 0);
+    coregcrec(32, GR_STRUCT, 1, 32, 3, 16);
+    coregcrec(48, GR_ARRAY,  0, 4, GK_I32, 0);
+    coregcrec(56, GR_ARRAY,  0, 8, GK_I64, 0);
+    coregcrec(64, GR_STRUCT, 0, 32, 4, 0);
+    for (i32 i = 0; i < 5; i++) {
+        g->types[i].kind    = i==2 || i==3 ? DT_ARRAY : DT_STRUCT;
+        g->types[i].fields  = g->fields[i];
+        g->types[i].super   = -1;
+    }
+    u32 recs[] = {16, 32, 48, 56, 64, 0};
+    for (i32 i = 0; i < 6; i++) {
+        g->recs[i] = recs[i];
+    }
+    g->types[0].size = 24;  g->types[0].nparams = 2;
+    g->types[1].size = 32;  g->types[1].nparams = 3;  g->types[1].depth = 1;
+    g->types[2].size = 4;   g->types[2].nparams = 1;
+    g->types[3].size = 8;   g->types[3].nparams = 1;
+    g->types[4].size = 32;  g->types[4].nparams = 4;
+    g->types[5].kind = DT_FUNC;
+    g->fields[0][0] = coregcfield(GK_I64, 8);
+    g->fields[0][1] = coregcfield(GK_I64, 16);
+    g->fields[1][0] = coregcfield(GK_I64, 8);
+    g->fields[1][1] = coregcfield(GK_I64, 16);
+    g->fields[1][2] = coregcfield(GK_I32, 24);
+    g->fields[2][0] = coregcfield(GK_I32, 0);
+    g->fields[3][0] = coregcfield(GK_I64, 0);
+    g->fields[4][0] = coregcfield(GK_I8,  8);
+    g->fields[4][1] = coregcfield(GK_I16, 10);
+    g->fields[4][2] = coregcfield(GK_I32, 12);
+    g->fields[4][3] = coregcfield(GK_V128, 16);
+    core.mod.types  = g->types;
+    core.mod.ntypes = 6;
+    core.inst.gcrecs = g->recs;
+
+    swashm_Exec *x = &core.x;
+    x->gc.top     = g->cage + sizeof(g->cage);
+    x->gc.ext     = GC_PAD;
+    x->gc.limit   = sizeof(g->cage);
+    x->gc.tab     = g->tab;
+    x->gc.tabmask = 127;
+    x->fuel       = 1000;
+}
+
+// Code 0: params in slots 0-2, one op of n cells, then RET1 of slot r.
+static Cell *coregcop(i32 op, i32 n, i32 r)
+{
+    corecode(3, 1, 12, 3, 0, 1);
+    Cell *c = coreop(op, n);
+    coreret1(r);
+    return c;
+}
+
+// The handlers of h_gc.inc on a fake cage: allocation, the cage checks
+// and their traps, accesses, i31, casts, the conversions, bulk ops.
+static void unit_coregc(void *const *labels)
+{
+    swashm_Exec *x   = &core.x;
+    CoreGc      *g   = &coregcst;
+    u8         *&top = x->gc.top;
+
+    // STRUCTNEW8: the bump, the header, the fields, the word
+    coregcreset(labels);
+    Cell *c = coregcop(IR_STRUCTNEW8, 3, 0);
+    c[2].w = {0, 24};
+    expect(corerun(0, 0x2222222222222222, 7, 0) == SWASHM_OK);
+    u64 w = core.stack[0];
+    expect(w == GC_PAD+24 && x->gc.ext == GC_PAD+24);
+    expect(*(u32 *)(top - w) == 16 && *(u32 *)(top - w + 4) == 0);
+    expect(*(u64 *)(top - w + 8) == 0x2222222222222222);
+    expect(*(u64 *)(top - w + 16) == 7);
+    expect(x->fuel == 1000-1);
+
+    // STRUCTGET: the field's end in ri.i
+    struct { i32 op; i32 fe; u64 want; } gs[] = {
+        {IR_STRUCTGET64,  16, 0x2222222222222222},
+        {IR_STRUCTGET64,  24, 7},
+        {IR_STRUCTGET32,  12, 0x22222222},
+        {IR_STRUCTGET8S,  9,  0x22},
+        {IR_STRUCTGET16S, 16, 0x2222},
+        {IR_STRUCTGET16U, 10, 0x2222},
+    };
+    for (i32 k = 0; k < countof(gs); k++) {
+        u8 save[24];
+        xcpy(save, top - w, 24);
+        coregcreset(labels);
+        xcpy(top - w, save, 24);
+        x->gc.ext = w;
+        c = coregcop(gs[k].op, 2, 1);
+        c[1].ri = {1, 0, gs[k].fe};
+        expect(corerun(0, w, 0, 0) == SWASHM_OK);
+        expect(core.stack[0] == gs[k].want);
+        if (gs[k].op == IR_STRUCTGET64) {
+            // null; a word too small for the field; past the cage
+            u64 bad[] = {0, 8, w+8};
+            i32 trap[] = {SWASHM_TRAP_NULLSTRUCT, SWASHM_TRAP_INTERNAL,
+                          SWASHM_TRAP_INTERNAL};
+            for (i32 j = 0; j < 3; j++) {
+                x->fuel = 1000;
+                expect(corerun(0, bad[j], 0, 0) == SWASHM_TRAP);
+                expect(x->trap == trap[j]);
+            }
+        }
+    }
+    coregcreset(labels);                        // sign extension
+    *(u8 *)(top - GC_PAD - 32 + 9) = 0x80;
+    *(GcField16 *)(top - GC_PAD - 32 + 10) = 0x8001;
+    x->gc.ext = GC_PAD + 32;
+    c = coregcop(IR_STRUCTGET8S, 2, 1);
+    c[1].ri = {1, 0, 10};
+    expect(corerun(0, GC_PAD+32, 0, 0) == SWASHM_OK);
+    expect(core.stack[0] == 0xffffff80);
+    coregcreset(labels);
+    x->gc.ext = GC_PAD + 32;
+    *(GcField16 *)(top - GC_PAD - 32 + 10) = 0x8001;
+    c = coregcop(IR_STRUCTGET16S, 2, 1);
+    c[1].ri = {1, 0, 12};
+    expect(corerun(0, GC_PAD+32, 0, 0) == SWASHM_OK);
+    expect(core.stack[0] == 0xffff8001);
+
+    // STRUCTNEW, the generic form: packed fields and a v128 from slots
+    coregcreset(labels);
+    corecode(3, 1, 12, 3, 0, 1);
+    c = coreop(IR_STRUCTNEW, 3);
+    c[1].r.d = 4;
+    c[2].w   = {4, 32};
+    coreret1(4);
+    core.stack[4] = 0x1ff;
+    core.stack[5] = 0x12345;
+    core.stack[6] = 0xdeadbeefcafe;
+    core.stack[7] = 0x0102030405060708;
+    core.stack[8] = 0x1112131415161718;
+    // corerun overwrites stack[0..2] only
+    expect(corerun(0, 0, 0, 0) == SWASHM_OK);
+    w = core.stack[0];
+    expect(w == GC_PAD+32 && *(u32 *)(top - w) == 64);
+    expect(*(top - w + 8) == 0xff);
+    expect(*(u16 *)(top - w + 10) == 0x2345);
+    expect(*(u32 *)(top - w + 12) == 0xbeefcafe);
+    expect(*(u64 *)(top - w + 16) == 0x0102030405060708);
+    expect(*(u64 *)(top - w + 24) == 0x1112131415161718);
+
+    // Arrays: ARRAYNEW splats, ARRAYGET checks the index, then ARRAYLEN
+    coregcreset(labels);
+    c = coregcop(IR_ARRAYNEW, 3, 2);
+    c[1].r = {2, 0, 1, 2};
+    c[2].w = {2, 0};
+    expect(corerun(0, 0xabcd, 3, 0) == SWASHM_OK);
+    w = core.stack[0];
+    expect(w == GC_PAD+24 && *(u32 *)(top - w) == 48);
+    expect(*(u32 *)(top - w + 4) == 3);
+    expect(*(u32 *)(top - w + 8) == 0xabcd && *(u32 *)(top - w + 16) == 0xabcd);
+    for (i32 i = 0; i < 5; i++) {
+        u64 save = x->gc.ext;
+        coregcreset(labels);
+        x->gc.ext = save;
+        *(u32 *)(top - w)     = 48;
+        *(u32 *)(top - w + 4) = 3;
+        *(u32 *)(top - w + 16) = 0x5555;
+        c = coregcop(IR_ARRAYGET32, 2, 2);
+        c[1].r = {2, 0, 1, 0};
+        u64 arr = i==3 ? 0 : i==4 ? 16 : w;
+        *(u32 *)(top - 16 + 4) = 100;           // a forged length
+        i32 st = corerun(0, arr, i==4 ? 5 : (u64)i, 0);
+        if (i < 3) {
+            expect(st == SWASHM_OK);
+            expect(core.stack[0] == (i==2 ? 0x5555u : 0u));
+        } else if (i == 3) {
+            expect(st==SWASHM_TRAP && x->trap==SWASHM_TRAP_NULLARRAY);
+        } else {
+            expect(st==SWASHM_TRAP && x->trap==SWASHM_TRAP_INTERNAL);
+        }
+    }
+    coregcreset(labels);
+    x->gc.ext = w;
+    *(u32 *)(top - w + 4) = 3;
+    c = coregcop(IR_ARRAYSET32, 2, 0);
+    c[1].r = {2, 0, 1, 0};
+    expect(corerun(0, w, 3, 9) == SWASHM_TRAP);
+    expect(x->trap == SWASHM_TRAP_ARRAY);
+    coregcreset(labels);
+    x->gc.ext = w;
+    *(u32 *)(top - w + 4) = 3;
+    c = coregcop(IR_ARRAYLEN, 2, 1);
+    c[1].r = {1, 0, 0, 0};
+    expect(corerun(0, w, 0, 0) == SWASHM_OK && core.stack[0] == 3);
+
+    // ARRAYNEWD charges bytes / 32 and the debt, once
+    coregcreset(labels);
+    x->debt = 5;
+    c = coregcop(IR_ARRAYNEWD, 3, 2);
+    c[1].r = {2, 0, 1, 3};
+    c[2].w = {3, 0};
+    expect(corerun(0, 0, 64, 0) == SWASHM_OK);
+    expect(x->fuel == 1000-1-(8+512)/32-5 && x->debt == 0);
+    expect(core.stack[0] == GC_PAD+520 && *(u32 *)(top - GC_PAD - 520) == 56);
+
+    // Past the limit: run()'s collecting exit, gcalloc's status, and
+    // nothing written. The store's region ends at the claim, its reserve
+    // in the fake cage, with no room to grow: gcalloc collects (nothing
+    // is live), then fails
+    coregcreset(labels);
+    x->gc.limit = GC_PAD + 16;
+    Arena saved = core.store.region;
+    core.store.region.end = gcclaimend(x->gc.top, x->gc.limit);
+    core.store.region.beg = core.store.region.end;
+    expect(core.store.region.end >= (byte *)coregcst.cage);
+    c = coregcop(IR_STRUCTNEW8, 3, 0);
+    c[2].w = {0, 24};
+    expect(corerun(0, 1, 2, 0) == SWASHM_OOM);
+    expect(x->gc.ext == GC_PAD && x->fuel == 1000-1);
+    core.store.region = saved;
+    #ifdef SWASHM_ASAN
+    __asan_unpoison_memory_region(g->cage, sizeof(g->cage));   // gcclaim's
+    #endif
+
+    // i31
+    struct { i32 op; u64 a; i32 st; u64 want; } is[] = {
+        {IR_REFI31,  0xffffffff, SWASHM_OK, 0xffffffff},
+        {IR_REFI31,  0x40000001, SWASHM_OK, 0x80000003},
+        {IR_I31GETS, 0xffffffff, SWASHM_OK, 0xffffffff},
+        {IR_I31GETU, 0xffffffff, SWASHM_OK, 0x7fffffff},
+        {IR_I31GETS, 0x7ffffffd, SWASHM_OK, 0x3ffffffe},
+        {IR_I31GETS, 0, SWASHM_TRAP, 0},
+        {IR_I31GETU, 0, SWASHM_TRAP, 0},
+    };
+    for (i32 k = 0; k < countof(is); k++) {
+        coregcreset(labels);
+        c = coregcop(is[k].op, 2, 1);
+        c[1].r = {1, 0, 0, 0};
+        expect(corerun(0, is[k].a, 0, 0) == is[k].st);
+        if (is[k].st == SWASHM_OK) {
+            expect(core.stack[0] == is[k].want);
+        } else {
+            expect(x->trap == SWASHM_TRAP_NULLI31);
+        }
+    }
+
+    // Casts: an A object and a B object, A's subtype
+    struct { i32 op; i32 kind; u32 rec; u32 imm; u32 dfin; u64 want; } cs[] = {
+        {IR_REFTEST,  0, 16, CK_STRUCT, 0, 1},
+        {IR_REFTEST,  0, 16, CK_ARRAY,  0, 0},
+        {IR_REFTEST,  0, 48, CK_ARRAY,  0, 1},
+        {IR_REFTEST,  0, 16, CK_EQ,     0, 1},
+        {IR_REFTEST,  0, GC_BOXREC, CK_EQ, 0, 0},
+        {IR_REFTEST,  0, GC_BOXREC, CK_TOP, 0, 1},
+        {IR_REFTEST,  1, 0, CK_I31,     0, 1},      // an i31
+        {IR_REFTEST,  1, 0, CK_STRUCT,  0, 0},
+        {IR_REFTEST,  2, 0, CK_STRUCT,  0, 0},      // null
+        {IR_REFTEST,  2, 0, CK_STRUCT|CK_NULL, 0, 1},
+        {IR_REFTESTT, 0, 16, 0, 0, 1},              // A as A
+        {IR_REFTESTT, 0, 32, 0, 0, 1},              // B as A
+        {IR_REFTESTT, 0, 16, 1, 1, 0},              // A as B
+        {IR_REFTESTT, 0, 32, 1, 1, 1},
+        {IR_REFTESTT, 0, 48, 0, 0, 0},
+        {IR_REFTESTT, 0, 32, 0, GC_CASTFINAL, 0},   // final: no subtypes
+        {IR_REFTESTT, 2, 0, 0, 0, 0},
+        {IR_REFTESTTN, 2, 0, 0, 0, 1},
+        {IR_REFTESTT, 1, 0, 0, 0, 0},
+    };
+    for (i32 k = 0; k < countof(cs); k++) {
+        coregcreset(labels);
+        x->gc.ext = GC_PAD + 32;
+        u64 obj = GC_PAD + 32;
+        *(u32 *)(top - obj) = cs[k].rec;
+        u64 arg = cs[k].kind==0 ? obj : cs[k].kind==1 ? 0x2b : 0;
+        b32 t   = cs[k].op != IR_REFTEST;
+        c = coregcop(cs[k].op, t ? 3 : 2, 1);
+        c[1].ri = {1, 0, (i32)cs[k].imm};
+        if (t) {
+            c[2].w = {cs[k].dfin, 0};
+        }
+        expect(corerun(0, arg, 0, 0) == SWASHM_OK);
+        expect(core.stack[0] == cs[k].want);
+
+        // REFCAST: the word, or CAST
+        coregcreset(labels);
+        x->gc.ext = obj;
+        *(u32 *)(top - obj) = cs[k].rec;
+        c = coregcop(cs[k].op==IR_REFTEST ? IR_REFCAST :
+                     cs[k].op==IR_REFTESTT ? IR_REFCASTT : IR_REFCASTTN,
+                     t ? 3 : 2, 1);
+        c[1].ri = {1, 0, (i32)cs[k].imm};
+        if (t) {
+            c[2].w = {cs[k].dfin, 0};
+        }
+        i32 st = corerun(0, arg, 0, 0);
+        if (cs[k].want) {
+            expect(st==SWASHM_OK && core.stack[0]==arg);
+        } else {
+            expect(st==SWASHM_TRAP && x->trap==SWASHM_TRAP_CAST);
+        }
+    }
+    coregcreset(labels);                        // a word past the cage
+    c = coregcop(IR_REFTEST, 2, 1);
+    c[1].ri = {1, 0, CK_STRUCT};
+    expect(corerun(0, GC_PAD+64, 0, 0) == SWASHM_TRAP);
+    expect(x->trap == SWASHM_TRAP_INTERNAL);
+
+    // BRONCAST(F)(T): taken and fall edges with their costs
+    for (i32 k = 0; k < 8; k++) {
+        coregcreset(labels);
+        x->gc.ext = GC_PAD + 32;
+        *(u32 *)(top - GC_PAD - 32) = 32;
+        i32 ops[] = {IR_BRONCAST, IR_BRONCASTF, IR_BRONCASTT, IR_BRONCASTFT};
+        i32 op = ops[k>>1];
+        b32 tf = op==IR_BRONCASTT || op==IR_BRONCASTFT;
+        b32 fl = op==IR_BRONCASTF || op==IR_BRONCASTFT;
+        corecode(3, 1, 12, 3, 0, 1);
+        c = coreop(op, 4);
+        c[1].r = {0, 0, (u16)(tf ? 0u : (u32)CK_STRUCT), 7};
+        c[2].w = {0, 0};                        // T: type 0 (A), depth 0
+        Cell *fall = coreret1(1);
+        Cell *to   = coreret1(2);
+        corebr(c+3, to, 20);
+        (void)fall;
+        u64 arg = k&1 ? 0x2b : GC_PAD+32;       // passes, or an i31
+        expect(corerun(0, arg, 11, 22) == SWASHM_OK);
+        b32 taken = (k&1) == fl;
+        expect(core.stack[0] == (taken ? 22u : 11u));
+        expect(x->fuel == 1000-1-(taken ? 20 : 7));
+    }
+
+    // The conversions: small words kept, large ones boxed and back
+    u64 hw[] = {0, 6, 0xfffffffe, 0x123456786};
+    for (i32 k = 0; k < countof(hw); k++) {
+        coregcreset(labels);
+        corecode(3, 1, 12, 3, 0, 1);
+        c = coreop(IR_ANYCONVERT, 2);
+        c[1].r = {1, 0, 0, 0};
+        c = coreop(IR_EXTCONVERT, 2);
+        c[1].r = {2, 1, 0, 0};
+        coreret1(2);
+        expect(corerun(0, hw[k], 0, 0) == SWASHM_OK);
+        expect(core.stack[0] == hw[k]);
+        expect(x->gc.ext == GC_PAD + (hw[k]>>32 ? 16 : 0));
+    }
+
+    // Bulk: ARRAYFILL, then ARRAYCOPY overlapping; ranges trap ARRAY
+    coregcreset(labels);
+    w = GC_PAD + 8 + 8*8;
+    x->gc.ext = w;
+    *(u32 *)(top - w)     = 56;
+    *(u32 *)(top - w + 4) = 8;
+    corecode(3, 1, 12, 3, 0, 1);
+    c = coreop(IR_ARRAYFILL, 3);
+    c[1].r = {4, 0, 5, 6};                      // value, array, i, n
+    c[2].w = {3, 0};
+    c = coreop(IR_ARRAYCOPY, 3);
+    c[1].r = {0, 7, 0, 5};                      // dst, d, src, s
+    c[2].w = {3, 8};                            // n at slot 8
+    coreret1(4);
+    core.stack[4] = 0x77;
+    core.stack[5] = 2;
+    core.stack[6] = 3;
+    core.stack[7] = 0;
+    core.stack[8] = 4;
+    expect(corerun(0, w, 0, 0) == SWASHM_OK);
+    u64 *e = (u64 *)(top - w + 8);
+    expect(e[0]==0x77 && e[1]==0x77 && e[2]==0x77 && e[3]==0);
+    expect(e[4]==0x77 && e[5]==0 && e[6]==0 && e[7]==0);
+    coregcreset(labels);
+    x->gc.ext = w;
+    *(u32 *)(top - w)     = 56;
+    *(u32 *)(top - w + 4) = 8;
+    c = coregcop(IR_ARRAYFILL, 3, 0);
+    c[1].r = {1, 0, 1, 2};
+    c[2].w = {3, 0};
+    expect(corerun(0, w, 6, 3) == SWASHM_TRAP);
+    expect(x->trap == SWASHM_TRAP_ARRAY);
+    expect(corerun(0, 0, 0, 0) == SWASHM_TRAP);
+    expect(x->trap == SWASHM_TRAP_NULLARRAY);
+
+    // A forged length: a header claiming more elements than the object
+    // holds passes the range, so the element-end checks alone keep the
+    // bulk ops below the cage's top. Array F at word 16, its elements
+    // from top-8, claims 100 i64s; H, honest, at w holds 8. Each op on 2
+    // of F's elements traps INTERNAL before it charges its bytes or
+    // writes: fuel 1000-1, as after STRUCTNEW8 above.
+    for (i32 k = 0; k < 6; k++) {
+        coregcreset(labels);
+        w = GC_PAD + 8 + 8*8;
+        x->gc.ext = w;
+        *(u32 *)(top - w)      = 56;
+        *(u32 *)(top - w + 4)  = 8;
+        *(u32 *)(top - 16)     = 56;
+        *(u32 *)(top - 16 + 4) = 100;
+        *(u64 *)(top - 8)      = 0x5a5a5a5a5a5a5a5a;
+        u32 tab0 = g->tab[0];
+        DataSeg  ds = {};
+        ElemSeg  es = {};
+        ElemItem items[4] = {};
+        u8       segbytes[32] = {};
+        u8       dropped[1] = {};
+        ds.mode  = SEG_PASSIVE;
+        ds.bytes = swashm_Str{segbytes, countof(segbytes)};
+        es.mode  = SEG_PASSIVE;
+        es.type  = HT_FUNC;
+        es.count = countof(items);
+        es.items = items;
+        core.mod.datas  = &ds;
+        core.mod.ndatas = 1;
+        core.mod.elems  = &es;
+        core.mod.nelems = 1;
+        core.inst.datadropped = dropped;
+        core.inst.elemdropped = dropped;
+        corecode(3, 1, 12, 3, 0, 1);
+        core.stack[4] = 0x77;
+        core.stack[5] = 0;                      // i, s
+        core.stack[6] = 2;                      // n
+        switch (k) {
+        case 0: case 1:                         // ARRAYFILL(V)
+            c = coreop(k ? IR_ARRAYFILLV : IR_ARRAYFILL, 3);
+            c[1].r = {4, 0, 5, 6};
+            c[2].w = {3, 0};
+            break;
+        case 2: case 3:                         // ARRAYCOPY: F dst, F src
+            c = coreop(IR_ARRAYCOPY, 3);
+            c[1].r = {(u16)(k==2 ? 0 : 1), 5, (u16)(k==2 ? 1 : 0), 5};
+            c[2].w = {3, 6};
+            break;
+        case 4: case 5:                         // ARRAYINITDATA, ELEM
+            c = coreop(k==4 ? IR_ARRAYINITDATA : IR_ARRAYINITELEM, 3);
+            c[1].r = {0, 5, 5, 6};
+            c[2].w = {3, 0};
+            break;
+        }
+        coreret1(4);
+        expect(corerun(0, 16, w, 0) == SWASHM_TRAP);
+        expect(x->trap == SWASHM_TRAP_INTERNAL);
+        expect(x->fuel == 1000-1);
+        expect(*(u64 *)(top - 8) == 0x5a5a5a5a5a5a5a5a);
+        expect(g->tab[0] == tab0);
+        u64 *he = (u64 *)(top - w + 8);
+        expect(he[0]==0 && he[1]==0);
+        core.mod.datas  = 0;
+        core.mod.ndatas = 0;
+        core.mod.elems  = 0;
+        core.mod.nelems = 0;
+    }
+
+    // array.get_s of i8 and i16: the slot's upper half zero (I12)
+    for (i32 k = 0; k < 2; k++) {
+        coregcreset(labels);
+        w = GC_PAD + 16;
+        x->gc.ext = w;
+        *(u32 *)(top - w)     = 48;
+        *(u32 *)(top - w + 4) = 4;
+        if (k) {                                // fields in host order
+            *(GcField16 *)(top - w + 8 + 2) = 0x8001;
+        } else {
+            *(top - w + 8 + 3) = 0x80;
+        }
+        c = coregcop(k ? IR_ARRAYGET16S : IR_ARRAYGET8S, 2, 2);
+        c[1].r = {2, 0, 1, 0};
+        expect(corerun(0, w, k ? 1 : 3, 0x1234) == SWASHM_OK);
+        expect(core.stack[0] == (k ? 0xffff8001u : 0xffffff80u));
+    }
+
+    // A non-null array word outside the cage traps INTERNAL, not
+    // NULLARRAY: past ext though below limit (GCHEAD, gcarraybad)
+    for (i32 k = 0; k < 3; k++) {
+        coregcreset(labels);
+        i32 ops[] = {IR_ARRAYLEN, IR_ARRAYGET32, IR_ARRAYGET8S};
+        c = coregcop(ops[k], 2, k ? 2 : 1);
+        c[1].r = {(u16)(k ? 2 : 1), 0, 1, 0};
+        expect(corerun(0, GC_PAD+64, 0, 0) == SWASHM_TRAP);
+        expect(x->trap == SWASHM_TRAP_INTERNAL);
+    }
+
+    // extern.convert_any of a word past the cage traps INTERNAL
+    coregcreset(labels);
+    c = coregcop(IR_EXTCONVERT, 2, 1);
+    c[1].r = {1, 0, 0, 0};
+    expect(corerun(0, GC_PAD+64, 0, 0) == SWASHM_TRAP);
+    expect(x->trap == SWASHM_TRAP_INTERNAL);
+
+    // Concrete casts of words no object names, against A (type 0):
+    // misaligned, with A's record where its header would be (GCHIT's
+    // alignment term); past the cage (GCHIT's and gccast's cage checks);
+    // internalized host words, small and large (gccast's host branch);
+    // and A as B with a stale display slot past A's depth (gccast's
+    // depth guard)
+    struct { u64 w; u32 type; u32 dfin; i32 want; } ws[] = {
+        {GC_PAD+32-4, 0, 0, 0},
+        {GC_PAD+64,   0, 0, -1},
+        {6,           0, 0, 0},
+        {0x123456788, 0, 0, 0},
+        {GC_PAD+32,   1, 1, 0},
+    };
+    for (i32 k = 0; k < countof(ws); k++) {
+        for (i32 j = 0; j < 3; j++) {
+            coregcreset(labels);
+            x->gc.ext = GC_PAD + 32;
+            *(u32 *)(top - GC_PAD - 32)     = 16;
+            *(u32 *)(top - GC_PAD - 32 + 4) = 16;   // the misaligned's
+            g->tab[16 + GT_DISPLAY + 1] = 32;       // stale, past depth 0
+            if (j < 2) {
+                c = coregcop(j ? IR_REFCASTT : IR_REFTESTT, 3, 1);
+                c[1].ri = {1, 0, (i32)ws[k].type};
+                c[2].w  = {ws[k].dfin, 0};
+                i32 st = corerun(0, ws[k].w, 0, 0);
+                if (ws[k].want < 0) {
+                    expect(st==SWASHM_TRAP && x->trap==SWASHM_TRAP_INTERNAL);
+                } else if (j == 0) {
+                    expect(st==SWASHM_OK && core.stack[0]==0);
+                } else {
+                    expect(st==SWASHM_TRAP && x->trap==SWASHM_TRAP_CAST);
+                }
+                continue;
+            }
+            corecode(3, 1, 12, 3, 0, 1);            // BRONCASTT: falls
+            c = coreop(IR_BRONCASTT, 4);
+            c[1].r = {0, 0, 0, 7};
+            c[2].w = {ws[k].type, ws[k].dfin};
+            coreret1(1);
+            Cell *to = coreret1(2);
+            corebr(c+3, to, 20);
+            i32 st = corerun(0, ws[k].w, 11, 22);
+            if (ws[k].want < 0) {
+                expect(st==SWASHM_TRAP && x->trap==SWASHM_TRAP_INTERNAL);
+            } else {
+                expect(st==SWASHM_OK && core.stack[0]==11);
+            }
+        }
+    }
+    (void)g;
+}
+
 static void unit_core()
 {
     // run() starts where interp.cpp aligns it, which x86-64 GCC's
@@ -2559,4 +3136,5 @@ static void unit_core()
     unit_coretable64(labels);
     unit_coreref(labels);
     unit_coreintwait();
+    unit_coregc(labels);
 }

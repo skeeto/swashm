@@ -128,12 +128,48 @@ static i32 reffamily(u64 type)
     return RF_NONE;
 }
 
+// Is canonical type cv a concrete struct or array type (M11)? reffamily
+// takes every concrete type for a function type (tablefam).
+static b32 gcconcrete(swashm_Store *store, u64 cv)
+{
+    u64 id = cv >> CV_INDEX;
+    return (cv & 0xff)==VT_CONCRETE && id<(u64)store->ntypes &&
+           store->byid[id]->kind!=DT_FUNC;
+}
+
+// The family of a table of canonical type cv (M11): reffamily's, but a
+// concrete struct or array type's is RF_ANY. tableinit keeps it in the
+// table's flags, so run()'s checks read it there.
+[[gnu::noinline]]
+static i32 tablefam(swashm_Store *store, u64 cv)
+{
+    return gcconcrete(store, cv) ? RF_ANY : reffamily(cv);
+}
+
+static i32 tabfam(swashm_Table *t)
+{
+    return (i32)(t->flags >> TABLE_FAMSHIFT & 7);
+}
+
+// The family of element segment e of instance inst: as tablefam, by the
+// module's own type for a concrete one.
+static i32 segfam(swashm_Instance *inst, ElemSeg *e)
+{
+    if ((e->type & 0xff) == VT_CONCRETE) {
+        return inst->module->types[vtindex(e->type)].kind==DT_FUNC ? RF_FUNC
+                                                                   : RF_ANY;
+    }
+    return reffamily(e->type);
+}
+
 // May the word w, read from a slot, not enter table t? Function tables
 // take only null and checked funcref words, so CALLI can follow them
-// unchecked (§4.7). Other words are never followed.
+// unchecked (§4.7). Other words are never followed: a table of a
+// concrete struct or array type (tabfam RF_ANY) holds GC words, checked
+// where used.
 static b32 badref(swashm_Store *store, swashm_Table *t, u64 w)
 {
-    return w && reffamily(t->type)==RF_FUNC && !funcword(store, w);
+    return w && tabfam(t)==RF_FUNC && !funcword(store, w);
 }
 
 
@@ -158,7 +194,8 @@ static void tablecopy(swashm_Table *dst, u64 d, swashm_Table *src, u64 s,
 
 // Write items [s, s+n) of a segment into t from d, evaluating each one
 // for inst (§8.3): ITEM_FUNC is inst->funcs[index], ITEM_NULL is 0, and
-// ITEM_GLOBAL the global's word. Bounds are checked, but not dropped
+// ITEM_GLOBAL the global's word; an eager segment's (M11) words are in
+// inst->elemwords, evaluated once. Bounds are checked, but not dropped
 // bits, so instantiation may apply active segments with it too. Returns
 // 0, having written the items before it, when a global holds a word a
 // function table may not take: a broken invariant (TRAP_INTERNAL), since
@@ -167,6 +204,12 @@ static void tablecopy(swashm_Table *dst, u64 d, swashm_Table *src, u64 s,
 static b32 tableinitseg(swashm_Instance *inst, swashm_Table *t, u64 d,
                         ElemSeg *seg, u64 s, u64 n)
 {
+    u64 *words = inst->elemwords ? inst->elemwords[seg-inst->module->elems]
+                                 : 0;
+    if (words) {
+        xcpy(t->elems+d, words+s, (iz)n*(iz)sizeof(u64));
+        return 1;
+    }
     for (u64 k = 0; k < n; k++) {
         ElemItem item = seg->items[s+k];
         u64 w = 0;

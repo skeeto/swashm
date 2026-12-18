@@ -1,7 +1,7 @@
 # tests/spec3-canon.digest: spec3's digests from swashm-spectest --digest
 # --canon (format 1), the reference for spec3-canon-digest-ref
 # (tests/CMakeLists.txt): under CANONNAN, every NaN result's exact bits.
-# Made from ref/spec-3.0's test/core at 9d36019, 241 files outside gc/
+# Made from ref/spec-3.0's test/core at 9d36019, 258 files (gc/ from M11)
 # (0 of them skip stubs), converted by wast2json 1.0.42 with the 3.0
 # flags and, for SWASHM_WASM_TOOLS_FILES (design 9.2, M9), by wasm-tools
 # 1.264.0 json-from-wast, under SWASHM_FUELVERSION 1. Only the files
@@ -33,6 +33,9 @@
 # M10: the integration merge of exnfront, exnheap, embed and tests added
 # the lines of the 4 exceptions/ files and of binary, exports, imports
 # and instance, which need EXCEPTIONS (239 files); no other line moved.
+# M11: the integration merge (gate r0) added the 17 gc/ files' lines
+# and ref_null's and type-rec's (258 files), every spec3 module now
+# loading with GC; no other line moved.
 address: digest: ace9aeb0ff3cc2e8 commands 259
 align: digest: c35d6330714e4afb commands 119
 annotations: digest: 24222ce1f0c6d75e commands 10
@@ -81,6 +84,23 @@ float_misc: digest: 5cbf465aef6043a1 commands 471
 forward: digest: 007872f092ff81c7 commands 5
 func: digest: bd2543a89236a4ed commands 152
 func_ptrs: digest: 26289ed220a25422 commands 36
+gc/array: digest: 5c91ac173aa6a159 commands 54
+gc/array_copy: digest: 57caf6a722e82c00 commands 35
+gc/array_fill: digest: 88e964c3c2c7ef72 commands 17
+gc/array_init_data: digest: 48d54efddf340036 commands 46
+gc/array_init_elem: digest: 41bce2783f5f47c5 commands 23
+gc/array_new_data: digest: c0e324ebe38c4890 commands 28
+gc/array_new_elem: digest: 38aaad9e32594987 commands 22
+gc/binary-gc: digest: b77e9382a0c67748 commands 1
+gc/br_on_cast: digest: ad7a7121e5ac54f9 commands 37
+gc/br_on_cast_fail: digest: 4c2627c7a7daf993 commands 37
+gc/extern: digest: 6b1d47a4553a47a7 commands 18
+gc/i31: digest: 01e1fa7c064ca233 commands 72
+gc/ref_cast: digest: 73448aca92f928af commands 45
+gc/ref_eq: digest: a5d6291908b87da7 commands 89
+gc/ref_test: digest: 23dad3e8bc8ba7ec commands 71
+gc/struct: digest: 1fc847641f1b14a8 commands 29
+gc/type-subtyping: digest: 425256d017ec0139 commands 106
 global: digest: 167f4a414e67fdeb commands 120
 i32: digest: 1283e0c8b8bdd32c commands 458
 i64: digest: 7e0a75c815df6b9f commands 414
@@ -178,6 +198,7 @@ ref: digest: 69ef9bfad02f026b commands 13
 ref_as_non_null: digest: 0131581a578cbce2 commands 7
 ref_func: digest: ce6fbda582e67887 commands 16
 ref_is_null: digest: f12ad49e5127b378 commands 22
+ref_null: digest: 8c2d7f5fe09e563c commands 34
 relaxed-simd/i16x8_relaxed_q15mulr_s: digest: 6130a4eefedc2b6a commands 3
 relaxed-simd/i32x4_relaxed_trunc: digest: 96b125f4bb79ea75 commands 1
 relaxed-simd/i8x16_relaxed_swizzle: digest: fe7211bdfa0c89e5 commands 6
@@ -263,6 +284,7 @@ token: digest: 9f20eb25f616320f commands 35
 traps: digest: d3145898696b1b68 commands 36
 type-canon: digest: dc3b1b61d84a156c commands 2
 type-equivalence: digest: d333d6d983d03bfa commands 26
+type-rec: digest: c7e601a286d6bb68 commands 26
 type: digest: 43a5eba1eef1531d commands 1
 unreachable: digest: 746dac52ca8e162d commands 64
 unreached-invalid: digest: 9fe1c2827ea90c72 commands 121
@@ -272,4 +294,4 @@ utf8-custom-section-id: digest: c0b576a30c0422af commands 176
 utf8-import-field: digest: 2a769fdd8d7f40e6 commands 176
 utf8-import-module: digest: 30bdd943f58664fa commands 176
 utf8-invalid-encoding: digest: 4606e51fac5ac546 commands 0
-total: digest b851bd76ce2271da files 239
+total: digest f7aa238d98d2e62e files 258

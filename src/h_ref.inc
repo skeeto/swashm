@@ -8,12 +8,14 @@
 // in tables the verifier knows are funcref tables (XK_FTABLE). To keep
 // it so: TABLESET, TABLEFILL and TABLEGROW check words with funcword when
 // the table's element type is in the func family (badref); TABLECOPY and
-// TABLEINIT compare the element type families (func, extern, exn) of
-// their two sides and trap SWASHM_TRAP_INTERNAL on a mismatch, which only
-// a translator bug can cause. TABLEGROW checks the limits, charges, then
-// calls tablegrow, as MEMGROW does. Handlers read t->elems and t->size on
-// each access, since growth moves them (§3.6). Bulk ops check bounds,
-// charge, then write, as in h_mem.inc.
+// TABLEINIT compare the element type families (func, extern, exn, any)
+// of their two sides and trap SWASHM_TRAP_INTERNAL on a mismatch, which
+// only a translator bug can cause. A table's family is in its flags
+// (tabfam, M11), where a concrete struct or array type's is any's, and
+// a segment's comes from its module's type (segfam). TABLEGROW checks
+// the limits, charges, then calls tablegrow, as MEMGROW does. Handlers
+// read t->elems and t->size on each access, since growth moves them
+// (§3.6). Bulk ops check bounds, charge, then write, as in h_mem.inc.
 //
 // M7 (§11.4) adds the entries to the out-of-line M ops and their shared
 // block memx before COPY (but in AArch64 GCC builds, h_mem.inc), and the
@@ -80,7 +82,7 @@ L_TABLEFILL:                                // r.a i, r.b value, r.c n;
 
 L_TABLECOPY:                                // r.a d, r.b s, r.c n;
     tab = inst->tables[ip[2].w.lo];         //   w.lo dst, w.hi src
-    if (reffamily(tab->type) != reffamily(inst->tables[ip[2].w.hi]->type)) {
+    if (tabfam(tab) != tabfam(inst->tables[ip[2].w.hi])) {
         TRAP(SWASHM_TRAP_INTERNAL);
     }
     t0 = (u32)OA;
@@ -94,8 +96,7 @@ L_TABLECOPY:                                // r.a d, r.b s, r.c n;
     NEXT(3);
 L_TABLEINIT:                                // r.a d, r.b s, r.c n;
     tab = inst->tables[ip[2].w.hi];         //   w.lo elem, w.hi table
-    if (reffamily(tab->type) !=
-        reffamily(inst->module->elems[ip[2].w.lo].type)) {
+    if (tabfam(tab) != segfam(inst, inst->module->elems+ip[2].w.lo)) {
         TRAP(SWASHM_TRAP_INTERNAL);
     }
     t0 = (u32)OB;
@@ -117,8 +118,8 @@ REFASNNENTRY
 #endif
 
 L_ELEMDROP:                                 // ri.i elem
-    segdrop(inst->elemdropped, (u32)ip[1].ri.i);
-    NEXT(2);
+    segdrop(inst->elemdropped, (u32)ip[1].ri.i);   // M11: the drop bit
+    NEXT(2);                                // also unroots an eager span
 L_REFFUNC:                                  // ri.d; ri.i function
     OD = (u64)(uptr)inst->funcs[ip[1].ri.i];
     NEXT(2);

@@ -27,7 +27,8 @@
 #                    one test per .wast, converted at build time by
 #                    wast2json.cmake (TE §6.3), or by wasmtools.cmake
 #                    for the spec3 files SWASHM_WASM_TOOLS_FILES names
-#                    and tests/wast/types/ (M9, §9.2) and eh/ (M10);
+#                    and tests/wast/types/ (M9, §9.2), eh/ (M10) and
+#                    gc/ (M11);
 #                    exit 77 is Skipped, as for a stub of a converter
 #                    that failed or is missing; wast/ is tests/wast/, swashm's own
 #                    scripts, run with the arguments of a script's
@@ -36,9 +37,11 @@
 #   <suite>-<mode>/...
 #                    the same JSON through a runner mode, one suite per
 #                    entry of SWASHM_SPEC_MODES (§9.2): by default plain,
-#                    chunk1, chunk7, chunk1000, reenter, alloc and canon;
-#                    a wast script leaves modes out with ";; runner
-#                    skips: MODE..." lines
+#                    chunk1, chunk7, chunk1000, reenter, alloc, canon
+#                    and (M11) stress, which runs only the GC files,
+#                    spec3's gc/ and tests/wast/gc/, under GC stress
+#                    mode; a wast script leaves modes out with
+#                    ";; runner skips: MODE..." lines
 #   spec2-strict-text, spec2-digest, spec2-digest-<mode>,
 #   spec2-canon-digest, spec2-canon-digest-plain, and spec3-... likewise
 #                    G-modes and G-det over all of spec2 or spec3 in one
@@ -110,6 +113,11 @@
 #                    try_table, each clause kind, exnref homes, tag
 #                    imports and exception hosts; with -r the module
 #                    items alone
+#   smith-census-m11, smith-census-m11-recurse
+#                    the same with M11's GC too (-u): every 0xFB
+#                    instruction and ref.eq, GC subtypes, allocating
+#                    GC globals, GC tables and segments; with -r the
+#                    module items alone
 #   fuzz-corpus-digest
 #                    smith's modules from fuzz/corpus against
 #                    fuzz/corpus.digest: the corpus keeps up with
@@ -434,14 +442,33 @@ find_program(SWASHM_WASM_TOOLS NAMES wasm-tools
 # for wast2json to mistype (design §9.2). No other file moves, so the
 # files spec3 ran before M9 keep their conversions and digests.
 # tests/wast/types/ and, from M10, tests/wast/eh/ are wasm-tools' too.
+# M11: gc/, whose 17 files wast2json cannot convert (§11.8), and from it
+# tests/wast/gc/ (specfiles.cmake); ref_null and type-rec were already.
+# A tree configured before M11 caches the earlier defaults of this,
+# SWASHM_SPEC_EXCLUDE and SWASHM_SPEC_MODES, which would leave gc/ to
+# wast2json (stubs) or out: an earlier default is replaced by M11's,
+# and any other value kept.
+function(swashm_m10default var old)
+  if(DEFINED CACHE{${var}} AND "$CACHE{${var}}" STREQUAL "${old}")
+    unset(${var} CACHE)
+  endif()
+endfunction()
+swashm_m10default(SWASHM_WASM_TOOLS_FILES
+  "^(annotations|ref_null|type-canon|type-equivalence|type-rec|br_if|br_on_non_null|br_on_null|br_table|bulk-memory/table-sub|call_ref|elem|exports|func|imports|instance|linking|local_init|local_tee|ref|ref_as_non_null|ref_is_null|return_call_ref|select|table|unreached-invalid|unreached-valid)\\.wast$|^exceptions/")
+swashm_m10default(SWASHM_SPEC_EXCLUDE "^gc/")
+swashm_m10default(SWASHM_SPEC_MODES
+  "plain;chunk1;chunk7;chunk1000;reenter;alloc;canon")
 set(SWASHM_WASM_TOOLS_FILES
-    "^(annotations|ref_null|type-canon|type-equivalence|type-rec|br_if|br_on_non_null|br_on_null|br_table|bulk-memory/table-sub|call_ref|elem|exports|func|imports|instance|linking|local_init|local_tee|ref|ref_as_non_null|ref_is_null|return_call_ref|select|table|unreached-invalid|unreached-valid)\\.wast$|^exceptions/"
+    "^(annotations|ref_null|type-canon|type-equivalence|type-rec|br_if|br_on_non_null|br_on_null|br_table|bulk-memory/table-sub|call_ref|elem|exports|func|imports|instance|linking|local_init|local_tee|ref|ref_as_non_null|ref_is_null|return_call_ref|select|table|unreached-invalid|unreached-valid)\\.wast$|^exceptions/|^gc/"
     CACHE STRING "Regex of spec3 .wast paths that wasm-tools converts (M9)")
 set(SWASHM_SPEC2_DIR "${PROJECT_SOURCE_DIR}/ref/spec-2.0/test/core"
     CACHE PATH "Wasm 2.0 .wast tree (empty: no 2.0 spec tests)")
 set(SWASHM_SPEC3_DIR "${PROJECT_SOURCE_DIR}/ref/spec-3.0/test/core"
     CACHE PATH "Wasm 3.0 .wast tree (empty: no 3.0 spec tests)")
-set(SWASHM_SPEC_EXCLUDE "^gc/"
+# Empty from M11: gc/ converts (wasm-tools) and runs, or exits 77 while
+# features.inc says GC is missing. A build tree configured before M11
+# keeps its cached "^gc/": reconfigure with -DSWASHM_SPEC_EXCLUDE=.
+set(SWASHM_SPEC_EXCLUDE ""
     CACHE STRING "Regex of .wast paths, relative to the tree, to leave out")
 set(SWASHM_SPEC2_JSON_DIR ""
     CACHE PATH "Pre-converted 2.0 JSON tree, used instead of SWASHM_SPEC2_DIR")
@@ -451,9 +478,10 @@ set(SWASHM_WAST_JSON_DIR ""
     CACHE PATH "Pre-converted tests/wast JSON tree, used instead of converting")
 set(SWASHM_SPEC2_DIGESTS "${CMAKE_CURRENT_SOURCE_DIR}"
     CACHE PATH "Directory of the spec suites' reference digests (empty: none)")
-set(SWASHM_SPEC_MODES "plain;chunk1;chunk7;chunk1000;reenter;alloc;canon"
+set(SWASHM_SPEC_MODES
+    "plain;chunk1;chunk7;chunk1000;reenter;alloc;canon;stress"
     CACHE STRING
-    "Runner modes, a suite each: plain chunkN reenter alloc canon census")
+    "Runner modes, a suite each: plain chunkN reenter alloc canon census stress")
 set(SWASHM_SPEC_ARGS ""
     CACHE STRING "Arguments for every spec test's runner (M1: --load)")
 separate_arguments(swashm_specargs UNIX_COMMAND "${SWASHM_SPEC_ARGS}")
@@ -544,6 +572,14 @@ function(swashm_add_spec_test suite stem level json)
     elseif(mode MATCHES "^(plain|census)$")
       set(args --${mode})
       set(runner swashm-spectest-test)
+    elseif(mode STREQUAL "stress")
+      # M11: GC stress (swashm_Test.gcstress), for the GC files alone:
+      # spec3's gc/ and tests/wast/gc/ (§11.8)
+      if(NOT stem MATCHES "^gc/")
+        continue()
+      endif()
+      set(args --stress)
+      set(runner swashm-spectest-test)
     elseif(mode MATCHES "^(reenter|alloc|canon)$")
       set(args --${mode})
     else()
@@ -620,8 +656,8 @@ endfunction()
 #                         so that a change in the fuel schedule, in a
 #                         trap message or in a NaN's bits fails even when
 #                         every mode and host agree; only for the whole
-#                         tree (spec2's 148 files, spec3's 241 outside
-#                         gc/), and when converting, only with the
+#                         tree (spec2's 148 files, spec3's 258 with
+#                         gc/, M11), and when converting, only with the
 #                         converters and versions the reference names,
 #                         spec3 wast2json's and wasm-tools' (M9; a
 #                         pre-converted tree is taken to be from them, as
@@ -644,10 +680,10 @@ function(swashm_add_spec_digests name level jsons)
   set(whole 0)                      # the whole tree, for the references
   if(name STREQUAL "spec3")
     set(spec 1)
-    if(n EQUAL 241)
+    if(n EQUAL 258)
       set(whole 1)
     else()
-      message(STATUS "swashm: ${name}: ${n} files, not 241: no reference "
+      message(STATUS "swashm: ${name}: ${n} files, not 258: no reference "
                      "digest tests")
     endif()
   elseif(name STREQUAL "spec2")
@@ -688,7 +724,8 @@ function(swashm_add_spec_digests name level jsons)
             -P ${script})
   set_tests_properties(${name}-digest PROPERTIES
     LABELS "spec;${name}-digest" TIMEOUT ${swashm_digesttimeout}
-    FIXTURES_SETUP ${name}-digest SKIP_REGULAR_EXPRESSION "exited 77")
+    FIXTURES_SETUP ${name}-digest
+    SKIP_REGULAR_EXPRESSION "exited[\n ]+77")   # CMake wraps long lines
 
   set(modes plain chunk1 chunk7 chunk1000 reenter alloc alloc32
             reenter-chunk7)
@@ -709,7 +746,7 @@ function(swashm_add_spec_digests name level jsons)
     set_tests_properties(${name}-digest-${mode} PROPERTIES
       LABELS "spec;${name}-${mode};${name}-digest"
       TIMEOUT ${swashm_digesttimeout} FIXTURES_REQUIRED ${name}-digest
-      SKIP_REGULAR_EXPRESSION "exited 77")
+      SKIP_REGULAR_EXPRESSION "exited[\n ]+77")
   endforeach()
   if(NOT spec)
     return()
@@ -1085,7 +1122,7 @@ elseif(SWASHM_WAST2JSON AND IS_DIRECTORY "${SWASHM_SPEC3_DIR}")
 else()
   set(seeddir3 "")
 endif()
-foreach(t load json verify run resume stack oom chaos diff api eh)
+foreach(t load json verify run resume stack oom chaos diff api eh gc)
   add_executable(swashm-replay-${t}
     ${fuzzdir}/fuzz_${t}.cpp ${fuzzdir}/main_fuzz.cpp)
   if(t STREQUAL "verify")
@@ -1198,11 +1235,19 @@ add_test(NAME smith-census-m9-recurse COMMAND swashm-smith -w -r -c 8 3000)
 # the module items alone, since no body runs. No -d, as for M9.
 add_test(NAME smith-census-m10 COMMAND swashm-smith -v -c 8 3000)
 add_test(NAME smith-census-m10-recurse COMMAND swashm-smith -v -r -c 8 3000)
+# M11 tests: with GC too (-u, M10's included), smith_gc.cpp's census:
+# each 0xFB instruction and ref.eq in code that may run, and modules
+# with declared GC subtypes, allocating GC globals, GC tables and
+# segments with allocating items, each at least 8 times in 3000
+# modules; with -r, the module items alone. No -d, as for M9.
+add_test(NAME smith-census-m11 COMMAND swashm-smith -u -c 8 3000)
+add_test(NAME smith-census-m11-recurse COMMAND swashm-smith -u -r -c 8 3000)
 set_tests_properties(smith-census smith-census-diff smith-census-m6
   smith-census-m6-diff smith-census-m6-recurse smith-census-m7
   smith-census-m7-diff smith-census-m7-recurse smith-census-m8
   smith-census-m8-diff smith-census-m8-recurse smith-census-m9
   smith-census-m9-recurse smith-census-m10 smith-census-m10-recurse
+  smith-census-m11 smith-census-m11-recurse
   PROPERTIES
   LABELS fuzz-regress)
 

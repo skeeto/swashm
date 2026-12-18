@@ -3191,6 +3191,486 @@ static void unit_xexnperm()
     }
 }
 
+// GC modules (M11, §11.8): exact maps, through the validator with
+// externref values, which a GC module traces, and the GC ops through
+// their hooks, whose IR is inspected unfinished until the verifier
+// knows the ops (M11 interp) and the validator decodes them (M11 valid).
+static u32 unit_xgcbits[64];
+static i32 unit_xgcpats[2*28];
+
+// A type's params' or results' pattern, as types.cpp builds m->typepats:
+// bit k for slot k from the first value's, -1 for none traced.
+static i32 unit_xgcpat(VT *t, i32 *nbits, ValType *vals, i32 n)
+{
+    u32 bits = 0;
+    for (i32 i = 0, slot = 0; i < n; i++) {
+        if (vtgctraced(&t->m, vals[i])) {
+            bits |= 1u << slot;
+        }
+        slot += vtwidth(vals[i]);
+    }
+    if (!bits) {
+        return -1;
+    }
+    unit_xgcbits[*nbits] = bits;
+    return (*nbits)++;
+}
+
+// unit_vinit's module as a GC module: function 1 "eie:e" (traced params
+// with a gap), 2 "e:eie" (likewise results); struct 12 {i8 mut, i32, (ref
+// null any) mut, i64}, final; struct 13 {i32, (ref null any)}, depth 1,
+// not final; struct 14 {i64, externref}; array 15 of i16, mut; array 16
+// of (ref null any).
+static void unit_xgcinit(XT *x)
+{
+    unit_xinit(x);
+    VT *t = &x->t;
+    unit_vtype(t, 0, "eie:e");
+    unit_vtype(t, 1, "e:eie");
+    static FieldType f12[] = {
+        {ST_I8, 1, GK_I8, 8}, {VT_I32, 0, GK_I32, 12},
+        {HT_ANY|VT_NULLABLE, 1, GK_ANY, 16}, {VT_I64, 0, GK_I64, 24},
+    };
+    static FieldType f13[] = {
+        {VT_I32, 0, GK_I32, 8}, {HT_ANY|VT_NULLABLE, 0, GK_ANY, 12},
+    };
+    static FieldType f14[] = {
+        {VT_I64, 0, GK_I64, 8}, {VT_EXTERNREF, 0, GK_EXTERN, 16},
+    };
+    static FieldType f15[] = {{ST_I16, 1, GK_I16, 0}};
+    static FieldType f16[] = {{HT_ANY|VT_NULLABLE, 1, GK_ANY, 0}};
+    struct { FieldType *f; i32 n; u8 kind; u32 size; } gc[] = {
+        {f12, 4, DT_STRUCT, 32}, {f13, 2, DT_STRUCT, 16},
+        {f14, 2, DT_STRUCT, 24}, {f15, 1, DT_ARRAY, 2},
+        {f16, 1, DT_ARRAY, 4},
+    };
+    for (i32 i = 0; i < countof(gc); i++) {
+        DefType *d = t->types + 12 + i;
+        *d = DefType{};
+        d->kind    = gc[i].kind;
+        d->final   = 1;
+        d->super   = -1;
+        d->canon   = 12 + i;
+        d->nparams = gc[i].n;
+        d->size    = gc[i].size;
+        d->fields  = gc[i].f;
+    }
+    t->types[13].final = 0;
+    t->types[13].depth = 1;
+    t->m.ntypes   = 17;
+    t->m.features = SWASHM_F_V2 | SWASHM_F_FUNCREFS | SWASHM_F_GC;
+    i32 nbits = 0;
+    for (i32 i = 0; i < t->m.ntypes; i++) {
+        DefType *d = t->types + i;
+        unit_xgcpats[2*i]   = -1;
+        unit_xgcpats[2*i+1] = -1;
+        if (d->kind == DT_FUNC) {
+            unit_xgcpats[2*i]   = unit_xgcpat(t, &nbits, d->vals, d->nparams);
+            unit_xgcpats[2*i+1] = unit_xgcpat(t, &nbits, d->vals+d->nparams,
+                                              d->nresults);
+        }
+    }
+    t->m.refbits  = unit_xgcbits;
+    t->m.nrefbits = nbits;
+    t->m.typepats = unit_xgcpats;
+}
+
+// The index of c's map at cell, or -1.
+static i32 unit_xgcmap(Code *c, i32 cell)
+{
+    for (i32 i = 0; i < c->nrefmaps; i++) {
+        if (c->refmaps[i].cell == cell) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// The Wasm-level root work of c's pause points in IR order, into w: each
+// CHARGES or CALLS op's map's count, and a call's return cell's minus
+// the callee's traced results (§11.8). Plain and optimized translations
+// must agree. Also checks that every map's nodes are sorted, disjoint
+// and their patterns inside m->refbits. Returns the count.
+static i32 unit_xgcwork(XT *x, Code *c, i32 *w, i32 cap)
+{
+    swashm_Module *m = &x->t.m;
+    expect(c->gc != 0);
+    if (!c->gc) {
+        return 0;
+    }
+    i32 n = 0;
+    for (i32 i = 0; i<c->len && unit_xlen(c, i) && n+2<=cap;
+         i += unit_xlen(c, i)) {
+        Cell  *p     = c->ir + i;
+        u32    flags = irinfo[p[0].op].flags;
+        if (flags & (CHARGES|CALLS)) {
+            i32 k = unit_xgcmap(c, i);
+            w[n++] = k<0 ? 0 : c->gc->mapwasm[k];
+        }
+        if ((flags & CALLS) && !(flags & TERMINATOR) &&
+            p[0].op==(u64)IR_CALL) {
+            DefType *d = m->types + m->functypes[p[2].w.lo + 1];
+            i32      r = 0;
+            for (i32 j = 0; j < d->nresults; j++) {
+                r += vtgctraced(m, d->vals[d->nparams+j]);
+            }
+            i32 k = unit_xgcmap(c, i + unit_xlen(c, i));
+            w[n++] = (k<0 ? 0 : c->gc->mapwasm[k]) - r;
+        }
+    }
+    for (i32 i = 0; i < c->nrefmaps; i++) {
+        i32 hi = 1<<16;
+        for (i32 j = c->refmaps[i].top; j >= 0; j = c->refnodes[j].up) {
+            RefNode r   = c->refnodes[j];
+            i32     pat = c->gc->nodepats[j];
+            expect(r.n>=1 && r.slot+r.n<=hi);
+            expect(pat<0 || pat+(r.n+31)/32<=m->nrefbits);
+            hi = r.slot;
+        }
+    }
+    return n;
+}
+
+// Translate x's function 1 in both modes, last in mode last, whose Code
+// it returns (one perm serves both); the root work must agree.
+static Code *unit_xgcboth(XT *x, b32 last)
+{
+    i32 w[2][64];
+    i32 n[2] = {};
+    for (b32 plain = 0; plain < 2; plain++) {
+        x->plain = plain ^ !last;
+        Err e = unit_xload(x);
+        expect(unit_xok(e));
+        if (!unit_xok(e)) {
+            fprintf(stderr, "unit_xgc: %d \"%.*s\" at %d\n", e.status,
+                    (int)e.message.len, (char *)e.message.data,
+                    (int)e.offset);
+            return 0;
+        }
+        expect(unit_xcheck(x->codes + 1));
+        n[plain] = unit_xgcwork(x, x->codes+1, w[plain], 64);
+    }
+    expect(n[0] == n[1]);
+    for (i32 i = 0; i<n[0] && i<n[1]; i++) {
+        expect(w[0][i] == w[1][i]);
+    }
+    return x->codes + 1;
+}
+
+static void unit_xgcmaps()
+{
+    XT   *x = &unit_xt;
+    Code *k = 0;
+
+    // The params' span takes the type's pattern, the call's results one
+    // node with theirs. local.get 1 after the drops emits nothing, so
+    // the BRNZ on it would start at the return cell: a COPY separates
+    // them, keeping the return cell's count (2) apart from the branch's
+    // (1). Plain mode's COPY of local 1 does the same.
+    unit_xgcinit(x);
+    XFUNC(x, 1, 0x00,
+          0x20,0x00, 0x10,0x02,         // local.get 0  call 2: [e i e]
+          0x1a, 0x1a,                   // drop drop
+          0x20,0x01, 0x0d,0x00,         // local.get 1  br_if 0
+          0x0b);
+    for (b32 plain = 0; plain < 2; plain++) {
+        if ((k = unit_xgcboth(x, plain))) {
+            expect(k->gc->nlocals == 2);
+            expect(k->nreflocals==1 && !k->reflocals[0].slot &&
+                   k->reflocals[0].n==3 &&
+                   k->gc->spanpats[0]==unit_xgcpats[0]);
+            i32 call = unit_xmfind(k, IR_CALL, 0);
+            i32 ret  = call + unit_xlen(k, call);
+            i32 m    = unit_xgcmap(k, ret);
+            expect(call>=0 && m>=0 && k->gc->mapwasm[m]==2);
+            expect(k->ir[ret].op == (u64)IR_COPY);
+            expect(plain || (!k->ir[ret+1].r.d && !k->ir[ret+1].r.a));
+            if (m >= 0) {
+                RefNode r = k->refnodes[k->refmaps[m].top];
+                expect(r.slot==3 && r.n==3);
+                expect(k->gc->nodepats[k->refmaps[m].top]==unit_xgcpats[3]);
+            }
+            i32 br = unit_xmfind(k, IR_BRNZ, 0);
+            i32 b  = unit_xgcmap(k, br);
+            expect(br>ret && b>=0 && k->gc->mapwasm[b]==1);
+        }
+    }
+
+    // Aliases of traced locals have no nodes; the call's argument, one,
+    // takes them all home, and the nodes stay in slot order: 3, then 5
+    // and 6 as one. The untraced alias of local 1 stays one.
+    unit_xgcinit(x);
+    XFUNC(x, 1, 0x00,
+          0x20,0x00, 0x20,0x01, 0x20,0x02,  // local.get 0 1 2
+          0x20,0x00, 0x10,0x02,             // local.get 0  call 2
+          0x1a, 0x1a, 0x1a, 0x1a, 0x1a,     // drop x5
+          0x0b);
+    if ((k = unit_xgcboth(x, 0))) {
+        i32 call = unit_xmfind(k, IR_CALL, 0);
+        i32 m    = unit_xgcmap(k, call);
+        expect(m>=0 && k->gc->mapwasm[m]==3);
+        expect(unit_xcount(k, IR_COPY) == 3);
+        if (m >= 0) {
+            i32 top = k->refmaps[m].top;
+            expect(top >= 0);
+            if (top >= 0) {
+                RefNode r = k->refnodes[top];
+                expect(r.slot==5 && r.n==2 && k->gc->nodepats[top]<0);
+                expect(r.up>=0 && k->refnodes[r.up].slot==3 &&
+                       k->refnodes[r.up].n==1);
+            }
+        }
+        i32 r = unit_xgcmap(k, call + unit_xlen(k, call));
+        expect(r>=0 && k->gc->mapwasm[r]==4);
+    }
+
+    // A loop's params, traced at 3 and 5 with an i32 between: one node
+    // with the block type's pattern from the first param.
+    unit_xgcinit(x);
+    XFUNC(x, 1, 0x00,
+          0x20,0x00, 0x20,0x01, 0x20,0x02,  // local.get 0 1 2
+          0x03,0x00,                        // loop (type 0)
+          0x1a, 0x1a, 0x0b,                 //   drop drop end
+          0x0b);
+    for (b32 plain = 0; plain < 2; plain++) {
+        if ((k = unit_xgcboth(x, plain))) {
+            b32 ok = 0;
+            for (i32 i = 0; i < k->nrefnodes; i++) {
+                RefNode r = k->refnodes[i];
+                ok |= r.slot==3 && r.n==3 &&
+                      k->gc->nodepats[i]==unit_xgcpats[0];
+            }
+            expect(ok);
+        }
+    }
+
+    // Only an alias of a traced local: maps without nodes, each counting
+    // it, which plain mode's copy gets a node for
+    unit_xgcinit(x);
+    XFUNC(x, 1, 0x00, 0x20,0x00, 0x20,0x01, 0x0d,0x00, 0x0b);
+    if ((k = unit_xgcboth(x, 0))) {
+        i32 br = unit_xmfind(k, IR_BRCM, 0);    // local 0 to slot 3
+        i32 m  = unit_xgcmap(k, br);
+        expect(!k->nrefnodes && k->nrefmaps==1);
+        expect(m>=0 && k->gc->mapwasm[m]==1 && k->refmaps[m].top==-1);
+    }
+
+    // Without GC, the same body keeps M10's maps: externref is untraced
+    unit_xgcinit(x);
+    x->t.m.features = SWASHM_F_V2 | SWASHM_F_FUNCREFS;
+    XFUNC(x, 1, 0x00,
+          0x20,0x00, 0x10,0x02, 0x1a, 0x1a, 0x20,0x01, 0x0d,0x00, 0x0b);
+    x->plain = 0;
+    expect(unit_xok(unit_xload(x)));
+    expect(!x->codes[1].gc && !x->codes[1].nrefmaps &&
+           !x->codes[1].nreflocals);
+    expect(unit_xcount(x->codes+1, IR_COPY) == 1);
+}
+
+// The GC ops through their hooks, on unit_xgcinit's types, function 1's
+// locals standing in for references. Each case is one hook after the
+// body's first instructions; the IR is read unfinished.
+enum { XG_GC, XG_CAST, XG_BRCAST };
+
+struct XGCase {
+    i32     hook;               // XG_*
+    i32     wop;
+    u32     a, b;               // xgc's immediates
+    ValType from, to;           // xcast's and xbrcast's
+    i32     npop;
+    ValType push;               // VT_BOT for none
+};
+
+static u64 unit_xgcimm;            // unit_xgcop's result's imm
+
+// Run body f's first nstep instructions, then hook h, in mode plain:
+// returns the hook's first cell, or 0, its result's kind in *kind.
+static Cell *unit_xgcop(XT *x, i32 nstep, XGCase h, b32 plain, u8 *kind)
+{
+    XM   *m = unit_xmbegin(x, 1, plain);
+    Xlat *v = &m->x;
+    unit_xmstep(m, nstep);
+    i32   at = xhere(v);
+    if (vhook(v, h.wop)) {
+        switch (h.hook) {
+        case XG_GC:
+            xgc(v, h.wop, h.a, h.b);
+            break;
+        case XG_CAST:
+            xcast(v, h.wop, h.from, h.to);
+            break;
+        case XG_BRCAST:
+            xbrcast(v, h.wop, v->ctl + v->nctl - 1, h.from, h.to);
+            break;
+        }
+    }
+    *kind = v->out.kind;
+    unit_xgcimm = v->out.imm;
+    vdrop(v, h.npop);
+    if (h.push != VT_BOT) {
+        vpushout(v, h.push);
+    }
+    Cell *c = v->err->status ? 0 : v->t->ir + at;
+    x->t.scratch.end = m->mark;
+    return c;
+}
+
+static void unit_xgcops()
+{
+    XT  *x = &unit_xt;
+    u8   kind;
+    Cell *c;
+    ValType any = HT_ANY | VT_NULLABLE;
+    ValType s13 = vtref(13, 0);
+    unit_xgcinit(x);
+    XFUNC(x, 1, 0x00,
+          0x20,0x00, 0x20,0x01, 0x20,0x02,  // local.get 0 1 2
+          0x41,0x05,                        // i32.const 5
+          0x1a, 0x1a, 0x1a, 0x1a, 0x0b);
+
+    for (b32 plain = 0; plain < 2; plain++) {
+        // struct.get of field 1, i32 at 12: fe 16, the ref read where
+        // it is (local 0's alias) or from its copy at 3
+        u16 r0 = plain ? 3 : 0;
+        c = unit_xgcop(x, 1, {XG_GC, WOP_STRUCTGET, 12, 1, 0, 0, 1, VT_I32},
+                       plain, &kind);
+        expect(c && c[0].op==(u64)IR_STRUCTGET32 && c[1].ri.d==3 &&
+               c[1].ri.a==r0 && c[1].ri.i==16);
+
+        c = unit_xgcop(x, 1, {XG_GC, WOP_STRUCTGETS, 12, 0, 0, 0, 1, VT_I32},
+                       plain, &kind);
+        expect(c && c[0].op==(u64)IR_STRUCTGET8S && c[1].ri.i==9);
+
+        // struct.set of field 2, any at 16: REF, fe 20; value local 2
+        c = unit_xgcop(x, 3, {XG_GC, WOP_STRUCTSET, 12, 2, 0, 0, 2, VT_BOT},
+                       plain, &kind);
+        expect(c && c[0].op==(u64)IR_STRUCTSETREF && c[1].ri.i==20 &&
+               c[1].ri.d==(plain ? 5 : 2) && c[1].ri.a==(plain ? 4 : 1));
+
+        // struct.new: all 4 bytes, all 8, mixed: base 4, the bytes
+        c = unit_xgcop(x, 3, {XG_GC, WOP_STRUCTNEW, 13, 0, 0, 0, 2, s13},
+                       plain, &kind);
+        for (; c && c[0].op==(u64)IR_COPY; c += 2) {}   // the fields
+        expect(c && c[0].op==(u64)IR_STRUCTNEW4 && c[1].r.d==4 &&
+               c[2].w.lo==13 && c[2].w.hi==16);
+        c = unit_xgcop(x, 3, {XG_GC, WOP_STRUCTNEW, 14, 0, 0, 0, 2, s13},
+                       plain, &kind);
+        for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+        expect(c && c[0].op==(u64)IR_STRUCTNEW8 && c[2].w.hi==24);
+        c = unit_xgcop(x, 0, {XG_GC, WOP_STRUCTNEWDEFAULT, 12, 0, 0, 0, 0,
+                              s13}, plain, &kind);
+        expect(c && c[0].op==(u64)IR_STRUCTNEWD && c[1].ri.d==3 &&
+               c[1].ri.i==12);
+
+        // array.new_fixed 15 3: log2 1, n 3, base 3
+        c = unit_xgcop(x, 3, {XG_GC, WOP_ARRAYNEWFIXED, 15, 3, 0, 0, 3,
+                              s13}, plain, &kind);
+        for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+        expect(c && c[0].op==(u64)IR_ARRAYNEWFIXED && c[1].r.d==3 &&
+               c[1].r.a==1 && c[2].w.lo==15 && c[2].w.hi==3);
+
+        // array.new 16 of local 0 (an alias, read in place), length 5
+        c = unit_xgcop(x, 4, {XG_GC, WOP_ARRAYNEW, 16, 0, 0, 0, 2, s13},
+                       plain, &kind);
+        for (; c && (c[0].op==(u64)IR_COPY || c[0].op==(u64)IR_CONST32);
+             c += 2) {}
+        expect(c && c[0].op==(u64)IR_ARRAYNEW && c[1].r.c==2 &&
+               c[1].r.d==5 && c[1].r.b==6 && c[2].w.lo==16);
+
+        // array.get_u 15 and array.set 15: AX
+        c = unit_xgcop(x, 2, {XG_GC, WOP_ARRAYGETU, 15, 0, 0, 0, 2, VT_I32},
+                       plain, &kind);
+        for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+        expect(c && c[0].op==(u64)IR_ARRAYGET16U && c[1].r.d==3);
+        c = unit_xgcop(x, 3, {XG_GC, WOP_ARRAYSET, 16, 0, 0, 0, 3, VT_BOT},
+                       plain, &kind);
+        for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+        expect(c && c[0].op==(u64)IR_ARRAYSETREF);
+
+        // casts: concrete, final or not, and abstract
+        c = unit_xgcop(x, 1, {XG_CAST, WOP_REFCAST, 0, 0, VT_EXTERNREF, s13,
+                              1, s13}, plain, &kind);
+        for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+        expect(c && c[0].op==(u64)IR_REFCASTT && c[1].ri.i==13 &&
+               c[2].w.lo==1);
+        c = unit_xgcop(x, 1, {XG_CAST, WOP_REFTESTNULL, 0, 0, VT_EXTERNREF,
+                              vtref(12, 1), 1, VT_I32}, plain, &kind);
+        for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+        expect(c && c[0].op==(u64)IR_REFTESTTN &&
+               c[2].w.lo==(u32)GC_CASTFINAL);
+        c = unit_xgcop(x, 1, {XG_CAST, WOP_REFTEST, 0, 0, any,
+                              HT_STRUCT, 1, VT_I32}, plain, &kind);
+        for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+        expect(c && c[0].op==(u64)IR_REFTEST && c[1].ri.i==(i32)CK_STRUCT);
+
+        // elided: a (ref 13) to (ref null 13) or eq is the word where it
+        // is, or 1; a nullable one to non-null a null test
+        c = unit_xgcop(x, 1, {XG_CAST, WOP_REFCASTNULL, 0, 0, s13,
+                              vtref(13, 1), 1, vtref(13, 1)}, plain, &kind);
+        expect(c && kind==(plain ? E_TEMP : E_LOCAL) &&
+               c[0].op!=(u64)IR_REFCASTT);
+        c = unit_xgcop(x, 1, {XG_CAST, WOP_REFTEST, 0, 0, s13, HT_EQ, 1,
+                              VT_I32}, plain, &kind);
+        expect(c && kind==(plain ? E_TEMP : E_CONST));
+        expect(!plain || (c[0].op==(u64)IR_CONST32 && c[1].ri.i==1));
+        c = unit_xgcop(x, 1, {XG_CAST, WOP_REFCAST, 0, 0, vtref(13, 1),
+                              s13, 1, s13}, plain, &kind);
+        for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+        expect(c && c[0].op==(u64)IR_REFCAST && c[1].ri.i==(i32)CK_TOP);
+
+        // ref.i31 of a constant: pending, (5 << 1) | 1
+        c = unit_xgcop(x, 4, {XG_GC, WOP_REFI31, 0, 0, 0, 0, 1, HT_I31},
+                       plain, &kind);
+        expect(c && kind==(plain ? E_TEMP : E_CONST));
+        expect(plain || unit_xgcimm==11);
+        expect(!plain || (c && c[0].op==(u64)IR_REFI31 && c[1].r.d==6 &&
+                          c[1].r.a==6));
+    }
+}
+
+// br_on_cast to a block's label: with the reference where the label
+// wants it, BRONCASTT; from an alias, a REFTESTT into the slot above
+// the stack and BRCM, or BRNULL for br_on_cast_fail.
+static void unit_xgcbr()
+{
+    XT  *x = &unit_xt;
+    u8   kind;
+    Cell *c;
+    unit_xgcinit(x);
+    XFUNC(x, 1, 0x00,
+          0x02,0x6f, 0x20,0x00,             // block (result externref)
+          0x0b,                             //   local.get 0
+          0x0b);
+    for (b32 plain = 0; plain < 2; plain++) {
+        for (b32 fail = 0; fail < 2; fail++) {
+            i32 wop = fail ? WOP_BRONCASTFAIL : WOP_BRONCAST;
+            c = unit_xgcop(x, 2, {XG_BRCAST, wop, 0, 0, VT_EXTERNREF,
+                                  vtref(13, 0), 0, VT_BOT}, plain, &kind);
+            if (plain) {
+                for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+                expect(c && c[0].op==(u64)(fail ? IR_BRONCASTFT
+                                                : IR_BRONCASTT) &&
+                       c[1].r.a==3 && !c[1].r.b && c[2].w.lo==13 &&
+                       c[2].w.hi==1);
+            } else {
+                expect(c && c[0].op==(u64)IR_REFTESTT && c[1].ri.d==4 &&
+                       !c[1].ri.a && c[1].ri.i==13);
+                c = c ? c+3 : 0;
+                expect(c && c[0].op==(u64)(fail ? IR_BRNULL : IR_BRCM) &&
+                       c[1].r.d==3 && !c[1].r.a && c[1].r.b==1 &&
+                       c[1].r.c==4);
+            }
+        }
+    }
+}
+
+static void unit_xgc()
+{
+    unit_xgcmaps();
+    unit_xgcops();
+    unit_xgcbr();
+}
+
 static void unit_xlat()
 {
     unit_xsum();
@@ -3214,5 +3694,6 @@ static void unit_xlat()
     if (unit_vreaders()) {
         unit_xexn();
         unit_xexnperm();
+        unit_xgc();
     }
 }

@@ -32,6 +32,11 @@
 //                     its work budget (§5.5's census) fails the file
 //   --census-work P   the census's work limit, P% of the budget (25)
 //   --plain           test build only: plain translation (§6.12)
+//   --stress          test build only: GC stress mode (M11, §11.8,
+//                     swashm_Test.gcstress): every GC allocation that can
+//                     collect does, verified before and after; results
+//                     are the same, fuel is not (a collection's debt)
+//   --gcmax N         swashm_Config.gcmax, the GC heap's cap (M11)
 //   --canon           load with SWASHM_LOAD_CANONNAN; every NaN result
 //                     must then be canonical, so nan:arithmetic expects
 //                     a canonical NaN too
@@ -86,12 +91,14 @@
 // module's yield) is resumed, under --chunk an OUTOFFUEL stop too while
 // the budget lasts, and any other resumable stop abandoned.
 // assert_return compares bits, with NaN patterns per lane and wabt's
-// reference spellings (TE §2.5, §7); assert_trap needs a trap whose
-// code matches the text's (TE §3.4: "out of bounds" takes either bounds
+// reference spellings (TE §2.5, §7), and GC values (M11) by their
+// kind, swashm_gckind (matchval); assert_trap needs a trap whose code
+// matches the text's (TE §3.4: "out of bounds" takes either bounds
 // code) or whose message starts with the text; assert_exhaustion needs
 // EXHAUSTED. In assert_trap or assert_exhaustion the text "out of
 // fuel", which the spec never uses, expects OUTOFFUEL instead, so that
-// swashm's scripts can check fuel exactly. assert_unlinkable needs
+// swashm's scripts can check fuel exactly, and "out of region" (M11)
+// expects SWASHM_OOM, a GC allocation past --gcmax. assert_unlinkable needs
 // LINKERR from resolve or instantiate, and assert_uninstantiable a trap
 // that leaves the instance failed; link messages are checked like load
 // messages. assert_exception passes on EXCEPTION; a 2.0 run skips it.
@@ -131,6 +138,15 @@
 //               (swashm_testcollect), nothing otherwise; it moves later
 //               collections and their fuel, so a script calling it has
 //               ";; runner digests: test" (tests/specfiles.cmake)
+//             3.0 with GC (M11), where swashm makes anyref host types:
+//             gc: [] -> [], a forced, verified collection of the GC
+//               heap in the test build (swashm_testgc), nothing
+//               otherwise; a failed verification is a host trap
+//               "swashm.gc: heap verifier failed"; like collect, a
+//               script calling it has ";; runner digests: test"
+//             hold: [anyref] -> [i32], roots the word (swashm_root)
+//             held: [i32] -> [anyref], a root's word (swashm_rootget)
+//             unhold: [i32] -> [], drops a root (swashm_unroot)
 //             A host's throw is a rethrow at its call site, which no
 //             stop there can resume (swashm.h), so throw and rethrow
 //             first give the exec the budget's rest, as before a
@@ -242,7 +258,11 @@
 //     each then 0; under --canon every float is 0 and its bits. A v128
 //     hashes lane by lane, in the expected value's lane type (else as
 //     16 bytes), float lanes as floats. An externref hashes its word, a
-//     funcref or exnref one byte, 1 if non-null, else 0.
+//     funcref or exnref one byte, 1 if non-null, else 0. GC (M11): an
+//     any-hierarchy word hashes as an externref's, except that a GC
+//     object's word, in either hierarchy, hashes as 8, whatever its
+//     place in the heap; a concrete reference type's value hashes one
+//     byte, 1 if non-null, whether a function or an object.
 //   - The run's digest is the sum mod 2^64, over the files that ran, of
 //     the hash of the bytes of SUITEPATH then the file's digest.
 // The fuel used is part of every action's outcome, so a digest checks
@@ -664,9 +684,15 @@ enum : u8 {
 };
 
 enum : u8 {
-    REF_HOST,                       // an externref, as.ref its word
+    REF_HOST,                       // a host word, as.ref: an externref,
+                                    //   or an anyref's (ref.host N)
     REF_NULL,                       // null; for SWASHM_NULLREF any null
     REF_NONNULL,                    // expected only: any non-null
+    REF_ANY,                        // expected only (M11), by GC kind:
+    REF_EQ,                         //   (ref.any) any non-null GC value,
+    REF_I31,                        //   (ref.eq) an i31, struct or array,
+    REF_STRUCT,                     //   then one kind each
+    REF_ARRAY,
 };
 
 enum : u8 {
@@ -679,7 +705,7 @@ static i32 lanebytes[LANE_N]  = {1, 2, 4, 8, 4, 8};
 // A value from the JSON, as bits. An expected float, or float lane, may
 // be a NaN pattern instead of bits.
 struct Val {
-    swashm_Type  type;              // SWASHM_I32 ... SWASHM_NULLEXNREF
+    swashm_Type  type;              // SWASHM_I32 ... SWASHM_NULLREF
     swashm_Value as;
     u8           lane;              // v128: LANE_*
     u8           ref;               // references: REF_*
@@ -897,6 +923,50 @@ static Val parseval(Cmd *c, Json *j, b32 expect)
             v.ref = REF_NONNULL;    // wabt's (ref.func): any non-null
         } else {
             c->unsupported = type;  // no script can name a function
+        }
+        return v;
+
+    } else if (type=="anyref" || type=="eqref" || type=="i31ref" ||
+               type=="structref" || type=="arrayref") {
+        // GC (M11): wasm-tools writes (ref.null any) as anyref "null",
+        // (ref.host N) as anyref "N", and (ref.any), (ref.eq), (ref.i31),
+        // (ref.struct) and (ref.array) as the type alone. It also writes
+        // (ref.null eq), (ref.null i31), (ref.null struct) and (ref.null
+        // array) as the type alone, which this reads as the non-null
+        // class: no script here may spell a null so (gc/ uses (ref.null
+        // any) and (ref.null), and so does tests/wast/gc/).
+        static Str     names[]   = {"anyref", "eqref", "i31ref",
+                                    "structref", "arrayref"};
+        static swashm_Type types[] = {SWASHM_ANYREF, SWASHM_EQREF,
+                                      SWASHM_I31REF, SWASHM_STRUCTREF,
+                                      SWASHM_ARRAYREF};
+        static u8      classes[] = {REF_ANY, REF_EQ, REF_I31, REF_STRUCT,
+                                    REF_ARRAY};
+        i32 i = 0;
+        for (; !(names[i] == type); i++) {}
+        v.type = types[i];
+        if (value && value->type==JSON_NULL) {
+            v.ref = REF_NULL;
+        } else if (value && !s.data) {
+            badcmd(c, "reference value is not a string:", type);
+        } else if (s == "null") {
+            v.ref = REF_NULL;
+        } else if (!value) {
+            v.ref = classes[i];
+            if (!expect) {
+                badcmd(c, "argument without a value:", type);
+            }
+        } else if (i || !parsebits(s, 64).ok) {
+            badcmd(c, "bad reference value:", s);   // only (ref.host N)
+        } else {
+            u64 payload = parsebits(s, 64).value;
+            if (payload >> 30) {
+                // An internalized host word holds 30 bits (§11.8): a
+                // larger one is boxed, which no host can make
+                c->unsupported = "anyref host value beyond 2^30";
+            }
+            v.ref    = REF_HOST;
+            v.as.ref = swashm_externref(payload);
         }
         return v;
 
@@ -1130,7 +1200,7 @@ enum : i32 {
     FAM_FUNC,
     FAM_EXTERN,
     FAM_EXN,
-    FAM_ANY,                        // GC's hierarchy, reserved
+    FAM_ANY,                        // GC's hierarchy (M11)
 };
 
 // The hierarchy of a reference type, or FAM_NONE.
@@ -1156,25 +1226,62 @@ static i32 reffamily(swashm_Type t)
     return FAM_NONE;
 }
 
+// The GC kind of a word (swashm_gckind) in store s, or without a store
+// (the self-test) the kinds a word shows by its bits alone, objects -1.
+static i32 gckindof(swashm_Store *s, u64 w)
+{
+    if (s) {
+        return swashm_gckind(s, w);
+    } else if (!w) {
+        return SWASHM_GC_NULL;
+    } else if (w<0x100000000u && w&1) {
+        return SWASHM_GC_I31;
+    }
+    return (w&3)==2 ? SWASHM_GC_HOST : -1;
+}
+
 // Does a result match an expected value? Numbers need the same type and
 // bits, or a NaN of the pattern, per lane in a v128. A reference needs
 // the same hierarchy, so that a concrete result type (3.0) matches
 // "funcref", and SWASHM_NULLREF, the other converters' "refnull",
 // matches a null of any hierarchy (TE §2.5, §7). Under canon, NaN
-// patterns are as matchfloat says.
-static b32 matchval(Val *want, swashm_Val got, b32 canon = 0)
+// patterns are as matchfloat says. GC (M11): a concrete result type may
+// be a struct or array type too, a word the API returns in as.ref
+// rather than a function in as.func, which a host cannot tell from the
+// type; so a concrete result is the expected value's hierarchy, func
+// or any, and null when its whole value is 0 (the API zeroes a value
+// before setting either member). The any hierarchy's classes go by
+// swashm_gckind in s: (ref.any) any non-null GC kind, (ref.eq) an i31,
+// struct or array, (ref.i31), (ref.struct) and (ref.array) that kind,
+// and (ref.host N) the host word N, as is (ref.extern N), which an
+// externalized (ref.host N) also is.
+static b32 matchval(Val *want, swashm_Val got, b32 canon = 0,
+                    swashm_Store *s = 0)
 {
     i32 wfam = reffamily(want->type);
     if (wfam) {
         i32 gfam = reffamily(got.type);
+        b32 conc = (got.type & SWASHM_CONCRETE) != 0;
+        if (conc && wfam==FAM_ANY) {
+            gfam = FAM_ANY;
+        }
         if (!gfam || (want->type!=SWASHM_NULLREF && gfam!=wfam)) {
             return 0;
         }
-        b32 null = gfam==FAM_FUNC ? !got.as.func : !got.as.ref;
+        b32 null = gfam==FAM_FUNC && !conc ? !got.as.func : !got.as.ref;
+        i32 kind = gfam==FAM_ANY ? gckindof(s, got.as.ref) : -1;
         switch (want->ref) {
         case REF_NULL:    return null;
         case REF_NONNULL: return !null;
-        case REF_HOST:    return gfam==FAM_EXTERN && got.as.ref==want->as.ref;
+        case REF_HOST:    return (gfam==FAM_EXTERN || gfam==FAM_ANY) &&
+                                 got.as.ref==want->as.ref;
+        case REF_ANY:     return !null && kind>SWASHM_GC_NULL;
+        case REF_EQ:      return kind==SWASHM_GC_I31 ||
+                                 kind==SWASHM_GC_STRUCT ||
+                                 kind==SWASHM_GC_ARRAY;
+        case REF_I31:     return kind == SWASHM_GC_I31;
+        case REF_STRUCT:  return kind == SWASHM_GC_STRUCT;
+        case REF_ARRAY:   return kind == SWASHM_GC_ARRAY;
         }
         return 0;
     }
@@ -1222,6 +1329,11 @@ static Str tname(swashm_Type t)
     case SWASHM_NULLEXTERNREF: return "nullexternref";
     case SWASHM_NULLEXNREF:    return "nullexnref";
     case SWASHM_NULLREF:       return "nullref";
+    case SWASHM_ANYREF:        return "anyref";
+    case SWASHM_EQREF:         return "eqref";
+    case SWASHM_I31REF:        return "i31ref";
+    case SWASHM_STRUCTREF:     return "structref";
+    case SWASHM_ARRAYREF:      return "arrayref";
     }
     return "type?";
 }
@@ -1261,6 +1373,11 @@ static void printwant(Output *o, Val *v)
         switch (v->ref) {
         case REF_NULL:    print(o, "null");    break;
         case REF_NONNULL: print(o, "nonnull"); break;
+        case REF_ANY:     print(o, "any");     break;
+        case REF_EQ:      print(o, "eq");      break;
+        case REF_I31:     print(o, "i31");     break;
+        case REF_STRUCT:  print(o, "struct");  break;
+        case REF_ARRAY:   print(o, "array");   break;
         default:          print(o, (i64)swashm_externpayload(v->as.ref));
         }
         return;
@@ -1283,12 +1400,18 @@ static void printgot(Output *o, swashm_Val g, u8 lane)
     print(o, tname(g.type));
     print(o, ":");
     i32 fam = reffamily(g.type);
-    if (fam == FAM_FUNC) {
+    if (fam==FAM_FUNC && !(g.type & SWASHM_CONCRETE)) {
         print(o, g.as.func ? Str{"nonnull"} : Str{"null"});
     } else if (fam && !g.as.ref) {
         print(o, "null");
-    } else if (fam==FAM_EXTERN && (g.as.ref&3)==2) {
+    } else if ((fam==FAM_EXTERN || fam==FAM_ANY) && (g.as.ref&3)==2) {
         print(o, (i64)swashm_externpayload(g.as.ref));
+    } else if (fam && g.as.ref<0x100000000u && g.as.ref&1) {
+        print(o, "i31 ");           // GC (M11): its signed value
+        print(o, (i64)swashm_i31value(g.as.ref, 1));
+    } else if (fam && g.as.ref<0x100000000u && !(g.as.ref&7)) {
+        print(o, "object ");        // an object's word (M11), or a
+        printhex(o, g.as.ref);      //   concrete function type's
     } else if (g.type==SWASHM_I32 || g.type==SWASHM_F32) {
         printhex(o, g.as.f32);
     } else {
@@ -1314,6 +1437,11 @@ static TrapText traptexts[] = {
     {"null function reference",       SWASHM_TRAP_NULLFUNC},
     {"null reference",                SWASHM_TRAP_NULLREF},
     {"null exception reference",      SWASHM_TRAP_NULLEXN},
+    {"cast failure",                  SWASHM_TRAP_CAST},
+    {"out of bounds array access",    SWASHM_TRAP_ARRAY},
+    {"null structure reference",      SWASHM_TRAP_NULLSTRUCT},
+    {"null array reference",          SWASHM_TRAP_NULLARRAY},
+    {"null i31 reference",            SWASHM_TRAP_NULLI31},
 };
 
 // Does a result trap as the expected text says (TE §3.4)? Either the
@@ -1343,6 +1471,14 @@ static b32 trapmatches(swashm_Result r, Str text)
 static b32 wantsfuelout(Str text)
 {
     return startswith(text, "out of fuel");
+}
+
+// The text "out of region" in assert_trap or assert_exhaustion expects
+// SWASHM_OOM (M11): a GC allocation past --gcmax, which the spec never
+// says. Not "out of memory", which a trap's message may start with.
+static b32 wantsoom(Str text)
+{
+    return startswith(text, "out of region");
 }
 
 static void printresult(Output *o, swashm_Result r)
@@ -1450,6 +1586,15 @@ static u64 digfloat(u64 h, u64 bits, i32 width, b32 exact, u8 pat)
     return digu64(h, c==NAN_EXACT ? bits : 0);
 }
 
+// What a digest takes of an extern or any word (M11): the word, but for
+// a GC object's, whose value is its place in the heap, 8, as for every
+// object: stress mode, which collects at every allocation, places them
+// elsewhere. Every word before GC, null or a host word, is its own.
+static u64 gcdigword(u64 w)
+{
+    return w && w<0x100000000u && !(w&7) ? 8 : w;
+}
+
 // A value, read as the expected value want (or null) says: a v128 in
 // its lanes, else as bytes, and floats as digfloat says.
 static u64 digval(u64 h, swashm_Val v, Val *want, b32 exact)
@@ -1459,8 +1604,10 @@ static u64 digval(u64 h, swashm_Val v, Val *want, b32 exact)
     u8  lane     = want && want->type==SWASHM_V128 ? want->lane : (u8)LANE_I8;
     h = digu64(h, v.type);
     i32 fam = reffamily(v.type);
-    if (fam == FAM_EXTERN) {
-        return digu64(h, v.as.ref);
+    if (v.type & SWASHM_CONCRETE) {
+        return digbyte(h, v.as.ref != 0);   // a function or GC object
+    } else if (fam==FAM_EXTERN || fam==FAM_ANY) {
+        return digu64(h, gcdigword(v.as.ref));
     } else if (fam == FAM_FUNC) {
         return digbyte(h, v.as.func != 0);
     } else if (fam) {
@@ -1573,6 +1720,8 @@ struct Runner {
     b32     verbose;
     i64     fuel;
     i64     line;                   // stop after this line, or 0
+    b32     stress;                 // --stress: GC stress mode (M11)
+    i64     gcmax;                  // --gcmax: swashm_Config.gcmax, or 0
     Counts  total;                  // summed over the files that ran
     u64     digestsum;              // the run's digest
 };
@@ -2270,6 +2419,54 @@ static i32 hostcollect(swashm_Call *call)
     return SWASHM_OK;
 }
 
+// swashm.gc: [] -> [], a forced, verified collection of the store's GC
+// heap in the test build (swashm_testgc, M11), nothing otherwise; a
+// heap the verifier rejects is a host trap "swashm.gc: heap verifier
+// failed". Like swashm.collect it moves later collections, so a script
+// calling it has ";; runner digests: test".
+static i32 hostgc(swashm_Call *call)
+{
+    #ifdef SWASHM_TEST
+    File *f = (File *)call->user;
+    if (!swashm_testgc(f->store).verified) {
+        return swashm_trap(call, toswashm("swashm.gc: heap verifier failed"));
+    }
+    #else
+    (void)call;
+    #endif
+    return SWASHM_OK;
+}
+
+// swashm.hold: [anyref] -> [i32], a host root of the word (swashm_root,
+// M11), >= 1; a host trap "swashm.hold: no root" when there is none.
+static i32 hosthold(swashm_Call *call)
+{
+    File *f = (File *)call->user;
+    i32   r = swashm_root(f->store, call->slots[0]);
+    if (!r) {
+        return swashm_trap(call, toswashm("swashm.hold: no root"));
+    }
+    call->slots[0] = (u32)r;
+    return SWASHM_OK;
+}
+
+// swashm.held: [i32] -> [anyref], a root's current word (swashm_rootget),
+// whatever the collections since swashm.hold moved.
+static i32 hostheld(swashm_Call *call)
+{
+    File *f = (File *)call->user;
+    call->slots[0] = swashm_rootget(f->store, (i32)call->slots[0]);
+    return SWASHM_OK;
+}
+
+// swashm.unhold: [i32] -> [], drops a root (swashm_unroot).
+static i32 hostunhold(swashm_Call *call)
+{
+    File *f = (File *)call->user;
+    swashm_unroot(f->store, (i32)call->slots[0]);
+    return SWASHM_OK;
+}
+
 // --reenter's trampoline, of the callee's type: calls f->target nested,
 // through swashm_callraw on its own slots, records the outcome, and
 // passes it on as §7.4 says. A nested stop can't resume, so the yields
@@ -2346,8 +2543,8 @@ struct HostFunc {
     i32             nresults;
     swashm_Type     params[2];
     swashm_Type     results[1];
-    b32             exn;            // of exnref: left out where swashm
-};                                  //   can't make its type (3.0)
+    b32             exn;            // of exnref or anyref: left out where
+};                                  //   swashm can't make its type (3.0)
 
 static HostFunc hostfuncs[] = {
     {"spectest", "print",         hostprint, 0, 0, {}, {}, 0},
@@ -2373,6 +2570,12 @@ static HostFunc hostfuncs[] = {
     {"swashm",   "exnarg",        hostexnarg, 1, 1, {SWASHM_EXNREF},
                                   {SWASHM_I32}, 1},
     {"swashm",   "collect",       hostcollect, 0, 0, {}, {}, 0},
+    {"swashm",   "gc",            hostgc,    0, 0, {}, {}, 0},
+    {"swashm",   "hold",          hosthold,  1, 1, {SWASHM_ANYREF},
+                                  {SWASHM_I32}, 1},
+    {"swashm",   "held",          hostheld,  1, 1, {SWASHM_I32},
+                                  {SWASHM_ANYREF}, 1},
+    {"swashm",   "unhold",        hostunhold, 1, 0, {SWASHM_I32}, {}, 0},
 };
 
 struct HostGlobal {
@@ -2529,6 +2732,7 @@ static Setup setupstore(File *f)
     swashm_Store *s      = 0;
     swashm_Config conf   = {};
     conf.reentry = REENTRY + (f->r->reenter ? 1 : 0);
+    conf.gcmax   = (u64)f->r->gcmax;
     #ifdef SPECTEST_PAGES
     if (f->r->alloc) {
         conf.alloc    = allochook;
@@ -2559,7 +2763,8 @@ static Setup setupstore(File *f)
         e.kind    = SWASHM_EXTERN_FUNC;
         e.as.func = t ? swashm_newfunc(s, t, h->fn, f) : 0;
         if (!t && h->exn) {
-            continue;               // a store without exnref (3.0)
+            continue;               // a store without exnref (3.0), or
+                                    //   anyref (GC, M11)
         } else if (!definehost(f, h->module, h->name, e)) {
             r.what = h->name;
             return r;
@@ -2885,7 +3090,8 @@ static void digaction(File *f, Cmd *c, Outcome *o)
     if (c->kind==CMD_RETURN && o->r.status==SWASHM_OK && c->either) {
         i64 match = -1;             // the alternative matched, or -1
         for (iz i = 0; match<0 && o->nresults==1 && i<c->nexpected; i++) {
-            match = matchval(c->expected+i, o->results[0], canon) ? i : -1;
+            match = matchval(c->expected+i, o->results[0], canon,
+                             f->store) ? i : -1;
         }
         h = digu64(h, (u64)match);
         if (o->nresults == 1) {
@@ -3082,13 +3288,15 @@ static void runreturn(File *f, Cmd *c, Arena tmp)
     if (ok && c->either) {
         b32 any = 0;
         for (iz i = 0; o.nresults==1 && i<c->nexpected; i++) {
-            any |= matchval(c->expected+i, o.results[0], f->r->canon);
+            any |= matchval(c->expected+i, o.results[0], f->r->canon,
+                            f->store);
         }
         ok = any;
     } else if (ok) {
         ok = o.nresults == c->nexpected;
         for (iz i = 0; ok && i<c->nexpected; i++) {
-            ok = matchval(c->expected+i, o.results[i], f->r->canon);
+            ok = matchval(c->expected+i, o.results[i], f->r->canon,
+                          f->store);
         }
     }
     if (ok) {
@@ -3108,7 +3316,7 @@ static void runreturn(File *f, Cmd *c, Arena tmp)
 }
 
 // assert_trap (want TRAP) and assert_exhaustion (want EXHAUSTED); the
-// text "out of fuel" wants OUTOFFUEL instead.
+// text "out of fuel" wants OUTOFFUEL instead, "out of region" OOM.
 static void runtrap(File *f, Cmd *c, Arena tmp, i32 want)
 {
     Outcome o = act(f, c, &tmp);
@@ -3116,9 +3324,12 @@ static void runtrap(File *f, Cmd *c, Arena tmp, i32 want)
         return;
     }
     b32 fuelout = wantsfuelout(c->text);
+    b32 oom     = wantsoom(c->text);
     b32 ok      = 0;
     if (fuelout) {
         ok = o.r.status == SWASHM_OUTOFFUEL;
+    } else if (oom) {
+        ok = o.r.status == SWASHM_OOM;
     } else if (want == SWASHM_TRAP) {
         ok = trapmatches(o.r, c->text);
     } else {
@@ -3136,8 +3347,9 @@ static void runtrap(File *f, Cmd *c, Arena tmp, i32 want)
     } else {
         printresult(out, o.r);
     }
-    if (fuelout) {
-        print(out, ", want out of fuel\n");
+    if (fuelout || oom) {
+        print(out, fuelout ? Str{", want out of fuel\n"}
+                           : Str{", want out of region\n"});
         return;
     }
     print(out, want==SWASHM_TRAP ? Str{", want trap "} : Str{", want "});
@@ -3687,6 +3899,104 @@ struct NanCase {
     b32 arith;
 };
 
+// GC's value forms (M11), as wasm-tools 1.264.0 writes them, with
+// kinds the bits show (no store: matchval's objects need one).
+static void testgcvalues(Checks *k, Arena a)
+{
+    Cmd c = testcmd(&a,
+        "{\"type\":\"assert_return\",\"line\":1,\"action\":{"
+        "\"type\":\"invoke\",\"field\":\"f\",\"args\":["
+        "{\"type\":\"anyref\",\"value\":\"5\"},"
+        "{\"type\":\"anyref\",\"value\":\"null\"}]},\"expected\":["
+        "{\"type\":\"anyref\"},{\"type\":\"eqref\"},"
+        "{\"type\":\"i31ref\"},{\"type\":\"structref\"},"
+        "{\"type\":\"arrayref\"},{\"type\":\"anyref\",\"value\":\"7\"},"
+        "{\"type\":\"anyref\",\"value\":\"null\"},{\"type\":\"nullref\"},"
+        "{\"type\":\"externref\",\"value\":\"7\"}]}");
+    check(k, !c.bad.data && !c.unsupported.data && c.nexpected==9 &&
+             c.action.nargs==2, "parse GC values");
+    if (c.nexpected==9 && c.action.nargs==2) {
+        Val *x = c.action.args;
+        check(k, x[0].type==SWASHM_ANYREF && x[0].ref==REF_HOST &&
+                 x[0].as.ref==swashm_externref(5), "(ref.host 5) argument");
+        check(k, x[1].type==SWASHM_ANYREF && x[1].ref==REF_NULL,
+              "(ref.null any) argument");
+        Val *w = c.expected;
+        check(k, w[0].ref==REF_ANY && w[1].ref==REF_EQ &&
+                 w[2].ref==REF_I31 && w[3].ref==REF_STRUCT &&
+                 w[4].ref==REF_ARRAY, "the GC classes");
+        swashm_Val i31  = testval(SWASHM_ANYREF, swashm_i31(-3));
+        swashm_Val host = testval(SWASHM_ANYREF, swashm_externref(7));
+        swashm_Val null = testval(SWASHM_ANYREF, 0);
+        swashm_Val ext  = testval(SWASHM_EXTERNREF, swashm_externref(7));
+        swashm_Val eqi  = testval(SWASHM_EQREF, swashm_i31(0));
+        check(k, matchval(w+0, i31) && matchval(w+0, host) &&
+                 !matchval(w+0, null), "(ref.any) is any non-null");
+        check(k, matchval(w+1, i31) && matchval(w+1, eqi) &&
+                 !matchval(w+1, host) && !matchval(w+1, null),
+              "(ref.eq) takes an i31, not a host word");
+        check(k, matchval(w+2, i31) && !matchval(w+2, host),
+              "(ref.i31)");
+        check(k, !matchval(w+3, i31) && !matchval(w+3, null) &&
+                 !matchval(w+4, i31) && !matchval(w+4, host),
+              "(ref.struct) and (ref.array) reject other kinds");
+        check(k, matchval(w+5, host) &&
+                 !matchval(w+5, testval(SWASHM_ANYREF, swashm_externref(6))) &&
+                 !matchval(w+5, i31), "(ref.host 7)");
+        check(k, matchval(w+6, null) && !matchval(w+6, i31) &&
+                 !matchval(w+6, ext), "(ref.null any)");
+        check(k, matchval(w+7, null) && matchval(w+7, testval(SWASHM_I31REF,
+                                                              0)),
+              "(ref.null none) matches an any null");
+        check(k, matchval(w+8, ext) && !matchval(w+8, host),
+              "(ref.extern 7) wants the extern hierarchy");
+        check(k, !matchval(w+1, testval(SWASHM_EXTERNREF, swashm_i31(1))),
+              "an externalized i31 is not an eqref");
+
+        // A concrete result type is either hierarchy's: a struct type's
+        // word, null when the whole value is 0.
+        swashm_Val conc = testval(SWASHM_CONCRETE|0x01|(u64)3<<32, 0);
+        check(k, matchval(w+6, conc) && matchval(w+7, conc) &&
+                 !matchval(w+0, conc), "a concrete null");
+        conc.as.ref = swashm_i31(1);    // only kinds without a store
+        check(k, matchval(w+1, conc) && !matchval(w+6, conc),
+              "a concrete non-null in the any hierarchy");
+    }
+
+    c = testcmd(&a,
+        "{\"type\":\"action\",\"line\":1,\"action\":{\"type\":\"invoke\","
+        "\"field\":\"f\",\"args\":[{\"type\":\"eqref\"}]},"
+        "\"expected\":[]}");
+    check(k, c.bad.data != 0, "a value-less eqref argument is bad");
+    c = testcmd(&a,
+        "{\"type\":\"action\",\"line\":1,\"action\":{\"type\":\"invoke\","
+        "\"field\":\"f\",\"args\":[{\"type\":\"structref\","
+        "\"value\":\"1\"}]},\"expected\":[]}");
+    check(k, c.bad.data != 0, "a structref with a value is bad");
+    c = testcmd(&a,
+        "{\"type\":\"action\",\"line\":1,\"action\":{\"type\":\"invoke\","
+        "\"field\":\"f\",\"args\":[{\"type\":\"anyref\","
+        "\"value\":\"1073741824\"}]},\"expected\":[]}");
+    check(k, !c.bad.data && c.unsupported.data,
+          "an anyref host value of 2^30 is unsupported");
+    c = testcmd(&a,
+        "{\"type\":\"action\",\"line\":1,\"action\":{\"type\":\"invoke\","
+        "\"field\":\"f\",\"args\":[{\"type\":\"anyref\","
+        "\"value\":\"x\"}]},\"expected\":[]}");
+    check(k, c.bad.data != 0, "a bad anyref value is bad");
+
+    check(k, gcdigword(swashm_externref(3)) == swashm_externref(3) &&
+             gcdigword(swashm_i31(9)) == swashm_i31(9) &&
+             gcdigword(0) == 0 && gcdigword(0x10040) == 8 &&
+             gcdigword(0x20000) == 8, "digest words: objects as 8");
+    u64 d1 = digval(DIGEST_INIT, testval(SWASHM_ANYREF, 0x10040), 0, 0);
+    u64 d2 = digval(DIGEST_INIT, testval(SWASHM_ANYREF, 0x10080), 0, 0);
+    u64 d3 = digval(DIGEST_INIT, testval(SWASHM_ANYREF, swashm_i31(1)), 0, 0);
+    check(k, d1==d2 && d1!=d3, "digest: objects alike, i31 apart");
+    check(k, wantsoom("out of region") && !wantsoom("out of fuel") &&
+             !wantsoom("out of memory"), "out of region text");
+}
+
 static void testvalues(Checks *k, Arena a)
 {
     check(k, parsebits("4294967295", 32).ok, "parsebits: u32 max");
@@ -3857,10 +4167,12 @@ static void testvalues(Checks *k, Arena a)
     check(k, c.bad.data != 0, "an i32 out of range is bad");
     c = testcmd(&a,
         "{\"type\":\"action\",\"line\":1,\"action\":{\"type\":\"invoke\","
-        "\"field\":\"f\",\"args\":[{\"type\":\"anyref\","
+        "\"field\":\"f\",\"args\":[{\"type\":\"stringref\","
         "\"value\":\"null\"}]},\"expected\":[]}");
-    check(k, !c.bad.data && c.unsupported=="anyref",
+    check(k, !c.bad.data && c.unsupported=="stringref",
           "an unknown value type is unsupported");
+
+    testgcvalues(k, a);
 }
 
 static void testcommands(Checks *k, Arena a)
@@ -4682,6 +4994,8 @@ static Str usagetext =
 "                   a load over a bound fails\n"
 "  --census-work P  the census's work limit, P% of the budget (25)\n"
 "  --plain          plain translation (test build)\n"
+"  --stress         GC stress mode: collect at every allocation (test build)\n"
+"  --gcmax N        cap the GC heap at N bytes (swashm_Config.gcmax)\n"
 "  --canon          load with SWASHM_LOAD_CANONNAN: NaN results canonical\n"
 "  --chunk Q        fuel in grants of max(Q, need), resuming until done\n"
 "  --reenter        call every action through a nested host call\n"
@@ -4769,7 +5083,7 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
             i++;
         } else if (a=="--fuel" || a=="--line" || a=="--chunk" ||
                    a=="--census-work" || a=="--expect-commands" ||
-                   a=="--expect-passed") {
+                   a=="--expect-passed" || a=="--gcmax") {
             i64 n = parsecount(value);
             if (n<0 || (a=="--chunk" && !n) ||
                 (a=="--census-work" && n>100)) {
@@ -4787,6 +5101,8 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
                 expectcommands = n;
             } else if (a == "--expect-passed") {
                 expectpassed = n;
+            } else if (a == "--gcmax") {
+                r.gcmax = n;
             }
             i++;
         } else if (a == "--reenter") {
@@ -4808,6 +5124,8 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
             r.census = 1;
         } else if (a == "--plain") {
             r.plain = 1;
+        } else if (a == "--stress") {
+            r.stress = 1;
         } else if (a == "--canon") {
             r.canon = 1;
         } else if (a == "--self-test") {
@@ -4830,12 +5148,13 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
 
     #ifdef SWASHM_TEST
     swashm_Test hooks = {};
-    hooks.plain = r.plain;
+    hooks.plain    = r.plain;
+    hooks.gcstress = r.stress;
     swashm_testset(&hooks);
     #else
-    if (r.census || r.plain) {
-        return usage(err, "--census and --plain need swashm-spectest-test",
-                     {});
+    if (r.census || r.plain || r.stress) {
+        return usage(err, "--census, --plain and --stress need "
+                     "swashm-spectest-test", {});
     }
     #endif
     r.alloc32 |= r.alloc && sizeof(void *)<8;

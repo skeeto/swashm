@@ -78,6 +78,11 @@ static void genexn(Gen *, i32 d);           // a statement on exceptions
 static void genexnexpr(Gen *, u8 t, i32 d); // t from a caught exception
 static void exnprologue(Gen *, i32 index);  // the prologue's throw
 
+// GC, from smith_gc.cpp (M11)
+static b32  gcexprok(Module *, u8 t);       // whether gengcexpr may make t
+static void gengcexpr(Gen *, u8 t, i32 d);  // t from GC operations
+static void gengc(Gen *, i32 d);            // a statement on GC objects
+
 struct Frame {
     Type bt;                        // a function's params are locals
     i32  kind;
@@ -644,7 +649,7 @@ static void gencalli(Gen *g, u8 t, i32 d)
 enum {
     X_LEAF, X_NUM, X_TEE, X_SELECT, X_BLOCK, X_LOOP, X_IF, X_CALL, X_CALLI,
     X_LOAD, X_MEMSIZE, X_MEMGROW, X_TABSIZE, X_TABGROW, X_ISNULL, X_TABGET,
-    X_SIMD, X_ASNN, X_CALLREF, X_EXN,
+    X_SIMD, X_ASNN, X_CALLREF, X_EXN, X_GC,
 };
 
 static void genexpr(Gen *g, u8 t, i32 d)
@@ -655,7 +660,7 @@ static void genexpr(Gen *g, u8 t, i32 d)
     }
 
     Module *m = g->m;
-    i32 opts[32];
+    i32 opts[40];
     i32 n = 0;
     opts[n++] = X_LEAF;
     opts[n++] = X_LEAF;
@@ -668,7 +673,7 @@ static void genexpr(Gen *g, u8 t, i32 d)
     }
     opts[n++] = X_TEE;
     opts[n++] = X_SELECT;
-    if (g->nctl < MAXDEPTH-1) {
+    if (g->nctl<MAXDEPTH-1 && !isgcconcrete(t)) {   // no block type
         opts[n++] = X_BLOCK;
         opts[n++] = X_LOOP;
         opts[n++] = X_IF;
@@ -708,6 +713,12 @@ static void genexpr(Gen *g, u8 t, i32 d)
         opts[n++] = X_EXN;
         if (t == T_EXNREF) {
             opts[n++] = X_EXN;
+        }
+    }
+    if (gcexprok(m, t)) {
+        opts[n++] = X_GC;
+        for (i32 i = 0; isgc(t) && i < 4; i++) {
+            opts[n++] = X_GC;
         }
     }
 
@@ -778,6 +789,9 @@ static void genexpr(Gen *g, u8 t, i32 d)
         return;
     case X_EXN:
         genexnexpr(g, t, d);
+        return;
+    case X_GC:
+        gengcexpr(g, t, d);
         return;
     case X_LOAD:
         if (t == T_V128) {
@@ -1146,7 +1160,7 @@ enum {
     S_MEMINIT, S_DATADROP, S_TABSET, S_TABFILL, S_TABCOPY, S_TABINIT,
     S_ELEMDROP, S_BLOCK, S_LOOP, S_IF, S_BR, S_BRIF, S_BRTABLE, S_RETURN,
     S_UNREACHABLE, S_CALL, S_CALLI, S_VSTORE, S_RETCALL, S_RETCALLI,
-    S_CALLREF, S_BRONNULL, S_BRONNONNULL, S_RETCALLREF, S_EXN,
+    S_CALLREF, S_BRONNULL, S_BRONNONNULL, S_RETCALLREF, S_EXN, S_GC,
 };
 
 static void dropresults(Gen *g, Type *t)
@@ -1274,6 +1288,11 @@ static void genstmt(Gen *g, i32 d)
         opts[n++] = S_EXN;
         opts[n++] = S_EXN;
         opts[n++] = S_EXN;
+    }
+    if ((m->features & SMITH_GC) && m->ngc) {
+        opts[n++] = S_GC;
+        opts[n++] = S_GC;
+        opts[n++] = S_GC;
     }
 
     i32 opt = opts[choose(s, n)];
@@ -1493,6 +1512,9 @@ static void genstmt(Gen *g, i32 d)
         break;
     case S_EXN:
         genexn(g, d);
+        break;
+    case S_GC:
+        gengc(g, d);
         break;
     }
 }

@@ -11,7 +11,9 @@
 // reader: with M0's stub only the stub's own failure is checked. Owner:
 // M1 valid; M6 tail adds the tail calls; M7 memv multi-memory and
 // memory64; M9 valid typed function references; M10 exnfront exception
-// handling (unit_vexn), with tags and types 24-27 its own.
+// handling (unit_vexn), with tags and types 24-27 its own; M11 valid GC
+// (unit_vgc, unit_vconstgc), with types 28-39, elem 2 and the letters
+// a, A, q, j, J, s, y, #nn and %nn its own.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -20,8 +22,10 @@ static u8 unit_vbody[1<<18];                // the module: a body, a tail
 
 struct VT {                     // a module, a loader, one body's results
     swashm_Module m;
-    DefType       types[28];    // 12-23 for M9's typed references, 24-27
-    ValType       vals[28][8];  //   for M10's tags
+    DefType       types[40];    // 12-23 for M9's typed references, 24-27
+    ValType       vals[40][8];  //   for M10's tags, 28-39 for M11's GC
+    FieldType     fields[40][4];
+    i32           supers[1];    // type 32's display
     u32           tagtypes[4];
     ValType       wide[1000];   // type 10: [] -> [1000 x i32];
     ValType       widev[1000];  //   type 11: [] -> [1000 x v128]
@@ -29,7 +33,7 @@ struct VT {                     // a module, a loader, one body's results
     TableDef      tables[3];    // M7 cases use a third
     Limits        mems[3];      // likewise memories
     GlobalDef     globals[4];
-    ElemSeg       elems[2];
+    ElemSeg       elems[3];
     u8            refs[1];
     i32           func;         // the body's function index
     i32           datacount;
@@ -43,7 +47,9 @@ struct VT {                     // a module, a loader, one body's results
 };
 
 // One type from its letters, advancing *p: R and E are (ref func) and
-// (ref extern), a digit d (ref null $d), and !d (ref $d).
+// (ref extern), a digit d (ref null $d), and !d (ref $d). GC's (M11): a
+// and A anyref and (ref any), q eqref, j and J i31ref and (ref i31), s
+// structref, y arrayref, #nn (ref null $nn) and %nn (ref $nn).
 static ValType unit_vletter(char const **p)
 {
     char c = *(*p)++;
@@ -60,6 +66,19 @@ static ValType unit_vletter(char const **p)
     case 'x': return VT_EXNREF;
     case 'X': return HT_EXN;
     case '!': return vtref((u32)(*(*p)++ - '0'), 0);
+    case 'a': return HT_ANY | VT_NULLABLE;
+    case 'A': return HT_ANY;
+    case 'q': return HT_EQ | VT_NULLABLE;
+    case 'j': return HT_I31 | VT_NULLABLE;
+    case 'J': return HT_I31;
+    case 's': return HT_STRUCT | VT_NULLABLE;
+    case 'y': return HT_ARRAY | VT_NULLABLE;
+    case '#':
+    case '%': {
+        u32 i = (u32)((*p)[0] - '0')*10 + (u32)((*p)[1] - '0');
+        *p += 2;
+        return vtref(i, c == '#');
+    }
     }
     return c>='0' && c<='9' ? vtref((u32)(c - '0'), 1) : VT_BOT;
 }
@@ -1900,6 +1919,515 @@ static void unit_vexn(VT *t)
 }
 #undef VDEADX
 
+// GC (M11): types 28-36 struct and array types, 37-39 function types
+// with GC results, elem 2 of (ref null $28), on top of M10's module.
+// A field's letters: + mutable, b i8, h i16, else unit_vletter's.
+static void unit_vgcdef(VT *t, i32 i, u8 kind, char const *fs)
+{
+    DefType *d = t->types + i;
+    *d = DefType{};
+    d->kind   = kind;
+    d->final  = 1;
+    d->super  = -1;
+    d->canon  = i;
+    d->fields = t->fields[i];
+    i32 n = 0;
+    while (*fs) {
+        FieldType *f = d->fields + n++;
+        *f = FieldType{};
+        if (*fs == '+') {
+            f->mut = 1;
+            fs++;
+        }
+        if (*fs == 'b') {
+            f->type = ST_I8;
+            fs++;
+        } else if (*fs == 'h') {
+            f->type = ST_I16;
+            fs++;
+        } else {
+            f->type = unit_vletter(&fs);
+        }
+    }
+    d->nparams = n;
+}
+
+static void unit_vgcinit(VT *t)
+{
+    unit_vexninit(t);
+    unit_vgcdef(t, 28, DT_STRUCT, "+i+b#28h");
+    unit_vgcdef(t, 29, DT_ARRAY,  "+i");
+    unit_vgcdef(t, 30, DT_ARRAY,  "b");
+    unit_vgcdef(t, 31, DT_ARRAY,  "+#28");
+    unit_vgcdef(t, 32, DT_STRUCT, "");          // 35's supertype
+    unit_vgcdef(t, 33, DT_STRUCT, "%28");
+    unit_vgcdef(t, 34, DT_ARRAY,  "+%32");
+    unit_vgcdef(t, 35, DT_STRUCT, "I");
+    unit_vgcdef(t, 36, DT_ARRAY,  "+b");
+    unit_vtype(t, 37, ":a");
+    unit_vtype(t, 38, ":A");
+    unit_vtype(t, 39, ":#28");
+    t->supers[0]        = 32;
+    t->types[32].final  = 0;
+    t->types[32].supers = t->supers;
+    t->types[35].super  = 32;
+    t->types[35].depth  = 1;
+    t->m.ntypes         = 40;
+    for (i32 i = 28; i <= 36; i++) {    // as types.cpp lays them out
+        t->types[i].size = typelayout(t->types, 40, t->types+i);
+    }
+    t->elems[2].type    = vtref(28, 1);
+    t->m.nelems         = 3;
+    t->m.features      |= SWASHM_F_GC;
+    t->m.gcrecords      = 1;            // as typepatterns sets it
+}
+
+// Each 0xFB instruction and ref.eq, valid and not, in the reference's
+// order of checks; the types 3.0 had with GC's.
+static void unit_vgc(VT *t)
+{
+    unit_vgcinit(t);
+    VMAL(t, "illegal opcode", 0x00, 0x00, 0xfb,0x1f, 0x0b);
+    VMAL(t, "illegal opcode", 0x00, 0x00, 0xfb,0x80,0x01, 0x0b);
+    VOK(t, 0x01, 0x01,0x6e, 0xd0,0x6e, 0x21,0x00, 0xd0,0x71, 0x21,0x00,
+           0xd0,0x1c, 0x21,0x00, 0x0b);
+    // Type indexes that must name function types
+    VBAD(t, "non-function type", 0x00, 0x02,0x1c, 0x0b, 0x0b);
+    VBAD(t, "non-function type", 0x00, 0x14,0x1c, 0x0b);
+    VBAD(t, "non-function type", 0x00, 0x41,0x00, 0x11,0x1c,0x00, 0x0b);
+    VBAD(t, "unknown type", 0x00, 0x41,0x00, 0x11,0x28,0x00, 0x0b);
+    VOK(t, 0x00, 0x02,0x40, 0x0b, 0x0b);
+
+    // struct.new and struct.new_default: packed fields take i32s
+    VOK(t, 0x00, 0x41,0x01, 0x41,0x02, 0xd0,0x1c, 0x41,0x03,
+           0xfb,0x00,0x1c, 0x1a, 0x0b);
+    VTRACE(t, -1, WOP_I32CONST, WOP_I32CONST, WOP_REFNULL, WOP_I32CONST,
+           WOP_STRUCTNEW, WOP_DROP, WOP_END, -2);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x41,0x02, 0x41,0x03,
+         0xfb,0x00,0x1c, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x42,0x02, 0xd0,0x1c,
+         0x41,0x03, 0xfb,0x00,0x1c, 0x1a, 0x0b);
+    VBAD(t, "non-structure type 0", 0x00, 0xfb,0x00,0x00, 0x0b);
+    VBAD(t, "non-structure type", 0x00, 0xfb,0x00,0x1d, 0x0b);
+    VBAD(t, "unknown type", 0x00, 0xfb,0x00,0x28, 0x0b);
+    VOK(t, 0x00, 0x00, 0xfb,0x00,0x1c, 0x1a, 0x0b);
+    VTRACE(t, -1, WOP_UNREACHABLE, WOP_END, -2);
+    VOK(t, 0x00, 0xfb,0x01,0x1c, 0x1a, 0xfb,0x01,0x20, 0x1a, 0x0b);
+    VBAD(t, "field type is not defaultable", 0x00, 0xfb,0x01,0x21, 0x0b);
+    t->functypes[1] = 39;                   // [] -> [(ref null $28)]
+    VOK(t, 0x00, 0xfb,0x01,0x1c, 0x0b);
+    VOK(t, 0x00, 0xd0,0x1c, 0xfb,0x02,0x1c,0x02, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xfb,0x01,0x20, 0x0b);
+    t->functypes[1] = 0;
+
+    // struct.get(_s, _u), struct.set
+    VOK(t, 0x00, 0xd0,0x1c, 0xfb,0x02,0x1c,0x00, 0x1a,
+           0xd0,0x1c, 0xfb,0x04,0x1c,0x01, 0x1a,
+           0xd0,0x1c, 0xfb,0x03,0x1c,0x03, 0x1a,
+           0xd0,0x71, 0xfb,0x02,0x1c,0x00, 0x1a,
+           0xd0,0x23, 0xfb,0x02,0x23,0x00, 0x1a, 0x0b);
+    VBAD(t, "field is packed", 0x00, 0xd0,0x1c, 0xfb,0x02,0x1c,0x01, 0x1a,
+         0x0b);
+    VBAD(t, "field is unpacked", 0x00, 0xd0,0x1c, 0xfb,0x03,0x1c,0x00, 0x1a,
+         0x0b);
+    VBAD(t, "unknown field 4", 0x00, 0xd0,0x1c, 0xfb,0x02,0x1c,0x04, 0x1a,
+         0x0b);
+    VBAD(t, "unknown field", 0x00, 0xd0,0x1c, 0xfb,0x02,0x1c,0x0a, 0x1a,
+         0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x20, 0xfb,0x02,0x1c,0x00, 0x1a,
+         0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x6b, 0xfb,0x02,0x1c,0x00, 0x1a,
+         0x0b);
+    VOK(t, 0x00, 0xd0,0x1c, 0x41,0x07, 0xfb,0x05,0x1c,0x01, 0x0b);
+    VBAD(t, "field is immutable", 0x00, 0xd0,0x1c, 0xd0,0x1c,
+         0xfb,0x05,0x1c,0x02, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x1c, 0x42,0x07,
+         0xfb,0x05,0x1c,0x00, 0x0b);
+    VBAD(t, "unknown field 4", 0x00, 0xfb,0x05,0x1c,0x04, 0x0b);
+
+    // array.new, _default, _fixed (at most SWASHM_MAXFIELDS operands)
+    VOK(t, 0x00, 0x41,0x00, 0x41,0x05, 0xfb,0x06,0x1d, 0x1a,
+           0x41,0x05, 0xfb,0x07,0x1d, 0x1a,
+           0x41,0x01, 0x41,0x02, 0x41,0x03, 0xfb,0x08,0x1d,0x03, 0x1a,
+           0xfb,0x08,0x1f,0x00, 0x1a,
+           0xfb,0x01,0x1c, 0xfb,0x08,0x1f,0x01, 0x1a, 0x0b);
+    VBAD(t, "array type is not defaultable", 0x00, 0x41,0x05,
+         0xfb,0x07,0x22, 0x0b);
+    VBAD(t, "non-array type", 0x00, 0x41,0x05, 0xfb,0x07,0x1c, 0x0b);
+    VBAD(t, "non-array type 1", 0x00, 0x41,0x05, 0xfb,0x07,0x01, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x01, 0x41,0x02,
+         0xfb,0x08,0x1d,0x03, 0x1a, 0x0b);
+    // past SWASHM_MAXFIELDS: LIMIT only when the operands could all be
+    // there (unit_vgclimits has the full stacks), else the type error
+    VBAD(t, "type mismatch", 0x00, 0xfb,0x08,0x1d,0x91,0x4e, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x00, 0xfb,0x08,0x1d,0x91,0x4e,
+         0x0b);
+    VCASE(t, SWASHM_LIMIT, "too many array elements",
+          0x00, 0x00, 0xfb,0x08,0x1d,0x91,0x4e, 0x0b);
+    VCASE(t, SWASHM_LIMIT, "too many array elements",
+          0x00, 0x00, 0x41,0x00, 0x41,0x00, 0xfb,0x08,0x1d,0x91,0x4e, 0x0b);
+    VCASE(t, SWASHM_LIMIT, "too many array elements",       // u32 max
+          0x00, 0x00, 0xfb,0x08,0x1d,0xff,0xff,0xff,0xff,0x0f, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x00, 0x41,0x00, 0x42,0x00,
+         0xfb,0x08,0x1d,0x91,0x4e, 0x0b);
+    VBAD(t, "non-array type", 0x00, 0xfb,0x08,0x1c,0x91,0x4e, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xfb,0x08,0x1d,0x90,0x4e, 0x0b);
+    VOK(t, 0x00, 0x00, 0xfb,0x08,0x1d,0x90,0x4e, 0x1a, 0x0b);
+
+    // array.new_data, array.new_elem
+    VOK(t, 0x00, 0x41,0x00, 0x41,0x04, 0xfb,0x09,0x1d,0x01, 0x1a,
+           0x41,0x00, 0x41,0x04, 0xfb,0x0a,0x1f,0x02, 0x1a, 0x0b);
+    VBAD(t, "unknown data segment 2", 0x00, 0xfb,0x09,0x1d,0x02, 0x0b);
+    VBAD(t, "array type is not numeric or vector",
+         0x00, 0xfb,0x09,0x1f,0x00, 0x0b);
+    VBAD(t, "unknown elem segment 3", 0x00, 0xfb,0x0a,0x1f,0x03, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xfb,0x0a,0x1d,0x00, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xfb,0x0a,0x22,0x02, 0x0b);
+    t->datacount = -1;
+    VMAL(t, "data count section required", 0x00, 0xfb,0x09,0x28,0x00, 0x0b);
+    VMAL(t, "data count section required", 0x00, 0xfb,0x12,0x1e,0x00, 0x0b);
+    t->datacount = 2;
+
+    // array.get(_s, _u), array.set, array.len
+    VOK(t, 0x00, 0xd0,0x1d, 0x41,0x00, 0xfb,0x0b,0x1d, 0x1a,
+           0xd0,0x1e, 0x41,0x00, 0xfb,0x0c,0x1e, 0x1a,
+           0xd0,0x1e, 0x41,0x00, 0xfb,0x0d,0x1e, 0x1a,
+           0xd0,0x1d, 0x41,0x00, 0x41,0x01, 0xfb,0x0e,0x1d,
+           0xd0,0x1d, 0xfb,0x0f, 0x1a,
+           0xd0,0x6a, 0xfb,0x0f, 0x1a, 0x0b);
+    VBAD(t, "array is packed", 0x00, 0xd0,0x1e, 0x41,0x00, 0xfb,0x0b,0x1e,
+         0x1a, 0x0b);
+    VBAD(t, "array is unpacked", 0x00, 0xd0,0x1d, 0x41,0x00,
+         0xfb,0x0c,0x1d, 0x1a, 0x0b);
+    VBAD(t, "array is immutable", 0x00, 0xfb,0x0e,0x1e, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x1c, 0xfb,0x0f, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x1d, 0x42,0x00, 0xfb,0x0b,0x1d,
+         0x1a, 0x0b);
+
+    // array.fill, array.copy, array.init_data, array.init_elem
+    VOK(t, 0x00, 0xd0,0x1d, 0x41,0x00, 0x41,0x07, 0x41,0x03, 0xfb,0x10,0x1d,
+           0xd0,0x1d, 0x41,0x00, 0xd0,0x1d, 0x41,0x00, 0x41,0x03,
+           0xfb,0x11,0x1d,0x1d,
+           0xd0,0x24, 0x41,0x00, 0xd0,0x1e, 0x41,0x00, 0x41,0x03,
+           0xfb,0x11,0x24,0x1e,
+           0xd0,0x1d, 0x41,0x00, 0x41,0x00, 0x41,0x03, 0xfb,0x12,0x1d,0x00,
+           0xd0,0x1f, 0x41,0x00, 0x41,0x00, 0x41,0x03, 0xfb,0x13,0x1f,0x02,
+           0x0b);
+    VBAD(t, "array is immutable", 0x00, 0xfb,0x10,0x1e, 0x0b);
+    VBAD(t, "array is immutable", 0x00, 0xfb,0x11,0x1e,0x24, 0x0b);
+    VBAD(t, "array types do not match", 0x00, 0xfb,0x11,0x24,0x1d, 0x0b);
+    VBAD(t, "array types do not match", 0x00, 0xfb,0x11,0x1d,0x24, 0x0b);
+    VBAD(t, "non-array type", 0x00, 0xfb,0x11,0x1e,0x1c, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x1d, 0x41,0x00, 0xd0,0x24,
+         0x41,0x00, 0x41,0x03, 0xfb,0x11,0x1d,0x1d, 0x0b);
+    VBAD(t, "array is immutable", 0x00, 0xfb,0x12,0x1e,0x09, 0x0b);
+    VBAD(t, "unknown data segment 9", 0x00, 0xfb,0x12,0x1d,0x09, 0x0b);
+    VBAD(t, "array type is not numeric or vector",
+         0x00, 0xfb,0x12,0x1f,0x00, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xfb,0x13,0x1d,0x02, 0x0b);
+    VBAD(t, "unknown elem segment 3", 0x00, 0xfb,0x13,0x1f,0x03, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x1d, 0x41,0x00, 0x42,0x07,
+         0x41,0x03, 0xfb,0x10,0x1d, 0x0b);
+
+    // i31, ref.eq
+    VOK(t, 0x00, 0x41,0x05, 0xfb,0x1c, 0xfb,0x1d, 0x1a,
+           0xd0,0x6c, 0xfb,0x1e, 0x1a,
+           0xd0,0x6d, 0xd0,0x1c, 0xd3, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x6e, 0xfb,0x1d, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x42,0x05, 0xfb,0x1c, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x6e, 0xd0,0x6d, 0xd3, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x70, 0xd0,0x6d, 0xd3, 0x1a, 0x0b);
+
+    // any.convert_extern, extern.convert_any: nullability kept
+    t->functypes[1] = 37;                   // [] -> [anyref]
+    VOK(t, 0x00, 0xd0,0x6f, 0xfb,0x1a, 0x0b);
+    VOK(t, 0x00, 0x41,0x01, 0xfb,0x1c, 0xfb,0x1b, 0xfb,0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x6e, 0xfb,0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x41,0x00, 0xfb,0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x6e, 0xfb,0x1b, 0x0b);
+    t->functypes[1] = 38;                   // [] -> [(ref any)]
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x6f, 0xfb,0x1a, 0x0b);
+    VOK(t, 0x00, 0x41,0x01, 0xfb,0x1c, 0xfb,0x1b, 0xfb,0x1a, 0x0b);
+    VOK(t, 0x00, 0x00, 0xfb,0x1a, 0x0b);    // the missing operand non-null
+    t->functypes[1] = 0;
+
+    // ref.test, ref.cast: any operand of the target's hierarchy
+    VOK(t, 0x00, 0xd0,0x6e, 0xfb,0x14,0x6c, 0x1a,
+           0xd0,0x6e, 0xfb,0x15,0x1c, 0x1a,
+           0xd0,0x70, 0xfb,0x14,0x01, 0x1a,
+           0xd0,0x69, 0xfb,0x14,0x74, 0x1a,
+           0xd0,0x6f, 0xfb,0x15,0x72, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x6e, 0xfb,0x14,0x70, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x70, 0xfb,0x14,0x1c, 0x1a, 0x0b);
+    VBAD(t, "unknown type", 0x00, 0xd0,0x6e, 0xfb,0x14,0x3f, 0x1a, 0x0b);
+    VMAL(t, "malformed heap type", 0x00, 0xd0,0x6e, 0xfb,0x14,0x7f, 0x1a,
+         0x0b);
+    t->functypes[1] = 39;                   // [] -> [(ref null $28)]
+    VOK(t, 0x00, 0xd0,0x6e, 0xfb,0x17,0x1c, 0x0b);
+    VOK(t, 0x00, 0xd0,0x6e, 0xfb,0x16,0x1c, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x6e, 0xfb,0x17,0x20, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x6e, 0xfb,0x17,0x6b, 0x0b);
+    VOK(t, 0x00, 0x00, 0xfb,0x17,0x1c, 0x0b);
+    t->functypes[1] = 38;                   // [] -> [(ref any)]
+    VOK(t, 0x00, 0xd0,0x6e, 0xfb,0x16,0x6e, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0xd0,0x6e, 0xfb,0x17,0x6e, 0x0b);
+    t->functypes[1] = 0;
+
+    // br_on_cast: the label takes rt2, the fall-through rt1 minus rt2;
+    // local 0 (ref any)
+    VOK(t, 0x01, 0x01,0x64,0x6e, 0x02,0x6b, 0xd0,0x6e,
+           0xfb,0x18,0x03,0x00,0x6e,0x6b, 0x21,0x00, 0xd0,0x6b, 0x0b, 0x1a,
+           0x0b);
+    VTRACE(t, -1, WOP_BLOCK, WOP_REFNULL, WOP_BRONCAST, WOP_LOCALSET,
+           WOP_REFNULL, WOP_END, WOP_DROP, WOP_END, -2);
+    VBAD(t, "type mismatch", 0x01, 0x01,0x64,0x6e, 0x02,0x6b, 0xd0,0x6e,
+         0xfb,0x18,0x01,0x00,0x6e,0x6b, 0x21,0x00, 0xd0,0x6b, 0x0b, 0x1a,
+         0x0b);
+    VMAL(t, "malformed br_on_cast flags", 0x00, 0x02,0x6b, 0xd0,0x6e,
+         0xfb,0x18,0x04,0x00,0x6e,0x6b, 0x1a, 0xd0,0x6b, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch on cast", 0x00, 0x02,0x6b, 0xd0,0x6e,
+         0xfb,0x18,0x03,0x00,0x6e,0x70, 0x1a, 0xd0,0x6b, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch on cast", 0x00, 0x02,0x6b, 0xd0,0x6e,
+         0xfb,0x18,0x02,0x00,0x6e,0x6b, 0x1a, 0xd0,0x6b, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch on cast", 0x00, 0xd0,0x6e,
+         0xfb,0x18,0x03,0x05,0x6e,0x70, 0x0b);
+    VBAD(t, "unknown type", 0x00, 0xd0,0x6e, 0xfb,0x18,0x03,0x05,0x6e,0x3f,
+         0x0b);
+    VBAD(t, "unknown label 5", 0x00, 0xd0,0x6e,
+         0xfb,0x18,0x03,0x05,0x6e,0x6b, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x02,0x40, 0xd0,0x6e,
+         0xfb,0x18,0x03,0x00,0x6e,0x6b, 0x1a, 0x0b, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x02,0x6c, 0xd0,0x6e,
+         0xfb,0x18,0x03,0x00,0x6e,0x6b, 0x1a, 0xd0,0x6c, 0x0b, 0x1a, 0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x02,0x6b, 0xd0,0x70,
+         0xfb,0x18,0x03,0x00,0x6e,0x6b, 0x1a, 0xd0,0x6b, 0x0b, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x02,0x6b, 0x00, 0xfb,0x18,0x03,0x00,0x6e,0x6b, 0x1a,
+           0xd0,0x6b, 0x0b, 0x1a, 0x0b);
+    // values below the reference: block (type 21) [] -> [i32 (ref $1)]
+    VOK(t, 0x00, 0x02,0x15, 0x41,0x01, 0xd0,0x70,
+           0xfb,0x18,0x01,0x00,0x70,0x01, 0x1a, 0x1a, 0x00, 0x0b, 0x1a, 0x1a,
+           0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x02,0x15, 0x42,0x01, 0xd0,0x70,
+         0xfb,0x18,0x01,0x00,0x70,0x01, 0x1a, 0x1a, 0x00, 0x0b, 0x1a, 0x1a,
+         0x0b);
+
+    // br_on_cast_fail: the label takes rt1 minus rt2, the fall-through
+    // rt2; local 0 (ref struct)
+    VOK(t, 0x01, 0x01,0x64,0x6b, 0x02,0x6e, 0xd0,0x6e,
+           0xfb,0x19,0x01,0x00,0x6e,0x6b, 0x21,0x00, 0xd0,0x6e, 0x0b, 0x1a,
+           0x0b);
+    VBAD(t, "type mismatch", 0x01, 0x01,0x64,0x6b, 0x02,0x6e, 0xd0,0x6e,
+         0xfb,0x19,0x03,0x00,0x6e,0x6b, 0x21,0x00, 0xd0,0x6e, 0x0b, 0x1a,
+         0x0b);
+    VBAD(t, "type mismatch", 0x00, 0x02,0x64,0x6e, 0xd0,0x6e,
+         0xfb,0x19,0x01,0x00,0x6e,0x6b, 0x1a, 0x00, 0x0b, 0x1a, 0x0b);
+    VOK(t, 0x00, 0x02,0x64,0x6e, 0xd0,0x6e,
+           0xfb,0x19,0x03,0x00,0x6e,0x6b, 0x1a, 0x00, 0x0b, 0x1a, 0x0b);
+    unit_vrefsinit(t);
+}
+
+// A GC module through swashm_load: type 0 (array (mut i32)), type 1
+// (struct) of nfields i32s, type 2 ()->(); then either a function of
+// type 2 whose body pushes nvals i32s, array.new_fixed $0 count, drops
+// it and ends (nglobals 0), or nglobals globals (ref $1) initialized by
+// struct.new_default $1, or one global (ref $0) of nvals i32s and
+// array.new_fixed $0 count (nglobals -1). Built in unitbuf.
+static swashm_Load unit_vgcmod(i32 nfields, i32 nglobals, i32 nvals,
+                               u32 count)
+{
+    UnitMod b = {unitbuf, 0, countof(unitbuf), 0};
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&b, (u8)WASMHDR[i]);
+    }
+    umbegin(&b, 1);
+    umu32(&b, 3);
+    umbyte(&b, 0x5e);
+    umbyte(&b, 0x7f);
+    umbyte(&b, 0x01);
+    umbyte(&b, 0x5f);
+    umu32(&b, (u32)nfields);
+    for (i32 i = 0; i < nfields; i++) {
+        umbyte(&b, 0x7f);
+        umbyte(&b, 0x00);
+    }
+    umbyte(&b, 0x60);
+    umbyte(&b, 0x00);
+    umbyte(&b, 0x00);
+    umend(&b);
+
+    if (nglobals > 0) {
+        umvec(&b, 6, nglobals, "\x64\x01\x00\xfb\x01\x01\x0b", 7);
+    } else if (nglobals < 0) {
+        umbegin(&b, 6);
+        umu32(&b, 1);
+        umbyte(&b, 0x64);
+        umbyte(&b, 0x00);
+        umbyte(&b, 0x00);
+        for (i32 i = 0; i < nvals; i++) {
+            umbyte(&b, 0x41);
+            umbyte(&b, 0x00);
+        }
+        umbyte(&b, 0xfb);
+        umbyte(&b, 0x08);
+        umbyte(&b, 0x00);
+        umu32(&b, count);
+        umbyte(&b, 0x0b);
+        umend(&b);
+    } else {
+        umvec(&b, 3, 1, "\x02", 1);
+        umbegin(&b, 10);
+        umu32(&b, 1);
+        iz at = b.len;
+        b.len += 5;
+        umbyte(&b, 0x00);
+        for (i32 i = 0; i < nvals; i++) {
+            umbyte(&b, 0x41);
+            umbyte(&b, 0x00);
+        }
+        umbyte(&b, 0xfb);
+        umbyte(&b, 0x08);
+        umbyte(&b, 0x00);
+        umu32(&b, count);
+        umbyte(&b, 0x1a);
+        umbyte(&b, 0x0b);
+        umsize(&b, at, (u32)(b.len - at - 5));
+        umend(&b);
+    }
+    expect(b.len < b.cap);
+    return unitload((char *)b.buf, b.len, SWASHM_F_V3|SWASHM_F_GC);
+}
+
+// The GC constant forms' limits, through swashm_load: struct.new_default
+// costs its fields in a constant expression as in a body (§5.5), and
+// array.new_fixed past SWASHM_MAXFIELDS has one verdict in both.
+static void unit_vgclimits()
+{
+    // 50 globals of a 10,000-field struct.new_default: 500k units
+    OK(unit_vgcmod(10000, 50, 0, 0));
+    swashm_TestWork w = swashm_testwork();
+    expect(w.used>=50*10000 && w.used<=w.budget);
+    // 200 cost 2M units, past 16 x ~21 kB + 2^20
+    LIM(unit_vgcmod(10000, 200, 0, 0), "module too complex");
+    w = swashm_testwork();
+    expect(w.used > w.budget);
+
+    OK(unit_vgcmod(1, -1, 10000, 10000));
+    LIM(unit_vgcmod(1, -1, 10001, 10001), "too many array elements");
+    LIM(unit_vgcmod(1, -1, 10002, 10001), "too many array elements");
+    INV(unit_vgcmod(1, -1, 10000, 10001), "type mismatch");
+    INV(unit_vgcmod(1, -1, 2, 0xffffffff), "type mismatch");
+    OK(unit_vgcmod(1, 0, 10000, 10000));
+    LIM(unit_vgcmod(1, 0, 10001, 10001), "too many array elements");
+    LIM(unit_vgcmod(1, 0, 10002, 10001), "too many array elements");
+    INV(unit_vgcmod(1, 0, 10000, 10001), "type mismatch");
+    INV(unit_vgcmod(1, 0, 2, 0xffffffff), "type mismatch");
+}
+
+static b32 unit_vctis(char const *got, char const *want)
+{
+    return got && streq(cstr(got), cstr(want));
+}
+
+// consttype: a GC module's constant instructions typed one at a time,
+// as module.cpp's walker calls it.
+static void unit_vconstgc(VT *t)
+{
+    unit_vgcinit(t);
+    swashm_Module *m = &t->m;
+    ValType        s[8];
+    i32            n = 0;
+
+    // struct.new $28 of i32, i32, (ref null $28), i32
+    expect(!consttype(m, WOP_I32CONST, 0, 0, s, &n, 8));
+    expect(!consttype(m, WOP_I32CONST, 0, 0, s, &n, 8));
+    expect(!consttype(m, WOP_REFNULL, vtref(28, 1), 0, s, &n, 8));
+    expect(!consttype(m, WOP_I32CONST, 0, 0, s, &n, 8));
+    expect(!consttype(m, WOP_STRUCTNEW, 28, 0, s, &n, 8));
+    expect(n==1 && s[0]==vtref(28, 0));
+    // array.new_fixed $31 of (ref $28) and (ref null $28)
+    expect(!consttype(m, WOP_REFNULL, vtref(28, 1), 0, s, &n, 8));
+    expect(!consttype(m, WOP_ARRAYNEWFIXED, 31, 2, s, &n, 8));
+    expect(n==1 && s[0]==vtref(31, 0));
+    expect(unit_vctis(consttype(m, WOP_ARRAYNEWFIXED, 31, 2, s, &n, 8),
+                 "type mismatch"));
+    n = 0;
+    expect(!consttype(m, WOP_ARRAYNEWFIXED, 29, 0, s, &n, 8));
+    expect(n==1 && s[0]==vtref(29, 0));
+
+    // array.new, array.new_default, struct.new_default
+    n = 0;
+    expect(!consttype(m, WOP_I32CONST, 0, 0, s, &n, 8));
+    expect(unit_vctis(consttype(m, WOP_ARRAYNEW, 29, 0, s, &n, 8),
+                 "type mismatch"));
+    expect(!consttype(m, WOP_I32CONST, 0, 0, s, &n, 8));
+    expect(!consttype(m, WOP_ARRAYNEW, 29, 0, s, &n, 8));
+    expect(n==1 && s[0]==vtref(29, 0));
+    expect(unit_vctis(consttype(m, WOP_ARRAYNEW, 29, 0, s, &n, 8),
+                 "type mismatch"));
+    n = 0;
+    expect(!consttype(m, WOP_I64CONST, 0, 0, s, &n, 8));
+    expect(unit_vctis(consttype(m, WOP_ARRAYNEWDEFAULT, 29, 0, s, &n, 8),
+                 "type mismatch"));
+    expect(unit_vctis(consttype(m, WOP_ARRAYNEWDEFAULT, 34, 0, s, &n, 8),
+                 "array type is not defaultable"));
+    expect(unit_vctis(consttype(m, WOP_STRUCTNEWDEFAULT, 33, 0, s, &n, 8),
+                 "field type is not defaultable"));
+    n = 0;
+    expect(!consttype(m, WOP_STRUCTNEWDEFAULT, 28, 0, s, &n, 8));
+    expect(n==1 && s[0]==vtref(28, 0));
+
+    // Type indexes
+    expect(unit_vctis(consttype(m, WOP_STRUCTNEW, 29, 0, s, &n, 8),
+                 "non-structure type"));
+    expect(unit_vctis(consttype(m, WOP_STRUCTNEW, 0, 0, s, &n, 8),
+                 "non-structure type 0"));
+    expect(unit_vctis(consttype(m, WOP_ARRAYNEW, 28, 0, s, &n, 8),
+                 "non-array type"));
+    expect(unit_vctis(consttype(m, WOP_ARRAYNEW, 40, 0, s, &n, 8),
+                 "unknown type"));
+    expect(unit_vctis(consttype(m, WOP_REFNULL, vtref(50, 1), 0, s, &n,
+                                8), "unknown type"));
+
+    // i31 and the conversions, which keep nullability
+    n = 0;
+    expect(unit_vctis(consttype(m, WOP_REFI31, 0, 0, s, &n, 8),
+                 "type mismatch"));
+    expect(!consttype(m, WOP_I32CONST, 0, 0, s, &n, 8));
+    expect(!consttype(m, WOP_REFI31, 0, 0, s, &n, 8));
+    expect(n==1 && s[0]==HT_I31);
+    expect(!consttype(m, WOP_EXTERNCONVERTANY, 0, 0, s, &n, 8));
+    expect(n==1 && s[0]==HT_EXTERN);
+    expect(!consttype(m, WOP_ANYCONVERTEXTERN, 0, 0, s, &n, 8));
+    expect(n==1 && s[0]==HT_ANY);
+    expect(unit_vctis(consttype(m, WOP_ANYCONVERTEXTERN, 0, 0, s, &n, 8),
+                 "type mismatch"));
+    expect(!consttype(m, WOP_REFNULL, VT_EXTERNREF, 0, s, &n, 8));
+    expect(!consttype(m, WOP_ANYCONVERTEXTERN, 0, 0, s, &n, 8));
+    expect(n==2 && s[1]==(HT_ANY | VT_NULLABLE));
+    expect(!consttype(m, WOP_I32CONST, 0, 0, s, &n, 8));
+    expect(unit_vctis(consttype(m, WOP_EXTERNCONVERTANY, 0, 0, s, &n, 8),
+                 "type mismatch"));
+
+    // 2.0's and 3.0's forms
+    n = 0;
+    expect(!consttype(m, WOP_GLOBALGET, 0, 0, s, &n, 8));
+    expect(!consttype(m, WOP_I32CONST, 0, 0, s, &n, 8));
+    expect(!consttype(m, WOP_I32ADD, 0, 0, s, &n, 8));
+    expect(n==1 && s[0]==VT_I32);
+    expect(unit_vctis(consttype(m, WOP_I64MUL, 0, 0, s, &n, 8),
+                 "type mismatch"));
+    expect(!consttype(m, WOP_REFFUNC, 2, 0, s, &n, 8));
+    expect(n==2 && s[1]==vtref(1, 0));
+    expect(unit_vctis(consttype(m, WOP_REFFUNC, 9, 0, s, &n, 8),
+                 "unknown function 9"));
+    expect(unit_vctis(consttype(m, WOP_GLOBALGET, 4, 0, s, &n, 8),
+                 "unknown global 4"));
+    expect(unit_vctis(consttype(m, WOP_LOCALGET, 0, 0, s, &n, 8),
+                 "constant expression required"));
+    expect(n == 2);
+    unit_vinit(t);
+}
+
 static void unit_valid()
 {
     static VT fixture;
@@ -1931,6 +2459,9 @@ static void unit_valid()
     if (unit_vreaders()) {
         unit_vtyped(t);
         unit_vexn(t);
+        unit_vgc(t);
+        unit_vconstgc(t);
+        unit_vgclimits();
     }
     unit_vinit(t);
 }

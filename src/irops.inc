@@ -66,9 +66,10 @@
 // CALLI64 and TABLE*64 in h_ref.inc, M9's five entries where h_ctl.inc's
 // REFPLACE expands them (h_ctl.inc or h_ref.inc), the M entries are
 // h_mem.inc's MEMXENTRIES, expanded where MEMXLATE says (§11.4), and
-// M10's THROW and THROWREF are h_exn.inc's (irops_exn.inc, last). The
-// order of rows is the op numbering, which nothing outside one build
-// depends on.
+// M10's THROW and THROWREF are h_exn.inc's (irops_exn.inc), M11's GC
+// ops and their acc variants h_gc.inc's (irops_gc.inc, irops_gcacc.inc,
+// last). The order of rows is the op numbering, which nothing outside
+// one build depends on.
 //
 // This is free and unencumbered software released into the public domain.
 #include "irops_ctl.inc"
@@ -82,3 +83,7 @@
 #include "irops_acc.inc"
 #undef ACC
 #include "irops_exn.inc"
+#include "irops_gc.inc"
+#define ACC(op, f, format, flags) IR(op##_A##f, format, 1, flags|ACC##f)
+#include "irops_gcacc.inc"
+#undef ACC

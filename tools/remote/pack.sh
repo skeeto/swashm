@@ -8,13 +8,12 @@
 #                working tree's tracked files instead (git stash create,
 #                which touches neither the stash list nor the tree)
 #   json/spec2/  SPEC2DIR's .wast files converted with the 2.0 flags
-#   json/spec3/  SPEC3DIR's, with the 3.0 flags, gc/ left out
-#                (SWASHM_SPEC_EXCLUDE's default), and the files
+#   json/spec3/  SPEC3DIR's, with the 3.0 flags, and the files
 #                SWASHM_WASM_TOOLS_FILES names by wasm-tools json-from-wast
-#                instead (M9, §9.2); a file a converter refuses is a skip
-#                stub, as in any build
+#                instead (M9, §9.2), gc/ included since M11; a file a
+#                converter refuses is a skip stub, as in any build
 #   json/wast/   the archive's tests/wast scripts, converted likewise
-#                (types/ and eh/ by wasm-tools)
+#                (types/, eh/ and gc/ by wasm-tools)
 #   remote/      this directory's scripts, as checked out (not REV's)
 #   STAMP        the commit, its date, the time packed and both
 #                converters' versions
@@ -126,7 +125,7 @@ B=$P/build
 rm -rf "$B/tests/wast"
 cmake -G Ninja -S "$S/swashm" -B "$B" -DCMAKE_BUILD_TYPE=Release \
       -DSWASHM_SPEC2_DIR="$SPEC2" -DSWASHM_SPEC3_DIR="$SPEC3" \
-      -DSWASHM_SPEC3_JSON_DIR= -DSWASHM_SPEC_EXCLUDE='^gc/' \
+      -DSWASHM_SPEC3_JSON_DIR= -DSWASHM_SPEC_EXCLUDE= \
       -DSWASHM_WAST2JSON="$W2J" -DSWASHM_WASM_TOOLS="$WT" \
       > "$P/conf.log" 2>&1 ||
     { echo "pack.sh: cmake failed, see $P/conf.log" >&2; exit 1; }

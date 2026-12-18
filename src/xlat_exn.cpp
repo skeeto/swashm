@@ -42,6 +42,20 @@
 // its results; any change between two states at one cell emits nothing,
 // so only drops dead values or pushes values already in place.
 //
+// In a GC module (M11, §11.8, owner M11 xlat) the maps are exact: every
+// vtgctraced type is traced, nodes and spans carry patterns (pats,
+// spanpats; -1, or the type's from m->typepats when an instruction's
+// traced pushes have gaps: xrefgroup), each map counts the traced Wasm
+// values at it (cnt, mapwasm), and a traced local may be aliased, its
+// value in the local, with no node. When one such alias must go home,
+// all go, and the nodes above the deepest are rebuilt around them in
+// slot order (xrefmatall). Maps start at the first traced push, an
+// alias's included, so a function may have maps and no nodes. A return
+// cell's map keeps its count: an op that would start there with another
+// count gets its own cell (xrefsplit), and fusions that would move one
+// there don't happen (xrefclash), so plain and optimized translations
+// have the same pause points with the same counts.
+//
 // This is free and unencumbered software released into the public domain.
 
 // Room for one more of n entries of a growing scratch array, doubling
@@ -77,8 +91,17 @@ static i32 xtagslots(swashm_Module *m, u32 tag)
 
 // Reference maps
 
-// A new node over the top one, the newest; -1 after recording OOM.
-static i32 xrefnode(Xlat *x, u16 slot, u16 n)
+// Is a value of type t traced here: in a GC module (M11, §11.8) every
+// type vtgctraced accepts, whose maps are exact, else exnref and (ref
+// exn) alone, as M10's.
+static b32 xtraced(Xlat *x, ValType t)
+{
+    return x->t->gc ? vtgctraced(x->m, t) : vttraced(t);
+}
+
+// A new node over the top one, the newest, with pattern pat (GC modules;
+// -1 every slot traced); -1 after recording OOM.
+static i32 xrefnode(Xlat *x, u16 slot, u16 n, i32 pat)
 {
     Xstate  *t     = x->t;
     RefNode *nodes = xgrow(x, t->nodes, t->nnodes, &t->capnodes);
@@ -86,28 +109,56 @@ static i32 xrefnode(Xlat *x, u16 slot, u16 n)
         return -1;
     }
     t->nodes = nodes;
+    if (t->gc) {
+        i32 *pats = xgrow(x, t->pats, t->nnodes, &t->cappats);
+        if (!pats) {
+            return -1;
+        }
+        t->pats = pats;
+        t->pats[t->nnodes] = pat;
+    }
     t->nodes[t->nnodes] = RefNode{slot, n, t->reftop};
     t->reftop = t->refnew = t->nnodes++;
     return t->reftop;
 }
 
-// The top node now spans n slots: in place if no map names it, else as
-// a new copy, which keeps its instruction's group.
-static void xrefset(Xlat *x, u16 n)
+// The top node's pattern, -1 outside GC modules.
+static i32 xrefpat(Xlat *x, i32 node)
+{
+    Xstate *t = x->t;
+    return t->gc ? t->pats[node] : -1;
+}
+
+// The top node now spans n slots from slot with pattern pat: in place if
+// no map names it, else as a new copy, which keeps its instruction's
+// group.
+static void xrefshape(Xlat *x, u16 slot, u16 n, i32 pat)
 {
     Xstate  *t = x->t;
     RefNode *r = t->nodes + t->reftop;
     if (t->refnew == t->reftop) {
-        r->n = n;
+        r->slot = slot;
+        r->n    = n;
+        if (t->gc) {
+            t->pats[t->reftop] = pat;
+        }
         return;
     }
     b32 grp = t->refgrp == t->reftop;
     t->reftop = r->up;
-    i32 c = xrefnode(x, r->slot, n);
+    i32 c = xrefnode(x, slot, n, pat);
     t->refgrp = grp ? c : t->refgrp;
 }
 
-// Pop the nodes at or above top, shrinking one straddling it.
+// The top node now spans n slots.
+static void xrefset(Xlat *x, u16 n)
+{
+    Xstate *t = x->t;
+    xrefshape(x, t->nodes[t->reftop].slot, n, xrefpat(x, t->reftop));
+}
+
+// Pop the nodes at or above top, shrinking one straddling it: a pattern
+// still describes its node's prefix.
 static void xrefsync(Xlat *x, i32 top)
 {
     Xstate *t = x->t;
@@ -127,29 +178,52 @@ static void xrefsync(Xlat *x, i32 top)
     xrefset(x, (u16)(top - r->slot));
 }
 
-static void xrefappend(Xlat *x, i32 cell, i32 top)
+// GC modules: the traced values on the Wasm operand stack now, whatever
+// their kind (a temp, an alias, a pending constant), counted at each
+// push by the type pushed (CodeGc.mapwasm). 0 elsewhere.
+static i32 xrefcount(Xlat *x)
+{
+    Xstate *t = x->t;
+    return t->gc && x->nopd ? t->cnt[x->nopd] : 0;
+}
+
+static void xrefappend(Xlat *x, i32 cell, i32 top, i32 wasm)
 {
     Xstate *t = x->t;
     if (t->nmaps && t->maps[t->nmaps-1].cell==cell) {
         t->maps[t->nmaps-1].top = top;      // the later state
+        if (t->gc) {
+            t->mapwasm[t->nmaps-1] = wasm;
+        }
         t->refnew = -1;
         return;
     }
     affirm(!t->nmaps || t->maps[t->nmaps-1].cell<cell);
     t->refnew = -1;                         // named: fixed from here
-    RefMap *maps = xgrow(x, t->maps, t->nmaps, &t->capmaps);
+    RefMap *maps  = xgrow(x, t->maps, t->nmaps, &t->capmaps);
+    i32    *wasms = 0;
+    if (maps && t->gc) {
+        t->maps = maps;
+        wasms   = xgrow(x, t->mapwasm, t->nmaps, &t->capwasm);
+        if (!wasms) {
+            return;
+        }
+        t->mapwasm = wasms;
+        t->mapwasm[t->nmaps] = wasm;
+    }
     if (maps) {
         t->maps = maps;
         t->maps[t->nmaps++] = RefMap{cell, top};
     }
 }
 
-// The first node: every pause point so far, from the offset map, gets
-// an empty map.
+// The first traced value (M10: the first node): every pause point so
+// far, from the offset map, gets an empty map.
 static void xrefbackfill(Xlat *x)
 {
     Xstate *t   = x->t;
     i32     at  = 0;
+    t->mapping  = 1;
     for (i32 i = 0; i < t->nmap;) {
         u32 delta = 0;
         for (i32 s = 0;; s += 7) {
@@ -164,64 +238,151 @@ static void xrefbackfill(Xlat *x)
         u64 op    = t->ir[at].op;
         u32 flags = irinfo[op].flags;
         if (flags & (CHARGES|CALLS)) {
-            xrefappend(x, at, -1);
+            xrefappend(x, at, -1, 0);
         }
         if ((flags & CALLS) && !(flags & TERMINATOR)) {
-            xrefappend(x, at + irformats[irinfo[op].format].cells, -1);
+            xrefappend(x, at + irformats[irinfo[op].format].cells, -1, 0);
         }
     }
+}
+
+// GC modules: is bit k of pattern pat set?
+static b32 xrefbit(Xlat *x, i32 pat, i32 k)
+{
+    swashm_Module *m = x->m;
+    return pat>=0 && pat+k/32<m->nrefbits && (m->refbits[pat+k/32]>>(k%32) & 1);
+}
+
+// The type pattern the next pushes of this instruction may take (GC
+// modules): an else's params or an end's results, by the block type,
+// and a call's results, from base. A node over them with a gap between
+// traced values takes the type's pattern, so one node serves them all
+// (§5.5's perm row).
+static void xrefgroup(Xlat *x, i32 base, i32 type, b32 results)
+{
+    Xstate        *t = x->t;
+    swashm_Module *m = x->m;
+    if (!t->gc) {
+        return;
+    }
+    t->gat   = x->at;
+    t->gbase = base;
+    t->gpat  = type>=0 && m->typepats ? m->typepats[2*type + results] : -1;
 }
 
 // valid.cpp's pushes: entry e is new on top. Every traced push gets a
 // node, whatever its kind: a pending constant (ref.null exn, or a
 // local.tee of one) goes home first, as in plain mode, where it is
-// already a temp, so both modes build the same nodes.
+// already a temp, so both modes build the same nodes. In a GC module an
+// alias of a traced local gets none: its value lives in the local,
+// which reflocals traces, and the count says it is there.
 static void xrefpush(Xlat *x, Operand *e)
 {
     Xstate *t = x->t;
     Ctl    *c = x->ctl + x->nctl - 1;
     xrefsync(x, e->slot);
-    if (!vttraced(e->type) || t->dead || c->unreachable || c->dead ||
-        x->err->status) {
+    b32 traced = xtraced(x, e->type);
+    if (t->gc) {
+        while (x->nopd >= t->capcnt) {      // every entry, cnt[0] unused
+            i32 *cnt = xgrow(x, t->cnt, t->capcnt, &t->capcnt);
+            if (!cnt) {
+                return;
+            }
+            t->cnt = cnt;
+        }
+        i32 *cnt = t->cnt;
+        cnt[x->nopd] = (x->nopd>1 ? cnt[x->nopd-1] : 0) + traced;
+    }
+    if (!traced || t->dead || c->unreachable || c->dead || x->err->status) {
+        return;
+    }
+    if (t->gc && e->kind==E_LOCAL) {
+        if (!t->mapping) {
+            xrefbackfill(x);
+        }
         return;
     }
     xmat(x, e);
-    if (!t->nnodes) {
+    if (!t->mapping) {
         xrefbackfill(x);
     }
     if (t->reftop>=0 && t->reftop==t->refgrp && t->refat==x->at) {
         RefNode *r = t->nodes + t->reftop;  // below e->slot, by the sync
-        xrefset(x, (u16)(e->slot + 1 - r->slot));
-        return;
+        if (!t->gc || (t->pats[t->reftop]<0 && r->slot+r->n==e->slot)) {
+            xrefset(x, (u16)(e->slot + 1 - r->slot));
+            return;
+        }
+        i32 base = t->gbase;
+        if (t->gat==x->at && base<=r->slot &&
+            xrefbit(x, t->gpat, e->slot - base)) {
+            xrefshape(x, (u16)base, (u16)(e->slot + 1 - base), t->gpat);
+            return;
+        }
     }
-    t->refgrp = xrefnode(x, e->slot, 1);
+    t->refgrp = xrefnode(x, e->slot, 1, -1);
     t->refat  = x->at;
+}
+
+// GC modules: nodes for the traced temps among the top n entries,
+// deepest first, one per run of adjacent traced slots.
+static void xrefruns(Xlat *x, i32 n)
+{
+    Xstate *t = x->t;
+    for (i32 k = n-1; k >= 0; k--) {
+        Operand *e = xopd(x, k);
+        if (!xtraced(x, e->type)) {
+            continue;
+        }
+        RefNode *r = t->reftop>=0 ? t->nodes+t->reftop : 0;
+        if (r && t->refnew==t->reftop && t->pats[t->reftop]<0 &&
+            r->slot+r->n==e->slot) {
+            r->n++;
+        } else {
+            xrefnode(x, e->slot, 1, -1);
+        }
+    }
 }
 
 // A loop c opens, its params home: the traced ones get a node, whatever
 // their kind and type on entry (a constant, or nullexnref retyped). Its
 // label's edges and clause landings write them, with no push to follow,
-// unlike any other label's, whose results are pushed at its end.
+// unlike any other label's, whose results are pushed at its end. In a GC
+// module the node is exact: one -1 node when the traced params are
+// adjacent, else one with the block type's pattern from the first
+// param, else one per run.
 static void xrefloop(Xlat *x, Ctl *c)
 {
     Xstate *t  = x->t;
     i32     lo = -1;
     i32     hi = -1;
+    i32     n  = 0;
     for (i32 k = 0; k < c->nparams; k++) {
         Operand *e = xopd(x, k);
-        if (vttraced(e->type)) {
+        if (xtraced(x, e->type)) {
             hi = hi<0 ? e->slot+1 : hi;
             lo = e->slot;
+            n++;
         }
     }
     if (lo<0 || x->err->status) {
         return;
     }
     xrefsync(x, lo);
-    if (!t->nnodes) {
+    if (!t->mapping) {
         xrefbackfill(x);
     }
-    xrefnode(x, (u16)lo, (u16)(hi - lo));
+    i32 pat = -1;
+    if (t->gc && n!=hi-lo && c->bt==BT_TYPE && x->m->typepats) {
+        pat = x->m->typepats[2*c->type];
+    }
+    if (!t->gc || n==hi-lo) {
+        xrefnode(x, (u16)lo, (u16)(hi - lo), -1);
+    } else if (xrefbit(x, pat, lo - c->base)) {
+        xrefsync(x, c->base);
+        xrefnode(x, c->base, (u16)(hi - c->base), pat);
+    } else {
+        xrefruns(x, c->nparams);
+    }
     t->refgrp = -1;
 }
 
@@ -229,9 +390,9 @@ static void xrefloop(Xlat *x, Ctl *c)
 static void xrefmap(Xlat *x, i32 cell)
 {
     Xstate *t = x->t;
-    if (t->nnodes) {
+    if (t->mapping) {
         xrefsync(x, x->top);
-        xrefappend(x, cell, t->reftop);
+        xrefappend(x, cell, t->reftop, xrefcount(x));
     }
 }
 
@@ -273,6 +434,107 @@ static void xrefunmap(Xlat *x, i32 cell)
     }
 }
 
+// GC modules. A return cell's map counts its caller's values, results
+// included, for a collection while the callee runs (mapwasm - k,
+// §11.8); a pause point starting there with another count, as after a
+// drop or an alias's push that emit nothing, would overwrite it, and
+// plain mode, emitting more, keeps both. So such an op first gets a
+// cell of its own: a COPY of slot 0 to itself, fused with nothing.
+static void xrefsplit(Xlat *x)
+{
+    Xstate *t = x->t;
+    if (t->dead || x->err->status || !t->nmaps ||
+        t->maps[t->nmaps-1].cell!=xhere(x) ||
+        t->mapwasm[t->nmaps-1]==xrefcount(x)) {
+        return;
+    }
+    xemit(x, IR_COPY);                      // r.d = r.a = 0
+    t->cand = -1;
+    t->last = -1;
+    t->prev = -1;
+}
+
+// GC modules: would a pause point moved to cell by a fusion meet a map
+// there with another count (xrefsplit)? Then the fusion is skipped. The
+// cell is one of the last instructions', so few maps lie at or above it.
+static b32 xrefclash(Xlat *x, i32 cell)
+{
+    Xstate *t = x->t;
+    if (!t->gc || cell<0) {
+        return 0;
+    }
+    for (i32 i = t->nmaps-1; i>=0 && t->maps[i].cell>=cell; i--) {
+        if (t->maps[i].cell == cell) {
+            return t->mapwasm[i] != xrefcount(x);
+        }
+    }
+    return 0;
+}
+
+// GC modules: an alias of a traced local must be materialized. Every
+// one on the stack goes home with it, and the nodes above the deepest
+// are rebuilt in slot order around the new ones, so the stack stays
+// sorted: each node is copied at most once in its entry's life, since
+// no alias remains below it after, and the scan stops at the last
+// traced alias, so translation stays linear. Work is charged per entry
+// as xinvalidate's is (§5.5).
+static void xrefmatall(Xlat *x)
+{
+    Xstate *t    = x->t;
+    i32     deep = -1;
+    for (i32 k = 0, left = t->ntalias; left && k<x->nopd; k++) {
+        Operand *e = xopd(x, k);
+        x->ld->work--;
+        if (e->kind==E_LOCAL && t->tslot[e->local]) {
+            deep = k;
+            left--;
+        }
+    }
+    affirm(deep >= 0);
+    u16 lo = xopd(x, deep)->slot;
+    i32 nkeep = 0;
+    for (i32 n = t->reftop; n>=0 && t->nodes[n].slot>lo; n = t->nodes[n].up) {
+        i32 *keep = xgrow(x, t->keep, nkeep, &t->capkeep);
+        if (!keep) {
+            return;
+        }
+        t->keep = keep;
+        t->keep[nkeep++] = n;
+    }
+    if (nkeep) {
+        t->reftop = t->nodes[t->keep[nkeep-1]].up;
+    }
+    if (t->refnew>=0 && t->nodes[t->refnew].slot>lo) {
+        t->refnew = -1;
+    }
+    t->refgrp = -1;
+    i32 j = nkeep - 1;                      // the lowest kept node
+    for (i32 k = deep; k >= 0; k--) {
+        Operand *e = xopd(x, k);
+        x->ld->work--;
+        for (; j>=0 && t->nodes[t->keep[j]].slot<e->slot; j--) {
+            RefNode r = t->nodes[t->keep[j]];
+            xrefnode(x, r.slot, r.n, t->pats[t->keep[j]]);
+        }
+        if (e->kind!=E_LOCAL || !t->tslot[e->local]) {
+            continue;
+        }
+        xcopy(x, e->slot, e->local, 1);
+        xrelease(x, e);
+        RefNode *r = t->reftop>=0 ? t->nodes+t->reftop : 0;
+        if (r && t->refnew==t->reftop && t->pats[t->reftop]<0 &&
+            r->slot+r->n==e->slot) {
+            r->n++;
+        } else {
+            xrefnode(x, e->slot, 1, -1);
+        }
+    }
+    for (; j >= 0; j--) {
+        RefNode r = t->nodes[t->keep[j]];
+        xrefnode(x, r.slot, r.n, t->pats[t->keep[j]]);
+    }
+}
+
 
 // Hooks
 
@@ -280,6 +542,10 @@ static void xrefunmap(Xlat *x, i32 cell)
 // every traced param, since a type shared by many functions could
 // otherwise cost O(params) per function, each a few bytes; a declared
 // local's run is at most one per local entry, each at least 2 bytes.
+// In a GC module spans are exact (xgcbegin).
+static void xgcbegin(Xlat *, ValType *locals, i32 nlocals, i32 nparams,
+                     i32 n);
+
 static void xexnbegin(Xlat *x, ValType *locals, i32 nlocals, i32 nparams)
 {
     Xstate *t = x->t;
@@ -291,11 +557,18 @@ static void xexnbegin(Xlat *x, ValType *locals, i32 nlocals, i32 nparams)
     t->refnew  = -1;
     t->refgrp  = -1;
     t->retcell = -1;
+    t->gc      = gcmodule(x->m);
+    t->gat     = -1;
+    t->gpat    = -1;
     i32 n = 0;
     for (i32 i = 0; i < nlocals; i++) {
-        n += vttraced(locals[i]);
+        n += xtraced(x, locals[i]);
     }
     if (!n) {
+        return;
+    }
+    if (t->gc) {
+        xgcbegin(x, locals, nlocals, nparams, n);
         return;
     }
     t->reflocals = makeback<RefSpan>(x->scratch, n);
@@ -312,6 +585,70 @@ static void xexnbegin(Xlat *x, ValType *locals, i32 nlocals, i32 nparams)
         } else {
             r  = t->reflocals + t->nreflocals++;
             *r = RefSpan{(u16)slot, 1};
+        }
+        slot += vtwidth(locals[i]);
+    }
+}
+
+// xexnbegin's part in a GC module, n locals traced: the traced slots
+// (tslot, for aliases) and exact spans. The params take one span, with
+// the function type's pattern when untraced params lie between traced
+// ones; adjacent traced locals share a span.
+static void xgcbegin(Xlat *x, ValType *locals, i32 nlocals, i32 nparams,
+                     i32 n)
+{
+    Xstate *t     = x->t;
+    i32     slots = 0;
+    for (i32 i = 0; i < nlocals; i++) {
+        slots += vtwidth(locals[i]);
+    }
+    t->nlocals   = n;
+    t->tslot     = makeback<u8>(x->scratch, slots);
+    t->reflocals = makeback<RefSpan>(x->scratch, n);
+    t->spanpats  = makeback<i32>(x->scratch, n);
+    if (!t->tslot || !t->reflocals || !t->spanpats) {
+        fail(x->err, SWASHM_OOM, "out of memory");
+        return;
+    }
+    i32 lo = -1;                            // the traced params' slots
+    i32 hi = -1;
+    i32 np = 0;
+    for (i32 i = 0, slot = 0; i < nlocals; i++) {
+        if (xtraced(x, locals[i])) {
+            t->tslot[slot] = 1;
+            if (i < nparams) {
+                lo  = lo<0 ? slot : lo;
+                hi  = slot + 1;
+                np++;
+            }
+        }
+        slot += vtwidth(locals[i]);
+    }
+    i32 pat  = -1;
+    i32 from = 0;                           // the first local spanned below
+    i32 slot = 0;
+    if (np && np!=hi-lo && x->m->typepats) {
+        pat = x->m->typepats[2*x->code->typeidx];
+    }
+    if (xrefbit(x, pat, lo)) {
+        t->reflocals[0] = RefSpan{0, (u16)hi};
+        t->spanpats[0]  = pat;
+        t->nreflocals   = 1;
+        from = nparams;
+        for (i32 i = 0; i < nparams; i++) {
+            slot += vtwidth(locals[i]);
+        }
+    }
+    for (i32 i = from; i < nlocals; i++) {
+        i32      k = t->nreflocals - 1;     // the last span
+        RefSpan *r = k>=0 ? t->reflocals+k : 0;
+        if (!t->tslot[slot]) {
+            // a gap
+        } else if (r && t->spanpats[k]<0 && r->slot+r->n==slot) {
+            r->n++;
+        } else {
+            t->reflocals[t->nreflocals] = RefSpan{(u16)slot, 1};
+            t->spanpats[t->nreflocals++] = -1;
         }
         slot += vtwidth(locals[i]);
     }
@@ -444,6 +781,8 @@ static void xthrow(Xlat *x, i32 wasmop, u32 tag)
 }
 
 
+static b32 xgcfinish(Xlat *);
+
 // The tables into perm, after the offset map. Returns 0 on OOM.
 static b32 xexnfinish(Xlat *x)
 {
@@ -475,10 +814,10 @@ static b32 xexnfinish(Xlat *x)
             }
         }
     }
-    if (t->nnodes) {
-        c->refnodes = make<RefNode>(p, t->nnodes);
-        c->refmaps  = t->nmaps ? make<RefMap>(p, t->nmaps) : 0;
-        if (!c->refnodes || (t->nmaps && !c->refmaps)) {
+    if (t->nnodes || t->nmaps) {            // maps without nodes: GC's
+        c->refnodes = t->nnodes ? make<RefNode>(p, t->nnodes) : 0;
+        c->refmaps  = t->nmaps  ? make<RefMap>(p, t->nmaps)   : 0;
+        if ((t->nnodes && !c->refnodes) || (t->nmaps && !c->refmaps)) {
             fail(x->err, SWASHM_OOM, "out of memory");
             return 0;
         }
@@ -496,5 +835,34 @@ static b32 xexnfinish(Xlat *x)
         xcpy(c->reflocals, t->reflocals, t->nreflocals*(iz)sizeof(RefSpan));
         c->nreflocals = t->nreflocals;
     }
+    return xgcfinish(x);
+}
+
+// CodeGc, in a GC module whose function has anything traced: the
+// patterns, the counts and the traced locals. 0 on OOM.
+static b32 xgcfinish(Xlat *x)
+{
+    Xstate *t = x->t;
+    Code   *c = x->code;
+    Arena  *p = x->perm;
+    if (!t->gc || !(t->nnodes|t->nmaps|t->nreflocals)) {
+        return 1;
+    }
+    CodeGc *g = make<CodeGc>(p);
+    if (g) {
+        g->nodepats = t->nnodes     ? make<i32>(p, t->nnodes)     : 0;
+        g->spanpats = t->nreflocals ? make<i32>(p, t->nreflocals) : 0;
+        g->mapwasm  = t->nmaps      ? make<i32>(p, t->nmaps)      : 0;
+    }
+    if (!g || (t->nnodes && !g->nodepats) ||
+        (t->nreflocals && !g->spanpats) || (t->nmaps && !g->mapwasm)) {
+        fail(x->err, SWASHM_OOM, "out of memory");
+        return 0;
+    }
+    xcpy(g->nodepats, t->pats, t->nnodes*(iz)sizeof(i32));
+    xcpy(g->spanpats, t->spanpats, t->nreflocals*(iz)sizeof(i32));
+    xcpy(g->mapwasm, t->mapwasm, t->nmaps*(iz)sizeof(i32));
+    g->nlocals = t->nlocals;
+    c->gc = g;
     return 1;
 }

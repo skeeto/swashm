@@ -105,6 +105,35 @@ static_assert(SWASHM_MAXTYPES < VT_MAXINDEX, "type indexes fit a ValType");
     return (t & 0xff) == HT_EXN;
 }
 
+// GC (M11, §11.8). A field's storage type is a ValType or a packed
+// type, its binary code (ST_I8, ST_I16). Its storage kind says how many
+// bytes the field takes in an object and how the collectors see it:
+// numbers (i32 and f32 GK_I32, i64 and f64 GK_I64), any-hierarchy words
+// (GK_ANY: 4 bytes, traced), extern-hierarchy words (GK_EXTERN: 8
+// bytes, traced, any 3.0 externref word or an externalized any word),
+// funcrefs (GK_FUNC: 8 bytes, never traced: functions live as long as
+// the store) and exnref handles (GK_EXN: 8 bytes, the exception heap's,
+// cross-traced). Fields are packed in order, each at its size's
+// alignment (8 at most), from GC_HEADER: prefix-stable, so a declared
+// subtype's prefix lies at its supertype's offsets.
+enum : u32 { ST_I8 = 0x78, ST_I16 = 0x77 };
+
+enum : u8 {
+    GK_I8, GK_I16, GK_I32, GK_I64, GK_V128, GK_ANY, GK_EXTERN, GK_FUNC,
+    GK_EXN,
+};
+
+[[maybe_unused]] static constexpr u8 gksizes[] = {1, 2, 4, 8, 16, 4, 8, 8, 8};
+
+// Abstract cast classes (§11.8): REFTEST's and REFCAST's ri.i,
+// BRONCAST's r.b. CK_TOP passes any non-null word of the operand's
+// hierarchy (any, func, extern, exn), CK_BOTTOM none (none, nofunc,
+// noextern, noexn); CK_NULL, or'ed in, passes null too.
+enum : u32 {
+    CK_TOP, CK_BOTTOM, CK_EQ, CK_I31, CK_STRUCT, CK_ARRAY,
+    CK_NULL = 1u<<8,
+};
+
 
 // Cells and IR ops (§6.1, §6.2)
 
@@ -133,6 +162,11 @@ enum IrOp : i32 {
     IR_NONE   = -1,             // wasmops rows: no IR op, or the hook picks
     IR_RETYPE = -2,             // wasmops rows: a reinterpretation, no IR
 };
+
+// The first GC op (irops_gc.inc, M11): every op from it on is GC's.
+// verify() (vfgc) and fuzz/slowverify.cpp (slowgc) accept them only in
+// a GC module (I13).
+enum : i32 { IR_GCFIRST = IR_STRUCTNEW };
 
 // IR formats (§6.1, extended). cells counts cell 0; BRTAB is 3 fixed
 // cells, then cell 2's w.lo + 1 branch cells. branch is the first branch
@@ -233,7 +267,32 @@ enum IrOp : i32 {
                                 /*   w.lo memory (X1), w.hi 0 */            \
     F(LANEMEMX, 4, 0, "vsvl")   /* LANEMEM's cell 1; cells 2-3 as MEMX */ \
     F(THROW,   2, 0, "t...")    /* ri.d the payload's base, ri.i the    */  \
-                                /*   tag (X1); M10, §11.7 */
+                                /*   tag (X1); M10, §11.7 */                \
+    F(NEWS,    3, 0, "b...")    /* r.d the values' base and the result; */  \
+                                /*   r.a ARRAYNEWFIXED's element size's */  \
+                                /*   log2, else 0; cell 2: w.lo type    */  \
+                                /*   (X1), w.hi STRUCTNEW*'s object     */  \
+                                /*   bytes or ARRAYNEWFIXED's count     */  \
+                                /*   (M11, §11.8: the base span is the  */  \
+                                /*   values' slots, irops_gc.inc)       */  \
+    F(ANEW,    3, 0, "svs.")    /* r.d result, r.a value or offset, r.b */  \
+                                /*   length, r.c the element size's     */  \
+                                /*   log2; cell 2: w.lo type (X1),      */  \
+                                /*   w.hi segment (X2) or 0 */              \
+    F(AX,      2, 0, "vss.")    /* r.d value, r.a array, r.b index */       \
+    F(AFILL,   3, 0, "vsss")    /* r.d value, r.a array, r.b i, r.c n;  */  \
+                                /*   cell 2: w.lo type (X1), w.hi 0 */      \
+    F(ACOPY,   3, 0, "ssss")    /* r.d dst, r.a d, r.b src, r.c s;      */  \
+                                /*   cell 2: w.lo dst's type (X1),      */  \
+                                /*   w.hi n's slot */                       \
+    F(CAST,    3, 0, "vs..")    /* ri.d result, ri.a ref, ri.i type     */  \
+                                /*   (X1); cell 2: w.lo the target's    */  \
+                                /*   depth | GC_CASTFINAL, w.hi 0 */        \
+    F(BRCAST,  4, 3, ".sic")    /* r.a ref, r.b CK_ class, r.c fall     */  \
+                                /*   cost; cell 2: w.lo type (X1) or 0, */  \
+                                /*   w.hi the target's depth |          */  \
+                                /*   GC_CASTFINAL or 0; cell 3 the      */  \
+                                /*   branch */
 
 enum IrFormat : u8 {
     #define F(name, ...) FMT_##name,
@@ -351,6 +410,7 @@ static constexpr AccOps mkaccops()
         r.var[IR_##op][accfield(ACC##f)] = IR_##op##_A##f;                  \
         r.base[IR_##op##_A##f]           = IR_##op;
     #include "irops_acc.inc"
+    #include "irops_gcacc.inc"
     #undef ACC
     return r;
 }
@@ -420,6 +480,14 @@ enum : u8 {                     // how an opcode's immediates decode
     IMM_MEMLANE0, IMM_MEMLANE1, IMM_MEMLANE2, IMM_MEMLANE3, // memarg, lane
     IMM_TAG,                    // tag index (throw; M10)
     IMM_TRYTABLE,               // block type, vec(catch) (try_table; M10)
+    IMM_FIELD,                  // type index, field index (struct.get; M11)
+    IMM_TYPENUM,                // type index, u32 count (array.new_fixed)
+    IMM_TYPEDATA,               // type index, data index (array.*_data)
+    IMM_TYPEELEM,               // type index, element index (array.*_elem)
+    IMM_TYPETYPE,               // type index, type index (array.copy)
+    IMM_HEAPTYPE,               // heap type, s33 (ref.test, ref.cast)
+    IMM_BRCAST,                 // flags byte (bits 0-1 only), label, heap
+                                //   type, heap type (br_on_cast*)
 };
 
 enum : u8 {                     // which code validates an opcode (§5.4)
@@ -437,7 +505,9 @@ enum : u8 {                     // which code validates an opcode (§5.4)
     WC_REF,                     // ref.null, ref.is_null, ref.func
     WC_LANE,                    // 0xFD lane immediates: xsimd
     WC_EXN,                     // throw, throw_ref, try_table: validexn
-};                              //   (valid_exn.cpp, M10)
+                                //   (valid_exn.cpp, M10)
+    WC_GC,                      // 0xFB and ref.eq: validgc (valid_gc.cpp,
+};                              //   M11)
 
 struct WasmOp {
     char const *text;           // the mnemonic
@@ -446,7 +516,7 @@ struct WasmOp {
     u32         feature;        // SWASHM_F_*
     i16         irop;           // IR_*, IR_NONE or IR_RETYPE
     i16         immop;          // the constant-operand variant, or IR_NONE
-    u8          prefix;         // 0, 0xfc or 0xfd
+    u8          prefix;         // 0, 0xfb, 0xfc or 0xfd
     u8          imm;            // IMM_*
     u8          cls;            // WC_*
 };
@@ -503,7 +573,19 @@ struct Reader {                 // a bounded view of the input
 
 // Modules and code (§4.2, §4.4, §11.7)
 
-enum : u8 { DT_FUNC, DT_STRUCT, DT_ARRAY };     // STRUCT, ARRAY: GC, reserved
+enum : u8 { DT_FUNC, DT_STRUCT, DT_ARRAY };     // STRUCT, ARRAY: GC (M11)
+
+// A struct field or an array's element (M11, §11.8): its storage type
+// (a ValType, or ST_I8 or ST_I16), mutability, storage kind (GK_*) and,
+// for a struct field, its byte offset in the object, header included
+// (an array's element is 0: elements start at GC_HEADER). The type
+// decoder fills all four.
+struct FieldType {
+    ValType type;
+    u8      mut;
+    u8      kind;
+    u32     off;
+};
 
 struct DefType {                // a type section entry
     u8           kind;
@@ -514,16 +596,22 @@ struct DefType {                // a type section entry
     i32          ngroup;        // types in that group
     i32          super;         // declared supertype index, -1 if none (3.0)
     i32          canon;         // module-canonical id: equal iff equivalent
-    i32          nparams;
-    i32          nresults;
-    ValType     *vals;          // params, then results
+    i32          nparams;       // DT_STRUCT: fields; DT_ARRAY: 1
+    i32          nresults;      // 0 but for DT_FUNC
+    u32          size;          // DT_STRUCT: object bytes, header and
+                                //   padding included, a multiple of 8, at
+                                //   most GC_MAXSTRUCT; DT_ARRAY: the
+                                //   element's bytes (gksizes); else 0
+    ValType     *vals;          // params, then results; DT_FUNC only
     swashm_Type *sig;           // the same in the public encoding, concrete
                                 //   indexes module-relative: the arrays of
                                 //   swashm_modulesig, importinfo, exportinfo
     i32         *supers;        // the display of a declared supertype:
-};                              //   supers[d] its ancestor at depth d,
+                                //   supers[d] its ancestor at depth d,
                                 //   itself at depth, for O(1) subtyping in
                                 //   the module (§4.3); 0 for other types
+    FieldType   *fields;        // DT_STRUCT, DT_ARRAY: nparams entries
+};
 
 struct Limits    { u64 min, max; u32 flags; };      // SWASHM_HASMAX, ADDR64
 struct ConstExpr { u8 *beg; i32 len; i32 depth; };  // validated; peak slots
@@ -537,11 +625,15 @@ struct GlobalDef { ValType type; b32 mut; ConstExpr init; };
                                 // init: len 0 for an imported global
 struct Export    { swashm_Str name; u8 kind; u32 index; };  // SWASHM_EXTERN_*
 
-enum : u8 { ITEM_NULL, ITEM_FUNC, ITEM_GLOBAL };
+// An element item's form. ITEM_EXPR (M11, GC modules) is any other
+// constant expression, exprs[index] of its segment, such as struct.new:
+// GC instances evaluate a segment of a traced element type once, at
+// instantiation, into rooted words (§11.8), and the others lazily.
+enum : u8 { ITEM_NULL, ITEM_FUNC, ITEM_GLOBAL, ITEM_EXPR };
 struct ElemItem  { u8 op; u32 index; };             // every 2.0/3.0 item form
 enum : u8 { SEG_ACTIVE, SEG_PASSIVE, SEG_DECLARATIVE };
 struct ElemSeg   { u8 mode; ValType type; u32 table; ConstExpr offset;
-                   i32 count; ElemItem *items; };
+                   i32 count; ElemItem *items; ConstExpr *exprs; };
 struct DataSeg   { u8 mode; u32 memory; ConstExpr offset; swashm_Str bytes; };
 
 // Exception handling tables (M10, §11.7's contract). The translator
@@ -586,8 +678,9 @@ struct Clause {                 // 3.0
 // the start of each CHARGES or CALLS instruction (a stop, a throw, a host
 // call in progress), and each CALLS instruction's return cell, the cell
 // after it, where a caller waits (its map includes the call's traced
-// results). A Code without refnodes has no maps, and its frames' traced
-// slots are its reflocals alone. Traced locals (params included) are
+// results). A Code without refnodes has no maps (but in a GC module,
+// below, whose aliases have no nodes), and its frames' traced slots are
+// its reflocals alone. Traced locals (params included) are
 // scanned at every pause point, whatever the map. refmapat finds the map
 // at a cell.
 //
@@ -602,6 +695,29 @@ struct Clause {                 // 3.0
 struct RefNode { u16 slot, n; i32 up; };
 struct RefMap  { i32 cell; i32 top; };
 struct RefSpan { u16 slot, n; };
+
+// GC modules' maps (M11, §11.8): a moving collector rewrites the words
+// it is shown, so in a module loaded with SWASHM_F_GC every map is
+// exact. The same nodes, maps and spans then hold only traced slots
+// (vtgctraced: the exn, any and extern hierarchies' traced types),
+// each node and span with a pattern: -1 when every slot of it is
+// traced, else the index in m->refbits of the first u32 of a bitmap of
+// its n slots, bit k (word k / 32, bit k % 32) set when slot + k is
+// traced. A call's results and a function's params take their type's
+// pattern (m->typepats), so a node per traced value is never needed.
+// Each map also counts the traced values on the Wasm operand stack at
+// its cell, whatever their representation (a temp, a local's alias, a
+// pending constant), and nlocals the function's traced locals, params
+// included: root work is counted in these Wasm-level terms (one word
+// each), the same in plain and optimized translations (§6.12). The
+// arrays parallel refnodes, refmaps and reflocals; Code.gc is 0 in a
+// module without GC, whose maps keep M10's conservative meaning.
+struct CodeGc {
+    i32 *nodepats;              // per refnodes entry
+    i32 *spanpats;              // per reflocals entry
+    i32 *mapwasm;               // per refmaps entry: traced Wasm values
+    i32  nlocals;               // traced locals, params included
+};
 
 struct Code {                   // one translated function, shared by instances
     Cell    *ir;                // linked IR
@@ -619,6 +735,7 @@ struct Code {                   // one translated function, shared by instances
     RefNode *refnodes;  i32 nrefnodes;  //   traced-temp stacks maps point into
     RefSpan *reflocals; i32 nreflocals; //   traced params and locals, spans
                                         //   ascending, always scanned
+    CodeGc  *gc;                        // M11: GC modules only (above)
 };
 
 struct ModuleObj {
@@ -643,7 +760,29 @@ struct ModuleObj {
     i32         constdepth;                        // peak slots, any ConstExpr
     swashm_Str *funcnames;                         // SWASHM_LOAD_NAMES
     i32         ncustoms;   swashm_Custom *customs;
+    u32        *refbits;    i32 nrefbits;         // M11, GC modules only
+    i32        *typepats;                         //   (§11.8): CodeGc's
+                                                   //   patterns; per type,
+                                                   //   its params' and its
+                                                   //   results' (2i, 2i+1),
+                                                   //   -1 none traced
+    b32         gcrecords;                         // M11: a struct or array
+                                                   //   type: instantiation
+                                                   //   makes the cage, and
+                                                   //   the verifier admits
+                                                   //   struct field ops
+    b32         gcops;                             // M11: a GC instruction
+                                                   //   (0xfb prefix), in
+                                                   //   code or a constant
+                                                   //   expression
 };
+
+// Is m translated for GC (M11, §11.8): exact maps, traced extern and
+// any hierarchies? Exactly the modules loaded with SWASHM_F_GC.
+[[maybe_unused]] static b32 gcmodule(ModuleObj *m)
+{
+    return !!(m->features & SWASHM_F_GC);
+}
 
 // swashm.h's opaque structs are global, so each completes the header's
 // struct around a layout in the namespace (§1.3).
@@ -806,28 +945,37 @@ enum : u32 {                    // object magic: "s" and three letters, LE
 //               inside CanonType.vals)
 //   bits 32-63  for a concrete reference, the referenced type's
 //               canonical id, or with CV_REC its position in the group
+//   bit 10      CV_MUT: a mutable field (M11: only in the vals of a
+//               struct or array type, whose low byte may also be a
+//               packed storage type, ST_I8 or ST_I16)
 // It never mixes with swashm_Type, whose bit 9 is SWASHM_CONCRETE:
 // convert with cvpublic, cvcheck and cvfromvt (types.cpp).
-enum : u32 { CV_REC = 1u<<9, CV_INDEX = 32 };
+enum : u32 { CV_REC = 1u<<9, CV_MUT = 1u<<10, CV_INDEX = 32 };
 
 struct CanonType {              // one canonical defined type, per store
     u32           magic;        // M_TYPE
     u32           id;           // store-relative: the public concrete index
-    u8            kind;         // DT_FUNC
+    u8            kind;         // DT_FUNC, DT_STRUCT, DT_ARRAY (M11)
     u8            final;
     u16           depth;        // length of its supertype chain
     CanonType   **supers;       // supers[d] is the ancestor at depth d:
                                 //   the display for O(1) subtype checks
     CanonType    *group;        // first type of its rec group
     i32           ingroup;      // position within the group
-    i32           nparams, nresults;
+    i32           nparams, nresults;    // DT_STRUCT, DT_ARRAY: the
+                                        //   fields, 1 for an array; 0
     i32           pslots, rslots;   // slot counts, v128 counted twice
-    u64          *vals;         // canonical value types, params then results
+    u64          *vals;         // canonical value types, params then
+                                //   results; the fields' storage types
+                                //   with CV_MUT for DT_STRUCT, DT_ARRAY
     swashm_Type  *sig;          // the same in the public encoding, ids
                                 //   store-relative: swashm_signature's
     u64           hash;         // of the whole rec group
     CanonType    *child[4];     // registry hash trie
     swashm_Store *store;
+    u32           gcrec;        // M11: DT_STRUCT, DT_ARRAY: its record's
+                                //   offset in the store's type table
+                                //   (GcHeap.tab, §11.8); 0 for DT_FUNC
 };
 
 // Is a, or one of its declared supertypes, b (§4.3)? The display test,
@@ -949,6 +1097,8 @@ struct ExnSlot {                // 3.0: what a handle index names
     Exn *obj;                   // 0 when free or retired
 };
 
+struct ExnMark;                 // exn.cpp: a collection's mark state
+
 struct ExnHeap {                // 3.0: the store's exception heap (§11.7)
     ExnSlot        *slots;   i32 nslots, capslots;  i32 freeslot;
     u32            *mark;           // per slot: 0 unmarked; else marked, and
@@ -964,6 +1114,9 @@ struct ExnHeap {                // 3.0: the store's exception heap (§11.7)
     swashm_Global **globals; i32 nglobals, capglobals;  // traced, store-wide
     swashm_Table  **tables;  i32 ntables,  captables;
     u64            *pins;    i32 npins,    cappins;     // host-made
+    ExnMark        *joint;          // M11: exncollect's mark during a joint
+                                    //   mark with the GC heap (gcexntrace,
+                                    //   exnmarkword, gcexnmark), else 0
 };
 
 // The handle of slot index's object at generation gen.
@@ -996,7 +1149,199 @@ struct ExnLanding {
     Clause          *clause;
 };
 
+// The GC heap (M11, §11.8). A store's GC objects live in one cage at
+// the back of its region: [top - ext, top), top fixed at the region's
+// end, the cage growing down and shrinking after a compaction. The
+// handlers bump ext up to limit without calling gc.cpp, so the cage
+// claims through limit: the region's end is kept at top - limit -
+// gcreserve(limit), and every function that moves limit moves the end
+// with it, affirming first that no back borrow is open (back borrows
+// go below the end; no GC allocation or claim change while one is
+// open). Front allocations in the same run (memory.grow, table.grow,
+// exceptions, API objects) so never take bytes the bump writes. An object is
+// named by the word w = top - its address: 8-aligned, at least GC_PAD +
+// its size, at most ext. The cage's first GC_PAD bytes below top hold
+// no object and stay zero, so every handler's check, (u64)w - fe <=
+// ext - fe, has fe <= GC_MAXSTRUCT <= GC_PAD <= ext and fails for null.
+// A store has no cage until it needs one (gcinit): the instantiation of
+// a module with a struct or array type (ModuleObj.gcrecords), else the
+// first allocation (gcalloc, gcnew: a box). Until then its view is the
+// stand-in (gcnocage): top the end of GcHeap.nocage, ext = limit =
+// GC_NOCAGE, so that the checks a module without records can reach, fe
+// at most GC_NOCAGE (array headers and elements, the casts, a box's
+// test; the verifier admits struct field ops only in a module with
+// records), stay within those zero bytes, and every allocation passes
+// limit to the slow path, which makes the cage.
+// Words in any-hierarchy slots and fields are 32 bits (§4.7): 0 null,
+// bit 0 set an i31 ((v << 1 | 1), low bits 10 an internalized host
+// externref (p << 2 | 2, p < 2^30; larger ones are boxed), low bits
+// 000 an object. Extern-hierarchy words are 64 bits: 3.0's host words,
+// or an externalized any word as it is. So a collector rewrites a
+// traced word exactly when it is nonzero, below 2^32 and 0 mod 8,
+// which no host externref and no exnref handle (low bits 11) is.
+//
+// An object starts with GcHeader: its type, the offset of its record in
+// the store's type table (bits 0-27; bits 28-31 GC_FLAGS, 0 until M12),
+// and an array's length (0 for a struct). A struct's fields follow at
+// their DefType offsets; an array's elements from GC_HEADER, each of
+// its element size. Sizes round up to 8.
+//
+// The type table (GcHeap.tab) holds a record per canonical struct or
+// array type, u32 words at offset r: GT_INFO, the kind (GR_*), final
+// (bit 7) and depth (bits 8-15, at most SWASHM_MAXSUBDEPTH); GT_SIZE,
+// a struct's object bytes or an array's element bytes; GT_COUNT, a
+// struct's field count or an array element's GK_ kind; GT_NTRACED, its
+// traced fields' count; then GT_DISPLAY, depth + 1 record offsets, its
+// ancestors' and its own last; then a struct's fields and the traced
+// fields (GK_ANY, GK_EXTERN, GK_EXN), each off << 4 | kind. A cast to
+// the record at offset t of depth d (the IR carries d and the final bit,
+// GC_CASTFINAL) passes on r == t, fails otherwise for a final target,
+// else tests d <= depth(r) && tab[r + GT_DISPLAY + d] == t. Offset 0 is
+// no record; the box, a struct of one untraced 8-byte host word at
+// GC_HEADER that casts to nothing but any, is at GC_BOXREC; types start
+// at GC_FIRSTREC.
+//
+// A header's record offset is untrusted (a stale host word, a map bug,
+// fuzz_chaos): the table's capacity is a power of two with GC_TABSLACK
+// zero words past it, and handlers index tab[(r & tabmask) + k], k at
+// most GT_DISPLAY + SWASHM_MAXSUBDEPTH, so no read leaves the table.
+// gc.cpp, gcword and gckind check a record start exactly instead: r and
+// r + GT_DISPLAY + depth(r) below ntab, tab[r + GT_DISPLAY + depth(r)]
+// == r.
+enum : i32 {
+    GC_HEADER     = 8,          // bytes of GcHeader
+    GC_PAD        = 65536,      // the cage's dead bytes below top
+    GC_NOCAGE     = 16,         // the stand-in's bytes (GcHeap.nocage)
+    GC_MAXSTRUCT  = GC_PAD,     // a struct object's bytes at most (LIMIT)
+    GC_MINTHRESH  = 65536,      // the trigger's floor, in bytes
+    GC_ROOTWORDS  = 8,          // threshold >= this x root words
+    GC_BYTEFUEL   = 32,         // an object costs its bytes / this
+    GC_WORKFUEL   = 8,          // a collection costs its work / this
+    GC_STACK      = 4096,       // mark stack entries (u32 words)
+    GC_BOXREC     = 8,          // the box's record (above)
+    GC_FIRSTREC   = 16,         // the first type's record
+    GC_TYPEMASK   = (1<<28) - 1,
+    GC_TABSLACK   = 4 + SWASHM_MAXSUBDEPTH + 1,   // zero words past captab
+    GC_CASTFINAL  = 1<<8,       // a cast's depth immediate: target final
+};
+enum : u32 { GR_STRUCT = 1, GR_ARRAY = 2, GR_BOX = 3 };
+enum : i32 { GT_INFO, GT_SIZE, GT_COUNT, GT_NTRACED, GT_DISPLAY };
+static_assert(GC_MAXSTRUCT <= GC_PAD, "every field check is sound");
+static_assert(GC_NOCAGE >= 2*GC_HEADER && GC_NOCAGE < GC_PAD);
+static_assert(GC_TABSLACK == GT_DISPLAY + SWASHM_MAXSUBDEPTH + 1);
+static_assert(SWASHM_MAXSUBDEPTH < GC_CASTFINAL);
+
+// The largest extent: words are 32 bits.
+[[maybe_unused]] static constexpr u64 GC_MAXEXT = 0xfffffff8u;
+
+struct GcHeader {
+    u32 type;                   // record offset | GC_FLAGS << 28
+    u32 len;                    // an array's length; 0 for a struct
+};
+
+// What the handlers read, from the exec (x->gc) on every access: the
+// spike's cage-exec form (§13). The store's copy (GcHeap.view) is the
+// cage's state whenever no exec runs Wasm code; an exec that does holds
+// it in x->gc, from gcenter (run()'s entry, api.cpp's invoke and
+// resume, and in callhostfn first thing after the host function
+// returns, on every status) to gcleave (run()'s return, and before each
+// host call), so that a store's other execs, which run only inside host
+// functions or between calls, see every change. ext only grows in Wasm
+// code, by the bump, never past limit, which the region already gave
+// the cage; gc.cpp changes either copy only with both in step.
+struct GcView {
+    u8  *top;                   // a word w names top - w; before gcinit
+                                //   the stand-in's (gcnocage)
+    u64  ext;                   // bytes in the cage, GC_PAD included
+    u64  limit;                 // ext may grow to this without gcalloc,
+                                //   and the cage's claim on the region:
+                                //   min(the trigger, the region, gcmax)
+    u32 *tab;                   // the type table; moves only when a type
+                                //   registers (an API call)
+    u32  tabmask;               // captab - 1: handlers index a header's
+                                //   record as tab[(r & tabmask) + k]
+};
+
+// A store's mode (M11): the first instantiation of a module that needs
+// one fixes it (gcmodeof). A module needing the other is SWASHM_BADCALL:
+// a non-GC module's frames hold extern words its maps don't trace
+// exactly, so it may not share a store with one that makes objects.
+enum : i32 { GCM_NONE, GCM_PLAIN, GCM_GC };
+
+// The store mode m needs (§11.8): GCM_GC for a GC module that can make
+// objects or externalized words, with a struct or array type or a GC
+// instruction; GCM_PLAIN for a module loaded without SWASHM_F_GC, whose
+// maps are not exact; GCM_NONE, either, for a GC module with neither,
+// such as a 2.0 module loaded with features 0: its maps are exact and
+// it makes no GC word, so it fits both, and fixes no mode (§2.5).
+[[maybe_unused]] static i32 gcmodeof(ModuleObj *m)
+{
+    if (!gcmodule(m)) {
+        return GCM_PLAIN;
+    }
+    return m->gcrecords || m->gcops ? GCM_GC : GCM_NONE;
+}
+
+struct GcSpan {                 // rooted words outside the cage: an eager
+    u64 *words;                 //   element segment's (instance.cpp)
+    u8  *dropped;               // its instance's elemdropped, or 0: the
+    i64  n;                     //   collector skips the span once bit seg
+    i32  seg;                   //   is set, so elem.drop stays one store
+};
+
+struct GcHeap {                 // the store's GC heap (M11, §11.8)
+    GcView          view;       // see GcView
+    i32             mode;       // GCM_*
+    u64             max;        // the cage's extent at most: conf.gcmax,
+                                //   else GC_MAXEXT, 8-aligned
+    u64             live;       // object bytes the last collection kept
+    u64             threshold;  // collect when ext - GC_PAD - live would
+                                //   pass it: max(GC_MINTHRESH, live,
+                                //   GC_ROOTWORDS x root words)
+    i64             ncollect;   // collections so far
+    i32             ntab, captab;   // type table words; captab a power
+                                    //   of two, GC_TABSLACK zeros past it
+    b32             exnfields;  // a record has a GK_EXN field: exception
+                                //   collections cross-trace (§11.8)
+    swashm_Global **globals; i32 nglobals, capglobals;  // traced, store-wide
+    swashm_Table  **tables;  i32 ntables,  captables;
+    GcSpan         *spans;   i32 nspans,   capspans;
+    u64            *roots;   i32 nroots,   caproots;    // the host's
+    i32             freeroot;   // swashm_root's free list, -1 none: a
+                                //   free entry holds 1<<63 | (next + 1)
+                                //   << 2 | 3, odd and past 2^32, so no
+                                //   collector touches it (gc.cpp)
+    u64             nocage[GC_NOCAGE/8];    // the stand-in: zero for life
+};
+
+// Make g's view the stand-in for a store without a cage (above), in
+// swashm_newstore. Does g have its cage (gcinit)?
+[[maybe_unused]] static void gcnocage(GcHeap *g)
+{
+    g->view.top   = (u8 *)(g->nocage + GC_NOCAGE/8);
+    g->view.ext   = GC_NOCAGE;
+    g->view.limit = GC_NOCAGE;
+}
+
+[[maybe_unused]] static b32 gccaged(GcHeap *g)
+{
+    return g->view.ext >= (u64)GC_PAD;
+}
+
+// Region bytes the collector borrows below the cage's claim for an
+// extent ext (§11.8): the start and mark bitmaps, one bit per 8-byte
+// granule each, a u32 prefix count per bitmap word, and the mark stack.
+// 0 for an unused cage. The region's end is top - limit -
+// gcreserve(limit).
+[[maybe_unused]] static u64 gcreserve(u64 ext)
+{
+    u64 words = (ext + 511) / 512;
+    return ext ? 20*words + 4*(u64)GC_STACK : 0;
+}
+
 enum : u32 { MEM_HOOKED = 1u<<8 };  // swashm_Memory.flags: from the hook
+enum : u32 { TABLE_FAMSHIFT = 8 };  // swashm_Table.flags: the element
+                                    //   type's family (tablefam, M11)
 
 struct MemoryObj {
     u32              magic;     // M_MEM
@@ -1060,12 +1405,24 @@ struct InstanceObj {
     swashm_Tag     **tags;
     u8              *elemdropped;   // one bit per segment
     u8              *datadropped;
+    u32             *gcrecs;    // M11, GC modules: per module type, its
+                                //   record offset (GcHeap.tab), 0 for a
+                                //   function type; 0 in other modules
+    u64            **elemwords; // M11, GC modules: per segment, its eager
+                                //   words (rooted, GcSpan), or 0 (lazy)
+    i32             *elemspans; // M11, GC modules: per segment, its span's
+                                //   index in GcHeap.spans, or -1 (lazy)
 };
 
 struct ExecObj {
     u32              magic;     // M_EXEC
     i32              state;     // EXEC_*
     swashm_Store    *store;
+    GcView           gc;        // M11: the cage, while this exec runs
+                                //   Wasm code (GcView); x->debt also
+                                //   carries a GC collection's fuel. At
+                                //   the head, so top, ext and limit are
+                                //   within one ldp's immediate reach
     u64             *stack, *stackend;  // value stack
     Frame           *recs, *recend;     // frame records, separate from slots
     Activation      *acts;      // conf.reentry entries: acts[0..depth)
@@ -1155,11 +1512,30 @@ struct StoreObj {
     swashm_Memory  *hooked;     // memories from the hook, for release
     swashm_Exec    *execs;
     ExnHeap         exns;       // 3.0 (§11.7)
+    GcHeap          gc;         // M11 (§11.8)
 };
 
 }   // namespace swashm_internal
 struct swashm_Store : swashm_internal::StoreObj {};
 namespace swashm_internal {
+
+// The cage's state passes between a store and the exec running Wasm in
+// it (GcView, M11): gcenter where run() starts or continues (api.cpp's
+// enter, and interp.cpp's callhostfn after a host function returns),
+// gcleave where it stops (enter after run() returns, callhostfn before
+// a host function runs). gc.cpp and exn.cpp functions that run() calls
+// with x (gcalloc, unwind) gcleave first and gcenter last. Both are a
+// few copies, unconditional, but callhostfn cuts them to what changes
+// (interp.cpp's gchostleave and gchostenter, §11.8).
+[[maybe_unused]] static void gcenter(swashm_Exec *x)
+{
+    x->gc = x->store->gc.view;
+}
+
+[[maybe_unused]] static void gcleave(swashm_Exec *x)
+{
+    x->store->gc.view = x->gc;
+}
 
 struct LinkEntry {              // one (module, name) definition: a hash trie
     swashm_Str     module;      //   keyed by both names (M2 may revise)
@@ -1865,3 +2241,154 @@ enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
                                            u64 *args, i32 status);
 [[maybe_unused]] static Catch  *catchat(Code *, i32 cell);
 [[maybe_unused]] static RefMap *refmapat(Code *, i32 cell);
+
+// exn.cpp → gc.cpp and back (M11, §11.8): an exception collection in a
+// store whose type table has a GK_EXN field (GcHeap.exnfields) runs one
+// joint mark to a fixpoint. After marking its own roots it calls
+// gcexntrace: a mark of the GC heap (in the GC reserve, no compaction,
+// §11.8's candidate rules) from the GC roots EXCLUDING exception
+// payloads, calling exnmarkword on every exnref field of a marked
+// object, returning its work, which exncollect adds to its own, once
+// both heaps' worklists are empty. exnmarkword marks the exception a
+// word names, if exnget accepts it, and traces it as exncollect's own
+// roots are: its exnref payload slots likewise, its GC-traced payload
+// slots through gcexnmark, which marks into the same GC mark. Every
+// marked exception's GC payload words go through gcexnmark, so a cycle
+// through both heaps that nothing reaches dies.
+[[maybe_unused]] static void exnmarkword(swashm_Store *, u64 w);
+
+// GC (M11, §11.8). The contract's text there governs where it is more
+// exact.
+//
+// types.cpp. vtgctraced: is a value of type t traced in a GC module
+// (gcmodule)? exnref and (ref exn), and any, eq, struct, array, extern
+// and a concrete struct or array type, nullable or not; not i31, none,
+// noextern, noexn, func, nofunc or a concrete function type. For the
+// translator's exact maps (CodeGc), the verifier and m->typepats.
+// cvgctraced likewise for a canonical value type in s, for the
+// collectors (exception payloads by tag type, globals, tables) and the
+// registration of globals and tables (gcroot).
+[[maybe_unused]] static b32 vtgctraced(swashm_Module *, ValType t);
+[[maybe_unused]] static b32 cvgctraced(swashm_Store *, u64 cv);
+
+// types.cpp. canontab makes s's type table (GcHeap.tab) with the box's
+// record at GC_BOXREC if it has none, and is a no-op once it has: every
+// GC instantiation calls it in phase 2, beside gcinit, since a GC module
+// without struct and array types makes no record but may box an
+// externref. canonbytes (so plan's sizing) and canonbound count it for
+// every GC module (M11 types' contract change).
+[[maybe_unused]] static void canontab(swashm_Store *);
+
+// valid.cpp → valid_gc.cpp: every GC opcode (WC_GC: 0xFB and ref.eq),
+// after the opcode, under GC. validgc decodes the immediates, checks
+// them and the operand types with valid.ml's messages, and calls the
+// hooks below with the timing above. module.cpp → valid_gc.cpp:
+// consttype types one top-level instruction of a constant expression
+// of a GC module, row with immediates x and y as module.cpp's walker
+// decoded them (y: array.new_fixed's count, else 0), on stack[0..*n),
+// cap entries at most: it returns 0 having popped and pushed, or the
+// message of the instruction's type error. module.cpp keeps constness
+// and the errors' order, and uses consttype for every row of a GC
+// module's constant expressions, its own typing elsewhere.
+[[maybe_unused]] static void validgc(Xlat *, Reader *, i32 wop);
+[[maybe_unused]] static char const *consttype(swashm_Module *, i32 row,
+                                              u64 x, u64 y, ValType *stack,
+                                              i32 *n, i32 cap);
+
+// valid_gc.cpp → xlat_gc.cpp: the GC hooks. xgc serves every GC
+// instruction but the casts, a its type index (0 for none), b its
+// second immediate: a field index, array.new_fixed's count, a data or
+// element segment, array.copy's source type, else 0. xcast serves
+// ref.test and ref.cast (wop, from the 0xFB rows), from the operand's
+// type to the target. xbrcast serves br_on_cast and br_on_cast_fail,
+// target the label's frame, as xbr's; the branch carries to, the fall
+// through from minus to, as valid.ml types them.
+[[maybe_unused]] static void xgc(Xlat *, i32 wop, u32 a, u32 b);
+[[maybe_unused]] static void xcast(Xlat *, i32 wop, ValType from,
+                                   ValType to);
+[[maybe_unused]] static void xbrcast(Xlat *, i32 wop, Ctl *target,
+                                     ValType from, ValType to);
+
+// gc.cpp: the GC heap.
+//
+// gcinit gives s its cage, replacing the stand-in (gcnocage): the
+// GC_PAD bytes below top and their reserve, GC_PAD + gcreserve(GC_PAD)
+// region bytes, with ext = limit = GC_PAD. instance.cpp runs it at the
+// first instantiation of a module with records (m->gcrecords), which
+// instancebound and planbytes count, after phase 2's a->end = end
+// (plan()'s back borrow closed) and before initglobals; gcalloc and
+// gcnew run it at a store's first allocation otherwise. It returns 0 on
+// a full region, changing nothing; once done it does nothing and
+// returns 1.
+//
+// gcalloc is run()'s slow path (its collecting exit), reached when ext +
+// size passes limit (always, before the cage: it makes it first, or
+// fails SWASHM_OOM): collect first if the trigger would pass, then
+// raise limit (and the claim, the region's end) as far as the trigger,
+// the region, gcmax and GC_MAXEXT allow, at least to ext + size when
+// that fits; else collect once and retry. It adds the work /
+// GC_WORKFUEL to x->debt. Then the handler reruns, and its charge pays
+// the object's bytes and (its debt path) the debt before it writes. It
+// returns
+// SWASHM_OK, or SWASHM_OOM when size does not fit even after a
+// collection, which ends the call (not resumable) and leaves the store
+// usable. x->r is synced, every frame of every exec in s is at a pause
+// point, and x->gc is the cage's state (gcleave and gcenter inside).
+//
+// gcnew makes an object outside run(): for constant expressions and
+// eager element segments (instance.cpp). rec its record, len an array's
+// length; the header written, every byte after it zero. It never
+// collects, so every word the caller holds stays valid; its bytes count
+// toward the trigger, and it claims exactly what its object needs (and
+// the cage first, gcinit, if s has none). It returns the word, or 0
+// when the region has no room. gccollect runs a
+// whole collection from the exact roots (the slots of a call in
+// progress excluded, a host call's argument copy, which callhostfn
+// keeps above its slots in a GC store, included, §11.8), every
+// candidate checked, with
+// every frame at a pause point and every exec's view left (gcleave), and
+// returns its work: the swashm_testgc hook and gcalloc's.
+//
+// gcroot registers a global or table whose type cvgctraced accepts
+// (exactly one of g and t) as a store-wide root for life, at creation:
+// store.cpp's swashm_newglobal and swashm_newtable, and instance.cpp for
+// a module's own. gcspan registers an eager segment's words likewise
+// (instance.cpp), unrooted once segment seg's bit in dropped is set
+// (elem.drop, or applied as active: no handler work, §10.3), dropped 0
+// for never. Both return 0 on a full
+// region, changing nothing; gcrootbytes is the region they need for ng
+// more globals, nt more tables and ns more spans, for instantiate's
+// sizing, and gcrootbound its store-independent bound, amortized at 4
+// entries each (§3.8). gcbound is swashm_gcbytes' arithmetic, -1 for a
+// bad argument.
+//
+// gcword is cvword's GC part (store.cpp): whether w is a word of
+// canonical type cv in s, for a cv cvgctraced accepts or i31: null only
+// where nullable, an i31 where cv admits one, an object whose header is
+// a record of a subtype of cv within the cage, a host externref or an
+// externalized word for the extern hierarchy. gchold, gcheld and gcdrop
+// are the host's roots (api.cpp's swashm_root, swashm_rootget and
+// swashm_unroot): gchold returns a root, >= 1, or 0 on a full region.
+// gcexnmark marks a payload's GC word into gcexntrace's mark (above).
+// gcverify walks the heap and checks every object, record, traced word
+// and root (stress mode, swashm_testgc, unit_gc.inc), returning 0 on
+// the first violation.
+[[maybe_unused]] static b32  gcinit(swashm_Store *);
+[[maybe_unused]] static i32  gcalloc(swashm_Exec *, u64 size);
+[[maybe_unused]] static u32  gcnew(swashm_Store *, u32 rec, u32 len);
+[[maybe_unused]] static i64  gccollect(swashm_Store *);
+[[maybe_unused]] static b32  gcroot(swashm_Store *, swashm_Global *g,
+                                    swashm_Table *t);
+[[maybe_unused]] static b32  gcspan(swashm_Store *, u64 *words, i64 n,
+                                    u8 *dropped, i32 seg);
+[[maybe_unused]] static iz   gcrootbytes(swashm_Store *, i32 ng, i32 nt,
+                                         i32 ns);
+[[maybe_unused]] static iz   gcrootbound(i32 ng, i32 nt, i32 ns);
+[[maybe_unused]] static iz   gcbound(i64 live, i64 young, i64 roots);
+[[maybe_unused]] static b32  gcword(swashm_Store *, u64 cv, u64 w);
+[[maybe_unused]] static i32  gchold(swashm_Store *, u64 w);
+[[maybe_unused]] static u64  gcheld(swashm_Store *, i32 root);
+[[maybe_unused]] static void gcdrop(swashm_Store *, i32 root);
+[[maybe_unused]] static i64  gcexntrace(swashm_Store *);
+[[maybe_unused]] static void gcexnmark(swashm_Store *, u64 w);
+[[maybe_unused]] static b32  gcverify(swashm_Store *);

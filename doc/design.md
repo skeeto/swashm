@@ -154,11 +154,11 @@ src/defs.cpp            internal structs and cross-file prototypes: the
                         frozen interface between agents
 src/wasmops.inc         X-list of Wasm opcodes; includes, in order,
                         wasmops_core.inc, wasmops_ctl.inc, wasmops_simd.inc
-                        (3.0: wasmops_exn.inc)
+                        (3.0: wasmops_exn.inc, then wasmops_gc.inc)
 src/irops.inc           X-list of IR ops; includes, in order, irops_ctl.inc,
                         irops_int.inc, irops_float.inc, irops_mem.inc,
                         irops_ref.inc, irops_simd.inc, irops_fused.inc
-                        (3.0: irops_exn.inc)
+                        (3.0: irops_exn.inc, then irops_gc.inc)
 src/numeric.cpp         scalar numerics on bits: rounding, conversions,
                         min/max, software sqrt
 src/simd.cpp            v128 lane helpers, big-endian swaps
@@ -194,6 +194,15 @@ src/xlat_exn.cpp        3.0 (M10): catch tables, clauses, reference maps;
 src/exn.cpp             3.0 (M10): exception heap, throw routine, collector;
                         included after store.cpp
 src/h_exn.inc           3.0 (M10): THROW, THROWREF; included by run()
+src/valid_gc.cpp        GC (M11): the 0xFB group and ref.eq, GC constant
+                        expressions; included after valid_exn.cpp
+src/xlat_gc.cpp         GC (M11): GC IR, casts; included after
+                        xlat_exn.cpp
+src/gc.cpp              GC (M11): the cage, allocation slow path, roots,
+                        the mark-compact collector, heap verifier;
+                        included after exn.cpp
+src/h_gc.inc            GC (M11): the irops_gc.inc handlers; included by
+                        run() after h_exn.inc
 
 tests/CMakeLists.txt    unit, API, header, consumer, unityhost, spec suites
 tests/unit.cpp          white-box tests: #include "../src/swashm.cpp", then
@@ -202,7 +211,7 @@ tests/unit.cpp          white-box tests: #include "../src/swashm.cpp", then
 tests/unit_*.inc        one fragment per area and owner (§9.3): alloc,
                         reader, valid, simdv, numeric, types, xlat,
                         xlat_simd, verify, fuel, store, memref, simd,
-                        core, exn, region
+                        core, exn, region, gc
 tests/api.c             every API function, C99 -pedantic
 tests/interrupt.c       swashm_interrupt from another thread (TSan, M4)
 tests/header.c          #include "../swashm.h", compiled as C99, C11, C++20
@@ -228,13 +237,16 @@ tests/features.inc      per-file feature needs for the spec runner
 tests/wast/*.wast       swashm's own scripts: fuel, limits, API behavior
 tests/wast/types/       swashm's rec-group and subtyping scripts, in
                           text, converted by wasm-tools (M9)
+tests/wast/gc/          swashm's GC scripts: fuel, collections, limits,
+                          roots, converted by wasm-tools (M11)
 
 fuzz/smith.cpp          generator of valid modules, with fuel twin;
 fuzz/smith_*.cpp          per-area fragments (core, simd, tail, mem,
-                          refs, exn)
+                          refs, exn, gc)
 fuzz/fuzz_*.cpp         targets (§9.5), fuzz_validdiff included;
                         fuzz/main_fuzz.cpp drives AFL++ and corpus replay
 fuzz/slowverify.cpp     independent IR checker for fuzz_verify
+fuzz/fuzz_verify_gc.wat fuzz_verify's built-in GC module (M11)
 fuzz/corpus/            minimized seeds per target
 fuzz/corpusdigest.cpp   smith's modules from the corpus against
                         fuzz/corpus.digest (M6)
@@ -242,7 +254,9 @@ fuzz/regress/           every finding, replayed by CTest
 fuzz/ledger.md          one line per fuzzing campaign
 fuzz/campaign.sh        runs a campaign's CPU-hour budget per target (M4)
 bench/kernels/          the interp-bench kernels (IN §4.14), plus simd,
-                        hostcall, big, tailcall and throw (§10.1)
+                        hostcall, big, tailcall and throw (§10.1), and
+                        from M11 the gc_* kernels with their linear-memory
+                        twins (§11.8)
 bench/swashm-bench.cpp  load, instantiate, run(n), print checksum and time
 bench/run.py            harness, run with `uv run`
 tools/symcheck.cmake    undefined-symbol allowlist gate
@@ -725,11 +739,13 @@ host function that makes a reentrant call must fetch it again afterwards.
 | access | `export`, `exportat`, `memoryof`, `externtype`, `functypeof`, `membytes`, `memgrow`, `globalget`, `globalset`, `tablesize`, `tableget`, `tableset`, `tablegrow` |
 | calls | `call`, `callraw`, `resume`, `abandon` |
 | exceptions (3.0) | `newexn`, `throw`, `exntag`, `exnargs` |
-| region sizing (§3.8) | `storebytes`, `execbytes`, `instancebytes`, `externbytes`, `linkerbytes`, `exnbytes` |
+| GC (3.0) | `root`, `rootget`, `unroot`, `gckind`, `i31`, `i31value` |
+| region sizing (§3.8) | `storebytes`, `execbytes`, `instancebytes`, `externbytes`, `linkerbytes`, `exnbytes`, `gcbytes` |
 | diagnostics | `backtrace`, `statusname` |
 
-That is 61 functions. The exception functions returned `BADCALL` or 0
-until M10; the sizing functions came with Prospero's requests (§17).
+That is 68 functions. The exception functions returned `BADCALL` or 0
+until M10; the GC functions and `gcbytes` came with M11; the other
+sizing functions came with Prospero's requests (§17).
 
 
 
@@ -842,6 +858,19 @@ until the host discards the region. Temporary work (the collector's mark
 stack in 3.0, sort buffers) borrows the back and returns it before the
 function returns.
 
+**The GC cage (M11, §11.8)** sits at the very back, above every borrow:
+its top is the region's end at `swashm_newstore`, fixed for life, and
+it grows down as GC objects are allocated and moves back up when a
+compaction frees space. The cage claims up to its `limit`, the extent
+the handlers may bump to without calling `gc.cpp`, and the region's end
+is kept at that claim's bottom less the collector's reserve
+(`gcreserve(limit)`), so front allocations made while Wasm runs never
+take bytes the bump may write, back borrows go below both, and neither
+a GC allocation nor a claim change happens while one is open (an
+`affirm` in `gc.cpp`; §11.8 lists the audit of every `makeback` on the
+store region). A store that never instantiates a GC module has an empty
+cage and no reserve.
+
 | Object | Allocated by | Size |
 |---|---|---|
 | Store | `newstore` | about 300 B |
@@ -854,6 +883,7 @@ function returns.
 | Global, Tag | `instantiate`, `newglobal`, `newtag` | 48 B, 32 B |
 | Linker entry | `define` | about 64 B + names |
 | exception objects (3.0) | catch with `_ref`, an uncaught throw, `newexn` | 16 B + 8 B per payload slot, in 16 KiB blocks reused after collections, within `swashm_exnbytes` |
+| GC objects (M11) | allocating GC instructions, GC constant expressions | 8 B header + packed fields, in the cage at the region's back (§11.8), within `swashm_gcbytes` |
 
 **Instantiation sizes before it allocates** (§8.1):
 - It computes an upper bound of every byte it will take: the sum of
@@ -1045,6 +1075,9 @@ before `swashm_newstore`, and no creep once it runs.
 - The exception heap's use is a high-water mark within
   `swashm_exnbytes(live, slots, roots)`. There is no cap on the heap of
   its own; the region is the cap.
+- The GC heap's cage (M11) stays within `swashm_gcbytes(live, 0,
+  roots)`, capped by `swashm_Config.gcmax` when that is smaller; it
+  shrinks after compactions, so its use is not a high-water mark.
 - Running out of region stays a clean `SWASHM_OOM`: a throw that finds
   no room even after a collection ends the call, not resumable, the
   exec idle and the store usable (§3.4, §11.7).
@@ -1069,6 +1102,7 @@ predicted.
 | `swashm_externbytes(type, conf)` | one host extern by kind: a function or tag with its `newfunctype` (`canonhost`'s type and borrowed values), a table at min elements, a global, a memory at min pages unless hooked |
 | `swashm_linkerbytes(entries, namebytes)` | `newlinker`, then a LinkEntry and the copied names per new name |
 | `swashm_exnbytes(live, slots, roots)` | the exception heap over the store's life |
+| `swashm_gcbytes(live, young, roots)` | the GC heap over the store's life (M11, §11.8) |
 
 A region of `storebytes`, plus `execbytes` per exec, `instancebytes`
 per instance, `externbytes` per host extern and `linkerbytes` per
@@ -1119,6 +1153,31 @@ the slot table and its marks to double up to a threshold's worth of
 smallest objects, about 490 KiB in all.
 Not counted: slots retired at a spent generation (§11.7), about 40 bytes
 per 2^32 exceptions made.
+
+**The GC heap's bound (M11).** The cage takes `GC_PAD` (64 KiB) once,
+when the store first needs it (§11.8's `gcinit`): at the first
+instantiation of a module with a struct or array type, which
+`instancebound` counts, else at the first allocation, within
+`swashm_gcbytes`. A store whose modules have no such type and allocate
+nothing takes no region for GC. Then, with l = `live` and r = `roots`, a
+collection leaves the extent at `GC_PAD` + the kept bytes and the
+threshold at t = max(64 KiB, kept, 8 × r); an allocation collects before
+the bytes allocated since would pass t, so the extent stays within e =
+`GC_PAD` + l + t + the largest single object, which `live` already
+counts, and the region the cage takes is e + `gcreserve(e)` (the start
+and mark bitmaps, the prefix counts and the mark stack, about 1/26 of e
+and 16 KiB). The claim is the cage's `limit`, which is at most e:
+`GC_PAD` + kept + t, or a single object's need, which `live` counts.
+`gcbytes` returns that, rounded up to 8; `young` is M12's and must be 0.
+Constant expressions and eager segments allocate without collecting
+(`gcnew`), counting toward the trigger, so the next allocation in Wasm
+collects; they are within `live` as reachable objects. The GC root lists
+(traced globals, tables and eager segments, `gcroot`, `gcspan`) follow
+the exception heap's: 4 entries per registration in `externbytes` and
+`instancebytes` (`gcrootbound`), and `storebytes`' slack for their
+doublings; the host's roots (`swashm_root`) double the same way, a
+constructor's region outside calls. Running out stays a clean
+`SWASHM_OOM`, as a throw's.
 
 **The entry collection.** `invoke` (api.cpp) calls `exnsettle` when an
 outermost call (no activation running in the store) of a Wasm function
@@ -1231,6 +1290,11 @@ enum : u32 {
   `VT_NULLABLE`, so the public `SWASHM_FUNCREF` (0x70) means funcref as
   in the binary shorthand; concrete indexes move to the upper 32 bits.
 
+**GC (M11).** The GC abstract heap types (any, eq, i31, struct, array,
+none) take the type codes `swashm.h` had reserved; a concrete index may
+name a struct or array type. `vtgctraced` and `cvgctraced` say which
+types a collector traces (§11.8).
+
 ### 4.2 Defined types and rec groups
 
 ```cpp
@@ -1257,6 +1321,13 @@ The type section is canonicalized within the module at load:
   including 3.0's iso-recursive equivalence.
 - In 2.0 every type is a singleton group, and `canon` merely dedupes
   identical function types.
+
+**GC (M11).** A struct or array `DefType` has `nparams` fields (1 for an
+array, its element), `fields` (`FieldType`: storage type, with `ST_I8`
+and `ST_I16` for packed fields, mutability, kind `GK_*`, offset) and
+`size`, the object's bytes (an array's header alone); the layout rules
+are §11.8's. In a GC module, `m->typepats` holds two pattern indexes per
+type (params, results) into `m->refbits`, -1 when none is traced.
 
 ### 4.3 Canonical types in a store
 
@@ -1300,6 +1371,11 @@ struct CanonType {              // one canonical defined type, per store
   `f->type->depth > want->depth && f->type->supers[want->depth] == want`.
 - **Canonical types never live in a module.** perf kept them in the
   first instantiator's perm, which risked type confusion after a reset.
+
+**GC (M11).** A canonical struct or array type gets a record in the
+store's GC type table (§11.8), named by `CanonType.gcrec`; `CV_MUT`
+marks a mutable field in canonical values. Records are made with their
+types and counted by `canonbytes` and `canonbound`.
 
 ### 4.4 Module and code
 
@@ -1369,6 +1445,13 @@ struct swashm_Module {
 - **Offsets and global initializers** stay as validated bytes and are
   evaluated at instantiation. That path isn't hot, and one evaluator
   serves both 2.0 and extended constants.
+
+**GC (M11).** A GC module's `Code` has `gc`, a `CodeGc` of arrays
+parallel to its nodes, reflocal spans and maps: each node's and span's
+pattern (-1, every slot traced), each map's `mapwasm` (traced values on
+the Wasm operand stack there), and `nlocals`, its traced locals. The
+maps are exact (§11.8). `ElemItem` gains `ITEM_EXPR`, an item that is a
+general constant expression, in `ElemSeg.exprs`.
 
 ### 4.5 Store, exec and frame records
 
@@ -1445,6 +1528,11 @@ wrong, can overwrite a return address, a frame pointer or an instance
 pointer. This fixes perf's records-in-frames flaw, where a slot bug could
 hijack control.
 
+**GC (M11).** `StoreObj.gc` is the GC heap (`GcHeap`: the view, mode,
+table, root lists, counters); `ExecObj.gc` is the view (`GcView`: top,
+extent, limit, table) while that exec runs Wasm, which the handlers
+read on every access (§11.8: `gcenter`, `gcleave`).
+
 ### 4.6 Instances and runtime objects
 
 ```cpp
@@ -1519,6 +1607,11 @@ array. The IR names other functions only through `Code *` (direct calls
 within the module) or through `inst->funcs` (imports, tables), so code is
 instance-independent and shared.
 
+**GC (M11).** A GC module's instance has `gcrecs`, the record offset per
+module type (0 for a function type), and `elemwords`, its eagerly
+evaluated element segments' words (rooted with `gcspan`, emptied by
+`elem.drop`), or 0 per lazy segment.
+
 ### 4.7 References
 
 | Reference | Word (u64) |
@@ -1527,10 +1620,13 @@ instance-independent and shared.
 | funcref | `swashm_Func` pointer, zero-extended; low bits 00 |
 | externref | `(payload << 2) \| 2`, payload below 2^62 |
 | exnref (3.0) | handle `generation << 32 \| index << 2 \| 3` (§11.7) |
-| GC, reserved | object pointer (low bits 00), i31 as `(v << 1) \| 1` |
+| any hierarchy (M11) | 32 bits, zero-extended: object word (cage offset, low bits 000), i31 `(v << 1) \| 1`, internalized host externref `p << 2 \| 2` below 2^32, else a box (§11.8) |
+| externref holding an externalized any word (M11) | the any word as it is |
 
 exnref and the any hierarchy never mix (no conversion exists between
-them), so their encodings may overlap.
+them), so their encodings may overlap; one collector rule (rewrite a
+word that is nonzero, below 2^32 and 0 mod 8) still tells objects from
+every other kind (§11.8).
 
 **Handlers are memory-safe for any slot contents.** Wasm cannot forge a
 reference, because no instruction turns an integer into one. A translator
@@ -1542,13 +1638,23 @@ slot:
   (`table.set`, `table.fill`, `table.grow`), where they are called from a
   slot (`call_ref`, 3.0), and at the API boundary (call arguments, host
   results, `tableset`, `globalset`). The check: the word lies inside the
-  store region (`word - lo < span`), is 8-aligned, and points at an
-  object with `M_FUNC` magic and this store. Failure is
+  region's allocated front (`word - lo < beg - lo`), is 8-aligned, and
+  points at an object with `M_FUNC` magic and this store. Failure is
   `SWASHM_TRAP_INTERNAL` inside Wasm and `SWASHM_BADCALL` at the API.
+  The front, not the whole region: a region reused after an earlier
+  store at the same address may hold that store's functions past the
+  front, magic and store field intact, and every block the front takes
+  is zeroed or fully written (a grown table's spare tail and exception
+  heap blocks included), so no stale function survives below it (M11
+  gate round v1).
 - Tables therefore hold only checked words. `call_indirect`, the hot
   path, does no extra work.
 - **exnref handles** are checked on every use (§11.7). Externref words are
   never followed.
+- **GC object words** (M11) are offsets into the store's cage, checked
+  against its extent with one compare before every access (§11.8); a
+  wrong word reaches a wrong object or traps, never memory outside the
+  cage (I13). The API checks them with `gcword`.
 
 This keeps perf's pointer speed and safe's property that a forged
 reference cannot reach wild memory. A residual risk remains in default
@@ -1787,9 +1893,13 @@ use more than 25% of its budget.
     with 3.0's type readers);
   - `return_call_ref` needs both `TAILCALL` and `FUNCREFS`.
 - **GC constructs** get `SWASHM_LIMIT` "unsupported feature: gc" when the
-  mask includes 3.0 typing (`FUNCREFS`): struct and array types, the
-  0xFB prefix, and `ref.eq` (0xD3). Under a 2.0 mask they are
-  MALFORMED, as 2.0 says.
+  mask includes 3.0 typing (`FUNCREFS`) but not `GC`: struct and array
+  types, the 0xFB prefix, `ref.eq` (0xD3), the GC abstract heap types and
+  GC constant expressions. Under a 2.0 mask they are MALFORMED, as 2.0
+  says. From M11, `GC` brings `FUNCREFS` and lifts the refusal; it
+  joins the implemented mask and `SWASHM_F_V3` at M11's integration,
+  and until then `features()` strips it, so every verdict and message
+  under any mask is master's (§11.8).
 - With `FUNCREFS`, rec groups and declared subtypes of *function* types
   are supported (M9), because the canonicalization machinery is the
   same.
@@ -2079,6 +2189,9 @@ struct Label {
 | throw (3.0) | frames passed + clauses examined, before unwinding |
 | exception object (3.0) | + bytes / 32 when one is allocated |
 | collection (3.0) | its work / 8, as debt, paid in the charge of the throw that caused it (§11.7) |
+| GC object (M11) | + bytes / 32 when one is allocated, before it is written |
+| `array.fill`, `array.copy`, `array.init_data`, `array.init_elem` (M11) | + n × element bytes / 32, after the bounds checks and before any work |
+| GC collection (M11) | its work / 8, as debt, paid in the charge of the allocation that caused it; the work counts root words, objects, fields, bitmap words walked, runs and granules moved (§11.8) |
 
 The default fuel is `SWASHM_FUELMAX` (2^62), effectively unlimited.
 Divisions round down.
@@ -2086,8 +2199,8 @@ Divisions round down.
 **Regions are Wasm basic blocks.** A region is a maximal run of
 instructions entered only at its first instruction and left only at its
 last. It ends:
-- at a conditional branch (`br_if`, `if`, `br_on_*`), whose fall-through
-  starts a new region;
+- at a conditional branch (`br_if`, `if`, `br_on_*`, `br_on_cast*`),
+  whose fall-through starts a new region;
 - at an unconditional transfer (`br`, `br_table`, `return`,
   `unreachable`, `throw`, `return_call*`);
 - before a label that some branch targets.
@@ -2653,10 +2766,26 @@ lists:
   parameter slots. Nodes' spans (n >= 1) lie in the frame, and `up`
   names an earlier node or -1; maps' cells increase below `len`, and
   their tops name a node or -1; reflocals' spans (n >= 1) ascend,
-  disjoint, within the frame. A `Code` without nodes has no maps; one
-  with nodes has a map at every `CHARGES` or `CALLS` instruction's
+  disjoint, within the frame. A `Code` without nodes has no maps, but
+  in a GC module, whose aliases of traced locals take none (§11.8); one
+  with nodes or maps has a map at every `CHARGES` or `CALLS` instruction's
   start and at every non-`TERMINATOR` `CALLS` instruction's return
   cell, the pause points a collection or a throw walks (§11.7).
+- **GC** (M11, §11.8): every op from `IR_GCFIRST` by its format (`NEWS`,
+  `ANEW`, `AX`, `AFILL`, `ACOPY`, `CAST`, `BRCAST`) and its X1/X2 kind:
+  a type index of the right kind (struct for `STRUCTNEW*`, array for the
+  `ARRAY*` ops with one), a data or element index; `NEWS`'s span the
+  type's field slots or n × the element's; the layout immediates (a
+  struct's bytes, an element's log2, a cast's depth and final) equal to
+  the type's; a struct access's ri.i, its field's end, between its size
+  and `GC_MAXSTRUCT`, and a struct access only in a module with records
+  (`m->gcrecords`, whose instantiation makes the cage, §11.8) (I13);
+  the GC acc variants as the others; in a GC
+  module, exact maps:
+  `CodeGc`'s arrays parallel to the node, reflocal and map tables, every
+  pattern -1 or a bitmap inside `m->refbits` covering its span's n
+  bits, `mapwasm` and `nlocals` non-negative; a plain module's `Code`
+  has no `CodeGc` and no GC op, and its `TRAP` no GC trap code.
 - **The accumulator**, as above: an acc variant reads the field the
   `ACCPUT` op just before it wrote.
 - **The offset map**, as §6.14 says: pairs well formed, cells increasing
@@ -2671,7 +2800,8 @@ estimated its cost at 10-25% of load time. M2 measured it with
 21.7% on 40 modules (the kernels, the largest spec2 modules, and the
 generated `big.wasm` and `bigfn.wasm`), 1.4 to 6.6 ns per cell on the
 M4. Its part of `verify.cpp`, from the heading "The verifier" to "The
-linker", stays within 600 lines, for review, which a gate checks (§9.4).
+linker", stays within 700 lines (600 before M11's GC rules, §11.8), for
+review, which a gate checks (§9.4).
 
 **The linker** runs after verification, so it cannot fail:
 - it rewrites op numbers to `labels[op]`, from `run(0, &labels)`;
@@ -3526,7 +3656,7 @@ There are three parties:
 | Layer | Files | Trusted for memory safety |
 |---|---|---|
 | front end: decoder, validator, translator | `reader`, `module`, `types`, `valid*`, `xlat*` | no |
-| TCB: verifier, interpreter, host boundary, store | `verify.cpp` (verifier part), `interp.cpp`, `h_*.inc`, `numeric.cpp`, `simd.cpp`, `store.cpp`, `api.cpp`, `exn.cpp` (3.0) | yes |
+| TCB: verifier, interpreter, host boundary, store | `verify.cpp` (verifier part), `interp.cpp`, `h_*.inc`, `numeric.cpp`, `simd.cpp`, `store.cpp`, `api.cpp`, `exn.cpp` (3.0), `gc.cpp` (M11) | yes |
 
 - **A front-end bug** either produces IR the verifier rejects (a load
   failure, "internal error: IR verification failed") or valid IR that
@@ -3550,6 +3680,7 @@ There are three parties:
 | I10 | every cycle consumes fuel: backward edges cost ≥ 1, calling functions have entry cost ≥ 1, `FUEL` costs ≥ 1 | translator | verifier |
 | I11 | a handler reads all its operands before writing its destination | handlers | review; plain-vs-optimized differential |
 | I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates | handlers | `SWASHM_TEST` slot checks; differential |
+| I13 | a GC object word is followed only after the cage check against `x->gc` (`w - fe <= ext - fe`, fe ≤ `GC_PAD` ≤ ext; without a cage the stand-in's 16 bytes, fe ≤ 16, no struct field op), an array element also after the index and element-end checks, a bulk range with the one element size it moves (from the op's static type); a header's record is used by handlers only masked (`tabmask`, `GC_TABSLACK`), by `gc.cpp` only after the exact record-start check; the collector marks, rewrites and moves only candidate objects (cage, record start, overflow-checked size within the cage), fields within their object within one run, bitmap indexes within ext / 8; the region's end stays at the claim, `top - limit - gcreserve(limit)`, so no front allocation lies where the bump writes; the GC collector reads no slot at or above a call in progress's base (§11.8) | handlers, `gc.cpp`, translator (maps) | verifier (fe between size and `GC_MAXSTRUCT`, struct field ops only in a module with records, layout immediates, cast depth); `affirm`s on the claim; `gcverify` under stress mode; `fuzz_gc`, `fuzz_chaos` (header and field scribbles with forced collections) |
 
 The bounds that hold for any input:
 
@@ -3563,6 +3694,7 @@ The bounds that hold for any input:
 | time in instantiation | linear in the module and the min sizes; 16 × type bytes + 2^16 type probes | §4.3, §8.1 | `LIMIT` |
 | memory at run time | the region or the hook; `mempages`; `tableelems` | growth returns -1 | -1 |
 | exception objects (3.0) | the region | collection first (§11.7) | `OOM` |
+| GC objects (M11) | the region, `gcmax`, 2^32 - 8 bytes of cage | collection first (§11.8) | `OOM` |
 
 ### 9.2 The spec runner
 
@@ -3773,6 +3905,7 @@ converted by wasm-tools like `types/` and needing `EXCEPTIONS`
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
 | `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots |
+| `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, the mark stack's overflow and restart passes, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap; `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8) |
 | `unit_region.inc` | §3.8: the sizing functions' contracts, refusals and exact sizes; regions of exactly the bounds' sum at all 16 offsets, hooked and not; the shared lists' amortization; a fragmenting exception adversary; `exnroom`'s rewind; the entry collection. CTest `unit-steady` (`swashm-unit steady`): a million mixed calls of every outcome in an exact region, worker stores, the use settling, and an OOM replay at growth steps |
 | `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
 | `tests/interrupt.c` | CTest `interrupt` (M4, POSIX threads): `swashm_interrupt` from another thread, the TSan row below |
@@ -3792,6 +3925,7 @@ converted by wasm-tools like `types/` and needing `EXCEPTIONS`
 | `smith-census-m8`, `smith-census-m8-diff`, `smith-census-m8-recurse` | with M8's relaxed SIMD too (`-z`), also its 20 opcodes (under `config.diff` the 14 that alias 2.0's, §11.5) each at least 8 times in 3000 modules: the CTest proof that smith generates relaxed SIMD |
 | `smith-census-m9`, `smith-census-m9-recurse` | with M9's features too (`-w`, M8's included), also `call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null`, `br_on_non_null`, declared subtypes, explicit rec groups and non-null locals, each at least 8 times in 3000 modules: the CTest proof that smith generates M9's features (§11); no `-diff`, wasm3 having no typed references |
 | `smith-census-m10`, `smith-census-m10-recurse` | with M10's too (`-v`, M9's included), also `throw`, `throw_ref`, `try_table`, each clause kind and `ref.is_null` of an exnref in code that may run, and modules with exnref locals, globals, tables and params, defined tags, the host's tag and `tag<k>` imports, and each exception host (smith_exn.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone, since no body runs; no `-diff`, as for M9 |
+| `smith-census-m11`, `smith-census-m11-recurse` | with M11's GC too (`-u`, M10's included), also every 0xFB instruction and `ref.eq` in code that may run (the reader aside), and modules with declared GC subtypes, allocating GC globals, GC tables and segments with allocating items (smith_gc.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone; no `-diff`, as for M9 |
 | `gate-oom/spec2`, `gate-oom/spec3`, `gate-oom/wast` | G-oom (§9.7, M4; spec3 M6): `fuzz_oom`'s sweep over the converted spec2 and spec3 trees and `tests/wast`; not under a cross-compiling emulator |
 | `fuzz-seeds/*`, `fuzz-seeds/spec3/*` | `fuzz_load` and `fuzz_json` replaying every module and script of the converted spec2 and spec3 trees (spec3 M6) |
 | `fuzz-corpus-digest` | `fuzz/corpusdigest.cpp`: the modules smith makes from `fuzz/corpus` for each target on smith, as `fuzz/corpus.digest` records, so the corpus keeps up with smith's input format (M6) |
@@ -3838,10 +3972,10 @@ exactly when the tree took the armhf limit.
 | frames | `tools/stackusage.cmake` | `run()` ≤ 512 B at `-O2` and ≤ 3840 B at `-O0` (§7.7); every function ≤ 3840 B at either level, so Windows needs no stack probes; and `run()` ≤ 16 KiB in an `-O0` `SWASHM_TEST` object (`gate-frames-test-O0`), whose checked slots cost frame, so 32 reentries fit Windows' 1 MiB main stack |
 | dispatch | `tools/dispatch.cmake` (`objdump`) | the indirect-branch count in `run()` at `-O2` stays within 2% of its baseline in `tools/dispatch-baselines.txt`; its stack-pointer operands at most a tenth (at least 4) above their `spills COUNT KEY` baseline there, which catches a compiler undoing `ACCKILL` (M5), and neither `zeroslots()` nor `tailentry()` (M6) calls anything |
 | harden | `tools/harden.cmake` | at most 10 uses of `harden(` in `src/*.cpp` and `src/*.inc`, comments included |
-| verifier size | `tools/verifiersize.cmake` | the verifier part of `verify.cpp`, from the line `// The verifier` to `// The linker`, ≤ 600 lines; a missing heading fails |
+| verifier size | `tools/verifiersize.cmake` | the verifier part of `verify.cpp`, from the line `// The verifier` to `// The linker`, ≤ 700 lines (600 before M11); a missing heading fails |
 | interfaces | `tools/interfaces.cmake` | every cross-file prototype in `defs.cpp`, under `[[maybe_unused]]` or another attribute list such as `[[gnu::noinline]]` (M6), is named in §12.3's code block |
 | design files | `tools/designfiles.cmake` (`gate-design`, M4) | §1.1 names every `tests/*.{c,cpp,cmake}`, `fuzz/*.{cpp,sh}` and `tools/*.{cpp,cmake,wat}` (by path or glob) and every unit fragment's area; §9.3 every `unit_*.inc`; §9.5 every `fuzz_*` target; §17 `spectest.cpp`'s digest constants |
-| design code | `tools/designcode.cmake` (`gate-design-code`, M5) | the version agrees in `swashm.h`, `CMakeLists.txt`, §1.4 and `doc/embedding.md`'s `GIT_TAG` (§16 question 10); §7.1 names every macro of `run()`'s vocabulary; §7.4's host-call listing is `interp.cpp`'s, comments aside, and so is `h_tail.inc`'s copy `tailhost` but for its label (§11.1, M6); §6.13 names `verify.cpp`'s constexpr tables and the `defs.cpp` functions `verify()` calls, its linker paragraph every op `linkcode()` names, and its Tables item every `X2FTABLE` op; §7.3 names every other host-call block (`tailhost`) and §7.4's step 2 every op `callhostfn()` gives the index slot (M6); §9.2's `--strict-text` row names every strict suite and its CTest wiring every spec timeout, §9.3 every `smith-census*` test (M6); §9.5 says of no target with regress inputs that it has none; §12.1 or §12.2 names every `src/*.{cpp,inc}`, and a milestone's §12.2 table has a row for every agent its result names (M6); §6.13 has an item for each milestone item of `verify.cpp`'s header and no "until Mk" for a milestone reached, §7.4's `hoststatus` list names every status but `OK` that `callhostfn()`'s switch handles on its own, and §11.7's first size class, step 1's tail calls and pin-count saver agree with `exnclasses`, `exntailcall()` and `interp.cpp` (M10 fix design v1); no experiment-report phrases; each "N runs, worst ..." in `bench/baseline.md` lists N ratios |
+| design code | `tools/designcode.cmake` (`gate-design-code`, M5) | the version agrees in `swashm.h`, `CMakeLists.txt`, §1.4 and `doc/embedding.md`'s `GIT_TAG` (§16 question 10); §7.1 names every macro of `run()`'s vocabulary; §7.4's host-call listing is `interp.cpp`'s, comments aside, and so is `h_tail.inc`'s copy `tailhost` but for its label (§11.1, M6); §6.13 names `verify.cpp`'s constexpr tables and the `defs.cpp` functions `verify()` calls, its linker paragraph every op `linkcode()` names, and its Tables item every `X2FTABLE` op; §7.3 names every other host-call block (`tailhost`) and §7.4's step 2 every op `callhostfn()` gives the index slot (M6); §9.2's `--strict-text` row names every strict suite and its CTest wiring every spec timeout, §9.3 every `smith-census*` test (M6); §9.5 says of no target with regress inputs that it has none; §12.1 or §12.2 names every `src/*.{cpp,inc}`, and a milestone's §12.2 table has a row for every agent its result names (M6); §6.13 has an item for each milestone item of `verify.cpp`'s header and no "until Mk" for a milestone reached, §7.4's `hoststatus` list names every status but `OK` that `callhostfn()`'s switch handles on its own, and §11.7's first size class, step 1's tail calls and pin-count saver agree with `exnclasses`, `exntailcall()` and `interp.cpp` (M10 fix design v1); no experiment-report phrases; each "N runs, worst ..." in `bench/baseline.md` lists N ratios; §11.8 and §12.2 state `bench/run.py`'s `GC_LIMIT` as the GC kernels' limit (M11 fix design w1) |
 | self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden, verifier size, interfaces, design files and design code fail on fixtures past their limits; the dispatch gate reads canned `objdump` output of each toolchain right |
 | warnings | CI flags | `-Wall -Wextra -Werror` for the library and tests |
 | build cost | nightly | compile time and peak memory of `swashm.cpp` at `-O2`: growth over 25% needs review, against the baseline last accepted in §17 (M3's) |
@@ -3897,13 +4031,14 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run; fuel never increases |
 | `fuzz_stack` | a recursion-heavy smith module | exhaustion at the same depth under any slicing; `EXHAUSTED` and `OUTOFFUEL` never stand in for each other |
 | `fuzz_oom` | any module, a failure index k, an arena size | the k-th allocation fails: always `OOM` with `*perm` restored exactly; a larger arena never fails where a smaller one succeeded; O2 (§3.8): a region of exactly the sizing functions' sum, hooked and not, at an offset from the input, instantiates at fuel 0 as a 48 MiB one does, never `OOM`, in the gate-oom sweeps and every case |
-| `fuzz_chaos` | a smith module and a chaos stream | a test hook writes arbitrary values into live slots between instructions: any outcome but a crash or sanitizer report |
+| `fuzz_chaos` | a smith module and a chaos stream | a test hook writes arbitrary values into live slots between instructions, and from M11 into GC object fields and headers in the cage, then forces collections (`swashm_testgc`): any outcome but a crash or sanitizer report |
 | `fuzz_verify` | a smith module, then random IR mutations | `verify()` and an independent slow checker (`fuzz/slowverify.cpp`, sharing only the format table) agree; accepted IR runs under ASan in chaos mode without a crash |
 | `fuzz_diff` | a smith module | results equal wasm3's (2.0 without SIMD; built out of tree) and libwabt's interpreter (in process, linked from `/opt/homebrew/opt/wabt/lib`), NaNs compared by class |
 | `fuzz_json` | raw bytes | the runner's JSON parser: no crash |
 | `fuzz_validdiff` (M1) | raw bytes | `swashm_load`'s verdict and category (malformed or invalid) equal libwabt's reader and validator cut back to 2.0; built only with `SWASHM_FUZZ_WABT` |
 | `fuzz_api` (M4) | a smith module and an API script | a region store and a hooked store driven through the linker and `swashm_callraw` agree; misuse gets its documented status, never a crash |
 | `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized |
+| `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three; fuel equal in the first three, and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8) |
 
 **smith** (`fuzz/smith.cpp`, with one `fuzz/smith_*.cpp` per feature area
 so agents extend it in parallel) turns input bytes into a valid module:
@@ -5400,35 +5535,854 @@ reasons). Where it is more exact than the text above, it governs.
   its replay; `tests/wast/eh/` is wasm-tools' (`specfiles.cmake`) and
   needs `EXCEPTIONS` (`features.inc`).
 
-### 11.8 GC on the same machinery
+### 11.8 GC (M11)
 
-GC adds object kinds, field access and casts, but no new infrastructure:
-- **Objects** live in the exception heap's blocks, with a header
-  `{CanonType *rtt; u32 len; u32 flags}`. Large arrays take runs of
-  blocks.
-- **Roots** are the same maps, with "traced" extended to the any
-  hierarchy and concrete struct and array types.
-- **Casts** (`ref.test`, `ref.cast`, `br_on_cast*`) are null and i31
-  tests, then the display check (§4.3), O(1).
-- **Element segments** with `struct.new` items make identity
-  observable, so GC instances evaluate them eagerly, once, into rooted
-  arrays (lazy evaluation, §8.3, stays for non-GC items).
-- **Constant expressions** may allocate at instantiation, under the
-  heap's limits.
-- **Externrefs.** `any.convert_extern` and `extern.convert_any` keep the
-  word, which the reserved encoding allows (§4.7).
-- **Cost to non-GC code**: none. No write barriers (non-generational,
-  non-incremental), no tag checks in other handlers.
-- **Tests**: `gc/` and the `type-*` files, through the converter route
-  (§9.2), removing the `^gc/` exclusion.
+Wasm 3.0's garbage collection: struct and array types in rec groups
+with declared subtypes, packed and mutable fields, `i31`, the `any`,
+`eq`, `i31`, `struct`, `array` and `none` heap types, casts, and the
+`extern` conversions. This replaces the sketch that stood here. It
+was settled by a spike and the owner's decisions of 2026-12-16 (§13
+"GC references as caged offsets", §17 "M11 contract"):
+- **References are caged offsets.** A GC object lives in one cage per
+  store and is named by a 32-bit offset from the cage's fixed top.
+  Every access checks the word against the cage's extent, which the
+  handler reads from the exec, with one unsigned compare: a missing
+  root or a forged word yields a wrong object or a trap, never an
+  access outside the cage. The spike measured 0-5% over raw pointers
+  with clang on Apple silicon.
+- **The collector** is exact, stop-the-world and sliding mark-compact,
+  so allocation is a bump in the handler and address order is age
+  order, which M12's generational collector builds on.
+- **The host** sees opaque words and roots; it makes no objects and
+  reads no fields (M11).
+- **Performance** is judged by clang on the M4 (§17: "only clang
+  matters on apple silicon"); GCC and biron are reported. §10.3's
+  regression gate is unchanged: no GC feature slows non-GC code.
 
-**Left open: GC references as pointers or handles.** Pointers make field
-access one load, but a missing root becomes a use after free, so the maps
-join the TCB. Handles cost a dependent load per access, and keep the
-TCB as it is. The word encoding fits either: the low-bits-00 code point
-can hold a pointer or an index. The decision belongs to the GC milestone,
-with measurements from the exception heap, and the default is handles,
-for airtightness.
+Where this text and `defs.cpp`, `swashm.h`, `swashm_test.h` and the
+stub files differ, the code governs; the contract list at the end
+names everything frozen.
+
+**Feature and modes.** `SWASHM_F_GC` brings `FUNCREFS` (§5.6). It joins
+`module.cpp`'s implemented mask, `features()`'s normalization,
+`SWASHM_F_V3`, `SPEC_LOADS` and `SPEC_RUNS` in the integration merge;
+until then no decoder reaches anything below, and with the bit clear
+every verdict and message is byte-identical to master's (the M10 load
+comparison, rerun). A module loaded with the bit is a *GC module*
+(`gcmodule`), translated with exact maps whether or not it uses a GC
+type. A store's mode (`GcHeap.mode`, `GCM_PLAIN` or `GCM_GC`) is fixed
+by the first instantiation of a module that needs one (`gcmodeof`): a
+GC module with records (a struct or array type, `ModuleObj.gcrecords`)
+or a GC instruction (any 0xFB op, in code or a constant expression,
+`ModuleObj.gcops`) needs `GCM_GC`; a module loaded without the bit
+needs `GCM_PLAIN`; and a GC module with neither, such as a 2.0 module
+loaded with features 0, needs neither and fixes nothing (fix design
+v1, §17). Instantiating a module that needs the other mode is
+`SWASHM_BADCALL`: an externref can hold an externalized object, and a
+non-GC module's frames would hold it in slots its maps don't trace
+exactly. Only a module with records or a GC instruction can make an
+object or an externalized word (every allocation, `ref.i31` and
+`extern.convert_any` are 0xFB ops), and a module with neither has exact
+maps, so it is safe beside either kind, and a 0.1.1 host mixing the
+default mask with an explicit one (`SWASHM_F_V2`, `V3 & ~GC`) in one
+store keeps 0.1.1's verdicts (§2.5). Host-made objects don't fix the
+mode.
+Refined in the integration (gate r0, §17): with `GC` in the default
+mask every module loaded with features 0 is a GC module. Decided in
+fix design r1: the cage is made when the store first needs one, so a
+module without a struct or array type costs no region for it (M10's
+footprint; `api.c`'s 48 KiB sweep and 64 KiB stores): see `gcinit`
+below. An externref
+takes an externalized any word (`cvword`) only in a `GCM_GC` store,
+where Wasm can make one; other stores' externrefs are M10's, the host's
+tagged words, so a plain store keeps M10's verdicts on odd words.
+
+**The cage** (`GcView`, `GcHeap`, `defs.cpp`):
+- It is `[top - ext, top)`, `top` the region's end at `swashm_newstore`,
+  fixed for life. Objects are bumped downward from `top - GC_PAD`; the
+  first `GC_PAD` (64 KiB) bytes below `top` hold no object and stay
+  zero. A word w names the object at `top - w`: 8-aligned, at least
+  `GC_PAD` plus its size, at most `ext`.
+- `gcinit` takes the pad, with `ext = limit = GC_PAD`, when the store
+  first needs a cage (fix design r1): at the first instantiation of a
+  module with records, a struct or array type (`ModuleObj.gcrecords`,
+  set by `typepatterns`), else at the first allocation, `gcalloc` (the
+  slow path every allocation takes without a cage) or `gcnew` (a box
+  in a constant expression), which fail `SWASHM_OOM` or `INIT_OOM` when
+  the region has no room for it. For a module with records it runs in
+  `instantiate` after phase 2's `a->end = end` (the restore that closes
+  `plan()`'s back borrow) and before `initglobals`; it cannot fail
+  there, since phase 2's `p.bytes` counted it (`planbytes`, and
+  `instancebound` counts `GC_PAD + gcreserve(GC_PAD)` for a module
+  with records; for the others `swashm_gcbytes`, which counts the pad,
+  covers it). Run earlier, inside `build()`, the restore would hand the
+  pad back to the front.
+- **The stand-in.** Until `gcinit` the store's view is `gcnocage`'s:
+  `top` the end of `GcHeap.nocage`, 16 zero bytes in the store, and
+  `ext = limit = GC_NOCAGE` (16), so `gccaged` (`ext >= GC_PAD`) is
+  false and no region is touched. Code without a cage is code of
+  modules without records, whose checks have fe at most 16: array
+  headers and elements (`array.len`, and no other array op without an
+  array type), the abstract casts, `extern.convert_any`'s box test.
+  Each either fails or reads within those 16 bytes, which stay zero (no
+  op that writes an object is reachable without a record type), and
+  every allocation passes `limit` to `gcalloc`. A struct field op's fe
+  can reach `GC_MAXSTRUCT`, past the stand-in's `ext`, so the verifier
+  (and `slowverify`) admit one only in a module with records, whose
+  instantiation made the cage: I13's `fe <= GC_PAD <= ext` holds for
+  every op that can run. `gcobject`, `gcword` and `gcisbox` reject
+  every word against the stand-in (`w > GC_PAD`); `gcrun`,
+  `gcexntrace` and `gcpoison` do nothing; `gcverify` checks the
+  stand-in; `swashm_testgc`'s `top` is 0.
+- **The cage claims through `limit`, not `ext`** (review S1). `limit`
+  is where the bump stops: `ext <= limit` always, and the handlers
+  bump `x->gc.ext` up to `x->gc.limit` without calling `gc.cpp`, so
+  every byte up to `limit` is the cage's already. Below the claim lies
+  the collector's reserve, `gcreserve(limit)`: the start bitmap and the
+  mark bitmap (a bit per 8-byte granule each), a u32 prefix count per
+  bitmap word, and the `GC_STACK`-entry mark stack. **The region's end
+  is kept at `top - limit - gcreserve(limit)`**: a collection at any
+  `ext <= limit` has its reserve, and every front allocation in the
+  same run (`memory.grow`, `table.grow`, exception blocks, and from a
+  host function `swashm_newglobal`, `swashm_root`, an instantiation)
+  stays below the claim. Every function that moves `limit` sets the
+  region's end with it and `affirm`s, first, that the end is the old
+  claim's (no back borrow open): `gcinit`, `gcalloc`'s growth, `gcnew`'s
+  growth, the settle step of `gccollect` (also through
+  `swashm_testgc`), and stress mode's `limit = ext`.
+- **Who gets the room.** The cage keeps its claim between collections;
+  a front allocation takes only the region below it (`memory.grow`
+  returns -1, an API call `SWASHM_OOM`). The claim is set where
+  `limit` is computed: after a collection `limit` = min(`GC_PAD` + kept
+  + threshold, the largest L with `top - L - gcreserve(L)` at or above
+  the region's front, `gcmax`, `GC_MAXEXT`), at least the `ext + b`
+  that the allocation needs when that fits, and the region's end
+  follows. So the front loses at most a threshold and its reserve to
+  the cage, which `swashm_gcbytes` already counts, and the choice is
+  deterministic: it depends on the heap and the front, never on the
+  translation. `gcnew` claims exactly what its object needs. A
+  collection lowers the claim to the new `limit` and gives the rest
+  back.
+- No GC allocation and no claim change happens while a back borrow of
+  the store region is open. The audit of the region's `makeback`s
+  (M11 heap checks it again at integration): `plan()`'s type map and
+  hook bases (`instance.cpp`, released by phase 2's restore, before
+  `gcinit` and phase 3, the first that allocates GC objects);
+  `canonhost`'s values (`types.cpp`, no GC); `swashm_newexn`'s payload
+  (`api.cpp`, no GC).
+- **Every exec sees a changed extent** through the copies: the store's
+  `GcHeap.view` is the cage's state whenever no exec runs Wasm; the
+  exec that runs Wasm holds it in `x->gc`, which the handlers read on
+  every access (the spike's cage-exec). `gcenter` copies the store's
+  view into the exec where `run()` starts or continues (`api.cpp`'s
+  `enter`, and `callhostfn` after a host function returns), `gcleave`
+  copies it back where it stops (`enter` after `run()`, `callhostfn`
+  before a host function runs). Another exec of the store runs only
+  inside a host function or between calls, so it always starts from the
+  current view. `gcalloc` and `unwind` leave and enter around their
+  work. Both are a five-field copy, unconditional, except in
+  `callhostfn` (refined in fix interp r1): `hostcall` showed the full
+  copies both ways at 1.18x master's time (clang M4) and 1.12x (biron
+  GCC). There `gchostleave` publishes `ext` alone (in `run()` only
+  `ext` moves in `x->gc`), and only in a GC store's form (outside one
+  no Wasm code bumps `ext`, so leaving is a no-op; fix heap w1), and
+  `gchostenter` calls `gcenter` only when `ext`, `limit` or `tab`
+  differ: `top` changes only at the cage's first claim, when `ext` goes
+  from `GC_NOCAGE` to at least `GC_PAD`, and `tabmask` only with a
+  fresh `tab`. The effect is the full exchange.
+- In `callhostfn`, `gchostenter` (the `gcenter` above) is **the first
+  statement after `status = f->fn(...)`**, before `exnhostret` and
+  before any return, on every status (OK, TRAP, EXCEPTION, BADCALL, the
+  stops, `hostresults`' failures): the host's nested execs may have
+  collected, grown the cage or registered types (moving `tab`), and
+  `enter`'s unconditional `gcleave` after `run()` would otherwise copy a
+  stale view back over the store's (review S7).
+- **It shrinks** after a compaction to `GC_PAD` + the kept bytes,
+  never below `GC_PAD`, and the claim to the new `limit`; the freed
+  bytes return to the region's free space (the front's), and ASan
+  builds poison them.
+
+**Words** (§4.7, extended):
+
+| Where | Width | Encoding |
+|---|---|---|
+| any-hierarchy slot or field (`any`, `eq`, `i31`, `struct`, `array`, `none`, concrete struct and array types) | 32 bits, zero-extended in a slot | 0 null; bit 0 set: i31 `(v << 1) \| 1`; low bits `10`: internalized host externref `p << 2 \| 2`, p < 2^30; low bits `000`: object |
+| extern-hierarchy slot or field | 64 bits | 3.0's: 0 null, host `p << 2 \| 2`; or an externalized any word, as it is |
+| funcref, exnref | 64 bits | unchanged (§4.7, §11.7) |
+
+- `extern.convert_any` keeps the word, unboxing a box (below).
+  `any.convert_extern` keeps a word below 2^32 (null, a small host
+  externref, an externalized i31 or object) and boxes a larger host
+  word: a box is an object of the store's box record (`GC_BOXREC`, 16
+  bytes) holding the 64-bit word, which casts to nothing but `any`;
+  `extern.convert_any` returns the boxed word, so the round trip is
+  the identity.
+- `ref.eq` compares words: objects by identity, i31 by value.
+- **A collector rewrites a traced word** exactly when it is nonzero,
+  below 2^32 and 0 mod 8. No host externref (low bits `10`) and no
+  exnref handle (low bits `11`) is, so one rule serves any-hierarchy
+  words, extern words and exnref handles in the same span, and the GC
+  collector never touches a function or exception. The exception
+  collector's `exnget` may accept an i31 word as a handle and keep an
+  exception alive one collection longer: harmless, as M10's
+  conservative spans.
+
+**Objects and layouts.**
+- An 8-byte header (`GcHeader`): the type's record offset in the store's
+  table (bits 0-27; bits 28-31 `GC_FLAGS`, 0 in M11, M12's), and an
+  array's length (0 for a struct).
+- **Struct fields** are packed in declaration order, each at its size's
+  alignment (i8 1, i16 2, i32, f32 and any-hierarchy words 4, i64, f64,
+  funcref, externref and exnref 8, v128 16 aligned to 8), from offset 8.
+  This is prefix-stable: a declared subtype's fields start with its
+  supertype's, at the same offsets, so `struct.get` on a supertype's
+  field reads any subtype's object. The object's size rounds up to 8.
+  `DefType.fields` holds each field's storage type, mutability, kind
+  (`GK_*`) and offset, `DefType.size` the object's bytes. A struct type
+  over `GC_MAXSTRUCT` (64 KiB) bytes is `SWASHM_LIMIT` "struct type too
+  large" at load (§14).
+- **Array elements** start at offset 8, each of the element's size;
+  the object is 8 + n × size rounded up to 8.
+- **Traced fields** are the `GK_ANY` and `GK_EXTERN` kinds; `GK_EXN`
+  fields are the exception collector's (cross-tracing, below).
+  `GK_FUNC` fields are never traced: functions live as long as the
+  store. Each record lists its traced fields.
+- Allocation writes the header and every field (struct.new) or zeroes
+  the object (the `_default` forms, `gcnew`); padding is unspecified.
+
+**The type table and casts.** The store's table (`GcHeap.tab`, u32
+words, its layout in `defs.cpp`) holds a record per canonical struct or
+array type: kind, final, depth, size, field count or element kind,
+traced count, the display (depth + 1 record offsets, its own last), the
+fields and the traced fields, each `off << 4 | kind`; an array's
+`GT_COUNT` is its element's kind, and a traced element kind gives it one
+traced entry, `GC_HEADER << 4 | kind`, and no field list. Records register
+with their canonical types (`types.cpp`'s canonicalization, sized with
+them by `canonbytes` and `canonbound`; a record's words count with its
+type), and `CanonType.gcrec` names each. Offset 0 is no record, the box
+is at `GC_BOXREC`, types start at `GC_FIRSTREC`; a store past 2^28 words
+is `SWASHM_LIMIT` "module too complex". The table is made, with the box's
+record, by the first record or by `canontab`, which a store's first GC
+instantiation calls (a GC module without struct and array types still
+boxes externrefs); `canonbytes` and `canonbound` count it for every GC
+module. An instance of a GC module has
+`gcrecs`, the record offset per module type index (0 for a function
+type), so the IR names a type by its module index and stays
+store-independent.
+
+**A header's record offset is untrusted** (review safety S3): a stale
+host word, a map bug outside the TCB (record 48) or `fuzz_chaos` can
+make any u32 a "header". The table's capacity `captab` is a power of
+two, `GcView.tabmask` is `captab - 1`, and the table always has
+`GC_TABSLACK` (`GT_DISPLAY + SWASHM_MAXSUBDEPTH + 1`) zero words past
+`captab`. Every use of a header's record in a handler indexes
+`tab[(r & tabmask) + k]` with k at most `GT_DISPLAY` + a verified depth
+(at most `SWASHM_MAXSUBDEPTH`), so no handler read leaves the table,
+branch-free; a garbage record gives a wrong answer, never an access
+outside. The collectors, `gcword`, `gckind` and `gcverify` check
+records exactly instead: r below `ntab`, `r + GT_DISPLAY + depth(r)`
+below `ntab`, and `tab[r + GT_DISPLAY + depth(r)] == r` (a record
+start; offset 0 never is), and read a record's field lists only within
+`ntab`.
+
+A cast of word w, its hierarchy known from validation:
+
+| Target | Passes when |
+|---|---|
+| any nullable target | w is null, else as its non-null form |
+| `CK_TOP` (any, func, extern, exn) | w is not null |
+| `CK_BOTTOM` (none, nofunc, noextern, noexn) | never |
+| `CK_EQ` | i31, or an object whose record is not the box |
+| `CK_I31` | bit 0 |
+| `CK_STRUCT`, `CK_ARRAY` | an object whose record's kind is struct, array |
+| concrete struct or array type, record t of depth d | an object whose record r has `d <= depth(r)` and `r[GT_DISPLAY + d] == t` |
+| concrete function type | a funcref whose type is a subtype (`canonsub` on `inst->types`) |
+
+An object is a word with low bits `000`, nonzero; its header is read
+after the cage check with fe = 8. The box's display holds only
+`GC_BOXREC`, so it fails every concrete test. A concrete cast's IR
+carries the target's depth d and final bit (`GC_CASTFINAL`), module
+constants (review P6), so the handler needs no table load for t: with
+t = `inst->gcrecs[i]` (loadable before the header arrives) and r the
+header's record, `r == t` passes first (monomorphic sites); else a
+final target fails; else the display test, `d <= depth(r)` and
+`tab[r + GT_DISPLAY + d] == t`, masked as above. A final target costs
+the header and `gcrecs[i]` only.
+
+**Cast elision** (xlat, review P7). When the operand's validated type is
+already a subtype of the target's non-null form, `xcast` and `xbrcast`
+emit no header test: `ref.cast` becomes an alias (target nullable or
+operand non-null) or `REFCAST CK_TOP` (null traps `CAST`, as the spec
+says, not `NULLREF`); `ref.test` becomes `REFTEST CK_TOP`, with
+`CK_NULL` when the target is nullable (then a constant 1); `br_on_cast`
+and `br_on_cast_fail` become `BRONCAST`/`BRONCASTF` with `CK_TOP`
+(plus `CK_NULL` likewise), a null test only. Plain mode makes the same
+choice; fuel is one per instruction either way, so nothing else
+changes.
+
+**IR** (`irops_gc.inc` and `irops_gcacc.inc`, which govern; formats
+`NEWS`, `ANEW`, `AX`, `AFILL`, `ACOPY`, `CAST`, `BRCAST` in `defs.cpp`):
+
+| Wasm | IR |
+|---|---|
+| `struct.new t` | `STRUCTNEW4`, `STRUCTNEW8` (every field 4 bytes: i32, f32, any-hierarchy words; every field 8 bytes: i64, f64, funcref, extern, exnref), else `STRUCTNEW`: `base, t, bytes`, the fields in their home slots, as call arguments |
+| `struct.new_default t` | `STRUCTNEWD d, t` |
+| `struct.get(_s,_u) t i` | `STRUCTGET{32,64,8S,8U,16S,16U,V} d, ref, fe` |
+| `struct.set t i` | `STRUCTSET{8,16,32,64,V} ref, value, fe`; `STRUCTSETREF` (any word), `STRUCTSETEXT` (extern word) |
+| `array.new`, `_default`, `_fixed`, `_data`, `_elem` | `ARRAYNEW`, `ARRAYNEWV`, `ARRAYNEWD`, `ARRAYNEWFIXED base, t, n`, `ARRAYNEWDATA`, `ARRAYNEWELEM`, each with its element size's log2 |
+| `array.get(_s,_u)`, `array.set` | `ARRAYGET*`, `ARRAYSET*` as the struct forms, r.b the index |
+| `array.len`, `array.fill`, `array.copy`, `array.init_data`, `array.init_elem` | `ARRAYLEN`, `ARRAYFILL(V)`, `ARRAYCOPY`, `ARRAYINITDATA`, `ARRAYINITELEM`, each bulk op with its static array type (the destination's for `copy`) |
+| `ref.i31`, `i31.get_s`, `i31.get_u`, `ref.eq` | `REFI31`, `I31GETS`, `I31GETU`, `REFEQ` |
+| `any.convert_extern`, `extern.convert_any` | `ANYCONVERT`, `EXTCONVERT` |
+| `ref.test`, `ref.cast` | `REFTEST`/`REFCAST d, ref, class` (abstract); `REFTESTT(N)`/`REFCASTT(N) d, ref, t, depth \| final` (concrete, N nullable) |
+| `br_on_cast(_fail)` | `BRONCAST(F)` (abstract), `BRONCASTT`, `BRONCASTFT` (concrete, with depth and final); with values to move, `REFTEST` into a scratch slot then `BRCM` (taken) or `BRNULL` (fail) |
+
+Acc variants (`irops_gcacc.inc`, §6.10, review P1): `STRUCTGET32`,
+`STRUCTGET64`, `ARRAYGET32` and `ARRAYGET64` are `ACCPUT`, and
+`STRUCTGET32_AA`, `STRUCTGET64_AA`, `ARRAYGET32_AA`, `_AB`,
+`ARRAYGET64_AA`, `_AB`, `STRUCTSET32_AA` and `_AD` read an operand from
+acc, so a chain `p = p.next; s += p.val` forwards each loaded word as the
+spike's `I32LOAD_AA` did (the configuration record 48 measured). Loads
+and stores never allocate, so acc still never carries a reference across
+an allocation; allocating ops have no variants. The rows follow
+`irops_gc.inc` (so `IR_GCFIRST` still starts the GC range) and
+`mkaccops` reads them as it reads `irops_acc.inc`.
+
+Check sequences (u64 arithmetic; `ext` is `x->gc.ext`, `top` `x->gc.top`;
+`top`, `ext` and `limit` sit at the head of `ExecObj`, within one `ldp`'s
+reach, review P8):
+- **struct field ending at fe, size s** (the IR's ri.i is fe = offset +
+  s, review P8; `s <= fe <= GC_MAXSTRUCT <= GC_PAD <= ext`, which the
+  verifier ensures): `u = w - fe; if (u > ext - fe) cold`, then the
+  field is at `top - u - s`. The one compare fails for null (w - fe
+  wraps), for words past the cage, and for words too small to hold the
+  field. The cold path traps `NULLSTRUCT` for 0, else `INTERNAL`.
+- **array element i, size s**: the header check with fe = 8 (cold:
+  `NULLARRAY` or `INTERNAL`), then `i >= len` traps `ARRAY`, then `8 +
+  (i + 1) × s > w` traps `INTERNAL` (a forged header), then `top - w + 8
+  + i × s`. `array.len` is the header check alone.
+- **bulk** (`fill`, `copy`, `init_*`): s, the element size, and the
+  element kind come from the op's static type (`inst->gcrecs`, the
+  store's own record, trusted), never from an object's header (review
+  safety S5). The header checks, then `d + n > len` (u64) traps
+  `ARRAY`, the source's range (`ARRAY`, `MEMORY` for data, `TABLE` for
+  elements), the element-in-cage check `8 + (d + n) × s <= w` on each
+  array the op touches, with the one s that moves the bytes (`copy`'s
+  source is checked with the destination type's s: validation makes the
+  two equal), then the charge, then the work, `memmove` semantics for
+  `copy` within one array.
+- **allocation** of b bytes (`STRUCTNEW*`'s IR immediate, a struct's
+  `DefType.size`; an array's 8 + n × s rounded up, s from the IR's
+  log2, n checked first so the product cannot overflow: b over
+  `GC_MAXEXT - GC_PAD` is `SWASHM_OOM` through `gcalloc`; review P5):
+  no table load precedes `e = ext + b; if (e > limit) collecting`; then
+  `if (x->debt) cold`, the cold path charging b / 32 + `x->debt` and
+  clearing it, else the charge b / 32 (refuel reruns the whole op),
+  then `ext = e`, the header at `top - e` (its type `inst->gcrecs[t]`),
+  the fields from the operand slots, references read after the bump (a
+  rerun after `gcalloc` may have moved them), and the word e to d.
+  `STRUCTNEW4` and `STRUCTNEW8` store field i at `8 + 4i` or `8 + 8i`
+  straight from slot base + i; `STRUCTNEW` walks the record's field
+  list. `ARRAYNEWDATA` and `ARRAYNEWELEM` check their source range
+  (`MEMORY`, `TABLE`) before computing b and before the collecting exit
+  (review S9), so an out-of-range length traps as the spec says and
+  never collects or reports `OOM`. `collecting` is `run()`'s exit for
+  `gcalloc`: `SYNC`, fold the fuel register, `t0` the bytes; on
+  `SWASHM_OK` it reloads nothing (the frame did not move) and
+  dispatches the same op; otherwise it returns the status, `x->r` at
+  the op.
+- **casts** as above (`CAST`'s and `BRCAST`'s depth and final), the
+  record masked; the cold path only for a failed cage check on the
+  header (`INTERNAL`).
+
+**Exact maps** (`CodeGc`, `defs.cpp`). A moving collector rewrites what
+it is shown, so a GC module's maps are exact: a slot in a node or span
+holds a value of a traced type (`vtgctraced`: exn, any, eq, struct,
+array, extern, concrete struct and array types; not i31, none, noextern,
+noexn, func, nofunc or function types) at the pause point, and nothing
+else. Untraced slots (numbers, funcrefs, i31refs) are never in them.
+The machinery is M10's (`xlat_exn.cpp`), generalized from exnref to
+every traced type, plus:
+- **Patterns.** A node or span covering untraced slots names a pattern,
+  a bitmap in `m->refbits` of its n slots. A call's results and a
+  function's params use their type's pattern (`m->typepats`, built per
+  function type by `types.cpp` in a GC module), so a 1000-result call
+  alternating references and numbers is one node, not 500: §5.5's perm
+  row holds. Other pushes are one value each, one node at most per
+  instruction.
+- **Traced locals may be aliased** (§6.4): an alias's value lives in
+  its local, which the reflocal spans trace, so the collector updates
+  it there. M10's rule that `local.get` of a traced local always copies
+  stays for non-GC modules only. When an alias of a traced local must be
+  materialized (a `local.set` or `local.tee` of it, a block boundary,
+  a call's arguments), every pending alias of a traced local is
+  materialized with it, so the node stack is rebuilt once, from the
+  deepest, and stays in operand order.
+- **Maps** sit where M10 puts them (every `CHARGES` or `CALLS` start,
+  every `CALLS` return cell) in every function that has a traced value
+  on its Wasm operand stack at that point; elsewhere `refmapat`'s 0
+  means none. Each map's `mapwasm` counts the traced values on the Wasm
+  operand stack at its cell, whatever their form (a temp, an alias, a
+  pending constant such as `ref.null`), and `CodeGc.nlocals` the traced
+  locals, params included.
+- **Root work is counted in Wasm terms**: a paused frame costs
+  `nlocals + mapwasm` words, identical in plain and optimized
+  translation (§6.12), for both collectors in a GC module, but for a
+  frame with a call in progress (next item). Non-GC modules keep M10's
+  span counts.
+- **A call in progress** (review S2). M10's maps are conservative where
+  a callee owns the slots: a return cell's map includes the call's
+  results, and a `CALLS` start's map its arguments. While a Wasm callee
+  runs, its frame starts at the call's base and its locals reuse those
+  slots; while a host function runs, it writes its results into the
+  arguments' span (`swashm_Call.slots`) and may make a nested call that
+  allocates. A moving collector would rewrite whatever integer sits
+  there (an i64 local of 65544 looks like an object). So the **GC
+  collector** traces, in every frame whose callee runs (a caller waiting
+  at its return cell) and every frame whose host function is in
+  progress (paused at the `CALLS` start), only the node and span slots
+  below the call's base (the call cell's base, which is also the
+  callee's fp), and nothing of an `ENTER` activation whose host function
+  runs. Such a frame's root work is `nlocals + mapwasm - k`, k the
+  call's traced results (at a return cell) or traced params (at a call
+  start), counted from the callee's type with `cvgctraced` (the frame
+  above's function type, or the host function's): Wasm terms, so plain
+  and optimized still agree. Never the node slots past the base: their
+  layout is the translation's, and a return cell's map may be a later
+  op's of the same count (`xrefsplit`), whose nodes differ between plain
+  and optimized (review maps-xlat-1). Maps are looked up wherever a
+  Code has them (`nrefmaps`), nodes or not: a frame whose traced values
+  are all aliases has maps and no nodes (maps-xlat-2). An innermost
+  frame paused at the
+  same cells (a fuel stop at the call's charge, a return cell that
+  starts the next `CHARGES` op) traces its whole map: the values there
+  are its own. The host's copies of its arguments go stale as any word a
+  host holds does (valid until Wasm next runs in the store), but the
+  words a rerun reads do not (review embed-1): in a GC store
+  (`GCM_GC`), `callhostfn` copies a host function's argument slots just
+  above them, below `x->r.top`, where nested calls start, before it
+  runs; the collector updates that copy by the param types (k root
+  words, so a waiting host call costs `nlocals + mapwasm` in all), and a
+  stop (`YIELDED`, `OUTOFFUEL`, `INTERRUPTED`, any status but `OK`) puts
+  its traced words back into the slots, so the rerun, and a suspended
+  frame's whole map, hold current words. A host call that began before
+  the store became `GCM_GC` (a host function's nested instantiation may
+  make it one) has no copy, told by its top (fix heap w2): an `ENTER`
+  activation's is `fp + max(P, R)`, a call from Wasm's is its base
+  `+ max(P, R)` or, for a `CALLI`, `TCALLI`, their i64 forms, `CALLR`
+  or `TCALLR` whose index or reference slot lies above that, just past
+  that slot, as `callhostfn` sets it, not `+ P` more. Its arguments were
+  made in a store with no GC object, so hold none. No room for the copy
+  is `SWASHM_EXHAUSTED`, as a call's own slots. The copy and its
+  restore live in `callhostfn`'s GC form, `callhostfn<1>` (through
+  `callhostgc`, out of line), which `callhost` picks by the mode before
+  the call, before anything else (fix heap w1): inline, in every
+  store's host calls, they cost `hostcall` 1.14-1.21x master on the M4
+  (clang) and 1.29x on biron (GCC), gate v1. A host function whose
+  nested instantiation first makes the store `GCM_GC` returns through
+  the other form, without a copy. Each form spells out the fuel fold
+  and refill, so the plain form is one call deep at `-O0` (§7.7, fix
+  heap w2: a shared template cost `-O0` `hostcall` 1.22x master's
+  time on the M4, clang; now 1.10x). The
+  **exception collector**, which never writes a slot and checks every
+  candidate with `exnget`, keeps M10's conservative reading of those
+  slots and counts `nlocals + mapwasm`.
+- Allocating ops are `CHARGES`, so a map sits at their start naming
+  their reference operands; handlers read references after allocating,
+  and no allocating op has acc variants (§6.10), so `acc` never carries
+  a reference across an allocation.
+
+**Roots.** The collector, called with every frame of every exec of the
+store at a pause point:
+- every exec's activations frame by frame (`x->r`, `acts[d].outer`):
+  reflocal spans and the map at each frame's cell, clipped below the
+  call's base where a call is in progress (above), and a host call's
+  argument copy by its param types; an activation still at `ENTER` and
+  stopped before its callee's entry, its arguments typed by the target's
+  type (when its host function runs, its copy instead);
+- the host's roots (`swashm_root`); a free entry of `GcHeap.roots`
+  holds `1<<63 | (next + 1) << 2 | 3` (next the next free entry, -1 for
+  none), an odd word the collector never marks or rewrites (review S8),
+  with bit 63 set, so no live root word is one (i31 words and offsets
+  lie below 2^32, a host word `p << 2 | 2` is even): `swashm_rootget` of
+  a dropped root gives 0 and a second `swashm_unroot` does nothing (the
+  contract's `(next + 1) << 1 | 1` was itself an i31 word to the host;
+  integration, §17). Every entry counts as a root word, free ones
+  included;
+- GC-traced globals and tables, registered for life at creation
+  (`gcroot`: `swashm_newglobal`, `swashm_newtable`, `instance.cpp` for a
+  module's own), in every store (a non-GC store's lists only cost their
+  entries: sizes in `externbytes` and `instancebytes` grow by an
+  entry for those types);
+- eager element segments' words (`gcspan`), until `elem.drop`;
+- every allocated exception's traced payload slots, by tag type
+  (`cvgctraced`), whether or not the exception is reachable: the
+  exception collector frees the dead ones independently (below), and
+  the next GC collection their objects.
+
+The work, each term a function of the heap, the set of root objects and
+Wasm-level counts only: one per root word (Wasm terms, as above; a
+table's size, a span's length, every host root entry); one per object
+marked; one per traced field scanned, in the mark and again in the
+update; one per bitmap word walked by any pass (every mark pass from its
+start, the expansion, the count, the update and slide; review S6); one
+per run; and one per granule moved, so a compaction pays for its
+`memmove` at 64 bytes per fuel (review S5: a forced collection that
+moves a large young array behind dying older objects is paid by the
+bytes it moves, not by the run). Root words also set the trigger:
+threshold = max(64 KiB, kept, 8 × root words).
+
+**Candidates** (review S3, safety S4). The collector, `gcexntrace` and
+`gcverify` treat every root word and every header-derived value as
+untrusted: a stale host word, a translator map bug (outside the TCB,
+record 48) and `fuzz_chaos`'s scribbles all reach them. A word is an
+*object* only when it is nonzero, below 2^32 and 0 mod 8, passes the
+cage check with fe = 8, its header names a record start (the exact
+check above), and the size b computed from it without overflow (a
+struct's `GT_SIZE`; an array's 8 + len × element size rounded up to 8,
+in u64) has 8 <= b and `GC_PAD` <= w - b. Any other word is not an
+object: never marked, never rewritten. Traced field offsets come from
+the record and are used only when offset + the field's size <= b.
+Every bitmap index is then within [0, ext / 8). So every write the
+collector makes is a bitmap bit or prefix count in the reserve, a root,
+payload or span word it was given, a field inside a validated object
+inside one live run, or a `memmove` of a run within `[top - ext, top -
+GC_PAD)`: no heap or root contents can make it write outside the cage
+and its reserve. A corrupt heap yields wrong values, as a forged word
+does in a handler; it is not a trap, since a contract-following host
+never makes one.
+
+**The collector** (`gc.cpp`, `gccollect`). Granule j covers offsets
+(8j, 8j + 8] from top, so an object of word w and size b covers
+granules w/8 - b/8 to w/8 - 1, its header in the last; lower indexes
+are older. The reserve holds two bitmaps over [0, ext / 8): *starts*
+(an object's header granule) and *marks*.
+1. **Leave**: the collecting exec's view to the store (`gcleave`); clear
+   both bitmaps up to ext.
+2. **Mark the roots**: each root word that is an object and whose start
+   bit is clear gets its start bit, and its *pending* bit (in the marks
+   bitmap, unused until step 4) if its record has traced fields: O(1)
+   per root, whatever the object's size (review S6).
+3. **Trace** (review P2, P3, S6, safety S7): passes over the pending
+   bits in index order, a bitmap word at a time, skipping zero words,
+   so a dead object is never touched. The finger f is the pass's
+   position. At each pending bit, clear it and trace the object: each
+   traced field's word that is an object with its start bit clear gets
+   its start bit; if its record has traced fields, it is pushed on the
+   mark stack when its header granule is below f (already passed), and
+   otherwise gets its pending bit (the pass will reach it). After each
+   object the stack is drained, depth first, each popped object traced
+   the same way. A push onto a full stack (`GC_STACK` entries) sets the
+   pending bit instead and lowers the pass's restart mark to that
+   index; a pass that ends with a restart mark starts a new pass there.
+   Every object is traced exactly once (when its pending bit is cleared
+   or it is popped); a pass costs the bitmap words it walks plus what it
+   traces. The result and the work depend only on the heap and the set
+   of root objects, not on the order the roots were found in, which
+   differs between plain and optimized frames.
+4. **Expand and count**: walking the start bitmap (zero words skipped),
+   each start's object gets its granules in the marks bitmap; then a
+   prefix count per marks word, the marked granules before it. An
+   object's new word is `GC_PAD` + 8 × the marked granules below index
+   w/8, a popcount: no forwarding words.
+5. **Update and slide** (fused, review P4): root words, exception
+   payload slots and span words are rewritten to their objects' new
+   words. Then for each live run (a maximal run of marked granules),
+   oldest (nearest top) first: the objects whose start bits lie in the
+   run and whose granules lie wholly in it have their traced fields
+   rewritten in place (forwarding comes from the bitmap, not from where
+   objects sit), then the run moves toward top by `memmove`, skipped
+   when its displacement is 0, as the dense old prefix's always is.
+   Each run lands at or above where it was and runs move oldest first,
+   so nothing unmoved is overwritten, and address order stays age order.
+6. **Settle**: `ext = GC_PAD` + the live bytes, `live` and `threshold`
+   set, `limit` recomputed and the claim with it (the region's end at
+   `top - limit - gcreserve(limit)`), the freed bytes poisoned (ASan);
+   then `gcenter`.
+
+**The allocation slow path** (`gcalloc(x, b)`, reached when `ext + b >
+limit`): if `ext + b` would pass the trigger (`GC_PAD` + live +
+threshold), collect first; then compute `limit` as above, at least `ext
++ b` when that fits the region, `gcmax` and `GC_MAXEXT`, and claim it;
+if the object fits, return `SWASHM_OK`; else, if this call did not
+collect, collect and retry once; else `SWASHM_OOM`, which ends the
+call, not resumable, the exec idle and the store usable (§3.4). The
+work is added to `x->debt` as work / 8; the handler's debt path pays
+it. `gcnew` (constant expressions, eager segments) never collects: it
+claims what its object needs, or returns 0.
+
+**Fuel** (§6.6's rows; `SWASHM_FUELVERSION` stays 1, since every row
+is new and charged only by GC instructions):
+- every GC instruction costs 1, as any instruction;
+- an allocation: + its bytes / 32, charged before it writes;
+- `array.fill`, `array.copy`, `array.init_data`, `array.init_elem`:
+  + n × element bytes / 32, after the bounds checks and before any work;
+- a collection: its work / 8 (the terms above, moved granules
+  included), as `x->debt`, paid by the allocating instruction's charge
+  (or a throw's, for an exception collection), and kept over a
+  resumable stop as M10's debt is.
+smith's fuel twin cannot model collections, so the fuel oracle for a
+module that allocates is `counter <= fuel` (fuzz_gc's, §9.5); plain,
+optimized and sliced runs still consume equal fuel.
+
+**Stress mode and the verifier.** `swashm_Test.gcstress` (test builds)
+sets `limit = ext` (and the claim with it) after every collection and
+every `gcalloc`, so every allocation in Wasm takes `gcalloc` and
+collects, and runs `gcverify` before and after each collection.
+`gcverify` walks the cage from `top - GC_PAD`, with the candidate
+rules: every header names a record start, every object fits, the walk
+ends exactly at `ext`; every traced field, root, global, table element,
+span word and exception payload slot of a traced type is null, an i31,
+a host word, a box's or an object start (a bitmap of starts built in the
+reserve); the region's end is the claim's. The reserve holds nothing
+between marks (each mark rebuilds it; ASan builds poison it then), and
+the freed space past `ext` holds old bytes no word reaches, which the
+handlers' bump overwrites: neither has anything to check (review
+collector-4). `swashm_testgc` collects, verifies and reports.
+`unit_gc.inc`, `fuzz_gc` and the `tests/wast/gc/` scripts run with it.
+
+**Exceptions and GC objects.** Payloads hold GC words (a tag's param
+may be any traced type) and objects hold exnrefs (`GK_EXN` fields):
+- A **GC collection** (moving) treats every allocated exception's traced
+  payload slots as roots and updates them (above): exact, by tag type.
+  That is safe because the exception collector decides independently
+  which exceptions die.
+- An **exception collection** in a store whose table has a `GK_EXN`
+  field (`GcHeap.exnfields`) runs one joint mark to a fixpoint (review
+  S4), no compaction, in the GC reserve with the candidate rules: after
+  `exncollect` marks its own roots, `gcexntrace` marks the GC heap from
+  the GC roots **excluding exception payloads**, calling `exnmarkword`
+  on every exnref field of a marked object; `exnmarkword` marks that
+  exception and traces its payload, its exnref slots as `exncollect`'s
+  own and its GC-traced slots through `gcexnmark` into the same GC mark;
+  `gcexntrace` returns when both worklists are empty, with its work,
+  which the collection adds to its own. Every GC word in the payload of
+  a marked exception, including those marked by `exncollect`'s own
+  roots, goes through `gcexnmark`. So a cycle through both heaps that
+  nothing reaches (exception E's payload holds object O, O's field holds
+  E) dies: E is unmarked and freed, and the next GC collection frees O,
+  whose only root was E's payload.
+- `unwind` leaves and enters the exec's view around its collection.
+
+**Constant expressions and element segments.**
+- In a GC module, constant expressions may hold `struct.new`,
+  `struct.new_default`, `array.new`, `array.new_default`,
+  `array.new_fixed`, `ref.i31`, `any.convert_extern` and
+  `extern.convert_any` (with extended constants' `i32` and `i64`
+  arithmetic). `module.cpp`'s walker decodes them and `consttype`
+  (`valid_gc.cpp`) types them; `evalconst` (`instance.cpp`) evaluates
+  them with `gcnew`, which never collects, so words on its stack stay
+  valid.
+- **Element segments** whose element type is traced, in a GC module,
+  are evaluated eagerly, once, in phase 4's order, into words in the
+  region (`InstanceObj.elemwords`) registered with `gcspan`: an item
+  like `struct.new` makes an object whose identity `table.init` and
+  `array.new_elem` must share. `ElemItem` gains `ITEM_EXPR` (any other
+  constant expression, `ElemSeg.exprs`). Other segments stay lazy
+  (§8.3). Segments of `i31ref` or a none heap type with expression
+  items are eager too (integration: `ref.i31` items are `ITEM_EXPR`,
+  which the lazy path can't evaluate). `TABLEINIT`, `ARRAYNEWELEM` and
+  `ARRAYINITELEM` read the words when a segment has them. A span
+  records its instance's `elemdropped` and segment, and the collector
+  skips it once that bit is set, so `elem.drop` (and an applied active
+  segment) unroots it with no work beyond the bit (`L_ELEMDROP` is
+  master's one line: any call there slowed GCC's x86-64 `run()`).
+- **Tables of a concrete struct or array type.** `reffamily` takes
+  every concrete type for a function type, so a table's family is
+  computed once, by `tableinit` (`tablefam`: a concrete struct or array
+  type's is `RF_ANY`), and kept in its flags (`TABLE_FAMSHIFT`,
+  `tabfam`); a segment's comes from its module's type (`segfam`).
+  `badref` and `table.copy` and `table.init`'s family checks read
+  those, so `table.set`, `.grow` and `.fill` of a GC word in such a
+  table are not `TRAP_INTERNAL`. Testing the type in `run()` instead
+  moved its register allocation (Clang x86-64 1577 stack operands; §17,
+  gate r0); reading the flags left it below the baselines.
+- A GC allocation that finds no room during phases 3 and 4 ends the
+  instantiation as a start function out of region does (§8.4):
+  `SWASHM_TRAP`, `SWASHM_TRAP_HOST` "out of memory in an initializer",
+  the instance `FAILED`. `SWASHM_OOM` keeps meaning nothing was
+  created.
+
+**API** (`swashm.h`, which governs):
+
+```c
+// swashm_Config, at the end
+unsigned long long gcyoung;     // reserved for M12: must be 0
+unsigned long long gcmax;       // cap on the cage, in bytes
+
+// Traps, after SWASHM_TRAP_INTERNAL
+SWASHM_TRAP_CAST, SWASHM_TRAP_ARRAY, SWASHM_TRAP_NULLSTRUCT,
+SWASHM_TRAP_NULLARRAY, SWASHM_TRAP_NULLI31
+
+int                swashm_root(swashm_Store *, unsigned long long word);
+unsigned long long swashm_rootget(swashm_Store *, int root);
+void               swashm_unroot(swashm_Store *, int root);
+int                swashm_gckind(swashm_Store *, unsigned long long word);
+unsigned long long swashm_i31(int v);
+int                swashm_i31value(unsigned long long word, int issigned);
+swashm_Size        swashm_gcbytes(swashm_Size live, swashm_Size young,
+                                  swashm_Size roots);
+```
+
+- The GC type codes (`SWASHM_ANYREF` ... `SWASHM_NULLREF`) are no longer
+  reserved: host function types, globals and tables may use them
+  (`cvcheck`, `cvform`), and a GC value is a word in
+  `swashm_Value.ref`, checked on the way in by `cvword`, whose GC part
+  is `gcword` (null where nullable, an i31 where the type admits one,
+  an object whose record is a subtype, a host or externalized word for
+  extern). A concrete struct or array type appears in signatures and
+  values; the host cannot make one.
+- A word is valid until Wasm next runs in its store, a rooted one for
+  good through its root; `swashm_rootget` returns the current word. A
+  stale word that still looks like an object is not caught (memory
+  safe, but it may name another object), as `swashm.h` says.
+- `swashm_gckind` classifies a word for runners and hosts:
+  `SWASHM_GC_NULL`, `_I31`, `_STRUCT`, `_ARRAY`, `_HOST` (an
+  internalized or plain host externref), or -1 for a word that is not a
+  GC value of the store. The runner's `(ref.struct)`, `(ref.array)`,
+  `(ref.i31)`, `(ref.eq)`, `(ref.any)`, `(ref.host N)` and
+  `(ref.extern N)` results use it.
+- **`swashm_gcbytes(live, young, roots)`**: e = `GC_PAD` + l + max(64
+  KiB, l, 8 × r), rounded up to 8, plus `gcreserve(e)`, saturating; -1
+  for a negative argument or young not 0 (§3.8 has the derivation).
+
+**Limits** (§14): a struct object at most `GC_MAXSTRUCT` (64 KiB;
+`LIMIT` "struct type too large", reported at its rec group); struct
+fields at most `SWASHM_MAXFIELDS` (10,000; "too many fields"), and
+`array.new_fixed` likewise ("too many array elements", when the operand
+stack holds that many, or in a body when the frame is unreachable and
+the operands it holds type-check; else the type error; the same in
+bodies and constant expressions); the cage at most
+`gcmax` and `GC_MAXEXT` (2^32 - 8) bytes, an allocation past it
+`SWASHM_OOM`; the type table 2^28 words (`LIMIT` "module too complex");
+subtyping depth `SWASHM_MAXSUBDEPTH` (63), as M9.
+
+**The verifier** (§6.13's GC item, which governs, M11 interp): every
+GC op checked by format (`NEWS`'s base span the struct's field slots or
+n × the element's slots, at least 1; `ANEW`, `AX`, `AFILL` by roles;
+`ACOPY`'s n slot; `CAST`'s and `BRCAST`'s depth at most
+`SWASHM_MAXSUBDEPTH`, only `GC_CASTFINAL` above it; `BRCAST`'s fall
+cost and branch); X1TYPE a struct type for `STRUCTNEW*`, an array type
+for the `ARRAY*` ops that carry one, any type for casts; X2 a data or
+element index; the layout immediates equal to the module type's
+(`STRUCTNEW*`'s bytes `DefType.size`, `STRUCTNEW4` and `STRUCTNEW8`
+only for a struct whose fields all have that size, the element log2 of
+`ANEW` and `ARRAYNEWFIXED`, a cast's depth and final); a struct
+access's ri.i (fe) with s <= fe <= `GC_MAXSTRUCT`, s the op's access
+size, and only in a module with records (`m->gcrecords`: its store has
+a cage, not the stand-in), which makes every field check sound (I13);
+the GC acc variants as `irops_acc.inc`'s; exact maps: node and span
+patterns inside `m->refbits` and covering n bits, `CodeGc` arrays
+parallel to their tables, `mapwasm` and `nlocals` non-negative. A wrong
+layout immediate that passed would give wrong values but no access
+outside the cage, since every handler check uses the size it moves.
+`verify()` and `slowverify` accept the ops from `IR_GCFIRST` only in a
+GC module. `gate-verifier-size`'s limit is 700 lines from the contract,
+all 700 used at M11's gate round r1: a new verifier rule must pay for
+its lines.
+
+**Handlers and the dispatch gate.** `run()`'s register allocation on
+mingw GCC is sensitive to the GC labels: with the stubs flowing into
+`trap`, 781 ops or more spilled `memsize` all over `run()`
+(`gate-dispatch-pe64`, 89 stack-pointer operands to 172), so the
+contract's stubs end in `__builtin_trap()` (unreachable: `verify()`
+rejects their ops). M11 interp lands the handlers with
+`gate-dispatch-pe64` and `-pe32` green, and if the spill comes back,
+finds its cause (cold paths' shape, `ACCKILL` placement) rather than
+raising the baseline. The revised contract has 68 GC rows (60 ops, 8 acc
+variants), its stubs still `__builtin_trap()`, the gate green.
+
+**M12's hook points.** M12 makes the collector generational by
+boundary: the young objects are the ones below a mark in the cage
+(address order is age order), collected by sliding the young region
+alone, with a write barrier recording old-to-young stores in a store
+buffer. M11 leaves exactly these places for it:
+- **object stores of traced words**: `STRUCTSETREF`, `STRUCTSETEXT`,
+  `ARRAYSETREF`, `ARRAYSETEXT`, and the bulk ops' reference kinds
+  (`ARRAYFILL`, `ARRAYCOPY`, `ARRAYINITELEM`); no other op stores a
+  traced word into an object;
+- **tables and globals**: `TABLESET`, `TABLEFILL`, `TABLECOPY`,
+  `TABLEINIT`, `TABLEGROW` on GC-traced tables, `GLOBALSET` on traced
+  globals, and the API's setters (`swashm_globalset`, `swashm_tableset`,
+  `swashm_tablegrow`), which stay whole-scanned roots or get the
+  barrier;
+- **the header's `GC_FLAGS`** (old, logged) and `swashm_Config.gcyoung`,
+  `swashm_gcbytes`' `young`;
+- **`GcView.limit`**, which becomes the nursery's end, and `gcalloc`,
+  its minor collection.
+
+**Benchmarks** (M11 tests, `bench/kernels/`): `gc_listseq` (a list
+traversed in allocation order), `gc_listperm` (a permuted list),
+`gc_tree` (binary trees built, walked and dropped), `gc_aos` (an array
+of structs, numeric field updates), `gc_alloc` (short-lived objects,
+the collector's throughput), `gc_cast` (dispatch on casts and
+`br_on_cast`), `gc_array` (i32 and f64 arrays, get, set, fill, copy),
+`gc_refs` (reference stores into old objects: relinking struct fields
+with `struct.set`, permuting an array of references with `array.set`
+and `array.copy`; its twin does the same i32-offset stores; review P10),
+each with a linear-memory twin `<name>_lin` doing the same work on
+offsets in a memory, hand-written WAT, no downloads, wired into
+`run.py`. The field-access kernels (`listseq`, `listperm`, `tree`, `aos`,
+`array`) must each run within 1.30x of their twins under clang on the
+M4 (best of 11): that limit decides the gate, and the plan's 1.15x is
+an aim, reported; `alloc`, `cast` and `refs` are reported, a baseline
+for M12 (`refs` is its write barrier's).
+
+**Tests.** `gc/` (17 files), `ref_null` and `type-rec` through
+wasm-tools, the `^gc/` exclusion removed (`features.inc` already maps
+them to `GC`). The runner plan (M11 tests): `SWASHM_WASM_TOOLS_FILES`
+gains `^gc/`; `SWASHM_SPEC_EXCLUDE`'s default becomes empty; the
+runner's result forms `(ref.struct)`, `(ref.array)`, `(ref.i31)`,
+`(ref.eq)`, `(ref.any)` and `(ref.host N)` match by `swashm_gckind`
+(any non-null GC kind for `ref.any`, struct, array or i31 for
+`ref.eq`), `(ref.null any|eq|i31|struct|array|none)` by 0, and
+`(ref.extern N)` also takes an externalized `ref.host N`; arguments
+`(ref.host N)` pass the host word; the five trap texts match by code
+(`traptexts`, done in the contract); every mode (chunk, reenter, alloc,
+canon) runs them, and a `stress` mode runs `gc/` and `tests/wast/gc/`
+with `swashm_Test.gcstress` (but `gcmax`, whose 1.3 million
+allocations each collect a live set of up to 256 KiB, `runner skips:
+stress`; the gate runs a scaled copy, and `fuel`, whose counts move
+with collections); the spec3 digest is re-recorded by the
+integrator alone; `tests/wast/gc/`, swashm's own scripts (fuel,
+collections in loops, `gcmax`, the box, eager segments, cross-traced
+exceptions); `unit_gc.inc`; `fuzz_gc` (§9.5); smith's `SMITH_GC`, lead
+byte bit 7, `SMITH_LEADBITS` 8, every earlier generation byte for byte
+what it was (the corpus digest unchanged).
+
+**Contract** (M11's, frozen in `defs.cpp`, `swashm.h`, `swashm_test.h`
+and the stub files; §17's "M11 contract" has the reasons):
+- **Rows.** `wasmops_gc.inc`: `ref.eq` (0xD3) and 0xFB 0x00-0x1E, class
+  `WC_GC`, `IMM_FIELD`, `IMM_TYPENUM`, `IMM_TYPEDATA`, `IMM_TYPEELEM`,
+  `IMM_TYPETYPE`, `IMM_HEAPTYPE`, `IMM_BRCAST`; `WOP_COUNT` 499.
+  `irops_gc.inc` after `irops_exn.inc`, 60 ops from `IR_GCFIRST`, then
+  `irops_gcacc.inc`'s 8 acc variants, `IR_COUNT` - `IR_GCFIRST` = 68.
+- **Structs.** `FieldType`, `DefType.size` and `fields`; `ITEM_EXPR`,
+  `ElemSeg.exprs`; `CodeGc` and `Code.gc`; `m->refbits`, `typepats`;
+  `CV_MUT`, `CanonType.gcrec`; `GcHeader`, `GcView`, `GcHeap`, `GcSpan`,
+  the `GC_*`, `GT_*`, `GR_*`, `GK_*`, `CK_*`, `GCM_*` constants
+  (`GC_TABSLACK`, `GC_CASTFINAL`); `GcView.tabmask`;
+  the formats `NEWS`, `ANEW`, `AX`, `AFILL`, `ACOPY`, `CAST`, `BRCAST`;
+  `gcreserve` (two bitmaps), `gcmodule`, `gcenter`, `gcleave`;
+  `InstanceObj.gcrecs` and `elemwords`, `ExecObj.gc` (at its head),
+  `StoreObj.gc`.
+- **Functions.** §12.3's GC block: `vtgctraced`, `cvgctraced`
+  (types.cpp, done in the contract), `validgc`, `consttype`, `xgc`,
+  `xcast`, `xbrcast`, `gcinit`, `gcalloc`, `gcnew`, `gccollect`,
+  `gcroot`, `gcspan`, `gcrootbytes`, `gcrootbound`, `gcbound`, `gcword`,
+  `gchold`, `gcheld`, `gcdrop`, `gcexntrace`, `gcexnmark`, `gcverify`,
+  `exnmarkword`.
+- **Stubs** refuse: `validgc` `LIMIT`, `consttype` a message, the hooks
+  nothing, `gcinit` 0, `gcalloc` `SWASHM_OOM`, `gcnew` 0, `gcbound` -1
+  (so `swashm_gcbytes` is -1), `gchold` 0 (so `swashm_root` is 0),
+  `gcword` 0, `gcverify` 1; every `h_gc.inc` handler is a
+  `__builtin_trap()`, and `verify()` rejects their ops. `swashm_i31` and
+  `swashm_i31value` are final; `swashm_gckind` is embed's, -1 until
+  then.
+- **Tests.** `swashm_Test.gcstress`, `swashm_testgc` (`swashm_TestGc`);
+  `unit_gc.inc` registered; `fuzz_gc` registered with its replay,
+  passing every input; `fuzz/smith_gc.cpp` a header only; the runner
+  knows the five trap texts.
 
 
 ## 12. Milestones and parallel work
@@ -6676,6 +7630,206 @@ of the twelve targets, `fuzz_eh` included, ASan+UBSan, `-fork=2`, all
 exit 0 with no findings, and `-O 2` lists none owed. M10 is done; the
 owner tags v2.0.0.
 
+**M11: GC.** Seven agents, after the contract (m11-contract, §11.8's
+contract list, §17 "M11 contract").
+
+| Agent | Files | Provides |
+|---|---|---|
+| types | `types.cpp`, `module.cpp` | struct and array types in rec groups, subtyping and the display for them, `DefType.fields` and `size` (§11.8's layout), `m->typepats` and `refbits` for function types, the GC heap types in every type reader, records in the store's table with `CanonType.gcrec` (`canonbytes`, `canonbound` counting them), `GC` in the implemented mask and `features()`'s normalization, GC constant expressions (the walker, calling `consttype`), `ITEM_EXPR`, "struct type too large" |
+| valid | `valid_gc.cpp`, `wasmops_gc.inc`, and for M11 `valid.cpp` (`ref.eq`, the GC heap types in `ref.null`, `ref.test` and friends' typing, `br_on_cast`'s label typing) and `unit_valid.inc`'s GC cases | `validgc`, `consttype`, every 0xFB row's typing and errors as the reference interpreter words them |
+| xlat | `xlat_gc.cpp`, and for M11 `xlat.cpp` and `xlat_exn.cpp` (exact maps in GC modules: `CodeGc`, patterns, the alias rule, `mapwasm`; allocating ops' maps), `unit_xlat.inc`'s GC cases | `xgc`, `xcast`, `xbrcast`; GC IR per §11.8's table with its layout immediates (`STRUCTNEW4`/`8`, struct bytes, element log2, field ends, cast depth and final), cast elision, the GC acc variants; plain and optimized equal in fuel and root work |
+| heap | `gc.cpp`, `unit_gc.inc`, and for M11 `exn.cpp` (`exnmarkword` tracing payloads through `gcexnmark`, the `gcexntrace` call in `exncollect`, payload updates, `gcleave`/`gcenter` in `unwind`) | the cage and its claim, `gcinit`, `gcalloc`, `gcnew`, the collector (candidates, finger-rule marking, fused update and slide), roots (a call in progress clipped at its base), the joint exception mark, `gcbound`, `gcverify`, stress mode, `swashm_testgc` |
+| interp | `h_gc.inc`, `irops_gc.inc`, `irops_gcacc.inc`, `verify.cpp`, `fuzz/slowverify.cpp`, and for M11 `interp.cpp` (the collecting exit, `gchostleave`/`gchostenter` in `callhostfn`, the full exchange cut to what changes, `gchostenter` first after the host function on every status) and `unit_verify.inc`'s GC cases | every handler with §11.8's check sequences (masked records, static bulk sizes, source checks before allocating), the GC verifier rules (I13), the disassembler's GC formats; `gate-dispatch` green |
+| embed | `api.cpp`, `store.cpp`, `instance.cpp`, `doc/embedding.md`, `tests/api.c`, and for M11 `unit_store.inc` and `unit_region.inc`'s GC cases | the store's mode, `gcroot` at global and table creation, `gcword` in `cvword`, GC type codes in `cvcheck` and `cvform`, `enter`'s `gcenter`/`gcleave`, `swashm_root`, `rootget`, `unroot`, `gckind`, `gcbytes`, `gcyoung` and `gcmax` in `newstore`, `gcinit` after phase 2's restore, eager segments and `elemwords`, constant-expression allocation (`gcnew` in `evalconst`), `instancebound`'s pad |
+| tests | `tests/spectest.cpp` (GC result forms), `tests/CMakeLists.txt`, `tests/features.inc`, `tests/specfiles.cmake` (gc/, `ref_null`, `type-rec`), `tests/wast/gc/`, `fuzz/smith_gc.cpp` and for M11 `fuzz/smith.cpp` (`SMITH_GC`, lead bit 7, `SMITH_LEADBITS` 8), `fuzz/fuzz_gc.cpp`, `fuzz/fuzz_chaos.cpp` (heap scribbling), `fuzz/corpus/`, `fuzz/corpusdigest.cpp`, `bench/kernels/gc_*` and their `_lin` twins (`gc_refs` among them), `bench/run.py` | the runner, the scripts, smith, the fuzzers, the kernels |
+
+Gate:
+- spec3 complete with `gc/` (17 files), `ref_null` and `type-rec`
+  through wasm-tools, optimized and `--plain`, every mode (§9.2), 0
+  failed, 0 swaps; `tests/wast/gc/` whole; spec2's digest unchanged,
+  spec3's re-recorded by the integrator only;
+- with `GC` clear, load verdicts and messages identical to master's
+  (the M10 comparison: every mask, every input);
+- `unit_gc.inc`, stress mode over spec3's `gc/` and `tests/wast/gc/`;
+  `fuzz_gc` and `fuzz_chaos` after 2 CPU-hours each;
+- the static gates, `gate-dispatch-pe64` and `-pe32` included (§11.8);
+  §10.3 unchanged on the existing kernels (no GC feature slows non-GC
+  code);
+- the field-access `gc_*` kernels within 1.30x of their twins, clang on
+  the M4 (§11.8, §17: only clang matters on Apple silicon); GCC and
+  biron reported;
+- G-det and G-modes over spec3.
+
+M11 integration and gate round r0 (§17), 2026-12-17, head 98125711:
+the seven branches merged (types, valid, xlat, heap, interp, embed,
+tests) with the integrator's fixes; GC joins the default mask. Passing:
+8 fresh Mac trees with 0 warnings; spec2 52,893 and spec3 63,887 (258
+files, 0 unrunnable) both ways in every tree and on every host; `gc/`,
+`ref_null` and `type-rec` 790/790 and `tests/wast/gc/` 293/293 both
+ways, strict, 0 swaps; every CTest mode (chunk, reenter, alloc, canon,
+stress); spec2's digest unchanged, spec3's re-recorded; load verdicts
+with `GC` clear identical to a84b0010's (23 masks, 29,625 inputs); the
+static gates, dispatch and spill counts within the unchanged baselines;
+G-oom; G-det one spec2 and one spec3 digest on mac, ubuntu, ppc, win and
+biron; ASan+UBSan, MSan, TSan and ppc32 UBSan clean of reports. Failing,
+the round FAILS: `api`/`api-plain` (a default-loaded module now claims a
+cage, about 83 KB, so small regions that fit M10's stores fail: design
+decision owed); `gate-frames-armhf-O0` on ubuntu (interp's `run()` frame
+8392 > 8192, already on m11-interp); smoke crashes in `fuzz_gc`,
+`fuzz_verify` and `fuzz_oom`; G-perf `hostcall` (clang M4 median 1.182x,
+biron 1.116x; GCC M4 passes); the GC kernel item's 1.30x (§11.8):
+`gc_tree` 3.1x and `gc_listperm` 1.26-1.43x fail it, `gc_aos` 1.18x
+passes it, missing only the 1.15x aim.
+
+M11 gate round r1 (§17), 2026-12-17, head 12b61e33 (code b2456f78):
+the five r1 fix branches merged (the lazy cage, interp's frame,
+verifier and host-call fixes, `fuzz_gc`'s and `fuzz_oom`'s oracles,
+`elem.drop`'s span). Every functional item run passes (G-fuzz is
+owed, below): 8 fresh Mac trees
+with 0 warnings and every ctest passing (`api` and `api-plain`
+included; the ASan tree fails only its six instrumented static gates);
+spec2 and spec3 both ways in every tree and on every host; `gc/`,
+`ref_null` and `type-rec` 790/790 and `tests/wast/gc/` 293/293 both
+ways, strict, 0 swaps; stress mode; every CTest mode; spec2's and
+spec3's digests unchanged from r0; load verdicts with `GC` clear
+identical to a84b0010's (23 masks, 29,631 inputs); static gates,
+`gate-frames-armhf-O0` on ubuntu included, dispatch and spill counts
+within the unchanged baselines; G-oom; G-det one spec2 and one spec3
+digest on mac, ubuntu, ppc, win and biron; ASan+UBSan, MSan, TSan,
+-O0 and ppc32 UBSan clean; the smoke (13 targets) found nothing.
+Failing, the round FAILS on performance only: G-perf on biron (GCC),
+`sha256` median 1.203x, from the three lines embed's fix added to
+`L_ELEMDROP` (0.98x without them; clang and GCC on the M4 pass), and
+the GC kernel item, judged against its binding 1.30x (§11.8; 1.15x
+is only the plan's aim): `gc_tree` 3.1-3.2x fails it, `gc_listperm`
+1.29-1.33x straddles it and fails at its upper end, and `gc_aos`
+1.17-1.19x passes it, missing the aim (heap's r1 analysis: `gc_tree`
+is the trigger's re-marking of a long-lived tree, `gc_listperm` the
+8-byte header's cache footprint). Still owed at the release gate:
+G-fuzz, 2 CPU-hours each for `fuzz_gc` and `fuzz_chaos` and for every
+target `fuzz/campaign.sh -O 2` lists as owing, on the final M11
+library (the rounds ran 5-minute smokes only), and M5's targets (§9.7,
+§10.3: once per milestone, in the release gate). The XP laptop does
+not gate M11 (§16 question 8).
+
+M11 gate round v1 (§17), 2026-12-17, the release gate, head 8790be79
+plus docs (code 4b37bddc, then one unit case): the ten v1 fix branches
+merged (valid, types, heap, tests, embed, fuzz, interp, design,
+contract, remote). Passing: 8 fresh Mac trees with 0 warnings and every
+ctest passing (the ASan tree fails only its six instrumented static
+gates); spec2 52,893 and spec3 63,887 both ways in every tree and on
+every reachable host; `gc/`, `ref_null` and `type-rec` 790/790 and
+`tests/wast/gc/` 293/293 both ways, strict, 0 swaps; stress mode;
+every CTest mode; spec2's and spec3's digests unchanged from r0 (no
+re-record); load verdicts with `GC` clear identical to a84b0010's (23
+masks, 35,952 inputs); static gates, dispatch and spill counts within
+the unchanged baselines, the verifier at 700 of 700 lines; G-oom; G-det
+one spec2 and one spec3 digest on mac, ubuntu, ppc, win and biron (ppc's
+`unit` failed a new little-endian test case, fixed in 8790be79 and
+passing there); ASan+UBSan, MSan, TSan, -O0 and ppc32 UBSan clean.
+The XP laptop was unreachable (it does not gate M11). Failing, the round
+FAILS: the smoke's `fuzz_chaos` (a forged funcref word reached a stale
+function of an earlier store in the reused region block, which
+`funcword`'s magic and store checks accept, and `canonsub` followed its
+type pointer to null: the check predates M11; owners embed and tests,
+the remedy the lead's); G-perf `hostcall` (clang M4 median 1.162x,
+biron 1.127x, from heap's host-call argument copy; GCC M4 passes) and
+biron `sha256` 1.244x (r1's `L_ELEMDROP` lines, still there); M5's
+targets against master (§10.3; the candidate meets every target on
+its own but biron's fuel, which master misses too): clang `speed`
+(`hostcall` 1.153x) and `fuel` (`matmul` 1.128x), GCC `slice` and `-O0`
+(`hostcall` 1.180x and 1.516x), biron `speed` and `fuel` (`sha256`
+1.232x and 1.171x), `load` a watch item (11-13% slower than master's
+on every host); the GC kernel item
+against its binding 1.30x: `gc_tree` 2.75-2.77x (down from 3.1x with
+heap's check-free decode) and `gc_listperm` 1.27-1.33x fail it,
+`gc_aos` 1.17-1.18x passes it, missing the aim. G-fuzz's 2 CPU-hours
+per target remain owed on the final library.
+
+M11 gate round w1 (§17), 2026-12-17, the release gate again, head
+2450bef2 plus docs: the w1 fix branches merged (embed, tests, heap,
+interp, design; core's was already the head, its item rejected as code
+layout). Passing: 8 fresh Mac trees with 0 warnings and every ctest
+passing (the ASan tree fails only its six instrumented static gates);
+spec2 52,893 and spec3 63,887 both ways in every tree and on every
+reachable host; `gc/`, `ref_null` and `type-rec` 790/790 and
+`tests/wast/gc/` 293/293 both ways, strict, 0 swaps; stress mode; every
+CTest mode; spec2's and spec3's digests unchanged (no re-record); load
+verdicts with `GC` clear identical to a84b0010's (23 masks, 35,952
+inputs); static gates, dispatch and spill counts within the unchanged
+baselines, the verifier at 700 of 700 lines; G-oom; G-det one spec2 and
+one spec3 digest on mac, ubuntu, ppc, win and biron; ASan+UBSan, MSan,
+TSan, -O0 and ppc32 UBSan clean; the smoke clean on all 13 targets
+(`fuzz_chaos` included: gate v1's stale-function finding is closed by
+embed's front-bounded `funcword` and tests' scrubbed region blocks).
+G-perf passes on all three sets (clang M4 geomeans 0.997x, 1.000x,
+0.999x; GCC M4 1.007x, 1.008x, 1.006x; biron 0.995x, 0.991x, 0.992x;
+`hostcall` 1.036x, 1.012x and 1.057x, the last a watch item), and
+M5's targets (§10.2) are met on every host by the candidate on its
+own but for biron's fuel target, which master misses too; against
+master (§10.3) biron passes every target, and the Mac fails clang
+`fuel` (`matmul` 1.123x, core's layout item) and `-O0` (`hostcall`
+1.147x) and GCC `slice` and `-O0` (`hostcall` 1.147x and 1.264x), with
+`load` a watch item (clang 79.9 MB/s against 90.3, GCC 72.2 against
+83.6, biron 54.5 against 63.0) and `vshare` passing.
+The XP laptop was unreachable (it does not gate M11). Failing, the
+round FAILS functionally on one finding: a host function called
+through `call_indirect` from a `GCM_NONE` store (a GC module with no GC
+op) that instantiates a GC module and allocates makes the collector
+read the call's index word as the argument copy the plain host-call
+form never made: the heap verifier rejects the roots, and stress mode's
+per-collection check traps (owner heap: `gcvisitregs` and the two
+`callhostfn` forms). The GC kernel item is unchanged (§16 question 15):
+`gc_tree` 2.74-2.77x and `gc_listperm` 1.27-1.30x against the binding
+1.30x, `gc_aos` 1.19x against the 1.15x aim. G-fuzz's 2 CPU-hours per
+target remain owed on the final library.
+
+M11 gate round w2 (§17), 2026-12-17, the release gate again, head
+e206130e plus docs: heap's w2 fix merged (core's and design's w2
+branches were the head, their items rejected). Passing: 8 fresh Mac
+trees with 0 warnings and every ctest passing (the ASan tree fails only
+its six instrumented static gates); spec2 52,893 and spec3 63,887 both
+ways in every tree and on every reachable host; `gc/`, `ref_null` and
+`type-rec` 790/790 and `tests/wast/gc/` 293/293 both ways, strict, 0
+swaps; stress mode; every CTest mode; spec2's and spec3's digests
+unchanged (no re-record); load verdicts with `GC` clear identical to
+a84b0010's (23 masks, 35,952 inputs); static gates, dispatch and spill
+counts within the unchanged baselines, the verifier at 700 of 700
+lines; G-oom; G-det one spec2 and one spec3 digest on mac, ubuntu, ppc,
+win and biron; ASan+UBSan, MSan, TSan, -O0 and ppc32 UBSan clean; the
+smoke clean on all 13 targets. Gate w1's finding is closed: the
+collector reads a host call's argument copy only where the top says
+one was made (`gchostcalltop`), and the w1 reproducer and
+`unit_gchostplain` pass plainly and under stress. G-perf passes on all
+three sets (clang M4 geomeans 0.997x, 1.002x, 1.002x, `matmul` 1.057x
+a watch item; GCC M4 1.010x, 1.013x, 1.003x; biron 0.993x, 0.993x,
+0.996x, `hostcall` 1.065x a watch item). M5's targets (§10.2) are met
+by the candidate on its own everywhere but biron's fuel target, which
+master misses too; against master (§10.3) clang and biron pass every
+target (clang `fuel` `matmul` 1.097x, `-O0` `hostcall` 1.075x), and GCC
+fails `-O0` on `hostcall`'s ratio (2.856x against master's 2.068x,
+1.381x), whose -O0 times are 0.457 s against 0.425 s (1.075x): master's
+-O2 reading in that run, 0.205 s, is above every other master reading
+of the round (0.144-0.186 s), GCC's known `hostcall` bimodality. `load`
+passes its target but stays below master's MB/s (clang 83.7 against
+93.1, GCC 73.1 against 85.1, biron 51.4 against 61.3), a watch item;
+`vshare` passes. The XP laptop was unreachable (it does not gate M11).
+Failing, perf only: the GC kernel item is unchanged (§16 question 15),
+`gc_tree` 2.77-2.79x and `gc_listperm` 1.31-1.38x against the binding
+1.30x, `gc_aos` 1.18-1.19x against the 1.15x aim. G-fuzz's 2 CPU-hours
+per target remain owed on the final library.
+
+**M12: generational GC.** Planned after M11: a young generation at the
+cage's bottom (address order is age order), minor collections that
+slide it alone, a write barrier at §11.8's hook points (object stores
+of traced words, traced tables and globals, the API's setters) logging
+into a store buffer, `GC_FLAGS` in the header, `swashm_Config.gcyoung`
+and `swashm_gcbytes`' `young`. Its contract names its agents; the gate
+adds a young-heavy kernel, §10.3 unchanged, and the M11 kernels no
+slower, except that `gc_tree` and `gc_listperm` must come within the
+binding 1.30x of their twins (§16 question 15, answered (b): M11 merged
+with them failing).
+
 ### 12.3 Interfaces
 
 The cross-file prototypes in `defs.cpp`, whose comments state each
@@ -6846,6 +8000,47 @@ static void    exnhostret(swashm_Exec *, CanonType *t, u64 *args,
                           i32 status);          // a host function's return
 static Catch  *catchat(Code *, i32 cell);       // innermost, or 0
 static RefMap *refmapat(Code *, i32 cell);      // exactly at cell, or 0
+static void    exnmarkword(swashm_Store *, u64 w);  // M11: a GC object's
+                                                //   exnref field (gcexntrace)
+
+// types.cpp (M11, §11.8): what an exact map traces; the type table,
+// made with the box's record by a store's first GC instantiation
+static b32  vtgctraced(swashm_Module *, ValType t);
+static b32  cvgctraced(swashm_Store *, u64 cv);
+static void canontab(swashm_Store *);
+
+// valid_gc.cpp (M11)
+static void        validgc(Xlat *, Reader *, i32 wop);  // 0xFB and ref.eq
+static char const *consttype(swashm_Module *, i32 row, u64 x, u64 y,
+                             ValType *stack, i32 *n, i32 cap);
+                                                // a GC constant op's typing
+
+// xlat_gc.cpp (M11)
+static void xgc(Xlat *, i32 wop, u32 a, u32 b); // every 0xFB op but casts
+static void xcast(Xlat *, i32 wop, ValType from, ValType to);
+static void xbrcast(Xlat *, i32 wop, Ctl *target, ValType from, ValType to);
+
+// gc.cpp (M11, §11.8's contract); gcreserve, gcmodule, gcenter and
+// gcleave are defs.cpp's own
+static b32  gcinit(swashm_Store *);             // the pad, at the first
+                                                //   GC instantiation
+static i32  gcalloc(swashm_Exec *, u64 size);   // run()'s collecting exit
+static u32  gcnew(swashm_Store *, u32 rec, u32 len);  // never collects; 0
+static i64  gccollect(swashm_Store *);          // returns its work
+static b32  gcroot(swashm_Store *, swashm_Global *g, swashm_Table *t);
+static b32  gcspan(swashm_Store *, u64 *words, i64 n,  // eager segments,
+                   u8 *dropped, i32 seg);             //   until bit seg
+static iz   gcrootbytes(swashm_Store *, i32 ng, i32 nt, i32 ns);  // sizing
+static iz   gcrootbound(i32 ng, i32 nt, i32 ns);    // store-independent
+static iz   gcbound(i64 live, i64 young, i64 roots);  // swashm_gcbytes
+static b32  gcword(swashm_Store *, u64 cv, u64 w);  // cvword's GC part
+static i32  gchold(swashm_Store *, u64 w);      // swashm_root
+static u64  gcheld(swashm_Store *, i32 root);   // swashm_rootget
+static void gcdrop(swashm_Store *, i32 root);   // swashm_unroot
+static i64  gcexntrace(swashm_Store *);         // from exncollect
+static void gcexnmark(swashm_Store *, u64 w);   // a payload's GC word,
+                                                //   from exnmarkword
+static b32  gcverify(swashm_Store *);           // stress mode, tests
 ```
 
 Between components:
@@ -6859,6 +8054,11 @@ Between components:
 | interp → exn (M10) | `unwind`, from `run()`'s unwinding exit; `callhostfn` saves and restores the pin count |
 | store, instance, api → exn (M10) | `exnnew`, `exnpin`, `exnroot`, `exnrootbytes`, `exnget`; `exnrootbound`, `exnbound` and `exnsettle` (§3.8) |
 | interp → exn (M10) | `exnhostret`, at a host function's return (§3.8) |
+| valid → valid_gc → xlat_gc (M11) | `validgc` from `valid.cpp`'s `WC_GC` case; `xgc`, `xcast`, `xbrcast` from `validgc` |
+| module → valid_gc (M11) | `consttype`, from the constant-expression walker |
+| interp → gc (M11) | `gcalloc` from `run()`'s collecting exit; `gcenter` in `callhostfn` (through `gchostenter`, with `gchostleave` before the host function) and `gcenter`/`gcleave` in `unwind` |
+| api, store, instance → gc (M11) | `gcinit`, `gcnew`, `gcroot`, `gcspan`, `gcrootbytes`, `gcrootbound`, `gcbound`, `gcword` (from `cvword`), `gchold`, `gcheld`, `gcdrop`; `gcenter`/`gcleave` in `enter` |
+| exn ↔ gc (M11) | `gcexntrace` from `exncollect` when `exnfields`; `exnmarkword` from it; `gcexnmark` from `exnmarkword`'s payload tracing (the joint mark); `gccollect` updates exception payload slots |
 | interp → store | `memgrow`, `tablegrow`, `funcword`, `cvword` (M9); the structs of §4.5-§4.6 |
 | api → interp | `invoke`; resume reloads `x->r` and calls `run` |
 | api, store → types, instance (§3.8) | `canonbound`, `canonhostbytes`, `instancebound`, for the sizing functions |
@@ -7035,7 +8235,6 @@ Each record: what was chosen, over what, and why.
 43. **NaN canonicalization as a load flag**, over an exec flag: it
     changes the translation, and it makes NaN results identical across
     hosts.
-
 **Process**
 44. **A usable `-O0`** through handler rules (function-scope scratch,
     macros, no `always_inline`), with `-Og` for Debug, over documenting
@@ -7047,6 +8246,39 @@ Each record: what was chosen, over what, and why.
     at about 160 KiB of native stack.
 47. **Spec tests through `wast2json` and a runner on the public API**,
     over a text-format parser, which is out of scope.
+
+**GC (M11)**
+48. **GC references as caged offsets** (M11, the owner's decision,
+    2026-12-16), over raw pointers and over handles (§11.8's old
+    default). A word is a 32-bit offset from the store's fixed cage
+    top, checked against the extent, which every access reads from the
+    exec, with one unsigned compare: a missing root or a forged word
+    reaches a wrong object of the cage or traps, never other memory, so
+    the maps stay outside the TCB's memory safety (I13) as handles
+    would keep them, at nearly pointer speed. The spike
+    (`gcspike/results.md`), cage-exec over raw pointers, best of 11:
+
+    | Host, compiler | listseq | listperm | tree | aos |
+    |---|---|---|---|---|
+    | M4, clang 23 | 1.05 | 1.03 | 1.04 | 0.98 |
+    | M4, GCC 16 (reported) | 1.15 | 0.98 | 1.03 | 1.10 |
+    | biron, GCC 16 (reported) | 1.20 | 1.02 | 1.05 | 1.12 |
+
+    Handles cost a dependent load per access and a slot table; raw
+    pointers would make every map bug a use after free. 32-bit words
+    also halve reference fields. The cost: a cage of at most 4 GiB per
+    store, and words the host must root to keep.
+49. **A sliding mark-compact collector** (M11), over a block heap like
+    the exception heap's (§11.7) or a copying collector: bump
+    allocation in the handler, no free lists, half the memory of
+    copying, and address order kept as age order, which M12's
+    generational boundary needs. Marking every granule of a live object
+    makes the forwarding address a popcount, so no forwarding words.
+50. **One store mode, plain or GC** (M11), over mixed stores: a non-GC
+    module's conservative spans could hold an externalized object no
+    exact map names. Only a module that can make GC words fixes it
+    (fix design v1): a GC module without records or GC instructions
+    fits either mode, so 0.1.1's mixed masks keep working (§2.5).
 
 
 ## 14. Implementation limits
@@ -7082,7 +8314,9 @@ static_assert(SWASHM_MAXLOCALS <= SWASHM_MAXFRAME, "locals live in the frame");
 | `SWASHM_MAXBODY`, body bytes | 7,654,321 | JS API |
 | `SWASHM_MAXLOCALS`, including parameters | 50,000 | JS API; `LIMIT`. A total of 2^32 or more is `MALFORMED` |
 | `SWASHM_MAXFRAME`, slots per frame | 65,535 | u16 operands; the suite needs about 1,100 |
-| struct fields, `array.new_fixed` operands | 10,000 | JS API; reserved for GC |
+| struct fields, `array.new_fixed` operands | 10,000 | JS API (M11); "too many fields", "too many array elements" |
+| struct object bytes (`GC_MAXSTRUCT`) | 65,536 | swashm's choice (M11): keeps every field check one compare (§11.8); "struct type too large" |
+| the GC type table | 2^28 words | the header's record field; "module too complex" |
 
 **Runtime caps**, in `swashm_Config` and `swashm_ExecConfig` (zero means
 the default):
@@ -7096,6 +8330,8 @@ the default):
 | `frames` | 16,384 frame records | `EXHAUSTED` |
 | `slice` | 2^20 units per refill | interrupt latency |
 | fuel | at most 2^62 (`SWASHM_FUELMAX`) | `setfuel` clamps |
+| `gcmax` (M11) | none: the region's room | a GC allocation `OOM` after a collection |
+| `gcyoung` (M12) | must be 0 | `newstore` `BADCALL` |
 
 **Fixed by the design:**
 
@@ -7106,6 +8342,7 @@ the default):
 | exception payload | 2,000 slots (1,000 v128 parameters) | the largest object, 16,016 bytes, fits a 16 KiB block |
 | exception handle slots | below 2^30 | the handle's index field |
 | generations per handle slot | 2^32, then the slot retires | a handle never names a later object |
+| the GC cage | 2^32 - 8 bytes (`GC_MAXEXT`), 64 KiB of it the pad | 32-bit words (§11.8) |
 
 **Budgets** (§5.5, §4.3, §6.12):
 
@@ -7116,7 +8353,7 @@ the default):
 | perm | 64 bytes per module byte + 64 KiB | an `affirm` in test builds; hosts size arenas from it |
 | scratch | 96 bytes per byte of the largest body + 4 MiB | an `affirm` in test builds; hosts size arenas from it |
 | IR | 32 bytes per body byte + 64 per function, plus relaxed dot_add's excess (§6.12) | an `affirm` in test builds |
-| store region | `swashm_storebytes` + the sizing functions' bounds for every exec, instance, extern and linker + `swashm_exnbytes` (§3.8) | `OOM` from a constructor or instantiation, or from a throw, cleanly; hosts size regions from it |
+| store region | `swashm_storebytes` + the sizing functions' bounds for every exec, instance, extern and linker + `swashm_exnbytes` + `swashm_gcbytes` (§3.8) | `OOM` from a constructor or instantiation, or from a throw, cleanly; hosts size regions from it |
 
 
 ## 15. The judges' flaws: fixed or rejected
@@ -7251,6 +8488,7 @@ Each has a default the design uses until the user decides.
 | 12 | **A rethrow at a host call site that can't be paid.** Non-resumable now, since resuming would rerun the host function. Making it resumable means a pending-rethrow state in the exec. | Non-resumable |
 | 13 | **clang's §10.3 verdict over several sessions.** §10.3 judged clang "on one session", but M9's gate rounds ran several and read them differently (round 2 failed on one of three, round 3 passed on five of five), and a reviewer's three gave 0.972x, 1.056x and 1.004x on matmul. R1 covers GCC only. | **Answered by the owner, 2026-12-13.** For M9, the gate's reading stands: the first three sessions of a byte-identical binary decide, so round w1's PASS judged rounds w2 and w3 too (hostcall 1.0510x, 1.0493x, 1.0501x at w3 is accepted). From M10, §10.3's regression gate replaces it |
 | 14 | **Which GCC sessions R1 counts.** R1 (§10.3) says "a majority of three independent sessions" but not which three when more are run. M9's round w1 ran six on byte-identical binaries: vm 1.051x, 1.065x, 1.074x, then 1.041x, 0.999x, 0.997x; master against itself gave 0.951x-1.027x in five. | **Answered by the owner, 2026-12-13:** the first three of a build, for M9; from M10, §10.3's regression gate replaces R1, one set of three per build |
+| 15 | **The GC kernel item** (§11.8, §12.2), for the lead, then the owner. Gate v1 (clang M4, three sessions, best of 11): `gc_tree` 2.75-2.77x and `gc_listperm` 1.27-1.33x fail the binding 1.30x; `gc_aos` 1.17-1.18x passes it, missing the 1.15x aim. Heap's analysis stands: `gc_tree` is the trigger, max(64 KiB, kept, 8 × root words), re-marking a long-lived 128 KB tree about 1,669 times; `gc_listperm` is the 8-byte header's footprint (a twin with 16-byte nodes runs within 1.02x), which the plan fixes. The choices: (a) a trigger factor k > 1 on the kept bytes in M11, which moves collection points and the fuel GC modules pay, so spec3's and the stress digests are re-recorded (GC fuel was never released, so `SWASHM_FUELVERSION` stays 1) and the region bound `swashm_gcbytes` grows with k; (b) M11 merges with the item failing and `gc_tree` and `gc_listperm` move to M12's gate, whose minor collections stop re-marking old objects; (c) a different limit. | **Answered by the owner, 2026-12-18: (b).** M11 merged with the item failing (gate w2: `gc_tree` 2.77-2.79x, `gc_listperm` 1.31-1.38x, `gc_aos` 1.18-1.19x). The trigger stays as §11.8 states it; `gc_tree` and `gc_listperm` move to M12's gate, judged against the binding 1.30x there |
 
 **The lead's rulings (2026-12-06).** Work proceeds on these until the
 user says otherwise:
@@ -11378,3 +12616,557 @@ Additions from the review of this design, binding on implementers:
   `Arena`, `Code`, ...; the public bodies' using-directive makes those
   ambiguous, so §1.3 and `embedding.md` now promise that only to a
   host that links swashm.
+- **M11 contract** (2026-12-16, branch m11-contract, from 0.1.1). The
+  owner's decisions of 2026-12-16, taken from the GC spike
+  (`gcspike/results.md`) and the plan: GC references are caged offsets,
+  the cage's top and extent read from the exec on every access (§13
+  record 48); the host API is opaque words plus roots, with no field
+  accessors in M11; the benchmarks are swashm's own WAT kernels with
+  linear-memory twins, nothing downloaded; only clang matters on Apple
+  silicon, so the M11 kernel targets are clang's on the M4, and GCC
+  and biron are reported (the spike's GCC listseq 1.15x and biron 1.20x
+  do not gate); §10.3's gate is unchanged. The contract's own choices,
+  each with its reason:
+  - 32-bit any-hierarchy words (fields 4 bytes, slots zero-extended),
+    so the check is one compare on a u32 offset and struct fields
+    halve; extern words stay 64 bits, and a host externref of 2^30 or
+    more is boxed when internalized, so the round trip keeps it.
+  - `GC_PAD` (64 KiB of dead cage under the top) and `GC_MAXSTRUCT` (64
+    KiB objects at most), so that fe <= `GC_PAD` <= ext always holds
+    and null (0) fails the same compare as an out-of-cage word: no
+    separate null test on the hot path.
+  - The view copies (`gcenter`, `gcleave`) unconditional, four stores
+    per host call and per `run()` entry: cheaper than a flag test, and
+    `hostcall` is the kernel that watches them.
+  - Five traps, not two: `NULLSTRUCT`, `NULLARRAY` and `NULLI31` join
+    `CAST` and `ARRAY`, because the runner matches assert_trap by code
+    and the gc tests expect "null structure reference", "null array
+    reference" and "null i31 reference" (13 assertions) beside "null
+    reference" (4, the existing `NULLREF`).
+  - An op range from `IR_GCFIRST`, rejected by `verify()` and
+    `slowverify` until M11 interp's rules: `fuzz_verify`'s random IR
+    can't reach stub handlers, and the verifier gate's limit rises to
+    700 now, so no later agent edits `tools/`.
+  - Stubs in `h_gc.inc` end in `__builtin_trap()`, not `TRAP`: 58 labels
+    flowing into `trap` made mingw GCC 16 spill `memsize` all over
+    `run()` (`gate-dispatch-pe64` 89 to 172 stack-pointer operands, from
+    the 781st op, a pure count effect: a fake row moved it the same).
+    Unreachable, since `verify()` rejects the ops; M11 interp lands real
+    handlers with that gate green (§11.8).
+  - Exact maps only in GC modules (`gcmodule`), so non-GC modules' IR,
+    perm use and fuel stay byte-identical; a store fixes its mode at
+    its first instantiation, so no exact collector meets a conservative
+    frame.
+  - Root work in Wasm terms (`nlocals + mapwasm`), so plain and
+    optimized frames pay the same collection fuel.
+  - GC traced globals and tables register in every store, a few bytes
+    of list each, so `externbytes` stays mode-independent (embed
+    updates `unit_region.inc`'s exact sizes for those types).
+  - Constant-expression allocation never collects (`gcnew`), and a GC
+    allocation out of region during instantiation is the start
+    function's precedent, `TRAP_HOST` with the instance `FAILED`, so
+    `OOM` still means nothing was created.
+  - `swashm_gckind` beyond the plan's list, so the runner checks
+    `(ref.struct)` and friends on the public API; its null, i31 and host
+    cases are final in the contract.
+  Built clang-debug and gcc-release, ctest passing, spec2 and spec3
+  digests unchanged (no GC file runs: `features()` strips `GC`).
+- **M11 contract, revised** (2026-12-17, branch m11-contract, after
+  three critics' review: soundness S1-S9, safety S1-S7, performance
+  P1-P10). Fixed in §11.8 and the contract:
+  - The cage claims the region through `limit`, not `ext` (S1, safety
+    S1, one issue): the handlers bump up to `limit` without `gc.cpp`, so
+    a front allocation in the same run could take bytes a later bump
+    wrote. The region's end is `top - limit - gcreserve(limit)`, moved
+    with `limit` by every function that moves it, each `affirm`ing no
+    back borrow; the cage keeps its claim between collections and the
+    front gets what lies below, bounded by a threshold, which
+    `swashm_gcbytes` already counts. `gcinit` runs after phase 2's
+    restore (safety S2).
+  - A call in progress (S2): the GC collector traces no slot at or
+    above the call's base while a callee or host function runs, and
+    counts `nlocals + mapwasm - k`, k from the callee's type, so plain
+    and optimized agree. The exception collector keeps M10's
+    conservative reading there: it never writes a slot and checks with
+    `exnget`.
+  - Untrusted heaps (S3, safety S3, S4): handlers mask a header's record
+    (`tabmask`, `GC_TABSLACK` zero words past a power-of-two capacity),
+    branch-free; `gc.cpp` checks candidates exactly (cage, record start,
+    overflow-checked size, fields within object within run). A bad
+    header makes a non-object, not a trap: the alternative, a flag
+    ending the call with `TRAP_INTERNAL`, would let a stale host word
+    (outside the contract but promised memory safety) fail an unrelated
+    call, and adds a state to every phase. The suggested validation of
+    host results before `gcexntrace` is unneeded under the candidate
+    rules.
+  - Cross-heap cycles (S4): `gcexntrace` excludes exception payloads
+    from its roots and runs a joint fixpoint through `exnmarkword` and
+    the new `gcexnmark`.
+  - Work (S5, S6, safety S6, S7): moved granules (64 bytes per fuel)
+    and every bitmap word walked are work; marking a root is O(1).
+    Marking uses a start bitmap and pending bits with the finger rule
+    (P2), so each object is traced exactly once and restart passes cost
+    their walk; this replaces both suggested remedies (first-granule
+    tests, array ranges on the stack). The reserve grows from 12 to 20
+    bytes per 512 cage bytes (a start bitmap beside the mark bitmap).
+  - `gcenter` first after a host function, on every status (S7); the
+    host roots' free list `(next + 1) << 1 | 1`, every entry a root word
+    (S8); `array.new_data`/`_elem` check the source before sizing (S9).
+  - Bulk ops carry their static type and never take a size from a
+    header (safety S5).
+  - Performance: acc variants for `STRUCTGET32/64` and `ARRAYGET32/64`
+    plus `STRUCTSET32_AA/_AD` in `irops_gcacc.inc` (P1, restoring the
+    spike's measured path); a bitmap-driven scan (P3); fused update and
+    slide, zero-displacement runs skipped (P4); allocation sizes as
+    immediates and `STRUCTNEW4`/`STRUCTNEW8` (P5); a cast's depth and
+    final bit as immediates, `r == t` first (P6); cast elision (P7);
+    `GcView` at `ExecObj`'s head and field ends in ri.i (P8);
+    `gc_refs`, a reported kernel and M12's barrier baseline (P10).
+  Rejected, with reasons:
+  - P5's `ARRAYNEWFIXED` variants by element size: `array.new_fixed`
+    is not an allocation hot path, and each row costs `run()` a label
+    (the mingw dispatch gate's count sensitivity, §11.8).
+  - P6's separate final-target ops (`REFTESTTF` and five more): a final
+    bit in the immediate gives the same loads with one predictable
+    branch and no rows.
+  - P9 (paying the debt at the collecting exit, the fast path
+    debt-blind): a stop with debt pending would need `limit = ext` to
+    route the resume back to the exit, but another exec of the store
+    running between the stop and the resume recomputes the store's
+    view, and the resume would allocate without paying; fixing that
+    puts a debt test on `run()`'s entry path, which non-GC code shares
+    (§10.3). The handler instead tests `x->debt` and pays it on a cold
+    path: one load and a predicted branch, no add and no store.
+  Built clang-debug and gcc-release, ctest passing (every gate), spec2
+  and spec3 digests unchanged. Branch `m11` and the integration
+  worktree `m11-int` start here.
+- **M11 integration and gate round r0** (2026-12-17, branch m11, head
+  98125711). Merged with `--no-ff`: types, valid, xlat, heap, interp,
+  embed (its `gc.cpp` stubs gave way to heap's), tests. Contract changes
+  accepted: types' `canontab(swashm_Store *)` (a GC store's table
+  without records); heap's `ExnHeap.joint` (the joint mark's state for
+  `exnmarkword` and `gcexnmark`); interp's host-order fields and the
+  cast immediates' packing (§11.8's text with them); xlat's verifier
+  rule that a GC module's Code may have maps without nodes, and the
+  `COPY` of slot 0 to itself; embed's `cvform`, `cvcheck`,
+  `typeisfunc(s, t)`, `fromslots(s, t, slots)` and `gcrooted`; tests'
+  `swashm_TestGc.top`. The integrator's decisions:
+  - `GC` joins the implemented mask and `SWASHM_F_V3`, so a module
+    loaded with features 0 is a GC module. Consequence, not resolved:
+    every store that instantiates one claims a cage's pad and reserve
+    (about 83 KB), so regions that fit M10's stores fail (`api.c`'s
+    48 KiB sweep and its 64 KiB nofunc case). Owed: either the cage at
+    the first GC allocation (the plan's wording), which needs handlers
+    that tolerate no cage, or the mask stays as it is and the
+    embedding docs say so. Decided in fix design r1: the cage when
+    the store first needs one, at the instantiation of a module with
+    a struct or array type, else at the first allocation; until then
+    a 16-byte stand-in view in the store (`gcnocage`), and the
+    verifier admits struct field ops only in modules with records
+    (§11.8's `gcinit` and the stand-in, I13).
+  - The verifier and `slowverify` accept a GC module's Code without a
+    `CodeGc` when it has no nodes, maps or spans (xlat makes none).
+  - An externref takes an externalized any word only in a `GCM_GC`
+    store; plain stores keep M10's checks.
+  - A free host-root entry is `1<<63 | (next + 1) << 2 | 3`: the
+    contract's `(next + 1) << 1 | 1` was an i31 to `swashm_rootget`.
+  - `i31ref` and none-typed segments with expression items are eager;
+    `table.init` reads eager words.
+  - A table's family lives in its flags (`tabfam`, `segfam`), a concrete
+    struct or array type's being any's, so `table.set`/`grow`/`fill` of
+    GC words and `table.copy`/`init` between GC tables don't trap
+    `INTERNAL`; testing the type in `run()` cost up to 1577 Clang x86-64
+    stack operands, the flags none. `gcalloc` is out of line (inlined,
+    Clang arm64 85 operands). Baselines unchanged.
+  - `tests/wast/gc/gcmax.wast` skips stress mode (hours); a scaled copy
+    passes it. Stress mode's digests differ from normal runs' by design
+    (collections charge fuel, which the digest hashes); every assertion
+    passes in both.
+  - `fuzz_oom` knows an initializer's OOM trap and the GC trap codes;
+    `xmat` survives `xrefmatall`'s OOM (`gate-oom/wast` hit the affirm).
+  - Glue fixed on the way: `gcdata` swapped v128 array elements on
+    big-endian hosts (ppc32 `storage.wast:357`); the test build's
+    `testslot` index cast (ppc32 `-Wconversion`); unit fixtures' tables
+    carry their family; `api.c`'s pool 96 MiB; ASan unpoisons the fake
+    cage in `unit_coregc`.
+  Gate r0 FAILS. Passing: 8 Mac trees, 0 warnings; spec2 52,893 and
+  spec3 63,887 both ways everywhere; GC files 790/790 and
+  `tests/wast/gc/` 293/293 both ways, strict; verdicts with `GC` clear
+  identical to a84b0010's (23 masks, 29,625 inputs; 172 inputs differ
+  with `GC` set); static gates; G-oom; G-modes; G-det (spec2
+  b4eb7053..., unchanged, spec3 1c07993e... on mac, ubuntu, ppc, win,
+  biron); sanitizers (ASan+UBSan GCC and clang, MSan, TSan interrupt x5,
+  -O0 specs, ppc32 UBSan) clean but for `api`. Failing, by owner:
+  design (the default-GC footprint above: `api`, `api-plain`, TSan
+  `api`); interp (`gate-frames-armhf-O0`, GCC armhf `run()` 8392 >
+  8192, on m11-interp already; `fuzz_verify` smoke: verify and
+  slowverify disagree on two inputs, and a null `tab` load at
+  `interp.cpp:629`; `hostcall` G-perf, clang M4 1.182x and biron
+  1.116x medians, the host call's view copies); tests (`fuzz_gc`:
+  a root read gives `INTERRUPTED` in one run and a value in another);
+  heap/embed (`fuzz_oom`: a region twice the size fails where the
+  smaller succeeds; `elem.drop` does not empty an eager segment's
+  span); performance (the GC kernel item's binding 1.30x, §11.8:
+  `gc_tree` 3.1x its twin and `gc_listperm` up to 1.43x fail it;
+  `gc_aos` 1.18x passes it, missing only the plan's 1.15x aim).
+- **M11 gate round r1** (2026-12-17, branch m11, head 12b61e33, code
+  b2456f78). Merged with `--no-ff`: fix design r1 (the cage when the
+  store first needs one), fix interp r1, fix tests r1, fix heap r1, fix
+  embed r1. Contract changes accepted: `ModuleObj.gcrecords`,
+  `GC_NOCAGE`, `GcHeap.nocage`, `gcnocage` and `gccaged` (the stand-in
+  view; "has a cage" is `gccaged`, `swashm_TestGc.top` 0 without one);
+  `gcinit` from `gcalloc` and `gcnew` as well as at the instantiation
+  of a module with records; the verifier rule that a struct field op
+  needs `m->gcrecords` (I13); `build()` calls `canontab` for every GC
+  module (the contract already said so; a GC store without records had
+  no table); `callhostfn`'s `gchostleave`/`gchostenter`, the full
+  exchange cut to what changes (§11.8, §12.2's interp row and §12.3
+  now say so); `slowverify` accepts maps without nodes in a GC Code,
+  as `verify` does; `InstanceObj.elemspans` and `spandrop` (§12.3).
+  The integrator's decisions:
+  - Lazy cage (design's r1 decision) accepted: records-free GC modules
+    take no pad, so the 48 KiB sweep and the 64 KiB nofunc case pass
+    again, with every store usable after the first allocation's OOM.
+  - `fuzz_oom`'s oracle counts the imports each region could make, and
+    `fuzz_gc`'s `fold` takes a pending interrupt as `drive` does; both
+    were harness faults, not library ones.
+  - Heap's rejection of the GC kernel item is accepted as analysis, not
+    as a resolution: `gc_tree`'s cost is the binding trigger (about
+    1,669 collections re-marking a 128 KB live tree; a factor k > 1
+    changes collection points and fuel, so spec3 and stress digests,
+    and is the lead's to decide against M12's generational collector),
+    `gc_listperm`'s the 8-byte header (a twin with 16-byte nodes runs
+    within 1.02x), and `gc_aos`'s the `ARRAYGET32` checks and the missed
+    `_AA` acc form (interp and xlat).
+  Gate r1 FAILS on performance only (perf_only_failure): biron GCC
+  G-perf, `sha256` 1.203x median (geomeans 0.998x, 0.999x, 0.999x),
+  bisected over the merges to the three lines embed's fix added to
+  `L_ELEMDROP` (`if (inst->elemspans) spandrop(...)`): 0.98x at the heap
+  merge, 1.20x after embed's, 1.00x without the lines and 1.10x with
+  them as one out-of-line call, so any call there moves GCC 16's
+  x86-64 `run()` (its spill count, 107, is unchanged). Owner embed,
+  with interp for `h_ref.inc`. clang and GCC on the M4 pass (geomeans
+  1.011x-1.021x and 0.991x-1.000x; `matmul` 1.053x watch on clang).
+  The GC kernel item fails against its binding 1.30x (§11.8), as in
+  r0: `gc_tree` 3.13-3.21x fails, `gc_listperm` 1.29-1.33x straddles
+  the limit and fails at its upper end; `gc_aos` 1.17-1.19x passes,
+  missing only the plan's 1.15x aim; `gc_listseq` 1.09-1.10x and
+  `gc_array` 0.91-0.94x are within both. Everything functional that
+  ran passes on every host (mac, ubuntu, ppc, win, biron). Still owed
+  at the release gate: G-fuzz (2 CPU-hours each for `fuzz_gc`,
+  `fuzz_chaos` and every target `fuzz/campaign.sh -O 2` lists as owing,
+  on the final M11 library; the ledger's M11 rows are smokes) and M5's
+  targets (§9.7, §10.3). XP does not gate M11 (§16 question 8), so its
+  absence owes nothing.
+- **M11 fix design v1** (2026-12-17, branch m11-fix-design-v1, from
+  m11 at 23d153a2), the review's design findings:
+  - Mixed masks (embed-2, SDO-1). With `GC` in the default mask, a
+    module loaded with features 0 fixed a store's mode as GC, so a
+    0.1.1 host instantiating it beside one loaded with `SWASHM_F_V2`
+    got `BADCALL` where 0.1.1 gave OK, a §2.5 break. Decided: only a
+    module that can make a GC word fixes the mode (`gcmodeof`, §11.8):
+    one with records or a GC instruction (`ModuleObj.gcops`, set by the
+    decoder's walk and the validator at any 0xFB op). A GC module with
+    neither has exact maps and makes no GC word, so it fits a plain
+    store and a GC one and fixes neither; a store holding only such
+    modules keeps M10's verdicts on odd extern words. Contract changes:
+    `ModuleObj.gcops`, `gcmodeof`; one line each in `module.cpp`'s
+    `walkstep` (types) and `valid.cpp`'s `vinstr` (valid), the mode
+    lines of `instance.cpp` and `swashm.h`'s and `embedding.md`'s
+    one-kind text (embed). `api.c`'s `test_m11mix` is the regression;
+    `unit_store.inc`'s mode case now refuses a module with a GC
+    instruction (`wi31`) in a plain store, and checks that a GC module
+    without GC fixes no mode.
+  - §2.6's inventory has the GC row and `gcbytes`: 68 functions
+    (embed-4, SDO-5). The README no longer excepts GC (SDO-8).
+  - The GC kernel item is judged against its binding 1.30x (§11.8,
+    §12.2), the plan's 1.15x only an aim: r0's and r1's results above
+    and in §12.2 now say `gc_tree` and `gc_listperm` fail it and
+    `gc_aos` passes it, missing the aim (SDO-9).
+  - Owed at M11's release gate, now recorded in r1's entries: G-fuzz
+    (2 CPU-hours each for `fuzz_gc`, `fuzz_chaos` and every target
+    `fuzz/campaign.sh -O 2` owes) and M5's targets. XP does not gate
+    M11 (§16 question 8), so that part of SDO-10 owes nothing.
+- **M11 review, round v1** (the reviews of `m11` at 23d153a2, after
+  gate round r1; ten fix branches, merged in gate round v1 below).
+  - Findings, all confirmed, none refuted: types-valid tv-1 (a
+    constant `struct.new_default` of a wide struct cost no work, so
+    globals of a 10,000-field struct loaded for seconds), tv-2
+    (`array.new_fixed` with a huge count was LIMIT before its operands
+    were checked, and looped over the count), tv-3 (`types.cpp`'s
+    header still said every GC type is LIMIT; over-long lines);
+    maps-xlat-1 (root work counted node slots past a call's clip, so
+    plain and optimized fuel differed), maps-xlat-2 (a GC Code with
+    maps and no nodes went untraced in `gcvisitframe` and
+    `exnmarkexact`), maps-xlat-3 with collector-1 and FR-1 (one bug:
+    `fuzz_gc`'s stress twin compared runs after a nested stop);
+    collector-2 (a nested activation's stop kept `x->debt`, charged to
+    the outer call), collector-3 with FR-5 (`fuzz_oom` without GC),
+    collector-4 (§11.8 promised `gcverify` checks of the reserve and
+    the freed space); handlers-safety HS-1 (no unit case for forged
+    array lengths in the bulk handlers), HS-2 (`fuzz_verify` never
+    reached GC IR or a `CodeGc`), HS-3 (eleven verifier mutants
+    survived `unit_verify`), HS-4 (no unit case for `array.get_s`'s
+    upper half, words past `ext`, or casts of forged words); embedding
+    embed-1 (a host function's traced arguments were not roots, so a
+    rerun after a nested collection saw stale words), embed-2 with
+    SDO-1 (a features-0 module fixed a store's mode as GC, a §2.5
+    break), embed-3 with SDO-6 (`swashm_gcbytes`' comment gave the
+    reserve as 1/40), embed-4 with SDO-5 (§2.6 lacked the GC row),
+    embed-5 (`api.c`'s M11 region had slack); fuzzing-runner FR-2
+    (smith never made `br_on_cast` to a concrete type or the `_AA`
+    acc forms), FR-3 (`fuzz_chaos` had no GC seeds and a digest
+    waiver), FR-4 with SDO-2 (the stub-era `gclands` probe passed
+    failing setups silently), FR-6 (`tools/remote/README.md`'s spec3
+    count); perf-1 (the collector decoded already-checked headers
+    with checks), perf-2 (`STRUCTNEW4`/`8` reloaded the heap top per
+    field); style-docs-open SDO-3 (`api.c` and `unit_store.inc`
+    stub-era guards), SDO-4 (`array.new_fixed`'s message), SDO-7
+    (embedding.md), SDO-8 (README), SDO-9 (the kernel item's binding
+    1.30x), SDO-10 (owed release-gate items), SDO-11 (stub-era
+    comments), SDO-12 (over-long lines).
+  - Accepted contract changes. valid: `consttyped` (`module.cpp`)
+    charges a `struct.new_default`'s field count as work, as the body
+    path does; `array.new_fixed` past `SWASHM_MAXFIELDS` is LIMIT "too
+    many array elements" only when the frame could hold the operands
+    (or is unreachable and its entries type-check), else the type
+    error, in bodies and constant expressions alike (§11.8 Limits).
+    heap: root work is `nlocals + mapwasm - k`, `k` from the clipped
+    call's type, never node slots; maps are found by `nrefmaps`;
+    `gcobjectt`, a check-free decode of a header the mark validated;
+    `callhostfn` copies a GC store's host-call arguments above them
+    (`HostCall.saved`; `EXHAUSTED` without room), the copy a root
+    updated by param types, written back by `gchostback` on any
+    non-OK status (§11.8, defs.cpp's `gccollect`). embed: `enter()`
+    drops a nested activation's debt. design: `ModuleObj.gcops` and
+    `gcmodeof`: only a module with records or a GC instruction fixes
+    a store's mode. interp: `gcfields4`/`gcfields8`, out of line
+    (inlined, Clang x86-64 `run()` went from 343 to 1429 operands).
+    contract: `swashm_gcbytes`' comment (1/26). tests and fuzz: no
+    library change; `fuzz/corpus.digest` re-recorded for `fuzz_chaos`,
+    `fuzz_gc` and `fuzz_oom`, smith-census's `GC_BRCASTT`, the built-in
+    GC module `fuzz/fuzz_verify_gc.wat` (§1.1 now names it), and
+    `fuzz_verify` again owes its 2 CPU-hours. Merge resolutions:
+    `valid_gc.cpp`'s header kept valid's text (types had rewrapped
+    the old one), `embedding.md`'s sizing paragraph interp's reflow,
+    `fuzz/smith.cpp` tests' removal of `gclands`, `swashm.h`'s
+    `gcbytes` comment contract's.
+  - Decision (SDO-10): XP does not gate M11 (§16 question 8); the
+    release gate runs it once where reachable, recording it otherwise.
+- **M11 gate round v1** (2026-12-17, branch m11, the release gate;
+  code 4b37bddc, then 8790be79's unit case). Merged with `--no-ff`:
+  the ten v1 fix branches, accepted as the review entry above says.
+  The integrator's glue: `unit_core`'s `array.get_s` case wrote its i8
+  element as a 16-bit field, so it read 0x01 on ppc32 (8790be79); §1.1
+  names `fuzz/fuzz_verify_gc.wat`. No re-records: spec2's and spec3's
+  digests and canon are r0's, and `tools/dispatch-baselines.txt` is
+  unchanged (every count within its baseline; `gcfields4`/`8` are out
+  of line for that reason). Decisions and findings:
+  - Smoke: `fuzz_chaos` crashed once (UBSan, a null `CanonType **`
+    load in `canonsub` under `CALLR`'s test-build type check), and the
+    input does not reproduce alone. The mechanism, shown by a host
+    program (gate/v1/stale): a store made in a region that held an
+    earlier store sits at the same address, so a function of the old
+    store passes `funcword` (magic `M_FUNC`, `f->store == s`) and its
+    `type` pointer is followed into whatever the new store put there.
+    `fuzz_chaos` reuses its region blocks without clearing them, and a
+    scribbled slot (a funcref with a bit flipped) can name such a
+    function. The check is M9's; §4.7's promise that a forged word
+    never reaches wild memory fails for stale objects in a reused
+    region, as it would after a rolled-back instantiation. Owed (embed
+    for `funcword`, tests for the harness, the lead for the rule):
+    bound function words by the region's allocated front or a store
+    generation, or narrow §4.7's promise and scrub the harness's blocks.
+  - G-perf ran (the round changed `callhostfn`, the collector and the
+    `STRUCTNEW` handlers): clang M4 FAILS on `hostcall` (median 1.162x;
+    geomeans 1.007x, 1.010x, 1.010x), GCC M4 passes (1.010x, 1.006x,
+    1.011x), biron FAILS (geomeans 1.019x, 1.018x, 1.021x; `sha256`
+    1.244x, `hostcall` 1.127x; `tailcall` 1.056x watch). A diagnostic
+    on biron after the set (reps 11, against 46a8d9b2, r1's code plus
+    valid and types): `hostcall` 1.287x after the heap merge and 1.084x
+    at the head, `sha256` 1.00x and 1.03x, so `hostcall` is heap's
+    host-call argument copy (embed-1's fix, in `interp.cpp`, owner
+    heap with interp) and `sha256` is still r1's `L_ELEMDROP` (embed
+    with interp). The verdicts stand.
+  - M5's targets (§10.2, release gate), candidate and master in the
+    same run, judged against master by §10.3 (fail above 1.03x on a
+    geomean or 1.10x on a kernel): the candidate meets every target on
+    its own, except biron's fuel target (geomean 1.041x), which master
+    misses too (fib 1.131x). Against master: clang `speed` FAILS
+    (`hostcall` 1.153x) and `fuel` FAILS (`matmul` 1.128x, the
+    sessions' watch kernel); GCC `slice` and `-O0` FAIL (`hostcall`
+    1.180x and 1.516x); biron `speed` and `fuel` FAIL (`sha256` 1.232x
+    and 1.171x; fuel geomean 1.042x). Every other target passes against
+    master; `load` passes its target everywhere but runs 11-13% below
+    master's MB/s on every host (clang 81.7 against 92.3, GCC 75.1
+    against 86.9, biron 54.5 against 62.7), a watch item; `vshare`
+    passes (largest share 17.7% clang and 17.6% GCC, master 18.6% and
+    18.1%).
+  - GC kernels (clang M4, three sessions, against their twins):
+    `gc_listseq` 1.09-1.10x, `gc_listperm` 1.27-1.33x, `gc_tree`
+    2.75-2.77x, `gc_aos` 1.17-1.18x, `gc_array` 0.88-0.93x; reported
+    `gc_alloc` 1.21-1.23x, `gc_cast` 1.53-1.64x, `gc_refs` 0.94-0.96x.
+  - Hosts: mac, ubuntu, ppc, win and biron gave one spec2 digest
+    (b4eb7053...) and one spec3 digest (1c07993e...); XP was
+    unreachable (it does not gate M11).
+  Gate v1 FAILS: functionally on the `fuzz_chaos` finding, and on
+  performance (`hostcall`, `sha256`, M5 against master, the GC kernel
+  item). G-fuzz remains owed on the final library.
+- **M11 fix design w1** (2026-12-17, branch m11-fix-design-w1, from
+  m11 at d208597c), the gate v1 item on the GC kernels (perf only):
+  `gc_tree` 2.75-2.77x and `gc_listperm` 1.27-1.33x fail the binding
+  1.30x, `gc_aos` 1.17-1.18x misses the 1.15x aim. Not fixed here: heap's
+  analysis stands, and the remedies, a trigger factor (heap's code, the
+  spec3 and stress digests, the region bound) or the move to M12, are
+  the lead's. Recorded as §16 question 15 with the choices and the
+  status quo, under which gate rounds keep failing on the item.
+  `gate-design-code` now checks that §11.8 and §12.2 state
+  `bench/run.py`'s `GC_LIMIT` as the kernels' limit, so the design and
+  the gate cannot again judge against different numbers (r0 and r1 read
+  the 1.15x aim as the limit, SDO-9); `gate-static-selftest` covers it.
+- **M11 gate round w1** (2026-12-17, branch m11, the release gate
+  again; code 2450bef2). Merged with `--no-ff`: m11-fix-embed-w1
+  (63e29468), m11-fix-tests-w1 (c9768020), m11-fix-heap-w1 (5d71e718),
+  m11-fix-interp-w1 (d1936d8d), m11-fix-design-w1 (2450bef2), with no
+  conflicts; m11-fix-core-w1 was gate v1's head already. No glue was
+  needed, and no re-records: spec2's and spec3's digests and canon are
+  r0's, and `tools/dispatch-baselines.txt` is unchanged (every count
+  within its baseline; GNU-15 x86-64 312 spill operands, limit 321).
+  Accepted contract changes and decisions:
+  - Embed: §4.7's funcref check is narrowed from the store's region
+    span to its allocated front (`word - lo < beg - lo`, the same
+    loads), and every front allocator zeroes or fully writes what it
+    takes (`tablegrow`'s spare tail, `exn.cpp`'s `exntake`, a line in
+    heap's file), so no stale function of an earlier store survives
+    below the front. This closes gate v1's `fuzz_chaos` finding; the
+    remedy is accepted as the rule (no store generation). The fake core
+    stores in `unit_core` set `region.beg`.
+  - Tests: every smith harness scrubs the region blocks an earlier
+    input used (fresh `MAP_FIXED` pages on POSIX, memset elsewhere), and
+    `fuzz_api`'s P block goes through the same code (three lines in
+    `fuzz_api.cpp`, outside tests' files: accepted). Stale objects
+    across inputs are not an oracle; embed's `unit_storestale` is.
+  - Heap: `callhostfn` is a template of two forms; `callhost` sends a
+    `GCM_GC` store to the out-of-line `callhostgc` (the argument copy,
+    `saved`, `gchostback`), and every other store takes the plain form,
+    which also skips `gchostleave`. `gchostenter` is forced inline (an
+    attribute in interp's file). §11.8 says so.
+  - Interp: an eager segment's `GcSpan` records its instance's
+    `elemdropped` and the segment, and the collector skips a dropped
+    span (no root work, as the old `n = 0`); `gcspan` takes the two
+    extra arguments, `spandrop` is gone, and `L_ELEMDROP` is master's
+    line again. Accepted with its changes to heap's and instance's
+    files; §11.8 and §12.3 say so.
+  - Core: the M5 fuel `matmul` item is rejected as code layout within
+    `run()` (identical IR and handlers; block alignment swings it about
+    10% either way); accepted, no project-wide alignment flag.
+  - Design: `gate-design-code` checks §11.8 and §12.2 against
+    `bench/run.py`'s `GC_LIMIT`; §16 question 15 records the GC kernel
+    item for the lead.
+  Results: G-perf passes everywhere (clang M4 geomeans 0.997x, 1.000x,
+  0.999x, `hostcall` median 1.036x, `simd` 1.036x, `matmul` 1.039x; GCC
+  M4 1.007x, 1.008x, 1.006x, `throw` 1.031x and `vm` 1.025x; biron
+  0.995x, 0.991x, 0.992x, `hostcall` 1.057x watch, `sha256` 1.047x).
+  The Mac's first two sessions ran at niceness 5 (the launching shell's
+  background jobs) and were discarded unread; the set ran again at 0.
+  M5's targets (§10.2, release gate), candidate and master in the
+  same run, judged against master by §10.3: biron passes every target
+  (speed 0.992x, fuel 0.999x, slice 1.001x, -O0 1.009x; fuel's own
+  target is missed by both, `matmul` 1.101x and master's `fib`
+  1.147x). The Mac fails four against master, all perf: clang `fuel`
+  (`matmul` 1.093x against master's 0.973x, 1.123x; the candidate meets
+  its own target; core's w1 analysis puts it on block layout within
+  `run()`), clang `-O0` (`hostcall` 0.618 s against 0.519 s, its -O0
+  ratio 4.470x against 3.898x, 1.147x), GCC `slice` (`hostcall` 1.147x,
+  0.159 s against master's 0.147 s) and GCC `-O0` (`hostcall` 0.567 s
+  against 0.417 s, 1.264x; gate v1's was 1.516x). The -O0 `hostcall`
+  cost is heap's two-form `callhostfn` (a call layer more at -O0, §7.7).
+  `load` passes its target everywhere but stays 11-14% below master's
+  MB/s (clang 79.9 against 90.3, GCC 72.2 against 83.6, biron 54.5
+  against 63.0), a watch item; `vshare` passes (largest share 17.5%
+  clang and 15.7% GCC, master 17.6% and 17.5%). The Mac's remaining M5
+  runs waited for a load under 7, not 4 (fseventsd held a core).
+  Speed and fuel ran under the first threshold.
+  GC kernels (clang M4, three sessions): `gc_listseq` 1.09-1.11x,
+  `gc_listperm` 1.27-1.30x, `gc_tree` 2.74-2.77x, `gc_aos` 1.19x,
+  `gc_array` 0.91-0.94x; reported `gc_alloc` 1.19-1.21x, `gc_cast`
+  1.67-1.79x, `gc_refs` 0.95-0.97x. The smoke (13 targets, 5 minutes
+  each) found nothing. XP was unreachable (13 tries over an hour and
+  once more after; it does not gate M11).
+  Finding (functional, owner heap): the plain host-call form makes no
+  argument copy, but `gcvisitregs` assumes every Wasm frame's host call
+  has one, which heap's w1 report named as a gap. A store whose first
+  module is a GC module with no GC op stays `GCM_NONE`; its
+  `call_indirect` to a host function `(anyref) -> i32` at table index
+  256 puts the index word at `top - pslots`; the host instantiates a GC
+  module on a second exec (the store becomes `GCM_GC`) and allocates.
+  The collector visits the index word 256 as an anyref root:
+  `swashm_testgc` reports `verified` 0, stress mode's per-collection
+  verifier traps, and a word equal to a live object's would keep it
+  alive and be forwarded in the frame (read again by a rerun after a
+  stop). Index 255 or a direct `call` pass. Reproducer:
+  gate/w1/hostgap/run.sh. A remedy (the lead's to place): mark the plain
+  form's calls so the collector skips the copy, as it does for an ENTER
+  activation by its top, or take the copy whenever the store is
+  `GCM_NONE` with GC types registered.
+  Gate w1 FAILS functionally on that finding; G-perf passes; the GC
+  kernel item stands (perf only, §16 question 15). G-fuzz remains owed.
+- **M11 gate round w2** (2026-12-17, branch m11, the release gate
+  again; code e206130e). Merged with `--no-ff`: m11-fix-heap-w2
+  (e206130e, fix 0fe4cdcf), with no conflicts; m11-fix-core-w2 and
+  m11-fix-design-w2 were the head already (b21cc927, "Already up to
+  date"; their items rejected). No glue was needed, and no re-records:
+  spec2's and spec3's digests and canon are r0's, and
+  `tools/dispatch-baselines.txt` is unchanged (every count within its
+  baseline: Clang arm64 18, x86-64 338, pe64 114, pe32 4695, GNU-15
+  x86-64 312, limit 321). Accepted contract changes and decisions:
+  - Heap: the collector tells whether a host call from Wasm made the
+    argument copy by its top, as for an `ENTER` activation:
+    `gchostcalltop` gives the top `callhostfn` sets without one (the
+    base plus `max(P, R)`, or just past a `CALLI`, `TCALLI`, i64-form,
+    `CALLR` or `TCALLR` index or reference slot above that), and the
+    copy is read only at that plus P. This closes gate w1's finding;
+    `unit_gchostplain` covers it. `callhost` and `callhostgc` each
+    spell out the fuel fold and refill (`HOSTREFILL`) in place of the
+    shared `callhostt` template, so the plain form is one call deep at
+    -O0 (interp's file, with heap). §11.8 says so. Heap's rejection of
+    GCC's remaining -O0 `hostcall` gap as code layout is accepted as a
+    watch item, as the s1 GCC -O0 `hostcall` was.
+  - Core: the M5 fuel `matmul` and `load` items are rejected again,
+    per round w1's decision (no project-wide alignment flag); `load`
+    belongs to the decode, validation and translation owners if
+    followed up. This round's clang fuel `matmul` is 1.097x master's,
+    within the limit.
+  - Design: nothing to fix; the GC kernel item waits on the lead (§16
+    question 15).
+  Results: G-perf passes everywhere (clang M4 geomeans 0.997x, 1.002x,
+  1.002x, `matmul` median 1.057x watch, `simd` 1.036x, `hostcall`
+  1.024x; GCC M4 1.010x, 1.013x, 1.003x, `sha256` and `simd` 1.037x;
+  biron 0.993x, 0.993x, 0.996x, `hostcall` 1.065x watch, `sha256`
+  1.044x). M5's targets, candidate and master in the same run, judged
+  against master by §10.3: clang passes every target (speed 1.003x,
+  fuel 1.006x with `matmul` 1.097x, slice 0.996x, -O0 0.997x with
+  `hostcall` 1.075x); biron passes every target (speed 0.985x, fuel
+  0.994x, slice 1.001x, -O0 1.017x; fuel's own target missed by both,
+  `matmul` 1.102x and master's `fib` 1.165x); GCC passes speed, fuel
+  and slice and fails -O0 on `hostcall`'s -O0/-O2 ratio, 2.856x
+  against master's 2.068x (1.381x). The -O0 times are 0.457 s against
+  0.425 s (1.075x); the ratio rests on master's -O2 reading in that
+  run, 0.205 s, against 0.144-0.186 s in the round's other master
+  readings (GCC's `hostcall` is bimodal by layout). Not rerun (§10.3).
+  `load` passes everywhere and stays below master's MB/s (clang 83.7
+  against 93.1, GCC 73.1 against 85.1, biron 51.4 against 61.3), a
+  watch item; `vshare` passes (largest share clang 18.4%, GCC 17.8%;
+  master 19.7%, 17.1%). The Mac's M5 runs waited for a load under 7.
+  GC kernels (clang M4, three sessions): `gc_listseq` 1.09-1.11x,
+  `gc_listperm` 1.31-1.38x, `gc_tree` 2.77-2.79x, `gc_aos` 1.18-1.19x,
+  `gc_array` 0.94x; reported `gc_alloc` 1.20-1.21x, `gc_cast`
+  1.57-1.74x, `gc_refs` 0.96-1.01x. The smoke (13 targets, 5 minutes
+  each) found nothing. XP was unreachable (13 tries over an hour and
+  twice more after; it does not gate M11). The w1 master bench build
+  directories, copied to save rebuilding, are refused by `run.py`'s
+  one-tree check for `--load`; biron's master load ran again in a
+  fresh directory, and the Mac's master runs built fresh.
+  Gate w2 passes every functional item and G-perf; it FAILS on perf
+  only: the GC kernel item (§16 question 15) and GCC's M5 -O0
+  `hostcall` ratio. G-fuzz remains owed.

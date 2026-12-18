@@ -11,7 +11,11 @@
 //     function of a built-in module (below), and then the mutations;
 //     after a "\0M7\0" prefix, of the M7 built-in module, with an i64
 //     memory, a second and a third memory and a table64; after a
-//     "\0EH\0" prefix, of the M10 built-in module, with tags.
+//     "\0EH\0" prefix, of the M10 built-in module, with tags; after
+//     "\0NG\0", of the M10 module loaded without SWASHM_F_GC (the
+//     default load is a GC module, whose maps are exact: this one keeps
+//     M10's conservative maps); after "\0GC\0", of the M11 built-in
+//     module, with struct and array types.
 // The generator knows the tail calls' rules (§11.1): TCALLX, TCALLI,
 // TCALLI64 and TCALLR are usually followed by RETN base, R, and a tail
 // callee's results usually take the function's R slots, so variants of
@@ -40,7 +44,17 @@
 // variant, generated now and then for a generated function (nested
 // catch entries with clauses of every kind, a node and the maps it
 // needs), and mutated; with the M10 built-in module's tags, generated
-// THROWs and tagged clauses pass too (M10 fix round v1).
+// THROWs and tagged clauses pass too (M10 fix round v1). M11 (fix fuzz
+// v1): with the M11 module, GC ops come up often and get their layouts
+// from its types (a struct's bytes and field slots, a field's end, an
+// element size's log2, a cast's depth and final bit, a class), so
+// variants pass and their mutants test vfgc's rows; a GC module's
+// generated tables come with a CodeGc (patterns -1 or inside
+// m->refbits, mapwasm, nlocals), sometimes maps naming no node. Each
+// variant gets its own copy of the CodeGc, which mutations nudge,
+// drop, attach (to a non-GC module's Code too) or cut, and verify is
+// sometimes run against a nudged m->nrefbits or a null m->refbits
+// (such a variant is not run).
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -178,6 +192,133 @@ static u8 builtineh[] = {
     0x65
 };
 
+// The M11 built-in module (wasm-tools 1.264.0, stripped; its WAT in
+// fuzz/fuzz_verify_gc.wat): the built-in module's first six functions,
+// tables, memory and globals plus a mutable anyref global, and types
+// for GC: an empty struct; one with a field
+// of every storage kind (i8, i16, i32, i64, f32, f64, v128, anyref,
+// externref, funcref, exnref, a self reference); one of 4-byte and one
+// of 8-byte fields only (STRUCTNEW4, STRUCTNEW8); a subtype chain $a <:
+// $b <: $c, $c final, depth 2; arrays of i8, i16, i32, i64, v128,
+// anyref, funcref and externref; a function type with traced and
+// untraced params and results, so that m->refbits holds patterns.
+// Four more functions, g0 to g3, allocate and access structs and arrays
+// in every form, cast, test and branch on casts, and keep traced values
+// in locals and across allocations and calls, so that unlinking them
+// gives real GC ops and CodeGcs. For an input with its prefix (fvgc),
+// fvgen emits GC ops with this module's layouts.
+static u8 builtingc[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x87, 0x01, 0x13,
+    0x60, 0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x04, 0x7f, 0x7e,
+    0x7d, 0x7c, 0x01, 0x7e, 0x60, 0x02, 0x7b, 0x7f, 0x03, 0x7f, 0x7f, 0x7f,
+    0x60, 0x03, 0x6e, 0x7f, 0x6f, 0x03, 0x6e, 0x7f, 0x6f, 0x4e, 0x02, 0x5f,
+    0x00, 0x5f, 0x0c, 0x78, 0x01, 0x77, 0x01, 0x7f, 0x01, 0x7e, 0x01, 0x7d,
+    0x01, 0x7c, 0x01, 0x7b, 0x01, 0x6e, 0x01, 0x6f, 0x01, 0x70, 0x01, 0x69,
+    0x01, 0x63, 0x06, 0x01, 0x5f, 0x04, 0x7f, 0x01, 0x7d, 0x00, 0x6e, 0x01,
+    0x6d, 0x01, 0x5f, 0x04, 0x7e, 0x01, 0x7c, 0x00, 0x6f, 0x01, 0x70, 0x00,
+    0x50, 0x00, 0x5f, 0x01, 0x7f, 0x01, 0x50, 0x01, 0x09, 0x5f, 0x02, 0x7f,
+    0x01, 0x6e, 0x01, 0x4f, 0x01, 0x0a, 0x5f, 0x03, 0x7f, 0x01, 0x6e, 0x01,
+    0x78, 0x01, 0x5e, 0x78, 0x01, 0x5e, 0x77, 0x01, 0x5e, 0x7f, 0x01, 0x5e,
+    0x7e, 0x01, 0x5e, 0x7b, 0x01, 0x5e, 0x6e, 0x01, 0x5e, 0x70, 0x01, 0x5e,
+    0x6f, 0x01, 0x03, 0x0b, 0x0a, 0x00, 0x01, 0x02, 0x03, 0x01, 0x00, 0x01,
+    0x01, 0x01, 0x04, 0x04, 0x07, 0x02, 0x70, 0x00, 0x04, 0x6f, 0x00, 0x02,
+    0x05, 0x04, 0x01, 0x01, 0x01, 0x02, 0x06, 0x3b, 0x07, 0x7f, 0x01, 0x41,
+    0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7c, 0x01, 0x44, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x7f, 0x00, 0x41, 0x07, 0x0b,
+    0x70, 0x01, 0xd0, 0x70, 0x0b, 0x7b, 0x01, 0xfd, 0x0c, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x0b, 0x6e, 0x01, 0xd0, 0x6e, 0x0b, 0x07, 0x33, 0x0a, 0x02, 0x66,
+    0x30, 0x00, 0x00, 0x02, 0x66, 0x31, 0x00, 0x01, 0x02, 0x66, 0x32, 0x00,
+    0x02, 0x02, 0x66, 0x33, 0x00, 0x03, 0x02, 0x66, 0x34, 0x00, 0x04, 0x02,
+    0x66, 0x35, 0x00, 0x05, 0x02, 0x67, 0x30, 0x00, 0x06, 0x02, 0x67, 0x31,
+    0x00, 0x07, 0x02, 0x67, 0x32, 0x00, 0x08, 0x02, 0x67, 0x33, 0x00, 0x09,
+    0x09, 0x13, 0x03, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x01, 0x02, 0x03,
+    0x01, 0x00, 0x02, 0x04, 0x00, 0x03, 0x00, 0x01, 0x04, 0x0c, 0x01, 0x02,
+    0x0a, 0xc9, 0x07, 0x0a, 0x02, 0x00, 0x0b, 0x10, 0x06, 0x01, 0x7f, 0x01,
+    0x7e, 0x01, 0x7d, 0x01, 0x7c, 0x01, 0x7b, 0x01, 0x7f, 0x20, 0x00, 0x0b,
+    0x06, 0x01, 0x02, 0x7f, 0x42, 0x00, 0x0b, 0x0a, 0x01, 0x01, 0x7e, 0x41,
+    0x00, 0x41, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x20, 0x00, 0x0b, 0x0f,
+    0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xfc, 0x08, 0x01, 0x00, 0xfc,
+    0x09, 0x00, 0x0b, 0x8a, 0x02, 0x06, 0x01, 0x63, 0x06, 0x01, 0x6e, 0x01,
+    0x7e, 0x01, 0x63, 0x0b, 0x01, 0x7c, 0x01, 0x6f, 0xfb, 0x01, 0x06, 0x21,
+    0x01, 0xfb, 0x00, 0x05, 0x21, 0x02, 0x20, 0x01, 0x41, 0x7f, 0xfb, 0x05,
+    0x06, 0x00, 0x20, 0x01, 0x41, 0x7e, 0xfb, 0x05, 0x06, 0x01, 0x20, 0x01,
+    0x20, 0x00, 0xfb, 0x05, 0x06, 0x02, 0x20, 0x01, 0x42, 0x03, 0xfb, 0x05,
+    0x06, 0x03, 0x20, 0x01, 0x43, 0x00, 0x00, 0x80, 0x40, 0xfb, 0x05, 0x06,
+    0x04, 0x20, 0x01, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x40,
+    0xfb, 0x05, 0x06, 0x05, 0x20, 0x01, 0xfd, 0x0c, 0x06, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xfb, 0x05, 0x06, 0x06, 0x20, 0x01, 0x20, 0x02, 0xfb, 0x05, 0x06, 0x07,
+    0x20, 0x01, 0x20, 0x06, 0xfb, 0x05, 0x06, 0x08, 0x20, 0x01, 0xd2, 0x04,
+    0xfb, 0x05, 0x06, 0x09, 0x20, 0x01, 0x20, 0x01, 0xfb, 0x05, 0x06, 0x0b,
+    0x20, 0x00, 0x43, 0x00, 0x00, 0x80, 0x3f, 0x20, 0x02, 0x20, 0x00, 0xfb,
+    0x1c, 0xfb, 0x00, 0x07, 0x21, 0x02, 0x42, 0x01, 0x44, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x40, 0x20, 0x06, 0xd2, 0x04, 0xfb, 0x00, 0x08,
+    0x1a, 0x20, 0x00, 0x41, 0x02, 0x20, 0x02, 0xfb, 0x00, 0x0a, 0x41, 0x09,
+    0xfb, 0x00, 0x0b, 0x21, 0x04, 0x20, 0x04, 0x41, 0xac, 0x02, 0xfb, 0x05,
+    0x0b, 0x02, 0x20, 0x01, 0xfb, 0x03, 0x06, 0x00, 0x20, 0x01, 0xfb, 0x04,
+    0x06, 0x01, 0x6a, 0x20, 0x01, 0xfb, 0x02, 0x06, 0x02, 0x20, 0x01, 0xfb,
+    0x02, 0x06, 0x03, 0xa7, 0x6a, 0x20, 0x01, 0xfb, 0x02, 0x06, 0x04, 0xa8,
+    0x20, 0x01, 0xfb, 0x02, 0x06, 0x06, 0xfd, 0x1b, 0x00, 0x20, 0x04, 0xfb,
+    0x04, 0x0b, 0x02, 0x20, 0x01, 0xfb, 0x02, 0x06, 0x0b, 0xfb, 0x03, 0x06,
+    0x01, 0x6a, 0x6a, 0x6a, 0x6a, 0x6a, 0x0b, 0xf7, 0x02, 0x08, 0x01, 0x63,
+    0x0c, 0x01, 0x63, 0x0d, 0x01, 0x63, 0x0e, 0x01, 0x63, 0x0f, 0x01, 0x63,
+    0x10, 0x01, 0x63, 0x11, 0x01, 0x63, 0x12, 0x01, 0x63, 0x13, 0x41, 0x00,
+    0x41, 0x05, 0xfb, 0x09, 0x0c, 0x00, 0x21, 0x01, 0x41, 0x07, 0x20, 0x00,
+    0xfb, 0x06, 0x0d, 0x21, 0x02, 0x41, 0x01, 0x41, 0x02, 0x20, 0x00, 0xfb,
+    0x08, 0x0e, 0x03, 0x21, 0x03, 0x41, 0x04, 0xfb, 0x07, 0x0f, 0x21, 0x04,
+    0xfd, 0x0c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x02, 0xfb, 0x06, 0x10, 0x21,
+    0x05, 0x20, 0x01, 0xd0, 0x6e, 0xfb, 0x08, 0x11, 0x02, 0x21, 0x06, 0x41,
+    0x00, 0x41, 0x02, 0xfb, 0x0a, 0x12, 0x01, 0x21, 0x07, 0x41, 0x01, 0xfb,
+    0x07, 0x13, 0x21, 0x08, 0xfd, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0x0c,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xfb, 0x08, 0x10, 0x02, 0x1a, 0x20, 0x01, 0x41,
+    0x01, 0x41, 0xc8, 0x01, 0xfb, 0x0e, 0x0c, 0x20, 0x04, 0x41, 0x01, 0x42,
+    0x7f, 0xfb, 0x0e, 0x0f, 0x20, 0x05, 0x41, 0x01, 0xfd, 0x0c, 0x03, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xfb, 0x0e, 0x10, 0x20, 0x06, 0x41, 0x01, 0x20, 0x03, 0xfb,
+    0x0e, 0x11, 0x20, 0x08, 0x41, 0x00, 0x20, 0x02, 0xfb, 0x1b, 0xfb, 0x0e,
+    0x13, 0x20, 0x03, 0x41, 0x00, 0x20, 0x00, 0x41, 0x02, 0xfb, 0x10, 0x0e,
+    0x20, 0x05, 0x41, 0x00, 0xfd, 0x0c, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x01,
+    0xfb, 0x10, 0x10, 0x20, 0x06, 0x41, 0x00, 0x20, 0x04, 0x41, 0x01, 0xfb,
+    0x10, 0x11, 0x20, 0x02, 0x41, 0x01, 0x20, 0x02, 0x41, 0x00, 0x41, 0x03,
+    0xfb, 0x11, 0x0d, 0x0d, 0x20, 0x06, 0x41, 0x00, 0x20, 0x06, 0x41, 0x01,
+    0x41, 0x01, 0xfb, 0x11, 0x11, 0x11, 0x20, 0x02, 0x41, 0x00, 0x41, 0x00,
+    0x41, 0x02, 0xfb, 0x12, 0x0d, 0x00, 0x20, 0x07, 0x41, 0x00, 0x41, 0x00,
+    0x41, 0x01, 0xfb, 0x13, 0x12, 0x01, 0x20, 0x01, 0x41, 0x01, 0xfb, 0x0d,
+    0x0c, 0x20, 0x02, 0x41, 0x02, 0xfb, 0x0c, 0x0d, 0x6a, 0x20, 0x03, 0x41,
+    0x02, 0xfb, 0x0b, 0x0e, 0x20, 0x04, 0x41, 0x01, 0xfb, 0x0b, 0x0f, 0xa7,
+    0x6a, 0x20, 0x05, 0x41, 0x00, 0xfb, 0x0b, 0x10, 0xfd, 0x1b, 0x02, 0x20,
+    0x06, 0xfb, 0x0f, 0x20, 0x07, 0xfb, 0x0f, 0x6a, 0x6a, 0x6a, 0x6a, 0x0b,
+    0xd7, 0x01, 0x03, 0x01, 0x6e, 0x01, 0x63, 0x09, 0x01, 0x7f, 0x20, 0x00,
+    0x20, 0x00, 0xfb, 0x1c, 0xfb, 0x00, 0x0a, 0x21, 0x01, 0x20, 0x00, 0xfb,
+    0x1c, 0xfb, 0x16, 0x6c, 0xfb, 0x1d, 0x21, 0x03, 0x20, 0x03, 0x41, 0x7f,
+    0xfb, 0x1c, 0xfb, 0x17, 0x6c, 0xfb, 0x1e, 0x6a, 0x21, 0x03, 0x20, 0x03,
+    0x20, 0x01, 0xfb, 0x14, 0x6d, 0x6a, 0x21, 0x03, 0x20, 0x03, 0x20, 0x01,
+    0xfb, 0x15, 0x6b, 0x6a, 0x21, 0x03, 0x20, 0x03, 0x20, 0x01, 0xfb, 0x14,
+    0x6a, 0x6a, 0x21, 0x03, 0x20, 0x03, 0x20, 0x01, 0xfb, 0x14, 0x0a, 0x6a,
+    0x21, 0x03, 0x20, 0x03, 0x20, 0x01, 0xfb, 0x15, 0x0b, 0x6a, 0x21, 0x03,
+    0x20, 0x01, 0xfb, 0x17, 0x09, 0x21, 0x02, 0x20, 0x02, 0xfb, 0x16, 0x0a,
+    0x1a, 0x20, 0x01, 0xfb, 0x17, 0x6e, 0x1a, 0x20, 0x03, 0x20, 0x02, 0x20,
+    0x01, 0xfb, 0x16, 0x6d, 0xd3, 0x6a, 0x21, 0x03, 0x20, 0x01, 0xfb, 0x1b,
+    0xfb, 0x1a, 0x21, 0x01, 0x02, 0x64, 0x0a, 0x20, 0x01, 0xfb, 0x18, 0x01,
+    0x00, 0x6e, 0x0a, 0x1a, 0x41, 0x01, 0xd0, 0x6e, 0xfb, 0x00, 0x0a, 0x0b,
+    0x1a, 0x02, 0x6e, 0x20, 0x01, 0xfb, 0x19, 0x03, 0x00, 0x6e, 0x0b, 0x1a,
+    0xd0, 0x6e, 0x0b, 0x1a, 0x02, 0x6b, 0x20, 0x01, 0xfb, 0x18, 0x03, 0x00,
+    0x6e, 0x6b, 0x1a, 0xd0, 0x6b, 0x0b, 0x1a, 0x02, 0x6e, 0x20, 0x01, 0xfb,
+    0x19, 0x01, 0x00, 0x6e, 0x6c, 0x1a, 0xd0, 0x6e, 0x0b, 0x1a, 0x02, 0x6e,
+    0x20, 0x01, 0xfb, 0x18, 0x01, 0x00, 0x6e, 0x71, 0x0b, 0x1a, 0x20, 0x03,
+    0x0b, 0x2e, 0x01, 0x01, 0x6e, 0x20, 0x01, 0x04, 0x40, 0x20, 0x00, 0x20,
+    0x01, 0x41, 0x01, 0x6b, 0x20, 0x02, 0x10, 0x09, 0x20, 0x01, 0x20, 0x00,
+    0xfb, 0x00, 0x0a, 0x21, 0x03, 0x20, 0x03, 0x24, 0x06, 0x20, 0x01, 0xfb,
+    0x07, 0x0e, 0x1a, 0x0f, 0x0b, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x0b,
+    0x0b, 0x11, 0x02, 0x01, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x01, 0x07,
+    0x70, 0x61, 0x73, 0x73, 0x69, 0x76, 0x65
+};
+
 struct Fv {                         // the process-wide work areas
     byte *perm;     iz nperm;       // the module
     byte *scratch;  iz nscratch;    // loads and checks
@@ -191,6 +332,12 @@ struct Fv {                         // the process-wide work areas
     RefMap  *maps[2];
     RefNode *nodes[2];
     RefSpan *locals[2];
+    CodeGc   gcs[2];                // M11: the CodeGcs, the same way,
+    i32     *nodepats[2];           //   and their arrays
+    i32     *spanpats[2];
+    i32     *mapwasm[2];
+    i32      bits;                  // verify with m->nrefbits as nrefbits
+    i32      nrefbits;              //   (1) or a null m->refbits (2)
 };
 
 static Fv fv;
@@ -217,8 +364,12 @@ static void fvinit()
         fv.maps[i]    = (RefMap *)malloc(MAXTAB * sizeof(RefMap));
         fv.nodes[i]   = (RefNode *)malloc(MAXTAB * sizeof(RefNode));
         fv.locals[i]  = (RefSpan *)malloc(MAXTAB * sizeof(RefSpan));
+        fv.nodepats[i] = (i32 *)malloc(MAXTAB * sizeof(i32));
+        fv.spanpats[i] = (i32 *)malloc(MAXTAB * sizeof(i32));
+        fv.mapwasm[i]  = (i32 *)malloc(MAXTAB * sizeof(i32));
         if (!fv.catches[i] || !fv.clauses[i] || !fv.maps[i] ||
-            !fv.nodes[i] || !fv.locals[i]) {
+            !fv.nodes[i] || !fv.locals[i] || !fv.nodepats[i] ||
+            !fv.spanpats[i] || !fv.mapwasm[i]) {
             abort();
         }
     }
@@ -316,10 +467,11 @@ static void fvsay(char const *s)
 
 // Generation
 
-// Slots a function type's params and results take, the larger, or -1.
+// Slots a function type's params and results take, the larger, or -1
+// (a struct or array type too, M11).
 static i32 fvspan(swashm_Module *m, u32 t)
 {
-    if (t >= (u32)m->ntypes) {
+    if (t>=(u32)m->ntypes || m->types[t].kind!=DT_FUNC) {
         return -1;
     }
     DefType *d = m->types + t;
@@ -440,6 +592,216 @@ static i32 fvmap(Rd *r, Cell *ir, i32 len, u8 *map)
     return n;
 }
 
+// GC ops' layouts (M11): what a type admits, by a want of FW_*.
+enum : i32 {
+    FW_ANY, FW_STRUCT, FW_STRUCT4, FW_STRUCT8, FW_ARRAY, FW_ARRAYN,
+    FW_ARRAYV,
+};
+
+static b32 fvfits(DefType *d, i32 want)
+{
+    switch (want) {
+    case FW_ANY:
+        return 1;
+    case FW_STRUCT:
+    case FW_STRUCT4:
+    case FW_STRUCT8: {
+        b32 ok = d->kind == DT_STRUCT;
+        for (i32 i = 0; ok && want!=FW_STRUCT && i < d->nparams; i++) {
+            ok = gksizes[d->fields[i].kind] == (want==FW_STRUCT4 ? 4 : 8);
+        }
+        return ok;
+    }
+    case FW_ARRAY:  return d->kind==DT_ARRAY;
+    case FW_ARRAYN: return d->kind==DT_ARRAY && d->size<16;
+    case FW_ARRAYV: return d->kind==DT_ARRAY && d->size==16;
+    }
+    return 0;
+}
+
+// A type the want admits, from a random start, usually; else any index.
+static u32 fvgctype(Rd *r, swashm_Module *m, i32 want)
+{
+    i32 n = m->ntypes;
+    i32 s = rdbelow(r, n);
+    if (rdbyte(r)%16 == 0) {
+        return fvindex(r, m, XK_TYPE);
+    }
+    for (i32 j = 0; j < n; j++) {
+        i32 t = (s + j) % n;
+        if (fvfits(m->types+t, want)) {
+            return (u32)t;
+        }
+    }
+    return (u32)s;
+}
+
+// A cast's depth | final immediate for type t, the module's.
+static u32 fvdfin(swashm_Module *m, u32 t)
+{
+    if (t >= (u32)m->ntypes) {
+        return 0;
+    }
+    DefType *d = m->types + t;
+    return d->depth | (d->final ? (u32)GC_CASTFINAL : 0u);
+}
+
+// An array type's element size's log2, as the IR carries it.
+static u16 fvlog2(swashm_Module *m, u32 t)
+{
+    return t<(u32)m->ntypes ? (u16)__builtin_ctz(m->types[t].size | 32) : 0;
+}
+
+// A struct access's field end: a field of s bytes in some struct type,
+// usually; else an edge of [s, GC_MAXSTRUCT].
+static i32 fvfieldend(Rd *r, swashm_Module *m, i32 s)
+{
+    i32 n  = m->ntypes;
+    i32 at = rdbelow(r, n);
+    if (rdbyte(r)%8) {
+        for (i32 j = 0; j < n; j++) {
+            DefType *d = m->types + (at + j)%n;
+            i32      k = d->kind==DT_STRUCT ? rdbelow(r, d->nparams) : 0;
+            for (i32 i = 0; d->kind==DT_STRUCT && i < d->nparams; i++) {
+                FieldType *f = d->fields + (k + i)%d->nparams;
+                if (gksizes[f->kind] == s) {
+                    return (i32)f->off + s;
+                }
+            }
+        }
+    }
+    switch (rdbyte(r) % 5) {
+    case 0:  return s;
+    case 1:  return s - 1;
+    case 2:  return GC_MAXSTRUCT;
+    case 3:  return GC_MAXSTRUCT + 1;
+    }
+    return (i32)rdedge(r, GC_MAXSTRUCT);
+}
+
+// A GC op's type and cell 2, before cell 1's roles: base gets NEWS's
+// span. Returns the type, or 0.
+static u32 fvgcpre(Rd *r, swashm_Module *m, i32 op, Cell *ip, i32 frame,
+                   i32 *base)
+{
+    i32 want = -1;
+    switch (op) {
+    case IR_STRUCTNEW:  case IR_STRUCTNEWD:  want = FW_STRUCT;     break;
+    case IR_STRUCTNEW4:                      want = FW_STRUCT4;    break;
+    case IR_STRUCTNEW8:                      want = FW_STRUCT8;    break;
+    case IR_ARRAYNEW:   case IR_ARRAYFILL:   want = FW_ARRAYN;     break;
+    case IR_ARRAYNEWV:  case IR_ARRAYFILLV:  want = FW_ARRAYV;     break;
+    case IR_ARRAYNEWD:  case IR_ARRAYNEWFIXED: case IR_ARRAYNEWDATA:
+    case IR_ARRAYNEWELEM: case IR_ARRAYCOPY: case IR_ARRAYINITDATA:
+    case IR_ARRAYINITELEM:                   want = FW_ARRAY;      break;
+    case IR_REFTESTT:   case IR_REFTESTTN:   case IR_REFCASTT:
+    case IR_REFCASTTN:  case IR_BRONCASTT:   case IR_BRONCASTFT:
+                                             want = FW_ANY;        break;
+    }
+    if (want < 0) {
+        return 0;
+    }
+    u32 t = fvgctype(r, m, want);
+    i32 f = irinfo[op].format;
+    switch (f) {
+    case FMT_NEWS:
+        ip[2].w.lo = t;
+        if (op == IR_ARRAYNEWFIXED) {
+            u32 n = (u32)rdbelow(r, 6);
+            ip[2].w.hi = n;
+            *base = (i32)(n << (fvlog2(m, t)==4));
+        } else if (t < (u32)m->ntypes) {
+            DefType *d = m->types + t;
+            ip[2].w.hi = d->size;
+            *base = 0;
+            for (i32 i = 0; d->kind==DT_STRUCT && i < d->nparams; i++) {
+                *base += gksizes[d->fields[i].kind]==16 ? 2 : 1;
+            }
+        }
+        *base += !*base;
+        break;
+    case FMT_ANEW:
+        ip[2].w.lo = t;
+        ip[2].w.hi = op==IR_ARRAYNEWDATA ? fvindex(r, m, XK_DATA) :
+                     op==IR_ARRAYNEWELEM ? fvindex(r, m, XK_ELEM) : 0;
+        break;
+    case FMT_AFILL:
+        ip[2].w.lo = t;
+        ip[2].w.hi = 0;
+        break;
+    case FMT_ACOPY:
+        ip[2].w.lo = t;
+        ip[2].w.hi = (u32)rdbelow(r, frame);
+        break;
+    case FMT_BULK:
+        ip[2].w.lo = t;
+        break;
+    case FMT_CAST:
+        ip[2].w.lo = fvdfin(m, t);
+        ip[2].w.hi = 0;
+        break;
+    case FMT_BRCAST:
+        ip[2].w.lo = t;
+        ip[2].w.hi = fvdfin(m, t);
+        break;
+    }
+    return t;
+}
+
+// A GC op's immediates in cell 1, after its roles: a field end, a type,
+// a log2 or a class, for type t from fvgcpre.
+static void fvgcpost(Rd *r, swashm_Module *m, i32 op, Cell *ip, u32 t)
+{
+    i32 s     = vfgcsize(accops.base[op]);
+    u32 klass = (u32)rdbelow(r, CK_ARRAY+1) | (rdbyte(r)%2 ? CK_NULL : 0u);
+    if (s) {
+        ip[1].ri.i = fvfieldend(r, m, s);
+        return;
+    }
+    switch (op) {
+    case IR_STRUCTNEWD:
+        ip[1].ri.i = (i32)t;
+        break;
+    case IR_REFTEST:
+    case IR_REFCAST:
+        ip[1].ri.i = (i32)klass;
+        break;
+    case IR_REFTESTT: case IR_REFTESTTN: case IR_REFCASTT: case IR_REFCASTTN:
+        ip[1].ri.i = (i32)t;
+        break;
+    case IR_ARRAYNEWFIXED:
+        ip[1].r.a = fvlog2(m, t);
+        break;
+    case IR_ARRAYNEW: case IR_ARRAYNEWV: case IR_ARRAYNEWDATA:
+    case IR_ARRAYNEWELEM:
+        ip[1].r.c = fvlog2(m, t);
+        break;
+    case IR_ARRAYNEWD:
+        ip[1].r.a = 0;
+        ip[1].r.c = fvlog2(m, t);
+        break;
+    case IR_BRONCAST:
+    case IR_BRONCASTF:
+        ip[1].r.b = (u16)klass;
+        ip[2].k   = 0;
+        break;
+    case IR_BRONCASTT:
+    case IR_BRONCASTFT:
+        ip[1].r.b = (u16)(klass & CK_NULL);
+        break;
+    }
+}
+
+// A pattern for a span of n slots: -1, or a bitmap inside m->refbits.
+static i32 fvpat(Rd *r, swashm_Module *m, i32 n)
+{
+    i32 words = (n + 31)/32;
+    if (rdbyte(r)%2 || m->nrefbits<words) {
+        return -1;
+    }
+    return rdbelow(r, m->nrefbits - words + 1);
+}
+
 // Generate a function of the module in place of code k: its Code in c,
 // its IR in ir. Mostly well formed, and accepted when nothing went
 // astray.
@@ -467,6 +829,9 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         i32 op = rdbelow(r, IR_COUNT);
         if (m->ntags && rdbyte(r)%8==0) {   // the M10 module: throws
             op = rdbyte(r)%4 ? IR_THROW : IR_THROWREF;
+        }
+        if (m->gcrecords && rdbyte(r)%4==0) {   // the M11 module: GC ops
+            op = IR_GCFIRST + rdbelow(r, (i32)IR_COUNT - IR_GCFIRST);
         }
         if (t == ninsn) {
             i32 ends[] = {IR_RETP, IR_RET1, IR_RETN, IR_TRAP, IR_BR,
@@ -557,6 +922,10 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
             base = fvtagslots(m, (u32)ip[1].ri.i);
             break;
         }
+        u32 gct = 0;                        // the GC op's type (M11)
+        if (m->gcrecords && op>=IR_GCFIRST) {
+            gct = fvgcpre(r, m, op, ip, frame, &base);
+        }
 
         // Cell 1 by roles, where they apply
         i32 nf = 4;
@@ -605,6 +974,9 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         for (i32 j = fmt.branch; j && j<cells; j++) {
             ip[j].br.x = in.format==FMT_BRTAB ?
                          (u16)rdbelow(r, frame - span + 1) : 0;
+        }
+        if (m->gcrecords && op>=IR_GCFIRST) {
+            fvgcpost(r, m, op, ip, gct);
         }
         n += cells;
 
@@ -658,8 +1030,8 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
 
 // The exception tables (M10)
 
-// Copy src's tables into work area w for dst. Returns 0 if one is too
-// big, or negative, when dst keeps none.
+// Copy src's tables, and its CodeGc (M11), into work area w for dst.
+// Returns 0 if one is too big, or negative, when dst keeps none.
 static b32 fvtables(Code *dst, Code *src, i32 w)
 {
     i32 n[] = {src->ncatches, src->nclauses, src->nrefmaps,
@@ -668,6 +1040,7 @@ static b32 fvtables(Code *dst, Code *src, i32 w)
         if (n[i]<0 || n[i]>MAXTAB) {
             dst->ncatches = dst->nclauses = dst->nrefmaps = 0;
             dst->nrefnodes = dst->nreflocals = 0;
+            dst->gc = 0;
             return 0;
         }
     }
@@ -691,6 +1064,25 @@ static b32 fvtables(Code *dst, Code *src, i32 w)
     dst->refmaps   = fv.maps[w];
     dst->refnodes  = fv.nodes[w];
     dst->reflocals = fv.locals[w];
+
+    // The CodeGc (M11): its own copy, arrays as src has them
+    CodeGc *sg = src->gc;
+    dst->gc = sg ? fv.gcs + w : 0;
+    if (sg) {
+        CodeGc *g = fv.gcs + w;
+        *g = CodeGc{sg->nodepats ? fv.nodepats[w] : 0,
+                    sg->spanpats ? fv.spanpats[w] : 0,
+                    sg->mapwasm  ? fv.mapwasm[w]  : 0, sg->nlocals};
+        if (sg->nodepats && n[3]) {
+            memcpy(g->nodepats, sg->nodepats, (uz)n[3]*sizeof(i32));
+        }
+        if (sg->spanpats && n[4]) {
+            memcpy(g->spanpats, sg->spanpats, (uz)n[4]*sizeof(i32));
+        }
+        if (sg->mapwasm && n[2]) {
+            memcpy(g->mapwasm, sg->mapwasm, (uz)n[2]*sizeof(i32));
+        }
+    }
     return 1;
 }
 
@@ -794,6 +1186,23 @@ static void fvgenexn(Rd *r, swashm_Module *m, Code *c)
     c->refmaps   = fv.maps[0];
     c->refnodes  = fv.nodes[0];
     c->reflocals = fv.locals[0];
+
+    // A GC module's Code with tables has a CodeGc (M11), and its maps
+    // may name no node
+    if (gcmodule(m)) {
+        CodeGc *g = fv.gcs + 0;
+        *g = CodeGc{fv.nodepats[0], fv.spanpats[0], fv.mapwasm[0], 0};
+        g->nlocals = rdbelow(r, 8);
+        g->nodepats[0] = fvpat(r, m, nn);
+        g->spanpats[0] = fvpat(r, m, ln);
+        b32 nonode = rdbyte(r)%4 == 0;
+        c->nrefnodes = nonode ? 0 : c->nrefnodes;
+        for (i32 i = 0; i < c->nrefmaps; i++) {
+            g->mapwasm[i] = rdbelow(r, 4);
+            c->refmaps[i].top = nonode ? -1 : c->refmaps[i].top;
+        }
+        c->gc = g;
+    }
 }
 
 static i32 fvnudge(Rd *r, i32 v)
@@ -878,10 +1287,98 @@ static void fvmutexn(Rd *r, Code *c)
     }
 }
 
+// A pattern near its edges: -1, -2, inside or past m->refbits, nudged.
+static i32 fvpatedge(Rd *r, i32 p, i32 nrefbits)
+{
+    switch (rdbyte(r) % 4) {
+    case 0:  return -1 - (i32)(rdbyte(r) % 2);
+    case 1:  return (i32)rdedge(r, nrefbits);
+    case 2:  return nrefbits - (i32)(rdbyte(r) % 3);
+    }
+    return fvnudge(r, p);
+}
+
+// The CodeGc (M11), the module's refbits as verify sees them, and GC
+// ops' layout immediates, off by a little.
+static void fvmutgc(Rd *r, swashm_Module *m, Code *c)
+{
+    CodeGc *g = c->gc;
+    switch (rdbyte(r) % 10) {
+    case 0:
+        if (g && g->nodepats && c->nrefnodes) {
+            i32 *p = g->nodepats + rdbelow(r, c->nrefnodes);
+            *p = fvpatedge(r, *p, m->nrefbits);
+        }
+        break;
+    case 1:
+        if (g && g->spanpats && c->nreflocals) {
+            i32 *p = g->spanpats + rdbelow(r, c->nreflocals);
+            *p = fvpatedge(r, *p, m->nrefbits);
+        }
+        break;
+    case 2:
+        if (g && g->mapwasm && c->nrefmaps) {
+            i32 *p = g->mapwasm + rdbelow(r, c->nrefmaps);
+            *p = rdbyte(r)%2 ? -1 : fvnudge(r, *p);
+        }
+        break;
+    case 3:
+        if (g) {
+            g->nlocals = rdbyte(r)%2 ? -1 : fvnudge(r, g->nlocals);
+        }
+        break;
+    case 4:
+        if (g) {
+            switch (rdbyte(r) % 3) {
+            case 0: g->nodepats = 0;                                break;
+            case 1: g->spanpats = 0;                                break;
+            case 2: g->mapwasm  = 0;                                break;
+            }
+        }
+        break;
+    case 5:
+        if (g) {
+            c->gc = 0;
+        } else {                            // one with -1 patterns
+            i32 most = c->nrefnodes>c->nreflocals ? c->nrefnodes
+                                                   : c->nreflocals;
+            most = most>c->nrefmaps ? most : c->nrefmaps;
+            most = most<MAXTAB ? most : MAXTAB;
+            g  = fv.gcs + 1;
+            *g = CodeGc{fv.nodepats[1], fv.spanpats[1], fv.mapwasm[1], 0};
+            for (i32 i = 0; i < most; i++) {
+                g->nodepats[i] = g->spanpats[i] = -1;
+                g->mapwasm[i]  = 0;
+            }
+            c->gc = g;
+        }
+        break;
+    case 6:
+        fv.bits     = 1;
+        fv.nrefbits = rdbyte(r)%2 ? fvnudge(r, m->nrefbits)
+                                  : (i32)rdedge(r, m->nrefbits);
+        break;
+    case 7:
+        fv.bits = 2;
+        break;
+    case 8:
+    case 9: {                               // a layout, nudged
+        Cell *p = c->ir + rdbelow(r, c->len);
+        switch (rdbyte(r) % 5) {
+        case 0: p->ri.i = fvnudge(r, p->ri.i);                      break;
+        case 1: p->w.lo = (u32)fvnudge(r, (i32)p->w.lo);            break;
+        case 2: p->w.hi = (u32)fvnudge(r, (i32)p->w.hi);            break;
+        case 3: p->r.a  = (u16)fvnudge(r, p->r.a);                  break;
+        case 4: p->r.c  = (u16)fvnudge(r, p->r.c);                  break;
+        }
+    } break;
+    }
+}
+
 
 // Mutation
 
-static void fvmutate(Rd *r, Code *c, i32 cap)
+static void fvmutate(Rd *r, swashm_Module *m, Code *c, i32 cap, b32 gc)
 {
     Cell *ir = c->ir;
     i32   n  = c->len;
@@ -946,6 +1443,9 @@ static void fvmutate(Rd *r, Code *c, i32 cap)
     }
     if (rdbyte(r)%4 == 0) {
         fvmutexn(r, c);                 // and the exception tables
+    }
+    if (gc && rdbyte(r)%4 == 0) {
+        fvmutgc(r, m, c);               // and the CodeGc, GC layouts
     }
 }
 
@@ -1042,12 +1542,21 @@ static void fvrun(swashm_Module *m, i32 k, Code *v, u64 seed)
 // One variant of code k: both checkers, verify again with the least
 // scratch and with none, and verify must leave the IR as it found it.
 // The variant is checked in code k's place, where fvrun puts it, since a
-// Code in m->codes must sit at its own function's place.
+// Code in m->codes must sit at its own function's place. With fv.bits,
+// against a changed m->refbits (M11), restored after: then it doesn't
+// pass, so it never runs.
 static b32 fvcheck(swashm_Module *m, i32 k, Code *v)
 {
-    Code  keep = m->codes[k];
-    Code *c    = m->codes + k;
+    Code  keep  = m->codes[k];
+    Code *c     = m->codes + k;
+    u32  *rbits = m->refbits;
+    i32   nbits = m->nrefbits;
     *c = *v;
+    if (fv.bits == 1) {
+        m->nrefbits = fv.nrefbits;
+    } else if (fv.bits == 2) {
+        m->refbits = 0;
+    }
     Arena a = {fv.scratch, fv.scratch + fv.nscratch};
     if (c->len>0 && c->len<=MAXCELLS) {
         memcpy(fv.keep, c->ir, (uz)c->len*sizeof(Cell));
@@ -1070,7 +1579,9 @@ static b32 fvcheck(swashm_Module *m, i32 k, Code *v)
         fvfail("verify changed the IR", m, c, fast, slow);
     }
     *c = keep;
-    return fast;
+    m->refbits  = rbits;
+    m->nrefbits = nbits;
+    return fast && !fv.bits;
 }
 
 // Unlink code k's IR into ir: labels back to op numbers (the first op
@@ -1111,6 +1622,38 @@ static i32 fvunlink(swashm_Module *m, Code *c, Cell *ir)
     return c->len;
 }
 
+// Whether the M11 built-in module still gives fvgc's inputs what they
+// need: a GC module with records and patterns in m->refbits, whose
+// functions' IR has GC ops and whose CodeGcs have nodes and a bitmap
+// pattern. Unlinks into fv.ir, free until the variants.
+static b32 fvgcshape(swashm_Module *m)
+{
+    if (!gcmodule(m) || !m->gcrecords || m->nfuncs!=10 || m->nrefbits<1) {
+        return 0;
+    }
+    b32 ops = 0, nodes = 0, pats = 0;
+    for (i32 k = 0; k < m->nfuncs-m->nfuncimports; k++) {
+        Code *c   = m->codes + k;
+        i32   len = fvunlink(m, c, fv.ir);
+        for (i32 i = 0, l; i < len; i += l) {
+            l    = irlen(fv.ir+i, len-i);
+            ops |= fv.ir[i].op >= (u64)IR_GCFIRST;
+            if (!l) {
+                return 0;
+            }
+        }
+        CodeGc *g = c->gc;
+        nodes |= g && c->nrefnodes;
+        for (i32 i = 0; g && g->nodepats && i < c->nrefnodes; i++) {
+            pats |= g->nodepats[i] >= 0;
+        }
+        for (i32 i = 0; g && g->spanpats && i < c->nreflocals; i++) {
+            pats |= g->spanpats[i] >= 0;
+        }
+    }
+    return ops && nodes && pats;
+}
+
 extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 {
     if (size > MAXINPUT) {
@@ -1122,19 +1665,26 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     r.rng = fvhash((u8 *)data, (iz)size);
     b32 fvm7 = !wasm && size>=4 && !memcmp(data, "\0M7\0", 4);
     b32 fveh = !wasm && size>=4 && !memcmp(data, "\0EH\0", 4);
+    b32 fvng = !wasm && size>=4 && !memcmp(data, "\0NG\0", 4);
+    b32 fvgc = !wasm && size>=4 && !memcmp(data, "\0GC\0", 4);
     if (!wasm) {
-        r.p   = (u8 *)data + (fvm7||fveh ? 4 : 0);
+        r.p   = (u8 *)data + (fvm7||fveh||fvng||fvgc ? 4 : 0);
         r.end = (u8 *)data + size;
     }
+    fv.bits = 0;
 
     swashm_Arena perm    = {(char *)fv.perm, (char *)fv.perm + fv.nperm};
     swashm_Arena scratch = {(char *)fv.scratch,
                             (char *)fv.scratch + fv.nscratch};
     swashm_Str   input   = wasm ? swashm_Str{(u8 *)data, (iz)size} :
                            fvm7 ? swashm_Str{builtin7, countof(builtin7)} :
-                           fveh ? swashm_Str{builtineh, countof(builtineh)} :
+                           fveh||fvng ? swashm_Str{builtineh,
+                                                   countof(builtineh)} :
+                           fvgc ? swashm_Str{builtingc, countof(builtingc)} :
                                   swashm_Str{builtin, countof(builtin)};
-    swashm_Load  ld      = swashm_load(&perm, scratch, input, 0);
+    swashm_LoadConfig nogc = {SWASHM_F_V3 & ~SWASHM_F_GC, 0};
+    swashm_Load  ld      = swashm_load(&perm, scratch, input,
+                                       fvng ? &nogc : 0);
     swashm_Module *m     = ld.module;
     if (!m) {
         if (!wasm) {
@@ -1149,8 +1699,13 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         fvsay("fuzz_verify: the M7 built-in module lost its shape\n");
         abort();
     }
-    if (fveh && (m->ntags!=4 || m->nfuncs!=7)) {
+    if ((fveh||fvng) && (m->ntags!=4 || m->nfuncs!=7 ||
+                         gcmodule(m)!=fveh)) {
         fvsay("fuzz_verify: the M10 built-in module lost its shape\n");
+        abort();
+    }
+    if (fvgc && !fvgcshape(m)) {
+        fvsay("fuzz_verify: the M11 built-in module lost its shape\n");
         abort();
     }
     i32 ncodes = m->nfuncs - m->nfuncimports;
@@ -1178,6 +1733,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         fvgen(&r, m, k, &base, fv.base, fv.basemap);
         fvgenexn(&r, m, &base);
     }
+    b32 gcmut = fvgc || fvng || base.gc;    // mutate CodeGcs (M11)
     i32 runs = 0;
     if (fvcheck(m, k, &base) && runs<MAXRUNS) {
         fvrun(m, k, &base, r.rng);
@@ -1193,9 +1749,10 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         v.ir     = fv.ir;
         v.offmap = base.noffmap ? fv.map : 0;
         fvtables(&v, &base, 1);
+        fv.bits = 0;
         i32 nmut = 1 + rdbelow(&r, 4);
         for (i32 i = 0; i < nmut; i++) {
-            fvmutate(&r, &v, MAXCELLS);
+            fvmutate(&r, m, &v, MAXCELLS, gcmut);
         }
         if (fvcheck(m, k, &v) && runs<MAXRUNS && v.len<=MAXCELLS) {
             fvrun(m, k, &v, r.rng);

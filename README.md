@@ -7,7 +7,7 @@ but does not use the C++ standard library, and it requires only `memcpy`,
 `memmove`, and `memset` from the C standard library. Its C API allocates
 from caller-supplied memory regions.
 
-Supports the entire Wasm 3.0 specification except for garbage collection.
+Supports the entire Wasm 3.0 specification, garbage collection included.
 
 ## Build
 

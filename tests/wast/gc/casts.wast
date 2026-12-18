@@ -1,0 +1,311 @@
+;; casts.wast: casts within and across rec groups and modules
+;;
+;; runner: --level 3.0
+;;
+;; ref.test, ref.cast, br_on_cast and br_on_cast_fail against concrete
+;; types: a five-deep chain of declared subtypes, both directions; equal
+;; rec groups written twice (one canonical type, so objects of either
+;; pass both casts) and in another module, which imports a function
+;; returning the first module's objects; groups of the same struct but
+;; another shape or finality, which are other types; arrays with
+;; subtypes. Then the abstract heap types against each kind of value:
+;; null, i31, struct, array, an internalized host reference and a boxed
+;; one (a host payload of 2^30 or more, §11.8), which casts to nothing
+;; but any. br_on_cast and br_on_cast_fail also carry values beside the
+;; reference, taken and not.
+;;
+;; This is free and unencumbered software released into the public domain.
+
+(module $m1
+  (rec
+    (type $a (sub (struct (field i32))))
+    (type $b (sub $a (struct (field i32) (field i64)))))
+  ;; the same group again: $a2 is $a, $b2 is $b
+  (rec
+    (type $a2 (sub (struct (field i32))))
+    (type $b2 (sub $a2 (struct (field i32) (field i64)))))
+  ;; another shape: a final struct of one i32, alone or in a group
+  (type $fin (struct (field i32)))
+  (rec
+    (type $c (sub (struct (field i32))))
+    (type $d (sub (struct (field f32)))))
+
+  ;; a chain of depth 5: $t0 <: ... <: $t4 is the reverse
+  (type $t4 (sub (struct)))
+  (type $t3 (sub $t4 (struct (field i8))))
+  (type $t2 (sub $t3 (struct (field i8) (field i16))))
+  (type $t1 (sub $t2 (struct (field i8) (field i16) (field i32))))
+  (type $t0 (sub final $t1 (struct (field i8) (field i16) (field i32)
+                                   (field i64))))
+
+  (type $arr (sub (array (mut i32))))
+  (type $arr2 (sub $arr (array (mut i32))))
+  (type $farr (sub final (array (mut i32))))
+
+  ;; make(k): 0 null, 1 $a, 2 $b, 3 $b2, 4 $fin, 5 $c, 6 $t0, 7 $t2,
+  ;; 8 $t4, 9 $arr, 10 $arr2, 11 $farr, 12 an i31, else null
+  (func $make (export "make") (param $k i32) (result anyref)
+    (if (i32.eq (local.get $k) (i32.const 1))
+      (then (return (struct.new $a (i32.const 1)))))
+    (if (i32.eq (local.get $k) (i32.const 2))
+      (then (return (struct.new $b (i32.const 2) (i64.const 3)))))
+    (if (i32.eq (local.get $k) (i32.const 3))
+      (then (return (struct.new $b2 (i32.const 4) (i64.const 5)))))
+    (if (i32.eq (local.get $k) (i32.const 4))
+      (then (return (struct.new $fin (i32.const 6)))))
+    (if (i32.eq (local.get $k) (i32.const 5))
+      (then (return (struct.new $c (i32.const 7)))))
+    (if (i32.eq (local.get $k) (i32.const 6))
+      (then (return (struct.new_default $t0))))
+    (if (i32.eq (local.get $k) (i32.const 7))
+      (then (return (struct.new_default $t2))))
+    (if (i32.eq (local.get $k) (i32.const 8))
+      (then (return (struct.new_default $t4))))
+    (if (i32.eq (local.get $k) (i32.const 9))
+      (then (return (array.new_default $arr (i32.const 1)))))
+    (if (i32.eq (local.get $k) (i32.const 10))
+      (then (return (array.new_default $arr2 (i32.const 2)))))
+    (if (i32.eq (local.get $k) (i32.const 11))
+      (then (return (array.new_default $farr (i32.const 3)))))
+    (if (i32.eq (local.get $k) (i32.const 12))
+      (then (return (ref.i31 (i32.const 12)))))
+    (ref.null any))
+
+  ;; Bit i of the result: the value of make(k) passes test i
+  (func (export "tests") (param $k i32) (result i32)
+    (local $v anyref) (local $r i32)
+    (local.set $v (call $make (local.get $k)))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $a) (local.get $v)) (i32.const 0))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $b) (local.get $v)) (i32.const 1))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $a2) (local.get $v)) (i32.const 2))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $b2) (local.get $v)) (i32.const 3))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $fin) (local.get $v)) (i32.const 4))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $c) (local.get $v)) (i32.const 5))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $t0) (local.get $v)) (i32.const 6))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $t1) (local.get $v)) (i32.const 7))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $t2) (local.get $v)) (i32.const 8))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $t3) (local.get $v)) (i32.const 9))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $t4) (local.get $v)) (i32.const 10))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $arr) (local.get $v)) (i32.const 11))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $arr2) (local.get $v)) (i32.const 12))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref $farr) (local.get $v)) (i32.const 13))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref null $a) (local.get $v)) (i32.const 14))))
+    (local.get $r))
+
+  ;; Bit i: the abstract heap type i, nullable from bit 8
+  (func $abs (param $v anyref) (result i32)
+    (local $r i32)
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref any) (local.get $v)) (i32.const 0))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref eq) (local.get $v)) (i32.const 1))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref i31) (local.get $v)) (i32.const 2))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref struct) (local.get $v)) (i32.const 3))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref array) (local.get $v)) (i32.const 4))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test (ref none) (local.get $v)) (i32.const 5))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test anyref (local.get $v)) (i32.const 8))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test eqref (local.get $v)) (i32.const 9))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test i31ref (local.get $v)) (i32.const 10))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test structref (local.get $v)) (i32.const 11))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test arrayref (local.get $v)) (i32.const 12))))
+    (local.set $r (i32.or (local.get $r)
+      (i32.shl (ref.test nullref (local.get $v)) (i32.const 13))))
+    (local.get $r))
+  (func (export "abs") (param $k i32) (result i32)
+    (call $abs (call $make (local.get $k))))
+  (func (export "abs-host") (param $e externref) (result i32)
+    (call $abs (any.convert_extern (local.get $e))))
+  ;; A host reference, internalized and back: the round trip is the
+  ;; identity, boxed or not
+  (func (export "host-round") (param $e externref) (result externref)
+    (extern.convert_any (any.convert_extern (local.get $e))))
+  (func (export "host-eq") (param $e externref) (result i32)
+    (ref.test (ref eq) (any.convert_extern (local.get $e))))
+
+  ;; Casts that pass give the same object; failures trap
+  (func (export "cast-b") (param $k i32) (result i64)
+    (struct.get $b 1 (ref.cast (ref $b) (call $make (local.get $k)))))
+  (func (export "cast-b2") (param $k i32) (result i64)
+    (struct.get $b2 1 (ref.cast (ref null $b2) (call $make (local.get $k)))))
+  (func (export "cast-t2") (param $k i32) (result i32)
+    (struct.get_s $t2 1 (ref.cast (ref $t2) (call $make (local.get $k)))))
+  (func (export "cast-farr") (param $k i32) (result i32)
+    (array.len (ref.cast (ref $farr) (call $make (local.get $k)))))
+  (func (export "cast-i31") (param $k i32) (result i32)
+    (i31.get_s (ref.cast (ref i31) (call $make (local.get $k)))))
+  (func (export "cast-same") (param $k i32) (result i32)
+    (local $v anyref)
+    (local.set $v (call $make (local.get $k)))
+    (ref.eq (ref.cast (ref null $a) (local.get $v))
+            (ref.cast eqref (local.get $v))))
+
+  ;; br_on_cast and br_on_cast_fail carrying an i64 and an f32 beside
+  ;; the reference: which way it went, and the values that arrived
+  (func (export "br-on-cast") (param $k i32) (result i32 i64 f32)
+    (local $x i64) (local $y f32)
+    (block $yes (result i64 f32 (ref $a))
+      (br_on_cast $yes anyref (ref $a)
+        (i64.const 11) (f32.const 1.5) (call $make (local.get $k)))
+      (drop) (drop) (drop)
+      (return (i32.const 0) (i64.const -1) (f32.const -1)))
+    (drop)
+    (local.set $y)
+    (local.set $x)
+    (i32.const 1) (local.get $x) (local.get $y))
+  (func (export "br-on-cast-fail") (param $k i32) (result i32 i64 f32)
+    (local $x i64) (local $y f32)
+    (block $no (result i64 f32 anyref)
+      (br_on_cast_fail $no anyref (ref null $t3)
+        (i64.const 22) (f32.const 2.5) (call $make (local.get $k)))
+      (drop) (drop) (drop)
+      (return (i32.const 1) (i64.const -2) (f32.const -2)))
+    (drop)
+    (local.set $y)
+    (local.set $x)
+    (i32.const 0) (local.get $x) (local.get $y))
+  ;; to an abstract type, the cast value used on the branch
+  (func (export "br-i31") (param $k i32) (result i32)
+    (block $yes (result (ref i31))
+      (br_on_cast $yes anyref (ref i31) (call $make (local.get $k)))
+      (drop)
+      (return (i32.const -100)))
+    (i31.get_u))
+)
+(register "m1" $m1)
+
+;; make: 0 null, 1 $a, 2 $b, 3 $b2, 4 $fin, 5 $c, 6 $t0, 7 $t2, 8 $t4,
+;; 9 $arr, 10 $arr2, 11 $farr, 12 i31
+;; $b2 is $b, so 2 and 3 pass all four of $a, $b, $a2, $b2 (0xf); $fin
+;; and $c have $a's fields but other groups or finality
+(assert_return (invoke "tests" (i32.const 0)) (i32.const 0x4000))
+(assert_return (invoke "tests" (i32.const 1)) (i32.const 0x4005))
+(assert_return (invoke "tests" (i32.const 2)) (i32.const 0x400f))
+(assert_return (invoke "tests" (i32.const 3)) (i32.const 0x400f))
+(assert_return (invoke "tests" (i32.const 4)) (i32.const 0x10))
+(assert_return (invoke "tests" (i32.const 5)) (i32.const 0x20))
+(assert_return (invoke "tests" (i32.const 6)) (i32.const 0x7c0))
+(assert_return (invoke "tests" (i32.const 7)) (i32.const 0x700))
+(assert_return (invoke "tests" (i32.const 8)) (i32.const 0x400))
+(assert_return (invoke "tests" (i32.const 9)) (i32.const 0x800))
+(assert_return (invoke "tests" (i32.const 10)) (i32.const 0x1800))
+(assert_return (invoke "tests" (i32.const 11)) (i32.const 0x2000))
+(assert_return (invoke "tests" (i32.const 12)) (i32.const 0))
+
+;; abstract: any 1, eq 2, i31 4, struct 8, array 16, none 32, nullable
+;; from 0x100
+(assert_return (invoke "abs" (i32.const 0)) (i32.const 0x3f00))
+(assert_return (invoke "abs" (i32.const 1)) (i32.const 0xb0b))
+(assert_return (invoke "abs" (i32.const 9)) (i32.const 0x1313))
+(assert_return (invoke "abs" (i32.const 12)) (i32.const 0x707))
+(assert_return (invoke "abs-host" (ref.extern 5)) (i32.const 0x101))
+(assert_return (invoke "abs-host" (ref.extern 0x40000000)) (i32.const 0x101))
+(assert_return (invoke "abs-host" (ref.null extern)) (i32.const 0x3f00))
+(assert_return (invoke "host-round" (ref.extern 5)) (ref.extern 5))
+(assert_return (invoke "host-round" (ref.extern 0x3fffffff))
+               (ref.extern 0x3fffffff))
+(assert_return (invoke "host-round" (ref.extern 0x40000000))
+               (ref.extern 0x40000000))
+(assert_return (invoke "host-round" (ref.extern 0xffffffff))
+               (ref.extern 0xffffffff))
+(assert_return (invoke "host-round" (ref.null extern)) (ref.null extern))
+(assert_return (invoke "host-eq" (ref.extern 0x40000001)) (i32.const 0))
+
+(assert_return (invoke "cast-b" (i32.const 2)) (i64.const 3))
+(assert_return (invoke "cast-b" (i32.const 3)) (i64.const 5))
+(assert_trap (invoke "cast-b" (i32.const 1)) "cast failure")
+(assert_trap (invoke "cast-b" (i32.const 0)) "cast failure")
+(assert_trap (invoke "cast-b" (i32.const 9)) "cast failure")
+(assert_return (invoke "cast-b2" (i32.const 2)) (i64.const 3))
+(assert_trap (invoke "cast-b2" (i32.const 0)) "null structure reference")
+(assert_trap (invoke "cast-b2" (i32.const 4)) "cast failure")
+(assert_return (invoke "cast-t2" (i32.const 6)) (i32.const 0))
+(assert_return (invoke "cast-t2" (i32.const 7)) (i32.const 0))
+(assert_trap (invoke "cast-t2" (i32.const 8)) "cast failure")
+(assert_return (invoke "cast-farr" (i32.const 11)) (i32.const 3))
+(assert_trap (invoke "cast-farr" (i32.const 9)) "cast failure")
+(assert_trap (invoke "cast-farr" (i32.const 10)) "cast failure")
+(assert_return (invoke "cast-i31" (i32.const 12)) (i32.const 12))
+(assert_trap (invoke "cast-i31" (i32.const 1)) "cast failure")
+(assert_return (invoke "cast-same" (i32.const 2)) (i32.const 1))
+(assert_return (invoke "cast-same" (i32.const 0)) (i32.const 1))
+
+(assert_return (invoke "br-on-cast" (i32.const 2))
+               (i32.const 1) (i64.const 11) (f32.const 1.5))
+(assert_return (invoke "br-on-cast" (i32.const 4))
+               (i32.const 0) (i64.const -1) (f32.const -1))
+(assert_return (invoke "br-on-cast" (i32.const 0))
+               (i32.const 0) (i64.const -1) (f32.const -1))
+(assert_return (invoke "br-on-cast-fail" (i32.const 7))
+               (i32.const 1) (i64.const -2) (f32.const -2))
+(assert_return (invoke "br-on-cast-fail" (i32.const 0))
+               (i32.const 1) (i64.const -2) (f32.const -2))
+(assert_return (invoke "br-on-cast-fail" (i32.const 8))
+               (i32.const 0) (i64.const 22) (f32.const 2.5))
+(assert_return (invoke "br-on-cast-fail" (i32.const 12))
+               (i32.const 0) (i64.const 22) (f32.const 2.5))
+(assert_return (invoke "br-i31" (i32.const 12)) (i32.const 12))
+(assert_return (invoke "br-i31" (i32.const 3)) (i32.const -100))
+
+;; Another module with the same groups, written in another order, casts
+;; the first module's objects to its own types
+(module $m2
+  (rec
+    (type $x (sub (struct (field i32))))
+    (type $y (sub $x (struct (field i32) (field i64)))))
+  (type $fin2 (struct (field i32)))
+  (type $t4 (sub (struct)))
+  (type $t3 (sub $t4 (struct (field i8))))
+  (import "m1" "make" (func $make (param i32) (result anyref)))
+  (func (export "y") (param $k i32) (result i64)
+    (struct.get $y 1 (ref.cast (ref $y) (call $make (local.get $k)))))
+  (func (export "x") (param $k i32) (result i32)
+    (struct.get $x 0 (ref.cast (ref $x) (call $make (local.get $k)))))
+  (func (export "fin") (param $k i32) (result i32)
+    (ref.test (ref $fin2) (call $make (local.get $k))))
+  (func (export "t3") (param $k i32) (result i32)
+    (ref.test (ref $t3) (call $make (local.get $k))))
+)
+(assert_return (invoke "y" (i32.const 3)) (i64.const 5))
+(assert_return (invoke "x" (i32.const 1)) (i32.const 1))
+(assert_return (invoke "x" (i32.const 2)) (i32.const 2))
+(assert_trap (invoke "y" (i32.const 1)) "cast failure")
+(assert_trap (invoke "x" (i32.const 5)) "cast failure")
+(assert_return (invoke "fin" (i32.const 4)) (i32.const 1))
+(assert_return (invoke "fin" (i32.const 5)) (i32.const 0))
+(assert_return (invoke "t3" (i32.const 6)) (i32.const 1))
+(assert_return (invoke "t3" (i32.const 8)) (i32.const 0))
+
+;; A function type imported with a struct result of an equal group
+(module $m3
+  (rec
+    (type $p (sub (struct (field i32))))
+    (type $q (sub $p (struct (field i32) (field i64)))))
+  (import "m1" "make" (func $make (param i32) (result anyref)))
+  (func (export "q") (result (ref $q))
+    (ref.cast (ref $q) (call $make (i32.const 2))))
+)
+(assert_return (invoke "q") (ref.struct))

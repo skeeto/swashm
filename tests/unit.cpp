@@ -46,6 +46,7 @@ static i32 unit_failures;
 #include "unit_memref.inc"
 #include "unit_simd.inc"
 #include "unit_exn.inc"
+#include "unit_gc.inc"
 #include "unit_region.inc"
 #include "unit_core.inc"
 
@@ -83,17 +84,19 @@ static void unit_tables()
     expect(irformats[FMT_D].cells + irformats[FMT_N].cells == 3);   // the stub
 
     // M8: 20 relaxed SIMD rows; M9: call_ref ... br_on_non_null; M10:
-    // throw, throw_ref, try_table
-    expect(WOP_COUNT == 467);
+    // throw, throw_ref, try_table; M11: ref.eq and 0xFB's 31
+    expect(WOP_COUNT == 499);
     for (i32 w = 0; w < WOP_COUNT; w++) {
         WasmOp op = wasmops[w];
         expect(wasmoprow(op.prefix, op.code) == w);     // found, and unique
-        expect(op.prefix==0 || op.prefix==0xfc || op.prefix==0xfd);
+        expect(op.prefix==0 || op.prefix==0xfb || op.prefix==0xfc ||
+               op.prefix==0xfd);
         expect(op.feature==SWASHM_F_MVP || op.feature==SWASHM_F_POSTMVP ||
                op.feature==SWASHM_F_SIMD || op.feature==SWASHM_F_TAILCALL ||
                op.feature==SWASHM_F_RELAXEDSIMD ||
                op.feature==SWASHM_F_FUNCREFS ||
-               op.feature==SWASHM_F_EXCEPTIONS);
+               op.feature==SWASHM_F_EXCEPTIONS ||
+               op.feature==SWASHM_F_GC);
         expect((op.irop>=0 && op.irop<IR_COUNT) || op.irop==IR_NONE ||
                op.irop==IR_RETYPE);
         expect((op.immop>=0 && op.immop<IR_COUNT) || op.immop==IR_NONE);
@@ -483,6 +486,7 @@ int main(int argc, char **argv)
     unit_memref();
     unit_simd();
     unit_exn();
+    unit_gc();
     unit_region();
     unit_core();
     printf("unit: %d checks, %d failed\n", unit_checks, unit_failures);

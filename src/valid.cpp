@@ -21,8 +21,11 @@
 // ref.as_non_null and br_on_null push the reference's (ref bot), VBOTREF
 // here, a subtype of every reference type and of nothing else. Without
 // the bit every reader, verdict and message is 2.0's.
+// GC (M11, §11.8): under GC the GC heap types are types, 0xFB and
+// ref.eq go to validgc (valid_gc.cpp), and a type index that must name a
+// function type may name a struct or array type ("non-function type").
 // Owner: M1 valid; M6 tail adds the tail calls; M7 memv memory indexes
-// and address types (§11.4); M9 valid typed references.
+// and address types (§11.4); M9 valid typed references; M11 valid GC.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -57,6 +60,7 @@ struct Vsig {
 enum {                          // index kinds, for the messages below
     UK_TYPE, UK_FUNC, UK_TABLE, UK_MEMORY, UK_GLOBAL, UK_ELEM, UK_DATA,
     UK_LOCAL, UK_LABEL, UK_REF, UK_TAG,
+    UK_NONFUNC, UK_NONSTRUCT, UK_NONARRAY, UK_FIELD,    // GC (M11)
 };
 
 #define VNUMBERED(s) {s, s " 0", s " 1", s " 2", s " 3", s " 4", \
@@ -73,6 +77,10 @@ static char const *const vunknowns[][11] = {
     VNUMBERED("unknown label"),
     VNUMBERED("undeclared function reference"),
     VNUMBERED("unknown tag"),
+    VNUMBERED("non-function type"),
+    VNUMBERED("non-structure type"),
+    VNUMBERED("non-array type"),
+    VNUMBERED("unknown field"),
 };
 #undef VNUMBERED
 
@@ -164,8 +172,9 @@ static ValType vnonnull(ValType t)
 
 // A decoded 3.0 type as the reference's check_valtype sees it: a
 // concrete index must name a type, and GC's abstract heap types are
-// LIMIT under FUNCREFS (§5.6). Every module type is a function type,
-// since struct and array types are LIMIT in the type section.
+// LIMIT under FUNCREFS without GC (§5.6), where every module type is a
+// function type, since struct and array types are LIMIT in the type
+// section.
 static b32 vtypeok(Xlat *x, ValType t)
 {
     switch (t & 0xff) {
@@ -175,9 +184,16 @@ static b32 vtypeok(Xlat *x, ValType t)
     }
     case HT_ANY: case HT_EQ: case HT_I31: case HT_STRUCT: case HT_ARRAY:
     case HT_NONE:
-        return vgclimit(x);
+        return (x->m->features & SWASHM_F_GC) || vgclimit(x);
     }
     return 1;
+}
+
+// Type index i, known to exist, as the reference's func_type: under GC
+// it may name a struct or array type (M11).
+static b32 vfunctype(Xlat *x, u32 i)
+{
+    return x->m->types[i].kind==DT_FUNC || vunknown(x, UK_NONFUNC, i);
 }
 
 
@@ -727,6 +743,8 @@ static b32 vblocktype(Xlat *x, Reader *r, Ctl *c)
     r->beg = s.beg;
     if (idx >= x->m->ntypes) {
         return vunknown(x, UK_TYPE, (u64)idx);
+    } else if (!vfunctype(x, (u32)idx)) {
+        return 0;
     }
     DefType *d = x->m->types + idx;
     c->bt       = BT_TYPE;
@@ -1279,6 +1297,8 @@ static void vcall(Xlat *x, Reader *r, i32 wop)
         if (index >= (u32)m->ntypes) {
             vunknown(x, UK_TYPE, index);
             return;
+        } else if (!vfunctype(x, index)) {
+            return;
         }
         d = m->types + index;
     } else if (!indirect) {
@@ -1294,6 +1314,8 @@ static void vcall(Xlat *x, Reader *r, i32 wop)
         }
         if (index >= (u32)m->ntypes) {
             vunknown(x, UK_TYPE, index);
+            return;
+        } else if (!vfunctype(x, index)) {
             return;
         }
         if (!vtsub(m, m->tables[table].type, VT_FUNCREF)) {
@@ -1726,9 +1748,11 @@ static void vinstr(Xlat *x, Reader *r)
     u32 features = x->m->features;
     u32 prefix   = 0;
     u32 code     = *r->beg++;
-    if (code==0xfc && (features & SWASHM_F_POSTMVP)) {
+    if ((code==0xfc && (features & SWASHM_F_POSTMVP)) ||
+        (code==0xfb && (features & SWASHM_F_GC))) {
         prefix = code;
         code   = readu32(r);
+        x->m->gcops |= prefix == 0xfb;     // the store's mode (gcmodeof)
     } else if (code==0xfd && (features & SWASHM_F_SIMD)) {
         code = readu32(r);
         if (!x->err->status) {
@@ -1742,7 +1766,7 @@ static void vinstr(Xlat *x, Reader *r)
 
     i32 wop = wasmoprow(prefix, code);
     if (!prefix && (code==0xfb || code==0xd3) &&     // 0xfb, ref.eq: §5.6
-        (features & SWASHM_F_FUNCREFS)) {
+        (features & SWASHM_F_FUNCREFS) && !(features & SWASHM_F_GC)) {
         failat(r, at, SWASHM_LIMIT, "unsupported feature: gc");
         return;
     }
@@ -1764,6 +1788,7 @@ static void vinstr(Xlat *x, Reader *r)
     case WC_BULK:    vbulk(x, r, wop);         return;
     case WC_REF:     vref(x, r, wop);          return;
     case WC_EXN:     validexn(x, r, wop);      return;
+    case WC_GC:      validgc(x, r, wop);       return;
     }
     affirm(0);
 }

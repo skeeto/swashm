@@ -18,8 +18,8 @@
 // compares them with that file's lines and exits 1 on any difference.
 // With DIGESTS it also checks that each 3.0 feature a target configures
 // (tail calls, the peer, extended constants, multi-memory, memory64,
-// relaxed SIMD, typed function references, exceptions) is used by the
-// modules of at least MINUSES of its inputs, and exits 1 if not: a
+// relaxed SIMD, typed function references, exceptions, GC) is used by
+// the modules of at least MINUSES of its inputs, and exits 1 if not: a
 // campaign starts from these seeds, so a feature without them is left
 // to mutations of the lead byte (M7's corpus had none for its two
 // features). Using
@@ -68,14 +68,17 @@
 //
 // -l checks the lead byte of every input in REGRESS/<target>/: its
 // reserved bits (SMITH_LEADBITS up) are clear, and setting them changes
-// nothing in the module, so that a feature claiming the next bit (bit
-// 7, after M10's EXCEPTIONS took bit 6) leaves every finding making the
-// module it made (fuzz-regress-lead, label fuzz-regress). A new finding
-// with any set clears them first: smith reads them as 0. With DIGESTS,
-// the corpus's lead bytes must keep bit 7 clear too, since its inputs
-// are a campaign's seeds and the next feature's starting point.
+// nothing in the module, so that a feature claiming the next bit leaves
+// every finding making the module it made (fuzz-regress-lead, label
+// fuzz-regress). A new finding with any set clears them first: smith
+// reads them as 0. Since M11's GC took bit 7, the last, none is
+// reserved, and the next feature needs a format of its own. With
+// DIGESTS, the corpus's lead bytes must keep bit 7 clear in every
+// target configured without M11, so that its seeds make the modules
+// they make should the target take GC up; fuzz_gc's set it.
 // Owner: M6 fuzz; -7, M7 smith; relaxed SIMD and -8, M8 relaxed; -l, M8
-// fuzz; exceptions (fuzz_eh's configuration, the M10 checks), M10 tests.
+// fuzz; exceptions (fuzz_eh's configuration, the M10 checks), M10 tests;
+// GC (fuzz_gc's), M11 tests.
 //
 // This is free and unencumbered software released into the public domain.
 #define _FILE_OFFSET_BITS 64        // before any include
@@ -114,6 +117,7 @@ static struct {
     {SMITH_RELAXEDSIMD, "relaxedsimd"},
     {SMITH_FUNCREFS,    "funcrefs"},
     {SMITH_EXCEPTIONS,  "exceptions"},
+    {SMITH_GC,          "gc"},
 };
 
 static char const *exnopnames[] = {"throw", "throw_ref", "try_table"};
@@ -130,26 +134,33 @@ struct Target {
     b32         diff;
     b32         recurse;
     u32         features;
-    b32         m10;                // fuzz_eh: no -7 and -8 inputs, and
-};                                  //   -l only once REGRESS has some
+    b32         late;               // fuzz_eh, fuzz_gc: no -7 and -8
+};                                  //   inputs, -l once REGRESS has some
 
 // The targets on smith's modules and their configurations: every 3.0
 // feature, all but the peer (fuzz_api, whose store Q could not resolve
-// it), all but the peer and M9's (fuzz_oom, whose values know no
-// concrete types), or all but the peer, M9's and M10's (fuzz_diff has
-// no oracle for them)
+// it), all but the peer, M9's and M10's (fuzz_diff has no oracle for
+// them); and with M11's GC, every feature (fuzz_chaos, whose GC modules
+// smith makes without the peer), all but the peer (fuzz_gc, which
+// loads every module with SWASHM_F_GC, as the peer's is not, and a
+// store takes modules of one kind) or all but the peer and M9's
+// (fuzz_oom, whose values know no concrete types; smith's GC modules
+// name only abstract GC types in signatures)
 enum : u32 {
     ALL3   = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10,
     NOPEER = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8,
     API3   = NOPEER | SMITH_M9 | SMITH_M10,
-    OOM3   = NOPEER | SMITH_M10,
+    OOM3   = NOPEER | SMITH_M10 | SMITH_M11,
+    CHAOS3 = ALL3 | SMITH_M11,
+    GC3    = (ALL3 & ~SMITH_PEER) | SMITH_M11,
 };
 
 static Target targets[] = {
     {"fuzz_api",    IN_SMITH, 0, 0, API3, 0},
-    {"fuzz_chaos",  IN_SMITH, 0, 0, ALL3, 0},
+    {"fuzz_chaos",  IN_SMITH, 0, 0, CHAOS3, 0},
     {"fuzz_diff",   IN_SMITH, 1, 0, NOPEER, 0},
     {"fuzz_eh",     IN_SMITH, 0, 0, ALL3, 1},
+    {"fuzz_gc",     IN_SMITH, 0, 0, GC3, 1},
     {"fuzz_oom",    IN_OOM,   0, 0, OOM3, 0},
     {"fuzz_resume", IN_SMITH, 0, 0, ALL3, 0},
     {"fuzz_run",    IN_SMITH, 0, 0, ALL3, 0},
@@ -181,7 +192,8 @@ struct Hashed {
     u32 features;                   // SMITH_*: the 3.0 ones the module uses
     u32 refops;                     // Smith.refops
     u32 exnops;                     // smith_exn.cpp's liveexnops
-    b32 lead7;                      // the lead byte's bit 7 is set
+    b32 lead7;                      // the lead byte's bit 7 is set,
+                                    //   for a target without M11
 };
 
 // One input's hash: smith's module from data[off..len), and the input
@@ -201,7 +213,8 @@ static Hashed hashinput(Arena a, Target *t, b32 legacy, u8 *data, iz len)
         r.features = sm.features;
         r.refops   = sm.refops;
         r.exnops   = sm.exnops;
-        r.lead7    = cfg.features && len>off && data[off]>>7;
+        r.lead7    = cfg.features && len>off && data[off]>>7 &&
+                     !(cfg.features & SMITH_M11);
         h = hashbytes(h, sm.wasm, sm.len);
         if (cfg.features && len>off) {
             h = hashbytes(h, data, off);
@@ -292,7 +305,7 @@ static i32 checkexec(Arena a, char const *regress, i32 m)
     u8 *buf = alloc<u8>(&a, MAXFILE+1);
     for (i32 i = 0; i < countof(targets); i++) {
         Target *t = targets + i;
-        if ((m==8 && t->recurse) || t->m10) {
+        if ((m==8 && t->recurse) || t->late) {
             continue;
         }
         char    path[4096];
@@ -353,7 +366,7 @@ static i32 checklead(Arena a, char const *regress)
         char    path[4096];
         snprintf(path, sizeof(path), "%s/%s", regress, t->name);
         DIR *dir = opendir(path);
-        if (!dir && t->m10) {
+        if (!dir && t->late) {
             continue;
         } else if (!dir) {
             fprintf(stderr, "corpusdigest: cannot open %s\n", path);
@@ -531,7 +544,8 @@ int main(int argc, char **argv)
     if (lacking) {
         fprintf(stderr, "corpusdigest: a 3.0 feature has fewer than %d "
                 "inputs in its target's corpus, an M9 or M10 instruction "
-                "fewer than %d, or a lead byte has bit 7 set\n",
+                "fewer than %d, or a lead byte has bit 7 set in a target "
+                "without M11\n",
                 (i32)MINUSES, (i32)MINOPS);
         return 1;
     }

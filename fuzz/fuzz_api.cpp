@@ -101,12 +101,7 @@ static_assert((1+MAXINSTS) * 2*((i64)MAXMEMS*SMITH_MEMPAGES*65536 +
 
 static u8 *pregion()
 {
-    static u8 *block;
-    if (!block) {
-        block = (u8 *)malloc((uz)PREGION);
-        check(!!block, "out of memory");
-    }
-    return block;
+    return sizedblock(4, PREGION);  // zeroed for each input, as REGION's
 }
 
 

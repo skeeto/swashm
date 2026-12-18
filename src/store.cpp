@@ -36,6 +36,17 @@
 // life (exnroot) when made. A tag is an object of a function type with
 // no results.
 //
+// M11 (§11.8, embed): GC words (the any hierarchy, concrete struct and
+// array types, and externalized ones in externrefs) are checked by
+// cvword's GC part, gcword, against the store's cage and type table
+// (an externref may hold one only in a GC store, where Wasm can make
+// one, so other stores' externrefs are M10's, the host's tagged words).
+// A global or table whose type the GC heap traces (cvgctraced: the any,
+// extern and exn hierarchies' traced types) is registered with it as a
+// root for life when made (gcroot), in every store, so the sizes stay
+// mode-independent. swashm_Config.gcmax caps the cage, gcyoung is
+// reserved and must be 0.
+//
 // M7 (§11.4, memh): memories and tables of either address type. An i64
 // memory's type allows 2^48 pages and an i64 table's any u64 max, but
 // mempages and tableelems cap both as they do i32 ones (memmax,
@@ -223,10 +234,19 @@ static void *hookcall(swashm_Store *s, void *p, iz old, iz size, iz max)
 // Values and references (§4.7)
 
 // Is w a valid funcref word in this store? Null, 0, is one. Otherwise
-// it must lie inside the region, be 8-aligned, and point at a function
-// of this store. The region also holds the memory and table blocks that
-// growth abandoned, which ASan builds poison (§3.5): a word into one is
-// no function, and is rejected before it is read.
+// it must lie inside the region's allocated front, be 8-aligned, and
+// point at a function of this store. The region also holds the memory
+// and table blocks that growth abandoned, which ASan builds poison
+// (§3.5): a word into one is no function, and is rejected before it is
+// read.
+//
+// The front, not the whole region: a region reused after an earlier
+// store, or space a failed step gave back, may still hold stale
+// functions whose magic and store fields match (a new store at the old
+// one's address). Past the front no word is taken, and everything the
+// front ever covers was zeroed or fully written when taken (make, take,
+// takebytes, canontake, exntake, tablegrow's tail), so a stale object
+// cannot survive below it.
 static b32 funcword(swashm_Store *s, u64 w)
 {
     if (!w) {
@@ -236,8 +256,9 @@ static b32 funcword(swashm_Store *s, u64 w)
     if (p!=w || p&7) {
         return 0;
     }
-    uptr off = p - s->lo;
-    if (off>=s->span || s->span-off<sizeof(swashm_Func)) {
+    uptr off  = p - s->lo;
+    uptr used = (uptr)s->region.beg - s->lo;
+    if (off>=used || used-off<sizeof(swashm_Func)) {
         return 0;
     }
     #ifdef SWASHM_ASAN
@@ -252,7 +273,10 @@ static b32 funcword(swashm_Store *s, u64 w)
 // Is w a valid word of canonical type cv in s (§4.7, M9)? A concrete
 // function reference needs a function whose type is cv's or a declared
 // subtype of it. An exnref (M10) needs a live exception of s's heap,
-// exactly what exnget accepts; the bottom types hold null alone.
+// exactly what exnget accepts; the bottom types hold null alone. A GC
+// word (M11) is gcword's to judge: the any hierarchy, a concrete struct
+// or array type, and an externref that is no plain host word (an
+// externalized i31 or object).
 static b32 cvword(swashm_Store *s, u64 cv, u64 w)
 {
     u32 code = (u32)(cv & 0xff);
@@ -266,17 +290,38 @@ static b32 cvword(swashm_Store *s, u64 cv, u64 w)
         return funcword(s, w);
     case VT_CONCRETE: {
         u64 id = cv >> CV_INDEX;
-        if (!funcword(s, w) || id>=(u64)s->ntypes) {
+        if (id >= (u64)s->ntypes) {
+            return 0;
+        } else if (s->byid[id]->kind != DT_FUNC) {
+            return gcword(s, cv, w);
+        } else if (!funcword(s, w)) {
             return 0;
         }
         return canonsub(((swashm_Func *)(uptr)w)->type, s->byid[id]);
     }
-    case HT_EXTERN:
-        return (w & 3) == 2;
+    case HT_EXTERN:                 // externalized GC words: GC stores only
+        return (w & 3)==2 || (s->gc.mode==GCM_GC && gcword(s, cv, w));
     case HT_EXN:
         return exnget(&s->exns, w) != 0;
+    case HT_ANY:
+    case HT_EQ:
+    case HT_I31:
+    case HT_STRUCT:
+    case HT_ARRAY:
+        return gcword(s, cv, w);
     }
     return 0;
+}
+
+// Is a global or table of canonical type cv one of the GC heap's roots
+// (gcroot, M11)? Every type cvgctraced accepts but the exn hierarchy's:
+// an exnref word is a handle the GC collector never rewrites, and its
+// global or table is already the exception heap's (exnroot). So each is
+// registered in one list at most, and a failed registration changes
+// nothing.
+static b32 gcrooted(swashm_Store *s, u64 cv)
+{
+    return cvgctraced(s, cv) && !cvtraced(cv);
 }
 
 static b32 typeisref(swashm_Type t)
@@ -286,13 +331,20 @@ static b32 typeisref(swashm_Type t)
 
 // Does a value of reference type t carry a swashm_Func pointer in
 // swashm_Value's func, rather than a word in ref? funcref, a concrete
-// function type (M9) and nofunc, whose only value is null.
-static b32 typeisfunc(swashm_Type t)
+// function type (M9) and nofunc, whose only value is null. A concrete
+// struct or array type of s is a GC word in ref (M11); a concrete index
+// s does not have stays a function's, as before, and no check accepts
+// it anyway.
+static b32 typeisfunc(swashm_Store *s, swashm_Type t)
 {
     switch (t & 0xff) {
     case SWASHM_FUNCREF:
     case SWASHM_NULLFUNCREF:
-    case VT_CONCRETE:        return 1;
+        return 1;
+    case VT_CONCRETE: {
+        CanonType *c = cvtype(s, cvform(t));
+        return !c || c->kind==DT_FUNC;
+    }
     }
     return 0;
 }
@@ -322,7 +374,7 @@ struct RefWord {
 static RefWord refword(swashm_Store *s, swashm_Type t, swashm_Val v)
 {
     RefWord r = {};
-    u64     w = typeisfunc(t) ? (u64)(uptr)v.as.func : v.as.ref;
+    u64     w = typeisfunc(s, t) ? (u64)(uptr)v.as.func : v.as.ref;
     if (v.type==t && typeisref(t) && refok(s, t, w)) {
         r.word = w;
         r.ok   = 1;
@@ -349,8 +401,8 @@ static b32 toslots(swashm_Store *s, swashm_Type t, swashm_Val v, u64 *slots)
     return r.ok;
 }
 
-// The value of type t in slots.
-static swashm_Val fromslots(swashm_Type t, u64 *slots)
+// The value of type t of store s in slots.
+static swashm_Val fromslots(swashm_Store *s, swashm_Type t, u64 *slots)
 {
     swashm_Val v = {};
     v.type = t;
@@ -361,7 +413,7 @@ static swashm_Val fromslots(swashm_Type t, u64 *slots)
     case SWASHM_F64:  v.as.f64 = slots[0];            return v;
     case SWASHM_V128: xcpy(v.as.v128.bytes, slots, 16);  return v;
     }
-    if (typeisfunc(t)) {
+    if (typeisfunc(s, t)) {
         v.as.func = (swashm_Func *)(uptr)slots[0];
     } else {
         v.as.ref = slots[0];
@@ -386,6 +438,15 @@ struct StoreConf {
     b32           ok;
 };
 
+// The cage's largest extent for a gcmax (M11): 8-aligned, at most
+// GC_MAXEXT, and at least GC_PAD, the dead bytes every cage has, so
+// that a small cap still leaves ext <= limit <= max.
+static u64 gcmaxext(u64 gcmax)
+{
+    u64 max = gcmax && gcmax<GC_MAXEXT ? gcmax&~(u64)7 : GC_MAXEXT;
+    return max>GC_PAD ? max : (u64)GC_PAD;
+}
+
 static StoreConf storeconf(swashm_Config *config)
 {
     StoreConf r = {};
@@ -393,7 +454,7 @@ static StoreConf storeconf(swashm_Config *config)
         r.c = *config;
     }
     swashm_Config *c = &r.c;
-    if (c->reentry < 0) {
+    if (c->reentry<0 || c->gcyoung) {      // gcyoung: M12's, reserved
         return r;
     }
     c->mempages   = c->mempages   ? c->mempages   : SWASHM_DEFMEMPAGES;
@@ -441,6 +502,9 @@ swashm_Store *swashm_newstore(swashm_Arena *region, swashm_Config *config)
     s->lo     = (uptr)region->beg;
     s->span   = (uptr)(region->end - region->beg);
     s->conf   = c;
+    s->gc.max = gcmaxext(c.gcmax);
+    s->gc.freeroot = -1;
+    gcnocage(&s->gc);                       // no cage until one is needed
 
     swashm_Memory *e = &s->empty;           // memory 0 of instances
     e->magic = M_MEM;                       //   without one: size 0,
@@ -871,6 +935,7 @@ static void tableinit(swashm_Store *s, swashm_Table *t, u64 type, Limits lim,
 {
     t->magic = M_TABLE;
     t->flags = lim.flags & (SWASHM_HASMAX | SWASHM_ADDR64);
+    t->flags |= (u32)tablefam(s, type) << TABLE_FAMSHIFT;
     t->elems = elems;
     t->size  = lim.min;
     t->cap   = lim.min;
@@ -927,15 +992,17 @@ swashm_Table *swashm_newtable(swashm_Store *s, swashm_ExternType *type,
 
     // Elements 8-aligned, as tablegrow's new blocks are, even where
     // alignof(u64) is 4 (i686 SysV): growing in place needs it. A table
-    // of exnrefs is a root of the exception heap for life (M10), and
-    // registering it changes nothing when it fails
+    // of exnrefs is a root of the exception heap for life (M10), one of
+    // a GC-traced type the GC heap's (M11), and registering it changes
+    // nothing when it fails
     byte *e = t && lim.min<=avail/8 ? makebytes(a, (iz)(lim.min*8), 8) : 0;
     if (!e) {
         a->beg = mark;
         return 0;
     }
     tableinit(s, t, cv, lim, (u64 *)e, w.word);
-    if (cvtraced(cv) && !exnroot(s, 0, t)) {
+    if ((cvtraced(cv) && !exnroot(s, 0, t)) ||
+        (gcrooted(s, cv) && !gcroot(s, 0, t))) {
         a->beg = mark;              // nothing points at it yet
         return 0;
     }
@@ -972,7 +1039,8 @@ static i64 tablegrow(swashm_Store *s, swashm_Table *t, u64 n, u64 init)
                 return -1;
             }
             xcpy(p, t->elems, (iz)(old*8));
-            abandon(t->elems, t->cap*8);
+            xset(p+size*8, 0, (iz)((want - size)*8));   // no stale bytes
+            abandon(t->elems, t->cap*8);                //   below the front
             t->elems = (u64 *)p;
             t->cap   = want;
         }
@@ -1012,10 +1080,11 @@ swashm_Global *swashm_newglobal(swashm_Store *s, swashm_ExternType *type,
     g->mut    = !!(type->flags & SWASHM_MUTABLE);
     g->magic  = M_GLOBAL;
     g->store  = s;
-    if (cvtraced(cv) && !exnroot(s, g, 0)) {
-        a->beg = mark;              // an exnref global is a root (M10);
-        return 0;                   //   nothing points at it yet
-    }
+    if ((cvtraced(cv) && !exnroot(s, g, 0)) ||
+        (gcrooted(s, cv) && !gcroot(s, g, 0))) {
+        a->beg = mark;              // an exnref global is a root (M10), a
+        return 0;                   //   GC one the GC heap's (M11); nothing
+    }                               //   points at it yet
     return g;
 }
 
@@ -1044,7 +1113,8 @@ namespace swashm_internal {
 // store's lists that double (byid and the exception heap's traced
 // lists) are amortized: 4 entries per entry added, charged to the step
 // that adds it, plus a one-time slack here for the first 16 entries and
-// every doubling's pad.
+// every doubling's pad. The GC heap's lists (M11: traced globals and
+// tables, eager segments' spans, the host's roots) take the same.
 
 // n objects of size bytes, with make's alignment pad.
 static u64 objbytes(u64 n, u64 size, u64 align)
@@ -1057,6 +1127,15 @@ static u64 growslack(u64 size)
     return 16*size + 512;
 }
 
+// Might a global or table of public type t be a GC root (gcrooted)?
+// Without a store, a concrete index may name a struct or array type.
+static b32 gcformrooted(swashm_Type t)
+{
+    u64 cv = cvform(t);
+    return (cv & 0xff)==VT_CONCRETE ||
+           (vtgctraced(0, (ValType)(cv & 0xff)) && !cvtraced(cv));
+}
+
 }   // namespace swashm_internal
 swashm_Size swashm_storebytes(void)
 {
@@ -1065,6 +1144,10 @@ swashm_Size swashm_storebytes(void)
     r += growslack(sizeof(CanonType *));
     r += growslack(sizeof(swashm_Global *));
     r += growslack(sizeof(swashm_Table *));
+    r += growslack(sizeof(swashm_Global *));    // the GC heap's (M11)
+    r += growslack(sizeof(swashm_Table *));
+    r += growslack(sizeof(GcSpan));
+    r += growslack(sizeof(u64));
     return (iz)r;
 }
 
@@ -1094,6 +1177,7 @@ swashm_Size swashm_externbytes(swashm_ExternType *type, swashm_Config *store)
     }
     swashm_Signature sig    = type->sig;
     b32              traced = (type->type & 0xff) == HT_EXN;
+    b32              gc     = gcformrooted(type->type);
     u64              r      = 0;
     switch (type->kind) {
     case SWASHM_EXTERN_FUNC:
@@ -1124,13 +1208,15 @@ swashm_Size swashm_externbytes(swashm_ExternType *type, swashm_Config *store)
         r = objbytes(1, sizeof(swashm_Table), alignof(swashm_Table));
         r += type->min*8 + 7;
         r += (u64)exnrootbound(0, traced);
+        r += (u64)gcrootbound(0, gc, 0);
         return satsize(r);
     case SWASHM_EXTERN_GLOBAL:
         if (type->flags&~SWASHM_MUTABLE || !cvform(type->type)) {
             return -1;
         }
         r = objbytes(1, sizeof(swashm_Global), alignof(swashm_Global));
-        return (iz)(r + (u64)exnrootbound(traced, 0));
+        r += (u64)exnrootbound(traced, 0);
+        return (iz)(r + (u64)gcrootbound(gc, 0, 0));
     case SWASHM_EXTERN_MEMORY: {        // pages 16-aligned (takebytes)
         u32    fl  = (u32)type->flags & (SWASHM_HASMAX | SWASHM_ADDR64);
         Limits lim = {type->min, type->max, fl};
@@ -1198,6 +1284,16 @@ static swashm_Str trapmsg(i32 trap)
         return swashm_str("null exception reference");
     case SWASHM_TRAP_HOST:
         return swashm_str("host function trapped");
+    case SWASHM_TRAP_CAST:
+        return swashm_str("cast failure");
+    case SWASHM_TRAP_ARRAY:
+        return swashm_str("out of bounds array access");
+    case SWASHM_TRAP_NULLSTRUCT:
+        return swashm_str("null structure reference");
+    case SWASHM_TRAP_NULLARRAY:
+        return swashm_str("null array reference");
+    case SWASHM_TRAP_NULLI31:
+        return swashm_str("null i31 reference");
     }
     return swashm_str("internal error");
 }
@@ -1214,7 +1310,7 @@ static swashm_Result runresult(swashm_Exec *x, i32 st)
         break;
     case SWASHM_TRAP:
         r.trap = x->trap;
-        if (r.trap<SWASHM_TRAP_UNREACHABLE || r.trap>SWASHM_TRAP_INTERNAL) {
+        if (r.trap<SWASHM_TRAP_UNREACHABLE || r.trap>SWASHM_TRAP_NULLI31) {
             r.trap = x->trap = SWASHM_TRAP_HOST;
         }
         r.message = trapmsg(r.trap);

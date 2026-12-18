@@ -142,6 +142,7 @@ static void eureset()
     eu.table.cap    = countof(eu.elems);
     eu.table.max    = countof(eu.elems);
     eu.table.type   = VT_EXNREF;
+    eu.table.flags  = (u32)RF_EXN << TABLE_FAMSHIFT;
     eu.table.store  = eu.s;
     eu.tabptrs[0]   = &eu.table;
     expect(exnroot(eu.s, &eu.global, 0));

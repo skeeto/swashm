@@ -36,7 +36,9 @@
 #     every agent its result names ("four agents (tail, ...)", M6);
 #   - the design holds no experiment-report phrases ("notes for the
 #     lead", "to take or leave");
-#   - each "N runs, worst ..." in bench/baseline.md lists N ratios.
+#   - each "N runs, worst ..." in bench/baseline.md lists N ratios;
+#   - §11.8 and §12.2 state bench/run.py's GC_LIMIT as the GC kernels'
+#     limit, "within 1.30x of their twins" (M11).
 # Anything it looks for and cannot find fails too, so the gate cannot
 # pass by losing track. Its messages are ASCII. gateselftest.cmake runs
 # it on fixtures.
@@ -445,6 +447,26 @@ if(EXISTS "${ROOT}/bench/baseline.md")
     list(LENGTH ratios k)
     if(NOT k EQUAL n)
       list(APPEND missing "baseline:${n}-runs-${k}-ratios")
+    endif()
+  endforeach()
+endif()
+
+# The GC kernel item's binding limit: bench/run.py's GC_LIMIT, the
+# number its --gc verdict uses, is the one §11.8 and §12.2's M11 gate
+# state ("within 1.30x of their twins"), so the design cannot judge the
+# kernels against an aim the gate does not apply (M11 fix design w1)
+if(EXISTS "${ROOT}/bench/run.py")
+  file(STRINGS "${ROOT}/bench/run.py" gclim REGEX "^GC_LIMIT = ")
+  string(REGEX MATCH "[0-9]+\\.[0-9]+" gclim "${gclim}")
+  if(NOT gclim)
+    message(FATAL_ERROR "designcode: no GC_LIMIT in bench/run.py")
+  endif()
+  foreach(num 11.8 12.2)
+    section(sgc ${num})
+    string(REGEX REPLACE "[ \n]+" " " flat "${sgc}")
+    string(FIND "${flat}" "within ${gclim}x of their twins" at)
+    if(at LESS 0)
+      list(APPEND missing "${num}:gclimit:${gclim}")
     endif()
   endforeach()
 endif()

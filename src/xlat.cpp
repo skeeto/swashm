@@ -99,10 +99,31 @@ struct Xstate {
                                 //   -1 for none
     RefSpan  *reflocals;        // traced params and locals, spans
     i32       nreflocals;
+    b32       mapping;          // maps started: a traced value appeared
+
+    // GC modules (M11, §11.8, xlat_exn.cpp): exact maps, all in scratch
+    b32       gc;               // gcmodule(x->m)
+    i32      *pats;             // per node, its pattern (CodeGc.nodepats)
+    i32       cappats;
+    i32      *spanpats;         // per reflocals span
+    i32      *mapwasm;          // per map, the traced Wasm values
+    i32       capwasm;
+    i32      *cnt;              // cnt[i]: traced among x->opd[0, i), as
+    i32       capcnt;           //   pushed
+    u8       *tslot;            // per local slot: its local is traced
+    i32       ntalias;          // aliases of traced locals on the stack
+    i32       nlocals;          // traced locals (CodeGc.nlocals)
+    i32      *keep;             // xrefmatall's nodes to copy
+    i32       capkeep;
+    i32       gat, gbase, gpat; // instruction gat's pushes from gbase may
+                                //   take type pattern gpat (xrefgroup)
 };
 
 // xlat_exn.cpp: the reference map at an op's start and return cell, the
-// clause edges, and the tables' copy to perm.
+// clause edges, and the tables' copy to perm; for GC modules (M11) the
+// exact maps' rules: a pushing instruction's type pattern, the cell a
+// return cell's map keeps (xrefsplit, xrefclash), and the traced
+// aliases' materialization.
 static void xrefop(Xlat *, i32 cell);
 static void xrefunmap(Xlat *, i32 cell);
 static void xrefstep(Xlat *);
@@ -110,6 +131,10 @@ static void xrefloop(Xlat *, Ctl *);
 static void xexnbegin(Xlat *, ValType *locals, i32 nlocals, i32 nparams);
 static void xexnend(Xlat *, Ctl *);
 static b32  xexnfinish(Xlat *);
+static void xrefgroup(Xlat *, i32 base, i32 type, b32 results);
+static void xrefsplit(Xlat *);
+static b32  xrefclash(Xlat *, i32 cell);
+static void xrefmatall(Xlat *);
 
 
 // Emission
@@ -205,9 +230,12 @@ static void xaccpick(Xlat *x)
 // or call, and becomes the retarget candidate if it produces.
 static Cell *xemit(Xlat *x, i32 irop)
 {
-    xaccpick(x);
     Xstate *t    = x->t;
     IrInfo  info = irinfo[irop];
+    if (t->gc && (info.flags & (CHARGES|CALLS))) {
+        xrefsplit(x);                       // a return cell keeps its map
+    }
+    xaccpick(x);
     Cell   *c    = xcells(x, irformats[info.format].cells);
     c[0].op = (u64)irop;
     t->cand = -1;
@@ -514,6 +542,7 @@ static void xrelease(Xlat *x, Operand *e)
     if (e->kind == E_LOCAL) {
         t->aliases[e->local]--;
         t->naliases--;
+        t->ntalias -= t->tslot && t->tslot[e->local];
         e->kind = E_TEMP;
     }
 }
@@ -526,13 +555,24 @@ static void xalias(Xlat *x, i32 l)
     x->out.local = (u16)l;
     t->aliases[l]++;
     t->naliases++;
+    t->ntalias += t->tslot && t->tslot[l];
 }
 
-// Write an alias or a pending constant into its home slot.
+// Write an alias or a pending constant into its home slot. In a GC
+// module an alias of a traced local takes every other with it, so the
+// traced temps' nodes stay in slot order (xrefmatall).
 static void xmat(Xlat *x, Operand *e)
 {
+    Xstate *t = x->t;
     switch (e->kind) {
     case E_LOCAL:
+        if (t->tslot && t->tslot[e->local]) {
+            xrefmatall(x);
+            if (e->kind != E_LOCAL) {
+                break;
+            }
+            affirm(x->err->status);     // its OOM: this one alone, as ever
+        }
         xcopy(x, e->slot, e->local, vtwidth(e->type));
         xrelease(x, e);
         break;
@@ -726,7 +766,7 @@ static Cell *xaddbr(Xlat *x, Cell *br, XmapAt m)
     u16   a  = br[1].r.a;
     u16   b  = br[1].r.b;
     i32   fo = -1;
-    if (accops.base[c[0].op] != IR_I32ADDI) {
+    if (accops.base[c[0].op]!=IR_I32ADDI || xrefclash(x, t->prev)) {
         return br;                          // its acc variant reads a slot
     }
     if (op==IR_BRNZ || op==IR_BRNEI) {
@@ -790,7 +830,8 @@ static Cell *xcondbr(Xlat *x, Operand *cond, b32 invert)
         i32 p  = t->eqzof;
         i32 pn = irformats[irinfo[t->ir[p].op].format].cells;
         i32 pop = accops.base[t->ir[p].op];         // final, so maybe acc's
-        if (p+pn==t->cand && xfuse(pop, t->ir[p+1].ri.i, 0)>=0) {
+        if (p+pn==t->cand && xfuse(pop, t->ir[p+1].ri.i, 0)>=0 &&
+            !xrefclash(x, p)) {
             x->perm->beg = (byte *)(t->ir + t->cand);    // the same slot
             t->cand = p;
             t->last = p;
@@ -799,7 +840,8 @@ static Cell *xcondbr(Xlat *x, Operand *cond, b32 invert)
             invert  = !invert;
         }
     }
-    if (n && cond->kind==E_TEMP && t->ir[t->cand+1].r.d==cond->slot) {
+    if (n && cond->kind==E_TEMP && t->ir[t->cand+1].r.d==cond->slot &&
+        !xrefclash(x, t->cand)) {
         Cell *c  = t->ir + t->cand;
         i32   op = accops.base[c[0].op];
         i32   br = xfuse(op, c[1].ri.i, invert);
@@ -1199,6 +1241,10 @@ static void xbinary(Xlat *x, i32 irop, i32 home)
     c[1].r.b = b;
 }
 
+// local.get, set and tee. Outside GC modules a traced local (r) is never
+// aliased (M10, §11.7); in a GC module one may be, its value living in
+// the local (§11.8). Either way a set of a traced local (g) is no
+// BRCOPY's COPY.
 static void xlocal(Xlat *x, i32 wasmop, u32 index)
 {
     Xstate *t = x->t;
@@ -1209,8 +1255,9 @@ static void xlocal(Xlat *x, i32 wasmop, u32 index)
     xtick(x);
     i32 l = t->lslot ? t->lslot[index] : (i32)index;
     i32 w = vtwidth(x->locals[index]);
-    b32 r = vttraced(x->locals[index]);     // a traced temp is never an
-    if (wasmop == WOP_LOCALGET) {           //   alias (M10, §11.7)
+    b32 r = !t->gc && vttraced(x->locals[index]);
+    b32 g = r || (t->tslot && t->tslot[l]);
+    if (wasmop == WOP_LOCALGET) {
         xpeak(x, x->top + w);
         if (x->plain || r) {
             xcopy(x, x->top, l, w);
@@ -1245,7 +1292,7 @@ static void xlocal(Xlat *x, i32 wasmop, u32 index)
         if (kind==E_CONST && r && wasmop==WOP_LOCALTEE) {
             x->out.kind = E_CONST;          // still pending, for its home
             x->out.imm  = imm;
-        } else if (r) {
+        } else if (g) {
             t->last = -1;   // no BRCOPY: the popped temp is live until
         }                   //   the COPY, but the br's map won't say so
     }
@@ -1364,6 +1411,7 @@ static void xelse(Xlat *x, Ctl *c)
     Xstate *t = x->t;
     Xframe *f = xframeof(x, c);
     xpeak(x, x->top);
+    xrefgroup(x, c->base, c->bt==BT_TYPE ? (i32)c->type : -1, 0);
     if (!t->dead) {
         for (i32 k = 0; k < c->nresults; k++) {
             xmat(x, xopd(x, k));
@@ -1383,6 +1431,7 @@ static void xend(Xlat *x, Ctl *c)
     Xstate *t = x->t;
     Xframe *f = xframeof(x, c);
     xpeak(x, x->top);
+    xrefgroup(x, c->base, c->bt==BT_TYPE ? (i32)c->type : -1, 1);
     if (c->op == CTL_TRY) {
         xexnend(x, c);                      // the range closes here
     }
@@ -1422,7 +1471,8 @@ static Cell *xbrcopy(Xlat *x)
 {
     Xstate *t = x->t;
     if (x->plain || x->err->status || t->last<0 ||
-        t->last+2!=xhere(x) || t->ir[t->last].op!=IR_COPY) {
+        t->last+2!=xhere(x) || t->ir[t->last].op!=IR_COPY ||
+        xrefclash(x, t->last)) {
         return 0;
     }
     Cell *c = t->ir + t->last;
@@ -1657,6 +1707,7 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
         rs += vtwidth(d->vals[d->nparams+i]);
     }
     xpeak(x, home + (ps>rs ? ps : rs));
+    xrefgroup(x, home, (i32)typeidx, 1);
     if (tail) {
         if (!local) {
             Cell *c = xemit(x, IR_RETN);

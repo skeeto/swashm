@@ -27,6 +27,23 @@
 // with the rest (exnrootbytes); imported ones were registered by their
 // maker.
 //
+// M11 (§11.8, embed): a store's first instantiation fixes its mode, GC
+// or plain (GcHeap.mode), and a module of the other kind is BADCALL in
+// phase 1. A GC module's instance gets the store's cage if the module
+// has records (m->gcrecords: gcinit, after phase 2 has given plan()'s
+// back borrow back, sized with the rest; else the first allocation
+// makes it), its type records (gcrecs), and rooted words for every
+// element segment of a traced type but the declarative ones (elemwords,
+// a GcSpan each, evaluated once in phase 4 before any active segment is
+// applied, as the spec's instantiation evaluates every segment first).
+// Constant expressions allocate GC objects with gcnew, which never
+// collects, so every word on the initializer stack stays valid; a GC
+// allocation that finds no room traps the instantiation in phase 3 or 4
+// (TRAP_HOST "out of memory in an initializer", the instance FAILED),
+// so that OOM keeps meaning nothing was created. Globals and tables of
+// a GC-traced type other than exnref are the GC heap's roots for life
+// (gcroot), in every store, sized with the rest (gcrootbytes).
+//
 // This is free and unencumbered software released into the public domain.
 
 struct Plan {
@@ -129,23 +146,62 @@ static u64 sizeof_(u64 n, u64 size)
     return satadd(satmul(n, size), 16);
 }
 
+// Is a global or table of module type t one of the GC heap's roots
+// (M11)? store.cpp's gcrooted, for a module's own: GC-traced, but not
+// an exnref, which the exception heap roots.
+static b32 vtgcrooted(swashm_Module *m, ValType t)
+{
+    return vtgctraced(m, t) && !vttraced(t);
+}
+
+// Does segment i of m get eager, rooted words (M11)? A segment of a
+// GC-traced element type in a GC module, but a declarative one, which
+// phase 4 drops at once; and one of i31 or none references with an
+// ITEM_EXPR item (ref.i31), which only an eager segment can evaluate.
+// Its words are never objects, which the collector skips.
+static b32 eagerseg(swashm_Module *m, i32 i)
+{
+    ElemSeg *e    = m->elems + i;
+    u32      heap = e->type & 0xff;
+    return gcmodule(m) && e->mode!=SEG_DECLARATIVE &&
+           (vtgctraced(m, e->type) ||
+            (e->exprs && (heap==HT_I31 || heap==HT_NONE)));
+}
+
 // How many of a module's own globals and tables hold exnrefs (M10), the
-// exception heap's roots.
+// exception heap's roots, and how many are the GC heap's roots, with
+// its eager segments (M11).
 struct Traced {
     i32 nglobals;
     i32 ntables;
+    i32 gcglobals;
+    i32 gctables;
+    i32 gcspans;
 };
 
 static Traced tracedof(swashm_Module *m)
 {
     Traced r = {};
     for (i32 i = m->nglobalimports; i < m->nglobals; i++) {
-        r.nglobals += vttraced(m->globals[i].type);
+        r.nglobals  += vttraced(m->globals[i].type);
+        r.gcglobals += vtgcrooted(m, m->globals[i].type);
     }
     for (i32 i = m->ntableimports; i < m->ntables; i++) {
-        r.ntables += vttraced(m->tables[i].type);
+        r.ntables  += vttraced(m->tables[i].type);
+        r.gctables += vtgcrooted(m, m->tables[i].type);
+    }
+    for (i32 i = 0; i < m->nelems; i++) {
+        r.gcspans += eagerseg(m, i);
     }
     return r;
+}
+
+// The region the cage takes at a store's first instantiation of a
+// module with records (gcinit): its pad and the pad's reserve, with a
+// word of slack for aligning the cage's top.
+static u64 gcinitbytes()
+{
+    return GC_PAD + gcreserve(GC_PAD) + 8;
 }
 
 // The store-independent part of planbytes: every object phase 2 builds,
@@ -180,17 +236,36 @@ static u64 planfixed(swashm_Module *m, b32 hooked)
             b = satadd(b, sizeof_(m->mems[i].min, PAGE));
         }
     }
+    if (gcmodule(m)) {                      // M11: records, eager words
+        b = satadd(b, sizeof_(m->ntypes, sizeof(u32)));
+        b = satadd(b, sizeof_(m->nelems, sizeof(u64 *)));
+        b = satadd(b, sizeof_(m->nelems, sizeof(i32)));
+        for (i32 i = 0; i < m->nelems; i++) {
+            if (eagerseg(m, i)) {
+                b = satadd(b, sizeof_((u64)m->elems[i].count, sizeof(u64)));
+            }
+        }
+    }
     return b;
 }
 
 // An upper bound of the region bytes phase 2 takes, the hooked bases
-// excepted (§8.1): planfixed, the traced lists' growth, and the types.
+// excepted (§8.1): planfixed, the traced lists' growth, the types, and
+// for a store's first module with records the cage's pad (M11), which
+// gcinit takes from the back once phase 2 is done.
 static u64 planbytes(swashm_Store *s, swashm_Module *m)
 {
     u64    b  = planfixed(m, s->conf.alloc != 0);
     Traced tr = tracedof(m);
     if (tr.nglobals || tr.ntables) {
         b = satadd(b, (u64)exnrootbytes(s, tr.nglobals, tr.ntables));
+    }
+    if (tr.gcglobals || tr.gctables || tr.gcspans) {
+        b = satadd(b, (u64)gcrootbytes(s, tr.gcglobals, tr.gctables,
+                                       tr.gcspans));
+    }
+    if (m->gcrecords && !gccaged(&s->gc)) {
+        b = satadd(b, gcinitbytes());
     }
     return satadd(b, (u64)canonbytes(s, m));
 }
@@ -206,6 +281,10 @@ static iz instancebound(swashm_Module *m, b32 hooked)
     u64    b  = planfixed(m, hooked);
     b = satadd(b, (u64)canonbound(m));
     b = satadd(b, (u64)exnrootbound(tr.nglobals, tr.ntables));
+    b = satadd(b, (u64)gcrootbound(tr.gcglobals, tr.gctables, tr.gcspans));
+    if (m->gcrecords) {
+        b = satadd(b, gcinitbytes());
+    }
     b = satadd(b, sizeof_(m->ntypes, sizeof(CanonType *)));
     if (hooked) {
         b = satadd(b, sizeof_(m->nmems - m->nmemimports, sizeof(u8 *)));
@@ -248,6 +327,11 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
             p.r = badcall();
             return p;
         }
+    }
+    i32 mode = gcmodeof(m);                 // M11: one kind per store
+    if (mode && s->gc.mode && s->gc.mode!=mode) {
+        p.r = badcall();
+        return p;
     }
 
     // The module's types, as the store has them so far
@@ -330,6 +414,12 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
     for (i32 g = 0; g < m->ntypes; g = groupend(m, g)) {
         canonadd(s, m, g, p->map);
     }
+    if (gcmodule(m)) {
+        canontab(s);                        // the box's record, at least
+    }
+    if (gcmodeof(m)) {
+        s->gc.mode = gcmodeof(m);
+    }
 
     swashm_Instance *inst = take<swashm_Instance>(a, 1);
     inst->magic   = M_INSTANCE;
@@ -346,6 +436,25 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
     inst->datadropped = take<u8>(a, (m->ndatas + 7)/8);
     for (i32 i = 0; i < m->ntypes; i++) {
         inst->types[i] = p->map[i];
+    }
+    if (gcmodule(m)) {
+        inst->gcrecs = take<u32>(a, m->ntypes);
+        for (i32 i = 0; i < m->ntypes; i++) {
+            inst->gcrecs[i] = p->map[i]->gcrec;     // 0: a function type
+        }
+        inst->elemwords = take<u64 *>(a, m->nelems);
+        inst->elemspans = take<i32>(a, m->nelems);
+        for (i32 i = 0; i < m->nelems; i++) {
+            inst->elemspans[i] = -1;
+            if (eagerseg(m, i)) {
+                i32  n = m->elems[i].count;
+                u64 *w = take<u64>(a, n);
+                inst->elemwords[i] = w;
+                inst->elemspans[i] = s->gc.nspans;
+                b32 ok = gcspan(s, w, n, inst->elemdropped, i); // sized
+                affirm(ok);
+            }
+        }
     }
 
     i32 nf = 0, nt = 0, nm = 0, ng = 0, ntag = 0;
@@ -384,6 +493,9 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
         if (vttraced(d->type)) {
             b32 ok = exnroot(s, 0, t);      // sized: cannot fail
             affirm(ok);
+        } else if (vtgcrooted(m, d->type)) {
+            b32 ok = gcroot(s, 0, t);
+            affirm(ok);
         }
     }
 
@@ -411,6 +523,9 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
         if (vttraced(m->globals[i].type)) {
             b32 ok = exnroot(s, g, 0);      // sized: cannot fail
             affirm(ok);
+        } else if (vtgcrooted(m, m->globals[i].type)) {
+            b32 ok = gcroot(s, g, 0);
+            affirm(ok);
         }
     }
 
@@ -428,11 +543,161 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
 
 // Constant expressions (§4.4)
 
+enum : i32 { INIT_OOM = -1 };   // a GC allocation found no room (M11)
+
+// The slots a value of storage kind k takes: a v128 two, others one.
+static iz gkslots(u8 k)
+{
+    return k==GK_V128 ? 2 : 1;
+}
+
+// Store the value in slots v as a field of storage kind k at p: packed
+// integers truncated, any-hierarchy words in 32 bits, a v128 as its
+// slots' image, every other kind 8 bytes (§11.8), each in the host's
+// byte order, as the handlers read and write them.
+static void gcput(u8 *p, u8 k, u64 *v)
+{
+    switch (k) {
+    case GK_I8: {
+        u8 b = (u8)v[0];
+        xcpy(p, &b, 1);
+    } break;
+    case GK_I16: {
+        u16 h = (u16)v[0];
+        xcpy(p, &h, 2);
+    } break;
+    case GK_I32:
+    case GK_ANY: {
+        u32 w = (u32)v[0];
+        xcpy(p, &w, 4);
+    } break;
+    case GK_V128:
+        xcpy(p, v, 16);
+        break;
+    default:
+        xcpy(p, v, 8);
+    }
+}
+
+// The box's record (GC_BOXREC): is w, of the any hierarchy, a box, an
+// object holding a host externref of 2^30 or more (§11.8)? Words in
+// constant expressions are the store's own, but checked anyway.
+static b32 gcisbox(swashm_Store *s, u64 w)
+{
+    GcView *v = &s->gc.view;
+    if (!w || w&7 || w<GC_PAD+16 || w>v->ext) {
+        return 0;
+    }
+    GcHeader h = {};
+    xcpy(&h, v->top - w, sizeof(h));
+    return (h.type & GC_TYPEMASK) == GC_BOXREC;
+}
+
+// One GC instruction of a constant expression (M11, §11.8), after its
+// 0xFB prefix, on sp[0..n) with cap slots: struct.new, struct.new
+// _default, array.new, array.new_default, array.new_fixed, ref.i31,
+// any.convert_extern and extern.convert_any. Returns the new n, 0 when
+// evaluation stops (a bad index or cap, never in a validated module),
+// or INIT_OOM. Objects come from gcnew, which never collects, so the
+// words below on the stack stay valid; fields are written over its
+// zeros.
+static iz evalgc(swashm_Instance *inst, Reader *r, u64 *sp, iz n, iz cap)
+{
+    swashm_Module *m  = inst->module;
+    swashm_Store  *s  = inst->store;
+    u32            op = readu32(r);
+    if (op==0x1a || op==0x1b || op==0x1c) {
+        if (n < 1) return 0;
+        u64 w = sp[n-1];
+        switch (op) {
+        case 0x1a:                          // any.convert_extern
+            if (w >= (u64)1<<32) {          // too wide: boxed
+                u32 b = gcnew(s, GC_BOXREC, 0);
+                if (!b) return INIT_OOM;
+                xcpy(s->gc.view.top - b + GC_HEADER, &w, 8);
+                w = b;
+            }
+            break;
+        case 0x1b:                          // extern.convert_any
+            if (gcisbox(s, w)) {
+                xcpy(&w, s->gc.view.top - w + GC_HEADER, 8);
+            }
+            break;
+        case 0x1c:                          // ref.i31
+            w = (u32)w<<1 | 1;
+            break;
+        }
+        sp[n-1] = w;
+        return n;
+    }
+
+    u32 t = readu32(r);
+    if (r->err->status || t>=(u32)m->ntypes || !inst->gcrecs[t]) {
+        return 0;
+    }
+    DefType *d   = m->types + t;
+    u32      rec = inst->gcrecs[t];
+    switch (op) {
+    case 0x00:                              // struct.new
+    case 0x01: {                            // struct.new_default
+        if (d->kind != DT_STRUCT) return 0;
+        iz need = 0;
+        for (i32 i = 0; op==0x00 && i<d->nparams; i++) {
+            need += gkslots(d->fields[i].kind);
+        }
+        if (n<need || cap-(n-need)<1) return 0;
+        u32 w = gcnew(s, rec, 0);
+        if (!w) return INIT_OOM;
+        u64 *v = sp + n - need;
+        for (i32 i = 0; op==0x00 && i<d->nparams; i++) {
+            FieldType *f = d->fields + i;
+            gcput(s->gc.view.top - w + f->off, f->kind, v);
+            v += gkslots(f->kind);
+        }
+        n -= need;
+        sp[n++] = w;
+        return n;
+    }
+    case 0x06:                              // array.new
+    case 0x07:                              // array.new_default
+    case 0x08: {                            // array.new_fixed
+        if (d->kind!=DT_ARRAY || d->nparams!=1) return 0;
+        u8  k    = d->fields[0].kind;
+        iz  es   = gksizes[k];
+        iz  vs   = gkslots(k);
+        u32 len  = 0;
+        iz  need = 0;                       // value slots popped
+        if (op == 0x08) {
+            len  = readu32(r);
+            if (r->err->status || len>(u64)n/(u64)vs) return 0;
+            need = (iz)len * vs;
+        } else {
+            if (n < 1+(op==0x06 ? vs : 0)) return 0;
+            len  = (u32)sp[--n];
+            need = op==0x06 ? vs : 0;
+        }
+        if (cap-(n-need) < 1) return 0;
+        u32 w = gcnew(s, rec, len);
+        if (!w) return INIT_OOM;
+        u8  *p = s->gc.view.top - w + GC_HEADER;
+        u64 *v = sp + n - need;
+        for (u32 i = 0; op!=0x07 && i<len; i++) {
+            gcput(p + (iz)i*es, k, op==0x06 ? v : v+(iz)i*vs);
+        }
+        n -= need;
+        sp[n++] = w;
+        return n;
+    }
+    }
+    return 0;
+}
+
 // Evaluate a validated constant expression on the slots at sp, at most
 // cap of them: the value is left in sp[0], and sp[1] for a v128. Returns
 // the slots the value takes, or 0 if evaluation stopped rather than pass
 // cap or follow a bad index. Integer arithmetic (3.0 extended constants)
-// wraps, so nothing traps.
+// wraps, so nothing traps. A GC module's expressions may allocate
+// (evalgc), which returns INIT_OOM when the region has no room.
 static iz evalconst(swashm_Instance *inst, ConstExpr e, u64 *sp, iz cap)
 {
     swashm_Module *m   = inst->module;
@@ -501,6 +766,11 @@ static iz evalconst(swashm_Instance *inst, ConstExpr e, u64 *sp, iz cap)
             xcpy(sp+n, b, 16);              // the LE image, as in slots
             n += 2;
         } break;
+        case 0xfb:                          // GC (M11)
+            if (!gcmodule(m)) return 0;
+            n = evalgc(inst, &r, sp, n, cap);
+            if (n <= 0) return n;
+            break;
         default:
             return 0;
         }
@@ -508,7 +778,8 @@ static iz evalconst(swashm_Instance *inst, ConstExpr e, u64 *sp, iz cap)
     return 0;
 }
 
-// The word an element segment item stands for (§8.3).
+// The word an element segment item stands for (§8.3), but ITEM_EXPR's
+// (evalitem).
 static u64 itemword(swashm_Instance *inst, ElemItem it)
 {
     swashm_Module *m = inst->module;
@@ -526,19 +797,43 @@ static void dropbit(u8 *bits, i32 i)
     bits[i>>3] |= (u8)(1 << (i&7));
 }
 
+// Item k of segment e evaluated, for an eager segment (M11): ITEM_EXPR
+// through evalconst, which may allocate, the others as itemword. ok is
+// 0 when an allocation found no room.
+struct ItemWord {
+    u64 w;
+    b32 ok;
+};
+
+static ItemWord evalitem(swashm_Instance *inst, ElemSeg *e, i32 k, u64 *sp,
+                         iz cap)
+{
+    ItemWord r  = {};
+    ElemItem it = e->items[k];
+    r.ok = 1;
+    if (it.op != ITEM_EXPR) {
+        r.w = itemword(inst, it);
+    } else if (it.index < (u32)e->count) {
+        iz n = evalconst(inst, e->exprs[it.index], sp, cap);
+        r.ok = n != INIT_OOM;
+        r.w  = n>0 ? sp[0] : 0;
+    }
+    return r;
+}
+
 
 // Phases 3 and 4
 
 // Phase 3: the globals, in order, each seeing those before it (with
 // EXTCONST; else only the imported ones). Then the table initializers
 // (3.0), which validation lets see only the imported globals. Neither
-// can fail: phase 1 checked that m->constdepth slots fit above x->r.top.
-// An initializer is evaluated once for all of its table's elements:
-// that equals evaluating it per element (§11.6), as the passive segments
-// rely on (§8.3), since a constant expression reads only immutable
-// globals and ref.func always yields the same function. GC's allocating
-// initializers will need one evaluation each (§11.8).
-static void initglobals(swashm_Exec *x, swashm_Instance *inst)
+// traps: phase 1 checked that m->constdepth slots fit above x->r.top.
+// An initializer is evaluated once for all of its table's elements, as
+// the spec's instantiation does: for a GC initializer (M11) every
+// element names the one object, and the passive segments rely on it
+// for function references (§8.3, §11.6). Returns 0, or INIT_OOM when a
+// GC allocation found no room, the rest left zero.
+static i32 initglobals(swashm_Exec *x, swashm_Instance *inst)
 {
     swashm_Module *m   = inst->module;
     u64           *sp  = x->r.top;
@@ -546,6 +841,9 @@ static void initglobals(swashm_Exec *x, swashm_Instance *inst)
     for (i32 i = m->nglobalimports; i < m->nglobals; i++) {
         swashm_Global *g = inst->globals[i];
         iz             k = evalconst(inst, m->globals[i].init, sp, cap);
+        if (k == INIT_OOM) {
+            return INIT_OOM;
+        }
         g->val[0] = k>=1 ? sp[0] : 0;
         g->val[1] = k>=2 ? sp[1] : 0;
     }
@@ -553,26 +851,45 @@ static void initglobals(swashm_Exec *x, swashm_Instance *inst)
         TableDef *d = m->tables + i;
         if (d->init.len) {
             swashm_Table *t = inst->tables[i];
-            u64           w = evalconst(inst, d->init, sp, cap) ? sp[0] : 0;
-            for (u64 k = 0; k < t->size; k++) {
-                t->elems[k] = w;
+            iz            k = evalconst(inst, d->init, sp, cap);
+            if (k == INIT_OOM) {
+                return INIT_OOM;
+            }
+            u64 w = k ? sp[0] : 0;
+            for (u64 j = 0; j < t->size; j++) {
+                t->elems[j] = w;
             }
         }
     }
+    return 0;
 }
 
-// Phase 4's segments: the active element segments in order, then the
-// declarative ones are dropped, then the active data segments, each
+// Phase 4's segments: a GC module's eager segments evaluated, each item
+// once, in order (M11); then the active element segments in order, then
+// the declarative ones are dropped, then the active data segments, each
 // into its own table or memory (M7: any of them), its offset of that
-// one's address type, u64 for i64. Returns a trap code, or 0, with
+// one's address type, u64 for i64. An applied eager segment's span
+// drops with it (its drop bit, gcspan). Returns a trap code, INIT_OOM, or 0, with
 // everything before a trap written.
 static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
 {
     swashm_Module *m   = inst->module;
     u64           *sp  = x->r.top;
     iz             cap = x->stackend - sp;
+    for (i32 i = 0; inst->elemwords && i<m->nelems; i++) {
+        u64 *words = inst->elemwords[i];
+        for (i32 k = 0; words && k<m->elems[i].count; k++) {
+            ItemWord w = evalitem(inst, m->elems+i, k, sp, cap);
+            if (!w.ok) {
+                return INIT_OOM;
+            }
+            words[k] = w.w;
+        }
+    }
+
     for (i32 i = 0; i < m->nelems; i++) {
-        ElemSeg *e = m->elems + i;
+        ElemSeg *e     = m->elems + i;
+        u64     *words = inst->elemwords ? inst->elemwords[i] : 0;
         if (e->mode != SEG_ACTIVE) {
             continue;
         }
@@ -583,9 +900,10 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
             return SWASHM_TRAP_TABLE;
         }
         for (i32 k = 0; k < e->count; k++) {
-            t->elems[off+(u64)k] = itemword(inst, e->items[k]);
+            t->elems[off+(u64)k] = words ? words[k]
+                                         : itemword(inst, e->items[k]);
         }
-        dropbit(inst->elemdropped, i);
+        dropbit(inst->elemdropped, i);          // unroots its span too
     }
     for (i32 i = 0; i < m->nelems; i++) {
         if (m->elems[i].mode == SEG_DECLARATIVE) {
@@ -695,14 +1013,23 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
     }
     swashm_Instance *inst = build(s, m, imports, &p);
     a->end = end;
+    if (m->gcrecords) {                     // M11: the back borrow closed
+        b32 ok = gcinit(s);                 // sized: cannot fail
+        affirm(ok);
+    }
 
-    initglobals(x, inst);                   // phase 3: cannot trap
-    i32 trap = applysegments(x, inst);      // phase 4: visible effects
+    i32 trap = initglobals(x, inst);        // phase 3: only GC's OOM
+    if (!trap) {
+        trap = applysegments(x, inst);    // phase 4: visible
+    }
     if (trap) {
         x->stopdepth = 0;                   // no frames: an empty backtrace
         inst->state  = SWASHM_FAILED;
-        swashm_Result r = outcome(SWASHM_TRAP, trapmsg(trap));
-        r.trap     = trap;
+        swashm_Str msg = trap==INIT_OOM
+                         ? swashm_str("out of memory in an initializer")
+                         : trapmsg(trap);
+        swashm_Result r = outcome(SWASHM_TRAP, msg);
+        r.trap     = trap==INIT_OOM ? SWASHM_TRAP_HOST : trap;
         r.instance = inst;
         return r;
     }

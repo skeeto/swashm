@@ -32,24 +32,29 @@
 // anyref, so both need GC; annotations, which wasm-tools converts (its
 // 64 text modules skipped), needs nothing more. FUNCREFS joined
 // SPEC_LOADS and SPEC_RUNS with the M9 library (the integration merge).
+// M11: gc/ is spec3's 17 GC files and tests/wast/gc/, swashm's own
+// GC scripts (converted by wasm-tools), whose rows by stem add what
+// they also use: v128 fields (fuel, storage), return_call (midcall)
+// and exnref (exn).
 // Owner: M1 runner; M7 memv adds the M7 bits, M8 relaxed the M8 bit and
-// rows; M9 tests the M9 rows; M10 tests the M10 rows.
+// rows; M9 tests the M9 rows; M10 tests the M10 rows; M11 tests the
+// M11 rows.
 //
 // This is free and unencumbered software released into the public domain.
 
 enum : u32 {
     // M1: decoding and validation of 2.0; M6: tail calls, extended
     // constants; M7: multi-memory, memory64; M8: relaxed SIMD; M9: typed
-    // function references; M10: exceptions
+    // function references; M10: exceptions; M11: GC
     SPEC_LOADS = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
                  SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
                  SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS |
-                 SWASHM_F_EXCEPTIONS,
+                 SWASHM_F_EXCEPTIONS | SWASHM_F_GC,
     // M2: MVP | POSTMVP; M3: SIMD; M6-M10: as for loads
     SPEC_RUNS  = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
                  SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
                  SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS |
-                 SWASHM_F_EXCEPTIONS,
+                 SWASHM_F_EXCEPTIONS | SWASHM_F_GC,
 };
 
 static SpecNeed specneeds[] = {
@@ -63,6 +68,10 @@ static SpecNeed specneeds[] = {
     {30, "exceptions/",             SWASHM_F_EXCEPTIONS},
     {30, "exceptions/try_table",    SWASHM_F_TAILCALL},
     {30, "gc/",                     SWASHM_F_GC},
+    {30, "gc/exn",                  SWASHM_F_EXCEPTIONS},
+    {30, "gc/fuel",                 SWASHM_F_SIMD},
+    {30, "gc/midcall",              SWASHM_F_TAILCALL},
+    {30, "gc/storage",              SWASHM_F_SIMD},
     {30, "memory64/",               SWASHM_F_MEMORY64},
     {30, "multi-memory/",           SWASHM_F_MULTIMEMORY},
     {30, "relaxed-simd/",           SWASHM_F_RELAXEDSIMD | SWASHM_F_SIMD},

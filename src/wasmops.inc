@@ -5,7 +5,8 @@
 //   NAME     WOP_NAME in defs.cpp's WasmOpIndex enum: the mnemonic,
 //            uppercased, with '.' and '_' removed (SELECTT is the typed
 //            select)
-//   PREFIX   0 for a one-byte opcode, else the prefix byte (0xfc, 0xfd)
+//   PREFIX   0 for a one-byte opcode, else the prefix byte (0xfb, 0xfc,
+//            0xfd)
 //   CODE     the opcode byte, or the u32 after the prefix
 //   TEXT     the mnemonic, for messages and the disassembler
 //   IMM      how its immediates decode: IMM_IMM in defs.cpp. MEMARGk is a
@@ -18,7 +19,7 @@
 //            or table operand typed i here is i64 for a 64-bit memory or
 //            table (3.0, M7)
 //   FEATURE  the SWASHM_F_ bit that enables it: MVP, POSTMVP, SIMD, or a
-//            3.0 bit (TAILCALL, FUNCREFS, EXCEPTIONS; RELAXEDSIMD under
+//            3.0 bit (TAILCALL, FUNCREFS, EXCEPTIONS, GC; RELAXEDSIMD under
 //            0xFD)
 //   IROP     the IR op the translator emits for it (IR_IROP), NONE when
 //            its hook chooses (control, calls, locals, constants), or
@@ -39,3 +40,4 @@
 #include "wasmops_ctl.inc"
 #include "wasmops_simd.inc"
 #include "wasmops_exn.inc"
+#include "wasmops_gc.inc"

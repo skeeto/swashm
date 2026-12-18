@@ -150,6 +150,11 @@ enum {
     SWASHM_TRAP_HOST,               // a host function trapped: its message
     SWASHM_TRAP_INTERNAL,           // swashm caught a broken invariant of its
                                     //   own; a bug report, never unsafety
+    SWASHM_TRAP_CAST,               // "cast failure" (GC)
+    SWASHM_TRAP_ARRAY,              // "out of bounds array access" (GC)
+    SWASHM_TRAP_NULLSTRUCT,         // "null structure reference" (GC)
+    SWASHM_TRAP_NULLARRAY,          // "null array reference" (GC)
+    SWASHM_TRAP_NULLI31,            // "null i31 reference" (GC)
 };
 
 // The name of a status, e.g. "out of fuel", for diagnostics.
@@ -170,7 +175,10 @@ swashm_Str swashm_statusname(int status);
 // Recognize one by (t & SWASHM_CONCRETE), and build one only with
 // swashm_reftype: other bits with SWASHM_CONCRETE are not a type. A
 // value's type must be its slot's declared type exactly; a (ref $t)
-// holds a function whose type is $t or a declared subtype of it.
+// holds a function whose type is $t or a declared subtype of it. With
+// SWASHM_F_GC a module's concrete types may also be struct and array
+// types, which the host meets in signatures and values (a word in ref)
+// but cannot make.
 typedef unsigned long long swashm_Type;
 
 enum {
@@ -185,12 +193,12 @@ enum {
     SWASHM_NULLFUNCREF   = 0x73,     // (ref null nofunc), 3.0
     SWASHM_NULLEXTERNREF = 0x72,     // (ref null noextern), 3.0
     SWASHM_NULLEXNREF    = 0x74,     // (ref null noexn), 3.0
-    SWASHM_ANYREF        = 0x6e,     // reserved for GC
-    SWASHM_EQREF         = 0x6d,     // reserved for GC
-    SWASHM_I31REF        = 0x6c,     // reserved for GC
-    SWASHM_STRUCTREF     = 0x6b,     // reserved for GC
-    SWASHM_ARRAYREF      = 0x6a,     // reserved for GC
-    SWASHM_NULLREF       = 0x71,     // reserved for GC: (ref null none)
+    SWASHM_ANYREF        = 0x6e,     // (ref null any), GC
+    SWASHM_EQREF         = 0x6d,     // (ref null eq), GC
+    SWASHM_I31REF        = 0x6c,     // (ref null i31), GC
+    SWASHM_STRUCTREF     = 0x6b,     // (ref null struct), GC
+    SWASHM_ARRAYREF      = 0x6a,     // (ref null array), GC
+    SWASHM_NULLREF       = 0x71,     // (ref null none), GC
     SWASHM_NONNULL       = 0x100,    // flag: (ref ht), not (ref null ht)
     SWASHM_CONCRETE      = 0x200,    // flag: concrete heap type, index above
 };
@@ -202,9 +210,10 @@ typedef struct {
 
 // An untagged value. Integers are sign-agnostic: i32 and i64 hold the
 // bits. f32 and f64 hold IEEE encodings. A funcref, nullfuncref or
-// concrete (ref null? $t) is a function or 0 in func, never in ref. An
-// externref or exnref is a reference word in ref, 0 for null (see
-// below).
+// concrete (ref null? $t) of a function type is a function or 0 in
+// func, never in ref. An externref or exnref is a reference word in ref,
+// 0 for null (see below), and so is any GC value (anyref, eqref, i31ref,
+// structref, arrayref, nullref and concrete struct and array types).
 typedef union {
     int                i32;
     long long          i64;
@@ -222,8 +231,10 @@ typedef struct {
 } swashm_Val;
 
 // externref words: 0 is null, and a host payload p below 2^62 is
-// (p << 2 | 2), so that payload 0 is a non-null reference. The encoding
-// leaves room for GC references.
+// (p << 2 | 2), so that payload 0 is a non-null reference. With GC an
+// externref may also hold an externalized GC value (extern.convert_any):
+// a word whose low two bits are not 10, opaque to the host, which
+// swashm_externpayload does not decode (see "GC" below).
 #define swashm_externref(p)       ((((unsigned long long)(p)) << 2) | 2)
 #define swashm_externpayload(r)   (((unsigned long long)(r)) >> 2)
 
@@ -255,12 +266,15 @@ enum {
     SWASHM_F_EXCEPTIONS  = 1<<9,    // 3.0 exception handling: tags,
                                     //   throw, throw_ref, try_table,
                                     //   exnref; needs SWASHM_F_FUNCREFS
-    SWASHM_F_GC          = 1<<10,   // reserved: GC modules get SWASHM_LIMIT
+    SWASHM_F_GC          = 1<<10,   // 3.0 garbage collection: struct and
+                                    //   array types, i31, casts, the any
+                                    //   and eq hierarchies; needs
+                                    //   SWASHM_F_FUNCREFS
     SWASHM_F_V2 = SWASHM_F_MVP | SWASHM_F_POSTMVP | SWASHM_F_SIMD,
     SWASHM_F_V3 = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
                   SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
                   SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS |
-                  SWASHM_F_EXCEPTIONS,
+                  SWASHM_F_EXCEPTIONS | SWASHM_F_GC,
 };
 
 // Flags for swashm_LoadConfig.flags.
@@ -410,6 +424,12 @@ typedef struct {                    // zero fields take the defaults shown
     swashm_Alloc       alloc;       // linear memory hook (memories live in
                                     //   the store region)
     void              *allocctx;    // passed to alloc
+    unsigned long long gcyoung;     // reserved for a generational GC
+                                    //   (M12): must be 0
+    unsigned long long gcmax;       // cap on the GC heap's cage, in bytes,
+                                    //   0 for none (the region's room);
+                                    //   a GC allocation past it, even
+                                    //   after a collection, is SWASHM_OOM
 } swashm_Config;
 
 // Create a store in *region, taking all of it: on success region is
@@ -536,6 +556,8 @@ swashm_Type swashm_reftype(swashm_FuncType *, int nullable);
 //              also nullfuncref (always 0) and concrete (ref null? $t)
 //   externref  an externref word (swashm_externref)
 //   exnref     an exnref word (3.0)
+//   GC types   a GC word (see "GC"), valid until Wasm next runs in the
+//              store unless rooted
 typedef struct {
     swashm_Exec        *exec;       // reentrant calls may use this exec
     swashm_Instance    *caller;     // calling instance; 0 when the host
@@ -748,14 +770,15 @@ long long swashm_tablegrow(swashm_Table *, unsigned long long n,
 //     table.grow, which return -1 once the region is full;
 //   - the exception heap (3.0), a high-water mark within
 //     swashm_exnbytes;
+//   - the GC heap (GC), within swashm_gcbytes;
 //   - API calls made by host functions that take region outside a call:
 //     constructors, swashm_newexn, swashm_tablegrow, swashm_memgrow of
 //     a memory without a hook, swashm_instantiate and linkers.
 // So when code uses none of these, a store's region use stays fixed
 // over any number of calls once its execs and instances exist. A throw
-// that finds no room for its exception, even after a collection, ends
-// the call with SWASHM_OOM, not resumable; the exec is idle again and
-// the store usable.
+// that finds no room for its exception, or a GC allocation for its
+// object, even after a collection, ends the call with SWASHM_OOM, not
+// resumable; the exec is idle again and the store usable.
 
 // Call a function on the exec with typed arguments, checked against its
 // type, and receive typed results. From a host function this is a
@@ -861,6 +884,76 @@ int swashm_exnargs(swashm_Store *, unsigned long long exn,
 // are spent retire. -1 for a negative argument, or slots over twice the
 // parameter limit (2000 by default).
 swashm_Size swashm_exnbytes(swashm_Size live, int slots, swashm_Size roots);
+
+
+// GC (SWASHM_F_GC)
+
+// A GC value is a word in swashm_Value.ref, of a GC type (see the type
+// codes) or, externalized, of an externref type: 0 null; an i31,
+// (v << 1 | 1) for a 31-bit v (swashm_i31, swashm_i31value); an
+// internalized externref (any.convert_extern); or a struct or array,
+// an object of the store's GC heap, opaque. The host makes no objects
+// and reads no fields: Wasm exports do that. The heap moves objects
+// when it collects, which only Wasm code does, at an allocation: a word
+// the host holds stays valid until Wasm next runs in its store, and a
+// rooted one for good, through its root. Words passed in (arguments,
+// results of host functions, globals, tables) are checked against the
+// cage and the type, but a stale word that still looks like an object
+// is not caught: it may name another object of the store (memory safe,
+// but meaningless). Fuel: an allocation pays its object's bytes / 32,
+// and the collections it causes their work / 8. A store's modules must
+// all be loaded with SWASHM_F_GC, or all without: instantiating the
+// other kind is SWASHM_BADCALL.
+
+// Root a word so that it stays valid across collections, and return the
+// root, >= 1; 0 on OOM or for a word that is not a GC value of s. Any
+// GC word may be rooted, including null and i31 words. Roots last until
+// swashm_unroot or the store's end.
+int swashm_root(swashm_Store *, unsigned long long word);
+
+// The current word of a root, or 0 for a root that is not one.
+unsigned long long swashm_rootget(swashm_Store *, int root);
+
+// Drop a root. Its number may be reused.
+void swashm_unroot(swashm_Store *, int root);
+
+// What a word is, for hosts and test runners that check results: one
+// of the kinds below, or -1 for a word that is no GC value of the store
+// (a word of an externref type that holds a plain host reference is
+// SWASHM_GC_HOST, as is an internalized one).
+enum {
+    SWASHM_GC_NULL,
+    SWASHM_GC_I31,
+    SWASHM_GC_STRUCT,
+    SWASHM_GC_ARRAY,
+    SWASHM_GC_HOST,
+};
+int swashm_gckind(swashm_Store *, unsigned long long word);
+
+// The i31 word of the low 31 bits of v, and an i31 word's value,
+// sign-extended from 31 bits when issigned. Pure: no store involved.
+unsigned long long swashm_i31(int v);
+int swashm_i31value(unsigned long long word, int issigned);
+
+// An upper bound of the region bytes a store's GC heap takes over the
+// store's life, from:
+//   live   the most object bytes reachable at once: per object 8 bytes
+//          of header plus its fields packed in order, each at its own
+//          size's alignment (i8 1 byte, i16 2, i32, f32 and the any
+//          hierarchy's references 4, i64, f64 and every other
+//          reference 8, v128 16 aligned to 8), an array's elements
+//          after the header, rounded up to 8; plus 16 per externref
+//          internalized whose payload is 2^30 or more;
+//   young  0 (reserved for a generational GC, M12);
+//   roots  the most GC words a collection scans: per root, GC global,
+//          element of GC tables and eager segments, and GC local or
+//          operand in live frames.
+// The cage takes 64 KiB once, then grows to about twice the live bytes
+// (at least 64 KiB more, and 8 bytes per root word), plus about 1/26
+// of it and 16 KiB for the collector. -1 for a negative argument or
+// young not 0.
+swashm_Size swashm_gcbytes(swashm_Size live, swashm_Size young,
+                           swashm_Size roots);
 
 
 // Diagnostics

@@ -4,7 +4,9 @@
 // alone (design §12.3). Their oracles need a little more: the plain
 // translation (§6.12), OOM injection (§9.5), the chaos hook (§9.5) and
 // each load's work (§5.5), and from M10 a forced collection of the
-// exception heap (§11.7) and an instance's roots of it in any state.
+// exception heap (§11.7) and an instance's roots of it in any state,
+// from M11 the GC heap's (§11.8): a forced, verified collection and
+// stress mode.
 // These functions exist only in a library built with SWASHM_TEST
 // (CMake's swashm-testlib), which, unlike a normal build, keeps this
 // process-wide state. Owner: the lead.
@@ -25,6 +27,9 @@ typedef struct {
                             // nonzero: called between instructions with
                             //   the current frame's slots, to scribble on
     void  *chaosctx;
+    int    gcstress;        // nonzero (M11): every GC allocation that
+                            //   can collect does, and gcverify checks
+                            //   the heap before and after
 } swashm_Test;
 
 // Replace every hook; a null pointer clears them all. Not thread-safe.
@@ -54,6 +59,23 @@ typedef struct {            // 3.0 (M10): a store's exception heap
 // between calls or from inside a host function, never from another
 // thread. Zero for anything but a store.
 swashm_TestExn swashm_testcollect(struct swashm_Store *);
+
+typedef struct {            // M11: a store's GC heap
+    long long livebytes;    // object bytes live after the collection
+    long long work;         // the collection's work units
+    long long collections;  // collections in the store so far, this one
+                            //   included
+    long long extent;       // the cage's bytes, GC_PAD included
+    int       verified;     // the heap verifier passed, after it
+    unsigned char *top;     // the cage's top: an object word w names
+                            //   the bytes at top - w (fuzz_chaos's
+                            //   scribbles); 0 without a heap
+} swashm_TestGc;
+
+// Collect the store's GC heap now, from its exact roots, verify it and
+// report. Charges no fuel and adds no debt; as swashm_testcollect for
+// when it may be called. Zero for anything but a store.
+swashm_TestGc swashm_testgc(struct swashm_Store *);
 
 struct swashm_Instance;     // swashm.h's swashm_Instance
 struct swashm_Table;        // swashm.h's swashm_Table

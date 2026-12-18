@@ -365,7 +365,9 @@ static int failures;
 #define COUNT(a)  ((swashm_Size)(sizeof(a) / sizeof(*(a))))
 
 static char permmem[1<<21];
-static char poolmem[76<<20];
+// 96 MiB (M11): a store whose modules have a struct or array type
+// claims a cage's pad and reserve (about 83 KB) at instantiation.
+static char poolmem[96<<20];
 static swashm_Size poolused;
 
 static swashm_Arena region(swashm_Size len)
@@ -397,6 +399,19 @@ static swashm_Module *load(unsigned char *wasm, swashm_Size len)
 }
 
 #define LOAD(w) load(w, COUNT(w))
+
+// Load with features f (0: everything implemented, GC included).
+static swashm_Module *loadf(unsigned char *wasm, swashm_Size len, unsigned f)
+{
+    swashm_Arena      scratch = {0, 0};
+    swashm_Str        input   = {wasm, len};
+    swashm_LoadConfig conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.features = f;
+    swashm_Load ld = swashm_load(&perm, scratch, input, &conf);
+    EXPECT(ld.module != 0);
+    return ld.module;
+}
 
 static int streq(swashm_Str a, char const *b)
 {
@@ -3508,6 +3523,451 @@ static void test_m10(void)
 }
 
 #if SWASHM_API_EXEC
+// M11 (GC): roots, i31 words, gckind, GC globals and tables, eager
+// segments, the store's mode and OOM in an initializer. gc.wat:
+//   (type $pt (struct (field i32) (field (mut i64))))
+//   (type $bytes (array (mut i8)))  (type $parr (array (ref null $pt)))
+//   (import "env" "h" (func $h (param anyref) (result anyref)))
+//   (import "env" "hx" (global $hx externref))
+//   (global "g" (ref $pt) (struct.new $pt (i32.const 7) (i64.const -2)))
+//   (global "a" (mut anyref) (ref.i31 (i32.const -5)))
+//   (global "e" externref (extern.convert_any (ref.i31 (i32.const 3))))
+//   (global "b" (ref $bytes) (array.new_fixed $bytes 3 (1) (2) (300)))
+//   (global "bx" anyref (any.convert_extern (global.get $hx)))
+//   (global "ub" externref (extern.convert_any (global.get $bx)))
+//   (table "t" 4 anyref)
+//   (elem $p (ref null $pt) (struct.new $pt (1) (2)) (ref.null $pt))
+//   (elem (table $t) (i32.const 0) anyref (struct.new_default $pt)
+//                                         (ref.i31 (i32.const 9)))
+//   "x" and "y" read $pt's fields, "byte" reads b, "make" makes a $pt,
+//   "alloc" a $bytes, "churn" n times a 1000-byte $bytes, "id" passes
+//   its anyref through $h, "segsame" compares $p's first item taken
+//   twice by array.new_elem: one object, evaluated once (eager).
+// big.wat: (global "g" (ref $big) (array.new_default $big 16000000)),
+// $big an array of i8.
+static unsigned char m11gcwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x38, 0x0b, 0x5f,
+    0x02, 0x7f, 0x00, 0x7e, 0x01, 0x5e, 0x78, 0x01, 0x5e, 0x63, 0x00, 0x00,
+    0x60, 0x01, 0x6e, 0x01, 0x6e, 0x60, 0x01, 0x64, 0x00, 0x01, 0x7f, 0x60,
+    0x01, 0x64, 0x00, 0x01, 0x7e, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01,
+    0x7f, 0x01, 0x64, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x64, 0x01, 0x60, 0x01,
+    0x7f, 0x00, 0x60, 0x00, 0x01, 0x7f, 0x02, 0x13, 0x02, 0x03, 0x65, 0x6e,
+    0x76, 0x01, 0x68, 0x00, 0x03, 0x03, 0x65, 0x6e, 0x76, 0x02, 0x68, 0x78,
+    0x03, 0x6f, 0x00, 0x03, 0x09, 0x08, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+    0x03, 0x0a, 0x04, 0x04, 0x01, 0x6e, 0x00, 0x04, 0x06, 0x39, 0x06, 0x64,
+    0x00, 0x00, 0x41, 0x07, 0x42, 0x7e, 0xfb, 0x00, 0x00, 0x0b, 0x6e, 0x01,
+    0x41, 0x7b, 0xfb, 0x1c, 0x0b, 0x6f, 0x00, 0x41, 0x03, 0xfb, 0x1c, 0xfb,
+    0x1b, 0x0b, 0x64, 0x01, 0x00, 0x41, 0x01, 0x41, 0x02, 0x41, 0xac, 0x02,
+    0xfb, 0x08, 0x01, 0x03, 0x0b, 0x6e, 0x00, 0x23, 0x00, 0xfb, 0x1a, 0x0b,
+    0x6f, 0x00, 0x23, 0x05, 0xfb, 0x1b, 0x0b, 0x07, 0x54, 0x0f, 0x01, 0x67,
+    0x03, 0x01, 0x01, 0x61, 0x03, 0x02, 0x01, 0x65, 0x03, 0x03, 0x01, 0x62,
+    0x03, 0x04, 0x02, 0x62, 0x78, 0x03, 0x05, 0x02, 0x75, 0x62, 0x03, 0x06,
+    0x01, 0x74, 0x01, 0x00, 0x01, 0x78, 0x00, 0x01, 0x01, 0x79, 0x00, 0x02,
+    0x04, 0x62, 0x79, 0x74, 0x65, 0x00, 0x03, 0x04, 0x6d, 0x61, 0x6b, 0x65,
+    0x00, 0x04, 0x05, 0x61, 0x6c, 0x6c, 0x6f, 0x63, 0x00, 0x05, 0x05, 0x63,
+    0x68, 0x75, 0x72, 0x6e, 0x00, 0x06, 0x02, 0x69, 0x64, 0x00, 0x07, 0x07,
+    0x73, 0x65, 0x67, 0x73, 0x61, 0x6d, 0x65, 0x00, 0x08, 0x09, 0x20, 0x02,
+    0x05, 0x63, 0x00, 0x02, 0x41, 0x01, 0x42, 0x02, 0xfb, 0x00, 0x00, 0x0b,
+    0xd0, 0x00, 0x0b, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x6e, 0x02, 0xfb, 0x01,
+    0x00, 0x0b, 0x41, 0x09, 0xfb, 0x1c, 0x0b, 0x0a, 0x6a, 0x08, 0x08, 0x00,
+    0x20, 0x00, 0xfb, 0x02, 0x00, 0x00, 0x0b, 0x08, 0x00, 0x20, 0x00, 0xfb,
+    0x02, 0x00, 0x01, 0x0b, 0x09, 0x00, 0x23, 0x04, 0x20, 0x00, 0xfb, 0x0d,
+    0x01, 0x0b, 0x09, 0x00, 0x20, 0x00, 0x42, 0x00, 0xfb, 0x00, 0x00, 0x0b,
+    0x07, 0x00, 0x20, 0x00, 0xfb, 0x07, 0x01, 0x0b, 0x15, 0x00, 0x03, 0x40,
+    0x41, 0xe8, 0x07, 0xfb, 0x07, 0x01, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x6b,
+    0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x10, 0x00,
+    0x0b, 0x1d, 0x00, 0x41, 0x00, 0x41, 0x01, 0xfb, 0x0a, 0x02, 0x00, 0x41,
+    0x00, 0xfb, 0x0b, 0x02, 0x41, 0x00, 0x41, 0x01, 0xfb, 0x0a, 0x02, 0x00,
+    0x41, 0x00, 0xfb, 0x0b, 0x02, 0xd3, 0x0b,
+};
+
+static unsigned char m11bigwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x5e,
+    0x78, 0x00, 0x06, 0x0d, 0x01, 0x64, 0x00, 0x00, 0x41, 0x80, 0xc8, 0xd0,
+    0x07, 0xfb, 0x07, 0x00, 0x0b, 0x07, 0x05, 0x01, 0x01, 0x67, 0x03, 0x00,
+};
+
+static int                m11mode;
+static unsigned long long m11seen;
+
+static int m11host(swashm_Call *call)
+{
+    m11seen = call->slots[0];
+    if (m11mode) {
+        call->slots[0] = 8;                 // no object of the cage
+    }
+    return SWASHM_OK;
+}
+
+static swashm_Val m11ref(swashm_Type t, unsigned long long w)
+{
+    swashm_Val v = typed(t);
+    v.as.ref = w;
+    return v;
+}
+
+static unsigned long long m11global(swashm_Instance *inst, char const *name)
+{
+    swashm_Extern e = swashm_export(inst, S(name));
+    EXPECT(e.kind == SWASHM_EXTERN_GLOBAL);
+    return e.kind==SWASHM_EXTERN_GLOBAL ? swashm_globalget(e.as.global).as.ref
+                                        : 0;
+}
+
+// The cage comes when a store first needs one (fix design r1, §11.8):
+// "rt" any.convert_extern then extern.convert_any, "len" array.len,
+// "test" ref.i31 then ref.test (ref struct); no struct or array type
+static unsigned char m11nocagewasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x10, 0x03, 0x60,
+    0x01, 0x6f, 0x01, 0x6f, 0x60, 0x01, 0x6a, 0x01, 0x7f, 0x60, 0x01, 0x7f,
+    0x01, 0x7f, 0x03, 0x04, 0x03, 0x00, 0x01, 0x02, 0x07, 0x13, 0x03, 0x02,
+    0x72, 0x74, 0x00, 0x00, 0x03, 0x6c, 0x65, 0x6e, 0x00, 0x01, 0x04, 0x74,
+    0x65, 0x73, 0x74, 0x00, 0x02, 0x0a, 0x1b, 0x03, 0x08, 0x00, 0x20, 0x00,
+    0xfb, 0x1a, 0xfb, 0x1b, 0x0b, 0x06, 0x00, 0x20, 0x00, 0xfb, 0x0f, 0x0b,
+    0x09, 0x00, 0x20, 0x00, 0xfb, 0x1c, 0xfb, 0x14, 0x6b, 0x0b,
+};
+
+// (type $s (struct (field i32))), "get" struct.new $s then struct.get
+static unsigned char m11structwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x5f,
+    0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x01,
+    0x07, 0x07, 0x01, 0x03, 0x67, 0x65, 0x74, 0x00, 0x00, 0x0a, 0x0d, 0x01,
+    0x0b, 0x00, 0x20, 0x00, 0xfb, 0x00, 0x00, 0xfb, 0x02, 0x00, 0x00, 0x0b,
+};
+
+// A module without records instantiates in a region far below the
+// cage's (about 83 KB) and runs its array, cast and conversion ops
+// against no cage; its first allocation, a box, makes the cage when
+// the region has room and is SWASHM_OOM otherwise, the store usable. A
+// module with a struct type takes the cage at instantiation.
+static void test_m11cage(void)
+{
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Arena scratch = {0, 0};
+    swashm_Str   ina = {m11nocagewasm, COUNT(m11nocagewasm)};
+    swashm_Str   inb = {m11structwasm, COUNT(m11structwasm)};
+    swashm_Load  la  = swashm_load(&perm, scratch, ina, 0);
+    swashm_Load  lb  = swashm_load(&perm, scratch, inb, 0);
+    EXPECT(la.module && lb.module);
+    if (!la.module || !lb.module) {
+        return;
+    }
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 4<<10;
+    xc.frames = 8;
+    unsigned long long narrow = swashm_externref(42);
+    unsigned long long wide   = swashm_externref(1ull<<40);
+    for (int big = 0; big < 2; big++) {
+        swashm_Arena  r = region(big ? 256<<10 : 48<<10);
+        swashm_Store *s = swashm_newstore(&r, 0);
+        swashm_Exec  *x = s ? swashm_newexec(s, &xc) : 0;
+        EXPECT(x != 0);
+        if (!x) {
+            return;
+        }
+        swashm_Result res = swashm_instantiate(x, la.module, 0, 0);
+        EXPECT(res.status == SWASHM_OK);
+        if (!res.instance) {
+            return;
+        }
+        swashm_Instance *ia = res.instance;
+        swashm_Val arg = m11ref(SWASHM_ARRAYREF, 0);
+        swashm_Val out;
+        res = m9call(x, ia, "len", &arg, 1, &out);
+        EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_NULLARRAY);
+        arg = typed(SWASHM_I32);
+        arg.as.i32 = 5;
+        res = m9call(x, ia, "test", &arg, 1, &out);
+        EXPECT(res.status==SWASHM_OK && out.as.i32==0);
+        arg = m11ref(SWASHM_EXTERNREF, narrow);
+        res = m9call(x, ia, "rt", &arg, 1, &out);
+        EXPECT(res.status==SWASHM_OK && out.as.ref==narrow);
+        arg = m11ref(SWASHM_EXTERNREF, wide);
+        res = m9call(x, ia, "rt", &arg, 1, &out);
+        if (big) {
+            EXPECT(res.status==SWASHM_OK && out.as.ref==wide);
+        } else {
+            EXPECT(res.status == SWASHM_OOM);
+        }
+        arg = m11ref(SWASHM_EXTERNREF, narrow);
+        res = m9call(x, ia, "rt", &arg, 1, &out);
+        EXPECT(res.status==SWASHM_OK && out.as.ref==narrow);
+
+        res = swashm_instantiate(x, lb.module, 0, 0);
+        if (!big) {
+            EXPECT(res.status==SWASHM_OOM && !res.instance);
+            continue;
+        }
+        EXPECT(res.status==SWASHM_OK && res.instance);
+        if (res.instance) {
+            arg = typed(SWASHM_I32);
+            arg.as.i32 = 7;
+            res = m9call(x, res.instance, "get", &arg, 1, &out);
+            EXPECT(res.status==SWASHM_OK && out.as.i32==7);
+        }
+    }
+}
+
+// Only a module that can make GC words fixes a store's mode (fix design
+// v1, §11.8): one loaded with features 0 that has no struct or array
+// type and no GC instruction shares a store with one loaded without GC,
+// either way round, as in 0.1.1 (§2.5). A GC instruction or a struct
+// type fixes the GC mode, and a module without GC then fixes the plain
+// one: the other kind is refused, changing nothing.
+static void test_m11mix(void)
+{
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Module *dflt = loadf(addwasm, COUNT(addwasm), 0);
+    swashm_Module *v2   = loadf(addwasm, COUNT(addwasm), SWASHM_F_V2);
+    swashm_Module *ops  = loadf(m11nocagewasm, COUNT(m11nocagewasm), 0);
+    swashm_Module *recs = loadf(m11structwasm, COUNT(m11structwasm), 0);
+    if (!dflt || !v2 || !ops || !recs) {
+        return;
+    }
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 4<<10;
+    xc.frames = 8;
+    for (int k = 0; k < 4; k++) {
+        swashm_Arena   r  = region(1<<20);
+        swashm_Store  *s  = swashm_newstore(&r, 0);
+        swashm_Exec   *x  = s ? swashm_newexec(s, &xc) : 0;
+        swashm_Module *gc = k&2 ? recs : ops;
+        EXPECT(x != 0);
+        if (!x) {
+            return;
+        }
+        EXPECT(swashm_instantiate(x, dflt, 0, 0).status == SWASHM_OK);
+        if (k & 1) {
+            EXPECT(swashm_instantiate(x, v2, 0, 0).status == SWASHM_OK);
+            EXPECT(swashm_instantiate(x, dflt, 0, 0).status == SWASHM_OK);
+            EXPECT(swashm_instantiate(x, gc, 0, 0).status == SWASHM_BADCALL);
+        } else {
+            EXPECT(swashm_instantiate(x, gc, 0, 0).status == SWASHM_OK);
+            EXPECT(swashm_instantiate(x, dflt, 0, 0).status == SWASHM_OK);
+            EXPECT(swashm_instantiate(x, v2, 0, 0).status == SWASHM_BADCALL);
+        }
+    }
+}
+
+static void test_m11(void)
+{
+    // i31 words are pure; null, i31 and host words need no heap
+    EXPECT(swashm_i31(5)==11 && swashm_i31(-1)==0xffffffffu);
+    EXPECT(swashm_i31value(swashm_i31(-5), 1) == -5);
+    EXPECT(swashm_i31value(swashm_i31(-5), 0) == 0x7ffffffb);
+    EXPECT(swashm_i31value(swashm_i31(1<<30), 1) == -(1<<30));
+    swashm_Arena  r0 = region(1<<16);
+    swashm_Store *s0 = swashm_newstore(&r0, 0);
+    EXPECT(s0);
+    EXPECT(swashm_gckind(s0, 0) == SWASHM_GC_NULL);
+    EXPECT(swashm_gckind(s0, swashm_i31(7)) == SWASHM_GC_I31);
+    EXPECT(swashm_gckind(s0, swashm_externref(42)) == SWASHM_GC_HOST);
+    EXPECT(swashm_gckind(s0, 8) == -1 && swashm_gckind(0, 0) == -1);
+    EXPECT(!swashm_root(s0, 8) && !swashm_root(0, 0));
+    EXPECT(!swashm_rootget(s0, 1) && !swashm_rootget(s0, -1));
+    swashm_unroot(s0, 1);                   // not a root: nothing
+    EXPECT(swashm_gcbytes(-1, 0, 0)==-1 && swashm_gcbytes(0, 1, 0)==-1);
+    EXPECT(swashm_gcbytes(0, 0, -1) == -1);
+    {
+        // The header's sizing: a 64 KiB pad, twice the live bytes, then
+        // about 1/26 of that cage and 16 KiB for the collector
+        swashm_Size live = (swashm_Size)1 << 24;
+        swashm_Size cage = 65536 + 2*live;
+        swashm_Size extra = swashm_gcbytes(live, 0, 0) - cage - 16384;
+        EXPECT(extra>cage/27 && extra<cage/25);
+    }
+
+    // gcyoung is reserved
+    swashm_Config yc;
+    memset(&yc, 0, sizeof(yc));
+    yc.gcyoung = 1;
+    swashm_Arena ry = region(1<<12);
+    EXPECT(!swashm_newstore(&ry, &yc) && ry.beg!=ry.end);
+    EXPECT(swashm_execbytes(0, &yc) == -1);
+
+    // GC types on host globals and tables, in any store
+    swashm_ExternType ga = limits(SWASHM_EXTERN_GLOBAL, SWASHM_ANYREF, 0, 0,
+                                  SWASHM_MUTABLE);
+    swashm_Global *hg = swashm_newglobal(s0, &ga, typed(SWASHM_ANYREF));
+    EXPECT(hg && !swashm_globalget(hg).as.ref);
+    EXPECT(swashm_globalset(hg, m11ref(SWASHM_ANYREF, 8)) == SWASHM_BADCALL);
+    swashm_ExternType gs = limits(SWASHM_EXTERN_GLOBAL,
+                                  SWASHM_STRUCTREF|SWASHM_NONNULL, 0, 0, 0);
+    EXPECT(!swashm_newglobal(s0, &gs, typed(gs.type)));
+    swashm_ExternType ta = limits(SWASHM_EXTERN_TABLE, SWASHM_EQREF, 3, 0, 0);
+    swashm_Table *ht = swashm_newtable(s0, &ta, typed(SWASHM_EQREF));
+    EXPECT(ht && swashm_tablesize(ht)==3 && !swashm_tableget(ht, 2).as.ref);
+
+    EXPECT(swashm_gcbytes(0, 0, 0) > 0);
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        printf("api: M11 GC heap absent: GC instantiation not tested\n");
+        return;
+    }
+    EXPECT(swashm_globalset(hg, m11ref(SWASHM_ANYREF, swashm_i31(-3))) ==
+           SWASHM_OK);
+    EXPECT(swashm_globalget(hg).as.ref == swashm_i31(-3));
+    int ri = swashm_root(s0, swashm_i31(4));
+    int rn = swashm_root(s0, 0);
+    EXPECT(ri>=1 && rn>=1 && ri!=rn);
+    EXPECT(swashm_rootget(s0, ri) == swashm_i31(4));
+    EXPECT(!swashm_rootget(s0, rn));
+    swashm_unroot(s0, ri);
+    swashm_unroot(s0, rn);
+
+    swashm_Arena      scratch = {0, 0};
+    swashm_Str        in      = {m11gcwasm, COUNT(m11gcwasm)};
+    swashm_Load       ld      = swashm_load(&perm, scratch, in, 0);
+    EXPECT(ld.module);
+    if (!ld.module) {
+        printf("api: M11 GC modules fail to load: %.*s\n",
+               (int)ld.message.len, (char *)ld.message.data);
+        return;
+    }
+    swashm_Module *m = ld.module;
+
+    // A region of the bounds' sum (§3.8): the heap's at 4 KiB live
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 256;
+    swashm_Type       any = SWASHM_ANYREF;
+    swashm_ExternType hgt = limits(SWASHM_EXTERN_GLOBAL, SWASHM_EXTERNREF,
+                                   0, 0, 0);
+    swashm_ExternType hft = limits(SWASHM_EXTERN_FUNC, 0, 0, 0, 0);
+    hft.sig.params   = &any;
+    hft.sig.results  = &any;
+    hft.sig.nparams  = 1;
+    hft.sig.nresults = 1;
+    swashm_Size need = swashm_storebytes() + swashm_execbytes(&xc, 0) +
+                       swashm_instancebytes(m, 0) +
+                       swashm_externbytes(&hft, 0) +   // with its type
+                       swashm_externbytes(&hgt, 0) +
+                       swashm_gcbytes(4096, 0, 256);
+    swashm_Arena  r = region(need);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = swashm_newexec(s, &xc);
+    EXPECT(s && x);
+    if (!x) {
+        return;
+    }
+    swashm_Val hxv = m11ref(SWASHM_EXTERNREF, swashm_externref(1ull<<40));
+    swashm_Extern imports[2];
+    imports[0] = ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s,
+                     swashm_newfunctype(s, &any, 1, &any, 1), m11host, 0));
+    imports[1] = ext(SWASHM_EXTERN_GLOBAL, swashm_newglobal(s, &hgt, hxv));
+    EXPECT(imports[0].as.ptr && imports[1].as.ptr);
+    swashm_Result res = swashm_instantiate(x, m, imports, 2);
+    EXPECT(res.status==SWASHM_OK && res.instance);
+    if (!res.instance) {
+        printf("api: M11 instantiate: %.*s\n", (int)res.message.len,
+               (char *)res.message.data);
+        return;
+    }
+    swashm_Instance *inst = res.instance;
+
+    // Globals made by constant expressions at instantiation
+    unsigned long long g = m11global(inst, "g");
+    EXPECT(swashm_gckind(s, g) == SWASHM_GC_STRUCT);
+    EXPECT(swashm_gckind(s, m11global(inst, "b")) == SWASHM_GC_ARRAY);
+    EXPECT(m11global(inst, "a") == swashm_i31(-5));
+    EXPECT(m11global(inst, "e") == swashm_i31(3));
+    EXPECT(swashm_gckind(s, m11global(inst, "bx")) == SWASHM_GC_HOST);
+    EXPECT(m11global(inst, "ub") == hxv.as.ref);
+    swashm_Table *t = swashm_export(inst, S("t")).as.table;
+    EXPECT(t && swashm_gckind(s, swashm_tableget(t, 0).as.ref) ==
+                SWASHM_GC_STRUCT);
+    EXPECT(t && swashm_tableget(t, 1).as.ref==swashm_i31(9));
+    EXPECT(t && !swashm_tableget(t, 3).as.ref);
+
+    swashm_Func *fx = exportfunc(inst, "x");
+    swashm_Func *fy = exportfunc(inst, "y");
+    swashm_Val   arg = m11ref(SWASHM_ANYREF, g), out;
+    swashm_FuncType *ft = swashm_functypeof(fx);
+    arg.type = ft ? swashm_signature(ft).params[0] : 0;
+    swashm_Type pt = arg.type;
+    res = swashm_call(x, fx, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==7);
+    res = swashm_call(x, fy, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i64==-2);
+    swashm_Val i = i32v(2);
+    res = swashm_call(x, exportfunc(inst, "byte"), &i, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==44);
+    res = swashm_call(x, exportfunc(inst, "segsame"), 0, 0, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1);
+
+    // Checked at the boundary: not an object, or not of the type
+    swashm_Val bad = m11ref(pt, 8);
+    EXPECT(swashm_call(x, fx, &bad, 1, &out, 1).status == SWASHM_BADCALL);
+    bad.as.ref = m11global(inst, "b");      // an array for a struct
+    EXPECT(swashm_call(x, fx, &bad, 1, &out, 1).status == SWASHM_BADCALL);
+    bad.as.ref = 0;                         // null for (ref $pt)
+    EXPECT(swashm_call(x, fx, &bad, 1, &out, 1).status == SWASHM_BADCALL);
+
+    // A result is valid until Wasm next runs; a root keeps it for good
+    swashm_Val seven = i32v(77);
+    res = swashm_call(x, exportfunc(inst, "make"), &seven, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && swashm_gckind(s, out.as.ref)==
+                                    SWASHM_GC_STRUCT);
+    int rm = swashm_root(s, out.as.ref);
+    int rg = swashm_root(s, g);
+    EXPECT(rm>=1 && rg>=1 && rm!=rg);
+    swashm_Val n = i32v(20000);             // 20 MB made: collections
+    res = swashm_call(x, exportfunc(inst, "churn"), &n, 1, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    arg.as.ref = swashm_rootget(s, rm);
+    res = swashm_call(x, fx, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==77);
+    arg.as.ref = swashm_rootget(s, rg);
+    EXPECT(arg.as.ref == m11global(inst, "g"));     // moved together
+    res = swashm_call(x, fy, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i64==-2);
+    swashm_unroot(s, rm);
+    EXPECT(!swashm_rootget(s, rm));
+    swashm_unroot(s, rg);
+    EXPECT(swashm_call(x, exportfunc(inst, "x"), &arg, 1, &out, 1).status
+           == SWASHM_OK);
+
+    // A host function's GC results are checked
+    swashm_Func *fid = exportfunc(inst, "id");
+    swashm_Val   av  = m11ref(SWASHM_ANYREF, m11global(inst, "g"));
+    res = swashm_call(x, fid, &av, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.ref==m11seen);
+    EXPECT(swashm_gckind(s, out.as.ref) == SWASHM_GC_STRUCT);
+    m11mode = 1;
+    res = swashm_call(x, fid, &av, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+    m11mode = 0;
+
+    // The store is a GC store now: a module without GC is refused
+    swashm_Module *plain = loadf(addwasm, COUNT(addwasm),
+                                 SWASHM_F_V3 & ~SWASHM_F_GC);
+    EXPECT(swashm_instantiate(x, plain, 0, 0).status == SWASHM_BADCALL);
+
+    // OOM in an initializer traps, past gcmax
+    swashm_Str    bin = {m11bigwasm, COUNT(m11bigwasm)};
+    swashm_Module *mb = swashm_load(&perm, scratch, bin, 0).module;
+    swashm_Config c;
+    memset(&c, 0, sizeof(c));
+    c.gcmax = 1<<20;
+    swashm_Arena  rb = region(4<<20);
+    swashm_Store *sb = swashm_newstore(&rb, &c);
+    swashm_Exec  *xb = swashm_newexec(sb, &xc);
+    EXPECT(mb && xb);
+    if (mb && xb) {
+        res = swashm_instantiate(xb, mb, 0, 0);
+        EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+        EXPECT(streq(res.message, "out of memory in an initializer"));
+    }
+}
+#endif
+
+#if SWASHM_API_EXEC
 // Region sizing (§3.8), through the header alone: a region of exactly
 // the bounds' sum holds a store, an exec, the host's externs made at
 // importswasm's import types, a linker defining them, and two
@@ -3608,6 +4068,9 @@ int main(void)
     test_m9nofunc();
     test_m10();
     #if SWASHM_API_EXEC
+    test_m11();
+    test_m11cage();
+    test_m11mix();
     test_exec();
     test_v128();
     test_nest();

@@ -482,6 +482,33 @@ static void regionapi(swashm_Module *mem, swashm_Module *sub,
     expect(swashm_externbytes(&gx, 0) == regionobj<swashm_Global>() +
                                          4*(iz)sizeof(swashm_Global *));
 
+    // M11: a GC-traced type but exnref is the GC heap's root, in every
+    // store (gcrooted); i31 and the bottom types are not traced
+    swashm_Type gcroots[] = {
+        SWASHM_ANYREF, SWASHM_EQREF|SWASHM_NONNULL, SWASHM_STRUCTREF,
+        SWASHM_ARRAYREF, SWASHM_EXTERNREF, SWASHM_EXTERNREF|SWASHM_NONNULL,
+    };
+    for (i32 i = 0; i < countof(gcroots); i++) {
+        swashm_ExternType g = globaltype(gcroots[i], i&1);
+        expect(swashm_externbytes(&g, 0) == regionobj<swashm_Global>() +
+                                            gcrootbound(1, 0, 0));
+        swashm_ExternType t = tabletype(gcroots[i], 5, 0, 0);
+        expect(swashm_externbytes(&t, 0) == regionobj<swashm_Table>() +
+                                            40 + 7 + gcrootbound(0, 1, 0));
+    }
+    swashm_Type gcplain[] = {
+        SWASHM_I31REF, SWASHM_NULLREF, SWASHM_NULLEXTERNREF,
+    };
+    for (i32 i = 0; i < countof(gcplain); i++) {
+        swashm_ExternType g = globaltype(gcplain[i], 0);
+        expect(swashm_externbytes(&g, 0) == regionobj<swashm_Global>());
+    }
+    swashm_Config young = {};
+    young.gcyoung = 1;
+    expect(swashm_externbytes(&gi, &young) == -1);
+    expect(swashm_execbytes(0, &young) == -1);
+    expect(swashm_instancebytes(mem, &young) == -1);
+
     swashm_ExternType b = {};
     expect(swashm_externbytes(0, 0) == -1);
     expect(swashm_externbytes(&b, 0) == -1);

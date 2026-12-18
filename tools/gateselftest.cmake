@@ -171,8 +171,9 @@ expect(designfiles.cmake "no tests/unit_.*inc under"
 
 # designcode: a tree with a version, run()'s macros and host call and
 # h_tail.inc's copy, a verifier table and helper, a regress directory,
-# two sources and a baseline, against a design that agrees, then designs
-# and trees that each break one (codetree3: the copy drifts)
+# two sources, a baseline and run.py's GC limit, against a design that
+# agrees, then designs and trees that each break one (codetree3: the
+# copy drifts)
 set(croot "${DIR}/codetree")
 file(REMOVE_RECURSE "${croot}")
 file(WRITE "${croot}/swashm.h" "#define SWASHM_VERSION      \"1.2.3\"\n")
@@ -215,6 +216,7 @@ file(WRITE "${croot}/src/defs.cpp"
   "[[maybe_unused]] static constexpr i32 accfield(u32 flags)\n{\n}\n"
   "static constexpr i32 exnclasses[EXN_NCLASS] = {\n    16, 32,\n};\n")
 file(WRITE "${croot}/fuzz/regress/fuzz_t/x" "")
+file(WRITE "${croot}/bench/run.py" "GC_JUDGED = {\"gc_tree\"}\nGC_LIMIT = 1.30\n")
 file(WRITE "${croot}/bench/baseline.md"
   "Runs: clang 2 runs, worst 1.1x (a 0.5 s arm)\nand 1.2x. GCC 1 runs, worst 1.0x; done.\n")
 set(c71 "### 7.1 Dispatch\n\n`OA`, `NEXT`, `PUT` and `TRAP`.\n\n")
@@ -231,7 +233,9 @@ string(CONCAT c95 "### 7.3 Calls\n\n`otherhost` and `tailhost` copy it.\n\n"
         "**CTest wiring**: `TIMEOUT 300`.\n\n"
         "### 9.3 Tests\n\n| `smith-census` | it |\n\n"
         "### 9.5 Fuzzing\n\n`fuzz_t` has some.\n\n")
-string(CONCAT c12 "### 12.1 Rules\n\n`src/interp.cpp`\n\n### 12.2 M\n\n"
+string(CONCAT c12 "### 11.8 GC\n\nThe kernels run within 1.30x of\ntheir twins; 1.15x is an aim.\n\n"
+        "### 12.1 Rules\n\n`src/interp.cpp`\n\n### 12.2 M\n\n"
+        "Gate: the `gc_*` kernels within 1.30x of their twins.\n\n"
         "| `verify.cpp`, `defs.cpp`, `exn.cpp` |\n\n**M6: x.**\n\n| a | `h_x.inc`, `h_tail.inc` |\n"
         "| b | `irops_x.inc` |\n\nResult: two agents (a, b).\n\n")
 string(CONCAT c117 "### 11.7 Exceptions\n\n1. Search, past `TCALLX` or `TCALLR`.\n"
@@ -285,6 +289,10 @@ string(REPLACE " or `TCALLR`" "" c117t "${c12}")
 file(WRITE "${DIR}/c117t.md" "${c14}${c613}${c71}${c74}${c95}${c117t}")
 string(REPLACE "`callhostfn` saves" "`callhost` saves" c117p "${c12}")
 file(WRITE "${DIR}/c117p.md" "${c14}${c613}${c71}${c74}${c95}${c117p}")
+string(REPLACE "within 1.30x of\ntheir" "within 1.15x of\ntheir" c118 "${c12}")
+file(WRITE "${DIR}/c118.md" "${c14}${c613}${c71}${c74}${c95}${c118}")
+string(REPLACE "kernels within 1.30x" "kernels within 1.15x" c122g "${c12}")
+file(WRITE "${DIR}/c122g.md" "${c14}${c613}${c71}${c74}${c95}${c122g}")
 set(cargs "-DROOT=${croot}")
 expect(designcode.cmake pass ${cargs} "-DDESIGN=${DIR}/cok.md")
 expect(designcode.cmake "disagrees: version:design:1.2.4\n"
@@ -331,6 +339,10 @@ expect(designcode.cmake "disagrees: 11.7:tail:TCALLR\n"
        ${cargs} "-DDESIGN=${DIR}/c117t.md")
 expect(designcode.cmake "disagrees: 11.7:pins:callhost\n"
        ${cargs} "-DDESIGN=${DIR}/c117p.md")
+expect(designcode.cmake "disagrees: 11.8:gclimit:1.30\n"
+       ${cargs} "-DDESIGN=${DIR}/c118.md")
+expect(designcode.cmake "disagrees: 12.2:gclimit:1.30\n"
+       ${cargs} "-DDESIGN=${DIR}/c122g.md")
 file(COPY "${croot}/" DESTINATION "${DIR}/codetree3")
 file(WRITE "${DIR}/codetree3/src/h_tail.inc"
   "#if 1\n  tailhost:\n    SYNC;\n    fuel = (i64)t0;\n    goto *ip->h;\n")

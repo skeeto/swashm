@@ -96,6 +96,9 @@ static void putvaltype(Buf *b, u8 t)
     if (t == T_FUNCNN) {
         putbyte(b, 0x64);
         putbyte(b, T_FUNCREF);
+    } else if (isgcconcrete(t)) {   // smith_gc.cpp
+        putbyte(b, 0x63);
+        putsleb(b, gcbase + t - T_GCREF);
     } else if (isconcrete(t)) {
         putbyte(b, nonnull(t) ? 0x64 : 0x63);
         putsleb(b, heapidx(t));
@@ -109,6 +112,8 @@ static void putheaptype(Buf *b, u8 t)
 {
     if (isconcrete(t)) {
         putsleb(b, heapidx(t));
+    } else if (isgcconcrete(t)) {   // smith_gc.cpp
+        putsleb(b, gcbase + t - T_GCREF);
     } else {
         putbyte(b, nullableof(t));
     }

@@ -8,7 +8,10 @@
 // mark and sweep from exact roots (every exec's frames through their
 // reference maps, x->exn, the pins, traced globals and tables), its work
 // paid as debt. Part of the TCB (§9.1): every word is checked with
-// exnget before anything follows it. Owner: M10 exnheap.
+// exnget before anything follows it. Owner: M10 exnheap; M11 heap for
+// the GC hooks: frames of GC modules read through their exact maps,
+// and in a store whose GC objects hold exnrefs a joint mark with the GC
+// heap (§11.8: gcexntrace, exnmarkword, gcexnmark).
 //
 // Free cells. A block's cells are all live objects or free cells, told
 // apart by Exn.nslots, EXN_FREECELL in a free one, whose tag field links
@@ -81,6 +84,7 @@ static byte *exntake(swashm_Store *s, i64 len, b32 inject)
     }
     byte *r = a->beg + pad;
     a->beg += pad + (iz)len;
+    xset(r, 0, (iz)len);            // funcword trusts the front (store.cpp)
     return r;
 }
 
@@ -360,10 +364,21 @@ static iz exnbound(i64 live, i32 slots, i64 roots)
 
 // Collection
 
+struct GcMark;                      // gc.cpp's
+
 struct ExnMark {
-    ExnHeap *h;
-    i32      gray;                  // the gray stack's top slot, or -1
-    i64      work;                  // words examined
+    ExnHeap      *h;
+    i32           gray;             // the gray stack's top slot, or -1
+    i64           work;             // words examined
+    // M11, a joint mark with the GC heap (§11.8): GC-traced payload
+    // slots go through gcexnmark into gc, gcexntrace's mark, and the
+    // extra roots of exncollect are its GC roots too
+    swashm_Store *s;
+    b32           cross;
+    GcMark       *gc;
+    CanonType    *t;
+    u64          *extra;
+    b32           results;
 };
 
 // Mark the object w names, if any: every candidate goes through exnget.
@@ -374,6 +389,48 @@ static void exnmark(ExnMark *m, u64 w)
     if (o && !m->h->mark[o->slot]) {
         m->h->mark[o->slot] = (u32)(m->gray + 2);
         m->gray = (i32)o->slot;
+    }
+}
+
+// Trace o's payload: its exnref slots marked, and in a joint mark its
+// GC-traced slots through gcexnmark. Work counts the traced slots.
+static void exntrace(ExnMark *m, Exn *o)
+{
+    CanonType *t     = o->tag->type;
+    u64       *slots = exnpayload(o);
+    for (i32 i = 0, k = 0; i < t->nparams; i++) {
+        u64 cv = t->vals[i];
+        if (cvtraced(cv)) {
+            exnmark(m, slots[k]);
+            m->work++;
+        } else if (m->cross && cvgctraced(m->s, cv)) {
+            gcexnmark(m->s, slots[k]);
+            m->work++;
+        }
+        k += (cv & 0xff)==VT_V128 ? 2 : 1;
+    }
+}
+
+static void exndrain(ExnMark *m)
+{
+    while (m->gray >= 0) {
+        i32 i   = m->gray;
+        m->gray = (i32)m->h->mark[i] - 2;
+        exntrace(m, m->h->slots[i].obj);
+    }
+}
+
+// The joint mark's callback (M11, §11.8: gcexntrace): mark the
+// exception w names, if any, then trace every exception marked and not
+// yet traced, so that gcexntrace's GC mark sees their payloads before
+// it goes on. gcexnmark only marks, so this never recurses. Nothing
+// outside a joint mark.
+static void exnmarkword(swashm_Store *s, u64 w)
+{
+    ExnMark *m = s->exns.joint;
+    if (m) {
+        exnmark(m, w);
+        exndrain(m);
     }
 }
 
@@ -397,12 +454,52 @@ static void exnmarktyped(ExnMark *m, CanonType *t, u64 *slots)
     exnmarkvals(m, t->vals, t->nparams, slots);
 }
 
+// A GC module's frame (M11, §11.8): the slots of its exact maps whose
+// pattern bits are set, all of them, since this collector never writes
+// a slot and checks every candidate with exnget, so a call in progress
+// is read conservatively, as M10 does. Work in Wasm terms, nlocals +
+// mapwasm. A map is absent where no traced value is on the stack, and
+// present, nodes or not, where one is: a Code whose traced values are
+// all aliases of traced locals has maps and no nodes (§11.8).
+static void exnmarkexact(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
+                         i32 cell)
+{
+    CodeGc *cg = c->gc;
+    for (i32 i = 0; i < c->nreflocals; i++) {
+        RefSpan r = c->reflocals[i];
+        i32     p = cg->spanpats[i];
+        for (i32 k = 0; k < r.n; k++) {
+            if (p<0 || (mod->refbits[p + k/32]>>(k%32) & 1)) {
+                exnmark(m, fp[r.slot+k]);
+            }
+        }
+    }
+    RefMap *map = c->nrefmaps ? refmapat(c, cell) : 0;
+    for (i32 n = map ? map->top : -1; n >= 0; n = c->refnodes[n].up) {
+        RefNode *r = c->refnodes + n;
+        i32      p = cg->nodepats[n];
+        for (i32 k = 0; k < r->n; k++) {
+            if (p<0 || (mod->refbits[p + k/32]>>(k%32) & 1)) {
+                exnmark(m, fp[r->slot+k]);
+            }
+        }
+    }
+    m->work += cg->nlocals + (map ? cg->mapwasm[map - c->refmaps] : 0);
+}
+
 // A frame of c at fp paused at cell: its traced locals, and the traced
 // temps of the map there. A Code with refnodes has a map at every pause
 // point; a missing one is a translator bug, which test builds trap on
-// and release builds survive (§11.7: an early free, then INTERNAL).
-static void exnmarkframe(ExnMark *m, Code *c, u64 *fp, i32 cell)
+// and release builds survive (§11.7: an early free, then INTERNAL). A
+// GC module's frame is exnmarkexact's, whose Code may have maps without
+// nodes.
+static void exnmarkframe(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
+                         i32 cell)
 {
+    if (c->gc) {
+        exnmarkexact(m, mod, c, fp, cell);
+        return;
+    }
     for (i32 i = 0; i < c->nreflocals; i++) {
         RefSpan r = c->reflocals[i];
         for (i32 k = 0; k < r.n; k++) {
@@ -447,7 +544,7 @@ static void exnmarkregs(ExnMark *m, swashm_Exec *x, Regs *r)
     for (;;) {
         Code *c = inst ? codeat(inst->module, ip) : 0;
         if (c) {
-            exnmarkframe(m, c, fp, (i32)(ip - c->ir));
+            exnmarkframe(m, inst->module, c, fp, (i32)(ip - c->ir));
         }
         if (rec <= x->recs) {
             return;
@@ -478,7 +575,14 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
 {
     ExnCollected r = {};
     ExnHeap     *h = &s->exns;
-    ExnMark      m = {h, -1, 0};
+    ExnMark      m = {};
+    m.h       = h;
+    m.gray    = -1;
+    m.s       = s;
+    m.cross   = s->gc.exnfields && gccaged(&s->gc);
+    m.t       = t;
+    m.extra   = extra;
+    m.results = results;
 
     // Roots
     for (swashm_Exec *x = s->execs; x; x = x->next) {
@@ -515,13 +619,15 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
     }
     i64 rootwords = m.work;
 
-    // Trace payloads, by each object's tag type
-    while (m.gray >= 0) {
-        i32 i  = m.gray;
-        m.gray = (i32)h->mark[i] - 2;
-        Exn *o = h->slots[i].obj;
-        exnmarktyped(&m, o->tag->type, exnpayload(o));
+    // Trace payloads, by each object's tag type; in a store with GC
+    // objects holding exnrefs, jointly with a mark of the GC heap
+    // (M11, §11.8), which leaves no exception to trace
+    if (m.cross) {
+        h->joint = &m;
+        m.work  += gcexntrace(s);
+        h->joint = 0;
     }
+    exndrain(&m);
 
     // Sweep the slots: free the unmarked, retiring a slot whose
     // generation would wrap, and clear every mark
@@ -836,7 +942,10 @@ static i32 unwind(swashm_Exec *x, i32 how)
                           cl->kind==CL_CATCHALLREF);
     iz      size = made ? exnsize(tag->type->pslots) : 0;
     i32     k    = made ? exnclass(size) : -1;
-    if (!exnmakeroom(x, k, tag->type, payload, word)) {
+    gcleave(x);                     // a joint mark reads the GC heap
+    b32     room = exnmakeroom(x, k, tag->type, payload, word);
+    gcenter(x);
+    if (!room) {
         x->debt = 0;
         return SWASHM_OOM;
     }

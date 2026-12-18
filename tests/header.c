@@ -21,7 +21,7 @@ static void chaos(void *ctx, unsigned long long *slots, int nslots)
 int header_testhooks(void);
 int header_testhooks(void)
 {
-    swashm_Test     hooks = {1, 0, chaos, 0};
+    swashm_Test     hooks = {1, 0, chaos, 0, 0};
     swashm_TestWork work;
     swashm_testset(&hooks);
     work = swashm_testwork();
@@ -46,7 +46,7 @@ int header_check(swashm_Arena *perm, swashm_Arena scratch, swashm_Arena *region)
     swashm_Str        bytes = {wasm, (swashm_Size)sizeof(wasm)};
     swashm_LoadConfig conf  = {SWASHM_F_V2, SWASHM_LOAD_NAMES};
     swashm_Load       ld    = swashm_load(perm, scratch, bytes, &conf);
-    swashm_Config     sconf = {0, 0, 0, 0, 0};
+    swashm_Config     sconf = {0, 0, 0, 0, 0, 0, 0};
     swashm_Store     *store = swashm_newstore(region, &sconf);
     swashm_Exec      *exec  = swashm_newexec(store, 0);
     swashm_Type       params[2] = {SWASHM_I32, SWASHM_FUNCREF | SWASHM_NONNULL};
@@ -72,7 +72,7 @@ int header_check(swashm_Arena *perm, swashm_Arena scratch, swashm_Arena *region)
 int header_sizes(swashm_Module *, swashm_FuncType *);
 int header_sizes(swashm_Module *m, swashm_FuncType *type)
 {
-    swashm_Config     conf = {0, 0, 0, 0, 0};
+    swashm_Config     conf = {0, 0, 0, 0, 0, 0, 0};
     swashm_ExecConfig xc   = {0, 0, 0};
     swashm_ExternType et;
     swashm_Size       need;

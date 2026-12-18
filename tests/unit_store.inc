@@ -10,7 +10,8 @@
 // resume, nesting and the start function on run()'s M0 handlers alone.
 // Owner: M2 embed; M7 memh adds the i64 memories, tables and offsets;
 // M9 embed the concrete reference types, subtyped imports and cvword;
-// M10 embed the exception boundary (unit_storem10).
+// M10 embed the exception boundary (unit_storem10); M11 embed the GC
+// boundary (unit_storem11).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -164,17 +165,26 @@ static swashm_Arena storeregion(iz len)
     return r;
 }
 
-static swashm_Module *storeload(u8 *wasm, iz len)
+// Load with features f, 0 for everything implemented (GC included).
+static swashm_Module *storeloadf(u8 *wasm, iz len, u32 f)
 {
     if (!unit_storepermarena.beg) {
         unit_storepermarena.beg = unit_storeperm;
         unit_storepermarena.end = unit_storeperm + countof(unit_storeperm);
     }
+    swashm_LoadConfig conf = {};
+    conf.features = f;
     swashm_Arena p  = {unit_storepermarena.beg, unit_storepermarena.end};
-    swashm_Load  ld = swashm_load(&p, swashm_Arena{}, swashm_Str{wasm, len}, 0);
+    swashm_Load  ld = swashm_load(&p, swashm_Arena{}, swashm_Str{wasm, len},
+                                  &conf);
     expect(ld.module != 0);
     unit_storepermarena.beg = p.beg;
     return ld.module;
+}
+
+static swashm_Module *storeload(u8 *wasm, iz len)
+{
+    return storeloadf(wasm, len, 0);
 }
 
 #define LOADW(w) storeload(w, countof(w))
@@ -724,6 +734,88 @@ static void unit_storerefs()
     xt = swashm_externtype(extfunc(f1));
     expect(xt.kind==SWASHM_EXTERN_FUNC && !xt.sig.nparams && !xt.sig.nresults);
     expect(!swashm_externtype(swashm_Extern{}).kind);
+}
+
+// Functions left in a region by an earlier store at the same address
+// match funcword's magic and store checks, and their type pointers lead
+// into whatever the new store put there (M11 gate round v1, fuzz_chaos):
+// funcword takes words below the allocated front alone, and every block
+// taken there is zeroed, a grown table's spare tail and an exception
+// heap block included.
+static b32 unit_stalein(swashm_Func **old, i32 n, void *beg, iz len)
+{
+    b32 some = 0;
+    for (i32 i = 0; i < n; i++) {
+        uptr p = (uptr)old[i];
+        some |= p>=(uptr)beg && p+sizeof(swashm_Func)<=(uptr)beg+(uz)len;
+    }
+    return some;
+}
+
+static void unit_storestale()
+{
+    enum { NOLD = 160 };
+    swashm_Arena  r  = storeregion(4<<20);
+    swashm_Arena  r1 = r;
+    swashm_Store *s1 = swashm_newstore(&r1, 0);
+    swashm_FuncType *ft1 = storetype(s1, "r:");
+    swashm_Func  *old[NOLD];
+    for (i32 i = 0; i < NOLD; i++) {
+        old[i] = swashm_newfunc(s1, ft1, unit_hostnop, 0);
+        expect(old[i] != 0);
+    }
+
+    swashm_Arena  r2 = r;
+    swashm_Store *s2 = swashm_newstore(&r2, 0);
+    swashm_FuncType *ft2 = storetype(s2, "r:");
+    swashm_Func  *f  = swashm_newfunc(s2, ft2, unit_hostnop, 0);
+    expect(s2==s1 && f);
+    if (s2!=s1 || !f) {
+        return;
+    }
+    expect(funcword(s2, (u64)(uptr)f));
+    for (i32 i = 0; i < NOLD; i++) {
+        expect(funcword(s2, (u64)(uptr)old[i]) == (old[i]==f));
+    }
+    swashm_ExternType gt = globaltype(SWASHM_FUNCREF, 1);
+    swashm_Val a = valtyped(SWASHM_FUNCREF);
+    a.as.func = old[NOLD-1];
+    expect(!swashm_newglobal(s2, &gt, a));
+
+    // A table regrown into a new block past another object: its spare
+    // tail, now below the front, holds no stale function
+    swashm_ExternType tt = tabletype(SWASHM_FUNCREF, 64, 1024, 1);
+    swashm_Table *t = swashm_newtable(s2, &tt, valtyped(SWASHM_FUNCREF));
+    expect(t && swashm_newfunc(s2, ft2, unit_hostnop, 0));
+    expect(t && swashm_tablegrow(t, 1, valtyped(SWASHM_FUNCREF))==64);
+    if (t) {
+        iz spare = (iz)(t->cap - t->size)*8;
+        expect(unit_stalein(old, NOLD, t->elems+t->size, spare));
+    }
+    for (i32 i = 0; i < NOLD; i++) {
+        expect(funcword(s2, (u64)(uptr)old[i]) == (old[i]==f));
+    }
+
+    // An exception heap block, mostly unwritten by one small exception
+    swashm_Tag *tag = swashm_newtag(s2, storetype(s2, "i:"));
+    swashm_Val  v   = vali32(1);
+    expect(tag && swashm_newexn(s2, tag, &v, 1));
+    expect(s2->exns.nblocks == 1);
+    if (s2->exns.nblocks == 1) {
+        expect(unit_stalein(old, NOLD, s2->exns.blocks[0], EXN_BLOCK));
+    }
+    for (i32 i = 0; i < NOLD; i++) {
+        expect(funcword(s2, (u64)(uptr)old[i]) == (old[i]==f));
+    }
+
+    // At the API, as a call's argument
+    swashm_Exec *x2 = swashm_newexec(s2, 0);
+    expect(x2 != 0);
+    if (x2) {
+        expect(swashm_call(x2, f, &a, 1, 0, 0).status == SWASHM_BADCALL);
+        a.as.func = f;
+        expect(swashm_call(x2, f, &a, 1, 0, 0).status == SWASHM_OK);
+    }
 }
 
 
@@ -2053,7 +2145,7 @@ static void unit_storem9()
     va.as.func = fb;                        //   types are exact
     expect(!toslots(s, ta, va, slot));
     expect(slotok(s, ta, wb) && !slotok(s, ta, 0) && !slotok(s, tb, wa));
-    swashm_Val fv = fromslots(ta, &wb);
+    swashm_Val fv = fromslots(s, ta, &wb);
     expect(fv.type==ta && fv.as.func==fb);
 
     // Host-made tables and globals of concrete types: a non-null table
@@ -2398,6 +2490,426 @@ static void unit_storem10()
     }
 }
 
+// M11 (§11.8): the config's GC fields, the store's mode, GC words at the
+// boundary, and swashm_gckind over a forged cage.
+static void unit_storem11()
+{
+    expect(gcbound(0, 0, 0) > 0);
+
+    // gcyoung is reserved; gcmax caps the cage, 8-aligned, at least the
+    // pad, at most GC_MAXEXT
+    swashm_Config c = {};
+    c.gcyoung = 1;
+    swashm_Arena r0 = storeregion(1<<12);
+    expect(!swashm_newstore(&r0, &c) && r0.beg!=r0.end);
+    expect(swashm_execbytes(0, &c) == -1);
+    swashm_ExternType gi = globaltype(SWASHM_I32, 0);
+    expect(swashm_externbytes(&gi, &c) == -1);
+    struct { u64 gcmax, max; } caps[] = {
+        {0, GC_MAXEXT}, {1, GC_PAD}, {100007, 100000},
+        {GC_MAXEXT, GC_MAXEXT}, {~(u64)0, GC_MAXEXT},
+    };
+    for (iz i = 0; i < countof(caps); i++) {
+        c = {};
+        c.gcmax = caps[i].gcmax;
+        swashm_Arena  r = storeregion(1<<12);
+        swashm_Store *s = swashm_newstore(&r, &c);
+        expect(s && s->gc.max==caps[i].max && s->gc.freeroot==-1);
+        expect(s && !s->gc.mode && !gccaged(&s->gc) && gcverify(s));
+    }
+
+    // The first instantiation of a module that needs a mode fixes it;
+    // the other kind is BADCALL, changing nothing. A failed one (LINKERR)
+    // fixes nothing, and nor does a GC module that uses no GC (gcmod,
+    // gcmodeof: fix design v1), which fits either mode. wi31's ref.i31
+    // needs the GC mode.
+    static u8 wi31[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01,
+        0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x0a, 0x09, 0x01, 0x07,
+        0x00, 0x41, 0x00, 0xfb, 0x1c, 0x1a, 0x0b,
+    };
+    u32            nogc  = SWASHM_F_V3 & ~SWASHM_F_GC;
+    swashm_Module *plain = storeloadf(wsegments, countof(wsegments), nogc);
+    swashm_Module *gcmod = LOADW(wsegments);
+    swashm_Module *gcuse = LOADW(wi31);
+    swashm_Module *imp   = LOADW(wimports);
+    if (!plain || !gcmod || !gcuse || !imp) {
+        return;
+    }
+    expect(gcmod->features & SWASHM_F_GC);
+    expect(gcmodeof(plain)==GCM_PLAIN && gcmodeof(gcmod)==GCM_NONE);
+    expect(gcuse->gcops && gcmodeof(gcuse)==GCM_GC);
+    swashm_ExecConfig xc = {};
+    xc.stack  = 1<<14;
+    xc.frames = 64;
+    for (i32 k = 0; k < 2; k++) {
+        swashm_Arena  r = storeregion(1<<20);
+        swashm_Store *s = swashm_newstore(&r, 0);
+        swashm_Exec  *x = swashm_newexec(s, &xc);
+        expect(s && x);
+        if (!x) {
+            return;
+        }
+        swashm_Extern none[5] = {};
+        expect(swashm_instantiate(x, imp, none, 5).status == SWASHM_LINKERR);
+        expect(s->gc.mode == GCM_NONE);
+        expect(swashm_instantiate(x, gcmod, 0, 0).status == SWASHM_OK);
+        expect(s->gc.mode == GCM_NONE);
+        if (k) {
+            expect(swashm_instantiate(x, gcuse, 0, 0).status == SWASHM_OK);
+            expect(s->gc.mode == GCM_GC);
+        } else {
+            expect(swashm_instantiate(x, plain, 0, 0).status == SWASHM_OK);
+            expect(s->gc.mode == GCM_PLAIN);
+        }
+        expect(swashm_instantiate(x, gcmod, 0, 0).status == SWASHM_OK);
+        byte *front = s->region.beg;
+        byte *back  = s->region.end;
+        swashm_Module *other = k ? plain : gcuse;
+        expect(swashm_instantiate(x, other, 0, 0).status == SWASHM_BADCALL);
+        expect(s->region.beg==front && s->region.end==back);
+        expect(s->gc.mode == (k ? GCM_GC : GCM_PLAIN));
+    }
+
+    // A GC module without struct or array types still gives the store a
+    // type table with the box's record, beside the cage: handlers index
+    // it unchecked (gate r0's fuzz_verify finding, a null table)
+    for (i32 i = 0; i < gcmod->ntypes; i++) {
+        expect(gcmod->types[i].kind!=DT_STRUCT &&
+               gcmod->types[i].kind!=DT_ARRAY);
+    }
+    {
+        swashm_Arena  r = storeregion(1<<20);
+        swashm_Store *s = swashm_newstore(&r, 0);
+        swashm_Exec  *x = s ? swashm_newexec(s, &xc) : 0;
+        expect(x && swashm_instantiate(x, gcmod, 0, 0).status==SWASHM_OK);
+        expect(s && s->gc.view.top && s->gc.view.tab);
+        if (s && s->gc.view.tab) {
+            expect((s->gc.view.tab[(i32)GC_BOXREC+GT_INFO] & 0x7f) == GR_BOX);
+        }
+    }
+
+    // GC types at the boundary: null where nullable, never a word that
+    // names nothing in the cage; i31 words where the type holds them
+    swashm_Arena  r = storeregion(1<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    expect(s);
+    if (!s) {
+        return;
+    }
+    swashm_Type gctypes[] = {
+        SWASHM_ANYREF, SWASHM_EQREF, SWASHM_I31REF, SWASHM_STRUCTREF,
+        SWASHM_ARRAYREF, SWASHM_NULLREF,
+    };
+    for (iz i = 0; i < countof(gctypes); i++) {
+        swashm_Type t  = gctypes[i];
+        swashm_Type tn = t | SWASHM_NONNULL;
+        expect(cvcheck(s, t) == ((t & 0xff) | VT_NULLABLE));
+        expect(cvcheck(s, tn) == (t & 0xff));
+        swashm_ExternType gt = globaltype(t, 1);
+        swashm_Global    *g  = swashm_newglobal(s, &gt, valtyped(t));
+        expect(g && !swashm_globalget(g).as.ref);
+        gt = globaltype(tn, 0);
+        expect(!swashm_newglobal(s, &gt, valtyped(tn)));
+        swashm_Val v = valtyped(t);
+        u64 forged[] = {8, GC_PAD+8, 0x100000000u, (u64)1<<40 | 1, 4};
+        for (iz k = 0; k < countof(forged); k++) {
+            v.as.ref = forged[k];
+            expect(swashm_globalset(g, v) == SWASHM_BADCALL);
+        }
+        v.as.ref = swashm_i31(-7);
+        b32 i31 = t!=SWASHM_STRUCTREF && t!=SWASHM_ARRAYREF &&
+                  t!=SWASHM_NULLREF;
+        expect((swashm_globalset(g, v)==SWASHM_OK) == i31);
+        swashm_ExternType tt = tabletype(t, 2, 0, 0);
+        swashm_Table     *tb = swashm_newtable(s, &tt, valtyped(t));
+        expect(tb && swashm_tablesize(tb)==2);
+        expect(!swashm_tableget(tb, 1).as.ref);
+    }
+    swashm_Val ev = valtyped(SWASHM_EXTERNREF);
+    ev.as.ref = swashm_i31(5);              // an externalized i31: not
+    swashm_ExternType et = globaltype(SWASHM_EXTERNREF, 1);  // before a
+    swashm_Global    *eg = swashm_newglobal(s, &et, ev);     // GC module
+    expect(!eg);
+    ev.as.ref = swashm_externref(1ull<<40);
+    expect(swashm_newglobal(s, &et, ev));
+
+    // enter hands the store's view to the exec and back
+    swashm_Exec *x = swashm_newexec(s, &xc);
+    swashm_Result ri = x ? swashm_instantiate(x, plain, 0, 0)
+                         : swashm_Result{};
+    swashm_Extern fe = ri.instance ? swashm_export(ri.instance, swashm_str("a"))
+                                   : swashm_Extern{};
+    swashm_Func  *f  = fe.kind==SWASHM_EXTERN_FUNC ? fe.as.func : 0;
+    expect(f != 0);
+    if (f) {
+        s->gc.view.limit = 4321;            // no cage: never read
+        x->gc = GcView{};
+        swashm_Val res = {};
+        expect(swashm_call(x, f, 0, 0, &res, 1).status == SWASHM_OK);
+        expect(x->gc.limit==4321 && s->gc.view.limit==4321);
+        s->gc.view.limit = GC_NOCAGE;       // the stand-in again
+    }
+
+    // swashm_gckind over a forged cage: a struct record at GC_FIRSTREC,
+    // an array of i16 at GC_FIRSTREC+8, the box at GC_BOXREC
+    static u8  cage[GC_PAD + 256];
+    static u32 tab[64];
+    GcView saved = s->gc.view;
+    i32    ntab  = s->gc.ntab;
+    u32 bx = GC_BOXREC, st = GC_FIRSTREC, ar = GC_FIRSTREC + 8;
+    tab[bx+GT_INFO]    = GR_BOX;
+    tab[bx+GT_SIZE]    = 16;
+    tab[bx+GT_DISPLAY] = bx;
+    tab[st+GT_INFO]    = GR_STRUCT;
+    tab[st+GT_SIZE]    = 24;
+    tab[st+GT_DISPLAY] = st;
+    tab[ar+GT_INFO]    = GR_ARRAY | 1<<8;   // depth 1, under the struct
+    tab[ar+GT_SIZE]    = 2;
+    tab[ar+GT_DISPLAY] = st;
+    tab[ar+GT_DISPLAY+1] = ar;
+    s->gc.view.top = cage + sizeof(cage);
+    s->gc.view.ext = sizeof(cage);
+    s->gc.view.tab = tab;
+    s->gc.ntab     = countof(tab);
+    struct { u64 w; u32 type, len; i32 kind; } objs[] = {
+        {GC_PAD+24,  st,          0,   SWASHM_GC_STRUCT},
+        {GC_PAD+48,  ar,          19,  SWASHM_GC_ARRAY},   // 8+38 -> 48
+        {GC_PAD+64,  bx,          0,   SWASHM_GC_HOST},
+        {GC_PAD+80,  ar,          37,  -1},    // 8+74 -> 88: past the pad
+        {GC_PAD+104, st+1,        0,   -1},    // no record start
+        {GC_PAD+112, 0,           0,   -1},    // no record
+        {GC_PAD+120, 60,          0,   -1},    // display past the table
+        {GC_PAD+128, ar|1u<<28,   0,   SWASHM_GC_ARRAY},   // flags ignored
+        {GC_PAD+256, ar,          ~0u, -1},    // a length past the cage
+    };
+    for (iz i = 0; i < countof(objs); i++) {
+        GcHeader h = {objs[i].type, objs[i].len};
+        xcpy(cage + sizeof(cage) - objs[i].w, &h, sizeof(h));
+    }
+    for (iz i = 0; i < countof(objs); i++) {
+        expect(swashm_gckind(s, objs[i].w) == objs[i].kind);
+    }
+    u64 nonobj[] = {
+        GC_PAD+24+4, GC_PAD+24+sizeof(cage), (u64)1<<32 | (GC_PAD+24),
+        GC_PAD, 8, 0x7ffffff4,
+    };
+    for (iz i = 0; i < countof(nonobj); i++) {
+        expect(swashm_gckind(s, nonobj[i]) == -1);
+    }
+    s->gc.view.ext = GC_PAD + 40;           // the array lies past ext
+    expect(swashm_gckind(s, GC_PAD+24) == SWASHM_GC_STRUCT);
+    expect(swashm_gckind(s, GC_PAD+48) == -1);
+    expect(swashm_gckind(0, GC_PAD+24) == -1);
+    expect(swashm_gckind(s, 0) == SWASHM_GC_NULL);
+    expect(swashm_gckind(s, swashm_i31(1<<30)) == SWASHM_GC_I31);
+    expect(swashm_gckind(s, swashm_externref(1ull<<50)) == SWASHM_GC_HOST);
+    expect(!swashm_root(s, 0x7ffffff4) && !swashm_root(0, 0));
+    expect(!swashm_root(s, GC_PAD+48));
+    s->gc.view = saved;
+    s->gc.ntab = ntab;
+}
+
+// (module (type $s (struct (field i32))) (type $a (array (ref $s)))
+//   (elem $e (ref $s) (item (struct.new $s (i32.const 7)))
+//                     (item (struct.new $s (i32.const 8))))
+//   (elem $f funcref (ref.func $drop))
+//   (func $drop (export "drop") (elem.drop $e) (elem.drop $f))
+//   (func (export "len") (result i32)
+//     (array.len (array.new_elem $a $e (i32.const 0) (i32.const 0)))))
+static u8 welemdrop[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x10, 0x04, 0x5f,
+    0x01, 0x7f, 0x00, 0x5e, 0x64, 0x00, 0x00, 0x60, 0x00, 0x00, 0x60, 0x00,
+    0x01, 0x7f, 0x03, 0x03, 0x02, 0x02, 0x03, 0x07, 0x0e, 0x02, 0x04, 0x64,
+    0x72, 0x6f, 0x70, 0x00, 0x00, 0x03, 0x6c, 0x65, 0x6e, 0x00, 0x01, 0x09,
+    0x17, 0x02, 0x05, 0x64, 0x00, 0x02, 0x41, 0x07, 0xfb, 0x00, 0x00, 0x0b,
+    0x41, 0x08, 0xfb, 0x00, 0x00, 0x0b, 0x05, 0x70, 0x01, 0xd2, 0x00, 0x0b,
+    0x0a, 0x17, 0x02, 0x08, 0x00, 0xfc, 0x0d, 0x00, 0xfc, 0x0d, 0x01, 0x0b,
+    0x0c, 0x00, 0x41, 0x00, 0x41, 0x00, 0xfb, 0x0a, 0x01, 0x00, 0xfb, 0x0f,
+    0x0b,
+};
+
+// elem.drop unroots an eager segment's words (§11.8: the span reads
+// its segment's drop bit), so a collection no longer keeps its objects
+// nor counts the words as root work; a lazy segment has no span, and a
+// second drop changes nothing. The handler only sets the bit: any more
+// there slowed GCC's x86-64 run() (sha256 1.20x, gate r1 and v1).
+static void unit_storem11drop()
+{
+    swashm_Module *m = LOADW(welemdrop);
+    if (!m) {
+        return;
+    }
+    expect(eagerseg(m, 0) && !eagerseg(m, 1));
+    swashm_ExecConfig xc = {};
+    xc.stack  = 1<<14;
+    xc.frames = 64;
+    swashm_Arena  r = storeregion(1<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = swashm_newexec(s, &xc);
+    expect(s && x);
+    if (!x) {
+        return;
+    }
+    swashm_Result res = swashm_instantiate(x, m, 0, 0);
+    expect(res.status == SWASHM_OK);
+    swashm_Instance *inst = res.instance;
+    if (!inst) {
+        return;
+    }
+    expect(inst->elemspans && inst->elemspans[1]==-1);
+    i32 at = inst->elemspans ? inst->elemspans[0] : -1;
+    expect(at>=0 && at<s->gc.nspans);
+    if (at<0 || at>=s->gc.nspans) {
+        return;
+    }
+    expect(s->gc.spans[at].words == inst->elemwords[0]);
+    expect(s->gc.spans[at].n == 2);
+    expect(s->gc.spans[at].dropped == inst->elemdropped);
+    expect(s->gc.spans[at].seg == 0);
+    i64 w0 = gccollect(s);
+    expect(s->gc.live > 0);                 // the segment keeps both
+
+    swashm_Func *drop = swashm_export(inst, swashm_str("drop")).as.func;
+    swashm_Func *len  = swashm_export(inst, swashm_str("len")).as.func;
+    swashm_Val   v    = {};
+    swashm_setfuel(x, 1000);
+    for (i32 k = 0; k < 2; k++) {
+        expect(swashm_call(x, drop, 0, 0, 0, 0).status == SWASHM_OK);
+        expect(segdropped(inst->elemdropped, 0));
+        expect(s->gc.spans[at].n == 2);     // unchanged: the bit decides
+    }
+    i64 w1 = gccollect(s);
+    expect(s->gc.live == 0);                // nothing roots them now
+    expect(w1 < w0);                        // nor counts them as roots
+    expect(swashm_call(x, len, 0, 0, &v, 1).status == SWASHM_OK);
+    expect(v.type==SWASHM_I32 && v.as.i32==0);
+}
+
+// (module (type $s (struct (field (mut i32)))) (import "h" "f" (func $h))
+//   (func (export "churn") (param $n i32)
+//     (loop $l (drop (struct.new $s (i32.const 1)))
+//       (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+//       (br_if $l (local.get $n))))
+//   (func (export "outer") call $h (drop (struct.new $s (i32.const 1)))))
+static u8 wchurn[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x03, 0x5f,
+    0x01, 0x7f, 0x01, 0x60, 0x00, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x02, 0x07,
+    0x01, 0x01, 0x68, 0x01, 0x66, 0x00, 0x01, 0x03, 0x03, 0x02, 0x02, 0x01,
+    0x07, 0x11, 0x02, 0x05, 0x63, 0x68, 0x75, 0x72, 0x6e, 0x00, 0x01, 0x05,
+    0x6f, 0x75, 0x74, 0x65, 0x72, 0x00, 0x02, 0x0a, 0x23, 0x02, 0x16, 0x00,
+    0x03, 0x40, 0x41, 0x01, 0xfb, 0x00, 0x00, 0x1a, 0x20, 0x00, 0x41, 0x01,
+    0x6b, 0x21, 0x00, 0x20, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x0a, 0x00, 0x10,
+    0x00, 0x41, 0x01, 0xfb, 0x00, 0x00, 0x1a, 0x0b,
+};
+
+struct StoreChurn {
+    swashm_Func *churn;
+    i64          fuel;      // the nested call's fuel, 0 for no call
+    i32          status;
+    i64          debt;
+};
+static StoreChurn storechurn;
+
+static i32 storechurnhost(swashm_Call *c)
+{
+    swashm_Exec *x = c->exec;
+    if (storechurn.fuel) {
+        swashm_setfuel(x, storechurn.fuel);
+        swashm_Val n = {};
+        n.type   = SWASHM_I32;
+        n.as.i32 = 100000;
+        swashm_Result r = swashm_call(x, storechurn.churn, &n, 1, 0, 0);
+        storechurn.status = r.status;
+        storechurn.debt   = x->debt;
+    }
+    swashm_setfuel(x, 1000000);
+    return SWASHM_OK;
+}
+
+// A fresh store with wchurn instantiated, h its host function.
+static swashm_Instance *storechurnnew(swashm_Exec **px)
+{
+    static swashm_Module *m;
+    if (!m) {
+        m = LOADW(wchurn);
+    }
+    swashm_ExecConfig xc = {};
+    xc.stack  = 1<<14;
+    xc.frames = 64;
+    swashm_Arena  r = storeregion(1<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = swashm_newexec(s, &xc);
+    expect(m && s && x);
+    if (!m || !x) {
+        return 0;
+    }
+    swashm_FuncType *ft  = swashm_newfunctype(s, 0, 0, 0, 0);
+    swashm_Extern    imp = {};
+    imp.kind    = SWASHM_EXTERN_FUNC;
+    imp.as.func = swashm_newfunc(s, ft, storechurnhost, 0);
+    swashm_Result res = swashm_instantiate(x, m, &imp, 1);
+    expect(res.status == SWASHM_OK);
+    *px = x;
+    storechurn.churn = res.instance ?
+        swashm_export(res.instance, swashm_str("churn")).as.func : 0;
+    return res.instance;
+}
+
+// Collection debt is kept only over a resumable stop (§11.8, as M10's):
+// a nested call that stops at the charge paying its own collection
+// leaves no debt for the host's next call or the outer activation's
+// next allocation, which pays its bytes and nothing more.
+static i64 storechurnouter(i64 fuel)
+{
+    swashm_Exec     *x    = 0;
+    swashm_Instance *inst = storechurnnew(&x);
+    if (!inst) {
+        return -1;
+    }
+    storechurn.fuel   = fuel;
+    storechurn.status = -1;
+    storechurn.debt   = -1;
+    swashm_Func *outer = swashm_export(inst, swashm_str("outer")).as.func;
+    swashm_setfuel(x, 10);
+    expect(swashm_call(x, outer, 0, 0, 0, 0).status == SWASHM_OK);
+    return 1000000 - swashm_fuel(x);
+}
+
+static void unit_storem11debt()
+{
+    // Find the fuel at which an outermost churn stops at the charge
+    // after its first collection, by resuming one unit at a time: that
+    // stop is resumable and keeps the debt
+    swashm_Exec     *x    = 0;
+    swashm_Instance *inst = storechurnnew(&x);
+    if (!inst) {
+        return;
+    }
+    swashm_Val n = {};
+    n.type   = SWASHM_I32;
+    n.as.i32 = 100000;
+    swashm_setfuel(x, 0);
+    swashm_Result r = swashm_call(x, storechurn.churn, &n, 1, 0, 0);
+    i64 given = 0;
+    while (r.status==SWASHM_OUTOFFUEL && !x->debt && given<1000000) {
+        swashm_setfuel(x, swashm_fuel(x) + 1);
+        given++;
+        r = swashm_resume(x);
+    }
+    expect(r.status==SWASHM_OUTOFFUEL && x->debt>0);
+    swashm_abandon(x);
+    expect(!x->debt);
+
+    // The same fuel for a nested churn: the stop is not resumable, so
+    // its debt goes with it
+    i64 base = storechurnouter(0);
+    i64 used = storechurnouter(given);
+    expect(storechurn.status == SWASHM_OUTOFFUEL);
+    expect(storechurn.debt == 0);
+    expect(base>=0 && used==base);
+}
+
 static void unit_store()
 {
     unit_storenew();
@@ -2405,6 +2917,7 @@ static void unit_store()
     unit_storehook();
     unit_storetable();
     unit_storerefs();
+    unit_storestale();
     unit_storelink();
     unit_storeinit();
     unit_storeoom();
@@ -2415,6 +2928,9 @@ static void unit_store()
     unit_storem7hook();
     unit_storem9();
     unit_storem10();
+    unit_storem11();
+    unit_storem11drop();
+    unit_storem11debt();
 }
 
 #undef LOADW

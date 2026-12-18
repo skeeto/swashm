@@ -23,12 +23,22 @@
 // groups; with no map, or no entry, such a group is reported absent.
 //
 // Under FUNCREFS (M9, §11.6) the type section is 3.0's: rec groups of
-// sub types, function types only (struct and array are LIMIT), decoded
-// with 3.0's readers, readvaltype, readreftype and readheaptype, which
-// every other reader of a type uses under that bit too. module.cpp's
-// typecheck then validates the groups as the reference's check_rectype.
-// cvsub is the store's subtyping, cvcheck admits 3.0's host types.
-// Owner: M1 reader, then M9 types.
+// sub types, decoded with 3.0's readers, readvaltype, readreftype and
+// readheaptype, which every other reader of a type uses under that bit
+// too. module.cpp's typecheck then validates the groups as the
+// reference's check_rectype. cvsub is the store's subtyping, cvcheck
+// admits 3.0's host types. Without SWASHM_F_GC a group holds function
+// types only: struct and array, and the GC heap types, are LIMIT.
+//
+// Under SWASHM_F_GC (M11, §11.8) typefields decodes struct and array
+// types, and typelayout gives them packed, prefix-stable layouts after
+// an 8-byte header, so a subtype extends its supertype's offsets.
+// typepatterns records which params and results are traced, and
+// canonrecord fills the store's flat type table: per canonical type its
+// kind, size, an inline display of supertype records, its fields' kinds
+// and offsets and its traced fields, so a cast is a header load and a
+// table load.
+// Owner: M1 reader, then M9 and M11 types.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -153,6 +163,27 @@ static b32 vtsub(swashm_Module *m, ValType a, ValType b)
     return vtheap(m, a, b);
 }
 
+// Is a value of type t traced in a GC module (M11, §11.8)? The heap
+// types whose values may be an object or an exception: exn, any, eq,
+// struct, array, extern, and concrete struct and array types.
+static b32 vtgctraced(swashm_Module *m, ValType t)
+{
+    switch (t & 0xff) {
+    case HT_EXN:
+    case HT_ANY:
+    case HT_EQ:
+    case HT_STRUCT:
+    case HT_ARRAY:
+    case HT_EXTERN:
+        return 1;
+    case VT_CONCRETE: {
+        i32 kind = vtkind(m, t);
+        return kind==DT_STRUCT || kind==DT_ARRAY;
+    }
+    }
+    return 0;
+}
+
 
 // Canonical value types (§4.3)
 
@@ -190,13 +221,25 @@ static CanonType *cvtype(swashm_Store *s, u64 cv)
     return s->byid[id];
 }
 
+// vtgctraced for a canonical value type in s (M11).
+static b32 cvgctraced(swashm_Store *s, u64 cv)
+{
+    if ((cv & 0xff) == VT_CONCRETE) {
+        CanonType *c = cvtype(s, cv);
+        return c && (c->kind==DT_STRUCT || c->kind==DT_ARRAY);
+    }
+    return vtgctraced(0, (ValType)(cv & 0xff));
+}
+
 // A host's type in a store: the 2.0 types, and from M9 (FUNCREFS) the
 // non-null references, the bottom types nofunc and noextern, and
 // concrete references to the store's function types; from M10 exn and
 // noexn (exnref words, checked against the store's exception heap by
-// cvword). The GC types wait for GC. cvform is the store-free part, for
-// the sizing functions (swashm_externbytes): a concrete reference's
-// index unchecked.
+// cvword); from M11 the GC types, any, eq, i31, struct, array and none,
+// and concrete references to the store's struct and array types (GC
+// words, checked against its cage by cvword's gcword). cvform is the
+// store-free part, for the sizing functions (swashm_externbytes): a
+// concrete reference's index unchecked.
 static u64 cvform(swashm_Type t)
 {
     switch (t) {
@@ -215,6 +258,12 @@ static u64 cvform(swashm_Type t)
     case SWASHM_NULLEXTERNREF:
     case SWASHM_EXNREF:
     case SWASHM_NULLEXNREF:
+    case SWASHM_ANYREF:
+    case SWASHM_EQREF:
+    case SWASHM_I31REF:
+    case SWASHM_STRUCTREF:
+    case SWASHM_ARRAYREF:
+    case SWASHM_NULLREF:
         return t>>32 ? 0 : low | nullable;
     case (u32)VT_CONCRETE | (u32)SWASHM_CONCRETE:
         return VT_CONCRETE | nullable | (t>>32)<<CV_INDEX;
@@ -226,8 +275,7 @@ static u64 cvcheck(swashm_Store *s, swashm_Type t)
 {
     u64 cv = cvform(t);
     if ((cv & 0xff) == VT_CONCRETE) {
-        CanonType *c = cvtype(s, cv);
-        return c && c->kind==DT_FUNC ? cv : 0;
+        return cvtype(s, cv) ? cv : 0;     // DT_FUNC, DT_STRUCT, DT_ARRAY
     }
     return cv;
 }
@@ -351,6 +399,138 @@ static void typefunc(Loader *ld, Reader *r, DefType *t, b32 store)
     }
 }
 
+// A storage type (M11, BV §1.5): a value type, else a packed one, the
+// last alternative, whose error is reported, as the reference's either.
+static ValType typestorage(Loader *ld, Reader *r)
+{
+    Err     e = {};
+    Reader  v = *r;
+    v.err = &e;
+    ValType t = readvaltype(&v, ld->features);
+    if (!e.status) {
+        r->beg = v.beg;
+        return t;
+    }
+    u8 *at = r->beg;
+    u32 b  = readbyte(r);
+    if (r->err->status) {
+        return 0;
+    } else if (b & 0x80) {
+        return failat(r, at+1, SWASHM_MALFORMED,
+                      "integer representation too long");
+    } else if (b!=ST_I8 && b!=ST_I16) {
+        return failat(r, at, SWASHM_MALFORMED, "malformed storage type");
+    }
+    return b;
+}
+
+// A field's mutability byte (M11).
+static u8 typemut(Reader *r)
+{
+    u8 *at = r->beg;
+    u32 b  = readbyte(r);
+    if (!r->err->status && b>1) {
+        failat(r, at, SWASHM_MALFORMED, "malformed mutability");
+    }
+    return b == 1;
+}
+
+// A struct's (0x5f) vector of field types or an array's (0x5e) one, into
+// t, or only decoded when !store (M11, BV §1.5): each a storage type and
+// its mutability. More than SWASHM_MAXFIELDS fields is LIMIT when the
+// input could hold them. Kinds, offsets and size wait for the group's
+// end (typelayout), where every type a field may name is known.
+static void typefields(Loader *ld, Reader *r, DefType *t, b32 isstruct,
+                       b32 store)
+{
+    u32 n = 1;
+    if (isstruct) {
+        u8 *at = r->beg;
+        n = readu32(r);
+        if (r->err->status) {
+            return;
+        } else if (n > (uz)(r->end - at)) {
+            failat(r, at, SWASHM_MALFORMED, "length out of bounds");
+            return;
+        } else if (n>SWASHM_MAXFIELDS && n<=(uz)(r->end - r->beg)) {
+            failat(r, at, SWASHM_LIMIT, "too many fields");
+            return;
+        }
+    }
+    FieldType *fields = 0;
+    if (n && store) {
+        fields = make<FieldType>(ld->perm, n);
+        if (!fields) {
+            fail(&ld->err, SWASHM_OOM, "out of memory");
+            return;
+        }
+    }
+    t->kind    = isstruct ? DT_STRUCT : DT_ARRAY;
+    t->nparams = (i32)n;
+    t->fields  = fields;
+    for (u32 i = 0; i < n; i++) {
+        FieldType f = {};
+        f.type = typestorage(ld, r);
+        f.mut  = typemut(r);
+        if (r->err->status) {
+            return;
+        } else if (fields) {
+            fields[i] = f;
+        }
+    }
+}
+
+// A field's storage kind (§11.8), the first ndone types decoded: a
+// concrete reference is a function's or an any-hierarchy word, and one
+// naming no decoded type, in a module already invalid, the latter.
+static u8 typekind(DefType *types, iz ndone, ValType t)
+{
+    switch (t & 0xff) {
+    case ST_I8:         return GK_I8;
+    case ST_I16:        return GK_I16;
+    case VT_I32:
+    case VT_F32:        return GK_I32;
+    case VT_I64:
+    case VT_F64:        return GK_I64;
+    case VT_V128:       return GK_V128;
+    case HT_EXTERN:
+    case HT_NOEXTERN:   return GK_EXTERN;
+    case HT_FUNC:
+    case HT_NOFUNC:     return GK_FUNC;
+    case HT_EXN:
+    case HT_NOEXN:      return GK_EXN;
+    case VT_CONCRETE: {
+        i32 j = vtindex(t);
+        return j<ndone && types[j].kind==DT_FUNC ? GK_FUNC : GK_ANY;
+    }
+    }
+    return GK_ANY;                      // any, eq, i31, struct, array, none
+}
+
+// A struct or array type's layout (§11.8): every field's kind, a struct's
+// fields packed in order from GC_HEADER, each at its size's alignment
+// (8 at most), so a declared subtype's prefix keeps its supertype's
+// offsets. Returns DefType.size: a struct's bytes rounded up to 8, an
+// array element's bytes.
+static u32 typelayout(DefType *types, iz ndone, DefType *t)
+{
+    u32 off = GC_HEADER;
+    for (i32 i = 0; i < t->nparams; i++) {
+        FieldType *f = t->fields + i;
+        f->kind = typekind(types, ndone, f->type);
+        u32 size = gksizes[f->kind];
+        if (t->kind == DT_ARRAY) {
+            f->off = 0;
+            return size;
+        }
+        u32 align = size<8 ? size : 8;
+        off    = (off + align - 1) & ~(align - 1);
+        f->off = off;
+        off   += size;
+    }
+    return (off + 7) & ~7u;
+}
+
 // Value v of a type in the group at g, in the module-canonical form: an
 // inside reference by position, an outside one by its canon.
 static u64 typeform(swashm_Module *m, i32 g, ValType v)
@@ -377,6 +557,17 @@ static u64 typesuper(swashm_Module *m, i32 g, i32 super)
     return 1 | typeform(m, g, VT_CONCRETE | (u32)super<<VT_INDEX);
 }
 
+// Value i of type t, in the group at g, in that form: a parameter or
+// result, or a field's storage type with CV_MUT when mutable (M11).
+static u64 typeat(swashm_Module *m, i32 g, DefType *t, i32 i)
+{
+    if (t->kind == DT_FUNC) {
+        return typeform(m, g, t->vals[i]);
+    }
+    FieldType *f = t->fields + i;
+    return typeform(m, g, f->type) | (f->mut ? (u64)CV_MUT : 0);
+}
+
 static u64 typehash(swashm_Module *m, i32 g)
 {
     i32 n = m->types[g].ngroup;
@@ -387,7 +578,7 @@ static u64 typehash(swashm_Module *m, i32 g)
         h = typemix(h, typesuper(m, g, t->super));
         h = typemix(h, (u32)t->nparams | (u64)(u32)t->nresults<<32);
         for (i32 i = 0; i < t->nparams+t->nresults; i++) {
-            h = typemix(h, typeform(m, g, t->vals[i]));
+            h = typemix(h, typeat(m, g, t, i));
         }
     }
     return h;
@@ -411,7 +602,7 @@ static b32 typeequal(Loader *ld, i32 a, i32 b)
         }
         for (i32 i = 0; i < x->nparams+x->nresults; i++) {
             ld->work--;
-            if (typeform(m, a, x->vals[i]) != typeform(m, b, y->vals[i])) {
+            if (typeat(m, a, x, i) != typeat(m, b, y, i)) {
                 return 0;
             }
         }
@@ -468,7 +659,8 @@ static i32 typecanon(Loader *ld)
 #ifdef SWASHM_TEST
     // The peak: perm's bound (§5.5), measured from the Module, which is
     // perm's first allocation
-    affirm(ld->perm->beg - (byte *)m <= (iz)SWASHM_LOAD_PERM_PER_BYTE*ld->len + SWASHM_LOAD_PERM_FIXED);
+    affirm(ld->perm->beg - (byte *)m <=
+           (iz)SWASHM_LOAD_PERM_PER_BYTE*ld->len + SWASHM_LOAD_PERM_FIXED);
 #endif
     ld->perm->beg = mark;
     return !ld->err.status;
@@ -476,10 +668,11 @@ static i32 typecanon(Loader *ld)
 
 // One 3.0 sub type into t, or only decoded when !store (BV §1.5): sub
 // (0x50) or sub final (0x4f) with its supertypes, or neither (final),
-// then a composite type. Function types are supported; struct and array
-// types are GC's, and more than one supertype is a future version's
-// (valid/types.rst), so both are LIMIT. A supertype index is clamped as
-// a concrete type's (VT_MAXINDEX) and checked by module.cpp's typecheck.
+// then a composite type: a function type, or under GC (M11) a struct or
+// array type, else LIMIT "unsupported feature: gc". More than one
+// supertype is a future version's (valid/types.rst), so LIMIT too. A
+// supertype index is clamped as a concrete type's (VT_MAXINDEX) and
+// checked by module.cpp's typecheck.
 static void typesub(Loader *ld, Reader *r, DefType *t, b32 store)
 {
     u8 *at = r->beg;
@@ -520,6 +713,8 @@ static void typesub(Loader *ld, Reader *r, DefType *t, b32 store)
         failat(r, cat+1, SWASHM_MALFORMED, "integer representation too long");
     } else if (b == 0x60) {
         typefunc(ld, r, t, store);
+    } else if ((b==0x5f || b==0x5e) && (ld->features & SWASHM_F_GC)) {
+        typefields(ld, r, t, b==0x5f, store);
     } else if (b==0x5f || b==0x5e) {
         failat(r, cat, SWASHM_LIMIT, "unsupported feature: gc");
     } else {
@@ -531,8 +726,11 @@ static void typesub(Loader *ld, Reader *r, DefType *t, b32 store)
 // sub types or a single one. With store, type k goes to types[k] while
 // k < cap, else to a spare, and charges a work unit, and a supertype
 // chain longer than SWASHM_MAXSUBDEPTH, through earlier types, is LIMIT;
-// without, the types are only decoded. Returns the types begun, which
-// may include one that failed; *ngroups gets the group count.
+// without, the types are only decoded. At each group's end its struct
+// and array types get their layouts (M11), and one over GC_MAXSTRUCT
+// bytes is LIMIT "struct type too large" at the group. Returns the types
+// begun, which may include one that failed; *ngroups gets the group
+// count.
 static iz typerecs(Loader *ld, Reader *r, DefType *types, iz cap,
                    b32 store, u32 *ngroups)
 {
@@ -549,6 +747,7 @@ static iz typerecs(Loader *ld, Reader *r, DefType *types, iz cap,
     iz      ntypes = 0;                 // below the module's size
     DefType spare  = {};
     for (u32 i = 0; i < n; i++) {
+        u8 *gat  = r->beg;
         u32 size = 1;
         if (r->beg<r->end && *r->beg==0x4e) {
             r->beg++;
@@ -620,14 +819,103 @@ static iz typerecs(Loader *ld, Reader *r, DefType *types, iz cap,
             }
             t->depth = (u8)(u->depth + 1);
         }
+
+        for (iz x = ntypes-size; store && x<ntypes && x<cap; x++) {
+            DefType *t = types + x;
+            if (t->kind == DT_FUNC) {
+                continue;
+            }
+            t->size = typelayout(types, ntypes, t);
+            if (t->size > (u32)GC_MAXSTRUCT) {
+                failat(r, gat, SWASHM_LIMIT, "struct type too large");
+                return ntypes;
+            }
+        }
     }
     return ntypes;
+}
+
+// The slot pattern of n values (M11, §11.8): bit k of the bitmap at
+// bits set when slot k holds a traced value (vtgctraced), a v128 taking
+// two untraced slots. Returns the words it fills, or with bits 0 counts
+// them; 0 when no value is traced, which needs no pattern.
+static i32 typebits(swashm_Module *m, ValType *vals, i32 n, u32 *bits)
+{
+    i32 slots  = 0;
+    b32 traced = 0;
+    for (i32 i = 0; i < n; i++) {
+        traced |= vtgctraced(m, vals[i]);
+        slots  += vtwidth(vals[i]);
+    }
+    if (!traced) {
+        return 0;
+    }
+    i32 words = (slots + 31) / 32;
+    if (bits) {
+        xset(bits, 0, words*(iz)sizeof(u32));
+        for (i32 i = 0, k = 0; i < n; k += vtwidth(vals[i++])) {
+            if (vtgctraced(m, vals[i])) {
+                bits[k>>5] |= 1u << (k & 31);
+            }
+        }
+    }
+    return words;
+}
+
+// A GC module's patterns (M11, §11.8): per type, m->typepats[2i] and
+// [2i+1], its params' and its results' bitmap in m->refbits, -1 when
+// none of them is traced (so -1 for every struct and array type). Types
+// equivalent to an earlier one (canon) share its patterns. A struct or
+// array type sets m->gcrecords.
+static i32 typepatterns(Loader *ld)
+{
+    swashm_Module *m = ld->m;
+    iz             n = 0;      // words, fewer than input bytes
+    for (i32 i = 0; i < m->ntypes; i++) {
+        DefType *t = m->types + i;
+        if (t->kind==DT_FUNC && t->canon==i) {
+            n += typebits(m, t->vals, t->nparams, 0);
+            n += typebits(m, t->vals+t->nparams, t->nresults, 0);
+        }
+    }
+    i32 *pats = m->ntypes ? make<i32>(ld->perm, 2*(iz)m->ntypes) : 0;
+    u32 *bits = n ? make<u32>(ld->perm, n) : 0;
+    if ((m->ntypes && !pats) || (n && !bits)) {
+        fail(&ld->err, SWASHM_OOM, "out of memory");
+        return 0;
+    }
+    m->typepats = pats;
+    m->refbits  = bits;
+    m->nrefbits = (i32)n;
+    i32 used = 0;
+    for (i32 i = 0; i < m->ntypes; i++) {
+        DefType *t = m->types + i;
+        if (t->kind != DT_FUNC) {
+            pats[2*i] = pats[2*i+1] = -1;
+            m->gcrecords = 1;               // the cage at instantiation
+            continue;
+        } else if (t->canon != i) {
+            pats[2*i]   = pats[2*t->canon];
+            pats[2*i+1] = pats[2*t->canon+1];
+            continue;
+        }
+        for (i32 part = 0; part < 2; part++) {
+            ValType *vals  = t->vals + (part ? t->nparams : 0);
+            i32      nvals = part ? t->nresults : t->nparams;
+            i32      words = typebits(m, vals, nvals, bits+used);
+            pats[2*i+part] = words ? used : -1;
+            used += words;
+        }
+    }
+    affirm(used == n);
+    return 1;
 }
 
 // The type section under FUNCREFS. The group count doesn't say how many
 // types there are, so a first pass over a copy of the reader counts
 // them, with its own error, then the second decodes them into an array
-// of exactly that many, and the groups get their canons.
+// of exactly that many, and the groups get their canons, and under GC
+// their patterns.
 static i32 typegroups3(Loader *ld, Reader *r)
 {
     swashm_Module *m       = ld->m;
@@ -653,10 +941,10 @@ static i32 typegroups3(Loader *ld, Reader *r)
     m->types  = types;
     m->ntypes = (i32)n;
     typerecs(ld, r, types, n, 1, &ngroups);
-    if (r->err->status) {
+    if (r->err->status || !typecanon(ld)) {
         return 0;
     }
-    return typecanon(ld);
+    return ld->features&SWASHM_F_GC ? typepatterns(ld) : 1;
 }
 
 // The type section's contents, from r, which may run past the section
@@ -737,6 +1025,189 @@ static i32 typegroups(Loader *ld, Reader *r)
 
 // The store's registry (§4.3)
 
+// Region space taken after sizing, so it cannot fail, nor count toward
+// OOM injection. Zeroed, 8-aligned.
+static void *canontake(Arena *a, iz size)
+{
+    iz pad = -(uptr)a->beg & 7;
+    affirm(size>=0 && pad<=a->end-a->beg && size<=a->end-a->beg-pad);
+    byte *p = a->beg + pad;
+    a->beg += pad + size;
+    xset(p, 0, size);
+    return p;
+}
+
+// The store's GC type table (M11, §11.8). Records are made with their
+// types in canonnew, at offsets from GC_FIRSTREC: GT_INFO (GR_STRUCT or
+// GR_ARRAY, final in bit 7, depth in bits 8-15), GT_SIZE (DefType.size: a
+// struct's bytes, an array element's), GT_COUNT (a struct's fields, an
+// array element's GK_ kind), GT_NTRACED, the display (each ancestor's
+// record, its own last), then a struct's fields and the traced ones,
+// each off << 4 | kind. An array whose element kind is traced (GK_ANY,
+// GK_EXTERN, GK_EXN) has one traced entry, GC_HEADER << 4 | kind, and
+// no field list. The table is made with the box's record at GC_BOXREC,
+// by the first record or canontab, and grows by doubling its power-of-
+// two capacity, GC_TABSLACK zero words always past it (the handlers'
+// masked reads). Old tables stay in the region: canonbytes and
+// canonbound count every allocation, sized for the deepest display a
+// declared supertype could give. A store past 2^28 words is LIMIT
+// "module too complex", which canonfind reports at a module's first
+// group (plan's first call).
+enum { CANON_TABINIT = 64 };            // a new table's capacity, words
+
+static b32 gktraced(u8 kind)
+{
+    return kind==GK_ANY || kind==GK_EXTERN || kind==GK_EXN;
+}
+
+static i32 canontraced(DefType *d)
+{
+    i32 n = 0;
+    for (i32 i = 0; i < d->nparams; i++) {
+        n += gktraced(d->fields[i].kind);
+    }
+    return n;
+}
+
+// A record's words for d at a display depth.
+static i64 canonrecwords(DefType *d, i64 depth)
+{
+    i64 n = GT_DISPLAY + depth + 1 + canontraced(d);
+    return d->kind==DT_STRUCT ? n + d->nparams : n;
+}
+
+// The records' words of m's struct and array types, at most.
+static i64 canontabwords(swashm_Module *m)
+{
+    i64 words = 0;
+    for (i32 i = 0; i < m->ntypes; i++) {
+        DefType *d = m->types + i;
+        if (d->kind != DT_FUNC) {
+            words += canonrecwords(d, d->super<0 ? 0 : SWASHM_MAXSUBDEPTH);
+        }
+    }
+    return words;
+}
+
+// Region bytes of one table allocation of cap words, alignment included.
+static u64 canontabsize(i64 cap)
+{
+    return (u64)(cap + GC_TABSLACK)*sizeof(u32) + 8;
+}
+
+// The table's growth for m in s (0: a fresh store), every allocation
+// counted: a GC module gets a table even without records (canontab).
+static u64 canontabbytes(swashm_Store *s, swashm_Module *m)
+{
+    i64 words = canontabwords(m);
+    if (!gcmodule(m) && !words) {
+        return 0;
+    }
+    b32 fresh = !s || !s->gc.captab;
+    i64 ntab  = fresh ? GC_FIRSTREC : s->gc.ntab;
+    i64 cap   = fresh ? CANON_TABINIT : s->gc.captab;
+    u64 bytes = fresh ? canontabsize(cap) : 0;
+    while (ntab+words > cap) {
+        cap  *= 2;
+        bytes += canontabsize(cap);
+    }
+    return bytes;
+}
+
+// canontabbytes' store-independent share (§3.8). A store's allocations
+// have strictly increasing power-of-two capacities, so their words sum
+// below twice the last's, which is below 4 x the words used, at least
+// CANON_TABINIT; one module's records start at most 2 + bitlen(words)
+// allocations, each with its slack.
+static u64 canontabbound(swashm_Module *m)
+{
+    i64 words = canontabwords(m);
+    if (!gcmodule(m) && !words) {
+        return 0;
+    }
+    i64 n = 2;
+    for (i64 w = words; w; w >>= 1) {
+        n++;
+    }
+    return 2*canontabsize(CANON_TABINIT) + 16*(u64)(GC_FIRSTREC + words) +
+           (u64)n*canontabsize(0);
+}
+
+// Room in s's table for n more words, making it with the box's record
+// if it has none. The space is there (canonbytes).
+static void canontabroom(swashm_Store *s, i64 n)
+{
+    GcHeap *h     = &s->gc;
+    b32     fresh = !h->captab;
+    i64     ntab  = fresh ? GC_FIRSTREC : h->ntab;
+    i64     cap   = fresh ? CANON_TABINIT : h->captab;
+    if (!fresh && ntab+n<=cap) {
+        return;
+    }
+    while (ntab+n > cap) {
+        cap *= 2;
+    }
+    affirm(ntab+n <= (i64)GC_TYPEMASK+1);
+    u32 *tab = (u32 *)canontake(&s->region, (iz)(canontabsize(cap) - 8));
+    if (fresh) {
+        u32 *box = tab + GC_BOXREC;     // one untraced 8-byte host word
+        box[GT_INFO]    = GR_BOX | 1u<<7;
+        box[GT_SIZE]    = 2*GC_HEADER;
+        box[GT_COUNT]   = 1;
+        box[GT_NTRACED] = 0;
+        box[GT_DISPLAY] = GC_BOXREC;
+        box[GT_DISPLAY+1] = (u32)GC_HEADER<<4 | GK_I64;
+    } else {
+        xcpy(tab, h->view.tab, h->ntab*(iz)sizeof(u32));
+    }
+    h->view.tab     = tab;
+    h->view.tabmask = (u32)(cap - 1);
+    h->captab       = (i32)cap;
+    h->ntab         = (i32)ntab;
+}
+
+// The table of a store whose first GC module has no struct or array
+// type, for the box (gcinit's caller): a no-op once it exists.
+static void canontab(swashm_Store *s)
+{
+    canontabroom(s, 0);
+}
+
+// t's record, from its module type d, its ancestors' records made.
+static u32 canonrecord(swashm_Store *s, CanonType *t, DefType *d)
+{
+    i64 words = canonrecwords(d, t->depth);
+    canontabroom(s, words);
+    GcHeap *h = &s->gc;
+    u32     r = (u32)h->ntab;
+    u32    *p = h->view.tab + r;
+    i32     n = d->nparams;
+    p[GT_INFO]    = (d->kind==DT_STRUCT ? GR_STRUCT : GR_ARRAY) |
+                    (u32)t->final<<7 | (u32)t->depth<<8;
+    p[GT_SIZE]    = d->size;
+    p[GT_COUNT]   = d->kind==DT_STRUCT ? (u32)n : d->fields[0].kind;
+    p[GT_NTRACED] = (u32)canontraced(d);
+    p += GT_DISPLAY;
+    for (i32 k = 0; k < t->depth; k++) {
+        *p++ = t->supers[k]->gcrec;
+    }
+    *p++ = r;
+    for (i32 i = 0; d->kind==DT_STRUCT && i<n; i++) {
+        *p++ = d->fields[i].off<<4 | d->fields[i].kind;
+    }
+    for (i32 i = 0; i < n; i++) {
+        FieldType *f = d->fields + i;
+        if (gktraced(f->kind)) {
+            u32 off = d->kind==DT_STRUCT ? f->off : (u32)GC_HEADER;
+            *p++ = off<<4 | f->kind;
+            h->exnfields |= f->kind == GK_EXN;
+        }
+    }
+    affirm(p == h->view.tab+r+words);
+    h->ntab += (i32)words;
+    return r;
+}
+
 struct CanonForm {              // a rec group to find, add or intern
     swashm_Module *m;           // a module's group m->types[g .. g+n),
     i32            g, n;        //   or 0 for a host type
@@ -762,14 +1233,23 @@ static DefType *canondef(CanonForm *f, i32 k)
 }
 
 // Value i of type k in canonical form: an inside reference by position,
-// an outside one by the canonical id, or 0 if there is no map for it.
+// an outside one by the canonical id, or 0 if there is no map for it. A
+// field's storage type has CV_MUT when the field is mutable (M11).
 static u64 canonval(CanonForm *f, i32 k, i32 i)
 {
     if (!f->m) {
         return f->vals[i];
     }
-    ValType t   = f->m->types[f->g+k].vals[i];
-    u64     low = cvlow(t);
+    DefType *d   = f->m->types + f->g + k;
+    ValType  t   = 0;
+    u64      low = 0;
+    if (d->kind == DT_FUNC) {
+        t   = d->vals[i];
+        low = cvlow(t);
+    } else {
+        t   = d->fields[i].type;
+        low = cvlow(t) | (d->fields[i].mut ? (u64)CV_MUT : 0);
+    }
     if ((t & 0xff) != VT_CONCRETE) {
         return low;
     }
@@ -897,6 +1377,13 @@ static CanonType **canonslot(swashm_Store *s, CanonForm *f, u64 hash,
 static CanonType *canonfind(swashm_Store *s, swashm_Module *m, i32 group,
                             CanonType **map, i64 *budget)
 {
+    if (!group && canontabwords(m)) {
+        i64 ntab = s->gc.captab ? s->gc.ntab : GC_FIRSTREC;
+        if (ntab+canontabwords(m) > (i64)GC_TYPEMASK+1) {
+            *budget = -1;               // LIMIT "module too complex"
+            return 0;
+        }
+    }
     CanonForm f = canonmodule(m, group, map);
     CanonHash h = canonhash(&f);
     if (!h.ok) {
@@ -904,18 +1391,6 @@ static CanonType *canonfind(swashm_Store *s, swashm_Module *m, i32 group,
     }
     CanonType **slot = canonslot(s, &f, h.hash, budget);
     return slot ? *slot : 0;
-}
-
-// Region space taken after sizing, so it cannot fail, nor count toward
-// OOM injection. Zeroed, 8-aligned.
-static void *canontake(Arena *a, iz size)
-{
-    iz pad = -(uptr)a->beg & 7;
-    affirm(size>=0 && pad<=a->end-a->beg && size<=a->end-a->beg-pad);
-    byte *p = a->beg + pad;
-    a->beg += pad + size;
-    xset(p, 0, size);
-    return p;
 }
 
 // Byte sizes of what canonnew takes, each with alignment slack.
@@ -959,16 +1434,17 @@ static iz canonbytes(swashm_Store *s, swashm_Module *m)
     i32 ntypes = s ? s->ntypes   : 0;
     i32 cap    = s ? s->captypes : 0;
     u64 grow   = (u64)canongrowth(ntypes, cap, m->ntypes);
-    return satsize((u64)canonsizes(m) + grow);
+    return satsize((u64)canonsizes(m) + grow + canontabbytes(s, m));
 }
 
 // The registry's share of a store-independent bound (§3.8): canonbytes'
 // per-type space, and byid's growth amortized at 4 entries per type,
-// which with swashm_storebytes' slack covers byid's whole history.
+// which with swashm_storebytes' slack covers byid's whole history; the
+// GC type table's likewise (canontabbound).
 static iz canonbound(swashm_Module *m)
 {
     u64 grow = 4*sizeof(CanonType *)*(u64)m->ntypes;
-    return satsize((u64)canonsizes(m) + grow);
+    return satsize((u64)canonsizes(m) + grow + canontabbound(m));
 }
 
 // The same for one canonhost of nvals values: its type, byid's amortized
@@ -1036,13 +1512,18 @@ static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
                 cv = (cv & ~(u64)CV_REC & 0xffffffff) |
                      (u64)(first + (u32)(cv>>CV_INDEX))<<CV_INDEX;
             }
-            t->sig[i] = cvpublic(cv);
+            t->sig[i] = cvpublic(cv & ~(u64)CV_MUT);
             i32 width = vtwidth((u32)cv);
-            if (i < t->nparams) {
+            if (t->kind != DT_FUNC) {
+                // fields: no slots
+            } else if (i < t->nparams) {
                 t->pslots += width;
             } else {
                 t->rslots += width;
             }
+        }
+        if (t->kind != DT_FUNC) {
+            t->gcrec = canonrecord(s, t, d);
         }
         s->byid[first+(u32)k] = t;
     }

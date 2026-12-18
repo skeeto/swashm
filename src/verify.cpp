@@ -56,9 +56,35 @@
 //   lie in the frame and up names an earlier node or -1; maps have cells
 //   increasing below len and tops naming a node or -1; reflocals' spans
 //   (n >= 1) ascend, disjoint, within the frame. A Code without nodes
-//   has no maps; one with nodes has a map at every CHARGES or CALLS
-//   instruction's start and every non-TERMINATOR CALLS instruction's
-//   return cell.
+//   has no maps, unless it has a CodeGc (M11: aliases of traced locals
+//   take no node); one with nodes or maps has a map at every CHARGES or
+//   CALLS instruction's start and every non-TERMINATOR CALLS
+//   instruction's return cell.
+// - GC (M11, §11.8, vfgc): every op from IR_GCFIRST only in a GC module
+//   (gcmodule), whose cage the handlers' check relies on (I13), and
+//   there TRAP may carry the GC trap codes too. A struct access's ri.i
+//   is its field's end fe, with s <= fe <= GC_MAXSTRUCT, s the op's
+//   bytes (vfgcsize). An abstract cast's class (REFTEST, REFCAST in
+//   ri.i, BRONCAST(F) in r.b) is a CK_* with or without CK_NULL, and
+//   BRONCAST(F)'s cell 2 is 0. Every other op that names a type has it
+//   in ri.i (DI, CAST) or cell 2's w.lo: a struct type for STRUCTNEW*,
+//   any type for the casts, an array type for the rest; and the IR's
+//   layout immediates are that type's own: STRUCTNEW*'s bytes its size,
+//   STRUCTNEW4 and 8 only when every field has that size, r.a 0;
+//   ARRAYNEWFIXED's r.a and ANEW's r.c the element size's log2, a power
+//   of two, the V ops exactly the v128 elements (ARRAYNEW, ARRAYNEWV,
+//   ARRAYFILL, ARRAYFILLV), ARRAYNEWD's r.a 0; a CAST's w.lo and a
+//   T BRCAST's w.hi the depth | GC_CASTFINAL, depth at most
+//   SWASHM_MAXSUBDEPTH, the T BRCAST's r.b 0 or CK_NULL. NEWS's base
+//   span is the struct's field slots (two for a v128) or n x the
+//   element's, at least 1; ACOPY's w.hi a slot (n); ANEW's and BULK's
+//   w.hi the op's X2, or 0 for none, AFILL's and CAST's 0. Ops in DA,
+//   DAB and AX have nothing beyond their slots: each handler checks
+//   with the size it moves. A GC module's Code has a CodeGc, whose
+//   arrays parallel its nodes, reflocal spans and maps: each pattern -1
+//   or the start of a bitmap of its span's n bits within m->refbits,
+//   nlocals and every mapwasm non-negative (vfcodegc), unless it has no
+//   nodes, maps or spans; other modules' Codes have none.
 // - A Code in m->codes sits at its own function's place: CALL and TCALL
 //   name code k, checked against function nfuncimports + k's type, and
 //   run() takes the callee's slot counts from m->codes[k]. A tail call
@@ -212,7 +238,7 @@ static constexpr u32 vfpack(i32 f)
     u64 bit  = (u64)1 << f;
     u64 none = VF_BIT(N) | VF_BIT(BR) | VF_BIT(FUEL) | VF_BIT(TRAP);
     u64 two  = VF_BIT(DAI) | VF_BIT(SAI) | VF_BIT(DI) | VF_BIT(DX) |
-               VF_BIT(CALLX) | VF_BIT(THROW);
+               VF_BIT(CALLX) | VF_BIT(THROW) | VF_BIT(CAST);
     u64 more = VF_BIT(N) | VF_BIT(FUEL) | VF_BIT(TRAP) | VF_BIT(DX) |
                VF_BIT(CALLX) | VF_BIT(CALL) | VF_BIT(CALLI) |
                VF_BIT(BULK) | VF_BIT(BRCM) | VF_BIT(BRTAB) |
@@ -226,6 +252,9 @@ static constexpr u32 vfpack(i32 f)
     i32 n  = 4;
     for (i32 k = 0; k < 4; k++) {
         i32 cls = k<nf ? vfrole(irformats[f].roles[k]) : VR_ANY;
+        if ((f==FMT_NEWS && k==1) || (f==FMT_ANEW && k==3)) {
+            cls = VR_ANY;                       // a log2, which vfgc checks
+        }
         r |= (u32)cls << 4*k;
         n  = cls==VR_N ? k : n;
     }
@@ -262,6 +291,83 @@ static constexpr b32 vfpacksok()
 }
 static_assert(vfpacksok());
 
+// A GC struct access's bytes, which its field end covers, else 0.
+static i32 vfgcsize(i32 op)
+{
+    switch (op) {
+    case IR_STRUCTGET8S:  case IR_STRUCTGET8U:  case IR_STRUCTSET8:  return 1;
+    case IR_STRUCTGET16S: case IR_STRUCTGET16U: case IR_STRUCTSET16: return 2;
+    case IR_STRUCTGET32:  case IR_STRUCTSET32:  case IR_STRUCTSETREF: return 4;
+    case IR_STRUCTGET64:  case IR_STRUCTSET64:  case IR_STRUCTSETEXT: return 8;
+    case IR_STRUCTGETV:   case IR_STRUCTSETV:                        return 16;
+    }
+    return 0;
+}
+
+// A GC op's immediates, cell 1's slots aside, as the header says; base
+// gets NEWS's span.
+static b32 vfgc(Vf *v, Cell *ip, i32 *base)
+{
+    swashm_Module *m  = v->m;
+    i32            op = accops.base[ip->op];
+    i32            f  = irinfo[op].format;
+    i32            s  = vfgcsize(op);
+    u32            k  = f==FMT_BRCAST ? ip[1].r.b : (u32)ip[1].ri.i;
+    u32            x2 = irinfo[op].flags>>20 & 15;
+    if (!gcmodule(m) || s) {    // s <= fe <= GC_MAXSTRUCT; records: a cage
+        return gcmodule(m) && m->gcrecords && k-s <= (u32)GC_MAXSTRUCT-s;
+    } else if (op==IR_REFTEST || op==IR_REFCAST || op==IR_BRONCAST ||
+               op==IR_BRONCASTF) {
+        return !(k & ~(CK_NULL|0xff)) && (k&0xff)<=CK_ARRAY &&
+               (f!=FMT_BRCAST || !(ip[2].w.lo|ip[2].w.hi));
+    } else if (f==FMT_DA || f==FMT_DAB || f==FMT_AX) {
+        return 1;
+    }
+    u32 t = f==FMT_DI || f==FMT_CAST ? (u32)ip[1].ri.i : ip[2].w.lo;
+    if (t >= (u32)m->ntypes) {
+        return 0;
+    }
+    DefType *d    = m->types + t;
+    u32      dfin = d->depth | (d->final ? GC_CASTFINAL : 0);
+    u32      lg   = (u32)__builtin_ctz(d->size | 32);
+    b32      ok   = op<=IR_STRUCTNEWD ? d->kind==DT_STRUCT
+                                      : d->kind==DT_ARRAY && d->size==1u<<lg;
+    switch (f) {
+    case FMT_CAST:
+        return d->depth<=SWASHM_MAXSUBDEPTH && ip[2].w.lo==dfin &&
+               !ip[2].w.hi;
+    case FMT_BRCAST:
+        return d->depth<=SWASHM_MAXSUBDEPTH && ip[2].w.hi==dfin &&
+               !(k & ~CK_NULL);
+    case FMT_NEWS:
+        if (op == IR_ARRAYNEWFIXED) {
+            i64 n = (i64)ip[2].w.hi << (lg==4);
+            *base = n>0xffff ? 0x10000 : n ? (i32)n : 1;
+            return ok && ip[1].r.a==lg;
+        }
+        ok &= !ip[1].r.a && ip[2].w.hi==d->size;
+        *base = 0;
+        for (i32 i = 0; ok && i < d->nparams; i++) {
+            u8 z = gksizes[d->fields[i].kind];
+            ok &= op==IR_STRUCTNEW || z==(op==IR_STRUCTNEW4 ? 4 : 8);
+            *base += z==16 ? 2 : 1;
+        }
+        *base += !*base;
+        return ok;
+    case FMT_ANEW:
+        return ok && ip[1].r.c==lg && vfword(m, x2, ip[2].w.hi) &&
+               (op!=IR_ARRAYNEW || lg<4) && (op!=IR_ARRAYNEWV || lg==4) &&
+               (op!=IR_ARRAYNEWD || !ip[1].r.a);
+    case FMT_AFILL:
+        return ok && (op==IR_ARRAYFILLV)==(lg==4) && !ip[2].w.hi;
+    case FMT_ACOPY:
+        return ok && ip[2].w.hi<(u32)v->c->frameslots;
+    case FMT_BULK:
+        return ok && vfword(m, x2, ip[2].w.hi);
+    }
+    return ok;                              // STRUCTNEWD (DI)
+}
+
 // Check the instruction at cell i, len cells, against its format: slots
 // and spans in the frame, indexes, costs, zeros in unused fields, and
 // branch cells landing in the function, backward ones costing at least
@@ -281,7 +387,9 @@ static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
 
     // Indexes (X1 in ri.i, cell 2's w.lo or MEMX's cell 3 w.lo, X2 in
     // cell 2's w.hi) and the layouts beyond cell 1's four u16 fields
-    if (pk & VP_SPECIAL) {
+    if (ip->op >= (u64)IR_GCFIRST) {
+        ok = vfgc(v, ip, &base);
+    } else if (pk & VP_SPECIAL) {
         switch (f) {
         case FMT_N:
             return ok;
@@ -289,8 +397,9 @@ static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
             ok &= ip[1].w.lo-1u<(u32)VF_MAXCOST && !ip[1].w.hi;
             break;
         case FMT_TRAP:
-            ok &= ip[1].w.lo>=SWASHM_TRAP_UNREACHABLE &&
-                  ip[1].w.lo<=SWASHM_TRAP_INTERNAL && !ip[1].w.hi;
+            ok &= ip[1].w.lo>=SWASHM_TRAP_UNREACHABLE && !ip[1].w.hi &&
+                  ip[1].w.lo<=(gcmodule(m) ? SWASHM_TRAP_NULLI31
+                                           : SWASHM_TRAP_INTERNAL);
             break;
         case FMT_DX:
             ok = x && x<16 && vfindex(m, x, (u32)ip[1].ri.i);
@@ -454,7 +563,8 @@ static b32 vfexn(Vf *v)
     if ((c->ncatches|c->nclauses|c->nrefmaps|c->nrefnodes|c->nreflocals)<0 ||
         (c->ncatches && !c->catches) || (c->nclauses && !c->clauses) ||
         (c->nrefmaps && !c->refmaps) || (c->nrefnodes && !c->refnodes) ||
-        (c->nreflocals && !c->reflocals) || (c->nrefmaps && !c->nrefnodes)) {
+        (c->nreflocals && !c->reflocals) ||
+        (c->nrefmaps && !c->nrefnodes && !c->gc)) {
         return 0;
     }
     for (i32 i = 0; i < c->ncatches; i++) {
@@ -505,6 +615,28 @@ static b32 vfexn(Vf *v)
         RefSpan *r = c->reflocals + i;
         ok &= r->n>=1 && r->slot<=frame-r->n &&
               (!i || r[-1].slot+r[-1].n<=r->slot);
+    }
+    return ok;
+}
+
+// A GC module's exact maps (M11, §11.8), as the header says.
+static b32 vfcodegc(swashm_Module *m, Code *c)
+{
+    CodeGc *g = c->gc;
+    if (!gcmodule(m) || !g) {
+        return !g && !(gcmodule(m) && (c->nrefnodes|c->nrefmaps|c->nreflocals));
+    }
+    b32 ok = g->nlocals>=0 && m->nrefbits>=0 && (!m->nrefbits || m->refbits)
+             && (!c->nrefnodes || g->nodepats) && (!c->nrefmaps || g->mapwasm)
+             && (!c->nreflocals || g->spanpats);
+    for (i32 i = 0; ok && i < c->nrefnodes+c->nreflocals; i++) {
+        b32 node = i < c->nrefnodes;
+        i64 p = node ? g->nodepats[i] : g->spanpats[i-c->nrefnodes];
+        i64 n = node ? c->refnodes[i].n : c->reflocals[i-c->nrefnodes].n;
+        ok &= p==-1 || (p>=0 && p+(n+31)/32<=m->nrefbits);
+    }
+    for (i32 i = 0; ok && i < c->nrefmaps; i++) {
+        ok &= g->mapwasm[i] >= 0;
     }
     return ok;
 }
@@ -570,7 +702,7 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
     Vf      v     = {m, c, tgt, n, ~(u64)0, -1};
     RefMap *rm    = c->refmaps;         // the next map, if maps are needed
     b32     wait  = 0;                  // a call returns here: a map
-    if (!vfexn(&v)) {
+    if (!vfexn(&v) || !vfcodegc(m, c)) {
         return 0;
     }
     for (i32 i = 0, len; i < n; i += len) {
@@ -598,7 +730,7 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
         if ((flags & (TRAPS|CHARGES|CALLS)) && !vfmapped(&map, i, n)) {
             return 0;
         }
-        if (c->nrefnodes && ((flags & (CHARGES|CALLS)) || wait)) {
+        if ((c->nrefnodes|c->nrefmaps) && (flags&(CHARGES|CALLS) || wait)) {
             while (rm<c->refmaps+c->nrefmaps && rm->cell<i) {
                 rm++;
             }
@@ -868,15 +1000,54 @@ static void disbranch(DisBuf *b, Cell *ip, i32 j, b32 hasfall, u32 fall,
 {
     discol(b, 34);
     iz start = b->len;
+    iz col   = start - b->line;         // past 34 after a long operand list
     disstr(b, "fuel ");
     disnum(b, ip[j].br.cost);
     if (hasfall) {
         disbyte(b, '/');
         disnum(b, fall);
     }
-    discol(b, 34 + (b->len - start > 10 ? b->len - start + 1 : 11));
+    discol(b, col + (b->len - start > 10 ? b->len - start + 1 : 11));
     disstr(b, "→ ");
     disnum(b, at + j + ip[j].br.disp);
+}
+
+// A GC op's immediates (M11, §11.8): its type, then its layout's
+// numbers by name, then any segment or n slot.
+static void disgc(DisBuf *b, Cell *ip, i32 op, b32 *first)
+{
+    i32 f  = irinfo[op].format;
+    u32 t  = f==FMT_CAST ? (u32)ip[1].ri.i : ip[2].w.lo;
+    u32 df = f==FMT_CAST ? ip[2].w.lo : ip[2].w.hi;
+    if (f!=FMT_BRCAST || irx1(irinfo[op].flags)) {
+        dissep(b, first);
+        disstr(b, "type ");
+        disnum(b, t);
+    }
+    if (f==FMT_CAST || (f==FMT_BRCAST && irx1(irinfo[op].flags))) {
+        disstr(b, ", depth ");
+        disnum(b, df & 0xff);
+        disstr(b, df & GC_CASTFINAL ? " final" : "");
+    } else if (op == IR_ARRAYNEWFIXED) {
+        disstr(b, ", n ");
+        disnum(b, ip[2].w.hi);
+        disstr(b, ", lg ");
+        disnum(b, ip[1].r.a);
+    } else if (f == FMT_NEWS) {
+        disstr(b, ", bytes ");
+        disnum(b, ip[2].w.hi);
+    } else if (f == FMT_ANEW) {
+        disstr(b, ", lg ");
+        disnum(b, ip[1].r.c);
+    } else if (f == FMT_ACOPY) {
+        disstr(b, ", n s");
+        disnum(b, ip[2].w.hi);
+    }
+    if (irx2(irinfo[op].flags)) {
+        disstr(b, ", ");
+        disstr(b, disxname(irx2(irinfo[op].flags)));
+        disnum(b, ip[2].w.hi);
+    }
 }
 
 // One instruction at cell i of len cells, on one line or more (BRTAB).
@@ -908,7 +1079,14 @@ static void disinsn(DisBuf *b, swashm_Module *m, Code *c, i32 i, i32 op,
         nf = 0;
         break;
     case FMT_DAI: case FMT_SAI: case FMT_DI: case FMT_DX: case FMT_CALLX:
+    case FMT_CAST:
         nf = 2;
+        break;
+    case FMT_NEWS:                      // M11: r.a a log2, shown below
+        nf = 1;
+        break;
+    case FMT_ANEW:                      //   r.c likewise
+        nf = 3;
         break;
     case FMT_BRC:
         if (op==IR_BRZ || op==IR_BRNZ || op==IR_BRZ64 || op==IR_BRNZ64) {
@@ -1021,6 +1199,18 @@ static void disinsn(DisBuf *b, swashm_Module *m, Code *c, i32 i, i32 op,
         }
         break;
     case FMT_LANEMEM:
+        break;
+    case FMT_NEWS:                      // M11 (§11.8)
+    case FMT_ANEW:
+    case FMT_AFILL:
+    case FMT_ACOPY:
+    case FMT_CAST:
+    case FMT_BRCAST:
+        disgc(b, ip, op, &first);
+        if (f == FMT_BRCAST) {
+            disstr(b, "  ");                    // past column 34
+            disbranch(b, ip, 3, 1, ip[1].r.c, i);
+        }
         break;
     case FMT_MEMX:
     case FMT_LANEMEMX:

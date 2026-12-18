@@ -223,7 +223,7 @@ int main(void) { return 0; }
             -P ${CMAKE_CURRENT_SOURCE_DIR}/harden.cmake)
   add_test(NAME gate-verifier-size
     COMMAND ${CMAKE_COMMAND} "-DFILE=${PROJECT_SOURCE_DIR}/src/verify.cpp"
-            -DMAX=600 -P ${CMAKE_CURRENT_SOURCE_DIR}/verifiersize.cmake)
+            -DMAX=700 -P ${CMAKE_CURRENT_SOURCE_DIR}/verifiersize.cmake)
   add_test(NAME gate-interfaces
     COMMAND ${CMAKE_COMMAND} "-DDEFS=${PROJECT_SOURCE_DIR}/src/defs.cpp"
             "-DDESIGN=${PROJECT_SOURCE_DIR}/doc/design.md"

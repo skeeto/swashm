@@ -62,6 +62,7 @@ struct Pend {                   // a validation error waiting for its turn
 
 enum {                          // index kinds, for unknownmsg
     MK_TYPE, MK_FUNC, MK_TABLE, MK_MEMORY, MK_GLOBAL, MK_TAG,
+    MK_NONFUNC,                 // "non-function type" (M11)
 };
 
 // The reference's "unknown <kind> <index>" messages must be static, so
@@ -76,6 +77,7 @@ static char const *const munknowns[][11] = {
     MNUMBERED("unknown memory"),
     MNUMBERED("unknown global"),
     MNUMBERED("unknown tag"),
+    MNUMBERED("non-function type"),
 };
 #undef MNUMBERED
 
@@ -355,6 +357,20 @@ static char const *typeunknown(Decode *d, ValType t)
     return unknownmsg(MK_TYPE, (u64)vtindex(t));
 }
 
+// A type index that must name a function type, as the reference's
+// func_type: "unknown type" past the types, "non-function type" for a
+// struct or array type (M11), else 0.
+static char const *typefuncmsg(Decode *d, u32 x)
+{
+    swashm_Module *m = d->ld.m;
+    if (x >= (u32)m->ntypes) {
+        return unknownmsg(MK_TYPE, x);
+    } else if (m->types[x].kind != DT_FUNC) {
+        return unknownmsg(MK_NONFUNC, x);
+    }
+    return 0;
+}
+
 // Limits. 2.0's flag is a u1 LEB128 and its bounds u32s, as in the
 // reference; with MEMORY64 the flag is a byte holding only bit 0 (a
 // maximum) and bit 2 (i64 addresses, SWASHM_ADDR64), and the bounds are
@@ -533,9 +549,10 @@ static void valtypes(Decode *d, Reader *r)
     }
 }
 
-// An instruction's immediates, decoded as the reference does. Returns
-// the first index, or a reference type, for the constant instructions.
-static u64 immediates(Decode *d, Reader *r, u8 imm)
+// An instruction's immediates, decoded as the reference does, the
+// instruction at at. Returns the first index, or a reference type, for
+// the constant instructions, and in *y a second immediate (M11's).
+static u64 immediates(Decode *d, Reader *r, u8 *at, u8 imm, u64 *y)
 {
     switch (imm) {
     case IMM_NONE:
@@ -664,6 +681,29 @@ static u64 immediates(Decode *d, Reader *r, u8 imm)
         }
         return 0;
     }
+    case IMM_FIELD:                     // GC (M11): a type and a second
+    case IMM_TYPENUM:                   //   index, field or count
+    case IMM_TYPEDATA:
+    case IMM_TYPEELEM:
+    case IMM_TYPETYPE: {
+        u64 x = readu32(r);
+        *y = readu32(r);
+        return x;
+    }
+    case IMM_HEAPTYPE:
+        return readheaptype(r, d->ld.features);
+    case IMM_BRCAST: {                  // flags, label, two heap types
+        u32 flags = readbyte(r);
+        if (!r->err->status && (flags & 0xfc)) {
+            // decode.ml's position: the opcode's, plus two
+            failat(r, at+2, SWASHM_MALFORMED, "malformed br_on_cast flags");
+            return 0;
+        }
+        readu32(r);
+        readheaptype(r, d->ld.features);
+        readheaptype(r, d->ld.features);
+        return 0;
+    }
     }
     affirm(0);
     return 0;
@@ -721,6 +761,7 @@ struct Instr {                  // one instruction walkstep decoded
     i32 row;                    // in wasmops, -1 for else or an end
     i32 depth;                  // blocks open around it
     u64 x;                      // what immediates returned
+    u64 y;                      //   and their second immediate (M11)
     b32 last;                   // the outermost end, or an error
 };
 
@@ -757,14 +798,17 @@ static Instr walkstep(Decode *d, Reader *r, Walk *w)
     }
 
     i32 row = -1;
-    if (op==0xfc || op==0xfd) {
-        u32 feature = op==0xfc ? SWASHM_F_POSTMVP : SWASHM_F_SIMD;
+    if (op==0xfc || op==0xfd || op==0xfb) {
+        u32 feature = op==0xfc ? SWASHM_F_POSTMVP
+                    : op==0xfd ? SWASHM_F_SIMD
+                    :            SWASHM_F_GC;
         if (d->ld.features & feature) {
             u32 sub = readu32(r);
             if (r->err->status) {
                 return in;
             }
             row = wasmoprow(op, sub);
+            d->ld.m->gcops |= op == 0xfb;   // the store's mode (gcmodeof)
         }
     } else {
         row = wasmoprow(0, op);
@@ -774,7 +818,7 @@ static Instr walkstep(Decode *d, Reader *r, Walk *w)
         failat(r, in.at, SWASHM_MALFORMED, "illegal opcode");
         return in;
     }
-    in.x = immediates(d, r, wasmops[row].imm);
+    in.x = immediates(d, r, in.at, wasmops[row].imm, &in.y);
     if (r->err->status) {
         return in;
     }
@@ -832,6 +876,67 @@ static b32 ctset(Decode *d, Reader *r, ConstTypes *s, iz i, i32 code)
     return 1;
 }
 
+// A GC module's constant typing (M11): consttype's stack of value types,
+// at perm's front past its inline entries, growing by doubling, and per
+// entry the slots below it. Every constant instruction pushes exactly
+// one value, so the entries under the new top are the old ones and the
+// slots follow in O(1). Each value takes at least two input bytes, so
+// with the garbage of growth at most 16 B per input byte.
+struct ConstStack {
+    ValType *vals;
+    i32     *below;
+    i32      n, cap;
+    i32      peak;              // slots, at most
+    ValType  smallvals[8];
+    i32      smallbelow[8];
+};
+
+// Type one instruction with consttype, its error to *err. A count past
+// SWASHM_MAXFIELDS for array.new_fixed is LIMIT when the stack holds
+// them (else consttype's type error). A struct.new_default checks every
+// field, so it costs its fields (§5.5), as in a function body.
+static void consttyped(Decode *d, Reader *r, ConstStack *s, Instr *in,
+                       Pend *err)
+{
+    if (s->n == s->cap) {
+        iz       cap   = 2 * (iz)s->cap;
+        ValType *vals  = make<ValType>(d->ld.perm, cap);
+        i32     *below = make<i32>(d->ld.perm, cap);
+        if (!vals || !below) {
+            fail(&d->ld.err, SWASHM_OOM, "out of memory");
+            r->beg = r->end;
+            return;
+        }
+        xcpy(vals, s->vals, s->n*(iz)sizeof(*vals));
+        xcpy(below, s->below, s->n*(iz)sizeof(*below));
+        s->vals  = vals;
+        s->below = below;
+        s->cap   = (i32)cap;
+    }
+    if (in->row==WOP_ARRAYNEWFIXED && in->y>SWASHM_MAXFIELDS &&
+        in->y<=(u64)s->n) {
+        failat(r, in->at, SWASHM_LIMIT, "too many array elements");
+        return;
+    }
+    swashm_Module *m = d->ld.m;
+    if (in->row==WOP_STRUCTNEWDEFAULT && in->x<(u64)m->ntypes &&
+        !charge(d, r, in->at, m->types[in->x].nparams)) {
+        return;
+    }
+
+    i32 n0 = s->n;
+    s->below[n0] = n0 ? s->below[n0-1] + vtwidth(s->vals[n0-1]) : 0;
+    char const *msg = consttype(m, in->row, in->x, in->y, s->vals,
+                                &s->n, s->cap);
+    if (msg) {
+        note(err, inputoff(d, in->at), msg);
+        return;
+    }
+    affirm(s->n>=1 && s->n<=n0+1 && s->n<=s->cap);
+    i32 slots = s->below[s->n-1] + vtwidth(s->vals[s->n-1]);
+    s->peak = slots>s->peak ? slots : s->peak;
+}
+
 // A constant expression up to its end, decoded as the reference's
 // instr_block and end_, then validated as its check_const: constness
 // over the top-level instructions in order, against the first nglobals
@@ -840,7 +945,12 @@ static b32 ctset(Decode *d, Reader *r, ConstTypes *s, iz i, i32 code)
 // operand types. ConstExpr.depth is the peak of the slots the values
 // take; evaluation (instance.cpp) never needs more. Under FUNCREFS
 // ref.null's heap type must exist and ref.func is (ref $t), its
-// function's type.
+// function's type. In a GC module (M11) constness also admits ref.i31,
+// struct.new, struct.new_default, array.new, array.new_default,
+// array.new_fixed, any.convert_extern and extern.convert_any, and every
+// instruction is typed by consttype (valid_gc.cpp); c.item is then
+// ITEM_EXPR for any expression but a lone ref.null, ref.func or
+// global.get.
 static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
 {
     Const          c    = {};
@@ -857,8 +967,14 @@ static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
     i32            peak     = 0;
     ConstTypes     types    = {};
     Walk           w        = {};
+    b32            gc       = d->ld.features & SWASHM_F_GC;
+    ConstStack     gcs      = {};
+    b32            simple   = 0;        // a lone item form (GC)
     types.codes = types.small;
     types.cap   = 4 * countof(types.small);
+    gcs.vals    = gcs.smallvals;
+    gcs.below   = gcs.smallbelow;
+    gcs.cap     = countof(gcs.smallvals);
 
     for (;;) {
         Instr in = walkstep(d, r, &w);
@@ -879,6 +995,8 @@ static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
             ninstr++;
             ValType t     = 0;
             ValType binop = 0;          // an extended operator's type
+            simple = row==WOP_REFNULL || row==WOP_REFFUNC ||
+                     row==WOP_GLOBALGET;
             switch (row) {
             case WOP_I32CONST:  t = VT_I32;   break;
             case WOP_I64CONST:  t = VT_I64;   break;
@@ -923,6 +1041,15 @@ static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
             case WOP_I64ADD: case WOP_I64SUB: case WOP_I64MUL:
                 binop = VT_I64;
                 break;
+            case WOP_REFI31:            // GC rows: only with GC (walkstep)
+            case WOP_STRUCTNEW:
+            case WOP_STRUCTNEWDEFAULT:
+            case WOP_ARRAYNEW:
+            case WOP_ARRAYNEWDEFAULT:
+            case WOP_ARRAYNEWFIXED:
+            case WOP_ANYCONVERTEXTERN:
+            case WOP_EXTERNCONVERTANY:
+                break;
             default:
                 note(&consterr, inputoff(d, at),
                      "constant expression required");
@@ -935,6 +1062,11 @@ static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
 
             if (typeerr.msg || consterr.msg) {
                 // typing stopped at its first error
+            } else if (gc) {
+                consttyped(d, r, &gcs, &in, &typeerr);
+                if (d->ld.err.status) {
+                    break;
+                }
             } else if (binop) {
                 i32 code = binop==VT_I32 ? CT_I32 : CT_I64;
                 if (nvals<2 || ctget(&types, nvals-1)!=code ||
@@ -957,6 +1089,11 @@ static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
             }
         }
     }
+    if (gc) {
+        nvals  = gcs.n;
+        bottom = gcs.n ? gcs.vals[0] : 0;
+        peak   = gcs.peak;
+    }
     d->ld.perm->beg = mark;             // the nesting bits, the types
     if (d->ld.err.status) {
         return c;
@@ -971,6 +1108,10 @@ static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
     }
     if (ninstr != 1) {
         c.item = {};
+    }
+    if (gc && (ninstr!=1 || !simple)) {
+        c.item    = {};
+        c.item.op = ITEM_EXPR;
     }
     swashm_Str kept = keepcopy(d, beg, r->beg - beg);
     c.expr.beg   = kept.data;
@@ -1040,7 +1181,8 @@ static void skimbody(Decode *d, Reader *r)
         Instr in = walkstep(d, r, &w);
         if (r->err->status || in.last) {
             break;
-        } else if ((in.row==WOP_MEMORYINIT || in.row==WOP_DATADROP) &&
+        } else if ((in.row==WOP_MEMORYINIT || in.row==WOP_DATADROP ||
+                    in.row==WOP_ARRAYNEWDATA || in.row==WOP_ARRAYINITDATA) &&
                    d->ld.datacount<0) {
             failat(r, in.at, SWASHM_MALFORMED, "data count section required");
             break;
@@ -1162,9 +1304,9 @@ static void allockinds(Decode *d)
 
 // A tag type (M10): a zero byte, then a type index, 3.0's typeuse, which
 // is malformed from 2^31; its error, if any, goes to p: an unknown type,
-// or one with results, as the reference's check_tagtype. Every module
-// type is a function type (vtypeok). An error also stops the bodies,
-// whose throws would read the type.
+// a struct or array type (M11), or one with results, as the reference's
+// check_tagtype. An error also stops the bodies, whose throws would
+// read the type.
 static u32 tagtype(Decode *d, Reader *r, Pend *p, iz offset)
 {
     swashm_Module *m  = d->ld.m;
@@ -1180,8 +1322,9 @@ static u32 tagtype(Decode *d, Reader *r, Pend *p, iz offset)
         failat(r, at, SWASHM_MALFORMED, "malformed type index");
         return 0;
     }
-    if (x >= (u32)m->ntypes) {
-        note(p, offset, unknownmsg(MK_TYPE, x));
+    char const *msg = typefuncmsg(d, x);
+    if (msg) {
+        note(p, offset, msg);
     } else if (m->types[x].nresults) {
         note(p, offset, "non-empty tag result type");
     }
@@ -1239,9 +1382,8 @@ static void importsection(Decode *d, Reader *r, i32 pass)
                 // 3.0's typeuse, as tagtype; 2.0 reads a plain var
                 failat(r, xat, SWASHM_MALFORMED, "malformed type index");
                 return;
-            } else if (imp.index >= (u32)m->ntypes) {
-                note(&p, inputoff(d, xat), unknownmsg(MK_TYPE, imp.index));
             }
+            note(&p, inputoff(d, xat), typefuncmsg(d, imp.index));
         } break;
         case 1:
             tab.type = reftype(d, r);
@@ -1363,8 +1505,9 @@ static void functionsection(Decode *d, Reader *r)
         if (r->err->status || !charge(d, r, xat, 1)) {
             return;
         }
-        if (x >= (u32)m->ntypes) {
-            note(&d->pend[P_FUNC], inputoff(d, xat), unknownmsg(MK_TYPE, x));
+        char const *msg = typefuncmsg(d, x);
+        if (msg) {
+            note(&d->pend[P_FUNC], inputoff(d, xat), msg);
             d->typeerror = 1;
         }
         if (i < (u32)cap) {
@@ -1663,7 +1806,9 @@ static void startsection(Decode *d, Reader *r)
 // One element segment (BV §1.8): items are checked first, then the
 // table, its type and the offset, as the reference's check_elem. Under
 // FUNCREFS the segment's type comes first, and kinds 0-3, a vector of
-// function indexes, are (ref func).
+// function indexes, are (ref func). In a GC module (M11) an item that is
+// no lone ref.null, ref.func or global.get is ITEM_EXPR, its expression
+// in exprs at its own index, made on the first one.
 static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
 {
     swashm_Module *m   = d->ld.m;
@@ -1750,6 +1895,16 @@ static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
                 note(&itemerr, c.err.offset, c.err.msg);
             }
             *it = c.item;
+            if (it->op==ITEM_EXPR && it!=&spare) {
+                if (!s->exprs) {
+                    s->exprs = alloc<ConstExpr>(d, cap);
+                    if (!s->exprs) {
+                        return;
+                    }
+                }
+                it->index   = i;
+                s->exprs[i] = c.expr;
+            }
         } else {
             it->op    = ITEM_FUNC;
             it->index = readu32(r);
@@ -2007,14 +2162,44 @@ static void customsection(Decode *d, Reader *r, u8 *beg, u32 size)
     }
 }
 
+// Value i of a module type: a parameter or result, or a field's storage
+// type (M11).
+static ValType typevalat(DefType *t, i32 i)
+{
+    return t->kind==DT_FUNC ? t->vals[i] : t->fields[i].type;
+}
+
+// Does field a match field b (M11, the reference's match_fieldtype)? The
+// same mutability, a's storage type a subtype of b's, and the reverse
+// too for a mutable field. Packed types match only themselves, which
+// vtsub's equality gives.
+static b32 typefieldmatch(swashm_Module *m, FieldType *a, FieldType *b)
+{
+    return a->mut==b->mut && vtsub(m, a->type, b->type) &&
+           (!a->mut || vtsub(m, b->type, a->type));
+}
+
 // Does sub type t match its declared supertype u? Function types match
-// with parameters contravariant and results covariant (the reference's
-// match_comptype). A work unit per value.
+// with parameters contravariant and results covariant, a struct has at
+// least u's fields with a matching prefix, an array a matching element
+// (the reference's match_comptype). A work unit per value.
 static b32 typematch(Decode *d, DefType *t, DefType *u)
 {
     swashm_Module *m = d->ld.m;
-    if (t->kind!=u->kind || t->nparams!=u->nparams ||
-        t->nresults!=u->nresults) {
+    if (t->kind != u->kind) {
+        return 0;
+    } else if (t->kind != DT_FUNC) {
+        if (t->nparams < u->nparams) {
+            return 0;
+        }
+        d->ld.work -= u->nparams;
+        for (i32 i = 0; i < u->nparams; i++) {
+            if (!typefieldmatch(m, t->fields+i, u->fields+i)) {
+                return 0;
+            }
+        }
+        return 1;
+    } else if (t->nparams!=u->nparams || t->nresults!=u->nresults) {
         return 0;
     }
     d->ld.work -= t->nparams + t->nresults;
@@ -2034,7 +2219,8 @@ static b32 typematch(Decode *d, DefType *t, DefType *u)
 // The type section's validation under FUNCREFS, once typegroups has
 // decoded and canonicalized it, as the reference's check_rectype for
 // each group in order: every type the group's types name, supertypes
-// first, must exist by the group's end (check_subtype), then each
+// first, then values or fields in order, must exist by the group's end
+// (check_subtype), then each
 // declared supertype must come before its subtype, not be final, and be
 // matched by it (check_subtype_sub). The first error is pending in
 // P_TYPE, at the section's start, and leaves the bodies only decoded, as
@@ -2052,7 +2238,7 @@ static void typecheck(Decode *d, u8 *beg)
                 note(p, at, unknownmsg(MK_TYPE, (u64)t->super));
             }
             for (i32 i = 0; i<t->nparams+t->nresults && !p->msg; i++) {
-                ValType v = t->vals[i];
+                ValType v = typevalat(t, i);
                 if ((v & 0xff)==VT_CONCRETE && vtindex(v)>=end) {
                     note(p, at, unknownmsg(MK_TYPE, (u64)vtindex(v)));
                 }
@@ -2273,20 +2459,23 @@ static Err verdict(Decode *d)
 
 // Feature dependencies (§5.6), within what is implemented: 2.0, tail
 // calls and extended constants (M6), multi-memory and memory64 (M7),
-// relaxed SIMD (M8), typed function references (M9), exceptions (M10),
-// which bring typed function references.
+// relaxed SIMD (M8), typed function references (M9), exceptions (M10)
+// and GC (M11), which bring typed function references.
 static u32 features(u32 f)
 {
     u32 implemented = SWASHM_F_V2 | SWASHM_F_TAILCALL | SWASHM_F_EXTCONST |
                       SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
                       SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS |
-                      SWASHM_F_EXCEPTIONS;
+                      SWASHM_F_EXCEPTIONS | SWASHM_F_GC;
     if (!f) {
         return implemented;
     }
     f |= SWASHM_F_MVP;
     if (f & SWASHM_F_RELAXEDSIMD) {
         f |= SWASHM_F_SIMD;
+    }
+    if (f & SWASHM_F_GC) {
+        f |= SWASHM_F_FUNCREFS;
     }
     if (f & SWASHM_F_EXCEPTIONS) {
         f |= SWASHM_F_FUNCREFS;

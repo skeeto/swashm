@@ -42,6 +42,17 @@
 # master has exceptions, --cost master leaves it out: master's build
 # skips it (a MALFORMED load), so the row reads n/a and nothing judges it.
 #
+# The GC kernels (M11, marked "%"; design §11.8's benchmarks) are
+# hand-written .wat (C has no Wasm GC) assembled by wasm-tools, each
+# with a linear-memory twin <name>_lin (marked "=") doing the same work
+# on offsets in a memory, and one native reference, <name>.c, for both,
+# so a kernel and its twin share n and checksums. wasm3 runs the twins
+# only. They are timed by --gc, not by default (name them to time them
+# against the engines): it keeps the comparison and the cost sessions
+# as they were. Their CTests, bench/gc_*, check smoke checksums; until
+# the library implements GC a GC kernel's load is refused (an
+# implementation limit), so those fail, the twins pass.
+#
 # Modes besides the comparison (design §10.2's M5 targets):
 #
 #   --cost fuel       swashm against a benchmark-only build without fuel
@@ -70,6 +81,14 @@
 #                     each tree's commit and a hash of the sources
 #                     built, which must agree (outputs without them
 #                     get no verdict). Times nothing
+#   --gc              each GC kernel named (all by default) against its
+#                     twin on swashm, alternating, best of --reps (11
+#                     for the verdict, design §11.8): the field-access
+#                     kernels (gc_listseq, gc_listperm, gc_tree, gc_aos,
+#                     gc_array) must each run within 1.30x of their
+#                     twins under clang on the M4; gc_alloc, gc_cast
+#                     and gc_refs are reported, M12's baseline. With
+#                     --host, the same on the pinned host's g++ build
 #   --load            load time over a ladder of smith-made modules from
 #                     about 1 KB to big.wasm's 10 MB (bench/bigwasm.cpp):
 #                     ns per byte, linear within 2x, and MB/s on big
@@ -134,7 +153,10 @@
 #                     use SIMD) and wasm-interp checks its smoke checksum.
 #                     throw needs wasm-tools, which assembles throw.wat
 #                     and checks that it is 2.0 plus exceptions, using
-#                     them
+#                     them; the GC kernels and twins need it too: a GC
+#                     kernel must be 2.0 plus GC, using it (and with
+#                     wasmtime installed, its smoke checksum is
+#                     checked), a twin 2.0 (wabt checks it as above)
 #   --wasm-cc CC      the wasm32 clang (Homebrew clang when present)
 #   --reps N          best of N runs per engine and kernel (5; 61 for
 #                     the per-kernel fuel cost on the M4, as above)
@@ -212,7 +234,25 @@ KERNELS = [
     ("hostcall", 20000000, 1000),
     ("tailcall", 200000,   100),
     ("throw",    1000000,  1000),
+    ("gc_listseq",      3500,     2),
+    ("gc_listseq_lin",  3500,     2),
+    ("gc_listperm",     3500,     2),
+    ("gc_listperm_lin", 3500,     2),
+    ("gc_tree",         15000,    10),
+    ("gc_tree_lin",     15000,    10),
+    ("gc_aos",          25000,    10),
+    ("gc_aos_lin",      25000,    10),
+    ("gc_array",        3500,     2),
+    ("gc_array_lin",    3500,     2),
+    ("gc_alloc",        20000000, 1000),
+    ("gc_alloc_lin",    20000000, 1000),
+    ("gc_cast",         14000,    4),
+    ("gc_cast_lin",     14000,    4),
+    ("gc_refs",         60000,    100),
+    ("gc_refs_lin",     60000,    100),
 ]
+# The GC kernels' n make their twins take 0.1-0.2 s under swashm on the
+# M4 (the GC kernels could not be timed before the heap).
 
 # Kernels that use SIMD (design §10.1's simd: a -msimd128 dot product and
 # blur). wasm3 has no SIMD; see the header.
@@ -231,9 +271,19 @@ TAIL_KERNELS = {"tailcall"}
 # wasm-tools. Neither wasm3 nor wabt runs them.
 EXN_KERNELS = {"throw"}
 
+# The GC kernels (M11) and their linear-memory twins, which --gc times
+# against each other: the field-access ones are judged (GC_JUDGED,
+# within GC_LIMIT, best of GC_REPS), the rest reported. See the header.
+GC_KERNELS = {"gc_listseq", "gc_listperm", "gc_tree", "gc_aos",
+              "gc_array", "gc_alloc", "gc_cast", "gc_refs"}
+LIN_KERNELS = {k + "_lin" for k in GC_KERNELS}
+GC_JUDGED = {"gc_listseq", "gc_listperm", "gc_tree", "gc_aos", "gc_array"}
+GC_LIMIT = 1.30
+GC_REPS = 11
+
 # The kernels outside the G-perf set, by their mark in the tables.
 OUTSIDE = (("*", SIMD_KERNELS), ("+", HOST_KERNELS), ("^", TAIL_KERNELS),
-           ("!", EXN_KERNELS))
+           ("!", EXN_KERNELS), ("%", GC_KERNELS), ("=", LIN_KERNELS))
 
 # Wasm 2.0 without SIMD: the MVP plus exactly 2.0's other features
 # (SIMD_KERNELS add -msimd128, never -mrelaxed-simd; TAIL_KERNELS add
@@ -277,7 +327,7 @@ R1REPS = 25
 RDIGITS = 4
 # Kernels outside 2.0 (3.0's tailcall and throw): R1's majority is the
 # owner's rule for 2.0 kernels, so these must pass in every session.
-NOT20_KERNELS = TAIL_KERNELS | EXN_KERNELS
+NOT20_KERNELS = TAIL_KERNELS | EXN_KERNELS | GC_KERNELS
 
 # --load's ladder: bigwasm's function counts, about 1 KB to 10 MB. The
 # last is big.wasm, the "big" module of §10.1.
@@ -429,8 +479,20 @@ def is_simd(kernel):
 
 
 def no_wasm3(kernel):
-    """wasm3 cannot run it: SIMD or exception handling."""
-    return kernel in SIMD_KERNELS or kernel in EXN_KERNELS
+    """wasm3 cannot run it: SIMD, exception handling or GC."""
+    return (kernel in SIMD_KERNELS or kernel in EXN_KERNELS or
+            kernel in GC_KERNELS)
+
+
+def native_of(kernel):
+    """The kernel whose .c is its native reference: a twin's GC kernel."""
+    return kernel[:-4] if kernel in LIN_KERNELS else kernel
+
+
+def by_default(kernel):
+    """Timed when no kernel is named: all but the GC kernels and their
+    twins, which --gc times (see the header)."""
+    return kernel not in GC_KERNELS and kernel not in LIN_KERNELS
 
 
 def in_gset(kernel):
@@ -499,6 +561,7 @@ def cost_footer(gset):
 
 def build_native(build, cc, kernel):
     os.makedirs(build, exist_ok=True)
+    kernel = native_of(kernel)
     src = os.path.join(KDIR, f"{kernel}.c")
     exe = os.path.join(build, kernel)
     deps = [src, os.path.join(KDIR, "common.h"),
@@ -643,8 +706,24 @@ def build_kernels(args, names):
         simd = ["-msimd128"] if is_simd(k) else []
         tail = k in TAIL_KERNELS
         exn = k in EXN_KERNELS
+        gc = k in GC_KERNELS
         wabt = WABT_TAIL if tail else WABT_V2
-        if exn:
+        if gc or k in LIN_KERNELS:
+            # Hand-written: a GC kernel must be 2.0 plus GC, and use it,
+            # a twin 2.0 (wabt checks it below too).
+            tools = shutil.which("wasm-tools")
+            if not tools:
+                die(f"{k}: wasm-tools assembles {k}.wat: not found")
+            check([tools, "parse", "-o", out,
+                   os.path.join(KDIR, f"{k}.wat")])
+            check([tools, "validate", "-f",
+                   "wasm2,gc,function-references" if gc else "wasm2", out])
+            r = subprocess.run([tools, "validate", "-f", "wasm2", out],
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            if gc and not r.returncode:
+                die(f"{k}: no GC in {out}")
+        elif exn:
             # Hand-written: wasm-tools assembles it and checks that it
             # is 2.0 plus exceptions, and uses them.
             tools = shutil.which("wasm-tools")
@@ -661,7 +740,7 @@ def build_kernels(args, names):
         else:
             check([wasm_cc] + WASM_FLAGS + simd +
                   (["-mtail-call"] if tail else []) + ["-o", out, src])
-        if exn:
+        if exn or gc:
             pass        # wabt cannot read it: wasm-tools checked it
         elif validate and tail:
             # 2.0 with tail calls, and it must use them.
@@ -690,7 +769,19 @@ def build_kernels(args, names):
             if not isinstance(c, int):
                 die(f"{k}: native: {c}")
             sums.append(c)
-        if interp and k not in HOST_KERNELS and not exn:
+        engine = shutil.which("wasmtime")
+        if gc and engine:
+            r = subprocess.run([engine, "run", "-W",
+                                "gc=y,function-references=y", "--invoke",
+                                "run", out, str(sn)],
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True)
+            got = r.stdout.split()[-1:]
+            if (r.returncode or not got or
+                    int(got[0]) % 2**32 != sums[1]):
+                die(f"{k}: wasmtime: {r.stdout.strip()}, native "
+                    f"{sums[1]}")
+        if interp and k not in HOST_KERNELS and not exn and not gc:
             r = subprocess.run([interp] + wabt +
                                [out, "-r", "run", "-a", f"i32:{sn}"],
                                stdout=subprocess.PIPE, text=True)
@@ -865,6 +956,13 @@ def compare(args, cmds, names, table):
         print("# ! exception kernel (3.0, M10): wasm3 has no exception "
               "handling, so swashm\n#   against native only; not in the "
               "geomeans or the target")
+    if any(k in GC_KERNELS for k in names):
+        print("# % GC kernel (3.0, M11): wasm3 has no GC, so swashm against "
+              "native only; not\n#   in the geomeans or the target (--gc "
+              "judges it against its twin)")
+    if any(k in LIN_KERNELS for k in names):
+        print("# = a GC kernel's linear-memory twin (M11): not in the "
+              "geomeans or the target")
     for err in errors:
         print(f"run.py: {err}", file=sys.stderr)
     if REMOTE:
@@ -877,6 +975,69 @@ def compare(args, cmds, names, table):
         if line:
             print(line)
     return 0 if ok else 1
+
+
+def gc_verdict(rs, judged, failed):
+    """--gc's verdict line: each judged kernel run (GC_JUDGED) within
+    GC_LIMIT of its twin; rs maps GC kernels to kernel / twin ratios,
+    failed lists the GC kernels whose kernel or twin failed. Any failure
+    is a FAIL; with no judged kernel run, no verdict."""
+    head = (f"# M11 GC target, field-access kernels <= {GC_LIMIT:.2f}x "
+            f"their twins")
+    if failed:
+        return f"{head}: FAIL ({', '.join(failed)} failed)"
+    if not judged:
+        return f"{head}: no verdict (no field-access kernel ran)"
+    worst = max(judged, key=lambda k: rs[k])
+    ok = rs[worst] <= GC_LIMIT
+    left = sorted(GC_JUDGED - set(judged))
+    part = f"; {len(left)} not run" if left else ""
+    return (f"{head}: {'PASS' if ok else 'FAIL'} (worst {worst} "
+            f"{rs[worst]:.2f}x{part})")
+
+
+def gccompare(args, names, table):
+    """--gc: each GC kernel against its twin on swashm (see the
+    header)."""
+    if REMOTE:
+        stage_remote(args, wasm3=False)
+        exe = "swashm-bench.exe"
+        kpath = lambda k: f"bench/kernels/{k}.wasm"
+    else:
+        exe = args.swashm or build_swashm(
+            os.path.join(args.build_dir, "swashm"), args.cxx)
+        kpath = lambda k: os.path.join(KDIR, f"{k}.wasm")
+    extra = loadargs(args) + args.swashm_args.split()
+    cmd = lambda k, n: [exe] + extra + [kpath(k), str(n)]
+    header(args)
+    print(f"# --gc: each GC kernel against its linear-memory twin on "
+          f"swashm, alternating")
+    print(f"{'kernel':<12} {'n':>8} {'gc':>7} {'twin':>7} {'ratio':>7}")
+    rs, failed, errors = {}, [], []
+    # The kernel as "variant", its twin as "base": measure alternates
+    cmds = {"variant": cmd, "base": lambda k, n: cmd(k + "_lin", n)}
+    for k in names:
+        n, want = table[k][0], table[k][1]
+        best = measure(cmds, k, n, want, args.reps, errors)
+        g, t = best["variant"], best["base"]
+        r = ratio(g, t)
+        if r is None:
+            failed.append(k)
+        else:
+            rs[k] = r
+        note = "" if k in GC_JUDGED else "  (reported)"
+        print(f"{k:<12} {n:>8} {fmt(g):>7} {fmt(t):>7} {rfmt(r):>7}{note}",
+              flush=True)
+    for err in errors:
+        print(f"run.py: {err}", file=sys.stderr)
+    if REMOTE:
+        check_core()
+    if args.reps < GC_REPS:
+        print(f"# design §11.8 judges best of {GC_REPS} (--reps "
+              f"{GC_REPS}); this is best of {args.reps}")
+    judged = [k for k in names if k in GC_JUDGED and k in rs]
+    print(gc_verdict(rs, judged, failed))
+    return 1 if failed else 0
 
 
 def cost_builds(args, bd):
@@ -948,15 +1109,29 @@ def tree_id(tree):
 SKIPPED = 77
 
 
+# swashm-bench's line for a load refused as an implementation limit:
+# how a build with M11's contract and no heap refuses a GC kernel.
+LIMITLOAD = "swashm-bench: load: implementation limit"
+
+
+def unloadable(run, k, n):
+    """Whether run(k, n), with --skip-internal, finds the kernel newer
+    than the build: SKIPPED (a MALFORMED load) or a LIMIT load."""
+    _, status, out = run_cpu(run(k, n))
+    return status == SKIPPED or (status != 0 and LIMITLOAD in out)
+
+
 def predates(run, names, table):
     """--cost master's kernels outside 2.0 that master's build cannot
     load: run(k, n) is its command with --skip-internal, which exits
-    SKIPPED on a MALFORMED load, here at the smoke n. Such a kernel is
-    newer than master's features (throw until M10 is on master): it has
-    no ratio, and is left out, said so, rather than failed. 2.0 kernels
-    are not asked: on one of those, a master that fails is a failure."""
+    SKIPPED on a MALFORMED load, here at the smoke n; a GC kernel's
+    LIMIT load counts too (unloadable). Such a kernel is newer than
+    master's features (throw until M10 is on master, the GC kernels
+    until M11 is): it has no ratio, and is left out, said so, rather
+    than failed. 2.0 kernels are not asked: on one of those, a master
+    that fails is a failure."""
     return [k for k in names if k in NOT20_KERNELS
-            and run_cpu(run(k, table[k][2]))[1] == SKIPPED]
+            and unloadable(run, k, table[k][2])]
 
 
 def cost(args, names, table):
@@ -1078,7 +1253,8 @@ def cost(args, names, table):
     return 0 if ok else 1
 
 
-COSTROW = re.compile(r"^([a-z0-9]+)[*+^!]? +\d+ +\S+ +\S+ +(?:([\d.]+)x|-)$")
+COSTROW = re.compile(r"^([a-z0-9_]+)[*+^!%=]? +\d+ +\S+ +\S+ +"
+                     r"(?:([\d.]+)x|-)$")
 BESTLINE = re.compile(r"^# best of (\d+) .*; niceness (-?\d+)")
 COSTLINE = re.compile(r"^# --cost master: .*, swashm built by (.+?); the two")
 # "# candidate: PATH @ ID" and "# master: PATH @ ID", ID from tree_id;
@@ -1519,6 +1695,25 @@ def selftest():
          ": FAIL (geomean", "worst vm 1.110x")
     want(judge("M5", every | {"hostcall": 1.2}, names, [], 1.03, 1.10, 3),
          ": FAIL (", "worst hostcall")
+    # --gc: the field-access kernels within 1.30x of their twins; the
+    # reported ones never fail the verdict on their ratio.
+    gcr = {k: 1.1 for k in GC_KERNELS} | {"gc_alloc": 3.0}
+    judged = sorted(GC_JUDGED)
+    want(gc_verdict(gcr, judged, []), ": PASS (worst")
+    want(gc_verdict(gcr | {"gc_aos": 1.31}, judged, []),
+         ": FAIL (worst gc_aos 1.31x")
+    want(gc_verdict(gcr, judged, ["gc_cast"]), ": FAIL (gc_cast failed")
+    want(gc_verdict(gcr, ["gc_tree"], []), "PASS", "4 not run")
+    want(gc_verdict(gcr, [], []), "no verdict")
+    for k in GC_KERNELS:
+        if (k + "_lin" not in {j for j, _, _ in KERNELS} or
+                not os.path.exists(os.path.join(KDIR, f"{k}.wat")) or
+                not os.path.exists(os.path.join(KDIR, f"{k}_lin.wat")) or
+                not os.path.exists(os.path.join(KDIR, f"{k}.c"))):
+            errs.append(f"{k}: no twin, .wat or native reference")
+    if GC_JUDGED - GC_KERNELS or any(by_default(k) for k in
+                                      GC_KERNELS | LIN_KERNELS):
+        errs.append("the GC kernel sets disagree")
     # R1: a majority of three sessions within 5%, kernel by kernel.
     def cells(d):
         return {k: None if r is None else (r, RDIGITS) for k, r in d.items()}
@@ -1748,6 +1943,19 @@ def selftest():
         if predates(lambda k, n: [sys.executable, "-c", "exit(77)"],
                     ["fib", "sieve"], tab):
             errs.append("predates: asked a 2.0 kernel")
+        # A GC kernel's LIMIT load (M11's contract without the heap),
+        # but not another failure, nor a twin's
+        fake = ("import sys\n"
+                "if sys.argv[1].startswith('gc_'):\n"
+                f"    print({LIMITLOAD!r} + ' at offset 0: x')\n"
+                "    sys.exit(1)\n")
+        run = lambda k, n: [sys.executable, "-c", fake, k, str(n)]
+        got = predates(run, ["fib", "gc_tree", "gc_tree_lin"], tab)
+        if got != ["gc_tree"]:
+            errs.append(f"predates: {got!r}, expected ['gc_tree']")
+        run = lambda k, n: [sys.executable, "-c", "exit(1)", k, str(n)]
+        if predates(run, ["gc_tree"], tab):
+            errs.append("predates: left out a failed GC kernel")
     # Every kernel outside the G-perf set has a mark, which both cost
     # footers and a comparison note explain.
     with open(os.path.join(HERE, "run.py"), encoding="utf-8") as fh:
@@ -1775,7 +1983,7 @@ def selftest():
     # row for every kernel.
     with open(os.path.join(HERE, "baseline.md"), encoding="utf-8") as fh:
         last = fh.read().split("\n## swashm at ")[-1]
-    for k, _, _ in KERNELS:
+    for k in [k for k, _, _ in KERNELS if by_default(k)]:
         if not re.search(rf"^\| {k}[*+^!]? ", last, re.M):
             errs.append(f"baseline.md: the last \"swashm at\" section has "
                         f"no {k} row")
@@ -1818,6 +2026,7 @@ def main():
     p.add_argument("--target", choices=sorted(TARGETS), default="M2")
     p.add_argument("--cost", choices=sorted(COSTS))
     p.add_argument("--load", action="store_true")
+    p.add_argument("--gc", action="store_true")
     p.add_argument("--host")
     p.add_argument("--pin", type=int, default=2)
     p.add_argument("--remote-dir", default="swashm-bench")
@@ -1856,10 +2065,21 @@ def main():
         return load(args)
 
     table = read_kernels()
-    names = args.kernels or [k for k, _, _ in KERNELS if k in table]
-    for k in names:
+    if args.gc:
+        if args.cost:
+            die("--gc and --cost are separate modes")
+        if any(k not in GC_KERNELS for k in args.kernels):
+            die("--gc times GC kernels (their twins with them)")
+        names = args.kernels or [k for k, _, _ in KERNELS
+                                 if k in GC_KERNELS]
+    else:
+        names = args.kernels or [k for k, _, _ in KERNELS
+                                 if k in table and by_default(k)]
+    for k in names + [k + "_lin" for k in names if args.gc]:
         if k not in table:
             die(f"{k} is not in kernels.txt: run --build-kernels {k}")
+    if args.gc:
+        return gccompare(args, names, table)
     if args.cost:
         return cost(args, names, table)
 
@@ -1874,7 +2094,8 @@ def main():
             ["wasm3host.exe"] if k in HOST_KERNELS
             else ["wasm3.exe", "--func", "run"]) + [
                 f"bench/kernels/{k}.wasm", str(n)]
-        cmds["native"] = lambda k, n: [f"native-{k}.exe", str(n)]
+        cmds["native"] = lambda k, n: [f"native-{native_of(k)}.exe",
+                                       str(n)]
         cmds = {e: cmds[e] for e in engines}
         return compare(args, cmds, names, table)
 

@@ -109,15 +109,15 @@
 # mingw rows by the merged trees' cross objects, GNU-15 on the Ubuntu
 # VM): every count and spill count is m9's (above and below), none
 # collapsed. Not re-recorded.
-922 Clang-23 mach-o arm64 cet=0
-935 GNU-16 mach-o arm64 cet=0
-935 Clang-23 elf64-x86-64 cet=0
-930 Clang-23 elf64-x86-64 cet=1
-693 Clang-23 elf32-i386 cet=0
-932 Clang-23 pe-x86-64 cet=0
-914 GNU-15 elf64-x86-64 cet=1
-922 GNU-16 pe-x86-64 cet=0
-913 GNU-16 pe-i386 cet=0
+978 Clang-23 mach-o arm64 cet=0
+996 GNU-16 mach-o arm64 cet=0
+988 Clang-23 elf64-x86-64 cet=0
+988 Clang-23 elf64-x86-64 cet=1
+757 Clang-23 elf32-i386 cet=0
+988 Clang-23 pe-x86-64 cet=0
+977 GNU-15 elf64-x86-64 cet=1
+981 GNU-16 pe-x86-64 cet=0
+969 GNU-16 pe-i386 cet=0
 # M5 spills (m5b core r1, 2026-12): "spills COUNT KEY", run()'s
 # stack-pointer operands, the check on ACCKILL (dispatch.cmake), on m5
 # as the gate ran it, recorded the same way as the counts (Clang x86
@@ -182,15 +182,15 @@
 # Clang pe-x86-64 167 -> 158, GNU-16 pe-x86-64 94 -> 87 (master's 87;
 # TCALLR's release type check included), pe-i386 3765 -> 3689; GNU-15
 # 297 -> 288 (Ubuntu VM).
-spills 56 Clang-23 mach-o arm64 cet=0
+spills 43 Clang-23 mach-o arm64 cet=0
 spills 18 GNU-16 mach-o arm64 cet=0
-spills 263 Clang-23 elf64-x86-64 cet=0
-spills 347 Clang-23 elf64-x86-64 cet=1
-spills 1454 Clang-23 elf32-i386 cet=0
+spills 343 Clang-23 elf64-x86-64 cet=0
+spills 343 Clang-23 elf64-x86-64 cet=1
+spills 2215 Clang-23 elf32-i386 cet=0
 spills 158 Clang-23 pe-x86-64 cet=0
 spills 292 GNU-15 elf64-x86-64 cet=1
-spills 89 GNU-16 pe-x86-64 cet=0
-spills 3712 GNU-16 pe-i386 cet=0
+spills 111 GNU-16 pe-x86-64 cet=0
+spills 4707 GNU-16 pe-i386 cet=0
 # M10 (gate round r0, the integration merge): THROW's and THROWREF's
 # handlers and run()'s unwinding exit add a few dispatch branches:
 # Clang arm64 919 -> 920, GNU-16 arm64 931 -> 933, Clang x86-64 930 ->
@@ -220,3 +220,41 @@ spills 3712 GNU-16 pe-i386 cet=0
 # pe-i386 3708 -> 3712, the arm64 and pe-x86-64 spill counts unchanged.
 # Not measured, so unchanged (each within 2%): Clang x86-64 cet=1,
 # Clang i386, Clang pe-x86-64 and GNU-15.
+# M11 interp (GC handlers, 2026-12-17): h_gc.inc's 68 labels, the stubs'
+# one shared __builtin_trap until now, become 67 handlers (ARRAYNEW and
+# ARRAYNEWV share one), each with its dispatch, and run()'s collecting
+# exit. Every count measured on m11-interp against its base (ef03c669,
+# the stubs) the same way as before: Clang x86 keys and both mingw rows
+# cross-compiled on the Mac, GNU-15 on the Ubuntu VM. Counts: Clang
+# arm64 922 -> 978, GNU-16 arm64 935 -> 996, Clang x86-64 935 -> 988
+# (cet=1 930 -> 988), Clang i386 694 -> 757 (the base measured 694),
+# Clang pe-x86-64 935 -> 988, GNU-15 918 -> 977, GNU-16 pe-x86-64
+# 922 -> 981, pe-i386 910 -> 969; none collapsed.
+# Spills, the causes found and fixed first: (1) the helpers took
+# &x->gc, an address clang x86-64 kept in a callee-saved register for
+# the whole function, which put fp on the stack (1626 operands); they
+# take x now. (2) An allocation's word, t0, lived across its helper
+# call (gcfields, gcsplat, ...) and took a register: clang arm64 spilled
+# inst for it (140); the handlers reread the word from x->gc.ext after
+# the call. (3) Each GC trap stored x->trap itself; they share gctrap.
+# What is left, attributed per handler from the label table: Clang
+# arm64 43 (base 56), GNU-16 arm64 18 (base 18); GNU-16 pe-x86-64 111
+# and pe-i386 4707, the GC handlers' own (pe-i386: 884 in them, the
+# rest 3823 against the base's 3806; pe-x86-64: their Win64 stack
+# arguments and the fuel register across their calls, the rest as the
+# base's 89); GNU-15 310 (base 294, within). Clang x86-64 343: 26 in
+# the GC handlers, 317 elsewhere against the base's 263, in the call
+# handlers (CALLX, TCALLI, TCALLX, ENTER, RETN): there clang now keeps
+# x in r15 and inst in the frame, the reverse of the base, whatever the
+# GC handlers do with x (a volatile copy for them changed nothing), and
+# a stack reload comes within three instructions of a jmp* before 25
+# of 988 dispatches (base 11 of 935). Left for G-perf to judge. Clang
+# i386 2215 (base 2507 by the same measure: its 1454 predates M10).
+# M11 integration (gate r0, 2026-12-17): baselines unchanged. heap's
+# gcalloc inlined into run()'s collecting exit (Clang arm64 85) is out
+# of line again. The fix for tables of concrete struct or array types
+# first tested the type in badref and called a family check from
+# TABLECOPY and TABLEINIT (Clang x86-64 up to 1577, GNU-15 326); the
+# family now lives in the table's flags (tabfam) and a segment's is
+# read inline (segfam): Clang arm64 18, x86-64 363, GNU-16 pe-x86-64
+# 107, GNU-15 308.

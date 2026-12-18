@@ -24,14 +24,21 @@
 // countdown with swashm_newstore, which allocates once (fired). Any
 // other input is one case, a mode byte, failure indexes and arena
 // sizes, then a module: smith's bytes (mode even; tail calls, extended
-// constants, multi-memory, memory64, relaxed SIMD and exceptions on, no
-// peer imports, no typed function references, whose concrete types the
-// value code here doesn't know) or raw module bytes (mode odd). With
-// exceptions (M10), smith's modules throw and catch, keep exnrefs in
-// globals and tables, and call the exception hosts (smith.cpp's setup
-// makes the tags), so injection reaches the exception heap's block
-// allocation (§11.7: unwind collects and retries before OOM), and the
-// load bounds see exnref locals and traced pushes. Mode bits 1-3 add the
+// constants, multi-memory, memory64, relaxed SIMD, exceptions and GC
+// on, no peer imports, no typed function references, whose concrete
+// types the value code here doesn't know) or raw module bytes (mode
+// odd). With exceptions (M10), smith's modules throw and catch, keep
+// exnrefs in globals and tables, and call the exception hosts
+// (smith.cpp's setup makes the tags), so injection reaches the
+// exception heap's block allocation (§11.7: unwind collects and retries
+// before OOM), and the load bounds see exnref locals and traced pushes.
+// With GC (M11, the lead byte's bit 7), they allocate in loops, in
+// global initializers and in segment items at instantiation, and in
+// the small regions of step 5 the GC heap's claims meet the front, so
+// gcalloc's forced collection and its OOM run (§11.8: the exec idle and
+// the store usable after it); smith_gc.cpp's function types name only
+// abstract GC types, a zero argument for which is null. Mode bits 1-3
+// add the
 // NAMES, CUSTOM and CANONNAN flags to steps 1-3. Steps:
 //   1. Load with arenas at the §5.5 bounds, no failure: the reference.
 //   2. Load again with the k-th allocation failing.
@@ -63,7 +70,8 @@
 //     reference does, its instance and memory at the same offsets in
 //     the region: OOM created nothing; one whose failure didn't fire
 //     ends as the reference does;
-//   - a larger region never fails where a smaller one succeeded;
+//   - a larger region never fails where a smaller one succeeded, one
+//     that made every import the larger did;
 //   - calls under injection: no crash, known statuses, and never an
 //     internal trap; calls whose failure didn't fire agree with the
 //     reference on what they computed (status, trap, fuel, results,
@@ -79,7 +87,8 @@
 // one case each, or as they are for a sweep. fuzz/regress/fuzz_oom has
 // modules for the sweep that its other inputs lack: a name section,
 // and grows that only fit the region without doubling, so the fallback
-// allocations fail. Owner: M2 smith; M4 fuzz; exceptions, M10 tests.
+// allocations fail. Owner: M2 smith; M4 fuzz; exceptions, M10 tests;
+// GC, M11 tests.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -239,6 +248,7 @@ struct Raw {
     swashm_Exec   *x;
     swashm_Extern *imports;
     swashm_Size    nimports;
+    swashm_Size    made;            // imports created, the rest kind 0
 };
 
 struct Inst {
@@ -301,6 +311,7 @@ static b32 rawsetup(Raw *r, Arena *a, u8 *block, iz size, swashm_Module *m)
             break;
         }
         e->kind = e->as.ptr ? t.kind : 0;
+        r->made += !!e->as.ptr;
     }
     return 1;
 }
@@ -332,6 +343,17 @@ static Inst rawinstantiate(Raw *r, swashm_Module *m, i32 failafter,
     return i;
 }
 
+// A GC module's constant expression that found no room (M11, §11.8):
+// the instance failed with a trap, as a start function's may, since
+// phase 4 had written before it.
+static b32 initoom(swashm_Result r)
+{
+    static char const msg[] = "out of memory in an initializer";
+    return r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST &&
+           r.message.len==(swashm_Size)sizeof(msg)-1 &&
+           !memcmp(r.message.data, msg, sizeof(msg)-1);
+}
+
 // The oracle for an instantiation with an injected failure, when the
 // store it ran in may instantiate again.
 static void judgeinst(Raw *r, swashm_Module *m, b32 start, Inst want,
@@ -351,8 +373,8 @@ static void judgeinst(Raw *r, swashm_Module *m, b32 start, Inst want,
         // In a region laid out as the reference's: the OOM took nothing
         check(again.at==want.at && again.memat==want.memat,
               "an instantiation's OOM consumed region space");
-    } else if (!start && (want.res.status==SWASHM_OK ||
-                          !sameresult(want.res, got.res))) {
+    } else if (!start && !initoom(got.res) &&
+               (want.res.status==SWASHM_OK || !sameresult(want.res, got.res))) {
         failresult("an injected failure was swallowed by instantiate",
                    want.res, got.res);
     }
@@ -368,7 +390,8 @@ static void checkcall(swashm_Result r, b32 injected)
           (injected && r.status==SWASHM_OOM),
           "a call ended with an unexpected status");
     if (r.status == SWASHM_TRAP) {
-        check(r.trap>=SWASHM_TRAP_UNREACHABLE && r.trap<SWASHM_TRAP_INTERNAL,
+        check(r.trap>=SWASHM_TRAP_UNREACHABLE && r.trap<=SWASHM_TRAP_NULLI31
+              && r.trap!=SWASHM_TRAP_INTERNAL,
               "an unknown or internal trap");
     }
 }
@@ -726,12 +749,17 @@ static void rawcase(Arena a, swashm_Module *m, b32 start, i32 k2, i32 k3,
     static i64 regions[] = {1<<12, 1<<14, 1<<16, 1<<18, 1<<20, 1<<22};
     iz size = (iz)(regions[zsel % countof(regions)] + (zsel>>3)*4096);
     size = size<REGION/2 ? size : REGION/2;
+    // An import that only the larger region made is the smaller's OOM,
+    // though it ends as LINKERR: the larger then links, and may run out
+    // later (M11: a GC module's cage)
     tmp1 = tmp;
     b32 smallok = rawsetup(&r1, &tmp1, regionblock(1), size, m) &&
                   rawinstantiate(&r1, m, 0, 0).res.status!=SWASHM_OOM;
+    swashm_Size smallmade = r1.made;
     tmp1 = tmp;
     b32 largeok = rawsetup(&r1, &tmp1, regionblock(1), 2*size, m) &&
                   rawinstantiate(&r1, m, 0, 0).res.status!=SWASHM_OOM;
+    smallok = smallok && smallmade==r1.made;
     check(!smallok || largeok, "a larger region failed");
 
     if (want.res.status == SWASHM_OK) {
@@ -803,8 +831,8 @@ static void smithcase(Arena a, swashm_Module *m, b32 start, i32 k2, i32 k3,
             check(got.status == want.status,
                   "a failure that never fired changed instantiation");
         } else {
-            check(start || (want.status!=SWASHM_OK &&
-                            got.status==want.status),
+            check(start || initoom(got) || (want.status!=SWASHM_OK &&
+                                            got.status==want.status),
                   "an injected failure was swallowed by instantiate");
         }
     }
@@ -882,7 +910,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     } else {
         SmithConfig cfg = {};
         cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8 |
-                       SMITH_M10;
+                       SMITH_M10 | SMITH_M11;
         Smith sm = smith(&a, body, blen, cfg);
         wasm = {sm.wasm, sm.len};
     }

@@ -362,23 +362,25 @@ configurations and modules alone without allocating:
 | `swashm_externbytes(type, conf)` | each extern the host makes (`swashm_newfunc` with its `swashm_newfunctype`, `swashm_newtable`, `swashm_newglobal`, `swashm_newmemory`, `swashm_newtag`), at its type |
 | `swashm_linkerbytes(entries, namebytes)` | each linker, by the names it defines |
 | `swashm_exnbytes(live, slots, roots)` | the exception heap (3.0), from the most exception bytes reachable at once, the largest payload and the exnref words a collection scans |
+| `swashm_gcbytes(live, 0, roots)` | the GC heap (`SWASHM_F_GC`), from the most object bytes reachable at once and the GC words a collection scans |
 
 Their sum, with one config, holds all of these made in any order, and
-calls add nothing beyond the exception heap's bound, whatever their
-outcome. So a region of exactly that size never fails with `OOM`
+calls add nothing beyond the exception and GC heaps' bounds, whatever
+their outcome. So a region of exactly that size never fails with `OOM`
 except where the program asks for more: `memory.grow` or `table.grow`
 (which then return -1, so cap them with `mempages` and `tableelems`),
 the same from your host functions (`swashm_tablegrow`, `swashm_memgrow`
 without a hook, constructors), or more live exceptions than `live`
-said. Count as live the exceptions your host makes with `swashm_newexn`
-while no Wasm runs in between: in one host function call (with what
-you make while it is suspended), or between two calls. A sizing
-function returns -1 for what the constructor or `swashm_instantiate`
-would refuse whatever the store holds, such as a bad value type, or a
-module whose memory or table starts above `mempages` or `tableelems`.
-The bounds hold summed, not
-one by one, and they are generous: the store's shared lists are charged
-ahead for their doublings.
+said (or more live GC objects, which a `gcmax` below the bound turns
+into `OOM` sooner). Count as live the exceptions your host makes with
+`swashm_newexn` while no Wasm runs in between: in one host function call
+(with what you make while it is suspended), or between two calls. A
+sizing function returns -1 for what the constructor or
+`swashm_instantiate` would refuse whatever the store holds, such as a
+bad value type, or a module whose memory or table starts above
+`mempages` or `tableelems`. The bounds hold summed, not one by one, and
+they are generous: the store's shared lists are charged ahead for their
+doublings.
 
 ```c
 typedef struct {
@@ -1164,6 +1166,129 @@ int callcatching(swashm_Exec *x, swashm_Func *f, swashm_Tag *tag,
         }
     }
     return r.status;
+}
+```
+
+
+### Garbage collection (3.0)
+
+With `SWASHM_F_GC` a module may define struct and array types and
+allocate objects of them (`struct.new`, `array.new` and their kin,
+also in constant expressions), and use `i31ref`, `anyref`, `eqref`,
+`structref`, `arrayref` and the conversions between `anyref` and
+`externref`. The objects live in the store's GC heap, at the back of
+the store region, which a copying collector tidies when Wasm allocates.
+At the API:
+
+- **One kind of module per store.** A store takes modules loaded with
+  `SWASHM_F_GC` (features 0 includes it) that use GC, with a struct or
+  array type or a GC instruction, or modules loaded without the bit,
+  not both: the first such instantiation decides, and instantiating
+  the other kind is `SWASHM_BADCALL`, changing nothing. Keep separate
+  stores for the two kinds. A module loaded with `SWASHM_F_GC` that
+  uses no GC, such as any 2.0 module loaded with features 0, goes in
+  either kind of store and decides nothing, so a host that mixes
+  features 0 with an explicit mask like `SWASHM_F_V2` keeps working.
+- **GC values are words** in `swashm_Val.as.ref`, of the GC type codes
+  (`SWASHM_ANYREF`, `SWASHM_EQREF`, `SWASHM_I31REF`,
+  `SWASHM_STRUCTREF`, `SWASHM_ARRAYREF`, `SWASHM_NULLREF`, a module's
+  concrete struct or array types) or, externalized, of an externref
+  type: 0 is null, an i31 is `swashm_i31(v)`, read back with
+  `swashm_i31value(word, issigned)`, and a struct or array is opaque.
+  The host makes no objects and reads no fields: export Wasm functions
+  that do. `swashm_gckind(s, word)` says which a word is, or -1 for a
+  word that is no GC value of the store.
+- **Checked at the boundary.** Every word the host passes in (call
+  arguments, globals, tables, host function results) is checked
+  against the heap and the type: a word outside the heap, misaligned,
+  without an object header, or of an object not of the type is refused
+  with `BADCALL`, or traps "host function returned an invalid
+  reference" as a result. A stale word that still looks like an object
+  of the right type is not caught: it may name another object of the
+  store, which is memory safe but meaningless.
+- **How long a word stays valid.** Objects move when the heap
+  collects, which happens only while Wasm runs, at an allocation. So a
+  word you get (a call's results, a global or table read, a host
+  function's arguments) stays valid until Wasm next runs in its store.
+  Keep it longer with `swashm_root(s, word)`, which returns a root,
+  then read the current word with `swashm_rootget(s, root)` and drop
+  the root with `swashm_unroot(s, root)`; or store the word in a GC
+  global or table, which Wasm keeps current. Any GC word may be rooted,
+  null and i31 included.
+- **Constant expressions** allocate at instantiation: global
+  initializers, table initializers (once per table), and the items of
+  element segments of GC types, which are all evaluated once, before
+  any active segment is applied, so `array.new_elem` and `table.init`
+  see the same objects every time. A GC allocation that finds no room
+  there ends the instantiation with `SWASHM_TRAP`, `SWASHM_TRAP_HOST`
+  "out of memory in an initializer", and a failed instance, like a
+  trap in an active segment.
+- **Region and limits.** The heap starts with 64 KiB (about 83 KB of
+  region with the collector's reserve) when the store first needs it:
+  at the instantiation of a module with a struct or array type, else
+  at the first allocation. A store whose modules have no such type and
+  allocate nothing, such as every 1.0 or 2.0 module loaded with the
+  default features, takes no region for it. The heap grows from the
+  back of the region, up to
+  `swashm_Config.gcmax` bytes (0: the region's room, at most 4 GiB). An
+  allocation that finds no room even after a collection ends the call
+  with `SWASHM_OOM`, not resumable; the exec is idle and the store
+  usable. `swashm_gcbytes(live, 0, roots)` bounds the heap's region
+  over the store's life (§3, "Sizing a store exactly"). The config's
+  `gcyoung` is reserved and must be 0.
+- **Fuel.** An allocation pays its object's bytes / 32, and the
+  collections it causes their work / 8.
+
+```c
+// Make a point through the module's exported make(x, y) -> (ref $point),
+// and keep it across later calls with a root. Returns the root, or 0.
+int makepoint(swashm_Exec *x, swashm_Store *s, swashm_Func *make,
+              int px, int py)
+{
+    swashm_Val args[2];
+    swashm_Val out;
+    memset(args, 0, sizeof(args));
+    args[0].type   = SWASHM_I32;
+    args[0].as.i32 = px;
+    args[1].type   = SWASHM_I32;
+    args[1].as.i32 = py;
+    swashm_Result r = swashm_call(x, make, args, 2, &out, 1);
+    if (r.status != SWASHM_OK) {
+        return 0;
+    }
+    // out.as.ref is valid only until Wasm next runs: root it now
+    return swashm_root(s, out.as.ref);
+}
+
+// Call getx(p: (ref $point)) -> i32 on a rooted point. The parameter's
+// type comes from the function: a concrete type is module-relative.
+int pointx(swashm_Exec *x, swashm_Store *s, swashm_Func *getx, int root,
+           int *px)
+{
+    swashm_Val arg;
+    swashm_Val out;
+    swashm_Signature sig = swashm_signature(swashm_functypeof(getx));
+    memset(&arg, 0, sizeof(arg));
+    arg.type   = sig.params[0];
+    arg.as.ref = swashm_rootget(s, root);   // current, wherever it moved
+    if (swashm_gckind(s, arg.as.ref) != SWASHM_GC_STRUCT) {
+        return SWASHM_BADCALL;
+    }
+    swashm_Result r = swashm_call(x, getx, &arg, 1, &out, 1);
+    if (r.status == SWASHM_OK) {
+        *px = out.as.i32;
+    }
+    return r.status;
+}
+
+// An anyref global set from the host: i31 words need no heap object
+int setcounter(swashm_Global *g, int v)
+{
+    swashm_Val val;
+    memset(&val, 0, sizeof(val));
+    val.type   = SWASHM_ANYREF;
+    val.as.ref = swashm_i31(v);
+    return swashm_globalset(g, val);
 }
 ```
 

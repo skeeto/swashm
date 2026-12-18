@@ -25,12 +25,13 @@ and digests copied back, and the digests compared (G-det, §9.7).
 1. **Pack** (`pack.sh`). `git archive` of the commit (`-r REV`, default
    HEAD; `-w` for the working tree's tracked files via `git stash
    create`, which leaves the stash list alone), the spec2 and spec3
-   `.wast` trees (`-s`, `-t`; spec3 without `gc/`) and `tests/wast`
+   `.wast` trees (`-s`, `-t`; spec3 with `gc/` since M11) and `tests/wast`
    converted to JSON by the archived tree's own CMake rules (targets
    `swashm-spec2-json`, `swashm-spec3-json`, `swashm-wast-json`, so the
    2.0 and 3.0 wast2json flags are tests/CMakeLists.txt's, and the
-   spec3 files `SWASHM_WASM_TOOLS_FILES` names, `tests/wast/types/`
-   and `tests/wast/eh/` go through `wasm-tools json-from-wast`, so
+   spec3 files `SWASHM_WASM_TOOLS_FILES` names, `tests/wast/types/`,
+   `tests/wast/eh/` and `tests/wast/gc/` go through `wasm-tools
+   json-from-wast`, so
    pack.sh needs both tools;
    a file a converter refuses is a skip stub, counted in `STAMP`),
    and these scripts, as one gzipped tarball. Every host gets the same
@@ -81,7 +82,7 @@ Release`), `host.sh` runs:
 | spec2 | `swashm-spectest` over all 148 files in one process, with `--expect-commands N --expect-passed N` (`-e`, default 52893) |
 | plain | the same through `swashm-spectest-test --plain` |
 | digest | `swashm-spectest $DIGEST` over the same files: the SHA-256 of its whole output |
-| spec3, spec3-plain, spec3-digest | the same three over spec3's 241 files with `--level 3.0`, `-E` (default 63097: from M10, 239 files run and the two that need GC exit 77, as `tests/features.inc` says) |
+| spec3, spec3-plain, spec3-digest | the same three over spec3's 258 files with `--level 3.0`, `-E` (default 63887; gc/ included from M11) |
 
 | Host | Profile | Configurations | Jobs | Notes |
 |---|---|---|---|---|

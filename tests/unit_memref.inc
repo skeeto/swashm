@@ -92,6 +92,8 @@ static void mrreset(MrEnv *e)
     e->tabs[1].max   = 4;
     e->tabs[1].type  = VT_EXTERNREF;
     e->tabs[1].lim   = Limits{4, 4, SWASHM_HASMAX};
+    e->tabs[0].flags |= (u32)RF_FUNC << TABLE_FAMSHIFT;     // as tableinit
+    e->tabs[1].flags |= (u32)RF_EXTERN << TABLE_FAMSHIFT;
 
     for (i32 i = 0; i < 2; i++) {       // in the region, as funcword wants
         swashm_Func *f = make<swashm_Func>(&s->region);

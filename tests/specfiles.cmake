@@ -88,14 +88,14 @@ endfunction()
 # Whether a suite's file, rel (relative to the suite's tree), is
 # converted by wasm-tools rather than wast2json (§9.2, M9): in spec3,
 # when rel matches regex (SWASHM_WASM_TOOLS_FILES); in wast, swashm's
-# own scripts, every file under types/ (M9) and eh/ (M10). Never in
-# spec2, which is wabt's alone.
+# own scripts, every file under types/ (M9), eh/ (M10) and gc/ (M11).
+# Never in spec2, which is wabt's alone.
 function(swashm_wasm_tools_file suite rel regex out)
   set(r 0)
   if(suite STREQUAL "spec3" AND NOT regex STREQUAL "" AND
      rel MATCHES "${regex}")
     set(r 1)
-  elseif(suite STREQUAL "wast" AND rel MATCHES "^(types|eh)/")
+  elseif(suite STREQUAL "wast" AND rel MATCHES "^(types|eh|gc)/")
     set(r 1)
   endif()
   set(${out} ${r} PARENT_SCOPE)

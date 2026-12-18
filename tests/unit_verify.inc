@@ -21,8 +21,10 @@
 // element segments, one data segment.
 struct UvMod {
     swashm_Module m;
-    DefType       types[10];
+    DefType       types[16];        // 10 to 15: GC types (uvgc)
     ValType       vals[10][8];
+    FieldType     fields[6][2];
+    CodeGc        gc;
     u32           functypes[6];
     TableDef      tables[6];
     Code          codes[5];
@@ -135,7 +137,57 @@ static UvFn *uvbegin(i32 frame)
     f->code.cost       = 1;
     f->code.funcidx    = 1;
     f->code.typeidx    = 0;
+    f->code.gc         = uvmod.m.features&SWASHM_F_GC ? &uvmod.gc : 0;
     return f;
+}
+
+// A GC field of kind k at offset off (M11).
+static FieldType uvfield(u8 k, u32 off)
+{
+    FieldType f = {};
+    f.kind = k;
+    f.mut  = 1;
+    f.off  = off;
+    return f;
+}
+
+// Make uvmod a GC module, or a plain one again. As a GC module it has
+// six more types: 10 struct {i32, i64} (24 bytes), 11 struct {i32, i32}
+// (16), 12 array i8, 13 array v128, 14 array i64 at depth 1, not final,
+// 15 struct {v128} (24).
+static void uvgc(b32 on)
+{
+    swashm_Module *m = &uvmod.m;
+    m->features  = on ? SWASHM_F_GC : 0;
+    m->ntypes    = on ? 16 : 10;
+    m->gcrecords = on;
+    if (!on) {
+        return;
+    }
+    struct { u8 kind, k0, k1; u32 size; i32 n; } spec[] = {
+        {DT_STRUCT, GK_I32,  GK_I64, 24, 2},
+        {DT_STRUCT, GK_I32,  GK_I32, 16, 2},
+        {DT_ARRAY,  GK_I8,   0,       1, 1},
+        {DT_ARRAY,  GK_V128, 0,      16, 1},
+        {DT_ARRAY,  GK_I64,  0,       8, 1},
+        {DT_STRUCT, GK_V128, 0,      24, 1},
+    };
+    for (i32 i = 0; i < 6; i++) {
+        DefType *d = uvmod.types + 10 + i;
+        *d = DefType{};
+        d->kind    = spec[i].kind;
+        d->final   = 1;
+        d->size    = spec[i].size;
+        d->nparams = spec[i].n;
+        d->super   = -1;
+        d->fields  = uvmod.fields[i];
+        uvmod.fields[i][0] = uvfield(spec[i].k0, 8);
+        uvmod.fields[i][1] = uvfield(spec[i].k1, spec[i].k0==GK_I32 &&
+                                                 spec[i].k1==GK_I64 ? 16 : 12);
+    }
+    uvmod.types[14].depth = 1;
+    uvmod.types[14].final = 0;
+    uvmod.gc = CodeGc{};
 }
 
 // Append an instruction of op's format, zeroed; BRTAB with k entries
@@ -1165,7 +1217,9 @@ static void unit_verify_disasm()
 }
 
 // Acc variants (§6.10): each follows an ACCPUT op whose r.d is the field
-// it reads from acc, and no branch lands on it, nor the entry.
+// it reads from acc, and no branch lands on it, nor the entry. The GC
+// variants (irops_gcacc.inc) are checked here in a GC module, like the
+// GC ops, and counted (67).
 static void unit_verify_acc()
 {
     i32 nvariants = 0;
@@ -1175,11 +1229,16 @@ static void unit_verify_acc()
             continue;
         }
         nvariants++;
+        uvgc(op >= IR_GCFIRST);         // GC variants: a GC module only
+        i32 fe = irinfo[op].format==FMT_AX ? 0 : 8;     // struct: ri.i
         UvFn *f  = uvbegin(16);
         Cell *bz = uvemit(f, IR_BRZ);
         Cell *p  = uvemit(f, IR_I32ADD);
         p[1].r = {5, 1, 2, 0};
         Cell *v  = uvemit(f, op);
+        if (op >= IR_GCFIRST) {
+            v[1].ri.i = fe;
+        }
         u16  *fv[] = {&v[1].r.d, &v[1].r.a, &v[1].r.b, &v[1].r.c};
         *fv[k] = 5;
         i32 end = f->len;
@@ -1205,6 +1264,9 @@ static void unit_verify_acc()
         p = uvemit(f, IR_I32SUB);
         p[1].r = {6, 1, 2, 0};
         v = uvemit(f, op);
+        if (op >= IR_GCFIRST) {
+            v[1].ri.i = fe;
+        }
         u16 *gv[] = {&v[1].r.d, &v[1].r.a, &v[1].r.b, &v[1].r.c};
         *gv[k] = 5;
         uvemit(f, IR_RETP);                     UVBAD;
@@ -1217,9 +1279,18 @@ static void unit_verify_acc()
         // the entry
         f = uvbegin(16);
         v = uvemit(f, op);
+        if (op >= IR_GCFIRST) {
+            v[1].ri.i = fe;
+        }
         uvemit(f, IR_RETP);                     UVBAD;
+        if (op >= IR_GCFIRST) {                 // its base op: valid,
+            v[0].op = (u64)accops.base[op];     UVOK;   // but only in
+            uvgc(0);                                    //   a GC module
+            f->code.gc = 0;                     UVBAD;
+        }
     }
-    expect(nvariants == 59);
+    uvgc(0);
+    expect(nvariants == 67);
 
     // A chain: a variant is ACCPUT too
     UvFn *f = uvbegin(16);
@@ -1972,6 +2043,346 @@ static void unit_verify_exn()
     uvmod.m.ntags    = 0;
 }
 
+// M11: the GC ops' rules (vfgc), only in a GC module, the GC trap
+// codes, and CodeGc's presence and patterns (vfcodegc); then the
+// disassembler's GC formats.
+static void unit_verify_gc()
+{
+    // Not in a plain module, nor a CodeGc
+    Cell *ip = uvone(IR_STRUCTGET32);
+    ip[1].ri = {0, 1, 4};                       UVBAD;
+    uvgc(1);
+    ip = uvone(IR_STRUCTGET32);
+    ip[1].ri = {0, 1, 4};                       UVOK;
+    uvmod.m.gcrecords = 0;                      UVBAD;  // a store without
+    uvmod.m.gcrecords = 1;                              //   a cage (§11.8)
+    ip = uvone(IR_ARRAYLEN);
+    ip[1].r = {0, 1, 0, 0};
+    uvmod.m.gcrecords = 0;                      UVOK;   // fe 8: the stand-in
+    uvmod.m.gcrecords = 1;
+    ip = uvone(IR_STRUCTGET32);
+    ip[1].ri = {0, 1, 4};
+    uvfn.code.gc = 0;                           UVOK;   // nothing traced
+    uvgc(0);
+    ip = uvone(IR_RETP);
+    uvfn.code.gc = &uvmod.gc;                   UVBAD;
+    uvgc(1);
+    ip = uvone(IR_RETP);                        UVOK;
+    uvmod.gc.nlocals = -1;                      UVBAD;
+    uvmod.gc.nlocals = 0;
+    uvmod.m.nrefbits = -1;                      UVBAD;
+    uvmod.m.nrefbits = 0;
+
+    // Maps without nodes: a GC Code's (its aliases of traced locals take
+    // none), still at every pause point; a plain Code's never. FUEL at
+    // 0, CALL at 2, RETP at 5, as unit_verify_exn's (gate r0's
+    // fuzz_verify finding: slowverify rejected them all)
+    {
+        static RefMap ms[3];
+        static i32    mw[3];
+        UvFn *f = uvbegin(16);
+        ip = uvemit(f, IR_FUEL);
+        ip[1].w.lo = 1;
+        ip = uvemit(f, IR_CALL);
+        ip[1].r.d  = 5;
+        ip[2].w.lo = 3;
+        uvemit(f, IR_RETP);
+        ms[0] = RefMap{0, -1};
+        ms[1] = RefMap{2, -1};
+        ms[2] = RefMap{5, -1};
+        uvmod.gc.mapwasm  = mw;
+        f->code.refmaps   = ms;
+        f->code.nrefmaps  = 3;                  UVOK;
+        f->code.nrefmaps  = 2;                  UVBAD;  // the return cell
+        ms[1].cell = 1;
+        f->code.nrefmaps  = 3;                  UVBAD;  // none at 2
+        ms[1].cell = 2;
+        mw[2] = -1;                             UVBAD;
+        mw[2] = 0;
+        f->code.gc = 0;                         UVBAD;  // no CodeGc
+        uvgc(0);                                UVBAD;  // a plain module
+        uvgc(1);
+    }
+
+    // Patterns: -1 or a run of (n+31)/32 words inside m->refbits, and
+    // the tables present wherever their counts say. FUEL at 0, CALL at
+    // 2, RETP at 5, a node at 3 and a span at 40, each of 33 slots.
+    {
+        static RefNode ns[1];
+        static RefMap  ms[3];
+        static RefSpan ls[1];
+        static i32     mw[3];
+        static i32     np[1];
+        static i32     sp[1];
+        static u32     bits[3];
+        UvFn *f = uvbegin(80);
+        ip = uvemit(f, IR_FUEL);
+        ip[1].w.lo = 1;
+        ip = uvemit(f, IR_CALL);
+        ip[1].r.d  = 5;
+        ip[2].w.lo = 3;
+        uvemit(f, IR_RETP);
+        ns[0] = RefNode{3, 33, -1};
+        ms[0] = RefMap{0, -1};
+        ms[1] = RefMap{2, 0};
+        ms[2] = RefMap{5, 0};
+        ls[0] = RefSpan{40, 33};
+        np[0] = sp[0] = -1;
+        f->code.refnodes   = ns;
+        f->code.nrefnodes  = 1;
+        f->code.refmaps    = ms;
+        f->code.nrefmaps   = 3;
+        f->code.reflocals  = ls;
+        f->code.nreflocals = 1;
+        uvmod.gc.nodepats  = np;
+        uvmod.gc.spanpats  = sp;
+        uvmod.gc.mapwasm   = mw;
+        uvmod.m.refbits    = bits;
+        uvmod.m.nrefbits   = 3;                 UVOK;
+        np[0] = 1;                              UVOK;   // words 1 and 2
+        np[0] = 2;                              UVBAD;  // past nrefbits
+        np[0] = -2;                             UVBAD;
+        ns[0].n = 32;
+        np[0] = 2;                              UVOK;   // one word
+        ns[0].n = 33;
+        np[0] = -1;
+        sp[0] = 1;                              UVOK;
+        sp[0] = 2;                              UVBAD;
+        sp[0] = -2;                             UVBAD;
+        sp[0] = -1;
+        uvmod.gc.nodepats = 0;                  UVBAD;
+        uvmod.gc.nodepats = np;
+        uvmod.gc.spanpats = 0;                  UVBAD;
+        uvmod.gc.spanpats = sp;
+        uvmod.gc.mapwasm  = 0;                  UVBAD;
+        uvmod.gc.mapwasm  = mw;
+        uvmod.m.nrefbits  = -1;                 UVBAD;  // refbits set
+        uvmod.m.nrefbits  = 3;
+        uvmod.m.refbits   = 0;                  UVBAD;
+        uvmod.m.refbits   = bits;
+        uvmod.m.nrefbits  = 0;                  UVOK;   // patterns all -1
+
+        // No CodeGc: traced nodes and locals are fine in a plain
+        // module's Code (exnref), never in a GC module's
+        f->code.gc = 0;                         UVBAD;  // nodes, maps, spans
+        f->code.nreflocals = 0;                 UVBAD;  // nodes and maps
+        f->code.nreflocals = 1;
+        f->code.nrefnodes  = 0;
+        f->code.nrefmaps   = 0;                 UVBAD;  // spans only
+        uvgc(0);                                UVOK;
+        f->code.nrefnodes  = 1;
+        f->code.nrefmaps   = 3;                 UVOK;
+        uvgc(1);
+        uvmod.m.refbits  = 0;
+        uvmod.m.nrefbits = 0;
+    }
+
+    // TRAP: the GC codes in a GC module only
+    ip = uvone(IR_TRAP);
+    ip[1].w = {SWASHM_TRAP_NULLI31, 0};         UVOK;
+    ip[1].w = {SWASHM_TRAP_NULLI31+1, 0};       UVBAD;
+    uvgc(0);
+    uvfn.code.gc = 0;                           UVBAD;
+    ip[1].w = {SWASHM_TRAP_CAST, 0};            UVBAD;
+    ip[1].w = {SWASHM_TRAP_INTERNAL, 0};        UVOK;
+    uvgc(1);
+
+    // Struct accesses: s <= fe <= GC_MAXSTRUCT
+    ip = uvone(IR_STRUCTGET8S);
+    ip[1].ri = {0, 1, 1};                       UVOK;
+    ip[1].ri.i = 0;                             UVBAD;
+    ip[1].ri.i = GC_MAXSTRUCT;                  UVOK;
+    ip[1].ri.i = GC_MAXSTRUCT+1;                UVBAD;
+    ip[1].ri.i = -1;                            UVBAD;
+    ip = uvone(IR_STRUCTSETV);
+    ip[1].ri = {14, 15, 16};                    UVOK;
+    ip[1].ri.i = 15;                            UVBAD;
+    ip[1].ri = {15, 15, 16};                    UVBAD;  // v128 at 15
+    ip = uvone(IR_STRUCTGET64);
+    ip[1].ri = {0, 1, 7};                       UVBAD;
+    ip[1].ri.i = 8;                             UVOK;
+
+    // Abstract casts: CK_* | CK_NULL
+    ip = uvone(IR_REFTEST);
+    ip[1].ri = {0, 1, CK_ARRAY|CK_NULL};        UVOK;
+    ip[1].ri.i = CK_ARRAY+1;                    UVBAD;
+    ip[1].ri.i = CK_NULL<<1;                    UVBAD;
+    ip = uvone(IR_BRONCASTF);
+    ip[1].r = {0, 1, CK_I31|CK_NULL, 0};        UVOK;
+    ip[1].r.b = CK_ARRAY+1;                     UVBAD;
+    ip[1].r.b = CK_TOP;                         UVOK;
+    ip[2].w = {1, 0};                           UVBAD;  // no type
+    ip[2].w = {0, 1};                           UVBAD;
+    ip[2].w = {0, 0};
+    ip[1].r.d = 1;                              UVBAD;
+
+    // Concrete casts: the type's depth | final
+    ip = uvone(IR_REFCASTTN);
+    ip[1].ri = {0, 1, 10};
+    ip[2].w = {GC_CASTFINAL, 0};                UVOK;
+    ip[2].w = {0, 0};                           UVBAD;
+    ip[2].w = {GC_CASTFINAL, 1};                UVBAD;
+    ip[1].ri.i = 14;
+    ip[2].w = {1, 0};                           UVOK;
+    ip[2].w = {1|GC_CASTFINAL, 0};              UVBAD;
+    ip[1].ri.i = 1;                             // a function type
+    ip[2].w = {0, 0};                           UVOK;
+    ip[1].ri.i = 16;                            UVBAD;
+    uvmod.types[14].depth = SWASHM_MAXSUBDEPTH + 1;
+    ip[1].ri.i = 14;
+    ip[2].w = {SWASHM_MAXSUBDEPTH+1, 0};        UVBAD;
+    uvmod.types[14].depth = 1;
+    ip = uvone(IR_BRONCASTT);
+    ip[1].r = {0, 1, 0, 2};
+    ip[2].w = {14, 1};                          UVOK;
+    ip[1].r.b = CK_NULL;                        UVOK;
+    ip[1].r.b = CK_STRUCT;                      UVBAD;
+    ip[1].r.b = 0;
+    ip[2].w = {14, 0};                          UVBAD;
+    ip[2].w = {16, 0};                          UVBAD;
+    uvmod.types[14].depth = SWASHM_MAXSUBDEPTH;     // its own depth rule,
+    ip[2].w = {14, SWASHM_MAXSUBDEPTH};         UVOK;   //   not CAST's
+    uvmod.types[14].depth = SWASHM_MAXSUBDEPTH + 1;
+    ip[2].w = {14, SWASHM_MAXSUBDEPTH+1};       UVBAD;
+    uvmod.types[14].depth = 1;
+
+    // Allocation: each layout immediate its type's own
+    ip = uvone(IR_STRUCTNEW);
+    ip[2].w = {10, 24};                         UVOK;
+    ip[1].r.d = 14;                             UVOK;   // 2 fields
+    ip[1].r.d = 15;                             UVBAD;
+    ip[1].r.d = 0;
+    ip[1].r.a = 3;                              UVBAD;
+    ip[1].r.a = 0;
+    ip[2].w = {10, 16};                         UVBAD;  // not its bytes
+    ip[2].w = {12, 1};                          UVBAD;  // an array
+    ip[2].w = {1, 0};                           UVBAD;  // a function
+    ip[2].w = {16, 0};                          UVBAD;
+    ip[2].w = {15, 24};                         UVOK;
+    ip[1].r.d = 14;                             UVOK;   // v128: 2 slots
+    ip[1].r.d = 15;                             UVBAD;
+    ip[1].r.d = 0;
+    ip[0].op = IR_STRUCTNEW8;                   UVBAD;  // a v128 field
+    ip[2].w = {10, 24};                         UVBAD;  // an i32 field
+    ip[0].op = IR_STRUCTNEW4;                   UVBAD;  // an i64 field
+    ip[2].w = {11, 16};                         UVOK;
+    uvmod.types[11].nparams = 0;                // an empty struct: base 1,
+    uvmod.types[11].size    = 8;                //   so r.d is in the frame
+    ip[0].op = IR_STRUCTNEW;
+    ip[2].w = {11, 8};
+    ip[1].r.d = 15;                             UVOK;
+    ip[1].r.d = 16;                             UVBAD;
+    uvmod.types[11].nparams = 2;
+    uvmod.types[11].size    = 16;
+    ip = uvone(IR_STRUCTNEWD);
+    ip[1].ri = {15, 0, 11};                     UVOK;
+    ip[1].ri.i = 12;                            UVBAD;
+    ip[1].ri.i = 16;                            UVBAD;
+    ip = uvone(IR_ARRAYNEWFIXED);
+    ip[2].w = {12, 16};                         UVOK;   // n i8 slots
+    ip[1].r.d = 1;                              UVBAD;
+    ip[1].r.d = 0;
+    ip[1].r.a = 1;                              UVBAD;  // not its log2
+    ip[2].w = {13, 8};
+    ip[1].r.a = 4;                              UVOK;   // 2 slots each
+    ip[2].w = {13, 9};                          UVBAD;
+    ip[2].w = {13, 0};
+    ip[1].r.d = 15;                             UVOK;   // at least 1
+    ip[2].w = {13, 0x80000000};                 UVBAD;
+    ip[2].w = {10, 0};                          UVBAD;  // a struct
+    ip = uvone(IR_ARRAYNEW);
+    ip[1].r = {0, 1, 2, 0};
+    ip[2].w = {12, 0};                          UVOK;
+    ip[1].r.c = 1;                              UVBAD;
+    ip[1].r.c = 3;
+    ip[2].w = {14, 0};                          UVOK;
+    ip[2].w = {14, 1};                          UVBAD;
+    ip[2].w = {12, 0};
+    ip[1].r.c = 0;
+    uvmod.types[12].size = 3;                   UVBAD;  // not 1 << lg
+    uvmod.types[12].size = 1;                   UVOK;
+    ip[1].r.c = 4;
+    ip[2].w = {13, 0};                          UVBAD;  // a v128: V
+    ip[0].op = IR_ARRAYNEWV;                    UVOK;
+    ip[1].r.a = 15;                             UVBAD;  // width 2
+    ip[1].r.a = 1;
+    ip[1].r.c = 3;
+    ip[2].w = {14, 0};                          UVBAD;
+    ip[0].op = IR_ARRAYNEWD;
+    ip[1].r.a = 0;                              UVOK;
+    ip[1].r.a = 1;                              UVBAD;
+    ip[1].r.a = 0;
+    ip[0].op = IR_ARRAYNEWDATA;                 UVOK;
+    ip[2].w.hi = 1;                             UVBAD;  // no data 1
+    ip[0].op = IR_ARRAYNEWELEM;                 UVOK;
+    ip[2].w.hi = 2;                             UVBAD;
+    ip[2].w = {11, 0};                          UVBAD;  // a struct
+
+    // Bulk ops
+    ip = uvone(IR_ARRAYFILL);
+    ip[1].r = {0, 1, 2, 3};
+    ip[2].w = {12, 0};                          UVOK;
+    ip[2].w = {12, 1};                          UVBAD;
+    ip[2].w = {13, 0};                          UVBAD;  // a v128: V
+    ip[0].op = IR_ARRAYFILLV;                   UVOK;
+    ip[1].r.d = 15;                             UVBAD;  // width 2
+    ip[1].r.d = 0;
+    ip[2].w = {12, 0};                          UVBAD;
+    ip = uvone(IR_ARRAYCOPY);
+    ip[1].r = {0, 1, 2, 3};
+    ip[2].w = {14, 15};                         UVOK;
+    ip[2].w = {14, 16};                         UVBAD;  // n's slot
+    ip[2].w = {10, 15};                         UVBAD;
+    ip = uvone(IR_ARRAYINITDATA);
+    ip[1].r = {4, 1, 2, 3};
+    ip[2].w = {12, 0};                          UVOK;
+    ip[2].w = {12, 1};                          UVBAD;
+    ip[2].w = {11, 0};                          UVBAD;
+    ip[0].op = IR_ARRAYINITELEM;
+    ip[2].w = {14, 1};                          UVOK;
+    ip[2].w = {14, 2};                          UVBAD;
+
+    // Slots only
+    ip = uvone(IR_ARRAYGETV);
+    ip[1].r = {14, 1, 2, 0};                    UVOK;
+    ip[1].r.d = 15;                             UVBAD;
+    ip[1].r.d = 14;
+    ip[1].r.c = 1;                              UVBAD;
+    ip = uvone(IR_REFEQ);
+    ip[1].r = {0, 1, 15, 0};                    UVOK;
+    ip[1].r.b = 16;                             UVBAD;
+
+    // The disassembler
+    UvFn *f = uvbegin(16);
+    ip = uvemit(f, IR_STRUCTNEW);
+    ip[2].w = {10, 24};
+    ip = uvemit(f, IR_ARRAYNEWDATA);
+    ip[1].r = {2, 3, 4, 0};
+    ip[2].w = {12, 0};
+    ip = uvemit(f, IR_REFCASTT);
+    ip[1].ri = {5, 2, 14};
+    ip[2].w = {1, 0};
+    ip = uvemit(f, IR_ARRAYCOPY);
+    ip[1].r = {0, 1, 2, 3};
+    ip[2].w = {14, 9};
+    ip = uvemit(f, IR_BRONCASTT);
+    ip[1].r = {0, 5, CK_NULL, 2};
+    ip[2].w = {10, GC_CASTFINAL};
+    uvto(f, ip+3, f->len);
+    uvemit(f, IR_RETP);                         UVOK;
+    Arena a = {uvscratch, uvscratch + countof(uvscratch)};
+    swashm_Str s = disasm(&a, &uvmod.m, &f->code, 0);
+    expect(streq(s, cstr(
+        " 0  STRUCTNEW base s0, type 10, bytes 24\n"
+        " 3  ARRAYNEWDATA s2, s3, s4, type 12, lg 0, data 0\n"
+        " 6  REFCASTT s5, s2, type 14, depth 1\n"
+        " 9  ARRAYCOPY s0, s1, s2, s3, type 14, n s9\n"
+        "12  BRONCASTT s5, 256, type 10, depth 0 final"
+        "  fuel 0/2   → 16\n"
+        "16  RETP\n")));
+    uvgc(0);
+}
+
 static void unit_verify()
 {
     uvinit();
@@ -1994,4 +2405,5 @@ static void unit_verify()
     unit_verify_memx();
     unit_verify_ref();
     unit_verify_exn();
+    unit_verify_gc();
 }

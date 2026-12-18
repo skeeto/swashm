@@ -20,7 +20,8 @@
 // a store from its swashm_Alloc hook are misuse (store.cpp's hookcall).
 // Owners: M1 reader (loading and module introspection), M2 embed (the
 // rest); M10 embed the exception functions, tags in introspection, and
-// x->exn's and x->noresume's rules in invoke, enter and swashm_resume.
+// x->exn's and x->noresume's rules in invoke, enter and swashm_resume;
+// M11 embed the GC functions and the cage's view in enter.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -42,17 +43,26 @@ static b32 isstop(i32 st)
 // which stays: the stack the failure came from (§7.6). Any activation
 // that ends OK drops the snapshot, so a failure a host function swallowed
 // never shows under a later one. A nested activation's stop can never be
-// resumed, so its resume marker goes with it. Nor can a stop unwind
-// marked noresume, a rethrow at a host call that fuel can't pay (M10,
-// §16 question 12): resuming would run the host function again, so it
-// ends the call in the bottom activation too.
+// resumed, so its resume marker goes with it, and so does the collection
+// debt the stop kept (x->debt, M10 and M11): nobody pays it, as for a
+// throw that ends the call (unwind). Nor can a stop unwind marked
+// noresume, a rethrow at a host call that fuel can't pay (M10, §16
+// question 12): resuming would run the host function again, so it ends
+// the call in the bottom activation too.
+//
+// The GC cage's state (M11, GcView) is the exec's while run() runs:
+// gcenter copies the store's in, since a collection, growth or new type
+// may have changed it since this exec last ran, and gcleave copies it
+// back for the store's other execs and the host.
 static i32 enter(swashm_Exec *x, i32 d)
 {
     swashm_Store *s = x->store;
     x->state = EXEC_RUNNING;
     x->depth = d + 1;
     s->depth++;
+    gcenter(x);
     i32 st = run(x, 0);
+    gcleave(x);
     s->depth--;
     swashm_Func *from = x->resumehost;
     if (st!=SWASHM_OK && (!from || x->stopdepth<=d+1)) {
@@ -72,6 +82,7 @@ static i32 enter(swashm_Exec *x, i32 d)
         x->depth      = d;
         x->resumehost = 0;
         x->resumeip   = 0;
+        x->debt       = 0;
     } else {
         execreset(x);
         x->state = EXEC_IDLE;
@@ -638,7 +649,7 @@ swashm_Val swashm_globalget(swashm_Global *g)
     if (!isglobal(g, 0)) {
         return swashm_Val{};
     }
-    return fromslots(cvpublic(g->type), g->val);
+    return fromslots(g->store, cvpublic(g->type), g->val);
 }
 
 int swashm_globalset(swashm_Global *g, swashm_Val v)
@@ -666,7 +677,7 @@ swashm_Val swashm_tableget(swashm_Table *t, unsigned long long i)
     if (!istable(t, 0) || i>=t->size) {
         return swashm_Val{};
     }
-    return fromslots(cvpublic(t->type), t->elems+i);
+    return fromslots(t->store, cvpublic(t->type), t->elems+i);
 }
 
 int swashm_tableset(swashm_Table *t, unsigned long long i, swashm_Val v)
@@ -712,7 +723,7 @@ static void putresults(CanonType *t, u64 *slots, swashm_Val *results)
 {
     for (i32 i = 0; i < t->nresults; i++) {
         swashm_Type rt = t->sig[t->nparams+i];
-        results[i] = fromslots(rt, slots);
+        results[i] = fromslots(t->store, rt, slots);
         slots += typewidth(rt);
     }
 }
@@ -943,7 +954,7 @@ int swashm_exnargs(swashm_Store *s, unsigned long long exn,
     CanonType *t    = o->tag->type;
     u64       *slot = exnpayload(o);
     for (i32 i = 0; i < t->nparams && i < n; i++) {
-        args[i] = fromslots(t->sig[i], slot);
+        args[i] = fromslots(s, t->sig[i], slot);
         slot += typewidth(t->sig[i]);
     }
     return t->nparams;
@@ -953,6 +964,118 @@ swashm_Size swashm_exnbytes(swashm_Size live, int slots, swashm_Size roots)
 {
     using namespace swashm_internal;
     return exnbound(live, slots, roots);
+}
+namespace swashm_internal {
+
+
+// GC (M11 embed, §11.8)
+//
+// The host sees GC words, opaque, and roots. Outside run() the store's
+// view (GcHeap.view) is the cage's state, so these read it: the host
+// runs only between calls or inside a host function, after callhostfn's
+// gcleave. A word is checked as §11.8's candidates are, its record
+// exactly, never trusted: a stale or forged word is a non-object (-1),
+// or names some object of the store, as swashm.h says.
+
+// The record of the object w names in s's cage, or 0 when w names none:
+// nonzero, below 2^32 and 0 mod 8, inside the cage's extent, its header
+// naming a record start of the table (the record's own display entry is
+// itself), and its size, from the record and an array's length, at
+// least a header and fitting between the word and the pad.
+static u32 gcobject(swashm_Store *s, u64 w)
+{
+    GcView *v = &s->gc.view;
+    if (!w || w>=(u64)1<<32 || w&7 || !v->top || !v->tab ||
+        w<GC_PAD+GC_HEADER || w>v->ext) {
+        return 0;
+    }
+    GcHeader h = {};
+    xcpy(&h, v->top - w, sizeof(h));
+    u64  r    = h.type & GC_TYPEMASK;
+    u64  ntab = s->gc.ntab>0 ? (u64)s->gc.ntab : 0;
+    u32 *tab  = v->tab;
+    if (!r || r+GT_DISPLAY>=ntab) {
+        return 0;
+    }
+    u32 info = tab[r+GT_INFO];
+    u64 last = r + GT_DISPLAY + (info>>8 & 0xff);
+    if (last>=ntab || tab[last]!=r) {
+        return 0;
+    }
+    u64 size = 0;
+    switch (info & 0x7f) {
+    case GR_STRUCT:
+    case GR_BOX:   size = tab[r+GT_SIZE];  break;
+    case GR_ARRAY: size = (GC_HEADER + h.len*(u64)tab[r+GT_SIZE] + 7) & ~(u64)7;
+                   break;
+    default:       return 0;
+    }
+    return size>=GC_HEADER && size<=w-GC_PAD ? (u32)r : 0;
+}
+
+}   // namespace swashm_internal
+int swashm_root(swashm_Store *s, unsigned long long word)
+{
+    using namespace swashm_internal;
+    if (!isstore(s) || swashm_gckind(s, word)<0) {
+        return 0;
+    }
+    return gchold(s, word);
+}
+
+unsigned long long swashm_rootget(swashm_Store *s, int root)
+{
+    using namespace swashm_internal;
+    return isstore(s) ? gcheld(s, root) : 0;
+}
+
+void swashm_unroot(swashm_Store *s, int root)
+{
+    using namespace swashm_internal;
+    if (isstore(s)) {
+        gcdrop(s, root);
+    }
+}
+
+int swashm_gckind(swashm_Store *s, unsigned long long word)
+{
+    using namespace swashm_internal;
+    if (!isstore(s)) {
+        return -1;
+    } else if (!word) {
+        return SWASHM_GC_NULL;
+    } else if (word<0x100000000u && word&1) {
+        return SWASHM_GC_I31;
+    } else if ((word&3) == 2) {
+        return SWASHM_GC_HOST;
+    }
+    u32 r = gcobject(s, word);
+    if (!r) {
+        return -1;
+    }
+    switch (s->gc.view.tab[r+GT_INFO] & 0x7f) {
+    case GR_STRUCT: return SWASHM_GC_STRUCT;
+    case GR_ARRAY:  return SWASHM_GC_ARRAY;
+    }
+    return SWASHM_GC_HOST;      // a box: an internalized host externref
+}
+
+unsigned long long swashm_i31(int v)
+{
+    return (unsigned long long)((unsigned)v<<1 | 1);
+}
+
+int swashm_i31value(unsigned long long word, int issigned)
+{
+    unsigned v = (unsigned)word >> 1;
+    return issigned ? (int)(v<<1) >> 1 : (int)v;
+}
+
+swashm_Size swashm_gcbytes(swashm_Size live, swashm_Size young,
+                           swashm_Size roots)
+{
+    using namespace swashm_internal;
+    return gcbound(live, young, roots);
 }
 namespace swashm_internal {
 
