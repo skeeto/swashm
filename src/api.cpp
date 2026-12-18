@@ -79,6 +79,7 @@ static i32 enter(swashm_Exec *x, i32 d)
         x->depth = 0;
     } else if (d) {
         x->r          = x->acts[d-1].outer;
+        x->gc.ext     = 0;          // M12: no view: callhostfn enters
         x->depth      = d;
         x->resumehost = 0;
         x->resumeip   = 0;
@@ -662,6 +663,9 @@ int swashm_globalset(swashm_Global *g, swashm_Val v)
     }
     g->val[0] = val[0];
     g->val[1] = val[1];
+    if (gcisyoung(&g->store->gc, val[0])) {     // M12: the barrier
+        gcremember(g->store, g, 0);
+    }
     return SWASHM_OK;
 }
 
@@ -691,6 +695,9 @@ int swashm_tableset(swashm_Table *t, unsigned long long i, swashm_Val v)
         return SWASHM_BADCALL;
     }
     t->elems[i] = w.word;
+    if (gcisyoung(&t->store->gc, w.word)) {     // M12: the barrier
+        gcremember(t->store, 0, t);
+    }
     return SWASHM_OK;
 }
 
@@ -978,14 +985,16 @@ namespace swashm_internal {
 // or names some object of the store, as swashm.h says.
 
 // The record of the object w names in s's cage, or 0 when w names none:
-// nonzero, below 2^32 and 0 mod 8, inside the cage's extent, its header
-// naming a record start of the table (the record's own display entry is
-// itself), and its size, from the record and an array's length, at
-// least a header and fitting between the word and the pad.
+// nonzero, below 2^32 and 0 mod GC_GRAIN, inside the cage's extent, its
+// header naming a record start of the table (the record's own display
+// entry is itself), and its size, from the record and an array's
+// length, at least a header and fitting between the word and the pad.
+// An array's length is read only once the word leaves room for its
+// GcArrayHeader (M12: a struct's header, GC_HEADER, may be shorter).
 static u32 gcobject(swashm_Store *s, u64 w)
 {
     GcView *v = &s->gc.view;
-    if (!w || w>=(u64)1<<32 || w&7 || !v->top || !v->tab ||
+    if (!w || w>=(u64)1<<32 || w&(GC_GRAIN-1) || !v->top || !v->tab ||
         w<GC_PAD+GC_HEADER || w>v->ext) {
         return 0;
     }
@@ -1005,11 +1014,22 @@ static u32 gcobject(swashm_Store *s, u64 w)
     u64 size = 0;
     switch (info & 0x7f) {
     case GR_STRUCT:
-    case GR_BOX:   size = tab[r+GT_SIZE];  break;
-    case GR_ARRAY: size = (GC_HEADER + h.len*(u64)tab[r+GT_SIZE] + 7) & ~(u64)7;
-                   break;
-    default:       return 0;
+    case GR_BOX:
+        size = tab[r+GT_SIZE];
+        break;
+    case GR_ARRAY: {
+        if (w < GC_PAD+GC_ARRAYHEADER) {
+            return 0;
+        }
+        GcArrayHeader a = {};
+        xcpy(&a, v->top - w, sizeof(a));
+        size = GC_ARRAYHEADER + a.len*(u64)tab[r+GT_SIZE];
+        break;
     }
+    default:
+        return 0;
+    }
+    size = (size + GC_GRAIN - 1) & ~(u64)(GC_GRAIN - 1);
     return size>=GC_HEADER && size<=w-GC_PAD ? (u32)r : 0;
 }
 

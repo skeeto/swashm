@@ -109,15 +109,15 @@
 # mingw rows by the merged trees' cross objects, GNU-15 on the Ubuntu
 # VM): every count and spill count is m9's (above and below), none
 # collapsed. Not re-recorded.
-978 Clang-23 mach-o arm64 cet=0
-996 GNU-16 mach-o arm64 cet=0
-988 Clang-23 elf64-x86-64 cet=0
-988 Clang-23 elf64-x86-64 cet=1
-757 Clang-23 elf32-i386 cet=0
-988 Clang-23 pe-x86-64 cet=0
+990 Clang-23 mach-o arm64 cet=0
+1010 GNU-16 mach-o arm64 cet=0
+1000 Clang-23 elf64-x86-64 cet=0
+1000 Clang-23 elf64-x86-64 cet=1
+769 Clang-23 elf32-i386 cet=0
+1000 Clang-23 pe-x86-64 cet=0
 977 GNU-15 elf64-x86-64 cet=1
-981 GNU-16 pe-x86-64 cet=0
-969 GNU-16 pe-i386 cet=0
+994 GNU-16 pe-x86-64 cet=0
+981 GNU-16 pe-i386 cet=0
 # M5 spills (m5b core r1, 2026-12): "spills COUNT KEY", run()'s
 # stack-pointer operands, the check on ACCKILL (dispatch.cmake), on m5
 # as the gate ran it, recorded the same way as the counts (Clang x86
@@ -258,3 +258,21 @@ spills 4707 GNU-16 pe-i386 cet=0
 # family now lives in the table's flags (tabfam) and a segment's is
 # read inline (segfam): Clang arm64 18, x86-64 363, GNU-16 pe-x86-64
 # 107, GNU-15 308.
+# M12 interp (write barriers, 2026-12-18): the four set handlers split
+# from STRUCTSET32, STRUCTSET64, ARRAYSET32 and ARRAYSET64, each with
+# its own dispatch, the barrier's shared cold block (gcbarrierslow,
+# one gcbarrier call), GLOBALSETREF and TABLESETREF with their shared
+# gcremember block, and gcx's collect-first exit. Measured on
+# m12-interp against its base (e9812379, the contract's stubs) the same
+# way as M11 interp: Clang x86 keys and both mingw rows cross-compiled
+# on the Mac. Counts: Clang arm64 979 -> 990, GNU-16 arm64 998 ->
+# 1010, Clang x86-64 989 -> 1000 (cet=1 989 -> 1000), Clang i386 756 ->
+# 769, Clang pe-x86-64 989 -> 1000, GNU-16 pe-x86-64 982 -> 994,
+# pe-i386 970 -> 981; none collapsed. GNU-15 not measured (Ubuntu VM),
+# so unchanged. Spills, not re-recorded: Clang arm64 18 -> 20, GNU-16
+# arm64 18 -> 18, GNU-16 pe-x86-64 114 -> 116, pe-i386 4695 -> 4833,
+# Clang x86-64 338 -> 371 (limit 377). The x86-64 rise comes with
+# h_gc.inc (this interp.cpp with the base's h_gc.inc measures 338), but
+# no single part accounts for it: without the barrier bodies run()
+# still measures 371, with the container handlers stubbed 365. Left
+# for G-perf to judge, as M11's 343.

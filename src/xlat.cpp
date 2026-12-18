@@ -32,7 +32,8 @@
 //
 // Owner: M2 xlat; M6 tail adds the tail calls, M7 memx the M and 64
 // forms of memory and table ops (§11.4), M9 refx call_ref, the null
-// branches and ref.as_non_null (§11.6).
+// branches and ref.as_non_null (§11.6), M12 xlat GLOBALSETREF and
+// TABLESETREF (§11.8).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -1316,9 +1317,13 @@ static void xglobal(Xlat *x, i32 wasmop, u32 index)
         c[1].ri.i = (i32)index;
         xpeak(x, x->top + w);
     } else {
-        Operand *e = xopd(x, 0);
-        u16      s = xloc(x, e);
-        Cell    *c = xemit(x, w==2 ? IR_GLOBALSETV : IR_GLOBALSET);
+        Operand *e  = xopd(x, 0);
+        u16      s  = xloc(x, e);
+        i32      op = w==2 ? IR_GLOBALSETV : IR_GLOBALSET;
+        if (t->gc && vtbarrier(x->m, x->m->globals[index].type)) {
+            op = IR_GLOBALSETREF;           // M12's barrier (§11.8)
+        }
+        Cell    *c  = xemit(x, op);
         c[1].ri.d = s;
         c[1].ri.i = (i32)index;
         xrelease(x, e);
@@ -1846,7 +1851,9 @@ static void xmem(Xlat *x, i32 irop, u32 memidx, u64 offset)
 // Memory size and growth, tables, bulk operations, references, and
 // unreachable: DX, BULK and TRAP ops, operands deepest first. irpick
 // names the op: the M form off memory 0 with i32 addresses, the 64 form
-// of an i64 table (§11.4); their fields are the 2.0 op's.
+// of an i64 table (§11.4); their fields are the 2.0 op's. In a GC
+// module, table.set of an i32 table whose type vtbarrier accepts is
+// TABLESETREF, with TABLESET's fields (M12, §11.8).
 static void xmisc(Xlat *x, i32 irop, u32 a, u32 b)
 {
     Xstate *t = x->t;
@@ -1886,6 +1893,9 @@ static void xmisc(Xlat *x, i32 irop, u32 a, u32 b)
         s[k] = xloc(x, xopd(x, npop-1-k));
     }
     i32    op   = irpick(x->m, irop, a, b);
+    if (op==IR_TABLESET && t->gc && vtbarrier(x->m, x->m->tables[a].type)) {
+        op = IR_TABLESETREF;                // M12's barrier (§11.8)
+    }
     IrInfo info = irinfo[op];
     i32    home = npop ? xopd(x, npop-1)->slot : x->top;
     i32    d    = info.flags&PRODUCES ? home : 0;

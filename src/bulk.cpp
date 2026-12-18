@@ -176,19 +176,28 @@ static b32 badref(swashm_Store *store, swashm_Table *t, u64 w)
 // Tables. Bounds are checked: elements [i, i+n) lie in the table. The
 // elems pointer is read on each call, since growth moves it (§3.6).
 
+[[gnu::noinline]]  // M12: its gcremember call kept out of run()'s frame
 static void tablefill(swashm_Table *t, u64 i, u64 w, u64 n)
 {
     for (u64 k = 0; k < n; k++) {
         t->elems[i+k] = w;
     }
+    swashm_Store *s = t->store;                 // 0 in hand-made units
+    if (n && s && gcisyoung(&s->gc, w)) {       // M12: the barrier
+        gcremember(s, 0, t);
+    }
 }
 
 // table.copy: memmove semantics, so dst and src may be the same table.
+[[gnu::noinline]]
 static void tablecopy(swashm_Table *dst, u64 d, swashm_Table *src, u64 s,
                       u64 n)
 {
     if (n) {
         xmov(dst->elems+d, src->elems+s, (iz)n*(iz)sizeof(u64));
+        if (src->flags & TABLE_REMEMBERED) {    // M12: may hold young
+            gcremember(dst->store, 0, dst);     //   words (§11.8)
+        }
     }
 }
 
@@ -208,6 +217,10 @@ static b32 tableinitseg(swashm_Instance *inst, swashm_Table *t, u64 d,
                                  : 0;
     if (words) {
         xcpy(t->elems+d, words+s, (iz)n*(iz)sizeof(u64));
+        i32 span = inst->elemspans[seg-inst->module->elems];
+        if (n && span>=inst->store->gc.youngspans) {    // M12: young
+            gcremember(inst->store, 0, t);              //   words (§11.8)
+        }
         return 1;
     }
     for (u64 k = 0; k < n; k++) {

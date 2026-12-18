@@ -366,7 +366,7 @@ static int failures;
 
 static char permmem[1<<21];
 // 96 MiB (M11): a store whose modules have a struct or array type
-// claims a cage's pad and reserve (about 83 KB) at instantiation.
+// claims a cage's pad and reserve (about 87 KB) at instantiation.
 static char poolmem[96<<20];
 static swashm_Size poolused;
 
@@ -3636,10 +3636,13 @@ static unsigned char m11structwasm[] = {
 };
 
 // A module without records instantiates in a region far below the
-// cage's (about 83 KB) and runs its array, cast and conversion ops
+// cage's (about 87 KB) and runs its array, cast and conversion ops
 // against no cage; its first allocation, a box, makes the cage when
 // the region has room and is SWASHM_OOM otherwise, the store usable. A
-// module with a struct type takes the cage at instantiation.
+// module with a struct type takes the cage at instantiation. M12: the
+// cage claims min(T + Y, room) (embedding.md, "Region and limits"), so
+// a 256 KiB region, which fit M11's cage and the second module, now
+// goes to the cage whole and the second module is SWASHM_OOM.
 static void test_m11cage(void)
 {
     if (swashm_gcbytes(0, 0, 0) <= 0) {
@@ -3660,8 +3663,10 @@ static void test_m11cage(void)
     xc.frames = 8;
     unsigned long long narrow = swashm_externref(42);
     unsigned long long wide   = swashm_externref(1ull<<40);
-    for (int big = 0; big < 2; big++) {
-        swashm_Arena  r = region(big ? 256<<10 : 48<<10);
+    swashm_Size sizes[3] = {48<<10, 256<<10, 512<<10};  // M12: + Y
+    for (int i = 0; i < 3; i++) {
+        int           big = i > 0;
+        swashm_Arena  r   = region(sizes[i]);
         swashm_Store *s = swashm_newstore(&r, 0);
         swashm_Exec  *x = s ? swashm_newexec(s, &xc) : 0;
         EXPECT(x != 0);
@@ -3697,7 +3702,7 @@ static void test_m11cage(void)
         EXPECT(res.status==SWASHM_OK && out.as.ref==narrow);
 
         res = swashm_instantiate(x, lb.module, 0, 0);
-        if (!big) {
+        if (i < 2) {
             EXPECT(res.status==SWASHM_OOM && !res.instance);
             continue;
         }
@@ -3709,6 +3714,233 @@ static void test_m11cage(void)
             EXPECT(res.status==SWASHM_OK && out.as.i32==7);
         }
     }
+}
+
+// M12 (§11.8): a small young generation, so that Wasm's allocations run
+// many minor collections, and a struct held only where the host put it
+// with the API (a global, a table element, a grown table's elements, a
+// new global's and a new table's initial values, an element of the
+// instance's own table): each store remembers it while it is young, so
+// every collection keeps it and updates the word. The region is the
+// bounds' sum with gcyoung's own swashm_gcbytes.
+static void test_m12(void)
+{
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Arena  scratch = {0, 0};
+    swashm_Str    in      = {m11gcwasm, COUNT(m11gcwasm)};
+    swashm_Module *m      = swashm_load(&perm, scratch, in, 0).module;
+    EXPECT(m != 0);
+    if (!m) {
+        return;
+    }
+    swashm_Config c;
+    memset(&c, 0, sizeof(c));
+    c.gcyoung = 4096;
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 256;
+    swashm_Type       any = SWASHM_ANYREF;
+    swashm_ExternType hgt = limits(SWASHM_EXTERN_GLOBAL, SWASHM_EXTERNREF,
+                                   0, 0, 0);
+    swashm_ExternType hft = limits(SWASHM_EXTERN_FUNC, 0, 0, 0, 0);
+    swashm_ExternType agt = limits(SWASHM_EXTERN_GLOBAL, SWASHM_ANYREF,
+                                   0, 0, SWASHM_MUTABLE);
+    swashm_ExternType att = limits(SWASHM_EXTERN_TABLE, SWASHM_ANYREF,
+                                   2, 0, 0);
+    hft.sig.params   = &any;
+    hft.sig.results  = &any;
+    hft.sig.nparams  = 1;
+    hft.sig.nresults = 1;
+    swashm_Size need = swashm_storebytes() + swashm_execbytes(&xc, &c) +
+                       swashm_instancebytes(m, &c) +
+                       swashm_externbytes(&hft, &c) +
+                       swashm_externbytes(&hgt, &c) +
+                       3*swashm_externbytes(&agt, &c) +
+                       2*swashm_externbytes(&att, &c) +
+                       6*8 + 8 +                    // tablegrow's block
+                       swashm_gcbytes(4096, 4096, 256);
+    swashm_Arena  r = region(need);
+    swashm_Store *s = swashm_newstore(&r, &c);
+    swashm_Exec  *x = s ? swashm_newexec(s, &xc) : 0;
+    EXPECT(x != 0);
+    if (!x) {
+        return;
+    }
+    swashm_Val hxv = m11ref(SWASHM_EXTERNREF, swashm_externref(1ull<<40));
+    swashm_Extern imports[2];
+    imports[0] = ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s,
+                     swashm_newfunctype(s, &any, 1, &any, 1), m11host, 0));
+    imports[1] = ext(SWASHM_EXTERN_GLOBAL, swashm_newglobal(s, &hgt, hxv));
+    swashm_Result res = swashm_instantiate(x, m, imports, 2);
+    EXPECT(res.status==SWASHM_OK && res.instance);
+    swashm_Global *ga = swashm_newglobal(s, &agt, typed(SWASHM_ANYREF));
+    swashm_Table  *ta = swashm_newtable(s, &att, typed(SWASHM_ANYREF));
+    EXPECT(ga && ta);
+    if (!res.instance || !ga || !ta) {
+        return;
+    }
+    swashm_Instance *inst = res.instance;
+    swashm_Table    *own  = swashm_export(inst, S("t")).as.table;
+    swashm_Func     *make = exportfunc(inst, "make");
+    swashm_Func     *fx   = exportfunc(inst, "x");
+    swashm_Func     *churn = exportfunc(inst, "churn");
+    swashm_FuncType *ft   = swashm_functypeof(fx);
+    swashm_Type      pt   = ft ? swashm_signature(ft).params[0] : 0;
+    EXPECT(own && make && fx && churn && pt);
+    if (!own || !make || !fx || !churn || !pt) {
+        return;
+    }
+
+    // Each a fresh struct, young: made since the last collection
+    swashm_Val obj[7];
+    for (int i = 0; i < 7; i++) {
+        swashm_Val v = i32v(100 + i);
+        res = swashm_call(x, make, &v, 1, obj+i, 1);
+        EXPECT(res.status == SWASHM_OK);
+        EXPECT(swashm_gckind(s, obj[i].as.ref) == SWASHM_GC_STRUCT);
+        obj[i] = m11ref(SWASHM_ANYREF, obj[i].as.ref);
+    }
+    EXPECT(swashm_globalset(ga, obj[0]) == SWASHM_OK);
+    EXPECT(swashm_tableset(ta, 1, obj[1]) == SWASHM_OK);
+    EXPECT(swashm_tablegrow(ta, 4, obj[2]) == 2);
+    EXPECT(swashm_tableset(own, 3, obj[3]) == SWASHM_OK);
+    swashm_Global *gn = swashm_newglobal(s, &agt, obj[4]);
+    swashm_Table  *tn = swashm_newtable(s, &att, obj[5]);
+    swashm_Global *gs = swashm_newglobal(s, &agt, typed(SWASHM_ANYREF));
+    EXPECT(gn && tn && gs);
+    if (!gn || !tn || !gs) {
+        return;
+    }
+    EXPECT(swashm_globalset(gs, obj[6]) == SWASHM_OK);  // then made old
+    swashm_Val i31 = m11ref(SWASHM_ANYREF, swashm_i31(-4));
+    EXPECT(swashm_globalset(gs, i31) == SWASHM_OK);     //   by i31, so
+    EXPECT(swashm_globalset(gs, obj[6]) == SWASHM_OK);  //   twice
+
+    // About 2 MB of garbage: hundreds of minor collections, and majors
+    for (int round = 0; round < 3; round++) {
+        swashm_Val n = i32v(700);
+        res = swashm_call(x, churn, &n, 1, 0, 0);
+        EXPECT(res.status == SWASHM_OK);
+        unsigned long long w[8] = {
+            swashm_globalget(ga).as.ref, swashm_tableget(ta, 1).as.ref,
+            swashm_tableget(ta, 2).as.ref, swashm_tableget(ta, 5).as.ref,
+            swashm_tableget(own, 3).as.ref, swashm_globalget(gn).as.ref,
+            swashm_tableget(tn, 1).as.ref, swashm_globalget(gs).as.ref,
+        };
+        int want[8] = {100, 101, 102, 102, 103, 104, 105, 106};
+        for (int i = 0; i < 8; i++) {
+            swashm_Val arg = m11ref(pt, w[i]);
+            swashm_Val out;
+            EXPECT(swashm_gckind(s, w[i]) == SWASHM_GC_STRUCT);
+            res = swashm_call(x, fx, &arg, 1, &out, 1);
+            EXPECT(res.status==SWASHM_OK && out.as.i32==want[i]);
+        }
+        EXPECT(w[2] == w[3]);               // one object, moved once
+    }
+}
+
+// M12 (embedding.md §5): a bulk op on an old array whose young words
+// won't fit the store buffer collects first and stops once more, having
+// spent nothing, with a larger need. A host that grants exactly need
+// each time still finishes, and a stop that spends nothing always needs
+// more than the one before it. need.wat:
+//   (type $s (struct (field i32)))  (type $bytes (array (mut i8)))
+//   (type $refs (array (mut anyref)))
+//   "mkarr" n: array.new_default $refs n; "make" v: struct.new $s v;
+//   "churn" n: n times a 1000-byte $bytes; "afill" a v: array.fill a
+//   with v over its whole length; "first" a: a[0]'s field.
+static unsigned char m12needwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x1e, 0x07, 0x5f,
+    0x01, 0x7f, 0x00, 0x5e, 0x78, 0x01, 0x5e, 0x6e, 0x01, 0x60, 0x01, 0x7f,
+    0x01, 0x6e, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x02, 0x6e, 0x6e, 0x00, 0x60,
+    0x01, 0x6e, 0x01, 0x7f, 0x03, 0x06, 0x05, 0x03, 0x03, 0x04, 0x05, 0x06,
+    0x07, 0x28, 0x05, 0x05, 0x6d, 0x6b, 0x61, 0x72, 0x72, 0x00, 0x00, 0x04,
+    0x6d, 0x61, 0x6b, 0x65, 0x00, 0x01, 0x05, 0x63, 0x68, 0x75, 0x72, 0x6e,
+    0x00, 0x02, 0x05, 0x61, 0x66, 0x69, 0x6c, 0x6c, 0x00, 0x03, 0x05, 0x66,
+    0x69, 0x72, 0x73, 0x74, 0x00, 0x04, 0x0a, 0x57, 0x05, 0x07, 0x00, 0x20,
+    0x00, 0xfb, 0x07, 0x02, 0x0b, 0x07, 0x00, 0x20, 0x00, 0xfb, 0x00, 0x00,
+    0x0b, 0x17, 0x00, 0x03, 0x40, 0x41, 0xe8, 0x07, 0xfb, 0x07, 0x01, 0x1a,
+    0x20, 0x00, 0x41, 0x01, 0x6b, 0x21, 0x00, 0x20, 0x00, 0x0d, 0x00, 0x0b,
+    0x0b, 0x19, 0x01, 0x01, 0x64, 0x02, 0x20, 0x00, 0xfb, 0x16, 0x02, 0x21,
+    0x02, 0x20, 0x02, 0x41, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfb, 0x0f, 0xfb,
+    0x10, 0x02, 0x0b, 0x13, 0x00, 0x20, 0x00, 0xfb, 0x16, 0x02, 0x41, 0x00,
+    0xfb, 0x0b, 0x02, 0xfb, 0x16, 0x00, 0xfb, 0x02, 0x00, 0x00, 0x0b, 0x00,
+    0x28, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x02, 0x06, 0x01, 0x03, 0x01, 0x02,
+    0x01, 0x61, 0x03, 0x06, 0x01, 0x02, 0x01, 0x00, 0x01, 0x6c, 0x04, 0x11,
+    0x03, 0x00, 0x01, 0x73, 0x01, 0x05, 0x62, 0x79, 0x74, 0x65, 0x73, 0x02,
+    0x04, 0x72, 0x65, 0x66, 0x73,
+};
+
+static void test_m12need(void)
+{
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Module *m = load(m12needwasm, COUNT(m12needwasm));
+    if (!m) {
+        return;
+    }
+    swashm_Arena  r = region(8<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = s ? swashm_newexec(s, 0) : 0;
+    EXPECT(x != 0);
+    if (!x) {
+        return;
+    }
+    swashm_Result res = swashm_instantiate(x, m, 0, 0);
+    EXPECT(res.status==SWASHM_OK && res.instance);
+    if (!res.instance) {
+        return;
+    }
+    swashm_Instance *inst = res.instance;
+
+    // An array of 20,000 references, made old by a minor collection
+    swashm_Val arg = i32v(20000);
+    swashm_Val arr;
+    res = m9call(x, inst, "mkarr", &arg, 1, &arr);
+    EXPECT(res.status == SWASHM_OK);
+    int root = swashm_root(s, arr.as.ref);
+    EXPECT(root != 0);
+    arg = i32v(600);                        // 600 KB > gcyoung's default
+    res = swashm_call(x, exportfunc(inst, "churn"), &arg, 1, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Val obj;                         // young
+    arg = i32v(5);
+    res = m9call(x, inst, "make", &arg, 1, &obj);
+    EXPECT(res.status == SWASHM_OK);
+
+    swashm_Val args[2] = {
+        m11ref(SWASHM_ANYREF, swashm_rootget(s, root)),
+        m11ref(SWASHM_ANYREF, obj.as.ref),
+    };
+    swashm_setfuel(x, 3);
+    res = swashm_call(x, exportfunc(inst, "afill"), args, 2, 0, 0);
+    int       stops = 0, stalls = 0;
+    long long last  = -1;
+    while (res.status==SWASHM_OUTOFFUEL && res.resumable && stops<16) {
+        if (swashm_fuel(x) == last) {       // nothing spent since: once,
+            EXPECT(stops && res.need>last); //   and a larger need
+            stalls++;
+        }
+        EXPECT(res.need > 0);
+        last = res.need;
+        swashm_setfuel(x, res.need);
+        res = swashm_resume(x);
+        stops++;
+    }
+    EXPECT(res.status == SWASHM_OK);
+    EXPECT(stalls == 1);                    // the collect-first rerun
+
+    swashm_setfuel(x, SWASHM_FUELMAX);
+
+    swashm_Val out;
+    arg = m11ref(SWASHM_ANYREF, swashm_rootget(s, root));
+    res = m9call(x, inst, "first", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5);
+    swashm_unroot(s, root);
 }
 
 // Only a module that can make GC words fixes a store's mode (fix design
@@ -3772,24 +4004,39 @@ static void test_m11(void)
     EXPECT(!swashm_root(s0, 8) && !swashm_root(0, 0));
     EXPECT(!swashm_rootget(s0, 1) && !swashm_rootget(s0, -1));
     swashm_unroot(s0, 1);                   // not a root: nothing
-    EXPECT(swashm_gcbytes(-1, 0, 0)==-1 && swashm_gcbytes(0, 1, 0)==-1);
+    EXPECT(swashm_gcbytes(-1, 0, 0)==-1 && swashm_gcbytes(0, -1, 0)==-1);
     EXPECT(swashm_gcbytes(0, 0, -1) == -1);
     {
-        // The header's sizing: a 64 KiB pad, twice the live bytes, then
-        // about 1/26 of that cage and 16 KiB for the collector
+        // The header's sizing: a 64 KiB pad, twice the live bytes and
+        // the young generation, then about 1/13 of that cage (1/26 with
+        // M11's 8-byte granules) and 16 KiB for the collector
         swashm_Size live = (swashm_Size)1 << 24;
-        swashm_Size cage = 65536 + 2*live;
-        swashm_Size extra = swashm_gcbytes(live, 0, 0) - cage - 16384;
-        EXPECT(extra>cage/27 && extra<cage/25);
+        swashm_Size cage = 65536 + 2*live + 8;
+        swashm_Size extra = swashm_gcbytes(live, 8, 0) - cage - 16384;
+        EXPECT((extra>cage/14 && extra<cage/12) ||
+               (extra>cage/27 && extra<cage/25));
+    }
+    {
+        // gcyoung (M12) adds its bytes and their share of the reserve,
+        // rounded up as the config's is; 0 is the default, more than 4
+        // KiB
+        swashm_Size y = (swashm_Size)1 << 19;
+        swashm_Size d = swashm_gcbytes(4096, 2*y, 64) -
+                        swashm_gcbytes(4096, y, 64);
+        EXPECT(d>y+y/27 && d<y+y/12);
+        EXPECT(swashm_gcbytes(0, 1, 0) == swashm_gcbytes(0, 8, 0));
+        EXPECT(swashm_gcbytes(0, 1, 0) < swashm_gcbytes(0, 9, 0));
+        EXPECT(swashm_gcbytes(0, 0, 0) > swashm_gcbytes(0, 4096, 0));
+        EXPECT(swashm_gcbytes(0, (swashm_Size)((size_t)-1 >> 1), 0) > 0);
     }
 
-    // gcyoung is reserved
+    // gcyoung sizes the young generation (M12): any value is accepted
     swashm_Config yc;
     memset(&yc, 0, sizeof(yc));
     yc.gcyoung = 1;
-    swashm_Arena ry = region(1<<12);
-    EXPECT(!swashm_newstore(&ry, &yc) && ry.beg!=ry.end);
-    EXPECT(swashm_execbytes(0, &yc) == -1);
+    swashm_Arena ry = region(swashm_storebytes());
+    EXPECT(swashm_newstore(&ry, &yc) && ry.beg==ry.end);
+    EXPECT(swashm_execbytes(0, &yc) > 0);
 
     // GC types on host globals and tables, in any store
     swashm_ExternType ga = limits(SWASHM_EXTERN_GLOBAL, SWASHM_ANYREF, 0, 0,
@@ -4071,6 +4318,8 @@ int main(void)
     test_m11();
     test_m11cage();
     test_m11mix();
+    test_m12();
+    test_m12need();
     test_exec();
     test_v128();
     test_nest();

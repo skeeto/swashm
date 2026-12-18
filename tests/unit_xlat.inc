@@ -3220,29 +3220,39 @@ static i32 unit_xgcpat(VT *t, i32 *nbits, ValType *vals, i32 n)
 // with a gap), 2 "e:eie" (likewise results); struct 12 {i8 mut, i32, (ref
 // null any) mut, i64}, final; struct 13 {i32, (ref null any)}, depth 1,
 // not final; struct 14 {i64, externref}; array 15 of i16, mut; array 16
-// of (ref null any).
+// of (ref null any); M12's struct 17 {i31ref mut, externref mut} and
+// array 18 of i31ref, mut. Fields sit at hand-picked offsets from
+// GC_HEADER (UNIT_XH), and the expected field
+// ends follow them.
+enum { UNIT_XH = GC_HEADER };
 static void unit_xgcinit(XT *x)
 {
     unit_xinit(x);
     VT *t = &x->t;
     unit_vtype(t, 0, "eie:e");
     unit_vtype(t, 1, "e:eie");
+    enum { H = UNIT_XH };
     static FieldType f12[] = {
-        {ST_I8, 1, GK_I8, 8}, {VT_I32, 0, GK_I32, 12},
-        {HT_ANY|VT_NULLABLE, 1, GK_ANY, 16}, {VT_I64, 0, GK_I64, 24},
+        {ST_I8, 1, GK_I8, H}, {VT_I32, 0, GK_I32, H+4},
+        {HT_ANY|VT_NULLABLE, 1, GK_ANY, H+8}, {VT_I64, 0, GK_I64, H+16},
     };
     static FieldType f13[] = {
-        {VT_I32, 0, GK_I32, 8}, {HT_ANY|VT_NULLABLE, 0, GK_ANY, 12},
+        {VT_I32, 0, GK_I32, H}, {HT_ANY|VT_NULLABLE, 0, GK_ANY, H+4},
     };
     static FieldType f14[] = {
-        {VT_I64, 0, GK_I64, 8}, {VT_EXTERNREF, 0, GK_EXTERN, 16},
+        {VT_I64, 0, GK_I64, H}, {VT_EXTERNREF, 0, GK_EXTERN, H+8},
     };
     static FieldType f15[] = {{ST_I16, 1, GK_I16, 0}};
     static FieldType f16[] = {{HT_ANY|VT_NULLABLE, 1, GK_ANY, 0}};
+    static FieldType f17[] = {
+        {HT_I31|VT_NULLABLE, 1, GK_ANY, H}, {VT_EXTERNREF, 1, GK_EXTERN, H+4},
+    };
+    static FieldType f18[] = {{HT_I31|VT_NULLABLE, 1, GK_ANY, 0}};
     struct { FieldType *f; i32 n; u8 kind; u32 size; } gc[] = {
-        {f12, 4, DT_STRUCT, 32}, {f13, 2, DT_STRUCT, 16},
-        {f14, 2, DT_STRUCT, 24}, {f15, 1, DT_ARRAY, 2},
-        {f16, 1, DT_ARRAY, 4},
+        {f12, 4, DT_STRUCT, H+24}, {f13, 2, DT_STRUCT, H+8},
+        {f14, 2, DT_STRUCT, H+16}, {f15, 1, DT_ARRAY, 2},
+        {f16, 1, DT_ARRAY, 4},     {f17, 2, DT_STRUCT, H+12},
+        {f18, 1, DT_ARRAY, 4},
     };
     for (i32 i = 0; i < countof(gc); i++) {
         DefType *d = t->types + 12 + i;
@@ -3257,7 +3267,7 @@ static void unit_xgcinit(XT *x)
     }
     t->types[13].final = 0;
     t->types[13].depth = 1;
-    t->m.ntypes   = 17;
+    t->m.ntypes   = 19;
     t->m.features = SWASHM_F_V2 | SWASHM_F_FUNCREFS | SWASHM_F_GC;
     i32 nbits = 0;
     for (i32 i = 0; i < t->m.ntypes; i++) {
@@ -3470,18 +3480,21 @@ static void unit_xgcmaps()
 // The GC ops through their hooks, on unit_xgcinit's types, function 1's
 // locals standing in for references. Each case is one hook after the
 // body's first instructions; the IR is read unfinished.
-enum { XG_GC, XG_CAST, XG_BRCAST };
+enum { XG_GC, XG_CAST, XG_BRCAST, XG_GLOBAL, XG_TABLE };
 
 struct XGCase {
     i32     hook;               // XG_*
     i32     wop;
-    u32     a, b;               // xgc's immediates
+    u32     a, b;               // xgc's immediates; XG_GLOBAL's and
+                                //   XG_TABLE's index in a
     ValType from, to;           // xcast's and xbrcast's
     i32     npop;
     ValType push;               // VT_BOT for none
 };
 
-static u64 unit_xgcimm;            // unit_xgcop's result's imm
+static u64     unit_xgcimm;        // unit_xgcop's result's imm
+static ValType unit_xgcretype;     // if nonzero, the top operand's type
+                                   //   for the hook (M12's elision)
 
 // Run body f's first nstep instructions, then hook h, in mode plain:
 // returns the hook's first cell, or 0, its result's kind in *kind.
@@ -3491,6 +3504,9 @@ static Cell *unit_xgcop(XT *x, i32 nstep, XGCase h, b32 plain, u8 *kind)
     Xlat *v = &m->x;
     unit_xmstep(m, nstep);
     i32   at = xhere(v);
+    if (unit_xgcretype && v->nopd) {
+        v->opd[v->nopd-1].type = unit_xgcretype;
+    }
     if (vhook(v, h.wop)) {
         switch (h.hook) {
         case XG_GC:
@@ -3501,6 +3517,12 @@ static Cell *unit_xgcop(XT *x, i32 nstep, XGCase h, b32 plain, u8 *kind)
             break;
         case XG_BRCAST:
             xbrcast(v, h.wop, v->ctl + v->nctl - 1, h.from, h.to);
+            break;
+        case XG_GLOBAL:
+            xglobal(v, h.wop, h.a);
+            break;
+        case XG_TABLE:
+            xmisc(v, IR_TABLESET, h.a, 0);
             break;
         }
     }
@@ -3529,22 +3551,23 @@ static void unit_xgcops()
           0x1a, 0x1a, 0x1a, 0x1a, 0x0b);
 
     for (b32 plain = 0; plain < 2; plain++) {
-        // struct.get of field 1, i32 at 12: fe 16, the ref read where
+        // struct.get of field 1, i32 at H+4: fe H+8, the ref read where
         // it is (local 0's alias) or from its copy at 3
         u16 r0 = plain ? 3 : 0;
         c = unit_xgcop(x, 1, {XG_GC, WOP_STRUCTGET, 12, 1, 0, 0, 1, VT_I32},
                        plain, &kind);
         expect(c && c[0].op==(u64)IR_STRUCTGET32 && c[1].ri.d==3 &&
-               c[1].ri.a==r0 && c[1].ri.i==16);
+               c[1].ri.a==r0 && c[1].ri.i==UNIT_XH+8);
 
         c = unit_xgcop(x, 1, {XG_GC, WOP_STRUCTGETS, 12, 0, 0, 0, 1, VT_I32},
                        plain, &kind);
-        expect(c && c[0].op==(u64)IR_STRUCTGET8S && c[1].ri.i==9);
+        expect(c && c[0].op==(u64)IR_STRUCTGET8S && c[1].ri.i==UNIT_XH+1);
 
-        // struct.set of field 2, any at 16: REF, fe 20; value local 2
+        // struct.set of field 2, any at H+8: REF, fe H+12; value local
+        // 2, an externref, which vtbarrier accepts
         c = unit_xgcop(x, 3, {XG_GC, WOP_STRUCTSET, 12, 2, 0, 0, 2, VT_BOT},
                        plain, &kind);
-        expect(c && c[0].op==(u64)IR_STRUCTSETREF && c[1].ri.i==20 &&
+        expect(c && c[0].op==(u64)IR_STRUCTSETREF && c[1].ri.i==UNIT_XH+12 &&
                c[1].ri.d==(plain ? 5 : 2) && c[1].ri.a==(plain ? 4 : 1));
 
         // struct.new: all 4 bytes, all 8, mixed: base 4, the bytes
@@ -3552,11 +3575,11 @@ static void unit_xgcops()
                        plain, &kind);
         for (; c && c[0].op==(u64)IR_COPY; c += 2) {}   // the fields
         expect(c && c[0].op==(u64)IR_STRUCTNEW4 && c[1].r.d==4 &&
-               c[2].w.lo==13 && c[2].w.hi==16);
+               c[2].w.lo==13 && c[2].w.hi==UNIT_XH+8);
         c = unit_xgcop(x, 3, {XG_GC, WOP_STRUCTNEW, 14, 0, 0, 0, 2, s13},
                        plain, &kind);
         for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
-        expect(c && c[0].op==(u64)IR_STRUCTNEW8 && c[2].w.hi==24);
+        expect(c && c[0].op==(u64)IR_STRUCTNEW8 && c[2].w.hi==UNIT_XH+16);
         c = unit_xgcop(x, 0, {XG_GC, WOP_STRUCTNEWDEFAULT, 12, 0, 0, 0, 0,
                               s13}, plain, &kind);
         expect(c && c[0].op==(u64)IR_STRUCTNEWD && c[1].ri.d==3 &&
@@ -3664,11 +3687,128 @@ static void unit_xgcbr()
     }
 }
 
+// M12's write barrier forms (§11.8): REF and EXT only where vtbarrier
+// accepts both the field's type and the value's validated type, else the
+// plain stores; GLOBALSETREF and TABLESETREF for a global or an i32
+// table whose type it accepts, in GC modules only. Plain and optimized
+// translation pick alike.
+static void unit_xgcbarrier()
+{
+    XT  *x = &unit_xt;
+    u8   kind;
+    Cell *c;
+    ValType nullany = HT_NONE | VT_NULLABLE;
+    ValType nullext = HT_NOEXTERN | VT_NULLABLE;
+    ValType i31     = HT_I31;
+    ValType s13     = vtref(13, 0);
+    unit_xgcinit(x);
+    XFUNC(x, 1, 0x00,
+          0x20,0x00, 0x20,0x01, 0x20,0x02,  // local.get 0 1 2
+          0x41,0x05,                        // i32.const 5
+          0x1a, 0x1a, 0x1a, 0x1a, 0x0b);
+
+    // struct.set and array.set, the value retyped (0: local 2's
+    // externref, which any word's test accepts like any traced type)
+    struct {
+        i32     wop;
+        u32     a, b;
+        ValType value;
+        i32     op;
+        i32     fe;             // a struct field's end, else 0
+    } sets[] = {
+        {WOP_STRUCTSET, 12, 2, 0,       IR_STRUCTSETREF, UNIT_XH+12},
+        {WOP_STRUCTSET, 12, 2, s13,     IR_STRUCTSETREF, UNIT_XH+12},
+        {WOP_STRUCTSET, 12, 2, i31,     IR_STRUCTSET32,  UNIT_XH+12},
+        {WOP_STRUCTSET, 12, 2, nullany, IR_STRUCTSET32,  UNIT_XH+12},
+        {WOP_STRUCTSET, 17, 0, s13,     IR_STRUCTSET32,  UNIT_XH+4},
+        {WOP_STRUCTSET, 17, 1, 0,       IR_STRUCTSETEXT, UNIT_XH+12},
+        {WOP_STRUCTSET, 17, 1, nullext, IR_STRUCTSET64,  UNIT_XH+12},
+        {WOP_ARRAYSET,  16, 0, s13,     IR_ARRAYSETREF,  0},
+        {WOP_ARRAYSET,  16, 0, i31,     IR_ARRAYSET32,   0},
+        {WOP_ARRAYSET,  16, 0, nullany, IR_ARRAYSET32,   0},
+        {WOP_ARRAYSET,  18, 0, 0,       IR_ARRAYSET32,   0},
+    };
+    for (b32 plain = 0; plain < 2; plain++) {
+        for (i32 i = 0; i < countof(sets); i++) {
+            b32 array = sets[i].wop == WOP_ARRAYSET;
+            unit_xgcretype = sets[i].value;
+            c = unit_xgcop(x, 3, {XG_GC, sets[i].wop, sets[i].a, sets[i].b,
+                                  0, 0, array ? 3 : 2, VT_BOT}, plain, &kind);
+            unit_xgcretype = 0;
+            for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+            expect(c && c[0].op==(u64)sets[i].op);
+            expect(!c || array || c[1].ri.i==sets[i].fe);
+        }
+    }
+
+    // global.set: global 1 retyped mutable anyref, then funcref (global
+    // 2), exnref and i31ref; without GC the 2.0 op
+    struct {
+        ValType type;
+        u32     features;
+        i32     op;
+    } globals[] = {
+        {HT_ANY|VT_NULLABLE, SWASHM_F_GC, IR_GLOBALSETREF},
+        {VT_EXTERNREF,       SWASHM_F_GC, IR_GLOBALSETREF},
+        {s13,                SWASHM_F_GC, IR_GLOBALSETREF},
+        {VT_FUNCREF,         SWASHM_F_GC, IR_GLOBALSET},
+        {HT_EXN|VT_NULLABLE, SWASHM_F_GC, IR_GLOBALSET},
+        {HT_I31|VT_NULLABLE, SWASHM_F_GC, IR_GLOBALSET},
+        {VT_I64,             SWASHM_F_GC, IR_GLOBALSET},
+        {VT_EXTERNREF,       0,           IR_GLOBALSET},
+    };
+    u32 features = x->t.m.features;
+    for (b32 plain = 0; plain < 2; plain++) {
+        for (i32 i = 0; i < countof(globals); i++) {
+            x->t.globals[1].type = globals[i].type;
+            x->t.m.features = globals[i].features ? features
+                                                  : features & ~SWASHM_F_GC;
+            c = unit_xgcop(x, 1, {XG_GLOBAL, WOP_GLOBALSET, 1, 0, 0, 0, 1,
+                                  VT_BOT}, plain, &kind);
+            for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+            expect(c && c[0].op==(u64)globals[i].op && c[1].ri.i==1 &&
+                   c[1].ri.d==(plain ? 3 : 0));
+        }
+    }
+    x->t.globals[1].type = VT_I64;
+    x->t.m.features      = features;
+
+    // table.set of table 1 (externref): TABLESETREF, TABLESET's fields;
+    // table 0 (funcref), table 1 with i64 addresses or without GC, the
+    // ops they had
+    struct {
+        u32 table, flags, features;
+        i32 op;
+    } tables[] = {
+        {1, 0,             SWASHM_F_GC, IR_TABLESETREF},
+        {0, 0,             SWASHM_F_GC, IR_TABLESET},
+        {1, SWASHM_ADDR64, SWASHM_F_GC, IR_TABLESET64},
+        {1, 0,             0,           IR_TABLESET},
+    };
+    for (b32 plain = 0; plain < 2; plain++) {
+        for (i32 i = 0; i < countof(tables); i++) {
+            u32 t = tables[i].table;
+            x->t.tables[t].lim.flags = tables[i].flags;
+            x->t.m.features = tables[i].features ? features
+                                                 : features & ~SWASHM_F_GC;
+            c = unit_xgcop(x, 3, {XG_TABLE, WOP_TABLESET, t, 0, 0, 0, 2,
+                                  VT_BOT}, plain, &kind);
+            x->t.tables[t].lim.flags = 0;
+            for (; c && c[0].op==(u64)IR_COPY; c += 2) {}
+            expect(c && c[0].op==(u64)tables[i].op && c[1].ri.i==(i32)t);
+            expect(!c || c[1].ri.d==(plain ? 5 : 2));
+            expect(!c || c[1].ri.a==(plain ? 4 : 1));
+        }
+    }
+    x->t.m.features = features;
+}
+
 static void unit_xgc()
 {
     unit_xgcmaps();
     unit_xgcops();
     unit_xgcbr();
+    unit_xgcbarrier();
 }
 
 static void unit_xlat()

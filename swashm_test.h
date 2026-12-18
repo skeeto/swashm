@@ -29,7 +29,12 @@ typedef struct {
     void  *chaosctx;
     int    gcstress;        // nonzero (M11): every GC allocation that
                             //   can collect does, and gcverify checks
-                            //   the heap before and after
+                            //   the heap before and after. M12: 1, a
+                            //   major collection each time (M11's);
+                            //   2, a minor one each time, majors by
+                            //   the trigger; 3, as 2 with every barrier
+                            //   overflowing the store buffer, so each
+                            //   minor scans the whole old generation
 } swashm_Test;
 
 // Replace every hook; a null pointer clears them all. Not thread-safe.
@@ -70,12 +75,25 @@ typedef struct {            // M11: a store's GC heap
     unsigned char *top;     // the cage's top: an object word w names
                             //   the bytes at top - w (fuzz_chaos's
                             //   scribbles); 0 without a heap
+    long long minors;       // M12: minor collections in the store so
+                            //   far (among collections)
+    long long overflows;    // M12: store buffer overflows so far
+                            //   (sbover set: a minor scanning every
+                            //   old object)
+    long long sbmax;        // M12: the most store buffer entries in
+                            //   use at once so far
 } swashm_TestGc;
 
 // Collect the store's GC heap now, from its exact roots, verify it and
 // report. Charges no fuel and adds no debt; as swashm_testcollect for
 // when it may be called. Zero for anything but a store.
 swashm_TestGc swashm_testgc(struct swashm_Store *);
+
+// M12: collect the store's young generation only (a minor collection),
+// verify the heap and report, as swashm_testgc, except livebytes: the
+// object bytes held after it, all old (extent - GC_PAD), including
+// objects promoted earlier that have died since; a major frees those.
+swashm_TestGc swashm_testgcminor(struct swashm_Store *);
 
 struct swashm_Instance;     // swashm.h's swashm_Instance
 struct swashm_Table;        // swashm.h's swashm_Table

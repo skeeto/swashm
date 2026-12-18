@@ -318,6 +318,7 @@ L_ENTER:                                    // the stub: [ENTER r.d=0][EXIT]
     ENTERWASM(ip + 2, ZEROSLOTS);
 
 L_EXIT:
+    RUNPIN(20);                          // M12 (interp.cpp)
     SYNC;
     x->fuel += fuel;
     O0RESTORE;                              // O0REG (interp.cpp)

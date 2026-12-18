@@ -869,7 +869,11 @@ static void unit_cvsub()
 // GC's types (M11, §11.8), loaded through the test hook until GC joins
 // the implemented mask: struct and array decoding, layouts, subtyping
 // with field variance, canonicalization, "non-function type", the
-// function types' patterns, and the walker's 0xFB decoding.
+// function types' patterns, and the walker's 0xFB decoding. Layouts
+// are checked at both granules: M11's 8 (8-byte header, fields at their
+// size's alignment) and M12's 4 (4-byte header, nothing past 0 mod 4).
+static_assert(GC_HEADER == GC_GRAIN, "the layout cases' two layouts");
+enum : i32 { G4 = GC_GRAIN == 4 };
 #define FG        (F3 | SWASHM_F_EXCEPTIONS | SWASHM_F_GC)
 #define MODG(...) unitmod(FG, 0, __VA_ARGS__, -1)
 
@@ -892,23 +896,29 @@ static void unit_gcdecode()
         DefType       *t = m->types;
         expect(m->features & SWASHM_F_GC);
         expect(t[0].kind==DT_STRUCT && t[0].nparams==9 && !t[0].nresults);
-        static u32 const offs[9]  = {8, 12, 16, 24, 32, 40, 48, 56, 72};
+        static u32 const offs[2][9] = {
+            {8, 12, 16, 24, 32, 40, 48, 56, 72},
+            {4,  8, 12, 16, 24, 28, 36, 44, 60},
+        };
         static u8  const kinds[9] = {GK_I8, GK_I32, GK_I16, GK_I64, GK_ANY,
                                      GK_EXTERN, GK_FUNC, GK_V128, GK_EXN};
         for (i32 i = 0; i < 9; i++) {
-            expect(t[0].fields[i].off==offs[i] && t[0].fields[i].kind==kinds[i]);
+            expect(t[0].fields[i].off == offs[G4][i]);
+            expect(t[0].fields[i].kind == kinds[i]);
         }
-        expect(t[0].size == 80);
+        expect(t[0].size == (G4 ? 68u : 80u));
         expect(t[0].fields[0].type==ST_I8 && t[0].fields[0].mut);
         expect(t[0].fields[2].type==ST_I16 && !t[0].fields[2].mut);
         expect(t[0].fields[4].type == (HT_ANY | VT_NULLABLE));
         expect(t[1].kind==DT_ARRAY && t[1].nparams==1 && t[1].size==1);
         expect(t[1].fields[0].kind==GK_I8 && !t[1].fields[0].off);
-        expect(t[2].kind==DT_STRUCT && !t[2].nparams && t[2].size==8);
+        expect(t[2].kind==DT_STRUCT && !t[2].nparams);
+        expect(t[2].size == (u32)GC_HEADER);
         expect(t[3].size==4 && t[3].fields[0].kind==GK_ANY);
         expect(t[5].size==8 && t[5].fields[0].kind==GK_FUNC);
-        expect(t[6].size==16 && t[6].fields[0].kind==GK_ANY);
-        expect(t[6].fields[1].off == 12);
+        expect(t[6].size==(G4 ? 12u : 16u) && t[6].fields[0].kind==GK_ANY);
+        expect(t[6].fields[0].off == (u32)GC_HEADER);
+        expect(t[6].fields[1].off == (G4 ? 8u : 12u));
         expect(!t[0].vals && !t[0].sig);
 
         // Subtyping in the any hierarchy
@@ -922,6 +932,32 @@ static void unit_gcdecode()
         expect(m->typepats && !m->nrefbits);
         for (i32 i = 0; i < 7; i++) {
             expect(m->typepats[2*i]==-1 && m->typepats[2*i+1]==-1);
+        }
+    }
+
+    // Packed fields: i8 anywhere, i16 even, the rest to the granule;
+    // sizes round up to it, and a subtype keeps its prefix's offsets
+    r = MODG(SEC(1, "\x03"
+        "\x50\x00\x5f\x05\x78\x00\x77\x00\x78\x00\x7e\x00\x78\x00"
+                                            // 0: sub i8 i16 i8 i64 i8
+        "\x50\x01\x00\x5f\x06\x78\x00\x77\x00\x78\x00\x7e\x00\x78\x00"
+            "\x77\x00"                      // 1 <: 0: + i16
+        "\x5f\x01\x78\x00"));               // 2: (struct i8)
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        DefType *t = r.module->types;
+        static u32 const offs[2][6] = {
+            {8, 10, 12, 16, 24, 26},
+            {4,  6,  8, 12, 20, 22},
+        };
+        for (i32 i = 0; i < 6; i++) {
+            expect(i==5 || t[0].fields[i].off==offs[G4][i]);
+            expect(t[1].fields[i].off == offs[G4][i]);
+        }
+        expect(t[0].size==(G4 ? 24u : 32u) && t[1].size==(G4 ? 24u : 32u));
+        expect(t[2].size==(G4 ? 8u : 16u) && t[2].fields[0].off==(u32)GC_HEADER);
+        for (i32 i = 0; i < 3; i++) {
+            expect(t[i].size%GC_GRAIN == 0);
         }
     }
 
@@ -956,8 +992,9 @@ static void unit_gcdecode()
         swashm_Module *m = r.module;
         DefType       *t = m->types;
         expect(t[1].super==0 && t[1].depth==1 && t[3].depth==1);
-        expect(t[1].fields[0].off==t[0].fields[0].off && t[1].size==24);
-        expect(t[1].fields[1].off == 16);
+        expect(t[1].fields[0].off == t[0].fields[0].off);
+        expect(t[1].size == (G4 ? 16u : 24u));
+        expect(t[1].fields[1].off == (G4 ? 8u : 16u));
         expect(vtsub(m, vtref(1, 0), vtref(0, 1)) && !vtsub(m, vtref(0, 0),
                                                            vtref(1, 0)));
         expect(vtsub(m, vtref(3, 0), vtref(2, 0)) && vtsub(m, vtref(5, 0),
@@ -1062,7 +1099,7 @@ static void unit_gcdecode()
 static void unit_gclimits()
 {
     static u8 big[3*SWASHM_MAXFIELDS + 64];
-    for (i32 n = 4095; n <= 4096; n++) {    // v128 fields: 8 + 16n bytes
+    for (i32 n = 4095; n <= 4096; n++) {    // v128: GC_HEADER + 16n bytes
         iz k = 0;
         big[k++] = 1;
         big[k++] = 0x5f;
@@ -1075,7 +1112,7 @@ static void unit_gclimits()
         swashm_Load r = unitmod(FG, 0, 1, big, (i32)k, -1);
         if (n == 4095) {
             expect(unitverdict(r, SWASHM_OK, ""));
-            expect(r.module && r.module->types[0].size==8+16*4095);
+            expect(r.module && r.module->types[0].size==GC_HEADER+16*4095);
         } else {
             LIM(r, "struct type too large");
         }
@@ -1132,8 +1169,10 @@ static void unit_gcrecords()
         expect(!tab[i]);
     }
     u32 *box = tab + GC_BOXREC;
-    expect(box[GT_INFO]==(GR_BOX | 1u<<7) && box[GT_SIZE]==16);
+    expect(box[GT_INFO]==(GR_BOX | 1u<<7) && box[GT_SIZE]==GC_HEADER+8u);
+    expect(box[GT_SIZE] == (G4 ? 12u : 16u));
     expect(box[GT_DISPLAY] == GC_BOXREC);
+    expect(box[GT_DISPLAY+1] == ((u32)GC_HEADER<<4 | GK_I64));
     for (i32 i = 0; i < GC_BOXREC; i++) {
         expect(!tab[i]);
     }
@@ -1143,25 +1182,29 @@ static void unit_gcrecords()
     u32 r2 = map[2]->gcrec;
     u32 r3 = map[3]->gcrec;
     expect(r0==GC_FIRSTREC && !map[4]->gcrec);
-    u32 *p = tab + r0;
-    expect(p[GT_INFO]==GR_STRUCT && p[GT_SIZE]==16 && p[GT_COUNT]==2);
-    expect(p[GT_NTRACED]==1 && p[GT_DISPLAY]==r0);
-    expect(p[GT_DISPLAY+1]==(8u<<4 | GK_ANY));
-    expect(p[GT_DISPLAY+2]==(12u<<4 | GK_I32));
-    expect(p[GT_DISPLAY+3]==(8u<<4 | GK_ANY));
+    u32 *p  = tab + r0;
+    u32  ho = GC_HEADER;            // anyref at ho, i32 at ho+4, exnref at
+    u32  xo = G4 ? 12 : 16;         //   xo, sizes 12 and 20, or 16 and 24
+    expect(p[GT_INFO]==GR_STRUCT && p[GT_SIZE]==ho+8);
+    expect(p[GT_COUNT]==2 && p[GT_NTRACED]==1 && p[GT_DISPLAY]==r0);
+    expect(p[GT_DISPLAY+1]==(ho<<4 | GK_ANY));
+    expect(p[GT_DISPLAY+2]==((ho+4)<<4 | GK_I32));
+    expect(p[GT_DISPLAY+3]==(ho<<4 | GK_ANY));
     expect(r1 == r0+GT_DISPLAY+4);
     p = tab + r1;
-    expect(p[GT_INFO]==(GR_STRUCT | 1u<<7 | 1u<<8) && p[GT_SIZE]==24);
+    expect(p[GT_INFO]==(GR_STRUCT | 1u<<7 | 1u<<8));
+    expect(p[GT_SIZE] == (G4 ? 20u : 24u));
     expect(p[GT_COUNT]==3 && p[GT_NTRACED]==2);
     expect(p[GT_DISPLAY]==r0 && p[GT_DISPLAY+1]==r1);
-    expect(p[GT_DISPLAY+4]==(16u<<4 | GK_EXN));
-    expect(p[GT_DISPLAY+5]==(8u<<4 | GK_ANY));
-    expect(p[GT_DISPLAY+6]==(16u<<4 | GK_EXN));
+    expect(p[GT_DISPLAY+4]==(xo<<4 | GK_EXN));
+    expect(p[GT_DISPLAY+5]==(ho<<4 | GK_ANY));
+    expect(p[GT_DISPLAY+6]==(xo<<4 | GK_EXN));
     p = tab + r2;
     expect(r2 == r1+GT_DISPLAY+7);
     expect(p[GT_INFO]==(GR_ARRAY | 1u<<7) && p[GT_SIZE]==8);
     expect(p[GT_COUNT]==GK_EXTERN && p[GT_NTRACED]==1);
-    expect(p[GT_DISPLAY]==r2 && p[GT_DISPLAY+1]==((u32)GC_HEADER<<4 | GK_EXTERN));
+    expect(p[GT_DISPLAY] == r2);
+    expect(p[GT_DISPLAY+1] == ((u32)GC_ARRAYHEADER<<4 | GK_EXTERN));
     p = tab + r3;
     expect(r3==r2+GT_DISPLAY+2 && p[GT_COUNT]==GK_I64 && !p[GT_NTRACED]);
     expect((i32)h->ntab == (i32)r3+GT_DISPLAY+1);

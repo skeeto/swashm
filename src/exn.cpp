@@ -219,8 +219,26 @@ static b32 exnroom(swashm_Store *s, i32 k)
     return 1;
 }
 
+// Does a payload of tag type t hold a young GC object's word (M12,
+// §11.8)? Then the next minor collection visits every payload.
+static b32 exnisyoung(swashm_Store *s, CanonType *t, u64 *payload)
+{
+    if (!gccaged(&s->gc)) {
+        return 0;                   // no GC object yet
+    }
+    for (i32 i = 0, k = 0; i < t->nparams; i++) {
+        u64 cv = t->vals[i];
+        if (cvgctraced(s, cv) && gcisyoung(&s->gc, payload[k])) {
+            return 1;
+        }
+        k += (cv & 0xff)==VT_V128 ? 2 : 1;
+    }
+    return 0;
+}
+
 // Make an object of tag t from payload, after exnroom for its class: no
-// failure is left. Returns its handle.
+// failure is left. Returns its handle. A throw (unwind) and exnnew both
+// make theirs here, so this is where a young payload word sets exnyoung.
 static u64 exnalloc(swashm_Store *s, swashm_Tag *t, u64 *payload)
 {
     ExnHeap *h = &s->exns;
@@ -244,6 +262,9 @@ static u64 exnalloc(swashm_Store *s, swashm_Tag *t, u64 *payload)
     o->nslots = (u32)n;
     xcpy(exnpayload(o), payload, n*(iz)sizeof(u64));
     h->allocated += exnclasses[k];
+    if (!s->gc.exnyoung && exnisyoung(s, t->type, payload)) {
+        s->gc.exnyoung = 1;         // M12: the barrier (§11.8)
+    }
     return exnhandle(h->slots[i].gen, i);
 }
 

@@ -22,6 +22,14 @@
 //     that allocate (struct.new_default, array.new_default, ref.i31),
 //     and tables and element segments of them, whose items allocate too
 //     (eagerly, at instantiation);
+//   - M12: stores into old objects, the write barrier's subject: an
+//     object read from a GC global or a GC table's element at a
+//     constant index (which instantiation or an earlier call filled, so
+//     likely promoted since), tested for a concrete type, then within
+//     an if, cast and written by struct.set, array.set, array.fill or
+//     array.copy, mostly in a reference field and mostly with a fresh
+//     allocation (genold); and a fresh allocation stored into a GC
+//     global or a GC table's element (gencontainer);
 //   - every 0xFB instruction and ref.eq: allocation of every form
 //     (struct.new, struct.new_default, array.new, array.new_default,
 //     array.new_fixed, array.new_data, array.new_elem), wherever an
@@ -60,7 +68,9 @@
 // SMITH_PEER), whose module loads without SWASHM_F_GC: a store takes
 // modules of one kind. Without SMITH_GC nothing here consumes input or
 // emits anything, so every older module is unchanged byte for byte
-// (corpusdigest checks the corpus digest). Owner: M11 tests.
+// (corpusdigest checks the corpus digest). M12's stores change GC
+// modules (gengc's choices), so fuzz/corpus.digest was re-recorded
+// then. Owner: M11 tests; the old-object stores, M12 tests.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -714,15 +724,188 @@ static b32 gcexprok(Module *m, u8 t)
            (m->ngc && (t==T_I64 || t==T_F32 || t==T_F64 || t==T_V128));
 }
 
+// Where genold finds an object that is probably old (M12): a GC global,
+// or a GC table's element at a constant index below its minimum size
+struct OldSrc {
+    i32 global;                     // the global, or -1
+    i32 table;                      // else the table
+    u32 index;
+};
+
+static b32 pickold(Gen *g, OldSrc *o)
+{
+    Module *m = g->m;
+    i32     n = 0;
+    for (i32 i = 0; i < m->nusergl; i++) {
+        n += isgc(m->globals[i].type);
+    }
+    i32 nt = 0;
+    for (i32 i = 0; i < m->ntables; i++) {
+        nt += isgc(m->tables[i].type) && m->tables[i].min;
+    }
+    if (!n && !nt) {
+        return 0;
+    }
+    i32 k = choose(g->s, n + nt);
+    o->global = -1;
+    for (i32 i = 0; i < m->nusergl; i++) {
+        if (isgc(m->globals[i].type) && !k--) {
+            o->global = i;
+            return 1;
+        }
+    }
+    for (i32 i = 0; i < m->ntables; i++) {
+        Table *t = m->tables + i;
+        if (isgc(t->type) && t->min && !k--) {
+            o->table = i;
+            o->index = (u32)choose(g->s, t->min<4 ? (i32)t->min : 4);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Push the old source's reference (an any-hierarchy type)
+static void putold(Gen *g, OldSrc *o)
+{
+    if (o->global >= 0) {
+        emit(g, 0x23, o->global);
+        return;
+    }
+    emit(g, tableat(g->m, o->table)==T_I64 ? 0x42 : 0x41, 0, 0, o->index);
+    emit(g, 0x25, o->table);
+}
+
+// A store into an object that is probably old (M12): the source tested
+// for GC type h, then, when it is one, within an if, cast and written:
+// a field (struct.set), or an element, a range (array.fill) or a range
+// from another array (array.copy, whose source is often fresh), each
+// value mostly a fresh allocation. False if the module has no source.
+static b32 genold(Gen *g, i32 d)
+{
+    Module *m = g->m;
+    OldSrc  o = {};
+    if (g->nctl>=MAXDEPTH-1 || g->sp>=MAXSTACK-32 || !pickold(g, &o)) {
+        return 0;
+    }
+    b32     array = chance(g->s, 50);
+    GcField fd    = pickfield(g, chance(g->s, 80) ? T_ANYREF : T_EXTERNREF,
+                              array, 1);
+    if (fd.h < 0) {
+        fd = pickfield(g, 0, array, 1);
+    }
+    if (fd.h < 0) {
+        return 0;
+    }
+    u8 ot = (u8)(T_GCREF + fd.h);
+    u8 vt = unpacked(m->gctypes[fd.h].f[fd.f]);
+    putold(g, &o);
+    emit(g, 0xfb14, ot);
+    push(g, T_I32);
+    openframe(g, K_IF, Type{}, 0);
+    putold(g, &o);
+    emit(g, 0xfb16, ot);
+    push(g, ot);
+    if (!array) {
+        genexpr(g, vt, d-1);
+        emit(g, 0xfb05, fd.h, fd.f);
+        pop(g, vt);
+        pop(g, ot);
+    } else {
+        gcindex(g, d);
+        switch (choose(g->s, 3)) {
+        case 0:
+            genexpr(g, vt, d-1);
+            emit(g, 0xfb0e, fd.h);
+            g->sp -= 3;
+            break;
+        case 1:
+            genexpr(g, vt, d-1);
+            genlen(g, d, 0);
+            emit(g, 0xfb10, fd.h);
+            g->sp -= 4;
+            break;
+        default:
+            genobj(g, fd.h, d);
+            gcindex(g, d);
+            genlen(g, d, 0);
+            emit(g, 0xfb11, fd.h, fd.h);
+            g->sp -= 5;
+        }
+    }
+    closeframe(g);
+    return 1;
+}
+
+// An allocation of a GC type that fits t, else any expression of t
+static void genfresh(Gen *g, u8 t, i32 d)
+{
+    i32 h = pickgc(g, fitsalloc, t);
+    if (h >= 0) {
+        genalloc(g, h, t, d);
+    } else {
+        gengcref(g, t, d);
+    }
+}
+
+// A fresh allocation stored into a GC global or a GC table's element
+// (M12: a remembered global or table), or false
+static b32 gencontainer(Gen *g, i32 d)
+{
+    Module *m  = g->m;
+    b32     gl = chance(g->s, 50);
+    i32     n  = 0;
+    for (i32 i = 0; gl && i < m->nusergl; i++) {
+        n += isgc(m->globals[i].type) && m->globals[i].mut;
+    }
+    for (i32 i = 0; !gl && i < m->ntables; i++) {
+        n += isgc(m->tables[i].type);
+    }
+    if (!n || g->sp>=MAXSTACK-32) {
+        return 0;
+    }
+    i32 k = choose(g->s, n);
+    if (gl) {
+        for (i32 i = 0; i < m->nusergl; i++) {
+            Global *x = m->globals + i;
+            if (isgc(x->type) && x->mut && !k--) {
+                genfresh(g, x->type, d);
+                emit(g, 0x24, i);
+                pop(g, x->type);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (i32 i = 0; i < m->ntables; i++) {
+        Table *t = m->tables + i;
+        if (isgc(t->type) && !k--) {
+            u8 at = tindex(g, i, d);
+            genfresh(g, t->type, d);
+            emit(g, 0x26, i);
+            pop(g, t->type);
+            pop(g, at);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // A statement on GC objects: a field or element write, or a bulk array
-// operation
+// operation; M12: a store into a probably old object, global or table
 static void gengc(Gen *g, i32 d)
 {
     Module *m = g->m;
     if (!m->ngc) {
         return;
     }
-    switch (choose(g->s, 6)) {
+    switch (choose(g->s, 9)) {
+    case 6: case 7:
+        genold(g, d);
+        return;
+    case 8:
+        gencontainer(g, d);
+        return;
     case 0: {                       // struct.set
         GcField fd = pickfield(g, 0, 0, 1);
         if (fd.h < 0) {
@@ -1004,12 +1187,14 @@ static b32 usesgc(Module *m)
 
 // The census (smith.cpp's, -u): every 0xFB instruction and ref.eq in
 // code that runs, but the reader's, br_on_cast to a concrete type among
-// them (IR_BRONCASTT), and the modules with declared GC
+// them (IR_BRONCASTT), genold's stores into probably old objects (M12:
+// a global.get or table.get, ref.test, if), and the modules with
+// declared GC
 // subtypes, GC globals that allocate, GC tables and GC segments with
 // allocating items; with config.recurse, where no body runs, the
 // module items (from GC_SUBS) alone.
 enum {
-    GC_NOPS = 31, GC_REFEQ = GC_NOPS, GC_BRCASTT, GC_SUBS, GC_GLOBALS,
+    GC_NOPS = 31, GC_REFEQ = GC_NOPS, GC_BRCASTT, GC_OLD, GC_SUBS, GC_GLOBALS,
     GC_TABLES, GC_ELEMS, NGCCENSUS,
 };
 
@@ -1025,7 +1210,8 @@ static char const *gccensusname(i32 i)
         "ref.test", "ref.test null", "ref.cast", "ref.cast null",
         "br_on_cast", "br_on_cast_fail", "any.convert_extern",
         "extern.convert_any", "ref.i31", "i31.get_s", "i31.get_u",
-        "ref.eq", "br_on_cast to a concrete type", "modules with GC subtypes",
+        "ref.eq", "br_on_cast to a concrete type",
+        "stores into probably old objects", "modules with GC subtypes",
         "modules with allocating GC globals", "modules with GC tables",
         "modules with allocating GC segments",
     };
@@ -1048,6 +1234,10 @@ static void gccensus(Module *m, i64 *c)
             }
             c[GC_REFEQ]   += op == 0xd3;
             c[GC_BRCASTT] += op==0xfb18 && isgcconcrete((u8)fn->code[k].k);
+            c[GC_OLD]     += op==0xfb14 && k>0 && k+1<fn->live &&
+                             (fn->code[k-1].op==0x23 ||
+                              fn->code[k-1].op==0x25) &&
+                             fn->code[k+1].op==0x04;
         }
     }
     for (i32 i = 0; i < m->ngc; i++) {

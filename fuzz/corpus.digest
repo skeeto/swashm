@@ -1,9 +1,9 @@
 fuzz_api 1846 ca3d21b86858f16c
-fuzz_chaos 2385 7a15629c809e2224
+fuzz_chaos 2385 0e9ffc9629301626
 fuzz_diff 1398 d0f5f67190cdcbb3
 fuzz_eh 192 700ce4128cabdcb3
-fuzz_gc 335 e078deb241a3b793
-fuzz_oom 4764 d2d78d57a4e74a3a
+fuzz_gc 335 91a40904580b4220
+fuzz_oom 4764 c67fbd0455c91eda
 fuzz_resume 1586 40a5595281c875b2
 fuzz_run 1210 126a22b73265f215
 fuzz_stack 526 c96f99134aa3d0f4

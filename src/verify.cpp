@@ -84,7 +84,13 @@
 //   arrays parallel its nodes, reflocal spans and maps: each pattern -1
 //   or the start of a bitmap of its span's n bits within m->refbits,
 //   nlocals and every mapwasm non-negative (vfcodegc), unless it has no
-//   nodes, maps or spans; other modules' Codes have none.
+//   nodes, maps or spans; other modules' Codes have none. M12's
+//   GLOBALSETREF and TABLESETREF are DX as GLOBALSET and TABLESET, ri.i
+//   a global or table, in any GC module: a barrier on a global or table
+//   of another type only remembers what gcremember ignores. The set
+//   barriers and the bulk ops' change no format and need no rule: their
+//   slot words come from the checked access, and gc.cpp checks every
+//   store buffer entry as a slot word again.
 // - A Code in m->codes sits at its own function's place: CALL and TCALL
 //   name code k, checked against function nfuncimports + k's type, and
 //   run() takes the callee's slot counts from m->codes[k]. A tail call
@@ -304,8 +310,7 @@ static i32 vfgcsize(i32 op)
     return 0;
 }
 
-// A GC op's immediates, cell 1's slots aside, as the header says; base
-// gets NEWS's span.
+// A GC op's immediates past cell 1's slots, per the header; base: NEWS's span
 static b32 vfgc(Vf *v, Cell *ip, i32 *base)
 {
     swashm_Module *m  = v->m;
@@ -314,8 +319,9 @@ static b32 vfgc(Vf *v, Cell *ip, i32 *base)
     i32            s  = vfgcsize(op);
     u32            k  = f==FMT_BRCAST ? ip[1].r.b : (u32)ip[1].ri.i;
     u32            x2 = irinfo[op].flags>>20 & 15;
-    if (!gcmodule(m) || s) {    // s <= fe <= GC_MAXSTRUCT; records: a cage
-        return gcmodule(m) && m->gcrecords && k-s <= (u32)GC_MAXSTRUCT-s;
+    if (!gcmodule(m) || s || op>IR_BRONCASTFT) {    // fe in [s, MAXSTRUCT]; DX
+        return gcmodule(m) && (s ? m->gcrecords && k-s <= (u32)GC_MAXSTRUCT-s
+                                 : vfindex(m, irinfo[op].flags>>16 & 15, k));
     } else if (op==IR_REFTEST || op==IR_REFCAST || op==IR_BRONCAST ||
                op==IR_BRONCASTF) {
         return !(k & ~(CK_NULL|0xff)) && (k&0xff)<=CK_ARRAY &&

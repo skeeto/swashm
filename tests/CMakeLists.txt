@@ -40,8 +40,11 @@
 #                    chunk1, chunk7, chunk1000, reenter, alloc, canon
 #                    and (M11) stress, which runs only the GC files,
 #                    spec3's gc/ and tests/wast/gc/, under GC stress
-#                    mode; a wast script leaves modes out with
-#                    ";; runner skips: MODE..." lines
+#                    mode (M12: stress, stress2, and for tests/wast/gc/
+#                    stress3, swashm_Test.gcstress 1 to 3); a wast
+#                    script leaves modes out with ";; runner skips:
+#                    MODE..." lines (stress all three, stress2 or
+#                    stress3 one)
 #   spec2-strict-text, spec2-digest, spec2-digest-<mode>,
 #   spec2-canon-digest, spec2-canon-digest-plain, and spec3-... likewise
 #                    G-modes and G-det over all of spec2 or spec3 in one
@@ -574,12 +577,34 @@ function(swashm_add_spec_test suite stem level json)
       set(runner swashm-spectest-test)
     elseif(mode STREQUAL "stress")
       # M11: GC stress (swashm_Test.gcstress), for the GC files alone:
-      # spec3's gc/ and tests/wast/gc/ (§11.8)
+      # spec3's gc/ and tests/wast/gc/ (§11.8). M12: stress mode 1, a
+      # major collection at every allocation, as "stress"; mode 2, a
+      # minor one, as "stress2"; and for tests/wast/gc/ mode 3, every
+      # write barrier overflowing, as "stress3".
       if(NOT stem MATCHES "^gc/")
         continue()
       endif()
-      set(args --stress)
-      set(runner swashm-spectest-test)
+      set(levels 1 2)
+      if(suite STREQUAL "wast")
+        list(APPEND levels 3)
+      endif()
+      foreach(n IN LISTS levels)
+        if("stress${n}" IN_LIST opt_SKIP)
+          continue()                # ";; runner skips: stress3"
+        endif()
+        set(name "${suite}-stress/${stem}")
+        if(NOT n EQUAL 1)
+          set(name "${suite}-stress${n}/${stem}")
+        endif()
+        add_test(NAME "${name}"
+                 COMMAND swashm-spectest-test --level "${level}" ${specargs}
+                         --gcstress ${n} "${json}")
+        string(REGEX REPLACE "/.*" "" lab "${name}")
+        set_tests_properties("${name}" PROPERTIES
+          LABELS "spec;${lab}" SKIP_RETURN_CODE 77
+          TIMEOUT ${swashm_spectimeout})
+      endforeach()
+      continue()
     elseif(mode MATCHES "^(reenter|alloc|canon)$")
       set(args --${mode})
     else()

@@ -2202,6 +2202,27 @@ static void unit_verify_gc()
     ip[1].ri = {0, 1, 7};                       UVBAD;
     ip[1].ri.i = 8;                             UVOK;
 
+    // M12's container barriers: DX as GLOBALSET and TABLESET, a global
+    // or table in ri.i, in any GC module (a store with a cage or not)
+    ip = uvone(IR_GLOBALSETREF);
+    ip[1].ri = {5, 0, 1};                       UVOK;
+    ip[1].ri.i = 2;                             UVBAD;  // nglobals 2
+    ip[1].ri = {16, 0, 1};                      UVBAD;  // past the frame
+    ip[1].ri = {5, 0, 1};
+    uvmod.m.gcrecords = 0;                      UVOK;
+    uvmod.m.gcrecords = 1;
+    uvgc(0);
+    uvfn.code.gc = 0;                           UVBAD;  // a plain module
+    uvgc(1);
+    ip = uvone(IR_TABLESETREF);
+    ip[1].ri = {5, 6, 5};                       UVOK;
+    ip[1].ri.i = 6;                             UVBAD;  // ntables 6
+    ip[1].ri = {5, 16, 5};                      UVBAD;
+    ip[1].ri = {5, 6, 5};
+    uvgc(0);
+    uvfn.code.gc = 0;                           UVBAD;
+    uvgc(1);
+
     // Abstract casts: CK_* | CK_NULL
     ip = uvone(IR_REFTEST);
     ip[1].ri = {0, 1, CK_ARRAY|CK_NULL};        UVOK;

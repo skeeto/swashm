@@ -15,7 +15,8 @@
 # designcode.cmake must pass a design agreeing with a small tree, and
 # fail each disagreement it checks (M10: a missing §6.13 item, a stale
 # "until Mk", §7.4's status list, §11.7's classes, tail calls and pin
-# count), a design without §7.4 and a tree without swashm.h.
+# count; M12: an M11 layout phrase, a gate round record without
+# G-fuzz), a design without §7.4 and a tree without swashm.h.
 # The harden fixture also holds what must not count: the #define, an
 # identifier ending in harden, and a .h file outside the glob.
 #
@@ -237,7 +238,9 @@ string(CONCAT c12 "### 11.8 GC\n\nThe kernels run within 1.30x of\ntheir twins; 
         "### 12.1 Rules\n\n`src/interp.cpp`\n\n### 12.2 M\n\n"
         "Gate: the `gc_*` kernels within 1.30x of their twins.\n\n"
         "| `verify.cpp`, `defs.cpp`, `exn.cpp` |\n\n**M6: x.**\n\n| a | `h_x.inc`, `h_tail.inc` |\n"
-        "| b | `irops_x.inc` |\n\nResult: two agents (a, b).\n\n")
+        "| b | `irops_x.inc` |\n\nResult: two agents (a, b).\n\n"
+        "**M11 gate round w1** (x): passes.\n\n"
+        "**M12 gate round r0** (x): passes; G-fuzz owed.\n\n")
 string(CONCAT c117 "### 11.7 Exceptions\n\n1. Search, past `TCALLX` or `TCALLR`.\n"
         "2. Room.\n\n- **Size classes** run from 16 B.\n"
         "`callhostfn` saves the\n  pin count.\n\n")
@@ -293,6 +296,10 @@ string(REPLACE "within 1.30x of\ntheir" "within 1.15x of\ntheir" c118 "${c12}")
 file(WRITE "${DIR}/c118.md" "${c14}${c613}${c71}${c74}${c95}${c118}")
 string(REPLACE "kernels within 1.30x" "kernels within 1.15x" c122g "${c12}")
 file(WRITE "${DIR}/c122g.md" "${c14}${c613}${c71}${c74}${c95}${c122g}")
+string(REPLACE "; G-fuzz owed" "" c122f "${c12}")
+file(WRITE "${DIR}/c122f.md" "${c14}${c613}${c71}${c74}${c95}${c122f}")
+file(WRITE "${DIR}/cm11.md"
+  "${c14}${c613}${c71}${c74}${c95}${c12}Kept at `top - limit -\ngcreserve(limit)`.\n")
 set(cargs "-DROOT=${croot}")
 expect(designcode.cmake pass ${cargs} "-DDESIGN=${DIR}/cok.md")
 expect(designcode.cmake "disagrees: version:design:1.2.4\n"
@@ -310,6 +317,11 @@ expect(designcode.cmake "disagrees: 12:defs.cpp\n"
        ${cargs} "-DDESIGN=${DIR}/c12.md")
 expect(designcode.cmake "disagrees: report:to-take-or-leave\n"
        ${cargs} "-DDESIGN=${DIR}/crep.md")
+expect(designcode.cmake "disagrees: gfuzz:M12:r0\n"
+       ${cargs} "-DDESIGN=${DIR}/c122f.md")
+expect(designcode.cmake
+       "disagrees: m11layout:top-limit-gcreserve[ \n]+m11layout:gcreserve-limit\n"
+       ${cargs} "-DDESIGN=${DIR}/cm11.md")
 expect(designcode.cmake "no section 7.4 in" ${cargs} "-DDESIGN=${DIR}/cno74.md")
 expect(designcode.cmake "disagrees: 6.13:linker:TCALL\n"
        ${cargs} "-DDESIGN=${DIR}/c613lk.md")

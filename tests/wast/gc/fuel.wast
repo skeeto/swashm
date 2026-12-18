@@ -4,18 +4,20 @@
 ;; runner skips: stress
 ;;
 ;; An allocation pays its object's bytes / 32, rounded down, on top of
-;; its instruction (§11.8: 8 bytes of header, then the fields packed or
-;; the elements, the whole rounded up to 8); array.fill, array.copy,
+;; its instruction (§11.8, M12's footprint: a struct's 4-byte header
+;; then its fields packed, an array's 8-byte header then its elements,
+;; the whole rounded up to 4); array.fill, array.copy,
 ;; array.init_data and array.init_elem pay n x the element's bytes / 32
 ;; after their bounds checks. Each case measures two runs of one
 ;; function that differ in a size alone, with swashm.fuel read before
 ;; and after (the reads' own regions are the same in both), so the
 ;; difference is the size's cost, however the common instructions are
 ;; counted:
-;;   - struct.new_default of 8, 32, 64 and 1024 bytes: 0, 1, 2, 32;
-;;   - struct.new of three i32 (24 bytes) against three i64 (32): 1;
+;;   - struct.new_default of 4, 32, 64 and 1024 bytes: 0, 1, 2, 32;
+;;   - struct.new of three i32 and an i64 (24 bytes) against four i64
+;;     (36): 1;
 ;;   - array.new_default, array.new and array.new_data by length and
-;;     element size, where rounding up to 8 and down to 32 both show;
+;;     element size, where rounding up to 4 and down to 32 both show;
 ;;   - array.init_elem by n, funcref elements 8 bytes each;
 ;;   - array.fill, array.copy and array.init_data by n, and a trap in
 ;;     the bounds checks, which pays no n.
@@ -31,8 +33,8 @@
   (import "swashm" "fuel" (func $fuel (result i64)))
   (import "swashm" "yield" (func $yield))
   (type $s8 (struct))
-  (type $s32 (struct (field i64 i64 i64)))
-  (type $s64 (struct (field i64 i64 i64 i64 i64 i64 i64)))
+  (type $s32 (struct (field i64 i64 i64 i32)))
+  (type $s64 (struct (field i64 i64 i64 i64 i64 i64 i64 i32)))
   (type $s1024 (struct (field v128 v128 v128 v128 v128 v128 v128 v128
                               v128 v128 v128 v128 v128 v128 v128 v128
                               v128 v128 v128 v128 v128 v128 v128 v128
@@ -40,9 +42,9 @@
                               v128 v128 v128 v128 v128 v128 v128 v128
                               v128 v128 v128 v128 v128 v128 v128 v128
                               v128 v128 v128 v128 v128 v128 v128 v128
-                              v128 v128 v128 v128 v128 v128 v128 i64)))
-  (type $i3 (struct (field i32 i32 i32)))
-  (type $l3 (struct (field i64 i64 i64)))
+                              v128 v128 v128 v128 v128 v128 v128 i64 i32)))
+  (type $i3 (struct (field i32 i32 i32 i64)))
+  (type $l3 (struct (field i64 i64 i64 i64)))
   (type $a8 (array (mut i8)))
   (type $a16 (array (mut i16)))
   (type $a64 (array (mut i64)))
@@ -71,11 +73,13 @@
     (i64.sub (local.get $a) (call $fuel)))
   (func (export "i3") (result i64)
     (local $a i64) (local.set $a (call $fuel))
-    (drop (struct.new $i3 (i32.const 1) (i32.const 2) (i32.const 3)))
+    (drop (struct.new $i3 (i32.const 1) (i32.const 2) (i32.const 3)
+                       (i64.const 4)))
     (i64.sub (local.get $a) (call $fuel)))
   (func (export "l3") (result i64)
     (local $a i64) (local.set $a (call $fuel))
-    (drop (struct.new $l3 (i64.const 1) (i64.const 2) (i64.const 3)))
+    (drop (struct.new $l3 (i64.const 1) (i64.const 2) (i64.const 3)
+                       (i64.const 4)))
     (i64.sub (local.get $a) (call $fuel)))
 
   (func (export "new8") (param $n i32) (result i64)
@@ -194,28 +198,28 @@
 (register "m" $m)
 (module instance $d $diff)
 
-;; 8, 32, 64 and 1024 bytes: 0, 1, 2 and 32 against 8's 0; three i64
-;; (32 bytes) against three i32 (24)
+;; 4, 32, 64 and 1024 bytes: 0, 1, 2 and 32 against 4's 0; four i64
+;; (36 bytes) against three i32 and an i64 (24)
 (assert_return (invoke $d "structs") (i64.const 1) (i64.const 2)
                                      (i64.const 32) (i64.const 1))
-;; i8: 8 + n rounded up to 8, then / 32 rounded down: n = 16 is 24
-;; bytes, 17 is 25 rounded to 32, 48 is 56, 49 is 57 rounded to 64,
-;; 1016 is 1024, 1017 is 1032, 1048 is 1056; n = 0 is 8, which pays 0
-(assert_return (invoke $d "new8" (i32.const 16)) (i64.const 0))
-(assert_return (invoke $d "new8" (i32.const 17)) (i64.const 1))
+;; i8: 8 + n rounded up to 4, then / 32 rounded down: n = 20 is 28
+;; bytes, 21 is 29 rounded to 32, 48 is 56, 53 is 61 rounded to 64,
+;; 1016 is 1024, 1017 is 1028, 1048 is 1056; n = 0 is 8, which pays 0
+(assert_return (invoke $d "new8" (i32.const 20)) (i64.const 0))
+(assert_return (invoke $d "new8" (i32.const 21)) (i64.const 1))
 (assert_return (invoke $d "new8" (i32.const 48)) (i64.const 1))
-(assert_return (invoke $d "new8" (i32.const 49)) (i64.const 2))
+(assert_return (invoke $d "new8" (i32.const 53)) (i64.const 2))
 (assert_return (invoke $d "new8" (i32.const 1016)) (i64.const 32))
 (assert_return (invoke $d "new8" (i32.const 1017)) (i64.const 32))
 (assert_return (invoke $d "new8" (i32.const 1048)) (i64.const 33))
-;; i16: 8 + 2n: n = 8 is 24, 9 is 26 rounded to 32, 500 is 1008
-(assert_return (invoke $d "new16" (i32.const 8)) (i64.const 0))
-(assert_return (invoke $d "new16" (i32.const 9)) (i64.const 1))
+;; i16: 8 + 2n: n = 10 is 28, 11 is 30 rounded to 32, 500 is 1008
+(assert_return (invoke $d "new16" (i32.const 10)) (i64.const 0))
+(assert_return (invoke $d "new16" (i32.const 11)) (i64.const 1))
 (assert_return (invoke $d "new16" (i32.const 500)) (i64.const 31))
-;; anyref elements are 4 bytes: 8 + 4n, n = 4 is 24, 5 is 28 rounded
-;; to 32, 1000 is 4008
-(assert_return (invoke $d "newref" (i32.const 4)) (i64.const 0))
-(assert_return (invoke $d "newref" (i32.const 5)) (i64.const 1))
+;; anyref elements are 4 bytes: 8 + 4n, n = 5 is 28, 6 is 32, 1000
+;; is 4008
+(assert_return (invoke $d "newref" (i32.const 5)) (i64.const 0))
+(assert_return (invoke $d "newref" (i32.const 6)) (i64.const 1))
 (assert_return (invoke $d "newref" (i32.const 1000)) (i64.const 125))
 (assert_return (invoke $d "newdata" (i32.const 24)) (i64.const 1))
 (assert_return (invoke $d "newdata" (i32.const 64)) (i64.const 2))

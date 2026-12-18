@@ -1971,6 +1971,7 @@ struct Host {
     i32          gc;                //   with the GC heap's too (M11):
                                     //   1 verified (fuzz_gc), 2 not
                                     //   (fuzz_chaos's scribbled heaps)
+    i64          gclive;            //   live bytes those have found
     u64          held[2];           // main's, side's x->exn, maybe: see
                                     //   holds
 };
@@ -2133,11 +2134,16 @@ static b32 rethrowstop(swashm_Exec *x, swashm_Result res)
 // that stops in the host function collects when one that doesn't does
 // (nothing ran in between), and the schedule follows the entry count
 // alone, alike in every run a target compares. With Host.gc (M11),
-// each such collection collects the GC heap as well (swashm_testgc).
+// each such collection collects the GC heap as well (swashm_testgc),
+// until the live bytes those collections found reach GCLIVE, and then
+// only at the powers of two: a heap that grows by kilobytes a call to
+// megabytes made 1,024 collections cost a minute (M12 gate v1's
+// fuzz_gc timeout-9a31...). Live bytes are the reachable set's, alike
+// in every run compared, so the schedule is too.
 [[maybe_unused]]
 static void maybecollect(swashm_Call *c)
 {
-    enum { COLLECTS = 64, EVERY = 1024 };
+    enum { COLLECTS = 64, EVERY = 1024, GCLIVE = 64<<20 };
     Host *h = (Host *)c->user;
     forgetrethrow(c->exec);         // a host function runs on it now
     if (h->collect && !c->resumed && !(h->entries++ % h->collect)) {
@@ -2145,9 +2151,10 @@ static void maybecollect(swashm_Call *c)
         i64 n = h->collect==1 ? EVERY : COLLECTS;
         if (k<n || !(k & (k-1))) {
             swashm_testcollect(h->store);
-            if (h->gc) {
+            if (h->gc && (h->gclive<GCLIVE || !(k & (k-1)))) {
                 swashm_TestGc t = swashm_testgc(h->store);
                 check(h->gc==2 || t.verified, "the GC heap failed to verify");
+                h->gclive += t.livebytes;
             }
             h->collected++;
         }
@@ -2465,11 +2472,24 @@ static int hostmix(swashm_Call *c)
     return SWASHM_OK;
 }
 
+// A host function's argument words stay valid only until its store
+// collects (doc/embedding.md), and maybecollect may collect, so the
+// externref, which may be an externalized GC word, is rooted across it
+// (M12 gate v1's fuzz_gc finding: the stale word made the result check
+// trap, except where stress mode left the object in place). Only with
+// Host.gc does maybecollect move objects, and only then is the word
+// rooted, so that other targets' stores take no root array.
 [[maybe_unused]]
 static int hostrefs(swashm_Call *c)
 {
+    Host *h = (Host *)c->user;
+    i32   r = h->gc ? swashm_root(h->store, c->slots[0]) : 0;   // 0: none
     maybecollect(c);
-    u64 ext  = c->slots[0];
+    u64 ext = c->slots[0];
+    if (r) {
+        ext = swashm_rootget(h->store, r);
+        swashm_unroot(h->store, r);
+    }
     c->slots[0] = c->slots[1];
     c->slots[1] = ext;
     return SWASHM_OK;
@@ -2576,6 +2596,7 @@ struct RunConfig {
     i64               region;       // bytes, or REGION
     i32               collect;      // Host.collect: see maybecollect
     i32               gc;           // Host.gc (M11)
+    u64               gcyoung;      // swashm_Config.gcyoung (M12), or 0
 };
 
 [[maybe_unused]]
@@ -2641,6 +2662,7 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     forgetregion(region);
     conf.mempages   = SMITH_MEMPAGES;
     conf.tableelems = SMITH_TABLEELEMS;
+    conf.gcyoung    = rc->gcyoung;
     r->store = swashm_newstore(&region, &conf);
     if (!r->store) {
         return SETUP_FAIL;

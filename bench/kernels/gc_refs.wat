@@ -1,6 +1,11 @@
 ;; gc_refs (M11, design §11.8's benchmarks; review P10): reference
 ;; stores into old objects, a baseline for M12's write barrier. M nodes
-;; and an array of references to them; each of n rounds relinks 64
+;; and an array of references to them, then 1 MiB of garbage (four i8
+;; arrays of 256 KiB, dropped), whose allocation runs M12's minor
+;; collections and so promotes the nodes and the array: the timed
+;; stores hit old objects, the barrier's steady state (M12 contract
+;; revision, review P1; on master the garbage is only garbage, so
+;; run.py --against compares like with like). Each of n rounds relinks 64
 ;; random nodes to random others (struct.set), swaps 64 random pairs of
 ;; the array (array.set) and copies a random chunk of 256 entries over
 ;; another (array.copy, overlapping as memmove), then follows 16 links
@@ -12,6 +17,7 @@
 (module
   (type $node (struct (field $val i32) (field $next (mut (ref null $node)))))
   (type $nodes (array (mut (ref null $node))))
+  (type $bytes (array (mut i8)))
   (global $rng (mut i32) (i32.const 0x12345678))
 
   (func $rng (result i32)
@@ -37,6 +43,12 @@
       (br_if $build (i32.lt_s (local.tee $i (i32.add (local.get $i)
                                                      (i32.const 1)))
                               (i32.const 4096))))
+    (local.set $i (i32.const 0))
+    (loop $promote
+      (drop (array.new_default $bytes (i32.const 262144)))
+      (br_if $promote (i32.lt_s (local.tee $i (i32.add (local.get $i)
+                                                       (i32.const 1)))
+                                (i32.const 4))))
     (block $done
       (br_if $done (i32.le_s (local.get $n) (i32.const 0)))
       (loop $round

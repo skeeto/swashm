@@ -2530,7 +2530,7 @@ static void unit_coreintwait()
 // i16, i32, v128} (32), 5 a function type, 0 (no record). The table:
 // A at 16, B at 32, the arrays at 48 and 56, 4 at 64.
 struct CoreGc {
-    alignas(16) u8 cage[GC_PAD + 4096 + 16384]; // + gcreserve's room
+    alignas(16) u8 cage[GC_PAD + 8192 + 16384]; // + gcreserve's room
     u32         tab[128 + GC_TABSLACK];
     u32         recs[6];
     DefType     types[6];
@@ -2604,6 +2604,8 @@ static void coregcreset(void *const *labels)
     x->gc.top     = g->cage + sizeof(g->cage);
     x->gc.ext     = GC_PAD;
     x->gc.limit   = sizeof(g->cage);
+    x->gc.old     = GC_PAD;
+    core.store.gc.claim = x->gc.limit;      // M12: the reserve's place
     x->gc.tab     = g->tab;
     x->gc.tabmask = 127;
     x->fuel       = 1000;
@@ -2633,19 +2635,20 @@ static void unit_coregc(void *const *labels)
     expect(corerun(0, 0x2222222222222222, 7, 0) == SWASHM_OK);
     u64 w = core.stack[0];
     expect(w == GC_PAD+24 && x->gc.ext == GC_PAD+24);
-    expect(*(u32 *)(top - w) == 16 && *(u32 *)(top - w + 4) == 0);
-    expect(*(u64 *)(top - w + 8) == 0x2222222222222222);
-    expect(*(u64 *)(top - w + 16) == 7);
+    expect(*(u32 *)(top - w) == 16);
+    expect(GC_HEADER==4 || *(u32 *)(top - w + 4) == 0);
+    expect(*(GcField64 *)(top - w + GC_HEADER) == 0x2222222222222222);
+    expect(*(GcField64 *)(top - w + GC_HEADER + 8) == 7);
     expect(x->fuel == 1000-1);
 
     // STRUCTGET: the field's end in ri.i
     struct { i32 op; i32 fe; u64 want; } gs[] = {
-        {IR_STRUCTGET64,  16, 0x2222222222222222},
-        {IR_STRUCTGET64,  24, 7},
-        {IR_STRUCTGET32,  12, 0x22222222},
-        {IR_STRUCTGET8S,  9,  0x22},
-        {IR_STRUCTGET16S, 16, 0x2222},
-        {IR_STRUCTGET16U, 10, 0x2222},
+        {IR_STRUCTGET64,  GC_HEADER+8,  0x2222222222222222},
+        {IR_STRUCTGET64,  GC_HEADER+16, 7},
+        {IR_STRUCTGET32,  GC_HEADER+4,  0x22222222},
+        {IR_STRUCTGET8S,  GC_HEADER+1,  0x22},
+        {IR_STRUCTGET16S, GC_HEADER+8,  0x2222},
+        {IR_STRUCTGET16U, GC_HEADER+2,  0x2222},
     };
     for (i32 k = 0; k < countof(gs); k++) {
         u8 save[24];
@@ -2714,7 +2717,8 @@ static void unit_coregc(void *const *labels)
     c[2].w = {2, 0};
     expect(corerun(0, 0xabcd, 3, 0) == SWASHM_OK);
     w = core.stack[0];
-    expect(w == GC_PAD+24 && *(u32 *)(top - w) == 48);
+    expect(w == GC_PAD+((GC_ARRAYHEADER+12+GC_GRAIN-1) & -GC_GRAIN));
+    expect(*(u32 *)(top - w) == 48);
     expect(*(u32 *)(top - w + 4) == 3);
     expect(*(u32 *)(top - w + 8) == 0xabcd && *(u32 *)(top - w + 16) == 0xabcd);
     for (i32 i = 0; i < 5; i++) {
@@ -2768,6 +2772,7 @@ static void unit_coregc(void *const *labels)
     // is live), then fails
     coregcreset(labels);
     x->gc.limit = GC_PAD + 16;
+    core.store.gc.claim = x->gc.limit;
     Arena saved = core.store.region;
     core.store.region.end = gcclaimend(x->gc.top, x->gc.limit);
     core.store.region.beg = core.store.region.end;
@@ -2900,7 +2905,7 @@ static void unit_coregc(void *const *labels)
         coreret1(2);
         expect(corerun(0, hw[k], 0, 0) == SWASHM_OK);
         expect(core.stack[0] == hw[k]);
-        expect(x->gc.ext == GC_PAD + (hw[k]>>32 ? 16 : 0));
+        expect(x->gc.ext == GC_PAD + (hw[k]>>32 ? GC_HEADER+8 : 0));
     }
 
     // Bulk: ARRAYFILL, then ARRAYCOPY overlapping; ranges trap ARRAY
@@ -3049,7 +3054,7 @@ static void unit_coregc(void *const *labels)
     // and A as B with a stale display slot past A's depth (gccast's
     // depth guard)
     struct { u64 w; u32 type; u32 dfin; i32 want; } ws[] = {
-        {GC_PAD+32-4, 0, 0, 0},
+        {GC_PAD+32-GC_GRAIN/2, 0, 0, 0},  // at grain 4: a host word
         {GC_PAD+64,   0, 0, -1},
         {6,           0, 0, 0},
         {0x123456788, 0, 0, 0},

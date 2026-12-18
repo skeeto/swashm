@@ -11,7 +11,7 @@
 // after u = w - fe passed u <= x->gc.ext - fe, one compare that also
 // fails for null and for words too small to hold the field (fe <= ext,
 // I13); the field is then at top - u - s. An array's header is checked
-// with fe = 8, then the index against the header's length (ARRAY), then
+// with fe = GC_ARRAYHEADER, then the index against its length (ARRAY), then
 // that the element lies inside the object as that length claims it,
 // against w (INTERNAL: a forged header). The cold paths tell null
 // (NULLSTRUCT, NULLARRAY) from a forged word (INTERNAL) by the slot.
@@ -34,9 +34,20 @@
 // monomorphic hit inline (an object whose header names the target's
 // record) and call gccast otherwise.
 //
-// M12's write barrier goes in STRUCTSETREF, STRUCTSETEXT, ARRAYSETREF,
-// ARRAYSETEXT and gcxop's reference kinds: no other op stores a traced
-// word into an object (§11.8).
+// M12's write barrier (§11.8) is in STRUCTSETREF, STRUCTSETEXT,
+// ARRAYSETREF, ARRAYSETEXT and gcxop's reference kinds: no other op
+// stores a traced word into an object. After the cage and bounds checks
+// a set tests what is already in registers, the value young (its low
+// bits, then above x->gc.old) and the object old (w <= old), and only
+// then loads the slot's previous word p: the store, and if p is not
+// young (a young p was logged when it arrived), the slot's word, top -
+// its address (| GC_SBEXTERN for an extern slot), to gcbarrierslow, the
+// one cold block that calls gcbarrier. So a value that is not young, or
+// a young object, costs a load of old and two compares. GLOBALSETREF
+// and TABLESETREF, the container forms, store, then remember the
+// global or table when the word is young (gcremember). A struct's
+// header is one word, GC_HEADER bytes, an array's GC_ARRAYHEADER, its
+// length the second word; the box's word follows its header.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -50,16 +61,19 @@
 // array w names, GCEP is then the element; GCHEAD(w) checks the array's
 // header, GCLEN is then its length. Inline, t0 holds u (or the element)
 // and t1 the index; 32-bit -O0 builds call interp.cpp's helpers instead
-// (GCO0CALL), which leave a pointer in e.
+// (GCO0CALL), which leave a pointer in e, the header for GCHEAD. An
+// array's length lies GCLENAT bytes below its elements.
+#define GCLENAT                                                             \
+    (GC_ARRAYHEADER - (i32)__builtin_offsetof(GcArrayHeader, len))
 #if !GCO0CALL
 #  define GCSTRUCT(w)                                                       \
     t0 = (u64)(u32)(w) - (u32)ip[1].ri.i;                                   \
     if (t0 > x->gc.ext - (u32)ip[1].ri.i) goto gcstructbad
 #  define GCFIELD(s)    (x->gc.top - t0 - (s))
 #  define GCHEAD(w)                                                         \
-    t0 = (u64)(u32)(w) - 8;                                                 \
-    if (t0 > x->gc.ext - 8) goto gcarraybad
-#  define GCLEN         (*(GcField32 *)(x->gc.top - t0 - 4))
+    t0 = (u64)(u32)(w) - GC_ARRAYHEADER;                                    \
+    if (t0 > x->gc.ext - GC_ARRAYHEADER) goto gcarraybad
+#  define GCLEN         (*(GcField32 *)(x->gc.top - t0 - GCLENAT))
 #  define GCAT(w, i, s)                                                     \
     GCHEAD(w);                                                              \
     t1 = (u32)(i);                                                          \
@@ -75,7 +89,7 @@
 #  define GCHEAD(w)                                                         \
     e = (Cell *)gcheadat(x, (u32)(w));                                      \
     if (!e) goto gcarraybad
-#  define GCLEN         (*(GcField32 *)((u8 *)e + 4))
+#  define GCLEN         (*(GcField32 *)((u8 *)e + GC_ARRAYHEADER - GCLENAT))
 #  define GCAT(w, i, s)                                                     \
     e = (Cell *)gcelemat(x, (u32)(w), (u32)(i), (s));                       \
     if ((uptr)e < 3) goto gcarrayfail
@@ -106,18 +120,44 @@
     x->debt = 0;                                                            \
     t0 = gcbump(x, t0)
 #endif
-#define GCINIT(rec, len)                                                    \
-    *(GcField32 *)(x->gc.top - t0)     = (rec);                             \
-    *(GcField32 *)(x->gc.top - t0 + 4) = (len)
+// A struct's header (GCINIT), an array's (GCINITA): the record, and
+// the length
+#define GCINIT(rec)                                                         \
+    *(GcField32 *)(x->gc.top - t0) = (rec)
+#define GCINITA(rec, len)                                                   \
+    GCINIT(rec);                                                            \
+    *(GcField32 *)(x->gc.top - t0 + GC_ARRAYHEADER - GCLENAT) = (len)
 
-// An array's bytes for n elements of 1 << lg bytes: 8 + n x size,
-// rounded up to 8. n < 2^32, so it cannot overflow. Whether n such
-// elements from item or byte s pass a segment of len. A concrete cast's
-// gccast of w against module type t, dfin its depth | GC_CASTFINAL |
-// GC_CASTNULL. 32-bit -O0 builds call helpers for these: inline, each
-// 64-bit temporary took 8 B of armhf GCC's -O0 frame (§7.7).
+// The box (GC_BOXREC): a header, then its 8-byte word
+#define GCBOX   (GC_HEADER + 8)
+
+// Is a 32-bit any word v (GCYOUNG32), a 64-bit extern word (GCYOUNG64),
+// young (gcisyoung, by the running exec's boundary)? The low bits
+// first, then the boundary, as the barrier's order wants (§11.8). 32-bit
+// -O0 builds call a helper, whose 64-bit compares cost run() frame.
+// GCOLD(w): does the word w, which passed the cage check, name an old
+// object?
 #if !GCO0CALL
-#  define GCARRAYBYTES(n, lg)  ((((u64)(n) << (lg)) + 15) & ~(u64)7)
+#  define GCYOUNG32(v)  (!((u32)(v) & (GC_GRAIN-1)) && (u32)(v)>x->gc.old)
+#  define GCYOUNG64(v)                                                      \
+    (!((v) & (GC_GRAIN-1)) && (v)>x->gc.old && (v)<=0xffffffffu)
+#  define GCOLD(w)      ((u32)(w) <= x->gc.old)
+#else
+#  define GCYOUNG32(v)  gcyoungO0(x, (u32)(v))
+#  define GCYOUNG64(v)  gcyoungO0(x, (v))
+#  define GCOLD(w)      gcoldO0(x, (u32)(w))
+#endif
+
+// An array's bytes for n elements of 1 << lg bytes: GC_ARRAYHEADER +
+// n x size, rounded up to GC_GRAIN. n < 2^32, so it cannot overflow.
+// Whether n such elements from item or byte s pass a segment of len. A
+// concrete cast's gccast of w against module type t, dfin its depth |
+// GC_CASTFINAL | GC_CASTNULL. 32-bit -O0 builds call helpers for these:
+// inline, each 64-bit temporary took 8 B of armhf GCC's -O0 frame
+// (§7.7).
+#if !GCO0CALL
+#  define GCARRAYBYTES(n, lg)                                               \
+    ((((u64)(n) << (lg)) + GC_ARRAYHEADER + GC_GRAIN-1) & ~(u64)(GC_GRAIN-1))
 #  define GCSRCOUT(s, n, lg, len)                                           \
     ((u64)(u32)(s) + ((u64)(u32)(n) << (lg)) > (len))
 #  define GCCAST(w, t, dfin)                                                \
@@ -133,9 +173,11 @@
 // type (record 0)
 #if !GCO0CALL
 #  define GCHIT(w, t)                                                       \
-    (t0 = (u64)(u32)(w) - 8,                                                \
-     !(((u32)(w) & 7) | (t0 > x->gc.ext - 8)) && inst->gcrecs[t] &&         \
-     (*(GcField32 *)(x->gc.top - t0 - 8) & GC_TYPEMASK) == inst->gcrecs[t])
+    (t0 = (u64)(u32)(w) - GC_HEADER,                                        \
+     !(((u32)(w) & (GC_GRAIN-1)) | (t0 > x->gc.ext - GC_HEADER)) &&         \
+     inst->gcrecs[t] &&                                                     \
+     (*(GcField32 *)(x->gc.top - t0 - GC_HEADER) & GC_TYPEMASK) ==          \
+     inst->gcrecs[t])
 #else
 #  define GCHIT(w, t)   0       /* gccast decides it all */
 #endif
@@ -146,37 +188,38 @@
   L_STRUCTNEW:                  // r.d base and result; cell 2 w.lo type,
     t0 = ip[2].w.hi;            //   w.hi bytes
     GCALLOC;
-    GCINIT(inst->gcrecs[ip[2].w.lo], 0);
+    GCINIT(inst->gcrecs[ip[2].w.lo]);
     gcfields(x->gc.top - t0, inst->module->types + ip[2].w.lo,
              fp + ip[1].r.d);
     OD = x->gc.ext;               // the word, after the call
     NEXT(3);
 
   L_STRUCTNEW4:                 // every field 4 bytes: slot base + i to
-    t0 = ip[2].w.hi;            //   8 + 4i
+    t0 = ip[2].w.hi;            //   GC_HEADER + 4i
     GCALLOC;
-    GCINIT(inst->gcrecs[ip[2].w.lo], 0);
+    GCINIT(inst->gcrecs[ip[2].w.lo]);
     t1 = (u64)inst->module->types[ip[2].w.lo].nparams;
     SPANCHECK(ip[1].r.d, (i32)t1);
-    gcfields4(x->gc.top - t0 + 8, fp + ip[1].r.d, (i32)t1);
+    gcfields4(x->gc.top - t0 + GC_HEADER, fp + ip[1].r.d, (i32)t1);
     OD = t0;
     NEXT(3);
 
   L_STRUCTNEW8:                 // every field 8 bytes: slot base + i to
-    t0 = ip[2].w.hi;            //   8 + 8i
+    t0 = ip[2].w.hi;            //   GC_HEADER + 8i
     GCALLOC;
-    GCINIT(inst->gcrecs[ip[2].w.lo], 0);
+    GCINIT(inst->gcrecs[ip[2].w.lo]);
     t1 = (u64)inst->module->types[ip[2].w.lo].nparams;
     SPANCHECK(ip[1].r.d, (i32)t1);
-    gcfields8(x->gc.top - t0 + 8, fp + ip[1].r.d, (i32)t1);
+    gcfields8(x->gc.top - t0 + GC_HEADER, fp + ip[1].r.d, (i32)t1);
     OD = t0;
     NEXT(3);
 
   L_STRUCTNEWD:                 // ri.d result, ri.i type: zeroed
     t0 = inst->module->types[ip[1].ri.i].size;
     GCALLOC;
-    GCINIT(inst->gcrecs[ip[1].ri.i], 0);
-    xset(x->gc.top - t0 + 8, 0, inst->module->types[ip[1].ri.i].size - 8);
+    GCINIT(inst->gcrecs[ip[1].ri.i]);
+    xset(x->gc.top - t0 + GC_HEADER, 0,
+         inst->module->types[ip[1].ri.i].size - GC_HEADER);
     OD = x->gc.ext;               // the word, after the call
     NEXT(2);
 
@@ -184,25 +227,27 @@
   L_ARRAYNEWV:                  //   cell 2 w.lo type; V: a v128 value,
     t0 = GCARRAYBYTES((u32)OB, ip[1].r.c);  // slots r.a and r.a + 1
     GCALLOC;
-    GCINIT(inst->gcrecs[ip[2].w.lo], (u32)OB);
-    gcsplat(x->gc.top - t0 + 8, (u32)OB, ip[1].r.c, &OA);
+    GCINITA(inst->gcrecs[ip[2].w.lo], (u32)OB);
+    gcsplat(x->gc.top - t0 + GC_ARRAYHEADER, (u32)OB, ip[1].r.c, &OA);
     OD = x->gc.ext;               // the word, after the call
     NEXT(3);
 
   L_ARRAYNEWD:                  // zeroed
     t0 = GCARRAYBYTES((u32)OB, ip[1].r.c);
     GCALLOC;
-    GCINIT(inst->gcrecs[ip[2].w.lo], (u32)OB);
-    xset(x->gc.top - t0 + 8, 0, (iz)GCARRAYBYTES((u32)OB, ip[1].r.c) - 8);
+    GCINITA(inst->gcrecs[ip[2].w.lo], (u32)OB);
+    xset(x->gc.top - t0 + GC_ARRAYHEADER, 0,
+         (iz)GCARRAYBYTES((u32)OB, ip[1].r.c) - GC_ARRAYHEADER);
     OD = x->gc.ext;               // the word, after the call
     NEXT(3);
 
   L_ARRAYNEWFIXED:              // r.d base and result, r.a log2; cell 2
     t0 = GCARRAYBYTES(ip[2].w.hi, ip[1].r.a);  // w.lo type, w.hi n
     GCALLOC;
-    GCINIT(inst->gcrecs[ip[2].w.lo], ip[2].w.hi);
+    GCINITA(inst->gcrecs[ip[2].w.lo], ip[2].w.hi);
     SPANCHECK(ip[1].r.d, (i64)ip[2].w.hi << (ip[1].r.a==4));
-    gcslots(x->gc.top - t0 + 8, fp + ip[1].r.d, ip[2].w.hi, ip[1].r.a);
+    gcslots(x->gc.top - t0 + GC_ARRAYHEADER, fp + ip[1].r.d, ip[2].w.hi,
+            ip[1].r.a);
     OD = x->gc.ext;               // the word, after the call
     NEXT(3);
 
@@ -212,8 +257,8 @@
     }
     t0 = GCARRAYBYTES((u32)OB, ip[1].r.c);
     GCALLOC;
-    GCINIT(inst->gcrecs[ip[2].w.lo], (u32)OB);
-    gcdata(x->gc.top - t0 + 8,
+    GCINITA(inst->gcrecs[ip[2].w.lo], (u32)OB);
+    gcdata(x->gc.top - t0 + GC_ARRAYHEADER,
            inst->module->datas[ip[2].w.hi].bytes.data + (uptr)(u32)OA,
            (u32)OB, ip[1].r.c);
     OD = x->gc.ext;               // the word, after the call
@@ -225,9 +270,9 @@
     }
     t0 = GCARRAYBYTES((u32)OB, ip[1].r.c);
     GCALLOC;
-    GCINIT(inst->gcrecs[ip[2].w.lo], (u32)OB);
-    if (!gcelems(inst, ip[2].w.hi, (u32)OA, (u32)OB, x->gc.top - t0 + 8,
-                 ip[1].r.c)) {
+    GCINITA(inst->gcrecs[ip[2].w.lo], (u32)OB);
+    if (!gcelems(inst, ip[2].w.hi, (u32)OA, (u32)OB,
+                 x->gc.top - t0 + GC_ARRAYHEADER, ip[1].r.c)) {
         GCTRAP(SWASHM_TRAP_INTERNAL);
     }
     OD = x->gc.ext;               // the word, after the call
@@ -238,10 +283,10 @@
         OD = OA;                //   other word kept
         NEXT(2);
     }
-    t0 = 16;
+    t0 = GCBOX;
     GCALLOC;
-    GCINIT(GC_BOXREC, 0);
-    *(GcField64 *)(x->gc.top - t0 + 8) = OA;
+    GCINIT(GC_BOXREC);
+    *(GcField64 *)(x->gc.top - t0 + GC_HEADER) = OA;
     OD = t0;
     NEXT(2);
 
@@ -296,8 +341,16 @@
     *(GcField16 *)GCFIELD(2) = (u16)OD;
     NEXT(2);
   L_STRUCTSET32:
+    GCSTRUCT(OA);
+    *(GcField32 *)GCFIELD(4) = (u32)OD;
+    NEXT(2);
   L_STRUCTSETREF:               // M12's barrier: an any-hierarchy word
     GCSTRUCT(OA);
+    if (GCYOUNG32(OD) && GCOLD(OA) && !GCYOUNG32(*(GcField32 *)GCFIELD(4))) {
+        *(GcField32 *)GCFIELD(4) = (u32)OD;
+        t0 = (u64)(x->gc.top - GCFIELD(4));
+        goto gcbarrierslow;
+    }
     *(GcField32 *)GCFIELD(4) = (u32)OD;
     NEXT(2);
   L_STRUCTSET32_AA:
@@ -309,8 +362,16 @@
     *(GcField32 *)GCFIELD(4) = (u32)AD;
     NEXT(2);
   L_STRUCTSET64:
+    GCSTRUCT(OA);
+    *(GcField64 *)GCFIELD(8) = OD;
+    NEXT(2);
   L_STRUCTSETEXT:               // M12's barrier: an extern-hierarchy word
     GCSTRUCT(OA);
+    if (GCYOUNG64(OD) && GCOLD(OA) && !GCYOUNG64(*(GcField64 *)GCFIELD(8))) {
+        *(GcField64 *)GCFIELD(8) = OD;
+        t0 = (u64)(x->gc.top - GCFIELD(8)) | GC_SBEXTERN;
+        goto gcbarrierslow;
+    }
     *(GcField64 *)GCFIELD(8) = OD;
     NEXT(2);
   L_STRUCTSETV:
@@ -379,13 +440,29 @@
     *(GcField16 *)GCEP = (u16)OD;
     NEXT(2);
   L_ARRAYSET32:
-  L_ARRAYSETREF:                // M12's barrier: an any-hierarchy word
     GCAT(OA, OB, 4);
     *(GcField32 *)GCEP = (u32)OD;
     NEXT(2);
+  L_ARRAYSETREF:                // M12's barrier: an any-hierarchy word
+    GCAT(OA, OB, 4);
+    if (GCYOUNG32(OD) && GCOLD(OA) && !GCYOUNG32(*(GcField32 *)GCEP)) {
+        *(GcField32 *)GCEP = (u32)OD;
+        t0 = (u64)(x->gc.top - GCEP);
+        goto gcbarrierslow;
+    }
+    *(GcField32 *)GCEP = (u32)OD;
+    NEXT(2);
   L_ARRAYSET64:
+    GCAT(OA, OB, 8);
+    *(GcField64 *)GCEP = OD;
+    NEXT(2);
   L_ARRAYSETEXT:                // M12's barrier: an extern-hierarchy word
     GCAT(OA, OB, 8);
+    if (GCYOUNG64(OD) && GCOLD(OA) && !GCYOUNG64(*(GcField64 *)GCEP)) {
+        *(GcField64 *)GCEP = OD;
+        t0 = (u64)(x->gc.top - GCEP) | GC_SBEXTERN;
+        goto gcbarrierslow;
+    }
     *(GcField64 *)GCEP = OD;
     NEXT(2);
   L_ARRAYSETV:
@@ -419,6 +496,10 @@
     NEXT(3);
   gcxfail:
     if ((i64)t1 > -64) GCTRAP((i32)-(i64)t1);
+    if ((i64)t1 == GCX_COLLECT) {   // M12: a minor first, then the op
+        t0 = 0;                     //   again, which counts nothing
+        goto collecting;
+    }
     pending = -64 - (i64)t1;
     goto refuel;
 
@@ -442,17 +523,17 @@
 
   L_EXTCONVERT:                 // extern.convert_any: a box's word, else
     t0 = (u32)OA;               //   the word as it is
-    if (!t0 || (t0 & 7)) {
+    if (!t0 || (t0 & (GC_GRAIN-1))) {
         OD = t0;
         NEXT(2);
     }
-    t0 -= 16;                   // a box's word ends at 16
-    if (t0 > x->gc.ext - 16) GCTRAP(SWASHM_TRAP_INTERNAL);
-    if ((*(GcField32 *)(x->gc.top - t0 - 16) & GC_TYPEMASK) == GC_BOXREC) {
+    t0 -= GCBOX;                // a box's word ends at GCBOX
+    if (t0 > x->gc.ext - GCBOX) GCTRAP(SWASHM_TRAP_INTERNAL);
+    if ((*(GcField32 *)(x->gc.top - t0 - GCBOX) & GC_TYPEMASK) == GC_BOXREC) {
         OD = *(GcField64 *)(x->gc.top - t0 - 8);
         NEXT(2);
     }
-    OD = t0 + 16;
+    OD = t0 + GCBOX;
     NEXT(2);
 
 
@@ -529,6 +610,34 @@
   gctrap:
     TRAP((i32)t0);
 
+
+// M12's container barriers (§11.8): GLOBALSET and TABLESET, then the
+// global or table remembered when the word is young. Both are DX, ri.i
+// the global or table, which their shared cold block reads.
+
+  L_GLOBALSETREF:
+    inst->globals[ip[1].ri.i]->val[0] = OD;
+    if (!GCYOUNG64(OD)) NEXT(2);
+    tab = 0;
+    goto gcrem;
+  L_TABLESETREF:                // ri.d value, ri.a i; ri.i table
+    tab = inst->tables[ip[1].ri.i];
+    t0  = (u32)OA;
+    if (t0 >= tab->size) GCTRAP(SWASHM_TRAP_TABLE);
+    if (badref(inst->store, tab, OD)) GCTRAP(SWASHM_TRAP_INTERNAL);
+    tab->elems[(uptr)t0] = OD;
+    if (!GCYOUNG64(OD)) NEXT(2);
+  gcrem:                        // tab, or 0 for ri.i's global
+    gcremember(inst->store, tab ? 0 : inst->globals[ip[1].ri.i], tab);
+    NEXT(2);
+
+// The single-store barrier's slow path (above): the four set handlers,
+// each 2 cells, store, then log the slot's entry from t0. gcbarrier
+// never collects, so this is no pause point.
+  gcbarrierslow:
+    gcbarrier(x, (u32)t0);
+    NEXT(2);
+
 #undef GCTRAP
 #undef GCBRTK
 #undef GCSTRUCT
@@ -545,3 +654,9 @@
 #undef GCCAST
 #undef GCSRCOUT
 #undef GCHIT
+#undef GCLENAT
+#undef GCINITA
+#undef GCBOX
+#undef GCYOUNG32
+#undef GCYOUNG64
+#undef GCOLD

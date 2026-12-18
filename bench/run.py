@@ -86,9 +86,21 @@
 #                     for the verdict, design §11.8): the field-access
 #                     kernels (gc_listseq, gc_listperm, gc_tree, gc_aos,
 #                     gc_array) must each run within 1.30x of their
-#                     twins under clang on the M4; gc_alloc, gc_cast
-#                     and gc_refs are reported, M12's baseline. With
-#                     --host, the same on the pinned host's g++ build
+#                     twins under clang on the M4; gc_alloc, gc_cast,
+#                     gc_refs and gc_young are reported. With
+#                     --host, the same on the pinned host's g++ build.
+#                     With --against DIR (M12), also each GC kernel on
+#                     DIR's build, a checkout of master, alternating
+#                     with the other two: the allocation kernels
+#                     (gc_alloc, gc_tree, gc_young) must improve on
+#                     master, their geomean of candidate / master at
+#                     most 0.85, and no access kernel (gc_listseq,
+#                     gc_listperm, gc_aos, gc_array, gc_cast, gc_refs)
+#                     may be more than 3% slower, each at most 1.03,
+#                     under clang on the M4 (design §11.8, §12.2).
+#                     --gcyoung B passes swashm_Config.gcyoung to the
+#                     candidate's swashm-bench alone (master has no
+#                     young generation)
 #   --load            load time over a ladder of smith-made modules from
 #                     about 1 KB to big.wasm's 10 MB (bench/bigwasm.cpp):
 #                     ns per byte, linear within 2x, and MB/s on big
@@ -250,6 +262,8 @@ KERNELS = [
     ("gc_cast_lin",     14000,    4),
     ("gc_refs",         60000,    100),
     ("gc_refs_lin",     60000,    100),
+    ("gc_young",        2700000,  100),
+    ("gc_young_lin",    2700000,  100),
 ]
 # The GC kernels' n make their twins take 0.1-0.2 s under swashm on the
 # M4 (the GC kernels could not be timed before the heap).
@@ -275,11 +289,19 @@ EXN_KERNELS = {"throw"}
 # against each other: the field-access ones are judged (GC_JUDGED,
 # within GC_LIMIT, best of GC_REPS), the rest reported. See the header.
 GC_KERNELS = {"gc_listseq", "gc_listperm", "gc_tree", "gc_aos",
-              "gc_array", "gc_alloc", "gc_cast", "gc_refs"}
+              "gc_array", "gc_alloc", "gc_cast", "gc_refs", "gc_young"}
 LIN_KERNELS = {k + "_lin" for k in GC_KERNELS}
 GC_JUDGED = {"gc_listseq", "gc_listperm", "gc_tree", "gc_aos", "gc_array"}
 GC_LIMIT = 1.30
 GC_REPS = 11
+# --gc --against (M12): candidate / master on the allocation kernels,
+# their geomean at most GC_ALLOC_LIMIT (an improvement of at least 15%),
+# and on each access kernel at most GC_ACCESS_LIMIT (at most 3% slower).
+GC_ALLOC = {"gc_alloc", "gc_tree", "gc_young"}
+GC_ACCESS = {"gc_listseq", "gc_listperm", "gc_aos", "gc_array", "gc_cast",
+             "gc_refs"}
+GC_ALLOC_LIMIT = 0.85
+GC_ACCESS_LIMIT = 1.03
 
 # The kernels outside the G-perf set, by their mark in the tables.
 OUTSIDE = (("*", SIMD_KERNELS), ("+", HOST_KERNELS), ("^", TAIL_KERNELS),
@@ -636,6 +658,7 @@ CHECKSUM = {
     "native":  SWASHM_SUM,
     "base":    SWASHM_SUM,
     "variant": SWASHM_SUM,
+    "master":  SWASHM_SUM,          # --gc --against's third arm
     "wasm3":   re.compile(r"^Result: (-?\d+)\r?$", re.M),
 }
 
@@ -982,8 +1005,8 @@ def gc_verdict(rs, judged, failed):
     GC_LIMIT of its twin; rs maps GC kernels to kernel / twin ratios,
     failed lists the GC kernels whose kernel or twin failed. Any failure
     is a FAIL; with no judged kernel run, no verdict."""
-    head = (f"# M11 GC target, field-access kernels <= {GC_LIMIT:.2f}x "
-            f"their twins")
+    head = (f"# GC target (M11, M12), field-access kernels <= "
+            f"{GC_LIMIT:.2f}x their twins")
     if failed:
         return f"{head}: FAIL ({', '.join(failed)} failed)"
     if not judged:
@@ -996,26 +1019,84 @@ def gc_verdict(rs, judged, failed):
             f"{rs[worst]:.2f}x{part})")
 
 
+def gc_alloc_verdict(rm, failed):
+    """--gc --against's allocation verdict (M12): the geomean of
+    candidate / master over GC_ALLOC at most GC_ALLOC_LIMIT; rm maps GC
+    kernels to candidate / master ratios, failed lists the GC kernels
+    that failed in any arm. Judged only when all of GC_ALLOC ran."""
+    head = (f"# M12 GC target, allocation kernels' geomean <= "
+            f"{GC_ALLOC_LIMIT:.2f}x master")
+    bad = sorted(set(failed) & GC_ALLOC)
+    if bad:
+        return f"{head}: FAIL ({', '.join(bad)} failed)"
+    left = sorted(GC_ALLOC - set(rm))
+    if left:
+        return f"{head}: no verdict ({', '.join(left)} not run)"
+    g = geomean([rm[k] for k in sorted(GC_ALLOC)])
+    ok = g <= GC_ALLOC_LIMIT
+    return f"{head}: {'PASS' if ok else 'FAIL'} (geomean {g:.3f}x)"
+
+
+def gc_access_verdict(rm, failed):
+    """--gc --against's access verdict (M12): each of GC_ACCESS that ran
+    at most GC_ACCESS_LIMIT of master; any failure among them is a
+    FAIL. With none run, no verdict."""
+    head = (f"# M12 GC target, access kernels each <= "
+            f"{GC_ACCESS_LIMIT:.2f}x master")
+    bad = sorted(set(failed) & GC_ACCESS)
+    if bad:
+        return f"{head}: FAIL ({', '.join(bad)} failed)"
+    ran = sorted(GC_ACCESS & set(rm))
+    if not ran:
+        return f"{head}: no verdict (no access kernel ran)"
+    worst = max(ran, key=lambda k: rm[k])
+    ok = rm[worst] <= GC_ACCESS_LIMIT
+    left = sorted(GC_ACCESS - set(ran))
+    part = f"; {len(left)} not run" if left else ""
+    return (f"{head}: {'PASS' if ok else 'FAIL'} (worst {worst} "
+            f"{rm[worst]:.3f}x{part})")
+
+
 def gccompare(args, names, table):
-    """--gc: each GC kernel against its twin on swashm (see the
-    header)."""
+    """--gc: each GC kernel against its twin on swashm, and with
+    --against against master's build too (see the header)."""
+    against = bool(args.against)
+    if against:
+        ids = (tree_id(ROOT), tree_id(args.against))
     if REMOTE:
-        stage_remote(args, wasm3=False)
+        stage_remote(args, ("", "master") if against else ("",),
+                     wasm3=False)
         exe = "swashm-bench.exe"
+        mexe = "swashm-bench-master.exe"
         kpath = lambda k: f"bench/kernels/{k}.wasm"
     else:
         exe = args.swashm or build_swashm(
             os.path.join(args.build_dir, "swashm"), args.cxx)
+        mexe = against and build_swashm(
+            os.path.join(args.build_dir, "swashm-master"), args.cxx,
+            src=args.against)
         kpath = lambda k: os.path.join(KDIR, f"{k}.wasm")
     extra = loadargs(args) + args.swashm_args.split()
-    cmd = lambda k, n: [exe] + extra + [kpath(k), str(n)]
+    young = ["--gcyoung", str(args.gcyoung)] if args.gcyoung else []
+    cmd = lambda k, n: [exe] + extra + young + [kpath(k), str(n)]
     header(args)
     print(f"# --gc: each GC kernel against its linear-memory twin on "
-          f"swashm, alternating")
-    print(f"{'kernel':<12} {'n':>8} {'gc':>7} {'twin':>7} {'ratio':>7}")
-    rs, failed, errors = {}, [], []
-    # The kernel as "variant", its twin as "base": measure alternates
+          f"swashm{' and against master' if against else ''}, "
+          f"alternating")
+    if against:
+        print(f"# candidate: {ROOT} @ {ids[0]}")
+        print(f"# master: {args.against} @ {ids[1]}")
+    if args.gcyoung:
+        print(f"# the candidate's gcyoung: {args.gcyoung}")
+    mcols = f" {'master':>7} {'/master':>7}" if against else ""
+    print(f"{'kernel':<12} {'n':>8} {'gc':>7} {'twin':>7} {'ratio':>7}"
+          f"{mcols}")
+    rs, rm, failed, errors = {}, {}, [], []
+    # The kernel as "variant", its twin as "base", master's build as
+    # "master": measure alternates
     cmds = {"variant": cmd, "base": lambda k, n: cmd(k + "_lin", n)}
+    if against:
+        cmds["master"] = lambda k, n: [mexe] + extra + [kpath(k), str(n)]
     for k in names:
         n, want = table[k][0], table[k][1]
         best = measure(cmds, k, n, want, args.reps, errors)
@@ -1025,9 +1106,19 @@ def gccompare(args, names, table):
             failed.append(k)
         else:
             rs[k] = r
+        cells = ""
+        if against:
+            m = best["master"]
+            q = ratio(g, m)
+            if q is None:
+                if k not in failed:
+                    failed.append(k)
+            else:
+                rm[k] = q
+            cells = f" {fmt(m):>7} {rfmt(q):>7}"
         note = "" if k in GC_JUDGED else "  (reported)"
-        print(f"{k:<12} {n:>8} {fmt(g):>7} {fmt(t):>7} {rfmt(r):>7}{note}",
-              flush=True)
+        print(f"{k:<12} {n:>8} {fmt(g):>7} {fmt(t):>7} {rfmt(r):>7}"
+              f"{cells}{note}", flush=True)
     for err in errors:
         print(f"run.py: {err}", file=sys.stderr)
     if REMOTE:
@@ -1037,6 +1128,9 @@ def gccompare(args, names, table):
               f"{GC_REPS}); this is best of {args.reps}")
     judged = [k for k in names if k in GC_JUDGED and k in rs]
     print(gc_verdict(rs, judged, failed))
+    if against:
+        print(gc_alloc_verdict(rm, failed))
+        print(gc_access_verdict(rm, failed))
     return 1 if failed else 0
 
 
@@ -1703,6 +1797,25 @@ def selftest():
     want(gc_verdict(gcr | {"gc_aos": 1.31}, judged, []),
          ": FAIL (worst gc_aos 1.31x")
     want(gc_verdict(gcr, judged, ["gc_cast"]), ": FAIL (gc_cast failed")
+    # --gc --against (M12): the allocation kernels' geomean against
+    # master at most 0.85, each access kernel at most 1.03
+    rm = {k: 1.0 for k in GC_KERNELS} | {"gc_alloc": 0.5, "gc_tree": 0.8,
+                                         "gc_young": 0.9}
+    want(gc_alloc_verdict(rm, []), ": PASS (geomean 0.711x")
+    want(gc_alloc_verdict(rm | {"gc_tree": 1.6}, []),
+         ": FAIL (geomean 0.896x")
+    want(gc_alloc_verdict({k: v for k, v in rm.items() if k != "gc_young"},
+                          []), ": no verdict (gc_young not run")
+    want(gc_alloc_verdict(rm, ["gc_tree"]), ": FAIL (gc_tree failed")
+    want(gc_alloc_verdict(rm, ["gc_cast"]), ": PASS")
+    want(gc_access_verdict(rm, []), ": PASS (worst gc_aos 1.000x")
+    want(gc_access_verdict(rm | {"gc_refs": 1.031}, []),
+         ": FAIL (worst gc_refs 1.031x")
+    want(gc_access_verdict(rm | {"gc_refs": 1.03}, []), ": PASS")
+    want(gc_access_verdict({"gc_cast": 1.01}, []),
+         ": PASS (worst gc_cast 1.010x; 5 not run")
+    want(gc_access_verdict({}, []), ": no verdict")
+    want(gc_access_verdict(rm, ["gc_aos"]), ": FAIL (gc_aos failed")
     want(gc_verdict(gcr, ["gc_tree"], []), "PASS", "4 not run")
     want(gc_verdict(gcr, [], []), "no verdict")
     for k in GC_KERNELS:
@@ -2027,6 +2140,7 @@ def main():
     p.add_argument("--cost", choices=sorted(COSTS))
     p.add_argument("--load", action="store_true")
     p.add_argument("--gc", action="store_true")
+    p.add_argument("--gcyoung", type=int, default=0)
     p.add_argument("--host")
     p.add_argument("--pin", type=int, default=2)
     p.add_argument("--remote-dir", default="swashm-bench")
@@ -2035,8 +2149,14 @@ def main():
     args = p.parse_args()
     if args.sessions:
         return combine(args)
-    if (args.cost == "master") != bool(args.against):
-        die("--cost master and --against DIR go together")
+    if args.cost == "master" and not args.against:
+        die("--cost master needs --against DIR")
+    if args.against and args.cost != "master" and not args.gc:
+        die("--against DIR goes with --cost master or --gc")
+    if args.gcyoung and not args.gc:
+        die("--gcyoung goes with --gc")
+    if args.gcyoung < 0:
+        die("--gcyoung: expected 0 or more bytes")
     if args.against:
         args.against = os.path.abspath(args.against)
         if not os.path.exists(os.path.join(args.against, "src",

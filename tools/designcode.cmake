@@ -38,7 +38,12 @@
 #     lead", "to take or leave");
 #   - each "N runs, worst ..." in bench/baseline.md lists N ratios;
 #   - §11.8 and §12.2 state bench/run.py's GC_LIMIT as the GC kernels'
-#     limit, "within 1.30x of their twins" (M11).
+#     limit, "within 1.30x of their twins" (M11);
+#   - before §17, the design holds none of M11's layout phrases that
+#     M12 replaced ("top - limit - gcreserve", "gcreserve(limit)",
+#     "0 mod 8", "low bits 000)", "8 B header +", "8-byte granule",
+#     "young not 0"), and every "**Mn gate round" record from M12 on
+#     says what became of G-fuzz (M12 fix design v1).
 # Anything it looks for and cannot find fails too, so the gate cannot
 # pass by losing track. Its messages are ASCII. gateselftest.cmake runs
 # it on fixtures.
@@ -433,6 +438,58 @@ foreach(phrase "notes for the lead" "to take or leave")
     list(APPEND missing "report:${p}")
   endif()
 endforeach()
+
+# M11's layout statements that M12 replaced (claim apart from limit,
+# 4-byte headers and granules, swashm_gcbytes' young), left nowhere
+# before §17's history (M12 fix design v1)
+string(FIND "${design}" "\n## 17. " at17)
+if(at17 LESS 0)
+  set(pre17 "${design}")
+else()
+  string(SUBSTRING "${design}" 0 ${at17} pre17)
+endif()
+string(REGEX REPLACE "[ \n]+" " " pre17 "${pre17}")
+foreach(phrase "top - limit - gcreserve" "gcreserve(limit)" "0 mod 8"
+        "low bits 000)" "8 B header +" "8-byte granule" "young not 0")
+  string(FIND "${pre17}" "${phrase}" at)
+  if(at GREATER_EQUAL 0)
+    string(REGEX REPLACE "[^A-Za-z0-9]+" "-" p "${phrase}")
+    string(REGEX REPLACE "-$" "" p "${p}")
+    list(APPEND missing "m11layout:${p}")
+  endif()
+endforeach()
+
+# A gate round's record from M12 on, in §12.2 ("**Mn gate round", to
+# its paragraph's end) and §17 (to the next "- **" entry), says what
+# became of G-fuzz, run or owed, so a binding item cannot drop out of
+# the record (M12 fix design v1)
+set(rest "${design}")
+while(TRUE)
+  string(REGEX MATCH "\\*\\*M([0-9]+) gate round ([^*\n]*)\\*\\*" m "${rest}")
+  if(NOT m)
+    break()
+  endif()
+  set(mnum "${CMAKE_MATCH_1}")
+  string(REPLACE " " "-" rname "${CMAKE_MATCH_2}")
+  string(FIND "${rest}" "${m}" at)
+  string(LENGTH "${m}" n)
+  math(EXPR at "${at} + ${n}")
+  string(SUBSTRING "${rest}" ${at} -1 rest)
+  if(mnum LESS 12)
+    continue()
+  endif()
+  set(rec "${rest}")
+  foreach(stop "\n\n" "\n- **")
+    string(FIND "${rec}" "${stop}" e)
+    if(e GREATER_EQUAL 0)
+      string(SUBSTRING "${rec}" 0 ${e} rec)
+    endif()
+  endforeach()
+  string(FIND "${rec}" "G-fuzz" g)
+  if(g LESS 0)
+    list(APPEND missing "gfuzz:M${mnum}:${rname}")
+  endif()
+endwhile()
 
 # bench/baseline.md's run counts
 if(EXISTS "${ROOT}/bench/baseline.md")

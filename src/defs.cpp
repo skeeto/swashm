@@ -114,8 +114,8 @@ static_assert(SWASHM_MAXTYPES < VT_MAXINDEX, "type indexes fit a ValType");
 // funcrefs (GK_FUNC: 8 bytes, never traced: functions live as long as
 // the store) and exnref handles (GK_EXN: 8 bytes, the exception heap's,
 // cross-traced). Fields are packed in order, each at its size's
-// alignment (8 at most), from GC_HEADER: prefix-stable, so a declared
-// subtype's prefix lies at its supertype's offsets.
+// alignment (GC_GRAIN at most), from GC_HEADER: prefix-stable, so a
+// declared subtype's prefix lies at its supertype's offsets.
 enum : u32 { ST_I8 = 0x78, ST_I16 = 0x77 };
 
 enum : u8 {
@@ -578,7 +578,7 @@ enum : u8 { DT_FUNC, DT_STRUCT, DT_ARRAY };     // STRUCT, ARRAY: GC (M11)
 // A struct field or an array's element (M11, §11.8): its storage type
 // (a ValType, or ST_I8 or ST_I16), mutability, storage kind (GK_*) and,
 // for a struct field, its byte offset in the object, header included
-// (an array's element is 0: elements start at GC_HEADER). The type
+// (an array's element is 0: elements start at GC_ARRAYHEADER). The type
 // decoder fills all four.
 struct FieldType {
     ValType type;
@@ -1149,24 +1149,26 @@ struct ExnLanding {
     Clause          *clause;
 };
 
-// The GC heap (M11, §11.8). A store's GC objects live in one cage at
-// the back of its region: [top - ext, top), top fixed at the region's
-// end, the cage growing down and shrinking after a compaction. The
-// handlers bump ext up to limit without calling gc.cpp, so the cage
-// claims through limit: the region's end is kept at top - limit -
-// gcreserve(limit), and every function that moves limit moves the end
+// The GC heap (M11, §11.8; generational since M12). A store's GC
+// objects live in one cage at the back of its region: [top - ext, top),
+// top fixed at the region's end, the cage growing down and shrinking
+// after a major collection. The handlers bump ext up to limit without
+// calling gc.cpp, so the cage claims the region through GcHeap.claim, at
+// or above limit: the region's end is kept at top - claim -
+// gcreserve(claim), and every function that moves claim moves the end
 // with it, affirming first that no back borrow is open (back borrows
 // go below the end; no GC allocation or claim change while one is
 // open). Front allocations in the same run (memory.grow, table.grow,
-// exceptions, API objects) so never take bytes the bump writes. An object is
-// named by the word w = top - its address: 8-aligned, at least GC_PAD +
-// its size, at most ext. The cage's first GC_PAD bytes below top hold
-// no object and stay zero, so every handler's check, (u64)w - fe <=
-// ext - fe, has fe <= GC_MAXSTRUCT <= GC_PAD <= ext and fails for null.
+// exceptions, API objects) so never take bytes the bump writes. An
+// object is named by the word w = top - its address: GC_GRAIN-aligned,
+// at least GC_PAD + its size, at most ext. The cage's first GC_PAD bytes
+// below top hold no object (the store buffer lives in them, M12), so
+// every handler's check, (u64)w - fe <= ext - fe, has fe <= GC_MAXSTRUCT
+// <= GC_PAD <= ext and fails for null.
 // A store has no cage until it needs one (gcinit): the instantiation of
 // a module with a struct or array type (ModuleObj.gcrecords), else the
 // first allocation (gcalloc, gcnew: a box). Until then its view is the
-// stand-in (gcnocage): top the end of GcHeap.nocage, ext = limit =
+// stand-in (gcnocage): top the end of GcHeap.nocage, ext = limit = old =
 // GC_NOCAGE, so that the checks a module without records can reach, fe
 // at most GC_NOCAGE (array headers and elements, the casts, a box's
 // test; the verifier admits struct field ops only in a module with
@@ -1174,17 +1176,34 @@ struct ExnLanding {
 // limit to the slow path, which makes the cage.
 // Words in any-hierarchy slots and fields are 32 bits (§4.7): 0 null,
 // bit 0 set an i31 ((v << 1 | 1), low bits 10 an internalized host
-// externref (p << 2 | 2, p < 2^30; larger ones are boxed), low bits
-// 000 an object. Extern-hierarchy words are 64 bits: 3.0's host words,
-// or an externalized any word as it is. So a collector rewrites a
-// traced word exactly when it is nonzero, below 2^32 and 0 mod 8,
-// which no host externref and no exnref handle (low bits 11) is.
+// externref (p << 2 | 2, p < 2^30; larger ones are boxed), low bits 00
+// (and 0 mod GC_GRAIN) an object. Extern-hierarchy words are 64 bits:
+// 3.0's host words, or an externalized any word as it is. So a collector
+// rewrites a traced word exactly when it is nonzero, below 2^32 and 0
+// mod GC_GRAIN, which no host externref and no exnref handle (low bits
+// 11) is.
+//
+// Generations (M12, §11.8). Address order is age order, so the boundary
+// GcView.old splits the cage: an object is old when its word is at most
+// old, young when above it (old < w <= ext); old == ext after every
+// collection, minor or major, so then nothing is young. A minor
+// collection marks and slides only the young part, from every root
+// (frames, host roots, host-call copies) plus the remembered set: the
+// store buffer (slots of old objects that received a young word, in the
+// pad), the remembered globals and tables, the spans registered since
+// the last minor, and every exception's payload when one made since
+// holds a young word. Survivors slide up against old and become old. A
+// major collection is M11's whole collection. A word w is young for the
+// barriers when gcisyoung: w > old, below 2^32 and 0 mod GC_GRAIN.
 //
 // An object starts with GcHeader: its type, the offset of its record in
-// the store's type table (bits 0-27; bits 28-31 GC_FLAGS, 0 until M12),
-// and an array's length (0 for a struct). A struct's fields follow at
-// their DefType offsets; an array's elements from GC_HEADER, each of
-// its element size. Sizes round up to 8.
+// the store's type table (bits 0-27; bits 28-31 GC_FLAGS, reserved, 0:
+// M12 dedups by the slot's old word instead, §11.8). An array's
+// header is followed by its length (GcArrayHeader); its elements start
+// at GC_ARRAYHEADER, each of its element size. A struct's fields follow
+// the header at their DefType offsets, from GC_HEADER. Sizes round up
+// to GC_GRAIN. GC_HEADER and GC_GRAIN are 4 (§11.8's footprint; M11's
+// 8 retired at M12's flip), and every use names them, never a literal.
 //
 // The type table (GcHeap.tab) holds a record per canonical struct or
 // array type, u32 words at offset r: GT_INFO, the kind (GR_*), final
@@ -1209,11 +1228,16 @@ struct ExnLanding {
 // r + GT_DISPLAY + depth(r) below ntab, tab[r + GT_DISPLAY + depth(r)]
 // == r.
 enum : i32 {
-    GC_HEADER     = 8,          // bytes of GcHeader
-    GC_PAD        = 65536,      // the cage's dead bytes below top
+    GC_HEADER     = 4,          // a struct's header, GcHeader: its first
+                                //   field's offset
+    GC_ARRAYHEADER = 8,         // an array's GcArrayHeader, its length
+                                //   at byte 4: its elements' offset
+    GC_GRAIN      = 4,          // object alignment and size unit, and the
+                                //   collector's granule (a bitmap bit)
+    GC_PAD        = 65536,      // the cage's object-free bytes below top
     GC_NOCAGE     = 16,         // the stand-in's bytes (GcHeap.nocage)
     GC_MAXSTRUCT  = GC_PAD,     // a struct object's bytes at most (LIMIT)
-    GC_MINTHRESH  = 65536,      // the trigger's floor, in bytes
+    GC_MINTHRESH  = 65536,      // the major trigger's floor, in bytes
     GC_ROOTWORDS  = 8,          // threshold >= this x root words
     GC_BYTEFUEL   = 32,         // an object costs its bytes / this
     GC_WORKFUEL   = 8,          // a collection costs its work / this
@@ -1223,20 +1247,40 @@ enum : i32 {
     GC_TYPEMASK   = (1<<28) - 1,
     GC_TABSLACK   = 4 + SWASHM_MAXSUBDEPTH + 1,   // zero words past captab
     GC_CASTFINAL  = 1<<8,       // a cast's depth immediate: target final
+    GC_YOUNG      = 1<<18,      // M12: the default nursery, 256 KiB of
+                                //   young objects between minors
+    GC_SBCAP      = 8192,       // M12: store buffer entries (u32), at
+                                //   top - GC_PAD, inside the pad; the
+                                //   next 4 x GC_SBCAP bytes the minor's
+                                //   scratch, zero between minors
+    GC_SBSOFT     = GC_SBCAP/4*3,   // M12: a barrier bringing nsb to this
+                                //   lowers limit (the next allocation
+                                //   runs a minor) without sbover
+    GC_SBEXTERN   = 1,          // M12: a store buffer entry's kind bit:
+                                //   an 8-byte extern slot, else a 4-byte
+                                //   any slot
 };
 enum : u32 { GR_STRUCT = 1, GR_ARRAY = 2, GR_BOX = 3 };
 enum : i32 { GT_INFO, GT_SIZE, GT_COUNT, GT_NTRACED, GT_DISPLAY };
 static_assert(GC_MAXSTRUCT <= GC_PAD, "every field check is sound");
-static_assert(GC_NOCAGE >= 2*GC_HEADER && GC_NOCAGE < GC_PAD);
+static_assert(GC_NOCAGE >= 2*GC_ARRAYHEADER && GC_NOCAGE < GC_PAD);
 static_assert(GC_TABSLACK == GT_DISPLAY + SWASHM_MAXSUBDEPTH + 1);
 static_assert(SWASHM_MAXSUBDEPTH < GC_CASTFINAL);
+static_assert(GC_HEADER%GC_GRAIN == 0 && GC_ARRAYHEADER%GC_GRAIN == 0);
+static_assert(GC_GRAIN == 4, "M11's 8 retired at M12's flip");
+static_assert(8*GC_SBCAP <= GC_PAD, "the buffer and its scratch fit");
+static_assert(GC_YOUNG%GC_GRAIN == 0);
 
 // The largest extent: words are 32 bits.
 [[maybe_unused]] static constexpr u64 GC_MAXEXT = 0xfffffff8u;
 
-struct GcHeader {
+struct GcHeader {               // every object's first word
     u32 type;                   // record offset | GC_FLAGS << 28
-    u32 len;                    // an array's length; 0 for a struct
+};
+
+struct GcArrayHeader {          // an array's first two words
+    u32 type;                   // as GcHeader's
+    u32 len;                    // its length
 };
 
 // What the handlers read, from the exec (x->gc) on every access: the
@@ -1247,15 +1291,21 @@ struct GcHeader {
 // returns, on every status) to gcleave (run()'s return, and before each
 // host call), so that a store's other execs, which run only inside host
 // functions or between calls, see every change. ext only grows in Wasm
-// code, by the bump, never past limit, which the region already gave
-// the cage; gc.cpp changes either copy only with both in step.
+// code, by the bump, never past limit, which the claim already gave the
+// cage; old changes only in gc.cpp (a collection), and limit only there
+// and in gcbarrier's overflow, which lowers both copies to ext; gc.cpp
+// changes either copy only with both in step. GC_PAD <= old <= ext <=
+// limit <= GcHeap.claim once caged (the stand-in: all GC_NOCAGE).
 struct GcView {
     u8  *top;                   // a word w names top - w; before gcinit
                                 //   the stand-in's (gcnocage)
     u64  ext;                   // bytes in the cage, GC_PAD included
-    u64  limit;                 // ext may grow to this without gcalloc,
-                                //   and the cage's claim on the region:
-                                //   min(the trigger, the region, gcmax)
+    u64  limit;                 // ext may grow to this without gcalloc:
+                                //   min(old + GcHeap.young, the claim),
+                                //   at least a pending allocation's need
+                                //   when that fits (M12; M11: the claim)
+    u64  old;                   // M12: the boundary; words <= old are old
+                                //   objects, words in (old, ext] young
     u32 *tab;                   // the type table; moves only when a type
                                 //   registers (an API call)
     u32  tabmask;               // captab - 1: handlers index a header's
@@ -1294,11 +1344,20 @@ struct GcHeap {                 // the store's GC heap (M11, §11.8)
     i32             mode;       // GCM_*
     u64             max;        // the cage's extent at most: conf.gcmax,
                                 //   else GC_MAXEXT, 8-aligned
-    u64             live;       // object bytes the last collection kept
-    u64             threshold;  // collect when ext - GC_PAD - live would
-                                //   pass it: max(GC_MINTHRESH, live,
-                                //   GC_ROOTWORDS x root words)
-    i64             ncollect;   // collections so far
+    u64             claim;      // M12: the cage's claim on the region, at
+                                //   or above view.limit: the region's
+                                //   end is top - claim - gcreserve(claim)
+                                //   (M11's view.limit, which the
+                                //   contract's gc.cpp keeps equal)
+    u64             young;      // M12: the nursery's bytes, conf.gcyoung
+                                //   or GC_YOUNG (gcyoungof)
+    u64             live;       // object bytes the last major kept
+    u64             threshold;  // a major collection runs when old -
+                                //   GC_PAD - live passes it: max(
+                                //   GC_MINTHRESH, live, GC_ROOTWORDS x
+                                //   root words), set by majors only
+    i64             ncollect;   // collections so far, minors included
+    i64             nminor;     // M12: minor collections so far
     i32             ntab, captab;   // type table words; captab a power
                                     //   of two, GC_TABSLACK zeros past it
     b32             exnfields;  // a record has a GK_EXN field: exception
@@ -1311,6 +1370,25 @@ struct GcHeap {                 // the store's GC heap (M11, §11.8)
                                 //   free entry holds 1<<63 | (next + 1)
                                 //   << 2 | 3, odd and past 2^32, so no
                                 //   collector touches it (gc.cpp)
+    // M12's remembered set (§11.8), emptied by every collection:
+    i32             nsb;        // store buffer entries in use, at most
+                                //   GC_SBCAP: u32 slot words at top -
+                                //   GC_PAD, each | GC_SBEXTERN for an
+                                //   extern slot (gcbarrier)
+    b32             sbover;     // a barrier found the buffer full: the
+                                //   next minor scans every old object
+                                //   and ignores the buffer's entries
+    i32             sbmax;      // nsb's high-water mark, for life
+    i64             nsbover;    // times sbover was set, for life
+    swashm_Global **remglobals; i32 nremglobals, capremglobals;
+    swashm_Table  **remtables;  i32 nremtables,  capremtables;
+                                // their own capacities: gcroot grows
+                                //   each list with its registry, both
+                                //   allocated before either commits
+    i32             youngspans; // spans[youngspans..nspans) registered
+                                //   since the last collection
+    b32             exnyoung;   // an exception made since the last
+                                //   collection holds a young word
     u64             nocage[GC_NOCAGE/8];    // the stand-in: zero for life
 };
 
@@ -1321,6 +1399,8 @@ struct GcHeap {                 // the store's GC heap (M11, §11.8)
     g->view.top   = (u8 *)(g->nocage + GC_NOCAGE/8);
     g->view.ext   = GC_NOCAGE;
     g->view.limit = GC_NOCAGE;
+    g->view.old   = GC_NOCAGE;
+    g->claim      = GC_NOCAGE;
 }
 
 [[maybe_unused]] static b32 gccaged(GcHeap *g)
@@ -1329,17 +1409,51 @@ struct GcHeap {                 // the store's GC heap (M11, §11.8)
 }
 
 // Region bytes the collector borrows below the cage's claim for an
-// extent ext (§11.8): the start and mark bitmaps, one bit per 8-byte
-// granule each, a u32 prefix count per bitmap word, and the mark stack.
-// 0 for an unused cage. The region's end is top - limit -
-// gcreserve(limit).
+// extent ext (§11.8): the start and mark bitmaps, one bit per granule
+// (GC_GRAIN bytes) each, a u32 prefix count per bitmap word, and the
+// mark stack. 0 for an unused cage. The region's end is top - claim -
+// gcreserve(claim). With M12's 4-byte granule, 20 bytes per 256.
 [[maybe_unused]] static u64 gcreserve(u64 ext)
 {
-    u64 words = (ext + 511) / 512;
+    u64 words = (ext + 64*GC_GRAIN - 1) / (64*GC_GRAIN);
     return ext ? 20*words + 4*(u64)GC_STACK : 0;
 }
 
+// M12: is w a young object's word for the barriers and the remembered
+// set (§11.8)? Above the boundary, below 2^32, 0 mod GC_GRAIN: no
+// upper bound, since a store's copy of ext lags the running exec's,
+// and a word past ext is no object (a minor's candidate check drops it).
+// For a 32-bit any word or a 64-bit extern or table word alike.
+[[maybe_unused]] static b32 gcisyoung(GcHeap *g, u64 w)
+{
+    return w>g->view.old && w<=0xffffffffu && !(w & (GC_GRAIN-1));
+}
+
+// M12: is w a young object's word by the running exec's view, bounded
+// by ext: what the bulk ops count and log (gcxop), so that a forged or
+// stale word past ext never counts, and after the op's own minor (old
+// == ext) nothing does. The single-store barrier may use gcisyoung, a
+// superset: an entry for a word past ext only costs its entry.
+[[maybe_unused]] static b32 gcisyoungin(GcView *g, u64 w)
+{
+    return w>g->old && w<=g->ext && !(w & (GC_GRAIN-1));
+}
+
+// M12: the nursery's bytes for a store configured with gcyoung: 0 for
+// GC_YOUNG, else gcyoung rounded up to GC_GRAIN, at most GC_MAXEXT.
+[[maybe_unused]] static u64 gcyoungof(u64 gcyoung)
+{
+    if (!gcyoung) {
+        return GC_YOUNG;
+    }
+    return gcyoung>GC_MAXEXT ? GC_MAXEXT
+                             : (gcyoung + GC_GRAIN - 1) & ~(u64)(GC_GRAIN-1);
+}
+
 enum : u32 { MEM_HOOKED = 1u<<8 };  // swashm_Memory.flags: from the hook
+enum : u32 { TABLE_REMEMBERED = 1u<<16 };  // swashm_Table.flags (M12):
+                                    //   in GcHeap.remtables until the
+                                    //   next collection (gcremember)
 enum : u32 { TABLE_FAMSHIFT = 8 };  // swashm_Table.flags: the element
                                     //   type's family (tablefam, M11)
 
@@ -1372,7 +1486,8 @@ struct GlobalObj {
     b32              mut;
     u32              magic;     // M_GLOBAL
     swashm_Store    *store;
-};
+    b32              remembered;    // M12: in GcHeap.remglobals until the
+};                                  //   next collection (gcremember)
 
 struct TagObj {                 // the object is the identity; imports share it
     u32              magic;     // M_TAG
@@ -2267,9 +2382,13 @@ enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
 // translator's exact maps (CodeGc), the verifier and m->typepats.
 // cvgctraced likewise for a canonical value type in s, for the
 // collectors (exception payloads by tag type, globals, tables) and the
-// registration of globals and tables (gcroot).
+// registration of globals and tables (gcroot). vtbarrier (M12): may a
+// value of type t be a young object's word, so that a store of it into
+// an object, a global or a table needs the write barrier? vtgctraced's
+// types but exn's; the translator picks the barrier forms by it.
 [[maybe_unused]] static b32 vtgctraced(swashm_Module *, ValType t);
 [[maybe_unused]] static b32 cvgctraced(swashm_Store *, u64 cv);
+[[maybe_unused]] static b32 vtbarrier(swashm_Module *, ValType t);
 
 // types.cpp. canontab makes s's type table (GcHeap.tab) with the box's
 // record at GC_BOXREC if it has none, and is a no-op once it has: every
@@ -2323,17 +2442,21 @@ enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
 //
 // gcalloc is run()'s slow path (its collecting exit), reached when ext +
 // size passes limit (always, before the cage: it makes it first, or
-// fails SWASHM_OOM): collect first if the trigger would pass, then
-// raise limit (and the claim, the region's end) as far as the trigger,
-// the region, gcmax and GC_MAXEXT allow, at least to ext + size when
-// that fits; else collect once and retry. It adds the work /
-// GC_WORKFUEL to x->debt. Then the handler reruns, and its charge pays
-// the object's bytes and (its debt path) the debt before it writes. It
-// returns
-// SWASHM_OK, or SWASHM_OOM when size does not fit even after a
-// collection, which ends the call (not resumable) and leaves the store
-// usable. x->r is synced, every frame of every exec in s is at a pause
-// point, and x->gc is the cage's state (gcleave and gcenter inside).
+// fails SWASHM_OOM), or with size 0 from a bulk op (M12). M11: collect
+// first if the trigger would pass, then raise limit (and the claim, the
+// region's end) as far as the trigger, the region, gcmax and GC_MAXEXT
+// allow, at least to ext + size when that fits; else collect once and
+// retry. M12 (§11.8): a minor collection when anything is young, then
+// a major one when old passes the trigger; the claim as far as the
+// trigger + young, limit as far as old + young within it, each at least
+// ext + size when that fits; else a major collection (if this call ran
+// none) and a retry. It adds the work / GC_WORKFUEL to x->debt. Then
+// the handler reruns, and its charge pays the object's bytes and (its
+// debt path) the debt before it writes. It returns SWASHM_OK, or
+// SWASHM_OOM when size does not fit even after a collection, which ends
+// the call (not resumable) and leaves the store usable. x->r is synced,
+// every frame of every exec in s is at a pause point, and x->gc is the
+// cage's state (gcleave and gcenter inside).
 //
 // gcnew makes an object outside run(): for constant expressions and
 // eager element segments (instance.cpp). rec its record, len an array's
@@ -2352,15 +2475,19 @@ enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
 // gcroot registers a global or table whose type cvgctraced accepts
 // (exactly one of g and t) as a store-wide root for life, at creation:
 // store.cpp's swashm_newglobal and swashm_newtable, and instance.cpp for
-// a module's own. gcspan registers an eager segment's words likewise
+// a module's own; from M12 it also reserves its entry in remglobals or
+// remtables and remembers it (gcremember), since its initial words may
+// be young. gcspan registers an eager segment's words likewise
 // (instance.cpp), unrooted once segment seg's bit in dropped is set
 // (elem.drop, or applied as active: no handler work, §10.3), dropped 0
-// for never. Both return 0 on a full
-// region, changing nothing; gcrootbytes is the region they need for ng
-// more globals, nt more tables and ns more spans, for instantiate's
-// sizing, and gcrootbound its store-independent bound, amortized at 4
-// entries each (§3.8). gcbound is swashm_gcbytes' arithmetic, -1 for a
-// bad argument.
+// for never; a minor collection visits the spans registered since the
+// last collection (GcHeap.youngspans). Both return 0 on a full region,
+// changing nothing; gcrootbytes is the region they need for ng more
+// globals, nt more tables and ns more spans (M12: their remembered
+// lists' room included), for instantiate's sizing, and gcrootbound its
+// store-independent bound, amortized at 4 entries each (§3.8).
+// gcbound is swashm_gcbytes' arithmetic (M12: young the nursery, 0 for
+// GC_YOUNG, as swashm_Config.gcyoung), -1 for a bad argument.
 //
 // gcword is cvword's GC part (store.cpp): whether w is a word of
 // canonical type cv in s, for a cv cvgctraced accepts or i31: null only
@@ -2372,7 +2499,46 @@ enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
 // gcexnmark marks a payload's GC word into gcexntrace's mark (above).
 // gcverify walks the heap and checks every object, record, traced word
 // and root (stress mode, swashm_testgc, unit_gc.inc), returning 0 on
-// the first violation.
+// the first violation; from M12 also the generations: the boundary on
+// an object edge, and every young word in an old object's traced field,
+// a traced global, table element, span word or exception payload slot
+// covered by the remembered set (§11.8).
+//
+// M12 (§11.8's generations). gcalloc runs a minor collection when it
+// is reached with anything young (ext > old), and a major one, M11's
+// whole collection, when old then passes the trigger (GC_PAD + live +
+// threshold), or when the allocation still does not fit; gcalloc(x, 0)
+// is a bulk op's request for a minor (gcxop: its barrier entries would
+// not fit the store buffer). gcminor is a minor collection alone, with
+// gccollect's preconditions, returning its work (swashm_testgcminor);
+// both kinds leave old == ext and the remembered set empty. The store
+// buffer may name a slot more than once (complete, not duplicate-free),
+// so the minor updates its slots in two phases: every entry's new word
+// computed from the slots' original contents into the scratch after
+// the buffer, then written; with sbover it ignores the entries, since
+// its walk of the old objects visits every slot once (§11.8).
+// gcbarrier is the write barrier's slow path, run() calling it (inline
+// or through interp.cpp) once a store of word v into a slot of the
+// object w found v young (gcisyoung), w old (w <= old) and the slot's
+// previous word not young: entry is the slot's word, top - its address,
+// | GC_SBEXTERN for an 8-byte extern slot. It appends entry to the
+// store buffer, or, when it is full, sets GcHeap.sbover (the next minor
+// scans every old object) and lowers x->gc.limit and the store's
+// view.limit to x->gc.ext, so the next allocation collects; an append
+// that brings nsb to GC_SBSOFT lowers both limits too, without sbover.
+// Never collects, so a store is no pause point. gcremember remembers
+// exactly one of g, a traced global, and t, a traced table, until the
+// next collection, once (its flag), when gcrooted accepts its type (the
+// predicate gcroot registered it by; anything else, and s == 0, it
+// ignores); the callers decide when: a store of a young word
+// (GLOBALSETREF, TABLESETREF, the table helpers, the API's setters), a
+// table.copy from a remembered table, a table.init while anything is
+// young. It never fails: gcroot reserved the lists' room at
+// registration (capremglobals, capremtables), which it affirms.
+[[maybe_unused]] static i64  gcminor(swashm_Store *);
+[[maybe_unused]] static void gcbarrier(swashm_Exec *, u32 entry);
+[[maybe_unused]] static void gcremember(swashm_Store *, swashm_Global *g,
+                                        swashm_Table *t);
 [[maybe_unused]] static b32  gcinit(swashm_Store *);
 [[maybe_unused]] static i32  gcalloc(swashm_Exec *, u64 size);
 [[maybe_unused]] static u32  gcnew(swashm_Store *, u32 rec, u32 len);

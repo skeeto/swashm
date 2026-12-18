@@ -315,6 +315,9 @@ static i64 memxop(swashm_Instance *inst, Cell *ip, u64 *fp, i64 fuel, i32 op)
         if (t0 >= tab->size) XTRAP(SWASHM_TRAP_TABLE);
         if (badref(inst->store, tab, XD)) XTRAP(SWASHM_TRAP_INTERNAL);
         tab->elems[(uptr)t0] = XD;
+        if (gcisyoung(&inst->store->gc, XD)) {  // M12: the barrier
+            gcremember(inst->store, 0, tab);
+        }
         break;
     case IR_TABLEGROW64:                    // r.d old size or -1, r.a init,
         tab = inst->tables[ip[2].w.lo];     //   r.b n; w.lo table
@@ -440,11 +443,11 @@ static u8 *gcfieldend(swashm_Exec *x, u32 w, u32 fe)
 [[gnu::noinline]]
 static u8 *gcelemat(swashm_Exec *x, u32 w, u32 i, u32 s)
 {
-    u64 u = (u64)w - 8;
-    if (u > x->gc.ext - 8) {
+    u64 u = (u64)w - GC_ARRAYHEADER;
+    if (u > x->gc.ext - GC_ARRAYHEADER) {
         return 0;
     }
-    if (i >= *(GcField32 *)(x->gc.top - u - 4)) {
+    if (i >= *(GcField32 *)(x->gc.top - w + 4)) {
         return (u8 *)1;
     }
     if (((u64)i + 1)*s > u) {
@@ -457,7 +460,8 @@ static u8 *gcelemat(swashm_Exec *x, u32 w, u32 i, u32 s)
 [[gnu::noinline]]
 static u8 *gcheadat(swashm_Exec *x, u32 w)
 {
-    return (u64)w - 8 > x->gc.ext - 8 ? 0 : x->gc.top - w;
+    u64 u = (u64)w - GC_ARRAYHEADER;
+    return u > x->gc.ext - GC_ARRAYHEADER ? 0 : x->gc.top - w;
 }
 
 // Would b more bytes pass the limit?
@@ -490,13 +494,29 @@ static u64 gcbump(swashm_Exec *x, u64 b)
 [[gnu::noinline]]
 static u64 gcarraybytes(u32 n, i32 lg)
 {
-    return (((u64)n << lg) + 15) & ~(u64)7;
+    u64 b = ((u64)n << lg) + GC_ARRAYHEADER;
+    return (b + GC_GRAIN - 1) & ~(u64)(GC_GRAIN - 1);
 }
 
 [[gnu::noinline]]
 static b32 gcsrcout(u32 s, u32 n, i32 lg, u64 len)
 {
     return (u64)s + ((u64)n << lg) > len;
+}
+
+// The barrier's tests (M12): is v a young word (gcisyoung by the
+// exec's boundary), does w name an old object? h_gc.inc's GCYOUNG32,
+// GCYOUNG64 and GCOLD.
+[[gnu::noinline]]
+static b32 gcyoungO0(swashm_Exec *x, u64 v)
+{
+    return !(v & (GC_GRAIN-1)) && v>x->gc.old && v<=0xffffffffu;
+}
+
+[[gnu::noinline]]
+static b32 gcoldO0(swashm_Exec *x, u32 w)
+{
+    return w <= x->gc.old;
 }
 #else
 #  define GCO0CALL 0
@@ -654,11 +674,11 @@ static i32 gctest(swashm_Exec *x, u64 w, u32 k)
     if (w & 1) {
         return (k & 0xff) == CK_EQ;         // an i31
     }
-    if ((w & 7) || w>0xffffffff) {
+    if ((w & (GC_GRAIN-1)) || w>0xffffffff) {
         return 0;                           // a host word
     }
-    u64 u = w - 8;
-    if (u > g->ext - 8) {
+    u64 u = w - GC_HEADER;                  // the record only
+    if (u > g->ext - GC_HEADER) {
         return -1;
     }
     u32 r = *(GcField32 *)(g->top - w) & GC_TYPEMASK;
@@ -697,11 +717,11 @@ static i32 gccast(swashm_Instance *inst, swashm_Exec *x, u64 w, u64 tk)
         CanonType *ft = ((swashm_Func *)(uptr)w)->type;
         return ft==inst->types[t] || canonsub(ft, inst->types[t]);
     }
-    if ((w & 7) || w>0xffffffff) {
+    if ((w & (GC_GRAIN-1)) || w>0xffffffff) {
         return 0;                           // an i31, a host word
     }
-    u64 u = w - 8;
-    if (u > g->ext - 8) {
+    u64 u = w - GC_HEADER;                  // the record only
+    if (u > g->ext - GC_HEADER) {
         return -1;
     }
     u32 r = *(GcField32 *)(g->top - w) & GC_TYPEMASK;
@@ -727,15 +747,107 @@ static i32 gccastO0(swashm_Instance *inst, swashm_Exec *x, u64 w, u32 t,
 }
 #endif
 
+// M12's barrier for the bulk ops (§11.8), gcxop's. gcxyoung counts the
+// young words (gcisyoungin) among n stored words from p, each 1 << lg
+// bytes (4, an any word, or 8, an extern word or an eager segment's
+// span word, any truncated to its 32 bits), counting no further once
+// past room. gcxlog appends to the store buffer, as gcbarrier does, an
+// entry for every element of n from p (1 << lg bytes each, kind
+// GC_SBEXTERN or 0) holding a young word, with no previous-word test:
+// the count made room for them, cap the buffer's (0 in stress mode 3).
+// An append reaching the soft limit lowers both limits to ext, so the
+// next allocation runs a minor; a full buffer, which only a broken
+// count would meet, sets sbover and lowers them too.
+[[gnu::noinline]]
+static i64 gcxyoung(GcView *g, u8 *p, u64 n, i32 lg, b32 any, i64 room)
+{
+    i64 k = 0;
+    for (u64 j = 0; j<n && k<=room; j++) {
+        u64 w = lg==2 ? *(GcField32 *)(p + 4*j) : *(GcField64 *)(p + 8*j);
+        k += gcisyoungin(g, any ? (u32)w : w);
+    }
+    return k;
+}
+
+// Does any of the n words from p, each 1 << lg bytes, pass gcisyoungin?
+// gcxlog's pre-scan: branchless, a loop per width, the bounds in
+// registers, so that it vectorizes. An old array's bulk store rarely
+// holds a young word, but while anything is young every one must be
+// tested: gc_refs's 256-word array.copy into an old array, beside a
+// young garbage array, ran 1.06x master's time on the M4 (clang) with
+// each word tested in gcxlog's loop, 12 instructions a word, 2 here.
+static b32 gcxanyyoung(GcView *g, u8 *p, u64 n, i32 lg)
+{
+    u64 lo   = g->old + 1;
+    u64 span = g->ext - g->old;             // ext > old (gcxop's bar)
+    u32 hit  = 0;                           // some lo <= w < lo + span
+    if (lg == 2) {                          // ext <= GC_MAXEXT: 32 bits
+        u32 lo32   = (u32)lo;
+        u32 span32 = (u32)span;
+        for (u64 j = 0; j < n; j++) {
+            u32 w = *(GcField32 *)(p + 4*j);
+            hit |= (u32)(w-lo32 < span32) & (u32)!(w & (GC_GRAIN-1));
+        }
+    } else {
+        for (u64 j = 0; j < n; j++) {
+            u64 w = *(GcField64 *)(p + 8*j);
+            hit |= (u32)(w-lo < span) & (u32)!(w & (GC_GRAIN-1));
+        }
+    }
+    return hit;
+}
+
+[[gnu::noinline]]
+static void gcxlog(swashm_Exec *x, u8 *p, u64 n, i32 lg, u32 kind, i64 cap)
+{
+    GcView *g    = &x->gc;
+    GcHeap *h    = &x->store->gc;
+    u8     *sb   = g->top - GC_PAD;
+    i32     nsb  = h->nsb;
+    if (!gcxanyyoung(g, p, n, lg)) {
+        return;                             // nothing to log
+    }
+    for (u64 j = 0; j < n; j++) {
+        u8 *q = p + (j<<lg);
+        u64 w = lg==2 ? *(GcField32 *)q : *(GcField64 *)q;
+        if (!gcisyoungin(g, w)) {
+            continue;
+        } else if (h->nsb == GC_SBCAP) {
+            h->sbover = 1;
+            h->nsbover++;
+            break;
+        }
+        *(GcField32 *)(sb + 4*(uz)h->nsb++) = (u32)(g->top - q) | kind;
+    }
+    h->sbmax = h->sbmax>h->nsb ? h->sbmax : h->nsb;
+    i64 soft = cap==GC_SBCAP ? (i64)GC_SBSOFT : 0;
+    if (h->sbover || (h->nsb>nsb && h->nsb>=soft)) {
+        g->limit       = g->ext;
+        h->view.limit  = g->ext;
+    }
+}
+
 // The bulk array ops, out of line as memxop's (above), with its
 // protocol: the fuel register after the charge; or a trap code negated;
 // or -64 less the charge that failed, for run() to refuel and rerun the
-// op. Each checks the array (NULLARRAY for null, INTERNAL for a word
-// outside the cage), then its ranges (ARRAY, then the segment's:
+// op; or GCX_COLLECT (M12), for run() to collect, gcalloc(x, 0), and
+// rerun the op. Each checks the array (NULLARRAY for null, INTERNAL for
+// a word outside the cage), then its ranges (ARRAY, then the segment's:
 // MEMORY for data, TABLE for elements), then that the elements lie
 // inside the object as the header claims them (INTERNAL), all with the
-// element size of the op's static type, then charges n x size / 32,
-// then writes (§11.8). Nothing is written on a failure.
+// element size of the op's static type, then tests the charge, n x
+// size / 32 and x->debt (a bulk op's own minor puts its work there,
+// which nothing else would pay before the call returns). Then M12's
+// barrier, for reference elements stored into an old array while
+// anything is young and the buffer has not overflowed: only when the
+// stores could overflow the buffer, it counts the young words they
+// store (gcisyoungin, stopping past the room left), and if they would,
+// moves the charge into the debt, unpaid, and asks for a minor, after
+// which old == ext and the rerun counts nothing. Otherwise it pays the
+// charge and the debt, clearing it, writes (§11.8), and logs every
+// destination slot then holding a young word. Nothing is written on a
+// failure.
+enum : i64 { GCX_COLLECT = -0x7fffffffffffffff - 1 };
 [[gnu::noinline]]
 static i64 gcxop(swashm_Instance *inst, swashm_Exec *x, Cell *ip, u64 *fp,
                  i64 fuel, i32 op)
@@ -743,31 +855,28 @@ static i64 gcxop(swashm_Instance *inst, swashm_Exec *x, Cell *ip, u64 *fp,
     GcView *g = &x->gc;
     #ifdef SWASHM_TEST
     i32 frame = testframe(inst, ip);        // slot checks (§7.7 rule 7)
+    i64 cap   = testhooks.gcstress==3 ? 0 : GC_SBCAP;
     #  define XS(s) (*testslot(fp, (s), frame))
     #else
+    i64 cap   = GC_SBCAP;
     #  define XS(s) fp[s]
     #endif
     #define XTRAP(k)    return -(i64)(k)
-    #ifndef SWASHM_BENCH_NOFUEL
-    #  define XCHARGE(n)                                                    \
-        do { if ((i64)(n) > fuel) return -64 - (i64)(n);                   \
-             fuel -= (i64)(n); } while (0)
-    #else
-    #  define XCHARGE(n)  (void)(n)
-    #endif
-    // The array word w's offset past its header, u = w - 8, checked
+    // The array word w's offset past its header, u = w - GC_ARRAYHEADER,
+    // checked
     #define XARRAY(u, w)                                                    \
-        u = (u64)(u32)(w) - 8;                                              \
-        if (u > g->ext - 8) {                                               \
+        u = (u64)(u32)(w) - GC_ARRAYHEADER;                                 \
+        if (u > g->ext - GC_ARRAYHEADER) {                                  \
             XTRAP((u32)(w) ? SWASHM_TRAP_INTERNAL : SWASHM_TRAP_NULLARRAY); \
         }
-    #define XLEN(u)     (u64)*(GcField32 *)(g->top - (u) - 4)
+    #define XLEN(u)     (u64)*(GcField32 *)(g->top - (u) - GC_ARRAYHEADER + 4)
     #define XELEM(u, i) (g->top - (u) + ((i)<<lg))
 
-    DefType *d  = inst->module->types + ip[2].w.lo;    // the static type
-    i32      lg = __builtin_ctz(d->size | 16);   // at most 4
-    u64      u  = 0, v = 0;
-    u64      i  = 0, s = 0, n = 0;
+    DefType *d    = inst->module->types + ip[2].w.lo;  // the static type
+    i32      lg   = __builtin_ctz(d->size | 16);    // at most 4
+    i32      kind = d->fields[0].kind;
+    u64      u    = 0, v = 0;
+    u64      i    = 0, s = 0, n = 0;
     switch (op) {
     case IR_ARRAYFILL:                      // r.d value, r.a array, r.b i,
     case IR_ARRAYFILLV:                     //   r.c n
@@ -776,9 +885,7 @@ static i64 gcxop(swashm_Instance *inst, swashm_Exec *x, Cell *ip, u64 *fp,
         n = (u32)XS(ip[1].r.c);
         if (i+n > XLEN(u)) XTRAP(SWASHM_TRAP_ARRAY);
         if ((i+n)<<lg > u) XTRAP(SWASHM_TRAP_INTERNAL);
-        XCHARGE((n<<lg) / 32);
         (void)XS(ip[1].r.d + (op==IR_ARRAYFILLV));  // checked slots
-        gcsplat(XELEM(u, i), n, lg, fp + ip[1].r.d);
         break;
     case IR_ARRAYCOPY:                      // r.d dst, r.a d, r.b src,
         XARRAY(u, XS(ip[1].r.d));           //   r.c s; w.hi n's slot
@@ -788,8 +895,6 @@ static i64 gcxop(swashm_Instance *inst, swashm_Exec *x, Cell *ip, u64 *fp,
         n = (u32)XS(ip[2].w.hi);
         if (i+n > XLEN(u) || s+n > XLEN(v)) XTRAP(SWASHM_TRAP_ARRAY);
         if ((i+n)<<lg > u || (s+n)<<lg > v) XTRAP(SWASHM_TRAP_INTERNAL);
-        XCHARGE((n<<lg) / 32);
-        xmov(XELEM(u, i), XELEM(v, s), (iz)(n<<lg));
         break;
     case IR_ARRAYINITDATA:                  // r.d array, r.a d, r.b s,
     case IR_ARRAYINITELEM:                  //   r.c n; w.hi the segment
@@ -806,22 +911,70 @@ static i64 gcxop(swashm_Instance *inst, swashm_Exec *x, Cell *ip, u64 *fp,
             XTRAP(SWASHM_TRAP_TABLE);
         }
         if ((i+n)<<lg > u) XTRAP(SWASHM_TRAP_INTERNAL);
-        XCHARGE((n<<lg) / 32);
-        if (op == IR_ARRAYINITDATA) {
-            gcdata(XELEM(u, i), inst->module->datas[ip[2].w.hi].bytes.data
-                                + (uptr)s, n, lg);
-        } else if (!gcelems(inst, ip[2].w.hi, s, n, XELEM(u, i), lg)) {
-            XTRAP(SWASHM_TRAP_INTERNAL);
-        }
         break;
     default:
         XTRAP(SWASHM_TRAP_INTERNAL);        // not an outlined op
+    }
+
+    i64 cost = (i64)((n<<lg) / 32);
+    #ifndef SWASHM_BENCH_NOFUEL
+    if (cost+x->debt > fuel) {
+        return -64 - (cost + x->debt);
+    }
+    #endif
+
+    // The barrier (above): u + GC_ARRAYHEADER is the destination's word
+    GcHeap *h   = &x->store->gc;
+    b32     any = kind == GK_ANY;
+    b32     bar = (any || kind==GK_EXTERN) && op!=IR_ARRAYINITDATA &&
+                  u+GC_ARRAYHEADER<=g->old && g->ext>g->old && !h->sbover;
+    if (bar && h->nsb+(i64)n>cap) {
+        i64 room = cap>h->nsb ? cap - h->nsb : 0;
+        i64 k    = 0;
+        if (op == IR_ARRAYCOPY) {
+            k = gcxyoung(g, XELEM(v, s), n, lg, any, room);
+        } else if (op != IR_ARRAYINITELEM) {
+            k = gcisyoungin(g, any ? (u32)XS(ip[1].r.d) : XS(ip[1].r.d));
+            k = k ? (i64)n : 0;
+        } else if (inst->elemwords && inst->elemwords[ip[2].w.hi]) {
+            k = gcxyoung(g, (u8 *)(inst->elemwords[ip[2].w.hi] + s), n, 3,
+                         any, room);
+        }                                   // a lazy segment: no words
+        if (k > room) {
+            x->debt += cost;                // the rerun pays it
+            return GCX_COLLECT;
+        }
+    }
+    #ifndef SWASHM_BENCH_NOFUEL
+    fuel    -= cost + x->debt;
+    x->debt  = 0;
+    #endif
+
+    switch (op) {
+    case IR_ARRAYFILL:
+    case IR_ARRAYFILLV:
+        gcsplat(XELEM(u, i), n, lg, fp + ip[1].r.d);
+        break;
+    case IR_ARRAYCOPY:
+        xmov(XELEM(u, i), XELEM(v, s), (iz)(n<<lg));
+        break;
+    case IR_ARRAYINITDATA:
+        gcdata(XELEM(u, i), inst->module->datas[ip[2].w.hi].bytes.data
+                            + (uptr)s, n, lg);
+        break;
+    case IR_ARRAYINITELEM:
+        if (!gcelems(inst, ip[2].w.hi, s, n, XELEM(u, i), lg)) {
+            XTRAP(SWASHM_TRAP_INTERNAL);
+        }
+        break;
+    }
+    if (bar) {
+        gcxlog(x, XELEM(u, i), n, lg, any ? 0 : GC_SBEXTERN, cap);
     }
     return fuel;
 
     #undef XS
     #undef XTRAP
-    #undef XCHARGE
     #undef XARRAY
     #undef XLEN
     #undef XELEM
@@ -868,6 +1021,26 @@ register u64  *fp asm("x20");
 #  define RUNALIGN 256
 #else
 #  define RUNALIGN 64
+#endif
+//
+// RUNPIN(k), at the head of a cold handler, puts the code after it at k
+// mod 64 within run() (clang on arm64, optimized; elsewhere nothing), so
+// that the handlers after it, up to the next pin, keep their placement
+// in cache lines and fetch blocks whatever the code before them does.
+// M12 changed no 2.0 handler, but the register allocator's choices in
+// CALL and the bulk and table ops moved the rest by -16, -100 and -252
+// bytes: vm, whose hot handlers sit in all three stretches (BRTABLE,
+// I32ADDI, I32LOAD8UBRTABLE, the stores, BRCOPY, I32ADDSHLI), retired
+// the same instructions as master's but ran 1.12-1.14x its cycles on the
+// M4 (M12 gate r0). Three pins, at EXIT, DATADROP and TABLEINIT, put
+// every one back at master's offset mod 64: vm 1.00x (M12 fix interp
+// v1). Each costs a taken branch where it runs and up to 64 + k bytes.
+// After a change that moves code ahead of a pin's stretch, compare the
+// handlers' offsets (the label table) with master's and retune its k.
+#if defined(__clang__) && defined(__aarch64__) && defined(__OPTIMIZE__)
+#  define RUNPIN(k) __asm__ volatile ("b 1f\n\t.p2align 6\n\t.skip " #k "\n1:")
+#else
+#  define RUNPIN(k) (void)0
 #endif
 [[gnu::noinline, gnu::used, gnu::aligned(RUNALIGN)]]
 static i32 run(swashm_Exec *x, void *const **labels)
@@ -1128,7 +1301,8 @@ static i32 run(swashm_Exec *x, void *const **labels)
     CHAOS;
     goto *ip->h;
   collecting:                   // t0: an allocation's bytes, which pass
-    SYNC;                       //   x->gc.limit; ip at the allocating op
+    SYNC;                       //   x->gc.limit, or 0 for a bulk op's
+                                //   minor (M12); ip at the op
     x->fuel += fuel;            //   (M11, §11.8): gcalloc collects or
     fuel   = 0;                 //   grows the cage, leaving and entering
     status = gcalloc(x, t0);    //   the view, and adds its work to the
@@ -1322,24 +1496,43 @@ static i32 hostresults(swashm_Exec *x, CanonType *t, u64 *args,
 // nested exec's allocations or a collection, limit by a claim, top only
 // at the cage's first claim (ext then goes from GC_NOCAGE to at least
 // GC_PAD), tab by new types (a fresh table whenever tabmask grows;
-// records added in place keep it). So when ext, limit and tab are
+// records added in place keep it), old by a collection (M12: a minor
+// can leave ext where it was). So when ext, limit, old and tab are
 // unchanged, the whole view is, and entering copies nothing. The full
 // copies both ways cost hostcall 1.18x master's time on the M4 (clang),
 // 1.12x on biron (GCC). Forced inline: with callhostfn's two forms
 // (callhost, callhostgc) GCC called gchostenter out of line from both,
 // with registers spilled around the call (fix heap w1).
+//
+// The plain form (GC 0) skips old, 4 instructions a call, hostcall's
+// +1.9% over master (M12 review). It serves a store that was not GCM_GC
+// when the call began, and such a store has never held an object (only
+// a GC module's code and instantiation allocate, and the mode never
+// goes back), so its old equals its ext: GC_NOCAGE, or GC_PAD from
+// gcinit on. If the host makes it GCM_GC, every later collection sets
+// old to the ext it leaves, at least GC_PAD, and ext only grows after
+// that, so an old other than x's comes with an ext other than x's. That
+// holds while x->gc is the view x had at the call; a nested call on x
+// would make it a later view of a GCM_GC store, so api.cpp's enter
+// spoils x->gc.ext when a nested activation ends, and this enters.
+// The old term stays inside the test, not in a local: at -O0 GCC kept
+// such a local's 0 on the stack in the plain form, a store, a load and
+// an OR a call, and hostcall's -O0 time went 1.13-1.15x master's on the
+// M4 (cycles, at equal -O2; M12 gate v1). Inline, the constant folds
+// and the plain form's -O0 code is master's (M12 fix interp w1).
 static void gchostleave(swashm_Exec *x)
 {
     x->store->gc.view.ext = x->gc.ext;
 }
 
+template<b32 GC>
 [[gnu::always_inline]]
 static inline void gchostenter(swashm_Exec *x)
 {
     GcView *v = &x->store->gc.view;
     GcView *g = &x->gc;
     if ((v->ext ^ g->ext) | (v->limit ^ g->limit) |
-        ((uptr)v->tab ^ (uptr)g->tab)) {
+        (GC ? v->old ^ g->old : 0) | ((uptr)v->tab ^ (uptr)g->tab)) {
         gcenter(x);
     }
 }
@@ -1494,7 +1687,7 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
         gchostleave(x);
     }
     i32 status = f->fn(&hc.call);
-    gchostenter(x);
+    gchostenter<GC>(x);
     s->exns.npins = hc.npins;
     x->r.target = target;
     if (status!=SWASHM_OK && hc.keep) {

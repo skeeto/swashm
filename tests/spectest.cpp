@@ -36,7 +36,13 @@
 //                     swashm_Test.gcstress): every GC allocation that can
 //                     collect does, verified before and after; results
 //                     are the same, fuel is not (a collection's debt)
+//   --gcstress N      test build only (M12): stress mode N, 1 to 3: 1
+//                     is --stress, a major collection at every
+//                     allocation; 2 a minor one; 3 a minor one with
+//                     every write barrier overflowing the store buffer
 //   --gcmax N         swashm_Config.gcmax, the GC heap's cap (M11)
+//   --gcyoung N       swashm_Config.gcyoung, the young generation's
+//                     bytes (M12; 0, the default, for the library's)
 //   --canon           load with SWASHM_LOAD_CANONNAN; every NaN result
 //                     must then be canonical, so nan:arithmetic expects
 //                     a canonical NaN too
@@ -144,6 +150,10 @@
 //               otherwise; a failed verification is a host trap
 //               "swashm.gc: heap verifier failed"; like collect, a
 //               script calling it has ";; runner digests: test"
+//             gcminor: [] -> [], the same for a minor collection, of
+//               the young generation alone (swashm_testgcminor, M12),
+//               a failed verification "swashm.gcminor: heap verifier
+//               failed"
 //             hold: [anyref] -> [i32], roots the word (swashm_root)
 //             held: [i32] -> [anyref], a root's word (swashm_rootget)
 //             unhold: [i32] -> [], drops a root (swashm_unroot)
@@ -1409,7 +1419,7 @@ static void printgot(Output *o, swashm_Val g, u8 lane)
     } else if (fam && g.as.ref<0x100000000u && g.as.ref&1) {
         print(o, "i31 ");           // GC (M11): its signed value
         print(o, (i64)swashm_i31value(g.as.ref, 1));
-    } else if (fam && g.as.ref<0x100000000u && !(g.as.ref&7)) {
+    } else if (fam && g.as.ref<0x100000000u && !(g.as.ref&3)) {
         print(o, "object ");        // an object's word (M11), or a
         printhex(o, g.as.ref);      //   concrete function type's
     } else if (g.type==SWASHM_I32 || g.type==SWASHM_F32) {
@@ -1589,10 +1599,13 @@ static u64 digfloat(u64 h, u64 bits, i32 width, b32 exact, u8 pat)
 // What a digest takes of an extern or any word (M11): the word, but for
 // a GC object's, whose value is its place in the heap, 8, as for every
 // object: stress mode, which collects at every allocation, places them
-// elsewhere. Every word before GC, null or a host word, is its own.
+// elsewhere. An object's word is 0 mod 4 (M12's GC_GRAIN; 0 mod 8 in
+// M11, so this test is M11's too): i31s set bit 0, host words end in
+// 10 and exnref handles in 11. Every word before GC, null or a host
+// word, is its own.
 static u64 gcdigword(u64 w)
 {
-    return w && w<0x100000000u && !(w&7) ? 8 : w;
+    return w && w<0x100000000u && !(w&3) ? 8 : w;
 }
 
 // A value, read as the expected value want (or null) says: a v128 in
@@ -1720,8 +1733,10 @@ struct Runner {
     b32     verbose;
     i64     fuel;
     i64     line;                   // stop after this line, or 0
-    b32     stress;                 // --stress: GC stress mode (M11)
+    i32     stress;                 // --stress (1) or --gcstress N: GC
+                                    //   stress mode (M11, M12), or 0
     i64     gcmax;                  // --gcmax: swashm_Config.gcmax, or 0
+    i64     gcyoung;                // --gcyoung: swashm_Config.gcyoung
     Counts  total;                  // summed over the files that ran
     u64     digestsum;              // the run's digest
 };
@@ -2437,6 +2452,24 @@ static i32 hostgc(swashm_Call *call)
     return SWASHM_OK;
 }
 
+// swashm.gcminor: [] -> [], swashm.gc for a minor collection, of the
+// young generation alone (swashm_testgcminor, M12): verified, a host
+// trap "swashm.gcminor: heap verifier failed" when it fails, nothing
+// outside the test build.
+static i32 hostgcminor(swashm_Call *call)
+{
+    #ifdef SWASHM_TEST
+    File *f = (File *)call->user;
+    if (!swashm_testgcminor(f->store).verified) {
+        return swashm_trap(call,
+                           toswashm("swashm.gcminor: heap verifier failed"));
+    }
+    #else
+    (void)call;
+    #endif
+    return SWASHM_OK;
+}
+
 // swashm.hold: [anyref] -> [i32], a host root of the word (swashm_root,
 // M11), >= 1; a host trap "swashm.hold: no root" when there is none.
 static i32 hosthold(swashm_Call *call)
@@ -2571,6 +2604,7 @@ static HostFunc hostfuncs[] = {
                                   {SWASHM_I32}, 1},
     {"swashm",   "collect",       hostcollect, 0, 0, {}, {}, 0},
     {"swashm",   "gc",            hostgc,    0, 0, {}, {}, 0},
+    {"swashm",   "gcminor",       hostgcminor, 0, 0, {}, {}, 0},
     {"swashm",   "hold",          hosthold,  1, 1, {SWASHM_ANYREF},
                                   {SWASHM_I32}, 1},
     {"swashm",   "held",          hostheld,  1, 1, {SWASHM_I32},
@@ -2733,6 +2767,7 @@ static Setup setupstore(File *f)
     swashm_Config conf   = {};
     conf.reentry = REENTRY + (f->r->reenter ? 1 : 0);
     conf.gcmax   = (u64)f->r->gcmax;
+    conf.gcyoung = (u64)f->r->gcyoung;
     #ifdef SPECTEST_PAGES
     if (f->r->alloc) {
         conf.alloc    = allochook;
@@ -2861,24 +2896,29 @@ enum : i32 {
 // yields, and under --chunk after each OUTOFFUEL stop with another
 // grant while the budget lasts, and abandon any other resumable stop,
 // so that the exec is idle for the next command. Every grant pays at
-// least the stopped step, so a stop that used no fuel since the last is
-// a stall: counted, and abandoned. The message is copied into a first,
-// since a host's trap text lives only until the exec runs again.
+// least the stopped step, so a stop that used no fuel since the last,
+// and needs no more, is a stall: counted, and abandoned. (M12: a bulk
+// op that collects first moves its charge into the debt unpaid, so its
+// rerun stops again with nothing spent but a larger need, once.) The
+// message is copied into a first, since a host's trap text lives only
+// until the exec runs again.
 static swashm_Result settle(File *f, swashm_Result r, Arena *a)
 {
     swashm_Instance *inst   = r.instance;
     i32              yields = 0;
     i64              last   = -1;
+    i64              lneed  = 0;
     while (r.resumable) {
         if (r.status==SWASHM_YIELDED && yields<MAXYIELDS) {
             yields++;
         } else if (r.status==SWASHM_OUTOFFUEL && f->r->chunk) {
             i64 used = spent(f);
-            if (used == last) {
+            if (used==last && r.need<=lneed) {
                 f->stalls++;
                 break;
             }
-            last = used;
+            last  = used;
+            lneed = r.need;
             Grant g = regrant(f->r->chunk, swashm_fuel(f->exec), f->unpaid,
                               r.need);
             if (!g.ok) {
@@ -4995,7 +5035,10 @@ static Str usagetext =
 "  --census-work P  the census's work limit, P% of the budget (25)\n"
 "  --plain          plain translation (test build)\n"
 "  --stress         GC stress mode: collect at every allocation (test build)\n"
+"  --gcstress N     GC stress mode N: 1 major, 2 minor, 3 minor and every\n"
+"                   store buffer overflowing (test build)\n"
 "  --gcmax N        cap the GC heap at N bytes (swashm_Config.gcmax)\n"
+"  --gcyoung N      the GC heap's young generation (swashm_Config.gcyoung)\n"
 "  --canon          load with SWASHM_LOAD_CANONNAN: NaN results canonical\n"
 "  --chunk Q        fuel in grants of max(Q, need), resuming until done\n"
 "  --reenter        call every action through a nested host call\n"
@@ -5083,10 +5126,12 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
             i++;
         } else if (a=="--fuel" || a=="--line" || a=="--chunk" ||
                    a=="--census-work" || a=="--expect-commands" ||
-                   a=="--expect-passed" || a=="--gcmax") {
+                   a=="--expect-passed" || a=="--gcmax" ||
+                   a=="--gcyoung" || a=="--gcstress") {
             i64 n = parsecount(value);
             if (n<0 || (a=="--chunk" && !n) ||
-                (a=="--census-work" && n>100)) {
+                (a=="--census-work" && n>100) ||
+                (a=="--gcstress" && (n<1 || n>3))) {
                 return usage(err, "bad value for", a);
             }
             if (a == "--fuel") {
@@ -5103,6 +5148,10 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
                 expectpassed = n;
             } else if (a == "--gcmax") {
                 r.gcmax = n;
+            } else if (a == "--gcyoung") {
+                r.gcyoung = n;
+            } else if (a == "--gcstress") {
+                r.stress = (i32)n;
             }
             i++;
         } else if (a == "--reenter") {
@@ -5153,7 +5202,7 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
     swashm_testset(&hooks);
     #else
     if (r.census || r.plain || r.stress) {
-        return usage(err, "--census, --plain and --stress need "
+        return usage(err, "--census, --plain, --stress and --gcstress need "
                      "swashm-spectest-test", {});
     }
     #endif

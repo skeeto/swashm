@@ -503,11 +503,11 @@ static void regionapi(swashm_Module *mem, swashm_Module *sub,
         swashm_ExternType g = globaltype(gcplain[i], 0);
         expect(swashm_externbytes(&g, 0) == regionobj<swashm_Global>());
     }
-    swashm_Config young = {};
+    swashm_Config young = {};               // M12: sizes nothing here
     young.gcyoung = 1;
-    expect(swashm_externbytes(&gi, &young) == -1);
-    expect(swashm_execbytes(0, &young) == -1);
-    expect(swashm_instancebytes(mem, &young) == -1);
+    expect(swashm_externbytes(&gi, &young) == swashm_externbytes(&gi, 0));
+    expect(swashm_execbytes(0, &young) == swashm_execbytes(0, 0));
+    expect(swashm_instancebytes(mem, &young) == swashm_instancebytes(mem, 0));
 
     swashm_ExternType b = {};
     expect(swashm_externbytes(0, 0) == -1);

@@ -362,7 +362,7 @@ configurations and modules alone without allocating:
 | `swashm_externbytes(type, conf)` | each extern the host makes (`swashm_newfunc` with its `swashm_newfunctype`, `swashm_newtable`, `swashm_newglobal`, `swashm_newmemory`, `swashm_newtag`), at its type |
 | `swashm_linkerbytes(entries, namebytes)` | each linker, by the names it defines |
 | `swashm_exnbytes(live, slots, roots)` | the exception heap (3.0), from the most exception bytes reachable at once, the largest payload and the exnref words a collection scans |
-| `swashm_gcbytes(live, 0, roots)` | the GC heap (`SWASHM_F_GC`), from the most object bytes reachable at once and the GC words a collection scans |
+| `swashm_gcbytes(live, young, roots)` | the GC heap (`SWASHM_F_GC`), from the most object bytes reachable at once, the config's `gcyoung` (0 for its default) and the GC words a collection scans |
 
 Their sum, with one config, holds all of these made in any order, and
 calls add nothing beyond the exception and GC heaps' bounds, whatever
@@ -655,9 +655,18 @@ gives up with `swashm_abandon`. While an exec is suspended,
 `BADCALL`; `swashm_setfuel`, `swashm_fuel`, `swashm_interrupt` and
 `swashm_backtrace` still work.
 
-The exception is a stop inside a host function's nested call (§7): the
-nested progress is lost, and the resume runs the host function again
-from the start. Its nested work must fit in the fuel of one resume, or
+One step may stop twice (GC, §7): a bulk op that stores references
+into an old array (`array.fill`, `array.copy`, `array.init_elem`)
+sometimes must first collect the young objects. It then stops once
+more, having spent nothing, with a larger `need` that includes the
+collection's work / 8; the heap has changed, but no word the host holds
+through a root, global or table is lost. Grant that need and it runs.
+So a stop that spent no fuel since the last grant is a stall only if
+its `need` did not grow.
+
+The other exception is a stop inside a host function's nested call
+(§7): the nested progress is lost, and the resume runs the host
+function again from the start. Its nested work must fit in the fuel of one resume, or
 it never finishes.
 
 That makes cooperative scheduling straightforward: run each guest for a
@@ -1177,7 +1186,8 @@ allocate objects of them (`struct.new`, `array.new` and their kin,
 also in constant expressions), and use `i31ref`, `anyref`, `eqref`,
 `structref`, `arrayref` and the conversions between `anyref` and
 `externref`. The objects live in the store's GC heap, at the back of
-the store region, which a copying collector tidies when Wasm allocates.
+the store region, which a compacting collector tidies when Wasm
+allocates.
 At the API:
 
 - **One kind of module per store.** A store takes modules loaded with
@@ -1223,21 +1233,43 @@ At the API:
   there ends the instantiation with `SWASHM_TRAP`, `SWASHM_TRAP_HOST`
   "out of memory in an initializer", and a failed instance, like a
   trap in an active segment.
-- **Region and limits.** The heap starts with 64 KiB (about 83 KB of
+- **Region and limits.** The heap starts with 64 KiB (about 87 KB of
   region with the collector's reserve) when the store first needs it:
   at the instantiation of a module with a struct or array type, else
-  at the first allocation. A store whose modules have no such type and
-  allocate nothing, such as every 1.0 or 2.0 module loaded with the
-  default features, takes no region for it. The heap grows from the
+  at the first allocation. Wasm's first allocation then claims room
+  for the young generation too, about 400 KB with the defaults, or
+  all the region has left if that is less: later instantiations,
+  `memory.grow` and host objects then find no room and are
+  `SWASHM_OOM`. Size the region with the sizing functions below,
+  which count it, or set a smaller `gcyoung` or `gcmax`. A store whose
+  modules have no such type and allocate nothing, such as every 1.0 or
+  2.0 module loaded with the default features, takes no region for it. The heap grows from the
   back of the region, up to
   `swashm_Config.gcmax` bytes (0: the region's room, at most 4 GiB). An
   allocation that finds no room even after a collection ends the call
   with `SWASHM_OOM`, not resumable; the exec is idle and the store
-  usable. `swashm_gcbytes(live, 0, roots)` bounds the heap's region
-  over the store's life (§3, "Sizing a store exactly"). The config's
-  `gcyoung` is reserved and must be 0.
+  usable. `swashm_gcbytes(live, young, roots)` bounds the heap's
+  region over the store's life (§3, "Sizing a store exactly"): pass
+  the store's `swashm_Config.gcyoung` as `young`, 0 for the default.
+- **Generations.** The collector is generational. Objects made since
+  the last collection are young; each time Wasm has allocated about
+  `swashm_Config.gcyoung` bytes (0: 256 KiB) a minor collection marks
+  and moves only the young objects, and every survivor becomes old.
+  The whole heap is collected, a major collection, only when the old
+  objects outgrow twice what the last major one kept (at least 64 KiB
+  more, and 8 bytes per root word). Most objects die young, so minor
+  collections are short. A larger `gcyoung` collects less often and
+  takes about that many more bytes of region; a smaller one fits a tight
+  region but collects more often, and each collection costs fuel.
+  Nothing changes for the host: a word is valid until Wasm next runs,
+  a root keeps one for good, and a GC global or table keeps its words
+  current, however you store them (`swashm_globalset`,
+  `swashm_tableset`, `swashm_tablegrow`, the constructors' initial
+  values): swashm notes every young word put there, so no word the host
+  stores is lost to a minor collection.
 - **Fuel.** An allocation pays its object's bytes / 32, and the
-  collections it causes their work / 8.
+  collections it causes their work / 8. A bulk op on an old array that
+  collects first stops once more with a larger `need` (§5).
 
 ```c
 // Make a point through the module's exported make(x, y) -> (ref $point),

@@ -580,12 +580,13 @@ static void gcput(u8 *p, u8 k, u64 *v)
 }
 
 // The box's record (GC_BOXREC): is w, of the any hierarchy, a box, an
-// object holding a host externref of 2^30 or more (§11.8)? Words in
-// constant expressions are the store's own, but checked anyway.
+// object holding a host externref of 2^30 or more (§11.8), its 8-byte
+// word after the header? Words in constant expressions are
+// the store's own, but checked anyway.
 static b32 gcisbox(swashm_Store *s, u64 w)
 {
     GcView *v = &s->gc.view;
-    if (!w || w&7 || w<GC_PAD+16 || w>v->ext) {
+    if (!w || w&(GC_GRAIN-1) || w<GC_PAD+GC_HEADER+8 || w>v->ext) {
         return 0;
     }
     GcHeader h = {};
@@ -679,7 +680,7 @@ static iz evalgc(swashm_Instance *inst, Reader *r, u64 *sp, iz n, iz cap)
         if (cap-(n-need) < 1) return 0;
         u32 w = gcnew(s, rec, len);
         if (!w) return INIT_OOM;
-        u8  *p = s->gc.view.top - w + GC_HEADER;
+        u8  *p = s->gc.view.top - w + GC_ARRAYHEADER;
         u64 *v = sp + n - need;
         for (u32 i = 0; op!=0x07 && i<len; i++) {
             gcput(p + (iz)i*es, k, op==0x06 ? v : v+(iz)i*vs);
@@ -846,6 +847,9 @@ static i32 initglobals(swashm_Exec *x, swashm_Instance *inst)
         }
         g->val[0] = k>=1 ? sp[0] : 0;
         g->val[1] = k>=2 ? sp[1] : 0;
+        if (gcisyoung(&inst->store->gc, g->val[0])) {
+            gcremember(inst->store, g, 0);      // M12: the barrier
+        }
     }
     for (i32 i = m->ntableimports; i < m->ntables; i++) {
         TableDef *d = m->tables + i;
@@ -858,6 +862,9 @@ static i32 initglobals(swashm_Exec *x, swashm_Instance *inst)
             u64 w = k ? sp[0] : 0;
             for (u64 j = 0; j < t->size; j++) {
                 t->elems[j] = w;
+            }
+            if (t->size && gcisyoung(&inst->store->gc, w)) {
+                gcremember(inst->store, 0, t);  // M12: the barrier
             }
         }
     }
@@ -899,9 +906,14 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
         if ((u64)e->count > t->size || off > t->size-(u64)e->count) {
             return SWASHM_TRAP_TABLE;
         }
+        b32 young = 0;
         for (i32 k = 0; k < e->count; k++) {
-            t->elems[off+(u64)k] = words ? words[k]
-                                         : itemword(inst, e->items[k]);
+            u64 w = words ? words[k] : itemword(inst, e->items[k]);
+            t->elems[off+(u64)k] = w;
+            young |= gcisyoung(&inst->store->gc, w);
+        }
+        if (young) {                            // M12: the barrier, for an
+            gcremember(inst->store, 0, t);      //   imported table
         }
         dropbit(inst->elemdropped, i);          // unroots its span too
     }

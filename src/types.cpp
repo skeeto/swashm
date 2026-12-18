@@ -32,7 +32,7 @@
 //
 // Under SWASHM_F_GC (M11, §11.8) typefields decodes struct and array
 // types, and typelayout gives them packed, prefix-stable layouts after
-// an 8-byte header, so a subtype extends its supertype's offsets.
+// a GC_HEADER-byte header, so a subtype extends its supertype's offsets.
 // typepatterns records which params and results are traced, and
 // canonrecord fills the store's flat type table: per canonical type its
 // kind, size, an inline display of supertype records, its fields' kinds
@@ -182,6 +182,15 @@ static b32 vtgctraced(swashm_Module *m, ValType t)
     }
     }
     return 0;
+}
+
+// May a value of type t be a young object's word (M12, §11.8)? Those
+// of vtgctraced's types but exn: a store of one into an old object, a
+// traced global or table carries a write barrier; other stores, of
+// i31, none, noextern, exn and function words, never need one.
+static b32 vtbarrier(swashm_Module *m, ValType t)
+{
+    return (t & 0xff)!=HT_EXN && vtgctraced(m, t);
 }
 
 
@@ -508,13 +517,16 @@ static u8 typekind(DefType *types, iz ndone, ValType t)
 }
 
 // A struct or array type's layout (§11.8): every field's kind, a struct's
-// fields packed in order from GC_HEADER, each at its size's alignment
-// (8 at most), so a declared subtype's prefix keeps its supertype's
-// offsets. Returns DefType.size: a struct's bytes rounded up to 8, an
-// array element's bytes.
+// fields packed in order from GC_HEADER, each at its size's alignment,
+// GC_GRAIN at most (M12's 4: i8 anywhere, i16 even, all else 0 mod 4;
+// M11's 8), so a declared subtype's prefix keeps its supertype's
+// offsets. Returns DefType.size: a struct's bytes rounded up to
+// GC_GRAIN, at least GC_HEADER (an empty struct is its header), an
+// array element's bytes (elements start at GC_ARRAYHEADER).
 static u32 typelayout(DefType *types, iz ndone, DefType *t)
 {
-    u32 off = GC_HEADER;
+    u32 grain = GC_GRAIN;
+    u32 off   = GC_HEADER;
     for (i32 i = 0; i < t->nparams; i++) {
         FieldType *f = t->fields + i;
         f->kind = typekind(types, ndone, f->type);
@@ -523,12 +535,12 @@ static u32 typelayout(DefType *types, iz ndone, DefType *t)
             f->off = 0;
             return size;
         }
-        u32 align = size<8 ? size : 8;
+        u32 align = size<grain ? size : grain;
         off    = (off + align - 1) & ~(align - 1);
         f->off = off;
         off   += size;
     }
-    return (off + 7) & ~7u;
+    return (off + grain - 1) & ~(grain - 1);
 }
 
 // Value v of a type in the group at g, in the module-canonical form: an
@@ -1044,11 +1056,12 @@ static void *canontake(Arena *a, iz size)
 // array element's GK_ kind), GT_NTRACED, the display (each ancestor's
 // record, its own last), then a struct's fields and the traced ones,
 // each off << 4 | kind. An array whose element kind is traced (GK_ANY,
-// GK_EXTERN, GK_EXN) has one traced entry, GC_HEADER << 4 | kind, and
-// no field list. The table is made with the box's record at GC_BOXREC,
-// by the first record or canontab, and grows by doubling its power-of-
-// two capacity, GC_TABSLACK zero words always past it (the handlers'
-// masked reads). Old tables stay in the region: canonbytes and
+// GK_EXTERN, GK_EXN) has one traced entry, its first element's,
+// GC_ARRAYHEADER << 4 | kind, and no field list. The table is made with
+// the box's record at GC_BOXREC (GC_HEADER + 8 bytes, its word at
+// GC_HEADER), by the first record or canontab, and grows by doubling
+// its power-of-two capacity, GC_TABSLACK zero words always past it (the
+// handlers' masked reads). Old tables stay in the region: canonbytes and
 // canonbound count every allocation, sized for the deepest display a
 // declared supertype could give. A store past 2^28 words is LIMIT
 // "module too complex", which canonfind reports at a module's first
@@ -1152,7 +1165,7 @@ static void canontabroom(swashm_Store *s, i64 n)
     if (fresh) {
         u32 *box = tab + GC_BOXREC;     // one untraced 8-byte host word
         box[GT_INFO]    = GR_BOX | 1u<<7;
-        box[GT_SIZE]    = 2*GC_HEADER;
+        box[GT_SIZE]    = GC_HEADER + 8;
         box[GT_COUNT]   = 1;
         box[GT_NTRACED] = 0;
         box[GT_DISPLAY] = GC_BOXREC;
@@ -1198,7 +1211,7 @@ static u32 canonrecord(swashm_Store *s, CanonType *t, DefType *d)
     for (i32 i = 0; i < n; i++) {
         FieldType *f = d->fields + i;
         if (gktraced(f->kind)) {
-            u32 off = d->kind==DT_STRUCT ? f->off : (u32)GC_HEADER;
+            u32 off = d->kind==DT_STRUCT ? f->off : (u32)GC_ARRAYHEADER;
             *p++ = off<<4 | f->kind;
             h->exnfields |= f->kind == GK_EXN;
         }

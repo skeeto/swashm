@@ -424,8 +424,11 @@ typedef struct {                    // zero fields take the defaults shown
     swashm_Alloc       alloc;       // linear memory hook (memories live in
                                     //   the store region)
     void              *allocctx;    // passed to alloc
-    unsigned long long gcyoung;     // reserved for a generational GC
-                                    //   (M12): must be 0
+    unsigned long long gcyoung;     // the GC heap's young generation, in
+                                    //   bytes: a minor collection runs
+                                    //   each time about this much has
+                                    //   been allocated since the last
+                                    //   collection; 0 for 256 KiB
     unsigned long long gcmax;       // cap on the GC heap's cage, in bytes,
                                     //   0 for none (the region's room);
                                     //   a GC allocation past it, even
@@ -646,7 +649,10 @@ typedef struct {
     int                resumable;   // a stop swashm_resume can continue
     swashm_Size        import;      // SWASHM_LINKERR: import index, else -1
     long long          need;        // SWASHM_OUTOFFUEL: fuel the stopped
-                                    //   step needs
+                                    //   step needs (a GC bulk op that
+                                    //   collects first stops once more,
+                                    //   spending nothing, with a larger
+                                    //   need)
     swashm_Str         message;     // static, or a host's trap text that
                                     //   lives until the exec runs again
     swashm_Instance   *instance;    // instantiate: the instance, also when
@@ -937,21 +943,22 @@ int swashm_i31value(unsigned long long word, int issigned);
 
 // An upper bound of the region bytes a store's GC heap takes over the
 // store's life, from:
-//   live   the most object bytes reachable at once: per object 8 bytes
-//          of header plus its fields packed in order, each at its own
-//          size's alignment (i8 1 byte, i16 2, i32, f32 and the any
-//          hierarchy's references 4, i64, f64 and every other
-//          reference 8, v128 16 aligned to 8), an array's elements
-//          after the header, rounded up to 8; plus 16 per externref
-//          internalized whose payload is 2^30 or more;
-//   young  0 (reserved for a generational GC, M12);
+//   live   the most object bytes reachable at once: per struct 4 bytes
+//          of header plus its fields packed in order, i8 at any offset,
+//          i16 at an even one, every other field (i32, f32, i64, f64,
+//          v128 and every reference; the any hierarchy's take 4 bytes,
+//          other references 8) at a multiple of 4; per array 8 bytes of
+//          header and length plus its elements; each object rounded up
+//          to 4 bytes; plus 12 per externref internalized whose payload
+//          is 2^30 or more;
+//   young  the store's swashm_Config.gcyoung, 0 for its default;
 //   roots  the most GC words a collection scans: per root, GC global,
 //          element of GC tables and eager segments, and GC local or
 //          operand in live frames.
 // The cage takes 64 KiB once, then grows to about twice the live bytes
-// (at least 64 KiB more, and 8 bytes per root word), plus about 1/26
-// of it and 16 KiB for the collector. -1 for a negative argument or
-// young not 0.
+// (at least 64 KiB more, and 8 bytes per root word) plus the young
+// generation, plus about 1/13 of it and 16 KiB for the collector. -1
+// for a negative argument.
 swashm_Size swashm_gcbytes(swashm_Size live, swashm_Size young,
                            swashm_Size roots);
 

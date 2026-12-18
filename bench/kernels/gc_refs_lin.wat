@@ -1,8 +1,10 @@
 ;; gc_refs_lin (M11, design §11.8's benchmarks): gc_refs.wat's
 ;; linear-memory twin, the same i32-offset stores: node i at
 ;; 32768 + 8i (value, next offset, 0 for none), the array of node
-;; offsets at 1024 + 4i, the chunk copied by memory.copy. Hand-written;
-;; gc_refs.c is the native reference.
+;; offsets at 1024 + 4i, the chunk copied by memory.copy. gc_refs'
+;; 1 MiB of dropped garbage, which only ages its objects for M12's
+;; collector, has no counterpart here. Hand-written; gc_refs.c is the
+;; native reference.
 ;;
 ;; This is free and unencumbered software released into the public domain.
 (module

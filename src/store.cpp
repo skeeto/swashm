@@ -44,8 +44,8 @@
 // A global or table whose type the GC heap traces (cvgctraced: the any,
 // extern and exn hierarchies' traced types) is registered with it as a
 // root for life when made (gcroot), in every store, so the sizes stay
-// mode-independent. swashm_Config.gcmax caps the cage, gcyoung is
-// reserved and must be 0.
+// mode-independent. swashm_Config.gcmax caps the cage, gcyoung sizes
+// the young generation (M12, gcyoungof; 0 for GC_YOUNG).
 //
 // M7 (§11.4, memh): memories and tables of either address type. An i64
 // memory's type allows 2^48 pages and an i64 table's any u64 max, but
@@ -454,7 +454,7 @@ static StoreConf storeconf(swashm_Config *config)
         r.c = *config;
     }
     swashm_Config *c = &r.c;
-    if (c->reentry<0 || c->gcyoung) {      // gcyoung: M12's, reserved
+    if (c->reentry < 0) {
         return r;
     }
     c->mempages   = c->mempages   ? c->mempages   : SWASHM_DEFMEMPAGES;
@@ -503,6 +503,7 @@ swashm_Store *swashm_newstore(swashm_Arena *region, swashm_Config *config)
     s->span   = (uptr)(region->end - region->beg);
     s->conf   = c;
     s->gc.max = gcmaxext(c.gcmax);
+    s->gc.young = gcyoungof(c.gcyoung);     // M12
     s->gc.freeroot = -1;
     gcnocage(&s->gc);                       // no cage until one is needed
 
@@ -1049,6 +1050,9 @@ static i64 tablegrow(swashm_Store *s, swashm_Table *t, u64 n, u64 init)
         t->elems[i] = init;
     }
     t->size = size;
+    if (n && gcisyoung(&s->gc, init)) {     // M12: the barrier (§11.8)
+        gcremember(s, 0, t);
+    }
     return (i64)old;
 }
 

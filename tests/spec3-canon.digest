@@ -36,6 +36,12 @@
 # M11: the integration merge (gate r0) added the 17 gc/ files' lines
 # and ref_null's and type-rec's (258 files), every spec3 module now
 # loading with GC; no other line moved.
+# M12: the integration (gate r0) flipped GC_HEADER and GC_GRAIN to 4,
+# so objects are smaller and allocations pay fewer bytes / 32, and
+# minor collections replace majors (design 11.8): the lines of
+# gc/array, gc/array_copy, gc/array_init_data and gc/struct moved, by
+# fuel alone, and the total; SWASHM_FUELVERSION stays 1 (GC fuel was
+# never released as frozen).
 address: digest: ace9aeb0ff3cc2e8 commands 259
 align: digest: c35d6330714e4afb commands 119
 annotations: digest: 24222ce1f0c6d75e commands 10
@@ -84,10 +90,10 @@ float_misc: digest: 5cbf465aef6043a1 commands 471
 forward: digest: 007872f092ff81c7 commands 5
 func: digest: bd2543a89236a4ed commands 152
 func_ptrs: digest: 26289ed220a25422 commands 36
-gc/array: digest: 5c91ac173aa6a159 commands 54
-gc/array_copy: digest: 57caf6a722e82c00 commands 35
+gc/array: digest: 78801483d4b221be commands 54
+gc/array_copy: digest: 9fa725e1352a72d9 commands 35
 gc/array_fill: digest: 88e964c3c2c7ef72 commands 17
-gc/array_init_data: digest: 48d54efddf340036 commands 46
+gc/array_init_data: digest: b307ab09becc0039 commands 46
 gc/array_init_elem: digest: 41bce2783f5f47c5 commands 23
 gc/array_new_data: digest: c0e324ebe38c4890 commands 28
 gc/array_new_elem: digest: 38aaad9e32594987 commands 22
@@ -99,7 +105,7 @@ gc/i31: digest: 01e1fa7c064ca233 commands 72
 gc/ref_cast: digest: 73448aca92f928af commands 45
 gc/ref_eq: digest: a5d6291908b87da7 commands 89
 gc/ref_test: digest: 23dad3e8bc8ba7ec commands 71
-gc/struct: digest: 1fc847641f1b14a8 commands 29
+gc/struct: digest: 39df568429c0ece7 commands 29
 gc/type-subtyping: digest: 425256d017ec0139 commands 106
 global: digest: 167f4a414e67fdeb commands 120
 i32: digest: 1283e0c8b8bdd32c commands 458
@@ -294,4 +300,4 @@ utf8-custom-section-id: digest: c0b576a30c0422af commands 176
 utf8-import-field: digest: 2a769fdd8d7f40e6 commands 176
 utf8-import-module: digest: 30bdd943f58664fa commands 176
 utf8-invalid-encoding: digest: 4606e51fac5ac546 commands 0
-total: digest f7aa238d98d2e62e files 258
+total: digest ce05446b5ffeaedc files 258

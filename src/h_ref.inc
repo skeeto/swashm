@@ -95,6 +95,7 @@ L_TABLECOPY:                                // r.a d, r.b s, r.c n;
     tablecopy(tab, t0, inst->tables[ip[2].w.hi], (u32)OB, t1);
     NEXT(3);
 L_TABLEINIT:                                // r.a d, r.b s, r.c n;
+    RUNPIN(36);                          // M12 (interp.cpp)
     tab = inst->tables[ip[2].w.hi];         //   w.lo elem, w.hi table
     if (tabfam(tab) != segfam(inst, inst->module->elems+ip[2].w.lo)) {
         TRAP(SWASHM_TRAP_INTERNAL);

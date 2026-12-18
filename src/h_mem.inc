@@ -146,6 +146,7 @@ L_MEMINIT:                                  // r.a d, r.b s, r.c n; w.lo data
          inst->module->datas[ip[2].w.lo].bytes.data + (uptr)t0, (iz)t1);
     NEXT(3);
 L_DATADROP:                                 // ri.i data
+    RUNPIN(40);                          // M12 (interp.cpp)
     segdrop(inst->datadropped, (u32)ip[1].ri.i);
     NEXT(2);
 

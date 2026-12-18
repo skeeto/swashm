@@ -12,6 +12,9 @@
 // generalized: in a GC module every traced value (vtgctraced) is a node
 // slot or an alias of a traced local, nodes and spans carry patterns,
 // and each map counts the traced Wasm values at it. Owner: M11 xlat.
+// M12 xlat: the write barrier forms (xgcset; xglobal's GLOBALSETREF and
+// xmisc's TABLESETREF in xlat.cpp), chosen by vtbarrier on the static
+// types alone, so elision never moves a collection or a unit of fuel.
 //
 // Each hook is one instruction, so one tick (§6.6); the dynamic charges
 // (an allocation's bytes, a bulk op's elements, a collection's debt) are
@@ -59,20 +62,27 @@ static i32 xgcget(u8 kind, i32 s, b32 array)
     return array ? op + (IR_ARRAYGET32 - IR_STRUCTGET32) : op;
 }
 
-// The set op for a field or element of kind: REF and EXT, the traced
-// words' stores, are M12's barrier sites; exnref and funcref words go
-// as numbers (§11.8).
-static i32 xgcset(u8 kind, b32 array)
+// The set op for a field or element f, storing the operand on top of
+// the validator's stack. REF and EXT, M12's write barrier forms, store
+// any and extern words that may be young: only when vtbarrier accepts
+// both the field's type and the value's validated type (§11.8). Else
+// the plain forms, which a barrier there would never have left: an
+// any-hierarchy word as 32 bits, an extern word as 64, exnref and
+// funcref words as numbers. Plain and optimized translation read the
+// same types, so they pick alike.
+static i32 xgcset(Xlat *x, FieldType *f, b32 array)
 {
-    i32 op = 0;
-    switch (kind) {
-    case GK_I8:     op = IR_STRUCTSET8;    break;
-    case GK_I16:    op = IR_STRUCTSET16;   break;
-    case GK_I32:    op = IR_STRUCTSET32;   break;
-    case GK_V128:   op = IR_STRUCTSETV;    break;
-    case GK_ANY:    op = IR_STRUCTSETREF;  break;
-    case GK_EXTERN: op = IR_STRUCTSETEXT;  break;
-    default:        op = IR_STRUCTSET64;   break;
+    ValType v     = xopd(x, 0)->type;
+    b32     young = vtbarrier(x->m, f->type) && vtbarrier(x->m, v);
+    i32     op    = 0;
+    switch (f->kind) {
+    case GK_I8:     op = IR_STRUCTSET8;   break;
+    case GK_I16:    op = IR_STRUCTSET16;  break;
+    case GK_I32:    op = IR_STRUCTSET32;  break;
+    case GK_V128:   op = IR_STRUCTSETV;   break;
+    case GK_ANY:    op = young ? IR_STRUCTSETREF : IR_STRUCTSET32;  break;
+    case GK_EXTERN: op = young ? IR_STRUCTSETEXT : IR_STRUCTSET64;  break;
+    default:        op = IR_STRUCTSET64;  break;
     }
     return array ? op + (IR_ARRAYSET8 - IR_STRUCTSET8) : op;
 }
@@ -204,7 +214,7 @@ static void xgc(Xlat *x, i32 wop, u32 a, u32 b)
         Operand   *v = xopd(x, 0);
         u16        s = xloc(x, r);
         u16        u = xloc(x, v);
-        Cell      *c = xemit(x, xgcset(g->kind, 0));
+        Cell      *c = xemit(x, xgcset(x, g, 0));
         c[1].ri.d = u;
         c[1].ri.a = s;
         c[1].ri.i = xgcend(g);
@@ -265,7 +275,7 @@ static void xgc(Xlat *x, i32 wop, u32 a, u32 b)
         u16      rs = xloc(x, r);
         u16      is = xloc(x, i);
         u16      vs = xloc(x, v);
-        Cell    *c  = xemit(x, xgcset(f->kind, 1));
+        Cell    *c  = xemit(x, xgcset(x, f, 1));
         c[1].r.d = vs;
         c[1].r.a = rs;
         c[1].r.b = is;

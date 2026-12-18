@@ -77,6 +77,11 @@
 // 0), cell 3 the branch; F branches on failure. A br_on_cast with
 // values to move is REFTEST into a scratch slot, then BRCM (taken) or
 // BRNULL (the fail form).
+// M12's barrier forms for containers (§11.8): GLOBALSETREF and
+// TABLESETREF are GLOBALSET and TABLESET (format DX, as irops_ref.inc's)
+// for a global or table whose type vtbarrier accepts, in a GC module:
+// the store, then gcremember when the word is young (gcisyoung). Other
+// globals and tables keep the 2.0 rows, so non-GC code never pays.
 //
 // This is free and unencumbered software released into the public domain.
 //  name           format width flags
@@ -140,3 +145,5 @@ IR(BRONCAST,      BRCAST, 1, BRANCH|CHARGES|TRAPS)
 IR(BRONCASTF,     BRCAST, 1, BRANCH|CHARGES|TRAPS)
 IR(BRONCASTT,     BRCAST, 1, BRANCH|CHARGES|TRAPS|X1TYPE)
 IR(BRONCASTFT,    BRCAST, 1, BRANCH|CHARGES|TRAPS|X1TYPE)
+IR(GLOBALSETREF,  DX,    1, X1GLOBAL)            // M12: ri.d value, ri.i global
+IR(TABLESETREF,   DX,    1, TRAPS|X1TABLE)       // M12: ri.d value, ri.a index

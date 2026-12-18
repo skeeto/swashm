@@ -2496,15 +2496,18 @@ static void unit_storem11()
 {
     expect(gcbound(0, 0, 0) > 0);
 
-    // gcyoung is reserved; gcmax caps the cage, 8-aligned, at least the
-    // pad, at most GC_MAXEXT
+    // gcyoung sizes the young generation (M12: rounded up to the grain,
+    // 0 for GC_YOUNG); gcmax caps the cage, 8-aligned, at least the pad,
+    // at most GC_MAXEXT
     swashm_Config c = {};
     c.gcyoung = 1;
-    swashm_Arena r0 = storeregion(1<<12);
-    expect(!swashm_newstore(&r0, &c) && r0.beg!=r0.end);
-    expect(swashm_execbytes(0, &c) == -1);
+    swashm_Arena  r0 = storeregion(1<<12);
+    swashm_Store *s0 = swashm_newstore(&r0, &c);
+    expect(s0 && s0->gc.young==GC_GRAIN);
+    expect(swashm_execbytes(0, &c) == swashm_execbytes(0, 0));
     swashm_ExternType gi = globaltype(SWASHM_I32, 0);
-    expect(swashm_externbytes(&gi, &c) == -1);
+    expect(swashm_externbytes(&gi, &c) == swashm_externbytes(&gi, 0));
+    expect(gcyoungof(0)==GC_YOUNG && gcyoungof(~(u64)0)==GC_MAXEXT);
     struct { u64 gcmax, max; } caps[] = {
         {0, GC_MAXEXT}, {1, GC_PAD}, {100007, 100000},
         {GC_MAXEXT, GC_MAXEXT}, {~(u64)0, GC_MAXEXT},
@@ -2652,15 +2655,21 @@ static void unit_storem11()
     }
 
     // swashm_gckind over a forged cage: a struct record at GC_FIRSTREC,
-    // an array of i16 at GC_FIRSTREC+8, the box at GC_BOXREC
+    // an array of i16 at GC_FIRSTREC+8, the box at GC_BOXREC, an empty
+    // struct (its header alone) at GC_FIRSTREC+16; every word and size
+    // in GC_GRAIN and the header sizes, so it holds at 4 and 8 (M12)
     static u8  cage[GC_PAD + 256];
     static u32 tab[64];
     GcView saved = s->gc.view;
     i32    ntab  = s->gc.ntab;
     u32 bx = GC_BOXREC, st = GC_FIRSTREC, ar = GC_FIRSTREC + 8;
+    u32 em = GC_FIRSTREC + 16;
     tab[bx+GT_INFO]    = GR_BOX;
-    tab[bx+GT_SIZE]    = 16;
+    tab[bx+GT_SIZE]    = GC_HEADER + 8;     // a host word after its header
     tab[bx+GT_DISPLAY] = bx;
+    tab[em+GT_INFO]    = GR_STRUCT;
+    tab[em+GT_SIZE]    = GC_HEADER;
+    tab[em+GT_DISPLAY] = em;
     tab[st+GT_INFO]    = GR_STRUCT;
     tab[st+GT_SIZE]    = 24;
     tab[st+GT_DISPLAY] = st;
@@ -2684,7 +2693,7 @@ static void unit_storem11()
         {GC_PAD+256, ar,          ~0u, -1},    // a length past the cage
     };
     for (iz i = 0; i < countof(objs); i++) {
-        GcHeader h = {objs[i].type, objs[i].len};
+        GcArrayHeader h = {objs[i].type, objs[i].len};
         xcpy(cage + sizeof(cage) - objs[i].w, &h, sizeof(h));
     }
     for (iz i = 0; i < countof(objs); i++) {
@@ -2706,6 +2715,28 @@ static void unit_storem11()
     expect(swashm_gckind(s, swashm_externref(1ull<<50)) == SWASHM_GC_HOST);
     expect(!swashm_root(s, 0x7ffffff4) && !swashm_root(0, 0));
     expect(!swashm_root(s, GC_PAD+48));
+
+    // M12: the smallest objects, at the cage's first words. An empty
+    // struct is its header; an array needs GC_ARRAYHEADER, so a word
+    // below it is no array, whatever its header (the length unread);
+    // a box is GC_HEADER + 8 (12 bytes at M12's 4-byte header)
+    s->gc.view.ext = sizeof(cage);
+    u64        we = GC_PAD + GC_HEADER;
+    GcHeader   he = {em};
+    xcpy(cage + sizeof(cage) - we, &he, sizeof(he));
+    expect(swashm_gckind(s, we) == SWASHM_GC_STRUCT);
+    u64           wa = GC_PAD + GC_GRAIN;
+    GcArrayHeader ha = {ar, 0};
+    xcpy(cage + sizeof(cage) - wa, &ha, sizeof(ha.type));
+    expect(swashm_gckind(s, wa) ==
+           (GC_GRAIN<GC_ARRAYHEADER ? -1 : SWASHM_GC_ARRAY));
+    u64      wb = GC_PAD + GC_HEADER + 8;
+    GcHeader hb = {bx};
+    xcpy(cage + sizeof(cage) - wb, &hb, sizeof(hb));
+    expect(swashm_gckind(s, wb) == SWASHM_GC_HOST);
+    expect(gcisbox(s, wb) && gcisbox(s, GC_PAD+64));
+    expect(!gcisbox(s, wb-GC_GRAIN) && !gcisbox(s, wb+1));
+    expect(!gcisbox(s, GC_PAD+24) && !gcisbox(s, 0));
     s->gc.view = saved;
     s->gc.ntab = ntab;
 }
@@ -2910,6 +2941,189 @@ static void unit_storem11debt()
     expect(base>=0 && used==base);
 }
 
+// (module (type $s (struct (field i32)))
+//   (import "h" "t" (table $t 4 anyref))
+//   (global (export "own") anyref (struct.new $s (i32.const 5)))
+//   (table (export "tt") 2 anyref (struct.new $s (i32.const 6)))
+//   (elem (table $t) (i32.const 1) anyref
+//         (item (struct.new $s (i32.const 7))) (item (ref.i31 (i32.const 3))))
+//   (func (export "make") (param i32) (result anyref)
+//     (struct.new $s (local.get 0)))
+//   (func (export "get") (param anyref) (result i32)
+//     (struct.get $s 0 (ref.cast (ref $s) (local.get 0)))))
+static u8 wbarrier[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x03, 0x5f,
+    0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x6e, 0x60, 0x01, 0x6e, 0x01,
+    0x7f, 0x02, 0x09, 0x01, 0x01, 0x68, 0x01, 0x74, 0x01, 0x6e, 0x00, 0x04,
+    0x03, 0x03, 0x02, 0x01, 0x02, 0x04, 0x0c, 0x01, 0x40, 0x00, 0x6e, 0x00,
+    0x02, 0x41, 0x06, 0xfb, 0x00, 0x00, 0x0b, 0x06, 0x09, 0x01, 0x6e, 0x00,
+    0x41, 0x05, 0xfb, 0x00, 0x00, 0x0b, 0x07, 0x19, 0x04, 0x03, 0x6f, 0x77,
+    0x6e, 0x03, 0x00, 0x02, 0x74, 0x74, 0x01, 0x01, 0x04, 0x6d, 0x61, 0x6b,
+    0x65, 0x00, 0x00, 0x03, 0x67, 0x65, 0x74, 0x00, 0x01, 0x09, 0x13, 0x01,
+    0x06, 0x00, 0x41, 0x01, 0x0b, 0x6e, 0x02, 0x41, 0x07, 0xfb, 0x00, 0x00,
+    0x0b, 0x41, 0x03, 0xfb, 0x1c, 0x0b, 0x0a, 0x15, 0x02, 0x07, 0x00, 0x20,
+    0x00, 0xfb, 0x00, 0x00, 0x0b, 0x0b, 0x00, 0x20, 0x00, 0xfb, 0x16, 0x00,
+    0xfb, 0x02, 0x00, 0x00, 0x0b,
+};
+
+static b32 storeremembered(swashm_Global *g, swashm_Table *t)
+{
+    return g ? g->remembered : (t->flags & TABLE_REMEMBERED) != 0;
+}
+
+// The anyref word "get" reads 5 from, through the API
+static i32 storem12get(swashm_Exec *x, swashm_Instance *inst, u64 w)
+{
+    swashm_Func *get = swashm_export(inst, swashm_str("get")).as.func;
+    swashm_Val   a   = valtyped(SWASHM_ANYREF);
+    swashm_Val   v   = {};
+    a.as.ref = w;
+    swashm_Result r = swashm_call(x, get, &a, 1, &v, 1);
+    return r.status==SWASHM_OK ? v.as.i32 : -1;
+}
+
+// M12 (§11.8's write barrier, embed): every path outside Wasm code that
+// stores a GC word into a global or table remembers it when the word is
+// young: instantiation's own globals and tables (gcroot) and their
+// initializers, an active segment into an imported table, and the API's
+// setters and constructors; old, i31 and null words remember nothing,
+// and every collection empties the remembered set. Then the words, held
+// only by those containers, survive collections and still read.
+static void unit_storem12()
+{
+    swashm_Module *m = LOADW(wbarrier);
+    if (!m) {
+        return;
+    }
+    swashm_ExecConfig xc = {};
+    xc.stack  = 1<<14;
+    xc.frames = 64;
+    swashm_Config c = {};
+    c.gcyoung = 4096;
+    swashm_Arena  r = storeregion(1<<20);
+    swashm_Store *s = swashm_newstore(&r, &c);
+    swashm_Exec  *x = swashm_newexec(s, &xc);
+    expect(s && x);
+    if (!x) {
+        return;
+    }
+    GcHeap *h = &s->gc;
+    swashm_ExternType tt  = tabletype(SWASHM_ANYREF, 4, 0, 0);
+    swashm_ExternType gt  = globaltype(SWASHM_ANYREF, 1);
+    swashm_Table     *t0  = swashm_newtable(s, &tt, valtyped(SWASHM_ANYREF));
+    swashm_Extern     im  = exttable(t0);
+    expect(t0 && storeremembered(0, t0));   // gcroot remembers a new one
+    swashm_Result     res = swashm_instantiate(x, m, &im, 1);   // the cage
+    expect(res.status == SWASHM_OK && gccaged(h));
+    swashm_Table     *imp = swashm_newtable(s, &tt, valtyped(SWASHM_ANYREF));
+    swashm_Global    *hg  = swashm_newglobal(s, &gt, valtyped(SWASHM_ANYREF));
+    expect(imp && hg && storeremembered(hg, 0));
+    if (!imp || !hg) {
+        return;
+    }
+    gccollect(s);                           // a collection forgets them
+    expect(!storeremembered(hg, 0) && !storeremembered(0, imp));
+    expect(!storeremembered(0, t0));
+    expect(!h->nremglobals && !h->nremtables);
+
+    im  = exttable(imp);
+    res = swashm_instantiate(x, m, &im, 1);
+    expect(res.status == SWASHM_OK);
+    swashm_Instance *inst = res.instance;
+    if (!inst) {
+        return;
+    }
+    swashm_Global *own = swashm_export(inst, swashm_str("own")).as.global;
+    swashm_Table  *ot  = swashm_export(inst, swashm_str("tt")).as.table;
+    expect(own && ot);
+    if (!own || !ot) {
+        return;
+    }
+    u64 w5 = own->val[0];
+    u64 w6 = ot->elems[1];
+    u64 w7 = imp->elems[1];
+    expect(gcisyoung(h, w5) && gcisyoung(h, w6) && gcisyoung(h, w7));
+    expect(imp->elems[2] == 3*2+1);             // the i31
+    expect(storeremembered(own, 0) && storeremembered(0, ot));
+    expect(storeremembered(0, imp));            // the active segment
+    expect(!storeremembered(hg, 0));
+    expect(h->nremglobals==1 && h->nremtables==2);
+    expect(gcverify(s));
+
+    // The API's setters on young words; i31 and null remember nothing
+    swashm_Func *make = swashm_export(inst, swashm_str("make")).as.func;
+    swashm_Val   n5   = {};
+    n5.type   = SWASHM_I32;
+    n5.as.i32 = 5;
+    swashm_Val   y    = {};
+    gccollect(s);
+    expect(!storeremembered(own, 0) && !storeremembered(0, ot));
+    expect(!storeremembered(0, imp) && !h->nremtables && !h->nremglobals);
+    expect(h->view.old == h->view.ext);
+    w5 = own->val[0];
+    expect(!gcisyoung(h, w5) && storem12get(x, inst, w5)==5);
+    swashm_Val old = valtyped(SWASHM_ANYREF);
+    old.as.ref = w5;
+    expect(swashm_globalset(hg, old) == SWASHM_OK);
+    expect(swashm_tableset(imp, 0, old) == SWASHM_OK);
+    expect(!storeremembered(hg, 0) && !storeremembered(0, imp));
+    swashm_Val i31 = valtyped(SWASHM_ANYREF);
+    i31.as.ref = swashm_i31(9);
+    expect(swashm_globalset(hg, i31) == SWASHM_OK);
+    expect(swashm_tablegrow(imp, 1, i31) == 4);
+    expect(!storeremembered(hg, 0) && !storeremembered(0, imp));
+
+    expect(swashm_call(x, make, &n5, 1, &y, 1).status == SWASHM_OK);
+    expect(gcisyoung(h, y.as.ref) && h->view.ext>h->view.old);
+    expect(swashm_globalset(hg, y) == SWASHM_OK);
+    expect(storeremembered(hg, 0) && !storeremembered(0, imp));
+    expect(swashm_tableset(imp, 3, y) == SWASHM_OK);
+    expect(storeremembered(0, imp));
+    expect(h->nremglobals==1 && h->nremtables==1);
+    expect(swashm_globalset(hg, y)==SWASHM_OK && h->nremglobals==1);
+    expect(gcverify(s));
+
+    gccollect(s);                               // tablegrow, constructors
+    expect(!h->nremglobals && !h->nremtables);
+    expect(swashm_call(x, make, &n5, 1, &y, 1).status == SWASHM_OK);
+    expect(swashm_tablegrow(imp, 2, y) == 5);
+    expect(storeremembered(0, imp) && h->nremtables==1);
+    expect(swashm_tablegrow(ot, 0, y)==2 && !storeremembered(0, ot));
+    swashm_Global *ng = swashm_newglobal(s, &gt, y);
+    swashm_Table  *nt = swashm_newtable(s, &tt, y);
+    expect(ng && nt && storeremembered(ng, 0) && storeremembered(0, nt));
+    if (!ng || !nt) {
+        return;
+    }
+    expect(gcverify(s));
+
+    // Held by those alone, the objects survive minors and majors
+    u64 words[] = {hg->val[0], imp->elems[3], imp->elems[5], ng->val[0],
+                   nt->elems[3]};
+    for (iz i = 0; i < countof(words); i++) {
+        expect(gcisyoung(h, words[i]) == (i >= 2));     // old: the first
+    }                                                   //   two, promoted
+    gcminor(s);
+    expect(h->view.old==h->view.ext && !h->nremglobals && !h->nremtables);
+    swashm_Val big = n5;
+    big.as.i32 = 50000;
+    for (i32 k = 0; k < 2; k++) {
+        expect(storem12get(x, inst, hg->val[0]) == 5);
+        expect(storem12get(x, inst, imp->elems[3]) == 5);
+        expect(storem12get(x, inst, imp->elems[5]) == 5);
+        expect(storem12get(x, inst, ng->val[0]) == 5);
+        expect(storem12get(x, inst, nt->elems[3]) == 5);
+        expect(storem12get(x, inst, own->val[0]) == 5);
+        expect(storem12get(x, inst, ot->elems[0]) == 6);
+        expect(storem12get(x, inst, imp->elems[1]) == 7);
+        for (i32 j = 0; j < 2048; j++) {    // 4 KiB nurseries: minors
+            expect(swashm_call(x, make, &big, 1, &y, 1).status==SWASHM_OK);
+        }
+        gccollect(s);
+    }
+    expect(gcverify(s));
+}
+
 static void unit_store()
 {
     unit_storenew();
@@ -2931,6 +3145,7 @@ static void unit_store()
     unit_storem11();
     unit_storem11drop();
     unit_storem11debt();
+    unit_storem12();
 }
 
 #undef LOADW

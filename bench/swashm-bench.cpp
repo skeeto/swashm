@@ -20,6 +20,11 @@
 //   --pin CPU    Windows only: pin the process to one logical processor
 //   --region B   the store region in bytes (256 MiB, or what is left
 //                of the process arena after load's arenas if less)
+//   --gcyoung B  the store's young generation in bytes
+//                (swashm_Config.gcyoung, M12; master rejects it); in
+//                swashm-bench-test also a "gc:" line after the run:
+//                the best repetition's collections, minors, store
+//                buffer overflows and the buffer's high-water mark
 //   --loads L    load exactly L times instead of for about 20 ms; run.py
 //                times its kernels with --loads 1, as wasm3 loads once
 //   --load-only  load only, for load throughput: no N, no instance, and
@@ -305,6 +310,7 @@ struct Config {
     i32 loads;                      // 0 for about 20 ms of loads
     i32 pin;                        // -1 for none
     iz  region;                     // 0 for the default
+    i64 gcyoung;                    // 0 for the default
     i64 expect;                     // -1 for none
     b32 plain;
     b32 loadonly;
@@ -324,6 +330,7 @@ static void usage(Output *e)
         "  --expect C   fail unless the checksum is C, modulo 2^32\n"
         "  --pin CPU    pin to one logical processor (Windows only)\n"
         "  --region B   store region bytes (min(256 MiB, what is left))\n"
+        "  --gcyoung B  the store's young generation bytes (M12)\n"
         "  --loads L    load exactly L times (default: about 20 ms of loads)\n"
         "  --load-only  load only: swashm-bench --load-only FILE.wasm\n"
         "  --skip-internal  exit 77 on an internal trap or a MALFORMED load\n"
@@ -395,6 +402,13 @@ static Config parseargs(Output *e, Str *args, i32 nargs)
                 return r;
             }
             r.pin = (i32)v.value;
+        } else if (a=="--gcyoung" && hasval) {
+            ParsedInt v = parseint(args[++i], 1, (i64)1<<32);
+            if (!v.ok) {
+                print(e, "swashm-bench: --gcyoung: expected 1 to 2^32\n");
+                return r;
+            }
+            r.gcyoung = v.value;
         } else if (a=="--region" && hasval) {
             ParsedInt v = parseint(args[++i], 1, (iz)1<<28);
             if (!v.ok) {
@@ -526,6 +540,8 @@ struct Rep {
     i64 fuel;                       // consumed by the call
     u32 checksum;
     i32 exit;                       // EXIT_OK, or how to exit
+    i64 gc[4];                      // test build: collections, minors,
+                                    //   overflows, the buffer's most
 };
 
 // One repetition: a store in region, an exec, an instance and one call.
@@ -537,7 +553,9 @@ static Rep onerep(Os *os, Output *e, Config *c, swashm_Module *m,
     r.exit = EXIT_FAIL;
 
     swashm_Arena  sr = {region.beg, region.end};
-    swashm_Store *s  = swashm_newstore(&sr, 0);
+    swashm_Config sc = {};
+    sc.gcyoung = (unsigned long long)c->gcyoung;
+    swashm_Store *s  = swashm_newstore(&sr, c->gcyoung ? &sc : 0);
     if (!s) {
         print(e, "swashm-bench: no store: the store region is too small\n");
         return r;
@@ -608,6 +626,13 @@ static Rep onerep(Os *os, Output *e, Config *c, swashm_Module *m,
     r.fuel     = fuel0 - swashm_fuel(x);
     r.checksum = (u32)ret.as.i32;
     r.exit     = EXIT_OK;
+#ifdef SWASHM_TEST
+    swashm_TestGc gc = swashm_testgc(s);    // after timing: it collects
+    r.gc[0] = gc.collections - (gc.collections>0);
+    r.gc[1] = gc.minors;
+    r.gc[2] = gc.overflows;
+    r.gc[3] = gc.sbmax;
+#endif
     return r;
 }
 
@@ -811,6 +836,18 @@ static i32 bench(Os *os, Arena a, Str *args, i32 nargs)
     print(o, "\nchecksum: ");
     print(o, (i64)best.checksum);
     print(o, "\n");
+#ifdef SWASHM_TEST
+    if (c.gcyoung) {
+        print(o, "gc:       ");
+        for (i32 i = 0; i < 4; i++) {
+            if (i) {
+                print(o, " ");
+            }
+            print(o, best.gc[i]);
+        }
+        print(o, " (collections minors overflows sbmax)\n");
+    }
+#endif
     flush(o);
     i32 status = o->err ? EXIT_USAGE : EXIT_OK;
 

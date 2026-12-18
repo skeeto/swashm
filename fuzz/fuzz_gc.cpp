@@ -8,7 +8,7 @@
 // takes modules of one kind (§11.8): with the lead byte's bit 7 clear
 // smith makes a module without GC, which still loads and runs as one.
 // The module and its twin load with
-// SWASHM_F_GC, the module plainly and optimized, and up to five runs
+// SWASHM_F_GC, the module plainly and optimized, and up to six runs
 // follow, each in its own store, reentering on a side exec:
 //   P  plain, each of instantiation and the calls under CALLFUEL;
 //   O  optimized, the same;
@@ -22,7 +22,15 @@
 //   T  optimized under stress mode (swashm_Test.gcstress: every
 //      allocation that can collect does, the heap verified before and
 //      after each collection), the hook set around T's own work alone;
-//   W  the twin, optimized, with TWINSCALE times the fuel.
+//      M12: the mode rotates by input (a hash of its bytes, so the
+//      stream's draws are M11's): 1, a major collection each time; 2, a
+//      minor one; 3, a minor one with every write barrier overflowing
+//      the store buffer, so each minor walks the old generation;
+//   W  the twin, optimized, with TWINSCALE times the fuel;
+//   Y  M12: optimized with a 4 KiB young generation
+//      (swashm_Config.gcyoung), so minor collections run every few
+//      dozen allocations, between the stores into old objects, globals
+//      and tables that smith_gc.cpp makes.
 // For half the inputs every host function collects on entry, both
 // heaps, the GC heap through swashm_testgc (smith.cpp's maybecollect
 // with Host.gc), while Wasm frames below it hold references.
@@ -31,8 +39,8 @@
 //     code, need, results (GC words by smith.cpp's gcwordkey: null, i31
 //     and host words exactly, objects as one key), uncaught exceptions;
 //     P and O with the same fuel left, S with the same fuel consumed;
-//   - T ends each alike too while neither T nor O ran out of fuel (its
-//     collections, so its debt, differ: §11.8), and stops being
+//   - T and Y each end each alike too while neither it nor O ran out of
+//     fuel (its collections, so its debt, differ: §11.8), and stop being
 //     compared once either did, or they differ only in that, or a
 //     nested call stopped in either (fuzz_eh's tracks: the host's
 //     reentry hands the side what fuel the caller has left, so with
@@ -53,11 +61,19 @@
 //   - after instantiation and each call, every run's heap is collected
 //     and verified (swashm_testgc), and the live bytes left are the
 //     same in every run compared: the live set is the reachable set,
-//     whatever the run's history of collections and stops;
+//     whatever the run's history of collections and stops. M12: every
+//     run but P first collects its young generation alone
+//     (swashm_testgcminor) in stress mode, so the heap verifier runs
+//     before it, while old objects, globals, tables and payloads may
+//     hold young words: it checks the remembered set's invariant (every
+//     such word logged or remembered), and after it, that nothing is
+//     young. P collects with majors alone, so a minor that freed a
+//     reachable object leaves its run fewer live bytes than P's, and
+//     its roots unreadable;
 //   - the same globals after each call, and the same hash of memory,
 //     globals and tables at the end.
 // Seeds: fuzz/corpus/fuzz_gc's have the lead byte's bit 7 (M11) set.
-// Owner: M11 tests.
+// Owner: M11 tests; M12's runs and oracles, M12 tests.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -74,19 +90,32 @@ enum : u32 {
 
 enum {
     MAXROOTS = 16,                  // results kept rooted per run
+    YOUNG    = 4096,                // Y's swashm_Config.gcyoung (M12)
 };
 
-// Stress mode for T's work alone (swashm_testset replaces every hook)
-static void stress(b32 on)
+// Stress mode, 1 to 3, around T's work alone (swashm_testset replaces
+// every hook); 0 clears it
+static void stress(i32 level)
 {
     swashm_Test t = {};
-    t.gcstress = 1;
-    swashm_testset(on ? &t : 0);
+    t.gcstress = level;
+    swashm_testset(level ? &t : 0);
+}
+
+// T's stress mode for an input: 1 to 3 by an FNV-1a hash of its bytes,
+// which consumes nothing from the harness's stream
+static i32 stresslevel(u8 const *p, iz len)
+{
+    u32 h = 0x811c9dc5;
+    for (iz i = 0; i < len; i++) {
+        h = (h ^ p[i]) * 0x01000193;
+    }
+    return 1 + (i32)(h % 3);
 }
 
 struct GcRun {
     Run  r;
-    b32  stress;                    // T
+    i32  stress;                    // T's stress mode, else 0
     i32  roots[MAXROOTS];           // swashm_root's, 0 for none
     i32  nroots;
     i64  live;                      // the latest collection's livebytes
@@ -114,15 +143,21 @@ static b32 wtracks(Run *o, Outcome *oo)
 // call: not once either stopped, or a nested call did in either, since
 // T's collections change its fuel (§11.8), so where a reentrant call
 // on the side runs out (smith.cpp's hostreenter reads what is left).
-// While it does, the two must end alike.
+// While it does, the two must end alike. Y, with its small young
+// generation (M12), likewise.
 static b32 ttracks(GcRun *o, Outcome *oo, GcRun *t, Outcome *ot, i32 call)
 {
     if (isstop(oo->status) || isstop(ot->status) ||
         o->r.host.nestedstop || t->r.host.nestedstop) {
         return 0;
     } else if (!sameoutcome(oo, ot)) {
-        differ(call<0 ? "stress mode changed an instantiation" :
-               "stress mode changed a call", oo, ot, call);
+        b32 young = !t->stress;
+        differ(call<0 ? (young ? "a small young generation changed an "
+                                 "instantiation"
+                               : "stress mode changed an instantiation") :
+                        (young ? "a small young generation changed a call"
+                               : "stress mode changed a call"),
+               oo, ot, call);
     }
     return 1;
 }
@@ -181,9 +216,18 @@ static u64 fold(GcRun *g, swashm_Func *reader, u64 w)
     return s.status==SWASHM_OK ? (u64)res.as.i64 : 0xdead0000u + (u64)s.status;
 }
 
-// Collect and verify run g's heap; its live bytes into g->live.
-static void gccheck(GcRun *g)
+// Collect and verify run g's heap; its live bytes into g->live. Every
+// run but the reference, P, first collects its young generation alone,
+// in stress mode so that the verifier checks the remembered set before
+// it (see the header).
+static void gccheck(GcRun *g, b32 reference)
 {
+    if (!reference) {
+        stress(g->stress ? g->stress : 2);
+        swashm_TestGc m = swashm_testgcminor(g->r.store);
+        stress(0);
+        check(!!m.verified, "the GC heap failed to verify after a minor");
+    }
     stress(g->stress);
     swashm_TestGc t = swashm_testgc(g->r.store);
     stress(0);
@@ -239,20 +283,25 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     sl.budget       = CALLFUEL;
     sl.interruptpct = below(&st, 4) * 15;
 
-    // regionblock has four blocks, for P, O, T and S; W's is its own
-    static GcRun p, o, s, t, w;
-    GcRun *runs[] = {&p, &o, &s, &t, &w};
+    // regionblock has four blocks, for P, O, T and S, and sizedblock a
+    // fifth, Y's; W's is its own
+    static GcRun p, o, s, t, w, y;
+    GcRun *runs[] = {&p, &o, &s, &t, &w, &y};
     for (i32 i = 0; i < countof(runs); i++) {
         *runs[i] = GcRun{};
     }
-    t.stress = 1;
+    t.stress = stresslevel(input, len);
     b32 hasS = !rc.sameexec;
     check(setup(&p.r, regionblock(0), mp, &rc)==SETUP_OK, "setup failed: P");
     check(setup(&o.r, regionblock(1), mo, &rc)==SETUP_OK, "setup failed: O");
-    stress(1);
+    stress(t.stress);
     i32 ts = setup(&t.r, regionblock(2), mo, &rc);
     stress(0);
     check(ts == SETUP_OK, "setup failed: T");
+    RunConfig ry = rc;
+    ry.gcyoung   = YOUNG;
+    check(setup(&y.r, sizedblock(4, REGION), mo, &ry)==SETUP_OK,
+          "setup failed: Y");
     static u8 *wblock;
     if (!wblock) {
         wblock = (u8 *)malloc((uz)REGION);
@@ -275,18 +324,21 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     // Instantiation
     p.r.init = settle(&p.r, p.r.init);
     o.r.init = settle(&o.r, o.r.init);
-    stress(1);
+    stress(t.stress);
     t.r.init = settle(&t.r, t.r.init);
     stress(0);
     w.r.init = settle(&w.r, w.r.init);
+    y.r.init = settle(&y.r, y.r.init);
     Outcome op = outcome(&p.r, p.r.init, 0, 0);
     Outcome oo = outcome(&o.r, o.r.init, 0, 0);
     Outcome ot = outcome(&t.r, t.r.init, 0, 0);
     Outcome ow = outcome(&w.r, w.r.init, 0, 0);
+    Outcome oy = outcome(&y.r, y.r.init, 0, 0);
     if (!sameoutcome(&op, &oo) || op.fuel!=oo.fuel) {
         differ("plain and optimized instantiations differ", &op, &oo, -1);
     }
     b32 ttrack = ttracks(&o, &oo, &t, &ot, -1);    // T still compared
+    b32 ytrack = ttracks(&o, &oo, &y, &oy, -1);    // Y likewise
     b32 wtrack = wtracks(&o.r, &oo);
     if (wtrack) {
         ow.fuel = oo.fuel;
@@ -316,7 +368,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
                    -1);
         }
     }
-    GcRun *cmp[5];
+    GcRun *cmp[6];
     i32    ncmp = 0;
     for (i32 i = 0; i < countof(runs); i++) {
         GcRun *g = runs[i];
@@ -327,7 +379,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         if (res.resumable) {
             swashm_abandon(g->r.x);
         }
-        gccheck(g);
+        gccheck(g, g==&p);
         ready(&g->r);
     }
     ncmp = 0;
@@ -336,6 +388,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (strack) cmp[ncmp++] = &s;
     if (ttrack) cmp[ncmp++] = &t;
     if (wtrack) cmp[ncmp++] = &w;
+    if (ytrack) cmp[ncmp++] = &y;
     for (i32 i = 1; i < ncmp; i++) {
         check(cmp[i]->live == p.live, "live bytes differ after instantiate");
     }
@@ -345,19 +398,19 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     for (i32 call = 0; call < ncalls; call++) {
         Args args = genargs(&st, &e);
         i32  nres = e.sig[args.func].nresults;
-        Outcome       oc[5] = {};
-        swashm_Result rr[5] = {};
-        swashm_Val    vals[5][MAXRESULTS] = {};
-        i64           consumed[5] = {};
-        i64           throws[5]   = {};
-        i64           charged[5]  = {};
+        Outcome       oc[6] = {};
+        swashm_Result rr[6] = {};
+        swashm_Val    vals[6][MAXRESULTS] = {};
+        i64           consumed[6] = {};
+        i64           throws[6]   = {};
+        i64           charged[6]  = {};
         u64           before = twincount(&w.r, &ew);
         u64           thrown = twinthrows(&w.r, &ew);
         for (i32 i = 0; i < countof(runs); i++) {
             GcRun *g = runs[i];
             Run   *r = &g->r;
             if ((g==&s && !strack) || (g==&t && !ttrack) ||
-                (g==&w && !wtrack)) {
+                (g==&w && !wtrack) || (g==&y && !ytrack)) {
                 continue;
             }
             Exports *ex   = g==&w ? &ew : &e;
@@ -398,6 +451,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         if (ttrack) {
             ttrack = ttracks(&o, oc+1, &t, oc+3, call);
         }
+        if (ytrack) {
+            ytrack = ttracks(&o, oc+1, &y, oc+5, call);
+        }
         if (wtrack && (wtrack = wtracks(&o.r, oc+1))) {
             oc[4].fuel = oc[1].fuel;
             if (!sameoutcome(oc+1, oc+4)) {
@@ -417,10 +473,11 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         if (strack) cmp[ncmp++] = &s;
         if (ttrack) cmp[ncmp++] = &t;
         if (wtrack) cmp[ncmp++] = &w;
-        i32 idx[5];
+        if (ytrack) cmp[ncmp++] = &y;
+        i32 idx[6];
         for (i32 i = 0; i < ncmp; i++) {
             idx[i] = cmp[i]==&p ? 0 : cmp[i]==&o ? 1 : cmp[i]==&s ? 2 :
-                     cmp[i]==&t ? 3 : 4;
+                     cmp[i]==&t ? 3 : cmp[i]==&w ? 4 : 5;
         }
         if (rr[0].status == SWASHM_OK) {
             for (i32 k = 0; k < nres; k++) {
@@ -444,7 +501,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             if (rr[idx[i]].resumable) {
                 swashm_abandon(g->r.x);
             }
-            gccheck(g);
+            gccheck(g, g==&p);
         }
         for (i32 i = 1; i < ncmp; i++) {
             if (cmp[i]->live != p.live) {
@@ -491,6 +548,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     }
     u64 h = statehash(&p.r);
     check(h==statehash(&o.r) && (!strack || h==statehash(&s.r)) &&
-          (!ttrack || h==statehash(&t.r)), "states differ");
+          (!ttrack || h==statehash(&t.r)) && (!ytrack || h==statehash(&y.r)),
+          "states differ");
     return 0;
 }

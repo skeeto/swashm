@@ -405,8 +405,11 @@ static b32 slowinsn(SlowState *s, i64 at, i64 len)
     if (in.flags & (STUB|LINKED)) {
         return 0;
     }
-    if (ip[0].op >= (u64)IR_GCFIRST) {
+    if (ip[0].op>=(u64)IR_GCFIRST && ip[0].op!=IR_GLOBALSETREF &&
+        ip[0].op!=IR_TABLESETREF) {
         return slowgc(s, at);
+    } else if (ip[0].op>=(u64)IR_GCFIRST && !(m->features & SWASHM_F_GC)) {
+        return 0;                       // M12's two DX rows: GC modules
     }
     // Which formats may carry indexes, and where: MEMX and LANEMEMX
     // name a memory in cell 3, whose w.hi is 0, and cell 2 is any offset
