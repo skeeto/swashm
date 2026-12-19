@@ -1,0 +1,10 @@
+{
+  "host": "windows",
+  "files": {
+    "keep": ""
+  },
+  "junctions": {
+    "jout": "@WORK@"
+  },
+  "stdout": "ok\n"
+}

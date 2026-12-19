@@ -8,6 +8,8 @@
 #                  the static gates as CTests (top level: ON)
 #   SWASHM_TOOLS:  swashm-run, the command-line runner (tools/,
 #                  M4); the gates need only SWASHM_TESTS (top level: ON)
+#   SWASHM_WASI:   swashm-wasi, a WASI preview 1 host for running
+#                  programs, and its tests (wasi/, OFF)
 #   SWASHM_FUZZ:   fuzz targets (OFF)
 #   SWASHM_BENCH:  benchmarks (OFF)
 #   SWASHM_WERROR: warnings are errors in swashm's own targets (top
@@ -23,6 +25,7 @@ project(swashm VERSION 0.2.0 LANGUAGES CXX)
 
 option(SWASHM_TESTS  "Build tests and spec suites" ${PROJECT_IS_TOP_LEVEL})
 option(SWASHM_TOOLS  "Build swashm-run" ${PROJECT_IS_TOP_LEVEL})
+option(SWASHM_WASI   "Build swashm-wasi, a WASI host" OFF)
 option(SWASHM_FUZZ   "Build fuzz targets" OFF)
 option(SWASHM_BENCH  "Build benchmarks" OFF)
 option(SWASHM_WERROR "Treat warnings as errors" ${PROJECT_IS_TOP_LEVEL})
@@ -138,6 +141,9 @@ if(SWASHM_TOOLS OR SWASHM_TESTS)    # the gates are tests
 endif()
 if(SWASHM_FUZZ)
   add_subdirectory(fuzz)
+endif()
+if(SWASHM_WASI)                     # after fuzz: swashm_add_fuzzer
+  add_subdirectory(wasi)
 endif()
 if(SWASHM_BENCH)
   add_subdirectory(bench)

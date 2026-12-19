@@ -1,0 +1,8 @@
+{
+  "wasm": "process.wasm",
+  "args": [
+    "abort"
+  ],
+  "trap": true,
+  "stderr": "aborting\n"
+}

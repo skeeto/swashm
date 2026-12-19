@@ -1,0 +1,7 @@
+{
+  "stdout": "ok\n",
+  "files": {
+    "file": "x"
+  },
+  "wasmtime": false
+}

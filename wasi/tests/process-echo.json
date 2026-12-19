@@ -1,0 +1,13 @@
+{
+  "wasm": "process.wasm",
+  "args": [
+    "echo",
+    "a b",
+    "ünï"
+  ],
+  "env": {
+    "X": "1",
+    "EMPTY": ""
+  },
+  "stdout": "argc = 4\nargv[1] = [echo]\nargv[2] = [a b]\nargv[3] = [ünï]\nenv [EMPTY=]\nenv [X=1]\n"
+}

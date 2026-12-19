@@ -20,6 +20,18 @@ Or just compile `src/swashm.cpp` directly. For example in [w64devkit][]:
 
     $ cc -shared -nostartfiles -O2 -fno-math-errno -o swashmd.dll src/swashm.cpp
 
+## WASI
+
+A separate program, `swashm-wasi`, runs WASI preview 1 programs, with
+directories mounted into an airtight sandbox:
+
+    $ cmake -B build -DSWASHM_WASI=ON
+    $ cmake --build build --target swashm-wasi
+    $ build/wasi/swashm-wasi -d . prog.wasm arg...
+
+See [doc/wasi.md](doc/wasi.md). It's off by default: the library is the
+point.
+
 ## Notes
 
 At least up to LLVM 23 defaults to pre-standard Wasm exceptions. If your

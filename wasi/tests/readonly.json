@@ -1,0 +1,11 @@
+{
+  "files": {
+    "../ro/file": "read only\n",
+    "../ro/dir/keep": ""
+  },
+  "options": [
+    "-r",
+    "@WORK@/ro::/ro"
+  ],
+  "stdout": "ok\n"
+}

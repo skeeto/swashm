@@ -1,0 +1,8 @@
+{
+  "options": [
+    "-f",
+    "1000000"
+  ],
+  "trap": true,
+  "wasmtime": false
+}

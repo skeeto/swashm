@@ -1,0 +1,8 @@
+{
+  "wasm": "process.wasm",
+  "args": [
+    "stdin"
+  ],
+  "stdin": "hello\nworld\n",
+  "stdout": "hello\nworld\n[12 bytes]\n"
+}

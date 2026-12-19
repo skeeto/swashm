@@ -1,0 +1,11 @@
+{
+  "files": {
+    "keep": ""
+  },
+  "links": {
+    "out": "../secret",
+    "abs": "@SECRET@",
+    "up": ".."
+  },
+  "stdout": "ok\n"
+}

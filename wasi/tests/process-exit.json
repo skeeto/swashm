@@ -1,0 +1,8 @@
+{
+  "wasm": "process.wasm",
+  "args": [
+    "exit",
+    "42"
+  ],
+  "exit_code": 42
+}

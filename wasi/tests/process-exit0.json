@@ -1,0 +1,7 @@
+{
+  "wasm": "process.wasm",
+  "args": [
+    "exit",
+    "0"
+  ]
+}

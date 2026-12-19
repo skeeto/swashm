@@ -60,7 +60,9 @@ Goals:
   for everything, no libc beyond `memcpy`/`memmove`/`memset`, GCC 12+ and
   Clang 17+ only, CMake and FetchContent.
 
-Non-goals: WASI, a JIT, threads and shared memory, the text format (tests
+Non-goals: WASI in the library (`wasi/` builds swashm-wasi, a separate
+WASI preview 1 host on the public API, doc/wasi.md), a JIT, threads and
+shared memory, the text format (tests
 go through `wast2json`), legacy exception handling (`try`/`delegate`), and
 a stable binary interface (swashm is built from source with its host).
 
@@ -270,8 +272,15 @@ tools/swashm-run-test.wat
 tools/swashm-run-refs.wat
                         run/refs-*'s typed references, by wasm-tools (M9)
 tools/remote/           scripts for the remote host matrix (§9.6)
+wasi/                   swashm-wasi, a WASI preview 1 host on the public
+                        API alone, under SWASHM_WASI: wasi.cpp the
+                        portable core, main_posix.cpp and main_win32.cpp
+                        its platforms, main_test.cpp an in-memory one for
+                        wasi-unit and fuzz_wasi.cpp, spec.cmake the test
+                        driver, tests/ its own programs (doc/wasi.md)
 doc/design.md           this document
 doc/embedding.md        host guide: arenas, the hook recipes, fuel (M4)
+doc/wasi.md             swashm-wasi: usage, mounts, platforms, tests
 ```
 
 Why this split:
@@ -4059,6 +4068,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_api` (M4) | a smith module and an API script | a region store and a hooked store driven through the linker and `swashm_callraw` agree; misuse gets its documented status, never a crash |
 | `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized |
 | `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three; fuel equal in the first three, and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`) |
+| `fuzz_wasi` (`wasi/`, with `SWASHM_WASI`) | operations: guest memory writes and calls of the 46 WASI functions, with names from a dictionary of escapes and symlinks | swashm-wasi's core on its in-memory platform (`wasi/main_test.cpp`), which traps on any misuse of the platform API (a name that isn't one component, a node outside the mounts, a closed handle); every errno in range; no handle left open at the end |
 
 **smith** (`fuzz/smith.cpp`, with one `fuzz/smith_*.cpp` per feature area
 so agents extend it in parallel) turns input bytes into a valid module:
