@@ -46,7 +46,7 @@ int header_check(swashm_Arena *perm, swashm_Arena scratch, swashm_Arena *region)
     swashm_Str        bytes = {wasm, (swashm_Size)sizeof(wasm)};
     swashm_LoadConfig conf  = {SWASHM_F_V2, SWASHM_LOAD_NAMES};
     swashm_Load       ld    = swashm_load(perm, scratch, bytes, &conf);
-    swashm_Config     sconf = {0, 0, 0, 0, 0, 0, 0};
+    swashm_Config     sconf = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     swashm_Store     *store = swashm_newstore(region, &sconf);
     swashm_Exec      *exec  = swashm_newexec(store, 0);
     swashm_Type       params[2] = {SWASHM_I32, SWASHM_FUNCREF | SWASHM_NONNULL};
@@ -72,7 +72,7 @@ int header_check(swashm_Arena *perm, swashm_Arena scratch, swashm_Arena *region)
 int header_sizes(swashm_Module *, swashm_FuncType *);
 int header_sizes(swashm_Module *m, swashm_FuncType *type)
 {
-    swashm_Config     conf = {0, 0, 0, 0, 0, 0, 0};
+    swashm_Config     conf = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     swashm_ExecConfig xc   = {0, 0, 0};
     swashm_ExternType et;
     swashm_Size       need;
@@ -86,4 +86,19 @@ int header_sizes(swashm_Module *m, swashm_FuncType *type)
            swashm_instancebytes(m, &conf) + swashm_externbytes(&et, &conf) +
            swashm_linkerbytes(1, 4) + swashm_exnbytes(1024, 1, 0);
     return need > 0;
+}
+
+// GC (3.0): the type and object structs and constants a host reads
+int header_gc(swashm_Store *, swashm_Module *, swashm_Call *);
+int header_gc(swashm_Store *s, swashm_Module *m, swashm_Call *call)
+{
+    swashm_TypeInfo  info = swashm_moduletype(m, 0);
+    swashm_Type      t    = swashm_storetype(s, m, 0, 1);
+    swashm_FuncType *ft   = swashm_importtype(s, m, 0);
+    swashm_Object    o    = swashm_newarray(call, t, 4);
+    swashm_ArrayView v    = swashm_arrayview(s, o.word);
+    int kinds = SWASHM_DEF_FUNC + SWASHM_DEF_STRUCT + SWASHM_DEF_ARRAY;
+    int packed = info.elem==SWASHM_I8 || info.elem==SWASHM_I16;
+    return o.status + kinds + packed + info.kind + info.mut + v.size + v.mut +
+           (int)info.nfields + (int)v.len + (v.data!=0) + (ft!=0);
 }

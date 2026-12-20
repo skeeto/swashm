@@ -53,6 +53,15 @@
 //   6. Call the exports in a fresh store as the reference, then in the
 //      first store with the k3-th allocation failing.
 //   7. O2, unhooked and hooked, at offsets from k3 and k2.
+//   8. M13, the GC host API (gcapi): swashm_moduletype, swashm_storetype,
+//      swashm_importtype, swashm_arrayview and swashm_newarray, hostile
+//      (out-of-range indexes, null and wrong objects, abstract and
+//      forged types, negative and huge lengths, forged words, too little
+//      fuel, a store of the other GC mode), in a store with its cage
+//      from a gcalloc hook (smith.cpp's cagehook) or in its region, and
+//      in a second with failure k4 (from k3) injected for a run of them;
+//      for a smith module, instantiation in a hooked store with failure
+//      k4 too (gchookedinst).
 // Oracles, each a trap after a message on stderr:
 //   - a load whose injected failure fired fails with OOM, *perm exactly
 //     as it was, and loading again into the same arena gives the
@@ -82,13 +91,20 @@
 //   - O2: a store in a region of exactly the sizing functions' sum (§3.8)
 //     for itself, an exec, the imports and the instance, at the given
 //     offset, instantiates at fuel 0 as one in REGION does: never OOM
-//     (see sizedcheck).
+//     (see sizedcheck);
+//   - step 8: each answer as swashm.h documents it (see gcapi); under
+//     injection storetype and importtype give 0 or the reference's
+//     type, and the reference's once it is over; newarray's failures
+//     change nothing, and a small array fits after them; a hooked
+//     instantiation is judged as step 4's; the hook sees only legal
+//     requests, nothing touches what it hasn't committed, and each
+//     hooked store releases its block.
 // Seeds: any bytes; the suites' .wasm files with a leading odd byte for
 // one case each, or as they are for a sweep. fuzz/regress/fuzz_oom has
 // modules for the sweep that its other inputs lack: a name section,
 // and grows that only fit the region without doubling, so the fallback
 // allocations fail. Owner: M2 smith; M4 fuzz; exceptions, M10 tests;
-// GC, M11 tests.
+// GC, M11 tests; the GC host API (step 8), M13 fuzz.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -880,6 +896,535 @@ static void smithcase(Arena a, swashm_Module *m, b32 start, i32 k2, i32 k3,
     sizedcheck(a, m, 1, k2 & 15);
 }
 
+// Step 8 (M13): the GC host API, hostile and under injection
+
+enum {
+    GCTYPES = 64,                   // module types and imports tried
+    GCWORDS = 16,                   // arrays kept for arrayview
+};
+
+struct GcApi {
+    swashm_Store *s;
+    swashm_Exec  *x;
+    Cage         *cage;             // its hook's, or 0
+    u8           *lo, *hi;          // its region
+};
+
+// A store in the first size bytes of block, an exec, and the hook
+static GcApi gcapistore(u8 *block, iz size, u64 gcmax, Cage *cage)
+{
+    GcApi g = {};
+    swashm_Arena  region = {(char *)block, (char *)block + size};
+    swashm_Config conf   = {};
+    conf.gcmax = gcmax;
+    if (cage) {
+        check(!cage->block, "a cage still reserved");
+        conf.gcalloc    = cagehook;
+        conf.gcallocctx = cage;
+    }
+    swashm_ExecConfig ec = {};
+    ec.stack  = 1<<12;
+    ec.frames = 64;
+    g.s    = swashm_newstore(&region, &conf);
+    g.x    = g.s ? swashm_newexec(g.s, &ec) : 0;
+    g.cage = cage;
+    g.lo   = block;
+    g.hi   = block + size;
+    check(!!g.x, "a store or exec didn't fit");
+    return g;
+}
+
+// Release g's store if hooked: the hook sees the block back.
+static void gcapirelease(GcApi *g)
+{
+    if (g->cage) {
+        i32 n = g->cage->reserves;
+        swashm_release(g->s);
+        check(!g->cage->block && g->cage->releases==n,
+              "the cage wasn't released");
+    }
+}
+
+// A view of word w in g's store, as documented: empty, or a numeric
+// array's inside the store's memory, of an array word.
+// The largest swashm_Size: 2^31 - 1 on a 32-bit host, 2^63 - 1 else.
+static constexpr swashm_Size SZMAX = (swashm_Size)((uz)-1 >> 1);
+
+static void gcapiview(GcApi *g, swashm_ArrayView v, u64 w)
+{
+    if (!v.data) {
+        check(!v.len && !v.size && !v.mut, "an empty array view isn't zero");
+        return;
+    }
+    check(v.size==1 || v.size==2 || v.size==4 || v.size==8 || v.size==16,
+          "an array view's element size");
+    check(v.len>=0 && (u64)v.len<=0xffffffff, "an array view's length");
+    u8  *p  = (u8 *)v.data;
+    u8  *e  = p + (iz)v.len*v.size;
+    b32  in = p>=g->lo && e<=g->hi;
+    Cage *c = g->cage;
+    if (c && c->block) {
+        in |= p>=c->block+c->len-c->committed && e<=c->block+c->len;
+    }
+    check(in, "an array view outside its store's memory");
+    check(swashm_gckind(g->s, w) == SWASHM_GC_ARRAY,
+          "an array view of no array");
+}
+
+static void checkinfo(swashm_TypeInfo ti)
+{
+    switch (ti.kind) {
+    case 0:
+    case SWASHM_DEF_FUNC:
+        check(!ti.mut && !ti.elem && !ti.nfields, "a type's info");
+        break;
+    case SWASHM_DEF_STRUCT:
+        check(!ti.mut && !ti.elem && ti.nfields>=0, "a struct type's info");
+        break;
+    case SWASHM_DEF_ARRAY:
+        check((ti.mut==0 || ti.mut==1) && ti.elem && !ti.nfields,
+              "an array type's info");
+        break;
+    default:
+        check(0, "a type's kind");
+    }
+}
+
+// A length for newarray: hostile now and then
+static i64 gclen(Stream *st)
+{
+    static i64 lens[] = {
+        -1, -((i64)1<<40), (i64)1<<16, (i64)1<<20, (i64)1<<28,
+        0xffffffff, (i64)1<<32, (i64)1<<40, 0x7fffffffffffffff,
+        (i64)0x8000000000000000u,
+    };
+    i32 k = below(st, 4 + countof(lens));
+    return k<4 ? (i64)below(st, 1 + (k<<4)) : lens[k-4];
+}
+
+// A word for arrayview: one made, near one, or forged
+static u64 gcword(Stream *st, u64 *made, i32 nmade)
+{
+    u64 w = nmade ? made[below(st, nmade)] : 0;
+    switch (below(st, 10)) {
+    case 0:  return 0;
+    case 1:  return swashm_i31((i32)drawbits(st, 4));
+    case 2:  return swashm_externref(1 + below(st, 1000));
+    case 3:  return drawbits(st, 8);
+    case 4:  return drawbits(st, 4);
+    case 5:  return w + (u64)(4*below(st, 16)) - 32;
+    case 6:  return w ^ (u64)1<<below(st, 64);
+    case 7:  return (u64)-1;
+    }
+    return w;
+}
+
+// A newarray and its oracles: the documented status for the arguments
+// as far as they decide it (misuse BADCALL; a non-null reference element
+// with len above 0 BADCALL; a negative len BADCALL; BADCALL for nothing
+// else), nothing made or paid unless OK, OUTOFFUEL only for too little
+// fuel, and the exact fuel for a numeric array; OK when fit, for a
+// small array with the fuel and the room it needs; an OK array zero, as
+// long and wide as asked, of its type's mutability, then filled through
+// its view when mutable. ti is the type's info, or kind 0 for a type
+// that is no concrete array type of the store.
+static swashm_Object gcnewarray(GcApi *g, swashm_Type type,
+                                swashm_TypeInfo ti, i64 len, b32 fit)
+{
+    swashm_Call c = {};
+    c.exec = g->x;
+    i64 fuel = swashm_fuel(g->x);
+    i64 most = (i64)((uz)-1 >> 1);      // a 32-bit host's lengths stay
+    len = len>most ? most : len<-most-1 ? -most-1 : len;   // as hostile
+    swashm_Object o = swashm_newarray(&c, type, (swashm_Size)len);
+    check(o.status==SWASHM_OK || o.status==SWASHM_OUTOFFUEL ||
+          o.status==SWASHM_OOM || o.status==SWASHM_BADCALL,
+          "newarray's status");
+    i32 size = elemsize(ti.elem);
+    b32 bad  = ti.kind!=SWASHM_DEF_ARRAY || len<0 ||
+               (!size && (ti.elem & SWASHM_NONNULL) && len);
+    check(bad == (o.status==SWASHM_BADCALL),
+          bad ? "newarray's misuse accepted" : "newarray's use refused");
+    b32 small = !bad && size && len<=64;
+    if (small && fit && arraycost(len, size)<=fuel) {
+        check(o.status == SWASHM_OK, "no room for a small array");
+    }
+    if (o.status != SWASHM_OK) {
+        check(!o.word && swashm_fuel(g->x)==fuel,
+              "a failed newarray changed something");
+        if (o.status==SWASHM_OUTOFFUEL && size && len<=0xffff) {
+            check(arraycost(len, size) > fuel, "newarray ran out with fuel");
+        }
+        return o;
+    }
+    i64 used = fuel - swashm_fuel(g->x);
+    check(swashm_fuel(g->x) >= 0, "newarray overdrew fuel");
+    check(size ? used==arraycost(len, size) :
+                 used==arraycost(len, 4) || used==arraycost(len, 8),
+          "newarray's fuel");
+    swashm_ArrayView v = swashm_arrayview(g->s, o.word);
+    gcapiview(g, v, o.word);
+    if (!size) {
+        check(!v.data, "a view of a reference array");
+        return o;
+    }
+    check(v.data && v.len==len && v.size==size && v.mut==ti.mut,
+          "a new array's view");
+    u8 *p = (u8 *)v.data;
+    for (i64 i = 0; i < len*size; i++) {
+        check(!p[i], "a new array isn't zero");
+    }
+    for (i64 i = 0; v.mut && i < len*size; i++) {
+        p[i] = arraybyte(o.word, i);
+    }
+    return o;
+}
+
+// Re-view a made array: still as made, and as written when mutable.
+static void gcreview(GcApi *g, u64 w, swashm_TypeInfo ti, i64 len)
+{
+    i32 size = elemsize(ti.elem);
+    swashm_ArrayView v = swashm_arrayview(g->s, w);
+    gcapiview(g, v, w);
+    if (!size) {
+        check(!v.data, "a view of a reference array");
+        return;
+    }
+    check(v.data && v.len==len && v.size==size && v.mut==ti.mut,
+          "an array's view changed");
+    u8 *p = (u8 *)v.data;
+    for (i64 i = 0; i < len*size; i++) {
+        check(p[i] == (v.mut ? arraybyte(w, i) : 0),
+              "an array's bytes changed");
+    }
+}
+
+// Step 8: moduletype, storetype, importtype, arrayview and newarray,
+// on store A (the reference, no injection) and B (the k-th allocation
+// failing for a run of operations), both with a hooked cage or not and
+// one gcmax, and on C, a store fixed in the other GC mode by the peer
+// module's types (plain, as loaded without SWASHM_F_GC). Oracles:
+//   - moduletype: kind 0 and all zero out of range or for another
+//     object; otherwise a kind and the fields it documents, function
+//     types first in smith's modules;
+//   - storetype and importtype: 0 out of range, for an import that is
+//     no function or tag, and for misuse (null or wrong objects); in A,
+//     (ref $t) with SWASHM_NONNULL, (ref null $t) without, otherwise
+//     the same; in B, under injection, 0 or A's, and A's once the
+//     injection is over (types registered in prefix order are the same
+//     store-relative types in any store); importtype's signature has
+//     the import's arity and abstract types; in C, a GC module's struct
+//     and array types are 0, and newarray in C is BADCALL;
+//   - newarray and arrayview: gcnewarray's and gcapiview's oracles, for
+//     the module's array types, other types, hostile lengths and fuel;
+//     every word made reads back as made after the rest, and after
+//     injection a small array still fits;
+//   - the hook sees only legal requests (cagehook), and each hooked
+//     store releases its block.
+static void gcapi(swashm_Module *m, i32 k, Stream *st)
+{
+    static Cage cages[2];
+    static u64  gcmaxes[] = {0, 128<<10, 1<<20, 8<<20};
+    b32 hooked = below(st, 2);
+    u64 gcmax  = gcmaxes[below(st, countof(gcmaxes))];
+    for (i32 i = 0; i < countof(cages); i++) {
+        cages[i].limit  = 0;
+        cages[i].refuse = 0;
+    }
+
+    // moduletype, alone and hostile
+    i32 ntypes = 0;
+    for (; ntypes < 1<<16; ntypes++) {
+        swashm_TypeInfo ti = swashm_moduletype(m, ntypes);
+        checkinfo(ti);
+        if (!ti.kind) {
+            break;
+        }
+    }
+    static swashm_Size badidx[] = {     // past any index on any host
+        -1, -SZMAX, SZMAX/2+1, SZMAX,
+    };
+    for (i32 i = 0; i < countof(badidx); i++) {
+        check(!swashm_moduletype(m, badidx[i]).kind, "moduletype's range");
+    }
+    check(!swashm_moduletype(0, 0).kind, "moduletype of no module");
+    swashm_Size nimports = swashm_importcount(m);
+
+    // A: the reference
+    GcApi a = gcapistore(regionblock(0), REGION, gcmax, hooked ? cages : 0);
+    check(!swashm_moduletype((swashm_Module *)a.s, 0).kind,
+          "moduletype of a store");
+    i32 nt = ntypes<GCTYPES ? ntypes : GCTYPES;
+    static swashm_Type     reft[GCTYPES][2];
+    static swashm_TypeInfo info[GCTYPES];
+    for (i32 t = 0; t < nt; t++) {
+        info[t] = swashm_moduletype(m, t);
+        for (i32 n = 0; n < 2; n++) {
+            swashm_Type r = swashm_storetype(a.s, m, t, n);
+            reft[t][n] = r;
+            check(!r || ((r & SWASHM_CONCRETE) &&
+                         (!(r & SWASHM_NONNULL))==n), "storetype's type");
+        }
+        check(!reft[t][0]==!reft[t][1] &&
+              (!reft[t][0] || reft[t][1]==(reft[t][0] & ~(swashm_Type)
+                                           SWASHM_NONNULL)),
+              "storetype's nullable differs");
+    }
+    for (i32 i = 0; i < countof(badidx); i++) {
+        check(!swashm_storetype(a.s, m, badidx[i], 0), "storetype's range");
+    }
+    check(!swashm_storetype(a.s, m, ntypes, 1), "storetype's range");
+    check(!swashm_storetype(0, m, 0, 0) && !swashm_storetype(a.s, 0, 0, 0) &&
+          !swashm_storetype((swashm_Store *)m, m, 0, 0) &&
+          !swashm_storetype(a.s, (swashm_Module *)a.s, 0, 0),
+          "storetype's misuse");
+    check(!swashm_importtype(0, m, 0) && !swashm_importtype(a.s, 0, 0) &&
+          !swashm_importtype((swashm_Store *)m, m, 0) &&
+          !swashm_importtype(a.s, (swashm_Module *)a.s, 0) &&
+          !swashm_importtype(a.s, m, -1) &&
+          !swashm_importtype(a.s, m, nimports) &&
+          !swashm_importtype(a.s, m, SZMAX),
+          "importtype's misuse");
+    i32 ni = nimports<GCTYPES ? (i32)nimports : GCTYPES;
+    static swashm_Type refi[GCTYPES];
+    for (i32 i = 0; i < ni; i++) {
+        swashm_Port      p  = swashm_importinfo(m, i);
+        swashm_FuncType *ft = swashm_importtype(a.s, m, i);
+        b32 fn = p.type.kind==SWASHM_EXTERN_FUNC ||
+                 p.type.kind==SWASHM_EXTERN_TAG;
+        check(fn || !ft, "importtype of no function or tag");
+        refi[i] = ft ? swashm_reftype(ft, 0) : 0;
+        if (ft) {
+            swashm_Signature x = swashm_signature(ft);
+            swashm_Signature y = p.type.sig;
+            check(refi[i] && x.nparams==y.nparams && x.nresults==y.nresults,
+                  "importtype's arity");
+            for (i32 j = 0; j < x.nparams+x.nresults; j++) {
+                swashm_Type u = j<x.nparams ? x.params[j] :
+                                              x.results[j-x.nparams];
+                swashm_Type v = j<x.nparams ? y.params[j] :
+                                              y.results[j-x.nparams];
+                check(u==v || ((u & SWASHM_CONCRETE) &&
+                               (v & SWASHM_CONCRETE)),
+                      "importtype's signature");
+            }
+        }
+    }
+
+    // A's arrays, with fuel from the input
+    static i64 fuels[] = {0, 1, 3, CALLFUEL};
+    swashm_setfuel(a.x, fuels[below(st, countof(fuels))]);
+    u64             made[GCWORDS]     = {};
+    swashm_TypeInfo madeinfo[GCWORDS] = {};
+    i64             madelen[GCWORDS]  = {};
+    i32             nmade = 0;
+    i64             abytes = 0;         // made in A, roughly
+    i64             roomy  = gcmax ? (i64)gcmax/4 : 1<<20;
+    b32             cage   = !hooked || gcmax;  // a hook reserves it
+    for (i32 n = 0; n < 8 && nt; n++) {
+        i32 t = below(st, nt);
+        i64 len = gclen(st);
+        swashm_TypeInfo ti = reft[t][0] ? info[t] : swashm_TypeInfo{};
+        swashm_Type ty = reft[t][below(st, 2)];
+        if (!ty) {
+            ty = (swashm_Type)drawbits(st, 8);
+            ti = {};
+            if (ty & SWASHM_CONCRETE) {
+                continue;           // maybe an array type of the store
+            }
+        }
+        swashm_Object o = gcnewarray(&a, ty, ti, len, cage && abytes<roomy);
+        if (o.status == SWASHM_OK) {
+            abytes += 12 + len*(elemsize(ti.elem) ? elemsize(ti.elem) : 8);
+        }
+        if (o.status==SWASHM_OK && nmade<GCWORDS) {
+            made[nmade]     = o.word;
+            madeinfo[nmade] = ti;
+            madelen[nmade]  = len;
+            nmade++;
+        }
+    }
+    // misuse: no call, no exec, the wrong object, abstract types
+    swashm_Call bc = {};
+    check(swashm_newarray(0, 0, 0).status == SWASHM_BADCALL &&
+          swashm_newarray(&bc, 0, 0).status == SWASHM_BADCALL,
+          "newarray's misuse accepted");
+    bc.exec = (swashm_Exec *)a.s;
+    check(swashm_newarray(&bc, reft[0][0], 0).status == SWASHM_BADCALL,
+          "newarray on a store as exec");
+    static swashm_Type abstract[] = {
+        SWASHM_I32, SWASHM_V128, SWASHM_ARRAYREF,
+        SWASHM_ARRAYREF|SWASHM_NONNULL, SWASHM_FUNCREF, SWASHM_ANYREF,
+        SWASHM_CONCRETE|SWASHM_NONNULL|((swashm_Type)1<<40),
+    };
+    for (i32 i = 0; i < countof(abstract); i++) {
+        gcnewarray(&a, abstract[i], swashm_TypeInfo{}, 1, 1);
+    }
+    for (i32 n = 0; n < 12; n++) {
+        u64 w = gcword(st, made, nmade);
+        gcapiview(&a, swashm_arrayview(a.s, w), w);
+    }
+    check(!swashm_arrayview((swashm_Store *)m, made[0]).data &&
+          !swashm_arrayview(0, made[0]).data, "arrayview's misuse");
+
+    // B: the same under injection, its first failure at k
+    GcApi b = gcapistore(regionblock(1), REGION, gcmax, hooked ? cages+1 : 0);
+    swashm_setfuel(b.x, CALLFUEL);
+    u64             bmade[GCWORDS] = {};
+    swashm_TypeInfo binfo[GCWORDS] = {};
+    i64             blen[GCWORDS]  = {};
+    i32             nb = 0;
+    i64             bytes = 0;
+    i32             tried[8];       // types storetype took, or -1
+    for (i32 n = 0; n < 8; n++) {
+        tried[n] = -1;
+    }
+    inject(k);
+    for (i32 n = 0; n < 8; n++) {
+        if (!nt) {
+            break;
+        } else if (below(st, 2)) {
+            i32 t = below(st, nt);
+            i32 j = below(st, 2);
+            swashm_Type r = swashm_storetype(b.s, m, t, j);
+            check(!r || r==reft[t][j], "storetype differs under injection");
+            tried[n] = t;
+        } else if (ni && below(st, 2)) {
+            i32 i = below(st, ni);
+            swashm_FuncType *ft = swashm_importtype(b.s, m, i);
+            check(!ft || swashm_reftype(ft, 0)==refi[i],
+                  "importtype differs under injection");
+        } else {
+            // B's own type: registered here, under injection too
+            i32 t = below(st, nt);
+            i64 len = gclen(st);
+            swashm_Type r = swashm_storetype(b.s, m, t, 0);
+            check(!r || r==reft[t][0], "storetype differs under injection");
+            tried[n] = t;
+            if (!r) {
+                continue;
+            }
+            swashm_Object o = gcnewarray(&b, r, info[t], len, 0);
+            if (o.status == SWASHM_OK) {
+                bytes += 12 + len*(elemsize(info[t].elem) ?
+                                   elemsize(info[t].elem) : 8);
+            }
+            if (o.status==SWASHM_OK && nb<GCWORDS) {
+                bmade[nb] = o.word;
+                binfo[nb] = info[t];
+                blen[nb]  = len;
+                nb++;
+            }
+        }
+    }
+    fired(k);                       // clears the injection
+    for (i32 n = 0; n < 8; n++) {
+        if (tried[n] >= 0) {
+            i32 t = tried[n];
+            check(swashm_storetype(b.s, m, t, 0) == reft[t][0],
+                  "storetype differs after injection");
+        }
+    }
+    // a small array of an array type of A's fits B after injection, but
+    // in a hooked cage of 4 GiB (gcmax 0), which no hook here reserves,
+    // or past a quarter of gcmax
+    for (i32 t = 0; t < nt; t++) {
+        if (info[t].kind!=SWASHM_DEF_ARRAY || !reft[t][0] ||
+            (!elemsize(info[t].elem) && (info[t].elem & SWASHM_NONNULL))) {
+            continue;
+        }
+        swashm_Type r = swashm_storetype(b.s, m, t, 0);
+        check(r == reft[t][0], "storetype differs after injection");
+        swashm_Object o = gcnewarray(&b, r, info[t], 1, cage && bytes<roomy);
+        check(o.status==SWASHM_OK || !cage || bytes>=roomy,
+              "no room for an array after injection");
+        break;
+    }
+
+    // C: a store in the plain mode (the peer's types) refuses GC types
+    GcApi c = gcapistore(regionblock(2), 1<<20, 0, 0);
+    swashm_Module *peer = peermodule(0);
+    check(!!swashm_storetype(c.s, peer, 0, 0), "the peer's type");
+    for (i32 t = 0; t < nt; t++) {
+        if (info[t].kind==SWASHM_DEF_STRUCT ||
+            info[t].kind==SWASHM_DEF_ARRAY) {
+            check(!swashm_storetype(c.s, m, t, 0),
+                  "a plain store took a GC type");
+        }
+        if (reft[t][0]) {
+            swashm_Call cc = {};
+            cc.exec = c.x;
+            check(swashm_newarray(&cc, reft[t][0], 0).status==SWASHM_BADCALL,
+                  "newarray in a plain store");
+        }
+    }
+
+    // Every word made reads back as made, in A and B, and in no other
+    for (i32 i = 0; i < nmade; i++) {
+        gcreview(&a, made[i], madeinfo[i], madelen[i]);
+        check(!swashm_arrayview(c.s, made[i]).data,
+              "a view in another store");
+    }
+    for (i32 i = 0; i < nb; i++) {
+        gcreview(&b, bmade[i], binfo[i], blen[i]);
+        check(!swashm_arrayview(c.s, bmade[i]).data,
+              "a view in another store");
+    }
+    gcapirelease(&a);
+    gcapirelease(&b);
+}
+
+// Step 8 for a smith module (M13): instantiation in a store whose cage a
+// gcalloc hook reserves (a gcmax from the input), the reference, then
+// in a fresh one with the k-th allocation failing (the cage's reservation
+// and commits among them), judged as step 4 judges; each store releases
+// its block to the hook.
+static void gchookedinst(swashm_Module *m, b32 start, i32 k, Stream *st)
+{
+    static Cage cages[2];
+    static u64  gcmaxes[] = {0, 128<<10, 1<<20, 8<<20};
+    static Run  r0, r1;
+    RunConfig rc = {};
+    rc.fuel      = CALLFUEL;
+    rc.sidefuel  = SIDEFUEL;
+    rc.gcmax     = gcmaxes[below(st, countof(gcmaxes))];
+    rc.cage      = cages;
+    check(setup(&r0, regionblock(0), m, &rc) == SETUP_OK, "setup failed");
+    swashm_Result want = settle(&r0, r0.init);
+    rc.cage = cages + 1;
+    Inst inj = instantiateonce(&r1, regionblock(1), m, &rc, k);
+    if (inj.res.status >= 0) {
+        swashm_Result got = settle(&r1, inj.res);
+        if (got.status == SWASHM_OOM) {
+            swashm_setfuel(r1.x, CALLFUEL);
+            got = settle(&r1, swashm_instantiate(r1.x, m, r1.externs,
+                                                 r1.nimports));
+            check(got.status == want.status,
+                  "a hooked instantiation after an OOM differs");
+        } else if (!inj.fired) {
+            check(got.status == want.status,
+                  "a failure that never fired changed a hooked instantiation");
+        } else {
+            check(start || initoom(got) || (want.status!=SWASHM_OK &&
+                                            got.status==want.status),
+                  "an injected failure was swallowed by a hooked instantiate");
+        }
+        if (got.resumable) {
+            swashm_abandon(r1.x);
+        }
+    }
+    if (want.resumable) {
+        swashm_abandon(r0.x);
+    }
+    Run *runs[] = {&r0, &r1};
+    for (i32 i = 0; i < countof(runs); i++) {
+        if (runs[i]->store) {
+            swashm_release(runs[i]->store);
+        }
+    }
+    check(!cages[0].block && !cages[1].block, "a hooked cage not released");
+}
+
 extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 {
     fuzzname = "fuzz_oom";
@@ -958,6 +1503,13 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         rawcase(a, m, hasstart(wasm), k2, k3, zsel);
     } else {
         smithcase(a, m, hasstart(wasm), k2, k3, zsel, &st);
+    }
+
+    // 8 (M13): the GC host API, its failure index from k3's
+    i32 k4 = 1 + (k3 - 1)%24;
+    gcapi(m, k4, &st);
+    if (!(mode & 1)) {
+        gchookedinst(m, hasstart(wasm), k4, &st);
     }
     return 0;
 }

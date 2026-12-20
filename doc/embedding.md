@@ -438,7 +438,10 @@ SizedStore sizedstore(swashm_Module *m, swashm_Size live)
 A host that makes host functions or other externs adds
 `swashm_externbytes` for each, at the type it makes it with, and
 `swashm_linkerbytes` for a linker. With a memory hook, pass the config
-with the hook: memories then count only their records.
+with the hook: memories then count only their records. A GC host counts
+each `swashm_storetype` and `swashm_importtype` as another
+`swashm_instancebytes` of its module, and with a cage hook the GC heap
+takes no region (§7, "Garbage collection").
 
 `swashm-run` uses one fixed-size region (`-R`, in MiB), takes the store
 from it, and reports a store region too small for its setup.
@@ -634,7 +637,9 @@ swashm_Store *newpoolstore(swashm_Arena *region, BufferPool *pool)
 ```
 
 A store with a hook must be released, `swashm_release(store)`, before
-its region is discarded, or the blocks leak. `swashm-run` uses the
+its region is discarded, or the blocks leak. The same hook shape serves
+the GC heap, `swashm_Config.gcalloc`, which commits from its block's
+end instead (§7, "Garbage collection"). `swashm-run` uses the
 reserve-and-commit hook by default on 64-bit hosts (`-H`) and the
 region on 32-bit hosts (`-r`); its tests run both.
 
@@ -1013,7 +1018,8 @@ subtypes of others (`sub`, `sub final`, `rec`). At the API:
 
 - **Concrete types are store-relative.** `swashm_reftype(ft, nullable)`
   makes `(ref $t)`, or `(ref null $t)`, for a function type of the
-  store; build them only this way. `ft` may come from
+  store; build them only this way, or from a module's type index with
+  `swashm_storetype` (3.0). `ft` may come from
   `swashm_newfunctype` or, for a type only a module defines (a `sub`
   type, a recursive one), from `swashm_functypeof` on one of its
   functions. Host function types, `swashm_newtable` and
@@ -1042,7 +1048,9 @@ subtypes of others (`sub`, `sub final`, `rec`). At the API:
   type must be equal. Types made by `swashm_newfunctype` are final and
   have no supertypes, so a host function matches an import of exactly
   its signature, written as a plain `(func ...)`; for a `sub` type, make
-  the host function with that type, from `swashm_functypeof`.
+  the host function with that type, from `swashm_functypeof`, or before
+  any instance exists from `swashm_importtype` (3.0, "Garbage
+  collection" below), which also serves a type declared in a rec group.
 - **Non-nullable tables** start with every element set: a module's by
   its initializer, a host's by `swashm_newtable`'s `init`, which must
   then be non-null, as must `swashm_tablegrow`'s.
@@ -1186,8 +1194,8 @@ allocate objects of them (`struct.new`, `array.new` and their kin,
 also in constant expressions), and use `i31ref`, `anyref`, `eqref`,
 `structref`, `arrayref` and the conversions between `anyref` and
 `externref`. The objects live in the store's GC heap, at the back of
-the store region, which a compacting collector tidies when Wasm
-allocates.
+the store region or in a block from a hook (below), which a compacting
+collector tidies when Wasm allocates.
 At the API:
 
 - **One kind of module per store.** A store takes modules loaded with
@@ -1204,10 +1212,12 @@ At the API:
   `SWASHM_STRUCTREF`, `SWASHM_ARRAYREF`, `SWASHM_NULLREF`, a module's
   concrete struct or array types) or, externalized, of an externref
   type: 0 is null, an i31 is `swashm_i31(v)`, read back with
-  `swashm_i31value(word, issigned)`, and a struct or array is opaque.
-  The host makes no objects and reads no fields: export Wasm functions
-  that do. `swashm_gckind(s, word)` says which a word is, or -1 for a
-  word that is no GC value of the store.
+  `swashm_i31value(word, issigned)`, and a struct or array is an object
+  of the store's heap. The host reads and writes the elements of
+  numeric arrays and makes arrays (below); for structs and arrays of
+  references, export Wasm functions that do the work.
+  `swashm_gckind(s, word)` says which a word is, or -1 for a word that
+  is no GC value of the store.
 - **Checked at the boundary.** Every word the host passes in (call
   arguments, globals, tables, host function results) is checked
   against the heap and the type: a word outside the heap, misaligned,
@@ -1220,7 +1230,8 @@ At the API:
   collects, which happens only while Wasm runs, at an allocation. So a
   word you get (a call's results, a global or table read, a host
   function's arguments) stays valid until Wasm next runs in its store.
-  Keep it longer with `swashm_root(s, word)`, which returns a root,
+  An array view (below) lasts exactly as long as its word.
+  Keep a word longer with `swashm_root(s, word)`, which returns a root,
   then read the current word with `swashm_rootget(s, root)` and drop
   the root with `swashm_unroot(s, root)`; or store the word in a GC
   global or table, which Wasm keeps current. Any GC word may be rooted,
@@ -1243,9 +1254,10 @@ At the API:
   `SWASHM_OOM`. Size the region with the sizing functions below,
   which count it, or set a smaller `gcyoung` or `gcmax`. A store whose
   modules have no such type and allocate nothing, such as every 1.0 or
-  2.0 module loaded with the default features, takes no region for it. The heap grows from the
-  back of the region, up to
-  `swashm_Config.gcmax` bytes (0: the region's room, at most 4 GiB). An
+  2.0 module loaded with the default features, takes no region for it.
+  The heap grows from the back of the region, up to
+  `swashm_Config.gcmax` bytes (0: the region's room, at most 4 GiB), or
+  with a cage hook (below) in the hook's block, taking no region. An
   allocation that finds no room even after a collection ends the call
   with `SWASHM_OOM`, not resumable; the exec is idle and the store
   usable. `swashm_gcbytes(live, young, roots)` bounds the heap's
@@ -1270,6 +1282,101 @@ At the API:
 - **Fuel.** An allocation pays its object's bytes / 32, and the
   collections it causes their work / 8. A bulk op on an old array that
   collects first stops once more with a larger `need` (§5).
+- **A module's types, for checking.** `swashm_moduletype(m, typeidx)`
+  says what a type of the module is: `SWASHM_DEF_FUNC`,
+  `SWASHM_DEF_STRUCT` with its `nfields`, or `SWASHM_DEF_ARRAY` with
+  `mut` and `elem`, the element's storage type: a value type (a
+  concrete one module-relative, as from `swashm_modulesig`), or
+  `SWASHM_I8` or `SWASHM_I16` for packed elements, which are never
+  value types. `kind` is 0 for an index out of range. Check an import's
+  or export's types with it before relying on an array's layout.
+- **Types for host signatures.** A concrete struct or array type is
+  store-relative, like a function type, and `swashm_storetype(s, m,
+  typeidx, nullable)` makes it from the module's type index: `(ref
+  $t)`, or `(ref null $t)`, for `swashm_newfunctype`,
+  `swashm_newglobal` and `swashm_newtable` wherever the module's values
+  pass. It registers the type's rec group in the store, and every group
+  before it, as instantiating the module would, so it is the very type
+  the module's instance uses, whether you call it before instantiating
+  or after. It returns 0 on OOM, for an index out of range, for a
+  module the store can't take (one kind per store, above, or a memory
+  or table over the config's limits), and for LIMIT's "module too
+  complex". Any of a module's types decides the store's kind, as
+  instantiating the module would.
+- **Imports declared in rec groups.** `swashm_newfunctype` makes a
+  final type alone in its rec group, which matches an import only of a
+  plain `(func ...)` type. Compilers often put a function type in a
+  rec group with struct types, or declare it as a `sub` type; such a
+  type is a different one, and a host function made with
+  `swashm_newfunctype` fails to link. Take the type from the module
+  instead: `swashm_importtype(s, m, i)` returns the type of function or
+  tag import `i`, registered as by `swashm_storetype`, for
+  `swashm_newfunc` or `swashm_newtag`; it matches the import exactly
+  (for a plain type it is the type `swashm_newfunctype` makes). 0 for
+  an import that is no function or tag, or as above.
+- **Sizing those.** Count each `swashm_storetype` and
+  `swashm_importtype` as one more `swashm_instancebytes(m, conf)` of
+  its module (§3); a type already registered takes less.
+- **Numeric arrays, in place.** `swashm_arrayview(s, word)` returns
+  `{data, len, size, mut}` for an array of i8, i16, i32, i64, f32, f64
+  or v128 elements: `len` elements, contiguous and `size` bytes apart
+  (1, 2, 4, 8, 16), in the host's byte order (a v128 as its 16-byte
+  little-endian image), aligned only to 4 bytes, so copy wider elements
+  with `memcpy`. Write them only when `mut`. `data` is null for null, a
+  struct, an array of references, or a word that names no array of the
+  store. Objects move only while Wasm runs, so the view is good until
+  Wasm next runs in the store: any call or resume, a nested call from
+  a host function included. Take a fresh view after that, through a
+  root if you keep the array.
+- **Making arrays.** `swashm_newarray(call, type, len)` makes an array
+  of a concrete array type from `swashm_storetype`, its elements zero
+  (null for references), and returns `{word, status}`. From a host
+  function pass its `swashm_Call`; between calls, a `swashm_Call` with
+  only `exec` set. It never collects, so the words and views you hold
+  stay valid: the heap grows instead, up to `gcmax`, and Wasm's next
+  allocation may collect. The new word lasts until Wasm next runs in
+  the store, like any other: return it, pass it, store it in a GC
+  global or table, or root it. The exec pays the array's bytes / 32 in
+  fuel; with too little, nothing is made and the status is
+  `SWASHM_OUTOFFUEL`. A host function returns that status to stop the
+  call, and the exec calls it again on resume (`call->resumed` set),
+  so make arrays before anything that must not happen twice; between
+  calls, add fuel and retry. `SWASHM_OOM` past `gcmax` or the heap's
+  room, or when the cage hook refuses; `SWASHM_BADCALL` in a store
+  not yet of the GC kind, for a type that is no array type of the store,
+  for a negative `len`, or for an array of non-nullable references
+  with `len` above 0, which has no zero element. For
+  `swashm_gcbytes`, count as `live`, besides the reachable objects,
+  what you make between two allocations by Wasm: 8 bytes per array plus
+  its elements, rounded up to 4.
+- **The cage hook.** By default the heap takes the back of the store
+  region, which a store that lives long may rather keep for instances
+  and memories. `swashm_Config.gcalloc`, with `gcallocctx`, puts it in
+  a block of its own from a hook of the memory hook's shape (§4), with
+  three differences:
+  - **One block, reserved once**, when a module with struct or array
+    types first instantiates in the store or the host first makes an
+    object: `max` is `gcmax`, plus about 1/13 of it and 16 KiB for the
+    collector, plus 8. With `gcmax` 0 the cap is 4 GiB, and 1 GiB on
+    32-bit hosts (where a larger `gcmax` is cut to 1 GiB), so the hook
+    reserves that much address space; set `gcmax` to reserve less. `max` is no multiple of 64 KiB or of the
+    page size.
+  - **Committed from the end**: the heap grows down from the block's
+    end, so `alloc(ctx, ptr, old, size, max)` commits the block's
+    *last* `size` bytes, `[ptr + max - size, ptr + max - old)`, and the
+    first call `alloc(ctx, 0, 0, size, max)` commits the last `size`.
+    `size` grows in 64 KiB steps (the last step may end at `max`) and
+    never shrinks; committed bytes must read as zero.
+  - **Refusals cost collections, not correctness**: a refused
+    reservation makes the instantiation (nothing created) or the
+    allocation `SWASHM_OOM`; a refused commit makes the heap collect
+    within what is committed, and an allocation that still finds no
+    room is `SWASHM_OOM`.
+
+  As for memories, the block never moves, the hook must not call into
+  its store, and `swashm_release` frees the block, `alloc(ctx, ptr,
+  old, 0, max)`, before the region is discarded. `swashm_gcbytes` then
+  bounds the hook's committed bytes, not region.
 
 ```c
 // Make a point through the module's exported make(x, y) -> (ref $point),
@@ -1321,6 +1428,183 @@ int setcounter(swashm_Global *g, int v)
     val.type   = SWASHM_ANYREF;
     val.as.ref = swashm_i31(v);
     return swashm_globalset(g, val);
+}
+```
+
+Bytes in and out of `(array (mut i8))`, with host functions typed from
+the module. The store is in the function's user context, since views
+need it:
+
+```c
+typedef struct {
+    swashm_Store  *store;
+    unsigned char *data;
+    swashm_Size    len;
+} Blob;
+
+// env.read() -> (ref $bytes): a new array holding the blob's bytes. The
+// result type is the function's own, made by newread below.
+int hostread(swashm_Call *call)
+{
+    Blob         *b    = call->user;
+    swashm_Type   type = swashm_signature(call->type).results[0];
+    swashm_Object o    = swashm_newarray(call, type, b->len);
+    if (o.status) {
+        return o.status;                // OUTOFFUEL: rerun on resume
+    }
+    swashm_ArrayView v = swashm_arrayview(b->store, o.word);
+    if (b->len) {
+        memcpy(v.data, b->data, (size_t)b->len);
+    }
+    call->slots[0] = o.word;            // valid until Wasm runs: return it
+    return SWASHM_OK;
+}
+
+// env.write(a: (ref null $bytes)) -> i32: copy the array's bytes into
+// the blob, as many as fit, and return how many
+int hostwrite(swashm_Call *call)
+{
+    Blob            *b = call->user;
+    swashm_ArrayView v = swashm_arrayview(b->store, call->slots[0]);
+    if (!v.data) {
+        return swashm_trap(call, swashm_str("write: null array"));
+    }
+    swashm_Size n = v.len<b->len ? v.len : b->len;
+    memcpy(b->data, v.data, (size_t)n);
+    call->slots[0] = (unsigned)n;
+    return SWASHM_OK;
+}
+
+// The host function for an import (func (result (ref $bytes))), $bytes
+// being m's type t, which must be an array of mutable i8; 0 on OOM or
+// another type
+swashm_Func *newread(swashm_Store *s, swashm_Module *m, swashm_Size t,
+                     Blob *b)
+{
+    swashm_TypeInfo info = swashm_moduletype(m, t);
+    if (info.kind!=SWASHM_DEF_ARRAY || info.elem!=SWASHM_I8 || !info.mut) {
+        return 0;
+    }
+    swashm_Type      result = swashm_storetype(s, m, t, 0);
+    swashm_FuncType *type   = result ? swashm_newfunctype(s, 0, 0,
+                                                          &result, 1) : 0;
+    return type ? swashm_newfunc(s, type, hostread, b) : 0;
+}
+
+// The host function for m's function import i, typed as the module
+// declares it, rec group and all: newimport(s, m, i, hostwrite, blob)
+swashm_Func *newimport(swashm_Store *s, swashm_Module *m, swashm_Size i,
+                       swashm_HostFunc fn, void *user)
+{
+    swashm_FuncType *type = swashm_importtype(s, m, i);
+    return type ? swashm_newfunc(s, type, fn, user) : 0;
+}
+
+// Between calls: a rooted array of n i32s, of ints, a mutable i32 array
+// type from swashm_storetype, holding 0, 1, 2, ...; the root, or 0 with
+// *status
+int newints(swashm_Exec *x, swashm_Store *s, swashm_Type ints,
+            swashm_Size n, int *status)
+{
+    swashm_Call call;
+    memset(&call, 0, sizeof(call));
+    call.exec = x;                      // only the exec
+    swashm_Object o = swashm_newarray(&call, ints, n);
+    *status = o.status;
+    if (o.status) {
+        return 0;
+    }
+    swashm_ArrayView v = swashm_arrayview(s, o.word);
+    for (swashm_Size i = 0; i < v.len; i++) {
+        int e = (int)i;                 // aligned to 4: memcpy wider ones
+        memcpy((char *)v.data + i*v.size, &e, sizeof(e));
+    }
+    return swashm_root(s, o.word);
+}
+```
+
+A cage hook reserves the whole block and commits from its end. The
+block's length is no multiple of the page size, so on POSIX the start
+of each commit is rounded down to a page (64 KiB is a multiple of
+every common page size), and Win32's `VirtualAlloc` rounds by itself:
+
+```c
+// POSIX
+void *mmapgchook(void *ctx, void *ptr, swashm_Size old, swashm_Size size,
+                 swashm_Size max)
+{
+    (void)ctx;
+    if (!ptr) {
+        int flags = MAP_PRIVATE | MAP_ANON;
+        #ifdef MAP_NORESERVE
+        flags |= MAP_NORESERVE;
+        #endif
+        ptr = mmap(0, (size_t)max, PROT_NONE, flags, -1, 0);
+        if (ptr == MAP_FAILED) {
+            return 0;
+        }
+    } else if (!size) {
+        munmap(ptr, (size_t)max);
+        return 0;
+    }
+
+    // Commit the last size bytes: from ptr+max-size, rounded down
+    char     *beg  = ptr;
+    uintptr_t from = (uintptr_t)(beg + (max - size)) & ~(uintptr_t)0xffff;
+    char     *lo   = from<(uintptr_t)beg ? beg : (char *)from;
+    if (mprotect(lo, (size_t)(beg + max - lo), PROT_READ|PROT_WRITE)) {
+        if (!old) {
+            munmap(ptr, (size_t)max);   // the reservation's own commit
+        }
+        return 0;
+    }
+    return ptr;
+}
+```
+
+```c
+// Win32
+void *virtualgchook(void *ctx, void *ptr, swashm_Size old,
+                    swashm_Size size, swashm_Size max)
+{
+    (void)ctx;
+    if (!ptr) {
+        ptr = VirtualAlloc(0, (size_t)max, MEM_RESERVE, PAGE_NOACCESS);
+        if (!ptr) {
+            return 0;
+        }
+    } else if (!size) {
+        VirtualFree(ptr, 0, MEM_RELEASE);
+        return 0;
+    }
+
+    // Commit the last size bytes: those from end-size to end-old
+    char *end = (char *)ptr + max;
+    if (!VirtualAlloc(end-size, (size_t)(size-old), MEM_COMMIT,
+                      PAGE_READWRITE)) {
+        if (!old) {
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        return 0;
+    }
+    return ptr;
+}
+```
+
+```c
+// A store whose GC heap lives in its own reservation of 256 MiB and a
+// little more, outside the region; release it with swashm_release
+swashm_Store *newgcstore(swashm_Arena *region)
+{
+    swashm_Config conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.gcmax = 256u << 20;
+    #ifdef _WIN32
+    conf.gcalloc = virtualgchook;
+    #else
+    conf.gcalloc = mmapgchook;
+    #endif
+    return swashm_newstore(region, &conf);
 }
 ```
 

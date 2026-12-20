@@ -190,13 +190,65 @@ static u64 gcroomfor(u64 avail)
     return l & ~(u64)7;
 }
 
+// Does a gcalloc hook hold the cage? Then its block, not the region,
+// is below the claim's reserve, and the region's end stays put.
+static b32 gchooked(swashm_Store *s)
+{
+    return !!s->gc.block;
+}
+
+// The lowest address the cage and its reserve may reach.
+static byte *gcfloor(swashm_Store *s)
+{
+    return gchooked(s) ? s->gc.block : s->region.beg;
+}
+
 static u64 gcroom(swashm_Store *s)
 {
     GcHeap *g     = &s->gc;
-    u64     avail = (u64)((byte *)g->view.top - s->region.beg);
+    u64     avail = (u64)((byte *)g->view.top - gcfloor(s));
     u64     room  = gcroomfor(avail);
     u64     cap   = gccap(g);
     return room<cap ? room : cap;
+}
+
+// A hooked cage's bytes from its block's end that a claim needs
+// committed: the slack above top, the claim, and its reserve.
+static u64 gcneed(GcHeap *g, u64 claim)
+{
+    u64 slack = (u64)(g->block + g->blocklen - (byte *)g->view.top);
+    return slack + claim + gcreserve(claim);
+}
+
+// The room within a hooked cage's committed bytes, where a claim needs
+// no hook call and so cannot fail.
+static u64 gccommitroom(swashm_Store *s)
+{
+    GcHeap *g     = &s->gc;
+    u64     slack = (u64)(g->block + g->blocklen - (byte *)g->view.top);
+    u64     room  = g->committed>slack ? gcroomfor(g->committed-slack) : 0;
+    u64     cap   = gccap(g);
+    return room<cap ? room : cap;
+}
+
+// Commit a hooked cage's block to cover claim, in 64 KiB steps, or 0
+// when the hook refuses, nothing changed.
+static b32 gccommit(swashm_Store *s, u64 claim)
+{
+    GcHeap *g    = &s->gc;
+    u64     need = gcneed(g, claim);
+    if (need <= g->committed) {
+        return 1;
+    }
+    u64 want = (need + 0xffff) & ~(u64)0xffff;
+    want = want<g->blocklen ? want : g->blocklen;
+    if (need>want || failpoint() ||
+        !gchookcall(s, g->block, (iz)g->committed, (iz)want,
+                    (iz)g->blocklen)) {
+        return 0;
+    }
+    g->committed = want;
+    return 1;
 }
 
 static void gcpoison(swashm_Store *s, b32 on)
@@ -223,20 +275,30 @@ static void gcpoison(swashm_Store *s, b32 on)
 // region's end with it, and the bump stop to limit, ext <= limit <=
 // claim. No back borrow may be open: the end must be the old claim's.
 // The claim is 8-aligned, as top is, so that the reserve's bitmaps
-// below it are (GC_GRAIN may be 4); gcroom's room is 8-aligned too.
-static void gcclaim(swashm_Store *s, u64 claim, u64 limit)
+// below it are (GC_GRAIN may be 4); gcroom's room is 8-aligned too. A
+// hooked cage's region stays put, and its block is committed for the
+// claim first: 0 when the hook refuses, nothing changed (a claim within
+// gccommitroom can't fail).
+static b32 gcclaim(swashm_Store *s, u64 claim, u64 limit)
 {
     GcHeap *g   = &s->gc;
     u8     *top = g->view.top;
-    affirm(s->region.end == gcclaimend(top, g->claim));
+    b32     hk  = gchooked(s);
+    affirm(hk || s->region.end==gcclaimend(top, g->claim));
     affirm(limit>=g->view.ext && limit<=claim);
     affirm(limit%GC_GRAIN==0 && claim%8==0);
+    if (hk && !gccommit(s, claim)) {
+        return 0;
+    }
     gcpoison(s, 0);
     g->view.limit = limit;
     g->claim      = claim;
-    s->region.end = gcclaimend(top, claim);
-    affirm(s->region.beg <= s->region.end);
+    if (!hk) {
+        s->region.end = gcclaimend(top, claim);
+        affirm(s->region.beg <= s->region.end);
+    }
     gcpoison(s, 1);
+    return 1;
 }
 
 // The old generation's extent at which a major collection runs, T.
@@ -257,14 +319,34 @@ static u64 gcyoungbytes(GcHeap *g)
 // + Y, the claim), each at least ext + size when that fits the room. 0
 // when it does not, the claim and limit then at least ext. Stress mode
 // sets both to exactly ext + size (ext when it does not fit).
+static b32 gclimitsin(swashm_Store *s, u64 size, u64 room, b32 *fits);
+
+// A hooked cage whose hook refuses to commit the usual claim tries the
+// least claim that fits size, then what it has committed, which needs no
+// hook call and so cannot fail.
 static b32 gclimits(swashm_Store *s, u64 size)
+{
+    b32 fits = 0;
+    if (!gclimitsin(s, size, gcroom(s), &fits)) {
+        u64 need = s->gc.view.ext + size;       // size <= GC_MAXEXT if fits
+        u64 least = (need + 7) & ~(u64)7;
+        if (!fits || least>gcroom(s) || !gclimitsin(s, size, least, &fits)) {
+            b32 ok = gclimitsin(s, size, gccommitroom(s), &fits);
+            affirm(ok);
+        }
+    }
+    return fits;
+}
+
+// gclimits within room: 0, nothing changed, when the hook refused.
+static b32 gclimitsin(swashm_Store *s, u64 size, u64 room, b32 *out)
 {
     GcHeap *g    = &s->gc;
     u64     ext  = g->view.ext;
-    u64     room = gcroom(s);
     u64     need = ext + size;          // size <= GC_MAXEXT: no wrap
     b32     fits = size<=GC_MAXEXT && need<=room;
     u64     claim, limit;
+    *out = fits;
     if (gcstressed()) {
         claim = limit = fits ? need : ext;
         claim = (claim + 7) & ~(u64)7;  // within room, 8-aligned
@@ -280,8 +362,43 @@ static b32 gclimits(swashm_Store *s, u64 size)
         limit = limit>ext   ? limit : ext;
         limit = fits && limit<need ? need : limit;
     }
-    gcclaim(s, claim, limit);
-    return fits;
+    return gcclaim(s, claim, limit);
+}
+
+// Make a hooked cage: reserve its block from the gcalloc hook, gcmax
+// and its reserve, and commit the pad's claim at the block's end. 0 when
+// the hook refuses or the block exceeds the address space.
+static b32 gcinithooked(swashm_Store *s)
+{
+    GcHeap *g     = &s->gc;
+    u64     cap   = gccap(g);
+    u64     len   = cap + gcreserve(cap) + 8;
+    u64     first = 8 + GC_PAD + gcreserve(GC_PAD);
+    first = (first + 0xffff) & ~(u64)0xffff;
+    first = first<len ? first : len;
+    if (len>(u64)((uz)-1>>1) || failpoint()) {
+        return 0;
+    }
+    byte *b = (byte *)gchookcall(s, 0, 0, (iz)first, (iz)len);
+    if (!b) {
+        return 0;
+    }
+    #ifdef SWASHM_ASAN
+    __asan_unpoison_memory_region(b, (uz)len);  // a block a hook reuses
+    #endif
+    u8 *top = (u8 *)((uptr)(b + (uz)len) & ~(uptr)7);
+    xset(top - GC_PAD, 0, GC_PAD);
+    g->block      = b;
+    g->blocklen   = len;
+    g->committed  = first;
+    g->view.top   = top;
+    g->view.ext   = GC_PAD;
+    g->view.limit = GC_PAD;
+    g->view.old   = GC_PAD;
+    g->claim      = GC_PAD;
+    g->threshold  = GC_MINTHRESH;
+    gcpoison(s, 1);
+    return 1;
 }
 
 static b32 gcinit(swashm_Store *s)
@@ -289,6 +406,8 @@ static b32 gcinit(swashm_Store *s)
     GcHeap *g = &s->gc;
     if (gccaged(g)) {
         return 1;
+    } else if (s->conf.gcalloc) {
+        return gcinithooked(s);
     }
     byte *end = (byte *)(s->lo + s->span);
     affirm(s->region.end == end);           // no back borrow open
@@ -548,7 +667,7 @@ static void gcmarkinit(GcMark *m, swashm_Store *s, i32 mode, u64 lo)
     m->marks  = m->starts - wc;
     m->counts = (u32 *)(void *)m->marks - wc;
     m->stack  = m->counts - GC_STACK;
-    affirm((byte *)m->stack == s->region.end);
+    affirm((byte *)m->stack==s->region.end || gchooked(s));
     affirm(lo>=(u64)GC_PAD && lo<=m->ext && lo%GC_GRAIN==0);
     m->ng = (i64)((m->ext - lo)/GC_GRAIN);
     m->nw = (m->ng + 63)>>6;
@@ -1323,10 +1442,9 @@ static u32 gcnew(swashm_Store *s, u32 rec, u32 len)
     if (b<GC_GRAIN || b>GC_MAXEXT-GC_PAD || failpoint()) {
         return 0;
     } else if (need > g->claim) {
-        if (need > gcroom(s)) {
+        if (need>gcroom(s) || !gcclaim(s, (need + 7) & ~(u64)7, need)) {
             return 0;
         }
-        gcclaim(s, (need + 7) & ~(u64)7, need);
     } else if (need > g->view.limit) {
         g->view.limit = need;
     }
@@ -1719,7 +1837,9 @@ static b32 gcverifyview(swashm_Store *s)
     if (ext%GC_GRAIN || ext<(u64)GC_PAD || limit<ext || limit%GC_GRAIN ||
         old<(u64)GC_PAD || old>ext || old%GC_GRAIN ||
         g->claim<limit || g->claim%8 ||
-        s->region.end!=gcclaimend(g->view.top, g->claim) ||
+        (!gchooked(s) &&
+         s->region.end!=gcclaimend(g->view.top, g->claim)) ||
+        (gchooked(s) && gcneed(g, g->claim)>g->committed) ||
         s->region.beg>s->region.end) {
         return 0;
     }

@@ -2399,6 +2399,562 @@ static void unit_gchostplain()
     }
 }
 
+// The hooked cage (swashm_Config.gcalloc, M13)
+
+// A gcalloc hook over a static buffer: the reservation at offset into
+// buf, every byte of buf outside the committed tail filled with GU_FILL,
+// commits zeroed and checked for 64 KiB steps, refused past limit (when
+// set) or entirely (refuse), the release counted. The store's magic
+// must read as clear while the hook runs (gchookcall).
+enum : u8 { GU_FILL = 0xa5 };
+struct GuHook {
+    alignas(64) byte buf[(4<<20) + 64];
+    swashm_Store *store;
+    byte         *block;
+    iz            len;
+    iz            committed;
+    iz            offset;       // the block's offset in buf
+    iz            limit;        // refuse commits past it, 0 for none
+    i32           refuse;       // refuse the reservation
+    i32           reserves;     // reservation calls, refused or not
+    i32           commits;      // commits made
+    i32           refusals;
+    i32           frees;
+    i32           badstep;      // a commit off the 64 KiB steps
+    i32           livestore;    // calls that saw the store's magic
+};
+static GuHook guhook;
+
+static void *guhookfn(void *ctx, void *ptr, iz old, iz size, iz max)
+{
+    GuHook *h = (GuHook *)ctx;
+    expect(h == &guhook);
+    h->livestore += h->store && isstore(h->store);
+    if (!ptr) {
+        expect(!old && size>0 && size<=max && !h->block);
+        h->reserves++;
+        if (h->refuse || max>countof(h->buf)-h->offset) {
+            h->refusals++;
+            return 0;
+        }
+        byte *b = h->buf + h->offset;
+        xset(h->buf, GU_FILL, countof(h->buf));
+        xset(b + (max - size), 0, size);
+        h->block     = b;
+        h->len       = max;
+        h->committed = size;
+        h->badstep  += size%0x10000 && size!=max;
+        return b;
+    }
+    expect(ptr==h->block && max==h->len && old==h->committed);
+    if (!size) {
+        h->frees++;
+        h->block = 0;
+        return 0;
+    }
+    expect(size>old && size<=max);
+    h->badstep += size%0x10000 && size!=max;
+    if (h->limit && size>h->limit) {
+        h->refusals++;
+        return 0;
+    }
+    xset(h->block + (max - size), 0, size - old);
+    h->committed = size;
+    h->commits++;
+    return ptr;
+}
+
+// Is every byte of the buffer outside the committed tail still GU_FILL?
+static b32 guuntouched()
+{
+    GuHook *h  = &guhook;
+    iz      hi = h->block ? h->offset + h->len - h->committed : 0;
+    for (iz i = 0; i < hi; i++) {
+        if ((u8)h->buf[i] != GU_FILL) {
+            return 0;
+        }
+    }
+    for (iz i = h->block ? h->offset + h->len : 0; i < countof(h->buf); i++) {
+        if ((u8)h->buf[i] != GU_FILL) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// A fresh hooked store in gu's region with the table, no cage yet.
+static swashm_Store *guhooked(u64 gcmax, iz offset = 0)
+{
+    GuHook *h = &guhook;
+    h->store     = 0;
+    h->block     = 0;
+    h->len       = h->committed = 0;
+    h->offset    = offset;
+    h->limit     = 0;
+    h->refuse    = 0;
+    h->reserves  = h->commits = h->refusals = h->frees = 0;
+    h->badstep   = h->livestore = 0;
+    if (!gu.region.beg) {
+        gu.region = storeregion(8<<20);
+    }
+    swashm_Arena region = gu.region;
+    region.end = region.beg + (1<<20);
+    swashm_Config c = {};
+    c.gcalloc    = guhookfn;
+    c.gcallocctx = h;
+    c.gcmax      = gcmax;
+    gu.s = swashm_newstore(&region, &c);
+    if (!gu.s) {
+        __builtin_trap();
+    }
+    h->store = gu.s;
+    gutable(gu.s);
+    return gu.s;
+}
+
+// The list root holds, made by gulistpush: n nodes, values n-1 down to 0.
+static b32 gulist(swashm_Store *s, i32 root, u32 n)
+{
+    u64 w = gcheld(s, root);
+    for (u32 i = n; i-- > 0;) {
+        if (!w || w>s->gc.view.ext || guget32(s, w, GU_VAL)!=i) {
+            return 0;
+        }
+        w = guget32(s, w, GU_NEXT);
+    }
+    return !w;
+}
+
+// Push a node of value v on root's list through the handlers' bump, the
+// head read after it (the bump may collect). 0 on OOM.
+static u64 gulistpush(swashm_Exec *x, i32 root, u32 v)
+{
+    swashm_Store *s = x->store;
+    u64 w = gubump(x, gu.node, 0, GU_NODE);
+    if (w) {
+        gcstore32(x->gc.top - w + GU_NEXT, (u32)gcheld(s, root));
+        gcstore32(x->gc.top - w + GU_VAL, v);
+        s->gc.roots[root-1] = w;
+    }
+    return w;
+}
+
+// The first cage (gcinithooked): the reservation's size and layout, top
+// at the block's end, the region untouched; refusal and the failpoint
+// change nothing; swashm_release frees the block, once, and only when
+// there is one
+static void unit_gchookinit()
+{
+    GuHook *h = &guhook;
+
+    // gcmaxext: the hooked default is the address space's share
+    expect(gcmaxext(0, 0) == GC_MAXEXT);
+    expect(gcmaxext(0, 1) == (sizeof(void *)<8 ? (u64)1<<30 : GC_MAXEXT));
+    expect(gcmaxext(1<<20, 1)==1<<20 && gcmaxext(1<<20, 0)==1<<20);
+    expect(gcmaxext(5, 1) == GC_PAD);
+
+    swashm_Store *s = guhooked(1<<20, 3);      // an unaligned block
+    GcHeap       *g = &s->gc;
+    byte *beg = s->region.beg;
+    byte *end = s->region.end;
+    expect(g->max==1<<20 && !g->block && !gccaged(g) && !h->reserves);
+
+    // Refused: nothing changes, and gcnew fails through gcinit
+    h->refuse = 1;
+    expect(!gcinit(s));
+    expect(h->reserves==1 && h->refusals==1 && !g->block && !gccaged(g));
+    expect(s->region.beg==beg && s->region.end==end);
+    expect(!gcnew(s, gu.node, 0) && h->reserves==2 && !gccaged(g));
+    h->refuse = 0;
+
+    // The failpoint: no hook call
+    swashm_Test t = {};
+    t.failafter = 1;
+    swashm_testset(&t);
+    expect(!gcinit(s));
+    swashm_testset(0);
+    expect(h->reserves==2 && !g->block && !gccaged(g) && gcverify(s));
+
+    expect(gcinit(s));
+    u64 cap   = gccap(g);
+    u64 len   = cap + gcreserve(cap) + 8;
+    u64 first = (8 + GC_PAD + gcreserve(GC_PAD) + 0xffff) & ~(u64)0xffff;
+    expect(cap==1<<20 && first==2<<16);
+    expect(h->reserves==3 && !h->commits && !h->badstep && !h->livestore);
+    expect(g->block==h->buf+3 && g->blocklen==len && h->len==(iz)len);
+    expect(g->committed==first && h->committed==(iz)first);
+    u8 *top = g->view.top;
+    expect((uptr)top%8==0 && (byte *)top<=g->block+len);
+    expect(g->block+len-(byte *)top < 8);
+    expect(g->view.ext==GC_PAD && g->view.limit==GC_PAD);
+    expect(g->view.old==GC_PAD && g->claim==GC_PAD);
+    expect(g->threshold == GC_MINTHRESH);
+    expect(s->region.beg==beg && s->region.end==end);    // region unused
+    expect(gcneed(g, g->claim) <= g->committed);
+    expect(gcroom(s) == cap);                   // the block's, not region's
+    u64 cr = gccommitroom(s);
+    expect(cr%8==0 && cr>=GC_PAD && cr<cap);
+    expect(gcneed(g, cr)<=g->committed && gcneed(g, cr+8)>g->committed);
+    b32 zero = 1;
+    for (u64 i = 1; i <= GC_PAD; i++) {
+        zero &= !top[-(iz)i];
+    }
+    expect(zero && guuntouched());
+    expect(gcverify(s) && swashm_testgc(s).verified);
+    expect(gcinit(s) && h->reserves==3 && g->view.top==top);
+
+    // An object, then the release: the hook once, size 0
+    expect(gunode(s, 1, 0) && guuntouched());
+    swashm_release(s);
+    expect(h->frees==1 && !h->block && !g->block && !h->livestore);
+
+    // Without a cage the release calls nothing
+    s = guhooked(1<<20);
+    swashm_release(s);
+    expect(!h->reserves && !h->frees);
+
+    // A gcmax past the buffer: the hook refuses the reservation
+    s = guhooked(8<<20);
+    expect(!gcinit(s) && h->reserves==1 && !gccaged(&s->gc));
+    swashm_release(s);
+    expect(!h->frees);
+}
+
+// Growth through gcnew: commits in 64 KiB steps, never past blocklen,
+// always covering the claim and its reserve, nothing below the committed
+// tail touched; at the cap gcnew fails; a major then keeps the list
+static void unit_gchookgrow()
+{
+    GuHook       *h = &guhook;
+    swashm_Store *s = guhooked(2<<20);
+    GcHeap       *g = &s->gc;
+    byte *end = s->region.end;
+    expect(gcinit(s));
+    i32 root  = gchold(s, 0);
+    u64 last  = g->committed;
+    i32 steps = 0;
+    u32 n     = 0;
+    b32 ok    = 1;
+    for (;;) {
+        u64 w = gcnew(s, gu.ai64, (u32)gurand(3000));     // garbage
+        if (!w) {
+            break;
+        }
+        u64 v = gcnew(s, gu.node, 0);
+        if (!v) {
+            break;
+        }
+        guset32(s, v, GU_NEXT, (u32)gcheld(s, root));
+        guset32(s, v, GU_VAL, n++);
+        g->roots[root-1] = v;
+        if (g->committed != last) {
+            ok &= g->committed>last;
+            ok &= g->committed%0x10000==0 || g->committed==g->blocklen;
+            last = g->committed;
+            steps++;
+        }
+        ok &= g->committed<=g->blocklen && h->committed==(iz)g->committed;
+        ok &= gcneed(g, g->claim) <= g->committed;
+        ok &= gcverifyview(s);
+    }
+    expect(ok);
+    while (gcnew(s, gu.node, 0)) {}             // fill to the cap
+    expect(g->view.ext+GU_NODE > gccap(g));
+    expect(g->view.ext<=gccap(g) && g->claim<=gccap(g));
+    expect(steps>=20 && !h->badstep && h->commits>=steps);
+    expect(h->committed == (iz)g->committed);
+    last = g->committed;
+    expect(g->committed<=g->blocklen && gcneed(g, g->claim)<=g->committed);
+    expect(s->region.end == end);
+    expect(guuntouched() && gcverify(s));
+
+    // A major: the list survives, compacted; the commit never shrinks
+    swashm_TestGc c = swashm_testgc(s);
+    expect(c.verified && c.livebytes==(i64)n*(i64)GU_NODE);
+    expect(gulist(s, root, n) && g->committed==last);
+    expect(s->region.end==end && guuntouched());
+    gcdrop(s, root);
+    c = swashm_testgc(s);
+    expect(c.verified && !c.livebytes && g->view.ext==GC_PAD);
+    i32 calls = h->reserves + h->commits + h->refusals;
+    expect(gunode(s, 1, 0) && h->reserves+h->commits+h->refusals==calls);
+    swashm_release(s);
+    expect(h->frees==1 && !h->livestore);
+}
+
+// A hook that refuses growth: gcnew fails at the committed room, and
+// gclimits retries within it (its affirm), with or without the object
+// fitting; failpoints in gcnew and gccommit; and through gcalloc, an
+// exec's allocations end in OOM, the heap still sound
+static void unit_gchookrefuse()
+{
+    GuHook       *h = &guhook;
+    swashm_Store *s = guhooked(2<<20);
+    GcHeap       *g = &s->gc;
+    byte *end = s->region.end;
+    expect(gcinit(s));
+    u64 c0 = g->committed;
+    h->limit = h->committed;                    // no growth at all
+    i32 n = 0;
+    while (gcnew(s, gu.node, 0)) {
+        n++;
+    }
+    u64 cr = gccommitroom(s);
+    expect(n>1000 && h->refusals==1 && g->committed==c0);
+    expect(((g->view.ext + GU_NODE + 7) & ~(u64)7) > cr);
+    expect(g->claim<=cr && gcneed(g, g->claim)<=g->committed);
+    expect(gcverifyview(s) && guuntouched());
+
+    // gclimits: the first try needs a commit, refused, then the room
+    // (no least claim: size 0 needs none past the room)
+    expect(gclimits(s, 0));                     // fits within the room
+    expect(h->refusals==2 && g->claim<=cr && g->view.limit>=g->view.ext);
+    expect(gcverifyview(s));
+    expect(!gclimits(s, 64<<10));               // needs growth: refused
+    expect(h->refusals==4);                     //   twice: least claim too
+    expect(g->claim<=cr && g->claim>=g->view.ext);
+    expect(gcverifyview(s) && g->committed==c0);
+    expect(!gclimits(s, GC_MAXEXT) && gcverifyview(s));
+    expect(!gclimits(s, GC_MAXEXT+8) && gcverifyview(s));
+    expect(s->region.end==end && guuntouched());
+
+    // A major frees the garbage: gclimits fits again within the room
+    swashm_TestGc c = swashm_testgc(s);
+    expect(c.verified && g->view.ext==GC_PAD && g->committed==c0);
+    expect(gclimits(s, 8<<10) && g->view.limit>=GC_PAD+(8<<10));
+    expect(gcverifyview(s));
+
+    // Failpoints: gcnew's own (1), then gccommit's (2), neither calling
+    // the hook nor changing anything; then the growth itself
+    h->limit = 0;
+    u32 big = (u32)((gccommitroom(s) - g->view.ext)/8 + 1000);
+    u64 ext = g->view.ext;
+    u64 cl  = g->claim;
+    for (i32 k = 1; k <= 2; k++) {
+        swashm_Test t = {};
+        t.failafter = k;
+        swashm_testset(&t);
+        i32 calls = h->commits + h->refusals;
+        expect(!gcnew(s, gu.ai64, big));
+        swashm_testset(0);
+        expect(h->commits+h->refusals==calls && g->committed==c0);
+        expect(g->view.ext==ext && g->claim==cl && gcverifyview(s));
+    }
+    // gccommit's failpoint on gclimits' first try: the least claim's
+    // retry commits, once
+    i32 commits = h->commits;
+    swashm_Test t = {};
+    t.failafter = 1;
+    swashm_testset(&t);
+    expect(gclimits(s, (u64)big*8) && h->commits==commits+1);
+    swashm_testset(0);
+    expect(g->view.limit>=ext+(u64)big*8 && gcverifyview(s));
+    expect(gcnew(s, gu.ai64, big));
+    expect(g->committed>c0 && g->committed%0x10000==0);
+    expect(gcneed(g, g->claim)<=g->committed && gcverify(s));
+    expect(!h->badstep && !h->livestore && guuntouched());
+    swashm_release(s);
+    expect(h->frees == 1);
+
+    // Through gcalloc: the first cage there, then a live list up to the
+    // hook's limit, OOM without a trap, the heap verified
+    s = guhooked(2<<20);
+    g = &s->gc;
+    swashm_ExecConfig xc = {};
+    xc.stack  = 64<<10;
+    xc.frames = 64;
+    swashm_Exec *x = swashm_newexec(s, &xc);
+    expect(x != 0);
+    if (!x) {
+        return;
+    }
+    gcenter(x);
+    h->limit  = 4<<16;
+    i32 root  = gchold(s, 0);
+    u32 nodes = 0;
+    while (gulistpush(x, root, nodes)) {
+        nodes++;
+    }
+    expect(nodes>1000 && h->reserves==1 && h->refusals>0);
+    expect(x->gc.ext<=x->gc.limit && gcalloc(x, GU_NODE)==SWASHM_OOM);
+    gcleave(x);
+    expect(g->committed==(u64)h->committed && g->committed<=4<<16);
+    // gclimits' least claim takes the room the hook still grants, past
+    // the first commit, up to its cap (at the first 128 KiB, 2041 nodes)
+    expect(g->committed==4<<16 && nodes>4000);
+    expect(gcneed(g, g->claim) <= g->committed);
+    expect(gcverify(s) && gulist(s, root, nodes) && guuntouched());
+    c = swashm_testgc(s);
+    expect(c.verified && c.livebytes==(i64)nodes*(i64)GU_NODE);
+    gcdrop(s, root);
+    expect(swashm_testgc(s).verified);
+    gcenter(x);
+    expect(gulistpush(x, gchold(s, 0), 0));     // room again
+    gcleave(x);
+    expect(!h->badstep && !h->livestore && guuntouched());
+    swashm_release(s);
+    expect(h->frees == 1);
+}
+
+// Collections in a hooked cage: minors and majors through gcalloc with
+// a live list and garbage, explicit minors, the stress modes (which
+// verify the heap at their collections); the region never moves and
+// the cage never writes below its committed tail
+static void unit_gchookcollect()
+{
+    GuHook *h = &guhook;
+    for (i32 mode = 0; mode < 3; mode++) {
+        swashm_Store *s = guhooked(2<<20);
+        GcHeap       *g = &s->gc;
+        byte *beg = s->region.beg;
+        byte *end = s->region.end;
+        swashm_ExecConfig xc = {};
+        xc.stack  = 64<<10;
+        xc.frames = 64;
+        swashm_Exec *x = swashm_newexec(s, &xc);
+        expect(x != 0);
+        if (!x) {
+            return;
+        }
+        swashm_Test t = {};
+        t.gcstress = mode==1 ? GS_MAJOR : mode==2 ? GS_MINOR : GS_NONE;
+        swashm_testset(&t);
+        gcenter(x);
+        i32 root  = gchold(s, 0);
+        beg = s->region.beg;                    // after the exec and root
+        u32 n     = 0;
+        // Stress modes collect at every bump: mostly live nodes there,
+        // so that the live list outgrows the first commit
+        i32 total = mode ? 4000 : 60000;
+        for (i32 i = 0; i < total; i++) {
+            if (mode && i%3) {
+                expect(gulistpush(x, root, n));
+                n++;
+            } else if (i%3) {
+                u32 l = (u32)gurand(64);
+                expect(gubump(x, gu.ai64, l, gcround(GU_ELEM + 8*(u64)l)));
+            } else if (i%5 == 0) {
+                expect(gulistpush(x, root, n));
+                n++;
+            } else {
+                expect(gubumpnode(x, 7, 0));    // garbage
+            }
+            if (i%997 == 0) {
+                guminor(x);
+            }
+        }
+        gcleave(x);
+        swashm_testset(0);
+        expect(g->ncollect>2 && (mode==GS_MAJOR || g->nminor>1));
+        if (!mode) {
+            expect(g->ncollect > g->nminor);    // majors ran too
+        }
+        expect(gcverify(s) && gulist(s, root, n));
+        expect(s->region.beg==beg && s->region.end==end);
+        expect(gcneed(g, g->claim)<=g->committed && guuntouched());
+        swashm_TestGc c = swashm_testgcminor(s);
+        expect(c.verified && gulist(s, root, n));
+        c = swashm_testgc(s);
+        expect(c.verified && c.livebytes==(i64)n*(i64)GU_NODE);
+        expect(gulist(s, root, n) && s->region.end==end);
+        expect(h->commits>0 && g->committed>(u64)(2<<16));     // grew
+        expect(!h->badstep && !h->livestore && guuntouched());
+        swashm_release(s);
+        expect(h->frees == 1);
+    }
+}
+
+// GR_MUT (bit 16 of GT_INFO) is for swashm_arrayview alone: with it set
+// on every record, struct, array and box alike, every reader of the
+// word behaves as before (gcrecord, both gcobjects, gcobjectt through a
+// collection, gcword, swashm_gckind, gctest, gccast's depth), and
+// swashm_arrayview reports it as mut
+static void unit_gcmutbit()
+{
+    swashm_Exec  *x = guexec();
+    swashm_Store *s = x->store;
+    GcHeap       *g = &s->gc;
+    u64 w[6];
+    w[0] = gubumpnode(x, 7, 0);
+    w[1] = gubump(x, gu.sub, 0, GU_SUB);
+    w[2] = gubump(x, gu.aref, 2, gcround(GU_ELEM + 8));
+    w[3] = gubump(x, gu.ai64, 3, gcround(GU_ELEM + 24));
+    w[4] = gubump(x, gu.ai8, 5, gcround(GU_ELEM + 5));
+    gcleave(x);
+    w[5] = gcnew(s, GC_BOXREC, 0);
+    gcstore32(guat(s, w[2], GU_ELEM), (u32)w[0]);
+    gcstore64(guat(s, w[3], GU_ELEM+16), 0x1122334455667788ull);
+    u32 recs[]  = {gu.node, gu.sub, gu.aref, gu.ai64, gu.ai8, GC_BOXREC};
+    u32 kinds[] = {GR_STRUCT, GR_STRUCT, GR_ARRAY, GR_ARRAY, GR_ARRAY,
+                   GR_BOX};
+    i32 gck[]   = {SWASHM_GC_STRUCT, SWASHM_GC_STRUCT, SWASHM_GC_ARRAY,
+                   SWASHM_GC_ARRAY, SWASHM_GC_ARRAY, SWASHM_GC_HOST};
+    i32 roots[6];
+    for (i32 i = 0; i < 6; i++) {
+        expect(w[i]);
+        roots[i] = gchold(s, w[i]);
+    }
+    u32 info[6];
+    for (i32 i = 0; i < 6; i++) {
+        info[i] = g->view.tab[recs[i]+GT_INFO];
+        expect(!(info[i] & GR_MUT));
+    }
+    swashm_Instance inst{};
+    u32 gcrecs[] = {gu.node};
+    inst.gcrecs = gcrecs;
+
+    for (u32 bit = 0; bit <= GR_MUT; bit += GR_MUT) {
+        for (i32 i = 0; i < 6; i++) {
+            g->view.tab[recs[i]+GT_INFO] = info[i] | bit;
+        }
+        for (i32 i = 0; i < 6; i++) {
+            w[i] = gcheld(s, roots[i]);
+            GcRec r;
+            expect(gcrecord(g, recs[i], &r) && r.kind==kinds[i]);
+            expect(r.depth == (recs[i]==gu.sub ? 1u : 0u));
+            GcObj o;
+            expect(gcobject(g, w[i], &o) && o.rec.r==recs[i]);
+            GcObj ot;
+            gcobjectt(g, w[i], &ot);            // hardens against gcobject
+            expect(ot.b == o.b);
+            expect(gcobject(s, w[i]) == recs[i]);   // api.cpp's
+            expect(swashm_gckind(s, w[i]) == gck[i]);
+        }
+        expect(gcword(s, HT_STRUCT, w[1]) && !gcword(s, HT_STRUCT, w[3]));
+        expect(gcword(s, HT_ARRAY, w[4]) && !gcword(s, HT_ARRAY, w[0]));
+        expect(!gcword(s, HT_EQ, w[5]) && gcword(s, HT_EQ, w[2]));
+        gcenter(x);
+        expect(gctest(x, w[0], CK_STRUCT)==1 && gctest(x, w[2], CK_ARRAY)==1);
+        expect(gctest(x, w[3], CK_STRUCT)==0 && gctest(x, w[1], CK_ARRAY)==0);
+        expect(gctest(x, w[5], CK_EQ) == 0);
+        expect(gccast(&inst, x, w[1], 0) == 1);     // sub <: node, depth 0
+        expect(gccast(&inst, x, w[0], 0) == 1);
+        expect(gccast(&inst, x, w[3], 0) == 0);
+        gcleave(x);
+        swashm_ArrayView v = swashm_arrayview(s, w[3]);
+        expect(v.data==guat(s, w[3], GU_ELEM) && v.len==3 && v.size==8);
+        expect(v.mut == !!bit);
+        u64 e2 = 0;
+        xcpy(&e2, (byte *)v.data + 16, 8);
+        expect(e2 == 0x1122334455667788ull);
+        v = swashm_arrayview(s, w[4]);
+        expect(v.data && v.len==5 && v.size==1 && v.mut==!!bit);
+        expect(!swashm_arrayview(s, w[2]).data);    // references
+        expect(!swashm_arrayview(s, w[0]).data);    // a struct
+        expect(!swashm_arrayview(s, w[5]).data);    // a box
+        swashm_TestGc c = swashm_testgc(s);         // gcobjectt, gcrecord
+        expect(c.verified && gcverify(s));
+        expect(guvalat(x, gcheld(s, roots[2]), GU_ELEM) == 7);
+        u64 n = gcnew(s, gu.ai8, 3);                // and gcnew's read
+        expect(n && swashm_arrayview(s, n).len==3);
+    }
+    for (i32 i = 0; i < 6; i++) {
+        g->view.tab[recs[i]+GT_INFO] = info[i];
+        gcdrop(s, roots[i]);
+    }
+    expect(swashm_testgc(s).verified);
+}
+
 static void unit_gc()
 {
     // The cage's constants (§11.8)
@@ -2452,4 +3008,9 @@ static void unit_gc()
     unit_gcstop();
     unit_gchostform();
     unit_gchostplain();
+    unit_gchookinit();
+    unit_gchookgrow();
+    unit_gchookrefuse();
+    unit_gchookcollect();
+    unit_gcmutbit();
 }

@@ -1947,6 +1947,37 @@ static i32 below(Stream *s, i32 n)
 
 struct Slicer;
 
+// M13: a GC cage hook's state (swashm_Config.gcalloc; cagehook below):
+// one reservation at a time from buf, reserved once per process, whose
+// uncommitted bytes hold CAGEFILL (and under ASan are poisoned), so a
+// touch below the committed part shows at the next commit or release.
+struct Cage {
+    u8 *buf;                        // CAGEBYTES, mapped on first use
+    u8 *block;                      // the live reservation, or 0
+    iz  len;                        //   its bytes (max)
+    iz  committed;                  //   from its end
+    iz  limit;                      // refuse commits past this, 0 none
+    b32 refuse;                     // refuse the reservation
+    i32 reserves, releases;
+};
+
+// M13: a module's array type for swashm_newarray, and an array the host
+// made, kept rooted for the harness to check (fuzz_gc's hostarrays)
+struct ArrayType {
+    swashm_Type     type;           // swashm_storetype's, non-null
+    swashm_TypeInfo info;           // swashm_moduletype's
+    i32             gc;             // smith's GC index: the reader's
+};
+
+struct HostArray {
+    i32 root;                       // swashm_root's
+    i32 type;                       // into Host.atypes
+    i64 len;
+    u64 seed;                       // its elements' pattern, if mutable
+};
+
+enum { HOSTKEPT = 4 };              // host arrays kept rooted per run
+
 struct Host {
     swashm_Store *store;
     swashm_Tag   *tag;              // "host" "tag", [i32], once imported
@@ -1974,6 +2005,15 @@ struct Host {
     i64          gclive;            //   live bytes those have found
     u64          held[2];           // main's, side's x->exn, maybe: see
                                     //   holds
+    ArrayType    atypes[MAXGC];     // M13: with RunConfig.hostarrays, the
+    i32          natypes;           //   module's array types, which
+                                    //   hostrefs and the harness make
+    HostArray    kept[HOSTKEPT];    //   arrays made, rooted, a ring
+    i64          made;              //   of the latest made so far
+    i64          refcalls;          //   hostrefs entries, not resumed
+    b32          oom;               //   newarray ran out of room
+    Cage        *cage;              //   the gcalloc hook's, or 0
+    u8          *lo, *hi;           //   the store's region
 };
 
 // Note w as the exception x may still hold in x->exn (swashm.h: until
@@ -2423,6 +2463,7 @@ static int hostreenter(swashm_Call *c)
         return hostthrew(c->exec, s);
     }
     if (r.status != SWASHM_OK) {
+        h->oom |= r.status == SWASHM_OOM;   // M13: H's small cage
         return r.status;
     }
     u64 hash = 0x100;
@@ -2472,13 +2513,133 @@ static int hostmix(swashm_Call *c)
     return SWASHM_OK;
 }
 
+// M13: host arrays (swashm_newarray, swashm_arrayview), with
+// RunConfig.hostarrays. The bytes of an array element of storage type
+// elem, a number's or a v128's; 0 for a reference, which has no view.
+[[maybe_unused]]
+static i32 elemsize(swashm_Type elem)
+{
+    switch (elem) {
+    case SWASHM_I8:                   return 1;
+    case SWASHM_I16:                  return 2;
+    case SWASHM_I32: case SWASHM_F32: return 4;
+    case SWASHM_I64: case SWASHM_F64: return 8;
+    case SWASHM_V128:                 return 16;
+    }
+    return 0;
+}
+
+// swashm_newarray's fuel for len elements of size bytes: the array's
+// bytes, a header of 8 and its elements rounded up to 4, / 32.
+[[maybe_unused]]
+static i64 arraycost(i64 len, i64 size)
+{
+    return ((8 + len*size + 3) & ~(i64)3) / 32;
+}
+
+// A mutable host array's byte i, by its seed
+[[maybe_unused]]
+static u8 arraybyte(u64 seed, i64 i)
+{
+    return (u8)(mix64(seed, (u64)i) >> 56);
+}
+
+// A view of word w in h's store, if any: a numeric array's, inside the
+// store, its region or the hook's committed cage, and of an array word.
+[[maybe_unused]]
+static void checkview(Host *h, swashm_ArrayView v, u64 w)
+{
+    if (!v.data) {
+        check(!v.len && !v.size && !v.mut, "an empty array view isn't zero");
+        return;
+    }
+    check(v.size==1 || v.size==2 || v.size==4 || v.size==8 || v.size==16,
+          "an array view's element size");
+    check(v.len>=0 && (u64)v.len<=0xffffffff, "an array view's length");
+    u8  *p  = (u8 *)v.data;
+    u8  *e  = p + (iz)v.len*v.size;
+    b32  in = p>=h->lo && e<=h->hi;
+    Cage *g = h->cage;
+    if (g && g->block) {
+        in |= p>=g->block+g->len-g->committed && e<=g->block+g->len;
+    }
+    check(in, "an array view outside its store's memory");
+    check(swashm_gckind(h->store, w) == SWASHM_GC_ARRAY,
+          "an array view of no array");
+}
+
+// Make an array of h's array type t, len elements, on call c (a host
+// function's, or one with only exec set between calls): OK with its word
+// in *word, its view checked (zeroed, then filled from seed when
+// mutable), and kept rooted in h's ring; or the status, which changed
+// nothing (OOM noted in h->oom), BADCALL for a non-null reference
+// element and len above 0, as documented.
+[[maybe_unused]]
+static i32 hostarray(Host *h, swashm_Call *c, i32 t, i64 len, u64 seed,
+                     u64 *word)
+{
+    ArrayType    *at   = h->atypes + t;
+    swashm_Type   elem = at->info.elem;
+    i32           size = elemsize(elem);
+    i64           fuel = swashm_fuel(c->exec);
+    swashm_Object o    = swashm_newarray(c, at->type, (swashm_Size)len);
+                                        // callers' len < 33
+    if (!size && (elem & SWASHM_NONNULL) && len) {
+        check(o.status==SWASHM_BADCALL && !o.word,
+              "newarray made non-null references");
+        return o.status;
+    }
+    check(o.status==SWASHM_OK || o.status==SWASHM_OUTOFFUEL ||
+          o.status==SWASHM_OOM, "newarray's status");
+    if (o.status != SWASHM_OK) {
+        check(!o.word && swashm_fuel(c->exec)==fuel,
+              "a failed newarray changed something");
+        h->oom |= o.status == SWASHM_OOM;
+        return o.status;
+    }
+    i64 used = fuel - swashm_fuel(c->exec);
+    check(size ? used==arraycost(len, size) :
+                 used==arraycost(len, 4) || used==arraycost(len, 8),
+          "newarray's fuel");
+    swashm_ArrayView v = swashm_arrayview(h->store, o.word);
+    checkview(h, v, o.word);
+    if (!size) {
+        check(!v.data, "a view of a reference array");
+    } else {
+        check(v.data && v.len==len && v.size==size && v.mut==at->info.mut,
+              "a new array's view");
+        u8 *p = (u8 *)v.data;
+        for (i64 i = 0; i < len*size; i++) {
+            check(!p[i], "a new array isn't zero");
+        }
+        for (i64 i = 0; v.mut && i < len*size; i++) {
+            p[i] = arraybyte(seed, i);
+        }
+    }
+    i32 root = swashm_root(h->store, o.word);
+    check(root >= 1, "a new array cannot be rooted");
+    HostArray *k = h->kept + h->made%HOSTKEPT;
+    if (k->root) {
+        swashm_unroot(h->store, k->root);
+    }
+    *k = HostArray{root, t, len, seed};
+    h->made++;
+    *word = o.word;
+    return SWASHM_OK;
+}
+
 // A host function's argument words stay valid only until its store
 // collects (doc/embedding.md), and maybecollect may collect, so the
 // externref, which may be an externalized GC word, is rooted across it
 // (M12 gate v1's fuzz_gc finding: the stale word made the result check
 // trap, except where stress mode left the object in place). Only with
 // Host.gc does maybecollect move objects, and only then is the word
-// rooted, so that other targets' stores take no root array.
+// rooted, so that other targets' stores take no root array. M13: with
+// host arrays, the externref, when an array, is viewed, and half the
+// calls (by the count of calls, alike in every run) return a new array
+// of the module's types instead, made after the collection: OUTOFFUEL
+// from newarray stops the call (rerun on resume, slots untouched), and
+// OOM traps.
 [[maybe_unused]]
 static int hostrefs(swashm_Call *c)
 {
@@ -2489,6 +2650,23 @@ static int hostrefs(swashm_Call *c)
     if (r) {
         ext = swashm_rootget(h->store, r);
         swashm_unroot(h->store, r);
+    }
+    if (h->natypes) {
+        checkview(h, swashm_arrayview(h->store, ext), ext);
+        i64 k    = c->resumed ? h->refcalls-1 : h->refcalls++;
+        u64 bits = mix64(0x13, (u64)k);
+        if (bits & 1) {
+            i32 t = (i32)((bits >> 8) % (u64)h->natypes);
+            i64 n = (i64)((bits >> 16) % 33);
+            u64 w = 0;
+            i32 s = hostarray(h, c, t, n, bits, &w);
+            if (s == SWASHM_OUTOFFUEL) {
+                return s;
+            } else if (s == SWASHM_OOM) {
+                return swashm_trap(c, swashm_str("host array: no room"));
+            }
+            ext = s==SWASHM_OK ? w : ext;
+        }
     }
     c->slots[0] = c->slots[1];
     c->slots[1] = ext;
@@ -2597,7 +2775,15 @@ struct RunConfig {
     i32               collect;      // Host.collect: see maybecollect
     i32               gc;           // Host.gc (M11)
     u64               gcyoung;      // swashm_Config.gcyoung (M12), or 0
+    u64               gcmax;        // swashm_Config.gcmax (M13), or 0
+    Cage             *cage;         // the gcalloc hook's (M13), or 0
+    b32               hostarrays;   // M13: register the module's array
+                                    //   types (swashm_storetype), host
+                                    //   functions of swashm_importtype,
+                                    //   and hostrefs makes arrays
 };
+
+static void *cagehook(void *, void *, swashm_Size, swashm_Size, swashm_Size);
 
 [[maybe_unused]]
 static void findfuncs(Run *r)
@@ -2647,6 +2833,72 @@ static swashm_Instance *instantiatepeer(Run *r, swashm_Module *m)
     return res.status==SWASHM_OK ? res.instance : 0;
 }
 
+// M13, RunConfig.hostarrays: register the module's array types in r's
+// store ahead of instantiation (swashm_storetype, which instantiation
+// then finds), for newarray: smith puts its GC types in one rec group
+// after every function type, so a type's GC index, the reader's
+// (smith_gc.cpp's genfold), counts from the group's first. 0 on OOM.
+static b32 registerarrays(Run *r)
+{
+    Host *h     = &r->host;
+    i32   first = -1;
+    for (swashm_Size t = 0;; t++) {
+        swashm_TypeInfo ti = swashm_moduletype(r->module, t);
+        check(ti.kind>=0 && ti.kind<=SWASHM_DEF_ARRAY, "a type's kind");
+        if (!ti.kind) {
+            break;
+        } else if (ti.kind == SWASHM_DEF_FUNC) {
+            check(first<0 && !ti.mut && !ti.elem && !ti.nfields,
+                  "a function type's info");
+            check(swashm_modulesig(r->module, t).nparams >= 0, "a signature");
+            continue;
+        }
+        first = first<0 ? (i32)t : first;
+        if (ti.kind == SWASHM_DEF_STRUCT) {
+            check(!ti.mut && !ti.elem && ti.nfields>=0 &&
+                  ti.nfields<=MAXGCFIELDS, "a struct type's info");
+            continue;
+        }
+        check(ti.elem && !ti.nfields && (ti.mut==0 || ti.mut==1),
+              "an array type's info");
+        check(h->natypes < MAXGC, "too many array types");
+        swashm_Type st = swashm_storetype(r->store, r->module, t, 0);
+        if (!st) {
+            return 0;
+        }
+        check((st & SWASHM_CONCRETE) && (st & SWASHM_NONNULL),
+              "storetype isn't (ref $t)");
+        check(swashm_storetype(r->store, r->module, t, 1) ==
+              (st & ~(swashm_Type)SWASHM_NONNULL), "storetype's nullable");
+        ArrayType *at = h->atypes + h->natypes++;
+        at->type = st;
+        at->info = ti;
+        at->gc   = (i32)t - first;
+    }
+    return 1;
+}
+
+// M13, RunConfig.hostarrays: function import i's type in r's store
+// (swashm_importtype), whose signature is the import's, but for its
+// concrete types, relative to the store rather than the module.
+static swashm_FuncType *importtype(Run *r, swashm_Size i)
+{
+    swashm_FuncType *ft = swashm_importtype(r->store, r->module, i);
+    if (ft) {
+        swashm_Signature a = swashm_signature(ft);
+        swashm_Signature b = swashm_importinfo(r->module, i).type.sig;
+        check(a.nparams==b.nparams && a.nresults==b.nresults,
+              "importtype's arity");
+        for (i32 k = 0; k < a.nparams+a.nresults; k++) {
+            swashm_Type x = k<a.nparams ? a.params[k] : a.results[k-a.nparams];
+            swashm_Type y = k<a.nparams ? b.params[k] : b.results[k-a.nparams];
+            check(x==y || ((x & SWASHM_CONCRETE) && (y & SWASHM_CONCRETE)),
+                  "importtype's signature");
+        }
+    }
+    return ft;
+}
+
 // Set up a store in the block and instantiate the module, the start
 // function under rc->fuel. SETUP_FAIL means a store, exec or host
 // function didn't fit (or an injected allocation failed): with the full
@@ -2663,6 +2915,12 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     conf.mempages   = SMITH_MEMPAGES;
     conf.tableelems = SMITH_TABLEELEMS;
     conf.gcyoung    = rc->gcyoung;
+    conf.gcmax      = rc->gcmax;
+    if (rc->cage) {
+        check(!rc->cage->block, "a cage still reserved");
+        conf.gcalloc    = cagehook;
+        conf.gcallocctx = rc->cage;
+    }
     r->store = swashm_newstore(&region, &conf);
     if (!r->store) {
         return SETUP_FAIL;
@@ -2681,6 +2939,12 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     r->host.sidescale = rc->sidefuel / SIDEFUEL;
     r->host.collect   = rc->collect;
     r->host.gc        = rc->gc;
+    r->host.cage      = rc->cage;
+    r->host.lo        = block;
+    r->host.hi        = block + size;
+    if (rc->hostarrays && !registerarrays(r)) {
+        return SETUP_FAIL;
+    }
 
     swashm_Extern imports[MAXIMPORTS] = {};
     swashm_Size   n = swashm_importcount(m);
@@ -2758,7 +3022,8 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
         }
         check(fn && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
         swashm_Signature s  = p.type.sig;
-        swashm_FuncType *ft = swashm_newfunctype(r->store, s.params, s.nparams,
+        swashm_FuncType *ft = rc->hostarrays ? importtype(r, i) :
+                              swashm_newfunctype(r->store, s.params, s.nparams,
                                                  s.results, s.nresults);
         swashm_Func *f = ft ? swashm_newfunc(r->store, ft, fn, &r->host) : 0;
         if (!f) {
@@ -3148,12 +3413,13 @@ static u64 statehash(Run *r)
 // scribbled funcref naming a stale function of an earlier input, which
 // did not reproduce alone. Stale objects within one input remain, as
 // that input's own sequence makes them. Slots 0-3 are REGION bytes
-// (regionblock), slot 4 any size (fuzz_api's PREGION). On POSIX a
-// scrub maps fresh pages over the block, which costs only the pages
-// the input touched (a memset of every block cost chaos and gc replays
-// 23% and 40%); elsewhere it is a memset. ASan builds unpoison it, as a
-// new store would: the last store poisoned its abandoned blocks and its
-// GC cage's free part, and the shadow outlives the pages.
+// (regionblock), slot 4 any size (fuzz_api's PREGION), slot 5 another
+// (fuzz_gc's H, M13). On POSIX a scrub maps fresh pages over the block,
+// which costs only the pages the input touched (a memset of every block
+// cost chaos and gc replays 23% and 40%); elsewhere it is a memset. ASan
+// builds unpoison it, as a new store would: the last store poisoned its
+// abandoned blocks and its GC cage's free part, and the shadow outlives
+// the pages.
 #if defined(__SANITIZE_ADDRESS__)
 #  define SMITH_ASAN 1
 #elif defined(__has_feature)
@@ -3163,6 +3429,7 @@ static u64 statehash(Run *r)
 #endif
 #ifdef SMITH_ASAN
 extern "C" void __asan_unpoison_memory_region(void const volatile *, uz);
+extern "C" void __asan_poison_memory_region(void const volatile *, uz);
 #endif
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -3189,9 +3456,9 @@ static u8 *freshpages(u8 *p, iz size)
 #endif
 
 struct Blocks {
-    u8 *data[5];
-    iz  size[5];
-    i64 seen[5];                    // the input that last used it
+    u8 *data[6];
+    iz  size[6];
+    i64 seen[6];                    // the input that last used it
     i64 input;                      // inputs started (inputarena)
 };
 static Blocks regionblocks;
@@ -3217,6 +3484,82 @@ static u8 *sizedblock(i32 i, iz size)
     }
     regionblocks.seen[i] = regionblocks.input;
     return regionblocks.data[i];
+}
+
+// M13: the GC cage hook (swashm_Config.gcalloc, Cage), on one buffer of
+// CAGEBYTES per Cage, mapped once per process. It checks every request
+// against the shape swashm.h documents (one reservation, commits growing
+// from the block's end, old the committed bytes, max the block's), fills
+// what it hasn't committed with CAGEFILL, poisoned under ASan, and finds
+// the fill intact as it commits and as the store releases: the library
+// never touched the uncommitted part. Committed bytes read as zero.
+enum : i64 { CAGEBYTES = 16<<20 };
+enum : u8  { CAGEFILL = 0xa5 };
+
+static void cagepoison(u8 *p, iz n, b32 on)
+{
+    #ifdef SMITH_ASAN
+    if (on) {
+        __asan_poison_memory_region(p, (uz)n);
+    } else {
+        __asan_unpoison_memory_region(p, (uz)n);
+    }
+    #else
+    (void)p;
+    (void)n;
+    (void)on;
+    #endif
+}
+
+static void cagefilled(u8 *p, iz n)
+{
+    cagepoison(p, n, 0);
+    for (iz i = 0; i < n; i++) {
+        check(p[i] == CAGEFILL, "the GC cage touched uncommitted bytes");
+    }
+}
+
+static void *cagehook(void *ctx, void *ptr, swashm_Size old,
+                      swashm_Size size, swashm_Size max)
+{
+    Cage *g = (Cage *)ctx;
+    if (!g->buf) {
+        g->buf = freshpages(0, CAGEBYTES);
+    }
+    if (!ptr) {
+        check(!g->block && !old && size>0 && size<=max,
+              "cage: a bad reservation");
+        if (g->refuse || max>CAGEBYTES) {
+            return 0;
+        }
+        cagepoison(g->buf, CAGEBYTES, 0);
+        memset(g->buf, CAGEFILL, (uz)(max - size));
+        memset(g->buf + (max - size), 0, (uz)size);
+        cagepoison(g->buf, max - size, 1);
+        g->block     = g->buf;
+        g->len       = max;
+        g->committed = size;
+        g->reserves++;
+        return g->block;
+    }
+    check(ptr==g->block && max==g->len && old==g->committed,
+          "cage: a request for another block");
+    if (!size) {
+        cagefilled(g->block, g->len - g->committed);
+        cagepoison(g->buf, CAGEBYTES, 0);
+        g->block = 0;
+        g->releases++;
+        return 0;
+    }
+    check(size>old && size<=max, "cage: a bad commit");
+    if (g->limit && size>g->limit) {
+        return 0;
+    }
+    u8 *p = g->block + (max - size);
+    cagefilled(p, size - old);
+    memset(p, 0, (uz)(size - old));
+    g->committed = size;
+    return ptr;
 }
 
 // A REGION block; up to four.

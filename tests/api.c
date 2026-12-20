@@ -365,9 +365,9 @@ static int failures;
 #define COUNT(a)  ((swashm_Size)(sizeof(a) / sizeof(*(a))))
 
 static char permmem[1<<21];
-// 96 MiB (M11): a store whose modules have a struct or array type
-// claims a cage's pad and reserve (about 87 KB) at instantiation.
-static char poolmem[96<<20];
+// 104 MiB (M11, M13): a store whose modules have a struct or array
+// type claims a cage's pad and reserve (about 87 KB) at instantiation.
+static char poolmem[104<<20];
 static swashm_Size poolused;
 
 static swashm_Arena region(swashm_Size len)
@@ -4219,6 +4219,436 @@ static void test_m11(void)
 // the bounds' sum holds a store, an exec, the host's externs made at
 // importswasm's import types, a linker defining them, and two
 // instances, the second made after a thousand calls, which take nothing.
+// M13: the host's GC API: module type shapes, store types for host
+// signatures, import types, numeric array views, host-made arrays, and
+// the cage hook. m13.wat:
+//   (type $bytes (array (mut i8)))  (type $ints (array i32))
+//   (type $refs (array (mut anyref)))  (type $nn (array (ref $bytes)))
+//   (rec (type $pair (struct (field i32) (field i64)))
+//        (type $cb (func (param (ref null $bytes)) (result i32))))
+//   (type $vecs (array (mut v128)))  (type $shorts (array i16))
+//   (import "env" "fill" (func $fill (type $cb)))
+//   (import "env" "make" (func $make (param i32) (result (ref $bytes))))
+//   "sum" adds a $bytes' elements, unsigned; "mk" makes a $bytes of n
+//   zeros; "callfill" passes its $bytes to $fill; "summake" sums what
+//   $make makes; "ints" makes the $ints [10 20 30] and "intat" reads
+//   one; "pair" makes a $pair; "churn" makes n 1000-byte $bytes.
+static unsigned char m13wasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x48, 0x0e, 0x5e,
+    0x78, 0x01, 0x5e, 0x7f, 0x00, 0x5e, 0x6e, 0x01, 0x5e, 0x64, 0x00, 0x00,
+    0x4e, 0x02, 0x5f, 0x02, 0x7f, 0x00, 0x7e, 0x00, 0x60, 0x01, 0x63, 0x00,
+    0x01, 0x7f, 0x5e, 0x7b, 0x01, 0x5e, 0x77, 0x00, 0x60, 0x01, 0x7f, 0x01,
+    0x64, 0x00, 0x60, 0x01, 0x63, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x01,
+    0x7f, 0x60, 0x00, 0x01, 0x64, 0x01, 0x60, 0x02, 0x64, 0x01, 0x7f, 0x01,
+    0x7f, 0x60, 0x00, 0x01, 0x64, 0x04, 0x60, 0x01, 0x7f, 0x00, 0x02, 0x17,
+    0x02, 0x03, 0x65, 0x6e, 0x76, 0x04, 0x66, 0x69, 0x6c, 0x6c, 0x00, 0x05,
+    0x03, 0x65, 0x6e, 0x76, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x00, 0x08, 0x03,
+    0x09, 0x08, 0x09, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x07, 0x3f,
+    0x08, 0x03, 0x73, 0x75, 0x6d, 0x00, 0x02, 0x02, 0x6d, 0x6b, 0x00, 0x03,
+    0x08, 0x63, 0x61, 0x6c, 0x6c, 0x66, 0x69, 0x6c, 0x6c, 0x00, 0x04, 0x07,
+    0x73, 0x75, 0x6d, 0x6d, 0x61, 0x6b, 0x65, 0x00, 0x05, 0x04, 0x69, 0x6e,
+    0x74, 0x73, 0x00, 0x06, 0x05, 0x69, 0x6e, 0x74, 0x61, 0x74, 0x00, 0x07,
+    0x04, 0x70, 0x61, 0x69, 0x72, 0x00, 0x08, 0x05, 0x63, 0x68, 0x75, 0x72,
+    0x6e, 0x00, 0x09, 0x0a, 0x7b, 0x08, 0x2a, 0x01, 0x02, 0x7f, 0x02, 0x40,
+    0x03, 0x40, 0x20, 0x01, 0x20, 0x00, 0xfb, 0x0f, 0x4f, 0x0d, 0x01, 0x20,
+    0x02, 0x20, 0x00, 0x20, 0x01, 0xfb, 0x0d, 0x00, 0x6a, 0x21, 0x02, 0x20,
+    0x01, 0x41, 0x01, 0x6a, 0x21, 0x01, 0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x02,
+    0x0b, 0x07, 0x00, 0x20, 0x00, 0xfb, 0x07, 0x00, 0x0b, 0x06, 0x00, 0x20,
+    0x00, 0x10, 0x00, 0x0b, 0x08, 0x00, 0x20, 0x00, 0x10, 0x01, 0x10, 0x02,
+    0x0b, 0x0c, 0x00, 0x41, 0x0a, 0x41, 0x14, 0x41, 0x1e, 0xfb, 0x08, 0x01,
+    0x03, 0x0b, 0x09, 0x00, 0x20, 0x00, 0x20, 0x01, 0xfb, 0x0b, 0x01, 0x0b,
+    0x09, 0x00, 0x41, 0x01, 0x42, 0x02, 0xfb, 0x00, 0x04, 0x0b, 0x15, 0x00,
+    0x03, 0x40, 0x41, 0xe8, 0x07, 0xfb, 0x07, 0x00, 0x1a, 0x20, 0x00, 0x41,
+    0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x00, 0x6f, 0x04, 0x6e,
+    0x61, 0x6d, 0x65, 0x01, 0x0d, 0x02, 0x00, 0x04, 0x66, 0x69, 0x6c, 0x6c,
+    0x01, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x02, 0x11, 0x02, 0x02, 0x03, 0x00,
+    0x01, 0x61, 0x01, 0x01, 0x69, 0x02, 0x01, 0x73, 0x09, 0x01, 0x00, 0x01,
+    0x6e, 0x03, 0x14, 0x02, 0x02, 0x02, 0x00, 0x04, 0x64, 0x6f, 0x6e, 0x65,
+    0x01, 0x04, 0x6e, 0x65, 0x78, 0x74, 0x09, 0x01, 0x00, 0x01, 0x6c, 0x04,
+    0x30, 0x08, 0x00, 0x05, 0x62, 0x79, 0x74, 0x65, 0x73, 0x01, 0x04, 0x69,
+    0x6e, 0x74, 0x73, 0x02, 0x04, 0x72, 0x65, 0x66, 0x73, 0x03, 0x02, 0x6e,
+    0x6e, 0x04, 0x04, 0x70, 0x61, 0x69, 0x72, 0x05, 0x02, 0x63, 0x62, 0x06,
+    0x04, 0x76, 0x65, 0x63, 0x73, 0x07, 0x06, 0x73, 0x68, 0x6f, 0x72, 0x74,
+    0x73,
+};
+
+static swashm_Store *m13store;
+static swashm_Type   m13bytes;          // (ref $bytes) in m13store
+static int           m13root;           // make roots its array when set
+static int           m13status;         // newarray's last status
+static int           m13calls;
+
+// $fill: write 1, 2, 3, ... into the array, return its length.
+static int m13fill(swashm_Call *call)
+{
+    swashm_ArrayView v = swashm_arrayview(m13store, call->slots[0]);
+    EXPECT(v.data && v.size==1 && v.mut);
+    for (swashm_Size i = 0; v.data && i < v.len; i++) {
+        ((unsigned char *)v.data)[i] = (unsigned char)(i + 1);
+    }
+    call->slots[0] = (unsigned)v.len;
+    return SWASHM_OK;
+}
+
+// $make: a new $bytes of n elements, each i & 0x7f.
+static int m13make(swashm_Call *call)
+{
+    m13calls++;
+    swashm_Size   n = (int)(unsigned)call->slots[0];
+    swashm_Object o = swashm_newarray(call, m13bytes, n);
+    m13status = o.status;
+    if (o.status) {
+        EXPECT(!o.word);
+        return o.status;
+    }
+    swashm_ArrayView v = swashm_arrayview(m13store, o.word);
+    EXPECT(v.data && v.len==n && v.size==1 && v.mut);
+    for (swashm_Size i = 0; v.data && i < v.len; i++) {
+        EXPECT(!((unsigned char *)v.data)[i]);          // zeroed
+        ((unsigned char *)v.data)[i] = (unsigned char)(i & 0x7f);
+    }
+    if (m13root) {
+        m13root = swashm_root(m13store, o.word);
+        EXPECT(m13root > 0);
+    }
+    call->slots[0] = o.word;
+    return SWASHM_OK;
+}
+
+static int m13sum(swashm_Size n)
+{
+    int s = 0;
+    for (swashm_Size i = 0; i < n; i++) {
+        s += (int)(i & 0x7f);
+    }
+    return s;
+}
+
+// The cage hook: reserves with malloc, marks what isn't committed, and
+// refuses commits past m13hooklimit (when set).
+static unsigned char *m13block;
+static swashm_Size    m13blocklen;
+static swashm_Size    m13committed;
+static swashm_Size    m13hooklimit;
+static int            m13hookfrees;
+static int            m13hookrefuse;     // refuse the reservation
+
+static void *m13hook(void *ctx, void *ptr, swashm_Size old,
+                     swashm_Size size, swashm_Size max)
+{
+    EXPECT(ctx == &m13hookfrees);
+    if (!ptr) {
+        EXPECT(!old && size>0 && size<=max);
+        if (m13hookrefuse) {
+            return 0;
+        }
+        unsigned char *b = (unsigned char *)malloc((size_t)max);
+        if (!b) {
+            return 0;
+        }
+        memset(b, 0xa5, (size_t)(max - size));
+        memset(b + (max - size), 0, (size_t)size);
+        m13block     = b;
+        m13blocklen  = max;
+        m13committed = size;
+        return b;
+    }
+    EXPECT(ptr==m13block && max==m13blocklen && old==m13committed);
+    if (!size) {
+        free(ptr);
+        m13block = 0;
+        m13hookfrees++;
+        return 0;
+    }
+    EXPECT(size>old && size<=max);
+    if (m13hooklimit && size>m13hooklimit) {
+        return 0;
+    }
+    memset(m13block + (max - size), 0, (size_t)(size - old));
+    m13committed = size;
+    return ptr;
+}
+
+// Have the cage's bytes below the committed top stayed untouched?
+static int m13untouched(void)
+{
+    for (swashm_Size i = 0; i < m13blocklen-m13committed; i++) {
+        if (m13block[i] != 0xa5) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Instantiate m13 in s with fill and make, the latter typed with
+// swashm_storetype; 0 on failure, with the status in *status.
+static swashm_Instance *m13inst(swashm_Exec *x, swashm_Module *m,
+                                int *status)
+{
+    swashm_Store    *s    = m13store;
+    swashm_FuncType *cb   = swashm_importtype(s, m, 0);
+    swashm_Type      p    = SWASHM_I32;
+    m13bytes = swashm_storetype(s, m, 0, 0);
+    swashm_FuncType *mt   = swashm_newfunctype(s, &p, 1, &m13bytes, 1);
+    swashm_Func     *fill = swashm_newfunc(s, cb, m13fill, 0);
+    swashm_Func     *make = swashm_newfunc(s, mt, m13make, 0);
+    EXPECT(cb && m13bytes && mt && fill && make);
+    EXPECT(mt == swashm_importtype(s, m, 1));      // equivalent: one type
+    swashm_Extern imports[2] = {ext(SWASHM_EXTERN_FUNC, fill),
+                                ext(SWASHM_EXTERN_FUNC, make)};
+    swashm_Result r = swashm_instantiate(x, m, imports, 2);
+    *status = r.status;
+    return r.instance;
+}
+
+static void test_m13(void)
+{
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Arena  scratch = {0, 0};
+    swashm_Str    in      = {m13wasm, COUNT(m13wasm)};
+    swashm_Module *m      = swashm_load(&perm, scratch, in, 0).module;
+    EXPECT(m != 0);
+    if (!m) {
+        return;
+    }
+
+    // Module type shapes
+    swashm_TypeInfo ti = swashm_moduletype(m, 0);
+    EXPECT(ti.kind==SWASHM_DEF_ARRAY && ti.mut && ti.elem==SWASHM_I8);
+    ti = swashm_moduletype(m, 1);
+    EXPECT(ti.kind==SWASHM_DEF_ARRAY && !ti.mut && ti.elem==SWASHM_I32);
+    ti = swashm_moduletype(m, 2);
+    EXPECT(ti.kind==SWASHM_DEF_ARRAY && ti.elem==SWASHM_ANYREF);
+    ti = swashm_moduletype(m, 3);
+    EXPECT(ti.elem == (SWASHM_CONCRETE | 1 | SWASHM_NONNULL));  // $bytes: 0
+    ti = swashm_moduletype(m, 4);
+    EXPECT(ti.kind==SWASHM_DEF_STRUCT && ti.nfields==2 && !ti.elem);
+    ti = swashm_moduletype(m, 5);
+    EXPECT(ti.kind==SWASHM_DEF_FUNC && !ti.nfields);
+    EXPECT(swashm_modulesig(m, 5).nparams == 1);
+    ti = swashm_moduletype(m, 6);
+    EXPECT(ti.elem==SWASHM_V128 && ti.mut);
+    ti = swashm_moduletype(m, 7);
+    EXPECT(ti.elem==SWASHM_I16 && !ti.mut);
+    EXPECT(!swashm_moduletype(m, -1).kind && !swashm_moduletype(m, 99).kind);
+    EXPECT(!swashm_moduletype(0, 0).kind);
+
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 64;
+    swashm_Arena  r = region(4<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = s ? swashm_newexec(s, &xc) : 0;
+    EXPECT(x != 0);
+    if (!x) {
+        return;
+    }
+    m13store = s;
+
+    // Sizing: each storetype and importtype takes at most an
+    // instancebytes of its module, whatever was registered before
+    for (int k = 0; k < 3; k++) {
+        swashm_Size   need = swashm_storebytes() +
+                             4*swashm_instancebytes(m, 0);
+        swashm_Arena  rk   = region(need);
+        swashm_Store *sk   = swashm_newstore(&rk, 0);
+        EXPECT(sk != 0);
+        EXPECT(!k || swashm_storetype(sk, m, 1, 1));
+        EXPECT(k>1 || swashm_importtype(sk, m, 1));
+        EXPECT(swashm_storetype(sk, m, 7, 0));
+        EXPECT(swashm_importtype(sk, m, 0));
+    }
+
+    // Store types: concrete, nullable or not, one id per type
+    swashm_Type tb  = swashm_storetype(s, m, 0, 0);
+    swashm_Type tbn = swashm_storetype(s, m, 0, 1);
+    EXPECT((tb & 0x3ff) == (SWASHM_CONCRETE | 1 | SWASHM_NONNULL));
+    EXPECT(tbn == (tb & ~(swashm_Type)SWASHM_NONNULL));
+    EXPECT(swashm_storetype(s, m, 0, 0) == tb);
+    EXPECT(!swashm_storetype(s, m, 99, 0) && !swashm_storetype(s, m, -1, 0));
+    EXPECT(!swashm_storetype(0, m, 0, 0) && !swashm_storetype(s, 0, 0, 0));
+    EXPECT(!swashm_importtype(s, m, 2) && !swashm_importtype(s, m, -1));
+    // The import's type sits in a rec group: no host-built type is it
+    swashm_Type pb = tbn, ri = SWASHM_I32;
+    swashm_FuncType *alike = swashm_newfunctype(s, &pb, 1, &ri, 1);
+    EXPECT(alike && alike!=swashm_importtype(s, m, 0));
+
+    int status = -1;
+    swashm_Instance *inst = m13inst(x, m, &status);
+    EXPECT(status==SWASHM_OK && inst);
+    if (!inst) {
+        return;
+    }
+
+    // Wasm's array, filled by the host
+    swashm_Val arg = typed(SWASHM_I32), out;
+    arg.as.i32 = 5;
+    swashm_Result res = m9call(x, inst, "mk", &arg, 1, &out);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Val arr = m11ref(tbn, out.as.ref);
+    res = m9call(x, inst, "callfill", &arr, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5);
+    res = m9call(x, inst, "sum", &arr, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==15);
+
+    // The host's array, read by Wasm
+    arg.as.i32 = 300;
+    res = m9call(x, inst, "summake", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==m13sum(300));
+    arg.as.i32 = 0;
+    res = m9call(x, inst, "summake", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==0);
+
+    // Views: an immutable i32 array; not a struct, references or junk
+    res = m9call(x, inst, "ints", 0, 0, &out);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_ArrayView v = swashm_arrayview(s, out.as.ref);
+    EXPECT(v.data && v.len==3 && v.size==4 && !v.mut);
+    if (v.data) {
+        int e[3];
+        memcpy(e, v.data, sizeof(e));
+        EXPECT(e[0]==10 && e[1]==20 && e[2]==30);
+    }
+    unsigned long long ints = out.as.ref;
+    res = m9call(x, inst, "pair", 0, 0, &out);
+    EXPECT(res.status==SWASHM_OK && !swashm_arrayview(s, out.as.ref).data);
+    EXPECT(!swashm_arrayview(s, 0).data);
+    EXPECT(!swashm_arrayview(s, swashm_i31(4)).data);
+    EXPECT(!swashm_arrayview(s, swashm_externref(4)).data);
+    EXPECT(!swashm_arrayview(s, ~0ull).data && !swashm_arrayview(0, ints).data);
+
+    // Between calls: a call with only exec set
+    swashm_Call c;
+    memset(&c, 0, sizeof(c));
+    c.exec = x;
+    swashm_Type trefs = swashm_storetype(s, m, 2, 0);
+    swashm_Type tnn   = swashm_storetype(s, m, 3, 0);
+    swashm_Type tpair = swashm_storetype(s, m, 4, 0);
+    swashm_Object o = swashm_newarray(&c, trefs, 3);
+    EXPECT(o.status==SWASHM_OK && o.word);
+    EXPECT(swashm_gckind(s, o.word) == SWASHM_GC_ARRAY);
+    EXPECT(!swashm_arrayview(s, o.word).data);      // references: no view
+    o = swashm_newarray(&c, tnn, 0);                // no element: fine
+    EXPECT(o.status==SWASHM_OK && o.word);
+    o = swashm_newarray(&c, tnn, 1);                // no default element
+    EXPECT(o.status==SWASHM_BADCALL && !o.word);
+    EXPECT(swashm_newarray(&c, tpair, 1).status == SWASHM_BADCALL);
+    EXPECT(swashm_newarray(&c, SWASHM_ARRAYREF, 1).status == SWASHM_BADCALL);
+    EXPECT(swashm_newarray(&c, tb, -1).status == SWASHM_BADCALL);
+    swashm_Size big  = (swashm_Size)((size_t)-1 >> 1);  // past any cage
+    swashm_Size half = (swashm_Size)1 << (8*sizeof(swashm_Size) - 2);
+    EXPECT(swashm_newarray(&c, tb, big).status == SWASHM_OOM);
+    EXPECT(swashm_newarray(&c, tb, half).status == SWASHM_OOM);
+    EXPECT(swashm_newarray(0, tb, 1).status == SWASHM_BADCALL);
+    o = swashm_newarray(&c, tb, 4);
+    v = swashm_arrayview(s, o.word);
+    EXPECT(o.status==SWASHM_OK && v.data && v.len==4);
+    arr = m11ref(tbn, o.word);
+    res = m9call(x, inst, "sum", &arr, 1, &out);    // a host-made argument
+    EXPECT(res.status==SWASHM_OK && out.as.i32==0);
+
+    // A rooted host array survives collections, moved, contents intact
+    m13root = 1;
+    arg.as.i32 = 200;
+    res = m9call(x, inst, "summake", &arg, 1, &out);
+    EXPECT(res.status == SWASHM_OK);
+    int root = m13root;
+    m13root = 0;
+    arg.as.i32 = 4000;
+    res = swashm_call(x, exportfunc(inst, "churn"), &arg, 1, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    v = swashm_arrayview(s, swashm_rootget(s, root));
+    EXPECT(v.data && v.len==200);
+    for (swashm_Size i = 0; v.data && i < v.len; i++) {
+        EXPECT(((unsigned char *)v.data)[i] == (unsigned char)(i & 0x7f));
+    }
+    swashm_unroot(s, root);
+
+    // Fuel: newarray stops the call, which reruns make on resume
+    swashm_setfuel(x, 1000);
+    m13calls = 0;
+    arg.as.i32 = 100000;                            // 3126 fuel
+    res = m9call(x, inst, "summake", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+    EXPECT(m13status==SWASHM_OUTOFFUEL && m13calls==1);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==m13sum(100000));
+    EXPECT(m13status==SWASHM_OK && m13calls==2);
+
+    // A store in plain mode has no GC types; one in GC mode takes no
+    // plain module
+    static unsigned char emptywasm[8] = {0, 'a', 's', 'm', 1, 0, 0, 0};
+    swashm_Str        es  = {emptywasm, 8};
+    swashm_LoadConfig lc  = {SWASHM_F_V2, 0};
+    swashm_Module    *pm  = swashm_load(&perm, scratch, es, &lc).module;
+    swashm_Arena      r2  = region(1<<20);
+    swashm_Store     *s2  = swashm_newstore(&r2, 0);
+    swashm_Exec      *x2  = s2 ? swashm_newexec(s2, &xc) : 0;
+    EXPECT(pm && x2);
+    if (pm && x2) {
+        c.exec = x2;
+        EXPECT(swashm_newarray(&c, SWASHM_ARRAYREF, 1).status ==
+               SWASHM_BADCALL);
+        EXPECT(swashm_instantiate(x2, pm, 0, 0).status == SWASHM_OK);
+        EXPECT(!swashm_storetype(s2, m, 0, 0));
+        EXPECT(!swashm_importtype(s2, m, 0));
+        EXPECT(swashm_instantiate(x, pm, 0, 0).status == SWASHM_BADCALL);
+    }
+
+    // The cage hook: no cage in the region, collections within gcmax,
+    // nothing touched below the committed top, refusals as OOM
+    swashm_Config hc;
+    memset(&hc, 0, sizeof(hc));
+    hc.gcalloc    = m13hook;
+    hc.gcallocctx = &m13hookfrees;
+    hc.gcmax      = 1<<20;
+    swashm_Arena  r3 = region(1<<20);
+    swashm_Store *s3 = swashm_newstore(&r3, &hc);
+    swashm_Exec  *x3 = s3 ? swashm_newexec(s3, &xc) : 0;
+    EXPECT(x3 != 0);
+    if (!x3) {
+        return;
+    }
+    m13store      = s3;
+    m13hookrefuse = 1;
+    inst = m13inst(x3, m, &status);
+    EXPECT(status==SWASHM_OOM && !inst && !m13block);
+    m13hookrefuse = 0;
+    inst = m13inst(x3, m, &status);
+    EXPECT(status==SWASHM_OK && inst && m13block);
+    if (!inst) {
+        return;
+    }
+    EXPECT(m13blocklen > (1<<20) && m13committed < m13blocklen);
+    arg.as.i32 = 300;
+    res = m9call(x3, inst, "summake", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==m13sum(300));
+    arg.as.i32 = 5000;                              // 5 MB through 1 MiB
+    res = swashm_call(x3, exportfunc(inst, "churn"), &arg, 1, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    EXPECT(m13untouched());
+    m13hooklimit = m13committed;
+    arg.as.i32 = 900000;
+    res = m9call(x3, inst, "mk", &arg, 1, &out);
+    EXPECT(res.status == SWASHM_OOM);
+    res = m9call(x3, inst, "summake", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OOM && m13status==SWASHM_OOM);
+    arg.as.i32 = 2000000;                           // past gcmax
+    m13hooklimit = 0;
+    res = m9call(x3, inst, "mk", &arg, 1, &out);
+    EXPECT(res.status == SWASHM_OOM);
+    arg.as.i32 = 10;
+    res = m9call(x3, inst, "summake", &arg, 1, &out);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==m13sum(10));
+    EXPECT(m13untouched());
+    swashm_release(s3);
+    EXPECT(m13hookfrees==1 && !m13block);
+}
+
 static void test_region(void)
 {
     swashm_Module *m = LOAD(importswasm);
@@ -4320,6 +4750,7 @@ int main(void)
     test_m11mix();
     test_m12();
     test_m12need();
+    test_m13();
     test_exec();
     test_v128();
     test_nest();

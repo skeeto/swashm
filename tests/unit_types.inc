@@ -1201,12 +1201,13 @@ static void unit_gcrecords()
     expect(p[GT_DISPLAY+6]==(xo<<4 | GK_EXN));
     p = tab + r2;
     expect(r2 == r1+GT_DISPLAY+7);
-    expect(p[GT_INFO]==(GR_ARRAY | 1u<<7) && p[GT_SIZE]==8);
+    expect(p[GT_INFO]==(GR_ARRAY | 1u<<7 | GR_MUT) && p[GT_SIZE]==8);
     expect(p[GT_COUNT]==GK_EXTERN && p[GT_NTRACED]==1);
     expect(p[GT_DISPLAY] == r2);
     expect(p[GT_DISPLAY+1] == ((u32)GC_ARRAYHEADER<<4 | GK_EXTERN));
     p = tab + r3;
     expect(r3==r2+GT_DISPLAY+2 && p[GT_COUNT]==GK_I64 && !p[GT_NTRACED]);
+    expect(p[GT_INFO] == (GR_ARRAY | 1u<<7));      // immutable: no GR_MUT
     expect((i32)h->ntab == (i32)r3+GT_DISPLAY+1);
     expect(map[1]->vals[2] == VT_EXNREF);
     expect(map[0]->vals[0] == (u64)(HT_ANY | VT_NULLABLE | CV_MUT));
@@ -1278,11 +1279,64 @@ static void unit_gcrecords()
     expect(r.module && !canontabbytes(0, r.module));
 }
 
+// GR_MUT in GT_INFO (M13, swashm_arrayview): set for an array of mutable
+// elements, packed, numeric or reference, final or not, a subtype's
+// too; never for an immutable array or a struct, mutable fields or not
+static void unit_gcmut()
+{
+    alignas(16) static byte mem[1<<16];
+    swashm_Store *s = unitstore(mem, countof(mem));
+    swashm_Load r = MODG(SEC(1, "\x07"
+        "\x5e\x78\x01"                      // 0: (array (mut i8))
+        "\x5e\x77\x00"                      // 1: (array i16)
+        "\x5f\x02\x7f\x01\x7e\x01"          // 2: (struct (mut i32) (mut i64))
+        "\x50\x00\x5e\x7c\x01"              // 3: (sub (array (mut f64)))
+        "\x4f\x01\x03\x5e\x7c\x01"          // 4: (sub final 3 (array (mut f64)))
+        "\x5e\x63\x6e\x01"                  // 5: (array (mut anyref))
+        "\x5f\x00"));                       // 6: (struct)
+    expect(unitverdict(r, SWASHM_OK, ""));
+    swashm_Module *m = r.module;
+    if (!m) {
+        return;
+    }
+    CanonType *map[7] = {};
+    for (i32 g = 0; g < m->ntypes; g += m->types[g].ngroup) {
+        canonadd(s, m, g, map);
+    }
+    u32 *tab = s->gc.view.tab;
+    u32  fin = 1u<<7;
+    u32  want[7] = {
+        GR_ARRAY | fin | GR_MUT,
+        GR_ARRAY | fin,
+        GR_STRUCT | fin,
+        (u32)GR_ARRAY | GR_MUT,
+        GR_ARRAY | fin | 1u<<8 | GR_MUT,
+        GR_ARRAY | fin | GR_MUT,
+        GR_STRUCT | fin,
+    };
+    expect(tab != 0);
+    for (i32 i = 0; tab && i < 7; i++) {
+        expect(map[i] && map[i]->gcrec);
+        expect(tab[map[i]->gcrec+GT_INFO] == want[i]);
+    }
+    if (tab) {
+        expect(tab[map[0]->gcrec+GT_COUNT]==GK_I8 &&
+               tab[map[0]->gcrec+GT_SIZE]==1);
+        expect(tab[map[1]->gcrec+GT_COUNT]==GK_I16 &&
+               tab[map[1]->gcrec+GT_SIZE]==2);
+        expect(!(tab[GC_BOXREC+(i32)GT_INFO] & GR_MUT));
+        GcRec c;                            // the bit leaves kind and depth
+        expect(gcrecord(&s->gc, map[4]->gcrec, &c));
+        expect(c.kind==GR_ARRAY && c.depth==1);
+    }
+}
+
 static void unit_gctypes()
 {
     unit_gcdecode();
     unit_gclimits();
     unit_gcrecords();
+    unit_gcmut();
 }
 
 static void unit_types()

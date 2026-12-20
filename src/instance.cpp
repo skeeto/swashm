@@ -264,8 +264,8 @@ static u64 planbytes(swashm_Store *s, swashm_Module *m)
         b = satadd(b, (u64)gcrootbytes(s, tr.gcglobals, tr.gctables,
                                        tr.gcspans));
     }
-    if (m->gcrecords && !gccaged(&s->gc)) {
-        b = satadd(b, gcinitbytes());
+    if (m->gcrecords && !gccaged(&s->gc) && !s->conf.gcalloc) {
+        b = satadd(b, gcinitbytes());   // a hooked cage takes no region
     }
     return satadd(b, (u64)canonbytes(s, m));
 }
@@ -403,6 +403,53 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
     }
     p.bytes = planbytes(s, m);
     return p;
+}
+
+// Register m's rec groups through typeidx's in s, as instantiating m
+// would (plan's lookups and budget, build's additions and GC mode), for
+// swashm_storetype and swashm_importtype, and return typeidx's type: 0
+// on OOM, for a GC mode the store can't take, a module whose memories or
+// tables exceed the config's limits, or past the lookup budget
+// (LIMIT's "module too complex"), the registry then holding at most
+// some groups that instantiating m would add too. Sized as one
+// swashm_instancebytes of m: canonbytes and the borrowed map.
+static CanonType *registertype(swashm_Store *s, swashm_Module *m, i32 typeidx)
+{
+    i32 mode = gcmodeof(m);
+    if ((mode && s->gc.mode && s->gc.mode!=mode) ||
+        !instancefits(m, &s->conf)) {
+        return 0;                   // no instance could follow
+    }
+    Arena *a    = &s->region;
+    byte  *end  = a->end;
+    u64    need = (u64)canonbytes(s, m) +
+                  (u64)m->ntypes*sizeof(CanonType *) + 8;
+    if (need>(u64)(a->end - a->beg) || failpoint()) {
+        return 0;
+    }
+    CanonType **map = makeback<CanonType *>(a, m->ntypes);
+    if (!map) {
+        return 0;                   // OOM injection (failpoint)
+    }
+    i64 budget = typebudget(m);
+    i32 last   = m->types[typeidx].group;
+    for (i32 g = 0; g <= last; g = groupend(m, g)) {
+        canonfind(s, m, g, map, &budget);
+        if (budget < 0) {
+            a->end = end;
+            return 0;
+        }
+        canonadd(s, m, g, map);     // found or new, the map filled
+    }
+    CanonType *t = map[typeidx];
+    a->end = end;
+    if (gcmodule(m)) {
+        canontab(s);                // the box's record, at least
+    }
+    if (mode) {
+        s->gc.mode = mode;
+    }
+    return t;
 }
 
 // Phase 2, after the sizing check and the hook: register the types and
@@ -1023,10 +1070,18 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
             return outcome(SWASHM_OOM);
         }
     }
+    if (m->gcrecords && s->conf.gcalloc && !gcinit(s)) {
+        // A hooked cage, made before anything changes: its hook may refuse
+        for (i32 k = m->nmemimports; p.bases && k < m->nmems; k++) {
+            hookfree(s, p.bases[k-m->nmemimports], m->mems[k]);
+        }
+        a->end = end;
+        return outcome(SWASHM_OOM);
+    }
     swashm_Instance *inst = build(s, m, imports, &p);
     a->end = end;
     if (m->gcrecords) {                     // M11: the back borrow closed
-        b32 ok = gcinit(s);                 // sized: cannot fail
+        b32 ok = gcinit(s);                 // sized, or hooked: can't fail
         affirm(ok);
     }
 

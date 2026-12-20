@@ -178,7 +178,7 @@ swashm_Str swashm_statusname(int status);
 // holds a function whose type is $t or a declared subtype of it. With
 // SWASHM_F_GC a module's concrete types may also be struct and array
 // types, which the host meets in signatures and values (a word in ref)
-// but cannot make.
+// and gets for its own signatures from swashm_storetype.
 typedef unsigned long long swashm_Type;
 
 enum {
@@ -201,6 +201,8 @@ enum {
     SWASHM_NULLREF       = 0x71,     // (ref null none), GC
     SWASHM_NONNULL       = 0x100,    // flag: (ref ht), not (ref null ht)
     SWASHM_CONCRETE      = 0x200,    // flag: concrete heap type, index above
+    SWASHM_I8            = 0x78,     // packed storage, GC: never a value
+    SWASHM_I16           = 0x77,     //   type (swashm_TypeInfo.elem only)
 };
 
 // The 16-byte little-endian image of a v128, on every host.
@@ -385,6 +387,25 @@ swashm_Size swashm_exportindex(swashm_Module *, swashm_Str name);
 // module-relative too. Empty if out of range or not a function type.
 swashm_Signature swashm_modulesig(swashm_Module *, swashm_Size typeidx);
 
+// What a module's type is, by type index (3.0), for checking imports
+// and exports against the shapes a host expects: concrete indexes are
+// module-relative, as in swashm_modulesig.
+enum {
+    SWASHM_DEF_FUNC = 1,
+    SWASHM_DEF_STRUCT,              // GC
+    SWASHM_DEF_ARRAY,               // GC
+};
+
+typedef struct {
+    int         kind;               // SWASHM_DEF_*, 0 if out of range
+    int         mut;                // array: its elements are mutable
+    swashm_Type elem;               // array: its element's storage type,
+                                    //   a value type or SWASHM_I8/I16
+    swashm_Size nfields;            // struct: its fields
+} swashm_TypeInfo;
+
+swashm_TypeInfo swashm_moduletype(swashm_Module *, swashm_Size typeidx);
+
 // A custom section, kept with SWASHM_LOAD_CUSTOM.
 typedef struct {
     swashm_Str name;
@@ -408,6 +429,13 @@ swashm_Custom swashm_customat(swashm_Module *, swashm_Size i);
 // swashm_membytes pointers stay valid. The hook must not call into its
 // store: calls, instantiation and constructors on it are SWASHM_BADCALL
 // or 0 while the hook runs.
+//
+// The same shape serves the GC heap's cage (swashm_Config.gcalloc),
+// which grows down from the block's end: there the hook commits the
+// block's last size bytes, [ptr+max-size, ptr+max-old) as it grows. The
+// cage reserves gcmax and a little more for the collector (see
+// swashm_gcbytes), once, when a GC module first instantiates or the
+// host first makes an object, and releases it in swashm_release.
 typedef void *(*swashm_Alloc)(void *ctx, void *ptr, swashm_Size old,
                               swashm_Size size, swashm_Size max);
 
@@ -430,9 +458,16 @@ typedef struct {                    // zero fields take the defaults shown
                                     //   been allocated since the last
                                     //   collection; 0 for 256 KiB
     unsigned long long gcmax;       // cap on the GC heap's cage, in bytes,
-                                    //   0 for none (the region's room);
-                                    //   a GC allocation past it, even
-                                    //   after a collection, is SWASHM_OOM
+                                    //   0 for none (the region's room, or
+                                    //   with gcalloc 4 GiB; on 32-bit
+                                    //   hosts with gcalloc at most 1 GiB,
+                                    //   the default); a GC allocation
+                                    //   past it, even after a collection,
+                                    //   is SWASHM_OOM
+    swashm_Alloc       gcalloc;     // GC cage hook, as swashm_Alloc says:
+                                    //   the cage then takes none of the
+                                    //   store region
+    void              *gcallocctx;  // passed to gcalloc
 } swashm_Config;
 
 // Create a store in *region, taking all of it: on success region is
@@ -440,8 +475,8 @@ typedef struct {                    // zero fields take the defaults shown
 // config takes the defaults.
 swashm_Store *swashm_newstore(swashm_Arena *region, swashm_Config *);
 
-// Release memories obtained from the swashm_Alloc hook. The store must
-// not be used afterwards. Needed only with a hook.
+// Release memories and the GC cage obtained from swashm_Alloc hooks.
+// The store must not be used afterwards. Needed only with a hook.
 void swashm_release(swashm_Store *);
 
 typedef struct {                    // zero fields take the defaults shown
@@ -486,16 +521,19 @@ void swashm_interrupt(swashm_Exec *);
 // the host makes and swashm_linkerbytes for each linker, all with one
 // config, holds all of them, made in any order: none fails with
 // SWASHM_OOM for lack of region, though a swashm_Alloc hook may still
-// refuse. The bounds hold for the sum, not for each step alone: the
-// store's growing lists (its type registry, the exception heap's root
-// lists) double now and then, and every bound pays its share ahead.
+// refuse. Count each swashm_storetype and swashm_importtype as a
+// swashm_instancebytes of its module. The bounds hold for the sum, not
+// for each step alone: the store's growing lists (its type registry,
+// the exception heap's root lists) double now and then, and every bound
+// pays its share ahead.
 // Not counted: what code does once it runs (see "Region use" at
 // swashm_call), including the exception heap (swashm_exnbytes). Each
 // function is pure and cheap, and allocates nothing. A null config
 // means the defaults. The result is -1 for a null or invalid argument,
 // or one its constructor refuses whatever the store holds: an extern
 // type the constructor rejects (a concrete reference type's index, as
-// from swashm_reftype, is taken to name a function type of the store),
+// from swashm_reftype or swashm_storetype, is taken to name a function
+// type of the store),
 // or a module with a memory or table whose initial size exceeds the
 // config's limits (SWASHM_LIMIT); refusals that depend on the imports,
 // the exec or the store's contents aren't predicted. It saturates at
@@ -548,6 +586,27 @@ swashm_Signature swashm_signature(swashm_FuncType *);
 // (ref null $t) when nullable, relative to the type's store. Host
 // function types, tables and globals may use it; 0 for a bad type.
 swashm_Type swashm_reftype(swashm_FuncType *, int nullable);
+
+// A concrete reference type to a module's type (3.0): (ref $t), or (ref
+// null $t) when nullable, relative to the store, for host function
+// types, tables and globals that take or give the module's values. It
+// registers the type's rec group in the store, and every group before
+// it, as instantiating the module would, so the module's own uses of
+// the type are the same type. 0 on OOM, misuse, an index out of range,
+// a module the store can't instantiate (its GC mode, see "GC", or a
+// memory or table over the config's limits), or LIMIT's "module too
+// complex". It fixes the store's mode as instantiating the module
+// would, for any of its types (see "GC").
+swashm_Type swashm_storetype(swashm_Store *, swashm_Module *,
+                             swashm_Size typeidx, int nullable);
+
+// The type of a module's function or tag import i (3.0), registered in
+// the store as by swashm_storetype: a function or tag made with it
+// matches the import exactly, even when the module declares its type in
+// a rec group or as a subtype, which swashm_newfunctype can't make. 0 on
+// OOM, misuse, an import that is no function or tag, or as above.
+swashm_FuncType *swashm_importtype(swashm_Store *, swashm_Module *,
+                                   swashm_Size i);
 
 // A host function invocation. Arguments arrive in slots, one 64-bit
 // slot per value and two per v128, and results go back in the same
@@ -778,8 +837,10 @@ long long swashm_tablegrow(swashm_Table *, unsigned long long n,
 //     swashm_exnbytes;
 //   - the GC heap (GC), within swashm_gcbytes;
 //   - API calls made by host functions that take region outside a call:
-//     constructors, swashm_newexn, swashm_tablegrow, swashm_memgrow of
-//     a memory without a hook, swashm_instantiate and linkers.
+//     constructors, swashm_newexn, swashm_newarray (in the GC heap),
+//     swashm_storetype, swashm_importtype, swashm_tablegrow,
+//     swashm_memgrow of a memory without a hook, swashm_instantiate
+//     and linkers.
 // So when code uses none of these, a store's region use stays fixed
 // over any number of calls once its execs and instances exist. A throw
 // that finds no room for its exception, or a GC allocation for its
@@ -898,18 +959,23 @@ swashm_Size swashm_exnbytes(swashm_Size live, int slots, swashm_Size roots);
 // codes) or, externalized, of an externref type: 0 null; an i31,
 // (v << 1 | 1) for a 31-bit v (swashm_i31, swashm_i31value); an
 // internalized externref (any.convert_extern); or a struct or array,
-// an object of the store's GC heap, opaque. The host makes no objects
-// and reads no fields: Wasm exports do that. The heap moves objects
+// an object of the store's GC heap. The host reads and writes numeric
+// arrays' elements (swashm_arrayview) and makes arrays
+// (swashm_newarray); Wasm exports do the rest. The heap moves objects
 // when it collects, which only Wasm code does, at an allocation: a word
-// the host holds stays valid until Wasm next runs in its store, and a
-// rooted one for good, through its root. Words passed in (arguments,
-// results of host functions, globals, tables) are checked against the
-// cage and the type, but a stale word that still looks like an object
-// is not caught: it may name another object of the store (memory safe,
-// but meaningless). Fuel: an allocation pays its object's bytes / 32,
-// and the collections it causes their work / 8. A store's modules must
-// all be loaded with SWASHM_F_GC, or all without: instantiating the
-// other kind is SWASHM_BADCALL.
+// the host holds, and an array view, stays valid until Wasm next runs
+// in its store, and a rooted word for good, through its root. Words
+// passed in (arguments, results of host functions, globals, tables) are
+// checked against the cage and the type, but a stale word that still
+// looks like an object is not caught: it may name another object of the
+// store (memory safe, but meaningless). Fuel: an allocation pays its
+// object's bytes / 32, and the collections it causes their work / 8.
+// A store's modules must all be loaded with SWASHM_F_GC, or all
+// without: instantiating the other kind is SWASHM_BADCALL. The first
+// module instantiated, or whose types swashm_storetype or
+// swashm_importtype registers, fixes the store's mode: plain when it was
+// loaded without SWASHM_F_GC, GC when its types or code make objects
+// (a SWASHM_F_GC module with neither fixes nothing).
 
 // Root a word so that it stays valid across collections, and return the
 // root, >= 1; 0 on OOM or for a word that is not a GC value of s. Any
@@ -941,6 +1007,49 @@ int swashm_gckind(swashm_Store *, unsigned long long word);
 unsigned long long swashm_i31(int v);
 int swashm_i31value(unsigned long long word, int issigned);
 
+// A numeric array's elements, for the host to read, and to write when
+// mut: an array of i8, i16, i32, i64, f32, f64 or v128 elements, never
+// of references. Elements are contiguous, size bytes apart, in the
+// host's byte order (a v128 as its 16-byte little-endian image), and
+// aligned only to 4 bytes: copy wider elements with memcpy. The view
+// stays valid while its word does (see above); it ends when Wasm next
+// runs in the store. data is 0 for a word that names no such array of
+// the store, including null.
+typedef struct {
+    void       *data;               // the first element
+    swashm_Size len;                // elements
+    int         size;               // bytes per element: 1, 2, 4, 8, 16
+    int         mut;                // the elements are mutable
+} swashm_ArrayView;
+
+swashm_ArrayView swashm_arrayview(swashm_Store *, unsigned long long word);
+
+// A new array of a concrete array type of the exec's store
+// (swashm_storetype) with len elements, each zero (null for
+// references). From a host function pass its swashm_Call; between
+// calls, a swashm_Call with only exec set. It never collects, so it
+// invalidates no word or view the host holds: the cage grows instead,
+// up to gcmax, and Wasm's next allocation may collect. Unrooted, the
+// word lasts until Wasm next runs in the store (a nested call
+// included): return it, pass it, store it in a global or table, or
+// root it. The exec pays fuel as Wasm's allocations do, the array's
+// bytes / 32; with too little it allocates nothing and the status is
+// SWASHM_OUTOFFUEL, which a host function returns to stop, so that the
+// call reruns it on resume. Statuses: SWASHM_OK; SWASHM_OUTOFFUEL;
+// SWASHM_OOM past gcmax or the cage's room, or a refusing gcalloc hook;
+// SWASHM_BADCALL for misuse: a store not in GC mode, a type that is no
+// concrete array type of the store, a negative len, or a non-nullable
+// reference element with len above 0. For swashm_gcbytes, count as
+// live, besides reachable objects, the arrays made since Wasm last
+// allocated, each 8 bytes plus its elements, rounded up to 4.
+typedef struct {
+    unsigned long long word;        // the array, 0 unless SWASHM_OK
+    int                status;
+} swashm_Object;
+
+swashm_Object swashm_newarray(swashm_Call *, swashm_Type type,
+                              swashm_Size len);
+
 // An upper bound of the region bytes a store's GC heap takes over the
 // store's life, from:
 //   live   the most object bytes reachable at once: per struct 4 bytes
@@ -957,8 +1066,10 @@ int swashm_i31value(unsigned long long word, int issigned);
 //          operand in live frames.
 // The cage takes 64 KiB once, then grows to about twice the live bytes
 // (at least 64 KiB more, and 8 bytes per root word) plus the young
-// generation, plus about 1/13 of it and 16 KiB for the collector. -1
-// for a negative argument.
+// generation, plus about 1/13 of it and 16 KiB for the collector. With
+// a gcalloc hook the cage takes none of the region: the bound plus
+// 64 KiB is then of the hook's committed bytes, and the hook reserves
+// gcmax plus about 1/13 of it and 16 KiB. -1 for a negative argument.
 swashm_Size swashm_gcbytes(swashm_Size live, swashm_Size young,
                            swashm_Size roots);
 

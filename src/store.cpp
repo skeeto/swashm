@@ -230,6 +230,15 @@ static void *hookcall(swashm_Store *s, void *p, iz old, iz size, iz max)
     return r;
 }
 
+// The same for the gcalloc hook, the GC cage's (gc.cpp).
+static void *gchookcall(swashm_Store *s, void *p, iz old, iz size, iz max)
+{
+    s->magic = 0;
+    void *r = s->conf.gcalloc(s->conf.gcallocctx, p, old, size, max);
+    s->magic = M_STORE;
+    return r;
+}
+
 
 // Values and references (§4.7)
 
@@ -441,8 +450,13 @@ struct StoreConf {
 // The cage's largest extent for a gcmax (M11): 8-aligned, at most
 // GC_MAXEXT, and at least GC_PAD, the dead bytes every cage has, so
 // that a small cap still leaves ext <= limit <= max.
-static u64 gcmaxext(u64 gcmax)
+// gcmax as the cage's cap. A hooked cage reserves it, so on a 32-bit
+// host it is at most 1 GiB, the default, rather than the address space.
+static u64 gcmaxext(u64 gcmax, b32 hooked)
 {
+    if (hooked && sizeof(void *)<8 && (!gcmax || gcmax>(u64)1<<30)) {
+        gcmax = (u64)1<<30;
+    }
     u64 max = gcmax && gcmax<GC_MAXEXT ? gcmax&~(u64)7 : GC_MAXEXT;
     return max>GC_PAD ? max : (u64)GC_PAD;
 }
@@ -462,6 +476,9 @@ static StoreConf storeconf(swashm_Config *config)
     c->reentry    = c->reentry    ? c->reentry    : SWASHM_DEFREENTRY;
     if (!c->alloc) {
         c->allocctx = 0;
+    }
+    if (!c->gcalloc) {
+        c->gcallocctx = 0;
     }
     r.ok = 1;
     return r;
@@ -502,7 +519,7 @@ swashm_Store *swashm_newstore(swashm_Arena *region, swashm_Config *config)
     s->lo     = (uptr)region->beg;
     s->span   = (uptr)(region->end - region->beg);
     s->conf   = c;
-    s->gc.max = gcmaxext(c.gcmax);
+    s->gc.max = gcmaxext(c.gcmax, !!c.gcalloc);
     s->gc.young = gcyoungof(c.gcyoung);     // M12
     s->gc.freeroot = -1;
     gcnocage(&s->gc);                       // no cage until one is needed
@@ -534,6 +551,14 @@ void swashm_release(swashm_Store *s)
         m->size = m->cap = m->max = 0;
     }
     s->hooked = 0;
+    if (s->gc.block) {
+        #ifdef SWASHM_ASAN
+        __asan_unpoison_memory_region(s->gc.block, (uz)s->gc.blocklen);
+        #endif
+        gchookcall(s, s->gc.block, (iz)s->gc.committed, 0,
+                   (iz)s->gc.blocklen);
+        s->gc.block = 0;            // the cage is gone with the store
+    }
     s->magic  = 0;
 }
 namespace swashm_internal {

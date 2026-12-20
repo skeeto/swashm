@@ -1196,7 +1196,8 @@ static u32 canonrecord(swashm_Store *s, CanonType *t, DefType *d)
     u32    *p = h->view.tab + r;
     i32     n = d->nparams;
     p[GT_INFO]    = (d->kind==DT_STRUCT ? GR_STRUCT : GR_ARRAY) |
-                    (u32)t->final<<7 | (u32)t->depth<<8;
+                    (u32)t->final<<7 | (u32)t->depth<<8 |
+                    (d->kind==DT_ARRAY && d->fields[0].mut ? (u32)GR_MUT : 0u);
     p[GT_SIZE]    = d->size;
     p[GT_COUNT]   = d->kind==DT_STRUCT ? (u32)n : d->fields[0].kind;
     p[GT_NTRACED] = (u32)canontraced(d);

@@ -1207,7 +1207,8 @@ struct ExnLanding {
 //
 // The type table (GcHeap.tab) holds a record per canonical struct or
 // array type, u32 words at offset r: GT_INFO, the kind (GR_*), final
-// (bit 7) and depth (bits 8-15, at most SWASHM_MAXSUBDEPTH); GT_SIZE,
+// (bit 7), depth (bits 8-15, at most SWASHM_MAXSUBDEPTH) and an array's
+// mutability (GR_MUT, bit 16, for swashm_arrayview only); GT_SIZE,
 // a struct's object bytes or an array's element bytes; GT_COUNT, a
 // struct's field count or an array element's GK_ kind; GT_NTRACED, its
 // traced fields' count; then GT_DISPLAY, depth + 1 record offsets, its
@@ -1261,6 +1262,8 @@ enum : i32 {
                                 //   any slot
 };
 enum : u32 { GR_STRUCT = 1, GR_ARRAY = 2, GR_BOX = 3 };
+enum : u32 { GR_MUT = 1u<<16 };     // in GT_INFO: an array's elements are
+                                    //   mutable (swashm_arrayview)
 enum : i32 { GT_INFO, GT_SIZE, GT_COUNT, GT_NTRACED, GT_DISPLAY };
 static_assert(GC_MAXSTRUCT <= GC_PAD, "every field check is sound");
 static_assert(GC_NOCAGE >= 2*GC_ARRAYHEADER && GC_NOCAGE < GC_PAD);
@@ -1348,7 +1351,12 @@ struct GcHeap {                 // the store's GC heap (M11, §11.8)
                                 //   or above view.limit: the region's
                                 //   end is top - claim - gcreserve(claim)
                                 //   (M11's view.limit, which the
-                                //   contract's gc.cpp keeps equal)
+                                //   contract's gc.cpp keeps equal); with
+                                //   a gcalloc hook, on its block instead
+    byte           *block;      // the gcalloc hook's block, 0 without
+                                //   one: top sits at its end, and the
+    u64             blocklen;   //   committed bytes below the end cover
+    u64             committed;  //   the claim and its reserve
     u64             young;      // M12: the nursery's bytes, conf.gcyoung
                                 //   or GC_YOUNG (gcyoungof)
     u64             live;       // object bytes the last major kept

@@ -326,6 +326,62 @@ swashm_Signature swashm_modulesig(swashm_Module *m, swashm_Size typeidx)
     return typesig(m, (u64)typeidx);
 }
 
+swashm_TypeInfo swashm_moduletype(swashm_Module *m, swashm_Size typeidx)
+{
+    using namespace swashm_internal;
+    swashm_TypeInfo r = {};
+    if (!ismodule(m) || typeidx<0 || typeidx>=(swashm_Size)m->ntypes) {
+        return r;
+    }
+    DefType *d = m->types + typeidx;
+    switch (d->kind) {
+    case DT_FUNC:
+        r.kind = SWASHM_DEF_FUNC;
+        break;
+    case DT_STRUCT:
+        r.kind    = SWASHM_DEF_STRUCT;
+        r.nfields = d->nparams;
+        break;
+    case DT_ARRAY:
+        r.kind = SWASHM_DEF_ARRAY;
+        r.mut  = d->fields[0].mut;
+        r.elem = porttype(d->fields[0].type);   // packed codes pass as is
+        break;
+    }
+    return r;
+}
+
+swashm_Type swashm_storetype(swashm_Store *s, swashm_Module *m,
+                             swashm_Size typeidx, int nullable)
+{
+    using namespace swashm_internal;
+    if (!isstore(s) || !m || m->magic!=M_MODULE || typeidx<0 ||
+        typeidx>=(swashm_Size)m->ntypes) {
+        return 0;
+    }
+    CanonType *t = registertype(s, m, (i32)typeidx);
+    if (!t) {
+        return 0;
+    }
+    u64 cv = VT_CONCRETE | (u64)t->id<<CV_INDEX;
+    return cvpublic(nullable ? cv|VT_NULLABLE : cv);
+}
+
+swashm_FuncType *swashm_importtype(swashm_Store *s, swashm_Module *m,
+                                   swashm_Size i)
+{
+    using namespace swashm_internal;
+    if (!isstore(s) || !m || m->magic!=M_MODULE || i<0 ||
+        i>=(swashm_Size)m->nimports) {
+        return 0;
+    }
+    Import *imp = m->imports + i;
+    if (imp->kind!=SWASHM_EXTERN_FUNC && imp->kind!=SWASHM_EXTERN_TAG) {
+        return 0;
+    }
+    return (swashm_FuncType *)registertype(s, m, (i32)imp->index);
+}
+
 swashm_Size swashm_customcount(swashm_Module *m)
 {
     using namespace swashm_internal;
@@ -1034,6 +1090,72 @@ static u32 gcobject(swashm_Store *s, u64 w)
 }
 
 }   // namespace swashm_internal
+swashm_ArrayView swashm_arrayview(swashm_Store *s, unsigned long long word)
+{
+    using namespace swashm_internal;
+    swashm_ArrayView r = {};
+    u32 rec = isstore(s) ? gcobject(s, word) : 0;
+    if (!rec) {
+        return r;
+    }
+    u32 *tab  = s->gc.view.tab;
+    u32  info = tab[rec+GT_INFO];
+    u32  kind = tab[rec+GT_COUNT];
+    if ((info & 0x7f)!=GR_ARRAY || kind>GK_V128) {
+        return r;                   // a struct, or references
+    }
+    u8 *p = s->gc.view.top - (uz)word;
+    GcArrayHeader a = {};
+    xcpy(&a, p, sizeof(a));
+    r.data = p + GC_ARRAYHEADER;
+    r.len  = a.len;
+    r.size = (int)tab[rec+GT_SIZE];
+    r.mut  = !!(info & GR_MUT);
+    return r;
+}
+
+swashm_Object swashm_newarray(swashm_Call *call, swashm_Type type,
+                              swashm_Size len)
+{
+    using namespace swashm_internal;
+    swashm_Object r = {};
+    r.status = SWASHM_BADCALL;
+    if (!call || !isexec(call->exec) || !isstore(call->exec->store)) {
+        return r;
+    }
+    swashm_Exec  *x = call->exec;
+    swashm_Store *s = x->store;
+    CanonType    *t = cvtype(s, cvform(type));
+    if (s->gc.mode!=GCM_GC || !t || t->kind!=DT_ARRAY || len<0) {
+        return r;
+    }
+    u64 elem = t->vals[0];
+    if (len && vtisref((ValType)(elem & 0xff)) && !(elem & VT_NULLABLE)) {
+        return r;                   // no default element
+    }
+    r.status = SWASHM_OOM;
+    u64 size = s->gc.view.tab ? s->gc.view.tab[t->gcrec+GT_SIZE] : 0;
+    if (!size || (u64)len>0xffffffffu ||
+        (u64)len>(GC_MAXEXT-GC_ARRAYHEADER)/size) {
+        return r;
+    }
+    u64 fuel = ((GC_ARRAYHEADER + (u64)len*size + GC_GRAIN - 1) &
+                ~(u64)(GC_GRAIN - 1)) / GC_BYTEFUEL;
+    if ((i64)fuel > x->fuel) {
+        x->need  = (i64)fuel;
+        r.status = SWASHM_OUTOFFUEL;
+        return r;
+    }
+    u32 w = gcnew(s, t->gcrec, (u32)len);
+    if (!w) {
+        return r;
+    }
+    x->fuel -= (i64)fuel;
+    r.word   = w;
+    r.status = SWASHM_OK;
+    return r;
+}
+
 int swashm_root(swashm_Store *s, unsigned long long word)
 {
     using namespace swashm_internal;

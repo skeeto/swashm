@@ -740,21 +740,24 @@ host function that makes a reentrant call must fetch it again afterwards.
 
 | Area | Functions |
 |---|---|
-| load and introspection | `load`, `importcount`, `importinfo`, `exportcount`, `exportinfo`, `exportindex`, `modulesig`, `customcount`, `customat` |
+| load and introspection | `load`, `importcount`, `importinfo`, `exportcount`, `exportinfo`, `exportindex`, `modulesig`, `moduletype`, `customcount`, `customat` |
 | store and exec | `newstore`, `release`, `newexec`, `setfuel`, `fuel`, `interrupt` |
-| host functions | `newfunctype`, `signature`, `reftype`, `newfunc`, `trap`, `charge` |
+| host functions | `newfunctype`, `signature`, `reftype`, `storetype`, `importtype`, `newfunc`, `trap`, `charge` |
 | host externs | `newmemory`, `newtable`, `newglobal`, `newtag` |
 | instantiation | `instantiate`, `newlinker`, `define`, `defineinstance`, `resolve`, `instancestate`, `moduleof` |
 | access | `export`, `exportat`, `memoryof`, `externtype`, `functypeof`, `membytes`, `memgrow`, `globalget`, `globalset`, `tablesize`, `tableget`, `tableset`, `tablegrow` |
 | calls | `call`, `callraw`, `resume`, `abandon` |
 | exceptions (3.0) | `newexn`, `throw`, `exntag`, `exnargs` |
-| GC (3.0) | `root`, `rootget`, `unroot`, `gckind`, `i31`, `i31value` |
+| GC (3.0) | `root`, `rootget`, `unroot`, `gckind`, `i31`, `i31value`, `arrayview`, `newarray` |
 | region sizing (§3.8) | `storebytes`, `execbytes`, `instancebytes`, `externbytes`, `linkerbytes`, `exnbytes`, `gcbytes` |
 | diagnostics | `backtrace`, `statusname` |
 
-That is 68 functions. The exception functions returned `BADCALL` or 0
-until M10; the GC functions and `gcbytes` came with M11; the other
-sizing functions came with Prospero's requests (§17).
+That is 73 functions. The exception functions returned `BADCALL` or 0
+until M10; the GC functions and `gcbytes` came with M11, but for
+`arrayview` and `newarray`, which came with `moduletype`, `storetype`
+and `importtype` in M13, Prospero's request for a host GC API (§11.8,
+§13 record 53, §17); the other sizing functions came with Prospero's
+requests (§17).
 
 
 
@@ -1080,16 +1083,19 @@ before `swashm_newstore`, and no creep once it runs.
   beyond the exception heap's bound. Region is taken at run time only
   by `memory.grow` of an unhooked memory, `table.grow`, the exception
   heap, and API calls a host function makes that take region outside
-  a call (constructors, `swashm_newexn`, `swashm_tablegrow`,
-  `swashm_memgrow` of an unhooked memory, `swashm_instantiate`,
-  linkers).
+  a call (constructors, `swashm_newexn`, `swashm_storetype`,
+  `swashm_importtype`, `swashm_tablegrow`, `swashm_memgrow` of an
+  unhooked memory, `swashm_instantiate`, linkers; `swashm_newarray`
+  takes from the GC heap, within its bound below).
 - The exception heap's use is a high-water mark within
   `swashm_exnbytes(live, slots, roots)`. There is no cap on the heap of
   its own; the region is the cap.
 - The GC heap's cage (M11) stays within `swashm_gcbytes(live, young,
   roots)`, young as `swashm_Config.gcyoung` (M12; 0 for `GC_YOUNG`),
   capped by `swashm_Config.gcmax` when that is smaller; it
-  shrinks after compactions, so its use is not a high-water mark.
+  shrinks after compactions, so its use is not a high-water mark. A
+  cage held by a `swashm_Config.gcalloc` hook (M13, §11.8) takes no
+  region at all: the same bound is then of the hook's committed bytes.
 - Running out of region stays a clean `SWASHM_OOM`: a throw that finds
   no room even after a collection ends the call, not resumable, the
   exec idle and the store usable (§3.4, §11.7).
@@ -1122,7 +1128,16 @@ linker, all with one config, holds all of them, made in any order:
 none fails with `OOM` for lack of region (a `swashm_Alloc` hook may
 still refuse). A function type made for anything else (`swashm_reftype`,
 say) counts as a `SWASHM_EXTERN_FUNC` extern of its signature, and a
-type shared by several externs counts for each. An instantiation that
+type shared by several externs counts for each. Each
+`swashm_storetype` and `swashm_importtype` (M13) counts as an
+`instancebytes` of its module: `registertype` (`instance.cpp`, §4.3)
+registers at most the module's types, which `instancebytes` counts as
+new (`canonbytes`), and borrows the module's type map from the back as
+`plan()` does, both checked against the free region first; one refused
+for the budget (`LIMIT`'s "module too complex") may keep some groups
+the module's instantiation would add anyway, and a type already
+registered takes less. An
+instantiation that
 returns no instance (`LINKERR`, a sizing `OOM`) takes nothing; one that
 does (`OK`, `TRAP` and the other outcomes of §8.4) keeps what its bound
 covers, so it counts.
@@ -1190,7 +1205,16 @@ KiB. Minor collections never raise the extent: they slide survivors
 down to the boundary.
 Constant expressions and eager segments allocate without collecting
 (`gcnew`), counting toward the trigger, so the next allocation in Wasm
-collects; they are within `live` as reachable objects. The GC root lists
+collects; they are within `live` as reachable objects. So does
+`swashm_newarray` (M13): `live` counts its arrays besides the reachable
+objects from their making until Wasm next allocates, each 8 bytes plus
+its elements, rounded up to 4, as `swashm.h` says. **A hooked cage**
+(M13, §11.8) lies in the hook's block, not the region:
+`instancebound`'s pad is then an overcount (`planbytes` leaves it
+out), and `gcbytes` plus 64 KiB, the hook's step and the slack above
+`top`, bounds the block's bytes the hook has committed over the
+store's life, as `swashm.h` says; the hook
+reserves the cap + `gcreserve(cap)` + 8 bytes once. The GC root lists
 (traced globals, tables and eager segments, `gcroot`, `gcspan`) follow
 the exception heap's: 4 entries per registration in `externbytes` and
 `instancebytes` (`gcrootbound`), and `storebytes`' slack for their
@@ -1395,6 +1419,28 @@ struct CanonType {              // one canonical defined type, per store
 store's GC type table (§11.8), named by `CanonType.gcrec`; `CV_MUT`
 marks a mutable field in canonical values. Records are made with their
 types and counted by `canonbytes` and `canonbound`.
+
+**Host registration (M13).** `swashm_storetype` and `swashm_importtype`
+register a module's types without instantiating it (`registertype`,
+`instance.cpp`):
+- **Groups 0 through the type's, in order**, each looked up with
+  `canonfind` and then added with `canonadd`, as `plan()` and `build()`
+  do. A group names earlier groups' types by canonical id, so only
+  their registration gives the type the canonical form instantiation
+  computes; a later instantiation of the module then finds the same
+  `CanonType`s, and the host's types are the module's.
+- **The same budget**: lookups charge the module's instantiation budget
+  (`typebudget`), and running out returns 0 (instantiation's `LIMIT`
+  "module too complex"), possibly after registering earlier groups,
+  which that module's instantiation would add anyway.
+- **Sized first**: `canonbytes` plus the module's type map, borrowed
+  from the region's back (`makeback`) and released before returning,
+  must fit the free region, or it returns 0 with nothing changed. So
+  each call counts as one `swashm_instancebytes` of its module (§3.8).
+- **The mode** (§11.8): a module whose `gcmodeof` conflicts with the
+  store's mode is refused before anything changes; otherwise the call
+  fixes the mode as instantiating the module would, and for a GC module
+  makes the type table with the box's record (`canontab`).
 
 ### 4.4 Module and code
 
@@ -3709,7 +3755,7 @@ There are three parties:
 | I10 | every cycle consumes fuel: backward edges cost ≥ 1, calling functions have entry cost ≥ 1, `FUEL` costs ≥ 1 | translator | verifier |
 | I11 | a handler reads all its operands before writing its destination | handlers | review; plain-vs-optimized differential |
 | I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates | handlers | `SWASHM_TEST` slot checks; differential |
-| I13 | a GC object word is followed only after the cage check against `x->gc` (`w - fe <= ext - fe`, fe ≤ `GC_PAD` ≤ ext; without a cage the stand-in's 16 bytes, fe ≤ 16, no struct field op), an array element also after the index and element-end checks, a bulk range with the one element size it moves (from the op's static type); a header's record is used by handlers only masked (`tabmask`, `GC_TABSLACK`), by `gc.cpp` only after the exact record-start check; the collector marks, rewrites and moves only candidate objects (cage, record start, overflow-checked size within the cage), fields within their object within one run, bitmap indexes within ext / `GC_GRAIN`; the region's end stays at the claim, `top - claim - gcreserve(claim)` (`GcHeap.claim`, at or above `limit`; M11's claim was `limit`), so no front allocation lies where the bump writes; the GC collector reads no slot at or above a call in progress's base (§11.8); M12: candidates 0 mod `GC_GRAIN` and sized in granules, a header's record read at fe `GC_HEADER` (4) and an array's length only at fe `GC_ARRAYHEADER` (8), a 4-byte object read at fe 8 still inside the cage (w ≥ `GC_PAD` + its size), a minor's bitmap indexes within the young range, a set's barrier logs only the slot it wrote, of an object that passed the check (sw = w - fe + s, or w - `GC_ARRAYHEADER` - i × s), and a bulk op only its checked destination range's slots, store buffer entries used only as slot words within the old range (`GC_PAD` + 4 ≤ sw ≤ old), each slot rewritten once per minor (two phases through the scratch), the store buffer and its scratch within the pad (`8 × GC_SBCAP` ≤ `GC_PAD`); a bulk op counts and logs only words in (old, ext] (`gcisyoungin`), so its collect-first rerun never collects again | handlers, `gc.cpp`, translator (maps) | verifier (fe between size and `GC_MAXSTRUCT`, struct field ops only in a module with records, layout immediates, cast depth); `affirm`s on the claim; `gcverify` under stress mode; `fuzz_gc`, `fuzz_chaos` (header and field scribbles with forced collections) |
+| I13 | a GC object word is followed only after the cage check against `x->gc` (`w - fe <= ext - fe`, fe ≤ `GC_PAD` ≤ ext; without a cage the stand-in's 16 bytes, fe ≤ 16, no struct field op), an array element also after the index and element-end checks, a bulk range with the one element size it moves (from the op's static type); a header's record is used by handlers only masked (`tabmask`, `GC_TABSLACK`), by `gc.cpp` only after the exact record-start check; a host word becomes an array view (`swashm_arrayview`, M13) only after `gcobject`'s candidate checks and only for a numeric array record (`GR_ARRAY`, element kind at most `GK_V128`), so the view spans the object's own elements and never a traced word; the collector marks, rewrites and moves only candidate objects (cage, record start, overflow-checked size within the cage), fields within their object within one run, bitmap indexes within ext / `GC_GRAIN`; the region's end stays at the claim, `top - claim - gcreserve(claim)` (`GcHeap.claim`, at or above `limit`; M11's claim was `limit`), so no front allocation lies where the bump writes, or, with a `swashm_Config.gcalloc` hook (M13), the hook's committed bytes at the block's end cover the claim and its reserve (`gcneed`), checked by `gcverifyview`; the GC collector reads no slot at or above a call in progress's base (§11.8); M12: candidates 0 mod `GC_GRAIN` and sized in granules, a header's record read at fe `GC_HEADER` (4) and an array's length only at fe `GC_ARRAYHEADER` (8), a 4-byte object read at fe 8 still inside the cage (w ≥ `GC_PAD` + its size), a minor's bitmap indexes within the young range, a set's barrier logs only the slot it wrote, of an object that passed the check (sw = w - fe + s, or w - `GC_ARRAYHEADER` - i × s), and a bulk op only its checked destination range's slots, store buffer entries used only as slot words within the old range (`GC_PAD` + 4 ≤ sw ≤ old), each slot rewritten once per minor (two phases through the scratch), the store buffer and its scratch within the pad (`8 × GC_SBCAP` ≤ `GC_PAD`); a bulk op counts and logs only words in (old, ext] (`gcisyoungin`), so its collect-first rerun never collects again | handlers, `gc.cpp`, translator (maps) | verifier (fe between size and `GC_MAXSTRUCT`, struct field ops only in a module with records, layout immediates, cast depth); `affirm`s on the claim; `gcverify` under stress mode; `fuzz_gc`, `fuzz_chaos` (header and field scribbles with forced collections) |
 
 The bounds that hold for any input:
 
@@ -3723,7 +3769,7 @@ The bounds that hold for any input:
 | time in instantiation | linear in the module and the min sizes; 16 × type bytes + 2^16 type probes | §4.3, §8.1 | `LIMIT` |
 | memory at run time | the region or the hook; `mempages`; `tableelems` | growth returns -1 | -1 |
 | exception objects (3.0) | the region | collection first (§11.7) | `OOM` |
-| GC objects (M11) | the region, `gcmax`, 2^32 - 8 bytes of cage | collection first (§11.8) | `OOM` |
+| GC objects (M11) | the region or the `gcalloc` hook (M13), `gcmax`, 2^32 - 8 bytes of cage | collection first (§11.8); the host's arrays never collect | `OOM` |
 
 ### 9.2 The spec runner
 
@@ -3924,7 +3970,7 @@ converted by wasm-tools like `types/` and needing `EXCEPTIONS`
 | `unit_valid.inc` | every instruction class, control frames and unreachable code, branch typing, the work budget, the frame bound, error order and messages |
 | `unit_simdv.inc` | the 0xFD prefix's immediates, lane indexes, memargs and operand types |
 | `unit_numeric.inc` | conversions and rounding against EX §1's tables; a nightly exhaustive run over all 2^32 f32 inputs |
-| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget |
+| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13) |
 | `unit_xlat.inc` | golden IR: §6.11's examples, disassembled and compared as text |
 | `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected |
@@ -3936,12 +3982,12 @@ converted by wasm-tools like `types/` and needing `EXCEPTIONS`
 | `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots |
 | `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, the mark stack's overflow and restart passes, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap; `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8); M12: the boundary after minor and major collections, promotion, the barrier's condition (old object, young value, previous word), the soft limit and overflow, the bulk ops' collect-first (its debt paid by the rerun on a call that then returns, and the rerun not collecting again), remembered globals, tables, spans and payloads, `gcverify` catching a missing entry, `swashm_gcbytes` with `young`, `swashm_testgcminor`'s livebytes (extent less `GC_PAD`) after a major then a promoting minor; duplicate entries (review S1): one old slot set young, then null (and i31), then young again in one nursery, and an `array.copy` over a logged slot, each with a dead young object below live ones, then a minor, the slot naming its own object; with `sbover` set as well; the remembered lists past their initial capacity (more globals and tables registered than it, each set young, then a minor, under ASan) and a failed second allocation in `gcroot` changing nothing |
 | `unit_region.inc` | §3.8: the sizing functions' contracts, refusals and exact sizes; regions of exactly the bounds' sum at all 16 offsets, hooked and not; the shared lists' amortization; a fragmenting exception adversary; `exnroom`'s rewind; the entry collection. CTest `unit-steady` (`swashm-unit steady`): a million mixed calls of every outcome in an exact region, worker stores, the use settling, and an OOM replay at growth steps |
-| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
+| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); M13's host GC API (`test_m13`): `swashm_moduletype`'s shapes (packed elements, mutability, fields, out of range), each `swashm_storetype` and `swashm_importtype` within one `swashm_instancebytes` of its module whatever was registered before, store types nullable or not with one id per type, an import declared in a rec group that only `swashm_importtype` matches, views of Wasm's arrays filled by a host import and of the host's arrays read by Wasm, no view of a struct, a reference array or junk, `swashm_newarray` between calls (a `swashm_Call` with only `exec`) and its `BADCALL`s (a struct or abstract type, a negative len, a non-nullable element with len above 0, no call) and `OOM` for a huge len, a rooted host array moved by collections with its contents intact, `OUTOFFUEL` from a host function rerun on resume, the mode refusals both ways, and the `gcalloc` hook: no cage in the region, collections within `gcmax`, nothing written below the committed bytes, a refused reservation and refused commits as `OOM`, and `swashm_release` freeing the block; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
 | `tests/interrupt.c` | CTest `interrupt` (M4, POSIX threads): `swashm_interrupt` from another thread, the TSan row below |
 | `doc-embedding`, `doc-embedding-win32` | `tests/embedding.cmake` compiles `doc/embedding.md`'s C blocks, the Win32 ones with a MinGW cross compiler when there is one (M4) |
 | `doc-embedding-run` | `tests/embedding_main.c` links the extracted blocks and runs them: `runonce`, the sandbox, `runquanta`, the host functions, the hook recipes, `report` (M4) |
 | `run/*` | `swashm-run` on `tools/swashm-run-test.wat` (M4) |
-| `tests/header.c` | `swashm.h` alone, as C99, C11 and C++20, with `-Wall -Wextra -Wconversion -pedantic -Werror` |
+| `tests/header.c` | `swashm.h` alone, as C99, C11 and C++20, with `-Wall -Wextra -Wconversion -pedantic -Werror`; `header_gc` (M13) uses `swashm_TypeInfo`, `swashm_ArrayView`, `swashm_Object`, the `SWASHM_DEF_*` kinds and `SWASHM_I8`/`SWASHM_I16` |
 | `tests/cconsumer/` | `project(app LANGUAGES C)` fetching swashm, linked by the C driver, running a tiny embedded module |
 | `tests/unityhost/` | the unity inclusion test (§1.3) |
 | `tests/odr/` | GCC where LTO links: a C++ program with its own `Arena`, `Patch`, `Code`, ... linked with swashm under `-Werror=odr`, after a canary (§1.3, §17) |
@@ -5584,7 +5630,9 @@ was settled by a spike and the owner's decisions of 2026-12-16 (§13
   so allocation is a bump in the handler and address order is age
   order, which M12's generational collector builds on.
 - **The host** sees opaque words and roots; it makes no objects and
-  reads no fields (M11).
+  reads no fields (M11). M13 adds the store types of a module's types
+  for host signatures, views of numeric arrays, host-made arrays and a
+  hook for the cage's memory (below, "The host's GC API").
 - **Performance** is judged by clang on the M4 (§17: "only clang
   matters on apple silicon"); GCC and biron are reported. §10.3's
   regression gate is unchanged: no GC feature slows non-GC code.
@@ -5628,9 +5676,10 @@ where Wasm can make one; other stores' externrefs are M10's, the host's
 tagged words, so a plain store keeps M10's verdicts on odd words.
 
 **The cage** (`GcView`, `GcHeap`, `defs.cpp`):
-- It is `[top - ext, top)`, `top` the region's end at `swashm_newstore`,
-  fixed for life. Objects are bumped downward from `top - GC_PAD`; the
-  first `GC_PAD` (64 KiB) bytes below `top` hold no object and stay
+- It is `[top - ext, top)`, `top` the region's end at `swashm_newstore`
+  (with a `swashm_Config.gcalloc` hook, M13, the hook's block's end,
+  8-aligned: "The cage hook" below), fixed for life. Objects are
+  bumped downward from `top - GC_PAD`; the first `GC_PAD` (64 KiB) bytes below `top` hold no object and stay
   zero, but for M12's store buffer, its first `4 × GC_SBCAP` bytes
   (the next `4 × GC_SBCAP`, the minor's scratch, are zero again after
   every minor; §11.8). A word w names the object at `top - w`: `GC_GRAIN`-aligned
@@ -5797,8 +5846,10 @@ tagged words, so a plain store keeps M10's verdicts on odd words.
 
 **The type table and casts.** The store's table (`GcHeap.tab`, u32
 words, its layout in `defs.cpp`) holds a record per canonical struct or
-array type: kind, final, depth, size, field count or element kind,
-traced count, the display (depth + 1 record offsets, its own last), the
+array type: kind, final, depth (`GT_INFO`, which since M13 also holds
+`GR_MUT`, bit 16, for an array of mutable elements, read only by
+`swashm_arrayview`), size, field count or element kind, traced
+count, the display (depth + 1 record offsets, its own last), the
 fields and the traced fields, each `off << 4 | kind`; an array's
 `GT_COUNT` is its element's kind, and a traced element kind gives it one
 traced entry, `GC_ARRAYHEADER << 4 | kind` (its first element; M12's
@@ -6158,8 +6209,9 @@ if the object fits, return `SWASHM_OK`; else, if this call did not
 collect, collect and retry once; else `SWASHM_OOM`, which ends the
 call, not resumable, the exec idle and the store usable (§3.4). The
 work is added to `x->debt` as work / 8; the handler's debt path pays
-it. `gcnew` (constant expressions, eager segments) never collects: it
-claims what its object needs, or returns 0.
+it. `gcnew` (constant expressions, eager segments, and since M13
+`swashm_newarray`) never collects: it claims what its object needs, or
+returns 0.
 
 **Fuel** (§6.6's rows; `SWASHM_FUELVERSION` stays 1, since every row
 is new and charged only by GC instructions):
@@ -6281,7 +6333,9 @@ swashm_Size        swashm_gcbytes(swashm_Size live, swashm_Size young,
   is `gcword` (null where nullable, an i31 where the type admits one,
   an object whose record is a subtype, a host or externalized word for
   extern). A concrete struct or array type appears in signatures and
-  values; the host cannot make one.
+  values; since M13 the host gets one for its own signatures from
+  `swashm_storetype` and makes arrays of one with `swashm_newarray`
+  (below).
 - A word is valid until Wasm next runs in its store, a rooted one for
   good through its root; `swashm_rootget` returns the current word. A
   stale word that still looks like an object is not caught (memory
@@ -6297,6 +6351,126 @@ swashm_Size        swashm_gcbytes(swashm_Size live, swashm_Size young,
   `swashm_Config.gcyoung`), rounded up to 8, plus `gcreserve(e)`,
   saturating; -1 for a negative argument (§3.8 has the derivation; M11
   had no Y and rejected a nonzero young).
+
+**The host's GC API** (M13, Prospero's request; §13 record 53;
+`swashm.h` governs):
+
+```c
+// swashm_Config, at the end
+swashm_Alloc gcalloc;           // the cage's hook, swashm_Alloc's shape
+void        *gcallocctx;
+
+swashm_TypeInfo  swashm_moduletype(swashm_Module *, swashm_Size typeidx);
+swashm_Type      swashm_storetype(swashm_Store *, swashm_Module *,
+                                  swashm_Size typeidx, int nullable);
+swashm_FuncType *swashm_importtype(swashm_Store *, swashm_Module *,
+                                   swashm_Size i);
+swashm_ArrayView swashm_arrayview(swashm_Store *, unsigned long long word);
+swashm_Object    swashm_newarray(swashm_Call *, swashm_Type type,
+                                 swashm_Size len);
+```
+
+- **`swashm_moduletype`** reads the module's `DefType`, no store
+  involved: `SWASHM_DEF_FUNC`, `_STRUCT` with `nfields`, or `_ARRAY`
+  with `mut` and `elem`, its field's public type (`porttype`, concrete
+  indexes module-relative as `swashm_modulesig`'s). Packed storage
+  passes as its binary code, `SWASHM_I8` (0x78) or `SWASHM_I16` (0x77),
+  which are never value types. `kind` 0 for an index out of range. A
+  host checks an import's or export's shape with it before trusting a
+  word's layout.
+- **`swashm_storetype` and `swashm_importtype`** register the module's
+  groups through the type's in the store (`registertype`, §4.3) and
+  return its canonical type: as a concrete `swashm_Type`
+  (`VT_CONCRETE` with the store-relative id, `VT_NULLABLE` when asked,
+  through `cvpublic`), or, for a function or tag import, the import's
+  type index as a `swashm_FuncType *` (a `CanonType *`, §4.3). Both
+  refuse a store whose mode the module can't join (`gcmodeof`) and a
+  module `instancefits` rejects, which no instance could follow, and
+  any of a module's types fixes the mode as instantiating it would,
+  plain included (review, 2026-12-20: fixing it only for struct and
+  array types would let a plain module's registered types and a GC
+  module's share a store). `swashm_importtype` exists because `swashm_newfunctype`'s
+  types are singleton final groups (`canonhost`): 3.0 types are equal
+  only as whole rec groups, finality included, so no host-built type
+  matches an import whose type the module declares in a larger group or
+  as a non-final `sub`. Region: one `swashm_instancebytes` of the
+  module each (§3.8).
+- **`swashm_arrayview`** passes the word through `gcobject` (the
+  candidate checks: cage, alignment, record start, size), then takes
+  only a `GR_ARRAY` record whose element kind is numeric (`GK_I8`
+  through `GK_V128`, never a traced kind): `data` is `top - w +
+  GC_ARRAYHEADER`, `len` the header's, `size` the record's `GT_SIZE`,
+  `mut` its `GR_MUT`. The bytes are the elements as the handlers keep
+  them, in the host's byte order and 4-aligned at `GC_GRAIN` 4. Objects
+  move only in collections, which only Wasm's allocations cause, so a
+  view lasts as its word does, until Wasm next runs in the store.
+- **`swashm_newarray`** works from a host function (its `swashm_Call`)
+  or between calls (a `swashm_Call` with only `exec` set). It checks
+  the store's mode (`GCM_GC`), the type (`cvtype`: a concrete array type
+  of the store), `len`, and that a non-nullable reference element has
+  no default (`BADCALL` when `len` > 0); then the size (`OOM` past
+  `GC_MAXEXT`). Fuel is Wasm's allocation charge, the object's bytes
+  rounded up to `GC_GRAIN`, / 32 (`GC_BYTEFUEL`): with less than that
+  in `x->fuel` it sets `x->need` and returns `SWASHM_OUTOFFUEL` having
+  allocated nothing, so a host function that returns the status stops
+  the call and reruns on resume; otherwise `gcnew` makes the array,
+  zeroed (null elements), and only its success deducts the fuel.
+  **It never collects**: `gcnew` claims what the object needs, growing
+  the cage up to the cap (or committing through the hook), or fails
+  `SWASHM_OOM`, so no word or view the host holds moves.
+  The bytes count toward the trigger, so Wasm's next allocation
+  collects (and `swashm_gcbytes`' `live` counts them until then, §3.8).
+  From a host function, `callhostfn`'s `gchostenter` takes up the moved
+  extent, as after a nested call.
+
+**The cage hook** (M13). With `swashm_Config.gcalloc` the cage takes
+none of the store region; the hook gives it a block that never moves,
+since words are offsets from a top fixed for life:
+- **The block.** `gcinit` calls `gcinithooked`, which asks the hook
+  once for a block of the cap + `gcreserve(cap)` + 8 bytes,
+  `alloc(ctx, 0, 0, first, len)`, `first` the pad, its reserve and 8,
+  rounded up to 64 KiB. The cap is `gcmaxext(gcmax, hooked)`: `gcmax`,
+  or with 0 `GC_MAXEXT` (2^32 - 8) on 64-bit hosts and 1 GiB on 32-bit
+  ones, where the whole reservation must fit the address space (a
+  larger `gcmax` is cut to 1 GiB there, which a reservation past half
+  the address space would otherwise refuse every time). `top`
+  is the block's end rounded down to 8, and the pad below it is zeroed
+  by `gcinithooked` itself. `GcHeap.block`, `blocklen` and `committed`
+  record it; a block that exceeds the address space, or a refusal, is 0.
+- **Committed from the end.** The cage grows down from `top` as in the
+  region, with its reserve below the claim, so the hook commits the
+  block's last `size` bytes, `[ptr + max - size, ptr + max - old)`,
+  where a memory's hook commits its first. `gccommit` asks for `gcneed`
+  (the slack above `top`, the claim and `gcreserve(claim)`) rounded up
+  to 64 KiB and capped at the block, only when that exceeds
+  `committed`; commits never shrink, though compaction lowers the
+  claim. `gcroom` measures from `gcfloor`, the block's start, not the
+  region's front, and the region's end stays where the front left it:
+  `gcclaim` moves no region, and the region-end `affirm`s in
+  `gcclaim`, `gcmarkinit` and `gcverifyview` hold only unhooked
+  (`gchooked`); `gcverifyview` checks `gcneed` ≤ `committed` instead.
+- **Refusals.** A refusing hook (or a failpoint) changes nothing:
+  `gcclaim` returns 0. `gclimits` then retries with the least claim
+  that fits the allocation, `ext + size` rounded to 8, which the hook
+  may still grant (a hook capped below the trigger would otherwise
+  leave the cage at its first commit), and failing that within
+  `gccommitroom`, the room the committed bytes already hold, which
+  needs no hook call and cannot fail, so the allocation proceeds as in
+  a full region:
+  collect and retry, else `SWASHM_OOM`. `gcnew` returns 0 on a failed
+  claim (`SWASHM_OOM`, or "out of memory in an initializer").
+  `instantiate` makes a hooked cage for a module with records before
+  `build()`, where nothing has changed yet: a refused reservation frees
+  the memories `plan()` took from the memory hook, restores the back
+  borrow and returns `SWASHM_OOM`. Unhooked, `gcinit` stays after
+  phase 2, where it cannot fail.
+- **The hook's calls** go through `gchookcall`, which, as `hookcall`
+  for memories, clears the store's magic while the hook runs, so a hook
+  that calls into its store gets `BADCALL` or 0. `swashm_release` calls
+  `alloc(ctx, block, committed, 0, len)` and forgets the block. ASan
+  builds unpoison the whole block before that call and on reserving it,
+  as `swashm_newstore` does the region, since a hook may hand the same
+  bytes to another store (review, 2026-12-20).
 
 **Limits** (§14): a struct object at most `GC_MAXSTRUCT` (64 KiB;
 `LIMIT` "struct type too large", reported at its rec group); struct
@@ -8986,6 +9160,59 @@ Each record: what was chosen, over what, and why.
     first instead. Tables and globals are remembered whole and
     exceptions by one flag: rare, small, and bounded by registration.
 
+**GC host API (M13)**
+53. **A host GC API of module types, store types, numeric array views,
+    host-made arrays and a cage hook** (M13, Prospero's request), over
+    M11's opaque words alone (record 48's host side), where a host had
+    to export Wasm functions to pass bulk data in or out of an array.
+    - **Struct results** (`swashm_TypeInfo`, `swashm_ArrayView`,
+      `swashm_Object`), over out-parameters, as `swashm_Signature`,
+      `swashm_Result` and `swashm_Load` already are: one call answers
+      consistently, no pointer argument needs a null check, and a zero
+      field means refused (`kind` 0, `data` 0). `swashm_Object` pairs
+      the word with a status because a word of 0 is a valid null and the
+      host must tell `OUTOFFUEL` (return it, rerun on resume) from `OOM`
+      and `BADCALL`.
+    - **Numeric arrays only**, over views of reference arrays, structs
+      or per-element accessors. A numeric element carries no invariant,
+      so a pointer to the elements exposes nothing the cage protects
+      (I13). A host write of a reference element would skip `gcword`'s
+      check and M12's write barrier (a young word in an old array must
+      be logged), and a read would hand out words no check has seen.
+      Struct layouts are internal (record 51 moved them at the flip);
+      exports read structs. A view gives `memcpy` speed for bytes and
+      numbers, which per-element calls would not.
+    - **`swashm_newarray` never collects**, over collecting as Wasm's
+      allocations do. A collection moves objects, so it would break
+      `swashm.h`'s promise that a word lasts until Wasm next runs, and
+      with it every unrooted word and view the host holds, its own
+      arguments included; C locals are no roots. The cost is a cage that
+      may pass the trigger until Wasm's next allocation collects, still
+      within the cap, and `live` counts those arrays (§3.8).
+    - **`swashm_importtype`**, over `swashm_newfunctype` alone or an API
+      that builds rec groups. A host-built function type is a singleton
+      final group (`canonhost`), and 3.0 types are equal only as whole
+      groups, finality included, so it can't match an import whose type
+      the module declares in a larger rec group or as a non-final `sub`;
+      `swashm_functypeof` needs a function of that type, which before
+      instantiation only the host could supply. Registering the module's
+      own groups (`registertype`, §4.3) gives the exact type in one call
+      and no new type vocabulary. `swashm_storetype` shares it, so a
+      host signature's `(ref $t)` is the module's `$t`; both register
+      every earlier group too, since a group's canonical form names
+      earlier groups' canonical ids.
+    - **A cage hook that commits from the block's end**, over growing
+      the cage only in the region or letting it move. Words are offsets
+      from a top fixed for life, so the block can't move and is reserved
+      whole, the cap and its reserve, once; the cage grows down from
+      the top with its reserve below the claim, so commits run from the
+      end down, in 64 KiB steps like a memory hook's pages. The region
+      then holds no cage, and a long-lived store keeps its front for
+      instances and memories. 32-bit hosts default to a 1 GiB cap, since
+      they can't reserve 4 GiB. A refused commit retries within the
+      bytes already committed, so a stingy hook collects more before
+      anything is `OOM`.
+
 
 ## 14. Implementation limits
 
@@ -9036,7 +9263,7 @@ the default):
 | `frames` | 16,384 frame records | `EXHAUSTED` |
 | `slice` | 2^20 units per refill | interrupt latency |
 | fuel | at most 2^62 (`SWASHM_FUELMAX`) | `setfuel` clamps |
-| `gcmax` (M11) | none: the region's room | a GC allocation `OOM` after a collection |
+| `gcmax` (M11) | none: the region's room; with a `gcalloc` hook (M13), which reserves it, `GC_MAXEXT`, 1 GiB on 32-bit hosts | a GC allocation `OOM` after a collection |
 | `gcyoung` (M12) | 256 KiB (`GC_YOUNG`); any value, rounded up to 4, at most `GC_MAXEXT` | more frequent or larger minor collections |
 
 **Fixed by the design:**
@@ -14306,3 +14533,27 @@ Additions from the review of this design, binding on implementers:
     `gc_refs` access criterion (on code identical to v1's passing
     reading), clang slice `hostcall` and GCC vshare `memory_copy.96`,
     none rerun (§10.3).
+- **M13: the host's GC API (Prospero's request, 2026-12-20)**, on
+  master after 0.3.0. Under M11's opaque words a host could type no
+  signature with a module's struct or array types and could move data
+  in or out of a GC array only through Wasm exports, and a store's
+  cage always took its region.
+  - **The functions** (§2.6 now 73): `swashm_moduletype`,
+    `swashm_storetype`, `swashm_importtype`, `swashm_arrayview` and
+    `swashm_newarray`, with `swashm_TypeInfo`, `swashm_ArrayView`,
+    `swashm_Object`, `SWASHM_DEF_*` and `SWASHM_I8`/`SWASHM_I16`;
+    `swashm_Config.gcalloc` and `gcallocctx` (§11.8, "The host's GC
+    API" and "The cage hook"; §13 record 53).
+  - **Code**: `registertype` (`instance.cpp`, §4.3), `GR_MUT` in
+    `canonrecord`'s `GT_INFO` (`types.cpp`), `GcHeap.block`, `blocklen`
+    and `committed` (`defs.cpp`), the hooked cage in `gc.cpp`
+    (`gcinithooked`, `gccommit`, `gcclaim` returning whether it
+    claimed, `gclimits`' retry in `gclimitsin`), `gchookcall` and
+    `gcmaxext`'s 32-bit default (`store.cpp`), the hooked cage made
+    before `build()` in `instantiate`.
+  - **Region**: each `swashm_storetype` and `swashm_importtype` counts
+    as a `swashm_instancebytes` of its module, and a hooked cage takes
+    no region (§3.8).
+  - **Tests**: `tests/api.c`'s `test_m13`, `tests/header.c`'s
+    `header_gc`, `unit_types.inc`'s `GR_MUT` expectations (§9.3);
+    `doc/embedding.md`'s GC section.
