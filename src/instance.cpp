@@ -410,9 +410,12 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
 // swashm_storetype and swashm_importtype, and return typeidx's type: 0
 // on OOM, for a GC mode the store can't take, a module whose memories or
 // tables exceed the config's limits, or past the lookup budget
-// (LIMIT's "module too complex"), the registry then holding at most
-// some groups that instantiating m would add too. Sized as one
-// swashm_instancebytes of m: canonbytes and the borrowed map.
+// (LIMIT's "module too complex"), nothing registered then. Sized
+// exactly, unlike plan's canonbytes: a dry run of the lookups counts
+// only the groups new to s (a group that uses a new one is new itself),
+// so each type takes its space once however many calls register it, and
+// all of one module's calls fit in one swashm_instancebytes of it:
+// canonbound's share and the map.
 static CanonType *registertype(swashm_Store *s, swashm_Module *m, i32 typeidx)
 {
     i32 mode = gcmodeof(m);
@@ -420,25 +423,42 @@ static CanonType *registertype(swashm_Store *s, swashm_Module *m, i32 typeidx)
         !instancefits(m, &s->conf)) {
         return 0;                   // no instance could follow
     }
-    Arena *a    = &s->region;
-    byte  *end  = a->end;
-    u64    need = (u64)canonbytes(s, m) +
-                  (u64)m->ntypes*sizeof(CanonType *) + 8;
-    if (need>(u64)(a->end - a->beg) || failpoint()) {
-        return 0;
-    }
+    Arena      *a   = &s->region;
+    byte       *end = a->end;
     CanonType **map = makeback<CanonType *>(a, m->ntypes);
     if (!map) {
-        return 0;                   // OOM injection (failpoint)
+        return 0;
     }
     i64 budget = typebudget(m);
     i32 last   = m->types[typeidx].group;
+    i64 nnew   = 0;
+    i64 words  = 0;
+    u64 need   = 0;
     for (i32 g = 0; g <= last; g = groupend(m, g)) {
-        canonfind(s, m, g, map, &budget);
+        CanonType *c = canonfind(s, m, g, map, &budget);
         if (budget < 0) {
             a->end = end;
             return 0;
         }
+        for (i32 k = 0; g+k < groupend(m, g); k++) {
+            DefType *d = m->types + g + k;
+            if (c) {
+                map[g+k] = s->byid[c->id+(u32)k];
+                continue;
+            }
+            i32 depth = d->super<0 ? 0 : SWASHM_MAXSUBDEPTH;
+            nnew++;
+            need += (u64)canonsize(1, d->nparams+d->nresults, depth+1);
+            words += d->kind==DT_FUNC ? 0 : canonrecwords(d, depth);
+        }
+    }
+    need += (u64)canongrowth(s->ntypes, s->captypes, nnew) +
+            canontabfor(s, words, gcmodule(m));
+    if (need>(u64)(a->end - a->beg) || failpoint()) {
+        a->end = end;
+        return 0;
+    }
+    for (i32 g = 0; g <= last; g = groupend(m, g)) {
         canonadd(s, m, g, map);     // found or new, the map filled
     }
     CanonType *t = map[typeidx];

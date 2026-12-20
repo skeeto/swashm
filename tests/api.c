@@ -4401,6 +4401,36 @@ static swashm_Instance *m13inst(swashm_Exec *x, swashm_Module *m,
     return r.instance;
 }
 
+// A module of n distinct function types, type i taking i+1 i32s and
+// nothing else, built in buf: its type registry is most of its
+// instancebytes, for test_m13's sizing.
+static swashm_Str m13types(unsigned char *buf, int n)
+{
+    int len = 0, body = 1;              // the vector's count, one byte
+    for (int i = 0; i < n; i++) {
+        body += 4 + i;                  // 0x60, count, params, results
+    }
+    unsigned char head[] = {0, 'a', 's', 'm', 1, 0, 0, 0, 1};
+    memcpy(buf, head, sizeof(head));
+    len = (int)sizeof(head);
+    for (unsigned v = (unsigned)body;; v >>= 7) {   // the section's size
+        buf[len++] = (unsigned char)(v>=0x80 ? (v & 0x7f) | 0x80 : v);
+        if (v < 0x80) {
+            break;
+        }
+    }
+    buf[len++] = (unsigned char)n;
+    for (int i = 0; i < n; i++) {
+        buf[len++] = 0x60;
+        buf[len++] = (unsigned char)(i + 1);
+        memset(buf+len, 0x7f, (size_t)(i + 1));
+        len += i + 1;
+        buf[len++] = 0;
+    }
+    swashm_Str r = {buf, len};
+    return r;
+}
+
 static void test_m13(void)
 {
     if (swashm_gcbytes(0, 0, 0) <= 0) {
@@ -4425,8 +4455,27 @@ static void test_m13(void)
     EXPECT(ti.elem == (SWASHM_CONCRETE | 1 | SWASHM_NONNULL));  // $bytes: 0
     ti = swashm_moduletype(m, 4);
     EXPECT(ti.kind==SWASHM_DEF_STRUCT && ti.nfields==2 && !ti.elem);
+    EXPECT(ti.final && ti.ngroup==2 && ti.super==-1);
     ti = swashm_moduletype(m, 5);
     EXPECT(ti.kind==SWASHM_DEF_FUNC && !ti.nfields);
+    EXPECT(ti.final && ti.ngroup==2 && ti.super==-1);  // newfunctype: no
+    ti = swashm_moduletype(m, 0);
+    EXPECT(ti.final && ti.ngroup==1 && ti.super==-1);
+    // Imports name their types: fill's in the rec group, make's alone
+    swashm_Port ip = swashm_importinfo(m, 0);
+    EXPECT(ip.typeidx == 5);
+    ip = swashm_importinfo(m, 1);
+    ti = swashm_moduletype(m, ip.typeidx);
+    EXPECT(ip.typeidx>7 && ti.kind==SWASHM_DEF_FUNC && ti.ngroup==1);
+    EXPECT(ti.final && ti.super==-1);
+    EXPECT(swashm_importinfo(m, 9).typeidx == 0);   // out of range: zero
+    for (swashm_Size i = 0; i < swashm_exportcount(m); i++) {
+        swashm_Port ep = swashm_exportinfo(m, i);
+        ti = swashm_moduletype(m, ep.typeidx);
+        EXPECT(ep.type.kind==SWASHM_EXTERN_FUNC && ti.kind==SWASHM_DEF_FUNC);
+        EXPECT(swashm_modulesig(m, ep.typeidx).nparams ==
+               ep.type.sig.nparams);
+    }
     EXPECT(swashm_modulesig(m, 5).nparams == 1);
     ti = swashm_moduletype(m, 6);
     EXPECT(ti.elem==SWASHM_V128 && ti.mut);
@@ -4448,18 +4497,37 @@ static void test_m13(void)
     }
     m13store = s;
 
-    // Sizing: each storetype and importtype takes at most an
-    // instancebytes of its module, whatever was registered before
-    for (int k = 0; k < 3; k++) {
-        swashm_Size   need = swashm_storebytes() +
-                             4*swashm_instancebytes(m, 0);
+    // Sizing: all of a module's storetype and importtype calls, however
+    // many, in either order, fit in one instancebytes of it
+    for (int k = 0; k < 4; k++) {
+        swashm_Size   need = swashm_storebytes() + swashm_instancebytes(m, 0);
         swashm_Arena  rk   = region(need);
         swashm_Store *sk   = swashm_newstore(&rk, 0);
         EXPECT(sk != 0);
-        EXPECT(!k || swashm_storetype(sk, m, 1, 1));
-        EXPECT(k>1 || swashm_importtype(sk, m, 1));
-        EXPECT(swashm_storetype(sk, m, 7, 0));
-        EXPECT(swashm_importtype(sk, m, 0));
+        for (int rep = 0; sk && rep < 20; rep++) {
+            for (swashm_Size t = 0; t < 14; t++) {
+                swashm_Size u = k&1 ? 13-t : t;
+                EXPECT(swashm_storetype(sk, m, u, rep&1));
+            }
+            EXPECT(swashm_importtype(sk, m, k>1));
+        }
+    }
+
+    // The same where the registry is most of the bound: a plain module
+    // of 100 types, every one registered 3 times
+    {
+        static unsigned char tb[6000];
+        swashm_Str     ts = m13types(tb, 100);
+        swashm_Module *tm = swashm_load(&perm, scratch, ts, 0).module;
+        EXPECT(tm != 0);
+        swashm_Size   need = swashm_storebytes() + swashm_instancebytes(tm, 0);
+        swashm_Arena  rk   = region(need);
+        swashm_Store *sk   = tm ? swashm_newstore(&rk, 0) : 0;
+        for (int rep = 0; sk && rep < 3; rep++) {
+            for (swashm_Size t = 0; t < 100; t++) {
+                EXPECT(swashm_storetype(sk, tm, rep&1 ? 99-t : t, 1));
+            }
+        }
     }
 
     // Store types: concrete, nullable or not, one id per type

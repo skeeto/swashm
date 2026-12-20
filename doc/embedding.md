@@ -439,9 +439,9 @@ A host that makes host functions or other externs adds
 `swashm_externbytes` for each, at the type it makes it with, and
 `swashm_linkerbytes` for a linker. With a memory hook, pass the config
 with the hook: memories then count only their records. A GC host counts
-each `swashm_storetype` and `swashm_importtype` as another
-`swashm_instancebytes` of its module, and with a cage hook the GC heap
-takes no region (§7, "Garbage collection").
+all of a module's `swashm_storetype` and `swashm_importtype` calls,
+however many, as one more `swashm_instancebytes` of it, and with a cage
+hook the GC heap takes no region (§7, "Garbage collection").
 
 `swashm-run` uses one fixed-size region (`-R`, in MiB), takes the store
 from it, and reports a store region too small for its setup.
@@ -1288,8 +1288,12 @@ At the API:
   `mut` and `elem`, the element's storage type: a value type (a
   concrete one module-relative, as from `swashm_modulesig`), or
   `SWASHM_I8` or `SWASHM_I16` for packed elements, which are never
-  value types. `kind` is 0 for an index out of range. Check an import's
-  or export's types with it before relying on an array's layout.
+  value types. Every type also says whether it is `final`, how many
+  types its rec group holds (`ngroup`) and its declared supertype's
+  index (`super`, -1 for none). `kind` is 0 for an index out of range.
+  `swashm_Port.typeidx` gives an import's or export's type index, for
+  a function or a tag (-1 otherwise). Check an import's or export's
+  types with it before relying on an array's layout.
 - **Types for host signatures.** A concrete struct or array type is
   store-relative, like a function type, and `swashm_storetype(s, m,
   typeidx, nullable)` makes it from the module's type index: `(ref
@@ -1313,10 +1317,14 @@ At the API:
   tag import `i`, registered as by `swashm_storetype`, for
   `swashm_newfunc` or `swashm_newtag`; it matches the import exactly
   (for a plain type it is the type `swashm_newfunctype` makes). 0 for
-  an import that is no function or tag, or as above.
-- **Sizing those.** Count each `swashm_storetype` and
-  `swashm_importtype` as one more `swashm_instancebytes(m, conf)` of
-  its module (§3); a type already registered takes less.
+  an import that is no function or tag, or as above. To call it only
+  where it's needed, test the import's type: when
+  `swashm_moduletype(m, port.typeidx)` is `final`, with `ngroup` 1 and
+  `super` -1, `swashm_newfunctype` makes the same type.
+- **Sizing those.** Count all of a module's `swashm_storetype` and
+  `swashm_importtype` calls, however many, as one more
+  `swashm_instancebytes(m, conf)` of it (§3): each type is registered
+  once per store, and each call checks only what it adds.
 - **Numeric arrays, in place.** `swashm_arrayview(s, word)` returns
   `{data, len, size, mut}` for an array of i8, i16, i32, i64, f32, f64
   or v128 elements: `len` elements, contiguous and `size` bytes apart

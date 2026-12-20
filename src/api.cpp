@@ -251,6 +251,13 @@ static swashm_ExternType externof(swashm_Module *m, i32 kind, u32 index)
     return t;
 }
 
+// A port's type index: a function's or tag's, else -1.
+static swashm_Size porttypeidx(i32 kind, u32 index)
+{
+    b32 typed = kind==SWASHM_EXTERN_FUNC || kind==SWASHM_EXTERN_TAG;
+    return typed ? (swashm_Size)index : -1;
+}
+
 }   // namespace swashm_internal
 swashm_Size swashm_importcount(swashm_Module *m)
 {
@@ -264,9 +271,10 @@ swashm_Port swashm_importinfo(swashm_Module *m, swashm_Size i)
     swashm_Port p = {};
     if (ismodule(m) && i>=0 && i<m->nimports) {
         Import *imp = m->imports + i;
-        p.module = imp->module;
-        p.name   = imp->name;
-        p.type   = externof(m, imp->kind, imp->index);
+        p.module  = imp->module;
+        p.name    = imp->name;
+        p.type    = externof(m, imp->kind, imp->index);
+        p.typeidx = porttypeidx(imp->kind, imp->index);
     }
     return p;
 }
@@ -288,8 +296,9 @@ swashm_Port swashm_exportinfo(swashm_Module *m, swashm_Size i)
         case SWASHM_EXTERN_FUNC: x = m->functypes[x];  break;
         case SWASHM_EXTERN_TAG:  x = m->tagtypes[x];   break;
         }
-        p.name = e->name;
-        p.type = externof(m, e->kind, x);
+        p.name    = e->name;
+        p.type    = externof(m, e->kind, x);
+        p.typeidx = porttypeidx(e->kind, x);
     }
     return p;
 }
@@ -334,6 +343,9 @@ swashm_TypeInfo swashm_moduletype(swashm_Module *m, swashm_Size typeidx)
         return r;
     }
     DefType *d = m->types + typeidx;
+    r.final  = d->final;
+    r.ngroup = d->ngroup;
+    r.super  = d->super;
     switch (d->kind) {
     case DT_FUNC:
         r.kind = SWASHM_DEF_FUNC;

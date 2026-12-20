@@ -1110,10 +1110,11 @@ static u64 canontabsize(i64 cap)
 
 // The table's growth for m in s (0: a fresh store), every allocation
 // counted: a GC module gets a table even without records (canontab).
-static u64 canontabbytes(swashm_Store *s, swashm_Module *m)
+// The table's growth in s for words more record words, and for a GC
+// module (gc) its first allocation even with none.
+static u64 canontabfor(swashm_Store *s, i64 words, b32 gc)
 {
-    i64 words = canontabwords(m);
-    if (!gcmodule(m) && !words) {
+    if (!gc && !words) {
         return 0;
     }
     b32 fresh = !s || !s->gc.captab;
@@ -1125,6 +1126,11 @@ static u64 canontabbytes(swashm_Store *s, swashm_Module *m)
         bytes += canontabsize(cap);
     }
     return bytes;
+}
+
+static u64 canontabbytes(swashm_Store *s, swashm_Module *m)
+{
+    return canontabfor(s, canontabwords(m), gcmodule(m));
 }
 
 // canontabbytes' store-independent share (§3.8). A store's allocations

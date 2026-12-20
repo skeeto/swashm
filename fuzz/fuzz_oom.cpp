@@ -971,10 +971,16 @@ static void gcapiview(GcApi *g, swashm_ArrayView v, u64 w)
           "an array view of no array");
 }
 
-static void checkinfo(swashm_TypeInfo ti)
+static void checkinfo(swashm_TypeInfo ti, i32 index)
 {
+    if (!ti.kind) {
+        check(!ti.mut && !ti.elem && !ti.nfields && !ti.final &&
+              !ti.ngroup && !ti.super, "no type's info isn't zero");
+        return;
+    }
+    check((ti.final==0 || ti.final==1) && ti.ngroup>=1 &&
+          ti.super>=-1 && ti.super<index, "a type's group or supertype");
     switch (ti.kind) {
-    case 0:
     case SWASHM_DEF_FUNC:
         check(!ti.mut && !ti.elem && !ti.nfields, "a type's info");
         break;
@@ -1136,7 +1142,7 @@ static void gcapi(swashm_Module *m, i32 k, Stream *st)
     i32 ntypes = 0;
     for (; ntypes < 1<<16; ntypes++) {
         swashm_TypeInfo ti = swashm_moduletype(m, ntypes);
-        checkinfo(ti);
+        checkinfo(ti, ntypes);
         if (!ti.kind) {
             break;
         }
@@ -1193,7 +1199,30 @@ static void gcapi(swashm_Module *m, i32 k, Stream *st)
         b32 fn = p.type.kind==SWASHM_EXTERN_FUNC ||
                  p.type.kind==SWASHM_EXTERN_TAG;
         check(fn || !ft, "importtype of no function or tag");
+        check(fn ? p.typeidx>=0 && p.typeidx<ntypes : p.typeidx==-1,
+              "an import's type index");
         refi[i] = ft ? swashm_reftype(ft, 0) : 0;
+        swashm_TypeInfo ti = fn ? swashm_moduletype(m, p.typeidx) :
+                                  swashm_TypeInfo{};
+        check(!fn || ti.kind==SWASHM_DEF_FUNC, "an import's type kind");
+        if (ft) {
+            // moduletype's promise: newfunctype makes this very type if
+            // and only if it is final, alone in its group and without a
+            // supertype (signatures naming no concrete type, which would
+            // need translating, only)
+            swashm_Signature y = p.type.sig;
+            b32 plain = 1;
+            for (i32 j = 0; j < y.nparams+y.nresults; j++) {
+                swashm_Type v = j<y.nparams ? y.params[j] :
+                                              y.results[j-y.nparams];
+                plain &= !(v & SWASHM_CONCRETE);
+            }
+            swashm_FuncType *nf = plain ? swashm_newfunctype(a.s,
+                y.params, y.nparams, y.results, y.nresults) : 0;
+            b32 single = ti.final && ti.ngroup==1 && ti.super<0;
+            check(!nf || (nf==ft)==single, "newfunctype vs. moduletype's "
+                  "final singleton");
+        }
         if (ft) {
             swashm_Signature x = swashm_signature(ft);
             swashm_Signature y = p.type.sig;

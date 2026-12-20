@@ -99,6 +99,9 @@ int header_gc(swashm_Store *s, swashm_Module *m, swashm_Call *call)
     swashm_ArrayView v    = swashm_arrayview(s, o.word);
     int kinds = SWASHM_DEF_FUNC + SWASHM_DEF_STRUCT + SWASHM_DEF_ARRAY;
     int packed = info.elem==SWASHM_I8 || info.elem==SWASHM_I16;
+    swashm_Port      port = swashm_importinfo(m, 0);
     return o.status + kinds + packed + info.kind + info.mut + v.size + v.mut +
-           (int)info.nfields + (int)v.len + (v.data!=0) + (ft!=0);
+           (int)info.nfields + (int)v.len + (v.data!=0) + (ft!=0) +
+           info.final + (int)info.ngroup + (int)info.super +
+           (int)port.typeidx;
 }

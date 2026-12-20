@@ -369,6 +369,8 @@ typedef struct {
     swashm_Str        module;       // import's module name; empty for exports
     swashm_Str        name;
     swashm_ExternType type;
+    swashm_Size       typeidx;      // a function's or tag's type index, for
+                                    //   swashm_moduletype (3.0); else -1
 } swashm_Port;
 
 // Imports in module order, which is the order swashm_instantiate takes.
@@ -389,7 +391,10 @@ swashm_Signature swashm_modulesig(swashm_Module *, swashm_Size typeidx);
 
 // What a module's type is, by type index (3.0), for checking imports
 // and exports against the shapes a host expects: concrete indexes are
-// module-relative, as in swashm_modulesig.
+// module-relative, as in swashm_modulesig. A function type that is
+// final, alone in its rec group and without a declared supertype (every
+// 2.0 type) is one swashm_newfunctype can make; any other needs
+// swashm_importtype.
 enum {
     SWASHM_DEF_FUNC = 1,
     SWASHM_DEF_STRUCT,              // GC
@@ -402,6 +407,10 @@ typedef struct {
     swashm_Type elem;               // array: its element's storage type,
                                     //   a value type or SWASHM_I8/I16
     swashm_Size nfields;            // struct: its fields
+    int         final;              // no subtypes may declare it
+    swashm_Size ngroup;             // types in its rec group, 1 if alone
+    swashm_Size super;              // its declared supertype's index, or
+                                    //   -1 for none
 } swashm_TypeInfo;
 
 swashm_TypeInfo swashm_moduletype(swashm_Module *, swashm_Size typeidx);
@@ -521,8 +530,9 @@ void swashm_interrupt(swashm_Exec *);
 // the host makes and swashm_linkerbytes for each linker, all with one
 // config, holds all of them, made in any order: none fails with
 // SWASHM_OOM for lack of region, though a swashm_Alloc hook may still
-// refuse. Count each swashm_storetype and swashm_importtype as a
-// swashm_instancebytes of its module. The bounds hold for the sum, not
+// refuse. Count all of a module's swashm_storetype and
+// swashm_importtype calls, however many, as one swashm_instancebytes of
+// it, besides its instantiations. The bounds hold for the sum, not
 // for each step alone: the store's growing lists (its type registry,
 // the exception heap's root lists) double now and then, and every bound
 // pays its share ahead.
