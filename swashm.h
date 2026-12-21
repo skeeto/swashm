@@ -393,8 +393,8 @@ swashm_Signature swashm_modulesig(swashm_Module *, swashm_Size typeidx);
 // and exports against the shapes a host expects: concrete indexes are
 // module-relative, as in swashm_modulesig. A function type that is
 // final, alone in its rec group and without a declared supertype (every
-// 2.0 type) is one swashm_newfunctype can make; any other needs
-// swashm_importtype.
+// 2.0 type) is one swashm_newfunctype can make, its concrete types
+// translated with swashm_storetype; any other needs swashm_importtype.
 enum {
     SWASHM_DEF_FUNC = 1,
     SWASHM_DEF_STRUCT,              // GC

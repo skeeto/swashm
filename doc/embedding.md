@@ -1320,7 +1320,10 @@ At the API:
   an import that is no function or tag, or as above. To call it only
   where it's needed, test the import's type: when
   `swashm_moduletype(m, port.typeidx)` is `final`, with `ngroup` 1 and
-  `super` -1, `swashm_newfunctype` makes the same type.
+  `super` -1, `swashm_newfunctype` makes the same type, given the
+  signature with each concrete type translated by `swashm_storetype`
+  (its index from the type's high 32 bits, nullable when
+  `SWASHM_NONNULL` is clear), as for any host signature.
 - **Sizing those.** Count all of a module's `swashm_storetype` and
   `swashm_importtype` calls, however many, as one more
   `swashm_instancebytes(m, conf)` of it (§3): each type is registered

@@ -267,6 +267,8 @@ coverage, findings.
 | 2026-12-20 | fuzz_gc | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, ab1b9c24, exit 0, 1 rounds | 2.02 | 211152 | cov 12160, ft 64691, corpus 9164 | none |
 | 2026-12-20 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, ab1b9c24, exit 0, 1 rounds | 1.99 | 546942 | cov 12923, ft 73324, corpus 11759 | none |
 | 2026-12-20 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, ab1b9c24, exit 0, 1 rounds | 2.01 | 1707137 | cov 12042, ft 75768, corpus 13272 | none |
+| 2026-12-20 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 78def380, exit 0, 1 rounds | 1.99 | 431011 | cov 12903, ft 72943, corpus 11553 | none |
+| 2026-12-20 | fuzz_gc | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 78def380, exit 0, 1 rounds | 2.00 | 180629 | cov 12145, ft 64412, corpus 8745 | none (1 slow units) |
 
 The M2 G-fuzz rows are the full M2 campaign, which passes G-fuzz for
 every M2 target (2 CPU-hours each; most ran the old 24). Its one
