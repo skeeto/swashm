@@ -8967,9 +8967,16 @@ change found a harness limit, not a bug: 3000 output events overran
 `fuzz_dap`'s 256 KiB fixture; the long program is the unit tests'
 alone (`louder.wat`). The review: an independent agent's review, then
 four adversarial verifications, each with refuters, each finding
-fixed or answered (§17). Unreachable: the Windows 11 ARM64 VM
-(stopped) and biron (no answer), so the Windows layer is built, not
-run. Round r1 PASSES.
+fixed or answered (§17). Windows, after the landing, once the owner
+started the Windows 11 ARM64 VM (biron gave no answer): the native
+ARM64 build, Debug and Release, passes every `wasi` test, 21/22, but
+`wasi-test/escape`, whose symlink fixture needs Developer Mode, off on
+the VM (M15 didn't touch it); the x86-64 and i686 cross builds, under
+emulation, pass the five `wasi-dap/*` scripts. The first run failed
+all five scripts on a driver bug: `dap.cmake`'s `file(WRITE)` writes
+text on Windows, so the framing's `\r\n` became `\r\r\n`; it now writes
+the input with `file(CONFIGURE ... NEWLINE_STYLE CRLF)`. Round r1
+PASSES.
 
 ### 12.3 Interfaces
 
@@ -15102,5 +15109,8 @@ Additions from the review of this design, binding on implementers:
 - **M15 gate round r1** (2026-12-21, branch dap, code e725c1f8;
   §12.2): every item passes on every reachable host. G-fuzz 2
   CPU-hours on `fuzz_dap` and `fuzz_wasi`, twice, clean; the code
-  changed since in comments only. Unreachable: the Windows 11 ARM64 VM
-  and biron, so the Windows layer is cross-built only.
+  changed since in comments only. Windows ran after the landing, on the
+  ARM64 VM: it found a test driver bug (`dap.cmake` wrote the input as
+  text, doubling each `\r`), fixed; every `wasi` test then passes there
+  but `escape`, which needs Developer Mode for its symlinks. biron gave
+  no answer.

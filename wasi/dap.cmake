@@ -45,7 +45,10 @@ foreach(line IN LISTS lines)
     message(FATAL_ERROR "${SCRIPT}: not a script line: ${line}")
   endif()
 endforeach()
-file(WRITE ${WORK}/input "${input}")
+# Not file(WRITE), which on Windows writes text: each \r\n would become
+# \r\r\n. The bodies are one line each, so every newline is a header's
+file(CONFIGURE OUTPUT ${WORK}/input CONTENT "${input}" @ONLY
+     NEWLINE_STYLE CRLF)
 
 execute_process(COMMAND ${WASI} --dap
   INPUT_FILE ${WORK}/input
