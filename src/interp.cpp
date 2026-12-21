@@ -1350,6 +1350,8 @@ static i32 run(swashm_Exec *x, void *const **labels)
     O0RESTORE;
     return SWASHM_EXHAUSTED;
 
+    #include "h_debug.inc"
+
     #undef OA
     #undef OB
     #undef OC

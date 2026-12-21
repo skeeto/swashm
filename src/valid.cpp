@@ -1752,7 +1752,9 @@ static void vinstr(Xlat *x, Reader *r)
         (code==0xfb && (features & SWASHM_F_GC))) {
         prefix = code;
         code   = readu32(r);
-        x->m->gcops |= prefix == 0xfb;     // the store's mode (gcmodeof)
+        if (prefix==0xfb && !x->m->gcops) {
+            x->m->gcops = 1;    // the store's mode (gcmodeof); read only
+        }                       //   when re-validating (M14's vstackat)
     } else if (code==0xfd && (features & SWASHM_F_SIMD)) {
         code = readu32(r);
         if (!x->err->status) {
@@ -1812,6 +1814,7 @@ static void vtruncated(Xlat *x, Reader *r)
 // Before it, the last one's results are on the stack: a call's return
 // cell takes its reference map then (M10).
 static void xrefstep(Xlat *);           // xlat_exn.cpp
+static void xprobe(Xlat *);             // xlat.cpp
 
 static void vstep(Xlat *x, Reader *r)
 {
@@ -1824,6 +1827,9 @@ static void vstep(Xlat *x, Reader *r)
     }
     Vstate *v = x->v;
     x->at = (i32)(r->beg - r->base);
+    if (x->t) {
+        xprobe(x);
+    }
     x->out = Operand{};
     v->ninstr++;
     v->moved = 0;
@@ -1950,6 +1956,9 @@ static b32 vstart(Xlat *x, Loader *ld, i32 funcidx, Reader *r, Code *code,
 
     x->at  = (i32)(r->beg - r->base);
     x->top = x->stackbase;
+    if (ld->debug) {
+        ld->debug->start[funcidx-m->nfuncimports] = (u32)x->at;
+    }
     Ctl c = {};
     c.op       = CTL_FUNC;
     c.bt       = BT_TYPE;
@@ -1998,4 +2007,33 @@ static void validfunc(Loader *ld, i32 funcidx, Reader *body, Code *code)
 {
     Vstate v = {};
     vfunc(ld, funcidx, body, code, &v);
+}
+
+// M14: validate and translate a body again, into a throwaway Code, up to
+// the instruction at byte offset at, and copy the operand stack there to
+// *ld->perm: its entries' types and home slots. Returns 0 if the body
+// fails first, or ends before reaching at.
+static Operand *vstackat(Loader *ld, i32 funcidx, Reader *body, i32 at,
+                         i32 *n, i32 *top)
+{
+    Vstate   v    = {};
+    Xlat     x    = {};
+    Code     c    = {};
+    Operand *r    = 0;
+    byte    *mark = ld->scratch->end;
+    if (vstart(&x, ld, funcidx, body, &c, &v)) {
+        while (x.nctl && !x.err->status && body->beg-body->base<at) {
+            vstep(&x, body);
+        }
+        if (!x.err->status && x.nctl && body->beg-body->base==at) {
+            r = make<Operand>(ld->perm, x.nopd>0 ? x.nopd : 1);
+            if (r) {
+                xcpy(r, x.opd, x.nopd*(iz)sizeof(*r));
+                *n   = x.nopd;
+                *top = x.top;
+            }
+        }
+    }
+    ld->scratch->end = mark;
+    return r;
 }

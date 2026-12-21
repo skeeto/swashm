@@ -589,6 +589,23 @@ static void unit_verify_indexes()
     ip[1].w = {0, 0};                           UVBAD;
     ip[1].w = {0x80000000, 0};                  UVBAD;
     ip[1].w = {1, 1};                           UVBAD;
+
+    // PROBE (M14): only in a debug module, a site below its count, an
+    // operand top within the frame
+    ModuleDebug g = {};
+    g.nprobes = 3;
+    ip = uvone(IR_PROBE);
+    i32 frame = uvfn.code.frameslots;
+    ip[1].w = {2, 0};                           UVBAD;  // not debug
+    uvmod.m.debug = &g;
+    ip[1].w = {2, 0};                           UVOK;
+    ip[1].w = {0, (u32)frame};                  UVOK;
+    ip[1].w = {3, 0};                           UVBAD;
+    ip[1].w = {0xffffffff, 0};                  UVBAD;
+    ip[1].w = {0, (u32)frame+1};                UVBAD;
+    g.nprobes = 0;
+    ip[1].w = {0, 0};                           UVBAD;
+    uvmod.m.debug = 0;
 }
 
 static void unit_verify_calls()

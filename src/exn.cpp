@@ -956,6 +956,11 @@ static i32 unwind(swashm_Exec *x, i32 how)
         l = x->landing;
     } else {
         l = exnsearch(x, tag, tail);
+        if (x->dbghook && dbgthrow(x, tag, payload, l.clause!=0)) {
+            x->debt   = 0;              // M14: aborted, the call ends
+            x->landip = 0;
+            return SWASHM_INTERRUPTED;
+        }
     }
     x->landip = 0;
     Clause *cl   = l.clause;
@@ -972,6 +977,10 @@ static i32 unwind(swashm_Exec *x, i32 how)
     }
     i64 cost = l.work + (cl ? cl->br.br.cost : 0) + size/EXN_BYTEFUEL +
                x->debt;
+    if (cost>x->fuel && x->dbghook && dbgfuel(x, cost)==SWASHM_INTERRUPTED) {
+        x->debt = 0;                    // M14: aborted, the call ends
+        return SWASHM_INTERRUPTED;
+    }                                   //   (else dbgfuel told dbgrun)
     if (cost > x->fuel) {
         x->need = cost;
         if (bottom) {

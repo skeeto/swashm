@@ -28,8 +28,8 @@
 // everything created in it: instances, functions, memories, tables,
 // globals, tags, linkers and execs. An exec is an execution context: a
 // value stack, call frames, fuel, and at most one suspended call. A
-// store, and everything in it, is used by one thread at a time; the only
-// exception is swashm_interrupt.
+// store, and everything in it, is used by one thread at a time; the
+// only exceptions are swashm_interrupt and swashm_debugpause.
 //
 // Lifetimes. A module must outlive every store that instantiated it, and
 // with SWASHM_LOAD_BORROW the input bytes must outlive the module. Bytes
@@ -38,7 +38,8 @@
 // objects live until the host discards the region; nothing is
 // freed individually. swashm_release returns memories obtained through a
 // swashm_Alloc hook. Strings returned are borrowed: module strings live
-// with the module, messages are static unless noted.
+// with the module, messages are static unless noted. A debug hook's
+// event and views (see Debugging) live until the hook returns.
 //
 // Values cross this interface as bits: f32 and f64 travel as their IEEE
 // encodings, v128 as its 16-byte little-endian image on every host.
@@ -288,6 +289,8 @@ enum {
     SWASHM_LOAD_CUSTOM   = 1<<2,    // keep custom sections (swashm_customat)
     SWASHM_LOAD_CANONNAN = 1<<3,    // deterministic floats: every NaN result
                                     //   is the canonical NaN
+    SWASHM_LOAD_DEBUG    = 1<<4,    // translate for debugging: a probe before
+                                    //   every instruction (see Debugging)
 };
 
 typedef struct {                    // zero fields take the defaults shown
@@ -311,7 +314,8 @@ typedef struct {
 // from the end of *perm when scratch is empty. Work and memory are
 // linear in the input length: perm takes at most PERM_PER_BYTE bytes
 // per input byte plus PERM_FIXED, and scratch at most SCRATCH_PER_BYTE
-// bytes per byte of the largest function body plus SCRATCH_FIXED. A
+// bytes per byte of the largest function body plus SCRATCH_FIXED, or
+// with SWASHM_LOAD_DEBUG, PERM_PER_BYTE_DEBUG bytes per input byte. A
 // null config takes the defaults.
 swashm_Load swashm_load(swashm_Arena *perm, swashm_Arena scratch,
                         swashm_Str wasm, swashm_LoadConfig *);
@@ -320,6 +324,7 @@ swashm_Load swashm_load(swashm_Arena *perm, swashm_Arena scratch,
 enum {
     SWASHM_LOAD_PERM_PER_BYTE    = 64,
     SWASHM_LOAD_PERM_FIXED       = 1<<16,
+    SWASHM_LOAD_PERM_PER_BYTE_DEBUG = 96,
     SWASHM_LOAD_SCRATCH_PER_BYTE = 96,
     SWASHM_LOAD_SCRATCH_FIXED    = 4<<20,
 };
@@ -795,6 +800,9 @@ swashm_Extern swashm_exportat(swashm_Instance *, swashm_Size i);
 // work on their caller's memory. 0 if out of range.
 swashm_Memory *swashm_memoryof(swashm_Instance *, int index);
 
+// An instance's global by index, likewise, imports included.
+swashm_Global *swashm_globalof(swashm_Instance *, int index);
+
 // The current type of an extern: a memory's min is its size in pages, a
 // table's min its size in elements.
 swashm_ExternType swashm_externtype(swashm_Extern);
@@ -1100,6 +1108,187 @@ typedef struct {
 // or stop, innermost first, and return the full count. Valid until the
 // exec runs again.
 swashm_Size swashm_backtrace(swashm_Exec *, swashm_Frame *, swashm_Size cap);
+
+
+// Debugging
+//
+// A module loaded with SWASHM_LOAD_DEBUG runs without optimizations and
+// with a probe before each instruction that validation found reachable:
+// a site, which an exec may stop at to call its debug hook. Each site has
+// a byte of marks per instance (swashm_debugmark). An exec stops at a
+// site that carries SWASHM_MARK_BREAK, at the sites a step asks for
+// (swashm_debugstep), and at the first site after swashm_debugpause. It
+// also calls the hook, in any module, when Wasm traps or exhausts the
+// stack or a collection fails (FAULT; not in an instantiation's segments,
+// which run no Wasm), when an exception is thrown or rethrown, before it
+// unwinds (THROW), and when a charge of Wasm's or a throw's finds too
+// little fuel (OUTOFFUEL; not a host function's swashm_charge, whose
+// failure is the host function's to handle). Results, fuel and every
+// outcome are those of a normal load: debugging only observes. Modules
+// loaded without the flag pay nothing for this.
+//
+// The hook runs on the exec's thread, where the event happens, with every
+// frame intact, nested calls included; it may take as long as it likes.
+// While it runs the store is locked, as during a swashm_Alloc hook:
+// calls into the store are misuse. What it may call: the debug views
+// below, swashm_debugmark, swashm_debugstep, swashm_backtrace's
+// readers of stored state (swashm_globalget, swashm_membytes,
+// swashm_memoryof, swashm_globalof, swashm_tablesize, swashm_tableget,
+// swashm_export, module introspection), and swashm_fuel and
+// swashm_setfuel. Views are valid until the hook returns. A stop at a
+// site clears the step and the pause, so a step lasts until the next
+// one; the other events leave them, and the hook may change them. A
+// call's step ends with it, if it doesn't suspend, or its abandonment.
+// The hook returns CONTINUE, or ABORT to end the call: an abort is
+// INTERRUPTED and not resumable, and once aborted the calls still
+// running on the exec end too, outward to the outermost, each at its
+// next site or charge, as an interrupt ends a call, or when it returns:
+// a host function in between cannot swallow it. An abort consumes a
+// pending interrupt request.
+enum {
+    SWASHM_EV_BREAK = 1,            // a site marked SWASHM_MARK_BREAK
+    SWASHM_EV_STEP,                 // the site a step asked for
+    SWASHM_EV_PAUSE,                // the first site after a pause
+    SWASHM_EV_FAULT,                // a trap, stack exhaustion or OOM
+    SWASHM_EV_THROW,                // an exception, before it unwinds
+    SWASHM_EV_OUTOFFUEL,            // a charge the fuel can't pay
+};
+
+enum {                              // a debug hook's return
+    SWASHM_DEBUG_CONTINUE,
+    SWASHM_DEBUG_ABORT,
+};
+
+// An event, valid while the hook runs. At a site the innermost frame's
+// offset is the instruction about to run; at FAULT, THROW and
+// OUTOFFUEL it is the instruction that faulted, threw or charges.
+typedef struct {
+    swashm_Exec *exec;
+    int          event;             // SWASHM_EV_*
+    int          status;            // FAULT: SWASHM_TRAP, _EXHAUSTED or _OOM
+    int          trap;              // FAULT, a trap: SWASHM_TRAP_*
+    swashm_Str   message;           // FAULT, a host trap's text, or empty
+    int          caught;            // THROW: a handler awaits it in the
+                                    //   Wasm frames of this call (or nested
+                                    //   call) of the exec; else it reaches
+                                    //   the host
+    swashm_Tag  *tag;               // THROW
+    long long    need;              // OUTOFFUEL: the charge
+} swashm_DebugEvent;
+
+// At OUTOFFUEL, fuel the hook adds with swashm_setfuel pays the charge if
+// it covers need, even in a nested call, where a stop could not resume;
+// otherwise the call stops as usual. A FAULT is reported where Wasm
+// faults or a host function traps, once: not again as its status passes
+// outward through host functions, nor for a host function's failure
+// with the status of a nested call that failed in it, which counts as
+// passing that one on (swashm_backtrace's rule).
+typedef int (*swashm_DebugHook)(void *ctx, swashm_DebugEvent *);
+
+// Set or, with a null hook, clear the exec's debug hook. Not while the
+// exec runs, but from its own hook.
+void swashm_debughook(swashm_Exec *, swashm_DebugHook, void *ctx);
+
+// Stop at the next site the exec reaches, calling the hook with PAUSE:
+// at once if it runs, else in its next call or resume. Like
+// swashm_interrupt, it may come from any thread.
+void swashm_debugpause(swashm_Exec *);
+
+// Marks, a byte per site and instance: the debugger's own but these.
+enum {
+    SWASHM_MARK_BREAK = 1<<0,       // stop here (BREAK)
+    SWASHM_MARK_STMT  = 1<<1,       // a statement's start, for steps
+};
+
+// Set the marks of the site at byte offset `offset` of the instance's
+// module, returning the old ones, or -1 if no site is at that offset.
+int swashm_debugmark(swashm_Instance *, swashm_Size offset, int marks);
+
+// Steps. A step stops (STEP) at the next site the exec reaches that has
+// all of want's marks (0: any site) and lies, for INTO, in any frame;
+// for OVER, no deeper than the frame the hook stopped in, frame 0 of the
+// views, so not in calls made from it, nested calls through host
+// functions included; for OUT, above it, in the frames it returns to.
+// Depth counts Wasm frames, nested calls' included, so a frame at the
+// same depth as the stopped one also qualifies for OVER: one a caller
+// without sites calls after the stopped frame returns, or a host
+// function's next nested call. A host function in frame 0 is at its
+// caller's depth, and a callee not yet entered one deeper. A tail call
+// takes the place of its caller's frame. NONE cancels. Outside the hook
+// only INTO and NONE, which apply to the next call or resume. SWASHM_OK,
+// or SWASHM_BADCALL.
+enum {
+    SWASHM_STEP_NONE,
+    SWASHM_STEP_INTO,
+    SWASHM_STEP_OVER,
+    SWASHM_STEP_OUT,
+};
+int swashm_debugstep(swashm_Exec *, int how, int want);
+
+// Whether a module is for debugging, its sites, and the bytes it was
+// loaded from, which offsets index. All zero for a module without
+// SWASHM_LOAD_DEBUG, or no module.
+typedef struct {
+    int         debug;
+    swashm_Size nsites;
+    swashm_Str  bytes;              // borrowed under SWASHM_LOAD_BORROW
+} swashm_DebugInfo;
+
+swashm_DebugInfo swashm_debuginfo(swashm_Module *);
+
+// The byte offset of the first site at or after offset: from 0 and then
+// one past each, every site in order. -1 past the last, or for a module
+// without SWASHM_LOAD_DEBUG.
+swashm_Size swashm_debugsite(swashm_Module *, swashm_Size offset);
+
+// A defined function of a debug module: its body from its locals'
+// declarations through its final end, the offset of its first
+// instruction, and its parameters and locals. funcidx -1 if there is
+// none, or the module is not for debugging.
+typedef struct {
+    int         funcidx;
+    int         typeidx;            // for swashm_moduletype
+    swashm_Str  name;               // from the name section, or empty
+    swashm_Size body;               // its offset
+    swashm_Size size;               // its bytes
+    swashm_Size start;              // its first instruction's offset
+    int         nparams;
+    int         nlocals;            // parameters and declared locals
+} swashm_DebugFunc;
+
+swashm_DebugFunc swashm_debugfunc(swashm_Module *, int funcidx);
+
+// The hook's stack, innermost first, as swashm_backtrace lists it, but
+// live. Frames of debug modules add their locals and operand stack.
+typedef struct {
+    swashm_Frame frame;
+    int          debug;             // its module is for debugging
+    int          nlocals;           // debug: parameters and locals, else
+                                    //   -1, as for a callee not entered
+} swashm_DebugFrame;
+
+// Fill up to cap frames and return the full count, 0 outside the hook.
+swashm_Size swashm_debugframes(swashm_Exec *, swashm_DebugFrame *,
+                               swashm_Size cap);
+
+// A debug frame's parameters and locals, up to cap of them, and their
+// count, or -1 for another frame, one not entered, or outside the hook.
+swashm_Size swashm_debuglocals(swashm_Exec *, swashm_Size frame,
+                               swashm_Val *, swashm_Size cap);
+
+// A debug frame's operand stack, bottom first, up to cap entries, and
+// their count, or -1 for another frame, one not entered, outside the
+// hook, or if scratch can't hold the work: at most
+// (SWASHM_LOAD_PERM_PER_BYTE_DEBUG + SWASHM_LOAD_SCRATCH_PER_BYTE) bytes
+// per byte of the function's body, plus SWASHM_LOAD_SCRATCH_FIXED. A
+// caller's are those its call leaves.
+swashm_Size swashm_debugstack(swashm_Exec *, swashm_Size frame,
+                              swashm_Val *, swashm_Size cap,
+                              swashm_Arena scratch);
+
+// At THROW, the exception's values, up to cap, and their count; else -1.
+swashm_Size swashm_debugpayload(swashm_Exec *, swashm_Val *,
+                                swashm_Size cap);
 
 #ifdef __cplusplus
 }

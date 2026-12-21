@@ -62,6 +62,15 @@ static i32 enter(swashm_Exec *x, i32 d)
     s->depth++;
     gcenter(x);
     i32 st = run(x, 0);
+    if (x->dbghook || st==DBG_PROBE) {
+        st = dbgrun(x, st);         // M14: events out of run()
+    }
+    if (x->dbgabort) {
+        // M14: an abort a host function swallowed, and no charge or site
+        // since its return that would have ended this activation
+        st          = SWASHM_INTERRUPTED;
+        x->noresume = 1;
+    }
     gcleave(x);
     s->depth--;
     swashm_Func *from = x->resumehost;
@@ -74,7 +83,7 @@ static i32 enter(swashm_Exec *x, i32 d)
     if (st == SWASHM_OK) {
         x->stopdepth = 0;           // a nested failure some host swallowed
     }
-    if (!d && isstop(st) && !x->noresume) {
+    if (!d && isstop(st) && !x->noresume && !x->dbgabort) {
         x->state = EXEC_SUSPENDED;
         x->depth = 0;
     } else if (d) {
@@ -89,6 +98,9 @@ static i32 enter(swashm_Exec *x, i32 d)
         x->state = EXEC_IDLE;
     }
     x->noresume = 0;
+    if (x->dbgabort | x->dbgbound) {
+        dbgsettle(x, d);
+    }
     return st;
 }
 
@@ -938,6 +950,8 @@ void swashm_abandon(swashm_Exec *x)
     x->state      = EXEC_IDLE;
     x->resumehost = 0;
     x->resumeip   = 0;
+    x->dbgbound   = 0;              // the step dies with the call (M14)
+    x->dbgwant    = 0;
     if (x->starting) {
         x->starting->state = SWASHM_FAILED;
         x->starting = 0;
@@ -1281,9 +1295,12 @@ static iz offsetat(Code *c, i64 cell)
 }
 
 // The frame of the Wasm function of inst holding ip, or, with ret set,
-// the call instruction just before ip. Returns 0 if ip is in no
-// function of inst's module.
-static b32 tracewasm(Trace *t, swashm_Instance *inst, Cell *ip, b32 ret)
+// the call instruction just before ip, or with entry set, of the function
+// whose code starts at ip, before any of its instructions has run (offset
+// -1). Returns 0 if ip is in no function of inst's module. A stop at a
+// debug module's PROBE (M14), an abort's, is at the instruction after.
+static b32 tracewasm(Trace *t, swashm_Instance *inst, Cell *ip, b32 ret,
+                     b32 entry)
 {
     Cell          *at = ret ? ip-1 : ip;
     swashm_Module *m  = inst ? inst->module : 0;
@@ -1296,7 +1313,10 @@ static b32 tracewasm(Trace *t, swashm_Instance *inst, Cell *ip, b32 ret)
     fr.func     = i<(u32)m->nfuncs ? inst->funcs[i] : 0;
     fr.instance = inst;
     fr.funcidx  = (i32)i;
-    fr.offset   = offsetat(c, at - c->ir);
+    fr.offset   = entry ? -1 : offsetat(c, at - c->ir);
+    if (!ret && !entry && m->debug && dbgisprobe(ip)) {
+        fr.offset = m->debug->offsets[ip[1].w.lo];
+    }
     if (m->funcnames && i<(u32)m->nfuncs) {
         fr.name = m->funcnames[i];
     }
@@ -1326,16 +1346,16 @@ swashm_Size swashm_backtrace(swashm_Exec *x, swashm_Frame *frames,
         if (k==x->stopdepth && r.target && r.target->host) {
             tracehost(&t, r.target);
         } else if (r.ip==x->stub && r.target && r.target->code) {
-            tracewasm(&t, r.target->inst, r.target->code->ir, 0);
+            tracewasm(&t, r.target->inst, r.target->code->ir, 0, 1);
         }
         if (r.ip != x->stub) {
-            tracewasm(&t, r.inst, r.ip, 0);
+            tracewasm(&t, r.inst, r.ip, 0, 0);
             for (Frame *rec = r.rec; rec > x->recs;) {
                 rec--;
                 if (rec->ret == x->stub+2) {
                     break;
                 }
-                tracewasm(&t, rec->inst, rec->ret, 1);
+                tracewasm(&t, rec->inst, rec->ret, 1, 0);
             }
         }
 

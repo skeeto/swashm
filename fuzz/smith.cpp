@@ -2781,6 +2781,9 @@ struct RunConfig {
                                     //   types (swashm_storetype), host
                                     //   functions of swashm_importtype,
                                     //   and hostrefs makes arrays
+    swashm_DebugHook  debughook;    // M14: both execs', before anything
+    void             *debugctx;     //   runs, or 0
+    b32               debugpause;   //   and the main exec paused at once
 };
 
 static void *cagehook(void *, void *, swashm_Size, swashm_Size, swashm_Size);
@@ -2929,6 +2932,13 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     r->side = swashm_newexec(r->store, 0);
     if (!r->x || !r->side) {
         return SETUP_FAIL;
+    }
+    if (rc->debughook) {
+        swashm_debughook(r->x, rc->debughook, rc->debugctx);
+        swashm_debughook(r->side, rc->debughook, rc->debugctx);
+    }
+    if (rc->debugpause) {
+        swashm_debugpause(r->x);
     }
     check(!rethrowof(r->x, 0) && !rethrowof(r->side, 0), "stale note");
     r->host.store     = r->store;
@@ -3605,7 +3615,7 @@ static Arena inputarena()
 // SWASHM_F_GC, M11).
 [[maybe_unused]]
 static swashm_Module *loadsmithf(Arena *a, u8 *wasm, iz len, b32 plain,
-                                 u32 extra)
+                                 u32 extra, u32 flags = 0)
 {
     swashm_Test t = {};
     t.plain = plain;
@@ -3618,6 +3628,7 @@ static swashm_Module *loadsmithf(Arena *a, u8 *wasm, iz len, b32 plain,
                     SWASHM_F_MULTIMEMORY | SWASHM_F_MEMORY64 |
                     SWASHM_F_RELAXEDSIMD | SWASHM_F_FUNCREFS |
                     SWASHM_F_EXCEPTIONS | extra;
+    conf.flags    = flags;          // fuzz_run's D: SWASHM_LOAD_DEBUG
     swashm_Load ld = swashm_load(&perm, swashm_Arena{}, {wasm, len}, &conf);
     swashm_testset(0);
     if (!ld.module) {

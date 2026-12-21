@@ -50,8 +50,11 @@
 #                    G-modes and G-det over all of spec2 or spec3 in one
 #                    process each (swashm_add_spec_digests,
 #                    digest.cmake): spec2-digest writes spec2.digest,
-#                    which every mode but canon must reproduce; spec3
-#                    runs the files whose features have landed
+#                    which every mode but canon must reproduce, M14's
+#                    debug among them (--debug-every N, stepping into
+#                    every instruction and inspecting at every Nth
+#                    event); spec3 runs the files whose features have
+#                    landed
 #   spec2-digest-ref, spec2-canon-digest-ref, and spec3-... likewise
 #                    spec2.digest and spec2-canon.digest against the
 #                    committed tests/spec2.digest and spec2-canon.digest
@@ -538,11 +541,18 @@ endfunction()
 # hundred times slower, and M6's 10^6-deep tail recursion with --chunk 1
 # (tests/wast/tailcall.wast) took 300 s per file and 341 s per digest
 # in a Debug build there, so the limits are four times as long.
+# The debug digests inspect at every 3rd event, every 17th under an
+# emulator: the views cost in proportion (wast-tailcall's 79 s at every
+# event, 21 s at every 4th, on the M4 in Debug), and spec3's at every
+# event took 593 s of 600 on the ubuntu VM in GCC Debug and timed out on
+# ppc32. Primes, so a loop's sites take turns being inspected.
 set(swashm_spectimeout 300)
 set(swashm_digesttimeout 600)
+set(swashm_debugevery 3)
 if(CMAKE_CROSSCOMPILING_EMULATOR)
   set(swashm_spectimeout 1200)
   set(swashm_digesttimeout 2400)
+  set(swashm_debugevery 17)
 endif()
 
 # One converted file's tests: the suite's own, then one per mode, each
@@ -753,14 +763,15 @@ function(swashm_add_spec_digests name level jsons)
     SKIP_REGULAR_EXPRESSION "exited[\n ]+77")   # CMake wraps long lines
 
   set(modes plain chunk1 chunk7 chunk1000 reenter alloc alloc32
-            reenter-chunk7)
+            reenter-chunk7 debug)
   set(margs "--plain" "--chunk 1" "--chunk 7" "--chunk 1000" "--reenter"
-            "--alloc" "--alloc32" "--reenter --chunk 7")
+            "--alloc" "--alloc32" "--reenter --chunk 7"
+            "--debug-every ${swashm_debugevery}")
   foreach(mode IN LISTS modes)
     list(FIND modes ${mode} i)
     list(GET margs ${i} marg)
     set(runner ${base})
-    if(mode STREQUAL "plain")
+    if(mode MATCHES "^(plain|debug)$")     # debug: the stack's check
       set(runner swashm-spectest-test)
     endif()
     add_test(NAME ${name}-digest-${mode}
@@ -847,7 +858,7 @@ function(swashm_wast_digests level files converter)
     set(conv CONVERTER "${converter}")
   endif()
   set(plain "")
-  set(dmodes plain chunk1 chunk7 chunk1000 reenter alloc)
+  set(dmodes plain chunk1 chunk7 chunk1000 reenter alloc debug)
   list(LENGTH files n)
   set(i 0)
   while(i LESS n)

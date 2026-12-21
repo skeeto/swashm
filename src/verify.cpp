@@ -91,6 +91,10 @@
 //   barriers and the bulk ops' change no format and need no rule: their
 //   slot words come from the checked access, and gc.cpp checks every
 //   store buffer entry as a slot word again.
+// - Probes (M14, §7.10): a PROBE only in a debug module (m->debug),
+//   whose instances' marks its handler indexes with w.lo, so w.lo is
+//   below m->debug->nprobes, and w.hi, the operand top the stack view
+//   cross-checks, at most frameslots.
 // - A Code in m->codes sits at its own function's place: CALL and TCALL
 //   name code k, checked against function nfuncimports + k's type, and
 //   run() takes the callee's slot counts from m->codes[k]. A tail call
@@ -242,7 +246,8 @@ static_assert(FMT_COUNT <= 64);
 static constexpr u32 vfpack(i32 f)
 {
     u64 bit  = (u64)1 << f;
-    u64 none = VF_BIT(N) | VF_BIT(BR) | VF_BIT(FUEL) | VF_BIT(TRAP);
+    u64 none = VF_BIT(N) | VF_BIT(BR) | VF_BIT(FUEL) | VF_BIT(TRAP) |
+               VF_BIT(PROBE);
     u64 two  = VF_BIT(DAI) | VF_BIT(SAI) | VF_BIT(DI) | VF_BIT(DX) |
                VF_BIT(CALLX) | VF_BIT(THROW) | VF_BIT(CAST);
     u64 more = VF_BIT(N) | VF_BIT(FUEL) | VF_BIT(TRAP) | VF_BIT(DX) |
@@ -250,7 +255,7 @@ static constexpr u32 vfpack(i32 f)
                VF_BIT(BULK) | VF_BIT(BRCM) | VF_BIT(BRTAB) |
                VF_BIT(LANEMEM) | VF_BIT(DASI) | VF_BIT(BRAI) |
                VF_BIT(BRAS) | VF_BIT(MEMX) | VF_BIT(LANEMEMX) |
-               VF_BIT(THROW);
+               VF_BIT(THROW) | VF_BIT(PROBE);
     i32 nf = bit&none ? 0 : bit&two ? 2 : 4;    // fields roles describe
     u32 r  = (bit&more ? (u32)VP_SPECIAL : 0u) |
              (u32)irformats[f].cells<<VP_CELLS |
@@ -406,6 +411,10 @@ static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
             ok &= ip[1].w.lo>=SWASHM_TRAP_UNREACHABLE && !ip[1].w.hi &&
                   ip[1].w.lo<=(gcmodule(m) ? SWASHM_TRAP_NULLI31
                                            : SWASHM_TRAP_INTERNAL);
+            break;
+        case FMT_PROBE:             // M14: run() indexes the sites by w.lo
+            ok &= m->debug && ip[1].w.lo<(u32)m->debug->nprobes &&
+                  ip[1].w.hi<=(u32)frame;
             break;
         case FMT_DX:
             ok = x && x<16 && vfindex(m, x, (u32)ip[1].ri.i);
@@ -652,11 +661,8 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
 {
     i32 n     = c->len;
     i32 frame = c->frameslots;
-    if (!m || n<1 || !c->ir) {
-        return 0;
-    }
-    if (c->zfrom>frame-4 || c->zcount>frame-c->zfrom ||
-        c->cost>VF_MAXCOST) {
+    if (!m || n<1 || !c->ir || c->zfrom>frame-4 ||
+        c->zcount>frame-c->zfrom || c->cost>VF_MAXCOST) {
         return 0;
     }
     if (c->funcidx<(u32)m->nfuncimports || c->funcidx>=(u32)m->nfuncs ||
@@ -672,10 +678,7 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
     }
     VfSlots s = vfslots(m, c->typeidx);
     if (!s.ok || s.p!=c->pslots || s.r!=c->rslots || s.p>frame ||
-        s.r>frame) {
-        return 0;
-    }
-    if (c->noffmap<0 || (c->noffmap && !c->offmap)) {
+        s.r>frame || c->noffmap<0 || (c->noffmap && !c->offmap)) {
         return 0;
     }
 
@@ -1081,7 +1084,7 @@ static void disinsn(DisBuf *b, swashm_Module *m, Code *c, i32 i, i32 op,
 
     i32 nf = 4;
     switch (f) {
-    case FMT_N: case FMT_BR: case FMT_FUEL: case FMT_TRAP:
+    case FMT_N: case FMT_BR: case FMT_FUEL: case FMT_TRAP: case FMT_PROBE:
         nf = 0;
         break;
     case FMT_DAI: case FMT_SAI: case FMT_DI: case FMT_DX: case FMT_CALLX:
@@ -1231,6 +1234,12 @@ static void disinsn(DisBuf *b, swashm_Module *m, Code *c, i32 i, i32 op,
     case FMT_FUEL:
     case FMT_TRAP:
         disnum(b, ip[1].w.lo);
+        break;
+    case FMT_PROBE:
+        disstr(b, "site ");
+        disnum(b, ip[1].w.lo);
+        disstr(b, ", top s");
+        disnum(b, ip[1].w.hi);
         break;
     case FMT_BR:
         disbranch(b, ip, 1, 0, 0, i);

@@ -66,6 +66,7 @@ struct Xstate {
     Xframe   *loops;            // loop labels bound in the current chain
     u32       entry;            // the entry chain's cost, once closed
     i32       nfuel;            // FUEL splits, for the IR bound
+    i32       nprobes;          // M14: PROBEs, likewise
     i64       over;             // IR bytes past the bound's 32 per byte:
                                 //   relaxed dot_add (xlat_simd.cpp)
     i32       peak;             // frame slots the IR touches
@@ -251,6 +252,30 @@ static Cell *xemit(Xlat *x, i32 irop)
         t->cand = info.flags&PRODUCES ? at : -1;
     }
     return c;
+}
+
+// SWASHM_LOAD_DEBUG (M14): before each instruction in live code a PROBE,
+// whose site records the instruction's offset and the PROBE's cell, and
+// whose w.hi is the operand stack's top, which every entry below has
+// reached: debug modules translate plain (§6.12). Labels bind inside the
+// next hooks, so branches land on the next instruction's PROBE, and a
+// call returns to one. Dead code takes no site.
+static void xprobe(Xlat *x)
+{
+    ModuleDebug *d = x->ld->debug;
+    if (!d || x->t->dead || x->err->status) {
+        return;
+    }
+    affirm(x->plain);
+    Cell *c = xemit(x, IR_PROBE);
+    if (c != x->sink) {
+        i32 site = d->nprobes++;
+        d->offsets[site] = (u32)x->at;
+        d->cells[site]   = (u32)(c - x->t->ir);
+        c[1].w.lo = (u32)site;
+        c[1].w.hi = (u32)x->top;
+        x->t->nprobes++;
+    }
 }
 
 static void xcopy(Xlat *x, i32 dst, i32 src, i32 width)
@@ -1952,7 +1977,8 @@ static void xfinish(Xlat *x)
     // §6.12's bound, measured on the instructions, plus FUEL splits and
     // relaxed dot_add's excess
     i64 bytes = (i64)x->at + 1 - t->first;
-    affirm((i64)c->len*8 <= 32*bytes + 64 + 16*(i64)t->nfuel + t->over);
+    affirm((i64)c->len*8 <= 32*bytes + 64 + 16*(i64)t->nfuel + t->over +
+                            16*(i64)t->nprobes);
     #endif
 
     if (t->nmap) {

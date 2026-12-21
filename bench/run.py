@@ -61,6 +61,10 @@
 #   --cost slice      the default fuel slice against an unlimited one
 #                     (--slice 2^62): the slice's cost (target <= 2%)
 #   --cost O0         an -O0 build against -O2 (target: within 5x)
+#   --cost debug      the debug translation (swashm-bench --debug,
+#                     SWASHM_LOAD_DEBUG: plain, with a probe before each
+#                     instruction and no hook) against the default: what
+#                     debugging costs (M14, design §7.10; no target)
 #   --cost master     this tree's default build against --against DIR's,
 #                     a checkout of master: §10.3's "no kernel more than
 #                     5% slower", and rule R2's "every kernel's fuel
@@ -334,6 +338,7 @@ COSTS = {
     "fuel":  ("nofuel", "fuel", 1.03, 1.10),
     "slice": ("unlimited", "default", 1.02, None),
     "O0":    ("-O2", "-O0", None, 5.0),
+    "debug": ("default", "debug", None, None),
     "master": ("master", "candidate", None, 1.05),
 }
 
@@ -1141,7 +1146,7 @@ def cost_builds(args, bd):
         base = build_swashm(os.path.join(bd, "swashm-nofuel"), args.cxx,
                             {"CMAKE_CXX_FLAGS": "-DSWASHM_BENCH_NOFUEL"})
         variant = default
-    elif args.cost == "slice":
+    elif args.cost in ("slice", "debug"):
         base = variant = default
     elif args.cost == "master":
         base = build_swashm(os.path.join(bd, "swashm-master"), args.cxx,
@@ -1235,13 +1240,15 @@ def cost(args, names, table):
     bargs, vargs = [], []
     if args.cost == "slice":
         bargs = ["--slice", str(2**62)]
+    if args.cost == "debug":
+        vargs = ["--debug"]
     if args.cost == "master":
         # Before building: the sources the two builds are made from.
         ids = (tree_id(ROOT), tree_id(args.against))
     if REMOTE:
         # The same arms, built on the host with g++, pinned by wintime.
         v = {"fuel": "nofuel", "slice": "", "O0": "O0",
-             "master": "master"}[args.cost]
+             "master": "master", "debug": ""}[args.cost]
         stage_remote(args, sorted({"", v}), wasm3=False)
         exes = {b: f"swashm-bench{'-' + b if b else ''}.exe"
                 for b in ("", v)}

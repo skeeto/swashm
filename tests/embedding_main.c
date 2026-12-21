@@ -6,8 +6,8 @@
 // with wat2wasm and the 2.0 flags from the wat beside its bytes:
 // runonce, loadsized and the sandbox, sizedstore, runquanta against a
 // bulk operation larger than its budget, hostprint and report, hostforeach,
-// the memory hooks (mmap or VirtualAlloc, and the buffer pool), and on
-// POSIX calltimed. Prints what the recipes print, then a count of the
+// the memory hooks (mmap or VirtualAlloc, and the buffer pool), on
+// POSIX calltimed, and loaddebug, tracehook, tracecall and breakat (M14). Prints what the recipes print, then a count of the
 // checks; exits nonzero if any failed.
 //
 // This is free and unencumbered software released into the public domain.
@@ -379,6 +379,61 @@ static void testcalltimed(void)
 }
 #endif
 
+// The debugging recipes on square: a trace stops at its four sites
+// (three instructions and the end), a breakpoint at its first, and a
+// refill pays a charge its fuel can't
+static void testdebug(void)
+{
+    Loaded  ld = loaddebug(WASM(squarewasm));
+    Sandbox sb = newsandbox(8<<20, 16);
+    EXPECT(ld.module && sb.store);
+    if (!ld.module || !sb.store) {
+        free(ld.mem);
+        free(sb.mem);
+        return;
+    }
+    swashm_Exec     *x    = swashm_newexec(sb.store, 0);
+    swashm_Result    r    = swashm_instantiate(x, ld.module, 0, 0);
+    swashm_Instance *inst = r.instance;
+    EXPECT(r.status == SWASHM_OK);
+    if (!inst) {
+        free(sb.mem);
+        free(ld.mem);
+        return;
+    }
+    swashm_Func *f = exportfn(inst, "f");
+
+    swashm_Size len = SWASHM_LOAD_SCRATCH_FIXED + 4096;
+    char       *mem = malloc((size_t)len);
+    Tracer      t;
+    memset(&t, 0, sizeof(t));
+    t.scratch.beg = mem;
+    t.scratch.end = mem + len;
+    swashm_Val a = i32val(7);
+    swashm_Val v;
+    r = tracecall(x, &t, f, &a, 1, &v, 1);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==49 && t.sites==4 && !t.faults);
+
+    // A breakpoint, then steps from it
+    t.sites = 0;
+    EXPECT(breakat(inst, 0));
+    swashm_debughook(x, tracehook, &t);
+    r = swashm_call(x, f, &a, 1, &v, 1);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==49 && t.sites==4);
+
+    // Fuel for one unit only, refilled by the hook
+    t.refill = 100;
+    swashm_setfuel(x, 1);
+    r = swashm_call(x, f, &a, 1, &v, 1);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==49);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    swashm_debughook(x, 0, 0);
+
+    free(mem);
+    free(sb.mem);
+    free(ld.mem);
+}
+
 int main(void)
 {
     testrunonce();
@@ -389,6 +444,7 @@ int main(void)
     #ifndef _WIN32
     testcalltimed();
     #endif
+    testdebug();
     printf("embedding: %d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

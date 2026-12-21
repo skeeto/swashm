@@ -33,6 +33,7 @@ Contents:
 7. Host functions and reentrancy
 8. Traps and backtraces
 9. Threading rules
+10. Debugging
 
 
 ## 1. Building
@@ -1738,10 +1739,188 @@ swashm has no global state and takes no locks. The rules:
 - **`swashm_interrupt`** is the one exception: it may be called from
   any thread or a signal handler while the store region exists. It has
   no other effect, and an exec that is not running keeps the request
-  for its next call (§6).
+  for its next call (§6). `swashm_debugpause` (§10) is the same kind
+  of call, for a debug module's next site.
 - The floating point environment is per thread, so each thread that
   calls into swashm must be in the default mode.
 
 The `interrupt` CTest runs a spinning guest on one thread and
 interrupts it from another, in rounds, at random times, and during a
-nested call; ThreadSanitizer runs it in the Linux test matrix.
+nested call, then pauses a debug module's run the same way;
+ThreadSanitizer runs it in the Linux test matrix.
+
+
+## 10. Debugging
+
+A module loaded with `SWASHM_LOAD_DEBUG` can be debugged at the Wasm
+level: breakpoints on instructions, steps into, over and out of calls,
+and views of the live stack's frames, locals and operand stacks, from
+a hook the exec calls where things happen. Modules loaded without the
+flag pay nothing. A debug module runs without optimizations and with a
+probe before each instruction, so it is several times slower, on the
+same fuel; its perm takes up to `SWASHM_LOAD_PERM_PER_BYTE_DEBUG`
+bytes per input byte:
+
+```c
+// Load a module for debugging, with its names, sized as loadsized is.
+Loaded loaddebug(swashm_Str wasm)
+{
+    Loaded      r   = {0, 0};
+    swashm_Size per = SWASHM_LOAD_PERM_PER_BYTE_DEBUG +
+                      SWASHM_LOAD_SCRATCH_PER_BYTE;
+    swashm_Size fix = SWASHM_LOAD_PERM_FIXED + SWASHM_LOAD_SCRATCH_FIXED;
+    if (wasm.len<0 || wasm.len>(PTRDIFF_MAX - fix)/per) {
+        return r;
+    }
+    swashm_Size permlen = SWASHM_LOAD_PERM_FIXED +
+                          SWASHM_LOAD_PERM_PER_BYTE_DEBUG*wasm.len;
+    swashm_Size len     = fix + per*wasm.len;
+    char *mem = malloc((size_t)len);
+    if (!mem) {
+        return r;
+    }
+    swashm_Arena      perm    = {mem, mem + permlen};
+    swashm_Arena      scratch = {mem + permlen, mem + len};
+    swashm_LoadConfig conf    = {0, SWASHM_LOAD_DEBUG|SWASHM_LOAD_NAMES};
+    swashm_Load       ld      = swashm_load(&perm, scratch, wasm, &conf);
+    if (!ld.module) {
+        free(mem);
+        return r;
+    }
+    r.module = ld.module;
+    r.mem    = mem;
+    return r;
+}
+```
+
+**Sites and marks.** Each instruction that validation found reachable
+is a site, named by its byte offset in the module, the offsets
+`swashm_backtrace` and `wasm-objdump -d` use. `swashm_debugsite` finds
+the first site at or after an offset, and `swashm_debugfunc` describes a
+function: its name, its body and its first instruction. Each instance
+has a byte of marks per site: `SWASHM_MARK_BREAK` stops there,
+`SWASHM_MARK_STMT` is for a source layer's statement starts, and the
+other bits are the host's.
+
+**The hook** (`swashm_debughook`) runs on the exec's thread, inside the
+call, with every frame intact, at:
+- a site marked `SWASHM_MARK_BREAK` (`SWASHM_EV_BREAK`), the site a
+  step asked for (`STEP`), or the first site after `swashm_debugpause`
+  (`PAUSE`), which, like `swashm_interrupt`, may come from any thread;
+- a trap, stack exhaustion or failed collection in Wasm, before the
+  frames are dropped (`FAULT`), once, where it happened;
+- an exception thrown or rethrown, before it unwinds (`THROW`), with
+  whether a handler awaits it in Wasm (`caught`) and its values
+  (`swashm_debugpayload`);
+- a charge the fuel can't pay (`OUTOFFUEL`): fuel the hook adds with
+  `swashm_setfuel`, if it covers `need`, pays the charge and the call
+  goes on, even in a nested call, where a stop could not resume.
+
+The hook may take as long as it likes: a debugger waits there for its
+user. Meanwhile the store is locked, as during a `swashm_Alloc` hook:
+other calls into it are misuse, which most refuse with `SWASHM_BADCALL`
+or 0. The readers `swashm.h` lists (globals, memory bytes, tables,
+exports), `swashm_fuel`, `swashm_setfuel` and the debug calls work. Its
+views are valid until it returns.
+
+**Steps.** `swashm_debugstep` asks for a stop at the next site that has
+all of the wanted marks (0: any site) and lies in any frame
+(`SWASHM_STEP_INTO`), no deeper than the frame the hook stopped in
+(`OVER`: calls made from it run without stopping, nested calls through
+host functions too), or above it (`OUT`). Depth counts Wasm frames, so
+for `OVER` a frame at the stopped one's depth also qualifies, such as a
+host function's next nested call. A stop at a site clears the step;
+other events leave it. Outside the hook only `INTO` and `NONE`, for
+the next call or resume.
+
+A tracer steps into every site and prints where it is and how deep its
+operand stack is. The stack view validates the function's body again up
+to the instruction, in scratch the host lends it: at most
+`(SWASHM_LOAD_PERM_PER_BYTE_DEBUG + SWASHM_LOAD_SCRATCH_PER_BYTE)`
+bytes per byte of the body, plus `SWASHM_LOAD_SCRATCH_FIXED`:
+
+```c
+typedef struct {
+    swashm_Arena scratch;       // for swashm_debugstack
+    long         sites;         // stops at sites
+    long         faults;
+    long long    refill;        // fuel added at each OUTOFFUEL, or 0
+} Tracer;
+
+// A debug hook: print each site, step into the next, report faults,
+// and refill fuel as the tracer says.
+int tracehook(void *ctx, swashm_DebugEvent *e)
+{
+    Tracer           *t = ctx;
+    swashm_DebugFrame f;
+    swashm_Val        stack[64];
+    if (swashm_debugframes(e->exec, &f, 1) < 1) {
+        return SWASHM_DEBUG_CONTINUE;
+    }
+    switch (e->event) {
+    case SWASHM_EV_BREAK:
+    case SWASHM_EV_STEP:
+    case SWASHM_EV_PAUSE:
+        t->sites++;
+        fprintf(stderr, "func %d at 0x%lx, %ld on the stack\n",
+                f.frame.funcidx, (unsigned long)f.frame.offset,
+                (long)swashm_debugstack(e->exec, 0, stack, 64, t->scratch));
+        break;
+    case SWASHM_EV_FAULT:
+        t->faults++;
+        fprintf(stderr, "fault, status %d, in func %d\n", e->status,
+                f.frame.funcidx);
+        break;
+    case SWASHM_EV_OUTOFFUEL:
+        if (t->refill) {
+            swashm_setfuel(e->exec, swashm_fuel(e->exec) + t->refill);
+        }
+        break;
+    }
+    swashm_debugstep(e->exec, SWASHM_STEP_INTO, 0);
+    return SWASHM_DEBUG_CONTINUE;
+}
+```
+
+Run it by setting the hook and stepping into before the call:
+
+```c
+swashm_Result tracecall(swashm_Exec *x, Tracer *t, swashm_Func *f,
+                        swashm_Val *args, swashm_Size nargs,
+                        swashm_Val *results, swashm_Size nresults)
+{
+    swashm_debughook(x, tracehook, t);
+    swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+    swashm_Result r = swashm_call(x, f, args, nargs, results, nresults);
+    swashm_debughook(x, 0, 0);
+    return r;
+}
+```
+
+A breakpoint on a function is a mark on its first instruction. The
+module's export or name section gives the index:
+
+```c
+// Break at function funcidx's first instruction in inst; 0 if it has
+// none (an import) or the module isn't for debugging.
+int breakat(swashm_Instance *inst, int funcidx)
+{
+    swashm_DebugFunc fn = swashm_debugfunc(swashm_moduleof(inst), funcidx);
+    return fn.funcidx>=0 &&
+           swashm_debugmark(inst, fn.start, SWASHM_MARK_BREAK) >= 0;
+}
+```
+
+**Views.** `swashm_debugframes` lists the live stack as
+`swashm_backtrace` lists a stop's, innermost first, host functions
+included; each frame of a debug module adds its locals
+(`swashm_debuglocals`) and operand stack (`swashm_debugstack`), and
+`swashm_globalof` reaches an instance's globals by index, exported or
+not. Frames of modules loaded without the flag show their function and
+offset only.
+
+**Ending a call from the hook.** `SWASHM_DEBUG_ABORT` ends the call
+with `SWASHM_INTERRUPTED`, not resumable, and once aborted, every
+call still running on the exec ends too, out to the outermost, as an
+interrupt would end it or at the latest when it returns: a host
+function in between can't swallow it.

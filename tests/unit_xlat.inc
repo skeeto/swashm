@@ -12,6 +12,9 @@
 // - unit_xexec, a small interpreter over unlinked IR that charges fuel
 //   as run() does (§6.6), so every body runs in both modes with results
 //   and fuel compared (§6.12). It knows the ops these bodies use.
+// - M14: unit_xboth also translates each body for debugging (a PROBE
+//   before each live instruction): with the probes left out, its IR is
+//   the plain IR op for op, and it runs to the same results and fuel.
 // Owner: M2 xlat; M6 tail adds the tail calls, M7 memx the M and 64
 // forms, through the hooks (unit_xmhook) until the validator has them,
 // and M9 refx the reference ops likewise (unit_xref); M10 exnfront the
@@ -28,6 +31,7 @@ struct XT {                     // a module of up to 5 functions, translated
     Code   codes[5];
     iz     irbytes[5];          // perm each function took
     b32    plain;
+    b32    debug;               // M14: plain, with probes (unit_xdebug)
     iz     permcap;             // 0 for 4 MiB
     iz     scratchcap;          // 0 for 16 MiB
     Err    err;
@@ -48,6 +52,17 @@ struct XRun {                   // one unit_xexec call tree
 static XT   unit_xt;
 static XRun unit_xr;
 
+// M14: the module's debug data while x->debug, sized for every body: a
+// site per byte of unit_vbody at most (a 1<<16 bound once overran here,
+// under GCC's layout into the next statics)
+static struct {
+    ModuleDebug g;
+    u32         offsets[countof(unit_vbody)];
+    u32         cells[countof(unit_vbody)];
+    i32         first[6];
+    u32         body[6], size[6], start[6];
+} unit_xdbg;
+
 static b32 unit_xok(Err e)
 {
     return e.status == SWASHM_OK;
@@ -61,6 +76,7 @@ static void unit_xinit(XT *x)
         x->lens[i]   = 0;
     }
     x->plain      = 0;
+    x->debug      = 0;
     x->permcap    = 0;
     x->scratchcap = 0;
 }
@@ -82,6 +98,18 @@ static Err unit_xload(XT *x)
         x->codes[f]   = Code{};
         x->irbytes[f] = 0;
     }
+    ModuleDebug *g = 0;
+    if (x->debug) {                 // indexed by function, imports too
+        g = &unit_xdbg.g;
+        *g = ModuleDebug{};
+        g->offsets = unit_xdbg.offsets;
+        g->cells   = unit_xdbg.cells;
+        g->first   = unit_xdbg.first;
+        g->body    = unit_xdbg.body + t->m.nfuncimports;
+        g->size    = unit_xdbg.size + t->m.nfuncimports;
+        g->start   = unit_xdbg.start + t->m.nfuncimports;
+    }
+    t->m.debug = g;
     for (i32 f = 0; f<5 && !x->err.status; f++) {
         if (!x->bodies[f]) {
             continue;
@@ -101,7 +129,8 @@ static Err unit_xload(XT *x)
         ld->features  = t->m.features;
         ld->refs      = t->refs;
         ld->datacount = t->datacount;
-        ld->plain     = x->plain;
+        ld->plain     = x->plain | x->debug;
+        ld->debug     = g;
         t->v          = Vstate{};
         byte  *beg = t->perm.beg;
         byte  *end = t->scratch.end;
@@ -451,6 +480,8 @@ static i32 unit_xexec(XRun *r, Code *c, u64 *fp)
                 break;
             case IR_TRAP:
                 return (i32)c1.w.lo;
+            case IR_PROBE:
+                break;
             case IR_BR:
                 to = 1;
                 break;
@@ -592,13 +623,32 @@ struct XRes {                   // one run's outcome
     u32 maxcharge;
 };
 
-// Load x in mode plain, check every Code, and run f.
+// c's ops in order, but for PROBE, into up to cap of ops: their count,
+// or -1 if they overflow.
+static i32 unit_xops(Code *c, u16 *ops, i32 cap)
+{
+    i32 n = 0;
+    for (i32 i = 0, len; i < c->len; i += len) {
+        len = unit_xlen(c, i);
+        if (!len || n==cap) {
+            return -1;
+        }
+        if (c->ir[i].op != IR_PROBE) {
+            ops[n++] = (u16)c->ir[i].op;
+        }
+    }
+    return n;
+}
+
+// Load x in mode plain (2: for debugging), check every Code, and run f.
 static XRes unit_xrun(XT *x, b32 plain, i32 f, u64 *args, i32 nargs,
                       u64 limit)
 {
     XRes res = {};
-    x->plain = plain;
+    x->plain = plain == 1;
+    x->debug = plain == 2;
     Err e = unit_xload(x);
+    x->debug = 0;
     expect(unit_xok(e));
     if (!unit_xok(e)) {
         fprintf(stderr, "unit_xlat: %d \"%.*s\" at %d\n", e.status,
@@ -624,9 +674,24 @@ static XRes unit_xrun(XT *x, b32 plain, i32 f, u64 *args, i32 nargs,
 static XRes unit_xboth(XT *x, i32 f, u64 *args, i32 nargs, i32 status,
                        u64 *want, i32 nwant, i64 want_fuel)
 {
+    static u16 ops[5][1<<16];       // the plain IR's ops, PROBE left out
+    static u16 dops[1<<16];
+    static i32 nops[5];
     XRes p = unit_xrun(x, 1, f, args, nargs, 0);
+    for (i32 k = 0; k < 5; k++) {
+        nops[k] = unit_xops(x->codes+k, ops[k], countof(ops[k]));
+    }
+    XRes d  = unit_xrun(x, 2, f, args, nargs, 0);
+    b32  ok = d.status==p.status && d.fuel==p.fuel &&
+              !__builtin_memcmp(d.vals, p.vals, sizeof(d.vals));
+    for (i32 k = 0; k < 5; k++) {
+        i32 n = unit_xops(x->codes+k, dops, countof(dops));
+        ok &= n>=0 && n==nops[k] && !__builtin_memcmp(dops, ops[k], 2*(uz)n);
+        ok &= !x->bodies[k] || unit_xcount(x->codes+k, IR_PROBE)>0;
+    }
+    expect(ok);
     XRes o = unit_xrun(x, 0, f, args, nargs, 0);
-    b32  ok = p.status==status && o.status==status && p.fuel==o.fuel;
+    ok = p.status==status && o.status==status && p.fuel==o.fuel;
     for (i32 i = 0; !status && i<nwant; i++) {
         ok &= p.vals[i]==want[i] && o.vals[i]==want[i];
     }
@@ -1344,6 +1409,60 @@ static void unit_xplain()
     x->t.m.flags = 0;
     expect(unit_xok(unit_xload(x)));
     expect(unit_xcount(c, IR_CANONF32) == 0);
+}
+
+// M14: a debug translation puts a PROBE before each live instruction,
+// its w.lo the site and w.hi the operand stack's top there, and records
+// each site's offset and cell, and the body's first instruction. Dead
+// code takes no site.
+static void unit_xprobe()
+{
+    XT *x = &unit_xt;
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "i:i");
+    XFUNC(x, 1,
+        0x00,
+        0x02, 0x40,                     // block
+        0x20, 0x00, 0x41, 0x03, 0x6a,   //   local.get 0 i32.const 3 i32.add
+        0x22, 0x00,                     //   local.tee 0
+        0x41, 0x09, 0x48,               //   i32.const 9 i32.lt_s
+        0x0d, 0x00,                     //   br_if 0
+        0x0b,
+        0x20, 0x00,                     // local.get 0
+        0x0b);
+    x->debug = 1;
+    expect(unit_xok(unit_xload(x)));
+    x->debug = 0;
+    static u32 const at[]  = {1, 3, 5, 7, 8, 10, 12, 13, 15, 16, 18};
+    static u32 const top[] = {1, 1, 2, 3, 2,  2,  3,  2,  1,  1,  2};
+    Code *c = x->codes + 1;
+    expect(unit_xdbg.g.nprobes == countof(at));
+    expect(unit_xdbg.start[1] == 1);
+    expect(c->ir[0].op == IR_PROBE);
+    expect(unit_xcount(c, IR_PROBE) == countof(at));
+    expect(unit_xcheck(c));
+    for (i32 k = 0; k<countof(at) && k<unit_xdbg.g.nprobes; k++) {
+        Cell *ip = c->ir + unit_xdbg.cells[k];
+        expect(unit_xdbg.offsets[k] == at[k]);
+        expect(unit_xdbg.cells[k]<(u32)c->len && ip->op==IR_PROBE);
+        expect(ip[1].w.lo==(u32)k && ip[1].w.hi==top[k]);
+    }
+    u64 a[1] = {2};
+    u64 w[1] = {5};
+    unit_xboth(x, 1, a, 1, 0, w, 1, 8);
+
+    // After unreachable, nothing: the function's end is dead too
+    unit_xinit(x);
+    XFUNC(x, 1,
+        0x00,
+        0x00,                           // unreachable
+        0x41, 0x01, 0x1a,               // i32.const 1 drop
+        0x0b);
+    x->debug = 1;
+    expect(unit_xok(unit_xload(x)));
+    x->debug = 0;
+    expect(unit_xdbg.g.nprobes==1 && unit_xdbg.offsets[0]==1);
+    expect(unit_xcount(x->codes+1, IR_PROBE) == 1);
 }
 
 // A zero set to a declared local before anything is emitted at the top
@@ -3821,6 +3940,7 @@ static void unit_xlat()
     unit_xbrtable();
     unit_xdeep();
     unit_xplain();
+    unit_xprobe();
     unit_xentryzero();
     unit_xbrcopy();
     unit_xstore2();

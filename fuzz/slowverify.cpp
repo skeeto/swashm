@@ -16,7 +16,7 @@
 // call rules, M7 memx MEMX, LANEMEMX and TCALLI64, M9 refx TCALLR (CALLR,
 // BRNULL, BRNONNULL and REFASNN need nothing but their formats), M10
 // exnfront THROW and the exception tables (slowexn), M11 interp the GC
-// ops (slowgc) and CodeGc (slowcodegc).
+// ops (slowgc) and CodeGc (slowcodegc), M14 debug PROBE.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -515,6 +515,9 @@ static b32 slowinsn(SlowState *s, i64 at, i64 len)
         return d==0 && slowspan(s, a, b) && cc==0;
     case FMT_FUEL:
         return ip[1].w.lo>=1 && ip[1].w.lo<=0x7fffffff && ip[1].w.hi==0;
+    case FMT_PROBE:                     // M14: a site of a debug module, at
+        return m->debug && (i64)ip[1].w.lo<m->debug->nprobes &&  // most
+               (i64)ip[1].w.hi<=s->frame;                     // the frame
     case FMT_BULK:
         if (!(in.flags & PRODUCES) && d!=0) return 0;
         return slowval(s, d, 1) && slowval(s, a, 1) && slowval(s, b, 1) &&

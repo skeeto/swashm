@@ -14,6 +14,12 @@
 //   nested  the interrupt lands in a nested call made by a host
 //           function: not resumable there, and passed on, it stops the
 //           outer call before the host call, which resuming reruns
+//   pause   M14: swashm_debugpause, the second call that may come from
+//           another thread, on the same module loaded for debugging:
+//           each pause the other thread makes is one PAUSE event in
+//           spin(2^62), whose hook asks for the next and, at the last,
+//           aborts; then pauses at random during a finite spin leave its
+//           result and fuel those of a run nobody paused
 //
 // POSIX threads only; not built on Windows.
 //
@@ -68,12 +74,13 @@ static int failures;
 #define LOAD(p)      __atomic_load_n(p, __ATOMIC_SEQ_CST)
 #define STORE(p, v)  __atomic_store_n(p, v, __ATOMIC_SEQ_CST)
 
-enum { ROUNDS = 1, RANDOM, NESTED, IDLE, QUIT };
+enum { ROUNDS = 1, RANDOM, NESTED, PAUSE, PAUSERANDOM, IDLE, QUIT };
 
 // Shared between the threads, atomically: the interrupter's mode, the
 // interrupts the main thread asks for and those made, whether a nested
 // call is under way, and the interrupter's acknowledgement of IDLE.
-static int mode;
+static int          mode;
+static swashm_Exec *dbgx;           // pause's exec, set before the thread
 static int requested;
 static int served;
 static int armed;
@@ -95,14 +102,27 @@ static void *interrupter(void *arg)
                 sched_yield();
             }
             break;
+        case PAUSE:
+            if (LOAD(&requested) > LOAD(&served)) {
+                swashm_debugpause(dbgx);
+                STORE(&served, LOAD(&served) + 1);
+            } else {
+                sched_yield();
+            }
+            break;
         case RANDOM:
+        case PAUSERANDOM:
             rng ^= rng << 13;
             rng ^= rng >> 17;
             rng ^= rng << 5;
             for (unsigned i = rng % 8; i; i--) {
                 sched_yield();
             }
-            swashm_interrupt(x);
+            if (LOAD(&mode) == RANDOM) {
+                swashm_interrupt(x);
+            } else {
+                swashm_debugpause(dbgx);
+            }
             break;
         case IDLE:
             STORE(&idle, 1);
@@ -156,6 +176,26 @@ static int nest(swashm_Call *call)
     return r.status;
 }
 
+static int pauses;
+static int pausemax;                // the hook aborts at this pause
+
+// pause: each PAUSE asks for the next, the frames always spin's
+static int pausehook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    swashm_DebugFrame fr[2];
+    EXPECT(e->event == SWASHM_EV_PAUSE);
+    EXPECT(swashm_debugframes(e->exec, fr, 2)==1 && fr[0].debug);
+    pauses++;
+    if (pausemax) {
+        if (pauses == pausemax) {
+            return SWASHM_DEBUG_ABORT;
+        }
+        STORE(&requested, LOAD(&requested) + 1);
+    }
+    return SWASHM_DEBUG_CONTINUE;
+}
+
 static swashm_Val i64v(long long v)
 {
     swashm_Val r;
@@ -188,7 +228,13 @@ int main(void)
     ec.slice = 4096;                // a short interrupt latency
     swashm_Exec *x  = swashm_newexec(s, &ec);
     swashm_Exec *x2 = swashm_newexec(s, &ec);
-    if (!ld.module || !x || !x2) {
+    swashm_Exec *x3 = swashm_newexec(s, &ec);
+    swashm_LoadConfig conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.flags = SWASHM_LOAD_DEBUG;
+    swashm_Load dld = swashm_load(&perm, scratch, wasm, &conf);
+    dbgx = x3;
+    if (!ld.module || !dld.module || !x || !x2 || !x3) {
         fprintf(stderr, "interrupt: setup failed\n");
         return 1;
     }
@@ -205,6 +251,14 @@ int main(void)
     spinf = exportfunc(r.instance, "spin");
     swashm_Func *reset = exportfunc(r.instance, "reset");
     swashm_Func *outer = exportfunc(r.instance, "outer");
+    swashm_debughook(x3, pausehook, 0);
+    r = swashm_instantiate(x3, dld.module, &imp, 1);
+    if (r.status) {
+        fprintf(stderr, "interrupt: debug instantiate failed\n");
+        return 1;
+    }
+    swashm_Func *dspin  = exportfunc(r.instance, "spin");
+    swashm_Func *dreset = exportfunc(r.instance, "reset");
 
     pthread_t thread;
     STORE(&mode, IDLE);
@@ -268,9 +322,47 @@ int main(void)
     EXPECT(r.status==SWASHM_OK && res.as.i64==42);
     EXPECT(nestcalls==2 && nestresumed==1);
 
+    quiesce(x, reset);
+
+    // pause: every event is a pause the other thread made, one at a
+    // time, until the hook aborts
+    STORE(&served, 0);
+    STORE(&requested, 0);
+    pausemax = 200;
+    STORE(&mode, PAUSE);
+    STORE(&requested, 1);
+    arg = i64v(SWASHM_FUELMAX);
+    r = swashm_call(x3, dspin, &arg, 1, &res, 1);
+    EXPECT(r.status==SWASHM_INTERRUPTED && !r.resumable);
+    EXPECT(pauses == pausemax);
+    STORE(&idle, 0);
+    STORE(&mode, IDLE);
+    while (!LOAD(&idle)) {
+        sched_yield();
+    }
+    swashm_call(x3, dreset, 0, 0, 0, 0);    // takes any pause left
+
+    // pauserandom: paused anywhere, the run uses the fuel of one nobody
+    // paused, the debug translation's equal to the default's
+    n = 1000000;
+    arg = i64v(n);
+    swashm_setfuel(x2, SWASHM_FUELMAX);
+    r = swashm_call(x2, spinf, &arg, 1, &res, 1);
+    EXPECT(r.status==SWASHM_OK && res.as.i64==n);
+    want = SWASHM_FUELMAX - swashm_fuel(x2);
+    swashm_call(x2, reset, 0, 0, 0, 0);
+    pauses   = 0;
+    pausemax = 0;
+    swashm_setfuel(x3, SWASHM_FUELMAX);
+    STORE(&mode, PAUSERANDOM);
+    r = swashm_call(x3, dspin, &arg, 1, &res, 1);
+    used = SWASHM_FUELMAX - swashm_fuel(x3);
+    EXPECT(r.status==SWASHM_OK && res.as.i64==n);
+    EXPECT(used == want);
+
     STORE(&mode, QUIT);
     pthread_join(thread, 0);
-    printf("interrupt: %d checks, %d failed, %d random stops\n",
-           checks, failures, stops);
+    printf("interrupt: %d checks, %d failed, %d random stops, "
+           "%d random pauses\n", checks, failures, stops, pauses);
     return failures != 0;
 }

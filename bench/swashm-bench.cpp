@@ -13,6 +13,7 @@
 //   --fuel F     fuel for each call (default SWASHM_FUELMAX, unlimited)
 //   --slice S    the exec's fuel slice (swashm_ExecConfig.slice)
 //   --plain      test build only: plain translation (§6.12)
+//   --debug      load with SWASHM_LOAD_DEBUG (M14, §7.10), no hook
 //   --reps R     call R times, each in a fresh store and instance, and
 //                report the best (1)
 //   --func NAME  the export to call (run)
@@ -313,6 +314,7 @@ struct Config {
     i64 gcyoung;                    // 0 for the default
     i64 expect;                     // -1 for none
     b32 plain;
+    b32 debug;
     b32 loadonly;
     b32 skipinternal;
     b32 ok;
@@ -325,6 +327,7 @@ static void usage(Output *e)
         "  --fuel F     fuel for each call (unlimited)\n"
         "  --slice S    the exec's fuel slice (library default)\n"
         "  --plain      plain translation (swashm-bench-test only)\n"
+        "  --debug      load for debugging (SWASHM_LOAD_DEBUG)\n"
         "  --reps R     best of R calls, each in a fresh store (1)\n"
         "  --func NAME  the (i32) -> i32 export to call (run)\n"
         "  --expect C   fail unless the checksum is C, modulo 2^32\n"
@@ -353,6 +356,8 @@ static Config parseargs(Output *e, Str *args, i32 nargs)
         b32 hasval = i+1 < nargs;
         if (a == "--plain") {
             r.plain = 1;
+        } else if (a == "--debug") {
+            r.debug = 1;
         } else if (a == "--load-only") {
             r.loadonly = 1;
         } else if (a == "--skip-internal") {
@@ -744,13 +749,14 @@ static i32 bench(Os *os, Arena a, Str *args, i32 nargs)
     // scratch by the largest body; then the store region from the rest,
     // at most 256 MiB, since the kernels need a few MiB of linear memory
     // and the exec 1.4 MiB. Checked before the arithmetic.
-    iz body = largestbody(wasm);
-    if (wasm.len > (a.end - a.beg)/SWASHM_LOAD_PERM_PER_BYTE ||
+    iz body    = largestbody(wasm);
+    iz perbyte = c.debug ? SWASHM_LOAD_PERM_PER_BYTE_DEBUG :
+                           SWASHM_LOAD_PERM_PER_BYTE;
+    if (wasm.len > (a.end - a.beg)/perbyte ||
             body > (a.end - a.beg)/SWASHM_LOAD_SCRATCH_PER_BYTE) {
         os_oom();
     }
-    iz    permcap = wasm.len*SWASHM_LOAD_PERM_PER_BYTE +
-                    SWASHM_LOAD_PERM_FIXED;
+    iz    permcap = wasm.len*perbyte + SWASHM_LOAD_PERM_FIXED;
     byte *permmem = (byte *)allocbytes(&a, permcap);
 
     iz    scratchcap = body*SWASHM_LOAD_SCRATCH_PER_BYTE +
@@ -774,7 +780,10 @@ static i32 bench(Os *os, Arena a, Str *args, i32 nargs)
     do {
         swashm_Arena perm    = {permmem, permmem+permcap};
         swashm_Arena scratch = {scratchmem, scratchmem+scratchcap};
-        swashm_Load  ld      = swashm_load(&perm, scratch, toswashm(wasm), 0);
+        swashm_LoadConfig conf = {};
+        conf.flags = c.debug ? (unsigned)SWASHM_LOAD_DEBUG : 0u;
+        swashm_Load  ld      = swashm_load(&perm, scratch, toswashm(wasm),
+                                           &conf);
         tload = os_now(os) - t0;
         if (!ld.module) {
             print(e, "swashm-bench: load: ");

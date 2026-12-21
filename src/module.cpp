@@ -1974,6 +1974,26 @@ static void datacountsection(Decode *d, Reader *r)
     d->ld.m->ndatas = clamped;
 }
 
+// SWASHM_LOAD_DEBUG (M14): the module's ModuleDebug, its per-function
+// arrays for n bodies, and room for a site per byte of the section, which
+// bounds its instructions. Before the first body's IR, built in place.
+static void debugbegin(Decode *d, i32 n, iz bytes)
+{
+    Loader      *ld = &d->ld;
+    ModuleDebug *g  = alloc<ModuleDebug>(d, 1);
+    if (!g) {
+        return;
+    }
+    g->offsets = alloc<u32>(d, bytes);
+    g->cells   = alloc<u32>(d, bytes);
+    g->first   = alloc<i32>(d, (iz)n + 1);
+    g->body    = alloc<u32>(d, n);
+    g->size    = alloc<u32>(d, n);
+    g->start   = alloc<u32>(d, n);
+    ld->m->debug = g;
+    ld->debug    = g;
+}
+
 // The code section: each entry is framed, then its body validated and
 // translated in place, while the module is being decoded (§5.1). Once
 // the module can't be valid whatever the bodies hold, they are only
@@ -1999,6 +2019,9 @@ static void codesection(Decode *d, Reader *r)
     cap = cap<d->ndefined ? cap : d->ndefined;
     m->codes  = alloc<Code>(d, cap);
     d->ncodes = (i32)n;
+    if (ld->flags & SWASHM_LOAD_DEBUG) {
+        debugbegin(d, cap, send - r->beg);
+    }
     if (ld->err.status) {
         return;
     }
@@ -2041,7 +2064,16 @@ static void codesection(Decode *d, Reader *r)
         byte *pmark = ld->perm->beg;
         byte *smark = ld->scratch->end;
         ld->err.func = func;
+        if (ld->debug) {
+            ld->debug->body[i]    = (u32)(b - ld->base);
+            ld->debug->size[i]    = (u32)blen;
+            ld->debug->first[i]   = ld->debug->nprobes;
+            ld->debug->first[i+1] = ld->debug->nprobes;
+        }
         validfunc(ld, func, &body, m->codes+i);
+        if (ld->debug) {
+            ld->debug->first[i+1] = ld->debug->nprobes;
+        }
         ld->scratch->end = smark;
         if (ld->err.status == SWASHM_INVALID) {
             // Malformed bytes after the INVALID one still come first
@@ -2486,6 +2518,23 @@ static u32 features(u32 f)
     return f & implemented;
 }
 
+// The debug module's own copy of its input, unless borrowed (M14).
+static void debugfinish(swashm_Module *m, Arena *perm, swashm_Str wasm,
+                        Err *e)
+{
+    ModuleDebug *g = m->debug;
+    g->bytes = wasm.data;
+    g->len   = wasm.len;
+    if (!(m->flags & SWASHM_LOAD_BORROW) && wasm.len) {
+        g->bytes = (u8 *)makebytes(perm, wasm.len, 1);
+        if (!g->bytes) {
+            fail(e, SWASHM_OOM, "out of memory");
+            return;
+        }
+        xcpy(g->bytes, wasm.data, wasm.len);
+    }
+}
+
 static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
                               swashm_LoadConfig conf)
 {
@@ -2504,6 +2553,7 @@ static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
     #ifdef SWASHM_TEST
     ld->plain     = testhooks.plain;
     #endif
+    ld->plain    |= (conf.flags & SWASHM_LOAD_DEBUG) != 0;
     i64          budget = ld->work;
     void *const *labels = 0;
     run(0, &labels);
@@ -2536,6 +2586,9 @@ static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
         allockinds(&d);
         endchecks(&d);
     }
+    if (!ld->err.status && (ld->flags & SWASHM_LOAD_DEBUG) && !m->debug) {
+        debugbegin(&d, 0, 0);       // M14: no code section, no sites
+    }
 
     Err e = verdict(&d);
     if (!e.status && (ld->flags & SWASHM_LOAD_NAMES) && d.namesec.data) {
@@ -2547,12 +2600,17 @@ static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
              "floating-point contraction is enabled: "
              "build with -ffp-contract=off");
     }
+    if (!e.status && m->debug) {
+        debugfinish(m, perm, wasm, &e);
+    }
     if (!e.status) {
         for (i32 i = 0; i < d.ndefined; i++) {
             linkcode(m, m->codes+i, ld->labels, ld->plain);
         }
         #ifdef SWASHM_TEST
-        affirm(perm->beg - (byte *)m <= (iz)SWASHM_LOAD_PERM_PER_BYTE*wasm.len + SWASHM_LOAD_PERM_FIXED);
+        iz perbyte = m->debug ? SWASHM_LOAD_PERM_PER_BYTE_DEBUG
+                              : SWASHM_LOAD_PERM_PER_BYTE;
+        affirm(perm->beg - (byte *)m <= perbyte*wasm.len + SWASHM_LOAD_PERM_FIXED);
         #endif
     }
 

@@ -32,6 +32,11 @@
 //                     its work budget (§5.5's census) fails the file
 //   --census-work P   the census's work limit, P% of the budget (25)
 //   --plain           test build only: plain translation (§6.12)
+//   --debug           load with SWASHM_LOAD_DEBUG (M14), with a debug
+//                     hook on every exec that steps into every
+//                     instruction and, at each event, checks the views
+//                     (debughook): a mismatch fails the file
+//   --debug-every N   --debug, checking the views at every Nth event
 //   --stress          test build only: GC stress mode (M11, §11.8,
 //                     swashm_Test.gcstress): every GC allocation that can
 //                     collect does, verified before and after; results
@@ -276,8 +281,8 @@
 //   - The run's digest is the sum mod 2^64, over the files that ran, of
 //     the hash of the bytes of SUITEPATH then the file's digest.
 // The fuel used is part of every action's outcome, so a digest checks
-// fuel exactly. --plain, --chunk, --reenter and --alloc change nothing
-// observable, so their digests equal the default's; --canon's differ,
+// fuel exactly. --plain, --debug, --chunk, --reenter and --alloc change
+// nothing observable, so their digests equal the default's; --canon's differ,
 // and --canon --plain's equals --canon's (tests/CMakeLists.txt). Over
 // time, spec2's digests in both must equal tests/spec2.digest and
 // tests/spec2-canon.digest, made by this runner: a change in the fuel
@@ -1724,6 +1729,8 @@ struct Runner {
     b32     census;
     i64     censuswork;             // census: work limit, percent
     b32     plain;
+    i64     debug;                  // --debug: check every Nth event, or 0
+    Arena   dbgscratch;             // --debug: the views' scratch
     b32     canon;
     i64     chunk;                  // --chunk Q, or 0 for one grant
     b32     reenter;
@@ -1798,6 +1805,8 @@ struct File {
     Inst                 *current;  // the latest instance, or null
     u64                   digest;
     i64                   stalls;   // --chunk: resumes without progress
+    i64                   dbgevents;    // --debug: events seen
+    i64                   dbgbad;       //   events whose views disagreed
     i64                   grants;   // --chunk: grants after the first
 
     // The running action's (or start function's) fuel
@@ -2087,7 +2096,9 @@ static Loaded loadbytes(File *f, Cmd *c, Arena *perm, Arena *tmp, Loaded r)
 {
     (void)c;                        // census only
     i64 len          = r.wasm.len;
-    i64 permbound    = SWASHM_LOAD_PERM_PER_BYTE*len + SWASHM_LOAD_PERM_FIXED;
+    i64 perbyte      = f->r->debug ? SWASHM_LOAD_PERM_PER_BYTE_DEBUG :
+                                     SWASHM_LOAD_PERM_PER_BYTE;
+    i64 permbound    = perbyte*len + SWASHM_LOAD_PERM_FIXED;
     i64 scratchbound = SWASHM_LOAD_SCRATCH_PER_BYTE*(i64)largestbody(r.wasm) + SWASHM_LOAD_SCRATCH_FIXED;
     i64 scratchneed  = f->r->census ? 2*scratchbound : scratchbound;
     if (permbound>perm->end-perm->beg || scratchneed>tmp->end-tmp->beg) {
@@ -2098,6 +2109,7 @@ static Loaded loadbytes(File *f, Cmd *c, Arena *perm, Arena *tmp, Loaded r)
     swashm_LoadConfig conf = {};
     conf.features = f->features;
     conf.flags    = f->r->canon ? SWASHM_LOAD_CANONNAN : 0;
+    conf.flags   |= f->r->debug ? SWASHM_LOAD_DEBUG : 0;
     swashm_Arena p = {perm->beg, perm->end};
     swashm_Arena s = {tmp->beg, tmp->end};
     if (f->r->census) {
@@ -2209,6 +2221,9 @@ static void meterstart(File *f)
     f->budget = f->r->fuel;
     f->unpaid = f->r->fuel - first;
     swashm_setfuel(f->exec, first);
+    if (f->r->debug) {              // from the first instruction
+        swashm_debugstep(f->exec, SWASHM_STEP_INTO, 0);
+    }
 }
 
 // The budget's fuel used so far.
@@ -2754,6 +2769,52 @@ static b32 definehost(File *f, Str module, Str name, swashm_Extern e)
                                      toswashm(name), e)==SWASHM_OK;
 }
 
+// --debug (M14): every exec's hook. It steps into every instruction, so
+// each site is an event, and at every Nth event checks the views, which
+// change nothing observable: every frame of a debug module reads its
+// locals, as many as the frame says, and its operand stack (whose
+// height the library checks against the probe's in a test build); frame
+// 0, at a site, is at that site's offset; a THROW reads its payload.
+// The fuel stays the default run's, so the digests do too.
+static int debughook(void *ctx, swashm_DebugEvent *e)
+{
+    File        *f = (File *)ctx;
+    swashm_Exec *x = e->exec;
+    swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+    if (f->dbgevents++ % f->r->debug) {
+        return SWASHM_DEBUG_CONTINUE;
+    }
+
+    swashm_DebugFrame fr[16];
+    swashm_Val        vals[64];
+    swashm_Size       n   = swashm_debugframes(x, fr, countof(fr));
+    b32               bad = n < 0;
+    n = n<countof(fr) ? n : countof(fr);
+    for (iz i = 0; i < n; i++) {
+        Arena        a       = f->r->dbgscratch;
+        swashm_Arena scratch = {a.beg, a.end};
+        swashm_Size  nl      = swashm_debuglocals(x, i, vals, countof(vals));
+        swashm_Size  ns      = swashm_debugstack(x, i, vals, countof(vals),
+                                                 scratch);
+        if (fr[i].nlocals < 0) {
+            bad |= nl!=-1 || ns!=-1;
+        } else {
+            bad |= nl!=fr[i].nlocals || ns<0 || !fr[i].debug;
+        }
+    }
+    b32 site = e->event==SWASHM_EV_BREAK || e->event==SWASHM_EV_STEP ||
+               e->event==SWASHM_EV_PAUSE;
+    if (site) {
+        swashm_Module *m = n ? swashm_moduleof(fr[0].frame.instance) : 0;
+        bad |= !n || !fr[0].debug ||
+               swashm_debugsite(m, fr[0].frame.offset)!=fr[0].frame.offset;
+    }
+    swashm_Size np = swashm_debugpayload(x, vals, countof(vals));
+    bad |= (e->event==SWASHM_EV_THROW) != (np>=0);
+    f->dbgbad += bad;
+    return SWASHM_DEBUG_CONTINUE;
+}
+
 // Make the file's store in the runner's region, its exec and linker,
 // and define the spectest and swashm host modules. The exec is set
 // only when everything worked, and every command needing one fails
@@ -2785,6 +2846,9 @@ static Setup setupstore(File *f)
     f->store  = s;
     f->linker = swashm_newlinker(s);
     swashm_Exec *x = swashm_newexec(s, 0);
+    if (x && f->r->debug) {
+        swashm_debughook(x, debughook, f);
+    }
     if (!f->linker || !x) {
         r.what = "swashm_newexec or swashm_newlinker returned 0";
         return r;
@@ -3720,11 +3784,20 @@ static void summary(File *f)
     }
 }
 
-// After a file's last command: --chunk's stalls and --alloc's checks
-// fail the file, and its digest ends.
+// After a file's last command: --chunk's stalls, --debug's mismatches
+// and --alloc's checks fail the file, and its digest ends.
 static void endfile(File *f)
 {
     Output *o = f->out;
+    if (f->dbgbad || (f->r->debug && f->r->verbose)) {
+        print(o, f->path);
+        print(o, ": debug: ");
+        print(o, f->dbgbad);
+        print(o, " of ");
+        print(o, f->dbgevents);
+        print(o, " events had views that disagreed\n");
+        f->n.failed += f->dbgbad != 0;
+    }
     if (f->stalls) {
         print(o, f->path);
         print(o, ": chunk: ");
@@ -5034,6 +5107,8 @@ static Str usagetext =
 "                   a load over a bound fails\n"
 "  --census-work P  the census's work limit, P% of the budget (25)\n"
 "  --plain          plain translation (test build)\n"
+"  --debug          load for debugging; step and inspect every instruction\n"
+"  --debug-every N  --debug, inspecting at every Nth event\n"
 "  --stress         GC stress mode: collect at every allocation (test build)\n"
 "  --gcstress N     GC stress mode N: 1 major, 2 minor, 3 minor and every\n"
 "                   store buffer overflowing (test build)\n"
@@ -5127,9 +5202,11 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
         } else if (a=="--fuel" || a=="--line" || a=="--chunk" ||
                    a=="--census-work" || a=="--expect-commands" ||
                    a=="--expect-passed" || a=="--gcmax" ||
-                   a=="--gcyoung" || a=="--gcstress") {
+                   a=="--gcyoung" || a=="--gcstress" ||
+                   a=="--debug-every") {
             i64 n = parsecount(value);
             if (n<0 || (a=="--chunk" && !n) ||
+                (a=="--debug-every" && !n) ||
                 (a=="--census-work" && n>100) ||
                 (a=="--gcstress" && (n<1 || n>3))) {
                 return usage(err, "bad value for", a);
@@ -5152,6 +5229,8 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
                 r.gcyoung = n;
             } else if (a == "--gcstress") {
                 r.stress = (i32)n;
+            } else if (a == "--debug-every") {
+                r.debug = n;
             }
             i++;
         } else if (a == "--reenter") {
@@ -5173,6 +5252,8 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
             r.census = 1;
         } else if (a == "--plain") {
             r.plain = 1;
+        } else if (a == "--debug") {
+            r.debug = r.debug ? r.debug : 1;
         } else if (a == "--stress") {
             r.stress = 1;
         } else if (a == "--canon") {
@@ -5221,6 +5302,10 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
     r.scratch = {mem.end-eighth, mem.end};
     r.region  = {mem.end-5*eighth, mem.end-eighth};
     r.perm    = {mem.beg, mem.end-5*eighth};
+    if (r.debug) {                  // the views' scratch, from the perm
+        r.dbgscratch = {r.perm.end-eighth, r.perm.end};
+        r.perm.end   = r.dbgscratch.beg;
+    }
 
     i32 status     = 77;
     i64 ran        = 0;

@@ -248,6 +248,7 @@ enum : i32 { IR_GCFIRST = IR_STRUCTNEW };
     F(BULK,    3, 0, "ssss")    /* r.d result (PRODUCES ops); cell 2:   */  \
                                 /*   w.lo (X1), w.hi (X2) */                \
     F(TRAP,    2, 0, "....")    /* w.lo trap code */                        \
+    F(PROBE,   2, 0, "....")    /* M14: w.lo site, w.hi operand top */      \
     F(SEL,     2, 0, "vvvs")    /* r.c the i32 condition */                 \
     F(DABI,    2, 0, "vvvi")    /* r.c imm16: a shift or rotate count  */   \
     F(DASI,    3, 0, "vsi.")    /* r.d loaded or stored value, r.a     */   \
@@ -738,6 +739,22 @@ struct Code {                   // one translated function, shared by instances
     CodeGc  *gc;                        // M11: GC modules only (above)
 };
 
+// SWASHM_LOAD_DEBUG (M14): where the probes are. Each live instruction
+// has one PROBE, numbered in translation order, so by module offset: its
+// site. A function's sites are first[i] up to first[i+1], i the defined
+// function's index, and its body is bytes[body[i], body[i]+size[i]), from
+// its locals to its end, its first instruction at start[i]. bytes is the
+// whole input, borrowed under SWASHM_LOAD_BORROW, else a copy.
+struct ModuleDebug {
+    i32  nprobes;
+    u32 *offsets;               // per site: its instruction's byte offset
+    u32 *cells;                 // per site: its PROBE's cell in its Code
+    i32 *first;                 // [ndefined+1]
+    u32 *body, *size, *start;   // [ndefined]
+    u8  *bytes;
+    iz   len;
+};
+
 struct ModuleObj {
     u32         magic;          // M_MODULE
     u32         features;       // normalized SWASHM_F_* mask
@@ -771,6 +788,7 @@ struct ModuleObj {
                                                    //   makes the cage, and
                                                    //   the verifier admits
                                                    //   struct field ops
+    ModuleDebug *debug;                            // M14: or 0
     b32         gcops;                             // M11: a GC instruction
                                                    //   (0xfb prefix), in
                                                    //   code or a constant
@@ -1535,6 +1553,8 @@ struct InstanceObj {
                                 //   words (rooted, GcSpan), or 0 (lazy)
     i32             *elemspans; // M11, GC modules: per segment, its span's
                                 //   index in GcHeap.spans, or -1 (lazy)
+    u8              *dbgsites;  // M14, debug modules: per site, its marks
+                                //   (SWASHM_MARK_*); PROBE reads them
 };
 
 struct ExecObj {
@@ -1603,6 +1623,20 @@ struct ExecObj {
     i64              intwait;   // 3.0: fuel unwind charged at host throws
                                 //   since it found an interrupt pending;
                                 //   whatever consumes it clears this
+    // M14 (debug.cpp): the debug hook and the probes' state. A PROBE
+    // stops if its site is marked SWASHM_MARK_BREAK, if dbgpause is set,
+    // or if run()'s rec is at or below dbgbound and the site has every
+    // mark in dbgwant: dbgbound 0 is no step, UINTPTR_MAX any frame
+    swashm_DebugHook dbghook;
+    void            *dbgctx;
+    uptr             dbgbound;
+    i32              dbgwant;
+    i32              dbgpause;  // swashm_debugpause's, atomically
+    b32              dbgabort;  // the hook aborted: every call ends
+    b32              dbgfueled; // dbgfuel declined a throw's charge,
+                                //   for dbgrun: its stop is reported
+    swashm_DebugEvent *dbgev;   // the hook's event while it runs, else 0
+    u64             *dbgpay;    //   THROW: the payload's slots
     swashm_Exec     *next;      // the store's list
 };
 
@@ -1702,6 +1736,8 @@ struct Loader {                 // one swashm_load
     i32            datacount;   // the data count section's count, or -1;
                                 //   m->ndatas takes it at once (XK_DATA)
     void *const   *labels;      // run()'s label table, for linkcode
+    ModuleDebug   *debug;       // M14: m->debug while loading, which the
+                                //   translator fills; 0 when re-validating
 };
 
 enum : u8 { E_TEMP, E_LOCAL, E_CONST };
@@ -1940,6 +1976,13 @@ static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
 // Errors are in ld->err.
 [[maybe_unused]] static void validfunc(Loader *, i32 funcidx, Reader *body,
                                        Code *);
+// vstackat (M14, debug.cpp's swashm_debugstack) validates and translates
+// a body again, into a throwaway Code, up to the instruction at offset
+// at, and returns the operand stack there, n entries in *ld->perm, top
+// the next push's slot; 0 if the body fails or ends first.
+[[maybe_unused]] static Operand *vstackat(Loader *, i32 funcidx,
+                                          Reader *body, i32 at, i32 *n,
+                                          i32 *top);
 
 // valid.cpp → valid_simd.cpp. vbegin checks a fixed-signature row's
 // operand types against the stack top (recording a type error), and sets
@@ -2247,6 +2290,25 @@ static i32  run(swashm_Exec *, void *const **labels);  // §7.1
 static i64  callhost(swashm_Exec *, swashm_Func *, u64 *args, i64 fuel);
 [[gnu::noinline]]
 static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
+
+// debug.cpp (M14): the debug hook's events, out of line and cold, with
+// x->r synced, none of them in run(). dbgrun follows run() in enter for
+// an exec with a hook, or a PROBE's stop, DBG_PROBE (h_debug.inc): it
+// serves the stops and failures run() returned, the probes, fuel stops
+// and faults, and runs on while the hook lets it, returning the status
+// to settle. dbgfuel serves a throw's charge that x->fuel can't pay (in
+// unwind): OK once the hook paid it, else OUTOFFUEL. dbgthrow precedes
+// an exception's unwinding. Both return SWASHM_OK to go on, else
+// SWASHM_INTERRUPTED: an abort, the call to end, noresume set.
+// dbgsettle settles x's debug state as activation d ends (enter).
+// dbgisprobe: is ip, of a debug module's code, a PROBE?
+enum : i32 { DBG_PROBE = 1000 };    // run()'s status for a PROBE's stop
+[[gnu::noinline]] static i32  dbgrun(swashm_Exec *, i32 status);
+[[gnu::noinline]] static i32  dbgfuel(swashm_Exec *, i64 need);
+[[gnu::noinline]] static i32  dbgthrow(swashm_Exec *, swashm_Tag *,
+                                       u64 *payload, b32 caught);
+[[maybe_unused]] static void dbgsettle(swashm_Exec *, i32 d);
+[[maybe_unused]] static b32  dbgisprobe(Cell *ip);
 [[gnu::noinline]]
 static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1);
                                                 // src == fp moves nothing

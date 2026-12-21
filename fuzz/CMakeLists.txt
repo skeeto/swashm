@@ -121,6 +121,9 @@ swashm_add_fuzzer(fuzz_eh fuzz_eh.cpp)
 # M11 tests: GC and the GC heap
 swashm_add_fuzzer(fuzz_gc fuzz_gc.cpp)
 
+# M14 debug: debug stops against a recorded trace
+swashm_add_fuzzer(fuzz_debug fuzz_debug.cpp)
+
 # fuzz_diff against wasm3: off by default; libm3.a built out of tree
 # from a wasm3 checkout with -Dd_m3GuardedMemory=0 (fuzz/fuzz_diff.cpp).
 option(SWASHM_FUZZ_WASM3 "Build fuzz_diff against wasm3" OFF)
@@ -138,7 +141,7 @@ if(SWASHM_FUZZ_WASM3)
 endif()
 
 foreach(t fuzz_load fuzz_json fuzz_verify fuzz_run fuzz_resume fuzz_stack
-          fuzz_oom fuzz_chaos fuzz_diff fuzz_api fuzz_eh fuzz_gc)
+          fuzz_oom fuzz_chaos fuzz_diff fuzz_api fuzz_eh fuzz_gc fuzz_debug)
   set(regress ${CMAKE_CURRENT_SOURCE_DIR}/regress/${t})
   if(IS_DIRECTORY ${regress})
     if(SWASHM_HAVE_LIBFUZZER)

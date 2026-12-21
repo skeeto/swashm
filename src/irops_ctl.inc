@@ -3,7 +3,7 @@
 // Rows IR(NAME, FORMAT, WIDTH, FLAGS); irops.inc explains the columns
 // and the names. Owner: M2 core; M6 tail adds the tail calls, M7 memh
 // CALLI64 and TCALLI64 (rows from M7's contract), M9 refx call_ref and
-// the null branches (rows from M9's contract, §11.6).
+// the null branches (rows from M9's contract, §11.6), M14 debug PROBE.
 //
 // M9's rows, after TCALLI64 (verify.cpp's tail-call ranges):
 //   CALLR, TCALLR    call_ref and return_call_ref: CALLI's format and
@@ -20,6 +20,13 @@
 //                    reference itself is the moved span's last slot
 // With nothing to move, br_on_null and br_on_non_null are BRZ64 and
 // BRNZ64, whose tests are these (null is the word 0, §4.7).
+//
+// M14's row, last (the debug translation only, §7.10):
+//   PROBE            before each live instruction of a module loaded with
+//                    SWASHM_LOAD_DEBUG: w.lo the site (an index into the
+//                    instance's marks), w.hi the operand stack's top in
+//                    slots, which the stack view cross-checks. Charges
+//                    nothing; stops for the debug hook (h_debug.inc)
 //
 // This is free and unencumbered software released into the public domain.
 //  name     format width flags
@@ -52,3 +59,4 @@ IR(ENTER,   D,     1, STUB|CALLS|CHARGES)                  // x->stub[0]: call x
 IR(EXIT,    N,     1, STUB|TERMINATOR)                     // x->stub[2]: return from run()
 IR(FUEL,    FUEL,  1, CHARGES)                             // a chain split: charge w.lo
 IR(TRAP,    TRAP,  1, TRAPS|TERMINATOR)                    // trap with code w.lo
+IR(PROBE,   PROBE, 1, 0)                                   // M14: before each instruction

@@ -15,7 +15,10 @@
 //     "\0NG\0", of the M10 module loaded without SWASHM_F_GC (the
 //     default load is a GC module, whose maps are exact: this one keeps
 //     M10's conservative maps); after "\0GC\0", of the M11 built-in
-//     module, with struct and array types.
+//     module, with struct and array types; after "\0DB\0", of the
+//     built-in module loaded with SWASHM_LOAD_DEBUG (M14), whose IR
+//     has a PROBE before each instruction (an input's module loads so
+//     too when its hash's top bit is set).
 // The generator knows the tail calls' rules (§11.1): TCALLX, TCALLI,
 // TCALLI64 and TCALLR are usually followed by RETN base, R, and a tail
 // callee's results usually take the function's R slots, so variants of
@@ -54,7 +57,9 @@
 // variant gets its own copy of the CodeGc, which mutations nudge,
 // drop, attach (to a non-GC module's Code too) or cut, and verify is
 // sometimes run against a nudged m->nrefbits or a null m->refbits
-// (such a variant is not run).
+// (such a variant is not run). M14 debug: PROBEs come up often in a
+// debug module's generated IR, with a site usually in range and an
+// operand top usually within the frame.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -833,6 +838,9 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         if (m->gcrecords && rdbyte(r)%4==0) {   // the M11 module: GC ops
             op = IR_GCFIRST + rdbelow(r, (i32)IR_COUNT - IR_GCFIRST);
         }
+        if (m->debug && rdbyte(r)%3==0) {       // a debug module: probes
+            op = IR_PROBE;
+        }
         if (t == ninsn) {
             i32 ends[] = {IR_RETP, IR_RET1, IR_RETN, IR_TRAP, IR_BR,
                           IR_BRTABLE, IR_BRM, IR_BRCOPY};
@@ -896,6 +904,11 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         case FMT_THROW:
             ip[1].ri.i = (i32)fvindex(r, m, x1);
             break;
+        case FMT_PROBE:                     // M14: a site, an operand top
+            ip[1].w.lo = (u32)rdbelow(r, (m->debug ? m->debug->nprobes : 0)
+                                         + (rdbyte(r)%8 ? 0 : 3) + 1);
+            ip[1].w.hi = (u32)rdbelow(r, frame + (rdbyte(r)%8 ? 1 : 3));
+            break;
         }
         b32 tail = op-(u32)IR_TCALL<3 || op==IR_TCALLI64 || op==IR_TCALLR;
         if (tail && rdbyte(r)%4) {                  // a callee R can take
@@ -934,6 +947,7 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
         case FMT_BR:
         case FMT_FUEL:
         case FMT_TRAP:
+        case FMT_PROBE:
             nf = 0;
             break;
         case FMT_DAI: case FMT_SAI: case FMT_DI: case FMT_DX: case FMT_CALLX:
@@ -1667,8 +1681,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     b32 fveh = !wasm && size>=4 && !memcmp(data, "\0EH\0", 4);
     b32 fvng = !wasm && size>=4 && !memcmp(data, "\0NG\0", 4);
     b32 fvgc = !wasm && size>=4 && !memcmp(data, "\0GC\0", 4);
+    b32 fvdb = !wasm && size>=4 && !memcmp(data, "\0DB\0", 4);
     if (!wasm) {
-        r.p   = (u8 *)data + (fvm7||fveh||fvng||fvgc ? 4 : 0);
+        r.p   = (u8 *)data + (fvm7||fveh||fvng||fvgc||fvdb ? 4 : 0);
         r.end = (u8 *)data + size;
     }
     fv.bits = 0;
@@ -1683,8 +1698,10 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
                            fvgc ? swashm_Str{builtingc, countof(builtingc)} :
                                   swashm_Str{builtin, countof(builtin)};
     swashm_LoadConfig nogc = {SWASHM_F_V3 & ~SWASHM_F_GC, 0};
+    swashm_LoadConfig dbg  = {SWASHM_F_V3, SWASHM_LOAD_DEBUG};
+    fvdb |= wasm && r.rng>>63;
     swashm_Load  ld      = swashm_load(&perm, scratch, input,
-                                       fvng ? &nogc : 0);
+                                       fvng ? &nogc : fvdb ? &dbg : 0);
     swashm_Module *m     = ld.module;
     if (!m) {
         if (!wasm) {

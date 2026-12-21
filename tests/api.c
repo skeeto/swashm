@@ -4796,6 +4796,578 @@ static void test_region(void)
 #endif
 
 
+
+// M14: debugging. m14.wat, loaded with SWASHM_LOAD_DEBUG (offsets in
+// parentheses; funcs 0 and 1 are the imports):
+//   (import "env" "cb" (func $cb (param i32) (result i32)))
+//   (import "env" "boom" (func $boom))
+//   (tag $e (export "e") (param i32 i64))
+//   (global $g (export "g") (mut i32) (i32.const 7))  (memory 1)
+//   2 "add" (d8): local.get 0, local.get 1, i32.add
+//   3 "sum" (e2): n + ... + 1 in a block and loop, local.get $s at eb
+//   4 "outer" (102): 100 + inner(x), its call at 107, i32.add at 109
+//   5 "inner" (10d): x*2, i32.const 2 at 10f
+//   6 "viahost" (115): 1000 + cb(x), its call at 11a, i32.add at 11c
+//   7 "t1" (120): calls t2 at 122; 8 t2 (128): unreachable, then dead
+//     code from 129 to 12c
+//   9 "rec" (12f): calls itself
+//   10 "thrower" (134): throws $e (x, -3) at 138
+//   11 "catcher" (13d): catches thrower(42)'s $e; returns its i32
+//   12 "hostthrow" (152): calls $boom
+//   13 "types" (157): params i32 i64 f32 f64 v128 funcref externref,
+//     local f64 $l; sets $l to 2.5, pushes 11, 22, local 6, $g and 3,
+//     drops them from 16e, returns 1
+// mix.wat, loaded normally: "callf" calls its import env.f at 31.
+static unsigned char m14wasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x2c, 0x08, 0x60,
+    0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7e, 0x00,
+    0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01,
+    0x7f, 0x00, 0x60, 0x00, 0x02, 0x7f, 0x7e, 0x60, 0x07, 0x7f, 0x7e, 0x7d,
+    0x7c, 0x7b, 0x70, 0x6f, 0x01, 0x7f, 0x02, 0x15, 0x02, 0x03, 0x65, 0x6e,
+    0x76, 0x02, 0x63, 0x62, 0x00, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x04, 0x62,
+    0x6f, 0x6f, 0x6d, 0x00, 0x00, 0x03, 0x0d, 0x0c, 0x03, 0x01, 0x01, 0x01,
+    0x01, 0x04, 0x04, 0x00, 0x05, 0x04, 0x00, 0x07, 0x05, 0x03, 0x01, 0x00,
+    0x01, 0x0d, 0x03, 0x01, 0x00, 0x02, 0x06, 0x06, 0x01, 0x7f, 0x01, 0x41,
+    0x07, 0x0b, 0x07, 0x62, 0x0d, 0x01, 0x65, 0x04, 0x00, 0x01, 0x67, 0x03,
+    0x00, 0x03, 0x61, 0x64, 0x64, 0x00, 0x02, 0x03, 0x73, 0x75, 0x6d, 0x00,
+    0x03, 0x05, 0x6f, 0x75, 0x74, 0x65, 0x72, 0x00, 0x04, 0x05, 0x69, 0x6e,
+    0x6e, 0x65, 0x72, 0x00, 0x05, 0x07, 0x76, 0x69, 0x61, 0x68, 0x6f, 0x73,
+    0x74, 0x00, 0x06, 0x02, 0x74, 0x31, 0x00, 0x07, 0x03, 0x72, 0x65, 0x63,
+    0x00, 0x09, 0x07, 0x74, 0x68, 0x72, 0x6f, 0x77, 0x65, 0x72, 0x00, 0x0a,
+    0x07, 0x63, 0x61, 0x74, 0x63, 0x68, 0x65, 0x72, 0x00, 0x0b, 0x09, 0x68,
+    0x6f, 0x73, 0x74, 0x74, 0x68, 0x72, 0x6f, 0x77, 0x00, 0x0c, 0x05, 0x74,
+    0x79, 0x70, 0x65, 0x73, 0x00, 0x0d, 0x0a, 0xa1, 0x01, 0x0c, 0x07, 0x00,
+    0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b, 0x21, 0x01, 0x01, 0x7f, 0x02, 0x40,
+    0x03, 0x40, 0x20, 0x00, 0x45, 0x0d, 0x01, 0x20, 0x01, 0x20, 0x00, 0x6a,
+    0x21, 0x01, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x21, 0x00, 0x0c, 0x00, 0x0b,
+    0x0b, 0x20, 0x01, 0x0b, 0x0a, 0x00, 0x41, 0xe4, 0x00, 0x20, 0x00, 0x10,
+    0x05, 0x6a, 0x0b, 0x07, 0x00, 0x20, 0x00, 0x41, 0x02, 0x6c, 0x0b, 0x0a,
+    0x00, 0x41, 0xe8, 0x07, 0x20, 0x00, 0x10, 0x00, 0x6a, 0x0b, 0x07, 0x00,
+    0x41, 0x05, 0x10, 0x08, 0x1a, 0x0b, 0x06, 0x00, 0x00, 0x41, 0x09, 0x6a,
+    0x0b, 0x04, 0x00, 0x10, 0x09, 0x0b, 0x08, 0x00, 0x20, 0x00, 0x42, 0x7d,
+    0x08, 0x00, 0x0b, 0x14, 0x00, 0x02, 0x06, 0x1f, 0x40, 0x01, 0x00, 0x00,
+    0x00, 0x41, 0x2a, 0x10, 0x0a, 0x0b, 0x41, 0x00, 0x0f, 0x0b, 0x1a, 0x0b,
+    0x04, 0x00, 0x10, 0x01, 0x0b, 0x20, 0x01, 0x01, 0x7c, 0x44, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x04, 0x40, 0x21, 0x07, 0x41, 0x0b, 0x42, 0x16,
+    0x20, 0x06, 0x23, 0x00, 0x41, 0x03, 0x1a, 0x1a, 0x1a, 0x1a, 0x1a, 0x41,
+    0x01, 0x0b, 0x00, 0x9f, 0x01, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01, 0x5d,
+    0x0e, 0x00, 0x02, 0x63, 0x62, 0x01, 0x04, 0x62, 0x6f, 0x6f, 0x6d, 0x02,
+    0x03, 0x61, 0x64, 0x64, 0x03, 0x03, 0x73, 0x75, 0x6d, 0x04, 0x05, 0x6f,
+    0x75, 0x74, 0x65, 0x72, 0x05, 0x05, 0x69, 0x6e, 0x6e, 0x65, 0x72, 0x06,
+    0x07, 0x76, 0x69, 0x61, 0x68, 0x6f, 0x73, 0x74, 0x07, 0x02, 0x74, 0x31,
+    0x08, 0x02, 0x74, 0x32, 0x09, 0x03, 0x72, 0x65, 0x63, 0x0a, 0x07, 0x74,
+    0x68, 0x72, 0x6f, 0x77, 0x65, 0x72, 0x0b, 0x07, 0x63, 0x61, 0x74, 0x63,
+    0x68, 0x65, 0x72, 0x0c, 0x09, 0x68, 0x6f, 0x73, 0x74, 0x74, 0x68, 0x72,
+    0x6f, 0x77, 0x0d, 0x05, 0x74, 0x79, 0x70, 0x65, 0x73, 0x02, 0x26, 0x0e,
+    0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x02, 0x00, 0x01, 0x6e, 0x01,
+    0x01, 0x73, 0x04, 0x00, 0x05, 0x00, 0x06, 0x00, 0x07, 0x00, 0x08, 0x00,
+    0x09, 0x00, 0x0a, 0x00, 0x0b, 0x00, 0x0c, 0x00, 0x0d, 0x01, 0x07, 0x01,
+    0x6c, 0x04, 0x05, 0x01, 0x00, 0x02, 0x76, 0x76, 0x07, 0x04, 0x01, 0x00,
+    0x01, 0x67, 0x0b, 0x04, 0x01, 0x00, 0x01, 0x65,
+};
+
+static unsigned char mixwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01,
+    0x66, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x07, 0x09, 0x01, 0x05, 0x63,
+    0x61, 0x6c, 0x6c, 0x66, 0x00, 0x01, 0x0a, 0x08, 0x01, 0x06, 0x00, 0x20,
+    0x00, 0x10, 0x00, 0x0b,
+};
+
+enum {
+    M14_LOG,                // record events only
+    M14_INTO,               // record, then step into
+    M14_OVER,               // record, then step over
+    M14_OUT,                // record, then step out
+    M14_ABORT,              // abort at the first BREAK
+    M14_INSPECT,            // record frames, locals and the stack
+};
+
+static struct {
+    int                mode;
+    int                n;
+    int                events[64];
+    swashm_Size        offsets[64];
+    int                funcs[64];
+    swashm_Size        nframes[64];
+    int                refill;      // OUTOFFUEL: add what it needs, or
+                                    //   decline
+    int                fuelstep;    // OUTOFFUEL: then step so, once
+    swashm_Func       *callee;      // cb's nested callee, or 0
+    swashm_DebugFrame  frames[8];
+    swashm_Val         locals[16];
+    swashm_Size        nlocals;
+    swashm_Val         stack[16];
+    swashm_Size        nstack;
+    swashm_Val         stack1[16];  // frame 1's
+    swashm_Size        nstack1;
+    swashm_Val         payload[4];
+    swashm_Size        npayload;
+    swashm_DebugEvent  last;
+    int                locked;      // swashm_call refused in the hook
+} m14;
+
+static char m14scratch[1<<20];
+
+static int m14hook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    swashm_Exec *x = e->exec;
+    int          i = m14.n++;
+    m14.last = *e;
+    swashm_Size n = swashm_debugframes(x, m14.frames, 8);
+    if (i < 64) {
+        m14.events[i]  = e->event;
+        m14.nframes[i] = n;
+        m14.offsets[i] = n ? m14.frames[0].frame.offset : -2;
+        m14.funcs[i]   = n ? m14.frames[0].frame.funcidx : -2;
+    }
+    m14.locked = swashm_call(x, m14.callee ? m14.callee : 0, 0, 0, 0, 0)
+                     .status == SWASHM_BADCALL;
+
+    swashm_Arena scratch = {m14scratch, m14scratch + sizeof(m14scratch)};
+    m14.nlocals  = swashm_debuglocals(x, 0, m14.locals, 16);
+    m14.nstack   = swashm_debugstack(x, 0, m14.stack, 16, scratch);
+    m14.nstack1  = swashm_debugstack(x, 1, m14.stack1, 16, scratch);
+    m14.npayload = swashm_debugpayload(x, m14.payload, 4);
+
+    if (e->event == SWASHM_EV_OUTOFFUEL) {
+        if (m14.refill) {                   // exactly: the next runs out
+            swashm_setfuel(x, e->need);
+        }
+        if (m14.fuelstep) {
+            swashm_debugstep(x, m14.fuelstep, 0);
+            m14.fuelstep = 0;
+        }
+        return SWASHM_DEBUG_CONTINUE;
+    }
+    switch (m14.mode) {
+    case M14_INTO: swashm_debugstep(x, SWASHM_STEP_INTO, 0); break;
+    case M14_OVER: swashm_debugstep(x, SWASHM_STEP_OVER, 0); break;
+    case M14_OUT:  swashm_debugstep(x, SWASHM_STEP_OUT, 0);  break;
+    case M14_ABORT:
+        if (e->event == SWASHM_EV_BREAK) {
+            return SWASHM_DEBUG_ABORT;
+        }
+    }
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+static void m14reset(int mode)
+{
+    memset(&m14, 0, sizeof(m14));
+    m14.mode = mode;
+}
+
+static swashm_Func  *m14inner;
+static swashm_Store *m14store;
+
+static int m14cb(swashm_Call *call)
+{
+    swashm_Val arg = i32v((int)call->slots[0]);
+    swashm_Val out;
+    swashm_Result r = swashm_call(call->exec, m14inner, &arg, 1, &out, 1);
+    if (r.status != SWASHM_OK) {
+        call->slots[0] = 0xdead;            // swallow the failure
+        return SWASHM_OK;
+    }
+    call->slots[0] = (unsigned)out.as.i32;
+    return SWASHM_OK;
+}
+
+static swashm_Tag *m14tag;
+
+static int m14boom(swashm_Call *call)
+{
+    swashm_Val args[2] = {i32v(-1), i64v(99)};
+    unsigned long long exn = swashm_newexn(m14store, m14tag, args, 2);
+    return swashm_throw(call, exn);
+}
+
+static void test_m14(void)
+{
+    // Loading: the perm bound, the module's debug data
+    swashm_Size len  = COUNT(m14wasm);
+    swashm_Size need = SWASHM_LOAD_PERM_PER_BYTE_DEBUG*len +
+                       SWASHM_LOAD_PERM_FIXED;
+    static char m14perm[SWASHM_LOAD_PERM_PER_BYTE_DEBUG*COUNT(m14wasm) +
+                        SWASHM_LOAD_PERM_FIXED];
+    EXPECT((swashm_Size)sizeof(m14perm) == need);
+    swashm_Arena      mp      = {m14perm, m14perm + sizeof(m14perm)};
+    swashm_Arena      scratch = {0, 0};
+    swashm_LoadConfig conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.flags = SWASHM_LOAD_DEBUG | SWASHM_LOAD_NAMES;
+    swashm_Str  input = {m14wasm, len};
+    swashm_Load ld    = swashm_load(&mp, scratch, input, &conf);
+    EXPECT(ld.module != 0);
+    swashm_Module *m = ld.module;
+    if (!m) {
+        fprintf(stderr, "api: m14: %.*s\n", (int)ld.message.len,
+                (char *)ld.message.data);
+        return;
+    }
+    swashm_Module *mix = LOAD(mixwasm);
+    swashm_Module *add = LOAD(addwasm);
+    EXPECT(!swashm_debuginfo(add).debug);
+    EXPECT(swashm_debugsite(add, 0) == -1);
+    EXPECT(swashm_debugfunc(add, 0).funcidx == -1);
+
+    swashm_DebugInfo info = swashm_debuginfo(m);
+    EXPECT(info.debug && info.nsites>40 && info.bytes.len==len);
+    EXPECT(info.bytes.data && !memcmp(info.bytes.data, m14wasm, len));
+
+    // No code section: for debugging still, without sites
+    static unsigned char nocode[] = {0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0};
+    static char ncperm[SWASHM_LOAD_PERM_PER_BYTE_DEBUG*8 +
+                       SWASHM_LOAD_PERM_FIXED];
+    swashm_Arena ncp = {ncperm, ncperm + sizeof(ncperm)};
+    swashm_Str   ncs = {nocode, 8};
+    swashm_Load  ncl = swashm_load(&ncp, scratch, ncs, &conf);
+    EXPECT(ncl.module != 0);
+    info = swashm_debuginfo(ncl.module);
+    EXPECT(info.debug && !info.nsites && info.bytes.len==8);
+    EXPECT(swashm_debugsite(ncl.module, 0) == -1);
+    info = swashm_debuginfo(m);
+
+    swashm_DebugFunc df = swashm_debugfunc(m, 2);
+    EXPECT(df.funcidx==2 && streq(df.name, "add"));
+    EXPECT(df.body==0xd7 && df.size==7 && df.start==0xd8);
+    EXPECT(df.nparams==2 && df.nlocals==2);
+    df = swashm_debugfunc(m, 3);
+    EXPECT(df.start==0xe2 && df.nparams==1 && df.nlocals==2);
+    df = swashm_debugfunc(m, 13);
+    EXPECT(df.nparams==7 && df.nlocals==8);
+    EXPECT(swashm_debugfunc(m, 0).funcidx == -1);       // an import
+    EXPECT(swashm_debugfunc(m, 14).funcidx == -1);
+
+    EXPECT(swashm_debugsite(m, 0) == 0xd8);
+    EXPECT(swashm_debugsite(m, 0xd9) == 0xda);
+    EXPECT(swashm_debugsite(m, 0x128) == 0x128);
+    EXPECT(swashm_debugsite(m, 0x129) == 0x12f);        // dead code
+    EXPECT(swashm_debugsite(m, len) == -1);
+
+    // An instance: cb calls inner (nested), boom throws $e
+    swashm_Arena     r  = region(2<<20);
+    swashm_Store    *s  = swashm_newstore(&r, 0);
+    swashm_Exec     *x  = swashm_newexec(s, 0);
+    swashm_Type      i32 = SWASHM_I32;
+    swashm_FuncType *ii = swashm_newfunctype(s, &i32, 1, &i32, 1);
+    swashm_FuncType *vv = swashm_newfunctype(s, 0, 0, 0, 0);
+    swashm_Func     *cb = swashm_newfunc(s, ii, m14cb, 0);
+    swashm_Extern    imp[2] = {
+        ext(SWASHM_EXTERN_FUNC, cb),
+        ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s, vv, m14boom, 0)),
+    };
+    swashm_debughook(x, m14hook, 0);
+    swashm_Result res = swashm_instantiate(x, m, imp, 2);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Instance *inst = res.instance;
+    if (!inst) {
+        return;
+    }
+    swashm_Func *inner = exportfunc(inst, "inner");
+    m14inner = inner;
+    m14store = s;
+    m14tag = swashm_export(inst, S("e")).as.tag;
+
+    // Marks
+    EXPECT(swashm_debugmark(inst, 0x129, 1) == -1);      // no site
+    EXPECT(swashm_debugmark(inst, 0xeb, SWASHM_MARK_BREAK) == 0);
+    EXPECT(swashm_debugmark(inst, 0xeb, SWASHM_MARK_BREAK) == 1);
+    EXPECT(swashm_debugmark(inst, 0xeb, 256) == -1);
+
+    // Breaks: the loop's body, every iteration; none outside the hook
+    m14reset(M14_LOG);
+    swashm_Val args[7];
+    swashm_Val out;
+    args[0] = i32v(5);
+    res = swashm_call(x, exportfunc(inst, "sum"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==15);
+    EXPECT(m14.n == 5);
+    EXPECT(m14.events[0]==SWASHM_EV_BREAK && m14.offsets[0]==0xeb);
+    EXPECT(m14.funcs[4]==3 && m14.nframes[4]==1);
+    EXPECT(m14.locked);
+    EXPECT(m14.nlocals==2 && m14.locals[0].as.i32==1 &&
+           m14.locals[1].as.i32==14);
+    EXPECT(m14.nstack == 0);
+    EXPECT(swashm_debugmark(inst, 0xeb, 0) == 1);
+    swashm_DebugFrame dfr[2];
+    EXPECT(swashm_debugframes(x, dfr, 2) == 0);
+    EXPECT(swashm_debuglocals(x, 0, args, 7) == -1);
+    EXPECT(swashm_debugpayload(x, args, 7) == -1);
+    swashm_Arena sc = {m14scratch, m14scratch + sizeof(m14scratch)};
+    EXPECT(swashm_debugstack(x, 0, args, 7, sc) == -1);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_OVER, 0) == SWASHM_BADCALL);
+    EXPECT(swashm_debugstep(x, 9, 0) == SWASHM_BADCALL);
+
+    // Stepping into every instruction, from the first
+    m14reset(M14_INTO);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_INTO, 0) == SWASHM_OK);
+    args[0] = i32v(2);
+    args[1] = i32v(3);
+    res = swashm_call(x, exportfunc(inst, "add"), args, 2, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5);
+    EXPECT(m14.n == 4);
+    EXPECT(m14.offsets[0]==0xd8 && m14.offsets[1]==0xda);
+    EXPECT(m14.offsets[2]==0xdc && m14.offsets[3]==0xdd);
+    EXPECT(m14.events[0]==SWASHM_EV_STEP && m14.events[3]==SWASHM_EV_STEP);
+
+    // Into a callee and back
+    m14reset(M14_INTO);
+    swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+    args[0] = i32v(4);
+    res = swashm_call(x, exportfunc(inst, "outer"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==108);
+    static swashm_Size const intoouter[] = {
+        0x102, 0x105, 0x107, 0x10d, 0x10f, 0x111, 0x112, 0x109, 0x10a,
+    };
+    EXPECT(m14.n == COUNT(intoouter));
+    for (int i = 0; i<m14.n && i<COUNT(intoouter); i++) {
+        EXPECT(m14.offsets[i] == intoouter[i]);
+    }
+    EXPECT(m14.nframes[4]==2 && m14.funcs[4]==5);
+
+    // Over a call: a break at the call, then the instruction after it
+    m14reset(M14_OVER);
+    swashm_debugmark(inst, 0x107, SWASHM_MARK_BREAK);
+    res = swashm_call(x, exportfunc(inst, "outer"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==108);
+    EXPECT(m14.n==3 && m14.offsets[0]==0x107 && m14.offsets[1]==0x109);
+    EXPECT(m14.events[1]==SWASHM_EV_STEP && m14.offsets[2]==0x10a);
+    swashm_debugmark(inst, 0x107, 0);
+
+    // Out of a callee, with the views of both frames
+    m14reset(M14_OUT);
+    swashm_debugmark(inst, 0x10f, SWASHM_MARK_BREAK);
+    res = swashm_call(x, exportfunc(inst, "outer"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==108);
+    EXPECT(m14.n==2 && m14.offsets[0]==0x10f && m14.offsets[1]==0x109);
+    EXPECT(m14.nframes[0]==2 && m14.nframes[1]==1);
+    EXPECT(m14.funcs[1] == 4);
+    swashm_debugmark(inst, 0x10f, 0);
+
+    m14reset(M14_INSPECT);
+    swashm_debugmark(inst, 0x10f, SWASHM_MARK_BREAK);
+    res = swashm_call(x, exportfunc(inst, "outer"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && m14.n==1);
+    EXPECT(m14.frames[0].debug && m14.frames[0].nlocals==1);
+    EXPECT(m14.frames[1].frame.funcidx==4 &&
+           m14.frames[1].frame.offset==0x107);
+    EXPECT(streq(m14.frames[1].frame.name, "outer"));
+    EXPECT(m14.nlocals==1 && m14.locals[0].as.i32==4);
+    EXPECT(m14.nstack==1 && m14.stack[0].type==SWASHM_I32 &&
+           m14.stack[0].as.i32==4);
+    EXPECT(m14.nstack1==1 && m14.stack1[0].as.i32==100);
+
+    // A nested activation: frames through the host, stepping over it
+    m14reset(M14_INSPECT);
+    args[0] = i32v(6);
+    res = swashm_call(x, exportfunc(inst, "viahost"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1012);
+    EXPECT(m14.n==1 && m14.nframes[0]==3);
+    EXPECT(m14.frames[1].frame.func==cb && m14.frames[1].frame.funcidx==-1);
+    EXPECT(!m14.frames[1].debug && m14.frames[1].nlocals==-1);
+    EXPECT(m14.frames[2].frame.funcidx==6 &&
+           m14.frames[2].frame.offset==0x11a);
+    EXPECT(m14.nstack1 == -1);                          // a host frame
+    swashm_debugmark(inst, 0x10f, 0);
+
+    m14reset(M14_OVER);
+    swashm_debugmark(inst, 0x11a, SWASHM_MARK_BREAK);
+    res = swashm_call(x, exportfunc(inst, "viahost"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1012);
+    EXPECT(m14.n==3 && m14.offsets[1]==0x11c && m14.offsets[2]==0x11d);
+    swashm_debugmark(inst, 0x11a, 0);
+
+    // Faults: before the frames drop, as the backtrace has them after
+    m14reset(M14_LOG);
+    res = swashm_call(x, exportfunc(inst, "t1"), 0, 0, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+    EXPECT(m14.n==1 && m14.events[0]==SWASHM_EV_FAULT);
+    EXPECT(m14.last.status==SWASHM_TRAP &&
+           m14.last.trap==SWASHM_TRAP_UNREACHABLE);
+    EXPECT(m14.offsets[0]==0x128 && m14.nframes[0]==2);
+    swashm_Frame bt[8];
+    EXPECT(swashm_backtrace(x, bt, 8) == 2);
+    EXPECT(bt[0].offset==0x128 && bt[1].offset==0x122);
+    EXPECT(m14.frames[1].frame.offset == 0x122);
+
+    m14reset(M14_LOG);
+    res = swashm_call(x, exportfunc(inst, "rec"), 0, 0, 0, 0);
+    EXPECT(res.status == SWASHM_EXHAUSTED);
+    EXPECT(m14.n==1 && m14.last.status==SWASHM_EXHAUSTED);
+    EXPECT(m14.nframes[0] == swashm_backtrace(x, bt, 8));
+    EXPECT(m14.offsets[0] == bt[0].offset);
+
+    // Throws: caught, uncaught, and from the host
+    m14reset(M14_LOG);
+    res = swashm_call(x, exportfunc(inst, "catcher"), 0, 0, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==42);
+    EXPECT(m14.n==1 && m14.events[0]==SWASHM_EV_THROW);
+    EXPECT(m14.last.caught && m14.last.tag==m14tag);
+    EXPECT(m14.offsets[0]==0x138 && m14.nframes[0]==2);
+    EXPECT(m14.npayload==2 && m14.payload[0].as.i32==42 &&
+           m14.payload[1].as.i64==-3);
+    EXPECT(m14.nstack==2 && m14.stack[1].as.i64==-3);
+
+    m14reset(M14_LOG);
+    args[0] = i32v(7);
+    res = swashm_call(x, exportfunc(inst, "thrower"), args, 1, 0, 0);
+    EXPECT(res.status == SWASHM_EXCEPTION);
+    EXPECT(m14.n==1 && !m14.last.caught && m14.payload[0].as.i32==7);
+
+    m14reset(M14_LOG);
+    res = swashm_call(x, exportfunc(inst, "hostthrow"), 0, 0, 0, 0);
+    EXPECT(res.status == SWASHM_EXCEPTION);
+    EXPECT(m14.n==1 && m14.events[0]==SWASHM_EV_THROW && !m14.last.caught);
+    EXPECT(m14.nframes[0]==2 && m14.frames[0].frame.funcidx==-1);
+    EXPECT(m14.frames[1].frame.offset == 0x152);
+    EXPECT(m14.npayload==2 && m14.payload[1].as.i64==99);
+
+    // Fuel: refills continue to the unlimited result, also nested
+    args[0] = i32v(1000);
+    res = swashm_call(x, exportfunc(inst, "sum"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==500500);
+    m14reset(M14_LOG);
+    m14.refill = 1;
+    swashm_setfuel(x, 10);
+    res = swashm_call(x, exportfunc(inst, "sum"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==500500);
+    EXPECT(m14.n>100 && m14.events[0]==SWASHM_EV_OUTOFFUEL);
+    EXPECT(m14.last.need > 0);
+    m14reset(M14_LOG);
+    m14.refill = 1;
+    swashm_setfuel(x, 1);
+    args[0] = i32v(6);
+    res = swashm_call(x, exportfunc(inst, "viahost"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1012);
+    int nested = 0;
+    for (int i = 0; i<m14.n && i<64; i++) {
+        nested |= m14.funcs[i]==5 && m14.nframes[i]==3;
+    }
+    EXPECT(nested);
+    m14reset(M14_LOG);                                  // declined
+    swashm_setfuel(x, 10);
+    args[0] = i32v(1000);
+    res = swashm_call(x, exportfunc(inst, "sum"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable && m14.n==1);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==500500);
+
+    // OVER from a callee not yet entered, its entry unpaid: its first
+    // site, one frame deeper than the stub's record
+    m14reset(M14_LOG);
+    m14.refill   = 1;
+    m14.fuelstep = SWASHM_STEP_OVER;
+    swashm_setfuel(x, 0);
+    args[0] = i32v(2);
+    args[1] = i32v(3);
+    res = swashm_call(x, exportfunc(inst, "add"), args, 2, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5 && m14.n>=2);
+    EXPECT(m14.events[0]==SWASHM_EV_OUTOFFUEL && m14.offsets[0]==-1);
+    EXPECT(m14.events[1]==SWASHM_EV_STEP && m14.offsets[1]==0xd8);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+
+    // Abort: sticky through the host function that swallows it
+    m14reset(M14_ABORT);
+    swashm_debugmark(inst, 0x10f, SWASHM_MARK_BREAK);
+    swashm_debugmark(inst, 0x11c, SWASHM_MARK_BREAK);
+    args[0] = i32v(6);
+    res = swashm_call(x, exportfunc(inst, "viahost"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_INTERRUPTED && !res.resumable);
+    EXPECT(m14.n == 1);
+    EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
+    m14reset(M14_ABORT);                    // cb called directly: no site
+    res = swashm_call(x, cb, args, 1, &out, 1);     //   after its return
+    EXPECT(res.status==SWASHM_INTERRUPTED && !res.resumable);
+    EXPECT(m14.n == 1);
+    EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
+    m14reset(M14_LOG);
+    res = swashm_call(x, exportfunc(inst, "viahost"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1012 && m14.n==2);
+    swashm_debugmark(inst, 0x10f, 0);
+    swashm_debugmark(inst, 0x11c, 0);
+
+    // Pause: the next site
+    m14reset(M14_LOG);
+    swashm_debugpause(x);
+    args[0] = i32v(2);
+    args[1] = i32v(3);
+    res = swashm_call(x, exportfunc(inst, "add"), args, 2, &out, 1);
+    EXPECT(res.status==SWASHM_OK && m14.n==1);
+    EXPECT(m14.events[0]==SWASHM_EV_PAUSE && m14.offsets[0]==0xd8);
+
+    // Every value type, in locals, the stack and a global
+    m14reset(M14_INSPECT);
+    swashm_debugmark(inst, 0x16e, SWASHM_MARK_BREAK);
+    swashm_Val targs[7];
+    memset(targs, 0, sizeof(targs));
+    targs[0] = i32v(-1);
+    targs[1] = i64v(-2);
+    targs[2].type = SWASHM_F32;  targs[2].as.f32 = 0x7fc00001;     // NaN
+    targs[3].type = SWASHM_F64;  targs[3].as.f64 = 0x8000000000000000;
+    targs[4].type = SWASHM_V128;
+    for (int i = 0; i < 16; i++) {
+        targs[4].as.v128.bytes[i] = (unsigned char)(i + 1);
+    }
+    targs[5].type = SWASHM_FUNCREF;    targs[5].as.func = cb;
+    targs[6].type = SWASHM_EXTERNREF;  targs[6].as.ref = swashm_externref(5);
+    res = swashm_call(x, exportfunc(inst, "types"), targs, 7, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1 && m14.n==1);
+    EXPECT(m14.nlocals == 8);
+    for (int i = 0; i < 7; i++) {
+        EXPECT(m14.locals[i].type == targs[i].type);
+    }
+    EXPECT(m14.locals[0].as.i32==-1 && m14.locals[1].as.i64==-2);
+    EXPECT(m14.locals[2].as.f32==0x7fc00001);
+    EXPECT(m14.locals[3].as.f64==0x8000000000000000);
+    EXPECT(!memcmp(&m14.locals[4].as.v128, &targs[4].as.v128, 16));
+    EXPECT(m14.locals[5].as.func==cb);
+    EXPECT(m14.locals[6].as.ref==swashm_externref(5));
+    EXPECT(m14.locals[7].type==SWASHM_F64 &&
+           m14.locals[7].as.f64==0x4004000000000000);
+    EXPECT(m14.nstack == 5);
+    EXPECT(m14.stack[0].as.i32==11 && m14.stack[1].as.i64==22);
+    EXPECT(m14.stack[2].type==SWASHM_EXTERNREF &&
+           m14.stack[2].as.ref==swashm_externref(5));
+    EXPECT(m14.stack[3].as.i32==7 && m14.stack[4].as.i32==3);
+    swashm_Global *g = swashm_globalof(inst, 0);
+    EXPECT(g && swashm_globalget(g).as.i32==7);
+    EXPECT(g == swashm_export(inst, S("g")).as.global);
+    EXPECT(!swashm_globalof(inst, 1) && !swashm_globalof(inst, -1));
+    swashm_debugmark(inst, 0x16e, 0);
+
+    // A normal module's frame: its function and offset only
+    swashm_Extern fimp = ext(SWASHM_EXTERN_FUNC, inner);
+    res = swashm_instantiate(x, mix, &fimp, 1);
+    EXPECT(res.status == SWASHM_OK);
+    if (res.instance) {
+        m14reset(M14_INSPECT);
+        swashm_debugmark(inst, 0x10f, SWASHM_MARK_BREAK);
+        args[0] = i32v(3);
+        res = swashm_call(x, exportfunc(res.instance, "callf"), args, 1,
+                          &out, 1);
+        EXPECT(res.status==SWASHM_OK && out.as.i32==6 && m14.n==1);
+        EXPECT(m14.nframes[0] == 2);
+        EXPECT(!m14.frames[1].debug && m14.frames[1].nlocals==-1);
+        EXPECT(m14.frames[1].frame.funcidx==1 &&
+               m14.frames[1].frame.offset==0x31);
+        EXPECT(m14.nstack1 == -1);
+        swashm_debugmark(inst, 0x10f, 0);
+    }
+
+    // No hook: marks and steps do nothing
+    swashm_debughook(x, 0, 0);
+    m14reset(M14_LOG);
+    swashm_debugmark(inst, 0xeb, SWASHM_MARK_BREAK);
+    args[0] = i32v(5);
+    res = swashm_call(x, exportfunc(inst, "sum"), args, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==15 && m14.n==0);
+}
+
+
 int main(void)
 {
     #if SWASHM_API_PLAIN
@@ -4819,6 +5391,7 @@ int main(void)
     test_m12();
     test_m12need();
     test_m13();
+    test_m14();
     test_exec();
     test_v128();
     test_nest();

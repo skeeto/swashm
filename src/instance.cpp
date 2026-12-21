@@ -228,6 +228,9 @@ static u64 planfixed(swashm_Module *m, b32 hooked)
     b = satadd(b, sizeof_(owntags,     sizeof(swashm_Tag)));
     b = satadd(b, sizeof_((u64)(m->nelems + 7)/8, 1));
     b = satadd(b, sizeof_((u64)(m->ndatas + 7)/8, 1));
+    if (m->debug) {
+        b = satadd(b, sizeof_(m->debug->nprobes, 1));     // M14: marks
+    }
     for (i32 i = m->ntableimports; i < m->ntables; i++) {
         b = satadd(b, sizeof_(m->tables[i].lim.min, sizeof(u64)));
     }
@@ -501,6 +504,9 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
     inst->tags    = take<swashm_Tag *>(a, m->ntags);
     inst->elemdropped = take<u8>(a, (m->nelems + 7)/8);
     inst->datadropped = take<u8>(a, (m->ndatas + 7)/8);
+    if (m->debug) {
+        inst->dbgsites = take<u8>(a, m->debug->nprobes);  // M14
+    }
     for (i32 i = 0; i < m->ntypes; i++) {
         inst->types[i] = p->map[i];
     }

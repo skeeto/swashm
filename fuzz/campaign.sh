@@ -39,8 +39,8 @@
 #   -t LIST   targets, separated by commas (every 2.0 target built:
 #             fuzz_load fuzz_json fuzz_validdiff fuzz_verify fuzz_run
 #             fuzz_resume fuzz_stack fuzz_oom fuzz_chaos fuzz_diff
-#             fuzz_api fuzz_eh fuzz_gc), or "owed", those -O finds owing the
-#             budget
+#             fuzz_api fuzz_eh fuzz_gc fuzz_debug), or "owed", those -O
+#             finds owing the budget
 #   -k        keep going after a finding (-ignore_crashes and friends);
 #             by default a target stops at its first crash (with -fork,
 #             libFuzzer records timeouts and OOMs and goes on)
@@ -122,7 +122,8 @@ shift $((OPTIND - 1))
 [ -n "$build" ] || build=$src/build/fuzz
 [ -n "$ledger" ] || ledger=$src/fuzz/ledger.md
 all="fuzz_load fuzz_json fuzz_validdiff fuzz_verify fuzz_run fuzz_resume
-     fuzz_stack fuzz_oom fuzz_chaos fuzz_diff fuzz_api fuzz_eh fuzz_gc"
+     fuzz_stack fuzz_oom fuzz_chaos fuzz_diff fuzz_api fuzz_eh fuzz_gc
+     fuzz_debug"
 
 # -T: -O's verdicts on a fixture repository, through a ledger whose
 # rows take campaign.sh's format, step by step. Prints each failure.
@@ -173,7 +174,7 @@ selftest() {
         fi
     }
     smith="fuzz_run fuzz_resume fuzz_stack fuzz_oom fuzz_chaos fuzz_diff"
-    smith="$smith fuzz_api fuzz_eh fuzz_gc"
+    smith="$smith fuzz_api fuzz_eh fuzz_gc fuzz_debug"
 
     g init -q
     a=$(commit a)
@@ -200,7 +201,7 @@ selftest() {
     ledrow fuzz_resume $b 2.02 0 none >> "$led"
     ledrow fuzz_stackx $b 2.00 0 none >> "$led" # another target's row
     expect 6 1 "fuzz_json fuzz_validdiff fuzz_verify fuzz_run fuzz_stack \
-fuzz_oom fuzz_chaos fuzz_diff fuzz_api fuzz_eh fuzz_gc"
+fuzz_oom fuzz_chaos fuzz_diff fuzz_api fuzz_eh fuzz_gc fuzz_debug"
     expect 7 0 "" -t fuzz_load,fuzz_resume
     expect 8 1 "fuzz_verify" -t fuzz_load,fuzz_verify
     for t in $all; do

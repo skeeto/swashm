@@ -92,5 +92,6 @@ namespace swashm_internal {
 #include "gc.cpp"
 #include "instance.cpp"
 #include "api.cpp"
+#include "debug.cpp"
 }   // namespace swashm_internal
 #include "end.inc"
