@@ -8968,15 +8968,17 @@ change found a harness limit, not a bug: 3000 output events overran
 alone (`louder.wat`). The review: an independent agent's review, then
 four adversarial verifications, each with refuters, each finding
 fixed or answered (§17). Windows, after the landing, once the owner
-started the Windows 11 ARM64 VM (biron gave no answer): the native
+started the Windows 11 ARM64 VM: the native
 ARM64 build, Debug and Release, passes every `wasi` test, 22/22
 (`wasi-test/escape`, whose symlink fixture needs Developer Mode, once
 the owner turned it on); the x86-64 and i686 cross builds, under
 emulation, pass the five `wasi-dap/*` scripts. The first run failed
 all five scripts on a driver bug: `dap.cmake`'s `file(WRITE)` writes
 text on Windows, so the framing's `\r\n` became `\r\r\n`; it now writes
-the input with `file(CONFIGURE ... NEWLINE_STYLE CRLF)`. Round r1
-PASSES.
+the input with `file(CONFIGURE ... NEWLINE_STYLE CRLF)`. Then biron
+(i9-12900, x86-64, at 72294bf3): its native build, Debug and Release,
+22/22 with no warnings, and the i686 cross build passes the five
+scripts on real x86. Round r1 PASSES.
 
 ### 12.3 Interfaces
 
@@ -15112,5 +15114,5 @@ Additions from the review of this design, binding on implementers:
   changed since in comments only. Windows ran after the landing, on the
   ARM64 VM: it found a test driver bug (`dap.cmake` wrote the input as
   text, doubling each `\r`), fixed; every `wasi` test then passes
-  there, with Developer Mode on for `escape`'s symlinks. biron gave no
-  answer.
+  there, with Developer Mode on for `escape`'s symlinks, and on biron,
+  natively and for the i686 cross build.
