@@ -188,6 +188,16 @@ struct Overlapped {
     uz  event;
 };
 
+struct MemInfo {                    // MEMORY_BASIC_INFORMATION
+    void *base;
+    void *allocbase;
+    u32   allocprotect;             // (PartitionId and padding after)
+    uz    size;
+    u32   state;
+    u32   protect;
+    u32   type;
+};
+
 struct ByHandleInfo {
     u32 attrs;
     u32 ctime[2];
@@ -218,10 +228,13 @@ struct RenameInfo {                 // and FILE_LINK_INFORMATION
 
 #define W32(r, p) extern "C" __declspec(dllimport) r __stdcall p noexcept
 W32(i32,    BCryptGenRandom(uz, u8 *, u32, u32));
+W32(void,   AcquireSRWLockExclusive(uz *));
 W32(b32,    CancelSynchronousIo(uz));
 W32(b32,    CloseHandle(uz));
 W32(uz,     CreateEventW(uz, b32, b32, c16 *));
 W32(uz,     CreateFileW(c16 *, u32, u32, uz, u32, u32, uz));
+W32(uz,     CreateThread(uz, uz, u32 (__stdcall *)(void *), void *, u32,
+                         u32 *));
 W32(u8,     CreateSymbolicLinkW(c16 *, c16 *, u32));
 W32(uz,     CreateWaitableTimerExW(uz, c16 *, u32, u32));
 W32(b32,    DeviceIoControl(uz, u32, void *, u32, void *, u32, u32 *, uz));
@@ -255,15 +268,19 @@ W32(b32,    QueryPerformanceCounter(i64 *));
 W32(b32,    QueryPerformanceFrequency(i64 *));
 W32(b32,    ReadConsoleW(uz, c16 *, u32, u32 *, void *));
 W32(b32,    ReadFile(uz, u8 *, u32, u32 *, Overlapped *));
+W32(void,   ReleaseSRWLockExclusive(uz *));
 W32(u32,    RtlNtStatusToDosError(i32));
 W32(b32,    SetConsoleCtrlHandler(b32 (__stdcall *)(u32), b32));
 W32(b32,    SetEvent(uz));
 W32(b32,    SetFilePointerEx(uz, i64, i64 *, u32));
 W32(b32,    SetWaitableTimer(uz, i64 *, i32, void *, void *, b32));
+W32(b32,    SleepConditionVariableSRW(uz *, uz *, u32, u32));
 W32(b32,    SwitchToThread());
 W32(void *, VirtualAlloc(void *, uz, u32, u32));
 W32(b32,    VirtualFree(void *, uz, u32));
+W32(uz,     VirtualQuery(void *, MemInfo *, uz));
 W32(u32,    WaitForMultipleObjects(u32, uz *, b32, u32));
+W32(void,   WakeAllConditionVariable(uz *));
 W32(b32,    WriteConsoleW(uz, c16 *, u32, u32 *, void *));
 W32(b32,    WriteFile(uz, u8 *, u32, u32 *, Overlapped *));
 
@@ -562,6 +579,10 @@ struct Os {
     c16 high;                       // console input: a high surrogate
     uz  timer;                      // for sleeps
     i64 qpf;                        // QueryPerformanceFrequency
+    uz  lock;                       // --dap's mailbox: an SRWLOCK
+    uz  cond;                       //   and a CONDITION_VARIABLE
+    b32 (*threadfn)(void *);
+    void *threadctx;
 };
 
 struct OsDir {
@@ -1740,7 +1761,7 @@ static Entry os_readdir(Os *, Arena *a, OsDir *d)
 static void os_closedir(Os *, OsDir *d)
 {
     CloseHandle(d->h);
-    VirtualFree(d, 0, MEM_RELEASE);     // os_free only decommits
+    VirtualFree(d, 0, MEM_RELEASE);
 }
 
 static Handle os_stdio(Os *os, i32 fd)
@@ -1942,9 +1963,15 @@ static byte *os_alloc(iz len)
                                 PAGE_READWRITE);
 }
 
+// A whole block, released, or a block's tail, decommitted.
 static void os_free(byte *p, iz len)
 {
-    VirtualFree(p, (uz)len, MEM_DECOMMIT);
+    MemInfo mi = {};
+    if (VirtualQuery(p, &mi, sizeof(mi)) && mi.allocbase==p) {
+        VirtualFree(p, 0, MEM_RELEASE);
+    } else {
+        VirtualFree(p, (uz)len, MEM_DECOMMIT);
+    }
 }
 
 static Str os_readfile(Os *, Arena scratch, Str path)
@@ -1965,6 +1992,7 @@ static Str os_readfile(Os *, Arena scratch, Str path)
         u32 got = 0;
         if (!ReadFile(h, r.data+r.len, chunk((iz)size-r.len), &got, 0) ||
             !got) {
+            os_free((byte *)r.data, (iz)size + 1);
             r.data = 0;
             break;
         }
@@ -2073,9 +2101,81 @@ static void *os_memhook(void *, void *ptr, iz old, iz size, iz max)
 // x86 entry points may get a misaligned stack; realign it for SSE.
 #if defined(__x86_64__) || defined(__i386__)
 #  define ENTRY extern "C" __attribute((force_align_arg_pointer))
+#  define REALIGN __attribute((force_align_arg_pointer))
 #else
 #  define ENTRY extern "C"
+#  define REALIGN
 #endif
+
+static i32 os_exitcode(i64 status)
+{
+    return status==STATUS_TRAP      ? 3 :
+           status==STATUS_INTERRUPT ? (i32)STATUS_CONTROL_C_EXIT : (i32)status;
+}
+
+static iz os_recv(Os *, u8 *buf, iz cap)
+{
+    u32 n = 0;
+    if (!ReadFile(GetStdHandle((u32)-10), buf, chunk(cap), &n, 0)) {
+        return 0;                   // ERROR_BROKEN_PIPE, at its end
+    }
+    return n;
+}
+
+static b32 os_send(Os *, Str s)
+{
+    uz h = GetStdHandle((u32)-11);
+    for (iz off = 0; off < s.len;) {
+        u32 n = 0;
+        if (WriteFile(h, s.data+off, chunk(s.len-off), &n, 0)) {
+            if (!n) {
+                return 0;
+            }
+        } else if (GetLastError() != ERR_OPERATION_ABORTED) {
+            return 0;               // but Ctrl-C's cancel, onctrl's, is
+        }                           //   meant for the guest's I/O
+        off += n;
+    }
+    return 1;
+}
+
+REALIGN static u32 __stdcall threadmain(void *arg)
+{
+    Os *os = (Os *)arg;
+    while (os->threadfn(os->threadctx)) {}
+    return 0;
+}
+
+static b32 os_thread(Os *os, b32 (*fn)(void *), void *ctx)
+{
+    os->threadfn  = fn;
+    os->threadctx = ctx;
+    uz h = CreateThread(0, 0, threadmain, os, 0, 0);
+    if (h) {
+        CloseHandle(h);
+    }
+    return !!h;
+}
+
+static void os_lock(Os *os)
+{
+    AcquireSRWLockExclusive(&os->lock);
+}
+
+static void os_unlock(Os *os)
+{
+    ReleaseSRWLockExclusive(&os->lock);
+}
+
+static void os_wait(Os *os)
+{
+    SleepConditionVariableSRW(&os->cond, &os->lock, (u32)-1, 0);
+}
+
+static void os_wake(Os *os)
+{
+    WakeAllConditionVariable(&os->cond);
+}
 
 ENTRY void mainCRTStartup()
 {
@@ -2102,6 +2202,5 @@ ENTRY void mainCRTStartup()
     for (; cmd[len]; len++) {}
     Args args = splitcmdline(&a, fromwide(&a, cmd, len));
     i64  r    = run(os, a, args.args, args.nargs);
-    ExitProcess(r==STATUS_TRAP      ? 3 :
-                r==STATUS_INTERRUPT ? STATUS_CONTROL_C_EXIT : (u32)r);
+    ExitProcess((u32)os_exitcode(r));
 }

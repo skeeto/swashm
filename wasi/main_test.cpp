@@ -73,6 +73,26 @@ struct Os {
     u64    clock;                   // monotonic ns
     u64    rng;
     Str    errout;                  // os_print's text
+
+    // --dap: input in chunks of inchunk bytes (0: all at once), output
+    // captured, and the input "thread" run by os_wait on the caller's
+    Str    input;
+    iz     inpos;
+    iz     inchunk;
+    u8    *output;
+    iz     outlen;
+    iz     outcap;
+    b32    sendfail;                // os_send fails
+    i32    failafter;               //   or does after so many sends
+    i32    nsends;
+    b32    midrun;                  // the input thread also runs a step
+                                    //   at each send, as the program runs
+    b32    nothread;                // os_thread fails
+    b32  (*threadfn)(void *);
+    void  *threadctx;
+    b32    threaddone;              // threadfn returned 0
+    b32    inthread;
+    b32    locked;
 };
 
 static Open *gethandle(Os *os, iz h)
@@ -686,11 +706,37 @@ static Str *os_environ(Os *, Arena *a, i32 *n)
     return r;
 }
 
-static Str  os_readfile(Os *, Arena, Str) { return {}; }
+// A regular file of the in-memory file system by host path, mounts or
+// not, copied as the real layers copy it.
+static Str os_readfile(Os *os, Arena, Str path)
+{
+    Inode *d = os->root;
+    while (path.len && path[0]=='/') {
+        path = cuthead(path, 1);
+    }
+    for (;;) {
+        iz   i = findbyte(path, '/');
+        Ent *e = findent(d, i<0 ? path : takehead(path, i));
+        if (!e) {
+            return {};
+        } else if (i < 0) {
+            if (e->node->type != FT_REG) {
+                return {};
+            }
+            Str r  = {};
+            r.data = (u8 *)os_alloc(e->node->len + 1);
+            r.len  = e->node->len;
+            copybytes(r.data, e->node->data, r.len);
+            return r;
+        }
+        d    = e->node;
+        path = cuthead(path, i+1);
+    }
+}
 static void os_free(byte *, iz) {}
 
-// Big blocks for run(), never freed: testoptions resets the pool.
-static byte pool[1<<25];
+// Big blocks for run(), never freed: runargs resets the pool.
+static byte pool[1<<27];
 static iz   pooluse;
 
 static byte *os_alloc(iz len)
@@ -704,7 +750,115 @@ static byte *os_alloc(iz len)
     return r;
 }
 static void os_oninterrupt(Os *, swashm_Exec *) {}
-static void *os_memhook(void *, void *, iz, iz, iz) { return 0; }
+// Linear memory from the pool, its max reserved, up to 4 MiB.
+static void *os_memhook(void *, void *ptr, iz, iz size, iz max)
+{
+    iz cap = max<((iz)1<<22) ? max : (iz)1<<22;
+    if (size > cap) {
+        return 0;
+    } else if (!ptr) {
+        return os_alloc(cap ? cap : 1);
+    }
+    return size ? ptr : 0;
+}
+
+static i32 os_exitcode(i64 status)
+{
+    return status==STATUS_TRAP      ? 134 :
+           status==STATUS_INTERRUPT ? 130 : (i32)status;
+}
+
+static iz os_recv(Os *os, u8 *buf, iz cap)
+{
+    if (!os->inthread) {
+        __builtin_trap();           // only the input thread reads
+    }
+    iz n = os->input.len - os->inpos;
+    n    = os->inchunk && os->inchunk<n ? os->inchunk : n;
+    n    = n<cap ? n : cap;
+    copybytes(buf, os->input.data+os->inpos, n);
+    os->inpos += n;
+    return n;
+}
+
+static b32 os_send(Os *os, Str s)
+{
+    if (os->inthread) {
+        __builtin_trap();           // only the program's thread writes
+    } else if (os->sendfail || (os->failafter && os->nsends>=os->failafter)) {
+        return 0;
+    }
+    os->nsends++;
+    if (os->midrun && os->threadfn && !os->threaddone && !os->locked) {
+        os->inthread   = 1;         // input arriving meanwhile
+        os->threaddone = !os->threadfn(os->threadctx);
+        os->inthread   = 0;
+    }
+    if (s.len > os->outcap-os->outlen) {
+        iz cap = os->outcap ? os->outcap : 1<<12;
+        while (s.len > cap-os->outlen) {
+            cap *= 2;
+        }
+        u8 *out = alloc<u8>(&os->arena, cap);
+        copybytes(out, os->output, os->outlen);
+        os->output = out;
+        os->outcap = cap;
+    }
+    copybytes(os->output+os->outlen, s.data, s.len);
+    os->outlen += s.len;
+    return 1;
+}
+
+static b32 os_thread(Os *os, b32 (*fn)(void *), void *ctx)
+{
+    if (os->threadfn) {
+        __builtin_trap();           // one thread
+    }
+    os->threadfn  = fn;
+    os->threadctx = ctx;
+    return !os->nothread;
+}
+
+static void os_lock(Os *os)
+{
+    if (os->locked) {
+        __builtin_trap();           // not recursive
+    }
+    os->locked = 1;
+}
+
+static void os_unlock(Os *os)
+{
+    if (!os->locked) {
+        __builtin_trap();
+    }
+    os->locked = 0;
+}
+
+// Waiting, the program's thread lets the input thread run a step. The
+// input thread itself never waits here: that would be a full mailbox,
+// which the tests' inputs never fill.
+static void os_wait(Os *os)
+{
+    if (!os->locked || os->inthread || os->threaddone) {
+        __builtin_trap();           // unlocked, or a wait forever
+    }
+    os->locked   = 0;
+    os->inthread = 1;
+    os->threaddone = !os->threadfn(os->threadctx);
+    os->inthread = 0;
+    if (os->locked) {
+        __builtin_trap();           // a step left it locked
+    }
+    os->locked = 1;
+}
+
+static void os_wake(Os *os)
+{
+    if (!os->locked) {
+        __builtin_trap();           // a wake outside the lock
+    }
+}
 
 static void os_print(Os *os, Str s)
 {
@@ -832,7 +986,7 @@ static Fixture *newfixture(Arena *a, u8 *mem, iz cap)
     perm.beg = alloc<byte>(a, cap);
     perm.end = perm.beg + cap;
     Buf *err = newbuf(a, os, 256);
-    t->w = newwasi(os, perm, &o, scratch, err);
+    t->w = newwasi(os, perm, &o, scratch, err, 0);
     t->m = {mem, MEMLEN};
     if (!t->w) {
         __builtin_trap();
@@ -852,6 +1006,136 @@ static void closeall(Fixture *t)
     if (t->os->live) {
         __builtin_trap();           // a leaked handle or stream
     }
+}
+
+
+// run() with these arguments: its status, its diagnostics in errout.
+static i64 runargs(Fixture *t, Arena a, Str *argv, i32 argc)
+{
+    // On failure run() leaves to the process exit what it opened: close
+    // those handles here, all of them past the fixture's own
+    Os  *os     = t->os;
+    i32  nopens = os->nopens;
+    b32 *was    = alloc<b32>(&a, OPENMAX+8);
+    for (i32 h = 0; h < nopens; h++) {
+        was[h] = os->opens[h].live;
+    }
+    pooluse    = 0;
+    os->errout = {};
+    i64 r = run(os, a, argv, argc);
+    for (i32 h = 3; h < os->nopens; h++) {
+        if (os->opens[h].live && (h>=nopens || !was[h])) {
+            os_close(os, h);
+        }
+    }
+    return r;
+}
+
+
+// --dap sessions. A script is lines of JSON requests, each given its
+// seq and type, framed and fed to run() as its input; the messages it
+// sends are parsed and must match the expected lines in order, each a
+// later message than the last: every member an expected object names,
+// recursively, arrays element by element and of the same length, and a
+// string ending in * by its prefix.
+
+#include "tests/dap/programs.inc"
+
+struct DapRun {
+    i64   status;
+    Json *msgs[4096];
+    i32   nmsgs;
+    b32   bad;                      // output not framed messages
+};
+
+// Run input with the arguments (space-separated) after "-R 8", and
+// --dap last unless they hold it, each test program at prog/NAME.wasm,
+// spin's and louder's only if asked for (not by fuzz_dap).
+static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
+                      b32 spin = 1)
+{
+    Os *os = t->os;
+    struct {
+        Str name;
+        Str bytes;
+    } progs[] = {
+        {"prog/calc.wasm",   {dap_calc,   countof(dap_calc)}},
+        {"prog/echo.wasm",   {dap_echo,   countof(dap_echo)}},
+        {"prog/throw.wasm",  {dap_throw,  countof(dap_throw)}},
+        {"prog/values.wasm", {dap_values, countof(dap_values)}},
+        {"prog/spin.wasm",   {dap_spin,   countof(dap_spin)}},
+        {"prog/start.wasm",  {dap_start,  countof(dap_start)}},
+        {"prog/trap.wasm",   {dap_trap,   countof(dap_trap)}},
+        {"prog/renum.wasm",  {dap_renum,  countof(dap_renum)}},
+        {"prog/split.wasm",  {dap_split,  countof(dap_split)}},
+        {"prog/names.wasm",  {dap_names,  countof(dap_names)}},
+        {"prog/loud.wasm",   {dap_loud,   countof(dap_loud)}},
+        {"prog/louder.wasm", {dap_louder, countof(dap_louder)}},
+        {"prog/reads.wasm",  {dap_reads,  countof(dap_reads)}},
+        {"prog/in.txt",      "in\xe2\x82"},
+    };
+    for (iz i = 0; i < countof(progs); i++) {
+        if (!spin && (progs[i].name==Str("prog/spin.wasm") ||
+                      progs[i].name==Str("prog/louder.wasm"))) {
+            continue;
+        }
+        mknode(os, progs[i].name, FT_REG, progs[i].bytes);
+    }
+
+    Str *argv = alloc<Str>(a, 16);
+    i32  argc = 0;
+    argv[argc++] = "swashm-wasi";
+    argv[argc++] = "-R";
+    argv[argc++] = "8";
+    b32 hasdap = 0;
+    while (opts.len && argc<14) {
+        iz i = findbyte(opts, ' ');
+        argv[argc] = i<0 ? opts : takehead(opts, i);
+        hasdap |= argv[argc++] == Str("--dap");
+        opts = cuthead(opts, i<0 ? opts.len : i+1);
+    }
+    if (!hasdap) {
+        argv[argc++] = "--dap";
+    }
+
+    os->input      = input;
+    os->inpos      = 0;
+    os->output     = 0;
+    os->outlen     = os->outcap = 0;
+    os->threadfn   = 0;
+    os->threaddone = 0;
+    DapRun *r = alloc<DapRun>(a);
+    r->status = runargs(t, *a, argv, argc);
+    if (os->locked || os->inthread) {
+        __builtin_trap();           // left the lock held
+    }
+
+    Str out = {os->output, os->outlen};
+    while (out.len && r->nmsgs<countof(r->msgs)) {
+        iz end = -1;
+        for (iz i = 0; i+3 < out.len; i++) {
+            if (out[i]=='\r' && out[i+1]=='\n' && out[i+2]=='\r' &&
+                out[i+3]=='\n') {
+                end = i;
+                break;
+            }
+        }
+        // Its own header, unbounded: output may exceed MSGMAX
+        Str pre = "Content-Length: ";
+        iz  len = end>pre.len && takehead(out, pre.len)==pre ? 0 : -1;
+        for (iz i = pre.len; len>=0 && i<end; i++) {
+            len = out[i]<'0' || out[i]>'9' ? -1 : len*10 + (out[i] - '0');
+        }
+        if (len<0 || len>out.len-end-4) {
+            r->bad = 1;
+            break;
+        }
+        Json *msg = jsonparse(a, {out.data+end+4, len});
+        r->bad |= !msg;
+        r->msgs[r->nmsgs++] = msg;
+        out = cuthead(out, end+4+len);
+    }
+    return r;
 }
 
 
@@ -1391,28 +1675,6 @@ static void testmisc(Fixture *t)
     expect(t->w->exitcode, 42);
 }
 
-// run() with these arguments: its status, its diagnostics in errout.
-static i64 runargs(Fixture *t, Arena a, Str *argv, i32 argc)
-{
-    // On failure run() leaves to the process exit what it opened: close
-    // those handles here, all of them past the fixture's own
-    Os  *os     = t->os;
-    i32  nopens = os->nopens;
-    b32 *was    = alloc<b32>(&a, OPENMAX+8);
-    for (i32 h = 0; h < nopens; h++) {
-        was[h] = os->opens[h].live;
-    }
-    pooluse    = 0;
-    os->errout = {};
-    i64 r = run(os, a, argv, argc);
-    for (i32 h = 3; h < os->nopens; h++) {
-        if (os->opens[h].live && (h>=nopens || !was[h])) {
-            os_close(os, h);
-        }
-    }
-    return r;
-}
-
 static b32 startswith(Str s, Str prefix)
 {
     return s.len>=prefix.len && takehead(s, prefix.len)==prefix;
@@ -1477,6 +1739,944 @@ static void testoptions(Fixture *t)
     expect(env[3]==Str("X=2"), 1);
 }
 
+
+static b32 jsonmatch(Json *want, Json *got)
+{
+    if (!got) {
+        return 0;
+    }
+    switch (want->type) {
+    case JSON_OBJECT:
+        if (got->type != JSON_OBJECT) {
+            return 0;
+        }
+        for (Json *m = want->child; m; m = m->next) {
+            if (!jsonmatch(m, jsonget(got, m->key))) {
+                return 0;
+            }
+        }
+        return 1;
+    case JSON_ARRAY: {
+        if (got->type!=JSON_ARRAY || got->len!=want->len) {
+            return 0;
+        }
+        Json *g = got->child;
+        for (Json *w = want->child; w; w = w->next, g = g->next) {
+            if (!jsonmatch(w, g)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    case JSON_STRING: {
+        Str w = want->str;
+        if (got->type != JSON_STRING) {
+            return 0;
+        } else if (w.len && w[w.len-1]=='*') {
+            w.len--;
+            return got->str.len>=w.len && takehead(got->str, w.len)==w;
+        }
+        return got->str == w;
+    }
+    case JSON_NUMBER:
+        return got->type==JSON_NUMBER && got->str==want->str;
+    }
+    return got->type == want->type;
+}
+
+static Str nextline(Str *s)
+{
+    iz  i = findbyte(*s, '\n');
+    Str r = i<0 ? *s : takehead(*s, i);
+    *s    = cuthead(*s, i<0 ? s->len : i+1);
+    return r;
+}
+
+// The script's requests, framed.
+static Str framescript(Arena *a, Str script)
+{
+    Out *o   = newout(a, 1<<12);
+    i64  seq = 0;
+    while (script.len) {
+        Str line = nextline(&script);
+        if (!line.len) {
+            continue;
+        }
+        Out *body = newout(a, 256);
+        put(body, "{\"seq\":");
+        puti64(body, ++seq);
+        put(body, ",\"type\":\"request\",");
+        put(body, cuthead(line, 1));
+        put(o, "Content-Length: ");
+        puti64(o, body->len);
+        put(o, "\r\n\r\n");
+        put(o, outstr(body));
+    }
+    return outstr(o);
+}
+
+static void dapexpect(Fixture *t, Arena a, DapRun *r, Str name, Str want,
+                      i32 line)
+{
+    i32 at = 0;
+    while (want.len) {
+        Str w = nextline(&want);
+        if (!w.len) {
+            continue;
+        }
+        b32 none = w[0] == '!';     // no message after the last match
+        w = cuthead(w, none);
+        Json *wj = jsonparse(&a, w);
+        if (!wj) {
+            fprintf(stderr, "main_test.cpp:%d: bad expectation: %.*s\n",
+                    line, (int)w.len, w.cdata);
+            failures++;
+            return;
+        }
+        if (none) {
+            for (i32 i = at; i < r->nmsgs; i++) {
+                if (jsonmatch(wj, r->msgs[i])) {
+                    fprintf(stderr, "main_test.cpp:%d: %.*s: unwanted "
+                            "message %.*s\n", line, (int)name.len,
+                            name.cdata, (int)w.len, w.cdata);
+                    failures++;
+                    return;
+                }
+            }
+            continue;
+        }
+        for (; at<r->nmsgs && !jsonmatch(wj, r->msgs[at]); at++) {}
+        if (at == r->nmsgs) {
+            Str out = {t->os->output, t->os->outlen};
+            fprintf(stderr, "main_test.cpp:%d: %.*s: no message %.*s "
+                    "after the last match in:\n%.*s\n", line,
+                    (int)name.len, name.cdata, (int)w.len, w.cdata,
+                    (int)out.len, out.cdata);
+            failures++;
+            return;
+        }
+        at++;
+    }
+}
+
+static void dapcheck(Fixture *t, Str name, Str opts, Str script, Str want,
+                     i64 status, i32 line)
+{
+    Arena   a = t->w->scratch;
+    DapRun *r = rundap(t, &a, opts, framescript(&a, script));
+    check(r->status, status, line, "status");
+    check(r->bad, 0, line, "framing");
+    dapexpect(t, a, r, name, want, line);
+}
+
+#define dap(name, opts, script, want) \
+    dapcheck(t, name, opts, script, want, 0, __LINE__)
+
+static void testdap(Fixture *t)
+{
+    dap("initialize", "",
+        R"J({"command":"initialize","arguments":{"adapterID":"x"}})J",
+        R"J({"seq":1,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"supportsConfigurationDoneRequest":true,"exceptionBreakpointFilters":[{"filter":"trap","default":true},{"filter":"throw","default":false},{"filter":"uncaught","default":true},{"filter":"fuel","default":true}]}})J");
+
+    dap("launch errors", "", R"J(
+{"command":"launch","arguments":{}}
+{"command":"launch","arguments":{"program":"prog/none.wasm"}}
+{"command":"launch","arguments":{"program":"prog/in.txt"}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","args":[1]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","mounts":["/nonesuch"]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","env":{"A":1}}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","fuel":-1}}
+{"command":"configurationDone"}
+{"command":"stackTrace"}
+{"command":"bogus"}
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+)J", R"J(
+{"request_seq":1,"success":false,"message":"launch: no program"}
+{"request_seq":2,"success":false,"message":"launch: cannot read prog/none.wasm"}
+{"request_seq":3,"success":false,"message":"launch: prog/in.txt: *"}
+{"request_seq":4,"success":false,"message":"launch: args holds a non-string"}
+{"request_seq":5,"success":false,"message":"launch: cannot mount /nonesuch"}
+{"request_seq":6,"success":false,"message":"launch: env values are strings or null"}
+{"request_seq":7,"success":false,"message":"launch: fuel is a non-negative integer"}
+{"request_seq":8,"success":false,"command":"configurationDone"}
+{"request_seq":9,"success":false,"message":"not stopped"}
+{"request_seq":10,"success":false,"message":"unsupported request"}
+{"request_seq":11,"success":true}
+{"type":"event","event":"initialized"}
+{"request_seq":12,"success":false,"message":"launch: already launched"}
+)J");
+
+    dap("run", "", R"J(
+{"command":"initialize","arguments":{}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"configurationDone"}
+{"command":"threads"}
+)J", R"J(
+{"command":"launch","success":true}
+{"event":"initialized"}
+{"command":"configurationDone","success":true}
+{"command":"threads","body":{"threads":[{"id":1,"name":"main"}]}}
+{"event":"output","body":{"category":"stdout","output":"hello\n"}}
+{"event":"exited","body":{"exitCode":0}}
+{"event":"terminated"}
+)J");
+
+    dap("command line", "-f 1000000 --dap prog/calc.wasm a b", R"J(
+{"command":"launch","arguments":{"stopOnEntry":true}}
+{"command":"configurationDone"}
+{"command":"variables","arguments":{"variablesReference":4}}
+{"command":"evaluate","arguments":{"expression":"fuel"}}
+{"command":"disconnect"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"entry","threadId":1}}
+{"command":"variables","body":{"variables":[{"name":"fuel","value":"99998*"}]}}
+{"command":"evaluate","body":{"result":"99998*"}}
+{"command":"disconnect","success":true}
+)J");
+
+    dap("entry", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm","stopOnEntry":true}}
+{"command":"configurationDone"}
+{"command":"threads"}
+{"command":"stackTrace","arguments":{"threadId":1}}
+{"command":"continue","arguments":{"threadId":1}}
+)J", R"J(
+{"event":"stopped","body":{"reason":"entry","threadId":1,"allThreadsStopped":true}}
+{"command":"threads","success":true}
+{"command":"stackTrace","body":{"stackFrames":[{"id":1,"name":"$_start","source":{"name":"calc.wasm.wat","sourceReference":1},"line":33,"column":1,"instructionPointerReference":"0xa3"}],"totalFrames":1}}
+{"command":"continue","body":{"allThreadsContinued":true}}
+{"event":"output","body":{"output":"hello\n"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("function breakpoints", "", R"J(
+{"command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"square"}]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"square"},{"name":"$sum"},{"name":"func[3]"},{"name":"fd_write"},{"name":"nope"},{"name":"_start"},{"name":"2"},{"name":"func[9]"},{"name":"sum","condition":"1"}]}}
+{"command":"configurationDone"}
+{"command":"stackTrace"}
+{"command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"square"}]}}
+{"command":"continue"}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"continue"}
+{"command":"continue"}
+{"command":"setFunctionBreakpoints","arguments":{"breakpoints":[]}}
+{"command":"continue"}
+)J", R"J(
+{"command":"setFunctionBreakpoints","body":{"breakpoints":[{"id":1,"verified":false,"message":"no program yet"}]}}
+{"command":"setFunctionBreakpoints","body":{"breakpoints":[{"id":2,"verified":true,"line":5,"instructionReference":"0x75"},{"id":3,"verified":true,"line":11,"instructionReference":"0x7f"},{"id":4,"verified":true,"line":33},{"id":5,"verified":false,"message":"an import, not in Wasm"},{"id":6,"verified":false,"message":"no such function"},{"id":7,"verified":true,"line":33},{"id":8,"verified":true,"line":11},{"id":9,"verified":false,"message":"no such function"},{"id":10,"verified":false,"message":"no conditions"}]}}
+{"event":"stopped","body":{"reason":"breakpoint","hitBreakpointIds":[4,7]}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$_start"}]}}
+{"event":"stopped","body":{"reason":"breakpoint","hitBreakpointIds":[11]}}
+{"command":"stackTrace","body":{"stackFrames":[{"id":1,"name":"$square","line":5}],"totalFrames":3}}
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"command":"setFunctionBreakpoints","body":{"breakpoints":[]}}
+{"event":"exited","body":{"exitCode":0}}
+{"command":"continue","success":false,"message":"not stopped"}
+)J");
+
+    dap("line breakpoints", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[{"line":1},{"line":9},{"line":20},{"line":999},{"line":5,"logMessage":"x"}]}}
+{"command":"setBreakpoints","arguments":{"source":{"path":"/src/calc.c"},"breakpoints":[{"line":3}]}}
+{"command":"setBreakpoints","arguments":{"source":{"name":"calc.wasm.wat"},"breakpoints":[{"line":20}]}}
+{"command":"configurationDone"}
+{"command":"stackTrace"}
+{"command":"continue"}
+{"command":"continue"}
+{"command":"continue"}
+{"command":"continue"}
+)J", R"J(
+{"command":"setBreakpoints","body":{"breakpoints":[{"verified":true,"line":5,"instructionReference":"0x75"},{"verified":true,"line":11,"instructionReference":"0x7f"},{"verified":true,"line":20,"instructionReference":"0x90"},{"verified":false,"message":"no instruction there runs"},{"verified":false,"message":"no conditions or log points"}]}}
+{"command":"setBreakpoints","body":{"breakpoints":[{"verified":false,"message":"not swashm-wasi's listing"}]}}
+{"command":"setBreakpoints","body":{"breakpoints":[{"verified":true,"line":20}]}}
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$sum","line":20,"instructionPointerReference":"0x90"},{"name":"$_start"}],"totalFrames":2}}
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("instruction breakpoints", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"setInstructionBreakpoints","arguments":{"breakpoints":[{"instructionReference":"0x76"},{"instructionReference":"0x70","offset":32},{"instructionReference":"x"},{"instructionReference":"0x100000"}]}}
+{"command":"configurationDone"}
+{"command":"stackTrace","arguments":{"levels":1}}
+)J", R"J(
+{"command":"setInstructionBreakpoints","body":{"breakpoints":[{"verified":true,"instructionReference":"0x77","line":6},{"verified":true,"instructionReference":"0x90"},{"verified":false},{"verified":false}]}}
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$square","instructionPointerReference":"0x77"}]}}
+)J");
+
+    dap("next", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[{"line":19}]}}
+{"command":"configurationDone"}
+{"command":"next","arguments":{"threadId":1,"granularity":"instruction"}}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[]}}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"command":"next","success":true}
+{"event":"stopped","body":{"reason":"step"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$sum","line":20}],"totalFrames":2}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("stepIn and stepOut", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[{"line":19}]}}
+{"command":"configurationDone"}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[]}}
+{"command":"stepIn"}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"stepIn"}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"stepOut"}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"stepOut"}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"stepOut"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"event":"stopped","body":{"reason":"step"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$square","line":5}],"totalFrames":3}}
+{"event":"stopped","body":{"reason":"step"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$square","line":6}],"totalFrames":3}}
+{"event":"stopped","body":{"reason":"step"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$sum","line":20}],"totalFrames":2}}
+{"event":"stopped","body":{"reason":"step"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$_start","line":47}],"totalFrames":1}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("views", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[{"line":20}]}}
+{"command":"configurationDone"}
+{"command":"continue"}
+{"command":"scopes","arguments":{"frameId":1}}
+{"command":"variables","arguments":{"variablesReference":1}}
+{"command":"variables","arguments":{"variablesReference":2}}
+{"command":"variables","arguments":{"variablesReference":3}}
+{"command":"variables","arguments":{"variablesReference":1,"start":1,"count":1}}
+{"command":"scopes","arguments":{"frameId":2}}
+{"command":"variables","arguments":{"variablesReference":6}}
+{"command":"scopes","arguments":{"frameId":3}}
+{"command":"variables","arguments":{"variablesReference":99}}
+{"command":"readMemory","arguments":{"memoryReference":"mem0","offset":16,"count":6}}
+{"command":"readMemory","arguments":{"memoryReference":"mem0","offset":65534,"count":4}}
+{"command":"readMemory","arguments":{"memoryReference":"mem1","count":4}}
+{"command":"evaluate","arguments":{"expression":"1+1"}}
+{"command":"exceptionInfo","arguments":{"threadId":1}}
+{"command":"disconnect"}
+)J", R"J(
+{"command":"scopes","body":{"scopes":[{"name":"Locals","variablesReference":1,"namedVariables":3},{"name":"Stack","variablesReference":2},{"name":"Globals","variablesReference":3},{"name":"Fuel","variablesReference":4}]}}
+{"command":"variables","body":{"variables":[{"name":"$n","value":"4 (0x00000004)","type":"i32"},{"name":"$i","value":"1 (0x00000001)"},{"name":"$acc","value":"0 (0x00000000)"}]}}
+{"command":"variables","body":{"variables":[{"name":"0","value":"0 (0x00000000)"},{"name":"1","value":"1 (0x00000001)"}]}}
+{"command":"variables","body":{"variables":[{"name":"$total \"total\"","value":"0 (0x00000000)","type":"i32"},{"name":"memory 0","value":"1 pages","memoryReference":"mem0"}]}}
+{"command":"variables","body":{"variables":[{"name":"$i"}]}}
+{"command":"scopes","body":{"scopes":[{"variablesReference":5},{"variablesReference":6},{"variablesReference":7},{"variablesReference":8}]}}
+{"command":"variables","body":{"variables":[]}}
+{"command":"scopes","success":false,"message":"no such frame"}
+{"command":"variables","success":false}
+{"command":"readMemory","body":{"address":"0x10","unreadableBytes":0,"data":"aGVsbG8K"}}
+{"command":"readMemory","body":{"unreadableBytes":2,"data":"AAA="}}
+{"command":"readMemory","success":false}
+{"command":"evaluate","success":false}
+{"command":"exceptionInfo","success":false,"message":"not stopped at an exception"}
+{"command":"disconnect","success":true}
+)J");
+
+    dap("listing", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"source","arguments":{"sourceReference":1}}
+{"command":"source","arguments":{"source":{"sourceReference":1}}}
+{"command":"source","arguments":{"sourceReference":2}}
+{"command":"disassemble","arguments":{"memoryReference":"0x75","instructionOffset":-1,"instructionCount":3}}
+{"command":"disassemble","arguments":{"memoryReference":"0x7f","offset":0,"instructionCount":2}}
+)J", R"J(
+{"command":"source","body":{"content":";; calc.wasm: its code, an instruction a line (swashm-wasi --dap)\n(import \"wasi_snapshot_preview1\" \"fd_write\" (func $fd_write (;0;) (param i32 i32 i32 i32) (result i32)))\n\n(func $square (;1;) (param i32) (result i32)\n  local.get $x\n  local.get $x\n  i32.mul\nend)\n\n(func $sum (;2;) (param i32) (result i32)\n  block\n    loop\n      local.get $i\n*"}}
+{"command":"source","success":true}
+{"command":"source","success":false}
+{"command":"disassemble","body":{"instructions":[{"address":"0x74","presentationHint":"invalid"},{"address":"0x75","instructionBytes":"20 00","instruction":"local.get $x","symbol":"$square","line":5},{"address":"0x77","instruction":"local.get $x"}]}}
+{"command":"disassemble","body":{"instructions":[{"address":"0x7f","instruction":"block","symbol":"$sum"},{"address":"0x81","instruction":"loop"}]}}
+)J");
+
+    dap("values", "", R"J(
+{"command":"launch","arguments":{"program":"prog/values.wasm"}}
+{"command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"show"}]}}
+{"command":"configurationDone"}
+{"command":"variables","arguments":{"variablesReference":1}}
+{"command":"variables","arguments":{"variablesReference":3}}
+{"command":"stepOut"}
+{"command":"next"}
+{"command":"next"}
+{"command":"next"}
+{"command":"next"}
+{"command":"variables","arguments":{"variablesReference":2}}
+)J", R"J(
+{"command":"variables","body":{"variables":[{"name":"$a","value":"-5 (0xfffffffb)","type":"i32"},{"name":"$b","value":"4886718345 (0x0000000123456789)","type":"i64"},{"name":"$c","value":"0.100000001 (0x3dcccccd)","type":"f32"},{"name":"$d","value":"-1e+300 (0xfe37e43c8800759c)","type":"f64"},{"name":"$e","value":"i32x4 0x00000001 0x00000002 0x00000003 0xffffffff","type":"v128"},{"name":"$f","value":"func","type":"funcref"},{"name":"$g","value":"null","type":"externref"}]}}
+{"command":"variables","body":{"variables":[{"name":"$pi","value":"3.14159265358979 (0x400921fb54442d18)","type":"f64"},{"name":"$big","value":"-1 (0xffffffffffffffff)","type":"i64"},{"name":"memory 0"}]}}
+{"command":"variables","body":{"variables":[{"value":"nan (0x7fc00000)"},{"value":"inf (0x7ff0000000000000)"},{"value":"1e-7 (0x3e7ad7f29abcaf48)"},{"value":"123456.5 (0x40fe240800000000)"}]}}
+)J");
+
+    dap("trap", "", R"J(
+{"command":"launch","arguments":{"program":"prog/trap.wasm"}}
+{"command":"configurationDone"}
+{"command":"exceptionInfo","arguments":{"threadId":1}}
+{"command":"stackTrace"}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception","description":"integer divide by zero"}}
+{"command":"exceptionInfo","body":{"exceptionId":"trap","description":"integer divide by zero","breakMode":"always"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$inner"},{"name":"$outer"},{"name":"func[2]"}],"totalFrames":3}}
+{"event":"output","body":{"category":"stderr","output":"swashm-wasi: trap: integer divide by zero\n  #0 func 0 \"inner\" at offset 0x40\n*"}}
+{"event":"exited","body":{"exitCode":134}}
+{"event":"terminated"}
+)J");
+
+    dap("trap unfiltered", "", R"J(
+{"command":"launch","arguments":{"program":"prog/trap.wasm"}}
+{"command":"setExceptionBreakpoints","arguments":{"filters":[]}}
+{"command":"configurationDone"}
+)J", R"J(
+{"command":"setExceptionBreakpoints","body":{"breakpoints":[]}}
+{"event":"output","body":{"category":"stderr"}}
+{"event":"exited","body":{"exitCode":134}}
+)J");
+
+    dap("exceptions", "", R"J(
+{"command":"launch","arguments":{"program":"prog/throw.wasm"}}
+{"command":"setExceptionBreakpoints","arguments":{"filters":["throw"],"filterOptions":[{"filterId":"uncaught"}]}}
+{"command":"configurationDone"}
+{"command":"exceptionInfo"}
+{"command":"stackTrace"}
+{"command":"continue"}
+{"command":"exceptionInfo"}
+{"command":"continue"}
+)J", R"J(
+{"command":"setExceptionBreakpoints","body":{"breakpoints":[{"verified":true},{"verified":true}]}}
+{"event":"stopped","body":{"reason":"exception","description":"exception thrown: 7 (0x00000007)"}}
+{"command":"exceptionInfo","body":{"exceptionId":"throw","breakMode":"always"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$thrower"},{"name":"$catcher"},{"name":"$_start"}]}}
+{"event":"stopped","body":{"reason":"exception","description":"exception thrown, uncaught: 7 (0x00000007)"}}
+{"command":"exceptionInfo","body":{"exceptionId":"uncaught","breakMode":"unhandled"}}
+{"event":"output","body":{"category":"stderr","output":"swashm-wasi: uncaught exception\n*"}}
+{"event":"exited","body":{"exitCode":134}}
+)J");
+
+    dap("uncaught only", "", R"J(
+{"command":"launch","arguments":{"program":"prog/throw.wasm"}}
+{"command":"configurationDone"}
+{"command":"stackTrace"}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception","description":"exception thrown, uncaught*"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$thrower"},{"name":"$_start"}]}}
+{"event":"exited","body":{"exitCode":134}}
+)J");
+
+    dap("fuel", "", R"J(
+{"command":"launch","arguments":{"program":"prog/spin.wasm","fuel":100}}
+{"command":"configurationDone"}
+{"command":"exceptionInfo"}
+{"command":"variables","arguments":{"variablesReference":4}}
+{"command":"evaluate","arguments":{"expression":"fuel = x"}}
+{"command":"evaluate","arguments":{"expression":"fuel += 50"}}
+{"command":"continue"}
+{"command":"exceptionInfo"}
+{"command":"setExceptionBreakpoints","arguments":{"filters":[]}}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception","description":"out of fuel: the next step needs *"}}
+{"command":"exceptionInfo","body":{"exceptionId":"fuel"}}
+{"command":"variables","body":{"variables":[{"name":"fuel"},{"name":"need"}]}}
+{"command":"evaluate","success":false,"message":"fuel = N, fuel += N or fuel = unlimited"}
+{"command":"evaluate","success":true}
+{"event":"stopped","body":{"reason":"exception","description":"out of fuel*"}}
+{"command":"exceptionInfo","body":{"exceptionId":"fuel"}}
+{"event":"output","body":{"category":"stderr","output":"swashm-wasi: out of fuel*"}}
+{"event":"exited","body":{"exitCode":134}}
+)J");
+
+    dap("refuel", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm","fuel":10}}
+{"command":"configurationDone"}
+{"command":"evaluate","arguments":{"expression":"fuel = unlimited"}}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception"}}
+{"command":"evaluate","body":{"result":"unlimited"}}
+{"event":"output","body":{"output":"hello\n"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("pause", "", R"J(
+{"command":"launch","arguments":{"program":"prog/spin.wasm"}}
+{"command":"configurationDone"}
+{"command":"pause","arguments":{"threadId":1}}
+{"command":"stackTrace"}
+{"command":"pause","arguments":{"threadId":1}}
+{"command":"next"}
+{"command":"terminate"}
+)J", R"J(
+{"command":"configurationDone","success":true}
+{"command":"pause","success":true}
+{"event":"stopped","body":{"reason":"pause"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"func[0]"}]}}
+{"command":"pause","success":true}
+{"event":"stopped","body":{"reason":"step"}}
+{"command":"terminate","success":true}
+{"event":"exited","body":{"exitCode":130}}
+{"event":"terminated"}
+)J");
+
+    dap("pause before running", "", R"J(
+{"command":"launch","arguments":{"program":"prog/spin.wasm"}}
+{"command":"pause"}
+{"command":"configurationDone"}
+{"command":"disconnect"}
+)J", R"J(
+{"command":"pause","success":true}
+{"event":"stopped","body":{"reason":"pause"}}
+{"command":"disconnect","success":true}
+)J");
+
+    dap("disconnect while running", "", R"J(
+{"command":"launch","arguments":{"program":"prog/spin.wasm"}}
+{"command":"configurationDone"}
+{"command":"disconnect"}
+{"command":"threads"}
+)J", R"J(
+{"command":"configurationDone","success":true}
+{"command":"disconnect","success":true}
+)J");
+
+    dap("input ends at a stop", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm","stopOnEntry":true}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"entry"}}
+)J");
+
+    dap("stdio", "", R"J(
+{"command":"launch","arguments":{"program":"prog/echo.wasm","stdin":"prog/in.txt"}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"output","body":{"category":"stdout","output":"caf"}}
+{"event":"output","body":{"category":"stdout","output":"\u00e9 \ufffd\n"}}
+{"event":"output","body":{"category":"stdout","output":"in"}}
+{"event":"output","body":{"category":"stderr","output":" \ufffd\n"}}
+{"event":"output","body":{"category":"stdout","output":"\ufffd\ufffd"}}
+{"event":"exited","body":{"exitCode":3}}
+)J");
+
+    dap("no stdin", "", R"J(
+{"command":"launch","arguments":{"program":"prog/echo.wasm","stdin":"prog/none"}}
+{"command":"launch","arguments":{"program":"prog/echo.wasm"}}
+{"command":"configurationDone"}
+)J", R"J(
+{"command":"launch","success":false,"message":"launch: cannot read stdin prog/none"}
+{"event":"output","body":{"output":"caf"}}
+{"event":"exited","body":{"exitCode":3}}
+)J");
+
+    dap("start function", "", R"J(
+{"command":"launch","arguments":{"program":"prog/start.wasm","stopOnEntry":true}}
+{"command":"configurationDone"}
+{"command":"stackTrace"}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"entry"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$init"}],"totalFrames":1}}
+{"event":"output","body":{"output":"start\n"}}
+{"event":"exited","body":{"exitCode":9}}
+)J");
+
+    dap("noDebug", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm","noDebug":true,"stopOnEntry":true}}
+{"command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"square"}]}}
+{"command":"configurationDone"}
+)J", R"J(
+{"command":"setFunctionBreakpoints","body":{"breakpoints":[{"verified":false}]}}
+{"event":"output","body":{"output":"hello\n"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("renumbered stdio", "", R"J(
+{"command":"launch","arguments":{"program":"prog/renum.wasm","mounts":["prog"]}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"output","body":{"category":"stdout","output":"x\n"}}
+{"event":"output","body":{"category":"stderr","output":"e\n"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("a sequence across an event", "", R"J(
+{"command":"launch","arguments":{"program":"prog/split.wasm"}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"output","body":{"category":"stdout","output":"aaaa*"}}
+{"event":"output","body":{"category":"stdout","output":"\u20ac"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("names shown", "", R"J(
+{"command":"launch","arguments":{"program":"prog/names.wasm"}}
+{"command":"source","arguments":{"sourceReference":1}}
+{"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[{"line":6},{"line":8},{"line":4}]}}
+{"command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"name":"bad\nname"},{"name":""}]}}
+{"command":"configurationDone"}
+{"command":"continue"}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"continue"}
+)J", R"J(
+{"command":"source","body":{"content":";; names.wasm: its code, an instruction a line (swashm-wasi --dap)\n\n(func $bad?name (;0;) (result i32)\n  i32.const 1\n  return\n*"}}
+{"command":"setBreakpoints","body":{"breakpoints":[{"verified":false,"message":"no instruction there runs"},{"verified":false},{"verified":true,"line":4}]}}
+{"command":"setFunctionBreakpoints","body":{"breakpoints":[{"verified":true,"line":12},{"verified":true,"line":4},{"verified":true,"line":12}]}}
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..."}]}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("noDebug, stopped by requests", "", R"J(
+{"command":"launch","arguments":{"program":"prog/spin.wasm","noDebug":true}}
+{"command":"configurationDone"}
+{"command":"stackTrace"}
+{"command":"pause"}
+{"command":"threads"}
+{"command":"disconnect"}
+)J", R"J(
+{"command":"configurationDone","success":true}
+{"command":"stackTrace","success":false,"message":"not stopped"}
+{"command":"pause","success":false,"message":"pause: running without debugging"}
+{"command":"threads","success":true}
+{"command":"disconnect","success":true}
+)J");
+
+    dap("noDebug, terminated", "", R"J(
+{"command":"launch","arguments":{"program":"prog/spin.wasm","noDebug":true,"fuel":100000000}}
+{"command":"configurationDone"}
+{"command":"terminate"}
+)J", R"J(
+{"command":"terminate","success":true}
+{"event":"exited","body":{"exitCode":130}}
+{"event":"terminated"}
+)J");
+
+    dap("noDebug, out of fuel across slices", "", R"J(
+{"command":"launch","arguments":{"program":"prog/spin.wasm","noDebug":true,"fuel":10000000}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"output","body":{"category":"stderr","output":"swashm-wasi: out of fuel*"}}
+{"event":"exited","body":{"exitCode":134}}
+)J");
+
+    dap("noDebug, fuel exact across slices", "", R"J(
+{"command":"launch","arguments":{"program":"prog/reads.wasm","noDebug":true,"fuel":6556806}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("noDebug, a unit short", "", R"J(
+{"command":"launch","arguments":{"program":"prog/reads.wasm","noDebug":true,"fuel":6556805}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"output","body":{"category":"stderr","output":"swashm-wasi: out of fuel (the next step needs 32768)*"}}
+{"event":"exited","body":{"exitCode":134}}
+)J");
+
+    dap("fuel in a host call", "", R"J(
+{"command":"launch","arguments":{"program":"prog/split.wasm","fuel":2080}}
+{"command":"configurationDone"}
+{"command":"stackTrace"}
+{"command":"scopes","arguments":{"frameId":1}}
+{"command":"scopes","arguments":{"frameId":2}}
+{"command":"evaluate","arguments":{"expression":"fuel += 5000"}}
+{"command":"next"}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"scopes","arguments":{"frameId":1}}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception","description":"out of fuel: the next step needs 2050"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$fd_write (host)"},{"line":28}]}}
+{"command":"scopes","body":{"scopes":[{"name":"Globals"},{"name":"Fuel"}]}}
+{"command":"scopes","body":{"scopes":[{"name":"Globals"},{"name":"Fuel"}]}}
+{"command":"evaluate","success":true}
+{"event":"output","body":{"output":"aaaa*"}}
+{"event":"stopped","body":{"reason":"step"}}
+{"command":"stackTrace","body":{"stackFrames":[{"line":29}]}}
+{"command":"scopes","body":{"scopes":[{"name":"Locals"},{"name":"Stack"},{"name":"Globals"},{"name":"Fuel"}]}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("fuel in a host call, declined", "", R"J(
+{"command":"launch","arguments":{"program":"prog/split.wasm","fuel":2080}}
+{"command":"configurationDone"}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception","description":"out of fuel: the next step needs 2050"}}
+{"command":"continue","success":true}
+!{"event":"stopped"}
+{"event":"output","body":{"category":"stderr","output":"swashm-wasi: out of fuel (the next step needs 2048)*"}}
+{"event":"exited","body":{"exitCode":134}}
+)J");
+
+    dap("a pause before the entry stop", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm","stopOnEntry":true}}
+{"command":"pause"}
+{"command":"configurationDone"}
+{"command":"continue"}
+{"command":"threads"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"entry"}}
+!{"event":"stopped","body":{"reason":"pause"}}
+{"command":"threads","success":true}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("noDebug, pause before it runs", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm","noDebug":true}}
+{"command":"pause"}
+{"command":"configurationDone"}
+)J", R"J(
+{"command":"pause","success":false,"message":"pause: running without debugging"}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("stdin of a failed launch", "", R"J(
+{"command":"launch","arguments":{"program":"prog/none.wasm","stdin":"prog/in.txt"}}
+{"command":"launch","arguments":{"program":"prog/echo.wasm"}}
+{"command":"configurationDone"}
+)J", R"J(
+{"command":"launch","success":false,"message":"launch: cannot read prog/none.wasm"}
+{"event":"output","body":{"output":"caf"}}
+!{"event":"output","body":{"output":"in"}}
+{"event":"exited","body":{"exitCode":3}}
+)J");
+
+    dap("fuel in a host call, refueled", "", R"J(
+{"command":"launch","arguments":{"program":"prog/split.wasm","fuel":2080}}
+{"command":"configurationDone"}
+{"command":"exceptionInfo"}
+{"command":"evaluate","arguments":{"expression":"fuel += 5000"}}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception"}}
+{"command":"continue","success":true}
+!{"event":"stopped"}
+{"event":"output","body":{"output":"aaaa*"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("a pause for after a continue", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[{"line":20}]}}
+{"command":"configurationDone"}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"threads"}
+{"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[]}}
+{"command":"continue"}
+{"command":"pause"}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"command":"stackTrace","body":{"stackFrames":[{"line":20}]}}
+{"command":"continue","success":true}
+{"command":"pause","success":true}
+{"event":"stopped","body":{"reason":"pause"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    // Input that arrives as the program runs, a little at each send
+    t->os->midrun  = 1;
+    t->os->inchunk = 16;
+    dap("requests as it runs", "", R"J(
+{"command":"launch","arguments":{"program":"prog/loud.wasm"}}
+{"command":"configurationDone"}
+{"command":"threads"}
+{"command":"evaluate","arguments":{"expression":"fuel"}}
+{"command":"stackTrace","arguments":{"levels":1}}
+{"command":"threads"}
+{"command":"pause"}
+{"command":"continue"}
+)J", R"J(
+{"command":"configurationDone","success":true}
+{"event":"output","body":{"output":"x\n"}}
+{"command":"threads","success":true}
+{"command":"evaluate","body":{"result":"unlimited"}}
+{"event":"output","body":{"output":"x\n"}}
+{"event":"stopped","body":{"reason":"pause"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"func[1]"}]}}
+{"command":"threads","success":true}
+{"command":"pause","success":true}
+{"command":"continue","success":true}
+!{"event":"stopped"}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("noDebug, requests as it runs", "", R"J(
+{"command":"launch","arguments":{"program":"prog/loud.wasm","noDebug":true}}
+{"command":"configurationDone"}
+{"command":"threads"}
+{"command":"stackTrace"}
+{"command":"disconnect"}
+)J", R"J(
+{"command":"threads","success":true}
+{"command":"stackTrace","success":false,"message":"not stopped"}
+{"command":"disconnect","success":true}
+!{"event":"output"}
+)J");
+    t->os->midrun  = 0;
+    t->os->inchunk = 0;
+
+    // Framing: a byte at a time, headers in any case among others, and
+    // then a header without a length, which ends the session
+    Os   *os = t->os;
+    Arena a  = t->w->scratch;
+    Str   in = framescript(&a, R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"threads"}
+)J");
+    Out *o = newout(&a, 1<<10);
+    put(o, "X-Other: 1\r\ncontent-LENGTH:  ");
+    Str body = R"J({"seq":9,"type":"request","command":"threads"})J";
+    puti64(o, body.len);
+    put(o, "\r\n\r\n");
+    put(o, body);
+    put(o, in);
+    put(o, "Nothing: here\r\n\r\n{}");
+    put(o, in);
+    os->inchunk = 1;
+    DapRun *r = rundap(t, &a, "", outstr(o));
+    os->inchunk = 0;
+    expect(r->status, 0);
+    expect(r->nmsgs, 4);
+    dapexpect(t, a, r, "framing", R"J(
+{"request_seq":9,"command":"threads","success":true}
+{"request_seq":1,"command":"launch","success":true}
+{"event":"initialized"}
+{"request_seq":2,"command":"threads","success":true}
+)J", __LINE__);
+
+    // A message too large ends it too, at any length past MSGMAX
+    Str toolarge[] = {"99999999", "2621449", "65537"};
+    for (iz i = 0; i < countof(toolarge); i++) {
+        o->len = 0;
+        put(o, "Content-Length: ");
+        put(o, toolarge[i]);
+        put(o, "\r\n\r\n");
+        put(o, in);
+        r = rundap(t, &a, "", outstr(o));
+        expect(r->status, 0);
+        expect(r->nmsgs, 0);
+    }
+
+    // The largest, every byte of it a node to parse
+    o->len    = 0;
+    Out *big  = newout(&a, MSGMAX);
+    put(big, "{\"seq\":1,\"type\":\"request\",\"command\":\"threads\",");
+    put(big, "\"arguments\":[0");
+    while (big->len < MSGMAX-2) {
+        put(big, ",0");
+    }
+    put(big, "]}");
+    expect(big->len<=MSGMAX && big->len>MSGMAX-4, 1);
+    put(o, "Content-Length: ");
+    puti64(o, big->len);
+    put(o, "\r\n\r\n");
+    put(o, outstr(big));
+    r = rundap(t, &a, "", outstr(o));
+    expect(r->status, 0);
+    expect(r->nmsgs, 1);
+    expect(jsonmatch(jsonparse(&a, "{\"command\":\"threads\",\"success\":true}"),
+                     r->msgs[0]), 1);
+
+    // A client gone, and no thread
+    os->sendfail = 1;
+    r = rundap(t, &a, "", in);
+    os->sendfail = 0;
+    expect(r->status, 0);
+
+    // Framing lost after requests: they're answered first, at the stop
+    {
+        Str s = framescript(&a, "{\"command\":\"launch\",\"arguments\":"
+                                "{\"program\":\"prog/calc.wasm\","
+                                "\"stopOnEntry\":true}}\n"
+                                "{\"command\":\"configurationDone\"}\n"
+                                "{\"command\":\"threads\"}\n");
+        Out *raw = newout(&a, 1<<10);
+        put(raw, s);
+        put(raw, "Content-Length: 99999999\r\n\r\n");
+        os->errout = {};
+        r = rundap(t, &a, "", outstr(raw));
+        expect(r->status, 0);
+        dapexpect(t, a, r, "framing lost after requests", R"J(
+{"event":"stopped","body":{"reason":"entry"}}
+{"command":"threads","success":true}
+!{"event":"exited"}
+)J", __LINE__);
+    }
+
+    // Framing lost as the program runs: it's aborted, debugged or not,
+    // at its next site, or under noDebug at its slice's end
+    Str nodebug[] = {"false", "true"};
+    for (iz i = 0; i < countof(nodebug); i++) {
+        o->len = 0;
+        put(o, "{\"command\":\"launch\",\"arguments\":"
+               "{\"program\":\"prog/louder.wasm\",\"noDebug\":");
+        put(o, nodebug[i]);
+        put(o, "}}\n{\"command\":\"configurationDone\"}\n");
+        Out *raw = newout(&a, 1<<10);
+        put(raw, framescript(&a, outstr(o)));
+        put(raw, "Content-Length: 99999999\r\n\r\n");
+        os->midrun  = 1;
+        os->inchunk = 16;
+        os->errout  = {};
+        r = rundap(t, &a, "", outstr(raw));
+        os->midrun  = 0;
+        os->inchunk = 0;
+        expect(r->status, 0);
+        expect(r->nmsgs < (i ? 1100 : 100), 1);    // of 3000 outputs
+        b32 exited = 0;
+        for (i32 k = 0; k < r->nmsgs; k++) {
+            exited |= jsonstr(r->msgs[k], "event") == Str("exited");
+        }
+        expect(exited, 0);
+        expect(startswith(os->errout, "swashm-wasi: --dap: a message "
+                                      "header without"), 1);
+    }
+
+    // A client gone as the program runs: it's aborted, debugged or not
+    for (iz i = 0; i < countof(nodebug); i++) {
+        o->len = 0;
+        put(o, "{\"command\":\"launch\",\"arguments\":"
+               "{\"program\":\"prog/loud.wasm\",\"noDebug\":");
+        put(o, nodebug[i]);
+        put(o, "}}\n{\"command\":\"configurationDone\"}\n");
+        os->failafter = 20;
+        os->nsends    = 0;
+        r = rundap(t, &a, "", framescript(&a, outstr(o)));
+        os->failafter = 0;
+        expect(r->status, 0);
+        expect(r->nmsgs, 10);       // a send for a header, one for a body
+        expect(os->nsends, 20);
+    }
+    os->nothread = 1;
+    r = rundap(t, &a, "", in);
+    os->nothread = 0;
+    expect(r->status, STATUS_FAIL);
+    expect(startswith(os->errout, "swashm-wasi: cannot start"), 1);
+}
+
 int main()
 {
     static byte heap[1<<26];
@@ -1494,6 +2694,7 @@ int main()
         {"readdir",  testreaddir},
         {"misc",     testmisc},
         {"options",  testoptions},
+        {"dap",      testdap},
     };
     for (iz i = 0; i < countof(tests); i++) {
         Arena    a = {heap, heap + countof(heap)};

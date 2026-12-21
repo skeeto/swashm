@@ -1,0 +1,11 @@
+# run.dap: a program to its end, with its output
+> {"command":"initialize","arguments":{"adapterID":"test"}}
+> {"command":"launch","arguments":{"program":"@DIR@/calc.wasm"}}
+> {"command":"configurationDone"}
+< "command":"initialize"
+< "command":"launch"
+< "event":"initialized"
+< "command":"configurationDone"
+< "output":"hello\n"
+< "event":"exited","body":{"exitCode":0}
+< "event":"terminated"

@@ -12,13 +12,17 @@
 #                         not on Windows, where it differs from itself
 #                         elsewhere, for the same results (label
 #                         wasi-wasmtime)
+#   wasi-dap/NAME         each tests/dap/NAME.dap, a DAP session played
+#                         to swashm-wasi --dap in a real process by
+#                         dap.cmake (label wasi)
 #   wasi-suite/LANG/NAME  each wasm32-wasip1 program of a checkout of
 #                         WebAssembly/wasi-testsuite (prod/testsuite-
 #                         base) named by SWASHM_WASI_TESTSUITE, run by
 #                         spec.cmake as its JSON spec says (label
 #                         wasi-suite)
-# With SWASHM_FUZZ too, the fuzz target fuzz_wasi: fuzz_wasi.cpp, random
-# calls on that platform, built as fuzz/CMakeLists.txt's targets are.
+# With SWASHM_FUZZ too, the fuzz targets fuzz_wasi (fuzz_wasi.cpp, random
+# calls on that platform) and fuzz_dap (fuzz_dap.cpp, random --dap
+# sessions on it), built as fuzz/CMakeLists.txt's targets are.
 #
 # This is free and unencumbered software released into the public domain.
 if(WIN32)
@@ -36,6 +40,9 @@ if(WIN32)                           # no CRT, as tests/main_win32.cpp
     target_link_options(swashm-wasi PRIVATE -nostdlib++)
   endif()
   target_link_libraries(swashm-wasi PRIVATE kernel32 ntdll bcrypt)
+else()                              # --dap's input thread
+  find_package(Threads REQUIRED)
+  target_link_libraries(swashm-wasi PRIVATE Threads::Threads)
 endif()
 
 if(SWASHM_TESTS)
@@ -66,18 +73,32 @@ if(SWASHM_TESTS)
                            LABELS wasi-wasmtime)
     endif()
   endforeach()
+
+  file(GLOB scripts ${CMAKE_CURRENT_SOURCE_DIR}/tests/dap/*.dap)
+  foreach(script IN LISTS scripts)
+    get_filename_component(name ${script} NAME_WLE)
+    add_test(NAME wasi-dap/${name}
+      COMMAND ${CMAKE_COMMAND} -DWASI=$<TARGET_FILE:swashm-wasi>
+              -DSCRIPT=${script}
+              -DWORK=${CMAKE_CURRENT_BINARY_DIR}/dap/${name}
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/dap.cmake)
+    set_tests_properties(wasi-dap/${name} PROPERTIES LABELS wasi)
+  endforeach()
 endif()
 if(SWASHM_FUZZ)
-  swashm_add_fuzzer(fuzz_wasi fuzz_wasi.cpp)
-  # Its findings, replayed as fuzz/CMakeLists.txt does for the others
-  set(regress ${PROJECT_SOURCE_DIR}/fuzz/regress/fuzz_wasi)
-  if(SWASHM_HAVE_LIBFUZZER)
-    add_test(NAME fuzz-regress/fuzz_wasi COMMAND fuzz_wasi -runs=0 ${regress})
-  else()
-    add_test(NAME fuzz-regress/fuzz_wasi COMMAND fuzz_wasi ${regress})
-  endif()
-  set_tests_properties(fuzz-regress/fuzz_wasi PROPERTIES
-                       LABELS "fuzz-regress;wasi")
+  foreach(target fuzz_wasi fuzz_dap)
+    swashm_add_fuzzer(${target} ${target}.cpp)
+    # Its findings, replayed as fuzz/CMakeLists.txt does for the others
+    set(regress ${PROJECT_SOURCE_DIR}/fuzz/regress/${target})
+    if(SWASHM_HAVE_LIBFUZZER)
+      add_test(NAME fuzz-regress/${target}
+               COMMAND ${target} -runs=0 ${regress})
+    else()
+      add_test(NAME fuzz-regress/${target} COMMAND ${target} ${regress})
+    endif()
+    set_tests_properties(fuzz-regress/${target} PROPERTIES
+                         LABELS "fuzz-regress;wasi")
+  endforeach()
 endif()
 
 set(SWASHM_WASI_TESTSUITE "" CACHE PATH

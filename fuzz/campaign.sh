@@ -427,6 +427,15 @@ git -C "$src" diff --quiet HEAD 2>/dev/null || commit="$commit+dirty"
 # which takes over a minute for one of 8 KiB under ASan on a busy
 # machine. fuzz_api runs some 20 inputs a second, too slow for
 # libFuzzer's length control to ever reach smith-sized inputs.
+# The target's binary: the library's in fuzz/, swashm-wasi's in wasi/
+binof() {
+    if [ -e "$build/fuzz/$1" ] || [ ! -e "$build/wasi/$1" ]; then
+        echo "$build/fuzz/$1"
+    else
+        echo "$build/wasi/$1"
+    fi
+}
+
 flags() {
     case $1 in
     fuzz_load|fuzz_json|fuzz_validdiff|fuzz_verify)
@@ -472,7 +481,7 @@ fuzz() {
         round=$((round + 1))
         ASAN_OPTIONS=detect_container_overflow=0 \
         /usr/bin/time -p -o "$out/$t.time.$round" nice -n 19 \
-            "$build/fuzz/$t" -fork="$jobs" -max_total_time="$secs" \
+            "$(binof "$t")" -fork="$jobs" -max_total_time="$secs" \
             -rss_limit_mb=4096 $(flags "$t") $extra \
             -artifact_prefix="$out/art/$t/" "$out/corpus/$t" $seeds \
             > "$out/$t.log.$round" 2>&1
@@ -530,7 +539,7 @@ row() {
 
 if [ $dry -eq 1 ]; then
     for t in $targets; do
-        echo "fuzz $t: $build/fuzz/$t -fork=$jobs" \
+        echo "fuzz $t: $(binof "$t") -fork=$jobs" \
              "-max_total_time=$seconds $(flags $t) -> $out" \
              "(rounds until $budget CPU-s)"
     done

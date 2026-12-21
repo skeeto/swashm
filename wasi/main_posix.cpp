@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>                  // renameat
@@ -34,7 +35,10 @@
 extern char **environ;
 
 struct Os {
-    i32 unused;
+    pthread_mutex_t lock;           // --dap's mailbox
+    pthread_cond_t  cond;
+    b32           (*threadfn)(void *);
+    void           *threadctx;
 };
 
 static volatile sig_atomic_t interrupted;
@@ -640,6 +644,7 @@ static Str os_readfile(Os *, Arena scratch, Str path)
         if (n<0 && errno==EINTR) {
             continue;
         } else if (n <= 0) {
+            os_free((byte *)r.data, size + 1);
             r.data = 0;
             break;
         }
@@ -728,6 +733,99 @@ static void *os_memhook(void *, void *ptr, iz old, iz size, iz max)
     return ptr;
 }
 
+static i32 os_exitcode(i64 status)
+{
+    return status==STATUS_TRAP      ? 134 :
+           status==STATUS_INTERRUPT ? 130 : (i32)status;
+}
+
+// Wait for fd to be ready, if a parent made it non-blocking: the flag is
+// the file description's, shared, so it stays. Whether to try again.
+static b32 waitready(i32 fd, i32 events)
+{
+    if (errno==EINTR) {
+        return 1;
+    } else if (errno!=EAGAIN && errno!=EWOULDBLOCK) {
+        return 0;
+    }
+    pollfd p = {};
+    p.fd     = fd;
+    p.events = (short)events;
+    for (;;) {
+        if (poll(&p, 1, -1) >= 0) {
+            return 1;
+        } else if (errno != EINTR) {
+            return 0;
+        }
+    }
+}
+
+static iz os_recv(Os *, u8 *buf, iz cap)
+{
+    for (;;) {
+        iz n = read(0, buf, (uz)cap);
+        if (n<0 && waitready(0, POLLIN)) {
+            continue;
+        }
+        return n<0 ? 0 : n;
+    }
+}
+
+static b32 os_send(Os *, Str s)
+{
+    for (iz off = 0; off < s.len;) {
+        iz n = write(1, s.data+off, (uz)(s.len - off));
+        if (n < 0) {
+            if (waitready(1, POLLOUT)) continue;
+            return 0;
+        }
+        off += n;
+    }
+    return 1;
+}
+
+static void *threadmain(void *arg)
+{
+    Os *os = (Os *)arg;
+    while (os->threadfn(os->threadctx)) {}
+    return 0;
+}
+
+static b32 os_thread(Os *os, b32 (*fn)(void *), void *ctx)
+{
+    pthread_mutex_init(&os->lock, 0);
+    pthread_cond_init(&os->cond, 0);
+    os->threadfn  = fn;
+    os->threadctx = ctx;
+    pthread_t      t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    b32 ok = !pthread_create(&t, &attr, threadmain, os);
+    pthread_attr_destroy(&attr);
+    return ok;
+}
+
+static void os_lock(Os *os)
+{
+    pthread_mutex_lock(&os->lock);
+}
+
+static void os_unlock(Os *os)
+{
+    pthread_mutex_unlock(&os->lock);
+}
+
+static void os_wait(Os *os)
+{
+    pthread_cond_wait(&os->cond, &os->lock);
+}
+
+static void os_wake(Os *os)
+{
+    pthread_cond_broadcast(&os->cond);
+}
+
 int main(int argc, char **argv)
 {
     // EPIPE for the guest instead of death, and as many descriptors as
@@ -767,5 +865,5 @@ int main(int argc, char **argv)
         args[i] = fromcstr(argv[i]);
     }
     i64 r = run(os, a, args, argc);
-    return r==STATUS_TRAP ? 134 : r==STATUS_INTERRUPT ? 130 : (i32)r;
+    return os_exitcode(r);
 }

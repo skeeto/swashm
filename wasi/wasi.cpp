@@ -15,6 +15,9 @@
 //   -p N              cap on memories, in 64 KiB pages
 //   -s N              value stack bytes, at least 8 (1 MiB)
 //   -R N              store region, MiB (1024; 256 on 32-bit hosts)
+//   --dap             serve the Debug Adapter Protocol on stdin and
+//                     stdout instead of running FILE.wasm, which with
+//                     its ARGs becomes optional: launch's defaults
 //   --                end of options
 //
 // FILE.wasm is a WASI preview 1 command: its wasi_snapshot_preview1
@@ -37,6 +40,9 @@
 // stderr; 130 (Windows: STATUS_CONTROL_C_EXIT) when Ctrl-C stops it;
 // 125 when swashm-wasi itself fails: usage, an unreadable FILE or
 // mount, a module that fails to load or link, or no _start.
+//
+// With --dap, swashm-wasi is a debug adapter for one program at a time,
+// at the level of Wasm instructions (dap.cpp, doc/wasi.md).
 //
 // This file is the portable core. main_posix.cpp (Linux, macOS) and
 // main_win32.cpp include it and implement the platform API, and
@@ -381,15 +387,29 @@ static void   os_free(byte *, iz len);      // pages os_alloc gave
 static void   os_print(Os *, Str);          // diagnostics, on stderr
 static void   os_oninterrupt(Os *, swashm_Exec *);  // Ctrl-C
 static void  *os_memhook(void *ctx, void *ptr, iz old, iz size, iz max);
+static i32    os_exitcode(i64 status);      // run()'s status as the process's
+
+// For --dap: the channel on the standard streams, and a thread to read
+// it. A thread runs fn(ctx) until it returns 0, and os_wait, with the one
+// lock held, releases it until an os_wake.
+static iz     os_recv(Os *, u8 *, iz cap);  // stdin: bytes, 0 at its end
+static b32    os_send(Os *, Str);           // stdout, all of it, or 0
+static b32    os_thread(Os *, b32 (*fn)(void *), void *ctx);  // 0: failed
+static void   os_lock(Os *);
+static void   os_unlock(Os *);
+static void   os_wait(Os *);
+static void   os_wake(Os *);
 
 
 // Output: appending, with a sticky error, flushed to stderr
 
 struct Buf {
-    u8 *data;
-    iz  len;
-    iz  cap;
-    Os *os;
+    u8   *data;
+    iz    len;
+    iz    cap;
+    Os   *os;
+    void (*sink)(void *, Str);      // in os_print's place, with sinkctx
+    void *sinkctx;
 };
 
 static Buf *newbuf(Arena *a, Os *os, iz cap)
@@ -403,7 +423,9 @@ static Buf *newbuf(Arena *a, Os *os, iz cap)
 
 static void flush(Buf *b)
 {
-    if (b->len) {
+    if (b->len && b->sink) {
+        b->sink(b->sinkctx, {b->data, b->len});
+    } else if (b->len) {
         os_print(b->os, {b->data, b->len});
     }
     b->len = 0;
@@ -595,10 +617,15 @@ struct Fd {
     u8        ro;                   // in a read-only mount
     u8        tty;                  // no seeking: ESPIPE, not ENOTCAPABLE
     u8        keep;                 // the host's stdio: never closed
+    u8        virt;                 // --dap's stdio: 1 + its stream, 0-2
 };
 
 struct Import;
 struct Wasi;
+struct Dap;
+
+// --dap's guest stdio, fds 0-2 (dap.cpp): bytes moved, or an errno
+static Count dapio(Dap *, i32 fd, Iov *, i32 n, b32 put);
 
 struct Bind {
     Wasi   *w;
@@ -620,9 +647,16 @@ struct Wasi {
     i32            nenv;
     swashm_Memory *memory;          // the export "memory", once ready
     swashm_Call   *call;            // the call in progress, for fuel
+    i64            spent;           //   and what it has charged
+    i64            refund;          // what a call stopped out of fuel had
+                                    //   charged, to be charged again
+    i32            slicecalls;      // calls left in a slice, or 0
+    b32            sliceend;        // a call ended a slice
+    b32            outoffuel;       // a call's own charge failed
     Bind          *binds;
     u32            exitcode;
     b32            exited;
+    Dap           *dap;             // --dap: the guest's stdio is its
 };
 
 static Fd *getfd(Wasi *w, u32 fd)
@@ -682,12 +716,15 @@ static u64 typerights(u8 type, b32 tty)
 }
 
 // Fuel for host work, charged before its effects: a unit per 32 bytes,
-// as memory.copy pays.
+// as memory.copy pays. A failure stops the call (hostcall), even where
+// the function returns an error in STOP_FUEL's place.
 static i32 charge(Wasi *w, u64 bytes)
 {
     if (w->call && swashm_charge(w->call, (long long)(bytes >> 5))) {
+        w->outoffuel = 1;           // the call stops, whatever it returns
         return STOP_FUEL;
     }
+    w->spent += (i64)(bytes >> 5);
     return 0;
 }
 
@@ -1253,6 +1290,8 @@ static i32 fdio(Wasi *w, Mem m, Arena a, u64 *args, b32 put, b32 at)
     Count c = {};
     if (!v.n) {
         // nothing to move
+    } else if (f->virt) {
+        c = dapio(w->dap, f->virt-1, v.v, v.n, put);
     } else if (put) {
         i64 where = at ? (i64)off : f->flags&FDF_APPEND ? -2 : -1;
         c = os_write(w->os, a, f->h, v.v, v.n, where);
@@ -2172,15 +2211,26 @@ static int hostcall(swashm_Call *c)
 {
     Bind *b = (Bind *)c->user;
     Wasi *w = b->w;
-    if (swashm_charge(c, CALLFUEL)) {
+    w->refund    = 0;
+    w->outoffuel = 0;
+    if (w->slicecalls && !--w->slicecalls) {
+        w->sliceend = 1;            // before any effect: it runs again
+        return SWASHM_OUTOFFUEL;
+    } else if (swashm_charge(c, CALLFUEL)) {
+        w->outoffuel = 1;
         return SWASHM_OUTOFFUEL;
     }
-    w->call = c;
+    w->call  = c;
+    w->spent = CALLFUEL;
     i32 e = b->imp->fn(w, guestmem(w, c), w->scratch, c->slots);
     w->call = 0;
     if (w->exited) {
         return swashm_trap(c, swashm_str("proc_exit"));
-    } else if (e == STOP_FUEL) {
+    } else if (e==STOP_FUEL || w->outoffuel) {
+        // Out of fuel even if an error stood in for STOP_FUEL: a failed
+        // charge comes before any effect, so it all runs again
+        w->refund    = w->spent;    // a resume runs it again from the top
+        w->outoffuel = 1;
         return SWASHM_OUTOFFUEL;
     } else if (e == E_INTR) {
         return SWASHM_INTERRUPTED;  // Ctrl-C during a wait
@@ -2247,9 +2297,10 @@ struct Options {
     u64    pages;
     iz     stack;
     iz     region;
-    Str    path;
+    Str    path;                    // null data with --dap and no FILE
     Str   *args;                    // the guest's, path first
     i32    nargs;
+    b32    dap;
 };
 
 static void usage(Buf *err)
@@ -2264,6 +2315,8 @@ static void usage(Buf *err)
         "  -p N              memory cap in 64 KiB pages\n"
         "  -s N              value stack bytes, at least 8 (1 MiB)\n"
         "  -R N              store region in MiB\n"
+        "  --dap             debug adapter on stdin and stdout, where\n"
+        "                    FILE.wasm and its ARGs become optional\n"
         "  --                end of options\n");
     flush(err);
 }
@@ -2331,6 +2384,9 @@ static Parsed parseargs(Arena *a, Str *argv, i32 argc, Buf *err)
             break;
         } else if (arg == Str("-E")) {
             o->allenv = 1;
+            continue;
+        } else if (arg == Str("--dap")) {
+            o->dap = 1;
             continue;
         } else if (arg==Str("-h") || arg==Str("--help")) {
             usage(err);
@@ -2402,13 +2458,15 @@ static Parsed parseargs(Arena *a, Str *argv, i32 argc, Buf *err)
             return r;
         }
     }
-    if (i >= argc) {
-        usage(err);
-        return r;
+    if (i<argc || !o->dap) {
+        if (i >= argc) {
+            usage(err);
+            return r;
+        }
+        o->path  = argv[i];
+        o->args  = argv + i;
+        o->nargs = argc - i;
     }
-    o->path  = argv[i];
-    o->args  = argv + i;
-    o->nargs = argc - i;
     if (!o->region) {
         iz mib    = sizeof(void *)==8 ? 1024 : 256;
         o->region = mib << 20;
@@ -2583,12 +2641,31 @@ static void fail(Buf *err, Str a, Str b)
 
 // The descriptor table: the host's standard streams at 0-2, a closed
 // one closed here too, then the mounts from 3.
+// Close every descriptor: the guest's state, given up.
+static void closewasi(Wasi *w)
+{
+    for (i32 fd = 0; fd < w->nfds; fd++) {
+        if (w->fds[fd].open) {
+            closefd(w, fd);
+        }
+    }
+}
+
 static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
 {
     for (i32 i = 0; i < 3; i++) {
         i32    fd = newfd(w);
-        Handle s  = os_stdio(w->os, i);
-        if (!s.err) {
+        Handle s  = w->dap ? Handle{} : os_stdio(w->os, i);
+        if (w->dap) {               // dapio's: read or write, no more
+            Fd *f   = w->fds + fd;
+            f->h    = -1;
+            f->type = FT_CHAR;
+            f->tty  = 1;
+            f->base = i ? R_FD_WRITE : R_FD_READ;
+            f->keep = 1;
+            f->virt = (u8)(1 + i);  // its stream, wherever fd_renumber
+            f->open = 1;            // moves it
+        } else if (!s.err) {
             Fd *f   = w->fds + fd;
             f->h    = s.h;
             f->type = s.type;
@@ -2605,6 +2682,7 @@ static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
         i32    fd = h.err ? -1 : newfd(w);
         if (fd < 0) {
             fail(err, "cannot mount ", mt->host);
+            closewasi(w);
             return 0;
         }
         Fd *f      = w->fds + fd;
@@ -2622,11 +2700,13 @@ static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
 
 // The guest's WASI state, kept in perm: its arguments, environment and
 // descriptors, and scratch for each call. Returns 0, having said why on
-// err, when a mount fails.
-static Wasi *newwasi(Os *os, Arena perm, Options *o, Arena scratch, Buf *err)
+// err, when a mount fails. With a dap, it has the guest's stdio.
+static Wasi *newwasi(Os *os, Arena perm, Options *o, Arena scratch, Buf *err,
+                     Dap *dap)
 {
     Wasi *w    = alloc<Wasi>(&perm);
     w->os      = os;
+    w->dap     = dap;
     w->scratch = scratch;
     w->args    = o->args;
     w->nargs   = o->nargs;
@@ -2635,53 +2715,114 @@ static Wasi *newwasi(Os *os, Arena perm, Options *o, Arena scratch, Buf *err)
     return openfds(w, o, scratch, err) ? w : 0;
 }
 
-static i64 run(Os *os, Arena a, Str *argv, i32 argc)
+// A program on its way through swashm, from load to its _start.
+struct Program {
+    Wasi            *w;
+    swashm_Module   *module;
+    swashm_Store    *store;
+    swashm_Exec     *exec;
+    swashm_Linker   *linker;
+    swashm_Instance *instance;
+    iz               maxbody;       // its largest function body, in bytes
+    void           (*oninstance)(void *, swashm_Instance *);  // before
+    void            *ctx;           //   _start, if set
+    b32            (*onslice)(void *);  // if set, runs in slices of fuel,
+                                        //   and between them whether to
+                                        //   go on (0: interrupted)
+    i32            (*onfuel)(void *, i64 need);  // if set, at a host
+                                        //   function's charge the fuel
+                                        //   can't pay: 1 if now it can, 0
+                                        //   if not, -1 to end it
+    i64              fuelleft;      // fuel not yet in a slice
+    b32              halted;        // onslice or onfuel ended it
+};
+
+enum : i64 {
+    SLICE      = (i64)1 << 22,      // fuel per slice: a few milliseconds
+    SLICECALLS = 1 << 10,           //   or so many host calls, whatever
+};                                  //   they cost
+
+// Resume while r is a stop the program goes on from: a slice's end, or
+// fuel added at a host function's charge, until the fuel is gone or a
+// callback ends it. A host function stopped out of fuel runs again from
+// its start, so what it had charged is refunded first: the total is the
+// same as unsliced.
+static swashm_Result runslices(Program *p, swashm_Result r)
 {
-    Buf   *err = newbuf(&a, os, 1<<12);
-    Parsed p   = parseargs(&a, argv, argc, err);
-    if (p.status >= 0) {
-        return p.status;
+    swashm_Exec *x = p->exec;
+    Wasi        *w = p->w;
+    while (r.status==SWASHM_OUTOFFUEL && r.resumable) {
+        b32 sliceend  = w->sliceend;
+        b32 hostfuel  = w->outoffuel;   // not Wasm's: the hook had that
+        i64 refund    = w->refund;
+        w->sliceend   = 0;
+        w->outoffuel  = 0;
+        w->refund     = 0;
+        if (refund) {
+            swashm_setfuel(x, swashm_fuel(x) + refund);
+        }
+        // The call runs again: what it charged before, then the charge
+        i64 need = r.need>0 ? r.need + refund : 0;
+        i64 left = p->fuelleft + swashm_fuel(x);
+        if (sliceend || (p->onslice && need && left>=need)) {
+            if (!p->onslice(p->ctx)) {
+                p->halted = 1;
+                break;
+            }
+            i64 take       = left<SLICE ? left : SLICE;
+            take           = take<need ? need : take;
+            p->fuelleft    = left - take;
+            w->slicecalls  = SLICECALLS;
+            swashm_setfuel(x, take);
+        } else if (p->onfuel && hostfuel && need && !p->fuelleft) {
+            i32 go = p->onfuel(p->ctx, need);
+            if (go <= 0) {
+                p->halted = go < 0;
+                break;              // declined: out of fuel, as unsliced
+            }
+        } else {
+            break;                  // out of fuel indeed, or a host's own
+                                    //   stop, as it would be unsliced
+        }
+        r = swashm_resume(x);
     }
-    Options *o = &p.opt;
+    return r;
+}
 
-    // The guest's state first, so that a bad mount fails before loading,
-    // with scratch of its own for each call. The rest of a is its.
-    iz    scratchcap = (iz)1 << 24;
-    byte *scratchmem = os_alloc(scratchcap);
-    if (!scratchmem) {
-        fail(err, "out of memory", "");
-        return STATUS_FAIL;
-    }
-    Wasi *w = newwasi(os, a, o, {scratchmem, scratchmem+scratchcap}, err);
-    if (!w) {
-        return STATUS_FAIL;
-    }
-
-    Str wasm = os_readfile(os, w->scratch, o->path);
-    if (!wasm.data) {
-        fail(err, "cannot read ", o->path);
-        return STATUS_FAIL;
-    }
+// Load wasm (borrowed: it must outlive the module) with flags, then make
+// the store, the exec and the linker. Returns -1, or the exit status
+// having said why on err.
+static i64 setup(Program *p, Options *o, Str wasm, i32 flags, Buf *err)
+{
+    Wasi *w = p->w;
+    Os   *os = w->os;
 
     // Load with arenas sized from the public bounds, then give back what
     // loading didn't use
-    iz    permlen    = loadbound(wasm.len, SWASHM_LOAD_PERM_PER_BYTE,
+    b32   debug      = flags & SWASHM_LOAD_DEBUG;
+    iz    permlen    = loadbound(wasm.len,
+                                 debug ? SWASHM_LOAD_PERM_PER_BYTE_DEBUG
+                                       : SWASHM_LOAD_PERM_PER_BYTE,
                                  SWASHM_LOAD_PERM_FIXED);
-    iz    scratchlen = loadbound(maxbody(wasm), SWASHM_LOAD_SCRATCH_PER_BYTE,
+    p->maxbody       = maxbody(wasm);
+    iz    scratchlen = loadbound(p->maxbody, SWASHM_LOAD_SCRATCH_PER_BYTE,
                                  SWASHM_LOAD_SCRATCH_FIXED);
     byte *permmem    = permlen    ? os_alloc(permlen)    : 0;
     byte *loadmem    = scratchlen ? os_alloc(scratchlen) : 0;
     if (!permmem || !loadmem) {
+        if (permmem) os_free(permmem, permlen);
+        if (loadmem) os_free(loadmem, scratchlen);
         fail(err, "out of memory loading ", o->path);
         return STATUS_FAIL;
     }
     swashm_Arena perm    = {permmem, permmem + permlen};
     swashm_Arena scratch = {loadmem, loadmem + scratchlen};
     swashm_LoadConfig lc = {};
-    lc.flags = SWASHM_LOAD_NAMES | SWASHM_LOAD_BORROW;
+    lc.flags = flags | SWASHM_LOAD_NAMES | SWASHM_LOAD_BORROW;
     swashm_Load ld = swashm_load(&perm, scratch, toswashm(wasm), &lc);
     os_free(loadmem, scratchlen);
     if (!ld.module) {
+        os_free(permmem, permlen);  // a failed launch may be retried
         print(err, "swashm-wasi: ");
         print(err, o->path);
         print(err, ": ");
@@ -2699,7 +2840,9 @@ static i64 run(Os *os, Arena a, Str *argv, i32 argc)
     if (tail < permmem+permlen) {
         os_free(tail, permmem+permlen-tail);
     }
+    iz keptlen = (tail<permmem+permlen ? tail : permmem+permlen) - permmem;
     swashm_Module *m = ld.module;
+    p->module = m;
 
     for (iz i = 0; i < swashm_exportcount(m); i++) {
         swashm_Port port = swashm_exportinfo(m, i);
@@ -2707,6 +2850,7 @@ static i64 run(Os *os, Arena a, Str *argv, i32 argc)
             port.type.flags&SWASHM_ADDR64 &&
             fromswashm(port.name)==Str("memory")) {
             fail(err, o->path, ": memory64 is not wasip1");
+            os_free(permmem, keptlen);
             return STATUS_FAIL;
         }
     }
@@ -2715,6 +2859,7 @@ static i64 run(Os *os, Arena a, Str *argv, i32 argc)
     byte *regionmem = os_alloc(o->region);
     if (!regionmem) {
         fail(err, "out of memory", "");
+        os_free(permmem, keptlen);
         return STATUS_FAIL;
     }
     swashm_Arena  region = {regionmem, regionmem + o->region};
@@ -2728,21 +2873,46 @@ static i64 run(Os *os, Arena a, Str *argv, i32 argc)
     ec.stack = o->stack;
     swashm_Exec      *x  = s ? swashm_newexec(s, &ec) : 0;
     swashm_Linker    *l  = x ? swashm_newlinker(s) : 0;
-    if (s && !x) {
-        fail(err, "store region too small for the stack (-R, -s)", "");
-        return STATUS_FAIL;
-    } else if (!l || definewasi(l, s, w)) {
-        fail(err, "store region too small (-R)", "");
+    if (!l || definewasi(l, s, w)) {
+        fail(err, s && !x ? Str("store region too small for the stack "
+                                "(-R, -s)")
+                          : Str("store region too small (-R)"), "");
+        os_free(regionmem, o->region);
+        os_free(permmem, keptlen);
         return STATUS_FAIL;
     }
     swashm_setfuel(x, o->fuel);
     os_oninterrupt(os, x);
+    p->store  = s;
+    p->exec   = x;
+    p->linker = l;
+    return -1;
+}
+
+// Instantiate the program and run its _start: the exit status, having
+// said why on err if it failed.
+static i64 start(Program *p, Options *o, Buf *err)
+{
+    Wasi          *w = p->w;
+    swashm_Module *m = p->module;
+    swashm_Exec   *x = p->exec;
+
+    if (p->onslice) {
+        i64 total   = swashm_fuel(x);
+        i64 take    = total<SLICE ? total : SLICE;
+        p->fuelleft = total - take;
+        swashm_setfuel(x, take);
+        w->slicecalls = SLICECALLS;
+    }
 
     iz             nimports = swashm_importcount(m);
     swashm_Extern *externs  = alloc<swashm_Extern>(&w->perm, nimports);
-    swashm_Result  r = swashm_resolve(l, m, externs, nimports);
+    swashm_Result  r = swashm_resolve(p->linker, m, externs, nimports);
+    swashm_Instance *inst = 0;
     if (r.status == SWASHM_OK) {
-        r = swashm_instantiate(x, m, externs, nimports);
+        r    = swashm_instantiate(x, m, externs, nimports);
+        inst = r.instance;
+        r    = runslices(p, r);
     }
     if (r.status == SWASHM_LINKERR) {
         swashm_Port port = swashm_importinfo(m, r.import);
@@ -2757,18 +2927,21 @@ static i64 run(Os *os, Arena a, Str *argv, i32 argc)
         return STATUS_FAIL;
     } else if (r.status==SWASHM_TRAP && w->exited) {
         return w->exitcode;         // proc_exit in the start function
+    } else if (p->halted) {
+        return STATUS_INTERRUPT;
     } else if (r.status) {
         printfailure(err, "start: ", r);
         printbacktrace(err, x);
         flush(err);
         return r.status==SWASHM_INTERRUPTED ? STATUS_INTERRUPT : STATUS_TRAP;
     }
+    p->instance = inst;
 
-    swashm_Extern mem = swashm_export(r.instance, swashm_str("memory"));
+    swashm_Extern mem = swashm_export(inst, swashm_str("memory"));
     if (mem.kind == SWASHM_EXTERN_MEMORY) {
         w->memory = mem.as.memory;
     }
-    swashm_Extern start = swashm_export(r.instance, swashm_str("_start"));
+    swashm_Extern start = swashm_export(inst, swashm_str("_start"));
     swashm_Signature sig = {};
     if (start.kind == SWASHM_EXTERN_FUNC) {
         sig = swashm_signature(swashm_functypeof(start.as.func));
@@ -2777,10 +2950,15 @@ static i64 run(Os *os, Arena a, Str *argv, i32 argc)
         fail(err, o->path, ": no _start function of type [] -> []");
         return STATUS_FAIL;
     }
+    if (p->oninstance) {
+        p->oninstance(p->ctx, inst);
+    }
 
-    r = swashm_call(x, start.as.func, 0, 0, 0, 0);
+    r = runslices(p, swashm_call(x, start.as.func, 0, 0, 0, 0));
     if (r.status==SWASHM_TRAP && w->exited) {
         return w->exitcode;
+    } else if (p->halted) {
+        return STATUS_INTERRUPT;
     } else if (r.status) {
         printfailure(err, "", r);
         printbacktrace(err, x);
@@ -2788,4 +2966,43 @@ static i64 run(Os *os, Arena a, Str *argv, i32 argc)
         return r.status==SWASHM_INTERRUPTED ? STATUS_INTERRUPT : STATUS_TRAP;
     }
     return 0;
+}
+
+#include "dap.cpp"
+
+static i64 run(Os *os, Arena a, Str *argv, i32 argc)
+{
+    Buf   *err = newbuf(&a, os, 1<<12);
+    Parsed p   = parseargs(&a, argv, argc, err);
+    if (p.status >= 0) {
+        return p.status;
+    }
+    Options *o = &p.opt;
+    if (o->dap) {
+        return dapmain(os, a, o, err);
+    }
+
+    // The guest's state first, so that a bad mount fails before loading,
+    // with scratch of its own for each call. The rest of a is its.
+    iz    scratchcap = (iz)1 << 24;
+    byte *scratchmem = os_alloc(scratchcap);
+    if (!scratchmem) {
+        fail(err, "out of memory", "");
+        return STATUS_FAIL;
+    }
+    Arena scratch = {scratchmem, scratchmem+scratchcap};
+    Wasi *w       = newwasi(os, a, o, scratch, err, 0);
+    if (!w) {
+        return STATUS_FAIL;
+    }
+
+    Str wasm = os_readfile(os, w->scratch, o->path);
+    if (!wasm.data) {
+        fail(err, "cannot read ", o->path);
+        return STATUS_FAIL;
+    }
+    Program prog = {};
+    prog.w = w;
+    i64 status = setup(&prog, o, wasm, 0, err);
+    return status>=0 ? status : start(&prog, o, err);
 }

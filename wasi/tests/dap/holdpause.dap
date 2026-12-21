@@ -1,0 +1,19 @@
+# holdpause.dap: a continue sent as an endless loop runs waits for a
+# stop, and the pause after it makes one, so the loop can still be
+# paused and terminated.
+> {"command":"initialize","arguments":{}}
+> {"command":"launch","arguments":{"program":"@DIR@/../spin.wasm"}}
+> {"command":"configurationDone"}
+> {"command":"continue","arguments":{"threadId":1}}
+> {"command":"pause","arguments":{"threadId":1}}
+> {"command":"stackTrace","arguments":{"threadId":1}}
+> {"command":"terminate"}
+< "command":"configurationDone"
+< "reason":"pause"
+< "success":true,"command":"continue"
+< "success":true,"command":"pause"
+< "reason":"pause"
+< "command":"stackTrace","body":{"stackFrames":[{"id":1,"name":"func[0]"
+< "success":true,"command":"terminate"
+< "event":"exited","body":{"exitCode":
+< "event":"terminated"

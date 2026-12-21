@@ -1,0 +1,25 @@
+# breakpoints.dap: a function breakpoint hit four times, then cleared
+> {"command":"initialize","arguments":{}}
+> {"command":"launch","arguments":{"program":"@DIR@/calc.wasm"}}
+> {"command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"square"}]}}
+> {"command":"configurationDone"}
+> {"command":"scopes","arguments":{"frameId":1}}
+> {"command":"variables","arguments":{"variablesReference":1}}
+> {"command":"continue","arguments":{"threadId":1}}
+> {"command":"variables","arguments":{"variablesReference":1}}
+> {"command":"continue","arguments":{"threadId":1}}
+> {"command":"variables","arguments":{"variablesReference":1}}
+> {"command":"continue","arguments":{"threadId":1}}
+> {"command":"variables","arguments":{"variablesReference":1}}
+> {"command":"setFunctionBreakpoints","arguments":{"breakpoints":[]}}
+> {"command":"continue","arguments":{"threadId":1}}
+< "reason":"breakpoint"
+< "name":"$x","value":"0 (0x00000000)"
+< "reason":"breakpoint"
+< "name":"$x","value":"1 (0x00000001)"
+< "reason":"breakpoint"
+< "name":"$x","value":"2 (0x00000002)"
+< "reason":"breakpoint"
+< "name":"$x","value":"3 (0x00000003)"
+< "command":"setFunctionBreakpoints"
+< "event":"exited","body":{"exitCode":0}

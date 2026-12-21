@@ -285,6 +285,10 @@ coverage, findings.
 | 2026-12-21 | fuzz_eh | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 43f23b90, exit 0, 4 rounds, M14 G-fuzz (every owed target, 2 CPU-hours each) | 2.01 | 591648 | cov 9567, ft 54129, corpus 7288 | none |
 | 2026-12-21 | fuzz_gc | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 43f23b90, exit 0, 4 rounds, M14 G-fuzz (every owed target, 2 CPU-hours each) | 2.08 | 146925 | cov 12184, ft 63831, corpus 6224 | none (3 slow units) |
 | 2026-12-21 | fuzz_debug | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 43f23b90, exit 0, 4 rounds, M14 G-fuzz (every owed target, 2 CPU-hours each) | 2.02 | 423098 | cov 8395, ft 43769, corpus 4361 | none |
+| 2026-12-21 | fuzz_dap | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, 87fc0552, exit 0, 1 rounds, swashm-wasi --dap G-fuzz (M15) on the final code | 2.01 | 1434935 | cov 4836, ft 14906, corpus 1387 | none |
+| 2026-12-21 | fuzz_wasi | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, 87fc0552, exit 0, 1 rounds, swashm-wasi --dap G-fuzz (M15) on the final code | 2.00 | 1966406 | cov 1069, ft 4727, corpus 1395 | none |
+| 2026-12-21 | fuzz_dap | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, e725c1f8, exit 0, 2 rounds, swashm-wasi --dap G-fuzz (M15), rerun on the final code | 1.99 | 1324011 | cov 4838, ft 14625, corpus 1115 | none |
+| 2026-12-21 | fuzz_wasi | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, e725c1f8, exit 0, 2 rounds, swashm-wasi --dap G-fuzz (M15), rerun on the final code | 1.99 | 1845810 | cov 1047, ft 4657, corpus 984 | none |
 
 The M2 G-fuzz rows are the full M2 campaign, which passes G-fuzz for
 every M2 target (2 CPU-hours each; most ran the old 24). Its one

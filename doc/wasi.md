@@ -37,6 +37,7 @@ platform layer against the library:
 | `-p N` | cap on each memory, in 64 KiB pages |
 | `-s N` | value stack bytes, at least 8 (default 1 MiB) |
 | `-R N` | store region, in MiB (default 1024; 256 on 32-bit hosts) |
+| `--dap` | be a debug adapter on the standard streams (see [Debugging](#debugging)) |
 | `--` | end of options |
 
 Options come before FILE.wasm. Everything after it goes to the program.
@@ -112,6 +113,157 @@ walked, so no single call does unbounded work for free.
 The first Ctrl-C stops the program at its next fuel slice, which also
 cuts short a blocked read or sleep. A second Ctrl-C kills the process.
 
+## Debugging
+
+`swashm-wasi --dap` is a debug adapter: it speaks the [Debug Adapter
+Protocol][dap] on its standard input and output, so editors that know DAP
+can run a program under it. It debugs at the level of Wasm, through the
+library's debug layer (`SWASHM_LOAD_DEBUG`). There are no source lines
+or variables of C or Rust; DWARF is not read.
+
+What it gives:
+- **A listing as the source.** The program's code, one instruction per
+  line, with a `(func $name ...)` header for each function and
+  indentation by nesting. It is a virtual source named after the file
+  (`prog.wasm.wat`), which the editor fetches from the adapter. Frames,
+  breakpoints and steps address its lines. `disassemble` gives the same
+  text by instruction.
+- **Breakpoints** on a line of the listing, on a function (by its name
+  in the name section, with or without `$`, an export's name, an index,
+  or `func[N]`), and on an instruction by its module offset.
+- **Exception breakpoints**, chosen by filter: `trap` (traps, stack
+  exhaustion and failed allocations; on by default), `throw` (every Wasm
+  exception thrown), `uncaught` (an exception with no handler waiting;
+  on), and `fuel` (out of fuel; on).
+- **Stepping** into, over and out, an instruction at a time whatever
+  granularity is asked for, and **pause** of a running program.
+- **Views while stopped**: the call stack, with each frame's offset as
+  its instruction pointer; each frame's locals and operand stack; the
+  globals and memories; the fuel; `readMemory` on `mem0`, `mem1`, ....
+  Values show as decimal and hex, floats with their exact bits, v128 as
+  lanes.
+- **Refueling.** `evaluate` takes `fuel`, `fuel = N`, `fuel += N` and
+  `fuel = unlimited`, so a program stopped out of fuel can go on. Fuel
+  can run out in a WASI call too (its bytes cost fuel): the stop is
+  then in the call, whose frame has no locals or stack to show, and a
+  step from it goes to the instruction after the call.
+- **The program's output** as output events, its stdout and stderr
+  apart, with invalid UTF-8 shown as U+FFFD. Its stdin is a file or
+  nothing, since the adapter's own stdin carries the protocol.
+
+Debugging only observes: apart from fuel, nothing changes the program.
+
+The program and its settings come from the `launch` request:
+
+| Argument | Meaning |
+|---|---|
+| `program` | the `.wasm` file |
+| `args` | its arguments, strings |
+| `mounts` | strings as for `-d`, `"HOST[::GUEST]"`, or objects `{"host", "guest", "readOnly"}` |
+| `env` | an object of names and strings (`null` passes the host's value), or strings as for `-e` |
+| `fuel` | fuel for the run (unlimited) |
+| `stdin` | a file to read as its standard input (none) |
+| `stopOnEntry` | stop before its first instruction, in the start function if it has one (with too little fuel to begin it, the fuel stop comes first) |
+| `noDebug` | run it without debugging, at full speed: no stops, so requests that need one are refused and `pause` too, but `disconnect` and `terminate` end it within a few milliseconds |
+
+Options before `--dap` are defaults: `launch`'s mounts and variables add
+to them, and its fuel replaces `-f`. A FILE.wasm and ARGs after `--dap`
+are the default program, so `launch` may leave them out.
+
+For [nvim-dap][], an adapter and a configuration:
+
+```lua
+local dap = require('dap')
+dap.adapters.swashm = {
+  type = 'executable',
+  command = 'swashm-wasi',
+  args = {'--dap'},
+}
+dap.configurations.wat = {
+  {
+    type = 'swashm',
+    request = 'launch',
+    name = 'swashm-wasi',
+    program = function() return vim.fn.input('Wasm: ', '', 'file') end,
+    mounts = {'.'},
+    stopOnEntry = true,
+  },
+}
+```
+
+VS Code finds adapters through extensions. One with only a
+`package.json` is enough: make a directory such as
+`~/.vscode/extensions/swashm-dap`, with this file in it, and name the
+adapter by its absolute path:
+
+```json
+{
+  "name": "swashm-dap",
+  "publisher": "local",
+  "version": "0.0.1",
+  "engines": {"vscode": "^1.75.0"},
+  "contributes": {
+    "breakpoints": [{"language": "wat"}],
+    "debuggers": [{
+      "type": "swashm",
+      "label": "swashm-wasi",
+      "program": "/path/to/swashm-wasi",
+      "args": ["--dap"]
+    }]
+  }
+}
+```
+
+Then a `launch.json` entry:
+
+```json
+{
+  "type": "swashm",
+  "request": "launch",
+  "name": "swashm-wasi",
+  "program": "${workspaceFolder}/prog.wasm",
+  "mounts": ["${workspaceFolder}::/"],
+  "stopOnEntry": true
+}
+```
+
+A request's body is at most 64 KiB; a longer one ends the session, as
+framing that can't be followed does, with a message on stderr: the
+requests before it are answered up to the first that resumes the
+program or waits for a stop it makes itself, then the program is
+aborted. Names longer
+than 256 bytes are shown cut short, and control characters in them as
+`?`, but breakpoints find functions by their whole names.
+
+Requests are answered in the order they come. One that needs a stopped
+program (a view, a step, `continue`) waits for the next stop, and the
+ones after it wait with it, unless a `pause` follows it with no
+`continue` or step between, which makes that stop at once. (A
+`continue` or step that comes while the program runs is such a
+request: a `pause` after it stops the program.) Others, `evaluate`
+among them, are answered while the program runs: it pauses at its next
+instruction for them and goes on. So a script piped to the adapter
+plays the same way every time. A request that comes during a long host
+call (`poll_oneoff`) waits for the call to return.
+
+The session:
+- When the input ends while the program runs, the program runs to its
+  end, so a script can end its input and let it finish. (A client that
+  dies is noticed when the adapter next writes to it, or when the
+  program ends.) When the input ends at a stop, the program is aborted.
+- `disconnect` while the program runs aborts it at its next instruction.
+- When the adapter can't write to its client, the client is gone: the
+  program is aborted at its next instruction.
+- `terminate` aborts it, as for an interrupt: exit status 130, or
+  `STATUS_CONTROL_C_EXIT` on Windows.
+- After the program ends, the adapter sends `exited` with the status (as
+  in [Exit status](#exit-status)) and `terminated`, unless the session
+  ended with it: the input's end at a stop, framing lost, or a client
+  gone. It still answers requests until `disconnect` or the end of its
+  input.
+
+The adapter's own exit status is 0 unless it couldn't start.
+
 ## Platform notes
 
 **POSIX:**
@@ -167,9 +319,10 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 
 | Test | What |
 |---|---|
-| `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, `fd_readdir`, options |
+| `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, `fd_readdir`, options, DAP sessions |
 | `wasi-test/NAME` | `wasi/tests/NAME.json`: our own programs, in C and WAT, built by `wasi/tests/build.sh`, with the `.wasm` committed |
 | `wasi-wasmtime/NAME` | the same programs under wasmtime, when it is installed (not on Windows), for the same results |
+| `wasi-dap/NAME` | `wasi/tests/dap/NAME.dap`: a DAP session played to `swashm-wasi --dap` through a real pipe, by `wasi/dap.cmake` |
 | `wasi-suite/LANG/NAME` | the official [wasi-testsuite][] programs |
 
 All of them have the label `wasi` except the last two, which have
@@ -197,5 +350,14 @@ Developer Mode or the privilege.
 the 46 functions on the in-memory platform. Its arguments are often names
 from a dictionary of escapes, symlinks and loops. It runs under ASan and
 UBSan and checks every errno, and it checks that no handle leaks.
+`fuzz_dap` plays random DAP sessions on the same platform: requests from
+templates with random arguments, and raw bodies and bytes. The platform
+checks the adapter's locking and which thread does what, and the output
+must be well-framed JSON in order.
+
+`wasi-unit`'s DAP tests run scripted sessions over the programs in
+`wasi/tests/dap`, and match the messages sent against expected ones.
 
 [wasi-testsuite]: https://github.com/WebAssembly/wasi-testsuite
+[dap]: https://microsoft.github.io/debug-adapter-protocol/
+[nvim-dap]: https://github.com/mfussenegger/nvim-dap

@@ -1,0 +1,22 @@
+# steps.dap: stop on entry, then steps into, over and out
+> {"command":"initialize","arguments":{}}
+> {"command":"launch","arguments":{"program":"@DIR@/calc.wasm","stopOnEntry":true}}
+> {"command":"configurationDone"}
+> {"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[{"line":46}]}}
+> {"command":"continue","arguments":{"threadId":1}}
+> {"command":"stepIn","arguments":{"threadId":1}}
+> {"command":"stackTrace","arguments":{"threadId":1,"levels":1}}
+> {"command":"next","arguments":{"threadId":1}}
+> {"command":"next","arguments":{"threadId":1}}
+> {"command":"stepOut","arguments":{"threadId":1}}
+> {"command":"stackTrace","arguments":{"threadId":1}}
+> {"command":"continue","arguments":{"threadId":1}}
+< "reason":"entry"
+< "reason":"breakpoint"
+< "reason":"step"
+< "name":"$sum","source":{"name":"calc.wasm.wat","sourceReference":1},"line":11
+< "reason":"step"
+< "reason":"step"
+< "reason":"step"
+< "name":"$_start","source":{"name":"calc.wasm.wat","sourceReference":1},"line":47
+< "event":"exited","body":{"exitCode":0}

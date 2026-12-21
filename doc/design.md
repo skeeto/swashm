@@ -276,11 +276,14 @@ wasi/                   swashm-wasi, a WASI preview 1 host on the public
                         API alone, under SWASHM_WASI: wasi.cpp the
                         portable core, main_posix.cpp and main_win32.cpp
                         its platforms, main_test.cpp an in-memory one for
-                        wasi-unit and fuzz_wasi.cpp, spec.cmake the test
-                        driver, tests/ its own programs (doc/wasi.md)
+                        wasi-unit, fuzz_wasi.cpp and fuzz_dap.cpp,
+                        dap.cpp the --dap debug adapter (M15),
+                        spec.cmake and dap.cmake the test drivers, tests/
+                        its own programs (doc/wasi.md)
 doc/design.md           this document
 doc/embedding.md        host guide: arenas, the hook recipes, fuel (M4)
-doc/wasi.md             swashm-wasi: usage, mounts, platforms, tests
+doc/wasi.md             swashm-wasi: usage, mounts, debugging, platforms,
+                        tests
 ```
 
 Why this split:
@@ -3730,6 +3733,18 @@ step. An outermost call's end (unless it suspends) and
   Kernels of short instructions pay most; calls, host calls and
   throws, which cost more each, pay least.
 
+**M15: the DAP adapter.** `swashm-wasi --dap` (`wasi/dap.cpp`,
+`doc/wasi.md`'s Debugging) is this layer's first host, a program on
+the public API like the rest of swashm-wasi: the library didn't change
+for it. Its source is a listing of the module, an instruction a line,
+drawn from `src/wasmops.inc` as data; breakpoints, frames and steps
+address the listing's lines and the module's offsets. It runs the DAP
+loop inside the hook, on the program's thread, while a second thread
+only reads the input and pauses the program when some comes (§13
+record 55). Its platform layers grow a thread, a lock and a condition
+variable: pthreads, and on Windows SRW locks and condition variables,
+declared by hand as the rest of `main_win32.cpp`'s calls are.
+
 
 ## 8. Instantiation
 
@@ -4332,6 +4347,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_api` (M4) | a smith module and an API script | a region store and a hooked store driven through the linker and `swashm_callraw` agree; misuse gets its documented status, never a crash |
 | `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized |
 | `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three; fuel equal in the first three, and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`) |
+| `fuzz_dap` (M15; `wasi/`, with `SWASHM_WASI`) | a `--dap` session: requests from templates whose numbers, names, offsets and expressions the input picks, raw bodies and raw bytes, delivered in chunks of a size it picks, over main_test's programs but the endless one | swashm-wasi's adapter on its in-memory platform, which traps on misuse of the lock, the condition variable and the threads (the reader alone reads, the program's thread alone writes); exit status 0; output framed, every body JSON, seqs from 1 in order |
 | `fuzz_wasi` (`wasi/`, with `SWASHM_WASI`) | operations: guest memory writes and calls of the 46 WASI functions, with names from a dictionary of escapes and symlinks | swashm-wasi's core on its in-memory platform (`wasi/main_test.cpp`), which traps on any misuse of the platform API (a name that isn't one component, a node outside the mounts, a closed handle); every errno in range; no handle left open at the end |
 
 **smith** (`fuzz/smith.cpp`, with one `fuzz/smith_*.cpp` per feature area
@@ -8915,6 +8931,46 @@ findings. Unreachable: the Windows 11 ARM64 VM (stopped) and biron
 agent, given the code): every finding fixed or answered (§17). Round
 r1 PASSES.
 
+**M15: DAP in swashm-wasi.** One agent (dap), after M14, at the owner's
+request (2026-12-20; §7.10, §13 record 55). The library doesn't change.
+
+| Agent | Files | Provides |
+|---|---|---|
+| dap | `wasi/dap.cpp`, `wasi/fuzz_dap.cpp` and `wasi/dap.cmake` (new), `wasi/wasi.cpp`, `wasi/main_posix.cpp`, `wasi/main_win32.cpp`, `wasi/main_test.cpp`, `wasi/CMakeLists.txt`, `wasi/tests/build.sh`, `wasi/tests/dap/` (new) | `swashm-wasi --dap`: framing, the queue and its order, launch, the listing and disassembly, breakpoints by line, function and instruction, exception filters, steps, pause, the views, refueling, the guest's stdio as output events; the platforms' thread, lock and condition variable; the transcripts, smoke tests and fuzzer of §9 |
+
+Gate:
+- `wasi-unit`'s DAP transcripts and every `wasi` test, among them the
+  `wasi-dap/*` sessions through a real pipe, on the Mac, ubuntu (GCC
+  and clang), ppc32 and Windows;
+- the x86-64 and i686 Windows cross builds, warning-free;
+- `fuzz-regress`, and G-fuzz, 2 CPU-hours each, for `fuzz_dap` and
+  `fuzz_wasi` (whose core changed); the library's targets owe nothing;
+- the static gates and an independent review.
+
+**M15 gate round r1** (2026-12-21, branch dap, code e725c1f8; §17
+"M15 gate round r1"). On the Mac, clang Debug: `wasi-unit` (its `dap`
+group, 44 transcripts and more scripted sessions, among them input
+arriving as the program runs and a client that goes away) and `ctest
+-L 'wasi|gate'` 63/63, with the five `wasi-dap/*` scripts through a
+real pipe; `fuzz-regress` 19/19, `fuzz_dap` and `fuzz_wasi` among them. On
+ubuntu, GCC Debug, clang Debug and GCC Release, and ppc32 Debug under
+QEMU: every `wasi` test, 22/22, no warnings. The x86-64 and i686
+Windows cross builds are warning-free and import only bcrypt,
+KERNEL32 and ntdll. G-fuzz, 2 CPU-hours per target, twice: at
+87fc0552 (`fuzz_dap` 2.01, `fuzz_wasi` 2.00) and on the final code at
+e725c1f8 (1.99 each), no findings. Since then only comments in
+`wasi/dap.cpp` and `doc/wasi.md` changed, so `campaign.sh -O`, which
+counts any change, reports both owed. `campaign.sh` learned to find
+the `wasi/` targets (it looked in `fuzz/` only, and its first run
+exited 127). Replaying the first campaign's corpus after a test
+change found a harness limit, not a bug: 3000 output events overran
+`fuzz_dap`'s 256 KiB fixture; the long program is the unit tests'
+alone (`louder.wat`). The review: an independent agent's review, then
+four adversarial verifications, each with refuters, each finding
+fixed or answered (§17). Unreachable: the Windows 11 ARM64 VM
+(stopped) and biron (no answer), so the Windows layer is built, not
+run. Round r1 PASSES.
+
 ### 12.3 Interfaces
 
 The cross-file prototypes in `defs.cpp`, whose comments state each
@@ -9548,6 +9604,24 @@ Each record: what was chosen, over what, and why.
     - **A sticky abort**, since a host function may swallow a nested
       call's `INTERRUPTED`; and no mnemonic API: M15's disassembler
       includes `src/wasmops*.inc` as data.
+55. **swashm-wasi's DAP adapter at the Wasm level, on stdio, its loop
+    in the hook** (M15), over a socket server, and over waiting for
+    source-level debugging.
+    - **Wasm level first.** The listing serves every language, needs
+      no DWARF, and exercises all of M14; line tables can map source
+      lines onto the same sites later.
+    - **Stdio**, as editors launch most adapters, with no port to
+      choose or secure; the guest's stdin becomes a file and its
+      stdout and stderr output events, since the protocol has the
+      streams.
+    - **The loop in the hook.** The views are valid only there, and the
+      hook may block, so the program's thread serves requests while
+      stopped, and a reader thread does nothing but read and pause.
+      Only the program's thread writes, so messages never interleave.
+    - **Requests in order, the first that needs a stop holding the
+      rest.** A piped script then plays the same way every time, which
+      the real-process tests rely on; an editor sends views only when
+      stopped, so it never waits.
 
 
 ## 14. Implementation limits
@@ -14960,3 +15034,73 @@ Additions from the review of this design, binding on implementers:
   CPU-hours on all 14 targets, `fuzz_run` rerun clean after its
   harness fix; the library changed since in comments only. Unreachable:
   the Windows 11 ARM64 VM and biron.
+- **M15: DAP in swashm-wasi (the owner's request, 2026-12-20)**, on
+  master after M14: `swashm-wasi --dap`, a Wasm-level debug adapter
+  over stdio on the public API, the library unchanged (§7.10, §13
+  record 55; `doc/wasi.md`'s Debugging).
+  - **Code**: `wasi/dap.cpp` (framing, the queue and its order, launch,
+    the listing and disassembly from `src/wasmops.inc`, breakpoints,
+    filters, steps, views, refueling, the guest's stdio as events);
+    the platforms' thread, lock and condition variable; noDebug runs in
+    slices of fuel and host calls (`runslices`); fuel that runs out in
+    a WASI call's own charge stops there (`onfuel`), outside the hook.
+  - **Found by the review** (an independent agent, given the code):
+    replies past the send arena were cut, now measured and refused as
+    too large; the parse, breakpoints and marks had no bound, now
+    fixed arenas; names were shown raw, now cut at 256 bytes with
+    controls as `?`; the listing and disassembly could grow without
+    bound; noDebug never answered requests while it ran, now between
+    slices; a failed write left the program running, now aborted.
+  - **Found by the first verification**: the in-place growth of replies
+    gave up early; the listing's indentation grew with nesting, now
+    capped at 32; a failed launch kept its buffers and stdin; function
+    lookup and the globals view scanned the exports per request, now
+    indexed; a `pause` behind a waiting request didn't stop the program;
+    `evaluate` (the fuel) waited for a stop; noDebug's slices counted
+    host calls' charges twice or not at all, so its fuel differed from
+    the CLI's; fuel that ran out in a WASI call's charge raised no stop;
+    a non-blocking stdin ended the session (POSIX polls on `EAGAIN`);
+    Windows' write after Ctrl-C's cancel failed.
+  - **Found by the second**: `continue` at that WASI-call fuel stop
+    stepped; a call whose charge failed but which returned another
+    errno (`path_rename`, `path_link`, `path_symlink`'s target check)
+    finished having paid part of its charges, so noDebug needed less
+    fuel than the CLI: a failed charge now stops the call whatever it
+    returns, and the CLI stops out of fuel there too; a `pause` meant
+    for the run after a `continue` preempted it; lost framing left a
+    running program unreachable, now aborted; the globals index sorted
+    in quadratic time on adversarial exports, now a table; an export
+    named "" was no longer found; Windows' `os_free` decommitted
+    without releasing, so failed launches used up a 32-bit address
+    space.
+  - **Found by the third**: the second's `pause` rule held a `pause`
+    behind a `continue` sent as the program ran, so a program that
+    never stops couldn't be paused or ended (`holdpause.dap`): only a
+    `continue` or step after the waiting request holds a `pause` now;
+    requests before lost framing went unanswered, now answered first;
+    a function breakpoint without a name found the "" export.
+  - **Found by the fourth**: none in the code; over 5800 sequences of
+    requests none behaved worse than before. `doc/wasi.md` claimed too
+    much for requests before lost framing, and a comment promised a
+    drain that never comes; both corrected.
+  - **Answered, not changed**: input that ends as the program runs lets
+    it run to its end, for piped scripts (§13 record 55); a request
+    behind a waiting one, `disconnect` and `terminate` among them,
+    waits for the stop, as a piped script needs; after lost framing,
+    requests behind a resume served at a stop go unanswered, and
+    neither `exited` nor `terminated` is sent; a listing out of memory
+    after setup keeps the program set up; the listing's text is about
+    135 bytes per byte of calls to long names (linear); a breakpoint's
+    name in U+2028 is fine as JSON; the stopOnEntry stop comes after a
+    fuel stop when the fuel can't pay the function's entry.
+  - **Found by the gate**: `campaign.sh` couldn't find the `wasi/`
+    targets; `fuzz_dap`'s fixture is too small for 3000 output events.
+  - **Tests**: `wasi-unit`'s `dap` group and its test platform (a
+    reader run at each send, sends that fail, chunked input),
+    `wasi/tests/dap/` (programs and six real-process scripts, by
+    `wasi/dap.cmake`), `fuzz_dap` with its order oracle (§9.3, §9.5).
+- **M15 gate round r1** (2026-12-21, branch dap, code e725c1f8;
+  §12.2): every item passes on every reachable host. G-fuzz 2
+  CPU-hours on `fuzz_dap` and `fuzz_wasi`, twice, clean; the code
+  changed since in comments only. Unreachable: the Windows 11 ARM64 VM
+  and biron, so the Windows layer is cross-built only.

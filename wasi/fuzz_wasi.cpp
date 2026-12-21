@@ -45,7 +45,8 @@ static u64 take(Input *in, i32 bytes)
 
 extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 {
-    (void)run;                      // the unit tests' to exercise
+    (void)run;                      // the unit tests' to exercise,
+    (void)rundap;                   //   and fuzz_dap's
     static byte *heap;
     static u32   offsets[countof(dictionary)];
     iz           cap = (iz)1 << 26;
