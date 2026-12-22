@@ -1005,6 +1005,8 @@ struct CanonType {              // one canonical defined type, per store
     u32           gcrec;        // M11: DT_STRUCT, DT_ARRAY: its record's
                                 //   offset in the store's type table
                                 //   (GcHeap.tab, §11.8); 0 for DT_FUNC
+    b32           funcparams;   // DT_FUNC: a parameter may hold a function
+                                //   word (callhostfn<1> checks them)
 };
 
 // Is a, or one of its declared supertypes, b (§4.3)? The display test,
@@ -1541,7 +1543,8 @@ struct alignas(8) FuncObj {     // 8-aligned on every host: funcword checks
     Code            *code;      // Wasm: shared code
     swashm_HostFunc  fn;        // host
     void            *user;      // host
-};
+    u32              id;        // its index in the store's funcs (funcword),
+};                              //   last, so run()'s offsets stay M15's
 
 struct InstanceObj {
     u32              magic;     // M_INSTANCE
@@ -1683,7 +1686,9 @@ struct StoreObj {
     swashm_Exec    *execs;
     ExnHeap         exns;       // 3.0 (§11.7)
     GcHeap          gc;         // M11 (§11.8)
-};
+    swashm_Func   **funcs;      // every function made, by FuncObj.id: the
+    i32             nfuncs, capfuncs;   // membership funcword trusts; last,
+};                                      //   so run()'s offsets stay M15's
 
 }   // namespace swashm_internal
 struct swashm_Store : swashm_internal::StoreObj {};
@@ -2332,17 +2337,22 @@ static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1);
 // allocate, repeating the limit check as a backstop, and never charge:
 // the MEMGROW and TABLEGROW handlers check the limits (the maximum, the
 // conf caps) first, then charge (§6.6), then call them. funcword says
-// whether w is a valid funcref word (§4.7). cvword says whether w is a
+// whether w is a valid funcref word, null or a function s made (§4.7:
+// by its registration, never by its bytes). cvword says whether w is a
 // valid word of canonical type cv in s (M9): null only where nullable,
 // a funcref word of a function whose type is a subtype of a concrete cv
 // (canonsub), an externref in its encoding, and from M10 an exnref or
 // (ref exn) word that exnget accepts in s's heap (noexn: null only); for
 // callhostfn's results (interp.cpp's hostref) and the API's values.
+// funcclean nulls the function words of n values of types sig in slots
+// that funcword rejects, for the raw paths to the host.
 [[maybe_unused]] static i64 memgrow(swashm_Store *, swashm_Memory *, u64 pages);
 [[maybe_unused]] static i64 tablegrow(swashm_Store *, swashm_Table *, u64 n,
                                       u64 init);
 [[maybe_unused]] static b32 funcword(swashm_Store *, u64 w);
 [[maybe_unused]] static b32 cvword(swashm_Store *, u64 cv, u64 w);
+[[maybe_unused]] static void funcclean(swashm_Store *, swashm_Type *sig,
+                                       i32 n, u64 *slots);
 
 // instance.cpp
 [[maybe_unused]]

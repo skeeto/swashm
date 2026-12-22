@@ -547,8 +547,8 @@ void swashm_interrupt(swashm_Exec *);
 // swashm_importtype calls, however many, as one swashm_instancebytes of
 // it, besides its instantiations. The bounds hold for the sum, not
 // for each step alone: the store's growing lists (its type registry,
-// the exception heap's root lists) double now and then, and every bound
-// pays its share ahead.
+// its functions, the exception and GC heaps' root lists) double now and
+// then, and every bound pays its share ahead.
 // Not counted: what code does once it runs (see "Region use" at
 // swashm_call), including the exception heap (swashm_exnbytes). Each
 // function is pure and cheap, and allocates nothing. A null config
@@ -1000,8 +1000,13 @@ swashm_Size swashm_exnbytes(swashm_Size live, int slots, swashm_Size roots);
 // passed in (arguments, results of host functions, globals, tables) are
 // checked against the cage and the type, but a stale word that still
 // looks like an object is not caught: it may name another object of the
-// store (memory safe, but meaningless). Fuel: an allocation pays its
-// object's bytes / 32, and the collections it causes their work / 8.
+// store (memory safe, but meaningless). A function reference read
+// through such a word is any bits, so it is checked against the
+// functions the store made, never against the bytes at its address:
+// one that is no such function traps where Wasm calls, casts or stores
+// it in a table, and reaches the host as null, in values and raw slots
+// alike. Fuel: an allocation pays its object's bytes / 32, and the
+// collections it causes their work / 8.
 // A store's modules must all be loaded with SWASHM_F_GC, or all
 // without: instantiating the other kind is SWASHM_BADCALL. The first
 // module instantiated, or whose types swashm_storetype or

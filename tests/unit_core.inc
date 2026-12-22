@@ -34,6 +34,7 @@ struct Core {
     swashm_Instance inst, inst2;
     swashm_Func     funcs[CF_COUNT];
     swashm_Func    *fptrs[CF_COUNT];
+    swashm_Func    *freg[CF_COUNT];     // the store's funcs (funcword)
     CanonType       types[4];
     CanonType      *tptrs[4];
     u64             tvals[4][4];
@@ -191,8 +192,13 @@ static void corereset(void *const *labels)
         f->type  = core.types;
         f->inst  = &core.inst;
         f->code  = i < countof(core.codes) ? core.codes+i : core.codes+1;
+        f->id    = (u32)i;
         core.fptrs[i] = f;
+        core.freg[i]  = f;
     }
+    s->funcs    = core.freg;            // registered, as funcadd does
+    s->nfuncs   = CF_COUNT;
+    s->capfuncs = CF_COUNT;
     core.funcs[CF_OTHER].inst = &core.inst2;
     swashm_HostFunc fns[4] = {coredec, coreinc, coreprobefn, corereenter};
     for (i32 i = 0; i < 4; i++) {
@@ -2281,8 +2287,9 @@ static void unit_coreref(void *const *labels)
             switch (cs[k].ref) {
             case 1: w = (u64)(uptr)(core.funcs + 1);        break;
             case 2: w = (u64)(uptr)(core.funcs + CF_DEC);   break;
-            case 3: w = (u64)(uptr)(core.funcs + 2);
-                    core.funcs[2].store = 0;                break;
+            case 3: w = (u64)(uptr)(core.funcs + 2);   // not this
+                    core.funcs[2].store = 0;           //   store's
+                    core.freg[2] = 0;                       break;
             case 4: w = (u64)(uptr)(core.funcs + CF_PROBE); break;
             case 5:                                 // type 3, of type 0's
             case 6: coretype(3, 1, 1, VT_I32, VT_I32, 0);   // signature,

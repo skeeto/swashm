@@ -20,6 +20,7 @@
 // through swashm_test.h: results, fuel and backtraces must not differ.
 //
 // This is free and unencumbered software released into the public domain.
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6910,6 +6911,207 @@ static void m16forge(void)
     EXPECT(res.status==SWASHM_OK && out.as.func==0);
 }
 
+// A function word is a function the store made, whatever lies at the
+// address (funcword, the M16 review's fix). Through a stale GC word,
+// a struct read over its own array's elements, the guest names a copy
+// of a real host function's object in its linear memory, its fn
+// swapped: call_ref traps without calling it, ref.test and table.set
+// trap, and every path to the host gives null: swashm_call's and
+// swashm_callraw's results, a resumed callraw's, and a host function's
+// argument slot. The real function through the same struct is called.
+// The module, $S's record first:
+//   (type $F (func (result i32)))
+//   (type $S (struct (field (mut (ref null $F)))))
+//   (type $A (array (mut i32)))
+//   (import "t" "f" (func $f (type $F)))
+//   (import "t" "h" (func $h (param funcref)))
+//   (import "t" "y" (func $y))
+//   (memory (export "mem") 1)
+//   (table $t (export "t") 1 funcref)
+//   (func (export "mk") (param i32 i32 i32) (result (ref $A))
+//     (array.new_fixed $A 4 (i32.const 16) (local.get 0) (local.get 1)
+//                          (local.get 2)))
+//   (func (export "get") (param (ref $S)) (result (ref null $F))
+//     (struct.get $S 0 (local.get 0)))
+//   (func (export "go") (param (ref $S)) (result i32)
+//     (call_ref $F (struct.get $S 0 (local.get 0))))
+//   (func (export "cast") (param (ref $S)) (result i32)
+//     (local $g funcref)
+//     (local.set $g (struct.get $S 0 (local.get 0)))
+//     (ref.test (ref $F) (local.get $g)))
+//   (func (export "pass") (param (ref $S))
+//     (call $h (struct.get $S 0 (local.get 0))))
+//   (func (export "gety") (param (ref $S)) (result (ref null $F))
+//     (call $y)
+//     (struct.get $S 0 (local.get 0)))
+//   (func (export "put") (param (ref $S))
+//     (table.set $t (i32.const 0) (struct.get $S 0 (local.get 0))))
+static unsigned char forgefuncwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x2e, 0x09, 0x60,
+    0x00, 0x01, 0x7f, 0x5f, 0x01, 0x63, 0x00, 0x01, 0x5e, 0x7f, 0x01, 0x60,
+    0x01, 0x70, 0x00, 0x60, 0x00, 0x00, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01,
+    0x64, 0x02, 0x60, 0x01, 0x64, 0x01, 0x01, 0x63, 0x00, 0x60, 0x01, 0x64,
+    0x01, 0x01, 0x7f, 0x60, 0x01, 0x64, 0x01, 0x00, 0x02, 0x13, 0x03, 0x01,
+    0x74, 0x01, 0x66, 0x00, 0x00, 0x01, 0x74, 0x01, 0x68, 0x00, 0x03, 0x01,
+    0x74, 0x01, 0x79, 0x00, 0x04, 0x03, 0x08, 0x07, 0x05, 0x06, 0x07, 0x07,
+    0x08, 0x06, 0x08, 0x04, 0x04, 0x01, 0x70, 0x00, 0x01, 0x05, 0x03, 0x01,
+    0x00, 0x01, 0x07, 0x36, 0x09, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x01,
+    0x74, 0x01, 0x00, 0x02, 0x6d, 0x6b, 0x00, 0x03, 0x03, 0x67, 0x65, 0x74,
+    0x00, 0x04, 0x02, 0x67, 0x6f, 0x00, 0x05, 0x04, 0x63, 0x61, 0x73, 0x74,
+    0x00, 0x06, 0x04, 0x70, 0x61, 0x73, 0x73, 0x00, 0x07, 0x04, 0x67, 0x65,
+    0x74, 0x79, 0x00, 0x08, 0x03, 0x70, 0x75, 0x74, 0x00, 0x09, 0x0a, 0x59,
+    0x07, 0x0e, 0x00, 0x41, 0x10, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfb,
+    0x08, 0x02, 0x04, 0x0b, 0x08, 0x00, 0x20, 0x00, 0xfb, 0x02, 0x01, 0x00,
+    0x0b, 0x0a, 0x00, 0x20, 0x00, 0xfb, 0x02, 0x01, 0x00, 0x14, 0x00, 0x0b,
+    0x11, 0x01, 0x01, 0x70, 0x20, 0x00, 0xfb, 0x02, 0x01, 0x00, 0x21, 0x01,
+    0x20, 0x01, 0xfb, 0x14, 0x00, 0x0b, 0x0a, 0x00, 0x20, 0x00, 0xfb, 0x02,
+    0x01, 0x00, 0x10, 0x01, 0x0b, 0x0a, 0x00, 0x10, 0x02, 0x20, 0x00, 0xfb,
+    0x02, 0x01, 0x00, 0x0b, 0x0c, 0x00, 0x41, 0x00, 0x20, 0x00, 0xfb, 0x02,
+    0x01, 0x00, 0x26, 0x00, 0x0b,
+};
+
+static int                forgeevils;
+static unsigned long long forgearg;
+
+static int forgef(swashm_Call *call)
+{
+    call->slots[0] = 7;
+    return SWASHM_OK;
+}
+
+static int forgeevil(swashm_Call *call)
+{
+    forgeevils++;
+    call->slots[0] = 666;
+    return SWASHM_OK;
+}
+
+static int forgeh(swashm_Call *call)
+{
+    forgearg = call->slots[0];
+    return SWASHM_OK;
+}
+
+static int forgey(swashm_Call *call)
+{
+    return call->resumed ? SWASHM_OK : SWASHM_YIELDED;
+}
+
+// A (ref $S) over a fresh array whose elements 1 and 2 hold w.
+static swashm_Val forgestruct(swashm_Store *s, swashm_Exec *x,
+                              swashm_Instance *inst, swashm_Module *m,
+                              unsigned long long w)
+{
+    unsigned   h[2];
+    swashm_Val out;
+    memcpy(h, &w, sizeof(h));               // the field's bytes, native
+    swashm_Val a[3] = {i32v((int)h[0]), i32v((int)h[1]), i32v(0)};
+    swashm_Result res = swashm_call(x, exportfunc(inst, "mk"), a, 3, &out, 1);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Val v;
+    memset(&v, 0, sizeof(v));
+    v.type   = swashm_storetype(s, m, 1, 0);
+    v.as.ref = res.status==SWASHM_OK ? out.as.ref - 8 : 0;
+    return v;
+}
+
+static void forgefunc(void)
+{
+    swashm_Module *m = M16LOAD(forgefuncwasm, 0, 0);
+    if (!m) {
+        return;
+    }
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 256;
+    swashm_Arena  r = region(1<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = swashm_newexec(s, &xc);
+    EXPECT(s && x);
+    if (!x) {
+        return;
+    }
+    swashm_Type  fr  = SWASHM_FUNCREF;
+    swashm_Type  i32 = SWASHM_I32;
+    swashm_Func *f   = swashm_newfunc(s, swashm_newfunctype(s, 0, 0, &i32, 1),
+                                      forgef, 0);
+    swashm_Func *h   = swashm_newfunc(s, swashm_newfunctype(s, &fr, 1, 0, 0),
+                                      forgeh, 0);
+    swashm_Func *y   = swashm_newfunc(s, swashm_newfunctype(s, 0, 0, 0, 0),
+                                      forgey, 0);
+    EXPECT(f && h && y);
+    if (!f || !h || !y) {
+        return;
+    }
+    swashm_Extern imports[3] = {
+        ext(SWASHM_EXTERN_FUNC, f),
+        ext(SWASHM_EXTERN_FUNC, h),
+        ext(SWASHM_EXTERN_FUNC, y),
+    };
+    swashm_Result    res  = swashm_instantiate(x, m, imports, 3);
+    swashm_Instance *inst = res.instance;
+    EXPECT(res.status == SWASHM_OK);
+    if (!inst) {
+        return;
+    }
+
+    // The real function, through the struct
+    swashm_Val out;
+    swashm_Val v = forgestruct(s, x, inst, m,
+                               (unsigned long long)(uintptr_t)f);
+    res = swashm_call(x, exportfunc(inst, "go"), &v, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==7);
+    res = swashm_call(x, exportfunc(inst, "get"), &v, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.func==f);
+
+    // The forgery: f's bytes, all of them, with forgeevil for forgef
+    unsigned char *mem = swashm_membytes(
+        swashm_export(inst, S("mem")).as.memory).data;
+    unsigned char *img = mem + 256;
+    memcpy(img, (void *)f, 64);
+    int swapped = 0;
+    for (int i = 0; i+(int)sizeof(void *) <= 64; i += (int)sizeof(void *)) {
+        int (*fn)(swashm_Call *);
+        memcpy(&fn, img+i, sizeof(fn));
+        if (fn == forgef) {
+            fn = forgeevil;
+            memcpy(img+i, &fn, sizeof(fn));
+            swapped++;
+        }
+    }
+    EXPECT(swapped == 1);
+    v = forgestruct(s, x, inst, m, (unsigned long long)(uintptr_t)img);
+
+    res = swashm_call(x, exportfunc(inst, "go"), &v, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && forgeevils==0);
+    res = swashm_call(x, exportfunc(inst, "cast"), &v, 1, &out, 1);
+    EXPECT(res.status == SWASHM_TRAP);
+    res = swashm_call(x, exportfunc(inst, "put"), &v, 1, 0, 0);
+    EXPECT(res.status == SWASHM_TRAP);
+    EXPECT(swashm_tableget(swashm_export(inst, S("t")).as.table, 0).as.func
+           == 0);
+
+    res = swashm_call(x, exportfunc(inst, "get"), &v, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.func==0);
+    EXPECT(swashm_gcget(s, v.as.ref, 0).as.func == 0);
+
+    forgearg = 1;
+    res = swashm_call(x, exportfunc(inst, "pass"), &v, 1, 0, 0);
+    EXPECT(res.status==SWASHM_OK && forgearg==0);
+
+    unsigned long long slots[1] = {v.as.ref};
+    res = swashm_callraw(x, exportfunc(inst, "get"), slots, 1);
+    EXPECT(res.status==SWASHM_OK && slots[0]==0);
+
+    slots[0] = v.as.ref;
+    res = swashm_callraw(x, exportfunc(inst, "gety"), slots, 1);
+    EXPECT(res.status==SWASHM_YIELDED && res.resumable);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && slots[0]==0);
+    EXPECT(forgeevils == 0);
+}
+
 // M16's load scratch bound (§5.5): the worst shapes its derivation
 // found load in arenas of exactly the bounds, perm and scratch, valid
 // bodies with OK and unterminated ones with MALFORMED, in GC,
@@ -7343,6 +7545,7 @@ static void test_m16(void)
     m16gc();
     m16exn();
     m16forge();
+    forgefunc();
     m16loadbound();
 }
 

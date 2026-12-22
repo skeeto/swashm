@@ -461,7 +461,8 @@ static void regionapi(swashm_Module *mem, swashm_Module *sub,
     ft.kind = SWASHM_EXTERN_FUNC;
     ft.sig  = swashm_Signature{&i32t, &i32t, 1, 1};
     expect(swashm_externbytes(&ft, 0) ==
-           canonhostbytes(2) + regionobj<swashm_Func>());
+           canonhostbytes(2) + regionobj<swashm_Func>() +
+           4*(iz)sizeof(swashm_Func *));        // funcs' growth
     swashm_ExternType tt = ft;
     tt.kind = SWASHM_EXTERN_TAG;
     tt.sig.nresults = 0;

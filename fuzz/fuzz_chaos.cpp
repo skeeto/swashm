@@ -38,17 +38,22 @@
 // collection left it (the young range's edge: in it, a word a bulk op
 // counts young, past it a forged word it must not), and now and then
 // the hook scribbles an entry of the store buffer in the cage's pad
-// (§11.8: entries are untrusted, checked as slot words); and once per
-// process, forgefill: an array.fill of 9,000 elements, more than the
-// buffer holds, into an old array, of a word the hook forges within, at
-// and past the young generation's last object, plainly and under stress
-// modes 2 and 3, must finish with at most one collection of its own (a
-// word past ext never counts young, and after the fill's collect-first
-// minor nothing does, so its rerun never collects again). Seeds:
-// any bytes; fuzz/corpus/fuzz_chaos's include at least MINUSES with
-// the lead byte's bit 7 (GC) set (corpusdigest), so a campaign starts
-// with GC modules. Owner: M2 smith; host collections, M10 tests; heap
-// scribbles, M11 tests; M12's, M12 tests.
+// (§11.8: entries are untrusted, checked as slot words). The M16
+// review's fix: the values include a forged function word, the address
+// of a copy of a host function's object in an exported memory, its fn
+// swapped for one that fails the run (forgefunc), which funcword must
+// reject wherever the word goes. And once per process, forgefill: an
+// array.fill of 9,000 elements, more than the buffer holds, into an old
+// array, of a word the hook forges within, at and past the young
+// generation's last object, plainly and under stress modes 2 and 3,
+// must finish with at most one collection of its own (a word past ext
+// never counts young, and after the fill's collect-first minor nothing
+// does, so its rerun never collects again). Seeds: any bytes;
+// fuzz/corpus/fuzz_chaos's include at least MINUSES with the lead
+// byte's bit 7 (GC) set (corpusdigest), so a campaign starts with GC
+// modules. Owner: M2 smith; host collections, M10 tests; heap
+// scribbles, M11 tests; M12's, M12 tests; forged functions, the M16
+// review's fix.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -72,13 +77,118 @@ struct Chaos {
     i64     writes;
     u8     *top;                    // the cage's top, or 0 (M12)
     u64     extent;                 //   and its extent, at the latest
-};                                  //   collection
+                                    //   collection
+    Run    *run;                    // once set up, for forgefunc,
+    u64     funcs[(i64)MAXIMPORTS + MAXEXPORTS];    // its imported and
+    i32     nfuncs;                         //   exported functions
+};
 
 // A word near the cage's extent: in the young range below it, or past
 // it, 0 mod 4 (M12)
 static u64 nearext(Chaos *c)
 {
     return c->extent - 64 + 4*(u64)below(c->s, 64);
+}
+
+// A forged function must never run: forgefunc's image swaps it in.
+static int forged(swashm_Call *)
+{
+    check(0, "a forged function was called");
+    return SWASHM_TRAP;
+}
+
+// Note the run's functions, imports and exports, for forgefunc.
+static void notefuncs(Chaos *c, Run *r)
+{
+    c->run    = r;
+    c->nfuncs = 0;
+    for (i32 k = 0; k < r->nimports; k++) {
+        if (r->imports[k]) {
+            c->funcs[c->nfuncs++] = (u64)(uz)r->imports[k];
+        }
+    }
+    for (i32 k = 0; k < MAXEXPORTS; k++) {
+        if (r->funcs[k]) {
+            c->funcs[c->nfuncs++] = (u64)(uz)r->funcs[k];
+        }
+    }
+}
+
+// Is w one of the run's functions?
+static b32 runfunc(Chaos *c, u64 w)
+{
+    for (i32 k = 0; w && k<c->nfuncs; k++) {
+        if (w == c->funcs[k]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A forged function word (the M16 review's fix) for slot *i: an image
+// of a function, its first 8 pointer-sized words (the whole object on
+// 64-bit hosts, through fn on 32-bit ones), copied into an exported
+// memory at an 8-aligned offset, with each of smith's host function
+// pointers in it swapped for forged. Its address goes into the slot.
+// The function is the one a slot of the frame holds, when one does
+// (that slot becomes *i), so the image has the type the code expects
+// there, else one of the run's host functions. The bytes match a real
+// function's but its fn, so only the store's own membership (funcword)
+// tells them apart, wherever the word lands: call_ref, a cast, a table,
+// a host function's arguments or results. 0 without a memory or a
+// function.
+static u64 forgefunc(Chaos *c, u64 *slots, i32 n, i32 *i)
+{
+    Run *r = c->run;
+    if (!r || !r->inst) {
+        return 0;
+    }
+    swashm_Func *f = 0;
+    for (i32 k = 0, at = below(c->s, n); k<n && !f; k++) {
+        i32 j = (at + k) % n;
+        if (runfunc(c, slots[j])) {
+            f  = (swashm_Func *)(uz)slots[j];
+            *i = j;
+        }
+    }
+    if (!f && r->nimports) {
+        f = r->imports[below(c->s, r->nimports)];
+    }
+    if (!f) {
+        return 0;
+    }
+    i32 size = 8*(i32)sizeof(void *);
+    swashm_Size ne = swashm_exportcount(r->module);
+    for (swashm_Size e = 0; e < ne; e++) {
+        swashm_Extern x = swashm_exportat(r->inst, e);
+        if (x.kind != SWASHM_EXTERN_MEMORY) {
+            continue;
+        }
+        swashm_Str b = swashm_membytes(x.as.memory);
+        if (b.len < size) {
+            continue;
+        }
+        swashm_Size m   = (b.len - size)/8 + 1;  // offsets: the first
+        u8         *img = b.data + 8*below(c->s, m<4096 ? (i32)m : 4096);
+        memcpy(img, (void *)f, (uz)size);
+        for (i32 k = 0; k < size; k += (i32)sizeof(void *)) {
+            swashm_HostFunc fn;
+            memcpy(&fn, img+k, sizeof(fn));
+            b32 host = 0;
+            for (i32 h = 0; h < NHOSTS; h++) {
+                host |= fn == hostfuncs[h];
+            }
+            for (i32 h = 0; h < NXHOSTS; h++) {
+                host |= fn == exnhostfuncs[h];
+            }
+            if (host) {
+                fn = forged;
+                memcpy(img+k, &fn, sizeof(fn));
+            }
+        }
+        return (u64)(uz)img;
+    }
+    return 0;
 }
 
 // Scribble an entry of the store buffer, at the pad's bottom (M12):
@@ -109,7 +219,7 @@ static void scribble(void *ctx, unsigned long long *slots, int n)
     c->countdown = 1 + below(c->s, c->period);
     i32 i = below(c->s, n);
     u64 v = 0;
-    switch (below(c->s, 8)) {
+    switch (below(c->s, 9)) {
     case 0: v = 0;                                          break;
     case 1: v = ~0ull;                                      break;
     case 2: v = (u64)below(c->s, 64);                       break;
@@ -127,6 +237,12 @@ static void scribble(void *ctx, unsigned long long *slots, int n)
             scribblesb(c);
         }
         return;
+    case 8:
+        v = forgefunc(c, slots, n, &i);
+        if (!v) {
+            return;
+        }
+        break;
     }
     slots[i] = v;
     c->writes++;
@@ -388,6 +504,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         swashm_abandon(r.x);
     }
     ready(&r);
+    notefuncs(&chaos, &r);
 
     if (swashm_instancestate(r.inst)==SWASHM_READY && e.n) {
         i32 ncalls = 1 + below(&st, MAXCALLS);

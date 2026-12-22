@@ -252,20 +252,78 @@ static void *gchookcall(swashm_Store *s, void *p, iz old, iz size, iz max)
 
 // Values and references (§4.7)
 
+// The store's functions (§4.7). Every FuncObj is registered when made,
+// under its id, and a word names a function exactly when funcs[id] is
+// that word. Its bytes decide nothing: a guest may write an image of a
+// FuncObj into its linear memory, which lies in the region's front, and
+// with a stale GC word (M16's review) learn real addresses to fill it
+// in. funcs doubles from 16 as the exception heap's lists do, each old
+// copy abandoned, and stays at most 2^30 entries (EXN_MAXSLOT's bound),
+// so ids fit an i32. No step gives back region space below a FuncObj,
+// so a registered address never becomes anything else.
+enum : i32 { FUNC_MAXCAP = 1<<30 };
+
+// The region bytes n more registrations need: every doubling from
+// nfuncs and capfuncs, each with its alignment pad. Past FUNC_MAXCAP,
+// more than any region holds, so plan's check fails.
+static u64 funcgrowbytes(swashm_Store *s, i64 n)
+{
+    i64 want = (i64)s->nfuncs + n;
+    if (want > FUNC_MAXCAP) {
+        return (u64)-1 >> 1;
+    }
+    u64 r = 0;
+    for (i64 c = s->capfuncs; want > c;) {
+        c  = c ? 2*c : 16;
+        r += (u64)c*sizeof(swashm_Func *) + 7;
+    }
+    return r;
+}
+
+// Make room in funcs for n more functions. inject: from make, so it may
+// fail (OOM, injection), leaving only spare capacity; else the space was
+// sized (instantiate's phase 2) and take cannot fail.
+static b32 funcreserve(swashm_Store *s, i64 n, b32 inject)
+{
+    i64 want = (i64)s->nfuncs + n;
+    if (want <= s->capfuncs) {
+        return 1;
+    } else if (want > FUNC_MAXCAP) {
+        return 0;
+    }
+    i64 cap = s->capfuncs;
+    while (cap < want) {
+        cap = cap ? 2*cap : 16;
+    }
+    swashm_Func **p = inject ? make<swashm_Func *>(&s->region, (iz)cap)
+                             : take<swashm_Func *>(&s->region, (iz)cap);
+    if (!p) {
+        return 0;
+    }
+    xcpy(p, s->funcs, s->nfuncs*(iz)sizeof(*p));
+    if (s->capfuncs) {
+        abandon(s->funcs, (u64)s->capfuncs*sizeof(*p));
+    }
+    s->funcs    = p;
+    s->capfuncs = (i32)cap;
+    return 1;
+}
+
+// Register f, made in s, after funcreserve.
+static void funcadd(swashm_Store *s, swashm_Func *f)
+{
+    affirm(s->nfuncs < s->capfuncs);
+    f->id = (u32)s->nfuncs;
+    s->funcs[s->nfuncs++] = f;
+}
+
 // Is w a valid funcref word in this store? Null, 0, is one. Otherwise
-// it must lie inside the region's allocated front, be 8-aligned, and
-// point at a function of this store. The region also holds the memory
+// it must be a function s registered (funcadd): funcs[id] is w, where id
+// is read at w. To read it at all, w must lie inside the region's
+// allocated front and be 8-aligned. The region also holds the memory
 // and table blocks that growth abandoned, which ASan builds poison
 // (§3.5): a word into one is no function, and is rejected before it is
-// read.
-//
-// The front, not the whole region: a region reused after an earlier
-// store, or space a failed step gave back, may still hold stale
-// functions whose magic and store fields match (a new store at the old
-// one's address). Past the front no word is taken, and everything the
-// front ever covers was zeroed or fully written when taken (make, take,
-// takebytes, canontake, exntake, tablegrow's tail), so a stale object
-// cannot survive below it.
+// read. Any bits read there are only an index, checked against nfuncs.
 static b32 funcword(swashm_Store *s, u64 w)
 {
     if (!w) {
@@ -285,8 +343,19 @@ static b32 funcword(swashm_Store *s, u64 w)
         return 0;
     }
     #endif
-    swashm_Func *f = (swashm_Func *)p;
-    return f->magic==M_FUNC && f->store==s;
+    swashm_Func *f  = (swashm_Func *)p;
+    u32          id = f->id;
+    b32          r  = id<(u32)s->nfuncs && s->funcs[id]==f;
+    // GCC: s kept live to the end. Its interprocedural register
+    // allocation sees which registers this clobbers, and with s's dead
+    // register taken for funcs, run() saved it around every call here:
+    // 123 stack operands on the pe-x86-64 dispatch gate (119 before,
+    // limit 122). Clang allocates no registers across functions, and
+    // the same constraint there took its x86-64 run() to 1,569.
+    #if defined(__GNUC__) && !defined(__clang__)
+    __asm__ ("" : : "r"(s));
+    #endif
+    return r;
 }
 
 // Is w a valid word of canonical type cv in s (§4.7, M9)? A concrete
@@ -434,14 +503,29 @@ static swashm_Val fromslots(swashm_Store *s, swashm_Type t, u64 *slots)
     }
     if (typeisfunc(s, t)) {
         // A word read through a stale GC word may be any bits (M16's
-        // review): checked as call_ref checks it, so the host gets what
-        // Wasm could call, or null.
+        // review): checked as call_ref checks it, against the store's
+        // functions (funcword), so the host gets a function or null.
         u64 w = funcword(s, slots[0]) ? slots[0] : 0;
         v.as.func = (swashm_Func *)(uptr)w;
     } else {
         v.as.ref = slots[0];
     }
     return v;
+}
+
+// Clear the function words among n values of types sig in slots that
+// funcword rejects (M16 review fix). Only a stale GC word can put one
+// there, read as a field: the raw paths (swashm_callraw's results, the
+// same on swashm_resume, a GC store's host function arguments) give the
+// host null for it, as fromslots does.
+static void funcclean(swashm_Store *s, swashm_Type *sig, i32 n, u64 *slots)
+{
+    for (i32 i = 0; i < n; i++) {
+        if (typeisfunc(s, sig[i]) && !funcword(s, *slots)) {
+            *slots = 0;
+        }
+        slots += sig[i]==SWASHM_V128 ? 2 : 1;
+    }
 }
 
 // Is a raw slot a valid value of type t? Only references are checked;
@@ -741,9 +825,12 @@ swashm_Func *swashm_newfunc(swashm_Store *s, swashm_FuncType *ft,
     if (!isstore(s) || !istype(ft, s) || !fn) {
         return 0;
     }
+    if (!funcreserve(s, 1, 1)) {
+        return 0;
+    }
     swashm_Func *f = make<swashm_Func>(&s->region);
     if (!f) {
-        return 0;
+        return 0;                   // the reserve stays, spare
     }
     f->magic = M_FUNC;
     f->host  = 1;
@@ -751,6 +838,7 @@ swashm_Func *swashm_newfunc(swashm_Store *s, swashm_FuncType *ft,
     f->store = s;
     f->fn    = fn;
     f->user  = user;
+    funcadd(s, f);
     return f;
 }
 
@@ -1153,11 +1241,12 @@ namespace swashm_internal {
 //
 // Each function repeats its constructor's allocations term by term,
 // every make's alignment pad counted, so it changes with them. The
-// store's lists that double (byid and the exception heap's traced
-// lists) are amortized: 4 entries per entry added, charged to the step
-// that adds it, plus a one-time slack here for the first 16 entries and
-// every doubling's pad. The GC heap's lists (M11: traced globals and
-// tables, eager segments' spans, the host's roots) take the same.
+// store's lists that double (byid, funcs and the exception heap's
+// traced lists) are amortized: 4 entries per entry added, charged to
+// the step that adds it, plus a one-time slack here for the first 16
+// entries and every doubling's pad. The GC heap's lists (M11: traced
+// globals and tables, eager segments' spans, the host's roots) take the
+// same.
 
 // n objects of size bytes, with make's alignment pad.
 static u64 objbytes(u64 n, u64 size, u64 align)
@@ -1191,6 +1280,7 @@ swashm_Size swashm_storebytes(void)
     r += growslack(sizeof(swashm_Table *));
     r += growslack(sizeof(GcSpan));
     r += growslack(sizeof(u64));
+    r += growslack(sizeof(swashm_Func *));      // funcs (funcword)
     return (iz)r;
 }
 
@@ -1240,7 +1330,8 @@ swashm_Size swashm_externbytes(swashm_ExternType *type, swashm_Config *store)
         }
         r = (u64)canonhostbytes(sig.nparams + sig.nresults);
         r += type->kind==SWASHM_EXTERN_FUNC
-             ? objbytes(1, sizeof(swashm_Func), alignof(swashm_Func))
+             ? objbytes(1, sizeof(swashm_Func), alignof(swashm_Func)) +
+               4*sizeof(swashm_Func *)          // funcs' growth
              : objbytes(1, sizeof(swashm_Tag), alignof(swashm_Tag));
         return (iz)r;
     case SWASHM_EXTERN_TABLE:           // elements 8-aligned (newtable)

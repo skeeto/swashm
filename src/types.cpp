@@ -1534,10 +1534,13 @@ static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
             }
             t->sig[i] = cvpublic(cv & ~(u64)CV_MUT);
             i32 width = vtwidth((u32)cv);
+            u32 code  = (u32)(cv & 0xff);
             if (t->kind != DT_FUNC) {
                 // fields: no slots
             } else if (i < t->nparams) {
                 t->pslots += width;
+                t->funcparams |= code==HT_FUNC || code==HT_NOFUNC ||
+                                 code==VT_CONCRETE;
             } else {
                 t->rslots += width;
             }

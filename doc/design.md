@@ -1131,7 +1131,7 @@ predicted.
 
 | Function | Bounds |
 |---|---|
-| `swashm_storebytes()` | the Store, and one-time slack for the three shared lists below |
+| `swashm_storebytes()` | the Store, and one-time slack for the store's growing lists, those below and the GC heap's |
 | `swashm_execbytes(xc, conf)` | `newexec`: the Exec, `stack / 8` slots, `frames` Frame records, `reentry` Activations, each with its alignment pad |
 | `swashm_instancebytes(m, conf)` | one `swashm_instantiate` that returns an instance (`plan()`'s terms, §8.1), types counted as new, the back temporaries `plan()` borrows, unhooked memories at their min |
 | `swashm_externbytes(type, conf)` | one host extern by kind: a function or tag with its `newfunctype` (`canonhost`'s type and borrowed values), a table at min elements, a global, a memory at min pages unless hooked |
@@ -1168,8 +1168,9 @@ covers, so it counts.
 
 **Why the bounds hold only summed.** Each function repeats its
 constructor's allocations term by term, every `make`'s pad included,
-except for three lists every step shares: the type registry's `byid`
-(§4.3) and the exception heap's traced globals and tables (§11.7). They
+except for the lists every step shares: the type registry's `byid`
+(§4.3), the store's function table `funcs` (§4.7, the M16 review's
+fix), and the exception heap's traced globals and tables (§11.7). They
 double, so one step may copy a whole list. Each bound charges 4 entries
 per entry it adds, and `storebytes` adds `16 × size + 512` bytes per list
 for its first 16 entries and every doubling's pad. A list of N entries
@@ -1614,7 +1615,9 @@ struct swashm_Store {
     swashm_Memory *hooked;      // memories from the hook, for release
     swashm_Exec   *execs;
     ExnHeap        exns;        // 3.0 (§11.7)
-};
+    swashm_Func  **funcs;       // every function made, by its id (funcword,
+    i32            nfuncs, capfuncs;    // §4.7); last, so run()'s offsets
+};                                      //   stay as they were
 ```
 
 The frame records live apart from the slots. So no slot index, however
@@ -1657,6 +1660,7 @@ struct swashm_Func {            // 8-aligned, so funcref words end in 00
     Code            *code;      // Wasm: shared code
     swashm_HostFunc  fn;        // host
     void            *user;      // host
+    u32              id;        // its index in store->funcs (§4.7)
 };
 
 struct swashm_Memory {
@@ -1732,16 +1736,31 @@ slot:
 - **Funcref words** are checked where they enter a table from a slot
   (`table.set`, `table.fill`, `table.grow`), where they are called from a
   slot (`call_ref`, 3.0), and at the API boundary (call arguments, host
-  results, `tableset`, `globalset`). The check: the word lies inside the
-  region's allocated front (`word - lo < beg - lo`), is 8-aligned, and
-  points at an object with `M_FUNC` magic and this store. Failure is
-  `SWASHM_TRAP_INTERNAL` inside Wasm and `SWASHM_BADCALL` at the API.
-  The front, not the whole region: a region reused after an earlier
-  store at the same address may hold that store's functions past the
-  front, magic and store field intact, and every block the front takes
-  is zeroed or fully written (a grown table's spare tail and exception
-  heap blocks included), so no stale function survives below it (M11
-  gate round v1).
+  results, `tableset`, `globalset`). The check (`funcword`): the word
+  is 8-aligned and lies inside the region's allocated front
+  (`word - lo < beg - lo`), so its bytes may be read, and the `id` read
+  there indexes the store's function table with `funcs[id] == word`.
+  Every function the store makes, by `swashm_newfunc` or at
+  instantiation, is registered there under its `id` (`funcadd`), so
+  membership is the store's own record, never the bytes at the
+  address: a guest can write an exact image of a function object into
+  its linear memory, which lies in the front, and learn real addresses
+  to fill it in through a stale GC word (the M16 review's hole), and
+  the image is still no function. Failure is `SWASHM_TRAP_INTERNAL`
+  inside Wasm and `SWASHM_BADCALL` at the API. The front, not the
+  whole region: no `id` is read where nothing of this store was ever
+  written (a region reused after an earlier store; M11 gate round v1),
+  and ASan builds' poisoned blocks are refused before the read. No step
+  gives region space back below a function object, so a registered
+  address never becomes anything else.
+- **Function words leaving for the host** are checked the same way
+  where Wasm could have read them through a stale GC word: values
+  (`fromslots`: call results, globals, tables, `swashm_gcget`,
+  exception arguments, debug views), `swashm_callraw`'s results and a
+  resumed raw call's (`funcclean`), and in a GC store a host function's
+  argument slots (`callhostfn<1>`, for a type with a function-typed
+  parameter, `CanonType.funcparams`). A word that fails is null to the
+  host.
 - Tables therefore hold only checked words. `call_indirect`, the hot
   path, does no extra work.
 - **exnref handles** are checked on every use (§11.7). Externref words are
@@ -1756,9 +1775,10 @@ slot:
   more (§11.8).
 
 This keeps perf's pointer speed and safe's property that a forged
-reference cannot reach wild memory. A residual risk remains in default
-memory mode: linear memory sits inside the region, so a fake object built
-in it would need both a translator bug and knowledge of addresses.
+reference cannot reach wild memory. Linear memory sits inside the
+region in default memory mode, so a fake function object can be built
+there, but `funcword` asks the store's table, not the object (§13
+record 57).
 
 
 ## 5. Decoder and validator
@@ -4166,7 +4186,7 @@ There are three parties:
 | I6 | frame records live apart from slots; a push checks `recend`, a pop checks `recs` | call and return handlers | compares; `harden` on the pop |
 | I7 | `(mem, memsize)` is one Memory's pair at one moment (§3.5) | handlers | ASan poisoning of abandoned blocks; differential fuzzing |
 | I8 | every linear-memory and table access is bounds-checked in u64 before a pointer is formed | handlers | unit tests; `fuzz_chaos` |
-| I9 | a reference word is followed only after a check: funcrefs where they enter from slots or the API, exnref handles on every use (§4.7) | handlers, API | `fuzz_chaos`; API tests |
+| I9 | a reference word is followed only after a check: funcrefs where they enter from slots or the API, exnref handles on every use (§4.7); a funcref word passes only as a function the store registered (`funcs[id] == word`, never the bytes at the word), and one that fails leaves for the host only as null, by any path (values, raw results, host function arguments) | handlers, API, `funcadd` at every function's making | `fuzz_chaos` (forged function images in linear memory); API tests (`forgefunc`) |
 | I10 | every cycle consumes fuel: backward edges cost ≥ 1, calling functions have entry cost ≥ 1, `FUEL` costs ≥ 1 | translator | verifier |
 | I11 | a handler reads all its operands before writing its destination | handlers | review; plain-vs-optimized differential |
 | I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates | handlers | `SWASHM_TEST` slot checks; differential |
@@ -4523,7 +4543,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run; fuel never increases |
 | `fuzz_stack` | a recursion-heavy smith module | exhaustion at the same depth under any slicing; `EXHAUSTED` and `OUTOFFUEL` never stand in for each other |
 | `fuzz_oom` | any module, a failure index k, an arena size | the k-th allocation fails: always `OOM` with `*perm` restored exactly; a larger arena never fails where a smaller one succeeded; O2 (§3.8): a region of exactly the sizing functions' sum, hooked and not, at an offset from the input, instantiates at fuel 0 as a 48 MiB one does, never `OOM`, in the gate-oom sweeps and every case |
-| `fuzz_chaos` | a smith module and a chaos stream | a test hook writes arbitrary values into live slots between instructions, and from M11 into GC object fields and headers in the cage, then forces collections (`swashm_testgc`): any outcome but a crash or sanitizer report; M12: store buffer entries scribbled in the pad, and an `array.fill` of more than 8,192 elements of a forged word above ext into an old array, also under stress mode 3, finishing (no collect-first loop) |
+| `fuzz_chaos` | a smith module and a chaos stream | a test hook writes arbitrary values into live slots between instructions, and from M11 into GC object fields and headers in the cage, then forces collections (`swashm_testgc`): any outcome but a crash or sanitizer report; M12: store buffer entries scribbled in the pad, and an `array.fill` of more than 8,192 elements of a forged word above ext into an old array, also under stress mode 3, finishing (no collect-first loop); the M16 review's fix: forged function words, the address of a copy of a function in linear memory (the one a frame slot holds, so its type fits) with its host function swapped for one that fails the run if called |
 | `fuzz_verify` | a smith module, then random IR mutations | `verify()` and an independent slow checker (`fuzz/slowverify.cpp`, sharing only the format table) agree; accepted IR runs under ASan in chaos mode without a crash; M14: generated `PROBE`s, often, in the built-in module loaded for debugging (`\0DB\0`), and half the raw modules loaded so |
 | `fuzz_diff` | a smith module | results equal wasm3's (2.0 without SIMD; built out of tree) and libwabt's interpreter (in process, linked from `/opt/homebrew/opt/wabt/lib`), NaNs compared by class |
 | `fuzz_json` | raw bytes | the runner's JSON parser: no crash |
@@ -5515,7 +5535,9 @@ X-lists and the wasmops rows hold it):
   With nothing to move, `br_on_null` and `br_on_non_null` are `BRZ64`
   and `BRNZ64`, whose tests are the same, null being the word 0.
   `CALLR` and `TCALLR` trap `SWASHM_TRAP_NULLFUNC` on null, then check
-  the word as a funcref from a slot (§4.7, `funcword`), and enter as
+  the word as a funcref from a slot (§4.7, `funcword`: a function the
+  store registered, so one read through a stale GC word traps
+  `INTERNAL` unless it is one), and enter as
   `CALLX` and `TCALLX` do; `REFASNN` traps `SWASHM_TRAP_NULLREF`. No
   handler checks a static type (validation guarantees it, and I5 and
   `callhostfn`'s stack bound contain a translator bug), except `TCALLR`
@@ -6758,7 +6780,10 @@ swashm_Size        swashm_gcbytes(swashm_Size live, swashm_Size young,
 - A word is valid until Wasm next runs in its store, a rooted one for
   good through its root; `swashm_rootget` returns the current word. A
   stale word that still looks like an object is not caught (memory
-  safe, but it may name another object), as `swashm.h` says.
+  safe, but it may name another object), as `swashm.h` says. Through
+  one, Wasm may read any bits as a field of function type, so every
+  function word is checked against the store's functions wherever it
+  is used or leaves for the host (§4.7, the M16 review's fix).
 - `swashm_gckind` classifies a word for runners and hosts:
   `SWASHM_GC_NULL`, `_I31`, `_STRUCT`, `_ARRAY`, `_HOST` (an
   internalized or plain host externref), or -1 for a word that is not a
@@ -9348,8 +9373,10 @@ static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1)
 // store.cpp
 static i64  memgrow(swashm_Store *, swashm_Memory *, u64 pages);  // -1 or old
 static i64  tablegrow(swashm_Store *, swashm_Table *, u64 n, u64 init);
-static b32  funcword(swashm_Store *, u64 w);    // a valid funcref word (§4.7)
+static b32  funcword(swashm_Store *, u64 w);    // a function s made (§4.7)
 static b32  cvword(swashm_Store *, u64 cv, u64 w);  // of canonical type cv (M9)
+static void funcclean(swashm_Store *, swashm_Type *sig, i32 n, u64 *slots);
+                                // null the function words funcword rejects
 
 // instance.cpp
 static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
@@ -9881,6 +9908,27 @@ Each record: what was chosen, over what, and why.
     loads to 134 B per byte. The bounds derived from the allocators
     reach 152 normal and 172 debug (bodies without their `end`), and
     the measured worst 135.5 and 151.2; the new constants cover both.
+57. **Function membership from a per-store table** (the M16 review's
+    fix, §4.7), over a bitmap of function-object starts over the
+    region, a sorted list of the blocks that hold functions, or
+    validating through instances' `funcs[]` and a table of host
+    functions. Each function object carries a u32 `id`, and `funcword`
+    passes a word when `funcs[id]` is that word: the `id` is read from
+    the word's bytes, but only as an index checked against `nfuncs`, so
+    the guest's bytes decide nothing. Against M9's magic and store
+    test it is one more dependent load, O(1), no search. A bitmap
+    costs a bit per 8 bytes of a region that also holds linear memory,
+    sized up front; a block list costs a search per `call_ref`; an
+    instance check needs a membership test of its own. The table
+    doubles as `byid` does, its old copies abandoned: `plan` sizes the
+    growth (`funcgrowbytes`), the bounds amortize 4 entries per
+    function, and `swashm_storebytes`' slack covers the first 16; ids
+    stay below 2^30. The raw paths check too (`funcclean`):
+    `swashm_callraw`'s results and a resumed raw call's, and a host
+    function's argument slots in GC stores only, for types with a
+    function-typed parameter (`CanonType.funcparams`): only a stale GC
+    word lets Wasm hold an unchecked function word, and only a GC store
+    has one, so plain stores' host calls pay nothing.
 
 
 ## 14. Implementation limits
@@ -10245,7 +10293,7 @@ Additions from the review of this design, binding on implementers:
     over §6.7's "may use `memset`". `make` and `makeback` affirm
     `r || !count`, which also quiets a false GCC `-Warray-bounds`.
     `swashm_Func` is `alignas(8)`, so funcword's alignment check holds
-    on 32-bit hosts. `swashm_Store.hostinst` (no module, `mem0` the
+    on 32-bit hosts (and its `id` read in bounds: §4.7). `swashm_Store.hostinst` (no module, `mem0` the
     empty memory) is `x->r.inst` while a host function called at depth
     0 runs, and callhost reports caller 0 for it.
     `swashm_Exec.resumehost` and `resumeip` carry
@@ -15454,3 +15502,58 @@ Additions from the review of this design, binding on implementers:
   every item passes on every reachable host, for M16 and the fix below
   together. G-fuzz 2 CPU-hours on seven targets, clean. biron, which
   passed at bbb722c2, didn't answer for the final code.
+- **The forged-function fix (the M16 review's hole, 2026-12-21)**, on
+  master after M16, written against its WIP tip addf2477 and gated with
+  it (§12.2 "M16 gate round r1"; §4.7, §9.1 I9, §11.6, §11.8, §13
+  record 57). `funcword` accepted any 8-aligned word in the region's
+  front whose bytes read `M_FUNC` and the store, and linear memory
+  lives there, so a stale GC word could hand Wasm a FuncObj the guest
+  wrote: real addresses leaked, and `call_ref`, a cast or a table store
+  reached the host function or code it named. Raw slots reached the
+  host unchecked.
+  - **Code**: every FuncObj carries its index `id` in the store's
+    `funcs` list, and `funcword` accepts a word only if
+    `funcs[id]` is that word, so membership comes from the store,
+    never from the bytes. `newfunc` and instantiation register each
+    function; the list's growth is planned (`funcgrowbytes`,
+    `planbytes`) and charged to `swashm_storebytes` and the extern
+    bound like the other doubling lists (§3.8). `funcclean` nulls
+    function words the store didn't make in `swashm_callraw`'s and
+    `swashm_resume`'s raw results and, in GC stores whose signature has
+    a function-typed parameter (`CanonType.funcparams`), in a host
+    function's argument slots; `fromslots` already checked through
+    `funcword`. Both new fields sit last in their structures, so
+    `run()`'s offsets are M15's.
+  - **Tests**: `api`'s `forgefunc` copies a real FuncObj into linear
+    memory, points it at another host function, and reaches it through
+    a stale struct word: `call_ref`, `ref.cast` and `table.set` trap,
+    the host sees null through `swashm_gcget`, a host argument,
+    `swashm_callraw` and a yield's resume, and the other host function
+    never runs. Against addf2477's library it fails 10 checks. Unit's
+    hand-made functions are registered. `fuzz_chaos` gains a ninth
+    scribble, a forged copy of a function its slots hold (or a host
+    import) in an exported memory, whose host function fails the run if
+    called; on addf2477's library it found the hijack within minutes,
+    and the input is in `fuzz/regress/fuzz_chaos/`.
+  - **The dispatch gates**: GCC's IPA-RA saw the new `funcword` clobber
+    another register, and `run()` spilled four more times on x86-64 PE
+    (123 against 122); an empty `asm` that keeps the store live, GCC
+    only, puts it back to 120. Clang is unchanged (1,569).
+  - **Perf** (§10.3; `run.py --cost master` against addf2477, best of
+    11): biron's GCC, three sessions on the final source, geomean
+    1.008x, 1.009x and 1.013x, `hostcall` 1.004–1.005x and every other
+    kernel at most 1.026x but nbody, 1.090x in every session: within
+    the 1.10 limit, a watch item. It is code placement elsewhere in the
+    build: the change with the old `funcword` logic shows it too, while
+    addf2477 plus only FuncObj's `id`, or plus a 128-byte shift of the
+    region, doesn't; nbody calls nothing, and `run()` differs from
+    addf2477's only in a few cold blocks. The Mac (M4), three sessions
+    each at a load of 7 to 12 (other worktrees' fuzzing and debug runs; it
+    stayed above 4 for the 30 minutes waited): clang geomean 0.992x to
+    1.006x, GCC 0.990x to 0.994x, every kernel at most 1.041x. A
+    `call_ref` loop of 20M calls, best of 11 against addf2477, 1.019x
+    with an A/A pair of the same base binary at 1.012x.
+  - **Gates**: the dev tree's full ctest (4276 tests, spec digests,
+    `gate`, `gate-oom`, the cross builds) and `fuzz-regress` pass;
+    `fuzz_chaos` ran 20 minutes on the new library, 299,568 inputs,
+    clean.

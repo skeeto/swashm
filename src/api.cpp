@@ -892,6 +892,7 @@ swashm_Result swashm_callraw(swashm_Exec *x, swashm_Func *f,
     }
     i32 st = invoke(x, f, base);
     if (st == SWASHM_OK) {
+        funcclean(s, t->sig+t->nparams, t->nresults, base);
         xmov(slots, base, t->rslots*(iz)sizeof(u64));
     } else if (x->state == EXEC_SUSPENDED) {
         x->r.rawslots = slots;              // for swashm_resume
@@ -933,6 +934,7 @@ swashm_Result swashm_resume(swashm_Exec *x)
             putresults(t, x->stack, results);
         }
         if (raw) {
+            funcclean(s, t->sig+t->nparams, t->nresults, x->stack);
             xmov(raw, x->stack, t->rslots*(iz)sizeof(u64));
         }
     }

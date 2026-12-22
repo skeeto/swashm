@@ -26,6 +26,7 @@ struct MrEnv {
     swashm_Global   globals[3];     // i64, v128, funcref (immutable)
     swashm_Global  *globalp[3];
     swashm_Func    *funcs[2];
+    swashm_Func    *freg[2];            // the store's funcs (funcword)
     DataSeg         datas[3];       // passive "hello", active, passive 70
     u8              data2[70];
     ElemSeg         segs[3];        // passive funcref, active, passive
@@ -100,8 +101,13 @@ static void mrreset(MrEnv *e)
         f->magic = M_FUNC;
         f->store = s;
         f->inst  = &e->inst;
+        f->id    = (u32)i;
         e->funcs[i] = f;
+        e->freg[i]  = f;
     }
+    s->funcs    = e->freg;              // registered, as funcadd does
+    s->nfuncs   = 2;
+    s->capfuncs = 2;
 
     ValType gtypes[3] = {VT_I64, VT_V128, VT_FUNCREF};
     for (i32 i = 0; i < 3; i++) {

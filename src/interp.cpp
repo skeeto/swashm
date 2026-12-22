@@ -1640,6 +1640,9 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
             hc.kept = *hc.keep;
         }
     }
+    if (GC && t->funcparams) {  // a field read through a stale GC word
+        funcclean(s, t->sig, t->nparams, args);     // only in GC stores
+    }
     if (GC) {                   // only a GC store's form keeps saved
         hc.saved = 0;
         if (t->pslots) {

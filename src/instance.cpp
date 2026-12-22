@@ -270,6 +270,7 @@ static u64 planbytes(swashm_Store *s, swashm_Module *m)
     if (m->gcrecords && !gccaged(&s->gc) && !s->conf.gcalloc) {
         b = satadd(b, gcinitbytes());   // a hooked cage takes no region
     }
+    b = satadd(b, funcgrowbytes(s, m->nfuncs - m->nfuncimports));
     return satadd(b, (u64)canonbytes(s, m));
 }
 
@@ -285,6 +286,8 @@ static iz instancebound(swashm_Module *m, b32 hooked)
     b = satadd(b, (u64)canonbound(m));
     b = satadd(b, (u64)exnrootbound(tr.nglobals, tr.ntables));
     b = satadd(b, (u64)gcrootbound(tr.gcglobals, tr.gctables, tr.gcspans));
+    b = satadd(b, sizeof_(m->nfuncs - m->nfuncimports,
+                          4*sizeof(swashm_Func *)));    // funcs' growth
     if (m->gcrecords) {
         b = satadd(b, gcinitbytes());
     }
@@ -545,6 +548,8 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
            nm==m->nmemimports && ng==m->nglobalimports &&
            ntag==m->ntagimports);
 
+    b32 fok = funcreserve(s, m->nfuncs - nf, 0);    // sized: cannot fail
+    affirm(fok);
     swashm_Func *funcs = take<swashm_Func>(a, m->nfuncs - nf);
     for (i32 i = nf; i < m->nfuncs; i++) {
         swashm_Func *f = funcs + (i - nf);
@@ -553,6 +558,7 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
         f->store = s;
         f->inst  = inst;
         f->code  = m->codes + (i - nf);
+        funcadd(s, f);
         inst->funcs[i] = f;
     }
 
