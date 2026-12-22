@@ -2805,7 +2805,9 @@ static i64 setup(Program *p, Options *o, Str wasm, i32 flags, Buf *err)
                                        : SWASHM_LOAD_PERM_PER_BYTE,
                                  SWASHM_LOAD_PERM_FIXED);
     p->maxbody       = maxbody(wasm);
-    iz    scratchlen = loadbound(p->maxbody, SWASHM_LOAD_SCRATCH_PER_BYTE,
+    iz    scratchlen = loadbound(p->maxbody,
+                                 debug ? SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG
+                                       : SWASHM_LOAD_SCRATCH_PER_BYTE,
                                  SWASHM_LOAD_SCRATCH_FIXED);
     byte *permmem    = permlen    ? os_alloc(permlen)    : 0;
     byte *loadmem    = scratchlen ? os_alloc(scratchlen) : 0;

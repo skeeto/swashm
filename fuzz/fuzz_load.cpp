@@ -2,12 +2,18 @@
 //
 // Input: any bytes, as a binary module; inputs over 1 MiB are ignored.
 // A hash of the input picks the feature mask (everything, 2.0, 2.0
-// without SIMD, or MVP) and the load flags. Each input loads three ways:
-//   A  separate arenas: perm twice its §5.5 bound; scratch exactly its
-//      bound (96 B per byte of the largest body plus 4 MiB), filled with
-//      a pattern, as is a guard zone below it
+// without SIMD, or MVP), the load flags, DEBUG among them, and, for a
+// quarter of inputs, padding (M16): small custom sections, a few named
+// "name", inserted after the header and after each section that parses,
+// so that the perm bound's custom bytes add up; the padded module is
+// then the input. Each input loads three ways:
+//   A  separate arenas: perm twice its §5.5 bound (DEBUG's with DEBUG);
+//      scratch exactly its bound (SCRATCH_PER_BYTE, or with DEBUG
+//      SCRATCH_PER_BYTE_DEBUG, per byte of the largest body plus
+//      SCRATCH_FIXED), filled with a pattern, as is a guard zone below it
 //   B  one shared arena exactly at the shared bound, empty scratch
-//   C  as B, with BORROW, NAMES, CUSTOM and CANONNAN flipped
+//   C  as B, with BORROW, NAMES, CUSTOM, CANONNAN and DEBUG flipped, its
+//      arena at the bound of its flags
 // Oracles, each a trap after a message on stderr:
 //   - no crash or sanitizer report: the input is a block of exactly its
 //     size, and must be unchanged afterwards;
@@ -16,13 +22,16 @@
 //     within the input; a failure with a message, and never the
 //     verifier's "internal error";
 //   - *perm unchanged after a failure, its end after any load, and a
-//     success within the perm bound;
+//     success within the perm bound: PERM_PER_BYTE, or with DEBUG
+//     PERM_PER_BYTE_DEBUG, per byte, but PERM_PER_CUSTOM_BYTE per byte
+//     of custom sections not named "name", their ids and sizes included
+//     (M16), plus PERM_FIXED;
 //   - the scratch peak within its bound: the deepest byte A overwrote,
 //     found by scanning for the pattern, lies in the scratch arena;
 //   - swashm_testwork after A: the budget 16 x bytes + 2^20, and the
 //     work used within it, but for LIMIT "module too complex";
 //   - B repeats A's status, function, offset, message and work; C its
-//     status, function, offset and message;
+//     status, function, offset and message, so DEBUG changes no verdict;
 //   - after a success, imports, exports and custom sections have valid
 //     UTF-8 names, and swashm_exportindex finds each export.
 // M0's stub (LIMIT "not implemented") skips the work checks. A
@@ -186,6 +195,98 @@ static iz largestbody(u8 *w, iz len)
     return max;
 }
 
+// The bytes of custom sections not named "name", each with its id and
+// size, as the perm bound counts them (M16), up to a section that
+// doesn't parse, which no successful load has.
+static iz custombytes(u8 *w, iz len)
+{
+    iz n = 0;
+    for (iz i = 8; i < len;) {
+        iz  at   = i;
+        u8  id   = w[i++];
+        Leb size = readleb(w, len, i);
+        if (!size.len || (i64)size.value>len-i-size.len) {
+            break;
+        }
+        i += size.len;
+        iz end = i + (iz)size.value;
+        if (id == 0) {
+            Leb name = readleb(w, end, i);
+            b32 isname = name.len && name.value==4 &&
+                         end-i-name.len>=4 &&
+                         !memcmp(w+i+name.len, "name", 4);
+            n += isname ? 0 : end-at;
+        }
+        i = end;
+    }
+    return n;
+}
+
+static u32 padrand(u64 *rng)
+{
+    *rng = *rng*0x9e3779b97f4a7c15u + 0x632be59bd9b4e019u;
+    return (u32)(*rng >> 32);
+}
+
+// Append a run of small custom sections to dst at n, within cap: most
+// runs short, some long; most sections 3 to 6 bytes, the smallest
+// possible 3 (an empty name, no payload), and one in 32 named "name".
+static iz putcustoms(u8 *dst, iz n, iz cap, u64 *rng)
+{
+    u32 r     = padrand(rng);
+    u32 count = r%4 ? (r>>2)%8 : (r>>2)%256;
+    for (u32 k = 0; k < count; k++) {
+        u32 s       = padrand(rng);
+        u32 namelen = s%4 ? 0 : (s>>2) % 4;
+        u32 paylen  = (s>>4)%4 ? 0 : (s>>6) % 8;
+        b32 isname  = (s>>9)%32 == 0;
+        namelen = isname ? 4 : namelen;
+        u32 size = 1 + namelen + paylen;
+        if (n+2+(iz)size > cap) {
+            break;
+        }
+        dst[n++] = 0;
+        dst[n++] = (u8)size;
+        dst[n++] = (u8)namelen;
+        for (u32 i = 0; i < namelen; i++) {
+            dst[n++] = isname ? (u8)"name"[i] : (u8)('a' + padrand(rng)%26);
+        }
+        for (u32 i = 0; i < paylen; i++) {
+            dst[n++] = (u8)padrand(rng);
+        }
+    }
+    return n;
+}
+
+// The input padded with custom sections (putcustoms) after its header
+// and after each section that parses, the rest copied as is, into dst,
+// at most cap bytes; its length.
+static iz pad(u8 *dst, iz cap, u8 *w, iz len, u64 seed)
+{
+    u64 rng = seed;
+    iz  n   = len<8 ? len : 8;
+    memcpy(dst, w, (uz)n);
+    for (iz i = n; i <= len;) {
+        n = putcustoms(dst, n, cap, &rng);
+        if (i == len) {
+            break;
+        }
+        Leb size = readleb(w, len, i+1);
+        b32 ok   = size.len && (i64)size.value<=len-i-1-size.len;
+        iz  end  = ok ? i+1+size.len+(iz)size.value : len;
+        if (end-i > cap-n) {
+            break;
+        }
+        memcpy(dst+n, w+i, (uz)(end-i));
+        n += end - i;
+        i  = end;
+        if (!ok) {
+            break;                  // the rest, unparsed
+        }
+    }
+    return n;
+}
+
 // Blocks kept between inputs, grown to the largest need so far. The
 // scratch block holds PATTERN wherever no load is running.
 struct Block {
@@ -197,6 +298,7 @@ static Block permblock;
 static Block scratchblock;
 static Block sharedblock;
 static u8    patternchunk[1<<12];
+static u8    padded[MAXLEN];
 
 static char *reserve(Block *b, iz need, b32 fill)
 {
@@ -291,34 +393,64 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (size > (uz)MAXLEN) {
         return 0;
     }
-    iz  len   = (iz)size;
-    u8 *input = (u8 *)malloc(len ? (uz)len : 1);   // exactly its size
-    check(!!input, S("out of memory"));
-    if (len) memcpy(input, data, (uz)len);
-    swashm_Str wasm = {input, len};
-
-    u64 h = 0x100;
+    iz  len = (iz)size;
+    u64 h   = 0x100;
     for (iz i = 0; i < len; i++) {
-        h ^= input[i];
+        h ^= data[i];
         h *= 1111111111111111111u;
     }
+    u8 const *src = data;
+    if ((h>>54 & 3) == 0) {         // M16: padded with custom sections
+        len = pad(padded, MAXLEN, (u8 *)data, len, h);
+        src = padded;
+    }
+    u8 *input = (u8 *)malloc(len ? (uz)len : 1);   // exactly its size
+    check(!!input, S("out of memory"));
+    if (len) memcpy(input, src, (uz)len);
+    swashm_Str wasm = {input, len};
+
     static u32 masks[] = {
         0, SWASHM_F_V2, SWASHM_F_MVP|SWASHM_F_POSTMVP, SWASHM_F_MVP,
     };
     swashm_LoadConfig conf = {};
     conf.features = masks[h>>62];
-    conf.flags    = (u32)(h>>58 & 15);
+    conf.flags    = (u32)(h>>57 & 31);
+    u32 flip      = SWASHM_LOAD_BORROW | SWASHM_LOAD_NAMES |
+                    SWASHM_LOAD_CUSTOM | SWASHM_LOAD_CANONNAN |
+                    SWASHM_LOAD_DEBUG;
 
-    iz permbound    = SWASHM_LOAD_PERM_PER_BYTE*len + SWASHM_LOAD_PERM_FIXED;
-    iz scratchbound = SWASHM_LOAD_SCRATCH_PER_BYTE*largestbody(input, len) + SWASHM_LOAD_SCRATCH_FIXED;
-    iz sharedbound  = (SWASHM_LOAD_PERM_PER_BYTE+SWASHM_LOAD_SCRATCH_PER_BYTE)*len + SWASHM_LOAD_SCRATCH_FIXED + SWASHM_LOAD_PERM_FIXED;
+    iz perbyte      = conf.flags&SWASHM_LOAD_DEBUG ?
+                      SWASHM_LOAD_PERM_PER_BYTE_DEBUG :
+                      SWASHM_LOAD_PERM_PER_BYTE;
+    iz perbytec     = (conf.flags^flip)&SWASHM_LOAD_DEBUG ?
+                      SWASHM_LOAD_PERM_PER_BYTE_DEBUG :
+                      SWASHM_LOAD_PERM_PER_BYTE;
+    iz custom       = custombytes(input, len);
+    iz permbound    = perbyte*(len - custom) +
+                      SWASHM_LOAD_PERM_PER_CUSTOM_BYTE*custom +
+                      SWASHM_LOAD_PERM_FIXED;
+    iz permboundc   = perbytec*(len - custom) +
+                      SWASHM_LOAD_PERM_PER_CUSTOM_BYTE*custom +
+                      SWASHM_LOAD_PERM_FIXED;
+    iz scratchper   = conf.flags&SWASHM_LOAD_DEBUG ?
+                      SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG :
+                      SWASHM_LOAD_SCRATCH_PER_BYTE;
+    iz scratchperc  = (conf.flags^flip)&SWASHM_LOAD_DEBUG ?
+                      SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG :
+                      SWASHM_LOAD_SCRATCH_PER_BYTE;
+    iz permarena    = 2*(perbyte*len + SWASHM_LOAD_PERM_FIXED);
+    iz scratchbound = scratchper*largestbody(input, len) +
+                      SWASHM_LOAD_SCRATCH_FIXED;
+    iz sharedfixed  = SWASHM_LOAD_SCRATCH_FIXED + SWASHM_LOAD_PERM_FIXED;
+    iz sharedbound  = (perbyte+scratchper)*len + sharedfixed;
+    iz sharedboundc = (perbytec+scratchperc)*len + sharedfixed;
     if (!patternchunk[0]) {
         memset(patternchunk, PATTERN, sizeof(patternchunk));
     }
 
     // A: separate arenas, scratch at the top of the patterned block
-    char        *pb      = reserve(&permblock, 2*permbound, 0);
-    swashm_Arena perm    = {pb, pb + 2*permbound};
+    char        *pb      = reserve(&permblock, permarena, 0);
+    swashm_Arena perm    = {pb, pb + permarena};
     swashm_Arena before  = perm;
     reserve(&scratchblock, scratchbound + GUARD, 1);
     char        *top     = scratchblock.data + scratchblock.cap;
@@ -342,7 +474,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     }
 
     // B: one shared arena at its bound
-    char        *sb     = reserve(&sharedblock, sharedbound, 0);
+    iz           cap    = sharedbound>sharedboundc ? sharedbound
+                                                   : sharedboundc;
+    char        *sb     = reserve(&sharedblock, cap, 0);
     swashm_Arena shared = {sb, sb + sharedbound};
     before = shared;
     swashm_Load     b     = swashm_load(&shared, swashm_Arena{}, wasm, &conf);
@@ -353,17 +487,17 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
           S("a shared arena changed the work"));
 
     // C: the flags that must not change the outcome, flipped
-    conf.flags ^= SWASHM_LOAD_BORROW | SWASHM_LOAD_NAMES |
-                  SWASHM_LOAD_CUSTOM | SWASHM_LOAD_CANONNAN;
-    shared = before;
+    conf.flags ^= flip;
+    shared = {sb, sb + sharedboundc};
+    before = shared;
     swashm_Load c = swashm_load(&shared, swashm_Arena{}, wasm, &conf);
-    checkload(c, len, &shared, before, permbound);
+    checkload(c, len, &shared, before, permboundc);
     check(sameload(a, c), S("the load flags changed the outcome"));
     if (c.module) {
         checkmodule(c.module);
     }
 
-    check(!len || !memcmp(input, data, (uz)len), S("the input changed"));
+    check(!len || !memcmp(input, src, (uz)len), S("the input changed"));
     free(input);
     return 0;
 }

@@ -782,7 +782,7 @@ static b32 slowexn(SlowState *s)
         u32 fl = irinfo[c->ir[s->starts[k]].op].flags;
         u32 pf = k ? irinfo[c->ir[s->starts[k-1]].op].flags : 0;
         b32 ret = (pf & CALLS) && !(pf & TERMINATOR);
-        if (((fl & CHARGES) || (fl & CALLS) || ret) &&
+        if (((fl & CHARGES) || (fl & CALLS) || (fl & SUSPENDS) || ret) &&
             !slowrefmap(c, s->starts[k])) {
             return 0;
         }
@@ -855,7 +855,7 @@ static b32 slowverify(swashm_Module *m, Code *c, Arena scratch)
         if (!slowinsn(&s, at, end - at)) {
             return 0;
         }
-        if ((fl & TRAPS) || (fl & CHARGES) || (fl & CALLS)) {
+        if ((fl & TRAPS) || (fl & CHARGES) || (fl & CALLS) || (fl & SUSPENDS)) {
             if (!slowhas(map, at)) {
                 return 0;
             }

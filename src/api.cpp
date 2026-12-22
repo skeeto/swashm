@@ -28,7 +28,7 @@
 static b32 isstop(i32 st)
 {
     return st==SWASHM_OUTOFFUEL || st==SWASHM_INTERRUPTED ||
-           st==SWASHM_YIELDED;
+           st==SWASHM_YIELDED || st==SWASHM_DEBUGSTOP;
 }
 
 // Run activation d of x from x->r, then settle it. A stop in the bottom
@@ -96,6 +96,9 @@ static i32 enter(swashm_Exec *x, i32 d)
     } else {
         execreset(x);
         x->state = EXEC_IDLE;
+    }
+    if (x->state!=EXEC_SUSPENDED || st!=SWASHM_DEBUGSTOP) {
+        x->dbgpast = 0;             // only a debug stop resumes past a site
     }
     x->noresume = 0;
     if (x->dbgabort | x->dbgbound) {
@@ -165,6 +168,7 @@ swashm_Str swashm_statusname(int status)
     case SWASHM_OUTOFFUEL:   return swashm_str("out of fuel");
     case SWASHM_INTERRUPTED: return swashm_str("interrupted");
     case SWASHM_YIELDED:     return swashm_str("yielded");
+    case SWASHM_DEBUGSTOP:   return swashm_str("debug stop");
     case SWASHM_BADCALL:     return swashm_str("bad call");
     }
     return swashm_str("unknown status");
@@ -906,6 +910,10 @@ swashm_Result swashm_resume(swashm_Exec *x)
     if (s->depth >= s->conf.reentry) {
         return outcome(SWASHM_EXHAUSTED);    // still suspended
     }
+    if (x->dbgpast) {                       // M16: past the PROBE it
+        x->r.ip   += 2;                     //   suspended at
+        x->dbgpast = 0;
+    }
     CanonType  *t       = x->r.target->type;
     swashm_Val *results = x->r.results;
     u64        *raw     = x->r.rawslots;
@@ -952,6 +960,7 @@ void swashm_abandon(swashm_Exec *x)
     x->resumeip   = 0;
     x->dbgbound   = 0;              // the step dies with the call (M14)
     x->dbgwant    = 0;
+    x->dbgpast    = 0;
     if (x->starting) {
         x->starting->state = SWASHM_FAILED;
         x->starting = 0;
@@ -1028,7 +1037,7 @@ int swashm_throw(swashm_Call *call, unsigned long long exn)
 swashm_Tag *swashm_exntag(swashm_Store *s, unsigned long long exn)
 {
     using namespace swashm_internal;
-    Exn *o = isstore(s) ? exnget(&s->exns, exn) : 0;
+    Exn *o = isreadable(s) ? exnget(&s->exns, exn) : 0;
     return o ? o->tag : 0;
 }
 
@@ -1036,7 +1045,7 @@ int swashm_exnargs(swashm_Store *s, unsigned long long exn,
                    swashm_Val *args, int n)
 {
     using namespace swashm_internal;
-    Exn *o = isstore(s) ? exnget(&s->exns, exn) : 0;
+    Exn *o = isreadable(s) ? exnget(&s->exns, exn) : 0;
     if (!o || n<0 || (n && !args)) {
         return -1;
     }
@@ -1120,7 +1129,7 @@ swashm_ArrayView swashm_arrayview(swashm_Store *s, unsigned long long word)
 {
     using namespace swashm_internal;
     swashm_ArrayView r = {};
-    u32 rec = isstore(s) ? gcobject(s, word) : 0;
+    u32 rec = isreadable(s) ? gcobject(s, word) : 0;
     if (!rec) {
         return r;
     }
@@ -1136,7 +1145,7 @@ swashm_ArrayView swashm_arrayview(swashm_Store *s, unsigned long long word)
     r.data = p + GC_ARRAYHEADER;
     r.len  = a.len;
     r.size = (int)tab[rec+GT_SIZE];
-    r.mut  = !!(info & GR_MUT);
+    r.mut  = (info&GR_MUT) && s->magic==M_STORE;     // a hook observes
     return r;
 }
 
@@ -1194,7 +1203,7 @@ int swashm_root(swashm_Store *s, unsigned long long word)
 unsigned long long swashm_rootget(swashm_Store *s, int root)
 {
     using namespace swashm_internal;
-    return isstore(s) ? gcheld(s, root) : 0;
+    return isreadable(s) ? gcheld(s, root) : 0;
 }
 
 void swashm_unroot(swashm_Store *s, int root)
@@ -1208,7 +1217,7 @@ void swashm_unroot(swashm_Store *s, int root)
 int swashm_gckind(swashm_Store *s, unsigned long long word)
 {
     using namespace swashm_internal;
-    if (!isstore(s)) {
+    if (!isreadable(s)) {
         return -1;
     } else if (!word) {
         return SWASHM_GC_NULL;
@@ -1226,6 +1235,163 @@ int swashm_gckind(swashm_Store *s, unsigned long long word)
     case GR_ARRAY:  return SWASHM_GC_ARRAY;
     }
     return SWASHM_GC_HOST;      // a box: an internalized host externref
+}
+
+namespace swashm_internal {
+
+// The canonical type of record rec in s's type table, or 0 (the box,
+// or no record): ids and records are given out together, in order
+// (canonadd), so the struct and array types' records rise with their
+// ids, and function types, recordless, are stepped over.
+static CanonType *gccanon(swashm_Store *s, u32 rec)
+{
+    CanonType *r  = 0;
+    i32        lo = 0;
+    i32        hi = s->ntypes;
+    while (!r && lo<hi) {
+        i32 mid = lo + (hi - lo)/2;
+        i32 k   = mid;
+        for (; k<hi && !s->byid[k]->gcrec; k++) {}
+        if (k==hi || s->byid[k]->gcrec>rec) {
+            hi = mid;
+        } else if (s->byid[k]->gcrec < rec) {
+            lo = k + 1;
+        } else {
+            r = s->byid[k];
+        }
+    }
+    #ifdef SWASHM_TEST
+    CanonType *want = 0;
+    for (i32 k = 0; !want && k<s->ntypes; k++) {
+        want = s->byid[k]->gcrec==rec ? s->byid[k] : 0;
+    }
+    affirm(r == want);
+    #endif
+    return r;
+}
+
+}   // namespace swashm_internal
+swashm_GcInfo swashm_gcinfo(swashm_Store *s, unsigned long long word)
+{
+    using namespace swashm_internal;
+    swashm_GcInfo r = {};
+    r.kind = swashm_gckind(s, word);
+    if (r.kind!=SWASHM_GC_STRUCT && r.kind!=SWASHM_GC_ARRAY) {
+        return r;
+    }
+    u32        rec = gcobject(s, word);
+    CanonType *c   = gccanon(s, rec);
+    if (!c) {
+        r.kind = -1;
+        return r;
+    }
+    r.type = cvpublic(VT_CONCRETE | (u64)c->id<<CV_INDEX);
+    if (r.kind == SWASHM_GC_ARRAY) {
+        GcArrayHeader a = {};
+        xcpy(&a, s->gc.view.top - (uz)word, sizeof(a));
+        r.len = a.len;
+    } else {
+        r.len = c->nparams;
+    }
+    return r;
+}
+
+swashm_Val swashm_gcget(swashm_Store *s, unsigned long long word,
+                        swashm_Size i)
+{
+    using namespace swashm_internal;
+    swashm_Val v   = {};
+    u32        rec = isreadable(s) ? gcobject(s, word) : 0;
+    CanonType *c   = rec ? gccanon(s, rec) : 0;
+    if (!c || i<0) {
+        return v;
+    }
+    u32 *tab  = s->gc.view.tab;
+    u8  *p    = s->gc.view.top - (uz)word;
+    u32  info = tab[rec+GT_INFO];
+    u64  off  = 0;
+    u32  kind = 0;
+    swashm_Type t = 0;
+    if ((info & 0x7f) == GR_ARRAY) {
+        GcArrayHeader a = {};
+        xcpy(&a, p, sizeof(a));
+        if (i >= (swashm_Size)a.len) {
+            return v;
+        }
+        kind = tab[rec+GT_COUNT];
+        off  = GC_ARRAYHEADER + (u64)i*tab[rec+GT_SIZE];
+        t    = c->sig[0];
+    } else {
+        if (i >= c->nparams) {
+            return v;
+        }
+        u32 f = tab[rec + GT_DISPLAY + (info>>8 & 0xff) + 1 + (u32)i];
+        kind = f & 0xf;
+        off  = f >> 4;
+        t    = c->sig[i];
+        if (kind>GK_EXN || off+gksizes[kind]>tab[rec+GT_SIZE]) {
+            return v;               // as the layout says (gcfields)
+        }
+    }
+    u64 slot[2] = {};
+    switch (kind) {
+    case GK_I8:  { u8  b = 0;  xcpy(&b, p+off, 1);  slot[0] = b;  break; }
+    case GK_I16: { u16 b = 0;  xcpy(&b, p+off, 2);  slot[0] = b;  break; }
+    case GK_I32:
+    case GK_ANY: { u32 b = 0;  xcpy(&b, p+off, 4);  slot[0] = b;  break; }
+    case GK_V128: xcpy(slot, p+off, 16);                          break;
+    default:      xcpy(slot, p+off, 8);
+    }
+    if (t==SWASHM_I8 || t==SWASHM_I16) {
+        t = SWASHM_I32;
+    }
+    return fromslots(s, t, slot);
+}
+
+swashm_Field swashm_typefield(swashm_Store *s, swashm_Type type,
+                              swashm_Size i)
+{
+    using namespace swashm_internal;
+    swashm_Field r = {};
+    CanonType   *c = isreadable(s) ? cvtype(s, cvform(type)) : 0;
+    if (c && c->kind!=DT_FUNC && i>=0 && i<c->nparams) {
+        r.type = c->sig[i];
+        r.mut  = !!(c->vals[i] & CV_MUT);
+    }
+    return r;
+}
+
+swashm_Field swashm_modulefield(swashm_Module *m, swashm_Size typeidx,
+                                swashm_Size i)
+{
+    using namespace swashm_internal;
+    swashm_Field r = {};
+    if (!ismodule(m) || typeidx<0 || typeidx>=(swashm_Size)m->ntypes) {
+        return r;
+    }
+    DefType *d = m->types + typeidx;
+    if (d->kind!=DT_FUNC && i>=0 && i<d->nparams) {
+        r.type = porttype(d->fields[i].type);   // packed codes pass as is
+        r.mut  = d->fields[i].mut;
+    }
+    return r;
+}
+
+swashm_Size swashm_moduletypeof(swashm_Instance *inst, swashm_Type t)
+{
+    using namespace swashm_internal;
+    u64 cv = cvform(t);
+    if (!isinstance(inst) || (cv & 0xff)!=VT_CONCRETE) {
+        return -1;
+    }
+    u64            id = cv >> CV_INDEX;
+    swashm_Module *m  = inst->module;
+    for (i32 i = 0; i < m->ntypes; i++) {
+        if (inst->types[i] && inst->types[i]->id==id) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 unsigned long long swashm_i31(int v)
@@ -1297,8 +1463,9 @@ static iz offsetat(Code *c, i64 cell)
 // The frame of the Wasm function of inst holding ip, or, with ret set,
 // the call instruction just before ip, or with entry set, of the function
 // whose code starts at ip, before any of its instructions has run (offset
-// -1). Returns 0 if ip is in no function of inst's module. A stop at a
-// debug module's PROBE (M14), an abort's, is at the instruction after.
+// -1). Returns 0 if ip is in no function of inst's module. A
+// debug module's offsets come from its sites (dbgoffset): a stop at a
+// PROBE (M14) is at the instruction after it.
 static b32 tracewasm(Trace *t, swashm_Instance *inst, Cell *ip, b32 ret,
                      b32 entry)
 {
@@ -1307,16 +1474,18 @@ static b32 tracewasm(Trace *t, swashm_Instance *inst, Cell *ip, b32 ret,
     Code          *c  = codeat(m, at);
     if (!c) {
         return 0;
+    } else if (t->n >= t->cap) {   // counted only: no offset to decode
+        t->n++;
+        return 1;
     }
     u32          i  = c->funcidx;
     swashm_Frame fr = {};
     fr.func     = i<(u32)m->nfuncs ? inst->funcs[i] : 0;
     fr.instance = inst;
     fr.funcidx  = (i32)i;
-    fr.offset   = entry ? -1 : offsetat(c, at - c->ir);
-    if (!ret && !entry && m->debug && dbgisprobe(ip)) {
-        fr.offset = m->debug->offsets[ip[1].w.lo];
-    }
+    fr.offset   = entry    ? -1 :
+                  m->debug ? dbgoffset(m, c, at - c->ir) :
+                             offsetat(c, at - c->ir);
     if (m->funcnames && i<(u32)m->nfuncs) {
         fr.name = m->funcnames[i];
     }

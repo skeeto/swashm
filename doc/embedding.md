@@ -225,8 +225,13 @@ Both are bounded by the input, with the constants in `swashm.h`:
                + SCRATCH_PER_BYTE * bytes of the largest function body
 
 So a host can size both arenas before it reads a module, and a load
-can't fail with `OOM` when they are that large. The input length bounds
-the largest function body:
+can't fail with `OOM` when they are that large. A load for debugging
+(§10) takes more of each, at the `_DEBUG` per-byte rates. Custom
+sections other than `name`, such as DWARF's, take at most
+`SWASHM_LOAD_PERM_PER_CUSTOM_BYTE` per byte, ids and sizes included,
+so a host that has scanned the sections may size perm closer; the
+bound above holds for any input. The input length bounds the largest
+function body:
 
 ```c
 typedef struct {
@@ -1759,7 +1764,8 @@ a hook the exec calls where things happen. Modules loaded without the
 flag pay nothing. A debug module runs without optimizations and with a
 probe before each instruction, so it is several times slower, on the
 same fuel; its perm takes up to `SWASHM_LOAD_PERM_PER_BYTE_DEBUG`
-bytes per input byte:
+bytes per input byte, and its scratch up to
+`SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG` per byte of the largest body:
 
 ```c
 // Load a module for debugging, with its names, sized as loadsized is.
@@ -1767,7 +1773,7 @@ Loaded loaddebug(swashm_Str wasm)
 {
     Loaded      r   = {0, 0};
     swashm_Size per = SWASHM_LOAD_PERM_PER_BYTE_DEBUG +
-                      SWASHM_LOAD_SCRATCH_PER_BYTE;
+                      SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG;
     swashm_Size fix = SWASHM_LOAD_PERM_FIXED + SWASHM_LOAD_SCRATCH_FIXED;
     if (wasm.len<0 || wasm.len>(PTRDIFF_MAX - fix)/per) {
         return r;
@@ -1793,14 +1799,54 @@ Loaded loaddebug(swashm_Str wasm)
 }
 ```
 
-**Sites and marks.** Each instruction that validation found reachable
-is a site, named by its byte offset in the module, the offsets
-`swashm_backtrace` and `wasm-objdump -d` use. `swashm_debugsite` finds
-the first site at or after an offset, and `swashm_debugfunc` describes a
-function: its name, its body and its first instruction. Each instance
-has a byte of marks per site: `SWASHM_MARK_BREAK` stops there,
-`SWASHM_MARK_STMT` is for a source layer's statement starts, and the
-other bits are the host's.
+**Sites and marks.** Each live instruction is a site, named by its
+byte offset in the module, the offsets `swashm_backtrace` and
+`wasm-objdump -d` use. Every instruction is live but those after an
+unconditional transfer (`br`, `br_table`, `return`, `unreachable`, a
+throw) up to a label that some branch reaches: dead code has no site.
+`swashm_debugsite` finds the first site at or after an offset,
+`swashm_debugfunc` describes a function (its name, its body and its
+first instruction), and `swashm_debugfuncat` finds the function whose
+code entry holds an offset. Each instance has a byte of marks per site:
+`SWASHM_MARK_BREAK` stops there, `SWASHM_MARK_STMT` is for a source
+layer's statement starts, and the other bits are the host's;
+`swashm_debugmark` with marks -1 reads them. `swashm_debuginfo` gives
+the module's layout: its function counts, its start function, and
+`code`, the offset of the code section's payload, which DWARF's
+addresses are relative to, so DWARF address a is module offset
+`code + a`. The views read the module's bytes again, so with
+`SWASHM_LOAD_BORROW` a debug module's input must not change at all.
+
+The first site at or after an offset may be a later function's, when
+the rest of the offset's function is dead. A source layer that puts a
+breakpoint on the first site at or after a line's address clamps it to
+the function:
+
+```c
+// The first site at or after offset in the function holding offset, or
+// -1 if the rest of that function has none.
+swashm_Size siteinfunc(swashm_Module *m, swashm_Size offset)
+{
+    swashm_DebugFunc fn   = swashm_debugfuncat(m, offset);
+    swashm_Size      site = swashm_debugsite(m, offset);
+    if (fn.funcidx<0 || site<0 || site>=fn.body+fn.size) {
+        return -1;
+    }
+    return site;
+}
+```
+
+**Where a run reaches sites.** A branch lands after its target's site,
+at the next one, and a call returns onto the site of the instruction
+after it. So:
+- a `loop`'s own site is reached once per entry, and its first inner
+  instruction's on every iteration: to stop on each iteration, mark
+  `swashm_debugsite(m, offset+1)`, offset the loop's;
+- the `end` of a `block`, `if` or `try_table` is reached only by
+  falling into it, never by a branch out;
+- an `else` only as the then arm ends;
+- a function's final `end` only by falling into it, not after a
+  `return`.
 
 **The hook** (`swashm_debughook`) runs on the exec's thread, inside the
 call, with every frame intact, at:
@@ -1817,11 +1863,20 @@ call, with every frame intact, at:
   goes on, even in a nested call, where a stop could not resume.
 
 The hook may take as long as it likes: a debugger waits there for its
-user. Meanwhile the store is locked, as during a `swashm_Alloc` hook:
-other calls into it are misuse, which most refuse with `SWASHM_BADCALL`
-or 0. The readers `swashm.h` lists (globals, memory bytes, tables,
-exports), `swashm_fuel`, `swashm_setfuel` and the debug calls work. Its
-views are valid until it returns.
+user, unless the call can suspend (below). Meanwhile the store is
+locked for reading: calls into it are misuse, which most refuse with
+`SWASHM_BADCALL` or 0, but for the readers `swashm.h` lists: globals,
+memory bytes, tables, exports, functions by index (`swashm_funcof`,
+`swashm_funcinfo`), the GC object and exception readers
+(`swashm_gckind`, `swashm_gcinfo`, `swashm_gcget`,
+`swashm_typefield`, `swashm_moduletypeof`, `swashm_rootget`,
+`swashm_arrayview` with `mut` 0, `swashm_exntag`, `swashm_exnargs`),
+`swashm_fuel`, `swashm_setfuel` and the debug calls. Nothing in the
+store allocates or collects meanwhile. The hook observes: it doesn't
+set globals or tables or write memory, a rule of the API rather than a
+safety need, so what a debugger changes it changes while the call is
+suspended or between calls, as the host. The event and the views are
+valid until the hook returns.
 
 **Steps.** `swashm_debugstep` asks for a stop at the next site that has
 all of the wanted marks (0: any site) and lies in any frame
@@ -1831,7 +1886,8 @@ host functions too), or above it (`OUT`). Depth counts Wasm frames, so
 for `OVER` a frame at the stopped one's depth also qualifies, such as a
 host function's next nested call. A stop at a site clears the step;
 other events leave it. Outside the hook only `INTO` and `NONE`, for
-the next call or resume.
+the next call or resume, but on a suspended exec (below) `OVER` and
+`OUT` too.
 
 A tracer steps into every site and prints where it is and how deep its
 operand stack is. The stack view validates the function's body again up
@@ -1911,16 +1967,327 @@ int breakat(swashm_Instance *inst, int funcidx)
 }
 ```
 
-**Views.** `swashm_debugframes` lists the live stack as
-`swashm_backtrace` lists a stop's, innermost first, host functions
-included; each frame of a debug module adds its locals
-(`swashm_debuglocals`) and operand stack (`swashm_debugstack`), and
-`swashm_globalof` reaches an instance's globals by index, exported or
-not. Frames of modules loaded without the flag show their function and
-offset only.
+**Views.** In the hook, or on a suspended exec (below),
+`swashm_debugframes` lists the live stack as `swashm_backtrace` lists a
+stop's, innermost first, host functions included; each frame of a debug
+module adds its locals (`swashm_debuglocals`) and operand stack
+(`swashm_debugstack`). `swashm_globalof` reaches an instance's globals
+by index, exported or not, `swashm_funcof` its functions, imports
+included, and `swashm_funcinfo` names a function by its defining
+instance and index, so a debugger can name a function value or an
+import. The two lists differ after one kind of stop: when a host
+function passes on a nested call's `OUTOFFUEL` or other stop,
+`swashm_backtrace` also lists that call's frames, which have ended,
+before the host function's, so take a view's frame number from
+`swashm_debugframes`. Frames of modules loaded without the flag show their function
+and offset only.
 
 **Ending a call from the hook.** `SWASHM_DEBUG_ABORT` ends the call
 with `SWASHM_INTERRUPTED`, not resumable, and once aborted, every
 call still running on the exec ends too, out to the outermost, as an
 interrupt would end it or at the latest when it returns: a host
 function in between can't swallow it.
+
+### Suspending from an event loop
+
+A host that runs its guests a slice at a time on one thread (§5) can't
+let the hook wait for the user: every other guest would wait too.
+There the hook returns `SWASHM_DEBUG_SUSPEND`, and the call returns
+`SWASHM_DEBUGSTOP`, resumable, with the exec stopped at the site, as a
+fuel stop leaves it. The loop goes on with its other work, serves the
+user, and resumes the exec on the user's command:
+- `swashm_resume` runs the site's instruction and on, with no second
+  event at the site, and the stop spends no fuel, so results and fuel
+  are a `CONTINUE`'s; `swashm_abandon` drops the call.
+- SUSPEND is honored at `BREAK`, `STEP` and `PAUSE` in the store's
+  only running call: the bottom activation of an outermost call, with
+  no other call running in the store. The event's `suspendable` says
+  so. Elsewhere (a nested call through a host function, a call another
+  exec makes from a host function, `FAULT`, `THROW`, `OUTOFFUEL`)
+  SUSPEND acts as `CONTINUE`, so the hook continues, or waits there as
+  a blocking debugger would.
+- On an exec suspended at any resumable stop (`DEBUGSTOP`, `YIELDED`,
+  `OUTOFFUEL` or `INTERRUPTED`) the views work as in the hook, frame 0
+  the stopped one: `swashm_debugframes`, `swashm_debuglocals`,
+  `swashm_debugstack`, and `swashm_debugstep`'s `OVER` and `OUT`, for
+  the resume. `swashm_debugpayload` is the hook's alone. The store is
+  not locked: the host may run other execs, and set globals, tables or
+  memory.
+- Lifetimes: the frames stay as they are until the exec runs again,
+  but GC and exnref words in the values the views return last only
+  until Wasm next runs anywhere in the store, as any word the host
+  holds. After another guest runs, read the views again, or root the
+  words (`swashm_root`) to keep them.
+
+```c
+// A debugger in an event-loop host: the hook suspends where it may,
+// and the loop shows each stop, then takes the user's command.
+typedef struct {
+    swashm_Exec *exec;
+    int          next;          // the user's command: step over, else go
+    long         stops;         // DEBUGSTOP results
+    long         nested;        // stops it could not suspend
+    long         slices;        // fuel stops between them
+} Debuggee;
+
+int suspendhook(void *ctx, swashm_DebugEvent *e)
+{
+    Debuggee *d = ctx;
+    switch (e->event) {
+    case SWASHM_EV_BREAK:
+    case SWASHM_EV_STEP:
+    case SWASHM_EV_PAUSE:
+        if (e->suspendable) {
+            return SWASHM_DEBUG_SUSPEND;
+        }
+        d->nested++;            // a nested call: go on
+        break;
+    }
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+// Print a suspended exec's frames, innermost first, and frame 0's i32
+// locals. Returns the frame count, 0 if it isn't suspended.
+swashm_Size showstop(swashm_Exec *x)
+{
+    swashm_DebugFrame frames[8];
+    swashm_Val        locals[8];
+    swashm_Size       n  = swashm_debugframes(x, frames, 8);
+    swashm_Size       nl = swashm_debuglocals(x, 0, locals, 8);
+    for (swashm_Size i = 0; i<n && i<8; i++) {
+        fprintf(stderr, "  #%ld func %d at 0x%lx\n", (long)i,
+                frames[i].frame.funcidx,
+                (unsigned long)frames[i].frame.offset);
+    }
+    for (swashm_Size i = 0; i<nl && i<8; i++) {
+        if (locals[i].type == SWASHM_I32) {
+            fprintf(stderr, "  local %ld = %d\n", (long)i, locals[i].as.i32);
+        }
+    }
+    return n;
+}
+
+// Run a call to its end a slice of fuel at a time, as the loop would
+// between its other guests, showing each debug stop and taking the
+// user's command there. A step that needs more than a slice gets it.
+swashm_Result debugrun(Debuggee *d, swashm_Func *f,
+                       swashm_Val *args, int nargs,
+                       swashm_Val *results, int nresults, long long slice)
+{
+    swashm_Exec *x = d->exec;
+    swashm_debughook(x, suspendhook, d);
+    swashm_setfuel(x, slice);
+    swashm_Result r = swashm_call(x, f, args, nargs, results, nresults);
+    while (r.resumable) {
+        if (r.status == SWASHM_DEBUGSTOP) {
+            d->stops++;
+            showstop(x);
+            swashm_debugstep(x, d->next ? SWASHM_STEP_OVER
+                                        : SWASHM_STEP_NONE, 0);
+        } else {
+            d->slices++;        // the guest's turn is over
+        }
+        // ... the loop's other guests and the user's input run here
+        swashm_setfuel(x, r.need>slice ? r.need : slice);   // §5
+        r = swashm_resume(x);
+    }
+    swashm_debughook(x, 0, 0);
+    return r;
+}
+```
+
+### Breakpoints in a start function
+
+`swashm_instantiate` runs the start function before it returns the
+instance, and marks belong to an instance, so a breakpoint there can't
+be set beforehand. Arm a step into before instantiating, and mark the
+new instance's sites at the first stop in it: the first stop whose
+frame 0 is an instance of the module. Segments and initializers run no
+Wasm, so that is the start function's first site, or one of the
+module's functions an imported start calls back (through a table).
+Stops in other modules' code, an imported start's, step on.
+
+`swashm_debuginfo` tells which kind of start a module has: `startfunc`
+is -1 for none (then don't arm), and below `nfuncimports` for an
+imported one, which may never reach the module, so cancel the step
+with `SWASHM_STEP_NONE` once instantiation returns; otherwise it would
+stop in the next call. An instantiation is an outermost call, so the
+hook may also suspend there: `swashm_instantiate` then returns
+`SWASHM_DEBUGSTOP` with `r.instance` set, which the host marks before
+it resumes.
+
+```c
+// The breakpoints to set in a module's new instance, and the instance
+// once its code runs.
+typedef struct {
+    swashm_Module   *module;
+    swashm_Size     *offsets;
+    int              noffsets;
+    swashm_Instance *instance;
+} StartBreaks;
+
+int starthook(void *ctx, swashm_DebugEvent *e)
+{
+    StartBreaks      *sb = ctx;
+    swashm_DebugFrame f;
+    if (e->event == SWASHM_EV_BREAK) {
+        return SWASHM_DEBUG_SUSPEND;            // CONTINUE if it can't
+    } else if (e->event!=SWASHM_EV_STEP ||
+               swashm_debugframes(e->exec, &f, 1)<1) {
+        return SWASHM_DEBUG_CONTINUE;
+    }
+    swashm_Instance *inst = f.frame.instance;
+    if (!inst || swashm_moduleof(inst)!=sb->module) {
+        swashm_debugstep(e->exec, SWASHM_STEP_INTO, 0);   // not yet
+        return SWASHM_DEBUG_CONTINUE;
+    }
+    sb->instance = inst;
+    for (int i = 0; i < sb->noffsets; i++) {
+        swashm_debugmark(inst, sb->offsets[i], SWASHM_MARK_BREAK);
+    }
+    int here = swashm_debugmark(inst, f.frame.offset, -1);
+    return here>=0 && here&SWASHM_MARK_BREAK ? SWASHM_DEBUG_SUSPEND
+                                             : SWASHM_DEBUG_CONTINUE;
+}
+
+// Instantiate with breakpoints in the start function: a breakpoint
+// it reaches suspends it, and swashm_resume finishes the instance.
+swashm_Result instantiatebreaking(swashm_Exec *x, StartBreaks *sb,
+                                  swashm_Extern *imports, swashm_Size n)
+{
+    swashm_DebugInfo info = swashm_debuginfo(sb->module);
+    swashm_debughook(x, starthook, sb);
+    if (info.startfunc >= 0) {
+        swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+    }
+    swashm_Result r = swashm_instantiate(x, sb->module, imports, n);
+    swashm_debugstep(x, SWASHM_STEP_NONE, 0);   // if it never got here
+    return r;
+}
+```
+
+### Reading GC objects
+
+A wasm-gc language keeps its values in GC objects, so a debugger reads
+struct fields and array elements, and an object's runtime type:
+- `swashm_gcinfo` gives a word's kind, as `swashm_gckind` does, and for
+  a struct or array its exact type, store-relative and non-null, and
+  its count of fields or elements. A host reference, boxed or not, is
+  opaque; for an exnref use `swashm_exntag` and `swashm_exnargs`.
+- `swashm_gcget` reads field or element i as a `swashm_Val`, a packed
+  i8 or i16 zero-extended as an i32, a reference as its word.
+- `swashm_typefield` gives a field's storage type and mutability from
+  the store type (an array's element is field 0), and
+  `swashm_modulefield` the same from a module's type index, before any
+  instance. `swashm_moduletypeof` maps a store type back to the
+  instance's first type index of it, for the names a source layer
+  keeps by index.
+
+They work between calls, on a suspended exec's values, and in the hook,
+where `FAULT` and `THROW`, which can't suspend, need them most. The
+words are valid until Wasm next runs in the store, so read within one
+stop:
+
+```c
+int printgc(swashm_Store *, swashm_Instance *, unsigned long long, int);
+
+// Print a value, following GC references depth levels deep, and return
+// how many values it printed. inst, the frame's, names concrete types.
+int printval(swashm_Store *s, swashm_Instance *inst, swashm_Val v,
+             int depth)
+{
+    swashm_Type t = v.type & ~(swashm_Type)SWASHM_NONNULL;
+    switch (t) {
+    case SWASHM_I32:
+        fprintf(stderr, "%d", v.as.i32);
+        return 1;
+    case SWASHM_I64:
+        fprintf(stderr, "%lld", v.as.i64);
+        return 1;
+    case SWASHM_F32:
+    case SWASHM_F64:
+    case SWASHM_V128:
+        fputs("<float>", stderr);
+        return 1;
+    case SWASHM_FUNCREF:
+    case SWASHM_NULLFUNCREF:
+        fputs(v.as.func ? "<func>" : "null", stderr);
+        return 1;
+    case SWASHM_EXNREF:
+    case SWASHM_NULLEXNREF:
+        fputs(swashm_exntag(s, v.as.ref) ? "<exn>" : "null", stderr);
+        return 1;
+    }
+    if (t & SWASHM_CONCRETE) {
+        swashm_Size     i  = swashm_moduletypeof(inst, t);
+        swashm_TypeInfo ti = swashm_moduletype(swashm_moduleof(inst), i);
+        if (ti.kind == SWASHM_DEF_FUNC) {
+            fputs(v.as.func ? "<func>" : "null", stderr);
+            return 1;
+        }
+    }
+    return printgc(s, inst, v.as.ref, depth);
+}
+
+// Print the GC value a word names, as printval does.
+int printgc(swashm_Store *s, swashm_Instance *inst,
+            unsigned long long word, int depth)
+{
+    swashm_GcInfo info = swashm_gcinfo(s, word);
+    switch (info.kind) {
+    case SWASHM_GC_NULL:
+        fputs("null", stderr);
+        return 1;
+    case SWASHM_GC_I31:
+        fprintf(stderr, "i31 %d", swashm_i31value(word, 1));
+        return 1;
+    case SWASHM_GC_STRUCT:
+    case SWASHM_GC_ARRAY:
+        break;
+    default:
+        fputs(info.kind==SWASHM_GC_HOST ? "<host>" : "?", stderr);
+        return 1;
+    }
+    int isstruct = info.kind == SWASHM_GC_STRUCT;
+    int n        = 1;
+    fprintf(stderr, "$%ld%s", (long)swashm_moduletypeof(inst, info.type),
+            isstruct ? "{" : "[");
+    for (swashm_Size i = 0; i<info.len && i<16 && depth>0; i++) {
+        swashm_Field f = swashm_typefield(s, info.type, isstruct ? i : 0);
+        fputs(i ? ", " : "", stderr);
+        fputs(isstruct && f.mut ? "mut " : "", stderr);
+        n += printval(s, inst, swashm_gcget(s, word, i), depth - 1);
+    }
+    fputs(info.len>16 || (info.len && depth<=0) ? " ...": "", stderr);
+    fputs(isstruct ? "}" : "]", stderr);
+    return n;
+}
+```
+
+At a fault in a debug module, the hook prints the faulting frame's
+locals, objects and all:
+
+```c
+// A hook that prints frame 0's locals at a FAULT; values counts them.
+typedef struct {
+    swashm_Store *store;
+    int           values;
+} FaultPrinter;
+
+int faulthook(void *ctx, swashm_DebugEvent *e)
+{
+    FaultPrinter     *p = ctx;
+    swashm_DebugFrame f;
+    swashm_Val        locals[16];
+    if (e->event!=SWASHM_EV_FAULT || swashm_debugframes(e->exec, &f, 1)<1) {
+        return SWASHM_DEBUG_CONTINUE;
+    }
+    swashm_Size n = swashm_debuglocals(e->exec, 0, locals, 16);
+    for (swashm_Size i = 0; i<n && i<16; i++) {
+        fprintf(stderr, "local %ld: ", (long)i);
+        p->values += printval(p->store, f.frame.instance, locals[i], 4);
+        fputs("\n", stderr);
+    }
+    return SWASHM_DEBUG_CONTINUE;
+}
+```

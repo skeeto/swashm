@@ -685,9 +685,10 @@ Exec states, and the calls each allows:
 |---|---|---|
 | idle | `swashm_call`, `swashm_callraw`, `swashm_instantiate` | |
 | running | the same, from a host function only | nested: a reentrant call |
-| suspended | `swashm_resume`, `swashm_abandon` | anything else is `BADCALL` |
+| suspended | `swashm_resume`, `swashm_abandon` | anything else is `BADCALL`, but the debug views and steps (M16, §7.10) |
 
-**Stops.** `OUTOFFUEL`, `INTERRUPTED` and `YIELDED` are stops. A stop is
+**Stops.** `OUTOFFUEL`, `INTERRUPTED`, `YIELDED` and, from M16,
+`DEBUGSTOP` (a debug hook's `SUSPEND`, §7.10) are stops. A stop is
 resumable when it happens in the exec's bottom run activation, that is,
 when no host function of this exec lies between the outermost call and
 the stop point.
@@ -743,26 +744,29 @@ host function that makes a reentrant call must fetch it again afterwards.
 
 | Area | Functions |
 |---|---|
-| load and introspection | `load`, `importcount`, `importinfo`, `exportcount`, `exportinfo`, `exportindex`, `modulesig`, `moduletype`, `customcount`, `customat` |
+| load and introspection | `load`, `importcount`, `importinfo`, `exportcount`, `exportinfo`, `exportindex`, `modulesig`, `moduletype`, `modulefield`, `customcount`, `customat` |
 | store and exec | `newstore`, `release`, `newexec`, `setfuel`, `fuel`, `interrupt` |
 | host functions | `newfunctype`, `signature`, `reftype`, `storetype`, `importtype`, `newfunc`, `trap`, `charge` |
 | host externs | `newmemory`, `newtable`, `newglobal`, `newtag` |
 | instantiation | `instantiate`, `newlinker`, `define`, `defineinstance`, `resolve`, `instancestate`, `moduleof` |
-| access | `export`, `exportat`, `memoryof`, `globalof`, `externtype`, `functypeof`, `membytes`, `memgrow`, `globalget`, `globalset`, `tablesize`, `tableget`, `tableset`, `tablegrow` |
+| access | `export`, `exportat`, `memoryof`, `globalof`, `funcof`, `externtype`, `functypeof`, `membytes`, `memgrow`, `globalget`, `globalset`, `tablesize`, `tableget`, `tableset`, `tablegrow` |
 | calls | `call`, `callraw`, `resume`, `abandon` |
 | exceptions (3.0) | `newexn`, `throw`, `exntag`, `exnargs` |
-| GC (3.0) | `root`, `rootget`, `unroot`, `gckind`, `i31`, `i31value`, `arrayview`, `newarray` |
+| GC (3.0) | `root`, `rootget`, `unroot`, `gckind`, `gcinfo`, `gcget`, `typefield`, `moduletypeof`, `i31`, `i31value`, `arrayview`, `newarray` |
 | region sizing (§3.8) | `storebytes`, `execbytes`, `instancebytes`, `externbytes`, `linkerbytes`, `exnbytes`, `gcbytes` |
 | diagnostics | `backtrace`, `statusname` |
-| debugging (M14) | `debughook`, `debugpause`, `debugmark`, `debugstep`, `debuginfo`, `debugsite`, `debugfunc`, `debugframes`, `debuglocals`, `debugstack`, `debugpayload` |
+| debugging (M14) | `debughook`, `debugpause`, `debugmark`, `debugstep`, `debuginfo`, `debugsite`, `debugfunc`, `debugfuncat`, `funcinfo`, `debugframes`, `debuglocals`, `debugstack`, `debugpayload` |
 
-That is 85 functions. The exception functions returned `BADCALL` or 0
+That is 93 functions. The exception functions returned `BADCALL` or 0
 until M10; the GC functions and `gcbytes` came with M11, but for
 `arrayview` and `newarray`, which came with `moduletype`, `storetype`
 and `importtype` in M13, Prospero's request for a host GC API (§11.8,
 §13 record 53, §17); the other sizing functions came with Prospero's
 requests (§17). The debugging functions and `globalof` came with M14
-(§7.10, §13 record 54).
+(§7.10, §13 record 54), and with M16, Prospero's review of them for
+source-level debugging, `debugfuncat`, `funcinfo`, `funcof` and the GC
+object readers `gcinfo`, `gcget`, `typefield`, `modulefield` and
+`moduletypeof` (§7.10).
 
 
 
@@ -857,10 +861,14 @@ scratch (its back, or the back of *perm when the scratch arena is empty):
 - **Failure restores `*perm`** (and the shared scratch end) exactly. Only
   the failed load's own allocations are discarded, and nothing outside
   them points into them.
-- **Bounds**: perm takes at most 64 bytes per input byte plus 64 KiB,
-  and scratch at most 96 bytes per byte of the largest function body
-  plus 4 MiB (§5.5). Hosts loading untrusted modules size their
-  arenas from that.
+- **Bounds**: perm takes at most 64 bytes per input byte plus 64 KiB
+  (96 with `SWASHM_LOAD_DEBUG`), but 12 per byte of custom sections
+  other than "name" (M16), and scratch at most 160 bytes per byte of
+  the largest function body plus 5 MiB, 192 per byte with
+  `SWASHM_LOAD_DEBUG` (§5.5). Hosts loading untrusted modules size
+  their arenas from that.
+  M16 raised scratch from 96 B per byte plus 4 MiB, which GC modules
+  had exceeded since M11 (§5.5).
 
 Two arguments rather than safe's single two-ended arena, because the
 house idiom is perm plus scratch, and a host that keeps a scratch arena
@@ -1076,7 +1084,8 @@ Rejected alternatives:
 | backtrace frames | exec | the exec runs again | |
 | arrays of a suspended call | host | the call completes or is abandoned | yes |
 | a debug event and its views (M14) | exec, the views' scratch | the hook returns | the scratch, through the call |
-| a module's debug data (M14) | host's perm | with the module | the input too, with `BORROW` |
+| a suspended exec's views (M16) | exec, the views' scratch | its frames: the exec runs again; GC and exnref words in their values: Wasm next runs anywhere in the store, unless rooted | the scratch, through the call |
+| a module's debug data (M14) | host's perm | with the module | the input too, with `BORROW`, unchanged: the views read the code again |
 | site marks (M14) | store region | with the instance | |
 
 ### 3.8 Region bounds and the steady state
@@ -1920,24 +1929,60 @@ locals, memory, references and prefixes have code of their own.
 | locals | ≤ 50,000 with params (LIMIT) | JS API limit |
 | IR per function | ≤ 32 B per body byte + 64, plus relaxed dot_add's excess (≤ 16 B per byte) | §6.12; asserted after each function in test builds |
 | validation work | ≤ 16 × module bytes + 2^20 units | the work budget |
-| perm | ≤ 64 B per module byte + 64 KiB; with `SWASHM_LOAD_DEBUG` 96 B (M14) | the module's structures, the IR, the offset maps; the probes and the debug tables (§7.10) |
-| scratch | ≤ 96 B per byte of the largest body + 4 MiB | reset per function: the stacks and the translator's working state |
-| perm + scratch | ≤ 160 B per module byte + 4 MiB + 64 KiB | one shared arena (an empty scratch) |
+| perm | ≤ 64 B per module byte + 64 KiB; with `SWASHM_LOAD_DEBUG` 96 B (M14); either way 12 B per byte of custom sections other than "name", ids and sizes included (M16, `SWASHM_LOAD_PERM_PER_CUSTOM_BYTE`) | the module's structures, the IR, the offset maps; the probes, their maps and the debug tables (§7.10); a custom section's copies and entry |
+| scratch | ≤ 160 B per byte of the largest body + 5 MiB; with `SWASHM_LOAD_DEBUG` 192 B (M16, `SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG`) | reset per function: the stacks and the translator's working state; the probes' maps |
+| perm + scratch | ≤ 224 B per module byte + 5 MiB + 64 KiB; with `SWASHM_LOAD_DEBUG` 288 B | one shared arena (an empty scratch) |
 
 **The memory bound** was restated at M0 (§17): the draft's 40 B per byte
-plus 1 MiB undercounted. Each row is checked by an `affirm` in test
-builds and by `fuzz_load`, and each owner keeps its structures within
-it, measured against these shapes:
+plus 1 MiB undercounted. The perm and IR rows are checked by an
+`affirm` in test builds, the memory rows by `fuzz_load`, and scratch
+also by the census and `m16loadbound`; each owner keeps its structures
+within its row, measured against these shapes:
 - *perm*: many tiny functions (4 input bytes each: one function section
   byte, a 3-byte body, so a whole Code per 4 bytes), 3-byte table, type
   and passive element entries, 2-byte passive data segments, exports with
   the shortest unique names, the names and custom sections when loaded;
-- *scratch*: the operand stack is at most 65,535 entries of 24 B, which
-  growth by doubling leaves at most twice that, and a 1.2 KB module with
-  1000-result calls reaches it: hence the 4 MiB. Each control frame costs
-  at least 2 input bytes (`block 0x40`), so the Ctl (28 B) and the
-  translator's per-frame state together take at most 96 B per 2 bytes,
-  garbage from growth included; patches and sites are per branch.
+- *scratch*, restated at M16 (below): a fixed part and a per-byte part.
+  - *The fixed part* is bounded by the frame's 65,535 slots (MAXFRAME):
+    the operand stack, 24 B entries doubling to 65,536 of them, so
+    3.14 MB counting the blocks growth abandoned; a GC module's
+    per-slot arrays (`cnt`, 4 B per operand index, 0.52 MB doubled);
+    and the locals, about 21 B per traced non-defaultable local in a
+    GC module. Calls for 32,769 anyref results, after 32,762 `(ref
+    any)` locals and a v128, a 76-byte body, measure 4.36 MB (GC),
+    3.68 MB (exnref only) and 3.41 MB (2.0): hence 5 MiB.
+  - *The per-byte part*'s worst unit is a nesting level: its control
+    state is 240 B, the Ctl (28 B) and the translator's `Xframe`
+    pointer (8 B), each doubling into new blocks and abandoning the
+    old, so 4x, plus a 96 B `Xframe`, for a level of 3 bytes
+    (`block 0x40` and its `end`): 80 B per byte. A `try_table` level
+    adds its `Xcatch` (32 B, 4x) in 4 bytes; traced temps add
+    reference-map nodes (8 B, 4x, so 32 B, their patterns in the
+    nodes' abandoned blocks); under `SWASHM_LOAD_DEBUG` each level's
+    probes add maps (32 B likewise) and offset map entries (8 B each).
+    A loop nest that narrows its traced params level by level costs up
+    to 4 nodes a level, but each such level holds a slot, so at most
+    65,535 of them. A body without its last `end`, which fails
+    `MALFORMED` "END opcode expected", pays for its openers only, 2
+    bytes a level (3 for `try_table`). Patches and sites are per
+    branch.
+  - *Bounds and measurements*, in B per byte of the largest body:
+    valid bodies at most 100 (a 2-wide traced `try_table` nest, 400 B
+    in 4 bytes; measured 96.00, GC), 120.25 under DEBUG (measured
+    117.00, a 2-wide traced `block` nest, GC); narrowing loop nests
+    at most 122.67, 149.67 under DEBUG (measured 90.4, 111.4);
+    unterminated bodies at most 122.67 (152 narrowing), 140 (172
+    narrowing) under DEBUG (measured up to 135.5, 151.2). 160 and 192
+    cover each with margin; valid 2.0 bodies peak at 80 (85.67 under
+    DEBUG). On 32-bit hosts pointer-sized entries shrink, so less.
+  - *M16's change.* The rows were 96 B per byte plus 4 MiB in both
+    modes. GC modules exceeded them since M11: the fixed part alone by
+    160 KB, and a traced `try_table` nest took 104 B per byte (100
+    with exnref only). M16's pause-point maps then took debug loads to
+    133.66, and its translator reuse (§6.12) brought them back to the
+    figures above. `tests/api.c`'s `m16loadbound` loads the worst
+    shapes in arenas of exactly the bound, and most fail with `OOM` at
+    the old constants.
 The tiny-function shape sets the perm row: at M1 a 4-byte function
 costs 172 B of perm (Code 136 B, stub IR 16 B, its type 4 B, its name
 16 B), so 64 B per byte leaves M2 84 B per such function for its entry
@@ -2707,6 +2752,29 @@ each function in test builds:
   adds 16 bytes per probe to the bound, 48 B per byte, or 64 with
   dot_add's excess. Its perm bound is 96 B per module byte
   (`SWASHM_LOAD_PERM_PER_BYTE_DEBUG`), for that and the debug tables.
+  From M16 each probe is a pause point (`SUSPENDS`, in `PAUSES`), where
+  the hook may suspend the exec: it has an offset map entry, and in a
+  Code with reference maps a `RefMap`, so the collectors scan a frame
+  suspended there exactly (§6.14, §11.8). The worst case, an
+  adversarial GC module of 20,000 `nop`s, measured 39 B per module byte
+  against the 96: about 12 B per site for the probe's offset map entry,
+  `RefMap` and `mapwasm`. In scratch the same maps and entries, as
+  their arrays double, cost about 40 B per probe, so a debug load's
+  scratch rate is its own, 192 B per byte of the largest body
+  (`SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG`) against 160 (§5.5). Two
+  reuses (M16) keep both rates down. A new node that would repeat the
+  node popped last, its span, pattern and the node below, is that node
+  again (`refgone`), so a push that only replaces the top, as after a
+  probe's map named it, costs none. And the growing scratch arrays
+  (`xresize`: the offset map, nodes, patterns, maps, `cnt`, `keep`,
+  catches) take a new block from the top of the largest block one of
+  them abandoned, when it fits, so arrays growing together reuse each
+  other's: a map's `mapwasm` always fits in its `RefMap`s' old block,
+  as patterns do in the nodes'. Custom sections other than "name"
+  take at most 12 B per byte in either mode
+  (`SWASHM_LOAD_PERM_PER_CUSTOM_BYTE`), so DWARF and source maps,
+  which can outweigh the code, don't pay the code's rate;
+  `module.cpp`'s test-build `affirm` charges them so (`custombytes`).
 
 ### 6.13 The verifier and the linker
 
@@ -2865,9 +2933,10 @@ lists:
   their tops name a node or -1; reflocals' spans (n >= 1) ascend,
   disjoint, within the frame. A `Code` without nodes has no maps, but
   in a GC module, whose aliases of traced locals take none (§11.8); one
-  with nodes or maps has a map at every `CHARGES` or `CALLS` instruction's
-  start and at every non-`TERMINATOR` `CALLS` instruction's return
-  cell, the pause points a collection or a throw walks (§11.7).
+  with nodes or maps has a map at every `PAUSES` instruction's start
+  (`CHARGES`, `CALLS`, and from M16 `SUSPENDS`, the debug `PROBE`) and
+  at every non-`TERMINATOR` `CALLS` instruction's return cell, the
+  pause points a collection or a throw walks (§11.7).
 - **GC** (M11, §11.8): every op from `IR_GCFIRST` by its format (`NEWS`,
   `ANEW`, `AX`, `AFILL`, `ACOPY`, `CAST`, `BRCAST`) and its X1/X2 kind:
   a type index of the right kind (struct for `STRUCTNEW*`, array for the
@@ -2954,13 +3023,16 @@ instructions. `vm` executes it for about a tenth of its dispatches.
 `Code.offmap` is `noffmap` bytes of pairs, each two unsigned LEB128s: the
 cell index's delta from the previous pair's, then the module byte
 offset's, both from (0, 0) for the first pair, so neither decreases.
-There is a pair at the first cell of every instruction that may trap,
-charge or call (TRAPS, CHARGES, CALLS: stops have offsets too), and the
+There is a pair at the first cell of every instruction that may trap
+or pause (`TRAPS` and `PAUSES`: `CHARGES`, `CALLS` and, from M16,
+`SUSPENDS`, the debug `PROBE`, where a suspended exec stops: stops have
+offsets too), and the
 verifier checks that, the cells below `len` and each LEB128 at most 10
 bytes; it only skips the offsets. A fused compare+branch takes the
 `br_if`'s offset. It costs about 2-3 bytes per entry, against safe's
 15-25% trap-map overhead. Traps and backtraces decode it linearly; they
-are rare.
+are rare. A debug module's backtraces search its sites instead (§7.10):
+from M16 every `PROBE` has an entry, and a debugger asks at every stop.
 
 **Finding a frame's function.** A frame's instance is known (`inst` for
 the running frame, the record's `inst` for its caller), and so is its
@@ -3571,9 +3643,17 @@ immutable and shared.
   are numbered in order, so their offsets ascend.
 - **Placement needs nothing more**: a label binds in its instruction's
   hook, after its probe, so a branch lands on the next instruction's.
-  A `block`'s `end` is a stop on fall-through only, a `loop`'s first
-  inner instruction on every iteration, and a call returns onto the
-  probe after it, past `xrefstep`'s map at the return cell.
+  Sites are live instructions only (`xprobe` emits nothing while
+  `t->dead`): none after an unconditional transfer until a label some
+  branch reaches. A `loop`'s own site is reached once per entry and
+  its first inner instruction's on every iteration (a host stops on
+  each with a mark at `swashm_debugsite(m, offset+1)`); the `end` of a
+  `block`, `if` or `try_table` only by falling into it; an `else` only
+  as the then arm ends; a function's final `end` not after a `return`.
+  A call returns onto the probe after it, past `xrefstep`'s map at the
+  return cell. `swashm_debugsite` may thus land in a later function,
+  which `swashm_debugfuncat` lets a host clamp (corrected in M16: M14's
+  text had a `block`'s `end` and nothing more).
 - `ModuleDebug` (`defs.cpp`, null for other modules): the sites'
   offsets and cells; per defined function its first site, body range
   and first instruction; and the module's bytes, borrowed under
@@ -3658,13 +3738,17 @@ arm64 every hot handler keeps master's offset mod 64.
 **The hook** runs on the exec's thread, inside the call, with every
 frame intact, nested activations included, and may block: M15's DAP
 loop runs in it.
-- **The store is locked** as for a `swashm_Alloc` hook (`dbgcall`): its
-  magic word cleared, so a call into it is misuse, which the calls that
-  check the store refuse (`BADCALL` or 0); the setters that don't
-  (`swashm_globalset`, `swashm_tableset`) are unchecked misuse there,
-  as during an allocation hook. The readers `swashm.h` lists,
-  `swashm_fuel`, `swashm_setfuel` and the debug calls work. Nothing allocates, so no collection moves a GC
-  word a view reads.
+- **The store is locked** (`dbgcall`): a call into it is misuse,
+  which the calls that check the store refuse (`BADCALL` or 0). M14
+  cleared its magic word, as for a `swashm_Alloc` hook; M16 sets
+  `M_DEBUGLOCK` instead, which the pure readers accept (below). The
+  readers `swashm.h` lists, `swashm_fuel`, `swashm_setfuel` and the
+  debug calls work. Nothing allocates, so no collection moves a GC
+  word a view reads. The setters that don't check the store
+  (`swashm_globalset`, `swashm_tableset`) are not for the hook, by
+  policy: the hook observes, and a debugger writes as the host, while
+  the call is suspended or between calls. That is the reason, not the
+  lock or a write barrier's `gcremember`, as M14's text implied (M16).
 - **Abort is sticky.** `ABORT` sets `dbgabort` and arms the pause and
   the interrupt: every later site and refill ends the activation
   running, `INTERRUPTED` with `noresume`, and `dbgsettle` re-arms them
@@ -3694,10 +3778,14 @@ other events leave them, so a throw the debugger ignores cancels no
 step. An outermost call's end (unless it suspends) and
 `swashm_abandon` clear the step; a pause waits for a site.
 
-**Views** (`debug.cpp`) read the live stack while the hook runs:
+**Views** (`debug.cpp`) read the live stack while the hook runs, or
+from M16 while the exec is suspended (below):
 - **One walk**, `dbgwalk`, from `x->r` over the frame records and
   `x->acts`, as `swashm_backtrace` walks a stop's, host frames
-  included; a host function's stop lists it innermost.
+  included; a host function's stop lists it innermost. After a stop a
+  host function passed on from a nested call, the backtrace also keeps
+  that call's frames, which have ended, before the host function's, and
+  the views, live, don't.
 - **Offsets** of debug frames come from the sites: the last `PROBE` at
   or before the frame's cell, by binary search. The innermost frame
   names the site's instruction at a site, and the faulting, throwing or
@@ -3732,6 +3820,102 @@ step. An outermost call's end (unless it suspends) and
   its marks, the pause and the step bound loaded, and two branches.
   Kernels of short instructions pay most; calls, host calls and
   throws, which cost more each, pay least.
+
+**M16: suspending, for an event-loop host.** Prospero's review of
+M14 for source-level debugging found two gaps. It runs every plugin a
+fuel slice at a time on one engine thread, so a hook that can only
+`CONTINUE` or `ABORT` blocks every plugin at a breakpoint; and its
+MoonBit plugins keep every value in GC objects, which M14 couldn't
+read. `swashm.h`'s "Debugging" governs; §13 record 54 has the choices.
+- **The hook's new return.** `SWASHM_DEBUG_SUSPEND` is honored at
+  `BREAK`, `STEP` and `PAUSE` in the store's only running call:
+  `dbgprobe` sets the event's `suspendable` to `x->depth==1 &&
+  x->store->depth==1`. Elsewhere (nested calls, another exec's call
+  from a host function, `FAULT`, `THROW`, `OUTOFFUEL`) it acts as
+  `CONTINUE`. `dbgcall` tests it first, then `CONTINUE`; anything else
+  aborts, as before.
+- **The status.** `SWASHM_DEBUGSTOP`, after `YIELDED`, so `BADCALL`
+  moved from 13 to 14, source-compatibly, and stays last, as the
+  tests expect. `isstop`, `runresult`
+  and `swashm_statusname` know it. It is distinct from `YIELDED` so
+  that a host's own yield handling never meets it, and a host function
+  that returns it traps (`hoststatus`'s default).
+- **The stop.** `dbgrun` returns it with `ip` still at the `PROBE` and
+  `x->dbgpast` set; `enter` suspends the exec as for any stop in the
+  bottom activation. `swashm_resume` adds 2 to `ip` after the reentry
+  refusal, whether the hook is still installed or not, and
+  `swashm_abandon` clears the flag. No second event, and no fuel
+  change: `probing` already folded the fuel register. A stop at a site
+  clears the step as ever, and a step set while suspended applies to
+  the resume (`dbgsettle` skips a suspended call). In a start function
+  `swashm_instantiate` returns resumably with `r.instance`.
+- **Probe maps** (the prerequisite). While an exec is suspended at a
+  `PROBE`, another exec of the store may run Wasm that collects, or an
+  outermost call may run `exnsettle`. Without a map at the probe the
+  collector would miss the suspended frame's operand-stack references:
+  a minor collection moves the object and leaves the slot stale, and
+  `exnmarkframe` traps in test builds. So `PROBE` carries the flag
+  `SUSPENDS`, and `PAUSES` (`CHARGES|CALLS|SUSPENDS`) replaces the
+  pair in every key the maps use: `xemit`'s `xrefsplit` and
+  `xmapadd`, `xrefop`, `xrefbackfill`, and the verifier's map and
+  offset checks (§6.13, §6.14); `fuzz_verify` and `slowverify` emit
+  them. Only debug modules emit `PROBE`, so other loads are unchanged.
+  Perm: §6.12.
+- **Views on a suspended exec.** `dbgcanview` admits an exec in its
+  hook (`x->dbgev`) or `EXEC_SUSPENDED`, at any resumable stop
+  (`DEBUGSTOP`, `YIELDED`, `OUTOFFUEL`, `INTERRUPTED`): it gates
+  `swashm_debugframes`, `debuglocals`, `debugstack` and `debugstep`'s
+  `OVER` and `OUT`. `dbgwalk` starts at depth 1 then, `x->depth` being
+  0. An idle exec, or one running a host function, is refused, and
+  `swashm_debugpayload` stays the hook's. A declined `OUTOFFUEL` in the
+  bottom activation is thus already a viewable, resumable debug stop.
+- **Lifetimes.** A suspended exec's frames last until it runs again;
+  GC and exnref words in the views' values only until Wasm next runs
+  anywhere in the store. Read the views again then (they follow moved
+  objects, now that probes have maps), or root the words.
+- **GC reads in the hook.** `FAULT` and `THROW` can't suspend, and a
+  MoonBit plugin's variables at a trap are objects. `dbgcall` now syncs
+  the GC view, `gcleave` before the hook and `gcenter` after (test
+  builds affirm the exec's view is the newer), and locks the store with
+  `M_DEBUGLOCK`, restoring the saved magic after, as `hookcall` and
+  `gchookcall` now do too rather than writing `M_STORE`. `isreadable`
+  (`store.cpp`) admits `M_STORE` or `M_DEBUGLOCK`, and the pure readers
+  take it: `swashm_gckind`, `arrayview` (its `mut` 0 under the lock),
+  `exntag`, `exnargs`, `rootget`, `gcinfo`, `gcget` and `typefield`.
+  Everything that allocates, registers or collects keeps `isstore`:
+  `root`, `newexn`, `newarray`, `storetype` and the test collectors.
+- **The GC object readers** (`api.cpp`). `swashm_gcinfo` gives a word's
+  kind (as `gckind`), and for a struct or array its exact type and
+  length. A record's type is a binary search over `s->byid` by
+  `gcrec` (`gccanon`): ids and records are given out together, in
+  order, so they rise together, and recordless function types are
+  stepped over; GC stores pay nothing, and test builds affirm the
+  result against a linear scan. `swashm_gcget` reads a field or
+  element with width-exact copies (big-endian safe), a v128 in two
+  slots, a packed one zero-extended as i32, each read bounded by the
+  record's size. `swashm_typefield` and `swashm_modulefield` give a
+  field's storage type and mutability by store type or module index;
+  `swashm_moduletypeof` maps a store type to the instance's first
+  index of it. An exnref is read with `exntag` and `exnargs`; a boxed
+  host reference is opaque.
+- **Small readers.** The event's `marks` (the site's, as the stop
+  read them); `swashm_debugmark` with -1 reads; `swashm_funcinfo` (a
+  function's defining instance, index and name) and `swashm_funcof`
+  (an instance's function by index, imports included, for naming an
+  importer's imports); `swashm_DebugInfo`'s `code` (the code
+  section's payload, `ModuleDebug.code`, which DWARF addresses are
+  relative to), `nfuncs`, `nfuncimports` and `startfunc`; and
+  `swashm_debugfuncat`, a binary search for the code entry, its size
+  included, holding an offset, the section's count being the first
+  entry's, so every payload offset maps to one function.
+- **The load bound by section kind.** §6.12; a debug module's copy of
+  its input is not deduplicated, since `BORROW` already avoids it.
+- **Deferred**, with what a host does meanwhile: a line step (`OVER`
+  with want 0, continuing without suspending while frame 0 stays in
+  the line's rows); unpausing and atomic marks (with `SUSPEND` the
+  host marks and steps on its own thread); `SUSPEND` at `OUTOFFUEL`
+  (a declined one is already a viewable stop); hook writes, a load
+  bound function, an instantiation event and frame ids.
 
 **M15: the DAP adapter.** `swashm-wasi --dap` (`wasi/dap.cpp`,
 `doc/wasi.md`'s Debugging) is this layer's first host, a program on
@@ -3913,7 +4097,7 @@ A provided extern matches when its kind equals the import's and:
 | segment out of bounds | `TRAP` | set | `FAILED` | earlier segments stay written |
 | start traps, throws, exhausts | `TRAP`, `EXCEPTION`, `EXHAUSTED` | set | `FAILED` | all segments written |
 | start runs out of region (a throw with no room), or a host function passes on `LINKERR`, `OOM`, `LIMIT`, `BADCALL` or a load status | `TRAP`, `SWASHM_TRAP_HOST` ("out of memory in the start function" for `OOM`) | set | `FAILED` | all segments written |
-| start stops, exec not nested | `OUTOFFUEL`, `INTERRUPTED`, `YIELDED`, `resumable` | set | `INITIALIZING` | `swashm_resume` ends `READY` or `FAILED`; `swashm_abandon` makes it `FAILED` |
+| start stops, exec not nested | `OUTOFFUEL`, `INTERRUPTED`, `YIELDED`, `DEBUGSTOP` (M16), `resumable` | set | `INITIALIZING` | `swashm_resume` ends `READY` or `FAILED`; `swashm_abandon` makes it `FAILED` |
 | start stops in a nested exec | the same, `resumable` 0 | set | `FAILED` | |
 | success | `OK` | set | `READY` | |
 
@@ -3996,7 +4180,7 @@ The bounds that hold for any input:
 | value stack | `ExecConfig.stack` | I5 | `EXHAUSTED` |
 | frame records | `ExecConfig.frames` | I6 | `EXHAUSTED` |
 | time in Wasm | the fuel; an interrupt within a slice | I10 and the charges | `OUTOFFUEL`, `INTERRUPTED` |
-| time and memory in load | 16 × bytes + 2^20 work units; perm 64 B per byte + 64 KiB, scratch 96 B per body byte + 4 MiB | the work budget (§5.5) | `LIMIT`, `OOM` |
+| time and memory in load | 16 × bytes + 2^20 work units; perm 64 B per byte + 64 KiB, scratch 160 B per body byte + 5 MiB; with DEBUG 96 B and 192 B | the work budget (§5.5) | `LIMIT`, `OOM` |
 | time in instantiation | linear in the module and the min sizes; 16 × type bytes + 2^16 type probes | §4.3, §8.1 | `LIMIT` |
 | memory at run time | the region or the hook; `mempages`; `tableelems` | growth returns -1 | -1 |
 | exception objects (3.0) | the region | collection first (§11.7) | `OOM` |
@@ -4055,7 +4239,7 @@ have landed; `tests/spec3.digest` is its reference):
 | `--reenter` | `spec2-reenter`, `wast-reenter` | every action goes through a host function that makes a nested `swashm_call`: nesting, status and trap propagation |
 | `--alloc` | `spec2-alloc`, `wast-alloc` | memories come from a reserve-and-commit hook (`mmap` or `VirtualAlloc`): the fixed-base path |
 | `--canon` | `spec2-canon`, `wast-canon` | with `SWASHM_LOAD_CANONNAN`, every NaN assertion still passes |
-| `--debug`, `--debug-every N` | `spec2-digest-debug`, `spec3-digest-debug`, `wast-digest-debug` and the wast groups' (M14) | loads with `SWASHM_LOAD_DEBUG` and steps into every site, checking at each event (every Nth) the frames, locals, operand stack (its re-validated height against the probe's), site and payload; the digest is the default's. The CTests inspect at every 3rd event, every 17th under an emulator: the views cost in proportion, and every event took 593 s of 600 for spec3 on the ubuntu VM in GCC Debug |
+| `--debug`, `--debug-every N` | `spec2-digest-debug`, `spec3-digest-debug`, `wast-digest-debug` and the wast groups' (M14) | loads with `SWASHM_LOAD_DEBUG` and steps into every site, checking at each event (every Nth) the frames, locals, operand stack (its re-validated height against the probe's), site and payload; the digest is the default's. M16's suspend mode, `--debug-suspend N`, suspends the call at every Nth suspendable site, an instantiation's start function too, checks the suspended exec's views against the hook's and the backtrace, views the other resumable stops and refuses an idle exec's, then resumes at once: its digests equal the default's, since a suspension changes no result or fuel. The wast groups also run it under `--reenter` (`wast-STEM-digest-reenter-suspend`), whose trampoline passes its nested call's fuel stops on. The CTests inspect at every 3rd event, every 17th under an emulator: the views cost in proportion, and every event took 593 s of 600 for spec3 on the ubuntu VM in GCC Debug |
 | `--strict-text` | `spec2-strict-text`, `spec3-strict-text`; `spec2/`, `spec3/` (M6) and `wast/` run with it and `--strict-swaps` | decode and validation messages match the reference's by prefix (M4) |
 | `--digest` | `spec2-digest`, `spec2-digest-MODE`, `spec2-canon-digest`, `spec2-canon-digest-plain` | prints one hash of every outcome and of each action's fuel; every mode but canon reproduces `spec2-digest`'s, compared by `tests/digest.cmake`, and G-det compares it between hosts |
 
@@ -4214,12 +4398,12 @@ converted by wasm-tools like `types/` and needing `EXCEPTIONS`
 | `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots |
 | `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, the mark stack's overflow and restart passes, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap; `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8); M12: the boundary after minor and major collections, promotion, the barrier's condition (old object, young value, previous word), the soft limit and overflow, the bulk ops' collect-first (its debt paid by the rerun on a call that then returns, and the rerun not collecting again), remembered globals, tables, spans and payloads, `gcverify` catching a missing entry, `swashm_gcbytes` with `young`, `swashm_testgcminor`'s livebytes (extent less `GC_PAD`) after a major then a promoting minor; duplicate entries (review S1): one old slot set young, then null (and i31), then young again in one nursery, and an `array.copy` over a logged slot, each with a dead young object below live ones, then a minor, the slot naming its own object; with `sbover` set as well; the remembered lists past their initial capacity (more globals and tables registered than it, each set young, then a minor, under ASan) and a failed second allocation in `gcroot` changing nothing |
 | `unit_region.inc` | §3.8: the sizing functions' contracts, refusals and exact sizes; regions of exactly the bounds' sum at all 16 offsets, hooked and not; the shared lists' amortization; a fragmenting exception adversary; `exnroom`'s rewind; the entry collection. CTest `unit-steady` (`swashm-unit steady`): a million mixed calls of every outcome in an exact region, worker stores, the use settling, and an OOM replay at growth steps |
-| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); M13's host GC API (`test_m13`): `swashm_moduletype`'s shapes (packed elements, mutability, fields, finality, rec group size, supertype, out of range) and `swashm_Port.typeidx` for imports and exports, all of a module's `swashm_storetype` and `swashm_importtype` calls, repeated and in either order, within one `swashm_instancebytes` of it (with a plain module of 100 types, `m13types`, whose registry is most of that bound), store types nullable or not with one id per type, an import declared in a rec group that only `swashm_importtype` matches, views of Wasm's arrays filled by a host import and of the host's arrays read by Wasm, no view of a struct, a reference array or junk, `swashm_newarray` between calls (a `swashm_Call` with only `exec`) and its `BADCALL`s (a struct or abstract type, a negative len, a non-nullable element with len above 0, no call) and `OOM` for a huge len, a rooted host array moved by collections with its contents intact, `OUTOFFUEL` from a host function rerun on resume, the mode refusals both ways, and the `gcalloc` hook: no cage in the region, collections within `gcmax`, nothing written below the committed bytes, a refused reservation and refused commits as `OOM`, and `swashm_release` freeing the block; M14's debugging (`test_m14`): the perm bound, `swashm_debuginfo`, `debugfunc` and `debugsite` (dead code has no site), marks and break counts, the store locked in the hook, the views refused outside it, stepping into, over and out (through a host function's nested call too), FAULT and EXHAUSTED events with the frames `swashm_backtrace` lists after, THROW caught, uncaught and from the host with its payload, OUTOFFUEL refilled (in a nested call too) and declined, abort and its stickiness, pause, every value type in locals, stacks and globals, a non-debug frame among debug ones; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
+| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); M13's host GC API (`test_m13`): `swashm_moduletype`'s shapes (packed elements, mutability, fields, finality, rec group size, supertype, out of range) and `swashm_Port.typeidx` for imports and exports, all of a module's `swashm_storetype` and `swashm_importtype` calls, repeated and in either order, within one `swashm_instancebytes` of it (with a plain module of 100 types, `m13types`, whose registry is most of that bound), store types nullable or not with one id per type, an import declared in a rec group that only `swashm_importtype` matches, views of Wasm's arrays filled by a host import and of the host's arrays read by Wasm, no view of a struct, a reference array or junk, `swashm_newarray` between calls (a `swashm_Call` with only `exec`) and its `BADCALL`s (a struct or abstract type, a negative len, a non-nullable element with len above 0, no call) and `OOM` for a huge len, a rooted host array moved by collections with its contents intact, `OUTOFFUEL` from a host function rerun on resume, the mode refusals both ways, and the `gcalloc` hook: no cage in the region, collections within `gcmax`, nothing written below the committed bytes, a refused reservation and refused commits as `OOM`, and `swashm_release` freeing the block; M14's debugging (`test_m14`): the perm bound, `swashm_debuginfo`, `debugfunc` and `debugsite` (dead code has no site), marks and break counts, the store locked in the hook, the views refused outside it, stepping into, over and out (through a host function's nested call too), FAULT and EXHAUSTED events with the frames `swashm_backtrace` lists after, THROW caught, uncaught and from the host with its payload, OUTOFFUEL refilled (in a nested call too) and declined, abort and its stickiness, pause, every value type in locals, stacks and globals, a non-debug frame among debug ones; M16's suspension and readers (`test_m16`): suspend and resume at each kind of site with a `CONTINUE` run's results and fuel, steps over and out while suspended, the views on every resumable stop and their refusal on idle and running execs, `SUSPEND` continuing where it can't suspend (nested, a side exec) as `suspendable` says, abandon, a refused resume and its retry, a hook cleared while suspended, a start function suspended in `swashm_instantiate`, a suspended frame's struct surviving another exec's collection, GC reads in the hook at a fault, the GC object readers across the storage types (packed, v128, references, i31, null, a box), the event's marks and `debugmark`'s read, `funcinfo`, `funcof`, `debuginfo`'s new fields and `debugfuncat`; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
 | `tests/interrupt.c` | CTest `interrupt` (M4, POSIX threads): `swashm_interrupt` from another thread, the TSan row below; M14: `swashm_debugpause` from another thread, every pause answered at a site, and random pauses during a run that ends on a normal run's fuel |
 | `doc-embedding`, `doc-embedding-win32` | `tests/embedding.cmake` compiles `doc/embedding.md`'s C blocks, the Win32 ones with a MinGW cross compiler when there is one (M4) |
-| `doc-embedding-run` | `tests/embedding_main.c` links the extracted blocks and runs them: `runonce`, the sandbox, `runquanta`, the host functions, the hook recipes, `report` (M4) |
+| `doc-embedding-run` | `tests/embedding_main.c` links the extracted blocks and runs them: `runonce`, the sandbox, `runquanta`, the host functions, the hook recipes, `report` (M4); the debugging recipes (M14); M16's event-loop debugger (suspending at breakpoints, a loop's per-iteration site, stepping over, across fuel slices), breakpoints in a start function, `siteinfunc` past dead code, and the GC printers between calls and in a fault's hook |
 | `run/*` | `swashm-run` on `tools/swashm-run-test.wat` (M4) |
-| `tests/header.c` | `swashm.h` alone, as C99, C11 and C++20, with `-Wall -Wextra -Wconversion -pedantic -Werror`; `header_gc` (M13) uses `swashm_TypeInfo`, `swashm_ArrayView`, `swashm_Object`, the `SWASHM_DEF_*` kinds and `SWASHM_I8`/`SWASHM_I16` |
+| `tests/header.c` | `swashm.h` alone, as C99, C11 and C++20, with `-Wall -Wextra -Wconversion -pedantic -Werror`; `header_gc` (M13) uses `swashm_TypeInfo`, `swashm_ArrayView`, `swashm_Object`, the `SWASHM_DEF_*` kinds and `SWASHM_I8`/`SWASHM_I16`; `header_debug` (M16) the debug structs and enums, with M16's `swashm_GcInfo`, `swashm_Field`, `SWASHM_DEBUG_SUSPEND`, `SWASHM_DEBUGSTOP`, `SWASHM_LOAD_PERM_PER_CUSTOM_BYTE` and new functions |
 | `tests/cconsumer/` | `project(app LANGUAGES C)` fetching swashm, linked by the C driver, running a tiny embedded module |
 | `tests/unityhost/` | the unity inclusion test (§1.3) |
 | `tests/odr/` | GCC where LTO links: a C++ program with its own `Arena`, `Patch`, `Code`, ... linked with swashm under `-Werror=odr`, after a canary (§1.3, §17) |
@@ -4333,9 +4517,9 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 
 | Target | Input | Oracle |
 |---|---|---|
-| `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error" |
-| `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), the counter plus the throws is at most it; M14's D run, the debug translation with a hook that marks, steps, pauses and reads every view at random but never refuels or aborts, agrees with the plain run on all of it and on backtraces, and a fault or fuel stop in Wasm (not a host function's own `swashm_charge`) had its event with the backtrace's frames |
-| `fuzz_debug` (M14) | a smith module, calls and a seed | a trace run that stops at every site records every event; a replay with random marks, pauses and steps (into, over, out, wanting marks) stops exactly where the trace and the rules predict (§7.10), with the same kinds, and misses none; outcomes equal |
+| `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error"; M16: `SWASHM_LOAD_DEBUG` among the flags it picks and flips, which changes no verdict, and inputs padded with custom sections, against the custom rate |
+| `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), the counter plus the throws is at most it; M14's D run, the debug translation with a hook that marks, steps, pauses and reads every view at random but never refuels or aborts, agrees with the plain run on all of it and on backtraces, and a fault or fuel stop in Wasm (not a host function's own `swashm_charge`) had its event with the backtrace's frames; M16: the D run also suspends at random suspendable sites and resumes, still agreeing |
+| `fuzz_debug` (M14) | a smith module, calls and a seed | a trace run that stops at every site records every event; a replay with random marks, pauses and steps (into, over, out, wanting marks) stops exactly where the trace and the rules predict (§7.10), with the same kinds, and misses none; outcomes equal; M16: the replay suspends at random where `suspendable` allows, steps and views while suspended, and checks each event's marks, the model predicting the same stops |
 | `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run; fuel never increases |
 | `fuzz_stack` | a recursion-heavy smith module | exhaustion at the same depth under any slicing; `EXHAUSTED` and `OUTOFFUEL` never stand in for each other |
 | `fuzz_oom` | any module, a failure index k, an arena size | the k-th allocation fails: always `OOM` with `*perm` restored exactly; a larger arena never fails where a smaller one succeeded; O2 (§3.8): a region of exactly the sizing functions' sum, hooked and not, at an offset from the input, instantiates at fuel 0 as a 48 MiB one does, never `OOM`, in the gate-oom sweeps and every case |
@@ -6250,8 +6434,9 @@ every traced type, plus:
   a call's arguments), every pending alias of a traced local is
   materialized with it, so the node stack is rebuilt once, from the
   deepest, and stays in operand order.
-- **Maps** sit where M10 puts them (every `CHARGES` or `CALLS` start,
-  every `CALLS` return cell) in every function that has a traced value
+- **Maps** sit where M10 puts them (every `PAUSES` start: `CHARGES`,
+  `CALLS` and, in debug modules from M16, the `SUSPENDS` `PROBE`; every
+  `CALLS` return cell) in every function that has a traced value
   on its Wasm operand stack at that point; elsewhere `refmapat`'s 0
   means none. Each map's `mapwasm` counts the traced values on the Wasm
   operand stack at its cell, whatever their form (a temp, an alias, a
@@ -8980,6 +9165,43 @@ the input with `file(CONFIGURE ... NEWLINE_STYLE CRLF)`. Then biron
 22/22 with no warnings, and the i686 cross build passes the five
 scripts on real x86. Round r1 PASSES.
 
+**M16: suspending at debug stops, and the review's gaps.** The lead,
+after M15, from Prospero's review of M14's API (2026-12-21, §7.10, §13
+records 54 and 56): a debugger in an event-loop host must leave the
+hook and come back, read GC objects, and size its loads.
+
+| Agent | Files | Provides |
+|---|---|---|
+| lead | `swashm.h`, `src/defs.cpp`, `src/irops_ctl.inc`, `src/xlat.cpp`, `src/xlat_exn.cpp`, `src/verify.cpp`, `src/debug.cpp`, `src/api.cpp`, `src/store.cpp`, `src/module.cpp`, `fuzz/slowverify.cpp`, `fuzz/fuzz_verify.cpp` | probes as pause points with maps; `SWASHM_DEBUG_SUSPEND` and `SWASHM_DEBUGSTOP`; views and steps on suspended execs; the hook's read lock and GC readers; the small readers; the load bound by section kind; the review's fixes |
+| tests | `tests/api.c` | `test_m16` |
+| oracles | `tests/spectest.cpp`, `tests/CMakeLists.txt` | `--debug-suspend` and its digests |
+| fuzz | `fuzz/fuzz_run.cpp`, `fuzz/fuzz_debug.cpp`, `fuzz/fuzz_load.cpp` | the D run's suspensions, `fuzz_debug`'s, `fuzz_load`'s DEBUG flips and custom sections |
+| docs | `swashm.h` (comments), `doc/embedding.md`, `doc/design.md`, `tests/embedding_main.c`, `tests/header.c` | the rules, recipes and records |
+
+Gate: every test on the Mac (clang Debug); the matrix (the Mac, ubuntu
+GCC and clang, ppc32, the Windows 11 ARM64 VM, biron); `fuzz-regress`
+and G-fuzz, 2 CPU-hours each, for `fuzz_run`, `fuzz_debug`,
+`fuzz_verify`, `fuzz_load` and `fuzz_api`; the static gates; an
+independent review.
+
+**M16 gate round r1** (2026-12-22, branch m16, code e5db0846; §17 "M16
+gate round r1"), for M16 and the forged-function fix after it (§13
+record 57) together. On the Mac, clang Debug: every test, 4310/4310,
+the static gates among them, and M16 without the fix the same. The
+matrix: the Mac (clang and GCC), ubuntu (GCC and clang), ppc32 under
+QEMU and the Windows 11 ARM64 VM (x86-64 emulated), Debug and Release:
+every test, no warnings, and one spec2 and one spec3 digest over the 12
+configurations. `fuzz-regress` passes. G-fuzz on the final code, 2
+CPU-hours each: `fuzz_run` (2.00), `fuzz_debug` (2.07), `fuzz_api`
+(2.07), `fuzz_verify` (1.99) and `fuzz_load` (2.00), and for the fix
+`fuzz_gc` (2.09) and `fuzz_chaos` (2.01), no findings. Earlier rounds
+found a GCC warning, timeouts and harness faults, all fixed (§17). The
+reviews: three rounds by independent agents, each finding verified by
+another, and each fixed or answered (§17). biron passed the matrix at
+bbb722c2, before the last backtrace changes and the fix, and didn't
+answer for the final code: its run is owed. Round r1 PASSES on every
+reachable host.
+
 ### 12.3 Interfaces
 
 The cross-file prototypes in `defs.cpp`, whose comments state each
@@ -9217,7 +9439,7 @@ static i32  dbgrun(swashm_Exec *, i32 status);
 static i32  dbgfuel(swashm_Exec *, i64 need);
 static i32  dbgthrow(swashm_Exec *, swashm_Tag *, u64 *payload, b32 caught);
 static void dbgsettle(swashm_Exec *, i32 d);
-static b32  dbgisprobe(Cell *ip);               // a debug module's PROBE?
+static iz   dbgoffset(swashm_Module *, Code *, i64 cell);   // by its sites
 ```
 
 Between components:
@@ -9613,6 +9835,24 @@ Each record: what was chosen, over what, and why.
     - **A sticky abort**, since a host function may swallow a nested
       call's `INTERRUPTED`; and no mnemonic API: M15's disassembler
       includes `src/wasmops*.inc` as data.
+    - **A suspend exception at bottom-activation sites** (M16), for a
+      host that runs guests in slices on one thread, where a blocking
+      hook stops them all. Where a stop could resume anyway (a site in
+      the bottom activation), the hook may turn the event into one:
+      `SWASHM_DEBUGSTOP`, a status of its own so no host's yield
+      handling mistakes it. Elsewhere it continues; faults and throws,
+      which can't stop resumably, still need the hook, which reads GC
+      objects there under a read lock.
+    - **`ip` stays at the probe**, with `dbgpast` to step past it on
+      resume, over advancing it at the stop: `swashm_debugstack` checks
+      the probe's recorded height there; rerunning the probe instead
+      would raise a second event.
+    - **The store-depth rule** (`x->store->depth==1`, not only the
+      exec's bottom activation). A call another exec makes from a host
+      function returns to that host function, inside a guest's call,
+      which neither asked for a debug stop nor can pass one on (it
+      traps); the event loop that asked for it gets every `DEBUGSTOP`,
+      and the hook can still block in the other cases.
 55. **swashm-wasi's DAP adapter at the Wasm level, on stdio, its loop
     in the hook** (M15), over a socket server, and over waiting for
     source-level debugging.
@@ -9631,6 +9871,16 @@ Each record: what was chosen, over what, and why.
       rest.** A piped script then plays the same way every time, which
       the real-process tests rely on; an editor sends views only when
       stopped, so it never waits.
+56. **Load scratch raised to 160 B per byte plus 5 MiB, with a debug
+    rate of 192** (M16, §5.5), over keeping 96 B plus 4 MiB by sizing
+    the control and frame stacks up front or capping open frames by
+    the bytes left, which would cut a nest level from 240 B to about
+    132 B but rework the validator and translator for a constant hosts
+    only multiply. GC modules had exceeded the old bound since M11, the
+    fixed part alone by 160 KB, and M16's pause-point maps took debug
+    loads to 134 B per byte. The bounds derived from the allocators
+    reach 152 normal and 172 debug (bodies without their `end`), and
+    the measured worst 135.5 and 151.2; the new constants cover both.
 
 
 ## 14. Implementation limits
@@ -9703,8 +9953,8 @@ the default):
 |---|---|---|
 | validation work | 16 × module bytes + 2^20 units, checked per instruction | `LIMIT` "module too complex" |
 | type registry probes, per instantiation | 16 × type-section bytes + 2^16 | `LIMIT` "module too complex" |
-| perm | 64 bytes per module byte + 64 KiB | an `affirm` in test builds; hosts size arenas from it |
-| scratch | 96 bytes per byte of the largest body + 4 MiB | an `affirm` in test builds; hosts size arenas from it |
+| perm | 64 bytes per module byte + 64 KiB, 96 with `SWASHM_LOAD_DEBUG`, 12 per byte of custom sections other than "name" | an `affirm` in test builds; hosts size arenas from it |
+| scratch | 160 bytes per byte of the largest body + 5 MiB, 192 with `SWASHM_LOAD_DEBUG` | `OOM`; never within it, as `fuzz_load`, the census and `m16loadbound` check; hosts size arenas from it |
 | IR | 32 bytes per body byte + 64 per function, plus relaxed dot_add's excess (§6.12) | an `affirm` in test builds |
 | store region | `swashm_storebytes` + the sizing functions' bounds for every exec, instance, extern and linker + `swashm_exnbytes` + `swashm_gcbytes` (§3.8) | `OOM` from a constructor or instantiation, or from a throw, cleanly; hosts size regions from it |
 
@@ -15116,3 +15366,91 @@ Additions from the review of this design, binding on implementers:
   text, doubling each `\r`), fixed; every `wasi` test then passes
   there, with Developer Mode on for `escape`'s symlinks, and on biron,
   natively and for the i686 cross build.
+- **M16: suspending at debug stops (Prospero's review, 2026-12-21)**, on
+  master after M15: the three blocking gaps of Prospero's review of
+  M14's API and its smaller items (§7.10, §13 records 54 and 56).
+  - **The API** (§2.6 now 93): `SWASHM_DEBUG_SUSPEND` and
+    `SWASHM_DEBUGSTOP`; `swashm_DebugEvent`'s `suspendable` and
+    `marks`; `swashm_GcInfo`, `swashm_gcinfo`, `swashm_gcget`,
+    `swashm_Field`, `swashm_typefield`, `swashm_modulefield`,
+    `swashm_moduletypeof`; `swashm_debugfuncat`, `swashm_funcinfo`,
+    `swashm_funcof`; `swashm_DebugInfo`'s `code`, `nfuncs`,
+    `nfuncimports` and `startfunc`; `swashm_debugmark`'s read (-1);
+    `SWASHM_LOAD_PERM_PER_CUSTOM_BYTE` and
+    `SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG`; `SWASHM_LOAD_SCRATCH_PER_BYTE`
+    160 and `SWASHM_LOAD_SCRATCH_FIXED` 5 MiB.
+  - **Code**: the `SUSPENDS` flag and `PAUSES` mask, so a `PROBE` gets
+    an offset map entry and, with traced temps, a reference map
+    (`xemit`, `xrefop`, `xrefbackfill`, the verifier's rule); the stop
+    at the `PROBE` with `dbgpast`, stepped past by `swashm_resume`;
+    `dbgcanview` for views and over/out on suspended execs; the hook's
+    `M_DEBUGLOCK` and `isreadable`, with the GC view handed back for
+    the hook (`gcleave`, `gcenter`); `gccanon`'s search for the
+    readers; `custombytes` in the load's affirm.
+  - **Found by the review** (an independent agent, given the code, each
+    finding verified by another): probe maps pushed debug loads past
+    the scratch bound (113 B per body byte against 96); `swashm_gcget`
+    passed a funcref read through a stale word to the host unchecked,
+    as did call results since M11, now checked in `fromslots` as
+    `call_ref` checks it; a hook that wrote `e->suspendable` could
+    stop a nested activation and leave `dbgpast` set, so a later resume
+    skipped two cells: the choice is made before the hook, and `enter`
+    clears `dbgpast` unless the exec stops there.
+  - **Found by the scratch investigation** that followed: the bound had
+    not held since M11. A GC function's frame-bound state alone needs
+    4.36 MB (32,769 operands and the traced locals' arrays), past the
+    4 MiB fixed part; nests of typed blocks cost 240 B a 3-byte level
+    in control state (the `Ctl` stack and frame pointers doubling into
+    abandoned blocks, and an `Xframe`), so valid bodies reached 104 B
+    per byte and unterminated ones, which must fail as malformed, 144.
+    Two translator changes cut the waste (a node that repeats the one
+    popped last is taken again, `refgone`; growing arrays reuse the
+    largest abandoned block, `xresize`): the reviewer's module fell
+    from 113 to 49 B per byte, with maps byte-identical over 10,832
+    modules. The constants then rose with margin over the derived
+    bounds (§5.5, record 56): 160 and 192 B per byte, 5 MiB fixed.
+    `m16loadbound` loads the worst shapes in arenas of exactly the
+    bound.
+  - **Found by the second review** (of the fixes and the translator
+    change): none in the reuse. Older than M16: `funcword` judged a
+    function by its bytes, which a guest can forge in its linear
+    memory, and function words left unchecked through raw results, raw
+    resumes and host-function arguments. Fixed in the commit after
+    M16's and gated with it (record 57 and its entry below).
+  - **Found by the third review** (of M16 and that fix together): none
+    in the library. The runner claimed the views match the backtrace on
+    every stop, which a stop passed on by a host function breaks; it now
+    checks that rule, and `--reenter --debug-suspend` runs it
+    (`wast-STEM-digest-reenter-suspend`). A special case for probes in
+    `swashm_backtrace` repeated what `dbgoffset` does, and went.
+  - **Tests**: `tests/api.c`'s `test_m16` (suspensions against a
+    continuing run, the views and steps on each kind of stop, the
+    refusals, the start function, collections while suspended, the
+    hook's GC reads, every storage type, the small readers, the forged
+    suspend and funcref regressions, `m16loadbound`); the runner's
+    `--debug-suspend` digests; `fuzz_run`'s D run and `fuzz_debug`
+    suspending at random; `fuzz_load`'s DEBUG flips and custom-heavy
+    inputs; `doc/embedding.md`'s suspension, start-function and GC
+    reading recipes, run by `doc-embedding-run`; `tests/header.c`.
+  - **Found by the gate**: GCC at -O3 warned of a negative length in a
+    test's helper (`m16put`), which failed two Release builds.
+    `fuzz_run` timed out on deep stacks and many stops:
+    `swashm_backtrace` looked up the offset of every frame, those past
+    `cap` too, and the probes' new entries had made a debug module's
+    offset map longer. Frames past `cap` are now only counted, a debug
+    module's offsets come from a binary search of its sites
+    (`dbgoffset`, as the views'), and the D run views at most 1,000
+    yields an input (one had 129,000): 60 s became under 1.
+    `fuzz_run` then found the views and the backtrace to differ after a
+    fuel stop that a host function passed on from a nested call. Both
+    are right: the backtrace keeps the nested call's frames
+    (`swashm_backtrace`'s rule), and the views show the live stack.
+    `swashm.h` says so, `m16suspended` pins it, and the D run compares
+    the views with the backtrace's end there. ppc32's
+    `wast-stress/gc/deep` timed out at 1200 s: 827 s with M16 and 840 s
+    without, side by side, so the machine's load, not the code; the
+    stress tests now have the digests' limits.
+- **M16 gate round r1** (2026-12-22, branch m16, code e5db0846; §12.2):
+  every item passes on every reachable host, for M16 and the fix below
+  together. G-fuzz 2 CPU-hours on seven targets, clean. biron, which
+  passed at bbb722c2, didn't answer for the final code.

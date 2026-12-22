@@ -105,3 +105,41 @@ int header_gc(swashm_Store *s, swashm_Module *m, swashm_Call *call)
            info.final + (int)info.ngroup + (int)info.super +
            (int)port.typeidx;
 }
+
+// Debugging (M14) and M16's additions: the event and info structs a hook
+// and a debugger read, the GC object readers and the function readers
+static int hook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    if (e->suspendable && e->marks&SWASHM_MARK_BREAK) {
+        return SWASHM_DEBUG_SUSPEND;
+    }
+    return e->event==SWASHM_EV_FAULT ? SWASHM_DEBUG_ABORT
+                                     : SWASHM_DEBUG_CONTINUE;
+}
+
+int header_debug(swashm_Exec *, swashm_Instance *, unsigned long long);
+int header_debug(swashm_Exec *x, swashm_Instance *inst,
+                 unsigned long long word)
+{
+    swashm_Module    *m     = swashm_moduleof(inst);
+    swashm_Store     *s     = 0;
+    swashm_DebugInfo  info  = swashm_debuginfo(m);
+    swashm_DebugFunc  fn    = swashm_debugfuncat(m, info.code);
+    swashm_Frame      frame = swashm_funcinfo(swashm_funcof(inst, 0));
+    swashm_GcInfo     gc    = swashm_gcinfo(s, word);
+    swashm_Val        v     = swashm_gcget(s, word, 0);
+    swashm_Field      f     = swashm_typefield(s, gc.type, 0);
+    swashm_Field      mf    = swashm_modulefield(m, 0, 0);
+    swashm_Size       t     = swashm_moduletypeof(inst, gc.type);
+    swashm_Result     r;
+    swashm_debughook(x, hook, 0);
+    swashm_debugstep(x, SWASHM_STEP_INTO, SWASHM_MARK_STMT);
+    r = swashm_resume(x);
+    return (r.status==SWASHM_DEBUGSTOP) + info.debug + (int)info.nsites +
+           (int)info.code + info.nfuncs + info.nfuncimports +
+           info.startfunc + fn.funcidx + frame.funcidx + gc.kind +
+           (int)gc.len + (int)v.type + (int)f.type + f.mut + (int)mf.type +
+           mf.mut + (int)t + swashm_debugmark(inst, fn.start, -1) +
+           SWASHM_LOAD_PERM_PER_CUSTOM_BYTE;
+}

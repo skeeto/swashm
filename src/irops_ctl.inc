@@ -26,7 +26,9 @@
 //                    SWASHM_LOAD_DEBUG: w.lo the site (an index into the
 //                    instance's marks), w.hi the operand stack's top in
 //                    slots, which the stack view cross-checks. Charges
-//                    nothing; stops for the debug hook (h_debug.inc)
+//                    nothing; stops for the debug hook (h_debug.inc).
+//                    A pause point (M16): the hook may suspend the exec
+//                    there, so a Code with reference maps has one at it
 //
 // This is free and unencumbered software released into the public domain.
 //  name     format width flags
@@ -59,4 +61,4 @@ IR(ENTER,   D,     1, STUB|CALLS|CHARGES)                  // x->stub[0]: call x
 IR(EXIT,    N,     1, STUB|TERMINATOR)                     // x->stub[2]: return from run()
 IR(FUEL,    FUEL,  1, CHARGES)                             // a chain split: charge w.lo
 IR(TRAP,    TRAP,  1, TRAPS|TERMINATOR)                    // trap with code w.lo
-IR(PROBE,   PROBE, 1, 0)                                   // M14: before each instruction
+IR(PROBE,   PROBE, 1, SUSPENDS)                            // M14: before each instruction

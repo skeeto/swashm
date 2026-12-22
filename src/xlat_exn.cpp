@@ -30,17 +30,21 @@
 // (defs.cpp). Each push first pops the nodes at or above its slot, as
 // does each map, against x->top: the entries there are gone, and a node
 // straddling it shrinks. A node no map names yet (refnew) changes in
-// place, another by a new copy. The spans, and so the collector's work,
-// depend on the pushes and pops alone, never on where maps fall, which
-// differs in plain mode, nor on the mode's kinds of entry; local.get of
-// a traced local copies (xlocal). A loop gives its traced params a node
-// as it opens, since its label writes them with no push to follow
-// (xrefloop). Maps start once a node exists, when the offset map so far
-// supplies the earlier pause points, which held none. A map at a cell
-// takes the latest state there: an op's start, at its hook, after its
-// operands; a call's return cell, at the next instruction's step, after
-// its results; any change between two states at one cell emits nothing,
-// so only drops dead values or pushes values already in place.
+// place, another by a new copy. A new node that would repeat the one
+// popped last, its span and the node below, is that node again
+// (refgone), so a push that only replaces the top, as after a debug
+// module's PROBE named it, costs no node. The spans, and so the
+// collector's work, depend on the pushes and pops alone, never on where
+// maps fall, which differs in plain mode, nor on the mode's kinds of
+// entry; local.get of a traced local copies (xlocal). A loop gives its
+// traced params a node as it opens, since its label writes them with no
+// push to follow (xrefloop). Maps start once a node exists, when the
+// offset map so far supplies the earlier pause points, which held none.
+// A map at a cell takes the latest state there: an op's start, at its
+// hook, after its operands; a call's return cell, at the next
+// instruction's step, after its results; any change between two states
+// at one cell emits nothing, so only drops dead values or pushes values
+// already in place.
 //
 // In a GC module (M11, §11.8, owner M11 xlat) the maps are exact: every
 // vtgctraced type is traced, nodes and spans carry patterns (pats,
@@ -57,25 +61,6 @@
 // have the same pause points with the same counts.
 //
 // This is free and unencumbered software released into the public domain.
-
-// Room for one more of n entries of a growing scratch array, doubling
-// into a new block; 0 after recording OOM.
-template<typename T>
-static T *xgrow(Xlat *x, T *a, i32 n, i32 *cap)
-{
-    if (n < *cap) {
-        return a;
-    }
-    i32 c = *cap ? 2**cap : 16;
-    T  *r = makeback<T>(x->scratch, c);
-    if (!r) {
-        fail(x->err, SWASHM_OOM, "out of memory");
-        return 0;
-    }
-    xcpy(r, a, n*(iz)sizeof(T));
-    *cap = c;
-    return r;
-}
 
 // The slots of tag's parameters.
 static i32 xtagslots(swashm_Module *m, u32 tag)
@@ -99,11 +84,21 @@ static b32 xtraced(Xlat *x, ValType t)
     return x->t->gc ? vtgctraced(x->m, t) : vttraced(t);
 }
 
-// A new node over the top one, the newest, with pattern pat (GC modules;
-// -1 every slot traced); -1 after recording OOM.
+// A new node over the top one, with pattern pat (GC modules; -1 every
+// slot traced): the node popped last if it is the same, still free if
+// it was, else the newest; -1 after recording OOM.
 static i32 xrefnode(Xlat *x, u16 slot, u16 n, i32 pat)
 {
-    Xstate  *t     = x->t;
+    Xstate  *t = x->t;
+    i32      g = t->refgone;
+    if (g>=0 && t->nodes[g].up==t->reftop && t->nodes[g].slot==slot &&
+        t->nodes[g].n==n && (!t->gc || t->pats[g]==pat)) {
+        t->refgone = -1;                    // the same node again
+        t->reftop  = g;
+        t->refnew  = t->gonefree ? g : -1;
+        t->refgrp  = t->refgrp==g ? -1 : t->refgrp;
+        return g;
+    }
     RefNode *nodes = xgrow(x, t->nodes, t->nnodes, &t->capnodes);
     if (!nodes) {
         return -1;
@@ -163,6 +158,8 @@ static void xrefsync(Xlat *x, i32 top)
 {
     Xstate *t = x->t;
     while (t->reftop>=0 && t->nodes[t->reftop].slot>=top) {
+        t->refgone  = t->reftop;
+        t->gonefree = t->refnew == t->reftop;
         if (t->refnew == t->reftop) {
             t->refnew = -1;
         }
@@ -237,7 +234,7 @@ static void xrefbackfill(Xlat *x)
         at += (i32)delta;
         u64 op    = t->ir[at].op;
         u32 flags = irinfo[op].flags;
-        if (flags & (CHARGES|CALLS)) {
+        if (flags & PAUSES) {
             xrefappend(x, at, -1, 0);
         }
         if ((flags & CALLS) && !(flags & TERMINATOR)) {
@@ -417,7 +414,7 @@ static void xrefop(Xlat *x, i32 cell)
     if (t->retcell>=0 && t->retcell<=cell) {
         xrefstep(x);
     }
-    if (flags & (CHARGES|CALLS)) {
+    if (flags & PAUSES) {
         xrefmap(x, cell);
     }
     if ((flags & CALLS) && !(flags & TERMINATOR)) {
@@ -555,6 +552,7 @@ static void xexnbegin(Xlat *x, ValType *locals, i32 nlocals, i32 nparams)
     t->trycur  = -1;
     t->reftop  = -1;
     t->refnew  = -1;
+    t->refgone = -1;
     t->refgrp  = -1;
     t->retcell = -1;
     t->gc      = gcmodule(x->m);
@@ -705,6 +703,7 @@ static void xtry(Xlat *x, Ctl *c, TryClause *clauses, i32 n)
     xunalias(x);
     Clause *cl = n ? makeback<Clause>(x->scratch, n) : 0;
     Xcatch *ks = xgrow(x, t->catches, t->ncatches, &t->capcatches);
+    t->catches = ks ? ks : t->catches;      // the old block is xgrow's now
     if (n && !cl) {
         fail(x->err, SWASHM_OOM, "out of memory");
     }
@@ -712,7 +711,6 @@ static void xtry(Xlat *x, Ctl *c, TryClause *clauses, i32 n)
         return;
     }
     xbarrier(x);
-    t->catches = ks;
     Xcatch *k = ks + t->ncatches;
     *k = Xcatch{};
     k->k.start    = xhere(x);

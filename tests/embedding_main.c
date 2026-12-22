@@ -7,8 +7,11 @@
 // runonce, loadsized and the sandbox, sizedstore, runquanta against a
 // bulk operation larger than its budget, hostprint and report, hostforeach,
 // the memory hooks (mmap or VirtualAlloc, and the buffer pool), on
-// POSIX calltimed, and loaddebug, tracehook, tracecall and breakat (M14). Prints what the recipes print, then a count of the
-// checks; exits nonzero if any failed.
+// POSIX calltimed, loaddebug, tracehook, tracecall and breakat (M14),
+// and M16's siteinfunc, suspendhook, showstop, debugrun, starthook,
+// instantiatebreaking, printval, printgc and faulthook (dbgwasm, and
+// gcwasm from wasm-tools parse). Prints what the recipes print, then a
+// count of the checks; exits nonzero if any failed.
 //
 // This is free and unencumbered software released into the public domain.
 #include "embedding.c"
@@ -109,6 +112,65 @@ static unsigned char growwasm[] = {
     0x01, 0x64, 0x07, 0x09, 0x02, 0x01, 0x6d, 0x02, 0x00, 0x01, 0x66, 0x00,
     0x00, 0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0x40, 0x00, 0x0b, 0x00,
     0x0a, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x02, 0x03, 0x01, 0x00, 0x00,
+};
+
+// (global $g (mut i32) (i32.const 0))
+// (func $start i32.const 5 global.set $g) (start $start)
+// (func $sum (export "sum") (param i32) (result i32) (local i32)
+//   block local.get 0 i32.eqz br_if 0
+//     loop local.get 1 local.get 0 i32.add local.set 1
+//       local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0 end
+//   end local.get 1 global.get $g i32.add)
+// (func $dead (export "dead") (result i32)
+//   i32.const 1 return i32.const 2 drop)
+// (func (export "g") (result i32) global.get $g)
+// The code section's payload at 0x3f; start's global.set at 0x44; sum's
+// entry at 0x47, its block at 0x4b, loop at 0x52 and the loop's first
+// instruction at 0x54; dead's dead i32.const 2 at 0x71, g's global.get
+// at 0x77.
+static unsigned char dbgwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x03, 0x60,
+    0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f, 0x03,
+    0x05, 0x04, 0x00, 0x01, 0x02, 0x02, 0x06, 0x06, 0x01, 0x7f, 0x01, 0x41,
+    0x00, 0x0b, 0x07, 0x12, 0x03, 0x03, 0x73, 0x75, 0x6d, 0x00, 0x01, 0x04,
+    0x64, 0x65, 0x61, 0x64, 0x00, 0x02, 0x01, 0x67, 0x00, 0x03, 0x08, 0x01,
+    0x00, 0x0a, 0x3b, 0x04, 0x06, 0x00, 0x41, 0x05, 0x24, 0x00, 0x0b, 0x24,
+    0x01, 0x01, 0x7f, 0x02, 0x40, 0x20, 0x00, 0x45, 0x0d, 0x00, 0x03, 0x40,
+    0x20, 0x01, 0x20, 0x00, 0x6a, 0x21, 0x01, 0x20, 0x00, 0x41, 0x01, 0x6b,
+    0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x20, 0x01, 0x23, 0x00, 0x6a, 0x0b,
+    0x08, 0x00, 0x41, 0x01, 0x0f, 0x41, 0x02, 0x1a, 0x0b, 0x04, 0x00, 0x23,
+    0x00, 0x0b, 0x00, 0x2b, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01, 0x13, 0x03,
+    0x00, 0x05, 0x73, 0x74, 0x61, 0x72, 0x74, 0x01, 0x03, 0x73, 0x75, 0x6d,
+    0x02, 0x04, 0x64, 0x65, 0x61, 0x64, 0x02, 0x09, 0x04, 0x00, 0x00, 0x01,
+    0x00, 0x02, 0x00, 0x03, 0x00, 0x07, 0x04, 0x01, 0x00, 0x01, 0x67,
+};
+
+// wasm-tools parse, GC:
+// (type $pt (struct (field $x (mut i32)) (field $y i8)
+//   (field $next (ref null $pt))))
+// (type $bytes (array (mut i16)))
+// (func $make (export "make") (result (ref null $pt))
+//   (struct.new $pt (i32.const 7) (i32.const 200)
+//     (struct.new $pt (i32.const -1) (i32.const 1) (ref.null $pt))))
+// (func (export "boom") (local $p (ref null $pt)) (local $a (ref null $bytes))
+//   (local.set $p (call $make))
+//   (local.set $a (array.new $bytes (i32.const 65535) (i32.const 3)))
+//   unreachable)
+static unsigned char gcwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x15, 0x04, 0x5f,
+    0x03, 0x7f, 0x01, 0x78, 0x00, 0x63, 0x00, 0x00, 0x5e, 0x77, 0x01, 0x60,
+    0x00, 0x01, 0x63, 0x00, 0x60, 0x00, 0x00, 0x03, 0x03, 0x02, 0x02, 0x03,
+    0x07, 0x0f, 0x02, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x00, 0x00, 0x04, 0x62,
+    0x6f, 0x6f, 0x6d, 0x00, 0x01, 0x0a, 0x2e, 0x02, 0x13, 0x00, 0x41, 0x07,
+    0x41, 0xc8, 0x01, 0x41, 0x7f, 0x41, 0x01, 0xd0, 0x00, 0xfb, 0x00, 0x00,
+    0xfb, 0x00, 0x00, 0x0b, 0x18, 0x02, 0x01, 0x63, 0x00, 0x01, 0x63, 0x01,
+    0x10, 0x00, 0x21, 0x00, 0x41, 0xff, 0xff, 0x03, 0x41, 0x03, 0xfb, 0x06,
+    0x01, 0x21, 0x01, 0x00, 0x0b, 0x00, 0x38, 0x04, 0x6e, 0x61, 0x6d, 0x65,
+    0x01, 0x07, 0x01, 0x00, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x02, 0x09, 0x01,
+    0x01, 0x02, 0x00, 0x01, 0x70, 0x01, 0x01, 0x61, 0x04, 0x0c, 0x02, 0x00,
+    0x02, 0x70, 0x74, 0x01, 0x05, 0x62, 0x79, 0x74, 0x65, 0x73, 0x0a, 0x0f,
+    0x01, 0x00, 0x03, 0x00, 0x01, 0x78, 0x01, 0x01, 0x79, 0x02, 0x04, 0x6e,
+    0x65, 0x78, 0x74,
 };
 
 #define WASM(a) wasmstr(a, sizeof(a))
@@ -434,6 +496,149 @@ static void testdebug(void)
     free(ld.mem);
 }
 
+// M16's recipes on dbgwasm: a breakpoint in the start function
+// suspends instantiate; siteinfunc clamps past dead code; the event loop
+// suspends at a loop's first inner site on each iteration, at its own
+// once per entry, and steps over from a breakpoint to every site a
+// trace sees, also across fuel slices
+static void testsuspend(void)
+{
+    Loaded  ld = loaddebug(WASM(dbgwasm));
+    Sandbox sb = newsandbox(8<<20, 16);
+    EXPECT(ld.module && sb.store);
+    if (!ld.module || !sb.store) {
+        free(ld.mem);
+        free(sb.mem);
+        return;
+    }
+    swashm_Module   *m      = ld.module;
+    swashm_Exec     *x      = swashm_newexec(sb.store, 0);
+    swashm_Size      off[1] = {0x44};
+    StartBreaks      brk    = {m, off, 1, 0};
+    swashm_Result    r      = instantiatebreaking(x, &brk, 0, 0);
+    swashm_Instance *inst   = r.instance;
+    EXPECT(r.status==SWASHM_DEBUGSTOP && r.resumable && inst);
+    if (!inst) {
+        free(sb.mem);
+        free(ld.mem);
+        return;
+    }
+    swashm_Frame bt;
+    EXPECT(brk.instance == inst);
+    EXPECT(swashm_backtrace(x, &bt, 1)==1 && bt.offset==0x44);
+    EXPECT(showstop(x) == 1);
+    EXPECT(swashm_globalget(swashm_globalof(inst, 0)).as.i32 == 0);
+    r = swashm_resume(x);
+    EXPECT(r.status==SWASHM_OK && r.instance==inst);
+    EXPECT(swashm_globalget(swashm_globalof(inst, 0)).as.i32 == 5);
+    EXPECT(showstop(x) == 0);           // idle: no views
+    swashm_debughook(x, 0, 0);
+
+    swashm_DebugInfo info = swashm_debuginfo(m);
+    EXPECT(info.code==0x3f && info.nfuncs==4 && !info.nfuncimports &&
+           !info.startfunc);
+    EXPECT(swashm_debugfuncat(m, 0x3f).funcidx == 0);
+    EXPECT(swashm_debugfuncat(m, 0x47).funcidx == 1);
+    EXPECT(swashm_debugsite(m, 0x71) == 0x77);  // the next function's
+    EXPECT(siteinfunc(m, 0x71) == -1);
+    EXPECT(siteinfunc(m, 0x6e) == 0x6e);
+    EXPECT(swashm_debugsite(m, 0x52+1) == 0x54);
+
+    swashm_Func *sum = exportfn(inst, "sum");
+    swashm_Val   a   = i32val(3);
+    swashm_Val   v;
+    Debuggee     d;
+    memset(&d, 0, sizeof(d));
+    d.exec = x;
+    EXPECT(swashm_debugmark(inst, 0x54, SWASHM_MARK_BREAK) == 0);
+    r = debugrun(&d, sum, &a, 1, &v, 1, SWASHM_FUELMAX);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==11 && d.stops==3);
+    EXPECT(swashm_debugmark(inst, 0x54, -1) == SWASHM_MARK_BREAK);
+
+    d.stops = 0;
+    swashm_debugmark(inst, 0x52, SWASHM_MARK_BREAK);
+    r = debugrun(&d, sum, &a, 1, &v, 1, SWASHM_FUELMAX);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==11 && d.stops==4);
+
+    d.stops  = 0;                       // slices of 5 between the stops
+    d.slices = 0;
+    swashm_debugmark(inst, 0x52, 0);
+    r = debugrun(&d, sum, &a, 1, &v, 1, 5);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==11 && d.stops==3);
+    EXPECT(d.slices>0 && !d.nested);
+
+    // Step over from a breakpoint on sum's start: the trace's sites
+    swashm_Size len = SWASHM_LOAD_SCRATCH_FIXED + 4096;
+    char       *mem = malloc((size_t)len);
+    Tracer      t;
+    memset(&t, 0, sizeof(t));
+    t.scratch.beg = mem;
+    t.scratch.end = mem + len;
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    r = tracecall(x, &t, sum, &a, 1, &v, 1);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==11 && t.sites>3);
+    swashm_debugmark(inst, 0x54, 0);
+    EXPECT(breakat(inst, 1));
+    d.stops = 0;
+    d.next  = 1;
+    r = debugrun(&d, sum, &a, 1, &v, 1, SWASHM_FUELMAX);
+    EXPECT(r.status==SWASHM_OK && v.as.i32==11 && d.stops==t.sites);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+
+    free(mem);
+    freesandbox(&sb);
+    free(ld.mem);
+}
+
+// The GC readers on gcwasm: printgc on make's struct between calls, its
+// fields' types, and faulthook printing boom's locals, a struct and an
+// array, under the hook's lock
+static void testgcread(void)
+{
+    Loaded  ld = loaddebug(WASM(gcwasm));
+    Sandbox sb = newsandbox(16<<20, 16);
+    EXPECT(ld.module && sb.store);
+    if (!ld.module || !sb.store) {
+        free(ld.mem);
+        free(sb.mem);
+        return;
+    }
+    swashm_Store    *s    = sb.store;
+    swashm_Exec     *x    = swashm_newexec(s, 0);
+    swashm_Result    r    = swashm_instantiate(x, ld.module, 0, 0);
+    swashm_Instance *inst = r.instance;
+    EXPECT(r.status == SWASHM_OK);
+    if (!inst) {
+        free(sb.mem);
+        free(ld.mem);
+        return;
+    }
+    swashm_Val v;
+    r = swashm_call(x, exportfn(inst, "make"), 0, 0, &v, 1);
+    EXPECT(r.status == SWASHM_OK);
+    swashm_GcInfo info = swashm_gcinfo(s, v.as.ref);
+    EXPECT(info.kind==SWASHM_GC_STRUCT && info.len==3);
+    EXPECT(swashm_moduletypeof(inst, info.type) == 0);
+    EXPECT(swashm_gcget(s, v.as.ref, 1).type == SWASHM_I32);
+    EXPECT(swashm_gcget(s, v.as.ref, 1).as.i32 == 200);
+    EXPECT(swashm_gcget(s, v.as.ref, 3).type == 0);
+    EXPECT(swashm_typefield(s, info.type, 0).mut == 1);
+    EXPECT(swashm_typefield(s, info.type, 1).type == SWASHM_I8);
+    EXPECT(swashm_modulefield(ld.module, 1, 0).type == SWASHM_I16);
+    EXPECT(printgc(s, inst, v.as.ref, 4) == 7);
+    fputs("\n", stderr);
+
+    FaultPrinter p = {s, 0};
+    swashm_debughook(x, faulthook, &p);
+    r = swashm_call(x, exportfn(inst, "boom"), 0, 0, 0, 0);
+    EXPECT(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_UNREACHABLE);
+    EXPECT(p.values == 11);             // 7 and the array's 1 + 3
+    swashm_debughook(x, 0, 0);
+
+    freesandbox(&sb);
+    free(ld.mem);
+}
+
 int main(void)
 {
     testrunonce();
@@ -445,6 +650,8 @@ int main(void)
     testcalltimed();
     #endif
     testdebug();
+    testsuspend();
+    testgcread();
     printf("embedding: %d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

@@ -736,10 +736,10 @@ static b32 verify(swashm_Module *m, Code *c, Arena scratch)
         if ((flags & (STUB|LINKED)) || !vfinsn(&v, i, len, pk)) {
             return 0;
         }
-        if ((flags & (TRAPS|CHARGES|CALLS)) && !vfmapped(&map, i, n)) {
+        if ((flags & (TRAPS|PAUSES)) && !vfmapped(&map, i, n)) {
             return 0;
         }
-        if ((c->nrefnodes|c->nrefmaps) && (flags&(CHARGES|CALLS) || wait)) {
+        if ((c->nrefnodes|c->nrefmaps) && (flags&PAUSES || wait)) {
             while (rm<c->refmaps+c->nrefmaps && rm->cell<i) {
                 rm++;
             }

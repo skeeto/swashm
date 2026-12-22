@@ -8,7 +8,7 @@
 // - golden IR, compared cell by cell where a shape is fixed (§6.11);
 // - unit_xcheck, a structural check of the unlinked IR: lengths, slots
 //   in the frame, branch targets at instruction starts, backward costs,
-//   and an offset map entry at exactly each TRAPS, CHARGES or CALLS op;
+//   and an offset map entry at exactly each TRAPS or PAUSES op;
 // - unit_xexec, a small interpreter over unlinked IR that charges fuel
 //   as run() does (§6.6), so every body runs in both modes with results
 //   and fuel compared (§6.12). It knows the ops these bodies use.
@@ -212,7 +212,7 @@ static b32 unit_xcheck(Code *c)
         last = i;
         IrInfo info = irinfo[c->ir[i].op];
         ok &= !(info.flags & STUB);
-        if (info.flags & (TRAPS|CHARGES|CALLS)) {
+        if (info.flags & (TRAPS|PAUSES)) {
             ok &= next == i;
             next = -1;
             if (map < mapend) {
@@ -1285,7 +1285,8 @@ static void unit_xbrtable()
     }
 }
 
-// Deep nesting within the scratch bound (96 B per body byte + 4 MiB):
+// Deep nesting within 96 B per body byte + 4 MiB, the scratch bound
+// before M16 and still a 2.0 body's (§5.5: at most 80 B per byte):
 // blocks, loops and ifs, a br out of all of them from the innermost.
 static void unit_xdeep()
 {
@@ -3080,11 +3081,12 @@ static void unit_xexn()
         XFUNC(x, 1, 0x00, 0x41,0x00, 0x04,0x40, 0x0b, 0x10,0x02, 0x1a,
               0x10,0x02, 0x1a, 0x0b);
         c = unit_xexnload(x, plain);
-        if (c) {                        // a map at every pause point
-            expect(c->nrefnodes == 2);
+        if (c) {                        // a map at every pause point;
+            expect(c->nrefnodes == 1);  //   the second result repeats
+                                        //   the first's node, reused
             for (i32 i = 0, m = 0; i < c->len; i += unit_xlen(c, i)) {
                 u32 f = irinfo[c->ir[i].op].flags;
-                if (f & (CHARGES|CALLS)) {
+                if (f & PAUSES) {
                     for (; m<c->nrefmaps && c->refmaps[m].cell<i; m++) {}
                     expect(m<c->nrefmaps && c->refmaps[m].cell==i);
                 }

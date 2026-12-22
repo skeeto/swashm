@@ -53,8 +53,11 @@
 #                    which every mode but canon must reproduce, M14's
 #                    debug among them (--debug-every N, stepping into
 #                    every instruction and inspecting at every Nth
-#                    event); spec3 runs the files whose features have
-#                    landed
+#                    event), and M16's suspend (--debug-suspend N,
+#                    stepping likewise, suspending the call at every
+#                    Nth site that may suspend, inspecting there and
+#                    resuming); spec3 runs the files whose features
+#                    have landed
 #   spec2-digest-ref, spec2-canon-digest-ref, and spec3-... likewise
 #                    spec2.digest and spec2-canon.digest against the
 #                    committed tests/spec2.digest and spec2-canon.digest
@@ -545,14 +548,25 @@ endfunction()
 # emulator: the views cost in proportion (wast-tailcall's 79 s at every
 # event, 21 s at every 4th, on the M4 in Debug), and spec3's at every
 # event took 593 s of 600 on the ubuntu VM in GCC Debug and timed out on
-# ppc32. Primes, so a loop's sites take turns being inspected.
+# ppc32. The suspend digests suspend at every 13th site that may, every
+# 73rd under an emulator: a suspension reads the views twice, in the
+# hook and suspended, and walks the stack more, so they take as long as
+# the debug digests (spec2 19 s against 20 s, spec3 44 s against 44 s,
+# on the M4 in Debug). Primes, so a loop's sites take turns being
+# inspected. The GC stress modes, slow by design, get the digests'
+# limits: wast-stress/gc/deep (mode 1, a major collection at every
+# allocation) took 830 to 1127 s alone on ppc32 in Debug, and passed
+# its 1200 s only by a margin the rest of the matrix's load on the VM
+# took away (M16).
 set(swashm_spectimeout 300)
 set(swashm_digesttimeout 600)
 set(swashm_debugevery 3)
+set(swashm_debugsuspend 13)
 if(CMAKE_CROSSCOMPILING_EMULATOR)
   set(swashm_spectimeout 1200)
   set(swashm_digesttimeout 2400)
   set(swashm_debugevery 17)
+  set(swashm_debugsuspend 73)
 endif()
 
 # One converted file's tests: the suite's own, then one per mode, each
@@ -612,7 +626,7 @@ function(swashm_add_spec_test suite stem level json)
         string(REGEX REPLACE "/.*" "" lab "${name}")
         set_tests_properties("${name}" PROPERTIES
           LABELS "spec;${lab}" SKIP_RETURN_CODE 77
-          TIMEOUT ${swashm_spectimeout})
+          TIMEOUT ${swashm_digesttimeout})
       endforeach()
       continue()
     elseif(mode MATCHES "^(reenter|alloc|canon)$")
@@ -680,7 +694,10 @@ endfunction()
 #                         included (digest.cmake); every action starts in
 #                         --reenter's trampoline, which grants the whole
 #                         budget before its nested call, so reenter-chunk7
-#                         runs only start functions chunked (spectest.cpp)
+#                         runs only start functions chunked (spectest.cpp);
+#                         the wast groups, wast-STEM, also run --reenter
+#                         --debug-suspend, whose fuel stops the trampoline
+#                         passes on from its nested call (M16)
 #   SPEC-canon-digest     --canon's, SPEC-canon.digest, and
 #   SPEC-canon-digest-plain
 #                         --canon --plain's, which must equal it: under
@@ -763,15 +780,20 @@ function(swashm_add_spec_digests name level jsons)
     SKIP_REGULAR_EXPRESSION "exited[\n ]+77")   # CMake wraps long lines
 
   set(modes plain chunk1 chunk7 chunk1000 reenter alloc alloc32
-            reenter-chunk7 debug)
+            reenter-chunk7 debug suspend)
   set(margs "--plain" "--chunk 1" "--chunk 7" "--chunk 1000" "--reenter"
             "--alloc" "--alloc32" "--reenter --chunk 7"
-            "--debug-every ${swashm_debugevery}")
+            "--debug-every ${swashm_debugevery}"
+            "--debug-suspend ${swashm_debugsuspend}")
+  if(name MATCHES "^wast-")
+    list(APPEND modes reenter-suspend)
+    list(APPEND margs "--reenter --debug-suspend ${swashm_debugsuspend}")
+  endif()
   foreach(mode IN LISTS modes)
     list(FIND modes ${mode} i)
     list(GET margs ${i} marg)
     set(runner ${base})
-    if(mode MATCHES "^(plain|debug)$")     # debug: the stack's check
+    if(mode MATCHES "^(plain|debug|suspend|reenter-suspend)$")  # the stack's check
       set(runner swashm-spectest-test)
     endif()
     add_test(NAME ${name}-digest-${mode}
@@ -858,7 +880,7 @@ function(swashm_wast_digests level files converter)
     set(conv CONVERTER "${converter}")
   endif()
   set(plain "")
-  set(dmodes plain chunk1 chunk7 chunk1000 reenter alloc debug)
+  set(dmodes plain chunk1 chunk7 chunk1000 reenter alloc debug suspend)
   list(LENGTH files n)
   set(i 0)
   while(i LESS n)

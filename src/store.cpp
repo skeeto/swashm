@@ -91,6 +91,14 @@ static b32 isstore(swashm_Store *s)
     return s && s->magic==M_STORE;
 }
 
+// A store a pure reader may read (M16): usable, or locked for a debug
+// hook, its GC view current (dbgcall). Nothing that allocates, registers
+// a type, collects or runs code accepts the debug lock.
+static b32 isreadable(swashm_Store *s)
+{
+    return s && (s->magic==M_STORE || s->magic==M_DEBUGLOCK);
+}
+
 static b32 isexec(swashm_Exec *x)
 {
     return x && x->magic==M_EXEC;
@@ -224,18 +232,20 @@ static void abandon(void *p, u64 len)
 // has not synced or into space instantiate has planned (§3.5).
 static void *hookcall(swashm_Store *s, void *p, iz old, iz size, iz max)
 {
+    u32 lock = s->magic;
     s->magic = 0;
     void *r = s->conf.alloc(s->conf.allocctx, p, old, size, max);
-    s->magic = M_STORE;
+    s->magic = lock;
     return r;
 }
 
 // The same for the gcalloc hook, the GC cage's (gc.cpp).
 static void *gchookcall(swashm_Store *s, void *p, iz old, iz size, iz max)
 {
+    u32 lock = s->magic;
     s->magic = 0;
     void *r = s->conf.gcalloc(s->conf.gcallocctx, p, old, size, max);
-    s->magic = M_STORE;
+    s->magic = lock;
     return r;
 }
 
@@ -423,7 +433,11 @@ static swashm_Val fromslots(swashm_Store *s, swashm_Type t, u64 *slots)
     case SWASHM_V128: xcpy(v.as.v128.bytes, slots, 16);  return v;
     }
     if (typeisfunc(s, t)) {
-        v.as.func = (swashm_Func *)(uptr)slots[0];
+        // A word read through a stale GC word may be any bits (M16's
+        // review): checked as call_ref checks it, so the host gets what
+        // Wasm could call, or null.
+        u64 w = funcword(s, slots[0]) ? slots[0] : 0;
+        v.as.func = (swashm_Func *)(uptr)w;
     } else {
         v.as.ref = slots[0];
     }
@@ -1352,6 +1366,7 @@ static swashm_Result runresult(swashm_Exec *x, i32 st)
         [[fallthrough]];
     case SWASHM_INTERRUPTED:
     case SWASHM_YIELDED:
+    case SWASHM_DEBUGSTOP:
         r.resumable = x->state == EXEC_SUSPENDED;
         break;
     case SWASHM_EXCEPTION:

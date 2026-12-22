@@ -17,6 +17,13 @@
 //      wanting random marks, or cancel the step; inside the instance's
 //      calls only, since the peer's instantiation is outside the trace's
 //      calls.
+// Either run's hook may suspend (M16) at a suspendable event, chosen by
+// a generator of its own, so that the choices above are the same as if
+// it hadn't: it returns SUSPEND, and the driver (rsettle), seeing the
+// call stop with DEBUGSTOP, makes the event's moves (T's pause and step
+// into, R's marks, pause and step, over and out included) from outside
+// the hook, on the suspended exec, and resumes. At other events, and at
+// random, the hook returns SUSPEND too, which acts as CONTINUE.
 // Oracles, each a trap after a message on stderr:
 //   - R's events are those T predicts, in order: from the last one, the
 //     next of T's events that isn't at a site (FAULT, THROW, OUTOFFUEL:
@@ -28,6 +35,13 @@
 //     site clears the step and the pause, and a call's end (complete, or
 //     abandoned) the step;
 //   - R misses none of them, before each call and at the end;
+//   - an event is suspendable exactly at a site with no host frame below
+//     (the store's only call); a site event's marks are the model's
+//     (none in T), any other event's 0; swashm_debugmark's read (-1)
+//     gives the model's marks before and after each change;
+//   - a call stops with DEBUGSTOP exactly when the hook suspended, the
+//     views from outside then showing the event's depth, function and
+//     offset;
 //   - R's outcomes are T's, and T's are those of the debug hook's
 //     absence, which fuzz_run's D checks against a plain load.
 // Seeds: any bytes. Owner: M14 debug.
@@ -83,15 +97,26 @@ struct Dbg {
     i64          sites[TMAX];       // T's site offsets, for marks
     i32          nsites;
     i64          events;
+    // M16: suspension, by its own generator, and the suspended event
+    u64          srng;
+    b32          pending;
+    TEvent       stop;
+    swashm_Instance *indebug;
+    i64          suspends;
 };
 
 static TEvent tbuf[TMAX];
 static Dbg    dbg;
 
+static u32 next(u64 *rng)
+{
+    *rng = *rng*0x9e3779b97f4a7c15u + 0x632be59bd9b4e019u;
+    return (u32)(*rng >> 32);
+}
+
 static u32 drand(Dbg *d)
 {
-    d->rng = d->rng*0x9e3779b97f4a7c15u + 0x632be59bd9b4e019u;
-    return (u32)(d->rng >> 32);
+    return next(&d->rng);
 }
 
 static i32 markof(Dbg *d, i64 offset)
@@ -127,24 +152,22 @@ static void setmark(Dbg *d, i64 offset, i32 marks)
     d->marks[d->nmarks++] = Mark{offset, marks};
 }
 
-// The event as the trace records it, and the stopped frame's instance
-// and a debug one's (0 outside the instance's calls).
+// x's stack as the trace records an event's (depth, function, offset),
+// the stopped frame's instance and a debug one's (0 outside the
+// instance's calls), and whether a host frame is on it, which a site
+// event can be below only in a nested call.
 static swashm_DebugFrame dframes[DFRAMES];
-static TEvent eventof(swashm_DebugEvent *e, swashm_Instance **inst,
-                      swashm_Instance **indebug)
+static TEvent stackof(swashm_Exec *x, b32 site, swashm_Instance **inst,
+                      swashm_Instance **indebug, b32 *hosted)
 {
     swashm_DebugFrame *f = dframes;
     TEvent t = {};
-    b32    site = e->event==SWASHM_EV_BREAK || e->event==SWASHM_EV_STEP ||
-                  e->event==SWASHM_EV_PAUSE;
-    t.kind   = site ? 0 : (u8)e->event;
-    t.status = (u8)e->status;
-    t.trap   = (u8)e->trap;
-    t.caught = (u8)e->caught;
-    swashm_Size n = swashm_debugframes(e->exec, f, DFRAMES);
+    swashm_Size n = swashm_debugframes(x, f, DFRAMES);
     check(n>=1 && n<=DFRAMES, "an event's frames");    // T overflows first
+    *hosted = 0;
     for (swashm_Size i = 0; i < n; i++) {
         t.depth += !!f[i].frame.instance;
+        *hosted |= !f[i].frame.instance;
         if (f[i].debug && !*indebug) {
             *indebug = f[i].frame.instance;
         }
@@ -153,6 +176,20 @@ static TEvent eventof(swashm_DebugEvent *e, swashm_Instance **inst,
     t.offset  = f[0].frame.offset;
     *inst     = f[0].frame.instance;
     check(!site || f[0].debug, "a site outside a debug frame");
+    return t;
+}
+
+// The event as the trace records it, and as stackof.
+static TEvent eventof(swashm_DebugEvent *e, swashm_Instance **inst,
+                      swashm_Instance **indebug, b32 *hosted)
+{
+    b32    site = e->event==SWASHM_EV_BREAK || e->event==SWASHM_EV_STEP ||
+                  e->event==SWASHM_EV_PAUSE;
+    TEvent t    = stackof(e->exec, site, inst, indebug, hosted);
+    t.kind   = site ? 0 : (u8)e->event;
+    t.status = (u8)e->status;
+    t.trap   = (u8)e->trap;
+    t.caught = (u8)e->caught;
     return t;
 }
 
@@ -243,11 +280,64 @@ static void steprandom(Dbg *d, swashm_Exec *x, i32 depth, b32 site)
     }
 }
 
+// R's moves at an event (or, suspended, after it, M16), inside the
+// instance indebug's calls: marks, a pause, a step, at random. The
+// stopped frame at depth, at a site if site.
+static void moves(Dbg *d, swashm_Exec *x, swashm_Instance *indebug,
+                  i32 depth, b32 site)
+{
+    u32 r = drand(d);
+    if (r%4==0 && d->nsites) {      // mark or clear a site T reached
+        i64 at    = d->sites[drand(d) % (u32)d->nsites];
+        i32 marks = canmark(d, at) ? (i32)(drand(d) % 4) : -1;  // or read
+        i32 old   = swashm_debugmark(indebug, at, marks);
+        if (old != markof(d, at)) {
+            fprintf(stderr, "fuzz_debug: site %lld's marks %d, not %d\n",
+                    (long long)at, old, markof(d, at));
+            __builtin_trap();
+        }
+        if (marks >= 0) {
+            setmark(d, at, marks);
+            check(swashm_debugmark(indebug, at, -1) == marks,
+                  "a site's marks read back");
+        }
+    }
+    if ((r>>2)%8 == 0) {
+        swashm_debugpause(x);
+        d->pause = 1;
+    }
+    steprandom(d, x, depth, site);
+}
+
+// T's moves: every site the exec reaches stops.
+static void tracemoves(swashm_Exec *x)
+{
+    swashm_debugpause(x);
+    swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+}
+
+// The hook's return (M16): mostly CONTINUE; at random SUSPEND, a stop
+// (pending) where the event is suspendable, else the same as CONTINUE.
+static int suspend(Dbg *d, swashm_DebugEvent *e, TEvent *t,
+                   swashm_Instance *indebug)
+{
+    u32 r = next(&d->srng);
+    if (r%4) {
+        return SWASHM_DEBUG_CONTINUE;
+    } else if (e->suspendable) {
+        d->pending = 1;
+        d->stop    = *t;
+        d->indebug = indebug;
+    }
+    return SWASHM_DEBUG_SUSPEND;
+}
+
 static int dhook(void *ctx, swashm_DebugEvent *e)
 {
     Dbg *d = (Dbg *)ctx;
     d->x = d->x ? d->x : e->exec;
     check(e->exec == d->x, "an event on the side exec");    // sameexec
+    check(!d->pending, "an event while a suspension is pending");
     if (d->tracing && swashm_debugframes(e->exec, 0, 0)>DFRAMES) {
         d->overflow = 1;
     }
@@ -256,7 +346,13 @@ static int dhook(void *ctx, swashm_DebugEvent *e)
     }
     swashm_Instance *inst    = 0;
     swashm_Instance *indebug = 0;
-    TEvent           t       = eventof(e, &inst, &indebug);
+    b32              hosted  = 0;
+    TEvent           t       = eventof(e, &inst, &indebug, &hosted);
+    b32              site    = !t.kind;
+    check(e->suspendable == (site && !hosted),
+          "an event suspendable outside the store's only call, or not in it");
+    check(e->marks == (site && !d->tracing ? markof(d, t.offset) : 0),
+          "an event's marks aren't the model's");
 
     if (d->tracing) {
         if (d->len < TMAX) {
@@ -264,9 +360,11 @@ static int dhook(void *ctx, swashm_DebugEvent *e)
         } else {
             d->overflow = 1;
         }
-        swashm_debugpause(e->exec);
-        swashm_debugstep(e->exec, SWASHM_STEP_INTO, 0);
-        return SWASHM_DEBUG_CONTINUE;
+        i32 r = suspend(d, e, &t, indebug);
+        if (!d->pending) {
+            tracemoves(e->exec);
+        }
+        return r;
     }
 
     // R: the next event T predicts
@@ -290,43 +388,62 @@ static int dhook(void *ctx, swashm_DebugEvent *e)
         fprintf(stderr, "fuzz_debug: predicted event %d, got %d\n", kind, got);
         fail("R's event differs from T's prediction", p, &t);
     }
-    b32 site = !t.kind;
     if (site) {                     // the stop clears the step and pause
         d->bound = BOUND_NONE;
         d->want  = 0;
         d->pause = 0;
     }
 
-    // Actions, inside the instance's calls only
-    if (!indebug) {
-        return SWASHM_DEBUG_CONTINUE;
+    // Moves, inside the instance's calls only, after the event if it
+    // suspends (rsettle)
+    i32 r = suspend(d, e, &t, indebug);
+    if (indebug && !d->pending) {
+        moves(d, e->exec, indebug, t.depth, site);
     }
-    u32 r = drand(d);
-    if (r%4==0 && d->nsites) {      // mark or clear a site T reached
-        i64 at    = d->sites[drand(d) % (u32)d->nsites];
-        i32 marks = canmark(d, at) ? (i32)(drand(d) % 4) : -1;
-        i32 old   = marks<0 ? markof(d, at) :
-                              swashm_debugmark(indebug, at, marks);
-        if (old != markof(d, at)) {
-            fprintf(stderr, "fuzz_debug: site %lld's marks %d, not %d\n",
-                    (long long)at, old, markof(d, at));
-            __builtin_trap();
+    return r;
+}
+
+// Settle: resume YIELDED, as settle does, and DEBUGSTOP (M16), only as
+// the hook asked, after checking the views from outside the hook and
+// making the event's moves.
+static swashm_Result rsettle(Run *r, swashm_Result res)
+{
+    Dbg *d = &dbg;
+    for (;;) {
+        if (res.status == SWASHM_DEBUGSTOP) {
+            check(res.resumable && d->pending,
+                  "a debug stop the hook didn't ask for");
+            d->pending = 0;
+            d->suspends++;
+            swashm_Instance *inst    = 0;
+            swashm_Instance *indebug = 0;
+            b32              hosted  = 0;
+            TEvent t = stackof(r->x, 1, &inst, &indebug, &hosted);
+            TEvent *p = &d->stop;
+            if (t.depth!=p->depth || t.funcidx!=p->funcidx ||
+                t.offset!=p->offset || indebug!=d->indebug || hosted) {
+                fail("a debug stop's views differ from its event's", p, &t);
+            }
+            if (d->tracing) {
+                tracemoves(r->x);
+            } else if (indebug) {
+                moves(d, r->x, indebug, t.depth, 1);
+            }
+            res = swashm_resume(r->x);
+            continue;
         }
-        if (marks >= 0) {
-            setmark(d, at, marks);
+        check(!d->pending, "a suspension that didn't stop");
+        checktop(r->x, res);
+        if (res.status!=SWASHM_YIELDED || !res.resumable) {
+            return res;
         }
+        res = swashm_resume(r->x);
     }
-    if ((r>>2)%8 == 0) {
-        swashm_debugpause(e->exec);
-        d->pause = 1;
-    }
-    steprandom(d, e->exec, t.depth, site);
-    return SWASHM_DEBUG_CONTINUE;
 }
 
 static Outcome initoutcome(Run *r)
 {
-    r->init = settle(r, r->init);
+    r->init = rsettle(r, r->init);
     Outcome o = outcome(r, r->init, 0, 0);
     if (r->init.resumable) {
         swashm_abandon(r->x);
@@ -339,7 +456,7 @@ static Outcome docall(Run *r, Exports *e, Args *a)
 {
     arm(r, e, DFUEL, DFUEL);
     swashm_Val    vals[MAXRESULTS] = {};
-    swashm_Result res = settle(r, startcall(r, e, a, vals));
+    swashm_Result res = rsettle(r, startcall(r, e, a, vals));
     Outcome       o   = outcome(r, res, vals, e->sig[a->func].nresults);
     if (res.resumable) {
         swashm_abandon(r->x);
@@ -395,6 +512,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     dbg = {};
     dbg.tracing   = 1;
     dbg.trace     = tbuf;
+    dbg.srng      = 0x9e3779b97f4a7c15u ^ seed;
     rc.debugpause = 1;
     if (setup(&t, regionblock(0), m, &rc) != SETUP_OK) {
         return 0;
@@ -423,6 +541,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     d->len     = 0;
     d->tlen    = tlen;
     d->rng     = 0x2545f4914f6cdd1du ^ seed;
+    d->srng    = 0x6a09e667f3bcc909u ^ seed;
+    d->pending = 0;
     d->bound   = BOUND_NONE;
     d->pause   = arms & 1;
     d->nsites  = 0;

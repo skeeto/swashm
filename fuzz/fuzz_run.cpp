@@ -10,7 +10,8 @@
 // debug load, with a debug hook on both execs, dhook). Each instantiates (the start function under
 // CALLFUEL), then makes up to MAXCALLS export calls, the same in each
 // run, each under CALLFUEL with the call budget reset; a YIELDED call
-// is resumed until it ends, any other resumable stop abandoned.
+// is resumed until it ends, and in D a DEBUGSTOP (M16), any other
+// resumable stop abandoned.
 // Oracles, each a trap after a message on stderr:
 //   - D agrees with P on every outcome, backtrace, host effect, global
 //     and the final state: its hook, at each event, at random marks or
@@ -23,6 +24,20 @@
 //     whose own swashm_charge stop raises none) had a FAULT or
 //     OUTOFFUEL event whose frames, functions and offsets are the
 //     backtrace's after;
+//   - D's suspensions (M16): the hook also returns SUSPEND at random,
+//     at any event, which stops the call with a resumable DEBUGSTOP
+//     exactly where the event is suspendable (a site in the store's
+//     only call: the main exec, no host call in progress) and acts as
+//     CONTINUE elsewhere; the driver (dsettle) reads the views from
+//     outside the hook, which must be the event's frames and the
+//     backtrace's, steps (into, over, out or none) or pauses at random,
+//     and resumes, so that a suspension shows in nothing either; D's
+//     YIELDED, OUTOFFUEL and INTERRUPTED stops are viewable likewise,
+//     the views the backtrace's frames (its end, after a stop a host
+//     function passed on from a nested call: samelive), and its idle
+//     exec refuses the views and steps over or out;
+//   - D's events: suspendable as just said, and with the marks that
+//     swashm_debugmark reads (-1) at a site event, 0 at any other;
 //   - P and O agree on every outcome: status, trap code, resumability,
 //     need, results (bits, NaN payloads included; funcrefs by export),
 //     the remaining fuel, the side exec's fuel and the host's charges,
@@ -82,16 +97,22 @@ struct Delta {
 
 static iz wasmlen;                  // the larger module's, for offsets
 
-static void sametrace(Trace *, Trace *, i32 call);
-
 // D's hook state (M14): a generator seeded by the input, the views'
-// scratch, and the frames of the latest FAULT or OUTOFFUEL event.
-enum { DMAXEVENTS = 1000 };         // events with actions and views
+// scratch, and the frames of the latest FAULT or OUTOFFUEL event; M16's
+// D run, and the frames of the event the hook suspended, if pending.
+enum { DMAXEVENTS = 1000 };         // events with actions and views, and
+                                    //   yields with views (dsettle)
 struct DbgFuzz {
     u64   rng;
     i64   events;
     b32   faulted;
     Trace fault;
+    Run  *run;
+    b32   pending;
+    Trace stop;
+    i32   call;                     // for messages, -1: instantiate
+    i64   suspends;
+    i64   yields;                   // YIELDED stops viewed
 };
 static DbgFuzz dfz;
 static char    dscratch[8<<20];
@@ -105,9 +126,10 @@ static u32 drand(DbgFuzz *d)
 // Read the views of x's frames, checking that they hold together, and
 // return frame 0's module (0 if none, or not a debug frame's). The
 // operand stack, which re-validates its function, of frame 0 and of
-// frame pick (-1: none).
+// frame pick (-1: none). Event e, or outside the hook 0, x suspended,
+// at a site if site (M16).
 static swashm_Module *dviews(swashm_Exec *x, swashm_DebugEvent *e,
-                             Trace *t, i64 pick)
+                             b32 site, Trace *t, i64 pick)
 {
     static swashm_DebugFrame fr[MAXTRACE];
     static swashm_Val        vals[64];
@@ -135,9 +157,8 @@ static swashm_Module *dviews(swashm_Exec *x, swashm_DebugEvent *e,
         }
     }
     swashm_Size np = swashm_debugpayload(x, vals, countof(vals));
-    check((e->event==SWASHM_EV_THROW) == (np>=0), "a payload's presence");
-    b32 site = e->event==SWASHM_EV_BREAK || e->event==SWASHM_EV_STEP ||
-               e->event==SWASHM_EV_PAUSE;
+    check((e && e->event==SWASHM_EV_THROW) == (np>=0),
+          "a payload's presence");
     if (!n || !fr[0].debug) {
         check(!site, "a site event outside a debug frame");
         return 0;
@@ -145,15 +166,31 @@ static swashm_Module *dviews(swashm_Exec *x, swashm_DebugEvent *e,
     swashm_Module *m = swashm_moduleof(fr[0].frame.instance);
     check(!site || swashm_debugsite(m, fr[0].frame.offset)==
                    fr[0].frame.offset, "a site event off its site");
+    if (e) {
+        i32 marks = swashm_debugmark(fr[0].frame.instance,
+                                     fr[0].frame.offset, -1);
+        check(!site || (marks>=0 && e->marks==marks),
+              "a site event's marks aren't the site's");
+    }
     return m;
 }
+
+static void  sametrace(Trace *, Trace *, i32 call);
+static Trace traceof(Run *);
+static void  samelive(Trace *, Trace *, b32 exact, i32 call);
 
 static int dhook(void *ctx, swashm_DebugEvent *e)
 {
     DbgFuzz     *d = (DbgFuzz *)ctx;
     swashm_Exec *x = e->exec;
+    b32 site = e->event==SWASHM_EV_BREAK || e->event==SWASHM_EV_STEP ||
+               e->event==SWASHM_EV_PAUSE;
+    check(site || !e->marks, "marks at an event not at a site");
+    check(!d->pending, "an event while a suspension is pending");
+    b32 suspendable = site && x==d->run->x && !d->run->host.depth;
+    check(e->suspendable == suspendable, "an event's suspendable is wrong");
     if (e->event==SWASHM_EV_FAULT || e->event==SWASHM_EV_OUTOFFUEL) {
-        dviews(x, e, &d->fault, -1);
+        dviews(x, e, 0, &d->fault, -1);
         d->faulted = 1;
     }
     if (d->events++ >= DMAXEVENTS) {
@@ -162,7 +199,7 @@ static int dhook(void *ctx, swashm_DebugEvent *e)
     }
     Trace          t = {};
     u32            p = drand(d);
-    swashm_Module *m = dviews(x, e, &t, p%4 ? -1 : (i64)((p>>2) % 64));
+    swashm_Module *m = dviews(x, e, site, &t, p%4 ? -1 : (i64)((p>>2) % 64));
     u32            r = drand(d);
     if (m && r%4==0) {              // mark or clear a site
         swashm_DebugInfo  info = swashm_debuginfo(m);
@@ -184,7 +221,81 @@ static int dhook(void *ctx, swashm_DebugEvent *e)
     case 5: swashm_debugpause(x);                                   break;
     default: break;                 // run to the next mark
     }
-    return SWASHM_DEBUG_CONTINUE;
+    if (drand(d)%4) {
+        return SWASHM_DEBUG_CONTINUE;
+    } else if (e->suspendable) {
+        d->pending = 1;             // DEBUGSTOP next (dsettle)
+        d->stop    = t;
+    }
+    return SWASHM_DEBUG_SUSPEND;    // elsewhere CONTINUE
+}
+
+// D stopped resumably (M16): the views from outside the hook, which
+// must be the backtrace's frames, and at a DEBUGSTOP those of the event
+// that suspended; then, at random, a step or a pause.
+static void dstopped(Run *r, swashm_Result res)
+{
+    DbgFuzz *d    = &dfz;
+    b32      site = res.status == SWASHM_DEBUGSTOP;
+    Trace    t    = {};
+    u32      p    = drand(d);
+    i64      pick = p%4 ? -1 : (i64)(p>>2 & 63);
+    swashm_Module *m = dviews(r->x, 0, site, &t, pick);
+    Trace    b    = traceof(r);
+    samelive(&t, &b, site || !r->host.nestedstop, d->call);
+    if (site) {
+        check(!!m, "a debug stop outside a debug frame");
+        sametrace(&d->stop, &t, d->call);
+    }
+    u32 c    = drand(d);
+    i32 want = (i32)(c>>3 & 3) % 3;
+    i32 st   = SWASHM_OK;
+    switch (c % 8) {
+    case 0: st = swashm_debugstep(r->x, SWASHM_STEP_INTO, want);    break;
+    case 1: st = swashm_debugstep(r->x, SWASHM_STEP_OVER, want);    break;
+    case 2: st = swashm_debugstep(r->x, SWASHM_STEP_OUT, want);     break;
+    case 3: st = swashm_debugstep(r->x, SWASHM_STEP_NONE, 0);       break;
+    case 4: swashm_debugpause(r->x);                                break;
+    default: break;
+    }
+    check(st == SWASHM_OK, "a step refused on a suspended exec");
+}
+
+// D's settle: resume YIELDED, as settle does, and DEBUGSTOP, each only
+// as the hook asked, its views read first (dstopped).
+static swashm_Result dsettle(Run *r, swashm_Result res)
+{
+    for (;;) {
+        if (res.status == SWASHM_DEBUGSTOP) {
+            check(res.resumable && dfz.pending,
+                  "a debug stop the hook didn't ask for");
+            dfz.pending = 0;
+            dfz.suspends++;
+            dstopped(r, res);
+            res = swashm_resume(r->x);
+            continue;
+        }
+        check(!dfz.pending, "a suspension that didn't stop");
+        checktop(r->x, res);
+        if (res.status!=SWASHM_YIELDED || !res.resumable) {
+            return res;
+        }
+        if (drand(&dfz)%4==0 && dfz.yields++<DMAXEVENTS) {
+            dstopped(r, res);       // capped: a stack's walks are long
+        }
+        res = swashm_resume(r->x);
+    }
+}
+
+// D's exec, idle after a call: its views and steps over or out refused.
+static void didle(Run *r)
+{
+    swashm_Val v[1];
+    check(!swashm_debugframes(r->x, 0, 0), "an idle exec's frames");
+    check(swashm_debuglocals(r->x, 0, v, 1) == -1, "an idle exec's locals");
+    check(swashm_debugstep(r->x, SWASHM_STEP_OVER, 0) == SWASHM_BADCALL &&
+          swashm_debugstep(r->x, SWASHM_STEP_OUT, 0) == SWASHM_BADCALL,
+          "a step over or out on an idle exec");
 }
 
 // D's call or instantiation ended in status, its backtrace b: a failure
@@ -248,21 +359,54 @@ static void sametrace(Trace *a, Trace *b, i32 call)
     }
 }
 
+// A suspended exec's views t against its backtrace b. A stop a host
+// function passed on from a nested call it made (swashm_backtrace's
+// rule) leaves that call's frames in b, above the host function: there
+// the views, live, show only the frames from the host function out, the
+// end of b. Elsewhere, and always with exact set (at a site, or when no
+// nested call stopped), the two are the same.
+static void samelive(Trace *t, Trace *b, b32 exact, i32 call)
+{
+    i64 k = b->n - t->n;
+    if (exact || k<=0 || !t->n || t->funcidx[0]>=0) {
+        sametrace(t, b, call);
+        return;
+    }
+    if (b->n > MAXTRACE) {
+        return;                     // b's outer frames weren't kept
+    }
+    Trace s = {};
+    s.n = t->n;
+    for (i64 i = 0; i < t->n; i++) {
+        s.funcidx[i] = b->funcidx[k+i];
+        s.offset[i]  = b->offset[k+i];
+    }
+    sametrace(t, &s, call);
+}
+
 static Outcome docall(Run *r, Exports *e, Args *a, i64 fuel, Delta *d)
 {
+    b32 dbg = r == dfz.run;
     arm(r, e, fuel, fuel/CALLFUEL*SIDEFUEL);
     i64 side    = r->host.sidefuel;
     i64 charged = r->host.charged;
     i64 throws  = r->host.throws;
     r->host.nestedstop = 0;
     swashm_Val    vals[MAXRESULTS] = {};
-    swashm_Result res = settle(r, startcall(r, e, a, vals));
+    swashm_Result res = startcall(r, e, a, vals);
+    res = dbg ? dsettle(r, res) : settle(r, res);
     Outcome       o   = outcome(r, res, vals, e->sig[a->func].nresults);
     if (res.status != SWASHM_OK) {
         d->trace = traceof(r);
     }
+    if (dbg && res.resumable && isstop(res.status)) {
+        dstopped(r, res);           // OUTOFFUEL, INTERRUPTED
+    }
     if (res.resumable) {
         swashm_abandon(r->x);
+    }
+    if (dbg) {
+        didle(r);
     }
     d->side       = r->host.sidefuel - side;
     d->charged    = r->host.charged - charged;
@@ -327,7 +471,10 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     swashm_Module *mw = loadsmith(&a, sm.twin, sm.twinlen, 0);
     swashm_Module *md = loadsmithf(&a, sm.wasm, sm.len, 0, 0,
                                    SWASHM_LOAD_DEBUG);
+    static Run p, o, w, d;
     dfz = {};
+    dfz.run  = &d;
+    dfz.call = -1;
     dfz.rng = 0x2545f4914f6cdd1du;
     for (iz i = 0; i < len; i++) {
         dfz.rng = (dfz.rng ^ input[i]) * 1111111111111111111u;
@@ -345,7 +492,6 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     rd.debughook = dhook;
     rd.debugctx  = &dfz;
 
-    static Run p, o, w, d;
     check(setup(&p, regionblock(0), mp, &rc) == SETUP_OK, "setup failed for P");
     check(setup(&o, regionblock(1), mo, &rc) == SETUP_OK, "setup failed for O");
     check(setup(&w, regionblock(2), mw, &rw) == SETUP_OK, "setup failed for W");
@@ -359,12 +505,16 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     Outcome oo = initoutcome(&o);
     Outcome ow = initoutcome(&w);
     compare("plain and optimized instantiations", &op, &oo, -1);
-    d.init = settle(&d, d.init);
+    d.init = dsettle(&d, d.init);
     Outcome od = outcome(&d, d.init, 0, 0);
     Trace   td = d.init.status ? traceof(&d) : Trace{};
     if (d.init.resumable) {
+        if (isstop(d.init.status)) {
+            dstopped(&d, d.init);
+        }
         swashm_abandon(d.x);
     }
+    didle(&d);
     ready(&d);
     compare("plain and debug instantiations", &op, &od, -1);
     dfaulted(od.status, &td, -1);
@@ -400,6 +550,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
               "plain and optimized host effects differ");
         Delta dd = {};
         dfz.faulted = 0;
+        dfz.call    = call;
         Outcome rd2 = docall(&d, &e, &args, CALLFUEL, &dd);
         compare("plain and debug calls", &rp, &rd2, call);
         sametrace(&dp.trace, &dd.trace, call);

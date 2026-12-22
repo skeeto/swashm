@@ -3,7 +3,9 @@
 // v128 through host function slots and raw calls, backtraces (with
 // those after 3.0 tail calls), i64 memories and tables and memories by
 // index (3.0, M7), typed function references (3.0, M9), exceptions
-// (3.0, M10), region sizing (§3.8), and every function's misuse
+// (3.0, M10), region sizing (§3.8), debugging (M14) with suspension at
+// debug stops and the GC object readers (M16), the load scratch bound
+// (M16), and every function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
@@ -365,9 +367,9 @@ static int failures;
 #define COUNT(a)  ((swashm_Size)(sizeof(a) / sizeof(*(a))))
 
 static char permmem[1<<21];
-// 104 MiB (M11, M13): a store whose modules have a struct or array
+// 112 MiB (M11, M13, M16): a store whose modules have a struct or array
 // type claims a cage's pad and reserve (about 87 KB) at instantiation.
-static char poolmem[104<<20];
+static char poolmem[112<<20];
 static swashm_Size poolused;
 
 static swashm_Arena region(swashm_Size len)
@@ -5368,6 +5370,1983 @@ static void test_m14(void)
 }
 
 
+// M16: suspending at a debug stop and the GC readers. The hook may
+// return SUSPEND at a site in the store's only running call: the call
+// returns SWASHM_DEBUGSTOP, resumable, at the site, and the views work
+// on any suspended exec. These tests reuse m14wasm (offsets above).
+// m16start.wat, loaded with SWASHM_LOAD_DEBUG:
+//   (import "env" "f" (func $f (param i32) (result i32)))
+//   (global $g (export "g") (mut i32) (i32.const 0))
+//   (func $start (global.set $g (call $f (i32.const 5))))  ; 39, 3b, 3d
+//   (start $start)
+// m16gc.wat, loaded with SWASHM_LOAD_DEBUG:
+//   (type $s (struct (field (mut i32)) (field i64)))
+//   (type $b (array (mut i8)))
+//   "hold" (x): struct.new $s (x, 9), a nop at 49, struct.get $s 0
+//   "churn" (n): n times drops a 1000-byte $b
+//   "fault" (x): struct.new $s (x, 7), array.new_default $b 3,
+//     unreachable at 73
+// m16exn.wat, 3.0 without GC, loaded with SWASHM_LOAD_DEBUG:
+//   (tag $e (export "e") (param i32))
+//   "ex" (x): catches its own throw of $e (x) with catch_ref, leaving
+//     x and the exnref on the stack at a nop at 53, then throw_ref,
+//     which an outer try_table catches: returns x
+//   "churn" (n): n times throws $e and catches it
+// m16types.wat (GC, normal load), type indexes:
+//   0 $all (struct i8 (mut i16) i32 i64 f32 f64 v128 anyref structref
+//     funcref externref i31ref (ref null $all) (mut exnref))
+//   1 $ai8 (array (mut i8)), 2 i16, 3 i32, 4 i64, 5 f32, 6 f64, 7 v128,
+//   8 anyref, 9 funcref, 10 externref, 11 (array (mut (ref null $all))),
+//   12 $dup (array i32), equivalent to 3
+//   13 $arrs (struct of (ref $ai8) ... (ref $as), in order)
+//   14 (func (param i32)), 15 (func), 16 mk's
+//   (tag $e (export "e") (param i32))  (func $f (export "f"))
+//   "mk" (externref x): an $all of 0x1ff, -2, -3, -4, 1.5, -2.5, v128
+//     bytes 1..16, any.convert_extern x, struct.new_default $all, $f, x,
+//     i31 -5, null, and an exnref of $e (77); and an $arrs of
+//     [0x180 7] [0x18001 2] [-1 5] [-6 2^40] [1.5 -0.0] [3.25 -1]
+//     [i32x4 1 2 3 4, i32x4 -1 -2 -3 -4] [i31 3, null] [$f null]
+//     [x null] [null]
+static unsigned char m16startwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x02, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x00, 0x02, 0x09, 0x01, 0x03, 0x65,
+    0x6e, 0x76, 0x01, 0x66, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x06, 0x06,
+    0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x07, 0x05, 0x01, 0x01, 0x67, 0x03,
+    0x00, 0x08, 0x01, 0x01, 0x0a, 0x0a, 0x01, 0x08, 0x00, 0x41, 0x05, 0x10,
+    0x00, 0x24, 0x00, 0x0b, 0x00, 0x18, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01,
+    0x0b, 0x02, 0x00, 0x01, 0x66, 0x01, 0x05, 0x73, 0x74, 0x61, 0x72, 0x74,
+    0x07, 0x04, 0x01, 0x00, 0x01, 0x67,
+};
+
+static unsigned char m16gcwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x13, 0x04, 0x5f,
+    0x02, 0x7f, 0x01, 0x7e, 0x00, 0x5e, 0x78, 0x01, 0x60, 0x01, 0x7f, 0x01,
+    0x7f, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x04, 0x03, 0x02, 0x03, 0x02, 0x07,
+    0x18, 0x03, 0x04, 0x68, 0x6f, 0x6c, 0x64, 0x00, 0x00, 0x05, 0x63, 0x68,
+    0x75, 0x72, 0x6e, 0x00, 0x01, 0x05, 0x66, 0x61, 0x75, 0x6c, 0x74, 0x00,
+    0x02, 0x0a, 0x36, 0x03, 0x0e, 0x00, 0x20, 0x00, 0x42, 0x09, 0xfb, 0x00,
+    0x00, 0x01, 0xfb, 0x02, 0x00, 0x00, 0x0b, 0x15, 0x00, 0x03, 0x40, 0x41,
+    0xe8, 0x07, 0xfb, 0x07, 0x01, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22,
+    0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x0f, 0x00, 0x20, 0x00, 0x42, 0x07, 0xfb,
+    0x00, 0x00, 0x41, 0x03, 0xfb, 0x07, 0x01, 0x00, 0x0b,
+};
+
+static unsigned char m16exnwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x03, 0x60,
+    0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x02, 0x7f,
+    0x69, 0x03, 0x03, 0x02, 0x01, 0x00, 0x0d, 0x03, 0x01, 0x00, 0x00, 0x07,
+    0x12, 0x03, 0x01, 0x65, 0x04, 0x00, 0x02, 0x65, 0x78, 0x00, 0x00, 0x05,
+    0x63, 0x68, 0x75, 0x72, 0x6e, 0x00, 0x01, 0x0a, 0x3f, 0x02, 0x1e, 0x00,
+    0x02, 0x7f, 0x1f, 0x40, 0x01, 0x00, 0x00, 0x00, 0x02, 0x02, 0x1f, 0x40,
+    0x01, 0x01, 0x00, 0x00, 0x20, 0x00, 0x08, 0x00, 0x0b, 0x00, 0x0b, 0x01,
+    0x0a, 0x0b, 0x00, 0x0b, 0x0b, 0x1e, 0x00, 0x03, 0x40, 0x02, 0x7f, 0x1f,
+    0x40, 0x01, 0x00, 0x00, 0x00, 0x20, 0x00, 0x08, 0x00, 0x0b, 0x00, 0x0b,
+    0x1a, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b,
+};
+
+static unsigned char m16typeswasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x77, 0x11, 0x5f,
+    0x0e, 0x78, 0x00, 0x77, 0x01, 0x7f, 0x00, 0x7e, 0x00, 0x7d, 0x00, 0x7c,
+    0x00, 0x7b, 0x00, 0x6e, 0x00, 0x6b, 0x00, 0x70, 0x00, 0x6f, 0x00, 0x6c,
+    0x00, 0x63, 0x00, 0x00, 0x69, 0x01, 0x5e, 0x78, 0x01, 0x5e, 0x77, 0x00,
+    0x5e, 0x7f, 0x00, 0x5e, 0x7e, 0x00, 0x5e, 0x7d, 0x00, 0x5e, 0x7c, 0x00,
+    0x5e, 0x7b, 0x00, 0x5e, 0x6e, 0x00, 0x5e, 0x70, 0x00, 0x5e, 0x6f, 0x00,
+    0x5e, 0x63, 0x00, 0x01, 0x5e, 0x7f, 0x00, 0x5f, 0x0b, 0x64, 0x01, 0x00,
+    0x64, 0x02, 0x00, 0x64, 0x03, 0x00, 0x64, 0x04, 0x00, 0x64, 0x05, 0x00,
+    0x64, 0x06, 0x00, 0x64, 0x07, 0x00, 0x64, 0x08, 0x00, 0x64, 0x09, 0x00,
+    0x64, 0x0a, 0x00, 0x64, 0x0b, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x00,
+    0x00, 0x60, 0x01, 0x6f, 0x02, 0x64, 0x00, 0x64, 0x0d, 0x03, 0x03, 0x02,
+    0x0f, 0x10, 0x0d, 0x03, 0x01, 0x00, 0x0e, 0x07, 0x0e, 0x03, 0x01, 0x65,
+    0x04, 0x00, 0x01, 0x66, 0x00, 0x00, 0x02, 0x6d, 0x6b, 0x00, 0x01, 0x09,
+    0x05, 0x01, 0x03, 0x00, 0x01, 0x00, 0x0a, 0xeb, 0x01, 0x02, 0x02, 0x00,
+    0x0b, 0xe5, 0x01, 0x00, 0x41, 0xff, 0x03, 0x41, 0x7e, 0x41, 0x7d, 0x42,
+    0x7c, 0x43, 0x00, 0x00, 0xc0, 0x3f, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x04, 0xc0, 0xfd, 0x0c, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x20, 0x00, 0xfb,
+    0x1a, 0xfb, 0x01, 0x00, 0xd2, 0x00, 0x20, 0x00, 0x41, 0x7b, 0xfb, 0x1c,
+    0xd0, 0x00, 0x02, 0x69, 0x1f, 0x40, 0x01, 0x03, 0x00, 0x41, 0xcd, 0x00,
+    0x08, 0x00, 0x0b, 0x00, 0x0b, 0xfb, 0x00, 0x00, 0x41, 0x80, 0x03, 0x41,
+    0x07, 0xfb, 0x08, 0x01, 0x02, 0x41, 0x81, 0x80, 0x06, 0x41, 0x02, 0xfb,
+    0x08, 0x02, 0x02, 0x41, 0x7f, 0x41, 0x05, 0xfb, 0x08, 0x03, 0x02, 0x42,
+    0x7a, 0x42, 0x80, 0x80, 0x80, 0x80, 0x80, 0x20, 0xfb, 0x08, 0x04, 0x02,
+    0x43, 0x00, 0x00, 0xc0, 0x3f, 0x43, 0x00, 0x00, 0x00, 0x80, 0xfb, 0x08,
+    0x05, 0x02, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x40, 0x44,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xbf, 0xfb, 0x08, 0x06, 0x02,
+    0xfd, 0x0c, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00,
+    0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xfd, 0x0c, 0xff, 0xff, 0xff, 0xff,
+    0xfe, 0xff, 0xff, 0xff, 0xfd, 0xff, 0xff, 0xff, 0xfc, 0xff, 0xff, 0xff,
+    0xfb, 0x08, 0x07, 0x02, 0x41, 0x03, 0xfb, 0x1c, 0xd0, 0x6e, 0xfb, 0x08,
+    0x08, 0x02, 0xd2, 0x00, 0xd0, 0x70, 0xfb, 0x08, 0x09, 0x02, 0x20, 0x00,
+    0xd0, 0x6f, 0xfb, 0x08, 0x0a, 0x02, 0xd0, 0x00, 0xfb, 0x08, 0x0b, 0x01,
+    0xfb, 0x00, 0x0d, 0x0b,
+};
+
+typedef struct {
+    swashm_DebugFrame frames[8];
+    swashm_Size       nframes;
+    swashm_Val        locals[16];
+    swashm_Size       nlocals;
+    swashm_Val        stack[16];
+    swashm_Size       nstack;
+    swashm_Val        stack1[16];   // frame 1's
+    swashm_Size       nstack1;
+} M16Views;
+
+static char m16scratch[1<<20];
+
+static void m16views(swashm_Exec *x, M16Views *v)
+{
+    swashm_Arena scratch = {m16scratch, m16scratch + sizeof(m16scratch)};
+    memset(v, 0, sizeof(*v));
+    v->nframes = swashm_debugframes(x, v->frames, 8);
+    v->nlocals = swashm_debuglocals(x, 0, v->locals, 16);
+    v->nstack  = swashm_debugstack(x, 0, v->stack, 16, scratch);
+    v->nstack1 = swashm_debugstack(x, 1, v->stack1, 16, scratch);
+}
+
+static int m16vals(swashm_Val *a, swashm_Val *b, swashm_Size n)
+{
+    for (swashm_Size i = 0; i < n && i < 16; i++) {
+        if (a[i].type!=b[i].type || memcmp(&a[i].as, &b[i].as, 16)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int m16same(M16Views *a, M16Views *b)
+{
+    if (a->nframes!=b->nframes || a->nlocals!=b->nlocals ||
+        a->nstack!=b->nstack || a->nstack1!=b->nstack1) {
+        return 0;
+    }
+    for (swashm_Size i = 0; i < a->nframes && i < 8; i++) {
+        swashm_DebugFrame *p = a->frames + i;
+        swashm_DebugFrame *q = b->frames + i;
+        if (p->frame.func!=q->frame.func ||
+            p->frame.instance!=q->frame.instance ||
+            p->frame.funcidx!=q->frame.funcidx ||
+            p->frame.offset!=q->frame.offset ||
+            p->frame.name.data!=q->frame.name.data ||
+            p->frame.name.len!=q->frame.name.len ||
+            p->debug!=q->debug || p->nlocals!=q->nlocals) {
+            return 0;
+        }
+    }
+    return m16vals(a->locals, b->locals, a->nlocals) &&
+           m16vals(a->stack, b->stack, a->nstack) &&
+           m16vals(a->stack1, b->stack1, a->nstack1);
+}
+
+static struct {
+    int         ret;                // the hook's return at a site
+    int         otherret;           //   at FAULT, THROW and OUTOFFUEL
+    int         step;               // a step the hook arms at a site
+    int         refill;             // OUTOFFUEL: pay the charge
+    int         interrupt;          // a site asks for an interrupt, once
+    int         forge;              // the hook writes e->suspendable 1
+    int         n;
+    int         events[64];
+    swashm_Size offsets[64];        // frame 0's, -2 for no frame
+    int         funcs[64];
+    swashm_Size nframes[64];
+    int         suspendable[64];
+    int         marks[64];
+    M16Views    hv;                 // the last event's views
+    void      (*gc)(swashm_Exec *); // reads in the hook, if set
+} m16;
+
+static int m16hook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    swashm_Exec *x    = e->exec;
+    int          i    = m16.n++;
+    int          site = e->event==SWASHM_EV_BREAK ||
+                        e->event==SWASHM_EV_STEP  ||
+                        e->event==SWASHM_EV_PAUSE;
+    m16views(x, &m16.hv);
+    if (i < 64) {
+        swashm_Size n = m16.hv.nframes;
+        m16.events[i]      = e->event;
+        m16.offsets[i]     = n ? m16.hv.frames[0].frame.offset : -2;
+        m16.funcs[i]       = n ? m16.hv.frames[0].frame.funcidx : -2;
+        m16.nframes[i]     = n;
+        m16.suspendable[i] = e->suspendable;
+        m16.marks[i]       = e->marks;
+    }
+    if (m16.gc) {
+        m16.gc(x);
+    }
+    if (e->event==SWASHM_EV_OUTOFFUEL && m16.refill) {
+        swashm_setfuel(x, e->need);
+    }
+    if (site && m16.step) {
+        EXPECT(swashm_debugstep(x, m16.step, 0) == SWASHM_OK);
+    }
+    if (site && m16.interrupt) {
+        swashm_interrupt(x);
+        m16.interrupt = 0;
+    }
+    if (m16.forge) {
+        e->suspendable = 1;         // no effect: decided before the hook
+    }
+    return site ? m16.ret : m16.otherret;
+}
+
+static void m16reset(int ret, int otherret)
+{
+    memset(&m16, 0, sizeof(m16));
+    m16.ret      = ret;
+    m16.otherret = otherret;
+}
+
+// x is suspended at the last event's site: its backtrace and views
+static void m16atsite(swashm_Exec *x)
+{
+    swashm_Frame bt[8];
+    M16Views     v;
+    int          last = m16.n - 1;
+    if (last<0 || last>=64) {
+        EXPECT(0);
+        return;
+    }
+    EXPECT(swashm_backtrace(x, bt, 8) == m16.nframes[last]);
+    EXPECT(bt[0].offset == m16.offsets[last]);
+    m16views(x, &v);
+    EXPECT(m16same(&v, &m16.hv));
+    EXPECT(swashm_debugpayload(x, v.locals, 16) == -1);
+}
+
+// A debug stop at the last event, a site in the store's only call
+static void m16stopcheck(swashm_Exec *x, swashm_Result r)
+{
+    int last = m16.n - 1;
+    EXPECT(r.status==SWASHM_DEBUGSTOP && r.resumable);
+    EXPECT(streq(swashm_statusname(r.status), "debug stop"));
+    EXPECT(last>=0 && last<64);
+    if (last<0 || last>=64) {
+        return;
+    }
+    EXPECT(m16.events[last] <= SWASHM_EV_PAUSE && m16.suspendable[last]);
+    m16atsite(x);
+}
+
+typedef struct {
+    swashm_Result r;
+    swashm_Val    out;
+    long long     fuel;             // left at the end
+    int           stops;
+} M16Run;
+
+// Call f from a fixed fuel to its end, resuming each debug stop.
+static M16Run m16run(swashm_Exec *x, swashm_Func *f, swashm_Val *args,
+                     int nargs)
+{
+    M16Run run;
+    memset(&run, 0, sizeof(run));
+    swashm_setfuel(x, 1000000);
+    run.r = swashm_call(x, f, args, nargs, &run.out, 1);
+    while (run.r.status==SWASHM_DEBUGSTOP && run.stops<100) {
+        run.stops++;
+        m16stopcheck(x, run.r);
+        run.r = swashm_resume(x);
+    }
+    run.fuel = swashm_fuel(x);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    return run;
+}
+
+// The same events, result and fuel whether the hook continues or
+// suspends at each site: a break at brk (unless -1), a step the hook
+// arms at each site (INTO also before the call), or a pause.
+static void m16compare(swashm_Exec *x, swashm_Instance *inst,
+                       char const *name, swashm_Val *args, int nargs,
+                       swashm_Size brk, int step, int pause, int stops,
+                       int want)
+{
+    M16Run      run[2];
+    int         n[2];
+    swashm_Size offs[2][64];
+    int         evs[2][64];
+    for (int k = 0; k < 2; k++) {
+        m16reset(k ? SWASHM_DEBUG_SUSPEND : SWASHM_DEBUG_CONTINUE,
+                 SWASHM_DEBUG_CONTINUE);
+        m16.step = step;
+        if (brk >= 0) {
+            swashm_debugmark(inst, brk, SWASHM_MARK_BREAK);
+        }
+        if (step == SWASHM_STEP_INTO) {
+            swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+        }
+        if (pause) {
+            swashm_debugpause(x);
+        }
+        run[k] = m16run(x, exportfunc(inst, name), args, nargs);
+        n[k]   = m16.n;
+        memcpy(offs[k], m16.offsets, sizeof(offs[k]));
+        memcpy(evs[k], m16.events, sizeof(evs[k]));
+        if (brk >= 0) {
+            swashm_debugmark(inst, brk, 0);
+        }
+    }
+    EXPECT(run[0].r.status==SWASHM_OK && run[1].r.status==SWASHM_OK);
+    EXPECT(run[0].out.as.i32==want && run[1].out.as.i32==want);
+    EXPECT(run[0].fuel == run[1].fuel);
+    EXPECT(!run[0].stops && run[1].stops==stops);
+    EXPECT(n[0]==stops && n[1]==stops);
+    EXPECT(!memcmp(offs[0], offs[1], sizeof(offs[0])));
+    EXPECT(!memcmp(evs[0], evs[1], sizeof(evs[0])));
+}
+
+enum {
+    M16CB_PLAIN,            // x + 1
+    M16CB_YIELD,            // yields, then 3x
+    M16CB_NEST,             // inner(x) nested on its own exec
+    M16CB_OTHER,            // inner(x) on m16other, its outermost call
+    M16CB_PROBE,            // the views refuse a running exec
+    M16CB_RESUME,           // resumes m16target: refused for reentry
+    M16CB_PASSON,           // inner(x) nested, a failure passed on
+};
+
+static int          m16cbmode;
+static swashm_Func *m16inner;
+static swashm_Exec *m16other;
+static swashm_Exec *m16target;
+static int          m16cbcalls;
+
+static int m16cb(swashm_Call *call)
+{
+    int           v   = (int)(unsigned)call->slots[0];
+    swashm_Val    arg = i32v(v);
+    swashm_Val    out;
+    swashm_Result r;
+    m16cbcalls++;
+    switch (m16cbmode) {
+    case M16CB_YIELD:
+        if (!call->resumed) {
+            return SWASHM_YIELDED;
+        }
+        v *= 3;
+        break;
+    case M16CB_NEST:
+    case M16CB_OTHER:
+        r = swashm_call(m16cbmode==M16CB_NEST ? call->exec : m16other,
+                        m16inner, &arg, 1, &out, 1);
+        EXPECT(r.status == SWASHM_OK);
+        v = out.as.i32;
+        break;
+    case M16CB_PASSON:
+        r = swashm_call(call->exec, m16inner, &arg, 1, &out, 1);
+        if (r.status != SWASHM_OK) {
+            return r.status;
+        }
+        v = out.as.i32;
+        break;
+    case M16CB_PROBE: {
+        swashm_DebugFrame fr[4];
+        swashm_Val        vals[4];
+        swashm_Arena      sc = {m16scratch, m16scratch + sizeof(m16scratch)};
+        swashm_Exec      *x  = call->exec;
+        EXPECT(swashm_debugframes(x, fr, 4) == 0);
+        EXPECT(swashm_debuglocals(x, 1, vals, 4) == -1);
+        EXPECT(swashm_debugstack(x, 1, vals, 4, sc) == -1);
+        EXPECT(swashm_debugpayload(x, vals, 4) == -1);
+        EXPECT(swashm_debugstep(x, SWASHM_STEP_OVER, 0) == SWASHM_BADCALL);
+        EXPECT(swashm_debugstep(x, SWASHM_STEP_OUT, 0) == SWASHM_BADCALL);
+        if (m16target) {                    // suspended: viewable
+            EXPECT(swashm_debugframes(m16target, fr, 4) > 0);
+            EXPECT(swashm_debuglocals(m16target, 0, vals, 4) >= 0);
+        }
+        v += 1;
+    } break;
+    case M16CB_RESUME:
+        r = swashm_resume(m16target);
+        EXPECT(r.status == SWASHM_EXHAUSTED);
+        v += 1;
+        break;
+    default:
+        v += 1;
+    }
+    call->slots[0] = (unsigned)v;
+    return SWASHM_OK;
+}
+
+static int m16f(swashm_Call *call)
+{
+    call->slots[0] = (unsigned)(2*(int)(unsigned)call->slots[0]);
+    return SWASHM_OK;
+}
+
+static char m16permmem[2<<20];
+static swashm_Arena m16perm = {m16permmem, m16permmem + sizeof(m16permmem)};
+
+static swashm_Module *m16load(unsigned char *wasm, swashm_Size len,
+                              unsigned flags, unsigned features)
+{
+    swashm_Arena      scratch = {0, 0};
+    swashm_Str        input   = {wasm, len};
+    swashm_LoadConfig conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.flags    = flags;
+    conf.features = features;
+    swashm_Load ld = swashm_load(&m16perm, scratch, input, &conf);
+    EXPECT(ld.module != 0);
+    if (!ld.module) {
+        fprintf(stderr, "api: m16: %.*s\n", (int)ld.message.len,
+                (char *)ld.message.data);
+    }
+    return ld.module;
+}
+
+#define M16LOAD(w, fl, fe) m16load(w, COUNT(w), fl, fe)
+
+// Module layout: debuginfo's functions and code section, debugfuncat,
+// and the perm bound of custom sections
+static void m16layout(swashm_Module *m)
+{
+    swashm_DebugInfo info = swashm_debuginfo(m);
+    EXPECT(info.debug && info.nfuncs==14 && info.nfuncimports==2);
+    EXPECT(info.startfunc==-1 && info.code==0xd5);
+    EXPECT(m14wasm[info.code]==12 && m14wasm[info.code-3]==10);
+
+    // Every byte of every entry, its size included, maps to its function,
+    // the entries' count to the first
+    swashm_Size end = 0;
+    for (int f = 2; f < 14; f++) {
+        swashm_DebugFunc df = swashm_debugfunc(m, f);
+        end = df.body + df.size;
+    }
+    EXPECT(end == 0x176);
+    int bad = 0;
+    for (swashm_Size off = info.code; off < end; off++) {
+        int want = -1;
+        for (int f = 2; f<14 && want<0; f++) {
+            swashm_DebugFunc df = swashm_debugfunc(m, f);
+            want = off<df.body+df.size ? f : -1;
+        }
+        swashm_DebugFunc at = swashm_debugfuncat(m, off);
+        bad += at.funcidx!=want || (want>=0 && at.body!=
+               swashm_debugfunc(m, want).body);
+    }
+    EXPECT(!bad);
+    EXPECT(swashm_debugfuncat(m, 0xd5).funcidx == 2);
+    EXPECT(swashm_debugfuncat(m, 0xd6).funcidx == 2);   // add's size
+    EXPECT(swashm_debugfuncat(m, 0xde).funcidx == 3);   // sum's size
+    EXPECT(swashm_debugfuncat(m, 0x175).funcidx == 13);
+    EXPECT(streq(swashm_debugfuncat(m, 0x10f).name, "inner"));
+    EXPECT(swashm_debugfuncat(m, 0xd4).funcidx == -1);
+    EXPECT(swashm_debugfuncat(m, 0).funcidx == -1);
+    EXPECT(swashm_debugfuncat(m, 0x176).funcidx == -1);
+    EXPECT(swashm_debugfuncat(m, COUNT(m14wasm)).funcidx == -1);
+    EXPECT(swashm_debugfuncat(m, -1).funcidx == -1);
+    EXPECT(swashm_debugfuncat(0, 0xd8).funcidx == -1);
+
+    // Without SWASHM_LOAD_DEBUG: -1s and zeros
+    swashm_Module   *plain = M16LOAD(m14wasm, 0, 0);
+    swashm_DebugInfo pi    = swashm_debuginfo(plain);
+    EXPECT(!pi.debug && !pi.nsites && !pi.bytes.data && !pi.bytes.len);
+    EXPECT(pi.code==-1 && pi.startfunc==-1);
+    EXPECT(!pi.nfuncs && !pi.nfuncimports);
+    EXPECT(swashm_debugfuncat(plain, 0xd8).funcidx == -1);
+    pi = swashm_debuginfo(0);
+    EXPECT(!pi.debug && pi.code==-1 && pi.startfunc==-1 && !pi.nfuncs);
+
+    // Starts: defined, imported (no code section), and after an import
+    unsigned dbg = SWASHM_LOAD_DEBUG | SWASHM_LOAD_NAMES;
+    swashm_Module *sm = M16LOAD(startwasm, dbg, 0);
+    swashm_Module *hs = M16LOAD(hoststartwasm, dbg, 0);
+    swashm_Module *st = M16LOAD(m16startwasm, dbg, 0);
+    info = swashm_debuginfo(sm);
+    EXPECT(info.nfuncs==1 && !info.nfuncimports && !info.startfunc);
+    EXPECT(info.code>0 && startwasm[info.code]==1 &&
+           startwasm[info.code-2]==10);
+    EXPECT(swashm_debugfuncat(sm, info.code).funcidx == 0);
+    info = swashm_debuginfo(hs);
+    EXPECT(info.debug && info.nfuncs==1 && info.nfuncimports==1);
+    EXPECT(!info.startfunc && info.code==-1);
+    EXPECT(swashm_debugfuncat(hs, 0).funcidx == -1);
+    info = swashm_debuginfo(st);
+    EXPECT(info.nfuncs==2 && info.nfuncimports==1 && info.startfunc==1);
+    EXPECT(info.code == 0x36);
+    EXPECT(swashm_debugfuncat(st, 0x35).funcidx == -1);
+    EXPECT(swashm_debugfuncat(st, 0x36).funcidx == 1);
+    EXPECT(streq(swashm_debugfuncat(st, 0x3f).name, "start"));
+    EXPECT(swashm_debugfuncat(st, 0x40).funcidx == -1);
+
+    // Custom sections other than "name" cost at most
+    // SWASHM_LOAD_PERM_PER_CUSTOM_BYTE each, also under DEBUG
+    enum { CUSTOM = 4000, CLEN = 8 + 3 + 2 + CUSTOM };
+    static unsigned char cw[CLEN];
+    static char cperm[SWASHM_LOAD_PERM_PER_BYTE_DEBUG*8 +
+                      SWASHM_LOAD_PERM_PER_CUSTOM_BYTE*(CLEN - 8) +
+                      SWASHM_LOAD_PERM_FIXED];
+    static unsigned char const head[] = {0, 0x61, 0x73, 0x6d, 1, 0, 0, 0};
+    memcpy(cw, head, 8);
+    cw[8]  = 0;                                     // custom, then size
+    cw[9]  = (unsigned char)(((2 + CUSTOM) & 0x7f) | 0x80);
+    cw[10] = (unsigned char)((2 + CUSTOM) >> 7);
+    cw[11] = 1;
+    cw[12] = 'x';
+    swashm_Arena      cp = {cperm, cperm + sizeof(cperm)};
+    swashm_Arena      scratch = {0, 0};
+    swashm_Str        cs = {cw, CLEN};
+    swashm_LoadConfig conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.flags = SWASHM_LOAD_DEBUG | SWASHM_LOAD_CUSTOM;
+    swashm_Load ld = swashm_load(&cp, scratch, cs, &conf);
+    EXPECT(ld.module && swashm_debuginfo(ld.module).bytes.len==CLEN);
+}
+
+// Function identity: funcinfo and funcof
+static void m16funcs(swashm_Exec *x, swashm_Instance *inst, swashm_Func *cb)
+{
+    swashm_Func *inner = exportfunc(inst, "inner");
+    EXPECT(swashm_funcof(inst, 0) == cb);
+    EXPECT(swashm_funcof(inst, 5) == inner);
+    EXPECT(swashm_funcof(inst, 3) == exportfunc(inst, "sum"));
+    EXPECT(!swashm_funcof(inst, 14) && !swashm_funcof(inst, -1));
+    EXPECT(!swashm_funcof(0, 0));
+
+    swashm_Frame fi = swashm_funcinfo(inner);
+    EXPECT(fi.func==inner && fi.instance==inst && fi.funcidx==5);
+    EXPECT(fi.offset==-1 && streq(fi.name, "inner"));
+    fi = swashm_funcinfo(cb);
+    EXPECT(fi.func==cb && !fi.instance && fi.funcidx==-1 && fi.offset==-1);
+    EXPECT(!fi.name.len);
+    fi = swashm_funcinfo(0);
+    EXPECT(!fi.func && !fi.instance && fi.funcidx==-1 && fi.offset==-1);
+
+    // An import of Wasm: its definer's
+    swashm_Extern fimp = ext(SWASHM_EXTERN_FUNC, inner);
+    swashm_Result res  = swashm_instantiate(x, LOAD(mixwasm), &fimp, 1);
+    EXPECT(res.status == SWASHM_OK);
+    if (res.instance) {
+        swashm_Func *imp = swashm_funcof(res.instance, 0);
+        EXPECT(imp == inner);
+        fi = swashm_funcinfo(imp);
+        EXPECT(fi.instance==inst && fi.funcidx==5 && streq(fi.name, "inner"));
+        fi = swashm_funcinfo(swashm_funcof(res.instance, 1));
+        EXPECT(fi.instance==res.instance && fi.funcidx==1 && !fi.name.len);
+        EXPECT(fi.func == exportfunc(res.instance, "callf"));
+        EXPECT(!swashm_funcof(res.instance, 2));
+    }
+}
+
+// Marks in the event, and debugmark's read
+static void m16marks(swashm_Exec *x, swashm_Instance *inst)
+{
+    swashm_Val args[2] = {i32v(2), i32v(3)};
+    swashm_Val out;
+    EXPECT(swashm_debugmark(inst, 0xeb, 0x83) == 0);
+    EXPECT(swashm_debugmark(inst, 0xeb, -1) == 0x83);
+    EXPECT(swashm_debugmark(inst, 0xeb, -1) == 0x83);  // unchanged
+    EXPECT(swashm_debugmark(inst, 0xeb, -2) == -1);
+    EXPECT(swashm_debugmark(inst, 0xeb, -1) == 0x83);
+    EXPECT(swashm_debugmark(inst, 0xec, -1) == -1);    // no site
+    EXPECT(swashm_debugmark(inst, 0xed, SWASHM_MARK_STMT) == 0);
+    EXPECT(swashm_debugmark(inst, 0xef, -1) == 0);
+
+    // BREAK, then STEP into a STMT site and an unmarked one
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    m16.step = SWASHM_STEP_INTO;
+    args[0] = i32v(1);
+    swashm_Result res = swashm_call(x, exportfunc(inst, "sum"), args, 1,
+                                    &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1);
+    EXPECT(m16.n>=4 && m16.events[0]==SWASHM_EV_BREAK);
+    EXPECT(m16.offsets[0]==0xeb && m16.marks[0]==0x83);
+    EXPECT(m16.events[1]==SWASHM_EV_STEP && m16.offsets[1]==0xed);
+    EXPECT(m16.marks[1] == SWASHM_MARK_STMT);
+    EXPECT(m16.offsets[2]==0xef && !m16.marks[2]);
+    swashm_debugmark(inst, 0xeb, 0);
+    swashm_debugmark(inst, 0xed, 0);
+
+    // PAUSE at a site with the debugger's own marks, then FAULT: 0
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    swashm_debugmark(inst, 0xd8, 0x40);
+    swashm_debugpause(x);
+    args[0] = i32v(2);
+    res = swashm_call(x, exportfunc(inst, "add"), args, 2, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5 && m16.n==1);
+    EXPECT(m16.events[0]==SWASHM_EV_PAUSE && m16.marks[0]==0x40);
+    EXPECT(swashm_debugmark(inst, 0xd8, 0) == 0x40);
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    swashm_debugmark(inst, 0x128, 0xff);            // BREAK, then FAULT
+    res = swashm_call(x, exportfunc(inst, "t1"), 0, 0, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && m16.n==2);
+    EXPECT(m16.events[0]==SWASHM_EV_BREAK && m16.marks[0]==0xff);
+    EXPECT(m16.events[1]==SWASHM_EV_FAULT && !m16.marks[1]);
+    swashm_debugmark(inst, 0x128, 0);
+}
+
+// SUSPEND where it acts as CONTINUE, and refusals
+static void m16continue(swashm_Exec *x, swashm_Instance *inst)
+{
+    swashm_Val    arg = i32v(6);
+    swashm_Val    out;
+    swashm_Result res;
+
+    // A nested activation: not suspendable; the bottom site is
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_SUSPEND);
+    m16cbmode = M16CB_NEST;
+    swashm_debugmark(inst, 0x115, SWASHM_MARK_BREAK);
+    swashm_debugmark(inst, 0x10f, SWASHM_MARK_BREAK);
+    res = swashm_call(x, exportfunc(inst, "viahost"), &arg, 1, &out, 1);
+    m16stopcheck(x, res);
+    EXPECT(m16.n==1 && m16.offsets[0]==0x115 && m16.suspendable[0]);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1012);
+    EXPECT(m16.n==2 && m16.offsets[1]==0x10f && m16.nframes[1]==3);
+    EXPECT(m16.events[1]==SWASHM_EV_BREAK && !m16.suspendable[1]);
+    swashm_debugmark(inst, 0x115, 0);
+
+    // A hook that writes suspendable can't stop the nested activation,
+    // and later fuel stops, without the hook, resume where they stopped
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    m16.forge = 1;
+    m16cbmode = M16CB_NEST;
+    res = swashm_call(x, exportfunc(inst, "viahost"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1012);
+    EXPECT(m16.n==1 && m16.offsets[0]==0x10f && !m16.suspendable[0]);
+    swashm_debughook(x, 0, 0);
+    swashm_Func *sum  = exportfunc(inst, "sum");
+    swashm_setfuel(x, 1000000);
+    res = swashm_call(x, sum, &arg, 1, &out, 1);
+    EXPECT(res.status == SWASHM_OK);
+    int       want = out.as.i32;
+    long long full = 1000000 - swashm_fuel(x);
+    for (long long f = 1; f < full; f += 3) {
+        swashm_setfuel(x, f);
+        out = i32v(0);
+        res = swashm_call(x, sum, &arg, 1, &out, 1);
+        for (long long g = 3; res.status == SWASHM_OUTOFFUEL; g *= 2) {
+            swashm_setfuel(x, g);       // doubling: a charge may be larger
+            res = swashm_resume(x);
+        }
+        EXPECT(res.status==SWASHM_OK && out.as.i32==want);
+    }
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    swashm_debughook(x, m16hook, 0);
+
+    // Another exec's outermost call from a host function: store depth 2
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_SUSPEND);
+    m16cbmode = M16CB_OTHER;
+    res = swashm_call(x, exportfunc(inst, "viahost"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1012);
+    EXPECT(m16.n==1 && m16.offsets[0]==0x10f && m16.nframes[0]==1);
+    EXPECT(!m16.suspendable[0]);
+    EXPECT(swashm_resume(m16other).status == SWASHM_BADCALL);
+
+    // While x is suspended, the other exec's outermost call suspends too
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_SUSPEND);
+    swashm_debugmark(inst, 0x115, SWASHM_MARK_BREAK);
+    m16cbmode = M16CB_PLAIN;
+    res = swashm_call(x, exportfunc(inst, "viahost"), &arg, 1, &out, 1);
+    EXPECT(res.status == SWASHM_DEBUGSTOP);
+    swashm_Val    arg2 = i32v(4);
+    swashm_Val    out2;
+    swashm_Result r2   = swashm_call(m16other, exportfunc(inst, "inner"),
+                                     &arg2, 1, &out2, 1);
+    m16stopcheck(m16other, r2);
+    EXPECT(m16.n==2 && m16.suspendable[1]);
+    EXPECT(swashm_resume(m16other).status==SWASHM_OK && out2.as.i32==8);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1007 && m16.n==2);
+    swashm_debugmark(inst, 0x115, 0);
+    swashm_debugmark(inst, 0x10f, 0);
+
+    // FAULT, THROW and OUTOFFUEL: not suspendable
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_SUSPEND);
+    res = swashm_call(x, exportfunc(inst, "t1"), 0, 0, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+    EXPECT(m16.n==1 && m16.events[0]==SWASHM_EV_FAULT);
+    EXPECT(!m16.suspendable[0] && !m16.marks[0]);
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_SUSPEND);
+    res = swashm_call(x, exportfunc(inst, "catcher"), 0, 0, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==42);
+    EXPECT(m16.n==1 && m16.events[0]==SWASHM_EV_THROW);
+    EXPECT(!m16.suspendable[0] && !m16.marks[0]);
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_SUSPEND);
+    swashm_setfuel(x, 10);
+    arg = i32v(1000);
+    res = swashm_call(x, exportfunc(inst, "sum"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);  // declined
+    EXPECT(m16.n==1 && m16.events[0]==SWASHM_EV_OUTOFFUEL);
+    EXPECT(!m16.suspendable[0] && !m16.marks[0]);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==500500 && m16.n==1);
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_SUSPEND);   // paid
+    m16.refill = 1;
+    swashm_setfuel(x, 10);
+    res = swashm_call(x, exportfunc(inst, "sum"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==500500 && m16.n>100);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+
+    // Refusals: an idle exec, and a running one from its host function
+    swashm_DebugFrame fr[4];
+    swashm_Val        vals[4];
+    swashm_Arena      sc = {m16scratch, m16scratch + sizeof(m16scratch)};
+    EXPECT(swashm_debugframes(x, fr, 4) == 0);
+    EXPECT(swashm_debuglocals(x, 0, vals, 4) == -1);
+    EXPECT(swashm_debugstack(x, 0, vals, 4, sc) == -1);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_OVER, 0) == SWASHM_BADCALL);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_OUT, 0) == SWASHM_BADCALL);
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    m16cbmode = M16CB_PROBE;
+    arg = i32v(6);
+    res = swashm_call(x, exportfunc(inst, "viahost"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1007);
+
+    // ... and from a host function, a suspended exec is viewable
+    swashm_debugmark(inst, 0xeb, SWASHM_MARK_BREAK);
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    arg2 = i32v(3);
+    r2   = swashm_call(m16other, exportfunc(inst, "sum"), &arg2, 1, &out2, 1);
+    EXPECT(r2.status == SWASHM_DEBUGSTOP);
+    swashm_debugmark(inst, 0xeb, 0);
+    m16target  = m16other;
+    m16cbcalls = 0;
+    res = swashm_call(x, exportfunc(inst, "viahost"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1007 && m16cbcalls==1);
+    m16target = 0;
+    m16cbmode = M16CB_PLAIN;
+    r2 = swashm_resume(m16other);
+    EXPECT(r2.status==SWASHM_OK && out2.as.i32==6);
+}
+
+// Views and steps on a suspended exec
+static void m16suspended(swashm_Exec *x, swashm_Exec *xi,
+                         swashm_Instance *inst, swashm_Func *cb)
+{
+    swashm_Val    arg = i32v(4);
+    swashm_Val    out;
+    swashm_Result res;
+    M16Views      v;
+
+    // At a break in inner: the views, then OUT armed while suspended
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_debugmark(inst, 0x10f, SWASHM_MARK_BREAK);
+    res = swashm_call(x, exportfunc(inst, "outer"), &arg, 1, &out, 1);
+    m16stopcheck(x, res);
+    m16views(x, &v);
+    EXPECT(v.nframes==2 && v.frames[0].frame.funcidx==5);
+    EXPECT(v.frames[0].frame.offset==0x10f && v.frames[0].debug);
+    EXPECT(v.frames[1].frame.offset==0x107 && v.frames[0].nlocals==1);
+    EXPECT(v.nlocals==1 && v.locals[0].as.i32==4);
+    EXPECT(v.nstack==1 && v.stack[0].as.i32==4);
+    EXPECT(v.nstack1==1 && v.stack1[0].as.i32==100);
+    EXPECT(swashm_debuglocals(x, 2, v.locals, 16) == -1);
+    swashm_debugmark(inst, 0x10f, 0);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_OUT, 0) == SWASHM_OK);
+    res = swashm_resume(x);
+    m16stopcheck(x, res);
+    EXPECT(m16.n==2 && m16.events[1]==SWASHM_EV_STEP);
+    EXPECT(m16.offsets[1]==0x109 && m16.nframes[1]==1);
+    EXPECT(m16.hv.nstack==2 && m16.hv.stack[1].as.i32==8);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_OVER, 0) == SWASHM_OK);
+    res = swashm_resume(x);
+    m16stopcheck(x, res);
+    EXPECT(m16.n==3 && m16.offsets[2]==0x10a);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==108 && m16.n==3);
+
+    // OVER from inner's site; OVER at the call; INTO; NONE
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_debugmark(inst, 0x10f, SWASHM_MARK_BREAK);
+    res = swashm_call(x, exportfunc(inst, "outer"), &arg, 1, &out, 1);
+    EXPECT(res.status == SWASHM_DEBUGSTOP);
+    swashm_debugmark(inst, 0x10f, 0);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_OVER, 0) == SWASHM_OK);
+    res = swashm_resume(x);
+    m16stopcheck(x, res);
+    EXPECT(m16.n==2 && m16.offsets[1]==0x111 && m16.funcs[1]==5);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_NONE, 0) == SWASHM_OK);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==108 && m16.n==2);
+
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_debugmark(inst, 0x107, SWASHM_MARK_BREAK);
+    res = swashm_call(x, exportfunc(inst, "outer"), &arg, 1, &out, 1);
+    EXPECT(res.status == SWASHM_DEBUGSTOP);
+    swashm_debugmark(inst, 0x107, 0);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_OVER, 0) == SWASHM_OK);
+    res = swashm_resume(x);
+    m16stopcheck(x, res);
+    EXPECT(m16.n==2 && m16.offsets[1]==0x109);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_INTO, 0) == SWASHM_OK);
+    res = swashm_resume(x);
+    m16stopcheck(x, res);
+    EXPECT(m16.n==3 && m16.offsets[2]==0x10a);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==108 && m16.n==3);
+
+    // The stop clears the step and the pause; one armed in the hook at
+    // the stop lasts through the suspension
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_Val args[2] = {i32v(2), i32v(3)};
+    swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+    res = swashm_call(x, exportfunc(inst, "add"), args, 2, &out, 1);
+    m16stopcheck(x, res);
+    EXPECT(m16.n==1 && m16.events[0]==SWASHM_EV_STEP);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5 && m16.n==1);
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_debugpause(x);
+    res = swashm_call(x, exportfunc(inst, "add"), args, 2, &out, 1);
+    m16stopcheck(x, res);
+    EXPECT(m16.n==1 && m16.events[0]==SWASHM_EV_PAUSE);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5 && m16.n==1);
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    m16.step = SWASHM_STEP_OVER;
+    swashm_debugpause(x);
+    res = swashm_call(x, exportfunc(inst, "add"), args, 2, &out, 1);
+    m16stopcheck(x, res);
+    m16.step = 0;
+    res = swashm_resume(x);
+    m16stopcheck(x, res);
+    EXPECT(m16.n==2 && m16.events[1]==SWASHM_EV_STEP);
+    EXPECT(m16.offsets[1] == 0xda);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5 && m16.n==2);
+
+    // YIELDED: the host function innermost; OVER returns to its caller
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    m16cbmode = M16CB_YIELD;
+    arg = i32v(6);
+    res = swashm_call(x, exportfunc(inst, "viahost"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_YIELDED && res.resumable && !m16.n);
+    m16views(x, &v);
+    EXPECT(v.nframes == 2);
+    EXPECT(v.frames[0].frame.func==cb && v.frames[0].frame.funcidx==-1);
+    EXPECT(!v.frames[0].debug && v.frames[0].nlocals==-1);
+    EXPECT(v.frames[1].frame.funcidx==6 && v.frames[1].frame.offset==0x11a);
+    EXPECT(v.nlocals==-1 && v.nstack==-1);
+    EXPECT(v.nstack1==1 && v.stack1[0].as.i32==1000);
+    EXPECT(swashm_debuglocals(x, 1, v.locals, 16)==1 &&
+           v.locals[0].as.i32==6);
+    swashm_Frame bt[4];
+    EXPECT(swashm_backtrace(x, bt, 4)==2 && bt[1].offset==0x11a);
+    EXPECT(swashm_debugpayload(x, v.locals, 16) == -1);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_OVER, 0) == SWASHM_OK);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1018);
+    EXPECT(m16.n==1 && m16.events[0]==SWASHM_EV_STEP);
+    EXPECT(m16.offsets[0]==0x11c && m16.hv.nstack==2);
+    m16cbmode = M16CB_PLAIN;
+
+    // OUTOFFUEL without a hook, and declined by one: the hook's views
+    swashm_debughook(x, 0, 0);
+    swashm_setfuel(x, 40);
+    arg = i32v(1000);
+    res = swashm_call(x, exportfunc(inst, "sum"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+    m16views(x, &v);
+    EXPECT(v.nframes==1 && v.frames[0].frame.funcidx==3);
+    EXPECT(v.frames[0].frame.offset>=0xe2 && v.frames[0].frame.offset<0xff);
+    EXPECT(v.nlocals==2 && v.locals[0].type==SWASHM_I32);
+    EXPECT(v.nstack>=0 && v.nstack1==-1);
+    EXPECT(swashm_backtrace(x, bt, 4)==1 &&
+           bt[0].offset==v.frames[0].frame.offset);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==500500);
+    swashm_debughook(x, m16hook, 0);
+
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    swashm_setfuel(x, 40);
+    res = swashm_call(x, exportfunc(inst, "sum"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable && m16.n==1);
+    M16Views hv = m16.hv;
+    m16views(x, &v);
+    EXPECT(m16same(&v, &hv) && v.nframes==1 && v.nlocals==2);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_OVER, 0) == SWASHM_OK);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==500500 && m16.n==2);
+    EXPECT(m16.events[1]==SWASHM_EV_STEP && m16.funcs[1]==3);
+
+    // OUTOFFUEL before the callee is entered: OVER, its first site
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    swashm_setfuel(x, 0);
+    res = swashm_call(x, exportfunc(inst, "add"), args, 2, &out, 1);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable && m16.n==1);
+    m16views(x, &v);
+    EXPECT(v.nframes==1 && v.frames[0].frame.funcidx==2);
+    EXPECT(v.frames[0].frame.offset==-1 && v.frames[0].nlocals==-1);
+    EXPECT(v.nlocals==-1 && v.nstack==-1);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_OVER, 0) == SWASHM_OK);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5 && m16.n==2);
+    EXPECT(m16.events[1]==SWASHM_EV_STEP && m16.offsets[1]==0xd8);
+
+    // INTERRUPTED, at a refill after the hook asked for it
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    m16.interrupt = 1;
+    swashm_debugmark(inst, 0xeb, SWASHM_MARK_BREAK);
+    arg = i32v(100);
+    res = swashm_call(xi, exportfunc(inst, "sum"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_INTERRUPTED && res.resumable);
+    swashm_debugmark(inst, 0xeb, 0);
+    m16views(xi, &v);
+    EXPECT(v.nframes==1 && v.frames[0].frame.funcidx==3);
+    EXPECT(v.frames[0].frame.offset>=0xe2 && v.frames[0].frame.offset<0xff);
+    EXPECT(v.nlocals==2 && v.locals[1].type==SWASHM_I32);
+    EXPECT(v.nstack >= 0);
+    EXPECT(swashm_backtrace(xi, bt, 4)==1 &&
+           bt[0].offset==v.frames[0].frame.offset);
+    int n = m16.n;
+    EXPECT(swashm_debugstep(xi, SWASHM_STEP_OVER, 0) == SWASHM_OK);
+    res = swashm_resume(xi);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==5050 && m16.n==n+1);
+    EXPECT(m16.events[n]==SWASHM_EV_STEP && m16.funcs[n]==3);
+
+    // A fuel stop a host function passed on from its nested call: the
+    // views show the live stack, the host function innermost, and the
+    // backtrace the nested call's frames above it too (fuzz_run, M16)
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    m16cbmode = M16CB_PASSON;
+    arg = i32v(6);
+    int found = 0;
+    for (long long f = 1; f<10000 && !found; f++) {
+        swashm_setfuel(x, f);
+        res = swashm_call(x, exportfunc(inst, "viahost"), &arg, 1, &out, 1);
+        found = res.status==SWASHM_OUTOFFUEL && swashm_backtrace(x, 0, 0)==3;
+        if (res.resumable && !found) {
+            swashm_abandon(x);
+        }
+    }
+    EXPECT(found && res.resumable);
+    EXPECT(swashm_backtrace(x, bt, 4) == 3);
+    EXPECT(bt[0].funcidx==5 && bt[1].func==cb && bt[1].funcidx==-1);
+    EXPECT(bt[2].funcidx==6 && bt[2].offset==0x11a);
+    m16views(x, &v);
+    EXPECT(v.nframes==2 && v.frames[0].frame.func==cb);
+    EXPECT(v.frames[0].frame.funcidx==-1 && v.frames[0].nlocals==-1);
+    EXPECT(v.frames[1].frame.funcidx==6 && v.frames[1].frame.offset==0x11a);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1012);
+    m16cbmode = M16CB_PLAIN;
+}
+
+// Abandon, a resume refused for reentry, and a hook cleared while
+// suspended
+static void m16lifetime(swashm_Exec *x, swashm_Instance *inst,
+                        swashm_Module *m)
+{
+    swashm_Val    arg = i32v(5);
+    swashm_Val    out;
+    swashm_Result res;
+
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_debugmark(inst, 0xeb, SWASHM_MARK_BREAK);
+    res = swashm_call(x, exportfunc(inst, "sum"), &arg, 1, &out, 1);
+    m16stopcheck(x, res);
+    swashm_abandon(x);
+    EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
+    swashm_DebugFrame fr[2];
+    EXPECT(swashm_debugframes(x, fr, 2) == 0);
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    res = swashm_call(x, exportfunc(inst, "sum"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==15 && m16.n==5);
+    EXPECT(m16.offsets[0]==0xeb && m16.offsets[4]==0xeb);
+
+    // Cleared while suspended: resume runs to the end
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    res = swashm_call(x, exportfunc(inst, "sum"), &arg, 1, &out, 1);
+    m16stopcheck(x, res);
+    swashm_debughook(x, 0, 0);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==15 && m16.n==1);
+    swashm_debughook(x, m16hook, 0);
+    swashm_debugmark(inst, 0xeb, 0);
+
+    // A store that allows one run: a resume from a host function is
+    // refused, the exec still suspended at its site, then resumed
+    swashm_Config c;
+    memset(&c, 0, sizeof(c));
+    c.reentry = 1;
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 256;
+    swashm_Arena  r  = region(1<<20);
+    swashm_Store *s  = swashm_newstore(&r, &c);
+    swashm_Exec  *xs = swashm_newexec(s, &xc);
+    swashm_Exec  *xh = swashm_newexec(s, &xc);
+    EXPECT(s && xs && xh);
+    if (!xh) {
+        return;
+    }
+    swashm_Type      i32 = SWASHM_I32;
+    swashm_FuncType *ii  = swashm_newfunctype(s, &i32, 1, &i32, 1);
+    swashm_FuncType *vv  = swashm_newfunctype(s, 0, 0, 0, 0);
+    swashm_Func     *hcb = swashm_newfunc(s, ii, m16cb, 0);
+    swashm_Extern    imp[2] = {
+        ext(SWASHM_EXTERN_FUNC, hcb),
+        ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s, vv, nop, 0)),
+    };
+    res = swashm_instantiate(xs, m, imp, 2);
+    EXPECT(res.status == SWASHM_OK);
+    if (!res.instance) {
+        return;
+    }
+    swashm_Instance *si = res.instance;
+    swashm_debughook(xs, m16hook, 0);
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_debugmark(si, 0xeb, SWASHM_MARK_BREAK);
+    res = swashm_call(xs, exportfunc(si, "sum"), &arg, 1, &out, 1);
+    m16stopcheck(xs, res);
+    swashm_debugmark(si, 0xeb, 0);
+    m16target = xs;
+    m16cbmode = M16CB_RESUME;
+    swashm_Val hv = i32v(1);
+    swashm_Val ho;
+    res = swashm_call(xh, hcb, &hv, 1, &ho, 1);
+    EXPECT(res.status==SWASHM_OK && ho.as.i32==2);
+    m16cbmode = M16CB_PLAIN;
+    m16target = 0;
+    m16atsite(xs);
+    res = swashm_resume(xs);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==15 && m16.n==1);
+}
+
+// A start function suspended inside swashm_instantiate
+static void m16start(swashm_Exec *x, swashm_Store *s)
+{
+    unsigned       dbg = SWASHM_LOAD_DEBUG | SWASHM_LOAD_NAMES;
+    swashm_Module *m   = M16LOAD(m16startwasm, dbg, 0);
+    if (!m) {
+        return;
+    }
+    swashm_Type      i32 = SWASHM_I32;
+    swashm_FuncType *ii  = swashm_newfunctype(s, &i32, 1, &i32, 1);
+    swashm_Extern    imp = ext(SWASHM_EXTERN_FUNC,
+                               swashm_newfunc(s, ii, m16f, 0));
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+    swashm_Result res = swashm_instantiate(x, m, &imp, 1);
+    swashm_Instance *inst = res.instance;
+    m16stopcheck(x, res);
+    EXPECT(inst != 0);
+    if (!inst) {
+        return;
+    }
+    EXPECT(m16.n==1 && m16.events[0]==SWASHM_EV_STEP);
+    EXPECT(m16.offsets[0]==0x39 && m16.funcs[0]==1);
+    EXPECT(streq(m16.hv.frames[0].frame.name, "start"));
+    EXPECT(swashm_instancestate(inst) == SWASHM_INITIALIZING);
+    swashm_Val a = i32v(1);
+    swashm_Val o;
+    EXPECT(swashm_call(x, m16inner, &a, 1, &o, 1).status == SWASHM_BADCALL);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_INTO, 0) == SWASHM_OK);
+    m16.step = SWASHM_STEP_INTO;            // then once more, in the hook
+    res = swashm_resume(x);
+    m16stopcheck(x, res);
+    EXPECT(res.instance==inst && m16.offsets[1]==0x3b);
+    m16.step = 0;
+    res = swashm_resume(x);
+    m16stopcheck(x, res);
+    EXPECT(m16.offsets[2] == 0x3d);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && res.instance==inst && !res.resumable);
+    EXPECT(m16.n == 3);
+    EXPECT(swashm_instancestate(inst) == SWASHM_READY);
+    swashm_Extern g = swashm_export(inst, S("g"));
+    EXPECT(g.kind==SWASHM_EXTERN_GLOBAL &&
+           swashm_globalget(g.as.global).as.i32==10);
+
+    // Abandoned while suspended: the instance fails
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+    res = swashm_instantiate(x, m, &imp, 1);
+    m16stopcheck(x, res);
+    inst = res.instance;
+    swashm_abandon(x);
+    EXPECT(inst && swashm_instancestate(inst)==SWASHM_FAILED);
+}
+
+static swashm_Store       *m16gs;       // the GC store
+static swashm_Module      *m16gm;       // m16gcwasm
+static swashm_Type         m16st;       // (ref $s) in m16gs
+static swashm_Type         m16bt;       // (ref $b)
+static int                 m16root;     // a root of an i31
+static int                 m16gcreads;
+static unsigned long long  m16sw;       // the struct and array the hook
+static unsigned long long  m16aw;       //   read at FAULT
+
+// At FAULT in "fault": the operand stack's struct and array, read with
+// the store locked; what allocates or registers is refused
+static void m16gcfault(swashm_Exec *x)
+{
+    swashm_Arena  sc = {m16scratch, m16scratch + sizeof(m16scratch)};
+    swashm_Store *s  = m16gs;
+    swashm_Val    st[4];
+    m16gcreads++;
+    EXPECT(swashm_debugstack(x, 0, st, 4, sc) == 2);
+    EXPECT(st[0].type==m16st && st[1].type==m16bt);
+    m16sw = st[0].as.ref;
+    m16aw = st[1].as.ref;
+    EXPECT(swashm_gckind(s, m16sw) == SWASHM_GC_STRUCT);
+    EXPECT(swashm_gckind(s, m16aw) == SWASHM_GC_ARRAY);
+    swashm_GcInfo gi = swashm_gcinfo(s, m16sw);
+    EXPECT(gi.kind==SWASHM_GC_STRUCT && gi.type==m16st && gi.len==2);
+    swashm_Val v = swashm_gcget(s, m16sw, 0);
+    EXPECT(v.type==SWASHM_I32 && v.as.i32==41);
+    v = swashm_gcget(s, m16sw, 1);
+    EXPECT(v.type==SWASHM_I64 && v.as.i64==7);
+    EXPECT(!swashm_gcget(s, m16sw, 2).type);
+    swashm_Field f = swashm_typefield(s, gi.type, 0);
+    EXPECT(f.type==SWASHM_I32 && f.mut);
+    gi = swashm_gcinfo(s, m16aw);
+    EXPECT(gi.kind==SWASHM_GC_ARRAY && gi.type==m16bt && gi.len==3);
+    v = swashm_gcget(s, m16aw, 2);
+    EXPECT(v.type==SWASHM_I32 && !v.as.i32);
+    swashm_ArrayView av = swashm_arrayview(s, m16aw);
+    EXPECT(av.data && av.len==3 && av.size==1 && !av.mut);
+    EXPECT(swashm_rootget(s, m16root) == swashm_i31(12));
+    EXPECT(swashm_moduletypeof(0, gi.type) == -1);
+
+    EXPECT(!swashm_root(s, m16sw));
+    swashm_Call call;
+    memset(&call, 0, sizeof(call));
+    call.exec = x;
+    EXPECT(swashm_newarray(&call, m16bt, 2).status == SWASHM_BADCALL);
+    EXPECT(!swashm_storetype(s, m16gm, 1, 0));
+}
+
+// GC: views and in-hook reads of a struct and an array, and a struct
+// on a suspended frame's operand stack that collections move
+static void m16gc(void)
+{
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    unsigned       dbg = SWASHM_LOAD_DEBUG | SWASHM_LOAD_NAMES;
+    swashm_Module *gm  = M16LOAD(m16gcwasm, dbg, 0);
+    swashm_Module *tm  = M16LOAD(m16typeswasm, 0, 0);
+    if (!gm || !tm) {
+        return;
+    }
+    swashm_Config c;
+    memset(&c, 0, sizeof(c));
+    c.gcyoung = 4096;
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 256;
+    swashm_Size need = swashm_storebytes() + 2*swashm_execbytes(&xc, &c) +
+                       swashm_instancebytes(gm, &c) +
+                       swashm_instancebytes(tm, &c) +
+                       swashm_exnbytes(4096, 2, 64) +
+                       swashm_gcbytes(1<<16, 4096, 1024) + (1<<16);
+    swashm_Arena  r  = region(need);
+    swashm_Store *s  = swashm_newstore(&r, &c);
+    swashm_Exec  *x  = s ? swashm_newexec(s, &xc) : 0;
+    swashm_Exec  *x2 = s ? swashm_newexec(s, &xc) : 0;
+    EXPECT(x && x2);
+    if (!x2) {
+        return;
+    }
+    swashm_Result res = swashm_instantiate(x, gm, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Instance *gi = res.instance;
+    res = swashm_instantiate(x, tm, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Instance *ti = res.instance;
+    if (!gi || !ti) {
+        return;
+    }
+    m16gs   = s;
+    m16gm   = gm;
+    m16st   = swashm_storetype(s, gm, 0, 0);
+    m16bt   = swashm_storetype(s, gm, 1, 0);
+    m16root = swashm_root(s, swashm_i31(12));
+    EXPECT(m16st && m16bt && m16root);
+    swashm_debughook(x, m16hook, 0);
+
+    // In the hook at FAULT
+    m16reset(SWASHM_DEBUG_CONTINUE, SWASHM_DEBUG_CONTINUE);
+    m16.gc     = m16gcfault;
+    m16gcreads = 0;
+    swashm_Val arg = i32v(41);
+    swashm_Val out;
+    res = swashm_call(x, exportfunc(gi, "fault"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+    EXPECT(m16gcreads==1 && m16.events[0]==SWASHM_EV_FAULT);
+    m16.gc = 0;
+    swashm_ArrayView av = swashm_arrayview(s, m16aw);   // unlocked
+    EXPECT(av.data && av.len==3 && av.mut);
+    EXPECT(swashm_gcget(s, m16sw, 0).as.i32 == 41);
+    EXPECT(swashm_storetype(s, gm, 1, 0) == m16bt);
+
+    // Suspended with a struct on the stack while another exec collects
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_debugmark(gi, 0x49, SWASHM_MARK_BREAK);
+    arg = i32v(1234);
+    res = swashm_call(x, exportfunc(gi, "hold"), &arg, 1, &out, 1);
+    m16stopcheck(x, res);
+    swashm_debugmark(gi, 0x49, 0);
+    M16Views v;
+    m16views(x, &v);
+    EXPECT(v.nstack==1 && v.stack[0].type==m16st);
+    unsigned long long w0 = v.stack[0].as.ref;
+    EXPECT(swashm_gcget(s, w0, 0).as.i32 == 1234);
+    swashm_Val n = i32v(2000);              // 2 MB: many collections
+    EXPECT(swashm_call(x2, exportfunc(gi, "churn"), &n, 1, 0, 0).status ==
+           SWASHM_OK);
+    #if SWASHM_API_PLAIN
+    swashm_TestGc tg = swashm_testgcminor(s);
+    EXPECT(tg.verified && tg.minors>10);
+    tg = swashm_testgc(s);
+    EXPECT(tg.verified);
+    #endif
+    m16views(x, &v);
+    EXPECT(v.nstack==1 && v.stack[0].type==m16st);
+    unsigned long long w1 = v.stack[0].as.ref;
+    EXPECT(w1 != w0);                       // promoted: moved
+    EXPECT(swashm_gckind(s, w1) == SWASHM_GC_STRUCT);
+    EXPECT(swashm_gcget(s, w1, 0).as.i32 == 1234);
+    EXPECT(swashm_gcget(s, w1, 1).as.i64 == 9);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1234);
+
+    // The readers on every storage type
+    swashm_Tag *tag = swashm_export(ti, S("e")).as.tag;
+    swashm_Func *ff = exportfunc(ti, "f");
+    unsigned long long xr = swashm_externref(1ull<<40);
+    swashm_Val outs[2];
+    arg = typed(SWASHM_EXTERNREF);
+    arg.as.ref = xr;
+    res = swashm_call(x, exportfunc(ti, "mk"), &arg, 1, outs, 2);
+    EXPECT(res.status == SWASHM_OK);
+    if (res.status != SWASHM_OK) {
+        return;
+    }
+    swashm_Type all  = swashm_storetype(s, tm, 0, 0);
+    swashm_Type alln = swashm_storetype(s, tm, 0, 1);
+    unsigned long long w = outs[0].as.ref;
+    swashm_GcInfo info = swashm_gcinfo(s, w);
+    EXPECT(info.kind==SWASHM_GC_STRUCT && info.type==all && info.len==14);
+    EXPECT(outs[0].type == all);
+    static swashm_Type const fields[14] = {
+        SWASHM_I8, SWASHM_I16, SWASHM_I32, SWASHM_I64, SWASHM_F32,
+        SWASHM_F64, SWASHM_V128, SWASHM_ANYREF, SWASHM_STRUCTREF,
+        SWASHM_FUNCREF, SWASHM_EXTERNREF, SWASHM_I31REF, 0, SWASHM_EXNREF,
+    };
+    for (int i = 0; i < 14; i++) {
+        swashm_Field tf = swashm_typefield(s, info.type, i);
+        swashm_Field mf = swashm_modulefield(tm, 0, i);
+        swashm_Type  want = i==12 ? alln : fields[i];
+        EXPECT(tf.type==want && tf.mut==(i==1 || i==13));
+        EXPECT(mf.mut == tf.mut);
+        EXPECT(mf.type == (i==12 ? (swashm_Type)(SWASHM_CONCRETE|1)
+                                 : fields[i]));
+        swashm_Val gv = swashm_gcget(s, w, i);
+        swashm_Type vt = want==SWASHM_I8 || want==SWASHM_I16 ? SWASHM_I32
+                                                             : want;
+        EXPECT(gv.type == vt);
+    }
+    EXPECT(!swashm_typefield(s, info.type, 14).type);
+    EXPECT(!swashm_typefield(s, info.type, -1).type);
+    EXPECT(!swashm_modulefield(tm, 0, 14).type);
+    EXPECT(!swashm_modulefield(tm, 17, 0).type);
+    EXPECT(!swashm_modulefield(tm, -1, 0).type);
+    EXPECT(!swashm_modulefield(tm, 15, 0).type);        // a func type
+    EXPECT(!swashm_modulefield(0, 0, 0).type);
+    EXPECT(!swashm_typefield(s, SWASHM_I32, 0).type);
+    EXPECT(!swashm_typefield(0, info.type, 0).type);
+    EXPECT(!swashm_gcget(s, w, 14).type && !swashm_gcget(s, w, -1).type);
+    EXPECT(swashm_gcget(s, w, 0).as.i32 == 0xff);       // zero-extended
+    EXPECT(swashm_gcget(s, w, 1).as.i32 == 0xfffe);
+    EXPECT(swashm_gcget(s, w, 2).as.i32 == -3);
+    EXPECT(swashm_gcget(s, w, 3).as.i64 == -4);
+    EXPECT(swashm_gcget(s, w, 4).as.f32 == 0x3fc00000);
+    EXPECT(swashm_gcget(s, w, 5).as.f64 == 0xc004000000000000);
+    swashm_Val gv = swashm_gcget(s, w, 6);
+    for (int i = 0; i < 16; i++) {
+        EXPECT(gv.as.v128.bytes[i] == i+1);
+    }
+    unsigned long long box = swashm_gcget(s, w, 7).as.ref;
+    EXPECT(swashm_gckind(s, box) == SWASHM_GC_HOST);
+    info = swashm_gcinfo(s, box);
+    EXPECT(info.kind==SWASHM_GC_HOST && !info.type && !info.len);
+    EXPECT(!swashm_gcget(s, box, 0).type);
+    unsigned long long inner = swashm_gcget(s, w, 8).as.ref;
+    info = swashm_gcinfo(s, inner);
+    EXPECT(info.kind==SWASHM_GC_STRUCT && info.type==all && info.len==14);
+    EXPECT(swashm_gcget(s, inner, 2).as.i32 == 0);
+    EXPECT(!swashm_gcget(s, inner, 8).as.ref);
+    EXPECT(swashm_gcget(s, w, 9).as.func == ff);
+    EXPECT(swashm_gcget(s, w, 10).as.ref == xr);
+    EXPECT(swashm_gcget(s, w, 11).as.ref == swashm_i31(-5));
+    info = swashm_gcinfo(s, swashm_i31(-5));
+    EXPECT(info.kind==SWASHM_GC_I31 && !info.type && !info.len);
+    EXPECT(!swashm_gcget(s, swashm_i31(-5), 0).type);
+    EXPECT(!swashm_gcget(s, w, 12).as.ref);
+    info = swashm_gcinfo(s, 0);
+    EXPECT(info.kind==SWASHM_GC_NULL && !info.type && !info.len);
+    EXPECT(!swashm_gcget(s, 0, 0).type);
+    info = swashm_gcinfo(s, 8);
+    EXPECT(info.kind==-1 && !info.type && !info.len);
+    EXPECT(swashm_gcinfo(0, w).kind == -1 && !swashm_gcget(0, w, 0).type);
+    unsigned long long exn = swashm_gcget(s, w, 13).as.ref;
+    swashm_Val ea[2];
+    EXPECT(swashm_exntag(s, exn) == tag);
+    EXPECT(swashm_exnargs(s, exn, ea, 2)==1 && ea[0].as.i32==77);
+
+    // Arrays of each, the elements of $arrs
+    unsigned long long arrs = outs[1].as.ref;
+    info = swashm_gcinfo(s, arrs);
+    EXPECT(info.kind==SWASHM_GC_STRUCT && info.len==11);
+    EXPECT(info.type == swashm_storetype(s, tm, 13, 0));
+    static swashm_Type const elems[11] = {
+        SWASHM_I8, SWASHM_I16, SWASHM_I32, SWASHM_I64, SWASHM_F32,
+        SWASHM_F64, SWASHM_V128, SWASHM_ANYREF, SWASHM_FUNCREF,
+        SWASHM_EXTERNREF, 0,
+    };
+    unsigned long long aw[11];
+    for (int k = 0; k < 11; k++) {
+        swashm_Val   ev   = swashm_gcget(s, arrs, k);
+        swashm_Type  at   = swashm_storetype(s, tm, 1 + k, 0);
+        swashm_Type  want = k==10 ? alln : elems[k];
+        aw[k] = ev.as.ref;
+        EXPECT(ev.type == at);
+        info = swashm_gcinfo(s, aw[k]);
+        EXPECT(info.kind==SWASHM_GC_ARRAY && info.type==at);
+        EXPECT(info.len == (k==10 ? 1 : 2));
+        swashm_Field tf = swashm_typefield(s, at, 0);
+        EXPECT(tf.type==want && tf.mut==(k==0 || k==10));
+        EXPECT(!swashm_typefield(s, at, 1).type);
+        swashm_Field mf = swashm_modulefield(tm, 1 + k, 0);
+        EXPECT(mf.mut == tf.mut);
+        EXPECT(mf.type == (k==10 ? (swashm_Type)(SWASHM_CONCRETE|1) : want));
+        EXPECT(!swashm_modulefield(tm, 1 + k, 1).type);
+        swashm_Type vt = want==SWASHM_I8 || want==SWASHM_I16 ? SWASHM_I32
+                                                             : want;
+        EXPECT(swashm_gcget(s, aw[k], 0).type == vt);
+        EXPECT(!swashm_gcget(s, aw[k], info.len).type);
+        EXPECT(!swashm_gcget(s, aw[k], -1).type);
+    }
+    EXPECT(swashm_gcget(s, aw[0], 0).as.i32 == 0x80);
+    EXPECT(swashm_gcget(s, aw[0], 1).as.i32 == 7);
+    EXPECT(swashm_gcget(s, aw[1], 0).as.i32 == 0x8001);
+    EXPECT(swashm_gcget(s, aw[1], 1).as.i32 == 2);
+    EXPECT(swashm_gcget(s, aw[2], 0).as.i32 == -1);
+    EXPECT(swashm_gcget(s, aw[2], 1).as.i32 == 5);
+    EXPECT(swashm_gcget(s, aw[3], 0).as.i64 == -6);
+    EXPECT(swashm_gcget(s, aw[3], 1).as.i64 == 1ll<<40);
+    EXPECT(swashm_gcget(s, aw[4], 0).as.f32 == 0x3fc00000);
+    EXPECT(swashm_gcget(s, aw[4], 1).as.f32 == 0x80000000);
+    EXPECT(swashm_gcget(s, aw[5], 0).as.f64 == 0x400a000000000000);
+    EXPECT(swashm_gcget(s, aw[5], 1).as.f64 == 0xbff0000000000000);
+    for (int e = 0; e < 2; e++) {
+        gv = swashm_gcget(s, aw[6], e);
+        for (int i = 0; i < 16; i++) {
+            int lane = (i/4 + 1) * (e ? -1 : 1);
+            int want = (int)(((unsigned)lane >> (8*(i%4))) & 0xff);
+            EXPECT(gv.as.v128.bytes[i] == want);
+        }
+    }
+    EXPECT(swashm_gcget(s, aw[7], 0).as.ref == swashm_i31(3));
+    EXPECT(!swashm_gcget(s, aw[7], 1).as.ref);
+    EXPECT(swashm_gcget(s, aw[8], 0).as.func == ff);
+    EXPECT(!swashm_gcget(s, aw[8], 1).as.func);
+    EXPECT(swashm_gcget(s, aw[9], 0).as.ref == xr);
+    EXPECT(!swashm_gcget(s, aw[9], 1).as.ref);
+    EXPECT(!swashm_gcget(s, aw[10], 0).as.ref);
+    EXPECT(swashm_gcget(s, aw[10], 0).type == alln);
+    av = swashm_arrayview(s, aw[1]);
+    EXPECT(av.data && av.len==2 && av.size==2 && !av.mut);
+
+    // moduletypeof inverts storetype; equivalent types share the first
+    int ntypes = 0;
+    while (swashm_moduletype(tm, ntypes).kind) {
+        ntypes++;
+    }
+    EXPECT(ntypes == 17);
+    for (int i = 0; i < ntypes; i++) {
+        swashm_Type t  = swashm_storetype(s, tm, i, 0);
+        swashm_Type tn = swashm_storetype(s, tm, i, 1);
+        int         want = i==12 ? 3 : i;
+        EXPECT(t && tn);
+        EXPECT(swashm_moduletypeof(ti, t) == want);
+        EXPECT(swashm_moduletypeof(ti, tn) == want);
+    }
+    EXPECT(swashm_moduletypeof(ti, SWASHM_I32) == -1);
+    EXPECT(swashm_moduletypeof(ti, SWASHM_ANYREF) == -1);
+    EXPECT(swashm_moduletypeof(ti, m16st) == -1);       // gm's $s
+    EXPECT(swashm_moduletypeof(gi, m16st) == 0);
+    EXPECT(swashm_moduletypeof(gi, swashm_storetype(s, tm, 1, 0)) == 1);
+    EXPECT(swashm_moduletypeof(0, m16st) == -1);
+    swashm_unroot(s, m16root);
+}
+
+// 3.0 without GC: an exnref on a suspended frame's stack while another
+// exec throws and the heap collects
+static void m16exn(void)
+{
+    unsigned       dbg = SWASHM_LOAD_DEBUG;
+    swashm_Module *m   = M16LOAD(m16exnwasm, dbg, SWASHM_F_V3&~SWASHM_F_GC);
+    if (!m) {
+        return;
+    }
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 256;
+    swashm_Arena  r  = region(1<<20);
+    swashm_Store *s  = swashm_newstore(&r, 0);
+    swashm_Exec  *x  = swashm_newexec(s, &xc);
+    swashm_Exec  *x2 = swashm_newexec(s, &xc);
+    EXPECT(s && x && x2);
+    if (!x2) {
+        return;
+    }
+    swashm_Result res = swashm_instantiate(x, m, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Instance *inst = res.instance;
+    if (!inst) {
+        return;
+    }
+    swashm_Tag *tag = swashm_export(inst, S("e")).as.tag;
+    swashm_debughook(x, m16hook, 0);
+    m16reset(SWASHM_DEBUG_SUSPEND, SWASHM_DEBUG_CONTINUE);
+    swashm_debugmark(inst, 0x53, SWASHM_MARK_BREAK);
+    swashm_Val arg = i32v(55);
+    swashm_Val out;
+    res = swashm_call(x, exportfunc(inst, "ex"), &arg, 1, &out, 1);
+    m16stopcheck(x, res);
+    EXPECT(m16.n==2 && m16.events[0]==SWASHM_EV_THROW);
+    M16Views v;
+    m16views(x, &v);
+    EXPECT(v.nstack==2 && v.stack[0].as.i32==55);
+    EXPECT(v.stack[1].type == SWASHM_EXNREF);
+    swashm_Val ea[2];
+    EXPECT(swashm_exntag(s, v.stack[1].as.ref) == tag);
+    EXPECT(swashm_exnargs(s, v.stack[1].as.ref, ea, 2)==1 &&
+           ea[0].as.i32==55);
+    swashm_Val n = i32v(5000);
+    EXPECT(swashm_call(x2, exportfunc(inst, "churn"), &n, 1, 0, 0).status ==
+           SWASHM_OK);
+    #if SWASHM_API_PLAIN
+    swashm_TestExn te = swashm_testcollect(s);
+    EXPECT(te.collections>=1 && te.live>=1);
+    #endif
+    m16views(x, &v);
+    EXPECT(v.nstack==2 && v.stack[1].type==SWASHM_EXNREF);
+    EXPECT(swashm_exntag(s, v.stack[1].as.ref) == tag);
+    EXPECT(swashm_exnargs(s, v.stack[1].as.ref, ea, 2)==1 &&
+           ea[0].as.i32==55);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==55);
+    swashm_debugmark(inst, 0x53, 0);
+}
+
+// A word a stale GC word reads as a function, the guest's bytes, comes
+// out of swashm_gcget and swashm_call's results as null (M16's review).
+// The module, with $S's record first:
+//   (type $F (func (result i32)))
+//   (type $S (struct (field (ref null $F))))
+//   (type $A (array (mut i32)))
+//   (func (export "mk") (param i32 i32 i32) (result (ref $A))
+//     (array.new_fixed $A 4 (i32.const 16) (local.get 0) (local.get 1)
+//                          (local.get 2)))
+//   (func (export "use") (param (ref $S)) (result (ref null $F))
+//     (struct.get $S 0 (local.get 0)))
+static unsigned char m16forgewasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x1c, 0x05, 0x60,
+    0x00, 0x01, 0x7f, 0x5f, 0x01, 0x63, 0x00, 0x00, 0x5e, 0x7f, 0x01, 0x60,
+    0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x64, 0x02, 0x60, 0x01, 0x64, 0x01, 0x01,
+    0x63, 0x00, 0x03, 0x03, 0x02, 0x03, 0x04, 0x07, 0x0c, 0x02, 0x02, 0x6d,
+    0x6b, 0x00, 0x00, 0x03, 0x75, 0x73, 0x65, 0x00, 0x01, 0x0a, 0x19, 0x02,
+    0x0e, 0x00, 0x41, 0x10, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfb, 0x08,
+    0x02, 0x04, 0x0b, 0x08, 0x00, 0x20, 0x00, 0xfb, 0x02, 0x01, 0x00, 0x0b,
+    0x00, 0x11, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x04, 0x0a, 0x03, 0x00, 0x01,
+    0x46, 0x01, 0x01, 0x53, 0x02, 0x01, 0x41,
+};
+
+static void m16forge(void)
+{
+    swashm_Module *m = M16LOAD(m16forgewasm, 0, 0);
+    if (!m) {
+        return;
+    }
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 256;
+    swashm_Arena  r = region(1<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = swashm_newexec(s, &xc);
+    EXPECT(s && x);
+    if (!x) {
+        return;
+    }
+    swashm_Result    res  = swashm_instantiate(x, m, 0, 0);
+    swashm_Instance *inst = res.instance;
+    EXPECT(res.status == SWASHM_OK);
+    if (!inst) {
+        return;
+    }
+    swashm_Val a[3] = {i32v(0x41414140), i32v(0x41414140), i32v(0x41414140)};
+    swashm_Val out;
+    res = swashm_call(x, exportfunc(inst, "mk"), a, 3, &out, 1);
+    EXPECT(res.status == SWASHM_OK);
+    unsigned long long wf = out.as.ref - 8;     // its first element's
+    EXPECT(swashm_gckind(s, wf) == SWASHM_GC_STRUCT);
+    swashm_Val v = swashm_gcget(s, wf, 0);
+    EXPECT(v.type!=0 && v.as.func==0);
+    EXPECT(swashm_funcinfo(v.as.func).funcidx == -1);
+
+    swashm_Val arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.type   = swashm_storetype(s, m, 1, 0);
+    arg.as.ref = wf;
+    res = swashm_call(x, exportfunc(inst, "use"), &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_OK && out.as.func==0);
+}
+
+// M16's load scratch bound (§5.5): the worst shapes its derivation
+// found load in arenas of exactly the bounds, perm and scratch, valid
+// bodies with OK and unterminated ones with MALFORMED, in GC,
+// exnref-only (3.0 without GC) and 2.0 modules, loaded plainly and for
+// debugging. Most of the shapes fail with OOM, in one mode or both, in
+// the scratch bound before M16: 96 B per byte of the largest body plus
+// 4 MiB in either mode.
+//
+// Each module: types 0, (param R i32); 1 to 62, k R's to k R's; 63, ()
+// to 62 R's; 64 and 65, () to 1000 and 769 R's: R is anyref, exnref or
+// i32, and a type under 64 is a one-byte block type. Function 0 is the
+// shape, functions 1 to 3, of types 63 to 65, are unreachable.
+enum {
+    M16S_TRY,           // local.get 0 twice, try_table (type 2) n times,
+                        //   end n times, drop twice
+    M16S_BLOCK,         // the same with block
+    M16S_BIG,           // 32,769 operands from calls, the frame's other
+                        //   slots in non-null locals and a v128
+    M16S_BIGTRY,        // BIG, then its top two in a TRY nest
+    M16S_BIGBLOCK,      // BIG, then its top two in a BLOCK nest
+    M16S_LOOPU,         // local.get 0, loop (type 1) n times, no end
+    M16S_TRYU,          // local.get 0 twice, try_table (type 2) n times,
+                        //   no end
+    M16S_CREEP,         // n levels narrowing: a call's 62 results, loop
+                        //   (type 62) down to loop (type 1), again; ended
+                        //   as unreachable allows; 32,440 non-null
+                        //   locals and a v128
+    M16S_CREEPU,        // CREEP with no end
+};
+
+typedef struct {
+    unsigned char *data;
+    swashm_Size    len;
+    swashm_Size    cap;
+} M16Bytes;
+
+static M16Bytes m16bytes(swashm_Size cap)
+{
+    M16Bytes b;
+    b.data = (unsigned char *)malloc((size_t)cap);
+    b.len  = 0;
+    b.cap  = cap;
+    if (!b.data) {
+        fprintf(stderr, "api: m16loadbound: out of memory\n");
+        exit(2);
+    }
+    return b;
+}
+
+// Append n copies of byte c.
+static void m16put(M16Bytes *b, int c, swashm_Size n)
+{
+    if (n<0 || n>b->cap-b->len) {
+        fprintf(stderr, "api: m16loadbound: module too large\n");
+        exit(2);
+    }
+    memset(b->data+b->len, c, (size_t)n);
+    b->len += n;
+}
+
+static void m16uleb(M16Bytes *b, swashm_Size v)
+{
+    do {
+        m16put(b, (int)(v&0x7f) | (v>0x7f ? 0x80 : 0), 1);
+        v >>= 7;
+    } while (v);
+}
+
+static void m16cat(M16Bytes *b, M16Bytes *s)
+{
+    if (s->len > b->cap-b->len) {
+        fprintf(stderr, "api: m16loadbound: module too large\n");
+        exit(2);
+    }
+    memcpy(b->data+b->len, s->data, (size_t)s->len);
+    b->len += s->len;
+}
+
+static void m16section(M16Bytes *m, int id, M16Bytes *s)
+{
+    m16put(m, id, 1);
+    m16uleb(m, s->len);
+    m16cat(m, s);
+}
+
+// A function type of np R's, then an i32 if i32, to nr R's.
+static void m16functype(M16Bytes *b, int r, int np, int i32, int nr)
+{
+    m16put(b, 0x60, 1);
+    m16uleb(b, np+i32);
+    m16put(b, r, np);
+    m16put(b, 0x7f, i32);
+    m16uleb(b, nr);
+    m16put(b, r, nr);
+}
+
+// n levels of op (0x02 block, 0x03 loop, 0x1f try_table) of type t.
+static void m16nest(M16Bytes *b, int op, int t, long n)
+{
+    for (long i = 0; i < n; i++) {
+        m16put(b, op, 1);
+        m16put(b, t, 1);
+        m16put(b, 0x00, op==0x1f);      // no catch clauses
+    }
+}
+
+// Build shape's module, n its levels, into m; its function body's
+// length in *body, and the bytes of its custom section, a pad that
+// raises the work budget, in *custom.
+static void m16shape(M16Bytes *m, int shape, int r, long n,
+                     swashm_Size *body, swashm_Size *custom)
+{
+    enum { OPERANDS = 32*1000 + 769, CREEPLOCALS = 32440 };
+    M16Bytes b = m16bytes(m->cap);
+    M16Bytes s = m16bytes(m->cap);
+
+    // Locals: as many traced non-null ones as the frame's slots allow,
+    // after the parameters, a v128 and the operands
+    long nlocals = 0;
+    switch (shape) {
+    case M16S_BIG:
+    case M16S_BIGTRY:
+    case M16S_BIGBLOCK:
+        nlocals = 65535 - 2 - 2 - OPERANDS;
+        break;
+    case M16S_CREEP:
+    case M16S_CREEPU:
+        nlocals = CREEPLOCALS;
+        break;
+    }
+    if (nlocals) {
+        m16uleb(&b, 2);
+        m16uleb(&b, nlocals);
+        m16put(&b, 0x64, r!=0x7f);      // (ref any), (ref exn), or i32
+        m16put(&b, r, 1);
+        m16uleb(&b, 1);
+        m16put(&b, 0x7b, 1);
+    } else {
+        m16uleb(&b, 0);
+    }
+
+    int  term = 1;
+    long seg  = (n + 61)/62;
+    switch (shape) {
+    case M16S_TRY:
+    case M16S_BLOCK:
+        m16put(&b, 0x20, 1);            // local.get 0, twice
+        m16put(&b, 0x00, 1);
+        m16put(&b, 0x20, 1);
+        m16put(&b, 0x00, 1);
+        m16nest(&b, shape==M16S_TRY ? 0x1f : 0x02, 2, n);
+        m16put(&b, 0x0b, n);
+        m16put(&b, 0x1a, 2);
+        break;
+    case M16S_BIG:
+    case M16S_BIGTRY:
+    case M16S_BIGBLOCK:
+        for (int i = 0; i < 33; i++) {  // call 2, 32 times, then call 3
+            m16put(&b, 0x10, 1);
+            m16put(&b, i<32 ? 0x02 : 0x03, 1);
+        }
+        if (shape != M16S_BIG) {
+            m16nest(&b, shape==M16S_BIGTRY ? 0x1f : 0x02, 2, n);
+            m16put(&b, 0x0b, n);
+        }
+        m16put(&b, 0x00, 1);
+        break;
+    case M16S_LOOPU:
+        m16put(&b, 0x20, 1);
+        m16put(&b, 0x00, 1);
+        m16nest(&b, 0x03, 1, n);
+        term = 0;
+        break;
+    case M16S_TRYU:
+        m16put(&b, 0x20, 1);
+        m16put(&b, 0x00, 1);
+        m16put(&b, 0x20, 1);
+        m16put(&b, 0x00, 1);
+        m16nest(&b, 0x1f, 2, n);
+        term = 0;
+        break;
+    case M16S_CREEP:
+    case M16S_CREEPU:
+        for (long i = 0, depth = 0; i < seg; i++) {
+            m16put(&b, 0x10, 1);        // call 1: 62 R's
+            m16put(&b, 0x01, 1);
+            for (int k = 62; k>0 && depth<n; k--, depth++) {
+                m16put(&b, 0x03, 1);
+                m16put(&b, k, 1);
+            }
+        }
+        if (shape == M16S_CREEPU) {
+            term = 0;
+            break;
+        }
+        m16put(&b, 0x0b, n - 62*(seg-1));
+        for (long i = 0; i < seg-1; i++) {
+            m16put(&b, 0x00, 1);        // the inner segment's results
+            m16put(&b, 0x0b, 62);
+        }
+        m16put(&b, 0x00, 1);
+        break;
+    }
+    m16put(&b, 0x0b, term);
+    *body = b.len;
+
+    m->len = 0;
+    m16put(m, 0x00, 1);
+    m16put(m, 0x61, 1);
+    m16put(m, 0x73, 1);
+    m16put(m, 0x6d, 1);
+    m16put(m, 0x01, 1);
+    m16put(m, 0x00, 3);
+
+    s.len = 0;                          // types
+    m16uleb(&s, 66);
+    m16functype(&s, r, 1, 1, 0);
+    for (int k = 1; k <= 62; k++) {
+        m16functype(&s, r, k, 0, k);
+    }
+    m16functype(&s, r, 0, 0, 62);
+    m16functype(&s, r, 0, 0, 1000);
+    m16functype(&s, r, 0, 0, 769);
+    m16section(m, 1, &s);
+
+    s.len = 0;                          // functions
+    m16uleb(&s, 4);
+    m16uleb(&s, 0);
+    m16uleb(&s, 63);
+    m16uleb(&s, 64);
+    m16uleb(&s, 65);
+    m16section(m, 3, &s);
+
+    s.len = 0;                          // code
+    m16uleb(&s, 4);
+    m16uleb(&s, b.len);
+    m16cat(&s, &b);
+    for (int i = 0; i < 3; i++) {
+        m16uleb(&s, 3);
+        m16put(&s, 0x00, 2);            // no locals, unreachable
+        m16put(&s, 0x0b, 1);
+    }
+    m16section(m, 10, &s);
+
+    // Narrowing costs work per value: pad the module to pay for it
+    *custom = 0;
+    if (shape==M16S_CREEP || shape==M16S_CREEPU) {
+        s.len = 0;
+        m16uleb(&s, 3);
+        m16put(&s, 'p', 1);
+        m16put(&s, 'a', 1);
+        m16put(&s, 'd', 1);
+        m16put(&s, 0x00, 3*b.len);
+        swashm_Size at = m->len;
+        m16section(m, 0, &s);
+        *custom = m->len - at;
+    }
+    free(b.data);
+    free(s.data);
+}
+
+// Load m's module with arenas of exactly the bounds, then free them.
+static swashm_Load m16boundload(M16Bytes *m, swashm_Size body,
+                                swashm_Size custom, unsigned features,
+                                int debug)
+{
+    swashm_Size perbyte    = debug ? SWASHM_LOAD_PERM_PER_BYTE_DEBUG :
+                                     SWASHM_LOAD_PERM_PER_BYTE;
+    swashm_Size scratchper = debug ? SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG :
+                                     SWASHM_LOAD_SCRATCH_PER_BYTE;
+    swashm_Size permlen    = perbyte*(m->len - custom) +
+                             SWASHM_LOAD_PERM_PER_CUSTOM_BYTE*custom +
+                             SWASHM_LOAD_PERM_FIXED;
+    swashm_Size scratchlen = scratchper*body + SWASHM_LOAD_SCRATCH_FIXED;
+    char *pm = (char *)malloc((size_t)permlen);
+    char *sm = (char *)malloc((size_t)scratchlen);
+    if (!pm || !sm) {
+        fprintf(stderr, "api: m16loadbound: out of memory\n");
+        exit(2);
+    }
+    swashm_Arena      perm    = {pm, pm + permlen};
+    swashm_Arena      scratch = {sm, sm + scratchlen};
+    swashm_Str        wasm    = {m->data, m->len};
+    swashm_LoadConfig conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.features = features;
+    conf.flags    = debug ? SWASHM_LOAD_DEBUG : 0;
+    swashm_Load ld = swashm_load(&perm, scratch, wasm, &conf);
+    free(pm);
+    free(sm);
+    ld.module = 0;                      // freed with perm
+    return ld;
+}
+
+static void m16loadbound(void)
+{
+    // n = 2^16+1, or 2^17+1 for 2-byte levels: the doubling arrays have
+    // just grown; CREEP's n and locals fill the frame. At the bound
+    // before M16, 96 B a body byte + 4 MiB, 24 of these 44 loads failed
+    // with OOM on 64-bit hosts (measured at M16; 1 plain, 2 debug):
+    enum { GC, EXN, V2 };
+    static struct {
+        int  shape;
+        int  kind;
+        long n;
+        int  oldoom;
+    } cases[] = {
+        {M16S_TRY,      GC,  65537,  2},
+        {M16S_TRY,      EXN, 65537,  0},
+        {M16S_BLOCK,    GC,  65537,  0},
+        {M16S_BLOCK,    EXN, 65537,  0},
+        {M16S_BLOCK,    V2,  65537,  0},
+        {M16S_BIG,      GC,  0,      3},
+        {M16S_BIG,      EXN, 0,      0},
+        {M16S_BIG,      V2,  0,      0},
+        {M16S_BIGTRY,   GC,  65537,  3},
+        {M16S_BIGTRY,   EXN, 65537,  2},
+        {M16S_BIGBLOCK, GC,  65537,  2},
+        {M16S_BIGBLOCK, EXN, 65537,  2},
+        {M16S_BIGBLOCK, V2,  65537,  0},
+        {M16S_LOOPU,    GC,  131073, 3},
+        {M16S_LOOPU,    EXN, 131073, 3},
+        {M16S_LOOPU,    V2,  131073, 3},
+        {M16S_TRYU,     GC,  65537,  3},
+        {M16S_TRYU,     EXN, 65537,  3},
+        {M16S_CREEP,    GC,  33020,  2},
+        {M16S_CREEP,    EXN, 33020,  2},
+        {M16S_CREEPU,   GC,  33020,  3},
+        {M16S_CREEPU,   EXN, 33020,  3},
+    };
+    static int      rs[]       = {0x6e, 0x69, 0x7f};
+    static unsigned features[] = {
+        SWASHM_F_V3, SWASHM_F_V3&~SWASHM_F_GC, SWASHM_F_V2,
+    };
+    M16Bytes m = m16bytes(1<<20);
+    for (int i = 0; i < (int)COUNT(cases); i++) {
+        swashm_Size body, custom;
+        int         kind  = cases[i].kind;
+        int         shape = cases[i].shape;
+        int         valid = shape!=M16S_LOOPU && shape!=M16S_TRYU &&
+                            shape!=M16S_CREEPU;
+        m16shape(&m, shape, rs[kind], cases[i].n, &body, &custom);
+        for (int debug = 0; debug < 2; debug++) {
+            swashm_Load ld   = m16boundload(&m, body, custom,
+                                            features[kind], debug);
+            int         want = valid ? SWASHM_OK : SWASHM_MALFORMED;
+            EXPECT(ld.status == want);
+            EXPECT(want!=SWASHM_MALFORMED ||
+                   streq(ld.message, "END opcode expected"));
+            if (ld.status != want) {
+                fprintf(stderr, "api: m16loadbound: case %d, debug %d: "
+                        "%d \"%.*s\"\n", i, debug, ld.status,
+                        (int)ld.message.len, (char *)ld.message.data);
+            }
+        }
+    }
+    free(m.data);
+}
+
+static void test_m16(void)
+{
+    EXPECT(SWASHM_DEBUGSTOP==SWASHM_YIELDED+1 &&
+           SWASHM_BADCALL==SWASHM_DEBUGSTOP+1);
+    EXPECT(streq(swashm_statusname(SWASHM_DEBUGSTOP), "debug stop"));
+    unsigned       dbg = SWASHM_LOAD_DEBUG | SWASHM_LOAD_NAMES;
+    swashm_Module *m   = M16LOAD(m14wasm, dbg, 0);
+    if (!m) {
+        return;
+    }
+    m16layout(m);
+
+    // A store with three execs, each with the hook: x, the other exec,
+    // and xi, whose short slice refills often
+    swashm_Arena      r  = region(4<<20);
+    swashm_Store     *s  = swashm_newstore(&r, 0);
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 256;
+    swashm_ExecConfig ic = xc;
+    ic.slice = 64;
+    swashm_Exec *x  = swashm_newexec(s, &xc);
+    swashm_Exec *xi = swashm_newexec(s, &ic);
+    m16other = swashm_newexec(s, &xc);
+    EXPECT(s && x && xi && m16other);
+    if (!m16other) {
+        return;
+    }
+    swashm_Type      i32 = SWASHM_I32;
+    swashm_FuncType *ii  = swashm_newfunctype(s, &i32, 1, &i32, 1);
+    swashm_FuncType *vv  = swashm_newfunctype(s, 0, 0, 0, 0);
+    swashm_Func     *cb  = swashm_newfunc(s, ii, m16cb, 0);
+    swashm_Extern    imp[2] = {
+        ext(SWASHM_EXTERN_FUNC, cb),
+        ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s, vv, nop, 0)),
+    };
+    swashm_Result res = swashm_instantiate(x, m, imp, 2);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Instance *inst = res.instance;
+    if (!inst) {
+        return;
+    }
+    m16inner = exportfunc(inst, "inner");
+    swashm_debughook(x, m16hook, 0);
+    swashm_debughook(xi, m16hook, 0);
+    swashm_debughook(m16other, m16hook, 0);
+    m16cbmode = M16CB_PLAIN;
+    m16funcs(x, inst, cb);
+    m16marks(x, inst);
+
+    // Suspending at each kind of site: as continuing, in events, results
+    // and fuel
+    swashm_Val a5[1]   = {i32v(5)};
+    swashm_Val a2[1]   = {i32v(2)};
+    swashm_Val a4[1]   = {i32v(4)};
+    swashm_Val a6[1]   = {i32v(6)};
+    swashm_Val a23[2]  = {i32v(2), i32v(3)};
+    m16compare(x, inst, "sum", a5, 1, 0xeb, 0, 0, 5, 15);
+    m16compare(x, inst, "add", a23, 2, -1, SWASHM_STEP_INTO, 0, 4, 5);
+    m16compare(x, inst, "outer", a4, 1, -1, SWASHM_STEP_INTO, 0, 9, 108);
+    m16compare(x, inst, "viahost", a6, 1, -1, SWASHM_STEP_INTO, 0, 5, 1007);
+    m16compare(x, inst, "outer", a4, 1, 0x107, SWASHM_STEP_OVER, 0, 3, 108);
+    m16compare(x, inst, "outer", a4, 1, 0x10f, SWASHM_STEP_OUT, 0, 2, 108);
+    m16compare(x, inst, "add", a23, 2, -1, 0, 1, 1, 5);
+    m16compare(x, inst, "sum", a2, 1, 0xeb, SWASHM_STEP_OVER, 0, 26, 3);
+
+    m16suspended(x, xi, inst, cb);
+    m16continue(x, inst);
+    m16lifetime(x, inst, m);
+    m16start(x, s);
+    m16gc();
+    m16exn();
+    m16forge();
+    m16loadbound();
+}
+
+
 int main(void)
 {
     #if SWASHM_API_PLAIN
@@ -5392,6 +7371,7 @@ int main(void)
     test_m12need();
     test_m13();
     test_m14();
+    test_m16();
     test_exec();
     test_v128();
     test_nest();

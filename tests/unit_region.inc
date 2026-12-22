@@ -1384,7 +1384,8 @@ static void steadyall(swashm_Module *m, i64 n, i64 fixed)
     expect(ne > 0);
     for (i32 s = SWASHM_OK; s <= SWASHM_BADCALL; s++) {
         b32 never = s==SWASHM_MALFORMED || s==SWASHM_INVALID ||
-                    s==SWASHM_LINKERR   || s==SWASHM_OOM;
+                    s==SWASHM_LINKERR   || s==SWASHM_OOM ||
+                    s==SWASHM_DEBUGSTOP;    // no debug hook here
         expect(never == !st.count[s]);
     }
     expect(st.reentry > 0);

@@ -233,8 +233,8 @@ static i32 uvleb(u8 *p, u64 v)
     return n;
 }
 
-// Set the length, and build the offset map every TRAPS, CHARGES and
-// CALLS instruction needs.
+// Set the length, and build the offset map every TRAPS, CHARGES, CALLS
+// and SUSPENDS instruction needs.
 static void uvseal(UvFn *f)
 {
     f->code.len = f->len;
@@ -245,7 +245,7 @@ static void uvseal(UvFn *f)
         if (!len) {
             break;                  // malformed: leave the map as it is
         }
-        if (irinfo[f->ir[i].op].flags & (TRAPS|CHARGES|CALLS)) {
+        if (irinfo[f->ir[i].op].flags & (TRAPS|PAUSES)) {
             n += uvleb(f->map+n, (u64)(i - prev));
             n += uvleb(f->map+n, 7);
             prev = i;

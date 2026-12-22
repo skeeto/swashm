@@ -752,15 +752,16 @@ static i32 bench(Os *os, Arena a, Str *args, i32 nargs)
     iz body    = largestbody(wasm);
     iz perbyte = c.debug ? SWASHM_LOAD_PERM_PER_BYTE_DEBUG :
                            SWASHM_LOAD_PERM_PER_BYTE;
+    iz scratchper = c.debug ? SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG :
+                              SWASHM_LOAD_SCRATCH_PER_BYTE;
     if (wasm.len > (a.end - a.beg)/perbyte ||
-            body > (a.end - a.beg)/SWASHM_LOAD_SCRATCH_PER_BYTE) {
+            body > (a.end - a.beg)/scratchper) {
         os_oom();
     }
     iz    permcap = wasm.len*perbyte + SWASHM_LOAD_PERM_FIXED;
     byte *permmem = (byte *)allocbytes(&a, permcap);
 
-    iz    scratchcap = body*SWASHM_LOAD_SCRATCH_PER_BYTE +
-                       SWASHM_LOAD_SCRATCH_FIXED;
+    iz    scratchcap = body*scratchper + SWASHM_LOAD_SCRATCH_FIXED;
     scratchcap = scratchcap<a.end-a.beg ? scratchcap : a.end-a.beg;
     byte *scratchmem = (byte *)allocbytes(&a, scratchcap);
 

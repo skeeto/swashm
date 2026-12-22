@@ -289,6 +289,21 @@ coverage, findings.
 | 2026-12-21 | fuzz_wasi | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, 87fc0552, exit 0, 1 rounds, swashm-wasi --dap G-fuzz (M15) on the final code | 2.00 | 1966406 | cov 1069, ft 4727, corpus 1395 | none |
 | 2026-12-21 | fuzz_dap | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, e725c1f8, exit 0, 2 rounds, swashm-wasi --dap G-fuzz (M15), rerun on the final code | 1.99 | 1324011 | cov 4838, ft 14625, corpus 1115 | none |
 | 2026-12-21 | fuzz_wasi | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, e725c1f8, exit 0, 2 rounds, swashm-wasi --dap G-fuzz (M15), rerun on the final code | 1.99 | 1845810 | cov 1047, ft 4657, corpus 984 | none |
+| 2026-12-21 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, addf2477, exit 0, 1 rounds, M16 | 0.51 | 64383 | cov 9570, ft 49857, corpus 5617 | 1 in /Users/wellons/src/swashm/.claude/worktrees/m16/build/campaign-20261221-1601/art/fuzz_run: timeout-a2a2cb3b0193488d13701d968c76ed61bec68f50  (4 slow units) |
+| 2026-12-21 | fuzz_debug | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, addf2477, exit 0, 3 rounds, M16 | 1.99 | 435127 | cov 8487, ft 44520, corpus 4597 | none |
+| 2026-12-21 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, addf2477, exit 0, 3 rounds, M16 | 1.99 | 3859461 | cov 11122, ft 58756, corpus 11333 | none |
+| 2026-12-21 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, addf2477, exit 0, 2 rounds, M16 | 1.99 | 20621471 | cov 4629, ft 21414, corpus 3796 | none |
+| 2026-12-21 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, addf2477, exit 0, 3 rounds, M16 | 1.99 | 243898 | cov 10188, ft 57574, corpus 6590 | none |
+| 2026-12-21 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 5af05439, exit 0, 1 rounds, M16 rerun after the backtrace fix | 0.54 | 119658 | cov 9605, ft 51391, corpus 6362 | 1 in /Users/wellons/src/swashm/.claude/worktrees/m16/build/campaign-20261221-1752/art/fuzz_run: crash-f2ddfe2d951644a0fd523b6fe0be90a3d6700ae4  (1 slow units) |
+| 2026-12-21 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, c1588ca8, exit 72, 1 rounds, M16 rerun after the passed-on views fix | 0.33 | 34316 | cov 9525, ft 48540, corpus 4752 | none |
+| 2026-12-21 | fuzz_debug | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, c1588ca8, exit 72, 1 rounds, M16 rerun after the backtrace search | 0.34 | 50259 | cov 8412, ft 39859, corpus 4255 | none |
+| 2026-12-22 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, e5db0846, exit 0, 2 rounds, M16 and the funcword fix, final code | 2.00 | 294469 | cov 9785, ft 56905, corpus 7853 | none |
+| 2026-12-22 | fuzz_debug | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, e5db0846, exit 0, 3 rounds, M16 and the funcword fix, final code | 2.07 | 411836 | cov 8530, ft 46210, corpus 5967 | none |
+| 2026-12-22 | fuzz_api | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, e5db0846, exit 0, 3 rounds, M16 and the funcword fix, final code | 2.07 | 272412 | cov 10286, ft 60498, corpus 8227 | none |
+| 2026-12-22 | fuzz_gc | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, e5db0846, exit 0, 2 rounds, M16 and the funcword fix, final code | 2.09 | 197288 | cov 12287, ft 65670, corpus 6942 | none |
+| 2026-12-22 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, e5db0846, exit 0, 1 rounds, M16 and the funcword fix, final code | 1.99 | 5044068 | cov 11278, ft 61283, corpus 13209 | none |
+| 2026-12-22 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, e5db0846, exit 0, 1 rounds, M16 and the funcword fix, final code | 2.00 | 20989856 | cov 4714, ft 22856, corpus 4884 | none |
+| 2026-12-22 | fuzz_chaos | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, e5db0846, exit 0, 1 rounds, M16 and the funcword fix, final code | 2.01 | 1519162 | cov 12208, ft 76957, corpus 13205 | none |
 
 The M2 G-fuzz rows are the full M2 campaign, which passes G-fuzz for
 every M2 target (2 CPU-hours each; most ran the old 24). Its one

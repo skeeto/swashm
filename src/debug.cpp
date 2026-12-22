@@ -55,19 +55,33 @@ static void dbgarm(swashm_Exec *x)
     __atomic_store_n(&x->interrupt, 1, __ATOMIC_RELAXED);
 }
 
-// Run the hook on e, the store locked. payload: THROW's values.
+// Run the hook on e, the store locked for its readers, with the exec's
+// GC view, which run() advances, the store's: the hook allocates
+// nothing, so the view comes back unchanged. payload: THROW's values.
+// Whether SUSPEND stops is decided before the hook runs: it may write
+// the event (M16's review: a forced stop in a nested activation).
 static i32 dbgcall(swashm_Exec *x, swashm_DebugEvent *e, u64 *payload)
 {
-    swashm_Store *s = x->store;
+    swashm_Store *s   = x->store;
+    b32           can = e->suspendable;
+    #ifdef SWASHM_TEST
+    affirm(x->gc.ext>=s->gc.view.ext && x->gc.tab==s->gc.view.tab &&
+           x->gc.top==s->gc.view.top && x->gc.old==s->gc.view.old);
+    #endif
     e->exec   = x;
     x->dbgev  = e;
     x->dbgpay = payload;
-    s->magic  = 0;
+    u32 lock  = s->magic;
+    gcleave(x);
+    s->magic  = M_DEBUGLOCK;
     i32 r = x->dbghook(x->dbgctx, e);
-    s->magic  = M_STORE;
+    s->magic  = lock;
+    gcenter(x);
     x->dbgev  = 0;
     x->dbgpay = 0;
-    if (r == SWASHM_DEBUG_CONTINUE) {
+    if (r == SWASHM_DEBUG_SUSPEND) {
+        return can ? SWASHM_DEBUGSTOP : SWASHM_OK;
+    } else if (r == SWASHM_DEBUG_CONTINUE) {
         return SWASHM_OK;
     }
     x->dbgabort = 1;
@@ -90,6 +104,8 @@ static i32 dbgprobe(swashm_Exec *x)
     e.event = marks&SWASHM_MARK_BREAK ? SWASHM_EV_BREAK :
               step                    ? SWASHM_EV_STEP  :
                                         SWASHM_EV_PAUSE;
+    e.marks = marks;
+    e.suspendable = x->depth==1 && x->store->depth==1;
     x->dbgbound = 0;
     x->dbgwant  = 0;
     __atomic_store_n(&x->dbgpause, 0, __ATOMIC_RELAXED);
@@ -160,7 +176,10 @@ static i32 dbgrun(swashm_Exec *x, i32 status)
         switch (status) {
         case DBG_PROBE:
             status = dbgprobe(x);
-            if (status != SWASHM_OK) {
+            if (status == SWASHM_DEBUGSTOP) {
+                x->dbgpast = 1;     // M16: suspended at the PROBE, for
+                return status;      //   swashm_backtrace's offset
+            } else if (status != SWASHM_OK) {
                 return status;      // an abort: not resumable
             }
             x->r.ip += 2;           // the instruction after it
@@ -229,7 +248,7 @@ static i32 dbgsiteat(ModuleDebug *g, iz at)
 }
 
 // The offset of c's instruction holding cell index `cell`: its last site
-// at or before cell, or -1.
+// at or before cell, or -1. A PROBE's cell gives its own site.
 static iz dbgoffset(swashm_Module *m, Code *c, i64 cell)
 {
     ModuleDebug *g  = m->debug;
@@ -247,8 +266,7 @@ static iz dbgoffset(swashm_Module *m, Code *c, i64 cell)
     return lo>g->first[ci] ? (iz)g->offsets[lo-1] : -1;
 }
 
-// Is ip, of a debug module's code, a PROBE? For swashm_backtrace: a stop
-// there, an abort's, is at the instruction after it.
+// Is ip, of a debug module's code, a PROBE?
 static b32 dbgisprobe(Cell *ip)
 {
     void *const *labels = 0;
@@ -331,13 +349,14 @@ static void dbgwalk(swashm_Exec *x, DbgWalk *w)
 {
     Regs r     = x->r;
     iz   above = -1;
+    i32  depth = x->state==EXEC_SUSPENDED ? 1 : x->depth;
     if (x->resumehost && x->resumeip==r.ip) {
         if (dbgputhost(w, x->resumehost)) {
             return;
         }
         above = r.ip==x->stub ? -1 : dbgbase(r.ip);
     }
-    for (i32 k = x->depth; k > 0;) {
+    for (i32 k = depth; k > 0;) {
         if (r.ip != x->stub) {
             if (dbgputwasm(w, r.inst, r.ip, r.fp, above, 0)) {
                 return;
@@ -370,7 +389,14 @@ static void dbgwalk(swashm_Exec *x, DbgWalk *w)
     }
 }
 
-// Frame k of x's live stack, inside the hook; ok 0 if none.
+// May the views read x's stack: inside its hook, or suspended at a
+// stop (M16), its bottom activation's registers as the stop left them.
+static b32 dbgcanview(swashm_Exec *x)
+{
+    return x->dbgev || x->state==EXEC_SUSPENDED;
+}
+
+// Frame k of x's live stack, inside the hook or suspended; ok 0 if none.
 struct DbgAt {
     DbgFrame f;
     b32      ok;
@@ -379,7 +405,7 @@ struct DbgAt {
 static DbgAt dbgframe(swashm_Exec *x, iz k)
 {
     DbgAt r = {};
-    if (!isexec(x) || !x->dbgev || k<0) {
+    if (!isexec(x) || !dbgcanview(x) || k<0) {
         return r;
     }
     DbgWalk w = {&r.f, 0, 1, k, 0, 1};
@@ -504,7 +530,7 @@ void swashm_debugpause(swashm_Exec *x)
 int swashm_debugmark(swashm_Instance *inst, swashm_Size offset, int marks)
 {
     using namespace swashm_internal;
-    if (!isinstance(inst) || !inst->module->debug || marks<0 || marks>255) {
+    if (!isinstance(inst) || !inst->module->debug || marks<-1 || marks>255) {
         return -1;
     }
     i32 site = dbgsiteat(inst->module->debug, offset);
@@ -512,7 +538,9 @@ int swashm_debugmark(swashm_Instance *inst, swashm_Size offset, int marks)
         return -1;
     }
     i32 old = inst->dbgsites[site];
-    inst->dbgsites[site] = (u8)marks;
+    if (marks >= 0) {
+        inst->dbgsites[site] = (u8)marks;
+    }
     return old;
 }
 
@@ -520,7 +548,7 @@ int swashm_debugstep(swashm_Exec *x, int how, int want)
 {
     using namespace swashm_internal;
     if (!isexec(x) || how<SWASHM_STEP_NONE || how>SWASHM_STEP_OUT ||
-        want<0 || want>255 || (how>SWASHM_STEP_INTO && !x->dbgev)) {
+        want<0 || want>255 || (how>SWASHM_STEP_INTO && !dbgcanview(x))) {
         return SWASHM_BADCALL;
     }
     // The bounds by frame 0 of the views (dbgwalk): a Wasm frame's own
@@ -549,10 +577,16 @@ swashm_DebugInfo swashm_debuginfo(swashm_Module *m)
 {
     using namespace swashm_internal;
     swashm_DebugInfo r = {};
+    r.code      = -1;
+    r.startfunc = -1;
     if (ismodule(m) && m->debug) {
-        r.debug  = 1;
-        r.nsites = m->debug->nprobes;
-        r.bytes  = swashm_Str{m->debug->bytes, m->debug->len};
+        r.debug        = 1;
+        r.nsites       = m->debug->nprobes;
+        r.bytes        = swashm_Str{m->debug->bytes, m->debug->len};
+        r.code         = m->debug->code;
+        r.nfuncs       = m->nfuncs;
+        r.nfuncimports = m->nfuncimports;
+        r.startfunc    = m->start;
     }
     return r;
 }
@@ -600,11 +634,63 @@ swashm_DebugFunc swashm_debugfunc(swashm_Module *m, int funcidx)
     return r;
 }
 
+swashm_DebugFunc swashm_debugfuncat(swashm_Module *m, swashm_Size offset)
+{
+    using namespace swashm_internal;
+    swashm_DebugFunc none = {};
+    none.funcidx = -1;
+    if (!ismodule(m) || !m->debug || m->debug->code<0) {
+        return none;
+    }
+    ModuleDebug *g = m->debug;
+    i32          n = m->nfuncs - m->nfuncimports;
+    i32          lo = 0;
+    i32          hi = n;
+    while (lo < hi) {                       // the first entry ending past it
+        i32 mid = lo + (hi - lo)/2;
+        if ((iz)g->body[mid] + (iz)g->size[mid] <= offset) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == n) {
+        return none;
+    }
+    iz from = g->code;                      // the first entry's count too
+    if (lo) {
+        from = (iz)g->body[lo-1] + (iz)g->size[lo-1];
+    }
+    return offset>=from ? swashm_debugfunc(m, m->nfuncimports+lo) : none;
+}
+
+swashm_Frame swashm_funcinfo(swashm_Func *f)
+{
+    using namespace swashm_internal;
+    swashm_Frame r = {};
+    r.funcidx = -1;
+    r.offset  = -1;
+    if (!isfunc(f, 0)) {
+        return r;
+    }
+    r.func = f;
+    if (!f->host && f->code) {
+        swashm_Module *m = f->inst->module;
+        i32            i = (i32)f->code->funcidx;
+        r.instance = f->inst;
+        r.funcidx  = i;
+        if (m->funcnames && i<m->nfuncs) {
+            r.name = m->funcnames[i];
+        }
+    }
+    return r;
+}
+
 swashm_Size swashm_debugframes(swashm_Exec *x, swashm_DebugFrame *frames,
                                swashm_Size cap)
 {
     using namespace swashm_internal;
-    if (!isexec(x) || !x->dbgev || cap<0 || (cap && !frames)) {
+    if (!isexec(x) || !dbgcanview(x) || cap<0 || (cap && !frames)) {
         return 0;
     }
     DbgWalk w = {0, frames, cap, 0, 0, 0};
@@ -744,5 +830,14 @@ swashm_Global *swashm_globalof(swashm_Instance *inst, int index)
         return 0;
     }
     return inst->globals[index];
+}
+
+swashm_Func *swashm_funcof(swashm_Instance *inst, int index)
+{
+    using namespace swashm_internal;
+    if (!isinstance(inst) || index<0 || index>=inst->module->nfuncs) {
+        return 0;
+    }
+    return inst->funcs[index];
 }
 namespace swashm_internal {

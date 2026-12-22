@@ -81,6 +81,8 @@ struct Xstate {
     u8       *map;              // the offset map, in scratch
     i32       nmap, capmap;
     i32       mapcell, mapat;   // its last entry
+    byte     *hole;             // the largest block a growing array
+    iz        holelen;          //   left (xresize), free for another
 
     // Exception handling (M10, xlat_exn.cpp), all in scratch
     Xcatch   *catches;          // try_tables, in the order they open
@@ -91,8 +93,11 @@ struct Xstate {
     i32       nnodes, capnodes;
     i32       reftop;           // its top: the stack's traced temps, but
                                 //   for nodes at or above x->top
-    i32       refnew;           // the newest node if no map names it yet,
+    i32       refnew;           // the top node if no map names it yet,
                                 //   free to grow or shrink, else -1
+    i32       refgone;          // the node popped last, -1 for none: a
+    b32       gonefree;         //   node it would repeat takes it; free:
+                                //   it was refnew
     i32       refgrp, refat;    // the node of instruction refat's traced
                                 //   pushes, -1 for none
     RefMap   *maps;             // sorted by cell, once nnodes > 0
@@ -167,6 +172,48 @@ static Cell *xcells(Xlat *x, i32 n)
     return c;
 }
 
+// Move a growing scratch array of n entries to a block of c entries,
+// from the top of the hole if it fits, else new, and the old block is
+// the hole if larger than what remains of it. Arrays growing together,
+// such as a debug module's maps and offset map, so reuse each other's
+// blocks, and a load's scratch stays within its per-byte bound. 0
+// after recording OOM.
+template<typename T>
+static T *xresize(Xlat *x, T *a, i32 n, i32 *cap, i32 c)
+{
+    Xstate *t    = x->t;
+    iz      size = c*(iz)sizeof(T);
+    T      *r    = 0;
+    if (t->holelen >= size) {               // from the hole's top
+        byte *p = t->hole + t->holelen - size;
+        p -= (uptr)p & (alignof(T) - 1);
+        if (p >= t->hole) {
+            r = (T *)p;
+            t->holelen = p - t->hole;
+            xset(r, 0, size);
+        }
+    }
+    if (!r && !(r = makeback<T>(x->scratch, c))) {
+        fail(x->err, SWASHM_OOM, "out of memory");
+        return 0;
+    }
+    xcpy(r, a, n*(iz)sizeof(T));
+    if (*cap*(iz)sizeof(T) > t->holelen) {
+        t->hole    = (byte *)a;
+        t->holelen = *cap*(iz)sizeof(T);
+    }
+    *cap = c;
+    return r;
+}
+
+// Room for one more of n entries of a growing scratch array, doubling;
+// 0 after recording OOM.
+template<typename T>
+static T *xgrow(Xlat *x, T *a, i32 n, i32 *cap)
+{
+    return n<*cap ? a : xresize(x, a, n, cap, *cap ? 2**cap : 16);
+}
+
 static void xuleb(Xstate *t, u32 v)
 {
     do {
@@ -183,14 +230,11 @@ static void xmapadd(Xlat *x, i32 cell)
     affirm(cell>=t->mapcell && x->at>=t->mapat);
     if (t->capmap - t->nmap < 10) {
         i32 cap = t->capmap ? 2*t->capmap : 256;
-        u8 *map = makeback<u8>(x->scratch, cap);
+        u8 *map = xresize(x, t->map, t->nmap, &t->capmap, cap);
         if (!map) {
-            fail(x->err, SWASHM_OOM, "out of memory");
             return;
         }
-        xcpy(map, t->map, t->nmap);
-        t->map    = map;
-        t->capmap = cap;
+        t->map = map;
     }
     xuleb(t, (u32)(cell - t->mapcell));
     xuleb(t, (u32)(x->at - t->mapat));
@@ -234,7 +278,7 @@ static Cell *xemit(Xlat *x, i32 irop)
 {
     Xstate *t    = x->t;
     IrInfo  info = irinfo[irop];
-    if (t->gc && (info.flags & (CHARGES|CALLS))) {
+    if (t->gc && (info.flags & PAUSES)) {
         xrefsplit(x);                       // a return cell keeps its map
     }
     xaccpick(x);
@@ -246,7 +290,7 @@ static Cell *xemit(Xlat *x, i32 irop)
     if (c != x->sink) {
         i32 at = (i32)(c - t->ir);
         t->last = at;
-        if (info.flags & (TRAPS|CHARGES|CALLS)) {
+        if (info.flags & (TRAPS|PAUSES)) {
             xmapadd(x, at);
         }
         t->cand = info.flags&PRODUCES ? at : -1;

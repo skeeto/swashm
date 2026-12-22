@@ -578,7 +578,7 @@ static i32 fvmap(Rd *r, Cell *ir, i32 len, u8 *map)
         if (!l) {
             break;
         }
-        b32 need  = (irinfo[ir[i].op].flags & (TRAPS|CHARGES|CALLS)) != 0;
+        b32 need  = (irinfo[ir[i].op].flags & (TRAPS|PAUSES)) != 0;
         b32 extra = rdbyte(r)%32 == 0;
         if (need || extra) {
             u64 vals[2] = {(u64)(i - prev), rdu32(r) & 0xfffff};
@@ -1189,7 +1189,7 @@ static void fvgenexn(Rd *r, swashm_Module *m, Code *c)
             break;
         }
         u32 fl = irinfo[c->ir[i].op].flags;
-        if ((fl & (CHARGES|CALLS)) || wait || rdbyte(r)%16==0) {
+        if ((fl & PAUSES) || wait || rdbyte(r)%16==0) {
             fv.maps[0][c->nrefmaps++] = RefMap{i, rdbyte(r)%2 ? 0 : -1};
         }
         wait = (fl & CALLS) && !(fl & TERMINATOR);

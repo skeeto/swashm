@@ -37,6 +37,17 @@
 //                     instruction and, at each event, checks the views
 //                     (debughook): a mismatch fails the file
 //   --debug-every N   --debug, checking the views at every Nth event
+//   --debug-suspend N --debug, but (M16) suspending the call at every
+//                     Nth suspendable site (in no nested call), and
+//                     checking the views there, not at other events
+//                     unless --debug-every asks too: the call returns
+//                     SWASHM_DEBUGSTOP, an instantiation with its
+//                     instance, and settle views the suspended exec,
+//                     which must show the hook's frames, locals, stack
+//                     and fuel and swashm_backtrace's frames, then
+//                     resumes it at once; it also views the exec at the
+//                     other resumable stops, and refuses the idle one's
+//                     views (dbgstopped). Any mismatch fails the file
 //   --stress          test build only: GC stress mode (M11, §11.8,
 //                     swashm_Test.gcstress): every GC allocation that can
 //                     collect does, verified before and after; results
@@ -281,12 +292,13 @@
 //   - The run's digest is the sum mod 2^64, over the files that ran, of
 //     the hash of the bytes of SUITEPATH then the file's digest.
 // The fuel used is part of every action's outcome, so a digest checks
-// fuel exactly. --plain, --debug, --chunk, --reenter and --alloc change
-// nothing observable, so their digests equal the default's; --canon's differ,
-// and --canon --plain's equals --canon's (tests/CMakeLists.txt). Over
-// time, spec2's digests in both must equal tests/spec2.digest and
-// tests/spec2-canon.digest, made by this runner: a change in the fuel
-// schedule, a trap message or a canonical NaN's bits shows there.
+// fuel exactly. --plain, --debug, --debug-suspend, --chunk, --reenter
+// and --alloc change nothing observable, so their digests equal the
+// default's; --canon's differ, and --canon --plain's equals --canon's
+// (tests/CMakeLists.txt). Over time, spec2's digests in both must equal
+// tests/spec2.digest and tests/spec2-canon.digest, made by this runner:
+// a change in the fuel schedule, a trap message or a canonical NaN's
+// bits shows there.
 //
 // Exit status: 0 when every file passed (skips allowed); 1 if a command
 // failed, under --strict-swaps one swapped, under --census a load was
@@ -1729,7 +1741,10 @@ struct Runner {
     b32     census;
     i64     censuswork;             // census: work limit, percent
     b32     plain;
-    i64     debug;                  // --debug: check every Nth event, or 0
+    b32     debug;                  // --debug, --debug-every, -suspend
+    i64     dbgevery;               // --debug: check every Nth event, or 0
+    i64     dbgsuspend;             // suspend at every Nth suspendable
+                                    //   site, or 0
     Arena   dbgscratch;             // --debug: the views' scratch
     b32     canon;
     i64     chunk;                  // --chunk Q, or 0 for one grant
@@ -1780,6 +1795,18 @@ struct Block {
     b32    released;
 };
 
+// --debug: what the views showed at one moment, the hook's or a stop's,
+// frames up to a cap, frame 0's values up to a cap.
+struct DbgSaw {
+    swashm_DebugFrame frames[16];
+    swashm_Size       nframes;      // the full count, or -1
+    swashm_Size       nlocals[16];  // each frame's, as debuglocals said
+    swashm_Size       nstack[16];   //   and debugstack
+    swashm_Val        locals[64];   // frame 0's
+    swashm_Val        stack[64];
+    i64               fuel;
+};
+
 struct File {
     Runner *r;
     Output *out;
@@ -1807,6 +1834,13 @@ struct File {
     i64                   stalls;   // --chunk: resumes without progress
     i64                   dbgevents;    // --debug: events seen
     i64                   dbgbad;       //   events whose views disagreed
+    i64                   dbgsites;     // suspendable sites seen
+    i64                   dbgstops;     //   where the call suspended
+    i64                   dbgviews;     // stops and idle execs viewed
+    i64                   dbgbadviews;  //   whose views were wrong
+    b32                   dbgafter;     // the first event after a resume
+    i32                   nested;       // nested calls running on exec
+    DbgSaw                saw;          // the hook's latest views
     i64                   grants;   // --chunk: grants after the first
 
     // The running action's (or start function's) fuel
@@ -2096,10 +2130,13 @@ static Loaded loadbytes(File *f, Cmd *c, Arena *perm, Arena *tmp, Loaded r)
 {
     (void)c;                        // census only
     i64 len          = r.wasm.len;
+    i64 body         = largestbody(r.wasm);
     i64 perbyte      = f->r->debug ? SWASHM_LOAD_PERM_PER_BYTE_DEBUG :
                                      SWASHM_LOAD_PERM_PER_BYTE;
+    i64 scratchper   = f->r->debug ? SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG :
+                                     SWASHM_LOAD_SCRATCH_PER_BYTE;
     i64 permbound    = perbyte*len + SWASHM_LOAD_PERM_FIXED;
-    i64 scratchbound = SWASHM_LOAD_SCRATCH_PER_BYTE*(i64)largestbody(r.wasm) + SWASHM_LOAD_SCRATCH_FIXED;
+    i64 scratchbound = scratchper*body + SWASHM_LOAD_SCRATCH_FIXED;
     i64 scratchneed  = f->r->census ? 2*scratchbound : scratchbound;
     if (permbound>perm->end-perm->beg || scratchneed>tmp->end-tmp->beg) {
         r.toobig = 1;
@@ -2355,7 +2392,9 @@ static i32 hostreenter(swashm_Call *call)
     swashm_Val res = {};
     b32 intramp = f->intramp;       // its yields are the default mode's
     f->intramp  = 0;
+    f->nested++;
     swashm_Result r = swashm_call(call->exec, fn, &arg, 1, &res, 1);
+    f->nested--;
     f->intramp  = intramp;
     switch (r.status) {
     case SWASHM_OK:
@@ -2527,7 +2566,9 @@ static i32 hosttramp(swashm_Call *call)
     unpool(f, call->exec);
     i32 n = call->nparams>call->nresults ? call->nparams : call->nresults;
     f->intramp = 1;
+    f->nested++;
     swashm_Result r = swashm_callraw(call->exec, f->target, call->slots, n);
+    f->nested--;
     f->intramp = 0;
     r.message = toswashm(concat(f->tmp, fromswashm(r.message), {}));
     f->inner  = r;
@@ -2769,50 +2810,193 @@ static b32 definehost(File *f, Str module, Str name, swashm_Extern e)
                                      toswashm(name), e)==SWASHM_OK;
 }
 
-// --debug (M14): every exec's hook. It steps into every instruction, so
-// each site is an event, and at every Nth event checks the views, which
-// change nothing observable: every frame of a debug module reads its
-// locals, as many as the frame says, and its operand stack (whose
-// height the library checks against the probe's in a test build); frame
-// 0, at a site, is at that site's offset; a THROW reads its payload.
-// The fuel stays the default run's, so the digests do too.
-static int debughook(void *ctx, swashm_DebugEvent *e)
+// --debug: read x's views into v: every frame of a debug module reads
+// its locals, as many as the frame says, and its operand stack (whose
+// height the library checks against the probe's in a test build), and
+// frame 0's values are kept. Whether the views disagreed among
+// themselves.
+static b32 dbgread(File *f, swashm_Exec *x, DbgSaw *v)
 {
-    File        *f = (File *)ctx;
-    swashm_Exec *x = e->exec;
-    swashm_debugstep(x, SWASHM_STEP_INTO, 0);
-    if (f->dbgevents++ % f->r->debug) {
-        return SWASHM_DEBUG_CONTINUE;
-    }
-
-    swashm_DebugFrame fr[16];
-    swashm_Val        vals[64];
-    swashm_Size       n   = swashm_debugframes(x, fr, countof(fr));
-    b32               bad = n < 0;
-    n = n<countof(fr) ? n : countof(fr);
+    swashm_Val junk[countof(v->locals)];
+    v->nframes = swashm_debugframes(x, v->frames, countof(v->frames));
+    v->fuel    = swashm_fuel(x);
+    b32 bad = v->nframes < 0;
+    iz  n   = v->nframes<countof(v->frames) ? v->nframes : countof(v->frames);
     for (iz i = 0; i < n; i++) {
         Arena        a       = f->r->dbgscratch;
         swashm_Arena scratch = {a.beg, a.end};
-        swashm_Size  nl      = swashm_debuglocals(x, i, vals, countof(vals));
-        swashm_Size  ns      = swashm_debugstack(x, i, vals, countof(vals),
+        swashm_Val  *lv      = i ? junk : v->locals;
+        swashm_Val  *sv      = i ? junk : v->stack;
+        swashm_Size  nl      = swashm_debuglocals(x, i, lv, countof(junk));
+        swashm_Size  ns      = swashm_debugstack(x, i, sv, countof(junk),
                                                  scratch);
-        if (fr[i].nlocals < 0) {
+        v->nlocals[i] = nl;
+        v->nstack[i]  = ns;
+        if (v->frames[i].nlocals < 0) {
             bad |= nl!=-1 || ns!=-1;
         } else {
-            bad |= nl!=fr[i].nlocals || ns<0 || !fr[i].debug;
+            bad |= nl!=v->frames[i].nlocals || ns<0 || !v->frames[i].debug;
         }
     }
-    b32 site = e->event==SWASHM_EV_BREAK || e->event==SWASHM_EV_STEP ||
-               e->event==SWASHM_EV_PAUSE;
-    if (site) {
-        swashm_Module *m = n ? swashm_moduleof(fr[0].frame.instance) : 0;
-        bad |= !n || !fr[0].debug ||
-               swashm_debugsite(m, fr[0].frame.offset)!=fr[0].frame.offset;
+    return bad;
+}
+
+// Values the views read twice from one unchanged stack: their types and
+// bits (the library zeroes what a value doesn't fill).
+static b32 sameval(swashm_Val a, swashm_Val b)
+{
+    if (a.type != b.type) {
+        return 0;
+    } else if (a.type == SWASHM_V128) {
+        return !__builtin_memcmp(a.as.v128.bytes, b.as.v128.bytes, 16);
     }
+    return a.as.ref == b.as.ref;
+}
+
+// Whether two reads of the views agree: the frames, each one's counts,
+// frame 0's values, and the fuel.
+static b32 dbgsame(DbgSaw *a, DbgSaw *b)
+{
+    if (a->nframes!=b->nframes || a->fuel!=b->fuel) {
+        return 0;
+    }
+    iz n = a->nframes<countof(a->frames) ? a->nframes : countof(a->frames);
+    for (iz i = 0; i < n; i++) {
+        swashm_DebugFrame *p = a->frames + i;
+        swashm_DebugFrame *q = b->frames + i;
+        if (p->frame.func!=q->frame.func ||
+            p->frame.instance!=q->frame.instance ||
+            p->frame.funcidx!=q->frame.funcidx ||
+            p->frame.offset!=q->frame.offset ||
+            p->frame.name.len!=q->frame.name.len ||
+            p->debug!=q->debug || p->nlocals!=q->nlocals ||
+            a->nlocals[i]!=b->nlocals[i] || a->nstack[i]!=b->nstack[i]) {
+            return 0;
+        }
+    }
+    iz nl = n ? a->nlocals[0] : 0;
+    iz ns = n ? a->nstack[0]  : 0;
+    nl = nl<countof(a->locals) ? nl : countof(a->locals);
+    ns = ns<countof(a->stack)  ? ns : countof(a->stack);
+    for (iz i = 0; i < nl; i++) {
+        if (!sameval(a->locals[i], b->locals[i])) {
+            return 0;
+        }
+    }
+    for (iz i = 0; i < ns; i++) {
+        if (!sameval(a->stack[i], b->stack[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// --debug (M14): every exec's hook. It steps into every instruction, so
+// each site is an event, and at every Nth event (--debug-every) checks
+// the views, which change nothing observable: they agree among
+// themselves (dbgread); frame 0, at a site, is at that site's offset,
+// unmarked, as the event says; a THROW reads its payload. M16: an event
+// is suspendable just at a site with no nested call running, and the
+// first event after a resume from a suspension is not again the
+// suspension's site with the same stack and fuel (a loop's pass pays
+// fuel). --debug-suspend suspends the call at every Nth suspendable
+// site, checking the views there and keeping them in f->saw, for
+// settle to compare with the suspended exec's (dbgstopped). The fuel
+// stays the default run's, so the digests do too.
+static int debughook(void *ctx, swashm_DebugEvent *e)
+{
+    File        *f    = (File *)ctx;
+    swashm_Exec *x    = e->exec;
+    i64          ev   = f->dbgevents++;
+    b32          site = e->event==SWASHM_EV_BREAK ||
+                        e->event==SWASHM_EV_STEP  ||
+                        e->event==SWASHM_EV_PAUSE;
+    swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+    b32 bad = e->suspendable!=(site && !f->nested) || e->marks!=0;
+    if (f->dbgafter) {
+        swashm_DebugFrame fr = {};
+        swashm_Size       n  = swashm_debugframes(x, &fr, 1);
+        f->dbgafter = 0;
+        bad |= site && n==f->saw.nframes && swashm_fuel(x)==f->saw.fuel &&
+               fr.frame.offset==f->saw.frames[0].frame.offset;
+    }
+    i64 every   = f->r->dbgsuspend;
+    b32 suspend = every && e->suspendable && !(f->dbgsites++ % every);
+    b32 inspect = suspend || (f->r->dbgevery && !(ev % f->r->dbgevery));
+    if (!inspect) {
+        f->dbgbad += bad;
+        return SWASHM_DEBUG_CONTINUE;
+    }
+
+    DbgSaw *v = &f->saw;
+    bad |= dbgread(f, x, v);
+    if (site) {
+        swashm_Frame   fr0 = v->frames[0].frame;
+        swashm_Module *m   = 0;
+        if (v->nframes > 0) {
+            m = swashm_moduleof(fr0.instance);
+        }
+        bad |= v->nframes<=0 || !v->frames[0].debug ||
+               swashm_debugsite(m, fr0.offset)!=fr0.offset ||
+               swashm_debugmark(fr0.instance, fr0.offset, -1)!=0;
+    }
+    swashm_Val  vals[64];
     swashm_Size np = swashm_debugpayload(x, vals, countof(vals));
     bad |= (e->event==SWASHM_EV_THROW) != (np>=0);
     f->dbgbad += bad;
-    return SWASHM_DEBUG_CONTINUE;
+    return suspend ? SWASHM_DEBUG_SUSPEND : SWASHM_DEBUG_CONTINUE;
+}
+
+// --debug-suspend (M16): at a resumable stop, read the views of the
+// suspended exec, which must agree among themselves and with
+// swashm_backtrace's frames, and refuse the payload, the hook's alone.
+// The backtrace of a stop a host function passed on from a nested call
+// also has that call's frames, ended, before the host function's: there
+// the views are its end.
+// At a DEBUGSTOP they must also be the hook's where it suspended (no
+// fuel used since), and the steps that need the views must be accepted;
+// the step is then into, as the hook left it. Once the call is over,
+// the idle exec's views and steps must be refused (stop 0).
+static void dbgstopped(File *f, swashm_Result *stop)
+{
+    swashm_Exec *x = f->exec;
+    f->dbgviews++;
+    if (!stop) {
+        f->dbgafter = 0;            // the call's over: a new one's events
+        swashm_DebugFrame fr = {};
+        swashm_Val        v  = {};
+        f->dbgbadviews += swashm_debugframes(x, &fr, 1)!=0 ||
+                          swashm_debuglocals(x, 0, &v, 1)!=-1 ||
+                          swashm_debugstep(x, SWASHM_STEP_OVER, 0) !=
+                              SWASHM_BADCALL;
+        return;
+    }
+
+    DbgSaw       now = {};
+    b32          bad = dbgread(f, x, &now);
+    swashm_Frame bt[countof(now.frames)];
+    swashm_Size  nb = swashm_backtrace(x, bt, countof(bt));
+    iz           k  = nb - now.nframes;     // the ended frames
+    b32 passed = now.nframes>0 && now.frames[0].frame.funcidx<0 &&
+                 stop->status!=SWASHM_DEBUGSTOP;
+    bad |= nb<1 || k<0 || (k && !passed);
+    for (iz i = 0; !bad && i<now.nframes && k+i<countof(bt); i++) {
+        swashm_Frame *p = &now.frames[i].frame;
+        swashm_Frame *q = bt + k + i;
+        bad |= q->func!=p->func || q->instance!=p->instance ||
+               q->funcidx!=p->funcidx || q->offset!=p->offset;
+    }
+    swashm_Val v = {};
+    bad |= swashm_debugpayload(x, &v, 1) != -1;
+    if (stop->status == SWASHM_DEBUGSTOP) {
+        f->dbgstops++;
+        bad |= !dbgsame(&f->saw, &now);
+        bad |= swashm_debugstep(x, SWASHM_STEP_OVER, 0) != SWASHM_OK;
+        bad |= swashm_debugstep(x, SWASHM_STEP_OUT,  0) != SWASHM_OK;
+        swashm_debugstep(x, SWASHM_STEP_INTO, 0);
+        f->dbgafter = 1;
+    }
+    f->dbgbadviews += bad;
 }
 
 // Make the file's store in the runner's region, its exec and linker,
@@ -2957,15 +3141,18 @@ enum : i32 {
 };
 
 // Finish a call or instantiation: resume after the swashm module's
-// yields, and under --chunk after each OUTOFFUEL stop with another
-// grant while the budget lasts, and abandon any other resumable stop,
-// so that the exec is idle for the next command. Every grant pays at
-// least the stopped step, so a stop that used no fuel since the last,
-// and needs no more, is a stall: counted, and abandoned. (M12: a bulk
-// op that collects first moves its charge into the debt unpaid, so its
-// rerun stops again with nothing spent but a larger need, once.) The
-// message is copied into a first, since a host's trap text lives only
-// until the exec runs again.
+// yields, under --debug-suspend at once after each DEBUGSTOP (M16),
+// viewing every stop first (dbgstopped), and under --chunk after each
+// OUTOFFUEL stop with another grant while the budget lasts, and abandon
+// any other resumable stop, so that the exec is idle for the next
+// command. Every grant pays at least the stopped step, so a stop that
+// used no fuel since the last, and needs no more, is a stall: counted,
+// and abandoned. (M12: a bulk op that collects first moves its charge
+// into the debt unpaid, so its rerun stops again with nothing spent but
+// a larger need, once.) A DEBUGSTOP is neither: it uses no fuel, the
+// hook's site having paid, and leaves no trace in the outcome, so the
+// digest is the default's. The message is copied into a first, since a
+// host's trap text lives only until the exec runs again.
 static swashm_Result settle(File *f, swashm_Result r, Arena *a)
 {
     swashm_Instance *inst   = r.instance;
@@ -2973,7 +3160,12 @@ static swashm_Result settle(File *f, swashm_Result r, Arena *a)
     i64              last   = -1;
     i64              lneed  = 0;
     while (r.resumable) {
-        if (r.status==SWASHM_YIELDED && yields<MAXYIELDS) {
+        if (f->r->dbgsuspend) {
+            dbgstopped(f, &r);
+        }
+        if (r.status==SWASHM_DEBUGSTOP && f->r->dbgsuspend) {
+            // resumed past the site: not a yield, a grant, or a stall
+        } else if (r.status==SWASHM_YIELDED && yields<MAXYIELDS) {
             yields++;
         } else if (r.status==SWASHM_OUTOFFUEL && f->r->chunk) {
             i64 used = spent(f);
@@ -3002,6 +3194,9 @@ static swashm_Result settle(File *f, swashm_Result r, Arena *a)
     if (r.resumable) {
         swashm_abandon(f->exec);
     }
+    if (f->r->dbgsuspend) {
+        dbgstopped(f, 0);
+    }
     return r;
 }
 
@@ -3016,6 +3211,7 @@ static swashm_Result makeinstance(File *f, swashm_Module *m, Arena *a)
     if (r.status == SWASHM_OK) {
         meterstart(f);
         r    = swashm_instantiate(f->exec, m, imports, n);
+        f->dbgbadviews += r.status==SWASHM_DEBUGSTOP && !r.instance;
         r    = settle(f, r, a);
         used = spent(f);
     }
@@ -3789,14 +3985,24 @@ static void summary(File *f)
 static void endfile(File *f)
 {
     Output *o = f->out;
-    if (f->dbgbad || (f->r->debug && f->r->verbose)) {
+    if (f->dbgbad || f->dbgbadviews || (f->r->debug && f->r->verbose)) {
         print(o, f->path);
         print(o, ": debug: ");
         print(o, f->dbgbad);
         print(o, " of ");
         print(o, f->dbgevents);
-        print(o, " events had views that disagreed\n");
-        f->n.failed += f->dbgbad != 0;
+        print(o, " events had views that disagreed");
+        if (f->r->dbgsuspend) {
+            print(o, ", ");
+            print(o, f->dbgbadviews);
+            print(o, " of ");
+            print(o, f->dbgviews);
+            print(o, " stops and idle execs (");
+            print(o, f->dbgstops);
+            print(o, " suspensions)");
+        }
+        print(o, "\n");
+        f->n.failed += f->dbgbad || f->dbgbadviews;
     }
     if (f->stalls) {
         print(o, f->path);
@@ -5109,6 +5315,9 @@ static Str usagetext =
 "  --plain          plain translation (test build)\n"
 "  --debug          load for debugging; step and inspect every instruction\n"
 "  --debug-every N  --debug, inspecting at every Nth event\n"
+"  --debug-suspend N\n"
+"                   --debug, suspending and inspecting at every Nth site\n"
+"                   that may suspend, resuming at once\n"
 "  --stress         GC stress mode: collect at every allocation (test build)\n"
 "  --gcstress N     GC stress mode N: 1 major, 2 minor, 3 minor and every\n"
 "                   store buffer overflowing (test build)\n"
@@ -5203,10 +5412,11 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
                    a=="--census-work" || a=="--expect-commands" ||
                    a=="--expect-passed" || a=="--gcmax" ||
                    a=="--gcyoung" || a=="--gcstress" ||
-                   a=="--debug-every") {
+                   a=="--debug-every" || a=="--debug-suspend") {
             i64 n = parsecount(value);
             if (n<0 || (a=="--chunk" && !n) ||
                 (a=="--debug-every" && !n) ||
+                (a=="--debug-suspend" && !n) ||
                 (a=="--census-work" && n>100) ||
                 (a=="--gcstress" && (n<1 || n>3))) {
                 return usage(err, "bad value for", a);
@@ -5230,7 +5440,11 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
             } else if (a == "--gcstress") {
                 r.stress = (i32)n;
             } else if (a == "--debug-every") {
-                r.debug = n;
+                r.debug    = 1;
+                r.dbgevery = n;
+            } else if (a == "--debug-suspend") {
+                r.debug      = 1;
+                r.dbgsuspend = n;
             }
             i++;
         } else if (a == "--reenter") {
@@ -5253,7 +5467,7 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
         } else if (a == "--plain") {
             r.plain = 1;
         } else if (a == "--debug") {
-            r.debug = r.debug ? r.debug : 1;
+            r.debug = 1;
         } else if (a == "--stress") {
             r.stress = 1;
         } else if (a == "--canon") {
@@ -5269,6 +5483,9 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
         } else {
             return usage(err, "unknown option", a);
         }
+    }
+    if (r.debug && !r.dbgevery && !r.dbgsuspend) {
+        r.dbgevery = 1;             // plain --debug: every event
     }
     if (self) {
         return selftest(&r, mem);

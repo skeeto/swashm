@@ -621,7 +621,8 @@ static void unit_vwork(VT *t)
     t->work = 0;
 }
 
-// The frame bound, and scratch within §5.5's 96 B a body byte + 4 MiB.
+// The frame bound, and the validator's scratch within 96 B a body byte
+// + 4 MiB, §5.5's bound before M16 and tighter than it now.
 static void unit_vframe(VT *t)
 {
     VCASE(t, SWASHM_LIMIT, "function frame too large",

@@ -349,6 +349,11 @@ enum : u32 {
     ACCC        = 1u<<11,       //   that slot; never a branch target
     LINKED      = 1u<<12,       // only linkcode's pick, never in input IR,
                                 //   which verify() rejects (§6.13)
+    SUSPENDS    = 1u<<13,       // a debug stop may suspend the exec here
+                                //   (PROBE, M16): a pause point, as a
+                                //   charge or call is
+    PAUSES      = CHARGES|CALLS|SUSPENDS,   // pause points: offset map
+                                //   entries, and reference maps (§11.7)
     X1FUNC   = XK_FUNC<<16,   X1CODE   = XK_CODE<<16,   X1TYPE = XK_TYPE<<16,
     X1TABLE  = XK_TABLE<<16,  X1FTABLE = XK_FTABLE<<16, X1MEM  = XK_MEM<<16,
     X1GLOBAL = XK_GLOBAL<<16, X1ELEM   = XK_ELEM<<16,   X1DATA = XK_DATA<<16,
@@ -690,7 +695,9 @@ struct Clause {                 // 3.0
 // byte. So a span may cover untraced slots too: those words are scanned
 // conservatively, which, every candidate going through exnget, can only
 // keep an object alive longer (§11.7, as a return cell's map does).
-// Nodes: the translator extends its newest node until a map names it.
+// Nodes: the translator extends its newest node until a map names it,
+// and a node may be the top of maps at cells it left and came back to,
+// when a push replaced it with the same span over the same node.
 // Reflocals: one span covers every traced param, then a span per run of
 // traced declared locals, ascending and disjoint.
 struct RefNode { u16 slot, n; i32 up; };
@@ -744,7 +751,8 @@ struct Code {                   // one translated function, shared by instances
 // site. A function's sites are first[i] up to first[i+1], i the defined
 // function's index, and its body is bytes[body[i], body[i]+size[i]), from
 // its locals to its end, its first instruction at start[i]. bytes is the
-// whole input, borrowed under SWASHM_LOAD_BORROW, else a copy.
+// whole input, borrowed under SWASHM_LOAD_BORROW, else a copy; code the
+// code section's payload offset, its entries' count first, or -1 (M16).
 struct ModuleDebug {
     i32  nprobes;
     u32 *offsets;               // per site: its instruction's byte offset
@@ -753,6 +761,7 @@ struct ModuleDebug {
     u32 *body, *size, *start;   // [ndefined]
     u8  *bytes;
     iz   len;
+    iz   code;
 };
 
 struct ModuleObj {
@@ -953,6 +962,8 @@ enum : u32 {                    // object magic: "s" and three letters, LE
     M_TAG      = 0x47415473,    // "sTAG"
     M_TYPE     = 0x50595473,    // "sTYP"
     M_LINKER   = 0x4b4e4c73,    // "sLNK"
+    M_DEBUGLOCK = 0x4b4c4473,   // "sDLK": a store's while a debug hook
+                                //   runs (M16), for its pure readers
 };
 
 // A canonical value type (§4.3) is a u64, in CanonType.vals and the
@@ -1635,6 +1646,8 @@ struct ExecObj {
     b32              dbgabort;  // the hook aborted: every call ends
     b32              dbgfueled; // dbgfuel declined a throw's charge,
                                 //   for dbgrun: its stop is reported
+    b32              dbgpast;   // M16: suspended by the hook at the
+                                //   PROBE at r.ip: resume runs on after it
     swashm_DebugEvent *dbgev;   // the hook's event while it runs, else 0
     u64             *dbgpay;    //   THROW: the payload's slots
     swashm_Exec     *next;      // the store's list
@@ -2301,14 +2314,16 @@ static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
 // an exception's unwinding. Both return SWASHM_OK to go on, else
 // SWASHM_INTERRUPTED: an abort, the call to end, noresume set.
 // dbgsettle settles x's debug state as activation d ends (enter).
-// dbgisprobe: is ip, of a debug module's code, a PROBE?
+// dbgoffset: the offset of a debug module's instruction holding a cell
+// of c, by binary search of its sites, for swashm_backtrace (M16: the
+// probes' entries made the offset map's linear decode longer).
 enum : i32 { DBG_PROBE = 1000 };    // run()'s status for a PROBE's stop
 [[gnu::noinline]] static i32  dbgrun(swashm_Exec *, i32 status);
 [[gnu::noinline]] static i32  dbgfuel(swashm_Exec *, i64 need);
 [[gnu::noinline]] static i32  dbgthrow(swashm_Exec *, swashm_Tag *,
                                        u64 *payload, b32 caught);
 [[maybe_unused]] static void dbgsettle(swashm_Exec *, i32 d);
-[[maybe_unused]] static b32  dbgisprobe(Cell *ip);
+[[maybe_unused]] static iz   dbgoffset(swashm_Module *, Code *, i64 cell);
 [[gnu::noinline]]
 static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1);
                                                 // src == fp moves nothing

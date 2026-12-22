@@ -142,6 +142,9 @@ struct Decode {                 // one load: the Loader, and module.cpp's own
     u32        datacount;
     i32        nrefs;           // bits in ld.refs
     swashm_Str namesec;         // the first "name" section's payload
+    iz         code;            // M16: the code section's payload offset
+    iz         custombytes;     // M16: custom sections' bytes but "name"'s,
+                                //   ids and sizes included (the perm bound)
 };
 
 struct Const {                  // what constant found
@@ -2168,7 +2171,8 @@ static void datasection(Decode *d, Reader *r)
 
 // A custom section: a name that must fit, then bytes the module keeps
 // with SWASHM_LOAD_CUSTOM. The first "name" section is remembered.
-static void customsection(Decode *d, Reader *r, u8 *beg, u32 size)
+// p is the section's id byte, for the perm bound's count.
+static void customsection(Decode *d, Reader *r, u8 *p, u8 *beg, u32 size)
 {
     swashm_Module *m    = d->ld.m;
     swashm_Str     name = readname(r);
@@ -2186,6 +2190,9 @@ static void customsection(Decode *d, Reader *r, u8 *beg, u32 size)
 
     if (!d->namesec.data && streq(name, cstr("name"))) {
         d->namesec = data;              // data is never null: found
+    }
+    if (!streq(name, cstr("name"))) {
+        d->custombytes += (beg - p) + (iz)size;
     }
     if ((d->ld.flags & SWASHM_LOAD_CUSTOM) && m->ncustoms<d->capcustoms) {
         swashm_Custom *c = m->customs + m->ncustoms++;
@@ -2337,7 +2344,7 @@ static void sections(Decode *d)
         d->secend = (beg - ld->base) + size;
 
         switch (id) {
-        case 0:  customsection(d, &r, beg, size);  break;
+        case 0:  customsection(d, &r, p, beg, size);   break;
         case 1:  typegroups(ld, &r);               break;
         case 2:  importsection(d, &r, 0);          break;
         case 3:  functionsection(d, &r);           break;
@@ -2347,7 +2354,8 @@ static void sections(Decode *d)
         case 7:  exportsection(d, &r);             break;
         case 8:  startsection(d, &r);              break;
         case 9:  elemsection(d, &r);               break;
-        case 10: codesection(d, &r);               break;
+        case 10: d->code = beg - ld->base;
+                 codesection(d, &r);               break;
         case 11: datasection(d, &r);               break;
         case 12: datacountsection(d, &r);          break;
         case 13: tagsection(d, &r);                break;
@@ -2518,13 +2526,15 @@ static u32 features(u32 f)
     return f & implemented;
 }
 
-// The debug module's own copy of its input, unless borrowed (M14).
+// The debug module's own copy of its input, unless borrowed (M14), and
+// its code section's offset (M16; none is offset 0, the header's).
 static void debugfinish(swashm_Module *m, Arena *perm, swashm_Str wasm,
-                        Err *e)
+                        iz code, Err *e)
 {
     ModuleDebug *g = m->debug;
     g->bytes = wasm.data;
     g->len   = wasm.len;
+    g->code  = code ? code : -1;
     if (!(m->flags & SWASHM_LOAD_BORROW) && wasm.len) {
         g->bytes = (u8 *)makebytes(perm, wasm.len, 1);
         if (!g->bytes) {
@@ -2601,7 +2611,7 @@ static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
              "build with -ffp-contract=off");
     }
     if (!e.status && m->debug) {
-        debugfinish(m, perm, wasm, &e);
+        debugfinish(m, perm, wasm, d.code, &e);
     }
     if (!e.status) {
         for (i32 i = 0; i < d.ndefined; i++) {
@@ -2610,7 +2620,10 @@ static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
         #ifdef SWASHM_TEST
         iz perbyte = m->debug ? SWASHM_LOAD_PERM_PER_BYTE_DEBUG
                               : SWASHM_LOAD_PERM_PER_BYTE;
-        affirm(perm->beg - (byte *)m <= perbyte*wasm.len + SWASHM_LOAD_PERM_FIXED);
+        iz custom  = d.custombytes;
+        affirm(perm->beg - (byte *)m <= perbyte*(wasm.len - custom) +
+               SWASHM_LOAD_PERM_PER_CUSTOM_BYTE*custom +
+               SWASHM_LOAD_PERM_FIXED);
         #endif
     }
 
