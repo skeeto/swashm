@@ -9222,10 +9222,10 @@ CPU-hours each: `fuzz_run` (2.00), `fuzz_debug` (2.07), `fuzz_api`
 `fuzz_gc` (2.09) and `fuzz_chaos` (2.01), no findings. Earlier rounds
 found a GCC warning, timeouts and harness faults, all fixed (§17). The
 reviews: three rounds by independent agents, each finding verified by
-another, and each fixed or answered (§17). biron passed the matrix at
-bbb722c2, before the last backtrace changes and the fix, and didn't
-answer for the final code: its run is owed. Round r1 PASSES on every
-reachable host.
+another, and each fixed or answered (§17). biron (i9-12900,
+x86-64) was off the network and ran after the landing, on the same
+code: Debug and Release, every test, 4289/4289, no warnings, and the
+same two digests. Round r1 PASSES.
 
 ### 12.3 Interfaces
 
@@ -15499,9 +15499,9 @@ Additions from the review of this design, binding on implementers:
     without, side by side, so the machine's load, not the code; the
     stress tests now have the digests' limits.
 - **M16 gate round r1** (2026-12-22, branch m16, code e5db0846; §12.2):
-  every item passes on every reachable host, for M16 and the fix below
-  together. G-fuzz 2 CPU-hours on seven targets, clean. biron, which
-  passed at bbb722c2, didn't answer for the final code.
+  every item passes on every host, for M16 and the fix below together.
+  G-fuzz 2 CPU-hours on seven targets, clean. biron ran after the
+  landing, on the same code.
 - **The forged-function fix (the M16 review's hole, 2026-12-21)**, on
   master after M16, written against its WIP tip addf2477 and gated with
   it (§12.2 "M16 gate round r1"; §4.7, §9.1 I9, §11.6, §11.8, §13
