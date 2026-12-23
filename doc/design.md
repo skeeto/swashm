@@ -3856,7 +3856,7 @@ read. `swashm.h`'s "Debugging" governs; §13 record 54 has the choices.
   `CONTINUE`. `dbgcall` tests it first, then `CONTINUE`; anything else
   aborts, as before.
 - **The status.** `SWASHM_DEBUGSTOP`, after `YIELDED`, so `BADCALL`
-  moved from 13 to 14, source-compatibly, and stays last, as the
+  moved from 12 to 13, source-compatibly, and stays last, as the
   tests expect. `isstop`, `runresult`
   and `swashm_statusname` know it. It is distinct from `YIELDED` so
   that a host's own yield handling never meets it, and a host function
