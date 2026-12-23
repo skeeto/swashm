@@ -395,6 +395,18 @@ swashm_Type swashm_storetype(swashm_Store *s, swashm_Module *m,
     return cvpublic(nullable ? cv|VT_NULLABLE : cv);
 }
 
+swashm_Type swashm_instancetype(swashm_Instance *inst, swashm_Size typeidx,
+                                int nullable)
+{
+    using namespace swashm_internal;
+    if (!isinstance(inst) || typeidx<0 ||
+        typeidx>=(swashm_Size)inst->module->ntypes) {
+        return 0;
+    }
+    u64 cv = VT_CONCRETE | (u64)inst->types[typeidx]->id<<CV_INDEX;
+    return cvpublic(nullable ? cv|VT_NULLABLE : cv);
+}
+
 swashm_FuncType *swashm_importtype(swashm_Store *s, swashm_Module *m,
                                    swashm_Size i)
 {
@@ -632,33 +644,9 @@ swashm_Extern swashm_exportat(swashm_Instance *inst, swashm_Size i)
     }
     return exportext(inst, i);
 }
-namespace swashm_internal {
 
-#ifdef SWASHM_TEST
-}   // namespace swashm_internal
-// build makes every table and global before any phase can fail, so a
-// failed or suspended instance has them all.
-swashm_Table *swashm_testtable(swashm_Instance *inst, int index)
-{
-    using namespace swashm_internal;
-    if (!isinstance(inst) || index<0 || index>=inst->module->ntables) {
-        return 0;
-    }
-    return inst->tables[index];
-}
-
-swashm_Global *swashm_testglobal(swashm_Instance *inst, int index)
-{
-    using namespace swashm_internal;
-    if (!isinstance(inst) || index<0 || index>=inst->module->nglobals) {
-        return 0;
-    }
-    return inst->globals[index];
-}
-namespace swashm_internal {
-#endif
-
-}   // namespace swashm_internal
+// build makes every memory, table and global before any phase can fail,
+// so a failed or suspended instance has them all.
 swashm_Memory *swashm_memoryof(swashm_Instance *inst, int index)
 {
     using namespace swashm_internal;
@@ -666,6 +654,15 @@ swashm_Memory *swashm_memoryof(swashm_Instance *inst, int index)
         return 0;
     }
     return inst->mems[index];
+}
+
+swashm_Table *swashm_tableof(swashm_Instance *inst, int index)
+{
+    using namespace swashm_internal;
+    if (!isinstance(inst) || index<0 || index>=inst->module->ntables) {
+        return 0;
+    }
+    return inst->tables[index];
 }
 
 swashm_ExternType swashm_externtype(swashm_Extern e)

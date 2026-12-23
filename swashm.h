@@ -809,8 +809,9 @@ swashm_Extern swashm_exportat(swashm_Instance *, swashm_Size i);
 // work on their caller's memory. 0 if out of range.
 swashm_Memory *swashm_memoryof(swashm_Instance *, int index);
 
-// An instance's global by index, likewise, imports included.
+// An instance's global or table by index, likewise, imports included.
 swashm_Global *swashm_globalof(swashm_Instance *, int index);
+swashm_Table  *swashm_tableof(swashm_Instance *, int index);
 
 // An instance's function by index, likewise, imports included: an
 // import is the function it was given (M16, for naming a funcref by the
@@ -1101,6 +1102,12 @@ swashm_Field swashm_modulefield(swashm_Module *, swashm_Size typeidx,
 // a store, so they share the first one's index.
 swashm_Size swashm_moduletypeof(swashm_Instance *, swashm_Type t);
 
+// The reverse: the store-relative type of the instance's module's type
+// typeidx, as swashm_storetype gives it, but only read, so it works in a
+// debug hook and never runs out of memory. 0 if there is none.
+swashm_Type swashm_instancetype(swashm_Instance *, swashm_Size typeidx,
+                                int nullable);
+
 // A new array of a concrete array type of the exec's store
 // (swashm_storetype) with len elements, each zero (null for
 // references). From a host function pass its swashm_Call; between
@@ -1203,16 +1210,17 @@ swashm_Size swashm_backtrace(swashm_Exec *, swashm_Frame *, swashm_Size cap);
 // are misuse but for the readers. What it may call: the debug views
 // below, swashm_debugmark, swashm_debugstep, the readers of stored state
 // (swashm_globalget, swashm_membytes, swashm_memoryof, swashm_globalof,
-// swashm_funcof, swashm_funcinfo, swashm_tablesize, swashm_tableget,
-// swashm_export, module introspection), of GC objects and exceptions
-// (swashm_gckind, swashm_gcinfo, swashm_gcget, swashm_typefield,
-// swashm_moduletypeof, swashm_arrayview, read-only there with mut 0,
-// swashm_rootget, swashm_exntag, swashm_exnargs), and swashm_fuel and
-// swashm_setfuel. The hook observes: swashm_globalset, swashm_tableset
-// and writes to memory are not for it, by this rule. A stop at a site
-// clears the step and the pause, so a step lasts until the next one;
-// the other events leave them, and the hook may change them. A call's
-// step ends with it, if it doesn't suspend, or its abandonment.
+// swashm_tableof, swashm_funcof, swashm_funcinfo, swashm_tablesize,
+// swashm_tableget, swashm_export, module introspection), of GC objects
+// and exceptions (swashm_gckind, swashm_gcinfo, swashm_gcget,
+// swashm_typefield, swashm_moduletypeof, swashm_instancetype,
+// swashm_arrayview, read-only there with mut 0, swashm_rootget,
+// swashm_exntag, swashm_exnargs), and swashm_fuel and swashm_setfuel.
+// The hook observes: swashm_globalset, swashm_tableset and writes to
+// memory are not for it, by this rule. A stop at a site clears the step
+// and the pause, so a step lasts until the next one; the other events
+// leave them, and the hook may change them. A call's step ends with it,
+// if it doesn't suspend, or its abandonment.
 //
 // The hook returns CONTINUE, SUSPEND or ABORT. SUSPEND suspends the call
 // at BREAK, STEP or PAUSE in the store's only running call: the bottom

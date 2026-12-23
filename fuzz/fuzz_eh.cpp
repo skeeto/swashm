@@ -51,7 +51,7 @@
 //     missed shows as a freed reachable exception, a dead result, a
 //     dead argument, or runs that differ;
 //   - the reachable set: the exnrefs in the instance's globals and
-//     tables, in any state (swashm_testglobal, swashm_testtable: a
+//     tables, in any state (swashm_globalof, swashm_tableof: a
 //     failed start's are roots too), Result.exn, and the exnref
 //     arguments of each of those, to a fixed point. Every one is
 //     live after the collection (swashm_exntag nonzero), and the heap
@@ -175,11 +175,11 @@ static void reachable(EhRun *e, u64 exn)
     // Ready or not, its globals and tables are roots, so not through
     // swashm_exportat, which sees only a ready instance's: a start
     // function may store an exception, then trap or throw.
-    for (i32 i = 0; r->inst && swashm_testglobal(r->inst, i); i++) {
-        addval(s, swashm_globalget(swashm_testglobal(r->inst, i)));
+    for (i32 i = 0; r->inst && swashm_globalof(r->inst, i); i++) {
+        addval(s, swashm_globalget(swashm_globalof(r->inst, i)));
     }
-    for (i32 i = 0; r->inst && swashm_testtable(r->inst, i); i++) {
-        swashm_Table *t = swashm_testtable(r->inst, i);
+    for (i32 i = 0; r->inst && swashm_tableof(r->inst, i); i++) {
+        swashm_Table *t = swashm_tableof(r->inst, i);
         u64 size = swashm_tablesize(t);
         for (u64 k = 0; k<size && k<SMITH_TABLEELEMS; k++) {
             addval(s, swashm_tableget(t, k));

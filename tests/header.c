@@ -132,11 +132,13 @@ int header_debug(swashm_Exec *x, swashm_Instance *inst,
     swashm_Field      f     = swashm_typefield(s, gc.type, 0);
     swashm_Field      mf    = swashm_modulefield(m, 0, 0);
     swashm_Size       t     = swashm_moduletypeof(inst, gc.type);
+    swashm_Type       it    = swashm_instancetype(inst, t, 1);
+    swashm_Table     *tab   = swashm_tableof(inst, 0);
     swashm_Result     r;
     swashm_debughook(x, hook, 0);
     swashm_debugstep(x, SWASHM_STEP_INTO, SWASHM_MARK_STMT);
     r = swashm_resume(x);
-    return (r.status==SWASHM_DEBUGSTOP) + info.debug + (int)info.nsites +
+    return (r.status==SWASHM_DEBUGSTOP) + (it!=0) + (tab!=0) + info.debug + (int)info.nsites +
            (int)info.code + info.nfuncs + info.nfuncimports +
            info.startfunc + fn.funcidx + frame.funcidx + gc.kind +
            (int)gc.len + (int)v.type + (int)f.type + f.mut + (int)mf.type +

@@ -95,18 +95,6 @@ swashm_TestGc swashm_testgc(struct swashm_Store *);
 // objects promoted earlier that have died since; a major frees those.
 swashm_TestGc swashm_testgcminor(struct swashm_Store *);
 
-struct swashm_Instance;     // swashm.h's swashm_Instance
-struct swashm_Table;        // swashm.h's swashm_Table
-struct swashm_Global;       // swashm.h's swashm_Global
-
-// The instance's table or global at a module index, imports first, in
-// any state: unlike swashm_exportat, also when instantiation failed
-// (its start function trapped or threw) or is suspended, whose tables
-// and globals stay in the store, roots of its exception heap. Null for
-// anything but an instance or an index out of range.
-struct swashm_Table  *swashm_testtable(struct swashm_Instance *, int index);
-struct swashm_Global *swashm_testglobal(struct swashm_Instance *, int index);
-
 #ifdef __cplusplus
 }
 #endif

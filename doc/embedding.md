@@ -1866,10 +1866,11 @@ The hook may take as long as it likes: a debugger waits there for its
 user, unless the call can suspend (below). Meanwhile the store is
 locked for reading: calls into it are misuse, which most refuse with
 `SWASHM_BADCALL` or 0, but for the readers `swashm.h` lists: globals,
-memory bytes, tables, exports, functions by index (`swashm_funcof`,
-`swashm_funcinfo`), the GC object and exception readers
-(`swashm_gckind`, `swashm_gcinfo`, `swashm_gcget`,
-`swashm_typefield`, `swashm_moduletypeof`, `swashm_rootget`,
+memory bytes, tables (`swashm_tableof`), exports, functions by index
+(`swashm_funcof`, `swashm_funcinfo`), the GC object and exception
+readers (`swashm_gckind`, `swashm_gcinfo`, `swashm_gcget`,
+`swashm_typefield`, `swashm_moduletypeof`, `swashm_instancetype`,
+`swashm_rootget`,
 `swashm_arrayview` with `mut` 0, `swashm_exntag`, `swashm_exnargs`),
 `swashm_fuel`, `swashm_setfuel` and the debug calls. Nothing in the
 store allocates or collects meanwhile. The hook observes: it doesn't
@@ -1971,9 +1972,9 @@ int breakat(swashm_Instance *inst, int funcidx)
 `swashm_debugframes` lists the live stack as `swashm_backtrace` lists a
 stop's, innermost first, host functions included; each frame of a debug
 module adds its locals (`swashm_debuglocals`) and operand stack
-(`swashm_debugstack`). `swashm_globalof` reaches an instance's globals
-by index, exported or not, `swashm_funcof` its functions, imports
-included, and `swashm_funcinfo` names a function by its defining
+(`swashm_debugstack`). `swashm_globalof` and `swashm_tableof` reach an
+instance's globals and tables by index, exported or not,
+`swashm_funcof` its functions, imports included, and `swashm_funcinfo` names a function by its defining
 instance and index, so a debugger can name a function value or an
 import. The two lists differ after one kind of stop: when a host
 function passes on a nested call's `OUTOFFUEL` or other stop,
@@ -2181,7 +2182,9 @@ struct fields and array elements, and an object's runtime type:
   `swashm_modulefield` the same from a module's type index, before any
   instance. `swashm_moduletypeof` maps a store type back to the
   instance's first type index of it, for the names a source layer
-  keeps by index.
+  keeps by index, and `swashm_instancetype` goes the other way: it is
+  `swashm_storetype` for a type an instance already has, and only
+  reads, so it works in the hook.
 
 They work between calls, on a suspended exec's values, and in the hook,
 where `FAULT` and `THROW`, which can't suspend, need them most. The

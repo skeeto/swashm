@@ -741,16 +741,14 @@ static void test_init(void)
     EXPECT(!swashm_tableget(t, 2).as.func);
     EXPECT(!swashm_export(res.instance, S("f")).kind);
     EXPECT(!swashm_membytes(mem).data[0]);
-    #if SWASHM_API_PLAIN
-    // The test hooks still see a failed instance's tables, the
-    // exception heap's roots, by module index: here only the import
+    // A failed instance's tables are still there by module index, here
+    // only the import
     EXPECT(!swashm_exportat(res.instance, 0).kind);
-    EXPECT(swashm_testtable(res.instance, 0) == t);
-    EXPECT(!swashm_testtable(res.instance, 1));
-    EXPECT(!swashm_testtable(res.instance, -1));
-    EXPECT(!swashm_testglobal(res.instance, 0));
-    EXPECT(!swashm_testtable(0, 0) && !swashm_testglobal(0, 0));
-    #endif
+    EXPECT(swashm_tableof(res.instance, 0) == t);
+    EXPECT(!swashm_tableof(res.instance, 1));
+    EXPECT(!swashm_tableof(res.instance, -1));
+    EXPECT(!swashm_globalof(res.instance, 0));
+    EXPECT(!swashm_tableof(0, 0) && !swashm_globalof(0, 0));
 
     swashm_Module *dm = LOAD(dataoobwasm);
     swashm_Extern dimp = ext(SWASHM_EXTERN_MEMORY, mem);
@@ -5898,6 +5896,83 @@ static void m16layout(swashm_Module *m)
     EXPECT(ld.module && swashm_debuginfo(ld.module).bytes.len==CLEN);
 }
 
+// (module
+//   (import "m" "t" (table 1 funcref))
+//   (table $t 2 4 funcref)
+//   (elem (table $t) (i32.const 0) func $a)
+//   (func $a)
+//   (func $b)
+//   (func (export "swap")
+//     (table.set $t (i32.const 0) (ref.func $b))
+//     (drop (table.grow $t (ref.func $a) (i32.const 1)))
+//     (unreachable))
+//   (elem declare func $b))
+static unsigned char m16tablewasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+    0x00, 0x00, 0x02, 0x09, 0x01, 0x01, 0x6d, 0x01, 0x74, 0x01, 0x70, 0x00,
+    0x01, 0x03, 0x04, 0x03, 0x00, 0x00, 0x00, 0x04, 0x05, 0x01, 0x70, 0x01,
+    0x02, 0x04, 0x07, 0x08, 0x01, 0x04, 0x73, 0x77, 0x61, 0x70, 0x00, 0x02,
+    0x09, 0x0d, 0x02, 0x02, 0x01, 0x41, 0x00, 0x0b, 0x00, 0x01, 0x00, 0x03,
+    0x00, 0x01, 0x01, 0x0a, 0x19, 0x03, 0x02, 0x00, 0x0b, 0x02, 0x00, 0x0b,
+    0x11, 0x00, 0x41, 0x00, 0xd2, 0x01, 0x26, 0x01, 0xd2, 0x00, 0x41, 0x01,
+    0xfc, 0x0f, 0x01, 0x1a, 0x00, 0x0b,
+};
+
+typedef struct {
+    swashm_Instance *inst;
+    int              faults;
+} M16Table;
+
+static int m16tablehook(void *ctx, swashm_DebugEvent *e)
+{
+    M16Table        *c    = (M16Table *)ctx;
+    swashm_Instance *inst = c->inst;
+    if (e->event != SWASHM_EV_FAULT) {
+        return SWASHM_DEBUG_SUSPEND;
+    }
+    c->faults++;
+    swashm_Table *t = swashm_tableof(inst, 1);
+    EXPECT(t && swashm_tablesize(t)==3);
+    EXPECT(swashm_tableget(t, 0).as.func == swashm_funcof(inst, 1));
+    EXPECT(!swashm_tableget(t, 1).as.func);
+    EXPECT(swashm_tableget(t, 2).as.func == swashm_funcof(inst, 0));
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+// An unexported table by index, as a debugger reads it: on a suspended
+// exec, then in the hook once the code has changed it
+static void m16tables(swashm_Store *s, swashm_Exec *x)
+{
+    swashm_Module *m = M16LOAD(m16tablewasm, SWASHM_LOAD_DEBUG, 0);
+    swashm_ExternType tt = limits(SWASHM_EXTERN_TABLE, SWASHM_FUNCREF,
+                                  1, 1, SWASHM_HASMAX);
+    swashm_Table *t = swashm_newtable(s, &tt, typed(SWASHM_FUNCREF));
+    EXPECT(m && t);
+    if (!m || !t) {
+        return;
+    }
+    swashm_Extern imp = ext(SWASHM_EXTERN_TABLE, t);
+    swashm_Result res = swashm_instantiate(x, m, &imp, 1);
+    EXPECT(res.status == SWASHM_OK);
+    if (!res.instance) {
+        return;
+    }
+    M16Table c = {res.instance, 0};
+    EXPECT(swashm_tableof(c.inst, 0) == t);
+    EXPECT(!swashm_tableof(c.inst, 2) && !swashm_tableof(c.inst, -1));
+    swashm_debughook(x, m16tablehook, &c);
+    EXPECT(swashm_debugstep(x, SWASHM_STEP_INTO, 0) == SWASHM_OK);
+    res = swashm_call(x, exportfunc(c.inst, "swap"), 0, 0, 0, 0);
+    EXPECT(res.status == SWASHM_DEBUGSTOP);
+    t = swashm_tableof(c.inst, 1);
+    EXPECT(t && swashm_tablesize(t)==2);
+    EXPECT(swashm_tableget(t, 0).as.func == swashm_funcof(c.inst, 0));
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+    EXPECT(c.faults == 1);
+    swashm_debughook(x, 0, 0);
+}
+
 // Function identity: funcinfo and funcof
 static void m16funcs(swashm_Exec *x, swashm_Instance *inst, swashm_Func *cb)
 {
@@ -6510,6 +6585,10 @@ static void m16gcfault(swashm_Exec *x)
     EXPECT(av.data && av.len==3 && av.size==1 && !av.mut);
     EXPECT(swashm_rootget(s, m16root) == swashm_i31(12));
     EXPECT(swashm_moduletypeof(0, gi.type) == -1);
+    swashm_DebugFrame fr;
+    EXPECT(swashm_debugframes(x, &fr, 1) >= 1);
+    EXPECT(swashm_instancetype(fr.frame.instance, 0, 0) == m16st);
+    EXPECT(swashm_instancetype(fr.frame.instance, 1, 0) == m16bt);
 
     EXPECT(!swashm_root(s, m16sw));
     swashm_Call call;
@@ -6776,7 +6855,12 @@ static void m16gc(void)
         EXPECT(t && tn);
         EXPECT(swashm_moduletypeof(ti, t) == want);
         EXPECT(swashm_moduletypeof(ti, tn) == want);
+        EXPECT(swashm_instancetype(ti, i, 0) == t);
+        EXPECT(swashm_instancetype(ti, i, 1) == tn);
     }
+    EXPECT(!swashm_instancetype(ti, ntypes, 0));
+    EXPECT(!swashm_instancetype(ti, -1, 0));
+    EXPECT(!swashm_instancetype(0, 0, 0));
     EXPECT(swashm_moduletypeof(ti, SWASHM_I32) == -1);
     EXPECT(swashm_moduletypeof(ti, SWASHM_ANYREF) == -1);
     EXPECT(swashm_moduletypeof(ti, m16st) == -1);       // gm's $s
@@ -7515,6 +7599,7 @@ static void test_m16(void)
         return;
     }
     m16inner = exportfunc(inst, "inner");
+    m16tables(s, x);
     swashm_debughook(x, m16hook, 0);
     swashm_debughook(xi, m16hook, 0);
     swashm_debughook(m16other, m16hook, 0);

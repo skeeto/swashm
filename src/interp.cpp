@@ -1037,8 +1037,18 @@ register u64  *fp asm("x20");
 // v1). Each costs a taken branch where it runs and up to 64 + k bytes.
 // After a change that moves code ahead of a pin's stretch, compare the
 // handlers' offsets (the label table) with master's and retune its k.
+//
+// The compiler must not take the asm for shorter than it is, or it keeps
+// a tbz (32 KiB of range) that the padding puts out of its target's
+// reach, and assembly fails: "fixup value out of range" (Apple clang 21
+// at -Og with UBSan). Clang counts 4 bytes per statement and k for a
+// .space with a literal k, not for a .skip, so 14 empty statements
+// count for the .p2align's padding, up to 60 bytes.
 #if defined(__clang__) && defined(__aarch64__) && defined(__OPTIMIZE__)
-#  define RUNPIN(k) __asm__ volatile ("b 1f\n\t.p2align 6\n\t.skip " #k "\n1:")
+#  define RUNPAD7   "\t.p2align 0\n\t.p2align 0\n\t.p2align 0\n\t.p2align 0\n" \
+                    "\t.p2align 0\n\t.p2align 0\n\t.p2align 0\n"
+#  define RUNPIN(k) __asm__ volatile ("b 1f\n\t.p2align 6\n" RUNPAD7 RUNPAD7 \
+                                      "\t.space " #k "\n1:")
 #else
 #  define RUNPIN(k) (void)0
 #endif

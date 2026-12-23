@@ -749,15 +749,15 @@ host function that makes a reentrant call must fetch it again afterwards.
 | host functions | `newfunctype`, `signature`, `reftype`, `storetype`, `importtype`, `newfunc`, `trap`, `charge` |
 | host externs | `newmemory`, `newtable`, `newglobal`, `newtag` |
 | instantiation | `instantiate`, `newlinker`, `define`, `defineinstance`, `resolve`, `instancestate`, `moduleof` |
-| access | `export`, `exportat`, `memoryof`, `globalof`, `funcof`, `externtype`, `functypeof`, `membytes`, `memgrow`, `globalget`, `globalset`, `tablesize`, `tableget`, `tableset`, `tablegrow` |
+| access | `export`, `exportat`, `memoryof`, `globalof`, `tableof`, `funcof`, `externtype`, `functypeof`, `membytes`, `memgrow`, `globalget`, `globalset`, `tablesize`, `tableget`, `tableset`, `tablegrow` |
 | calls | `call`, `callraw`, `resume`, `abandon` |
 | exceptions (3.0) | `newexn`, `throw`, `exntag`, `exnargs` |
-| GC (3.0) | `root`, `rootget`, `unroot`, `gckind`, `gcinfo`, `gcget`, `typefield`, `moduletypeof`, `i31`, `i31value`, `arrayview`, `newarray` |
+| GC (3.0) | `root`, `rootget`, `unroot`, `gckind`, `gcinfo`, `gcget`, `typefield`, `moduletypeof`, `instancetype`, `i31`, `i31value`, `arrayview`, `newarray` |
 | region sizing (§3.8) | `storebytes`, `execbytes`, `instancebytes`, `externbytes`, `linkerbytes`, `exnbytes`, `gcbytes` |
 | diagnostics | `backtrace`, `statusname` |
 | debugging (M14) | `debughook`, `debugpause`, `debugmark`, `debugstep`, `debuginfo`, `debugsite`, `debugfunc`, `debugfuncat`, `funcinfo`, `debugframes`, `debuglocals`, `debugstack`, `debugpayload` |
 
-That is 93 functions. The exception functions returned `BADCALL` or 0
+That is 95 functions. The exception functions returned `BADCALL` or 0
 until M10; the GC functions and `gcbytes` came with M11, but for
 `arrayview` and `newarray`, which came with `moduletype`, `storetype`
 and `importtype` in M13, Prospero's request for a host GC API (§11.8,
@@ -766,7 +766,8 @@ requests (§17). The debugging functions and `globalof` came with M14
 (§7.10, §13 record 54), and with M16, Prospero's review of them for
 source-level debugging, `debugfuncat`, `funcinfo`, `funcof` and the GC
 object readers `gcinfo`, `gcget`, `typefield`, `modulefield` and
-`moduletypeof` (§7.10).
+`moduletypeof` (§7.10). `tableof` and `instancetype` came after M16, at
+the request of Prospero's debugger.
 
 
 
@@ -3916,7 +3917,9 @@ read. `swashm.h`'s "Debugging" governs; §13 record 54 has the choices.
   record's size. `swashm_typefield` and `swashm_modulefield` give a
   field's storage type and mutability by store type or module index;
   `swashm_moduletypeof` maps a store type to the instance's first
-  index of it. An exnref is read with `exntag` and `exnargs`; a boxed
+  index of it, and `swashm_instancetype` an index to its store type, a
+  read of `inst->types`, which `build` fills, where `storetype`
+  registers and so is refused in the hook. An exnref is read with `exntag` and `exnargs`; a boxed
   host reference is opaque.
 - **Small readers.** The event's `marks` (the site's, as the stop
   read them); `swashm_debugmark` with -1 reads; `swashm_funcinfo` (a
@@ -4124,7 +4127,8 @@ A provided extern matches when its kind equals the import's and:
 - `swashm_export` and `swashm_exportat` return kind 0 unless the instance
   is `READY`, so a host cannot reach an instance the spec says does not
   exist. `swashm_memoryof` works in every state, for host functions
-  called by the start function (§2.4).
+  called by the start function (§2.4), and so do `swashm_globalof`,
+  `swashm_tableof` and `swashm_funcof`.
 - An instance's own functions work in every state: through shared
   tables, re-exports by other instances, and the start function itself.
 
@@ -4475,7 +4479,11 @@ whose own compiler is 32-bit ARM GCC (it defines `__arm__`), native or
 cross, `gate-frames-O0` takes that 8 KiB too; `gate-arm32probe` checks
 that the probe deciding this accepts the armhf GCC, and
 `gate-arm32probe-native` that a GNU tree's own compiler passes it
-exactly when the tree took the armhf limit.
+exactly when the tree took the armhf limit. On a Mac whose tree uses
+another compiler, `gate-apple-debug` and `gate-apple-release` compile
+the library with Apple clang, Debug and Release flags, and run
+`tests/api.c` on it: it is a Mac's default compiler, and our own trees
+don't use it.
 
 | Gate | Tool | Rule |
 |---|---|---|
@@ -6042,8 +6050,8 @@ reasons). Where it is more exact than the text above, it governs.
   globals and tables; `swashm_throw` checks the word the same way.
 - **Tests.** `swashm_testcollect(store)` (SWASHM_TEST builds): a forced
   collection, no fuel or debt, reporting live objects and bytes, its
-  work, the collection count and the blocks; `swashm_testtable` and
-  `swashm_testglobal` (instance, module index) reach an instance's
+  work, the collection count and the blocks; `swashm_tableof` and
+  `swashm_globalof` (instance, module index) reach an instance's
   roots in any state, a failed start's too. smith's lead byte bit 6
   is `SMITH_EXCEPTIONS` (`SMITH_M10`; `SMITH_LEADBITS` 7), with
   `smith_exn.cpp`'s `gentags`, `puttags` (section 13, between memory
@@ -15557,3 +15565,31 @@ Additions from the review of this design, binding on implementers:
     `gate`, `gate-oom`, the cross builds) and `fuzz-regress` pass;
     `fuzz_chaos` ran 20 minutes on the new library, 299,568 inputs,
     clean.
+- **Prospero's findings from its debugger (2026-12-23)**, on master
+  after M16:
+  - **Debug builds failed on a Mac's own compiler** from M14 on: Apple
+    clang 21 at `-O1` and `-Og` with UBSan traps stopped with "fixup
+    value out of range". The fault was `RUNPIN`'s (M12, `interp.cpp`),
+    not the compiler's: clang takes inline asm for 4 bytes a statement
+    (and k for a `.space k`, but not for the `.skip k` it had), so it
+    counted 16 bytes for a pin of up to 104, and kept a `tbnz` (32 KiB
+    of range) that the padding put out of its target's reach. The pins
+    now count for at least their length. In a function with one such branch
+    over a pin, the old macro failed at 10 of 61 distances around the
+    limit, with Apple's clang 21 and LLVM's 23 alike, and the new one
+    at none: any clang build on arm64 could have met it. LLVM's own
+    trees missed it by luck, so the gates now build with Apple clang
+    too (§9.4).
+  - **`swashm_tableof`**, an instance's table by index, for what a
+    function pointer in memory names once the code has changed the
+    table. It replaces the test builds' `swashm_testtable`, and
+    `swashm_globalof` their `swashm_testglobal`.
+  - **`swashm_instancetype`**, `swashm_storetype` for a type the
+    instance has, as a read, so that it works in the hook.
+  - Its fourth, a scratch bound short in 0.4.0, M16 had fixed (§5.5).
+  - **Gates**: the matrix passes on all five hosts (macOS, Linux,
+    Windows ARM64 and x86-64, big-endian ppc32), 14 configurations,
+    every test, no warnings, with the usual two digests. `run()`
+    disassembles the same as before at `-O2` with both clangs, so no
+    perf run; `fuzz-regress` passes, and `fuzz_eh` ran 5 minutes on
+    the public accessors, 74,215 inputs, clean, with no full G-fuzz.

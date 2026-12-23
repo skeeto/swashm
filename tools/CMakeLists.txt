@@ -40,6 +40,9 @@
 #   gate-dispatch-pe32     when x86_64- and i686-w64-mingw32-g++ exist
 #   gate-dispatch-x64      the same, clang only, cross-compiled for
 #                          x86_64-linux-gnu (its spill count)
+#   gate-apple-debug       tests/api.c on the library, both compiled by
+#   gate-apple-release     Apple clang with the Debug and Release flags,
+#                          on a Mac whose tree uses another compiler
 #   gate-harden            harden.cmake: at most 10 harden sites in src/
 #   gate-verifier-size     verifiersize.cmake: the verifier part of
 #                          verify.cpp, "// The verifier" up to
@@ -335,6 +338,39 @@ int main(void) { return 0; }
     set_tests_properties(gate-arm32probe PROPERTIES LABELS gate)
   else()
     message(STATUS "swashm: no armhf GCC, no gate-frames-armhf")
+  endif()
+
+  # Apple clang, a Mac's default compiler, which no tree of ours uses:
+  # it failed to assemble Debug builds from M14 to M16, unseen (RUNPIN,
+  # interp.cpp). /usr/bin/c++ is a stub without the developer tools.
+  if(APPLE AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    set(apple ${CMAKE_CURRENT_BINARY_DIR}/gate-apple)
+    file(WRITE ${apple}probe.cpp "int main() { return 0; }\n")
+    execute_process(
+      COMMAND /usr/bin/c++ ${SWASHM_DEBUG} ${apple}probe.cpp -o ${apple}probe
+      RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET)
+    if(rc EQUAL 0)
+      foreach(build "debug;-Og;-g;-DSWASHM_CHECKED;${SWASHM_DEBUG}"
+                    "release;-O2")
+        list(POP_FRONT build name)
+        add_custom_command(OUTPUT ${apple}-${name}.o
+          COMMAND /usr/bin/c++ -std=c++20 ${crossflags} ${build} -c
+                  ${PROJECT_SOURCE_DIR}/src/swashm.cpp -o ${apple}-${name}.o
+          DEPENDS ${gatedeps} VERBATIM)
+        add_custom_command(OUTPUT ${apple}-${name}
+          COMMAND /usr/bin/cc -std=c99 ${build} -I${PROJECT_SOURCE_DIR}
+                  ${PROJECT_SOURCE_DIR}/tests/api.c ${apple}-${name}.o
+                  -o ${apple}-${name}
+          DEPENDS ${apple}-${name}.o ${PROJECT_SOURCE_DIR}/tests/api.c
+                  ${PROJECT_SOURCE_DIR}/swashm.h VERBATIM)
+        add_custom_target(swashm-gate-apple-${name} ALL
+          DEPENDS ${apple}-${name})
+        add_test(NAME gate-apple-${name} COMMAND ${apple}-${name})
+        set_tests_properties(gate-apple-${name} PROPERTIES LABELS gate)
+      endforeach()
+    else()
+      message(STATUS "swashm: no Apple clang, no gate-apple")
+    endif()
   endif()
 endif()
 
