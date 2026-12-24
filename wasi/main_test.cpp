@@ -1114,6 +1114,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/casts.wasm",  {dap_casts,  countof(dap_casts)}},
         {"prog/nans.wasm",   {dap_nans,   countof(dap_nans)}},
         {"prog/sigs.wasm",   {dap_sigs,   countof(dap_sigs)}},
+        {"prog/refs.wasm",   {dap_refs,   countof(dap_refs)}},
         {"prog/empty.wasm",  "\0asm\1\0\0\0"},
         {"prog/in.txt",      "in\xe2\x82"},
     };
@@ -2255,7 +2256,7 @@ static void testdap(Fixture *t)
 {"command":"next"}
 {"command":"variables","arguments":{"variablesReference":2}}
 )J", R"J(
-{"command":"variables","body":{"variables":[{"name":"$a","value":"-5 (0xfffffffb)","type":"i32"},{"name":"$b","value":"4886718345 (0x0000000123456789)","type":"i64"},{"name":"$c","value":"0.100000001 (0x3dcccccd)","type":"f32"},{"name":"$d","value":"-1e+300 (0xfe37e43c8800759c)","type":"f64"},{"name":"$e","value":"i32x4 0x00000001 0x00000002 0x00000003 0xffffffff","type":"v128"},{"name":"$f","value":"func","type":"funcref"},{"name":"$g","value":"null","type":"externref"}]}}
+{"command":"variables","body":{"variables":[{"name":"$a","value":"-5 (0xfffffffb)","type":"i32"},{"name":"$b","value":"4886718345 (0x0000000123456789)","type":"i64"},{"name":"$c","value":"0.100000001 (0x3dcccccd)","type":"f32"},{"name":"$d","value":"-1e+300 (0xfe37e43c8800759c)","type":"f64"},{"name":"$e","value":"i32x4 0x00000001 0x00000002 0x00000003 0xffffffff","type":"v128"},{"name":"$f","value":"$show","type":"funcref"},{"name":"$g","value":"null","type":"externref"}]}}
 {"command":"variables","body":{"variables":[{"name":"$pi","value":"3.14159265358979 (0x400921fb54442d18)","type":"f64"},{"name":"$big","value":"-1 (0xffffffffffffffff)","type":"i64"},{"name":"memory 0"}]}}
 {"command":"variables","body":{"variables":[{"value":"nan (0x7fc00000)"},{"value":"inf (0x7ff0000000000000)"},{"value":"1e-7 (0x3e7ad7f29abcaf48)"},{"value":"123456.5 (0x40fe240800000000)"}]}}
 )J");
@@ -2279,6 +2280,39 @@ static void testdap(Fixture *t)
 {"command":"variables","body":{"variables":[{"name":"$a","value":"nan (0x7fc00000)"},{"name":"$b","value":"-nan:0x200001 (0xffa00001)"},{"name":"$c","value":"-nan (0xfff8000000000000)"},{"name":"$d","value":"nan:0xfffffffffffff (0x7fffffffffffffff)"}]}}
 {"command":"variables","body":{"variables":[{"value":"-nan:0x200001 (0xffa00001)"},{"value":"nan:0xfffffffffffff (0x7fffffffffffffff)"}]}}
 )J");
+
+    dap("references", "", R"J(
+{"command":"launch","arguments":{"program":"prog/refs.wasm"}}
+{"command":"configurationDone"}
+{"command":"variables","arguments":{"variablesReference":1}}
+{"command":"variables","arguments":{"variablesReference":3}}
+)J", R"J(
+{"event":"stopped","body":{"description":"exception thrown, uncaught: $f, i31 5, ref 0x*"}}
+{"command":"variables","body":{"variables":[{"name":"$a","value":"$f","type":"(ref null 0)"},{"name":"$b","value":"func[2]","type":"funcref"},{"name":"$c","value":"null","type":"(ref null 0)"},{"name":"$d","value":"ref 0x*","type":"(ref null 1)"},{"name":"$e","value":"ref 0x*","type":"anyref"},{"name":"$h","value":"i31 -3","type":"i31ref"},{"name":"$i","value":"ref 0x*","type":"externref"},{"name":"$j","value":"i31 -3","type":"externref"},{"name":"$k","value":"$sched_yield (host)","type":"(ref null 19)"},{"name":"$l","value":"ref 0x*","type":"exnref"}]}}
+{"command":"variables","body":{"variables":[{"name":"$g","value":"func[2]","type":"(ref null 0)"}]}}
+)J");
+
+    // The same past a fuel stop before the first instruction, and one in the
+    // WASI function. The input comes in chunks, as it does for "the entry
+    // stop after a fuel stop", below
+    t->os->inchunk = 1;
+    dap("references after a fuel stop", "", R"J(
+{"command":"launch","arguments":{"program":"prog/refs.wasm","fuel":0}}
+{"command":"configurationDone"}
+{"command":"evaluate","arguments":{"expression":"fuel = 27"}}
+{"command":"continue"}
+{"command":"stackTrace"}
+{"command":"evaluate","arguments":{"expression":"fuel = 100"}}
+{"command":"continue"}
+{"command":"variables","arguments":{"variablesReference":1,"count":4}}
+)J", R"J(
+{"event":"stopped","body":{"description":"out of fuel: the next step needs 27"}}
+{"event":"stopped","body":{"description":"out of fuel: the next step needs 1"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$sched_yield (host)"},{"name":"$init"}]}}
+{"event":"stopped","body":{"description":"exception thrown, uncaught: $f, i31 5, ref 0x*"}}
+{"command":"variables","body":{"variables":[{"value":"$f","type":"(ref null 0)"},{"value":"func[2]"},{"value":"null"},{"value":"ref 0x*","type":"(ref null 1)"}]}}
+)J");
+    t->os->inchunk = 0;
 
     dap("trap", "", R"J(
 {"command":"launch","arguments":{"program":"prog/trap.wasm"}}

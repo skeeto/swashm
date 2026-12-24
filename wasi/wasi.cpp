@@ -633,8 +633,9 @@ struct Dap;
 static Count dapio(Dap *, i32 fd, Iov *, i32 n, b32 put);
 
 struct Bind {
-    Wasi   *w;
-    Import *imp;
+    Wasi        *w;
+    Import      *imp;
+    swashm_Func *func;              // the host function of this binding
 };
 
 struct Wasi {
@@ -2267,11 +2268,12 @@ static i32 definewasi(swashm_Linker *l, swashm_Store *s, Wasi *w)
         swashm_FuncType *ft = swashm_newfunctype(
             s, params, (int)imp->params.len, &result, imp->results
         );
-        w->binds[i] = {w, imp};
+        w->binds[i] = {w, imp, 0};
         swashm_Func *f = ft ? swashm_newfunc(s, ft, hostcall, w->binds+i) : 0;
         if (!f) {
             return SWASHM_OOM;
         }
+        w->binds[i].func = f;
         swashm_Extern e = {};
         e.kind    = SWASHM_EXTERN_FUNC;
         e.as.func = f;

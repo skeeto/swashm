@@ -1261,7 +1261,6 @@ static void putref(Out *o, Str name, u64 idx)
 struct Shape {
     iz  len;                        // bytes, 0 if it didn't decode
     i32 nest;                       // 1 opens a block, 2 else, 3 end
-    iz  callee;                     // call or return_call: the index
 };
 
 // Text of the instruction at code[at], appended to o.
@@ -1269,7 +1268,6 @@ static Shape disasm(Out *o, OpMap *map, Names *nm, iz func, Str code,
                     iz at)
 {
     Shape sh = {};
-    sh.callee = -1;
     Rd  r     = {code, at, 0};
     u8  first = rdbyte(&r);
     i32 slot  = prefixslot(first);
@@ -1329,9 +1327,6 @@ static Shape disasm(Out *o, OpMap *map, Names *nm, iz func, Str code,
         u64 f = rduleb(&r);
         putbyte(o, ' ');
         putref(o, f<(u64)nm->nfuncs ? nm->shows[f] : Str{}, f);
-        if (!slot && (op==0x10 || op==0x12)) {
-            sh.callee = f<(u64)nm->nfuncs ? (iz)f : -1;
-        }
     } break;
     case DI_CALLI: {
         put(o, " (type ");
@@ -2233,6 +2228,20 @@ static void putfunc(Dap *d, Out *o, i64 f)
     }
 }
 
+// A host function's name: its WASI function's, as its imports have it
+static void puthost(Dap *d, Out *o, swashm_Func *f)
+{
+    for (iz i = 0; i < countof(wasifuncs); i++) {
+        if (d->prog.w->binds[i].func == f) {
+            putbyte(o, '$');
+            put(o, wasifuncs[i].name);
+            put(o, " (host)");
+            return;
+        }
+    }
+    put(o, "host function");
+}
+
 // An integer from a request, clamped to what this host can index
 static iz clampiz(i64 v)
 {
@@ -2734,17 +2743,13 @@ static iz wasmdepth(Dap *d)
     return depth;
 }
 
-static void putval(Out *o, swashm_Val v)
+static void putval(Dap *d, Out *o, swashm_Val v)
 {
     swashm_Type t = v.type;
     if (t & SWASHM_CONCRETE) {
-        if (!v.as.ref && !v.as.func) {
-            put(o, "null");
-        } else {
-            put(o, "ref ");
-            puthex(o, v.as.ref, 1);
-        }
-        return;
+        iz i = swashm_moduletypeof(d->inst, t);
+        t = swashm_moduletype(d->prog.module, i).kind==SWASHM_DEF_FUNC
+          ? SWASHM_FUNCREF : SWASHM_ANYREF;
     }
     switch ((u8)t) {
     case SWASHM_I32:
@@ -2780,37 +2785,46 @@ static void putval(Out *o, swashm_Val v)
         }
         return;
     case SWASHM_FUNCREF:
-    case SWASHM_NULLFUNCREF:
-        put(o, v.as.func ? Str("func") : Str("null"));
-        return;
-    case SWASHM_EXTERNREF:
-        if (!v.as.ref) {
+    case SWASHM_NULLFUNCREF: {      // as frames name it
+        i32 f = swashm_funcinfo(v.as.func).funcidx;
+        if (!v.as.func) {
             put(o, "null");
-        } else if ((v.as.ref & 3) == 2) {
+        } else if (f >= 0) {
+            putfunc(d, o, f);
+        } else {
+            puthost(d, o, v.as.func);
+        }
+    } return;
+    case SWASHM_EXTERNREF:
+        if ((v.as.ref & 3) == 2) {
             put(o, "extern ");
             puthex(o, swashm_externpayload(v.as.ref), 1);
-        } else {
-            put(o, "extern (any)");
-        }
-        return;
+            return;
+        }                           // else null, or made from an anyref
+        break;
     }
+    b32 exn = (u8)t==SWASHM_EXNREF || (u8)t==SWASHM_NULLEXNREF;
     if (!v.as.ref) {
         put(o, "null");
+    } else if (!exn && swashm_gckind(d->prog.store, v.as.ref)==SWASHM_GC_I31) {
+        put(o, "i31 ");
+        puti64(o, swashm_i31value(v.as.ref, 1));
     } else {
         put(o, "ref ");
         puthex(o, v.as.ref, 1);
     }
 }
 
-static void jvar(Out *o, Str name, swashm_Val v, Arena *a)
+static void jvar(Dap *d, Out *o, Str name, swashm_Val v, Arena *a)
 {
     Out *t = newout(a, 128);
     jopen(o, '{');
     jkstr(o, "name", name);
-    putval(t, v);
+    putval(d, t, v);
     jkstr(o, "value", outstr(t));
-    t->len = 0;
-    puttype(t, v.type);
+    t->len = 0;                     // the type, by the module's index of it
+    iz i = swashm_moduletypeof(d->inst, v.type);
+    puttype(t, i<0 ? v.type : (u32)v.type | (u64)i<<32);
     jkstr(o, "type", outstr(t));
     jkint(o, "variablesReference", 0);
     jclose(o, '}');
@@ -2833,12 +2847,11 @@ static void stacktrace(Dap *d, Req *r)
     iz count  = levels>0 ? levels : LISTMAX;
     count      = count<all-start ? count : all-start;
     count      = count<LISTMAX ? count : LISTMAX;
-    if (!fits<swashm_DebugFrame>(&d->scratch, start+count+1)) {
+    if (!fits<swashm_DebugFrame>(&d->scratch, start+count)) {
         refuse(d, r, "too many frames");
         return;
     }
-    iz n = 0;
-    swashm_DebugFrame *f = frames(d, start+count+1, &n);
+    swashm_DebugFrame *f = frames(d, start+count, &all);
     Out *o = reply(d, r);
     jkey(o, "stackFrames");
     jopen(o, '[');
@@ -2848,22 +2861,7 @@ static void stacktrace(Dap *d, Req *r)
         if (fr->funcidx >= 0) {
             putfunc(d, name, fr->funcidx);
         } else {
-            // A host function: the import its caller's call names
-            iz callee = -1;
-            iz k      = i+1<n && i+1<start+count+1 ?
-                         instat(d->listing, f[i+1].frame.offset) : -1;
-            if (k>=0 && k<d->listing->ninsts &&
-                d->listing->ioff[k]==f[i+1].frame.offset) {
-                Out *tmp = newout(&d->scratch, 64);
-                callee   = disasm(tmp, d->opmap, d->names, -1,
-                                  d->wasm, d->listing->ioff[k]).callee;
-            }
-            if (callee>=0 && callee<d->names->nimports) {
-                putfunc(d, name, callee);
-                put(name, " (host)");
-            } else {
-                put(name, "host function");
-            }
+            puthost(d, name, fr->func);
         }
         jopen(o, '{');
         jkint(o, "id", i+1);
@@ -3001,7 +2999,7 @@ static void variables(Dap *d, Req *r)
             Str   ln   = kind==V_LOCALS && func>=0 && func<d->names->nfuncs
                          ? namein(d->names->locals+func, (u32)i) : Str{};
             putref(name, ln, (u64)i);
-            jvar(o, outstr(name), vals[i], &tmp);
+            jvar(d, o, outstr(name), vals[i], &tmp);
         }
     } else if (kind == V_GLOBALS) {
         for (iz i = 0; i < (1<<20); i++) {
@@ -3020,7 +3018,7 @@ static void variables(Dap *d, Req *r)
                 put(name, showname(&tmp, d->exports[k].name));
                 putbyte(name, '"');
             }
-            jvar(o, outstr(name), swashm_globalget(g), &tmp);
+            jvar(d, o, outstr(name), swashm_globalget(g), &tmp);
         }
         for (i32 i = 0; i < (1<<16); i++) {
             swashm_Memory *mem = swashm_memoryof(d->inst, i);
@@ -3155,7 +3153,7 @@ static Str describe(Dap *d, Arena *a)
         iz n = swashm_debugpayload(d->exec, vals, countof(vals));
         for (iz i = 0; i<n && i<countof(vals); i++) {
             put(o, i ? Str(", ") : Str(": "));
-            putval(o, vals[i]);
+            putval(d, o, vals[i]);
         }
         if (n > countof(vals)) {
             put(o, ", ...");

@@ -16579,3 +16579,14 @@ Additions from the review of this design, binding on implementers:
     (`atentry`), and the first event of any kind gives the instance
     (`daphook`). `wasi-unit`'s `dap`, "the entry stop after a fuel stop"
     and the four after it.
+  - **References showed the host's side of things** in the debug adapter,
+    since M15: a typed function reference as its address, new in each
+    run, an `i31` as its word, 0xb for 5, an `externref` made from an
+    object as `extern (any)`, whichever it was, and a concrete type with
+    the store's index, `(ref null 17)` for the module's type 0, as every
+    module of swashm-wasi's comes after its host functions' types. Now
+    functions have their names, as in frames, and types the module's
+    index (`swashm_moduletypeof`). A WASI function has its name from its
+    binding (`puthost`), in frames too, where one called by reference had
+    none. `wasi-unit`'s `dap`, "references" and "references after a fuel
+    stop".

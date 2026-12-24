@@ -144,7 +144,8 @@ What it gives:
   globals and memories; the fuel; `readMemory` on `mem0`, `mem1`, ....
   Values show as decimal and hex, floats with their exact bits, v128 as
   lanes. A NaN other than the canonical one shows its payload, as
-  `nan:0x200001`.
+  `nan:0x200001`. A reference shows as its function's name, its `i31`
+  value, or a word that tells objects apart until the program goes on.
 - **Refueling.** `evaluate` takes `fuel`, `fuel = N`, `fuel += N` and
   `fuel = unlimited`, so a program stopped out of fuel can go on. Fuel
   can run out in a WASI call too (its bytes cost fuel): the stop is
