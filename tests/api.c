@@ -3524,6 +3524,91 @@ static void test_m10(void)
 }
 
 #if SWASHM_API_EXEC
+// M10 with GC off and on: local.tee of a nullexnref local's value to an
+// exnref local gives null, not what the operand's slot held before: an
+// i32, or the word of a dropped exception. tee.wat:
+//   (tag $t (param i32))
+//   (func $sink (param i32))
+//   (func $drop (param exnref))
+//   (func $make (result exnref)
+//     (block $c (result i32 exnref)
+//       (try_table (catch_ref $t $c) (throw $t (i32.const 42)))
+//       (unreachable))
+//     (return))
+// and these, with locals $n nullexnref, $e exnref and, in the last,
+// $z i32:
+//   (func (export "isnull") (result i32)
+//     (call $sink (i32.const 7))
+//     (ref.is_null (local.tee $e (local.get $n))))
+//   (func (export "rethrow")
+//     (call $drop (call $make))
+//     (throw_ref (local.tee $e (local.get $n))))
+//   (func (export "valid") (result i32)
+//     (call $sink (i32.const 7))
+//     (block $null
+//       (throw_ref (br_on_null $null (local.tee $e (local.get $n)))))
+//     (i32.const 1))
+//   (func (export "retyped") (result exnref)
+//     (call $drop (call $make))
+//     (br_if 0 (local.get $n) (local.get $z))   ;; an exnref from here
+//     (local.tee $e))
+static unsigned char m10teewasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x19, 0x06, 0x60,
+    0x01, 0x7f, 0x00, 0x60, 0x01, 0x69, 0x00, 0x60, 0x00, 0x01, 0x69, 0x60,
+    0x00, 0x02, 0x7f, 0x69, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x00, 0x00, 0x03,
+    0x08, 0x07, 0x00, 0x01, 0x02, 0x04, 0x05, 0x04, 0x02, 0x0d, 0x03, 0x01,
+    0x00, 0x00, 0x07, 0x26, 0x04, 0x06, 0x69, 0x73, 0x6e, 0x75, 0x6c, 0x6c,
+    0x00, 0x03, 0x07, 0x72, 0x65, 0x74, 0x68, 0x72, 0x6f, 0x77, 0x00, 0x04,
+    0x05, 0x76, 0x61, 0x6c, 0x69, 0x64, 0x00, 0x05, 0x07, 0x72, 0x65, 0x74,
+    0x79, 0x70, 0x65, 0x64, 0x00, 0x06, 0x0a, 0x66, 0x07, 0x02, 0x00, 0x0b,
+    0x02, 0x00, 0x0b, 0x12, 0x00, 0x02, 0x03, 0x1f, 0x40, 0x01, 0x01, 0x00,
+    0x00, 0x41, 0x2a, 0x08, 0x00, 0x0b, 0x00, 0x0b, 0x0f, 0x0b, 0x0f, 0x02,
+    0x01, 0x74, 0x01, 0x69, 0x41, 0x07, 0x10, 0x00, 0x20, 0x00, 0x22, 0x01,
+    0xd1, 0x0b, 0x0f, 0x02, 0x01, 0x74, 0x01, 0x69, 0x10, 0x02, 0x10, 0x01,
+    0x20, 0x00, 0x22, 0x01, 0x0a, 0x0b, 0x16, 0x02, 0x01, 0x74, 0x01, 0x69,
+    0x41, 0x07, 0x10, 0x00, 0x02, 0x40, 0x20, 0x00, 0x22, 0x01, 0xd5, 0x00,
+    0x0a, 0x0b, 0x41, 0x01, 0x0b, 0x14, 0x03, 0x01, 0x74, 0x01, 0x69, 0x01,
+    0x7f, 0x10, 0x02, 0x10, 0x01, 0x20, 0x00, 0x20, 0x02, 0x0d, 0x00, 0x22,
+    0x01, 0x0b,
+};
+
+static void test_m10tee(void)
+{
+    for (int gc = 0; gc < 2; gc++) {
+        unsigned       f = gc ? SWASHM_F_V3 : SWASHM_F_V3 & ~SWASHM_F_GC;
+        swashm_Module *m = loadf(m10teewasm, COUNT(m10teewasm), f);
+        if (!m) {
+            return;
+        }
+        swashm_ExecConfig xc;
+        memset(&xc, 0, sizeof(xc));
+        xc.stack  = 64<<10;
+        xc.frames = 64;
+        swashm_Arena  r = region(1<<18);
+        swashm_Store *s = swashm_newstore(&r, 0);
+        swashm_Exec  *x = swashm_newexec(s, &xc);
+        EXPECT(s && x);
+        if (!x) {
+            return;
+        }
+        swashm_Result res = swashm_instantiate(x, m, 0, 0);
+        EXPECT(res.status == SWASHM_OK);
+        swashm_Instance *inst = res.instance;
+        if (!inst) {
+            return;
+        }
+        swashm_Val v = typed(0);
+        res = swashm_call(x, exportfunc(inst, "isnull"), 0, 0, &v, 1);
+        EXPECT(res.status==SWASHM_OK && v.as.i32==1);
+        res = swashm_call(x, exportfunc(inst, "rethrow"), 0, 0, 0, 0);
+        EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_NULLEXN);
+        res = swashm_call(x, exportfunc(inst, "valid"), 0, 0, &v, 1);
+        EXPECT(res.status==SWASHM_OK && v.as.i32==1);
+        res = swashm_call(x, exportfunc(inst, "retyped"), 0, 0, &v, 1);
+        EXPECT(res.status==SWASHM_OK && v.type==SWASHM_EXNREF && !v.as.ref);
+    }
+}
+
 // M11 (GC): roots, i31 words, gckind, GC globals and tables, eager
 // segments, the store's mode and OOM in an initializer. gc.wat:
 //   (type $pt (struct (field i32) (field (mut i64))))
@@ -8070,6 +8155,7 @@ int main(void)
     test_m9nofunc();
     test_m10();
     #if SWASHM_API_EXEC
+    test_m10tee();
     test_m11();
     test_m11cage();
     test_m11mix();

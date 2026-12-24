@@ -1362,6 +1362,9 @@ static void xlocal(Xlat *x, i32 wasmop, u32 index)
 
     // set, tee: the value goes to the local, after its aliases go home
     Operand *e = xopd(x, 0);
+    if (r && wasmop==WOP_LOCALTEE && e->kind==E_LOCAL) {
+        xmat(x, e);                         // nullexnref's: the result stays
+    }                                       //   in its home slot
     if (e->kind==E_LOCAL && e->local==l) {
         xrelease(x, e);                     // it is there already
     } else {

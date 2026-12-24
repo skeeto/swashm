@@ -2221,6 +2221,9 @@ The rules:
    - at block ends, for result entries;
    - at `loop` entry, for loop parameters;
    - when a local it aliases is about to be written;
+   - when it is a constant of a traced type, as it is pushed (§11.7);
+   - outside GC modules, when `local.tee` copies it to a traced local and
+     it is an alias (§11.7);
    - at block, loop, if and try_table entry, for every alias on the
      stack (below).
 3. **Alias invalidation.** Before `local.set`/`local.tee` writes local x,
@@ -5747,11 +5750,13 @@ struct RefMap  { i32 cell; i32 top; };  // a frame paused at cell: temps from to
   of a traced temp adds a `RefNode` pointing at the one below, and a map
   is just the top node at its cell. To keep pushes at the top, a
   `local.get` of an exnref local always emits `COPY` instead of an
-  alias. Nothing is saved per `Ctl`: each push, and each map against
-  the stack's top, first pops the nodes at or above its slot, shrinking
-  one that straddles it (in place while no map names it, else as a
-  copy), so after `else` and `end` the stack follows from the params
-  and results pushed there. Only pushes and loops make nodes (M10 fix
+  alias, and a `local.tee` to one leaves its result in its home slot,
+  where a value that is an alias, a `nullexnref` local's, goes first.
+  Nothing is saved per `Ctl`: each push, and each map against the
+  stack's top, first pops the nodes at or above its slot, shrinking one
+  that straddles it (in place while no map names it, else as a copy),
+  so after `else` and `end` the stack follows from the params and
+  results pushed there. Only pushes and loops make nodes (M10 fix
   round v1):
   - **every traced push gets one, whatever its kind**: a pending
     constant (`ref.null exn`, or a `local.tee` of one) is materialized
@@ -15747,3 +15752,15 @@ Additions from the review of this design, binding on implementers:
     return cell was replaced by that of a pause point starting there
     (§11.7). `tests/wast/eh/waitfuel.wast`, `unit_xexnret`, and
     `test_exnbound` in `tests/api.c`.
+  - **`local.tee` left its result unwritten**, since M10, in modules
+    loaded without `GC`: when the target was an `exnref` local and the
+    value an alias of a `nullexnref` one. The local got its null, but
+    the result, which is in its home slot there (§11.7), was whatever
+    that slot held: junk, not null to `ref.is_null` and "internal error"
+    to `throw_ref`, or the word of a live exception, one just dropped or
+    any in the store, words being easy to guess. What follows a word
+    checks it (`exnget`), so memory was safe. Now the alias goes home
+    first (`xlocal`), known by the operand's kind, not its type, which a
+    `br_if` makes `exnref`. Every other op reads an alias where it is or
+    writes it home; plain and debug translation have none.
+    `test_m10tee` in `tests/api.c`, and `unit_xexn`.

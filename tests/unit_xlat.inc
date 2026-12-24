@@ -3061,6 +3061,24 @@ static void unit_xexn()
             expect(unit_xcount(c, IR_THROWREF) == 1);
         }
 
+        // The result is home whatever local.tee took: a nullexnref
+        // local's alias goes there first, where plain mode has it anyway
+        unit_xinit(x);
+        unit_vexninit(&x->t);
+        XFUNC(x, 1, 0x02, 0x01,0x74, 0x01,0x69, 0x20,0x00, 0x22,0x01,
+              0x0a, 0x0b);
+        c = unit_xexnload(x, plain);
+        if (c) {
+            expect(c->ir[0].op==IR_COPY && c->ir[1].r.d==2 &&
+                   !c->ir[1].r.a);
+            expect(c->ir[2].op==IR_COPY && c->ir[3].r.d==1 &&
+                   c->ir[3].r.a==2);
+            expect(c->ir[4].op==IR_THROWREF && c->ir[5].r.a==2);
+            expect(c->nrefnodes==1 && c->refnodes[0].slot==2 &&
+                   c->refnodes[0].n==1);
+            expect(c->nrefmaps==1 && unit_xmapis(c, 0, 4, 0));
+        }
+
         // Calls returning exnrefs: maps at each call's start and return
         // cell, the earlier ones empty, filled in at the first node
         unit_xinit(x);
