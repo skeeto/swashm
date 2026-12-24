@@ -16299,3 +16299,10 @@ Additions from the review of this design, binding on implementers:
     no such set (§7.10). Of 2,795 shapes of frames at the limit, the
     worst takes 99.4% of the promise. `test_debugscratch` in
     `tests/api.c`.
+  - **The views' walk overflowed on the last frame index**, since M14.
+    To know when it has the frame that `swashm_debuglocals` or
+    `debugstack` asks for, `dbgput` added 1 to its index: undefined for
+    `PTRDIFF_MAX`, on which a Debug build traps, though a Release build
+    answers -1 as it should. Now it subtracts. `test_ends` in
+    `tests/api.c` gives every function with an index, an offset or a
+    count its type's ends; under UBSan nothing else overflowed.

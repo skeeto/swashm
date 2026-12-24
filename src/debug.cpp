@@ -311,7 +311,7 @@ static b32 dbgput(DbgWalk *w, DbgFrame f)
             w->frames[i] = f;
         }
     }
-    return w->stop && w->n>=w->skip+w->cap;
+    return w->stop && w->n-w->skip>=w->cap;     // skip may be any index
 }
 
 static b32 dbgputhost(DbgWalk *w, swashm_Func *f)

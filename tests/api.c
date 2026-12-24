@@ -23,6 +23,7 @@
 // through swashm_test.h: results, fuel and backtraces must not differ.
 //
 // This is free and unencumbered software released into the public domain.
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10226,6 +10227,247 @@ static void test_gcroots(void)
     }
 }
 
+// Every index, offset and count that a host may pass, in an argument, a
+// signature or a config, at the ends of its type, where a sum with it
+// overflows, which Debug builds trap: no index there names anything, and
+// the largest count is refused or takes all there is
+static swashm_Size const endsizes[] = {
+    PTRDIFF_MIN, PTRDIFF_MIN+1, -1, PTRDIFF_MAX-1, PTRDIFF_MAX,
+};
+static int const endints[] = {INT_MIN, INT_MIN+1, -1, INT_MAX-1, INT_MAX};
+
+// The views of an exec in its hook, or suspended: two frames, the first
+// with a local and an operand
+static void endviews(swashm_Exec *x)
+{
+    swashm_Arena      sc = {m16scratch, m16scratch + sizeof(m16scratch)};
+    swashm_DebugFrame fr[2];
+    swashm_Val        v[4];
+    for (int i = 0; i < (int)COUNT(endsizes); i++) {
+        swashm_Size far = endsizes[i];
+        EXPECT(swashm_debuglocals(x, far, v, 4) == -1);
+        EXPECT(swashm_debugstack(x, far, v, 4, sc) == -1);
+        EXPECT(swashm_debugframes(x, fr, far) == (far<0 ? 0 : 2));
+        EXPECT(swashm_debuglocals(x, 0, v, far) == (far<0 ? -1 : 1));
+        EXPECT(swashm_debuglocals(x, 1, v, far) == (far<0 ? -1 : 1));
+        EXPECT(swashm_debugstack(x, 0, v, far, sc) == (far<0 ? -1 : 1));
+        EXPECT(swashm_debugpayload(x, v, far) == -1);
+    }
+}
+
+static int endthrows;           // THROW events, each with two values
+
+static int endhook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    if (e->event == SWASHM_EV_THROW) {
+        endthrows++;
+        for (int i = 0; i < (int)COUNT(endsizes); i++) {
+            swashm_Size far = endsizes[i];
+            swashm_Val  v[2];
+            EXPECT(swashm_debugpayload(e->exec, v, far) == (far<0 ? -1 : 2));
+        }
+        return SWASHM_DEBUG_CONTINUE;
+    }
+    EXPECT(e->event == SWASHM_EV_BREAK);
+    endviews(e->exec);
+    return SWASHM_DEBUG_SUSPEND;
+}
+
+static void test_ends(void)
+{
+    swashm_Module *m  = M16LOAD(m14wasm, SWASHM_LOAD_DEBUG, 0);
+    swashm_Module *tm = M16LOAD(m16typeswasm, SWASHM_LOAD_CUSTOM, 0);
+    swashm_Arena   mem = heapregion(4<<20);
+    swashm_Arena   r   = mem;
+    swashm_Store  *s   = swashm_newstore(&r, 0);
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 64;
+    swashm_Exec *x = swashm_newexec(s, &xc);
+    EXPECT(m && tm && x);
+    if (!m || !tm || !x) {
+        return;
+    }
+    swashm_Extern imp[2] = {
+        ext(SWASHM_EXTERN_FUNC,
+            swashm_newfunc(s, swashm_importtype(s, m, 0), nop, 0)),
+        ext(SWASHM_EXTERN_FUNC,
+            swashm_newfunc(s, swashm_importtype(s, m, 1), nop, 0)),
+    };
+    swashm_Instance *inst = swashm_instantiate(x, m, imp, 2).instance;
+    swashm_Instance *ti   = swashm_instantiate(x, tm, 0, 0).instance;
+    EXPECT(inst && ti);
+    if (!inst || !ti) {
+        return;
+    }
+
+    // Suspended in "inner", called by "outer", after its first operand
+    swashm_Val arg = i32v(4);
+    swashm_Val out[2];
+    swashm_debughook(x, endhook, 0);
+    EXPECT(swashm_debugmark(inst, 0x10f, SWASHM_MARK_BREAK) == 0);
+    swashm_Result res = swashm_call(x, exportfunc(inst, "outer"), &arg, 1,
+                                    out, 1);
+    EXPECT(res.status==SWASHM_DEBUGSTOP && res.resumable);
+    endviews(x);
+    swashm_Frame bt[2];
+    EXPECT(swashm_backtrace(x, bt, PTRDIFF_MAX) == 2);
+    EXPECT(swashm_backtrace(x, bt, PTRDIFF_MIN) == 0);
+    swashm_abandon(x);
+    endthrows = 0;
+    res = swashm_call(x, exportfunc(inst, "thrower"), &arg, 1, 0, 0);
+    EXPECT(res.status==SWASHM_EXCEPTION && endthrows==1);
+    swashm_Tag *tag = swashm_exntag(s, res.exn);
+    swashm_debughook(x, 0, 0);
+
+    // A struct of 14 fields, another that holds arrays, and a root
+    arg = typed(SWASHM_EXTERNREF);
+    res = swashm_call(x, exportfunc(ti, "mk"), &arg, 1, out, 2);
+    EXPECT(res.status == SWASHM_OK);
+    unsigned long long obj   = out[0].as.ref;
+    unsigned long long array = swashm_gcget(s, out[1].as.ref, 0).as.ref;
+    unsigned long long exn   = swashm_gcget(s, obj, 13).as.ref;
+    EXPECT(swashm_gckind(s, array)==SWASHM_GC_ARRAY && swashm_exntag(s, exn));
+    int           root = swashm_root(s, obj);
+    swashm_Type   st   = swashm_storetype(s, tm, 0, 0);
+    swashm_Type   at   = swashm_storetype(s, tm, 1, 0);
+    swashm_Call   call;
+    memset(&call, 0, sizeof(call));
+    call.exec = x;
+
+    swashm_Type       any = SWASHM_ANYREF;
+    swashm_ExternType tt  = limits(SWASHM_EXTERN_TABLE, any, 1, 0, 0);
+    swashm_ExternType mt  = limits(SWASHM_EXTERN_MEMORY, 0, 1, 0, 0);
+    swashm_Table     *tab = swashm_newtable(s, &tt, typed(any));
+    swashm_Memory    *mm  = swashm_newmemory(s, &mt);
+    EXPECT(tab && mm);
+
+    swashm_Type       i32 = SWASHM_I32;
+    swashm_ExternType ft  = limits(SWASHM_EXTERN_FUNC, 0, 0, 0, 0);
+    swashm_Linker    *l   = swashm_newlinker(s);
+    swashm_Extern     got[2];
+    ft.sig.params  = &i32;
+    ft.sig.results = &i32;
+    EXPECT(swashm_externbytes(&ft, 0) > 0);
+    EXPECT(swashm_define(l, S("env"), S("cb"), imp[0]) == SWASHM_OK);
+    EXPECT(swashm_define(l, S("env"), S("boom"), imp[1]) == SWASHM_OK);
+
+    swashm_Size first = swashm_debugsite(m, 0);
+    for (int i = 0; i < (int)COUNT(endsizes); i++) {
+        swashm_Size far = endsizes[i];
+        EXPECT(swashm_debugmark(inst, far, -1) == -1);
+        EXPECT(swashm_debugsite(m, far) == (far<0 ? first : -1));
+        EXPECT(swashm_debugfuncat(m, far).funcidx == -1);
+        EXPECT(!swashm_importinfo(m, far).type.kind);
+        EXPECT(!swashm_exportinfo(m, far).type.kind);
+        EXPECT(!swashm_exportat(inst, far).kind);
+        EXPECT(!swashm_modulesig(m, far).params);
+        EXPECT(!swashm_moduletype(m, far).kind);
+        EXPECT(!swashm_customat(tm, far).name.data);
+        EXPECT(!swashm_modulefield(tm, far, 0).type);
+        EXPECT(!swashm_modulefield(tm, 0, far).type);
+        EXPECT(!swashm_typefield(s, st, far).type);
+        EXPECT(!swashm_storetype(s, tm, far, 0));
+        EXPECT(!swashm_importtype(s, m, far));
+        EXPECT(!swashm_instancetype(ti, far, 0));
+        EXPECT(!swashm_gcget(s, obj, far).type);
+        EXPECT(!swashm_gcget(s, array, far).type);
+        EXPECT(swashm_newarray(&call, at, far).status ==
+               (far<0 ? SWASHM_BADCALL : SWASHM_OOM));
+        EXPECT(swashm_instantiate(x, m, imp, far).status == SWASHM_BADCALL);
+        EXPECT(swashm_resolve(l, m, got, far).status ==
+               (far<0 ? SWASHM_BADCALL : SWASHM_OK));
+        EXPECT((swashm_linkerbytes(far, far) < 0) == (far < 0));
+        EXPECT((swashm_exnbytes(far, 1, far) < 0) == (far < 0));
+        EXPECT((swashm_gcbytes(far, far, far) < 0) == (far < 0));
+        memset(&xc, 0, sizeof(xc));
+        xc.stack = far;
+        EXPECT((swashm_execbytes(&xc, 0) < 0) == (far < 0));
+        EXPECT(!swashm_newexec(s, &xc));
+    }
+    for (int i = 0; i < (int)COUNT(endints); i++) {
+        int far = endints[i];
+        EXPECT(swashm_debugmark(inst, first, far) == (far==-1 ? 0 : -1));
+        EXPECT(swashm_debugstep(x, far, 0) == SWASHM_BADCALL);
+        EXPECT(swashm_debugstep(x, SWASHM_STEP_INTO, far) == SWASHM_BADCALL);
+        EXPECT(swashm_debugfunc(m, far).funcidx == -1);
+        EXPECT(!swashm_memoryof(inst, far) && !swashm_tableof(inst, far));
+        EXPECT(!swashm_globalof(inst, far) && !swashm_funcof(inst, far));
+        EXPECT(!swashm_rootget(s, far));
+        swashm_unroot(s, far);
+        EXPECT(swashm_exnargs(s, exn, out, far) == (far<0 ? -1 : 1));
+        EXPECT((swashm_exnbytes(0, far, 0) < 0));
+        EXPECT(!swashm_newexn(s, tag, out, far));
+        EXPECT(!swashm_newfunctype(s, &i32, far, &i32, 1));
+        EXPECT(!swashm_newfunctype(s, &i32, 1, &i32, far));
+        EXPECT(!swashm_newfunctype(s, &i32, far, &i32, far));
+        ft.sig.nparams  = far;
+        EXPECT(swashm_externbytes(&ft, 0) == -1);
+        ft.sig.nresults = far;
+        EXPECT(swashm_externbytes(&ft, 0) == -1);
+        ft.sig.nparams  = 0;
+        EXPECT(swashm_externbytes(&ft, 0) == -1);
+        ft.sig.nresults = 0;
+        swashm_Config c;
+        memset(&c, 0, sizeof(c));
+        c.reentry = far;
+        EXPECT((swashm_execbytes(0, &c) < 0) == (far < 0));
+        memset(&xc, 0, sizeof(xc));
+        xc.frames = far;
+        EXPECT((swashm_execbytes(&xc, 0) < 0) == (far < 0));
+        EXPECT(!swashm_newexec(s, &xc));
+        EXPECT(swashm_call(x, exportfunc(inst, "add"), &arg, far, out,
+                           far).status == SWASHM_BADCALL);
+        EXPECT(swashm_callraw(x, exportfunc(inst, "add"), 0, far).status ==
+               SWASHM_BADCALL);
+    }
+    EXPECT(swashm_rootget(s, root) == obj);
+    EXPECT(!swashm_tableget(tab, ~0ull).type);
+    EXPECT(swashm_tableset(tab, ~0ull, typed(any)) == SWASHM_BADCALL);
+    EXPECT(swashm_tablegrow(tab, ~0ull, typed(any)) == -1);
+    EXPECT(swashm_memgrow(mm, ~0ull) == -1);
+    tt.min = ~0ull;
+    mt.min = ~0ull;
+    EXPECT(swashm_externbytes(&tt, 0) == -1);
+    EXPECT(swashm_externbytes(&mt, 0) == -1);
+    EXPECT(!swashm_newtable(s, &tt, typed(any)) && !swashm_newmemory(s, &mt));
+    EXPECT(swashm_charge(&call, LLONG_MIN) == SWASHM_BADCALL);
+    EXPECT(swashm_charge(&call, LLONG_MAX) == SWASHM_OUTOFFUEL);
+    swashm_setfuel(x, LLONG_MIN);
+    EXPECT(swashm_fuel(x) == 0);
+    swashm_setfuel(x, LLONG_MAX);
+    EXPECT(swashm_fuel(x) == SWASHM_FUELMAX);
+    free(mem.beg);
+
+    // A store and an exec whose configs have their limits there
+    swashm_Config c;
+    memset(&c, 0, sizeof(c));
+    c.mempages   = ~0ull;
+    c.tableelems = ~0ull;
+    c.gcyoung    = ~0ull;
+    c.gcmax      = ~0ull;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 64;
+    xc.slice  = LLONG_MAX;
+    mem = heapregion(1<<20);
+    r   = mem;
+    s   = swashm_newstore(&r, &c);
+    x   = swashm_newexec(s, &xc);
+    ti  = swashm_instantiate(x, tm, 0, 0).instance;
+    EXPECT(ti != 0);
+    if (ti) {
+        call.exec = x;
+        at        = swashm_storetype(s, tm, 1, 0);
+        EXPECT(swashm_newarray(&call, at, 100).status == SWASHM_OK);
+        res = swashm_call(x, exportfunc(ti, "f"), 0, 0, 0, 0);
+        EXPECT(res.status == SWASHM_OK);
+    }
+    free(mem.beg);
+}
+
 static void test_m16(void)
 {
     EXPECT(SWASHM_DEBUGSTOP==SWASHM_YIELDED+1 &&
@@ -10334,6 +10576,7 @@ int main(void)
     test_m13();
     test_m14();
     test_m16();
+    test_ends();
     test_debugscratch();
     test_fuelsplit();
     test_tracesites();
