@@ -44,6 +44,17 @@
 # master has exceptions, --cost master leaves it out: master's build
 # skips it (a MALFORMED load), so the row reads n/a and nothing judges it.
 #
+# selfload (after 0.5.0, marked "~") is swashm itself, built for wasm32
+# with no SIMD: it loads a module of 50 KB, embedded in it, n times. It is
+# selfload.cpp, C++, which includes src/swashm.cpp. selfload.wasm (0.4 MB)
+# is a snapshot of src/ and needn't follow it, so the native build, made
+# from src/ as it is, may return another checksum, which counts as no
+# failure; every other arm runs the .wasm and must match kernels.txt.
+# --build-kernels selfload takes a new snapshot: its checksums change
+# with the translator's output, and its times aren't comparable with the
+# old one's. Like hostcall it reports its ratios outside the geomeans and
+# the target. Its CTest, bench/selfload, checks its smoke checksum.
+#
 # The GC kernels (M11, marked "%"; design §11.8's benchmarks) are
 # hand-written .wat (C has no Wasm GC) assembled by wasm-tools, each
 # with a linear-memory twin <name>_lin (marked "=") doing the same work
@@ -244,7 +255,7 @@ KDIR = os.path.join(HERE, "kernels")
 # on it, against about 37 s on nbody, so an interpreter's time should
 # land in the others' range too. simdmix's n takes 0.06 s natively.
 # hostcall's n makes wasm3 take about 0.3 s on the M4. throw's n takes
-# swashm about 0.07 s on the M4 (§17).
+# swashm about 0.07 s on the M4 (§17), selfload's about 0.3 s.
 KERNELS = [
     ("fib",      35,       20),
     ("sieve",    30,       1),
@@ -261,6 +272,7 @@ KERNELS = [
     ("hostcall", 20000000, 1000),
     ("tailcall", 200000,   100),
     ("throw",    1000000,  1000),
+    ("selfload", 20,       1),
     ("gc_listseq",      3500,     2),
     ("gc_listseq_lin",  3500,     2),
     ("gc_listperm",     3500,     2),
@@ -300,6 +312,13 @@ TAIL_KERNELS = {"tailcall"}
 # wasm-tools. Neither wasm3 nor wabt runs them.
 EXN_KERNELS = {"throw"}
 
+# swashm itself in Wasm: C++ (selfload.cpp) on the unity build, whose
+# flags these are beside the C kernels' own, and the module it embeds.
+SELF_KERNELS = {"selfload"}
+SELF_FLAGS = ["-x", "c++", "-std=c++20", "-fno-exceptions", "-fno-rtti",
+              "-fno-threadsafe-statics", "-fno-math-errno"]
+SELF_MODULE = "wasi/tests/files.wasm"
+
 # The GC kernels (M11) and their linear-memory twins, which --gc times
 # against each other: the field-access ones are judged (GC_JUDGED,
 # within GC_LIMIT, best of GC_REPS), the rest reported. See the header.
@@ -320,7 +339,8 @@ GC_ACCESS_LIMIT = 1.03
 
 # The kernels outside the G-perf set, by their mark in the tables.
 OUTSIDE = (("*", SIMD_KERNELS), ("+", HOST_KERNELS), ("^", TAIL_KERNELS),
-           ("!", EXN_KERNELS), ("%", GC_KERNELS), ("=", LIN_KERNELS))
+           ("!", EXN_KERNELS), ("~", SELF_KERNELS), ("%", GC_KERNELS),
+           ("=", LIN_KERNELS))
 
 # Wasm 2.0 without SIMD: the MVP plus exactly 2.0's other features
 # (SIMD_KERNELS add -msimd128, never -mrelaxed-simd; TAIL_KERNELS add
@@ -567,6 +587,11 @@ def native_of(kernel):
     return kernel[:-4] if kernel in LIN_KERNELS else kernel
 
 
+def source_of(kernel):
+    """The kernel's C or C++ source, in KDIR."""
+    return native_of(kernel) + (".cpp" if kernel in SELF_KERNELS else ".c")
+
+
 def by_default(kernel):
     """Timed when no kernel is named: all but the GC kernels and their
     twins, which --gc times (see the header)."""
@@ -646,11 +671,15 @@ def cost_footer(gset):
 
 def build_native(build, cc, kernel):
     os.makedirs(build, exist_ok=True)
-    kernel = native_of(kernel)
-    src = os.path.join(KDIR, f"{kernel}.c")
-    exe = os.path.join(build, kernel)
+    src = os.path.join(KDIR, source_of(kernel))
+    exe = os.path.join(build, native_of(kernel))
     deps = [src, os.path.join(KDIR, "common.h"),
             os.path.join(KDIR, "native.c")]
+    flags = []
+    if kernel in SELF_KERNELS:
+        flags = SELF_FLAGS
+        deps += [os.path.join(ROOT, f) for f in ("swashm.h", SELF_MODULE)]
+        deps += glob.glob(os.path.join(glob.escape(ROOT), "src", "*"))
     # Beside it, the compiler that built it: another one, or another
     # version, builds it again
     stamp = f"{exe}.cc"
@@ -661,8 +690,9 @@ def build_native(build, cc, kernel):
             was = f.read()
     if (not os.path.exists(exe) or was != ident or
             os.path.getmtime(exe) < max(map(os.path.getmtime, deps))):
-        check([cc, "-O2", "-ffp-contract=off", f'-DKERNEL="{src}"', "-o",
-               exe, os.path.join(KDIR, "native.c")])
+        check([cc, "-O2", "-ffp-contract=off", *flags,
+               f'-DKERNEL="{src}"', "-o", exe,
+               os.path.join(KDIR, "native.c")])
         with open(stamp, "w") as f:
             f.write(ident)
     return exe
@@ -749,8 +779,9 @@ def one_run(engine, cmd):
 
 def measure(cmds, k, n, want, reps, errors):
     """Each engine's best CPU time on a kernel, or None after a failure
-    or a wrong checksum. The engines take turns, rep by rep, so that a
-    change in the machine's load hits them alike."""
+    or a wrong checksum (but the native selfload is src/ as it is, not
+    the snapshot: see the header). The engines take turns, rep by rep, so
+    that a change in the machine's load hits them alike."""
     best = {e: None for e in cmds}
     failed = set()
     for _ in range(reps):
@@ -760,7 +791,7 @@ def measure(cmds, k, n, want, reps, errors):
             t, c = one_run(e, cmds[e](k, n))
             if t is None:
                 errors.append(f"{k}: {e}: {c}")
-            elif c != want:
+            elif c != want and not (e == "native" and k in SELF_KERNELS):
                 errors.append(f"{k}: {e}: checksum {c}, expected {want}")
             else:
                 best[e] = t if best[e] is None else min(best[e], t)
@@ -797,9 +828,11 @@ def build_kernels(args, names):
                 on, oc, osn, osc = old[k]
                 lines.append(f"{k:<9} {on:<8} {oc:<11} {osn:<6} {osc}\n")
             continue
-        src = os.path.join(KDIR, f"{k}.c")
+        src = os.path.join(KDIR, source_of(k))
         out = os.path.join(KDIR, f"{k}.wasm")
         simd = ["-msimd128"] if is_simd(k) else []
+        # Without its names, 35 KB
+        own = SELF_FLAGS + ["-Wl,--strip-all"] if k in SELF_KERNELS else []
         tail = k in TAIL_KERNELS
         exn = k in EXN_KERNELS
         gc = k in GC_KERNELS
@@ -834,7 +867,7 @@ def build_kernels(args, names):
             if not r.returncode:
                 die(f"{k}: no exception handling in {out}")
         else:
-            check([wasm_cc] + WASM_FLAGS + simd +
+            check([wasm_cc] + WASM_FLAGS + simd + own +
                   (["-mtail-call"] if tail else []) + ["-o", out, src])
         if exn or gc:
             pass        # wabt cannot read it: wasm-tools checked it
@@ -1052,6 +1085,10 @@ def compare(args, cmds, names, table):
         print("# ! exception kernel (3.0, M10): wasm3 has no exception "
               "handling, so swashm\n#   against native only; not in the "
               "geomeans or the target")
+    if any(k in SELF_KERNELS for k in names):
+        print("# ~ swashm in Wasm loading a module, a snapshot of src/, "
+              "which native is as it\n#   is now: not in the geomeans or "
+              "the target")
     if any(k in GC_KERNELS for k in names):
         print("# % GC kernel (3.0, M11): wasm3 has no GC, so swashm against "
               "native only; not\n#   in the geomeans or the target (--gc "
@@ -1427,7 +1464,7 @@ def cost(args, names, table):
     return 0 if ok else 1
 
 
-COSTROW = re.compile(r"^([a-z0-9_]+)[*+^!%=]? +\d+ +\S+ +\S+ +"
+COSTROW = re.compile(r"^([a-z0-9_]+)[*+^!~%=]? +\d+ +\S+ +\S+ +"
                      r"(?:([\d.]+)x|-)$")
 BESTLINE = re.compile(r"^# best of (\d+) .*; niceness (-?\d+)")
 COSTLINE = re.compile(r"^# --cost master: .*, swashm built by (.+?); the two")
@@ -1784,9 +1821,10 @@ def stage_remote(args, builds=("",), wasm3=True, files=()):
         for f in ("swashm-bench.cpp", "wasm3host.c", "wintime.c"):
             t.add(os.path.join(HERE, f), f"bench/{f}")
         for f in sorted(os.listdir(KDIR)):
-            if f.endswith((".c", ".h", ".wasm")):
+            if f.endswith((".c", ".cpp", ".h", ".wasm")):
                 t.add(os.path.join(KDIR, f), f"bench/kernels/{f}")
         if wasm3:
+            t.add(os.path.join(ROOT, SELF_MODULE), SELF_MODULE)
             t.add(os.path.join(src3, "source"), "wasm3/source", filter=keep)
             for f in ("main.c", "spectest.wasm.h"):
                 t.add(os.path.join(src3, "platforms", "app", f),
@@ -1815,17 +1853,22 @@ echo "remote: swashm-bench{sfx}.exe: g++ {fl}"
     if not wasm3:
         send_remote(tarpath, script)
         return
+    script += f'self="{" ".join(SELF_FLAGS)}"\n'
     script += """w3="-O3 -march=native -fomit-frame-pointer -fno-stack-check
     -fno-stack-protector -fno-asynchronous-unwind-tables -Dd_m3HasTracer
     -Dd_m3HasWASI -Dd_m3GuardedMemory=0 -Iwasm3/source"
 gcc $w3 -c wasm3/source/*.c
 gcc $w3 -o wasm3.exe wasm3/main.c m3_*.o -lm -Wl,--stack,8388608
 gcc $w3 -o wasm3host.exe bench/wasm3host.c m3_*.o -lm -Wl,--stack,8388608
-for k in bench/kernels/*.c; do
-    n=$(basename $k .c)
-    if [ $n = native ]; then continue; fi
-    gcc -O2 -ffp-contract=off -DKERNEL="\\"$n.c\\"" -o native-$n.exe \\
-        bench/kernels/native.c
+for k in bench/kernels/*.c bench/kernels/*.cpp; do
+    f=$(basename $k)
+    case $f in
+    native.c) continue;;
+    *.cpp)    cxx=$self;;
+    *)        cxx=;;
+    esac
+    gcc -O2 -ffp-contract=off $cxx -DKERNEL="\\"$f\\"" \\
+        -o native-${f%.*}.exe bench/kernels/native.c
 done
 """
     send_remote(tarpath, script)
@@ -2060,9 +2103,11 @@ def selftest():
                 meta["candidate_src"]) != ("/m", None, None):
             errs.append(f"read_session: an old output: {meta}")
     # Made-up timings through --cost master: a slower candidate reads as
-    # slower, fails its session, and is slower still when read back. The
-    # arms' runs vary, so that only the best ones have the right ratio.
+    # slower, fails its session, and is slower still when read back, every
+    # kernel whatever its mark. The arms' runs vary, so that only the best
+    # ones have the right ratio.
     if os.name == "posix":
+        names = [k for k, _, _ in KERNELS]
         table = read_kernels()
         ns = argparse.Namespace(
             cost="master", against=ROOT, build_dir="b", cxx="c++", reps=3,
@@ -2126,6 +2171,15 @@ def selftest():
                     errs.append("load: a failed load passed")
             if calls[0][1:3] != ["--load-only", "--debug"]:
                 errs.append(f"load: --swashm-args not in {calls[0]}")
+            # Only the native selfload may return another checksum.
+            globals()["run_cpu"] = lambda cmd: (0.1, 0, "checksum: 5\n")
+            for k, e, ok in (("selfload", "native", True),
+                             ("selfload", "swashm", False),
+                             ("fib", "native", False)):
+                bad = []
+                measure({e: lambda k, n: []}, k, 1, 7, 1, bad)
+                if ok != (not bad):
+                    errs.append(f"measure: {e} {k}, checksum 5 for 7: {bad}")
         globals().update(saved)
     # An option that the mode would ignore is refused.
     for argv, part in (
@@ -2419,7 +2473,7 @@ def selftest():
     with open(os.path.join(HERE, "baseline.md"), encoding="utf-8") as fh:
         last = fh.read().split("\n## swashm at ")[-1]
     for k in [k for k, _, _ in KERNELS if by_default(k)]:
-        if not re.search(rf"^\| {k}[*+^!]? ", last, re.M):
+        if not re.search(rf"^\| {re.escape(label(k))} ", last, re.M):
             errs.append(f"baseline.md: the last \"swashm at\" section has "
                         f"no {k} row")
     # The house style's 80 columns, in bench's own sources (the kernels

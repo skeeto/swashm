@@ -1323,3 +1323,38 @@ in a chain of 16, and 16 bytes of a hex encoder, which has two of each. A
 | clang 23 `-march=x86-64-v2` | 317 → 7 | 26 → 8 | 681 → 56 | 210 → 155 |
 
 `simdmix*` has no such instruction and stays the same.
+
+
+## The selfload kernel (after 0.5.0)
+
+`bench/kernels/selfload.cpp` is swashm itself, all of it, built for wasm32
+without SIMD: 441,324 bytes, 420 functions with 335 KB of code. It loads
+`wasi/tests/files.wasm`, embedded in it, `n` times: decodes, validates,
+translates, verifies and links 127 functions in 50 KB, a C program with
+wasi-libc from clang -O2, like what a host loads in practice.
+
+The other kernels are small loops, this is a large program with a flat
+profile. A load is 10.2 million dispatches, 14.6% of them `I32LOAD`, 9.5%
+`CONST32` and 5.2% `COPY`, and no pair of ops is above 3.0%. What it loads
+hardly matters: with a Rust program (0.1 MB) or a Go one (2.5 MB) in place
+of `files.wasm`, no op's share changes by more than 0.4 points, so the
+small module, which keeps the file at 0.4 MB, stands for large ones.
+
+The checksum is 3075991844 at n 20 and 949250229 at the smoke n 1, from
+clang 23, GCC 16 and Apple clang natively, where ASan and UBSan are clean,
+and from wabt's `wasm-interp` (smoke n), wasmtime and wasm3. `selfload.wasm`
+is `src/` at fc3208be and needn't follow it. A new one, by `run.py
+--build-kernels selfload`, has another checksum if the translator's output
+has changed since, and needs a new row here.
+
+Its seconds, best of 9 (7 on biron). They are rough on the Mac, where others
+kept the load average at 30 to 42; biron, pinned to a P-core, was at 2%:
+
+| kernel | n | | native | wasm3 | swashm | swashm / wasm3 | swashm / native |
+|---|---:|---|---:|---:|---:|---:|---:|
+| selfload~ | 20 | Mac clang 23 | 0.017 | 0.403 | 0.321 | 0.80x | 18.5x |
+| selfload~ | 20 | Mac GCC 16 | 0.018 | 0.401 | 0.337 | 0.84x | 19.0x |
+| selfload~ | 20 | biron GCC 16 | 0.020 | 0.458 | 0.359 | 0.78x | 17.8x |
+
+Like `hostcall+` it stays out of the geomeans and the targets, but counts
+for each cost mode's "every kernel".

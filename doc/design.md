@@ -265,9 +265,9 @@ fuzz/regress/           every finding, replayed by CTest
 fuzz/ledger.md          one line per fuzzing campaign
 fuzz/campaign.sh        runs a campaign's CPU-hour budget per target (M4)
 bench/kernels/          the interp-bench kernels (IN §4.14), plus simd,
-                        simdmix, hostcall, big, tailcall and throw
-                        (§10.1), and from M11 the gc_* kernels with their
-                        linear-memory twins (§11.8)
+                        simdmix, hostcall, big, tailcall, throw and
+                        selfload (§10.1), and from M11 the gc_* kernels
+                        with their linear-memory twins (§11.8)
 bench/swashm-bench.cpp  load, instantiate, run(n), print checksum and time
 bench/run.py            harness, run with `uv run`
 tools/symcheck.cmake    undefined-symbol allowlist gate
@@ -5347,7 +5347,19 @@ Each milestone's gate is a set of these (§12):
   | `big` | a 10 MB module of 20,000 functions from smith at a fixed seed: load throughput and the verifier's share | M5 |
   | `tailcall` | mutual recursion through `return_call` | M6 |
   | `throw` | throw/catch and throw/`catch_ref` loops | M10 |
+  | `selfload` | swashm itself in Wasm, loading a 50 KB module: a large compiled program, where the others are small loops | after 0.5.0 |
 
+- **`selfload`** (`selfload.cpp`, which includes `src/swashm.cpp`) is the
+  whole library built for wasm32, and loads, `n` times, a module embedded
+  in it: `wasi/tests/files.wasm`, a C program with wasi-libc. Its profile
+  is flat, no pair of IR ops above 3% of the dispatches, and stays so with
+  a Rust or a Go program in place of that module, no op's share changing
+  by more than 0.4 points. The checksum covers each translated function's
+  length, frame, charge and offset map, nothing that depends on the host.
+  `selfload.wasm` (0.4 MB) is a snapshot, which needn't follow `src/`:
+  `bench/run.py --build-kernels selfload` takes another, whose checksums
+  and times don't compare with the last one's. The native build is `src/`
+  as it is, so `run.py` takes any checksum from it.
 - **`bench/swashm-bench.cpp`** loads, instantiates and calls `run(n)`,
   then prints the checksum, load time and MB/s, and run time. It takes
   `--fuel`, `--slice`, `--plain`, `--loads L` and `--load-only` (load
@@ -5388,7 +5400,8 @@ Each milestone's gate is a set of these (§12):
   `--load` times `swashm_load` over a ladder of bigwasm modules from
   781 B to 10 MB, for linearity and MB/s on big. `throw` (M10) is
   marked `!` and, like `simd`, runs on swashm and natively only,
-  outside the geomeans and the targets; `--cost master` first asks
+  outside the geomeans and the targets. So is `selfload`, marked `~`,
+  though wasm3 runs it too. `--cost master` first asks
   master's build to load each 3.0 kernel, and one it cannot load
   (`swashm-bench --skip-internal` exits 77) prints an `n/a` row and is
   neither timed nor judged (M10 fix bench v1). A verdict judges a geomean only when
@@ -17762,3 +17775,9 @@ Additions from the review of this design, binding on implementers:
     all passed. smith's host functions also collected at nobody's cost,
     however large the heap was: 25 s for one input of `fuzz_gc`. Now
     they stop after 1 MiB of live bytes, and it takes 3 s.
+  - **No benchmark was a large compiled program.** The kernels are small
+    loops, so what the review's fusions (§10.3) gain in programs showed in
+    none of them, or in one. `selfload` (§10.1) is swashm itself in Wasm,
+    loading a module, which is small, 50 KB, to keep the `.wasm` at 0.4 MB:
+    the profile of loading a large one is the same. CTest
+    `bench/selfload`.

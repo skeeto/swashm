@@ -12,7 +12,8 @@
 // plus -msimd128 for simd.c, which the compiler vectorizes, and simdmix.c,
 // written with intrinsics (2.0's SIMD, not relaxed SIMD),
 // and natively, with native.c as the driver, for the checksums in
-// kernels.txt.
+// kernels.txt. selfload.cpp, swashm itself, is C++, has its own flags and
+// doesn't include this file.
 //
 // This is free and unencumbered software released into the public domain.
 typedef unsigned char u8;
