@@ -174,19 +174,24 @@ endif()
 # from SWASHM_SPEC2_JSON_DIR; flattened, since names are unique per tree.
 # The spec3 tree (SWASHM_SPEC3_JSON_DIR, or the converted one) keeps its
 # layout, since 3.0 has both memory_grow.wast and
-# multi-memory/memory_grow.wast; a missing tree copies nothing.
-if(NOT SWASHM_SPEC2_JSON_DIR STREQUAL "")
+# multi-memory/memory_grow.wast; without one, only spec2's are copied.
+# Neither variable is set when SWASHM_TESTS is off.
+if(SWASHM_SPEC2_JSON_DIR)
   set(seedsrc "${SWASHM_SPEC2_JSON_DIR}")
 else()
   set(seedsrc "${PROJECT_BINARY_DIR}/tests/spec2")
 endif()
-if(NOT SWASHM_SPEC3_JSON_DIR STREQUAL "")
+if(SWASHM_SPEC3_JSON_DIR)
   set(seedsrc3 "${SWASHM_SPEC3_JSON_DIR}")
 else()
   set(seedsrc3 "${PROJECT_BINARY_DIR}/tests/spec3")
 endif()
 set(seedscript ${CMAKE_CURRENT_BINARY_DIR}/seeds.cmake)
 file(WRITE ${seedscript} [[
+if(NOT IS_DIRECTORY "${SRC}")       # an empty SRC would be the root
+  message(FATAL_ERROR "swashm: no converted spec2 tree \"${SRC}\": configure "
+    "with SWASHM_TESTS and wast2json, or set SWASHM_SPEC2_JSON_DIR")
+endif()
 file(GLOB_RECURSE wasm "${SRC}/*.wasm")
 file(GLOB_RECURSE json "${SRC}/*.json")
 file(MAKE_DIRECTORY "${DST}/fuzz_load" "${DST}/fuzz_json")
@@ -204,6 +209,11 @@ add_custom_target(swashm-fuzz-seeds
           "-DDST=${CMAKE_CURRENT_BINARY_DIR}/seeds" -P ${seedscript}
   COMMENT "Copying fuzz seeds from ${seedsrc} and ${seedsrc3}"
   VERBATIM)
+add_test(NAME fuzz-seeds-missing
+  COMMAND ${CMAKE_COMMAND} -DSRC= -DSRC3=
+          -DDST=${CMAKE_CURRENT_BINARY_DIR}/noseeds -P ${seedscript})
+set_tests_properties(fuzz-seeds-missing PROPERTIES LABELS fuzz-seeds
+  TIMEOUT 60 PASS_REGULAR_EXPRESSION "no converted spec2 tree")
 foreach(suite spec2 spec3)
   if(TARGET swashm-${suite}-json)
     add_dependencies(swashm-fuzz-seeds swashm-${suite}-json)

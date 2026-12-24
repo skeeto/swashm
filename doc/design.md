@@ -16997,3 +16997,10 @@ Additions from the review of this design, binding on implementers:
     in the same number of cycles. Dropping checks instead takes three of
     them (alignment, null, pointer overflow). Under link-time
     optimization every link did it again, so Debug leaves that out too.
+  - **`swashm-fuzz-seeds` searched the whole disk** in a fuzz tree
+    without `SWASHM_TESTS`, since M1, and copied every `.wasm` and
+    `.json` it found into the seeds. The variables that name the
+    converted suites aren't set there, and CMake's `NOT VAR STREQUAL ""`
+    is true for a variable that isn't: the search began at `/`. Now an
+    unset variable means the tree's own conversion, and the target fails
+    if that isn't there. CTest `fuzz-seeds-missing`.
