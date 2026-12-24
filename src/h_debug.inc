@@ -24,8 +24,7 @@
 
 L_PROBE:                                    // w.lo site, w.hi operand top
     t0 = inst->dbgsites[ip[1].w.lo];
-    if ((t0 & SWASHM_MARK_BREAK) |
-        (u64)__atomic_load_n(&x->dbgpause, __ATOMIC_RELAXED)) {
+    if ((t0 & SWASHM_MARK_BREAK) | (u64)dbgpaused(x)) {
         goto probing;
     }
     if ((uptr)rec<=x->dbgbound &&

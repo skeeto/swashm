@@ -80,6 +80,15 @@ static i64 fuelleft(i64 fuel, i64 c)
     return fuel - c;
 }
 
+// Whether the next PROBE is to stop: swashm_debugpause, or an abort. Out
+// of run() for its frame too: at -O0 the builtin takes a slot there, and
+// that one slot made clang on AArch64 reach every local through an
+// address it reloads first, which cost all of run() 1.6 times the cycles.
+static i32 dbgpaused(swashm_Exec *x)
+{
+    return __atomic_load_n(&x->dbgpause, __ATOMIC_RELAXED);
+}
+
 // Does an n-byte access at ea run past size? Likewise out of line at -O0,
 // where clang on ppc32 spills a 64-bit compare's blocks (§7.7).
 static b32 memout(u64 ea, u64 n, u64 size)

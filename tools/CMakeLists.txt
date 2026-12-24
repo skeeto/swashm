@@ -36,6 +36,8 @@
 #   gate-dispatch         dispatch.cmake: run()'s indirect branches at
 #                          -O2 within 2% of dispatch-baselines.txt,
 #                          and no call in zeroslots()
+#   gate-dispatch-O0       the same of the -O0 object, on AArch64 alone,
+#                          where run() dispatches on its own at -O0
 #   gate-dispatch-pe64     the same on mingw GCC cross-compiled objects,
 #   gate-dispatch-pe32     when x86_64- and i686-w64-mingw32-g++ exist
 #   gate-dispatch-x64      the same, clang only, cross-compiled for
@@ -263,6 +265,19 @@ int main(void) { return 0; }
               "-DBASELINES=${CMAKE_CURRENT_SOURCE_DIR}/dispatch-baselines.txt"
               -P ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.cmake)
     set_tests_properties(gate-dispatch PROPERTIES LABELS gate)
+    # Its stack-pointer operands show whether clang still reaches run()'s
+    # locals from the frame pointer. From M14 to 0.5.0 it didn't, for one
+    # slot too many, and every kernel took 1.6 times the cycles at -O0.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
+       CMAKE_SIZEOF_VOID_P EQUAL 8)
+      add_test(NAME gate-dispatch-O0
+        COMMAND ${CMAKE_COMMAND} "-DOBJDUMP=${CMAKE_OBJDUMP}"
+                "-DOBJ=$<TARGET_OBJECTS:swashm-gate-O0>"
+                "-DCOMPILER=${CMAKE_CXX_COMPILER_ID}-${swashm_major}-O0"
+                "-DBASELINES=${CMAKE_CURRENT_SOURCE_DIR}/dispatch-baselines.txt"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.cmake)
+      set_tests_properties(gate-dispatch-O0 PROPERTIES LABELS gate)
+    endif()
   else()
     message(STATUS "swashm: no objdump, gate-dispatch disabled")
   endif()

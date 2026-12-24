@@ -1298,5 +1298,7 @@ pinned to a P-core, was at 2%:
 Its `-O0` time is within §10.2's 5x of `-O2`: 4.13x with clang 23 and
 1.49x with GCC 16 on the Mac (best of 7, load average 57 to 67), 3.78x
 on biron. As calls, its ops' helpers made that 7.7x, 4.05x and 3.90x;
-design §7.7 has the inline forms. `simd*` is over the limit with clang,
-5.6x in the same runs and at 9253d8dd too.
+design §7.7 has the inline forms. `simd*` was over the limit with clang,
+5.6x in the same runs and at 9253d8dd too, until the debug probe's atomic
+load left `run()`: since then `simd*` takes 3.3x there and `simdmix*`
+3.1x (best of 7).

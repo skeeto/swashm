@@ -3774,6 +3774,11 @@ M4, every G-perf kernel under 4.3x:
     it, was dropped (§17), and it remains open.
 - `ACCGET` and `PUT` go straight to the slot on `O0INLINE` hosts: the
   `acc` register cache only adds stores and reloads at `-O0`.
+- clang on AArch64 reads `run()`'s locals at offsets from the frame
+  pointer while they are in reach, 256 B. One more slot can end that for
+  all of them: then each is read through a base address that is itself
+  reloaded from the frame, and the kernels take 1.6 times the cycles.
+  `gate-dispatch-O0` sees it in the stack-pointer operands.
 - simd.cpp's `ld*`/`st*`, saturation and widening helpers become macros
   and vector builtins at `-O0` on little-endian hosts (`SIMDO0`).
 - All of it is under `#ifndef __OPTIMIZE__`: `-O2` objects are
@@ -4818,7 +4823,7 @@ don't use it.
 |---|---|---|
 | symbols | `tools/symcheck.cmake` (`nm` over `libswashm.a`, and over the `-O0` object, where vague linkage shows) | undefined symbols: only `memcpy`, `memmove`, `memset` (plus `bzero` on Darwin) and compiler-runtime helpers from an allowlist (`__udivdi3`, `__popcountdi2`, `__aeabi_*` ...); never `__stack_chk_fail`, `___chkstk_ms`, `__cxa_*`, `_Unwind_*`, `operator new` or any libm name. Defined symbols with external linkage: only `swashm_*`, plus the placement-new instantiations `_ZnwI*` and i686 PIC's `__x86.get_pc_thunk.*`. No writable data outside `SWASHM_TEST` builds. A self-test runs it on `tools/symfixture.cpp`, which holds one of each violation |
 | frames | `tools/stackusage.cmake` | `run()` ≤ 512 B at `-O2` and ≤ 3840 B at `-O0` (§7.7); every function ≤ 3840 B at either level, so Windows needs no stack probes; and `run()` ≤ 16 KiB in an `-O0` `SWASHM_TEST` object (`gate-frames-test-O0`), whose checked slots cost frame, so 32 reentries fit Windows' 1 MiB main stack |
-| dispatch | `tools/dispatch.cmake` (`objdump`) | the indirect-branch count in `run()` at `-O2` stays within 2% of its baseline in `tools/dispatch-baselines.txt`; its stack-pointer operands at most a tenth (at least 4) above their `spills COUNT KEY` baseline there, which catches a compiler undoing `ACCKILL` (M5), and neither `zeroslots()` nor `tailentry()` (M6) calls anything |
+| dispatch | `tools/dispatch.cmake` (`objdump`) | the indirect-branch count in `run()` at `-O2` stays within 2% of its baseline in `tools/dispatch-baselines.txt`; its stack-pointer operands at most a tenth (at least 4) above their `spills COUNT KEY` baseline there, which catches a compiler undoing `ACCKILL` (M5), and neither `zeroslots()` nor `tailentry()` (M6) calls anything. On AArch64 the same of the `-O0` object (`gate-dispatch-O0`, keys `COMPILER-O0`), whose operands show a frame out of clang's reach (§7.7) |
 | harden | `tools/harden.cmake` | at most 10 uses of `harden(` in `src/*.cpp` and `src/*.inc`, comments included |
 | verifier size | `tools/verifiersize.cmake` | the verifier part of `verify.cpp`, from the line `// The verifier` to `// The linker`, ≤ 700 lines (600 before M11); a missing heading fails |
 | interfaces | `tools/interfaces.cmake` | every cross-file prototype in `defs.cpp`, under `[[maybe_unused]]` or another attribute list such as `[[gnu::noinline]]` (M6), is named in §12.3's code block |
@@ -17080,3 +17085,13 @@ Additions from the review of this design, binding on implementers:
   - **`run.py --load` passed with loads that had failed**, since M5, as
     long as another rep of the same module had not: exit status 0 and a
     verdict. Now any failure is status 1, as in the other modes.
+  - **`-O0` builds ran at 0.6 of their speed** with clang on AArch64,
+    since M14, over §10.2's limit of 5x `-O2`'s time: sha256 and nbody at
+    7.0x, fib 6.1x, simd 5.2x, by cycles. `__atomic_load_n` in `PROBE`'s
+    handler took a slot in `run()`'s frame, against §7.7's rule 1, and
+    that put every local out of the frame pointer's reach. Neither the
+    compiler nor the measurement had changed: M12 and M14 give 3.3x and
+    5.4x on simd with one clang. Now a helper, `dbgpaused`, does the
+    load; the `-O2` code is the same on eight targets. sha256 is back at
+    4.4x, the worst, and simd at 3.3x, so the limit still tells
+    something. `gate-dispatch-O0`.
