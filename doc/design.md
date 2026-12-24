@@ -6718,7 +6718,11 @@ bitmaps over [0, ext / g): *starts*
    w/g, a popcount: no forwarding words.
 5. **Update and slide** (fused, review P4): root words, exception
    payload slots and span words are rewritten to their objects' new
-   words. Then for each live run (a maximal run of marked granules),
+   words. An exec's frames are gone through only down to the deepest in
+   which the mark met a word that may name an object of the part being
+   moved (`gcdeep`): those below hold nothing to rewrite, which in a
+   minor, whose part is the young objects, is most of a deep stack.
+   Then for each live run (a maximal run of marked granules),
    oldest (nearest top) first: the objects whose start bits lie in the
    run and whose granules lie wholly in it have their traced fields
    rewritten in place (forwarding comes from the bitmap, not from where
@@ -7227,7 +7231,8 @@ collections only.
    never followed.
 4. **Expand and count** over [f0, f1).
 5. **Update and slide**: every root slot of step 2 holding a marked
-   young word is rewritten (forwarded by popcount from base old), each
+   young word is rewritten (forwarded by popcount from base old; of the
+   frames, those from `gcdeep` up, as in M11's), each
    slot once. Forwarding is not idempotent (a forwarded word is still
    above the old boundary, and its granule's start bit may be another
    survivor's), and the store buffer may name a slot twice, so its
@@ -15796,3 +15801,11 @@ Additions from the review of this design, binding on implementers:
     functions: a throw through 8 frames took 60 ns with 20 functions,
     140 with 1,000 and 220 with 20,000. With `codeindex` it takes 40 with
     any of these. `unit_codeindex`.
+  - **A collection's update skips the frames with nothing to rewrite**
+    (`gcdeep`, §11.8). It went through every frame twice, to mark and to
+    rewrite, though a minor collection finds young words only near the
+    top of a stack. An allocating loop under 10,000 frames takes 30%
+    fewer cycles, under 1,000 7% fewer, and `gc_tree`, `gc_young`,
+    `gc_alloc` and `gc_listseq` the same. To remember the last frame's
+    function and map as well, for recursions, gained 2 to 4% more and
+    was left out.

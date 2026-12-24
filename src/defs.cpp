@@ -1662,6 +1662,10 @@ struct ExecObj {
     Cell            *landip;
     u64             *landfp;
     Frame           *landrec;
+    i32              gcdeep;    // M11: the deepest frame, an index into
+                                //   recs, in which the mark now running or
+                                //   last run met a word of the part that
+                                //   its collection moves
     i64              intwait;   // 3.0: fuel unwind charged at host throws
                                 //   since it found an interrupt pending;
                                 //   whatever consumes it clears this

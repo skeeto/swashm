@@ -106,6 +106,7 @@ struct GcMark {
                                 //   scratch (gcverifyold)
     i64           work;         // objects, fields, bitmap words, moves
     i64           roots;        // root words, in Wasm terms (§11.8)
+    b32           met;          // gcvisit marked a word of the part
     i64           walked;       // frames, exceptions and payload values
                                 //   gone through to find them: work, but
                                 //   no part of the threshold
@@ -819,7 +820,12 @@ static void gctrace(GcMark *m)
 static void gcvisit(GcMark *m, u64 *p)
 {
     switch (m->mode) {
-    case GW_MARK:   gcmarkword(m, *p);            break;
+    case GW_MARK:
+        if (gcinpart(m, *p)) {
+            m->met = 1;
+            gcmarkword(m, *p);
+        }
+        break;
     case GW_UPDATE: *p = gcforward(m, *p);        break;
     case GW_VERIFY: m->bad |= !gcvalid(m, *p);    break;
     }
@@ -967,9 +973,17 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
     }
     clip = inprog ? fp + ip[1].r.d : 0;
     for (;;) {
+        i32 at = (i32)(rec - y->recs);
+        if (m->mode==GW_UPDATE && at<y->gcdeep) {
+            return;                     // nothing to rewrite from here down
+        }
+        m->met  = 0;
         Code *c = inst ? codeat(inst->module, ip) : 0;
         if (c) {
             gcvisitframe(m, inst->module, c, fp, (i32)(ip - c->ir), clip, k);
+        }
+        if (m->mode==GW_MARK && m->met && at<y->gcdeep) {
+            y->gcdeep = at;
         }
         m->walked += GC_WORKFUEL;       // this frame, whatever it holds
         if (rec <= y->recs) {
@@ -1078,6 +1092,9 @@ static void gcvisitroots(GcMark *m)
     for (swashm_Exec *y = s->execs; y; y = y->next) {
         if (y->state == EXEC_IDLE) {
             continue;
+        }
+        if (m->mode == GW_MARK) {
+            y->gcdeep = 0x7fffffff;
         }
         b32 inprog = y->state==EXEC_RUNNING && y->r.target &&
                      y->r.target->host;
