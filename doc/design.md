@@ -16531,3 +16531,10 @@ Additions from the review of this design, binding on implementers:
     `os_alloc` now unpoisons what it gives and poisons the rest of the
     page, and `os_free` poisons a block or fills it with junk.
     `fuzz/regress/fuzz_dap/relaunch-1` and `relaunch-2`.
+  - **Export names could steer the debug adapter's hash** too, since M15:
+    `hashname` had the same step, and 65,536 names of one hash held a
+    `launch` for 7 s, not 0.03. It is now a copy of `WordHash`, since
+    swashm-wasi is on the public API (§7.10); nothing else in `wasi/`
+    hashes. The key is fixed, so names can still be picked by trial, but
+    one whose search takes k steps takes about 1.5^k tries.
+    `wasi-unit`'s `index`.

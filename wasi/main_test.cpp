@@ -2792,6 +2792,70 @@ static void testdap(Fixture *t)
     expect(startswith(os->errout, "swashm-wasi: cannot start"), 1);
 }
 
+// The slots from name's first to the one that holds want, as indexslot
+// looks at them.
+static i32 indexsteps(FuncIndex *x, Str name, i32 want)
+{
+    u64 h    = hashname(name);
+    u32 mask = ((u32)1 << x->exp) - 1;
+    u32 step = (u32)(h >> (64 - x->exp)) | 1;
+    i32 n    = 1;
+    for (u32 i = (u32)h + step; x->slots[i&mask] != want; i += step) {
+        n++;
+    }
+    return n;
+}
+
+// The index of functions by name, on export names that 0.5.0's hash, with
+// the step (h ^ byte) * 1111111111111111111, gave one value: each takes a
+// block of every pair. A search of 4,096 names in twice as many slots
+// passes a dozen. The hashes are a separate implementation's.
+static void testindex(Fixture *t)
+{
+    expect(hashname(""),           0xe87d366924c95f40u);
+    expect(hashname("square"),     0x11d7302c2af51996u);
+    expect(hashname("0123456789"), 0xa99e80e6d8a51030u);
+
+    static char const blocks[12][2][11] = {
+        {"TMC#M1@nY-", "$4.$UsVj9x"}, {"Qr,,37gq3.", "s='8$`'%6;"},
+        {"FE7)s-SP:x", "7om*>;'stT"}, {"g$D:/*i&;s", "P-jV79:Smh"},
+        {"1a96!G%kdS", "5}CZJu>z2X"}, {"Oi%s.71+wd", "G0L0rc#TdY"},
+        {"C3ge~7-@ZS", "z,EMVTf5N*"}, {"VI(_H;A8lL", "^0AZ(wsq]g"},
+        {"r%T8&)*qXv", ";.RP.Z}D@_"}, {"FK,)b#TJ*>", "v2M(X}6NhM"},
+        {"L*)V#&BJ$v", "n_4*puBR-c"}, {"L4gI5;N'4S", "u#Eqa,!:Lj"},
+    };
+    Arena   a    = t->w->scratch;
+    iz      n    = (iz)1 << countof(blocks);
+    Names   nm   = {};
+    Export *exps = alloc<Export>(&a, n);
+    u64     old0 = 0;
+    b32     old  = 1;
+    for (iz i = 0; i < n; i++) {
+        Str name = {alloc<u8>(&a, 120), 120};
+        u64 h    = 0x100;
+        for (iz k = 0; k < name.len; k++) {
+            name[k] = (u8)blocks[k/10][i>>(k/10) & 1][k%10];
+            h       = (h ^ name[k]) * 1111111111111111111u;
+        }
+        exps[i].name = name;
+        old0 = i ? old0 : h;
+        old &= h == old0;
+    }
+    expect(old, 1);
+
+    FuncIndex x    = newfuncindex(&a, &nm, exps, n);
+    i32       most = 0;
+    b32       all  = 1;
+    for (iz i = 0; i < n; i++) {
+        i32 want  = (i32)(-1 - i);
+        all      &= *indexslot(&x, &nm, exps, exps[i].name) == want;
+        i32 steps = all ? indexsteps(&x, exps[i].name, want) : 0;
+        most      = steps>most ? steps : most;
+    }
+    expect(all, 1);
+    expect(most <= 32, 1);
+}
+
 int main()
 {
     static byte heap[1<<26];
@@ -2810,6 +2874,7 @@ int main()
         {"misc",     testmisc},
         {"options",  testoptions},
         {"dap",      testdap},
+        {"index",    testindex},
     };
     for (iz i = 0; i < countof(tests); i++) {
         Arena    a = {heap, heap + countof(heap)};

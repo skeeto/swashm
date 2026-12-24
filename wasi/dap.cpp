@@ -2257,15 +2257,51 @@ static i64 parsenum(Str s)
     return v;
 }
 
-// A function by $name, name, export name, func[N] or N; -1 if none.
+// SipHash-1-3 with key (0x400, 0): src/base.cpp's WordHash, copied (house
+// style: no shared headers). The names are the module's, and a hash that
+// it can steer would let it put them all on one search path.
+struct NameHash {
+    u64 a, b, c, d;
+};
+
+static u64 rotl64(u64 x, i32 n)
+{
+    return x<<n | x>>(64 - n);
+}
+
+static void hashround(NameHash *h)
+{
+    h->a += h->b;  h->b = rotl64(h->b, 13) ^ h->a;  h->a = rotl64(h->a, 32);
+    h->c += h->d;  h->d = rotl64(h->d, 16) ^ h->c;
+    h->a += h->d;  h->d = rotl64(h->d, 21) ^ h->a;
+    h->c += h->b;  h->b = rotl64(h->b, 17) ^ h->c;  h->c = rotl64(h->c, 32);
+}
+
+static void hashword(NameHash *h, u64 w)
+{
+    h->d ^= w;
+    hashround(h);
+    h->a ^= w;
+}
+
+// Over s's length, then its bytes, eight to a word, the first highest.
 static u64 hashname(Str s)
 {
-    u64 h = 0x100;
-    for (iz i = 0; i < s.len; i++) {
-        h ^= s[i];
-        h *= 1111111111111111111u;
+    NameHash h = {0x736f6d6570736575u ^ 0x400, 0x646f72616e646f6du,
+                  0x6c7967656e657261u ^ 0x400, 0x7465646279746573u};
+    hashword(&h, (u64)s.len);
+    for (iz i = 0; i < s.len;) {
+        u64 w = 0;
+        for (i32 k = 0; k<8 && i<s.len; k++) {
+            w = w<<8 | s[i++];
+        }
+        hashword(&h, w);
     }
-    return h ^ h>>32;
+    h.c ^= 0xff;
+    hashround(&h);
+    hashround(&h);
+    hashround(&h);
+    return h.a ^ h.b ^ h.c ^ h.d;
 }
 
 // Functions by name (FuncIndex), an MSI hash table: each slot 1 + a
@@ -2341,6 +2377,7 @@ static iz globexport(Dap *d, u64 i)
     return i<(u64)d->nglobexps ? d->globexps[i] : -1;
 }
 
+// A function by $name, name, export name, func[N] or N; -1 if none.
 static iz findfunc(Dap *d, Str name)
 {
     if (name.len && name[0]=='$') {
