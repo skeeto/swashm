@@ -647,6 +647,21 @@ struct Bind {
     swashm_Func *func;              // the host function of this binding
 };
 
+struct Strs {                       // the program's arguments or variables
+    Str *v;
+    i32  n;
+    u64  size;                      // in bytes, each with a NUL
+};
+
+static Strs newstrs(Str *v, i32 n)
+{
+    Strs r = {v, n, 0};
+    for (i32 i = 0; i < n; i++) {
+        r.size += (u64)v[i].len + 1;
+    }
+    return r;
+}
+
 struct Wasi {
     Os            *os;
     Arena          perm;            // the descriptor table, listings
@@ -656,10 +671,8 @@ struct Wasi {
     i32            cap;
     i32            lowfree;         // no closed slot below this
     DirState      *freedirs;
-    Str           *args;
-    i32            nargs;
-    Str           *env;
-    i32            nenv;
+    Strs           args;
+    Strs           env;
     swashm_Memory *memory;          // the export "memory", once ready
     swashm_Call   *call;            // the call in progress, for fuel
     i64            spent;           //   and what it has charged,
@@ -737,11 +750,13 @@ static u64 typerights(u8 type, b32 tty)
 
 // Fuel for host work, charged before its effects: a unit per 32 bytes,
 // as memory.copy pays. A failure stops the call (hostcall), even where
-// the function returns an error in STOP_FUEL's place.
+// the function returns an error in STOP_FUEL's place. After one, smaller
+// charges fail too, or the call might still go on to its effects.
 static i32 charge(Wasi *w, u64 bytes)
 {
-    if (w->call && swashm_charge(w->call, (long long)(bytes >> 5))) {
-        w->outoffuel = 1;           // the call stops, whatever it returns
+    if (w->outoffuel ||
+        (w->call && swashm_charge(w->call, (long long)(bytes >> 5)))) {
+        w->outoffuel = 1;
         return STOP_FUEL;
     }
     w->spent += (i64)(bytes >> 5);
@@ -900,6 +915,8 @@ static Walk walk(Wasi *w, Arena *a, iz base, Str path)
         k.err = E_NOENT;
     } else if (path.len > PATHMAX) {
         k.err = E_NAMETOOLONG;
+    } else if (charge(w, (u64)path.len)) {
+        k.err = STOP_FUEL;
     } else if (findbyte(path, 0) >= 0) {
         k.err = E_INVAL;
     } else if (!utf8ok(path)) {
@@ -978,60 +995,56 @@ static i32 checktimes(u32 fst)
 
 using Impl = i32 (*)(Wasi *, Mem, Arena, u64 *);
 
-static i32 sizesget(Mem m, Str *v, i32 n, u32 countp, u32 sizep)
+static i32 sizesget(Mem m, Strs s, u32 countp, u32 sizep)
 {
     if (!inrange(m, countp, 4) || !inrange(m, sizep, 4)) {
         return E_FAULT;
-    }
-    u64 size = 0;
-    for (i32 i = 0; i < n; i++) {
-        size += (u64)v[i].len + 1;
-    }
-    if (size > 0xffffffff) {
+    } else if (s.size > 0xffffffff) {
         return E_OVERFLOW;
     }
-    st32(m.base+countp, (u32)n);
-    st32(m.base+sizep, (u32)size);
+    st32(m.base+countp, (u32)s.n);
+    st32(m.base+sizep, (u32)s.size);
     return 0;
 }
 
-static i32 strsget(Mem m, Str *v, i32 n, u32 ptrs, u32 buf)
+static i32 strsget(Wasi *w, Mem m, Strs s, u32 ptrs, u32 buf)
 {
-    u64 size = 0;
-    for (i32 i = 0; i < n; i++) {
-        size += (u64)v[i].len + 1;
-    }
-    if (!inrange(m, ptrs, (u64)n*4) || !inrange(m, buf, size)) {
+    u64 len = (u64)s.n * 4;
+    if (!inrange(m, ptrs, len) || !inrange(m, buf, s.size)) {
         return E_FAULT;
     }
+    i32 e = charge(w, len + s.size);
+    if (e) {
+        return e;
+    }
     u64 off = buf;
-    for (i32 i = 0; i < n; i++) {
+    for (i32 i = 0; i < s.n; i++) {
         st32(m.base + ptrs + 4*(u64)i, (u32)off);
-        copybytes(m.base+off, v[i].data, v[i].len);
-        m.base[off+(u64)v[i].len] = 0;
-        off += (u64)v[i].len + 1;
+        copybytes(m.base+off, s.v[i].data, s.v[i].len);
+        m.base[off+(u64)s.v[i].len] = 0;
+        off += (u64)s.v[i].len + 1;
     }
     return 0;
 }
 
 static i32 argsget(Wasi *w, Mem m, Arena, u64 *a)
 {
-    return strsget(m, w->args, w->nargs, (u32)a[0], (u32)a[1]);
+    return strsget(w, m, w->args, (u32)a[0], (u32)a[1]);
 }
 
 static i32 argssizesget(Wasi *w, Mem m, Arena, u64 *a)
 {
-    return sizesget(m, w->args, w->nargs, (u32)a[0], (u32)a[1]);
+    return sizesget(m, w->args, (u32)a[0], (u32)a[1]);
 }
 
 static i32 environget(Wasi *w, Mem m, Arena, u64 *a)
 {
-    return strsget(m, w->env, w->nenv, (u32)a[0], (u32)a[1]);
+    return strsget(w, m, w->env, (u32)a[0], (u32)a[1]);
 }
 
 static i32 environsizesget(Wasi *w, Mem m, Arena, u64 *a)
 {
-    return sizesget(m, w->env, w->nenv, (u32)a[0], (u32)a[1]);
+    return sizesget(m, w->env, (u32)a[0], (u32)a[1]);
 }
 
 static i32 clockresget(Wasi *w, Mem m, Arena, u64 *a)
@@ -1405,6 +1418,10 @@ static i32 fdprestatdirname(Wasi *w, Mem m, Arena, u64 *a)
         return E_NAMETOOLONG;
     } else if (!inrange(m, buf, (u64)f->preopen.len)) {
         return E_FAULT;
+    }
+    i32 e = charge(w, (u64)f->preopen.len);
+    if (e) {
+        return e;
     }
     copybytes(m.base+buf, f->preopen.data, f->preopen.len);
     return 0;
@@ -1863,6 +1880,10 @@ static i32 pathreadlink(Wasi *w, Mem m, Arena a, u64 *args)
         return r.err;
     }
     u32 n = r.target.len<(i64)buflen ? (u32)r.target.len : buflen;
+    e = charge(w, n);
+    if (e) {
+        return e;
+    }
     copybytes(m.base+buf, r.target.data, n);
     st32(m.base+out, n);
     return 0;
@@ -1976,6 +1997,8 @@ static i32 pathsymlink(Wasi *w, Mem m, Arena a, u64 *args)
         return E_NOENT;
     } else if (t.len > PATHMAX) {
         return E_NAMETOOLONG;
+    } else if (charge(w, (u64)t.len)) {
+        return STOP_FUEL;
     } else if (findbyte(t, 0) >= 0) {
         return E_INVAL;
     } else if (!utf8ok(t)) {
@@ -2814,12 +2837,13 @@ static Wasi *newwasi(Os *os, Arena perm, Options *o, Arena scratch, Buf *err,
                      Dap *dap)
 {
     Wasi *w    = alloc<Wasi>(&perm);
+    i32   nenv = 0;
+    Str  *env  = buildenv(os, &perm, o, &nenv);
     w->os      = os;
     w->dap     = dap;
     w->scratch = scratch;
-    w->args    = o->args;
-    w->nargs   = o->nargs;
-    w->env     = buildenv(os, &perm, o, &w->nenv);
+    w->args    = newstrs(o->args, o->nargs);
+    w->env     = newstrs(env, nenv);
     w->perm    = perm;
     return openfds(w, o, scratch, err) ? w : 0;
 }

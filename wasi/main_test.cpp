@@ -1172,8 +1172,9 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/values.wasm", {dap_values, countof(dap_values)}},
         {"prog/spin.wasm",   {dap_spin,   countof(dap_spin)}},
         {"prog/start.wasm",  {dap_start,  countof(dap_start)}},
-        {"prog/seek.wasm",   {dap_seek,   countof(dap_seek)}},  // runfuel's
-        {"prog/iovs.wasm",   {dap_iovs,   countof(dap_iovs)}},  //   too
+        {"prog/seek.wasm",   {dap_seek,   countof(dap_seek)}},  // for runfuel
+        {"prog/iovs.wasm",   {dap_iovs,   countof(dap_iovs)}},
+        {"prog/paths.wasm",  {dap_paths,  countof(dap_paths)}},
         {"prog/trap.wasm",   {dap_trap,   countof(dap_trap)}},
         {"prog/renum.wasm",  {dap_renum,  countof(dap_renum)}},
         {"prog/split.wasm",  {dap_split,  countof(dap_split)}},
@@ -2091,6 +2092,11 @@ static i32 removeall(Fixture *t, u32 dir, u32 n)
     return count;
 }
 
+static b32 startswith(Str s, Str prefix)
+{
+    return s.len>=prefix.len && takehead(s, prefix.len)==prefix;
+}
+
 struct Run {
     i64 fuel;                       // what the program took
     i32 stops;                      // how often it was out of it
@@ -2116,8 +2122,9 @@ static Run runfuel(Fixture *t, Str wasm, i64 fuel)
     p.w = w;
     expect(setup(&p, &o, wasm, 0, err), -1);
 
-    swashm_Extern externs[2];
+    swashm_Extern externs[8];
     iz            n = swashm_importcount(p.module);
+    assert(n <= countof(externs));
     swashm_Result r = swashm_resolve(p.linker, p.module, externs, n);
     r = swashm_instantiate(p.exec, p.module, externs, n);
     swashm_Extern mem   = swashm_export(r.instance, swashm_str("memory"));
@@ -2242,6 +2249,97 @@ static void testiovs(Fixture *t)
     expect(many.stops>8 && many.stops<20, 1);
 }
 
+// A unit pays for 32 bytes that a call goes through or copies: paths,
+// links' targets, arguments and variables. 16 more pay for each name that
+// is looked up, here a directory that there isn't.
+static void testbytes(Fixture *t)
+{
+    enum : u32 { LEN = 3200, ONE = 0x4000, TWO = 0x8000 };
+    static u8 path[LEN];
+    __builtin_memset(path, 'x', LEN);
+    putstr(t, ONE, {path, LEN});
+    putstr(t, ONE, "none/");
+    putstr(t, TWO, {t->m.base+ONE, LEN});
+    struct {
+        Impl fn;
+        u64  args[9];
+        i64  fuel;
+    } calls[] = {
+        {pathcreatedirectory,  {3, ONE, LEN},                      116},
+        {pathfilestatget,      {3, 0, ONE, LEN, BUF},              116},
+        {pathfilestatsettimes, {3, 0, ONE, LEN},                   116},
+        {pathopen,             {3, 0, ONE, LEN, 0, 0, 0, 0, OUT},  116},
+        {pathreadlink,         {3, ONE, LEN, BUF, 100, OUT},       116},
+        {pathremovedirectory,  {3, ONE, LEN},                      116},
+        {pathunlinkfile,       {3, ONE, LEN},                      116},
+        {pathlink,             {3, 0, ONE, LEN, 3, TWO, LEN},      116*2},
+        {pathrename,           {3, ONE, LEN, 3, TWO, LEN},         116*2},
+        {pathsymlink,          {ONE, LEN, 3, TWO, LEN},  100 + 116*2},
+    };                              // its target is looked up as well
+    i32 npaths = 0;
+    for (iz i = 0; i < countof(wasifuncs); i++) {
+        npaths += startswith(wasifuncs[i].name, "path_");
+    }
+    expect(countof(calls), npaths);
+    for (iz i = 0; i < countof(calls); i++) {
+        i64 spent = t->w->spent;
+        expect(call(t, calls[i].fn, calls[i].args), E_NOENT);
+        expect(t->w->spent - spent, calls[i].fuel);
+    }
+
+    mknode(t->os, "mount/long", FT_SYMLINK, {path, 1000});
+    u64 link[] = {3, PATH, putstr(t, PATH, "long"), BUF, 0, OUT};
+    for (u32 n = 0; n <= 1200; n += 400) {
+        i64 spent = t->w->spent;
+        link[4]   = n;
+        expect(call(t, pathreadlink, link), 0);
+        expect(t->w->spent - spent, 16 + (n<1000 ? n : 1000)/32);
+    }
+
+    Str strs[100];
+    for (iz i = 0; i < countof(strs); i++) {
+        strs[i] = {path, 31};
+    }
+    t->w->args   = newstrs(strs, countof(strs));
+    t->w->env    = newstrs(strs, 50);
+    u64 sizes[]  = {OUT, OUT+4};
+    u64 copies[] = {ONE, TWO};
+    i64 spent    = t->w->spent;
+    expect(call(t, argssizesget, sizes), 0);
+    expect(ld32(t->m.base+OUT), 100);
+    expect(ld32(t->m.base+OUT+4), 3200);
+    expect(call(t, environsizesget, sizes), 0);
+    expect(ld32(t->m.base+OUT), 50);
+    expect(ld32(t->m.base+OUT+4), 1600);
+    expect(t->w->spent - spent, 0);
+    expect(call(t, argsget, copies), 0);
+    expect(t->w->spent - spent, (3200+400)/32);
+    expect(call(t, environget, copies), 0);
+    expect(t->w->spent - spent, (3200+400)/32 + (1600+200)/32);
+
+    t->w->fds[3].preopen = {path, LEN};
+    u64 name[] = {3, TWO, LEN};
+    spent      = t->w->spent;
+    expect(call(t, fdprestatdirname, name), 0);
+    expect(t->w->spent - spent, 100);
+
+    // A new link pays for a second path, its target's from the directory
+    // that gets the link. Here both have three names
+    spent = t->w->spent;
+    expect(psymlink(t, "x", "dir/sub/new"), 0);
+    expect(t->w->spent - spent, 2 * 3*16);
+
+    // Wherever the fuel runs out, the call has changed nothing yet, and what
+    // the program takes is the same
+    mkmount(t->os, "mount/many");
+    Str paths = {dap_paths, countof(dap_paths)};
+    i64 fuel  = runfuel(t, paths, 1<<20).fuel;
+    expect(fuel > 62*5+16*7, 1);
+    for (i64 first = 0; first < fuel; first += 23) {
+        expect(runfuel(t, paths, first).fuel, fuel);
+    }
+}
+
 static void testmisc(Fixture *t)
 {
     u64 sizes[] = {OUT, OUT+4};
@@ -2310,11 +2408,6 @@ static void testmisc(Fixture *t)
     expect(call(t, procexit, code), 0);
     expect(t->w->exited, 1);
     expect(t->w->exitcode, 42);
-}
-
-static b32 startswith(Str s, Str prefix)
-{
-    return s.len>=prefix.len && takehead(s, prefix.len)==prefix;
 }
 
 static void testoptions(Fixture *t)
@@ -3730,6 +3823,7 @@ int main()
         {"readdir",  testreaddir},
         {"cookies",  testcookies},
         {"iovs",     testiovs},
+        {"bytes",    testbytes},
         {"misc",     testmisc},
         {"options",  testoptions},
         {"dap",      testdap},

@@ -129,10 +129,17 @@ standard error, with function names when the module has a name section.
 
 Fuel (`-f`) covers the host's work too, so no call does unbounded work for
 free. A WASI call costs a unit, plus:
-- a unit per 32 bytes moved, per iovec examined, and per directory entry
-  that `fd_readdir` passes over to get to its cookie;
+- a unit per 32 bytes of the paths and other strings that it takes or
+  gives (a symlink's target; the arguments or variables, each with a NUL
+  and 4 bytes of address), and of the buffers to read, write, list or
+  fill, however much then comes;
+- a unit per iovec that it gets to, in steps of 1,024 and more, and per
+  directory entry that `fd_readdir` passes over to get to its cookie;
 - 2 units per subscription of `poll_oneoff`;
 - 16 units per path component walked and per listing of a directory begun.
+
+`path_symlink` pays for one path more, by which it looks up its target:
+the new link's, but with the target in place of its last name.
 
 The first Ctrl-C stops the program at its next fuel slice, which also
 cuts short a blocked read or sleep. A second Ctrl-C kills the process.

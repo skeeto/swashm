@@ -17213,3 +17213,14 @@ Additions from the review of this design, binding on implementers:
     do. A call out of fuel begins anew, so in slices of fuel, which
     `--dap` gives a run with `noDebug`, that array would take hours.
     `wasi-unit`'s `iovs`, `wasi-test/iovs`.
+  - **Long paths were nearly free**, since 0.3.0. A path of 32 KiB, all
+    one name, cost 17 units but took 30 to 70 us, as the host goes
+    through its bytes several times: some 2 us a unit. `args_get`,
+    `environ_get` and `path_readlink` didn't pay for what they copy
+    either, though doc/wasi.md said so. Now all of these pay a unit for
+    32 bytes, as other buffers do, and such paths take 25 to 80 ns a
+    unit. The charges of a call differ in size now, and one that fails
+    must be the last: else `path_symlink` could fail to pay for looking
+    up a long target, make the link by its short name, and only then
+    stop, to find the link there when it runs again. So after a failure
+    all further charges fail (`charge`). `wasi-unit`'s `bytes`.
