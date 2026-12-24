@@ -1114,8 +1114,9 @@ struct Activation {             // one nested run() activation
 // a collection work / EXN_WORKFUEL, rounded down, as debt (x->debt) that
 // the throw which caused it pays with the rest of its charge. Work
 // counts words examined: root slots, table elements, the payload values
-// of live objects, objects and slots swept; and EXN_WORKFUEL per frame,
-// which is no root word below.
+// of live objects, objects and slots swept; and, which are no root words
+// below, tables, exceptions that swashm_throw displaced (ExecObj.nkept),
+// and EXN_WORKFUEL per frame.
 //
 // The trigger: an allocation of a class of b bytes first collects when
 // allocated + b would pass threshold. After a collection, allocated is

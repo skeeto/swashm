@@ -403,8 +403,9 @@ struct ExnMark {
     ExnHeap      *h;
     i32           gray;             // the gray stack's top slot, or -1
     i64           work;             // words examined
-    i64           walked;           // work for the frames walked, apart
-                                    //   from their root words, which
+    i64           walked;           // work for the frames, tables and
+                                    //   displaced exceptions gone through,
+                                    //   apart from the root words, which
                                     //   alone set the threshold
     // M11, a joint mark with the GC heap (§11.8): GC-traced payload
     // slots go through gcexnmark into gc, gcexntrace's mark, and the
@@ -671,7 +672,8 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
         m.work++;
         for (i32 i = 0; x->exn && i<x->nkept; i++) {
             STEPS(1);
-            exnmark(&m, x->acts[i].kept);   // the host's doing: uncounted
+            exnmark(&m, x->acts[i].kept);
+            m.walked++;
         }
         if (x->state == EXEC_IDLE) {
             continue;
@@ -707,6 +709,7 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
         }
         m.work += (i64)tab->size;
     }
+    m.walked += h->ntables;
     i64 rootwords = m.work;
     m.work += m.walked;
 

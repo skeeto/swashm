@@ -22,7 +22,7 @@
 // then roots rewritten, and per live run, oldest first, its objects'
 // traced fields rewritten and the run slid up toward top by memmove
 // (skipped at displacement 0), so address order stays age order. Its
-// work, root words, frames, exceptions and payload values gone through,
+// work, root words and what is gone through to find them (gcvisitroots),
 // objects and fields traced, bitmap words walked, runs and granules
 // moved, is paid as debt (GC_WORKFUEL). The bitmaps,
 // counts and stack live in the reserve below the claim (gcreserve), so
@@ -107,9 +107,9 @@ struct GcMark {
     i64           work;         // objects, fields, bitmap words, moves
     i64           roots;        // root words, in Wasm terms (§11.8)
     b32           met;          // gcvisit marked a word of the part
-    i64           walked;       // frames, exceptions and payload values
-                                //   gone through to find them: work, but
-                                //   no part of the threshold
+    i64           walked;       // what else is gone through to find
+                                //   them (gcvisitroots): work, but no
+                                //   part of the threshold
 };
 
 static u32 gcload32(u8 *p)
@@ -952,9 +952,12 @@ static u64 *gchostcalltop(swashm_Exec *y, Cell *ip, u64 *fp, CanonType *t)
 // copy only if its top is past where callhostfn would put it without
 // one by its params (fix heap w2: a CALLI's index word, read as a
 // root, failed the heap's verification). Such a call's arguments were
-// made in a store with no GC object, so hold none. Callers at their
-// return cells wait on a callee whose frame starts at the call's base,
-// their callee's fp, k its traced results by the callee's type.
+// made in a store with no GC object, so hold none. A copy without a
+// traced value isn't gone through, and another's untraced values count
+// in m->walked, but not an ENTER activation's: that call is the host's,
+// and its work would tell a program's fuel who called it. Callers at
+// their return cells wait on a callee whose frame starts at the call's
+// base, their callee's fp, k its traced results by the callee's type.
 static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
 {
     Cell            *ip   = r->ip;
@@ -968,8 +971,10 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
         i32        nslots = t->pslots>t->rslots ? t->pslots : t->rslots;
         u64       *plain  = ip==y->stub ? fp + nslots
                                         : gchostcalltop(y, ip, fp, t);
-        if (t->pslots && r->top==plain+t->pslots) {
+        if (t->pslots && r->top==plain+t->pslots &&
+            (t->ptraced || m->mode==GW_VERIFY)) {
             gcvisitvals(m, t, 0, t->nparams, r->top - t->pslots);
+            m->walked += ip==y->stub ? 0 : t->nparams;
         }
         k = t->ptraced;
     }
@@ -1087,9 +1092,12 @@ static void gcvisitold(GcMark *m)
 // traced globals and tables, eager segments, and with m->payloads every
 // allocated exception's traced payload slots, counting root words in
 // m->roots, and in m->walked the rest of the walk, which programs could
-// otherwise make long for nothing: GC_WORKFUEL per frame, 1 per slot of
-// the exception heap and per payload value. A minor's (m->minor) are the
-// frames and the host's roots,
+// otherwise make long for nothing: GC_WORKFUEL per frame, and 1 for each
+// exec, table, segment (empty or dropped, too), slot of the exception
+// heap, payload value and parameter of a host call in progress. The
+// activations need no count: one of Wasm has a frame, and the others are
+// calls that the host makes, within its swashm_Config.reentry. A minor's
+// (m->minor) are the frames and the host's roots,
 // then the remembered set alone: the remembered globals and tables, the
 // spans since the last collection, the payloads when exnyoung (the
 // caller's m->payloads), and the store buffer, or with sbover the old
@@ -1104,6 +1112,7 @@ static void gcvisitroots(GcMark *m)
     i64           w = 0;
     for (swashm_Exec *y = s->execs; y; y = y->next) {
         STEPS(1);
+        m->walked++;
         if (y->state == EXEC_IDLE) {
             continue;
         }
@@ -1141,12 +1150,14 @@ static void gcvisitroots(GcMark *m)
         }
         w += (i64)t->size;
     }
+    m->walked += ntables;
     for (i32 i = m->minor ? g->youngspans : 0; i < g->nspans; i++) {
         STEPS(1);
+        m->walked++;
         GcSpan *sp = g->spans + i;
         i64     n  = sp->n;
         if (sp->dropped && sp->dropped[sp->seg>>3]>>(sp->seg&7) & 1) {
-            n = 0;                      // elem.drop'd: unrooted, no work
+            n = 0;                      // elem.drop'd: unrooted
         }
         for (i64 k = 0; k < n; k++) {
             STEPS(1);

@@ -339,7 +339,7 @@ static constexpr i64 euonce()
     }
     return r;
 }
-static_assert(euonce() == 5510);
+static_assert(euonce() == 5950);
 // The first box clears the cage's pad, if no module has a GC type
 static_assert(euonce() + GC_PAD/32 <= SWASHM_STEPBASE);
 
@@ -380,51 +380,64 @@ static void unit_exnheap()
     expect(b==exnhandle(1, 0) && euget(b) && !euget(a));
     expect(s->region.beg==before && h->nblocks==1 && h->allocated==16);
 
-    // Collection work, exactly: one exec's exn, one global, 16 table
-    // elements; one slot and one 1,024-cell block swept
+    // Collection work, exactly: one exec's exn, one global, one table
+    // and its 16 elements; one slot and one 1,024-cell block swept
     r = swashm_testcollect(s);
-    expect(r.work == 1 + 1 + 16 + 1 + 1024);
+    expect(r.work == 1 + 1 + 1+16 + 1 + 1024);
     expect(h->threshold == EXN_MINTHRESH);
 
-    // Payload work counts traced slots only: an untraced (i32 i64)
-    // payload adds nothing, an exnref payload one word; two slots and
-    // one block of 512 32-byte cells swept (the pslots count was 2 more)
+    // Payload work counts every value, traced or not: two of (i32 i64),
+    // one of (exnref); two slots and one block of 512 32-byte cells swept
     u64 pu = exnnew(s, eu.tags+EU_TAGIJ, pay);
     u64 px = exnnew(s, eu.tags+EU_TAGX, &pu);
     expect(pu && px && h->nslots==2 && h->nblocks==1);
     eu.global.val[0] = px;
     r = swashm_testcollect(s);
     expect(r.live == 2);
-    expect(r.work == 1 + 1 + 16 + 3 + 2 + 512);
+    expect(r.work == 1 + 1 + 1+16 + 3 + 2 + 512);
     eu.global.val[0] = 0;
     swashm_testcollect(s);
 
-    // Roots: pins, the traced global, the table, x->exn, and objects
-    // reachable through a traced payload; garbage words harmless
+    // Roots: pins, the traced global, the table, x->exn with what it
+    // displaced, and objects reachable through a traced payload; garbage
+    // words harmless. The displaced are work, but no root words: as such
+    // they would raise the threshold
+    static Activation acts[9000];
+    static_assert(countof(acts)*EXN_ROOTWORDS > EXN_MINTHRESH);
+    Activation *own = eu.x->acts;
     u64 c = exnnew(s, eu.tags+EU_TAG0, 0);
     u64 d = exnnew(s, eu.tags+EU_TAG0, 0);
     u64 e = exnnew(s, eu.tags+EU_TAG0, 0);
     u64 f = exnnew(s, eu.tags+EU_TAG0, 0);
     u64 g = exnnew(s, eu.tags+EU_TAGX, &f);   // holds f
-    expect(c && d && e && f && g);
+    u64 kept0 = exnnew(s, eu.tags+EU_TAG0, 0);
+    u64 kept1 = exnnew(s, eu.tags+EU_TAG0, 0);
+    expect(c && d && e && f && g && kept0 && kept1);
     expect(exnpin(s, c));
     eu.global.val[0] = d;
     eu.elems[3]      = e;
     eu.elems[4]      = 0xdeadbeef00000003;    // forged
     eu.elems[5]      = d ^ (u64)1<<32;        // stale
     eu.x->exn        = g;
+    eu.x->acts       = acts;
+    eu.x->nkept      = 9000;
+    acts[0].kept     = kept0;
+    acts[8999].kept  = kept1;
     r = swashm_testcollect(s);
-    expect(r.live==5 && r.livebytes==4*16+32);
-    expect(r.work == 1 + 1 + 16 + 1 + 1 + h->nslots + 1024 + 512);
+    expect(r.live==7 && r.livebytes==6*16+32);
+    expect(r.work == 1+9000 + 1 + 1+16 + 1 + 1 + h->nslots + 1024 + 512);
+    expect(h->threshold == EXN_MINTHRESH);
     expect(euget(c) && euget(d) && euget(e) && euget(f) && euget(g));
-    expect(!euget(b));
+    expect(euget(kept0) && euget(kept1) && !euget(b));
     h->npins         = 0;
     eu.global.val[0] = 0;
     eu.elems[3]      = 0;
     eu.x->exn        = 0;
     r = swashm_testcollect(s);
     expect(r.live==0 && !euget(c) && !euget(d) && !euget(e) && !euget(f));
-    expect(!euget(g));
+    expect(!euget(g) && !euget(kept0) && !euget(kept1));
+    eu.x->acts       = own;
+    eu.x->nkept      = 0;
 
     // A slot's last generation is retired: never reused, its last
     // handle stale
@@ -929,7 +942,7 @@ static void unit_exnthrow()
         i64 swept  = s->exns.nslots + eucells();
         expect(eucall(fr, wa, wb, wc) == SWASHM_OK);
         // The two roots, the others, and the frames: fr's and fn's
-        expect(eu.collected.work == 2 + 1+1+16 + (mode-1)*EXN_WORKFUEL +
+        expect(eu.collected.work == 2 + 1+1+1+16 + (mode-1)*EXN_WORKFUEL +
                                     swept);
         expect(eu.seen[0]==wa && eu.seen[1]==0 && eu.seen[2]==wc);
         expect(mode==2 || eu.nested==SWASHM_OK);
@@ -959,6 +972,18 @@ static void unit_exnthrow()
     expect(s->exns.threshold == EXN_MINTHRESH);
     swashm_abandon(eu.x);
     eu.x = x;
+
+    // Tables without an element: likewise, one of work for each
+    static swashm_Table tabs[9000];
+    static_assert(countof(tabs)*EXN_ROOTWORDS > EXN_MINTHRESH);
+    for (i32 i = 0; i < countof(tabs); i++) {
+        tabs[i]       = eu.table;
+        tabs[i].elems = 0;
+        tabs[i].size  = 0;
+        expect(exnroot(s, 0, tabs+i));
+    }
+    expect(swashm_testcollect(s).work == idle+countof(tabs));
+    expect(s->exns.threshold == EXN_MINTHRESH);
 
     // An activation stopped at ENTER: the target's arguments are roots
     i32 fq = eufunc(EU_TX, 4, 5);
@@ -1009,13 +1034,13 @@ static void unit_exnloops()
 
     // catch_ref and drop: exactly one collection by the 4,097th round
     // (4,096 x 16 B fill the threshold), whose work, as debt, the throw
-    // pays: roots (x->exn, slot 1, the global, 16 elements), the one
-    // frame, 4,096 slots and 4 blocks of 1,024 cells swept
+    // pays: roots (x->exn, slot 1, the global, 16 elements), the table,
+    // the one frame, 4,096 slots and 4 blocks of 1,024 cells swept
     cl->clauses[0].kind = CL_CATCHREF;
     x->fuel = SWASHM_FUELMAX;
     expect(eucall(fl, 4097) == SWASHM_OK);
     expect(h->ncollect==1 && h->nslots==4096 && h->nblocks==4);
-    i64 work = 1 + 1 + 1 + 16 + EXN_WORKFUEL + 4096 + 4*1024;
+    i64 work = 1 + 1 + 1 + 16 + 1 + EXN_WORKFUEL + 4096 + 4*1024;
     expect(x->fuel == SWASHM_FUELMAX - (1 + 3*4097 - 1 + work/8));
     expect(x->debt == 0);
 

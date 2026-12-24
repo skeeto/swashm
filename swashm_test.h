@@ -87,17 +87,16 @@ swashm_TestSteps swashm_teststeps(void);
 //   steps <= SWASHM_STEPFUEL * (fuel used + debt) + refill +
 //            SWASHM_STEPBASE
 // and does, but for the work that no fuel pays for yet (§9.5 lists it).
-// The most that a unit buys is 8 of a collection's work, each of up to 5
-// steps: a root word that is alone in its table takes a round of two
-// loops, over the tables and over their words, to mark and again to
-// rewrite, and one more to forget a table written since the last
-// collection. The base is for what comes once in a store. The first
-// exception of each size class takes a block, clears it and fills it with
-// free cells, at most 5,510 steps more than all these throws pay for; and
-// the first box makes the GC heap's cage, 2,048, if no module of the
-// store has a GC type. unit_gc.inc and unit_exn.inc derive them.
+// The most that a unit buys is 8 of a collection's work, each of up to 4
+// steps: a reference in a frame, with none beside it, takes a round of
+// two loops, over the frame's spans and over the slots of each, to mark
+// and again to rewrite. The base is for what comes once in a store. The
+// first exception of each size class takes a block, clears it and fills
+// it with free cells, at most 5,950 steps more than all these throws pay
+// for; and the first box makes the GC heap's cage, 2,048, if no module of
+// the store has a GC type. unit_gc.inc and unit_exn.inc derive them.
 enum {
-    SWASHM_STEPFUEL = 40,
+    SWASHM_STEPFUEL = 32,
     SWASHM_STEPBASE = 8192
 };
 

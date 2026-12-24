@@ -2466,21 +2466,27 @@ release; what changed from 1, 0.5.0's, follows the table):
 | collection (3.0) | its work / 8, as debt, paid in the charge of the throw that caused it (§11.7), or of the allocation, before a major GC collection (§11.8) |
 | GC object (M11) | + bytes / 32 when one is allocated, before it is written |
 | `array.fill`, `array.copy`, `array.init_data`, `array.init_elem` (M11) | + n × element bytes / 32, after the bounds checks and before any work; from M12 + `x->debt` in the same charge, which clears it |
-| GC collection (M11) | its work / 8, as debt, paid in the charge of the allocation that caused it; the work counts root words, the frames, exceptions and payload values gone through to find them, objects, fields, bitmap words walked, runs and granules moved (§11.8) |
-| minor collection (M12) | its work / 8, as debt, as a major's; the work counts root words (frames in Wasm terms, host roots, remembered globals and tables, young spans, store buffer entries, payloads with `exnyoung`, and after an overflow the old objects and fields walked), frames, exceptions and payload values as a major's, young objects, fields, bitmap words over the young range, runs and granules moved (§11.8) |
+| GC collection (M11) | its work / 8, as debt, paid in the charge of the allocation that caused it; the work counts root words, what is gone through to find them (frames, execs, tables, element segments, exceptions and the values in them, the parameters of host calls), objects, fields, bitmap words walked, runs and granules moved (§11.8) |
+| minor collection (M12) | its work / 8, as debt, as a major's; the work counts root words (frames in Wasm terms, host roots, remembered globals and tables, young spans, store buffer entries, payloads with `exnyoung`, and after an overflow the old objects and fields walked), what is gone through to find them as a major's, young objects, fields, bitmap words over the young range, runs and granules moved (§11.8) |
 | write barrier (M12) | nothing beyond its instruction's cost. A bulk op into an old array pays its charge (with the debt) before it counts its young words; if they would not fit the store buffer it moves that charge into `x->debt` instead of paying it (it paid for the count), leaves through the collecting exit (a minor, whose work / 8 joins the debt) and reruns, and the rerun's charge pays the op, the count and the minor: every unit of work is paid within the op, on a normal return too |
 
 The default fuel is `SWASHM_FUELMAX` (2^62), effectively unlimited.
 Divisions round down.
+
+What a memory, a table or a heap's list held before it grew may have to
+move, and that is free. Each move takes more of the region than it moves,
+so the region bounds all those of a store's life together (§3.5).
 
 **Version 2** changes only what these cost:
 - a collection: its root words count the GC references whose types lie in
   the rec group of the function or tag type that holds them. Version 1
   left them out, and didn't trace them (§11.8);
 - a collection, again, for what it goes through to find those words: a
-  unit per frame, an eighth per slot of the exception heap and per value
-  of a payload. In version 1 the frames were free, and so was all but
-  the references in the exceptions (§11.7, §11.8);
+  unit per frame, and an eighth per exec, table, element segment, slot of
+  the exception heap, value of a payload, and parameter of a host call in
+  progress that has a reference among them. In version 1 all that was
+  free but the references, and in an exception collection the execs and
+  the heap's slots (§11.7, §11.8);
 - a major GC collection, for the exception collection that now comes
   before it if the store has an exception (§11.8);
 - an exception collection, for a frame that waits for a call: the slots
@@ -4510,7 +4516,7 @@ have landed; `tests/spec3.digest` is its reference):
 | `--alloc` | `spec2-alloc`, `wast-alloc` | memories come from a reserve-and-commit hook (`mmap` or `VirtualAlloc`): the fixed-base path |
 | `--canon` | `spec2-canon`, `wast-canon` | with `SWASHM_LOAD_CANONNAN`, every NaN assertion still passes |
 | `--debug`, `--debug-every N` | `spec2-digest-debug`, `spec3-digest-debug`, `wast-digest-debug` and the wast groups' (M14) | loads with `SWASHM_LOAD_DEBUG` and steps into every site, checking at each event (every Nth) the frames, locals, operand stack (its re-validated height against the probe's), site and payload; the digest is the default's. M16's suspend mode, `--debug-suspend N`, suspends the call at every Nth suspendable site, an instantiation's start function too, checks the suspended exec's views against the hook's and the backtrace, views the other resumable stops and refuses an idle exec's, then resumes at once: its digests equal the default's, since a suspension changes no result or fuel. The wast groups also run it under `--reenter` (`wast-STEM-digest-reenter-suspend`), whose trampoline passes its nested call's fuel stops on. The CTests inspect at every 3rd event, every 17th under an emulator: the views cost in proportion, and every event took 593 s of 600 for spec3 on the ubuntu VM in GCC Debug |
-| `--steps N` | `spec2-digest-paid`, `-paid-chunk1`, `-paid-reenter`, and `spec3-` and the wast groups' likewise | the work of every action and instantiation is within what its fuel pays for (§9.5). Every run of `swashm-spectest-test` checks it, whatever its mode, plain, debug, suspend and the GC stress modes included; these three add the default, sliced and nested runs, with the release runner's digest. N, in a script's `;; runner:` line, is a tighter bound than the default 40 steps a unit |
+| `--steps N` | `spec2-digest-paid`, `-paid-chunk1`, `-paid-reenter`, and `spec3-` and the wast groups' likewise | the work of every action and instantiation is within what its fuel pays for (§9.5). Every run of `swashm-spectest-test` checks it, whatever its mode, plain, debug, suspend and the GC stress modes included; these three add the default, sliced and nested runs, with the release runner's digest. N, in a script's `;; runner:` line, is a tighter bound than the default 32 steps a unit |
 | `--strict-text` | `spec2-strict-text`, `spec3-strict-text`; `spec2/`, `spec3/` (M6) and `wast/` run with it and `--strict-swaps` | decode and validation messages match the reference's by prefix (M4) |
 | `--digest` | `spec2-digest`, `spec2-digest-MODE`, `spec2-canon-digest`, `spec2-canon-digest-plain` | prints one hash of every outcome and of each action's fuel; every mode but canon reproduces `spec2-digest`'s, compared by `tests/digest.cmake`, and G-det compares it between hosts |
 
@@ -4688,7 +4694,7 @@ contract).
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
 | `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots, and a collection's work exactly; what comes once in a store, against `SWASHM_STEPBASE` (§9.5); `catchat` and its count on random nests; a search stopped between frames going on from there |
-| `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, the mark stack's overflow and restart passes, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap; `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8); M12: the boundary after minor and major collections, promotion, the barrier's condition (old object, young value, previous word), the soft limit and overflow, the bulk ops' collect-first (its debt paid by the rerun on a call that then returns, and the rerun not collecting again), remembered globals, tables, spans and payloads, `gcverify` catching a missing entry, `swashm_gcbytes` with `young`, `swashm_testgcminor`'s livebytes (extent less `GC_PAD`) after a major then a promoting minor; duplicate entries (review S1): one old slot set young, then null (and i31), then young again in one nursery, and an `array.copy` over a logged slot, each with a dead young object below live ones, then a minor, the slot naming its own object; with `sbover` set as well; the remembered lists past their initial capacity (more globals and tables registered than it, each set young, then a minor, under ASan) and a failed second allocation in `gcroot` changing nothing; a major collection's work, term by term (`unit_gcwork`), and the most steps that one of it takes (`unit_gcsteps`, §9.5); the elements that `array.new` and `array.fill` store, of every size, against `gcput`'s (`unit_gcsplat`) |
+| `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, the mark stack's overflow and restart passes, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap; `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8); M12: the boundary after minor and major collections, promotion, the barrier's condition (old object, young value, previous word), the soft limit and overflow, the bulk ops' collect-first (its debt paid by the rerun on a call that then returns, and the rerun not collecting again), remembered globals, tables, spans and payloads, `gcverify` catching a missing entry, `swashm_gcbytes` with `young`, `swashm_testgcminor`'s livebytes (extent less `GC_PAD`) after a major then a promoting minor; duplicate entries (review S1): one old slot set young, then null (and i31), then young again in one nursery, and an `array.copy` over a logged slot, each with a dead young object below live ones, then a minor, the slot naming its own object; with `sbover` set as well; the remembered lists past their initial capacity (more globals and tables registered than it, each set young, then a minor, under ASan) and a failed second allocation in `gcroot` changing nothing; a major collection's work, term by term (`unit_gcwork`), and the most steps that one of it takes (`unit_gcsteps`, §9.5); what a collection goes through without a root in it, counted exactly (`unit_gcwalked`); the elements that `array.new` and `array.fill` store, of every size, against `gcput`'s (`unit_gcsplat`) |
 | `unit_region.inc` | §3.8: the sizing functions' contracts, refusals and exact sizes; regions of exactly the bounds' sum at all 16 offsets, hooked and not; the shared lists' amortization; a fragmenting exception adversary; `exnroom`'s rewind; throws in a region full of live exceptions, their steps against their fuel (`regionfull`, §9.5); the entry collection; what throws do again after the collections of the host's exceptions (`regionrefill`), and an instantiation's steps against what it takes (`regioninit`, §9.5). CTest `unit-steady` (`swashm-unit steady`): a million mixed calls of every outcome in an exact region, worker stores, the use settling, and an OOM replay at growth steps |
 | `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); a host function's own failure after a nested one with the same status, its backtrace, message and `FAULT` (`test_own`); a nested instantiation's trap passed on, and bare statuses after swallowed failures (`test_left`); a cast's scratch slot and a catch's values at the frame limit, and one past it, for debugging or not (`test_framelimit`); M13's host GC API (`test_m13`): `swashm_moduletype`'s shapes (packed elements, mutability, fields, finality, rec group size, supertype, out of range) and `swashm_Port.typeidx` for imports and exports, all of a module's `swashm_storetype` and `swashm_importtype` calls, repeated and in either order, within one `swashm_instancebytes` of it (with a plain module of 100 types, `m13types`, whose registry is most of that bound), store types nullable or not with one id per type, an import declared in a rec group that only `swashm_importtype` matches, views of Wasm's arrays filled by a host import and of the host's arrays read by Wasm, no view of a struct, a reference array or junk, `swashm_newarray` between calls (a `swashm_Call` with only `exec`) and its `BADCALL`s (a struct or abstract type, a negative len, a non-nullable element with len above 0, no call) and `OOM` for a huge len, a rooted host array moved by collections with its contents intact, `OUTOFFUEL` from a host function rerun on resume, the mode refusals both ways, and the `gcalloc` hook: no cage in the region, collections within `gcmax`, nothing written below the committed bytes, a refused reservation and refused commits as `OOM`, and `swashm_release` freeing the block; M14's debugging (`test_m14`): the perm bound, `swashm_debuginfo`, `debugfunc` and `debugsite` (dead code has no site), marks and break counts, the store locked in the hook, the views refused outside it, stepping into, over and out (through a host function's nested call too), FAULT and EXHAUSTED events with the frames `swashm_backtrace` lists after, THROW caught, uncaught and from the host with its payload, OUTOFFUEL refilled (in a nested call too) and declined, abort and its stickiness, pause, every value type in locals, stacks and globals, a non-debug frame among debug ones; M16's suspension and readers (`test_m16`): suspend and resume at each kind of site with a `CONTINUE` run's results and fuel, steps over and out while suspended, the views on every resumable stop and their refusal on idle and running execs, `SUSPEND` continuing where it can't suspend (nested, a side exec) as `suspendable` says, abandon, a refused resume and its retry, a hook cleared while suspended, a start function suspended in `swashm_instantiate`, a suspended frame's struct surviving another exec's collection, GC reads in the hook at a fault, the GC object readers across the storage types (packed, v128, references, i31, null, a box), the event's marks and `debugmark`'s read, `funcinfo`, `funcof`, `debuginfo`'s new fields and `debugfuncat`; `test_hostslots`, i32s and f32s that Wasm made by `i32.wrap_i64` from i64s with a nonzero upper half: whole and clean in the raw slots of a host function, by every kind of call, and in `swashm_callraw`'s and `swashm_resume`'s results, by every way out of a function (the `br_on_*` branches and a `try_table`'s clause too), right in globals, exceptions, GC objects and the debug views, a stopped `call_indirect`'s wrapped index finding its callee again, a negative i32 from the host zero-extended, and so the i32s that Wasm makes of signed constants, of loads with a fused address or from memory 1, and of grows that fail; a throw's search for its handler (`test_search`, §11.7): its cost, `need` and stops for every budget and in grants of every small size, given up halfway, interrupted before and during it, under the debug hook (its events, the fuel it sees, its aborts), and at a host function's own throw and in a nested call, whose stops end the call; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
 | `tests/interrupt.c` | CTest `interrupt` (M4, POSIX threads): `swashm_interrupt` from another thread, the TSan row below; M14: `swashm_debugpause` from another thread, every pause answered at a site, and random pauses during a run that ends on a normal run's fuel |
@@ -4893,7 +4899,7 @@ builds count the work itself, in steps, and hold it against the fuel:
 
   | Count | Work | Bound |
   |---|---|---|
-  | `steps` | for running code | 40 × (fuel used + `debt`) + `refill` + 8,192 |
+  | `steps` | for running code | 32 × (fuel used + `debt`) + `refill` + 8,192 |
   | `grow` | moving a memory, a table or a heap's list that grows, and clearing its spare room | none in fuel: each move takes more of the region than it moves |
   | `types` | an instantiation's type lookups, and registering its types | 16 × module bytes + 2^16, as the lookups' budget (§4.3) |
   | `init` | the rest of an instantiation, up to the start function | 8 × module bytes + 2 × `took` + 8,192: nobody pays |
@@ -4909,20 +4915,22 @@ builds count the work itself, in steps, and hold it against the fuel:
   instantiation took of the region and the GC heap, which bound the
   objects its initializers make: a module of 49 bytes can make an array
   of 8 MB there, a step for each element.
-- **40** is 5 steps for each of a collection's work, 8 to a unit: what a
-  root word takes that is alone in its table. That is a round of two
-  loops, over the tables and over each one's elements, to mark and again
-  to rewrite, and one more to forget the table if it was written since
-  the last collection (`unit_gcsteps`). Paid work gets there: the first
-  collection with 99,990 such tables comes to 39.5 a unit, and those with
-  200,000 segments of one item to 32. The suites, without the scripts
-  named below, come to 4, and to 14 under GC stress. The **8,192** are
-  for what comes once in a store. The first exception of a size class
-  takes a block, clears it and fills it with free cells: at most 5,510
-  steps more than all these pay for, each the smallest of its class, its
-  values for nothing. And a box may make the cage, for 2,048.
-  `unit_exn.inc` derives both, and `gc/once.wast` has a call of 53 units
-  that takes 8,210 steps.
+- **32** is 4 steps for each of a collection's work, 8 to a unit: what a
+  reference in a frame takes that has none beside it. That is a round of
+  two loops, over the frame's spans and over the slots of each, to mark
+  and again to rewrite (`unit_gcsteps`). Paid work gets there: a function
+  of 24,999 locals of the kind, an i32 between each two, comes to 31.9 a
+  unit when each of its allocations collects. A table of one word takes
+  5, the fifth to forget it if it was written since the last collection,
+  but pays for two, itself and the word: the first collection with 99,990
+  of them comes to 19.9, and those with 200,000 segments of one item to
+  16. The suites, without the scripts named below, come to 4, and to 14
+  under GC stress. The **8,192** are for what comes once in a store. The
+  first exception of a size class takes a block, clears it and fills it
+  with free cells: at most 5,950 steps more than all these pay for, each
+  the smallest of its class, its values for nothing. And a box may make
+  the cage, for 2,048. `unit_exn.inc` derives both, and `gc/once.wast` has
+  a call of 53 units that takes 8,210 steps.
 - **What nobody pays for yet.** The counts found this too. Each needs a
   fix of its own, and until then a program can get more for a unit than
   the bound allows, most of all in a heap that is all but full, where
@@ -4931,14 +4939,7 @@ builds count the work itself, in steps, and hold it against the fuel:
     parameters, up to the last reference, and likewise in what one call or
     block left on the stack: the collector goes through each (57 with 61
     frames of 998 `v128` between two `anyref`; 1,310 in a full heap);
-  - tables and element segments without a word in them: empty ones, and
-    segments that were dropped, as by applying them (47 with 300,000;
-    7,700 with 100,000 in a full heap);
   - the `exnref` fields of structs, which a GC collection goes past (147);
-  - the arguments, but for references, of a host function that calls back
-    into Wasm (870 in a full heap, 30 calls deep with 1,000 each);
-  - the store's execs, idle ones too, whose number is the host's (223 in a
-    full heap with 1,000);
   - the collections of a nested call that failed, when the host function
     that made it goes on, since their debt ended with the call (139,000).
 - **Who checks**: the runner's test build, after every action and
@@ -4950,12 +4951,14 @@ builds count the work itself, in steps, and hold it against the fuel:
   `gc/jointsteps.wast` ones that go through both heaps, and
   `gc/fullroots.wast` and `gc/fullheap.wast` one at each allocation, with
   a lot of one kind of root or object after the other, under 5 to 20.
-  Undoing any one charge, of a throw, a collection, a value carried or a
-  bulk operation, fails one of these or a test of exact fuel or work.
+  Those of `gc/emptyroots.wast` go through 3,000 lists without a root in
+  them, under 16. Undoing any one charge, of a throw, a collection, a
+  value carried or a bulk operation, fails one of these or a test of exact
+  fuel or work.
 - **What it can't see**: a charge too small for the work to pass the
   bound, which is for the tests of exact fuel, or of a collection's exact
-  work (`unit_gcwork`, `unit_exn.inc`), and the handlers' own constant
-  work.
+  work (`unit_gcwork`, `unit_gcwalked`, `unit_exn.inc`), and the handlers'
+  own constant work.
 
 **smith** (`fuzz/smith.cpp`, with one `fuzz/smith_*.cpp` per feature area
 so agents extend it in parallel) turns input bytes into a valid module:
@@ -6335,8 +6338,8 @@ are exact:
   records: traced locals, plus the map at the frame's paused cell;
 - an activation stopped at `ENTER`, before its first frame: the
   arguments at `x->r.top`, typed by `x->r.target`'s type;
-- `x->exn` of every exec: the exception in flight or uncaught, and
-  uncounted those that it displaced (`x->nkept`, below);
+- `x->exn` of every exec: the exception in flight or uncaught, and those
+  that it displaced (`x->nkept`, below);
 - the pins (below);
 - every traced global and table element in the store;
 - transitively, the exnref payload slots of every marked object, by its
@@ -6352,19 +6355,20 @@ funcrefs never die.
 
 The sweep frees unmarked objects (incrementing generations), rebuilds the
 free lists, and returns blocks with no live object to the empty list.
-Collection work is counted in words examined: root slots, table
-elements, the payload values of live objects, whatever their types, and
-objects and slots swept. A frame's root slots are the slots its spans
-cover (reflocals and the map's nodes, below the call's base if it waits
-for a callee); an activation's arguments not yet in a frame (one at
-`ENTER`) count traced slots only, so untraced arguments never change
-collection fuel (M10 round r1: `--reenter`'s trampoline activation had
-moved the debt). Besides its root slots, a
-frame is `EXN_WORKFUEL` of work, so one unit: finding its Code and map
-takes as long without a reference in it. That is no root word, though,
-and the threshold leaves it out, or a deep stack would take the heap
-past `swashm_exnbytes`, whose `roots` are references. Its fuel is work
-/ 8, as debt, charged by the throw that caused it (§6.6). Work is
+Collection work is counted in words examined: root slots, tables and
+their elements, displaced exceptions (`x->nkept`), the payload values of
+live objects, whatever their types, and objects and slots swept. A
+frame's root slots are the slots its spans cover (reflocals and the map's
+nodes, below the call's base if it waits for a callee); an activation's
+arguments not yet in a frame (one at `ENTER`) count traced slots only, so
+untraced arguments never change collection fuel (M10 round r1:
+`--reenter`'s trampoline activation had moved the debt). Besides its root
+slots, a frame is `EXN_WORKFUEL` of work, so one unit: finding its Code
+and map takes as long without a reference in it. That is no root word,
+though, nor is a table apart from its elements, or a displaced exception.
+The threshold leaves them out, or a deep stack would take the heap past
+`swashm_exnbytes`, whose `roots` are references. Its fuel is work / 8, as
+debt, charged by the throw that caused it (§6.6). Work is
 host-independent, so fuel stays deterministic.
 
 **The host boundary.**
@@ -6404,9 +6408,9 @@ host-independent, so fuel stays deterministic.
   `x->acts[x->nkept++].kept`, a root while `x->exn` isn't 0. What
   `swashm_throw` put there doesn't move, being no call's result
   (`x->exnthrown`), so there is one for each activation that has ended
-  since the exec ran, at most, and `acts` has room. The list adds no root
-  words to a collection's work, but both heaps' collections go through
-  its exceptions' payloads as through any live one's (§6.6).
+  since the exec ran, at most, and `acts` has room. Each is work of an
+  exception collection's, as many execs can have as many, and both heaps'
+  collections go through its payload as through any live one's (§6.6).
 - **Other host-held words** are not roots. They stay valid until Wasm
   next runs in the store, unless Wasm can reach them (the header's
   rule).
@@ -7047,16 +7051,21 @@ store at a pause point:
 The work, each term a function of the heap, the set of root objects and
 Wasm-level counts only: one per root word (Wasm terms, as above; a
 table's size, a span's length, every host root entry); `GC_WORKFUEL`, so
-one unit, per frame, and one per slot of the exception heap and per value
-of each payload, traced or not, since a program can have a lot of each
-without a root word among them; one per object
-marked; one per traced field scanned, in the mark and again in the
-update; one per bitmap word walked by any pass (every mark pass from its
-start, the expansion, the count, the update and slide; review S6); one
-per run; and one per granule moved, so a compaction pays for its
-`memmove` at 64 bytes per fuel (review S5: a forced collection that
-moves a large young array behind dying older objects is paid by the
-bytes it moves, not by the run). Root words also set the trigger:
+one unit, per frame, and one per exec, table, span (a dropped one too),
+slot of the exception heap, value of each payload, traced or not, and
+parameter of a host call in progress if its copy holds a traced one,
+since a program can have a lot of each without a root word among them
+(activations are free: one of Wasm has a frame, which pays, and the
+others are the host's, so that with a count for them, or for the
+parameters of their calls, `--reenter`'s trampoline would change what a
+program costs); one per object marked; one per traced field scanned, in
+the mark and again in the update; one per bitmap word walked by any pass
+(every mark pass from its start, the expansion, the count, the update and
+slide; review S6); one per run; and one per granule moved, so a
+compaction pays for its `memmove` at 64 bytes per fuel (review S5: a
+forced collection that moves a large young array behind dying older
+objects is paid by the bytes it moves, not by the run). Root words also
+set the trigger:
 threshold = max(64 KiB, kept, 8 × root words). They alone do
 (`GcMark.roots`): what is only gone through (`GcMark.walked`) must not
 raise it, or a deep stack would take the heap past `swashm_gcbytes`,
@@ -7664,12 +7673,14 @@ global; a remembered table's size; a young span's length;
 the traced payload slots with `exnyoung`; two per store buffer entry,
 one in each phase, unless `sbover`; with `sbover`, one per old object
 walked and one per traced field),
-plus a major's terms for the frames and, with `exnyoung`, for the
-exceptions and payload values gone through,
+plus a major's terms for what is gone through to find those: the frames,
+execs, host calls' parameters, remembered tables, young spans, and with
+`exnyoung` the exceptions and payload values,
 plus objects marked, traced fields scanned in the mark and again in the
 update, bitmap words walked over [f0, f1) by every pass, runs, and
-granules moved. Every term is a function of the heap, the remembered
-set and Wasm-level counts, so plain and optimized translation agree.
+granules moved. Every term is a function of the store's lists, the heap,
+the remembered set and Wasm-level counts, so plain and optimized
+translation agree.
 
 **The major collection** is M11's `gccollect`, unchanged but for its
 settle step: old = ext, and the remembered set emptied as above (its
@@ -16516,14 +16527,28 @@ Additions from the review of this design, binding on implementers:
     went through and the hash chains were all that one fault: every
     result is right, and time tells nothing on a shared machine. Now
     test builds count the steps of every loop outside the handlers, apart
-    from the charges, and the runner and four fuzzers hold them to 40 a
+    from the charges, and the runner and four fuzzers hold them to 32 a
     unit of fuel, the most that paid work takes (§9.5). With the counters,
     0.5.0 fails 14 commands of the new scripts, the worst at 958 a unit.
-    They also found what nobody pays for yet: in collections, the slots
-    between a frame's references, tables and segments without a word,
-    exnref fields, execs and host calls' arguments, and all that a failed
-    nested call leaves; and what a memory or a table moves as it grows.
-    The scripts `*steps.wast` and `gc/full*.wast`, and `unit_gcsteps`.
+    They also found more of the kind, in collections: the slots between a
+    frame's references, tables and segments without a word, exnref
+    fields, execs and host calls' arguments, and all that a failed nested
+    call leaves. The entries after this one pay for them. What a memory or
+    a table moves as it grows stays free (§6.6). The scripts `*steps.wast`
+    and `gc/full*.wast`, and `unit_gcsteps`.
+  - **Collections went through empty tables and segments for nothing**,
+    since M11, and an exception collection through its tables since M10.
+    Only the root words in them counted, so a loop that dropped arrays
+    in a 3 MB module of 1,000,000 empty segments got 195 steps for a
+    unit of fuel. The parameters of a host call in progress were free
+    too: a host function that calls back got its caller 183 steps a unit
+    with 1,000 of them, under a small nursery, and 30 nested ones 822.
+    Now each of these costs an eighth of a unit, as does each exec and
+    each displaced `Result.exn` (`x->nkept`), but is no root, which would
+    raise the threshold (`walked`). A host call's parameters aren't gone
+    through if none is traced, and activations can't count: the runner's
+    trampoline adds one (§11.8). `gc/emptyroots.wast`, `unit_gcwalked`,
+    `unit_gcframes`, `unit_exnheap`, `unit_exnthrow`.
   - **`fuzz_dap` stopped at its second launch**, as `wasi-unit` did under
     ASan, since 0.5.0's table of function words: swashm-wasi's 46 host
     functions make the store's list grow, ASan builds poison the copy

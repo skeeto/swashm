@@ -1345,15 +1345,49 @@ static void unit_gcremembered()
 }
 
 // The most steps that one of work, an eighth of a unit, pays for, which
-// SWASHM_STEPFUEL allows (§9.5): 5, for a root word that is alone in its
-// table. A collection goes through the tables, and through each one's
-// elements, to mark and again to rewrite; and once more through those
-// written, or made, since the last collection, to forget them
+// SWASHM_STEPFUEL allows (§9.5): 4, for a reference in a frame that has
+// none beside it. A collection goes through the frame's spans, and
+// through the slots of each, to mark and again to rewrite. A table of one
+// word takes as many, and one more to forget it if it was written, or
+// made, since the last collection. But it is work of its own, besides
+// its word, and so is a segment
 static void unit_gcsteps()
 {
-    enum { N = 5000 };
+    enum { N = 3000 };
     i64 most = SWASHM_STEPFUEL / (i64)GC_WORKFUEL;
-    swashm_Store *s = gureset();
+    eureset();
+    swashm_Store *s = eu.s;
+    s->gc.mode = GCM_GC;            // as a GC module's instantiation sets
+    gutable(s);
+    expect(gcinit(s));
+    static RefSpan spans[N];
+    static i32     pats[N];
+    static CodeGc  cg;
+    for (i32 i = 0; i < N; i++) {
+        spans[i] = RefSpan{(u16)(2*i), 1};
+        pats[i]  = -1;
+    }
+    cg = CodeGc{0, pats, 0, N};
+    i32 f = eufunc(EU_T0, 2*N, 1);
+    euop(IR_FUEL, 2)[1].w.lo = 1;
+    euop(IR_RETP, 1);
+    Code *c = eucode(f);
+    c->reflocals  = spans;
+    c->nreflocals = N;
+    c->gc         = &cg;
+    eu.x->fuel = 1;
+    expect(eucall(f) == SWASHM_OUTOFFUEL);
+    for (i32 i = 0; i < 2*N; i++) {
+        eu.x->r.fp[i] = 0;
+    }
+    eu.x->r.fp[0] = gunode(s, 1, 0);            // young, so rewritten
+    swashm_teststeps();
+    i64 work  = gcminorrun(s);
+    i64 steps = swashm_teststeps().host;        // no Wasm runs
+    expect(work>=N && steps>=most*N && steps<=most*work);
+    swashm_abandon(eu.x);
+
+    s = gureset();
     static swashm_Table tabs[N];
     static u64          words[2*N];
     for (i32 i = 0; i < N; i++) {
@@ -1366,18 +1400,17 @@ static void unit_gcsteps()
         expect(gcroot(s, 0, tabs+i));
     }
     swashm_teststeps();
-    i64 work  = gcminorrun(s);
-    i64 steps = swashm_teststeps().host;        // no Wasm runs
-    expect(work>=N && steps>=most*N && steps<=most*work);
+    work  = gcminorrun(s);
+    steps = swashm_teststeps().host;
+    expect(work>=2*N && steps>=5*N && steps<=most*work);
 
-    // Then segments of one item, which are never forgotten
     for (i32 i = 0; i < N; i++) {
         expect(gcspan(s, words+N+i, 1, 0, 0));
     }
     swashm_teststeps();
     work  = gcrun(s);
     steps = swashm_teststeps().host;
-    expect(work>=2*N && steps>=(most-1)*2*N && steps<=most*work);
+    expect(work>=2*2*N && steps>=4*2*N && steps<=most*work);
 }
 
 // A major collection's work (§11.8), term by term, for what the heap may
@@ -1403,6 +1436,53 @@ static void unit_gcwork()
     expect(work[0] == 4 +  1 +  1 + 4 + 4+ 4 + 4 + 4+3+0 +  1 + 0);
     expect(work[1] == 4 + 64 + 64 + 4 + 4+64 + 4 + 4+0+0 +  1 + 0);
     expect(work[2] == 8 + 64 + 64 + 8 + 8+64 + 8 + 0+8+8 + 64 + 63*4);
+}
+
+// What a collection goes through to find its roots is work, whether or
+// not there is one in it: each exec, table and segment, one without
+// words or dropped too. It is no root, which would raise the threshold.
+// unit_gcframes has a host call's parameters
+static void unit_gcwalked()
+{
+    enum { X = 100, N = 9000 };
+    static_assert(N*(i64)GC_ROOTWORDS > (i64)GC_MINTHRESH);
+    swashm_Store *s = gureset(8<<20);
+    GcHeap       *g = &s->gc;
+    i64 major = swashm_testgc(s).work;
+    i64 minor = swashm_testgcminor(s).work;
+
+    swashm_ExecConfig xc = {};
+    xc.stack  = 64;
+    xc.frames = 1;
+    for (i32 i = 0; i < X; i++) {
+        expect(swashm_newexec(s, &xc));
+    }
+    major += X;
+    minor += X;
+    expect(swashm_testgc(s).work == major);
+    expect(swashm_testgcminor(s).work == minor);
+
+    // New tables and segments are a minor's too, but only the first's
+    static swashm_Table tabs[N];
+    static u8           dropped[N/8+1];
+    u64 *words = make<u64>(&s->region, 2);
+    expect(words);
+    for (i32 i = 0; i < N; i++) {
+        tabs[i] = {};
+        tabs[i].magic = M_TABLE;
+        tabs[i].type  = HT_ANY | VT_NULLABLE;
+        tabs[i].store = s;
+        expect(gcroot(s, 0, tabs+i));
+        expect(gcspan(s, words, 0, 0, 0));          // no words
+        expect(gcspan(s, words, 2, dropped, i));    // two, dropped below
+        dropped[i>>3] |= (u8)(1<<(i&7));
+    }
+    expect(swashm_testgcminor(s).work == minor+3*N);
+    expect(swashm_testgcminor(s).work == minor);
+    expect(swashm_testgc(s).work == major+3*N);
+    expect(g->threshold == (u64)GC_MINTHRESH);
+    dropped[0] = 0;                                 // 8 segments back
+    expect(swashm_testgc(s).work == major+3*N+8*2);
 }
 
 // The triggers (§11.8): run()'s exit with the nursery full, the bump
@@ -1724,7 +1804,8 @@ static void unit_gcword()
 // an anyref argument, which writes a word-like i64 result over it and
 // collects, the argument kept by callhostfn's copy, which is updated;
 // another calls a Wasm callee whose i64 local overlaps its
-// anyref result slot, and that callee's host function collects
+// anyref result slot, and that callee's host function collects. A copy
+// with a traced value is gone through whole, and pays for all of it
 static i32 guhost(swashm_Call *call)
 {
     swashm_Exec *x = call->exec;
@@ -1743,6 +1824,9 @@ static i32 guhost(swashm_Call *call)
         break;
     case 3:
         return SWASHM_YIELDED;
+    case 4:
+        gu.collected = swashm_testgc(gu.s);
+        break;
     }
     return SWASHM_OK;
 }
@@ -1757,8 +1841,8 @@ static void unit_gcframes()
     expect(gcinit(s));
 
     static CanonType types[2];
-    static u64       vals[2][2] = {{HT_ANY | VT_NULLABLE, VT_I64}, {0}};
-    static swashm_Type sigs[2][2];
+    static u64       vals[2][4] = {{HT_ANY | VT_NULLABLE, VT_I64}, {0}};
+    static swashm_Type sigs[2][4];
     static CanonType *self[2];
     for (i32 i = 0; i < 2; i++) {
         CanonType *t = types + i;
@@ -1773,6 +1857,7 @@ static void unit_gcframes()
     }
     types[0].nparams = types[0].nresults = 1;   // (anyref) -> (i64)
     types[0].pslots  = types[0].rslots   = 1;
+    types[0].ptraced = 1;
 
     i32 host = euhostfunc(guhost);
     eu.funcs[host].type = types + 0;
@@ -1877,8 +1962,32 @@ static void unit_gcframes()
     expect(eu.x->r.fp[0]==wa && eu.x->r.fp[2]==wb-GU_NODE);  // wa oldest
     expect(guget32(s, eu.x->r.fp[2], GU_VAL) == 2);
     swashm_abandon(eu.x);
-    gu.mode = 0;
     expect(swashm_testgc(s).livebytes == 0);
+
+    // f's host function with one parameter, then with two i64s more, and
+    // with those and no reference, whose copy needs no look. The frame's
+    // own work stays, and so does the heap. If the host calls it instead,
+    // the i64s are free, or a trampoline would cost a program more
+    gu.mode = 4;
+    ka[1].ri.i = kb[1].ri.i = 0;
+    i64 work[3] = {};
+    i64 enter[3] = {};
+    for (i32 k = 0; k < 3; k++) {
+        types[0].nparams = types[0].pslots = k ? 3 : 1;
+        types[0].ptraced = k<2;
+        vals[0][0] = k<2 ? HT_ANY | VT_NULLABLE : VT_I64;
+        for (i32 i = 1; i < 4; i++) {
+            vals[0][i] = VT_I64;
+        }
+        eu.x->fuel = 1000;
+        expect(eucall(f) == SWASHM_OK);
+        work[k] = gu.collected.work;
+        expect(eucall(host) == SWASHM_OK);
+        enter[k] = gu.collected.work;
+    }
+    expect(work[1]==work[0]+2 && work[2]<work[0]);
+    expect(enter[1]==enter[0] && enter[2]==enter[0]-1);
+    gu.mode = 0;
 }
 
 // callhostfn's view exchange (gchostleave, gchostenter): a host function
@@ -3087,6 +3196,7 @@ static void unit_gc()
     unit_gcremembered();
     unit_gcsteps();
     unit_gcwork();
+    unit_gcwalked();
     unit_gctriggers();
     unit_gcgen();
     unit_gchostileminor();
