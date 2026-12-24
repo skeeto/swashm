@@ -17526,3 +17526,17 @@ Additions from the review of this design, binding on implementers:
     nothing. `i8x16.relaxed_swizzle` is the same op, and gives what it did
     for every index. `unit_simd_exact` tries each in each lane, but a
     build without SSSE3 tests the loops: no regular run has it.
+  - **Windows: a rename over SMB couldn't replace a file**, since 0.3.0,
+    but was `EACCES`, where `mv` works. Without POSIX semantics, which a
+    share doesn't have, Windows replaces no file that is open, and
+    `os_rename` itself kept it open. Now it closes that first, on every
+    file system, as NTFS doesn't mind. Only an empty directory in the way
+    stays open, as it moves aside and must come back if the rename fails.
+    What another program has open is `EACCES` there still, and both files
+    stay. To move that aside too would leave a moment without either, and
+    a crash could make that last. `wasi-win32`, which has the system
+    refuse what it refuses over SMB, and `wasi-win32-share`, on a real
+    share. Of the specs, `escape`, `files` and `rename` fail with their
+    files on one, for what doc/wasi.md lists, and `windows` since no
+    junction can be made there. `readdir-change` fails now and then, as
+    before: a directory whose files were just made isn't renamed.

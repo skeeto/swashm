@@ -363,6 +363,15 @@ The adapter's own exit status is 0 unless it couldn't start.
   removed or replaced while it is open, or though it is marked read-only.
   A rename over an empty directory works, as POSIX says. But a directory
   can't be renamed while anything beneath it is open: `EACCES`.
+- **Network shares** (SMB) have no POSIX semantics. On a mount there:
+  - A file can't be replaced while any program has it open, nor replaced
+    or removed while it is marked read-only: `EACCES`. All files then
+    stay as they were.
+  - What is removed while it is open is gone only when it is closed.
+    Until then its directory lists it, to open it is `ENOENT`, and
+    nothing else can take the name.
+  - The server decides who may make symlinks. For others it is `EACCES`,
+    whatever Developer Mode says. Those that are there work.
 - **Syncs**: Windows flushes only what is open for writing. So for a
   file or directory that is open only for reading, `fd_sync` opens it a
   second time, to append, while it flushes. It does on a `-r` mount too,
@@ -413,6 +422,7 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 | `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, rights, ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
 | `wasi-posix` | `wasi/posix_test.cpp`: the POSIX layer called directly, on a system whose syncs can fail (not on Windows) |
 | `wasi-win32` | `wasi/win32_test.cpp`: the Windows layer called directly, for what no program can set up (only on Windows) |
+| `wasi-win32-share` | the renames of that test on a network share, `\\localhost\C$` for drive C. It is skipped where that can't be opened, as without an administrator's rights |
 | `wasi-test/NAME` | `wasi/tests/NAME.json`: our own programs, in C and WAT, built by `wasi/tests/build.sh`, with the `.wasm` committed |
 | `wasi-wasmtime/NAME` | the same programs under wasmtime, when it is installed (not on Windows), for the same results. Those it can't run, such as on a `-r` mount, pass at once |
 | `wasi-dap/NAME` | `wasi/tests/dap/NAME.dap`: a DAP session played to `swashm-wasi --dap` through a real pipe, by `wasi/dap.cmake` |

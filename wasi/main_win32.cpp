@@ -1602,12 +1602,8 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
             Str16 from = finalpath(&a, src.h);
             Str16 into = finalpath(&a, dst.h);
             b32   one  = ss.nlink<2 || (from.len && from==into);
-
-            // SMB takes a short name and the long one for two files, and
-            // would refuse to replace one that's open
-            CloseHandle(dst.h);
-            dst.err = E_NOENT;
             if (name==toname || !one) {
+                CloseHandle(dst.h);
                 CloseHandle(src.h);
                 return 0;
             }
@@ -1639,6 +1635,10 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
         }
     }
 
+    if (!dst.err && !aside) {
+        CloseHandle(dst.h);         // no open file is replaced without
+    }                               //   POSIX semantics, as over SMB
+
     if (!e) {
         u32         size  = 0;
         u32         flags = RENAME_REPLACE | RENAME_POSIX;
@@ -1668,8 +1668,6 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
             // process filling it): the rename stands, as does the aside
             removeopen(dst.h);
         }
-    }
-    if (!dst.err) {
         CloseHandle(dst.h);
     }
     CloseHandle(src.h);

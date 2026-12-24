@@ -1,16 +1,27 @@
 // wasi-win32: swashm-wasi's Windows layer, called directly, for what no
 // guest and no spec (spec.cmake) can set up: paths too long for the
-// system, and a pipe with a second reader
+// system, a pipe with a second reader, and a file system without POSIX
+// semantics
 //
 // $ g++ -std=c++20 -g3 -o wasi-win32 wasi/win32_test.cpp libswashm.a
 //       -lkernel32 -lntdll -lbcrypt
 //
+// Given a directory, it tests only renames there, which is for one on a
+// network share. If it can't open that, it exits with 77.
+//
 // This is free and unencumbered software released into the public domain.
+
+// The layer's calls of this come here, since for what they pass it's a
+// better match than the system's
+template<typename H, typename S, typename T, typename L, typename C>
+static int NtSetInformationFile(H, S *, T *, L, C) noexcept;
+
 #define mainCRTStartup hoststart    // the program's, which never runs
 #include "main_win32.cpp"
 #undef mainCRTStartup
 
 #include <stdio.h>
+#include <string.h>
 
 enum : u32 {
     PIPE_ACCESS_INBOUND    = 1,
@@ -21,6 +32,18 @@ enum : u32 {
 W32(uz,     CreateNamedPipeW(c16 *, u32, u32, u32, u32, u32, u32, uz));
 W32(b32,    CreatePipe(uz *, uz *, uz, u32));
 W32(b32,    SetStdHandle(u32, uz));
+
+static b32 noposix;                 // refuse what asks for POSIX semantics,
+                                    //   as Windows does over SMB
+
+template<typename H, typename S, typename T, typename L, typename C>
+static int NtSetInformationFile(H h, S *io, T *info, L len, C c) noexcept
+{
+    if (noposix && (c==CLASS_RENAME_EX || c==CLASS_DISPOSITION_EX)) {
+        return NT_INVALID_PARAMETER;
+    }
+    return NtSetInformationFile(h, io, (void *)info, (u32)len, (u32)c);
+}
 
 static i32 failures;
 
@@ -102,6 +125,103 @@ static void testrename(Os *os, Arena a, iz dir)
     CHECK(!os_rename(os, a, dir, x, dir, X));
     CHECK(lists(os, dir, X)==1 && lists(os, dir, x)==0);
     CHECK(!os_unlink(os, a, dir, X));
+}
+
+// Make a file that holds one byte.
+static void put(Os *os, Arena a, iz dir, Str name, u8 c)
+{
+    Iov    v = {&c, 1};
+    Handle f = os_open(os, a, dir, name, OS_CREAT|OS_WRITE|OS_TRUNC);
+    CHECK(!f.err && os_write(os, a, f.h, &v, 1, -1).n==1);
+    os_close(os, f.h);
+}
+
+// What put left there, or the errno below 0.
+static i32 get(Os *os, Arena a, iz dir, Str name)
+{
+    u8     c = 0;
+    Iov    v = {&c, 1};
+    Handle f = os_open(os, a, dir, name, OS_READ);
+    if (f.err) {
+        return -f.err;
+    }
+    CHECK(os_read(os, a, f.h, &v, 1, -1).n == 1);
+    os_close(os, f.h);
+    return c;
+}
+
+// Remove all that a directory holds. How many entries it had.
+static i32 clear(Os *os, Arena a, iz dir)
+{
+    i32 n = 0;
+    Dir d = os_opendir(os, dir);
+    CHECK(!d.err);
+    for (Entry e; !d.err && (e = os_readdir(os, d.d)).name.data; n++) {
+        if (e.type == FT_DIR) {
+            iz h = os_open(os, a, dir, e.name, OS_READ|OS_DIR).h;
+            clear(os, a, h);
+            os_close(os, h);
+            CHECK(!os_rmdir(os, a, dir, e.name));
+        } else {
+            CHECK(!os_unlink(os, a, dir, e.name));
+        }
+    }
+    os_closedir(os, d.d);
+    return n;
+}
+
+// Renames to a name that is taken, all in a directory of this name. One
+// that fails leaves both files, or directories, as they were.
+static void testreplace(Os *os, Arena a, iz top, Str name)
+{
+    i32 e = os_mkdir(os, a, top, name);
+    CHECK(!e || e==E_EXIST);
+    iz dir = os_open(os, a, top, name, OS_READ|OS_DIR).h;
+    clear(os, a, dir);
+
+    put(os, a, dir, "old", 'o');
+    put(os, a, dir, "new", 'n');
+    CHECK(!os_rename(os, a, dir, "new", dir, "old"));
+    CHECK(get(os, a, dir, "old")=='n' && get(os, a, dir, "new")==-E_NOENT);
+
+    // Open elsewhere, it's replaced only with POSIX semantics
+    iz h = os_open(os, a, dir, "old", OS_READ).h;
+    put(os, a, dir, "new", 'N');
+    e = os_rename(os, a, dir, "new", dir, "old");
+    CHECK(e==E_ACCES || (!e && !noposix));
+    CHECK(get(os, a, dir, "old") == (e ? 'n' : 'N'));
+    CHECK(get(os, a, dir, "new") == (e ? 'N' : -E_NOENT));
+    os_close(os, h);
+    CHECK(!e || !os_rename(os, a, dir, "new", dir, "old"));
+    CHECK(get(os, a, dir, "old")=='N' && get(os, a, dir, "new")==-E_NOENT);
+
+    // The same file: its name in another case, and its other name
+    CHECK(!os_rename(os, a, dir, "old", dir, "OLD"));
+    CHECK(lists(os, dir, "OLD")==1 && lists(os, dir, "old")==0);
+    CHECK(!os_link(os, a, dir, "OLD", dir, "link"));
+    CHECK(!os_rename(os, a, dir, "OLD", dir, "link"));
+    CHECK(lists(os, dir, "OLD")==1 && lists(os, dir, "link")==1);
+    CHECK(!os_unlink(os, a, dir, "OLD") && !os_unlink(os, a, dir, "link"));
+
+    // Directories: an empty one is replaced, unless the other can't be
+    // moved, as a file in it is open
+    CHECK(!os_mkdir(os, a, dir, "from") && !os_mkdir(os, a, dir, "to"));
+    CHECK(!os_rename(os, a, dir, "from", dir, "to"));
+    CHECK(lists(os, dir, "from")==0 && lists(os, dir, "to")==1);
+    iz to = os_open(os, a, dir, "to", OS_READ|OS_DIR).h;
+    put(os, a, to, "file", 'f');
+    CHECK(!os_mkdir(os, a, dir, "from"));
+    CHECK(os_rename(os, a, dir, "from", dir, "to") == E_NOTEMPTY);
+    h = os_open(os, a, to, "file", OS_READ).h;
+    os_close(os, to);
+    CHECK(os_rename(os, a, dir, "to", dir, "from"));
+    CHECK(lists(os, dir, "from")==1 && lists(os, dir, "to")==1);
+    os_close(os, h);
+    CHECK(!os_rename(os, a, dir, "to", dir, "from"));
+
+    CHECK(clear(os, a, dir) == 1);
+    os_close(os, dir);
+    CHECK(!os_rmdir(os, a, top, name));
 }
 
 struct Pipe {
@@ -192,7 +312,7 @@ static void testoverlapped(Os *os, Arena a)
     testpolls(os, a, p);
 }
 
-int main()
+int main(int argc, char **argv)
 {
     iz    cap = 1<<20;
     byte *mem = os_alloc(cap);
@@ -200,9 +320,24 @@ int main()
     Os    os  = {};
     QueryPerformanceFrequency(&os.qpf);
     interruptevent = CreateEventW(0, 1, 0, 0);
-    testrename(&os, a, os_mount(&os, a, ".").h);
-    testpipe(&os, a);
-    testoverlapped(&os, a);
+    if (argc > 1) {
+        Str    path = {(u8 *)argv[1], (iz)strlen(argv[1])};
+        Handle dir  = os_mount(&os, a, path);
+        if (dir.err) {
+            printf("skipped: errno %d opening %s\n", dir.err, argv[1]);
+            return 77;
+        }
+        testreplace(&os, a, dir.h, "shared");
+    } else {
+        iz dir = os_mount(&os, a, ".").h;
+        testrename(&os, a, dir);
+        testreplace(&os, a, dir, "replace");
+        noposix = 1;
+        testreplace(&os, a, dir, "replace");
+        noposix = 0;
+        testpipe(&os, a);
+        testoverlapped(&os, a);
+    }
     puts(failures ? "failed" : "ok");
     return !!failures;
 }
