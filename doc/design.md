@@ -16667,3 +16667,10 @@ Additions from the review of this design, binding on implementers:
     of them left no room for `main_posix.cpp`'s `pollfd` array, whose
     allocation wasn't checked: status 125. Now each costs `POLLFUEL`, 2
     units, and too many are `ENOMEM`. `wasi-test/poll`, `poll-fuel`.
+  - **`fd_readdir` passed over entries for free**, since 0.3.0. A cookie
+    behind the last one takes a new listing and a count from its start,
+    so 5,000 units bought 2.5 s among 20,000 files. Now an entry passed
+    over costs a unit, and a listing begun `WALKFUEL`. A call that runs
+    out of fuel on the way goes on from there when it runs again, so this
+    isn't refunded (`kept`), and the total is the same in any slices.
+    `wasi-unit`'s `cookies`, `wasi-test/readdir-fuel`.

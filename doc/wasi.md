@@ -50,6 +50,10 @@ What the program sees:
   error. Mounts follow from descriptor 3, in the order given.
 - The working directory is `/`, as wasi-libc defines it. To make
   relative paths work, mount a directory at `/` or at `.`.
+- Reading a directory on from the last entry gives each file that stays
+  there once, whatever is made or removed meanwhile. Any other cookie, as
+  for `seekdir`, is a place by number: it shifts when files before it come
+  or go.
 
 Examples:
 
@@ -113,10 +117,12 @@ What a mount does not protect against:
 A trap, interrupt or fuel exhaustion prints the status and a backtrace on
 standard error, with function names when the module has a name section.
 
-Fuel (`-f`) covers the host's work too: a WASI call costs a unit, plus a
-unit per 32 bytes moved and per iovec examined, 2 per subscription of
-`poll_oneoff`, and 16 per path component walked, so no single call does
-unbounded work for free.
+Fuel (`-f`) covers the host's work too, so no call does unbounded work for
+free. A WASI call costs a unit, plus:
+- a unit per 32 bytes moved, per iovec examined, and per directory entry
+  that `fd_readdir` passes over to get to its cookie;
+- 2 units per subscription of `poll_oneoff`;
+- 16 units per path component walked and per listing of a directory begun.
 
 The first Ctrl-C stops the program at its next fuel slice, which also
 cuts short a blocked read or sleep. A second Ctrl-C kills the process.

@@ -1,0 +1,15 @@
+{
+  "wasm": "readdir.wasm",
+  "args": [
+    "fuel"
+  ],
+  "files": {
+    "keep": ""
+  },
+  "options": [
+    "-f",
+    "800000"
+  ],
+  "trap": true,
+  "wasmtime": false
+}

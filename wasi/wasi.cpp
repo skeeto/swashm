@@ -659,7 +659,9 @@ struct Wasi {
     i32            nenv;
     swashm_Memory *memory;          // the export "memory", once ready
     swashm_Call   *call;            // the call in progress, for fuel
-    i64            spent;           //   and what it has charged
+    i64            spent;           //   and what it has charged,
+    i64            kept;            //   and of that, for work it wouldn't
+                                    //   do again
     i64            refund;          // what a call stopped out of fuel had
                                     //   charged, to be charged again
     i32            slicecalls;      // calls left in a slice, or 0
@@ -740,6 +742,15 @@ static i32 charge(Wasi *w, u64 bytes)
     return 0;
 }
 
+// The same for work that a call which stops out of fuel goes on from when
+// it runs again, so that this isn't refunded.
+static i32 chargekept(Wasi *w, u64 bytes)
+{
+    i32 e = charge(w, bytes);
+    w->kept += e ? 0 : (i64)(bytes >> 5);
+    return e;
+}
+
 
 // Paths: walked one name at a time from a directory handle. Handles
 // opened on the way form a stack over the borrowed base; ".." pops one
@@ -750,7 +761,8 @@ enum {
     PATHMAX  = 1<<15,               // a path's bytes, symlinks expanded
     LINKMAX  = 40,                  // symlinks expanded in one walk
     DEPTHMAX = 1<<12,               // handles open in one walk
-    WALKFUEL = 16,                  // fuel per name walked: a system call
+    WALKFUEL = 16,                  // fuel per name walked, or directory
+                                    //   opened to list: a system call
 };
 
 struct Walk {
@@ -1394,7 +1406,8 @@ static DirState *newdirstate(Wasi *w)
 
 // The entry with this cookie: "." and ".." first, then the platform's
 // entries in its order. A null name at the end. Reading on from the last
-// cookie, or re-reading it, needs no rewind.
+// cookie, or re-reading it, needs no rewind. Any other place is found by
+// counting, from the start if it's behind: a unit of fuel per entry.
 static Entry direntry(Wasi *w, Fd *f, Arena *a, u64 cookie)
 {
     Entry     r = {};
@@ -1434,6 +1447,10 @@ static Entry direntry(Wasi *w, Fd *f, Arena *a, u64 cookie)
         }
         s->d      = 0;
         s->cookie = 0;
+        r.err     = chargekept(w, WALKFUEL<<5);
+        if (r.err) {
+            return r;
+        }
         Dir d = os_opendir(w->os, f->h);
         if (d.err) {
             r.err = d.err;
@@ -1443,7 +1460,14 @@ static Entry direntry(Wasi *w, Fd *f, Arena *a, u64 cookie)
         s->pos = 2;
     }
     for (;;) {
-        Entry e = os_readdir(w->os, a, s->d);
+        if (s->pos < cookie) {
+            r.err = chargekept(w, 32);
+            if (r.err) {
+                return r;           // the stream stays where it is
+            }
+        }
+        Arena t = *a;               // afresh: there may be millions
+        Entry e = os_readdir(w->os, &t, s->d);
         if (e.err) {
             os_closedir(w->os, s->d);
             s->d   = 0;
@@ -1461,6 +1485,7 @@ static Entry direntry(Wasi *w, Fd *f, Arena *a, u64 cookie)
             if (s->cookie) {
                 copybytes(s->name, e.name.data, e.name.len);
             }
+            *a = t;
             return e;
         }
     }
@@ -2259,6 +2284,7 @@ static int hostcall(swashm_Call *c)
     }
     w->call  = c;
     w->spent = CALLFUEL;
+    w->kept  = 0;
     i32 e = b->imp->fn(w, guestmem(w, c), w->scratch, c->slots);
     w->call = 0;
     if (w->exited) {
@@ -2266,7 +2292,7 @@ static int hostcall(swashm_Call *c)
     } else if (e==STOP_FUEL || w->outoffuel) {
         // Out of fuel even if an error stood in for STOP_FUEL: a failed
         // charge comes before any effect, so it all runs again
-        w->refund    = w->spent;    // a resume runs it again from the top
+        w->refund    = w->spent - w->kept;  // a resume runs it again
         w->outoffuel = 1;
         return SWASHM_OUTOFFUEL;
     } else if (e == E_INTR) {

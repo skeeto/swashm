@@ -590,12 +590,12 @@ static Dir os_opendir(Os *os, iz h)
     return r;
 }
 
-static Entry os_readdir(Os *, Arena *, OsDir *s)
+static Entry os_readdir(Os *, Arena *a, OsDir *s)
 {
     Entry r = {};
     if (s->next < s->len) {
         Ent *e = s->ents[s->next++];
-        r.name = e->name;
+        r.name = copystr(a, e->name);   // as on Windows
         r.ino  = e->node->ino;
         r.type = e->node->type;
     }
@@ -1110,6 +1110,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/values.wasm", {dap_values, countof(dap_values)}},
         {"prog/spin.wasm",   {dap_spin,   countof(dap_spin)}},
         {"prog/start.wasm",  {dap_start,  countof(dap_start)}},
+        {"prog/seek.wasm",   {dap_seek,   countof(dap_seek)}},  // seekfuel's
         {"prog/trap.wasm",   {dap_trap,   countof(dap_trap)}},
         {"prog/renum.wasm",  {dap_renum,  countof(dap_renum)}},
         {"prog/split.wasm",  {dap_split,  countof(dap_split)}},
@@ -1834,6 +1835,107 @@ static void testreaddir(Fixture *t)
     expect(call(t, fdreaddir, args), 0);
     expect(ld32(t->m.base+OUT), 1<<14);
     expect(wclose(t, dir), 0);
+}
+
+// Make many files whose names are len bytes long.
+static void mkmany(Fixture *t, Str dir, i32 n, iz len)
+{
+    static u8 path[1<<12];
+    copybytes(path, dir.data, dir.len);
+    __builtin_memset(path+dir.len, 'x', (uz)len);
+    for (i32 i = 0; i < n; i++) {
+        i32 v = i;
+        for (iz j = 3; j >= 0; j--, v /= 10) {
+            path[dir.len+j] = (u8)('0' + v%10);
+        }
+        mknode(t->os, {path, dir.len+len}, FT_REG, {});
+    }
+}
+
+// The cookie after the entry at one, 0 if there is no entry, or the errno
+// below 0.
+static i64 nextcookie(Fixture *t, u32 dir, u64 cookie)
+{
+    i32 e = simplefd(t, fdreaddir, dir, BUF, 24, cookie);
+    return e ? -e : ld32(t->m.base+OUT) ? (i64)ld64(t->m.base+BUF) : 0;
+}
+
+// The fuel that seek.wasm takes to run on /mount/many, each stop out of it
+// given as much as the next step needs, or all that it can take at once.
+static i64 seekfuel(Fixture *t, b32 stops)
+{
+    Mount   mount = {"/mount/many", "/", 0};
+    Options o     = {};
+    o.mounts  = &mount;
+    o.nmounts = 1;
+    o.fuel    = stops ? 0 : 1<<20;
+    o.region  = (iz)8 << 20;
+    o.path    = "seek.wasm";
+    pooluse   = 0;
+    Arena a   = t->w->perm;
+    Buf  *err = newbuf(&a, t->os, 256);
+    Wasi *w   = newwasi(t->os, a, &o, t->w->scratch, err, 0);
+    Program p = {};
+    p.w = w;
+    expect(setup(&p, &o, {dap_seek, countof(dap_seek)}, 0, err), -1);
+
+    swashm_Extern externs[2];
+    swashm_Result r = swashm_resolve(p.linker, p.module, externs, 2);
+    r = swashm_instantiate(p.exec, p.module, externs, 2);
+    swashm_Extern mem = swashm_export(r.instance, swashm_str("memory"));
+    swashm_Extern run = swashm_export(r.instance, swashm_str("_start"));
+    w->memory = mem.as.memory;
+    i64 given = o.fuel;
+    r = runslices(&p, swashm_call(p.exec, run.as.func, 0, 0, 0, 0));
+    while (r.status==SWASHM_OUTOFFUEL && r.resumable) {
+        given += r.need;
+        swashm_setfuel(p.exec, swashm_fuel(p.exec) + r.need);
+        r = runslices(&p, swashm_resume(p.exec));
+    }
+    expect(r.status, SWASHM_OK);
+    i64 left = swashm_fuel(p.exec);
+    closewasi(w);
+    return given - left;
+}
+
+// A listing read from any cookie. Each entry on the way there costs a unit
+// of fuel, and none may stay in the call's memory.
+static void testcookies(Fixture *t)
+{
+    u32 dir;
+    i32 n = 3000;
+    mkmany(t, "mount/far/", n, 2000);
+    expect(wopen(t, 3, "far", 0, OF_DIRECTORY, R_DIR, 0, &dir), 0);
+    struct {
+        u64 cookie;
+        i64 next;
+        i64 fuel;
+    } seeks[] = {
+        {2,    3,    16},           // to open it
+        {3,    4,    0},
+        {3001, 3002, 2997},
+        {3002, 0,    0},            // the end
+        {900,  901,  16+898},
+        {9999, 0,    3002-901+1},   // the end too, the last one paid for
+        {9999, 0,    1},            //   finding it
+        {2999, 3000, 16+2997},
+        {1,    2,    0},
+        {0,    1,    0},            // starts over
+        {5,    6,    16+3},
+    };
+    for (iz i = 0; i < countof(seeks); i++) {
+        i64 spent = t->w->spent;
+        expect(nextcookie(t, dir, seeks[i].cookie), seeks[i].next);
+        expect(t->w->spent - spent, seeks[i].fuel);
+    }
+    expect(wclose(t, dir), 0);
+
+    // The same total, whether or not the fuel runs out on the way: 2,395
+    // entries, 4 times 16 to open it, and 9 calls, besides what Wasm takes
+    mkmany(t, "mount/many/", 1000, 4);
+    i64 fuel = seekfuel(t, 0);
+    expect(fuel > 2395+64+9, 1);
+    expect(seekfuel(t, 1), fuel);
 }
 
 static void testmisc(Fixture *t)
@@ -3321,6 +3423,7 @@ int main()
         {"fds",      testfds},
         {"streams",  teststreams},
         {"readdir",  testreaddir},
+        {"cookies",  testcookies},
         {"misc",     testmisc},
         {"options",  testoptions},
         {"dap",      testdap},
