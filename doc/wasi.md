@@ -141,6 +141,8 @@ free. A WASI call costs a unit, plus:
 `path_symlink` pays for one path more, by which it looks up its target:
 the new link's, but with the target in place of its last name.
 
+A wait costs nothing: for a time or for input, or for the disk in a sync.
+
 The first Ctrl-C stops the program at its next fuel slice, which also
 cuts short a blocked read or sleep. A second Ctrl-C kills the process.
 
@@ -309,6 +311,13 @@ The adapter's own exit status is 0 unless it couldn't start.
 **POSIX:**
 - SIGPIPE is ignored, so a write to a closed pipe is `EPIPE`.
 - The descriptor limit is raised to the hard limit.
+- **Syncs**: `fd_sync`, `fd_datasync`, and a write with `FDFLAGS_SYNC` or
+  `DSYNC`, return once the data is on the disk. On macOS `fsync` may leave
+  it in the drive's cache, where a power failure can lose it. So there
+  swashm-wasi has the drive write its cache as well (`F_FULLFSYNC`), as
+  native Go and Rust programs do. That takes some 4 ms on an SSD, where
+  `fsync` alone takes 20 us. Where a volume can't do it, as over SMB,
+  `fsync` has to be enough.
 - **Standard streams** are shared with the shell and its other programs,
   and so are the system's `O_APPEND` and `O_NONBLOCK` on them. Those are
   never changed on descriptors 0 to 2. What the program sets there with
@@ -399,6 +408,7 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 |---|---|
 | `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, standard streams, `fd_readdir`, options, DAP sessions |
 | `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, rights, ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
+| `wasi-posix` | `wasi/posix_test.cpp`: the POSIX layer called directly, on a system whose syncs can fail (not on Windows) |
 | `wasi-win32` | `wasi/win32_test.cpp`: the Windows layer called directly, for what no program can set up (only on Windows) |
 | `wasi-test/NAME` | `wasi/tests/NAME.json`: our own programs, in C and WAT, built by `wasi/tests/build.sh`, with the `.wasm` committed |
 | `wasi-wasmtime/NAME` | the same programs under wasmtime, when it is installed (not on Windows), for the same results. Those it can't run, such as on a `-r` mount, pass at once |

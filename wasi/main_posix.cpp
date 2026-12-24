@@ -486,6 +486,23 @@ static i32 os_sync(Os *, iz h, b32 dataonly)
     (void)dataonly;
     i32 e = fsync((i32)h);
     #endif
+    #ifdef F_FULLFSYNC
+    // On macOS that may leave the data in the drive's cache, its manual
+    // says, and this has the drive write it. Not everything can do that,
+    // and what can't says so in many ways: EROFS or EACCES on a read-only
+    // volume, ENOTSUP over SMB, ENOTTY from a terminal. That's no failure.
+    // All others are: the kernel has many for a drive that fails, such as
+    // ETIMEDOUT and EBUSY, and EBADF is for a volume that is gone, which
+    // fsync doesn't notice
+    if (!e && fcntl((i32)h, F_FULLFSYNC)) {
+        switch (errno) {
+        case EACCES: case EINVAL: case ENODEV: case ENOSYS: case ENOTSUP:
+        case ENOTTY: case EOPNOTSUPP: case EROFS:
+            return 0;
+        }
+        return wasierr(errno);
+    }
+    #endif
     return e ? wasierr(errno) : 0;
 }
 

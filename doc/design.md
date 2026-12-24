@@ -289,10 +289,10 @@ wasi/                   swashm-wasi, a WASI preview 1 host on the public
                         its platforms, main_test.cpp an in-memory one for
                         wasi-unit, fuzz_wasi.cpp and fuzz_dap.cpp,
                         stdio_test.cpp the other ends of its standard
-                        streams, win32_test.cpp calls of its Windows
-                        layer, dap.cpp the --dap debug adapter (M15),
-                        spec.cmake and dap.cmake the test drivers, tests/
-                        its own programs (doc/wasi.md)
+                        streams, posix_test.cpp and win32_test.cpp calls
+                        of its platform layers, dap.cpp the --dap debug
+                        adapter (M15), spec.cmake and dap.cmake the test
+                        drivers, tests/ its own programs (doc/wasi.md)
 doc/design.md           this document
 doc/embedding.md        host guide: arenas, the hook recipes, fuel (M4)
 doc/wasi.md             swashm-wasi: usage, mounts, debugging, platforms,
@@ -17224,3 +17224,15 @@ Additions from the review of this design, binding on implementers:
     up a long target, make the link by its short name, and only then
     stop, to find the link there when it runs again. So after a failure
     all further charges fail (`charge`). `wasi-unit`'s `bytes`.
+  - **`fd_sync` on macOS left data in the drive's cache**, since 0.3.0,
+    where a power failure can lose it: `fsync` there doesn't ask the
+    drive to write it out, says its manual. Native Go and Rust programs
+    ask, by `F_FULLFSYNC`, and so does wasmtime. Now `os_sync` does after
+    the `fsync`. A small write and its sync take 4 ms, not 24 us. It's
+    the same for `fd_datasync` and `FDFLAGS_DSYNC`: `F_BARRIERFSYNC`, at 1
+    ms, only keeps writes in order. What can't do it refuses in many
+    ways, `EROFS` and `EACCES` on read-only volumes among them. wasmtime
+    fails there, and so does Go but for `ENOTSUP`. Here those stay a
+    success. To list a drive's errors instead wouldn't do, as the kernel
+    has many errnos for them, such as `ETIMEDOUT`, `EBUSY` and `EDEVERR`.
+    `wasi-posix`, which calls the layer on a system whose syncs can fail.
