@@ -1,6 +1,6 @@
 // wasi-win32: swashm-wasi's Windows layer, called directly, for what no
 // guest and no spec (spec.cmake) can set up: paths too long for the
-// system
+// system, and a call with no memory left
 //
 // $ g++ -std=c++20 -g3 -o wasi-win32 wasi/win32_test.cpp libswashm.a
 //       -lkernel32 -lntdll -lbcrypt
@@ -94,6 +94,26 @@ static void testrename(Os *os, Arena a, iz dir)
     CHECK(!os_unlink(os, a, dir, X));
 }
 
+// A listing takes nothing from the core's arena, since one fd_readdir may
+// pass over any number of names. Out of memory would end the test.
+static void testlisting(Os *os, Arena a)
+{
+    Handle h = os_mount(os, a, ".");
+    Dir    d = os_opendir(os, h.h);
+    CHECK(!h.err && !d.err);
+    a.beg = a.end;
+    for (iz n = 0;; n++) {
+        Entry e = os_readdir(os, &a, d.d);
+        CHECK(!e.err);
+        if (e.err || !e.name.data) {
+            CHECK(n);
+            break;
+        }
+    }
+    os_closedir(os, d.d);
+    os_close(os, h.h);
+}
+
 int main()
 {
     iz    cap = 1<<20;
@@ -101,6 +121,7 @@ int main()
     Arena a   = {mem, mem+cap};
     Os    os  = {};
     testrename(&os, a, os_mount(&os, a, ".").h);
+    testlisting(&os, a);
     puts(failures ? "failed" : "ok");
     return !!failures;
 }

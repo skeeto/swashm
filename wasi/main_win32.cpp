@@ -601,6 +601,7 @@ struct OsDir {
     u32 pos;
     b32 started;
     b32 done;
+    u8  name[3*256];                // the last entry's, as UTF-8
 };
 
 static volatile i32 interrupted;
@@ -1743,7 +1744,9 @@ static Dir os_opendir(Os *, iz h)
     return r;
 }
 
-static Entry os_readdir(Os *, Arena *a, OsDir *d)
+// The name is good until the next call. None goes to the core's arena: a
+// call that passes over a large directory would use it up.
+static Entry os_readdir(Os *, Arena *, OsDir *d)
 {
     for (;;) {
         Entry r = {};
@@ -1779,9 +1782,11 @@ static Entry os_readdir(Os *, Arena *a, OsDir *d)
         u32 tag  = ld32(e+64);
         d->pos = next ? d->pos+next : d->len;
 
-        c16 *w = alloc<c16>(a, size/2);
-        copybytes(w, e+80, size/2*2);
-        r.name = fromwide(a, w, size/2);
+        if (size > 2*255) {
+            continue;               // longer than any that can be opened
+        }
+        Arena room = {(byte *)d->name, (byte *)d->name + sizeof(d->name)};
+        r.name = fromwide(&room, (c16 *)(e + 80), size/2);
         if (r.name==Str(".") || r.name==Str("..")) {
             continue;
         }
