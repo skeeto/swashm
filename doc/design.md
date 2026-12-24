@@ -16688,3 +16688,10 @@ Additions from the review of this design, binding on implementers:
     To a program that removes files as it reads them, as `rm -r` does,
     the count was off, and it left files behind. `NAMEMAX` is now 1,024.
     `wasi-test/readdir-change`, `wasi-unit`'s `cookies`.
+  - **Go's `os.Root` couldn't create or truncate a file**, since 0.3.0:
+    `Create` and `WriteFile` failed with `ENOTCAPABLE`. Go opens the
+    root's directory without the right `PATH_FILESTAT_SET_SIZE`, which
+    `path_open` wants for `O_TRUNC`. Now a directory opened with
+    `PATH_CREATE_FILE` gets that one too, if its parent can pass it on.
+    Not to want it breaks preview 1's own `truncation_rights`.
+    `wasi-test/goopen`, `wasi-unit`.

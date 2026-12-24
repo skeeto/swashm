@@ -1729,8 +1729,12 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
     // Rights come from the directory's inheriting rights, and access
     // follows them. Only FD_WRITE and O_TRUNC ask to write: Go wants the
     // right to set the size even to read. A read-only mount opens nothing
-    // for writing
+    // for writing. Who may create files beneath a directory may truncate
+    // them too: Go leaves that right out when it opens one
     u64 eff   = base & d->inherit;
+    if (eff & R_PATH_CREATE_FILE) {
+        eff |= d->inherit & R_PATH_FILESTAT_SET_SIZE;
+    }
     u64 inh   = inherit & d->inherit;
     b32 ro    = d->ro;
     b32 trunc = oflags & OF_TRUNC;

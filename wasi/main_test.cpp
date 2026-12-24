@@ -1608,6 +1608,30 @@ static void testrights(Fixture *t)
     expect(simple(t, pathcreatedirectory, dir, "x"), E_NOTCAPABLE);
     expect(wclose(t, dir), 0);
 
+    // Who may create files beneath a directory may truncate them as well,
+    // which Go doesn't ask for, but only if its parent may pass that on
+    u64 create = R_PATH_OPEN | R_PATH_CREATE_FILE;
+    u64 trunc  = R_PATH_FILESTAT_SET_SIZE;
+    expect(wopen(t, 3, "dir", 0, 0, create, 0, &dir), 0);
+    expect(getrights(t, dir), create|trunc);
+    expect(wopen(t, dir, "sub/deep", 0, OF_CREAT|OF_TRUNC, R_FD_WRITE, 0,
+                 &fd), 0);
+    expect(getrights(t, fd), R_FD_WRITE);
+    expect(wclose(t, fd), 0);
+    expect(wclose(t, dir), 0);
+    expect(wopen(t, 3, "dir", 0, 0, R_PATH_OPEN, 0, &dir), 0);
+    expect(getrights(t, dir), R_PATH_OPEN);
+    expect(wclose(t, dir), 0);
+    u64 args[] = {3, 0, PATH, putstr(t, PATH, "dir"), 0, create, create, 0,
+                  OUT};
+    expect(call(t, pathopen, args), 0);
+    dir = ld32(t->m.base+OUT);
+    expect(wopen(t, dir, "sub", 0, 0, create, 0, &fd), 0);
+    expect(getrights(t, fd), create);
+    expect(wopen(t, fd, "deep", 0, OF_TRUNC, 0, 0, &fd), E_NOTCAPABLE);
+    expect(wclose(t, dir+1), 0);
+    expect(wclose(t, dir), 0);
+
     // Directories never read, write or seek as files
     expect(wopen(t, 3, "dir", 0, OF_DIRECTORY, R_DIR|R_FD_READ|R_FD_SEEK, 0,
                  &dir), 0);

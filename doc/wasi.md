@@ -90,7 +90,9 @@ mount by any path:
 - **Rights** are kept as preview 1 defines them. A descriptor's rights
   only ever narrow. A file is opened for writing only if the program asks
   for `FD_WRITE` or truncates it. If not, it gets no right to allocate
-  space or set the size, though Go asks for the latter even to read.
+  space or set the size, though Go asks for the latter even to read. A
+  directory opened with the right to create files has the one to truncate
+  them too, which Go forgets to ask for.
 - **Standard streams** are for reading and writing, and no way around
   the mounts. A program can seek in one that is a file, as any program
   can, but not set its size or times. One opened to append, as `>>`
