@@ -59,8 +59,13 @@ The project that fetches swashm needs a C++20 compiler (GCC 12 or Clang
 17) even when it is written in C. Under FetchContent swashm configures
 no tests or tools, and its warnings are not errors, even if the project
 compiles everything with `-Wpedantic -Werror`. The target is always
-a static library, `swashm` with the alias `swashm::swashm`. The CTest
-`cconsumer` (`tests/cconsumer/`) is a C-only project built this way.
+a static library, `swashm` with the alias `swashm::swashm`. To link it
+into a shared library of the project's own on Linux, or another system
+with ELF, set `CMAKE_POSITION_INDEPENDENT_CODE` before adding swashm.
+Without it, x86-64's linker may refuse and ask for `-fPIC`, but Arm's
+links without a word, and the library then has text relocations. The
+CTest `cconsumer` (`tests/cconsumer/`) is a C-only project built this
+way.
 
 Without CMake, compile the unity file with the flags it requires, then
 link the object into the host:
@@ -69,15 +74,17 @@ link the object into the host:
         -fno-stack-protector -ffp-contract=off -fno-math-errno \
         -c src/swashm.cpp
 
-On i686 add `-msse2 -mfpmath=sse`. Never use `-ffast-math`. A host in the
-house style can include `src/swashm.cpp` into its own unity build
-(`doc/design.md` §1.3). Either way, only `swashm.h`'s names are global:
-everything else is in `namespace swashm_internal`. A host that links
-swashm may have its own types named like swashm's (an `Arena`, a
+On i686 add `-msse2 -mfpmath=sse`, and for a shared library on ELF
+systems `-fPIC`. Never use `-ffast-math`, not even for the program
+around it: on Linux, GCC then links code that turns on flush to zero. A
+host in the house style can include `src/swashm.cpp` into its own unity
+build (`doc/design.md` §1.3). Either way, only `swashm.h`'s names are
+global: everything else is in `namespace swashm_internal`. A host that
+links swashm may have its own types named like swashm's (an `Arena`, a
 `Code`): they never meet, including under LTO. A host that includes
 `src/swashm.cpp` may not, but for the base types it shares with swashm
-under `SWASHM_HOSTBASE`: a global `Arena` makes swashm's public
-function bodies ambiguous, so such a host links swashm instead.
+under `SWASHM_HOSTBASE`: a global `Arena` makes swashm's public function
+bodies ambiguous, so such a host links swashm instead.
 
 The calling thread must be in the default floating point mode: round to
 nearest even, no flush to zero, no FP exception traps. Host functions

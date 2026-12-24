@@ -17129,3 +17129,11 @@ Additions from the review of this design, binding on implementers:
     build's files, and `SWASHM_TRAP` for the macro that is
     `SWASHM_CHECKED`, `SWASHM_TRAP` being a status. Both follow the files
     again.
+  - **What the guide left out of the build**: that a host's own shared
+    library on ELF needs swashm position independent, and that
+    `-ffast-math` in the rest of the program breaks the floating point
+    mode that swashm needs, since GCC on Linux links `crtfastmath.o` for
+    it. Compiled with `-fno-pie`, swashm doesn't link into such a library
+    on x86-64, but on AArch64 and ARM it does, with text relocations and
+    no word from GNU ld 2.44. `-fPIE`, many Linux compilers' default,
+    links on all three without them. README.md names the compilers now.

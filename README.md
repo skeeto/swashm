@@ -12,7 +12,8 @@ Supports the entire Wasm 3.0 specification, garbage collection included.
 
 ## Build
 
-Only a C++20 compiler is required, but CMake makes it simpler:
+Only a C++20 compiler is required, GCC 12 or Clang 17 at least, but
+CMake makes it simpler:
 
     $ cmake -B build
     $ cmake --build build/
