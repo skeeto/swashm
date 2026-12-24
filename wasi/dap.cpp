@@ -1855,7 +1855,6 @@ struct Dap {
     swashm_Instance *inst;          // from its first event or instantiate
     Arena         views;            // swashm_debugstack's scratch
     b32           nodebug;
-    b32           unlimited;        // fuel, as launched or evaluated
     b32           stoponentry;
     b32           entry;            // no site reached yet
     Bps           lbps;             // by line, by function, by instruction
@@ -2974,7 +2973,7 @@ static i64 fuelof(Dap *d)
 
 static void putfuel(Dap *d, Out *o)
 {
-    if (d->unlimited) {
+    if (d->prog.w->unlimited) {
         put(o, "unlimited");
     } else {
         puti64(o, fuelof(d));
@@ -3110,15 +3109,16 @@ static void evaluate(Dap *d, Req *r)
             refuse(d, r, "fuel = N, fuel += N or fuel = unlimited");
             return;
         }
+        Wasi *w = d->prog.w;
         if (unlimited) {
-            d->unlimited = 1;
+            w->unlimited = 1;
             swashm_setfuel(d->exec, SWASHM_FUELMAX);
-        } else if (add>=0 && !d->unlimited) {
+        } else if (add>=0 && !w->unlimited) {
             i64 fuel = fuelof(d);
             swashm_setfuel(d->exec, fuel > SWASHM_FUELMAX-add ?
                                     SWASHM_FUELMAX : fuel+add);
         } else if (set >= 0) {
-            d->unlimited = 0;
+            w->unlimited = 0;
             swashm_setfuel(d->exec, set);
         }
         Out *v = newout(&d->scratch, 64);
@@ -3534,7 +3534,6 @@ static Str dolaunch(Dap *d, Req *r)
     }
     d->opt         = o;
     d->stoponentry = jsonbool(a, "stopOnEntry", 0);
-    d->unlimited   = o.fuel >= SWASHM_FUELMAX;
     d->nodebug     = jsonbool(a, "noDebug", 0);
 
     d->stdinbytes = {};

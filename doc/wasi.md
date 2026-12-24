@@ -110,7 +110,10 @@ What a mount does not protect against:
   - On macOS, `/dev/fd` has its descriptors. A program can open a
     standard stream there, and the flags it sets on that one are the
     shell's too. If `/dev` isn't mounted read-only, it can also open the
-    directory of a `-r` mount there, and change what's in it.
+    directory of a `-r` mount there, and change what's in it. What it
+    opens there also shares its position with the original. So a seek in
+    one and a write to the other let a file grow without fuel (`-f`)
+    paying for it.
   - On Linux, `/proc/self` has its environment and its memory, which a
     program can write to if `/proc` isn't mounted read-only.
 
@@ -128,11 +131,18 @@ A trap, interrupt or fuel exhaustion prints the status and a backtrace on
 standard error, with function names when the module has a name section.
 
 Fuel (`-f`) covers the host's work too, so no call does unbounded work for
-free. A WASI call costs a unit, plus:
+free, unless another program had a hand in it (below) or a mount holds
+macOS's `/dev` ([above](#mounts-are-airtight)). A WASI call costs a unit,
+plus:
 - a unit per 32 bytes of the paths and other strings that it takes or
   gives (a symlink's target; the arguments or variables, each with a NUL
   and 4 bytes of address), and of the buffers to read, write, list or
   fill, however much then comes;
+- a unit per 32 bytes that a file gets and nobody writes: from its end to
+  where a write begins, or to a larger size set by `fd_filestat_set_size`
+  or `fd_allocate`. NTFS and FAT write them all, which can take seconds.
+  Others, such as APFS and ext4, leave a hole. The price is the same, so a
+  sparse file costs as much as a full one, even if the call then fails;
 - a unit per iovec that it gets to, in steps of 1,024 and more, and per
   directory entry that `fd_readdir` passes over to get to its cookie;
 - 2 units per subscription of `poll_oneoff`;
@@ -142,6 +152,12 @@ free. A WASI call costs a unit, plus:
 the new link's, but with the target in place of its last name.
 
 A wait costs nothing: for a time or for input, or for the disk in a sync.
+
+What else isn't paid for takes another program. On NTFS and exFAT, one may
+have given a file its size without writing so much. The first write far
+into it has the system fill it up to there, and pays only for its own
+bytes. The same goes for a file that another program cuts short while the
+guest has it open.
 
 The first Ctrl-C stops the program at its next fuel slice, which also
 cuts short a blocked read or sleep. A second Ctrl-C kills the process.
@@ -420,7 +436,7 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 
 | Test | What |
 |---|---|
-| `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, standard streams, `fd_readdir`, options, DAP sessions |
+| `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, standard streams, `fd_readdir`, the fuel for calls, options, DAP sessions |
 | `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, rights, ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
 | `wasi-posix` | `wasi/posix_test.cpp`: the POSIX layer called directly, on a system whose syncs can fail (not on Windows) |
 | `wasi-win32` | `wasi/win32_test.cpp`: the Windows layer called directly, for what no program can set up (only on Windows) |
@@ -455,8 +471,8 @@ Developer Mode or the privilege.
 the 46 functions on the in-memory platform. Its arguments are often names
 from a dictionary of escapes, symlinks and loops. The standard streams are
 pipes, or for inputs of odd length a directory and two files. It runs
-under ASan and UBSan and checks every errno, and it checks that no handle
-leaks.
+under ASan and UBSan and checks every errno. It also checks that a call
+has paid for all bytes that files got by it, and that no handle leaks.
 `fuzz_dap` plays random DAP sessions on the same platform: requests from
 templates with random arguments, and raw bodies and bytes. The programs
 are the tests', or one of them with some bytes changed and random names,

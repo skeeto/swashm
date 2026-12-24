@@ -80,6 +80,11 @@ struct Os {
     i32    syncerr;                 // os_sync's result, but for a pipe
     i32    nsyncs;                  // calls of it, and whether the last was
     b32    dataonly;                //   for the data alone
+    b32    linuxappend;             // OS_APPEND appends at an offset, too
+    i32    nasked;                  // calls of os_stat and os_seek
+    i64    wrote;                   // what os_write and os_truncate did, in
+                                    //   fuel: a unit per iovec and per 32
+                                    //   bytes, with those left out
 
     // --dap: input in chunks of inchunk bytes (0: all at once), output
     // captured, and the input "thread" run by os_wait on the caller's
@@ -310,8 +315,9 @@ static Count os_write(Os *os, Arena, iz h, Iov *v, i32 n, i64 off)
         r.err = E_BADF;
         return r;
     }
-    i64 pos = f->pipe || off==-2 || (off==-1 && o->flags&OS_APPEND) ? f->len
-            : off<0 ? o->pos : off;
+    b32 append = o->flags&OS_APPEND && (off<0 || os->linuxappend);
+    i64 pos    = f->pipe || off==-2 || append ? f->len
+               : off<0 ? o->pos : off;
     i64 total = 0;
     for (i32 i = 0; i < n; i++) {
         total += v[i].len;
@@ -320,6 +326,7 @@ static Count os_write(Os *os, Arena, iz h, Iov *v, i32 n, i64 off)
         r.err = E_FBIG;
         return r;
     }
+    os->wrote += n + (pos>f->len ? pos-f->len : 0)/32 + total/32;
     for (i32 i = 0; i < n; i++) {
         copybytes(f->data+pos, v[i].buf, v[i].len);
         pos += v[i].len;
@@ -338,6 +345,7 @@ static Count os_seek(Os *os, iz h, i64 off, i32 whence)
     Count  r = {};
     Open  *o = gethandle(os, h);
     Inode *f = reach(o->node);
+    os->nasked++;
     if (f->pipe) {
         r.err = E_SPIPE;
         return r;
@@ -368,6 +376,8 @@ static i32 os_truncate(Os *os, iz h, i64 size)
         return E_FBIG;
     } else if (size < f->len) {
         __builtin_memset(f->data+size, 0, (uz)(f->len-size));
+    } else {
+        os->wrote += (size - f->len)/32;
     }
     f->len = (iz)size;
     return 0;
@@ -407,6 +417,7 @@ static Stat os_stat(Os *os, Arena, iz dir, Str name)
 {
     Stat  r = {};
     Found f = lookup(os, dir, name);
+    os->nasked++;
     if (f.err) {
         r.err = f.err;
         return r;
@@ -1175,6 +1186,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/seek.wasm",   {dap_seek,   countof(dap_seek)}},  // for runfuel
         {"prog/iovs.wasm",   {dap_iovs,   countof(dap_iovs)}},
         {"prog/paths.wasm",  {dap_paths,  countof(dap_paths)}},
+        {"prog/grow.wasm",   {dap_grow,   countof(dap_grow)}},
         {"prog/trap.wasm",   {dap_trap,   countof(dap_trap)}},
         {"prog/renum.wasm",  {dap_renum,  countof(dap_renum)}},
         {"prog/split.wasm",  {dap_split,  countof(dap_split)}},
@@ -2350,6 +2362,213 @@ static void testbytes(Fixture *t)
     }
 }
 
+// The fuel for a call that succeeds.
+static i64 price(Fixture *t, Impl fn, u32 fd, u64 a, u64 b, u64 c)
+{
+    i64 spent = t->w->spent;
+    expect(simplefd(t, fn, fd, a, b, c), 0);
+    return t->w->spent - spent;
+}
+
+static u32 roll(u64 *rng, u32 n)
+{
+    *rng = *rng*0x3243f6a8885a308d + 1;
+    return (u32)((*rng>>32) % n);
+}
+
+// Bytes that a file gets and nobody writes are paid for like any others,
+// whatever call makes it grow, and once.
+static void testgrowth(Fixture *t)
+{
+    Os *os = t->os;
+    u32 a, b;
+    expect(wopen(t, 3, "grow", 0, OF_CREAT, R_FILE, 0, &a), 0);
+    expect(wopen(t, 3, "grow", 0, 0, R_FILE, 0, &b), 0);
+    Inode *f = mknode(os, "mount/grow", FT_REG, {});
+    st32(t->m.base+IOV+0, BUF);     // for each write: a byte, and a unit
+    st32(t->m.base+IOV+4, 1);       //   of fuel for the iovec
+    struct {
+        Impl fn;
+        u32  fd;
+        u64  args[3];
+        i64  fuel;
+        iz   size;                  // the file's, then
+    } calls[] = {
+        {fdfilestatsetsize, a, {3200},              100, 3200},
+        {fdfilestatsetsize, a, {3200},              0,   3200},
+        {fdallocate,        a, {3200, 3200},        100, 6400},
+        {fdallocate,        a, {0, 6400},           0,   6400},
+        {fdpwrite,          a, {IOV, 1, 9600},      101, 9601},
+        {fdpwrite,          a, {IOV, 1, 9601},      1,   9602},
+        {fdpwrite,          a, {IOV, 1, 9602+31},   1,   9634},
+        {fdpwrite,          b, {IOV, 1, 9634},      1,   9635},
+        {fdwrite,           b, {IOV, 1, OUT},       1,   9635},
+        {fdseek,            b, {3200, WH_END, OUT}, 0,   9635},
+        {fdpwrite,          b, {IOV, 0, 60000},     0,   9635},     // none
+        {fdread,            b, {IOV, 1, OUT},       1,   9635},
+        {fdwrite,           b, {IOV, 1, OUT},       101, 12836},
+        {fdwrite,           b, {IOV, 1, OUT},       1,   12837},
+        // Emptied by one descriptor, it grows again by the other
+        {fdfilestatsetsize, a, {0},                 0,   0},
+        {fdwrite,           b, {IOV, 1, OUT},       402, 12838},
+        {fdfilestatsetsize, b, {6},                 0,   6},
+        {fdpwrite,          a, {IOV, 1, 9606},      301, 9607},
+    };
+    for (iz i = 0; i < countof(calls); i++) {
+        u64 *args = calls[i].args;
+        expect(price(t, calls[i].fn, calls[i].fd, args[0], args[1], args[2]),
+               calls[i].fuel);
+        expect(f->len, calls[i].size);
+    }
+
+    // Devices don't grow
+    u32 null;
+    mknode(os, "mount/null", FT_CHAR, {});
+    expect(wopen(t, 3, "null", 0, 0, R_FILE, 0, &null), 0);
+    i64 paid = t->w->spent;
+    simplefd(t, fdfilestatsetsize, null, 1<<30, 0, 0);
+    simplefd(t, fdallocate, null, 0, 1<<30, 0);
+    simplefd(t, fdpwrite, null, IOV, 1, 1<<30);
+    expect(t->w->spent - paid, 1);
+
+    // A call that fails has paid, however much
+    u64 max   = (u64)-1>>1;
+    i64 most  = (i64)((max - (u64)f->len) >> 5);
+    i64 spent = t->w->spent;
+    expect(simplefd(t, fdfilestatsetsize, b, max, 0, 0), E_FBIG);
+    expect(t->w->spent - spent, most);
+    expect(simplefd(t, fdallocate, b, 1, max-1, 0), E_FBIG);
+    expect(t->w->spent - spent, 2*most);
+    expect(simplefd(t, fdpwrite, b, IOV, 1, max), E_FBIG);
+    expect(t->w->spent - spent, 3*most + 1);
+
+    // Any calls in any order, through both: the same as if each asked for
+    // the file's size and its own position. Half the time a debugger has
+    // made the fuel unlimited. The second time, appending is as on Linux
+    u64 rng = 1;
+    for (i32 i = 0; i < 100000; i++) {
+        os->linuxappend = i >= 50000;
+        Fd   *d      = t->w->fds + (roll(&rng, 2) ? a : b);
+        Open *h      = gethandle(os, d->h);
+        u32   fd     = (u32)(d - t->w->fds);
+        u32   off    = roll(&rng, 20000);
+        i64   to     = 0;           // the least size, but for its bytes
+        i64   iovecs = 0;
+        Impl  fn     = 0;
+        u64   x[3]   = {IOV, 1, OUT};
+        switch (roll(&rng, 12)) {
+        case 0: case 1:
+            fn     = fdfilestatsetsize;
+            x[0]   = off;
+            to     = off;
+            break;
+        case 2:
+            fn     = fdallocate;
+            x[0]   = off;
+            x[1]   = 100;
+            to     = off + 100;
+            break;
+        case 3: case 4:
+            fn     = fdpwrite;
+            x[2]   = off;
+            to     = off;
+            iovecs = 1;
+            break;
+        case 5: case 6: case 7:
+            fn     = fdwrite;
+            to     = d->flags&FDF_APPEND ? 0 : h->pos;
+            iovecs = 1;
+            break;
+        case 8:
+            fn     = fdread;
+            iovecs = 1;
+            break;
+        case 9:
+            fn     = fdseek;
+            x[0]   = off;
+            x[1]   = f->len<30000 ? roll(&rng, 2)*WH_END : (u32)WH_SET;
+            break;
+        case 10:
+            fn     = fdfdstatsetflags;
+            x[0]   = roll(&rng, 2) * FDF_APPEND;
+            break;
+        case 11:
+            t->w->unlimited = roll(&rng, 2);
+            if (off%4 == 0) {
+                u64 renumber[] = {a, b};
+                u32 oflags     = off%8 ? 0 : (u32)OF_TRUNC;
+                expect(call(t, fdrenumber, renumber), 0);
+                expect(wopen(t, 3, "grow", 0, oflags, R_FILE, 0, &a), 0);
+            }
+            continue;
+        }
+        i64 gap  = to>f->len && !t->w->unlimited ? to-f->len : 0;
+        i64 fuel = price(t, fn, fd, x[0], x[1], x[2]);
+        if (fuel != gap/32 + iovecs) {
+            expect(fuel, gap/32 + iovecs);
+            break;
+        }
+    }
+    t->w->unlimited = 0;
+
+    // But a descriptor remembers where the end was, to ask no more than it
+    // must: here once, as it writes at the start, at the end, and then all
+    // over the file. One write in ten seeks first, which counts as well
+    expect(simplefd(t, fdfilestatsetsize, a, 5000, 0, 0), 0);
+    expect(wclose(t, a), 0);
+    expect(wopen(t, 3, "grow", 0, 0, R_FILE, 0, &a), 0);
+    i32 asked = os->nasked;
+    price(t, fdwrite, a, IOV, 1, OUT);
+    for (u32 i = 0; i < 100; i++) {
+        price(t, fdpwrite, a, IOV, 1, (u64)f->len);
+    }
+    expect(os->nasked - asked, 1);
+    for (u32 i = 0; i < 100; i++) {
+        if (i%10 == 0) {
+            price(t, fdseek, a, i*50, WH_SET, OUT);
+        }
+        price(t, fdwrite, a, IOV, 1, OUT);
+        price(t, fdpwrite, a, IOV, 1, i*77%5000);
+    }
+    expect(os->nasked - asked, 1+10);
+    t->w->unlimited = 1;            // no more at all
+    for (u32 i = 0; i < 100; i++) {
+        price(t, fdpwrite, a, IOV, 1, i*600);
+        price(t, fdfilestatsetsize, a, i*300, 0, 0);
+    }
+    expect(os->nasked - asked, 1+10);
+    t->w->unlimited = 0;
+
+    // A call that runs out of fuel has changed nothing, and pays once
+    mkmount(os, "mount/many");
+    Str grow = {dap_grow, countof(dap_grow)};
+    i64 fuel = runfuel(t, grow, 1<<20).fuel;
+    i64 free = runfuel(t, grow, SWASHM_FUELMAX).fuel;
+    expect(fuel - free, 100+200+300+400+1000);
+    for (i64 first = 0; first < fuel; first += 7) {
+        expect(runfuel(t, grow, first).fuel, fuel);
+    }
+
+    // A stream may begin past its file's end. Two may be the same, as after
+    // > out 2>&1, where one moves the other's position
+    Options o = {};
+    filestreams(t, &o);
+    Open *s = os->opens;
+    s[1].pos     = 3207;
+    s[2]         = s[1];
+    os->stdio[2] = os->stdio[1];
+    t->w->epoch  = 0;               // as in a new Wasi
+    restart(t, &o);
+    expect(os->stdio[1]->len, 7);
+    expect(price(t, fdwrite, 1, IOV, 1, OUT), 101);
+    s[2].pos = s[1].pos;
+    expect(price(t, fdwrite, 2, IOV, 1, OUT), 1);
+    expect(price(t, fdseek, 1, 3200, WH_END, OUT), 0);
+    s[2].pos = s[1].pos;
+    expect(price(t, fdwrite, 2, IOV, 1, OUT), 101);
+    expect(os->stdio[1]->len, 3207+2+3200+1);
+}
+
 static void testmisc(Fixture *t)
 {
     u64 sizes[] = {OUT, OUT+4};
@@ -3118,6 +3337,38 @@ static void testdap(Fixture *t)
 {"event":"exited","body":{"exitCode":0}}
 )J");
 
+    dap("refuel, a file that grows", "", R"J(
+{"command":"launch","arguments":{"program":"prog/grow.wasm","mounts":["prog"],"stopOnEntry":true}}
+{"command":"configurationDone"}
+{"command":"evaluate","arguments":{"expression":"fuel = 500"}}
+{"command":"continue"}
+{"command":"exceptionInfo"}
+{"command":"evaluate","arguments":{"expression":"fuel = 1000"}}
+{"command":"continue"}
+{"command":"exceptionInfo"}
+{"command":"evaluate","arguments":{"expression":"fuel = unlimited"}}
+{"command":"continue"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"entry"}}
+{"command":"evaluate","body":{"result":"500"}}
+{"event":"stopped","body":{"reason":"exception","description":"out of fuel: the next step needs 302"}}
+{"command":"exceptionInfo","body":{"exceptionId":"fuel"}}
+{"command":"evaluate","body":{"result":"1000"}}
+{"event":"stopped","body":{"reason":"exception","description":"out of fuel: the next step needs 1002"}}
+{"command":"exceptionInfo","body":{"exceptionId":"fuel"}}
+{"command":"evaluate","body":{"result":"unlimited"}}
+!{"event":"stopped"}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("noDebug, a file that grows", "", R"J(
+{"command":"launch","arguments":{"program":"prog/grow.wasm","mounts":["prog"],"noDebug":true,"fuel":1000}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"output","body":{"output":"swashm-wasi: out of fuel (the next step needs 400)\n*"}}
+{"event":"exited","body":{"exitCode":134}}
+)J");
+
     dap("pause", "", R"J(
 {"command":"launch","arguments":{"program":"prog/spin.wasm"}}
 {"command":"configurationDone"}
@@ -3836,6 +4087,7 @@ int main()
         {"cookies",  testcookies},
         {"iovs",     testiovs},
         {"bytes",    testbytes},
+        {"growth",   testgrowth},
         {"misc",     testmisc},
         {"options",  testoptions},
         {"dap",      testdap},

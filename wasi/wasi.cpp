@@ -632,6 +632,11 @@ struct Fd {
     u8        virt;                 // --dap's stdio: 1 + its stream, 0-2
     u8        append;               // the host's stdio, opened to append:
                                     //   always does, so APPEND stays set
+    // What paygap knows of a file, as long as Wasi.epoch stays the same
+    i64       epoch;
+    i64       pos;                  // its position, but 0 if that can't be
+                                    //   past the end, and -1 to ask for it
+    u64       end;                  // its size, at least
 };
 
 struct Import;
@@ -683,6 +688,8 @@ struct Wasi {
     i32            slicecalls;      // calls left in a slice, or 0
     b32            sliceend;        // a call ended a slice
     b32            outoffuel;       // a call's own charge failed
+    b32            unlimited;       // the fuel, so files grow for free
+    i64            epoch;           // changes when a file may get smaller
     Bind          *binds;
     u32            exitcode;
     b32            exited;
@@ -1088,6 +1095,44 @@ static i32 fdadvise(Wasi *w, Mem, Arena, u64 *a)
     return 0;                       // advice is only advice
 }
 
+// Pay for a file to reach off, where a write begins (-1: the position) or
+// its new end is: a unit per 32 bytes from its end to there. APFS and ext4
+// leave a hole, but NTFS does so only in files marked sparse, and FAT
+// never: the system writes them all, which takes a second for a GiB. The
+// price is the same everywhere, or a program's fuel would depend on the
+// disk.
+//
+// Asking for the size takes as long as a small write. So a descriptor
+// keeps what it learned, and asks again only for an off past that. The
+// program's own calls can make a file smaller, through any descriptor: all
+// of them forget then. If another program does, what is left out up to the
+// old end is free (doc/wasi.md). Unlimited fuel has paid for everything.
+static i32 paygap(Wasi *w, Arena a, Fd *f, i64 off)
+{
+    if (f->type!=FT_REG || w->unlimited) {
+        return 0;
+    }
+    if (f->epoch != w->epoch) {
+        f->epoch = w->epoch;
+        f->pos   = -1;
+        f->end   = 0;
+    }
+    if (off<0 && f->pos<0) {
+        Count c = os_seek(w->os, f->h, 0, WH_CUR);
+        f->pos = c.err ? 0 : c.n;
+    }
+    off = off<0 ? f->pos : off;
+    if ((u64)off <= f->end) {
+        return 0;
+    }
+    Stat s = os_stat(w->os, a, f->h, {});
+    if (s.err) {
+        return s.err;
+    }
+    f->end = s.size;
+    return (u64)off>s.size ? charge(w, (u64)off-s.size) : 0;
+}
+
 static i32 fdallocate(Wasi *w, Mem, Arena a, u64 *args)
 {
     Fd *f   = getfd(w, (u32)args[0]);
@@ -1105,10 +1150,14 @@ static i32 fdallocate(Wasi *w, Mem, Arena a, u64 *args)
         return E_ROFS;
     }
     Stat s = os_stat(w->os, a, f->h, {});
-    if (s.err) {
+    if (s.err || s.size>=off+len) {
         return s.err;
     }
-    return s.size<off+len ? os_truncate(w->os, f->h, (i64)(off+len)) : 0;
+    i32 e = 0;
+    if (f->type==FT_REG && !w->unlimited) {
+        e = charge(w, off+len-s.size);      // as paygap
+    }
+    return e ? e : os_truncate(w->os, f->h, (i64)(off+len));
 }
 
 static i32 fdclose(Wasi *w, Mem, Arena, u64 *a)
@@ -1237,10 +1286,10 @@ static i32 fdfilestatget(Wasi *w, Mem m, Arena a, u64 *args)
     return 0;
 }
 
-static i32 fdfilestatsetsize(Wasi *w, Mem, Arena, u64 *a)
+static i32 fdfilestatsetsize(Wasi *w, Mem, Arena a, u64 *args)
 {
-    Fd *f    = getfd(w, (u32)a[0]);
-    u64 size = a[1];
+    Fd *f    = getfd(w, (u32)args[0]);
+    u64 size = args[1];
     if (!f) {
         return E_BADF;
     } else if (!(f->base & R_FD_FILESTAT_SET_SIZE)) {
@@ -1250,6 +1299,11 @@ static i32 fdfilestatsetsize(Wasi *w, Mem, Arena, u64 *a)
     } else if (f->ro) {
         return E_ROFS;
     }
+    i32 e = paygap(w, a, f, (i64)size);
+    if (e) {
+        return e;
+    }
+    w->epoch++;                     // it may get smaller
     return os_truncate(w->os, f->h, (i64)size);
 }
 
@@ -1359,8 +1413,20 @@ static i32 fdio(Wasi *w, Mem m, Arena a, u64 *args, b32 put, b32 at)
     } else if (f->virt) {
         c = dapio(w->dap, f->virt-1, v.v, v.n, put);
     } else if (put) {
-        i64 where = at ? (i64)off : f->flags&FDF_APPEND ? -2 : -1;
+        b32 append = f->flags & FDF_APPEND;
+        i64 where  = at ? (i64)off : append ? -2 : -1;
+        e = where==-2 ? 0 : paygap(w, a, f, where);
+        if (e) {
+            return e;
+        }
         c = os_write(w->os, a, f->h, v.v, v.n, where);
+        if (c.n) {
+            // Appended, it's anywhere: Linux does that at an offset, too
+            u64 beg = append ? 0 : at ? off : (u64)f->pos;
+            u64 end = beg + (u64)c.n;
+            f->end = end>f->end ? end : f->end;
+            f->pos = at ? f->pos : 0;
+        }
         if (!c.err && f->flags&(FDF_SYNC|FDF_DSYNC)) {
             i32 s = os_sync(w->os, f->h, !(f->flags & FDF_SYNC));
             c.err = s==E_INVAL ? 0 : s;     // nothing there to sync
@@ -1599,6 +1665,9 @@ static i32 seek(Wasi *w, Mem m, u32 fd, i64 off, u32 whence, u32 out)
     Count c = os_seek(w->os, f->h, off, (i32)whence);
     if (c.err) {
         return c.err;
+    } else if (!tell) {
+        f->pos    = c.n;
+        w->epoch += f->keep;        // streams can share one position
     }
     st64(m.base+out, (u64)c.n);
     return 0;
@@ -1810,6 +1879,7 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
         }
         flags &= ~(OS_WRITE|OS_CREAT|OS_EXCL|OS_TRUNC);
     }
+    w->epoch += !!trunc;
     Handle h = {};
     while (!k.err) {
         i32 f = flags | (k.slash ? OS_DIR : 0);
@@ -1851,6 +1921,7 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
     f->inherit = inh;
     f->flags   = (u16)fdflags;
     f->ro      = (u8)ro;
+    f->epoch   = w->epoch;
     f->open    = 1;
     st32(m.base+out, (u32)fd);
     return 0;
@@ -2807,6 +2878,7 @@ static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
             f->base   = typerights(s.type, s.tty) & R_STDIO;
             f->append = s.append;
             f->keep   = 1;
+            f->pos    = -1;
             f->open   = 1;
             if (s.append) {
                 f->flags = FDF_APPEND;
@@ -2842,15 +2914,16 @@ static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
 static Wasi *newwasi(Os *os, Arena perm, Options *o, Arena scratch, Buf *err,
                      Dap *dap)
 {
-    Wasi *w    = alloc<Wasi>(&perm);
-    i32   nenv = 0;
-    Str  *env  = buildenv(os, &perm, o, &nenv);
-    w->os      = os;
-    w->dap     = dap;
-    w->scratch = scratch;
-    w->args    = newstrs(o->args, o->nargs);
-    w->env     = newstrs(env, nenv);
-    w->perm    = perm;
+    Wasi *w      = alloc<Wasi>(&perm);
+    i32   nenv   = 0;
+    Str  *env    = buildenv(os, &perm, o, &nenv);
+    w->os        = os;
+    w->dap       = dap;
+    w->scratch   = scratch;
+    w->args      = newstrs(o->args, o->nargs);
+    w->env       = newstrs(env, nenv);
+    w->unlimited = o->fuel >= SWASHM_FUELMAX;
+    w->perm      = perm;
     return openfds(w, o, scratch, err) ? w : 0;
 }
 

@@ -6,10 +6,11 @@
 // memory, and calls of the 46 functions with arguments the input picks,
 // often names from a dictionary of paths in guest memory: escapes,
 // symlinks, loops, slashes. An input of odd length has a directory and
-// files for standard streams, in the place of pipes. The platform traps
+// files for standard streams, in the place of pipes, and one of length 2
+// or 3 mod 4 has a system that appends as Linux does. The platform traps
 // on any violation of its side of the API, a sanitizer on any memory
-// error, and here: an errno out of range, or a handle still open once
-// every descriptor is closed.
+// error, and here: an errno out of range, bytes in files that a call
+// didn't pay for, or a handle still open once every descriptor is closed.
 //
 // This is free and unencumbered software released into the public domain.
 #define WASI_FUZZ 1
@@ -67,11 +68,16 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         o.nmounts = countof(mounts);
         filestreams(t, &o);
     }
+    t->os->linuxappend = !!(size & 2);
     u32 p = DICT;
     for (iz i = 0; i < countof(dictionary); i++) {
         offsets[i] = p;
         copybytes(mem+p, dictionary[i].data, dictionary[i].len);
         p += (u32)dictionary[i].len + 1;
+    }
+    for (u32 i = 0; i < 8; i++) {   // iovecs, where small arguments point
+        st32(mem+8*i+0, DICT);
+        st32(mem+8*i+4, i*i);
     }
 
     Input in = {data, (iz)size};
@@ -109,8 +115,10 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
                 i++;
             }
         }
+        t->w->spent  = 0;
+        t->os->wrote = 0;
         i32 e = imp->fn(t->w, t->m, t->w->scratch, args);
-        if (e<0 || e>E_NOTCAPABLE) {
+        if (e<0 || e>E_NOTCAPABLE || t->os->wrote>t->w->spent) {
             __builtin_trap();
         }
     }

@@ -4956,7 +4956,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized; the review of 2026-12-23: with `SMITH_SHAPES` the sliced store that collects at its stops has many of them at one charge after another, as `fuzz_gc`'s |
 | `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three, dead exceptions collected first, as before every major (§11.8); fuel equal in the first two, and in the sliced one unless it collects at its stops (below), and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`); the review of 2026-12-23: for three inputs in four the sliced store collects at each of its stops (major, minor, or by turns with the exception heap), many of them at one charge after another; for half, a store with the debug load joins, its hook and driver `fuzz_run`'s, and collects where it suspends, at any site; and for half, the 4 KiB `gcyoung` is every store's but the fifth, so those that agree on fuel do so on that of many collections; with `SMITH_RECFUNCS` calls get objects the harness has rooted as arguments, a `(ref $g)` param's always, and an uncaught exception's values read the same before and after the heap is collected with nothing else holding them |
 | `fuzz_dap` (M15; `wasi/`, with `SWASHM_WASI`) | a `--dap` session: requests from templates whose numbers, names, offsets and expressions the input picks, raw bodies and raw bytes, delivered in chunks of a size it picks, over main_test's programs but the endless one, and over a program it makes from one of those, with up to seven bytes changed and a name section of its own bytes; an allocation may fail | swashm-wasi's adapter on its in-memory platform, which traps on misuse of the lock, the condition variable and the threads (the reader alone reads, the program's thread alone writes); exit status 0, or 125 when a failed allocation kept the adapter from starting; output framed, every body JSON, seqs from 1 in order |
-| `fuzz_wasi` (`wasi/`, with `SWASHM_WASI`) | operations: guest memory writes and calls of the 46 WASI functions, with names from a dictionary of escapes and symlinks, and pipes or files as the standard streams | swashm-wasi's core on its in-memory platform (`wasi/main_test.cpp`), which traps on any misuse of the platform API (a name that isn't one component, a node outside the mounts, a closed handle); every errno in range; no handle left open at the end |
+| `fuzz_wasi` (`wasi/`, with `SWASHM_WASI`) | operations: guest memory writes and calls of the 46 WASI functions, with names from a dictionary of escapes and symlinks, and pipes or files as the standard streams | swashm-wasi's core on its in-memory platform (`wasi/main_test.cpp`), which traps on any misuse of the platform API (a name that isn't one component, a node outside the mounts, a closed handle); every errno in range; all bytes that files got from a call paid for by it; no handle left open at the end |
 
 **V8 as a second engine** (`fuzz/v8diff.cpp` and `fuzz/v8diff.mjs`, CTest
 `v8diff`). `fuzz_diff`'s engines have no GC, no exceptions and no typed
@@ -17549,3 +17549,17 @@ Additions from the review of this design, binding on implementers:
     get the mark back. After a rename nothing leads to the replaced file
     any more, so if that has another link, it's `EACCES` still.
     `wasi-win32`, which plays all three, and `wasi-win32-share`.
+  - **A file could grow for free**, since 0.3.0: by `fd_allocate`,
+    `fd_filestat_set_size` or a write past its end, for a unit or two.
+    NTFS writes all that was left out, if only at the next write: 0.6 s
+    for 1 GiB, 2 s for 4, 12 to 16 s for 16. FAT takes 1 to 2 s a GiB.
+    APFS and ext4 leave a hole, in under 0.2 ms. Now a unit pays for 32
+    such bytes (`paygap`), on every file system, as a program's fuel can't
+    depend on the disk. To ask for the size at each write made small ones
+    take 1.2 to 7 times as long. So a descriptor keeps how large its file
+    was at least, until the program makes one smaller, and asks only past
+    that. With unlimited fuel it never asks. Still free is what another
+    program left out of a file on NTFS or exFAT, as only they know about
+    it, and what a program does through macOS's `/dev/fd`.
+    `wasi-unit`'s `growth`, `wasi-test/grow`, and `fuzz_wasi`, for which
+    three inputs in `fuzz/regress` are written by hand.
