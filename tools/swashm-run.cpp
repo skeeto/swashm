@@ -240,13 +240,14 @@ static void printhex(Buf *b, u64 x, i32 digits)
     print(b, {tmp, digits});
 }
 
-// A string as text, its control and non-ASCII bytes escaped.
-static void printquoted(Buf *b, Str s)
+// A string from a module as text, its control and non-ASCII bytes
+// escaped, so that it can't move the cursor or add lines of its own,
+// and between quotes its quotes too.
+static void printescaped(Buf *b, Str s, b32 quoted)
 {
-    print(b, "\"");
     for (iz i = 0; i < s.len; i++) {
         u8 c = s[i];
-        if (c=='"' || c=='\\') {
+        if (c=='\\' || (quoted && c=='"')) {
             u8 e[2] = {'\\', c};
             print(b, {e, 2});
         } else if (c<0x20 || c>=0x7f) {
@@ -257,6 +258,12 @@ static void printquoted(Buf *b, Str s)
             print(b, {&c, 1});
         }
     }
+}
+
+static void printquoted(Buf *b, Str s)
+{
+    print(b, "\"");
+    printescaped(b, s, 1);
     print(b, "\"");
 }
 
@@ -793,7 +800,7 @@ static void printfailure(Buf *err, Str what, swashm_Result r)
     if (r.message.len && !(fromswashm(r.message) ==
                            fromswashm(swashm_statusname(r.status)))) {
         print(err, ": ");
-        print(err, fromswashm(r.message));
+        printescaped(err, fromswashm(r.message), 0);    // or host.trap's
     }
     if (r.status == SWASHM_OUTOFFUEL) {
         print(err, " (the next step needs ");

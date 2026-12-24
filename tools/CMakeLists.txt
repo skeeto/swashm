@@ -440,6 +440,8 @@ if(SWASHM_TOOLS AND SWASHM_TESTS AND SWASHM_WAT2WASM)
                  ${w} callsdiv 0)
   swashm_runtest(hosttrap 1 "swashm-run: trap: boom\n  #0 host function\n  #1 func 9 \"boom\" ${at}\n"
                  ${w} boom)
+  swashm_runtest(hosttrap-escaped 1 "swashm-run: trap: a\\\\x1b[[]2J\\\\x0a  #0 func 0 \"b\"\n  #0 host function\n  #1 func 14 \"forge\" ${at}\n"
+                 ${w} forge)
   swashm_runtest(fuel 1 "swashm-run: out of fuel [(]the next step needs [0-9]+[)]\n  #0 func 6 \"spin\" ${at}\n"
                  -f 1000 ${w} spin)
   swashm_runtest(fuel-zero 1 "swashm-run: out of fuel [(]the next step needs [0-9]+[)]\n  #0 func 4 \"add\"\n"

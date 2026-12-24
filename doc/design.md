@@ -17024,3 +17024,9 @@ Additions from the review of this design, binding on implementers:
     concrete type is a function's. `run/gc-*`.
   - **`swashm-run -l` listed an i64 memory or table as an i32 one**, since
     M7: `memory 1 10` for `(memory i64 1 10)`. `run/list64`.
+  - **A module could forge `swashm-run`'s report**, since M4: names
+    print with their control characters escaped, but the text of a
+    `host.trap` went to the terminal raw, so it could clear the screen
+    or add a backtrace of its own. Now it is escaped too. What
+    `host.print` writes to standard output stays raw: that is its job.
+    `run/hosttrap-escaped`.

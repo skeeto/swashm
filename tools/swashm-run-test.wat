@@ -8,6 +8,7 @@
   (memory (export "mem") 1)
   (data (i32.const 16) "hello, world\n")
   (data (i32.const 32) "boom")
+  (data (i32.const 48) "a\1b[2J\n  #0 func 0 \"b\"")
   (func $add (export "add") (param i32 i32) (result i32)
     local.get 0
     local.get 1
@@ -44,4 +45,8 @@
     call $fuel
     call $printi64
     call $fuel)
+  (func $forge (export "forge")
+    i32.const 48
+    i32.const 21
+    call $trap)
 )
