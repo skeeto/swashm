@@ -5,11 +5,15 @@
 # Built by the cconsumer CTest through ctest --build-and-test. CMake
 # links app with the C driver, and check.cmake runs it, through the
 # cross build's emulator if any, then fails if the binary needs a C++
-# runtime (libc++, libstdc++).
+# runtime (libc++, libstdc++). The project's own flags are strict, and
+# must not turn swashm's warnings into errors.
 #
 # This is free and unencumbered software released into the public domain.
 cmake_minimum_required(VERSION 3.21)
 project(cconsumer LANGUAGES C)
+
+add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Werror)
+set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
 
 include(FetchContent)
 FetchContent_Declare(swashm SOURCE_DIR "${SWASHM_SOURCE_DIR}")

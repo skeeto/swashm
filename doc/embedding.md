@@ -57,7 +57,8 @@ target_link_libraries(app PRIVATE swashm::swashm)
 
 The project that fetches swashm needs a C++20 compiler (GCC 12 or Clang
 17) even when it is written in C. Under FetchContent swashm configures
-no tests or tools, and its warnings are not errors. The target is always
+no tests or tools, and its warnings are not errors, even if the project
+compiles everything with `-Wpedantic -Werror`. The target is always
 a static library, `swashm` with the alias `swashm::swashm`. The CTest
 `cconsumer` (`tests/cconsumer/`) is a C-only project built this way.
 

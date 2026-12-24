@@ -16964,3 +16964,11 @@ Additions from the review of this design, binding on implementers:
     may take longer than the first poll waits. A run whose results came
     but couldn't be unpacked is `lost`, where it was `done`.
     `tools/remote/selftest.sh`, 7b and 7c.
+  - **A project with `-Wpedantic -Werror` couldn't build swashm**, since
+    M2, through FetchContent or `add_subdirectory`: `run()`'s labels as
+    values are a GNU extension, 1,841 errors under GCC. The guide said
+    that swashm's warnings are not errors there, but that only left out
+    swashm's own `-Werror`. Now its targets turn both flags off after the
+    project's, and `CMAKE_COMPILE_WARNING_AS_ERROR`, whose `-Werror` comes
+    last of all, by property. A named `-Werror=shadow` still counts: only
+    `-w` would undo every one. `tests/cconsumer` has such flags now.

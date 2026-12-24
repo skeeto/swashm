@@ -77,9 +77,16 @@ if(SWASHM_GCCARM64)
   list(APPEND SWASHM_BASEFLAGS ${SWASHM_GCCARM64FLAGS})
 endif()
 
-set(SWASHM_WARNINGS -Wall -Wextra -Wconversion -Wno-sign-conversion -Wvla)
+# A parent project's flags come before these. Its -Wpedantic would warn
+# of every handler, since run() needs GNU's labels as values, and its
+# -Werror would then stop the build. (swashm_flags turns off CMake's own
+# -Werror, which comes last.)
+set(SWASHM_WARNINGS -Wall -Wextra -Wconversion -Wno-sign-conversion -Wvla
+                    -Wno-pedantic)
 if(SWASHM_WERROR)
   list(APPEND SWASHM_WARNINGS -Werror)
+else()
+  list(APPEND SWASHM_WARNINGS -Wno-error)
 endif()
 
 # Debug builds optimize a little (-Og runs at -O2 speed), trap on
@@ -121,6 +128,9 @@ function(swashm_flags target)
     "$<$<CONFIG:Debug>:SWASHM_CHECKED>")
   target_link_options(${target} PRIVATE
     "$<$<CONFIG:Debug>:${SWASHM_DEBUG}>")
+  if(NOT SWASHM_WERROR)
+    set_target_properties(${target} PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
+  endif()
   if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     target_compile_options(${target} PRIVATE -O2)
   endif()
