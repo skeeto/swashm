@@ -8,7 +8,8 @@
 //
 //   -f N   fuel for the whole run, start function included (unlimited);
 //          0 stops before the first step
-//   -p N   cap on any memory, in 64 KiB pages (swashm's default)
+//   -p N   cap on any memory, in 64 KiB pages, at least 1 (swashm's
+//          default)
 //   -s N   value stack bytes, at least 8 (1 MiB)
 //   -R N   store region, MiB (64 with the hook, else 1024; 256 on
 //          32-bit hosts)
@@ -699,7 +700,7 @@ static void usage(Buf *err)
         "usage: swashm-run [-f FUEL] [-p PAGES] [-s STACK] [-R MIB] [-H|-r]\n"
         "                  [-l] FILE.wasm [EXPORT [ARG]...]\n"
         "  -f N   fuel limit (unlimited)\n"
-        "  -p N   memory cap in 64 KiB pages\n"
+        "  -p N   memory cap in 64 KiB pages, at least 1\n"
         "  -s N   value stack bytes, at least 8 (1 MiB)\n"
         "  -R N   store region in MiB\n"
         "  -H     memories from a reserve-and-commit hook (64-bit default)\n"
@@ -745,9 +746,13 @@ static Parsed parseargs(Str *argv, i32 argc, Buf *err)
             r.opt.fuel = (i64)n.bits;
         } else if (a == Str("-p")) {
             r.opt.pages = n.bits;
+            if (!n.bits) {              // to swashm, 0 is its default
+                usage(err);
+                return r;
+            }
         } else if (a == Str("-s")) {
             r.opt.stack = (iz)n.bits;
-            if ((u64)r.opt.stack!=n.bits || (n.bits && n.bits<8)) {
+            if ((u64)r.opt.stack!=n.bits || n.bits<8) {
                 usage(err);
                 return r;
             }

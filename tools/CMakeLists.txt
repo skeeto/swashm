@@ -464,7 +464,9 @@ if(SWASHM_TOOLS AND SWASHM_TESTS AND SWASHM_WAT2WASM)
   swashm_runtest(noinput 2 "swashm-run: cannot read \"[^\n]*nonexistent.wasm\"\n"
                  ${CMAKE_CURRENT_BINARY_DIR}/nonexistent.wasm)
   swashm_runtest(usage 2 "${usage}" -f)
+  swashm_runtest(cap-zero 2 "${usage}" -p 0 ${w} grow)
   swashm_runtest(stack-small 2 "${usage}" -s 7 ${w} add 1 2)
+  swashm_runtest(stack-zero 2 "${usage}" -s 0 ${w} add 1 2)
   swashm_runtest(stack-region 2 "swashm-run: store region too small for the stack [(]-R, -s[)]\n"
                  -R 4 -s 0x10000000 ${w} add 1 2)
 

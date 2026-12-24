@@ -17030,3 +17030,8 @@ Additions from the review of this design, binding on implementers:
     or add a backtrace of its own. Now it is escaped too. What
     `host.print` writes to standard output stays raw: that is its job.
     `run/hosttrap-escaped`.
+  - **`swashm-run -p 0` capped no memory** but gave each the default, 4
+    GiB for an i32 one, and `-s 0` gave the default stack, though it asks
+    for at least 8 bytes, since M4: in `swashm_Config` and
+    `swashm_ExecConfig` 0 means the default. Both are usage errors now.
+    `run/cap-zero`, `run/stack-zero`. `swashm-wasi` still does the same.
