@@ -89,6 +89,7 @@ enum : u32 {
     GENERIC_READ           = 0x80000000,
     OPEN_EXISTING          = 3,
     FLAG_BACKUP_SEMANTICS  = 0x2000000,
+    VOLUME_NAME_NONE       = 4,         // GetFinalPathNameByHandleW
 
     MEM_COMMIT             = 0x1000,
     MEM_RESERVE            = 0x2000,
@@ -372,6 +373,12 @@ extern "C" i32 memcmp(void const *a, void const *b, uz len)
 struct Str16 {
     c16 *data = {};
     iz   len  = {};
+
+    bool operator==(Str16 s)
+    {
+        return len==s.len &&
+               (!len || !__builtin_memcmp(data, s.data, (uz)len*2));
+    }
 };
 
 // Decode one code point, advancing *i. A byte that starts no valid
@@ -1396,42 +1403,38 @@ static RenameInfo *renameinfo(Arena *a, u32 flags, iz to, Str16 name,
     return r;
 }
 
-// Whether two names differ only in ASCII case, as the same file.
-static b32 samename(Str a, Str b)
+// An open file's path from the top of its volume, its names as they are
+// stored, however it was opened: in another case, or by a short name. A
+// file has a path for each hard link, and a handle has the one it was
+// opened by. Empty if the system can't say.
+static Str16 finalpath(Arena *a, uz h)
 {
-    if (a.len != b.len) {
-        return 0;
-    }
-    for (iz i = 0; i < a.len; i++) {
-        u8 x = a[i]>='A' && a[i]<='Z' ? (u8)(a[i] + 32) : a[i];
-        u8 y = b[i]>='A' && b[i]<='Z' ? (u8)(b[i] + 32) : b[i];
-        if (x != y) {
-            return 0;
-        }
-    }
-    return 1;
+    u32 cap = 1<<15;                // no path is longer
+    c16 *p  = alloc<c16>(a, cap);
+    u32 n   = GetFinalPathNameByHandleW(h, p, cap, VOLUME_NAME_NONE);
+    return {p, n<cap ? (iz)n : 0};
+}
+
+// The last component of a final path.
+static Str16 lastname(Str16 path)
+{
+    iz i = path.len;
+    for (; i>0 && path.data[i-1]!='\\'; i--) {}
+    return {path.data+i, path.len-i};
 }
 
 // Whether directory dir is the directory h or lies within it, by their
 // final paths. Only for choosing an error, so a race costs nothing.
 static b32 within(Arena a, uz dir, uz h)
 {
-    u32  cap = 1<<15;
-    c16 *d   = alloc<c16>(&a, cap);
-    c16 *p   = alloc<c16>(&a, cap);
-    u32  dn  = GetFinalPathNameByHandleW(dir, d, cap, 0);
-    u32  pn  = GetFinalPathNameByHandleW(h, p, cap, 0);
-    if (!dn || !pn || dn>=cap || pn>=cap || dn<pn) {
+    Str16 d = finalpath(&a, dir);
+    Str16 p = finalpath(&a, h);
+    if (!p.len || d.len<p.len) {
         return 0;
     }
-    for (u32 i = 0; i < pn; i++) {
-        i32 x = d[i]>='A' && d[i]<='Z' ? d[i]+32 : d[i];
-        i32 y = p[i]>='A' && p[i]<='Z' ? p[i]+32 : p[i];
-        if (x != y) {
-            return 0;
-        }
-    }
-    return dn==pn || d[pn]=='\\';
+    b32 whole = d.len==p.len || d.data[p.len]=='\\';
+    d.len = p.len;
+    return whole && d==p;
 }
 
 // Whether two handles are one file: by FILE_ID_INFORMATION, whose
@@ -1446,23 +1449,6 @@ static b32 samefile(uz a, uz b, Stat sa, Stat sb)
         return ia[0]==ib[0] && ia[1]==ib[1] && ia[2]==ib[2];
     }
     return sa.dev==sb.dev && sa.ino==sb.ino;
-}
-
-// The last component of an open file's final path, its name as stored.
-static Str16 storedname(Arena *a, uz h)
-{
-    Str16 r   = {};
-    u32   cap = 1<<15;
-    c16  *p   = alloc<c16>(a, cap);
-    u32   n   = GetFinalPathNameByHandleW(h, p, cap, 0);
-    if (!n || n>=cap) {
-        return r;
-    }
-    u32 i = n;
-    for (; i>0 && p[i-1]!='\\'; i--) {}
-    r.data = p + i;
-    r.len  = n - i;
-    return r;
 }
 
 // Whether an open directory has no entries but "." and "..".
@@ -1544,19 +1530,29 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
         if (dt.err || ss.err || ds.err) {
             e = dt.err ? dt.err : ss.err ? ss.err : ds.err;
         } else if (samefile(src.h, dst.h, ss, ds)) {
-            if (!(dir==to && samename(name, toname))) {
-                CloseHandle(dst.h);
+            // Hard links stay as they are, as does a name renamed to
+            // itself. Else it's one name in two cases: change it. For a
+            // file with more links, equal final paths say that it is,
+            // but not if they are empty
+            Str16 from = finalpath(&a, src.h);
+            Str16 into = finalpath(&a, dst.h);
+            b32   one  = ss.nlink<2 || (from.len && from==into);
+
+            // SMB takes a short name and the long one for two files, and
+            // would refuse to replace one that's open
+            CloseHandle(dst.h);
+            dst.err = E_NOENT;
+            if (name==toname || !one) {
                 CloseHandle(src.h);
-                return 0;           // hard links of one file
+                return 0;
             }
-            // else a change of case
         } else if (isdir(st) && !isdir(dt)) {
             e = E_NOTDIR;
         } else if (!isdir(st) && isdir(dt)) {
             e = E_ISDIR;
         } else if (isdir(dt)) {
             e = dirempty(a, dst.h);
-            back = storedname(&a, dst.h);
+            back = lastname(finalpath(&a, dst.h));
             if (!e && !back.len) {
                 e = E_IO;
             }

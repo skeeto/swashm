@@ -284,7 +284,8 @@ wasi/                   swashm-wasi, a WASI preview 1 host on the public
                         its platforms, main_test.cpp an in-memory one for
                         wasi-unit, fuzz_wasi.cpp and fuzz_dap.cpp,
                         stdio_test.cpp the other ends of its standard
-                        streams, dap.cpp the --dap debug adapter (M15),
+                        streams, win32_test.cpp calls of its Windows
+                        layer, dap.cpp the --dap debug adapter (M15),
                         spec.cmake and dap.cmake the test drivers, tests/
                         its own programs (doc/wasi.md)
 doc/design.md           this document
@@ -16726,3 +16727,10 @@ Additions from the review of this design, binding on implementers:
     new descriptor, and `reopen`'s one is closed. stderr stays, for
     swashm-wasi's messages. wasmtime keeps all three, as does the Windows
     layer. `wasi-stdio`.
+  - **Windows: renames that change only case did nothing**, since 0.3.0,
+    though they succeeded: in any subdirectory, which is opened for each
+    name, and beyond ASCII. Two names of one file counted as hard links,
+    which POSIX leaves alone. Now a file with one link has one name, and
+    for others the handles' final paths tell, since each link has its
+    own. If they are too long for the system to give, both links stay.
+    `wasi-test/rename`, and `wasi-win32` for the longest paths.

@@ -340,11 +340,13 @@ The adapter's own exit status is 0 unless it couldn't start.
   - names ending in a dot or a space;
   - DOS device names such as `CON`, `NUL`, `COM1` or `LPT9.txt`.
 
-  Names are case-insensitive, as the file system is.
+  Names are case-insensitive, as the file system is. A rename can change
+  the case alone.
 - **Files** are opened with full sharing. Deletes and renames use POSIX
   semantics where the file system supports them, so a file can be
   removed or replaced while it is open. A rename over an empty directory
-  works, as POSIX says.
+  works, as POSIX says. But a directory can't be renamed while anything
+  beneath it is open: `EACCES`.
 - **Symlinks** come in a file kind and a directory kind. swashm-wasi
   picks the kind from what the target is, resolved within the mount.
   Creating one needs Developer Mode or the "Create symbolic links"
@@ -386,6 +388,7 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 |---|---|
 | `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, standard streams, `fd_readdir`, options, DAP sessions |
 | `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, rights, ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
+| `wasi-win32` | `wasi/win32_test.cpp`: the Windows layer called directly, for what no program can set up (only on Windows) |
 | `wasi-test/NAME` | `wasi/tests/NAME.json`: our own programs, in C and WAT, built by `wasi/tests/build.sh`, with the `.wasm` committed |
 | `wasi-wasmtime/NAME` | the same programs under wasmtime, when it is installed (not on Windows), for the same results. Those it can't run, such as on a `-r` mount, pass at once |
 | `wasi-dap/NAME` | `wasi/tests/dap/NAME.dap`: a DAP session played to `swashm-wasi --dap` through a real pipe, by `wasi/dap.cmake` |

@@ -9,6 +9,8 @@
 #   wasi-stdio            stdio_test.cpp: the standard streams, whose
 #                         other ends it holds, not on Windows (label
 #                         wasi)
+#   wasi-win32            win32_test.cpp: calls of the Windows layer
+#                         itself, on Windows (label wasi)
 #   wasi-test/NAME        each tests/NAME.json, this repository's own
 #                         end-to-end tests, run by spec.cmake (label wasi)
 #   wasi-wasmtime/NAME    the same under wasmtime, when it is found and
@@ -68,6 +70,13 @@ if(SWASHM_TESTS)
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/stdio.wasm
               ${CMAKE_CURRENT_BINARY_DIR}/stdio)
     set_tests_properties(wasi-stdio PROPERTIES LABELS wasi)
+  else()
+    add_executable(wasi-win32 win32_test.cpp)
+    swashm_flags(wasi-win32)
+    target_link_libraries(wasi-win32 PRIVATE swashm::swashm
+                          kernel32 ntdll bcrypt)
+    add_test(NAME wasi-win32 COMMAND wasi-win32)
+    set_tests_properties(wasi-win32 PROPERTIES LABELS wasi)
   endif()
 
   file(GLOB specs ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.json)
