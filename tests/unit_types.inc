@@ -1538,7 +1538,7 @@ static void unit_gcrecords()
     expect(p[GT_DISPLAY+1]==(ho<<4 | GK_ANY));
     expect(p[GT_DISPLAY+2]==((ho+4)<<4 | GK_I32));
     expect(p[GT_DISPLAY+3]==(ho<<4 | GK_ANY));
-    expect(r1 == r0+GT_DISPLAY+4);
+    expect(p[GT_DISPLAY+4]==map[0]->id && r1==r0+GT_DISPLAY+5);
     p = tab + r1;
     expect(p[GT_INFO]==(GR_STRUCT | 1u<<7 | 1u<<8));
     expect(p[GT_SIZE] == (G4 ? 20u : 24u));
@@ -1547,16 +1547,17 @@ static void unit_gcrecords()
     expect(p[GT_DISPLAY+4]==(xo<<4 | GK_EXN));
     expect(p[GT_DISPLAY+5]==(ho<<4 | GK_ANY));
     expect(p[GT_DISPLAY+6]==(xo<<4 | GK_EXN));
+    expect(p[GT_DISPLAY+7]==map[1]->id && r2==r1+GT_DISPLAY+8);
     p = tab + r2;
-    expect(r2 == r1+GT_DISPLAY+7);
     expect(p[GT_INFO]==(GR_ARRAY | 1u<<7 | GR_MUT) && p[GT_SIZE]==8);
     expect(p[GT_COUNT]==GK_EXTERN && p[GT_NTRACED]==1);
     expect(p[GT_DISPLAY] == r2);
     expect(p[GT_DISPLAY+1] == ((u32)GC_ARRAYHEADER<<4 | GK_EXTERN));
+    expect(p[GT_DISPLAY+2]==map[2]->id && r3==r2+GT_DISPLAY+3);
     p = tab + r3;
-    expect(r3==r2+GT_DISPLAY+2 && p[GT_COUNT]==GK_I64 && !p[GT_NTRACED]);
+    expect(p[GT_COUNT]==GK_I64 && !p[GT_NTRACED]);
     expect(p[GT_INFO] == (GR_ARRAY | 1u<<7));      // immutable: no GR_MUT
-    expect((i32)h->ntab == (i32)r3+GT_DISPLAY+1);
+    expect(p[GT_DISPLAY+1]==map[3]->id && (i32)h->ntab==(i32)r3+GT_DISPLAY+2);
     expect(map[1]->vals[2] == VT_EXNREF);
     expect(map[0]->vals[0] == (u64)(HT_ANY | VT_NULLABLE | CV_MUT));
     expect(map[1]->depth==1 && map[1]->supers[0]==map[0]);
@@ -1570,7 +1571,7 @@ static void unit_gcrecords()
     canontab(s);
     expect(s->region.beg==beg && h->view.tab==tab && again[1]==map[1]);
 
-    // Growth: 40 distinct structs of 4 traced fields, 14 words each
+    // Growth: 40 distinct structs of 4 traced fields, 15 words each
     static u8 many[1 + 40*16 + 8];
     iz n = 0;
     many[n++] = 40;
@@ -1625,6 +1626,105 @@ static void unit_gcrecords()
     }
     r = MOD3(SEC(1, "\x01\x60\x00\x00"));
     expect(r.module && !canontabbytes(0, r.module));
+}
+
+// The type of an object's record (gccanon, for swashm_gcget and gcinfo)
+// comes from the record: a store holds 1,200 function types, which have
+// none, and a struct, its subtype and an array far apart among them, and
+// no type but the one is looked at. Every other place in the table, the
+// box's record too, names none, whatever word after it is a type's id.
+static void unit_gccanon()
+{
+    enum { N = 1200 };
+    static u8 buf[8 + 4 + 2 + 9*(N + 3)];
+    UnitMod   b  = {buf, 0, countof(buf), 0};
+    i32       at[3];                        // the GC types' indexes
+    i32       n  = 0;
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&b, (u8)WASMHDR[i]);
+    }
+    umbegin(&b, 1);
+    umu32(&b, N + 3);
+    for (i32 i = 0; i < N+3; i++) {
+        if (i==500 || i==900) {
+            // (sub (struct (field anyref) (field i32))), then a final
+            // subtype of it with an exnref more
+            at[n] = i;
+            umbyte(&b, n ? 0x4f : 0x50);
+            umbyte(&b, (u32)n);
+            if (n) {
+                umu32(&b, (u32)at[0]);
+            }
+            umbyte(&b, 0x5f);
+            umbyte(&b, (u32)(2 + n));
+            umbyte(&b, 0x6e);
+            umbyte(&b, 0);
+            umbyte(&b, 0x7f);
+            umbyte(&b, 0);
+            if (n++) {
+                umbyte(&b, 0x69);
+                umbyte(&b, 0);
+            }
+        } else if (i == N+2) {              // (array (mut externref))
+            at[n++] = i;
+            umbyte(&b, 0x5e);
+            umbyte(&b, 0x6f);
+            umbyte(&b, 1);
+        } else {                            // a function of its own
+            umbyte(&b, 0x60);
+            umbyte(&b, 6);
+            for (i32 k = 0; k < 6; k++) {
+                umbyte(&b, (u32)(0x7f - (i>>(2*k) & 3)));
+            }
+            umbyte(&b, 0);
+        }
+    }
+    umend(&b);
+    expect(b.len<b.cap && n==3);
+    swashm_Load r = unitload((char *)buf, b.len);
+    expect(unitverdict(r, SWASHM_OK, ""));
+    alignas(64) static byte mem[4<<20];
+    swashm_Arena   region = {mem, mem + countof(mem)};
+    swashm_Store  *s      = swashm_newstore(&region, 0);
+    swashm_Module *m      = r.module;
+    swashm_Type    last   = m ? swashm_storetype(s, m, N+2, 0) : 0;
+    expect(last != 0);
+    if (!last) {
+        return;
+    }
+    static CanonType *types[N+3];
+    expect(s->ntypes == N+3);
+    xcpy(types, s->byid, sizeof(types));
+    u32 *tab = s->gc.view.tab;
+    b32  ids = 1;
+    for (i32 k = 0; k < 3; k++) {
+        CanonType *t = types[at[k]];
+        i32        w = GT_DISPLAY + t->depth + 1 + (t->kind==DT_STRUCT ?
+                       t->nparams : 0) + (i32)tab[t->gcrec+GT_NTRACED];
+        ids &= t->depth==(k==1) && tab[t->gcrec+w]==(u32)at[k];
+    }
+    expect(ids);
+    for (i32 k = 0; ids && k<3; k++) {
+        CanonType *t = types[at[k]];
+        xset(s->byid, 0, sizeof(types));
+        s->byid[at[k]] = t;
+        expect(gccanon(s, t->gcrec) == t);
+        xcpy(s->byid, types, sizeof(types));
+    }
+    i32 found = 0;
+    b32 ok    = 1;
+    for (i32 rec = 0; ids && rec<s->gc.ntab; rec++) {
+        CanonType *c = gccanon(s, (u32)rec);
+        found += c != 0;
+        ok    &= !c || c->gcrec==(u32)rec;
+        for (i32 w = rec+GT_DISPLAY+1; !c && w<s->gc.ntab; w++) {
+            u32 keep = tab[w];
+            tab[w] = types[at[0]]->id;
+            ok    &= !gccanon(s, (u32)rec);
+            tab[w] = keep;
+        }
+    }
+    expect(ok && found==3);
 }
 
 // GR_MUT in GT_INFO (M13, swashm_arrayview): set for an array of mutable
@@ -1684,6 +1784,7 @@ static void unit_gctypes()
     unit_gcdecode();
     unit_gclimits();
     unit_gcrecords();
+    unit_gccanon();
     unit_gcmut();
 }
 

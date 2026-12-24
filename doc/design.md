@@ -4055,14 +4055,15 @@ read. `swashm.h`'s "Debugging" governs; §13 record 54 has the choices.
   `root`, `newexn`, `newarray`, `storetype` and the test collectors.
 - **The GC object readers** (`api.cpp`). `swashm_gcinfo` gives a word's
   kind (as `gckind`), and for a struct or array its exact type and
-  length. A record's type is a binary search over `s->byid` by
-  `gcrec` (`gccanon`): ids and records are given out together, in
-  order, so they rise together, and recordless function types are
-  stepped over; GC stores pay nothing, and test builds affirm the
-  result against a linear scan. `swashm_gcget` reads a field or
-  element with width-exact copies (big-endian safe), a v128 in two
-  slots, a packed one zero-extended as i32, each read bounded by the
-  record's size. `swashm_typefield` and `swashm_modulefield` give a
+  length. A record ends with its type's id, for these readers alone (4
+  bytes a struct or array type), and `gccanon` checks it against the
+  type's `gcrec`, since a stale word can make any part of the table look
+  like a record. (Until the review of 2026-12-23 it was a binary search
+  over `s->byid`, whose ids and records rise together, but it stepped
+  over function types, which have none, one by one.) `swashm_gcget`
+  reads a field or element with width-exact copies (big-endian safe), a
+  v128 in two slots, a packed one zero-extended as i32, each read bounded
+  by the record's size. `swashm_typefield` and `swashm_modulefield` give a
   field's storage type and mutability by store type or module index;
   `swashm_moduletypeof` maps a store type to the instance's first
   index of it, and `swashm_instancetype` an index to its store type, a
@@ -4581,7 +4582,7 @@ contract).
 | `unit_valid.inc` | every instruction class, control frames and unreachable code, branch typing, the work budget, the frame bound, error order and messages |
 | `unit_simdv.inc` | the 0xFD prefix's immediates, lane indexes, memargs and operand types |
 | `unit_numeric.inc` | conversions and rounding against EX §1's tables; a nightly exhaustive run over all 2^32 f32 inputs |
-| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13); the word hash against vectors (`unit_wordhash`), chains of one hash (`unit_registrychain`), and 2,048 function types of one 0.5.0 hash (`unit_collisions`) |
+| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13) and their types (`unit_gccanon`); the word hash against vectors (`unit_wordhash`), chains of one hash (`unit_registrychain`), and 2,048 function types of one 0.5.0 hash (`unit_collisions`) |
 | `unit_xlat.inc` | golden IR: §6.11's examples, disassembled and compared as text; M14: `unit_xboth`'s third run, the debug translation, against the plain one (status, fuel, values, ops but `PROBE`), and `unit_xprobe`'s sites and operand tops, none in dead code |
 | `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected; M14's three `PROBE` cases |
@@ -6521,7 +6522,9 @@ count, the display (depth + 1 record offsets, its own last), the
 fields and the traced fields, each `off << 4 | kind`; an array's
 `GT_COUNT` is its element's kind, and a traced element kind gives it one
 traced entry, `GC_ARRAYHEADER << 4 | kind` (its first element; M12's
-types, which equals M11's `GC_HEADER << 4` at granule 8), and no field list. Records register
+types, which equals M11's `GC_HEADER << 4` at granule 8), and no field
+list. Last comes the type's id, which no handler, collector or verifier
+reads, only `gccanon` (§7.10). Records register
 with their canonical types (`types.cpp`'s canonicalization, sized with
 them by `canonbytes` and `canonbound`; a record's words count with its
 type), and `CanonType.gcrec` names each. Offset 0 is no record, the box
@@ -16101,3 +16104,11 @@ Additions from the review of this design, binding on implementers:
     the module, which stores and threads share, nor go by its address or
     a 64-bit hash, which another module may have. `unit_typeonce`,
     `unit_typemap`, `unit_typetwins`.
+  - **Reading a GC object searched the store's types**, since M16.
+    `swashm_gcget` and `swashm_gcinfo` looked for the type of the object's
+    record by a binary search that stepped over function types, which
+    have no record, one at a time: among 200,000 of them a call passed
+    100,000 and took 0.1 ms. Now a record ends with its type's id
+    (§11.8), 4 bytes a struct or array type, and a call takes 5 ns. An
+    id before the display would move what casts and collectors index, and
+    `GT_INFO` has no room for one. `unit_gccanon`.

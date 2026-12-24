@@ -1284,34 +1284,20 @@ int swashm_gckind(swashm_Store *s, unsigned long long word)
 namespace swashm_internal {
 
 // The canonical type of record rec in s's type table, or 0 (the box,
-// or no record): ids and records are given out together, in order
-// (canonadd), so the struct and array types' records rise with their
-// ids, and function types, recordless, are stepped over.
+// or no record): the id at the record's end names it. A stale word can
+// make any part of the table look like a record (gcobject), so the type
+// must name rec back.
 static CanonType *gccanon(swashm_Store *s, u32 rec)
 {
-    CanonType *r  = 0;
-    i32        lo = 0;
-    i32        hi = s->ntypes;
-    while (!r && lo<hi) {
-        i32 mid = lo + (hi - lo)/2;
-        i32 k   = mid;
-        for (; k<hi && !s->byid[k]->gcrec; k++) {}
-        if (k==hi || s->byid[k]->gcrec>rec) {
-            hi = mid;
-        } else if (s->byid[k]->gcrec < rec) {
-            lo = k + 1;
-        } else {
-            r = s->byid[k];
-        }
+    u32 *p    = s->gc.view.tab + rec;
+    u32  info = p[GT_INFO];
+    u64  at   = (u64)rec + GT_DISPLAY + (info>>8 & 0xff) + 1 + p[GT_NTRACED];
+    if ((info & 0x7f) == GR_STRUCT) {
+        at += p[GT_COUNT];
     }
-    #ifdef SWASHM_TEST
-    CanonType *want = 0;
-    for (i32 k = 0; !want && k<s->ntypes; k++) {
-        want = s->byid[k]->gcrec==rec ? s->byid[k] : 0;
-    }
-    affirm(r == want);
-    #endif
-    return r;
+    u32        id = at<(u64)s->gc.ntab ? s->gc.view.tab[at] : ~0u;
+    CanonType *c  = id<(u32)s->ntypes ? s->byid[id] : 0;
+    return rec && c && c->gcrec==rec ? c : 0;
 }
 
 }   // namespace swashm_internal

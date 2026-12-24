@@ -1068,7 +1068,8 @@ static void *canontake(Arena *a, iz size)
 // record, its own last), then a struct's fields and the traced ones,
 // each off << 4 | kind. An array whose element kind is traced (GK_ANY,
 // GK_EXTERN, GK_EXN) has one traced entry, its first element's,
-// GC_ARRAYHEADER << 4 | kind, and no field list. The table is made with
+// GC_ARRAYHEADER << 4 | kind, and no field list. A record ends with its
+// type's id (gccanon). The table is made with
 // the box's record at GC_BOXREC (GC_HEADER + 8 bytes, its word at
 // GC_HEADER), by the first record or canontab, and grows by doubling
 // its power-of-two capacity, GC_TABSLACK zero words always past it (the
@@ -1096,7 +1097,7 @@ static i32 canontraced(DefType *d)
 // A record's words for d at a display depth.
 static i64 canonrecwords(DefType *d, i64 depth)
 {
-    i64 n = GT_DISPLAY + depth + 1 + canontraced(d);
+    i64 n = GT_DISPLAY + depth + 1 + canontraced(d) + 1;
     return d->kind==DT_STRUCT ? n + d->nparams : n;
 }
 
@@ -1242,6 +1243,7 @@ static u32 canonrecord(swashm_Store *s, CanonType *t, DefType *d)
             h->exnfields |= f->kind == GK_EXN;
         }
     }
+    *p++ = t->id;
     affirm(p == h->view.tab+r+words);
     h->ntab += (i32)words;
     return r;

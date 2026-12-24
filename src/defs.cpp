@@ -1285,7 +1285,8 @@ struct ExnLanding {
 // struct's field count or an array element's GK_ kind; GT_NTRACED, its
 // traced fields' count; then GT_DISPLAY, depth + 1 record offsets, its
 // ancestors' and its own last; then a struct's fields and the traced
-// fields (GK_ANY, GK_EXTERN, GK_EXN), each off << 4 | kind. A cast to
+// fields (GK_ANY, GK_EXTERN, GK_EXN), each off << 4 | kind; then the
+// type's id, which only the host's readers use (gccanon). A cast to
 // the record at offset t of depth d (the IR carries d and the final bit,
 // GC_CASTFINAL) passes on r == t, fails otherwise for a final target,
 // else tests d <= depth(r) && tab[r + GT_DISPLAY + d] == t. Offset 0 is
