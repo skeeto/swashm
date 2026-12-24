@@ -1748,6 +1748,8 @@ struct ExecObj {
     // activation ends with one at most, so there is room
     i32              nkept;
     b32              exnthrown; // exn is swashm_throw's, no Result.exn
+    i32              startdepth;    // depth in the activation that runs
+                                    //   starting's start function
 };
 
 }   // namespace swashm_internal

@@ -1114,25 +1114,34 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
 // no outcome of instantiation: the start failed, so they become a host
 // trap. OOM, a throw with no room for its exception or a host passing it
 // on, says so (§8.4). Also for swashm_resume of a start function.
-static i32 startstatus(swashm_Exec *x, i32 st)
+// startmsg is the trap's message, empty for a status that stays.
+static swashm_Str startmsg(i32 st)
 {
     switch (st) {
+    case SWASHM_OOM:
+        return swashm_str("out of memory in the start function");
     case SWASHM_MALFORMED:
     case SWASHM_INVALID:
     case SWASHM_LIMIT:
-    case SWASHM_OOM:
     case SWASHM_LINKERR:
     case SWASHM_BADCALL:
-        x->trap       = SWASHM_TRAP_HOST;
-        x->why        = 0;
-        x->stopstatus = SWASHM_TRAP;    // so a host passing it on keeps it
-        hostmsg(x, st==SWASHM_OOM
-                   ? cstr("out of memory in the start function")
-                   : cstr("host function passed on a status in a start "
-                          "function"));
-        return SWASHM_TRAP;
+        return swashm_str("host function passed on a status in a start "
+                          "function");
     }
-    return st;
+    return swashm_Str{};
+}
+
+static i32 startstatus(swashm_Exec *x, i32 st)
+{
+    swashm_Str msg = startmsg(st);
+    if (!msg.len) {
+        return st;
+    }
+    x->trap       = SWASHM_TRAP_HOST;
+    x->why        = 0;
+    x->stopstatus = SWASHM_TRAP;        // so a host passing it on keeps it
+    hostmsg(x, msg);
+    return SWASHM_TRAP;
 }
 
 // Phase 4's start function, called through the exec's stub like any
@@ -1149,13 +1158,16 @@ static swashm_Result runstart(swashm_Exec *x, swashm_Instance *inst)
         return r;
     }
     swashm_Instance *outer = x->starting;
-    x->starting = inst;
+    i32              depth = x->startdepth;
+    x->starting   = inst;
+    x->startdepth = x->depth + 1;
     i32 st = startstatus(x, invoke(x, inst->funcs[m->start], x->r.top));
     swashm_Result r = runresult(x, st);
     r.instance = inst;
     if (x->state != EXEC_SUSPENDED) {
-        x->starting = outer;
-        inst->state = st==SWASHM_OK ? SWASHM_READY : SWASHM_FAILED;
+        x->starting   = outer;
+        x->startdepth = depth;
+        inst->state   = st==SWASHM_OK ? SWASHM_READY : SWASHM_FAILED;
     }
     return r;
 }

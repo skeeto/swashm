@@ -3940,6 +3940,11 @@ status is `DBG_PROBE`:
   run no Wasm and raise none; a host function that passes their trap on
   does, with that trap. The message is a host trap's (`x->trap`), since
   `x->msg` may hold one that a host function swallowed.
+- **A status that `startstatus` makes a trap of** (§8.4), which a host
+  function returned in a start function: `FAULT` with that trap, there,
+  while the frames are intact (`dbgstart`). `x->startdepth` tells the
+  start function's activation from those of calls inside it. An `OOM`
+  has raised its own by then.
 - **`THROW`** comes from `unwind` (`exn.cpp`) once per throw, when its
   search is done (one that resumes with a done search raises none),
   with `caught` from it. The search is paid by then, as far as the fuel
@@ -16361,3 +16366,11 @@ Additions from the review of this design, binding on implementers:
     "unknown import". No host call does more for it. The result's
     `import` stays -1, an index into imports that the outer caller
     never saw. `test_left` in `tests/api.c`.
+  - **A trap that ended a start function raised no `FAULT`**, since M14,
+    when it was made of another status: a host function's `BADCALL`,
+    `LINKERR`, `LIMIT` or load status, which instantiation can't report
+    (§8.4). That happened once the call had ended, so a debugger saw the
+    instantiation trap without an event, and none came as a host
+    function passed the trap on, which counts as told. Now the hook
+    hears of it where the host function returned (§7.10).
+    `test_startstatus` in `tests/api.c`.

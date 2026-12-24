@@ -1580,48 +1580,145 @@ static void test_borrow(void)
 
 // A start function's host function passing on a status instantiation
 // can't report (LINKERR and OOM mean nothing was created): it becomes a
-// host trap, the instance failed, both from instantiate and resume
-static int startpass;
+// host trap, the instance failed, both from instantiate and resume, and
+// a debug hook hears of it where the host function returned, once, also
+// when another host function passes it on, or the first one instantiated
+// a module itself; not of such a status that a call ends with in the start
+// function or after it, nor once the hook has aborted
+static int              startpass;
+static swashm_Module   *startmod;
+static swashm_Func     *startfn;
+static swashm_Func     *startcallee;    // for the start function to call,
+static int              startafter;     //   and then return this
+static swashm_Extern   *startother;     //   or the import of one to start
+static swashm_Extern    startimp;
+static int              startverdict;   // the hook's
+static int              startfaults;    // the hook's FAULT events, the
+static int              startevent;     //   last's status, its frames, the
+static swashm_Size      startframes;    //   innermost one's function and its
+static swashm_Func     *startinner;     //   text
+static swashm_Str       starttext;
 
 static int startpasser(swashm_Call *call)
 {
     if (startpass<0 && !call->resumed) {
         return SWASHM_YIELDED;
+    } else if (startcallee && call->func==startfn) {
+        swashm_Result r = swashm_call(call->exec, startcallee, 0, 0, 0, 0);
+        EXPECT(r.status == (startverdict==SWASHM_DEBUG_ABORT ?
+                            SWASHM_INTERRUPTED : startpass));
+        return startafter;
+    } else if (startother) {
+        EXPECT(swashm_instantiate(call->exec, startmod, startother,
+                                  1).status == SWASHM_OK);
     }
     return startpass<0 ? -startpass : startpass;
 }
 
+static int startnest(swashm_Call *call)
+{
+    return swashm_instantiate(call->exec, startmod, &startimp, 1).status;
+}
+
+static int starthook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    swashm_DebugFrame fr;
+    if (e->event == SWASHM_EV_FAULT) {
+        startfaults++;
+        startevent  = e->status;
+        startframes = swashm_debugframes(e->exec, &fr, 1);
+        startinner  = startframes ? fr.frame.func : 0;
+        starttext   = e->message;
+        EXPECT(e->trap == (e->status==SWASHM_TRAP ? SWASHM_TRAP_HOST : 0));
+    }
+    return startverdict;
+}
+
 static void test_startstatus(void)
 {
-    swashm_Arena     r  = region(4<<20);
+    swashm_Arena     mem = heapregion(8<<20);
+    swashm_Arena     r  = mem;
     swashm_Store    *s  = swashm_newstore(&r, 0);
     swashm_Exec     *x  = swashm_newexec(s, 0);
     swashm_FuncType *vv = swashm_newfunctype(s, 0, 0, 0, 0);
     swashm_Module   *hs = LOAD(hoststartwasm);
     swashm_Func     *hf = swashm_newfunc(s, vv, startpasser, 0);
+    swashm_Func     *nf = swashm_newfunc(s, vv, startnest, 0);
+    swashm_Func     *cf = swashm_newfunc(s, vv, startpasser, 0);
     swashm_Extern    imp = ext(SWASHM_EXTERN_FUNC, hf);
+    swashm_Extern    fine = ext(SWASHM_EXTERN_FUNC,
+                                swashm_newfunc(s, vv, nop, 0));
     static int passed[] = {
         SWASHM_OOM, SWASHM_LINKERR, SWASHM_LIMIT, SWASHM_BADCALL,
         SWASHM_MALFORMED, SWASHM_INVALID,
     };
-    for (int i = 0; i < (int)COUNT(passed); i++) {
-        for (int resumed = 0; resumed < 2; resumed++) {
-            startpass = resumed ? -passed[i] : passed[i];
-            swashm_Result res = swashm_instantiate(x, hs, &imp, 1);
+    startmod     = hs;
+    startfn      = hf;
+    startimp     = imp;
+    startcallee  = 0;
+    startafter   = SWASHM_OK;
+    startverdict = SWASHM_DEBUG_CONTINUE;
+    for (int hook = 0; hook < 2; hook++) {
+        swashm_debughook(x, hook ? starthook : 0, 0);
+        for (int i = 0; i < 4*(int)COUNT(passed); i++) {
+            int status  = passed[i/4];
+            int resumed = i%4 == 1;
+            int nested  = i%4 == 2;
+            startother  = i%4 == 3 ? &fine : 0;
+            startfaults = 0;
+            startpass   = resumed ? -status : status;
+            swashm_Result res;
+            if (nested) {
+                res = swashm_call(x, nf, 0, 0, 0, 0);
+            } else {
+                res = swashm_instantiate(x, hs, &imp, 1);
+            }
             if (resumed) {
                 EXPECT(res.status==SWASHM_YIELDED && res.resumable);
                 res = swashm_resume(x);
             }
             EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
-            EXPECT(res.import==-1 && res.instance);
-            EXPECT(swashm_instancestate(res.instance) == SWASHM_FAILED);
+            EXPECT(res.import==-1 && nested==(!res.instance));
+            EXPECT(nested ||
+                   swashm_instancestate(res.instance)==SWASHM_FAILED);
             swashm_Frame fr[2];
-            EXPECT(swashm_backtrace(x, fr, 2)==1 && fr[0].func==hf);
+            EXPECT(swashm_backtrace(x, fr, 2) == 1+nested);
+            EXPECT(fr[0].func==hf && (!nested || fr[1].func==nf));
+            EXPECT(startfaults == hook);
+            if (hook) {
+                int oom = status == SWASHM_OOM;
+                EXPECT(startevent == (oom ? SWASHM_OOM : SWASHM_TRAP));
+                EXPECT(startframes==1+nested && startinner==hf);
+                EXPECT(oom ? !starttext.len :
+                       starttext.len==res.message.len &&
+                       !memcmp(starttext.data, res.message.data,
+                               (size_t)starttext.len));
+            }
         }
     }
-    startpass = SWASHM_EXHAUSTED;           // a status it can report
+    startother  = 0;
+    startfaults = 0;
+    startpass   = SWASHM_EXHAUSTED;         // a status it can report
     swashm_Result res = swashm_instantiate(x, hs, &imp, 1);
     EXPECT(res.status==SWASHM_EXHAUSTED && res.instance);
+    EXPECT(startfaults==1 && startevent==SWASHM_EXHAUSTED);
+    startfaults = 0;
+    startcallee = cf;
+    for (int i = 1; i < (int)COUNT(passed); i++) {
+        startpass = passed[i];
+        res = swashm_instantiate(x, hs, &imp, 1);
+        EXPECT(res.status==SWASHM_OK && !startfaults);
+        res = swashm_call(x, cf, 0, 0, 0, 0);
+        EXPECT(res.status==passed[i] && !startfaults);
+    }
+    startverdict = SWASHM_DEBUG_ABORT;      // at the call's trap, so that
+    startpass    = SWASHM_TRAP;             //   the start function's own
+    startafter   = SWASHM_BADCALL;          //   failure is none
+    res = swashm_instantiate(x, hs, &imp, 1);
+    EXPECT(res.status==SWASHM_INTERRUPTED && !res.resumable);
+    EXPECT(startfaults == 1);
+    free(mem.beg);
 }
 
 
@@ -2962,6 +3059,10 @@ static void test_left(void)
         // becomes a trap, and is that status no more
         {"SL)l",  SWASHM_LINKERR, 0, 0, 2, "link error"},
         {"S7)i",  SWASHM_LIMIT, 0, 0, 2, "implementation limit"},
+        {"SL))",  SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 3,
+         "host function passed on a status in a start function"},
+        {"SS.b)", SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 3,
+         "host function passed on a status in a start function"},
 
         // A swallowed host trap, then one of Wasm's own
         {"!(T.",  SWASHM_TRAP, SWASHM_TRAP_UNREACHABLE, 0, 1,

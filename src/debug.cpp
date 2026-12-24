@@ -171,6 +171,21 @@ static void dbgfault(swashm_Exec *x, i32 status)
                                     //   ends the outer ones too
 }
 
+// A host function's status that ends a start function, of which
+// startstatus makes a trap (instance.cpp) once the frames are gone.
+static void dbgstart(swashm_Exec *x, i32 status)
+{
+    if (x->dbgabort) {
+        return;
+    }
+    swashm_DebugEvent e = {};
+    e.event   = SWASHM_EV_FAULT;
+    e.status  = SWASHM_TRAP;
+    e.trap    = SWASHM_TRAP_HOST;
+    e.message = startmsg(status);
+    dbgcall(x, &e, 0);
+}
+
 static i32 dbgrun(swashm_Exec *x, i32 status)
 {
     for (;;) {
@@ -202,6 +217,15 @@ static i32 dbgrun(swashm_Exec *x, i32 status)
         case SWASHM_OOM:
             if (x->dbghook) {
                 dbgfault(x, status);
+            }
+            return status;
+        case SWASHM_MALFORMED:
+        case SWASHM_INVALID:
+        case SWASHM_LIMIT:
+        case SWASHM_LINKERR:
+        case SWASHM_BADCALL:
+            if (x->dbghook && x->starting && x->depth==x->startdepth) {
+                dbgstart(x, status);
             }
             return status;
         default:

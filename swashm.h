@@ -1333,7 +1333,10 @@ typedef struct {
 // Wasm faults or a host function traps, once: not again as its status
 // passes outward through host functions, nor for a host function that
 // returns the bare status of a nested call that failed in it, which
-// counts as passing that one on (swashm_backtrace's rule).
+// counts as passing that one on (swashm_backtrace's rule). A status that
+// a host function returns in a start function and swashm_instantiate
+// makes a trap of (BADCALL, LINKERR, LIMIT or a load's) is reported as
+// that trap, where the host function returns.
 typedef int (*swashm_DebugHook)(void *ctx, swashm_DebugEvent *);
 
 // Set or, with a null hook, clear the exec's debug hook. Not while the
