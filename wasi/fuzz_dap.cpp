@@ -187,7 +187,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     u8 *mem = (u8 *)calloc(1, MEMLEN);
 
     Arena    a = {heap, heap+cap};
-    Fixture *t = newfixture(&a, mem, (iz)1<<18);
+    Fixture *t = newfixture(&a, mem, (iz)1<<19);
 
     Input in = {data, (iz)size};
     i32 chunk = (i32)take(&in, 1);
@@ -206,7 +206,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     // Programs but spin, so that every session ends
     DapRun *r = rundap(t, &a, "-f 1000000", outstr(o), 0);
-    if (r->status!=0 || (r->bad && !t->os->failafter)) {
+    if (r->status!=0 || (r->bad && !t->os->failafter && !t->os->sendfail)) {
         __builtin_trap();           // but a gone client's last may be cut
     }
     i64 lastreq = 0;

@@ -830,6 +830,10 @@ static b32 os_send(Os *os, Str s)
         while (s.len > cap-os->outlen) {
             cap *= 2;
         }
+        if (!fits<u8>(&os->arena, cap+(1<<16))) {   // room for errout
+            os->sendfail = 1;       // more than the test can hold: from
+            return 0;               //   here on, a client gone
+        }
         u8 *out = alloc<u8>(&os->arena, cap);
         copybytes(out, os->output, os->outlen);
         os->output = out;
