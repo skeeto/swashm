@@ -2957,6 +2957,30 @@ static void unit_gcmutbit()
     expect(swashm_testgc(s).verified);
 }
 
+// array.new's and array.fill's elements, n of each size at both
+// alignments an array may have: each is the value gcput stores for one,
+// the bits above a packed element ignored, and nothing else is written.
+static void unit_gcsplat()
+{
+    enum { GUARD = 16, MAXN = 40, LEN = 2*GUARD + 16*MAXN + 8 };
+    u64 v[2] = {0x8182838485868788u, 0x9192939495969798u};
+    alignas(16) static u8 got[LEN];
+    alignas(16) static u8 want[LEN];
+    for (i32 lg = 0; lg <= 4; lg++) {
+        for (i32 n = 0; n <= MAXN; n++) {
+            for (i32 off = GUARD; off <= GUARD+4; off += 4) {   // GC_GRAIN
+                xset(got, 0xee, LEN);
+                xset(want, 0xee, LEN);
+                gcsplat(got+off, (u64)n, lg, v);
+                for (i32 i = 0; i < n; i++) {
+                    gcput(want + off + (i<<lg), gclgkinds[lg], v);
+                }
+                expect(!__builtin_memcmp(got, want, LEN));
+            }
+        }
+    }
+}
+
 static void unit_gc()
 {
     // The cage's constants (§11.8)
@@ -3015,4 +3039,5 @@ static void unit_gc()
     unit_gchookrefuse();
     unit_gchookcollect();
     unit_gcmutbit();
+    unit_gcsplat();
 }

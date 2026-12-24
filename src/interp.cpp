@@ -585,8 +585,32 @@ static void gcsplat(u8 *p, u64 n, i32 lg, u64 *v)
         xset(p, (u8)v[0], (iz)n);
         return;
     }
-    for (u64 i = 0; i < n; i++) {
-        gcput(p + (i<<lg), gclgkinds[lg&7], v);
+
+    // 16 bytes of elements in the host's byte order, stored whole, then
+    // halves of it for the rest. One element at a time, with gcput's
+    // switch in the loop, is what compilers leave as it is
+    u64 lo = v[0];
+    switch (lg) {
+    case 1: lo = (u16)lo * 0x0001000100010001u; break;
+    case 2: lo = (u32)lo * 0x0000000100000001u; break;
+    }
+    u64 hi  = lg==4 ? v[1] : lo;
+    u64 len = n << lg;
+    u64 i   = 0;
+    for (; len-i >= 16; i += 16) {
+        xcpy(p+i, &lo, 8);
+        xcpy(p+i+8, &hi, 8);
+    }
+    if (len-i >= 8) {
+        gcput(p+i, GK_I64, &lo);
+        i += 8;
+    }
+    if (len-i >= 4) {
+        gcput(p+i, GK_I32, &lo);
+        i += 4;
+    }
+    if (len-i >= 2) {
+        gcput(p+i, GK_I16, &lo);
     }
 }
 
