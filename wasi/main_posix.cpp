@@ -698,14 +698,17 @@ static i32 os_symlink(Os *, Arena a, Str target, iz dir, Str name, b32)
     return symlinkat(t, (i32)dir, n) ? wasierr(errno) : 0;
 }
 
+// By a duplicate of the handle, for closedir to close. To open "." takes
+// leave to search the directory, and h may only be good for reading it.
 static Dir os_opendir(Os *, iz h)
 {
     Dir r  = {};
-    i32 fd = openat((i32)h, ".", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    i32 fd = fcntl((i32)h, F_DUPFD_CLOEXEC, 3);
     if (fd < 0) {
         r.err = wasierr(errno);
         return r;
     }
+    lseek(fd, 0, SEEK_SET);         // the last listing moved it
     DIR *d = fdopendir(fd);
     if (!d) {
         r.err = wasierr(errno);

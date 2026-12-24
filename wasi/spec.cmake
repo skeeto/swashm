@@ -19,7 +19,10 @@
 #              end with a newline, added if missing, and @VAR@ expands
 #   links      an object of paths and targets, symlinks made the same way
 #   junctions  the same for Windows junctions, to absolute targets
-#   host       "windows": the test passes at once elsewhere
+#   modes      an object of paths under WORK/root and modes, such as
+#              "444", which they have while the program runs
+#   host       "windows": the test passes at once elsewhere, and "posix":
+#              it does on Windows
 #   options    swashm-wasi options before FILE.wasm
 #   stdin      standard input's text (none), like a file's contents
 #   trap       true: the program must trap, an exit status of 134, or 3
@@ -56,10 +59,15 @@ else()
 endif()
 
 string(JSON host ERROR_VARIABLE err GET "${json}" host)
-if(NOT err AND host STREQUAL "windows" AND NOT CMAKE_HOST_WIN32)
+if(NOT err AND ((host STREQUAL "windows" AND NOT CMAKE_HOST_WIN32) OR
+                (host STREQUAL "posix" AND CMAKE_HOST_WIN32)))
   return()
 endif()
 
+string(JSON modes ERROR_VARIABLE err GET "${json}" modes)
+if(NOT err AND EXISTS ${WORK}/root) # a run cut short leaves them
+  execute_process(COMMAND chmod -R u+rwx ${WORK}/root)
+endif()
 file(REMOVE_RECURSE ${WORK})
 file(MAKE_DIRECTORY ${WORK})
 # Exact bytes: file(WRITE) writes CRLF on Windows. (@VAR@ would expand.)
@@ -205,6 +213,12 @@ else()
   set(cmd ${WASI} ${opts} ${WASM} ${args})
 endif()
 
+jsonkeys(modes modes)
+foreach(m IN LISTS modes)
+  string(JSON v GET "${json}" modes ${m})
+  execute_process(COMMAND chmod ${v} ${WORK}/root/${m})
+endforeach()
+
 execute_process(COMMAND ${cmd}
   INPUT_FILE ${WORK}/stdin
   OUTPUT_VARIABLE out
@@ -212,6 +226,10 @@ execute_process(COMMAND ${cmd}
   RESULT_VARIABLE status
   WORKING_DIRECTORY ${WORK}
   ENCODING UTF-8)                   # not the console's code page
+
+if(modes)                           # so that anybody can remove them
+  execute_process(COMMAND chmod -R u+rwx ${WORK}/root)
+endif()
 
 string(JSON want ERROR_VARIABLE e GET "${json}" exit_code)
 if(e)

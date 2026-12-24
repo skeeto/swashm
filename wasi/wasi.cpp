@@ -1514,8 +1514,7 @@ static i32 fdreaddir(Wasi *w, Mem m, Arena a, u64 *args)
         Arena t = a;
         Entry d = direntry(w, f, &t, cookie);
         if (d.err) {
-            if (used) break;        // report what was read
-            return d.err;
+            return d.err;           // a short buffer would mean the end
         } else if (!d.name.data) {
             break;
         }

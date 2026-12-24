@@ -1,0 +1,17 @@
+{
+  "wasm": "readdir.wasm",
+  "args": [
+    "odd"
+  ],
+  "files": {
+    "locked/a": "",
+    "locked/b": "",
+    "locked/c": ""
+  },
+  "modes": {
+    "locked": "444"
+  },
+  "host": "posix",
+  "stdout": "ok\n",
+  "wasmtime": false
+}

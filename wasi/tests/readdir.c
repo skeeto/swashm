@@ -2,7 +2,11 @@
 //
 //   readdir fuel       go back and forth over a million entries, for
 //                      readdir-fuel.json, whose fuel is short of them
+//   readdir odd        list "locked", which can be read but not searched,
+//                      and a directory removed since it was opened
 #include "check.h"
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -39,11 +43,45 @@ static void fuel(void)
     }
 }
 
+// The entries of a listing but "." and "..", which must be there too, or
+// -1 for an error.
+static int count(DIR *d)
+{
+    int            n   = 0;
+    int            dot = 0;
+    struct dirent *e;
+    for (errno = 0; (e = readdir(d));) {
+        int isdot = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
+        n   += !isdot;
+        dot += isdot;
+    }
+    CHECK(errno || dot==2);
+    return errno ? -1 : n;
+}
+
+static void odd(void)
+{
+    DIR *d = opendir("locked");
+    CHECK(d);
+    CHECK(count(d) == 3);
+    closedir(d);
+
+    CHECK(!mkdir("gone", 0777));
+    int fd = open("gone", O_RDONLY|O_DIRECTORY);
+    CHECK(fd >= 0);
+    CHECK(!rmdir("gone"));
+    CHECK((d = fdopendir(fd)));
+    CHECK(count(d) == 0);
+    closedir(d);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
     if (!strcmp(argv[1], "fuel")) {
         fuel();
+    } else if (!strcmp(argv[1], "odd")) {
+        odd();
     } else {
         CHECK(!"a command");
     }

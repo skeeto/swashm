@@ -16674,3 +16674,10 @@ Additions from the review of this design, binding on implementers:
     out of fuel on the way goes on from there when it runs again, so this
     isn't refunded (`kept`), and the total is the same in any slices.
     `wasi-unit`'s `cookies`, `wasi-test/readdir-fuel`.
+  - **A directory whose listing failed looked empty**, since 0.3.0.
+    `fd_readdir` kept an error to itself once it had an entry, and "."
+    and ".." always come first. A buffer that isn't full means the end.
+    With mode 0444 each listing failed on POSIX: it opened ".", which
+    takes leave to search the directory, not only to read it. Now it
+    reads a duplicate of the descriptor, from offset 0, and an error is
+    returned at once. `wasi-test/readdir-odd`, `wasi-unit`.

@@ -73,6 +73,8 @@ struct Os {
     u64    clock;                   // monotonic ns
     u64    rng;
     Str    errout;                  // os_print's text
+    iz     readfail;                // os_readdir fails after so many
+                                    //   entries, if not 0
 
     // --dap: input in chunks of inchunk bytes (0: all at once), output
     // captured, and the input "thread" run by os_wait on the caller's
@@ -572,8 +574,8 @@ static Dir os_opendir(Os *os, iz h)
 {
     Dir    r = {};
     Inode *d = dirof(os, h);
-    if (!d) {
-        r.err = E_NOTDIR;
+    if (!d || os->live==OPENMAX) {
+        r.err = d ? E_MFILE : E_NOTDIR;
         return r;
     }
     OsDir *s = alloc<OsDir>(&os->arena);
@@ -590,10 +592,12 @@ static Dir os_opendir(Os *os, iz h)
     return r;
 }
 
-static Entry os_readdir(Os *, Arena *a, OsDir *s)
+static Entry os_readdir(Os *os, Arena *a, OsDir *s)
 {
     Entry r = {};
-    if (s->next < s->len) {
+    if (os->readfail && s->next>=os->readfail) {
+        r.err = E_IO;
+    } else if (s->next < s->len) {
         Ent *e = s->ents[s->next++];
         r.name = copystr(a, e->name);   // as on Windows
         r.ino  = e->node->ino;
@@ -1721,6 +1725,15 @@ static i32 simplefd(Fixture *t, Impl fn, u32 fd, u64 a, u64 b, u64 c)
     return call(t, fn, args);
 }
 
+// Open files until no more go. How many, as the next descriptors.
+static i32 openall(Fixture *t)
+{
+    u32 fd;
+    i32 n = 0;
+    for (; !wopen(t, 3, "file", 0, 0, R_FD_READ, 0, &fd); n++) {}
+    return n;
+}
+
 // A standard stream is to read and write. What else could be done to what
 // is behind it takes a mount.
 static void teststreams(Fixture *t)
@@ -1832,6 +1845,19 @@ static void testreaddir(Fixture *t)
     // From the start again it sees changes
     expect(simple(t, pathunlinkfile, dir, "f000"), 0);
     u64 args[] = {dir, BUF, 1<<14, 0, OUT};
+    expect(call(t, fdreaddir, args), 0);
+    expect(ld32(t->m.base+OUT), 1<<14);
+
+    // An error is one, and no short buffer, which would mean the end: with
+    // some entries read, and with none but "." and ".."
+    t->os->readfail = 10;
+    expect(call(t, fdreaddir, args), E_IO);
+    t->os->readfail = 0;
+    i32 more = openall(t);
+    expect(call(t, fdreaddir, args), E_MFILE);
+    for (i32 i = 1; i <= more; i++) {
+        expect(wclose(t, dir+(u32)i), 0);
+    }
     expect(call(t, fdreaddir, args), 0);
     expect(ld32(t->m.base+OUT), 1<<14);
     expect(wclose(t, dir), 0);
