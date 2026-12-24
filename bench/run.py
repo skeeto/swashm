@@ -68,25 +68,24 @@
 #                     instruction and no hook) against the default: what
 #                     debugging costs (M14, design §7.10; no target)
 #   --cost master     this tree's default build against --against DIR's,
-#                     a checkout of master: §10.3's "no kernel more than
-#                     5% slower", and rule R2's "every kernel's fuel
-#                     build within 2% of master's" (design §10.2, M7),
-#                     both judged on every kernel, ratios printed and
-#                     judged to 4 decimals. One run is one session;
-#                     for GCC, R1 judges three of them
-#   --sessions F...   combine saved --cost master outputs, one session
-#                     per file, under rule R1 (design §10.3): a 2.0
-#                     kernel passes when it is within 5% in a majority
-#                     of the three sessions, and 3.0's tailcall must be
-#                     within in all three. No verdict unless the files
+#                     a checkout of master, for the regression gate of
+#                     design §10.3: the geomean at most 3% slower.
+#                     Ratios are printed and judged to 4 decimals. One
+#                     run is one session, and the gate takes three
+#   --sessions F...   judge that gate on three saved --cost master
+#                     outputs, one session per file: each session's
+#                     geomean at most 1.03x, and each kernel's median
+#                     over them at most 1.10x, where one above 1.05x is
+#                     named as a watch item. No verdict unless the files
 #                     are three distinct sessions (files, "# session:"
-#                     ids and rows all differ), each best of 25 at
-#                     niceness 0, of one GCC build ("built by", host
-#                     included) of one candidate against one master:
+#                     ids and rows all differ), each best of 11 at
+#                     niceness 0, of one compiler ("built by", host
+#                     included) and one candidate against one master:
 #                     the "# candidate:" and "# master:" lines name
 #                     each tree's commit and a hash of the sources
-#                     built, which must agree (outputs without them
-#                     get no verdict). Times nothing
+#                     built, which must agree between sessions, and
+#                     differ between the two (outputs without them get
+#                     no verdict). Times nothing
 #   --gc              each GC kernel named (all by default) against its
 #                     twin on swashm, alternating, best of --reps (11
 #                     for the verdict, design §11.8): the field-access
@@ -343,21 +342,20 @@ COSTS = {
     "slice": ("unlimited", "default", 1.02, None),
     "O0":    ("-O2", "-O0", None, 5.0),
     "debug": ("default", "debug", None, None),
-    "master": ("master", "candidate", None, 1.05),
+    "master": ("master", "candidate", 1.03, None),
 }
 
-# Rule R2 (design §10.2): the M5 fuel target also passes when the
-# candidate's fuel build is within this of master's on every kernel, in
-# the same session as the failed --cost fuel. And rule R1 (§10.3): for
-# GCC, §10.3 judges this many sessions, a kernel passing in a majority.
-R2LIMIT = 1.02
-R1SESSIONS = 3
-# R1's sessions are each best of R1REPS at niceness 0 (§10.3), and
-# --cost master prints its ratios to RDIGITS decimals, the value judged.
-R1REPS = 25
+# The regression gate (design §10.3, from M10): GATE_SESSIONS sessions,
+# each best of GATE_REPS at niceness 0 with its geomean within COSTS's
+# limit for master, and each kernel's median over them at most
+# GATE_KERNEL. A median above GATE_WATCH is a watch item. --cost master
+# prints its ratios to RDIGITS decimals, the values judged.
+GATE_SESSIONS = 3
+GATE_REPS = 11
+GATE_KERNEL = 1.10
+GATE_WATCH = 1.05
 RDIGITS = 4
-# Kernels outside 2.0 (3.0's tailcall and throw): R1's majority is the
-# owner's rule for 2.0 kernels, so these must pass in every session.
+# Kernels outside 2.0, which an older master may not load.
 NOT20_KERNELS = TAIL_KERNELS | EXN_KERNELS | GC_KERNELS
 
 # --load's ladder: bigwasm's function counts, about 1 KB to 10 MB. The
@@ -1174,7 +1172,7 @@ def tree_id(tree):
     builds apart: "COMMIT[+dirty], sources HASH", HASH a SHA-256 prefix
     over src/ (as stage_remote copies it: no dot files or objects) and
     TREEFILES, paths included. The commit, from git when it can say, is
-    for people; the hash is what R1 compares, so a checkout moved to
+    for people; the hash is what the gate compares, so a checkout moved to
     another commit, or edited, between sessions is another build."""
     rels = []
     for d, dirs, files in os.walk(os.path.join(tree, "src")):
@@ -1282,6 +1280,9 @@ def cost(args, names, table):
     if args.cost == "master":
         print(f"# candidate: {ROOT} @ {ids[0]}")
         print(f"# master: {args.against} @ {ids[1]}")
+        if ids[0].split()[-1] == ids[1].split()[-1]:
+            print("# warning: candidate and master have the same sources, so "
+                  "this measures noise")
         # What tells sessions apart for --sessions: a copied file is
         # not a second session.
         print(f"# session: {time.strftime('%Y-%m-%dT%H:%M:%S')} pid "
@@ -1345,12 +1346,13 @@ def cost(args, names, table):
     names = [k for k in names if k not in absent]
     failed = [k for k in names if k not in rs]
     if args.cost == "master":
-        # Both rules judge every kernel master can run, 3.0's included,
-        # in this one session. (R1 over three takes a majority for 2.0
-        # kernels only: see majority.)
-        print(judge("§10.3", rs, names, failed, None, kmax, digits))
-        print(judge("R2 (M5 fuel against master's fuel build)", rs, names,
-                    failed, None, R2LIMIT, digits))
+        if args.reps != GATE_REPS or os.nice(0) != 0:
+            print(f"# design §10.3 judges best of {GATE_REPS} at niceness 0 "
+                  f"(--reps {GATE_REPS}); this is\n#   best of {args.reps} at "
+                  f"niceness {os.nice(0)}")
+        print(judge("§10.3 session", rs, names, failed, gmax, kmax, digits))
+        print(f"# each kernel is judged by its median over {GATE_SESSIONS} "
+              f"such sessions: --sessions")
         return 0 if ok else 1
     line = judge("M5", rs, names, failed, gmax, kmax, 3)
     if line:
@@ -1372,8 +1374,8 @@ def read_session(path):
     """A saved --cost master output: (its "# " header lines, its method
     {reps, nice, compiler, master, session, candidate_src, master_src},
     each None where the header lacks it (the *_src from tree_id's
-    sources hash), and {kernel: (candidate / master, decimals printed),
-    or None where a run failed})."""
+    sources hash), and {kernel: candidate / master, or None where a run
+    failed})."""
     head, rs = [], {}
     meta = {"reps": None, "nice": None, "compiler": None, "master": None,
             "session": None, "candidate_src": None, "master_src": None}
@@ -1382,9 +1384,7 @@ def read_session(path):
             line = line.rstrip("\n")
             m = COSTROW.match(line)
             if m:
-                v = m.group(2)
-                rs[m.group(1)] = (float(v), len(v.partition(".")[2])
-                                  ) if v else None
+                rs[m.group(1)] = float(m.group(2)) if m.group(2) else None
                 continue
             m = BESTLINE.match(line)
             if m:
@@ -1407,26 +1407,18 @@ def read_session(path):
     return head, meta, rs
 
 
-def is_gcc(compiler):
-    """Whether a "built by" name is GCC: g++-16, g++ on biron.local, a
-    cross x86_64-w64-mingw32-g++. clang++ is not."""
-    name = compiler.split(" on ")[0]
-    return (re.search(r"(^|[-/])(g\+\+|gcc)(-[\d.]+)?$", name) is not None
-            and "clang" not in name)
-
-
-def r1_method(paths, metas, sessions):
-    """Why these sessions cannot be judged under R1, or None: R1 takes
-    three distinct sessions of one GCC build on one host against one
-    master, each best of R1REPS at niceness 0 (§10.3). Distinct: other
-    files, other "# session:" ids where both have one (outputs before
-    M8 have none), and other rows, since two sessions printing the same
-    ratio to 4 decimals on every kernel are one session copied. One
-    candidate and one master: each session's "# candidate:" and
-    "# master:" lines carry tree_id's sources hash, and these agree, so
-    sessions of two candidate builds, or of one master path before and
+def gate_method(paths, metas, sessions):
+    """Why these sessions cannot be judged by the gate, or None: it takes
+    three distinct sessions of one compiler on one host, of one candidate
+    against one master, each best of GATE_REPS at niceness 0 (§10.3).
+    Distinct: other files, other "# session:" ids where both have one
+    (outputs before M8 have none), and other rows, since two sessions
+    printing the same ratio to 4 decimals on every kernel are one session
+    copied. One candidate and one master: each session's "# candidate:"
+    and "# master:" lines carry tree_id's sources hash, and these agree,
+    so sessions of two candidate builds, or of one master path before and
     after its checkout moved, are refused, as are outputs that predate
-    the hashes and so cannot show either."""
+    the hashes and so cannot show either, and a tree against itself."""
     why = []
     real = [os.path.realpath(p) for p in paths]
     if len(set(real)) != len(real):
@@ -1440,18 +1432,20 @@ def r1_method(paths, metas, sessions):
                 why.append(f"s{i+1} and s{j+1} have the same rows, a "
                            f"session copied")
     for i, m in enumerate(metas, 1):
-        if m["reps"] != R1REPS:
-            why.append(f"s{i} is best of {m['reps']}, not {R1REPS}")
+        if m["reps"] != GATE_REPS:
+            why.append(f"s{i} is best of {m['reps']}, not {GATE_REPS}")
         if m["nice"] != 0:
             why.append(f"s{i} ran at niceness {m['nice']}, not 0")
-        if m["compiler"] is None or not is_gcc(m["compiler"]):
-            why.append(f"s{i} was built by {m['compiler']}, not GCC")
-        if m["master"] is None:
-            why.append(f"s{i} names no master")
+        for t in ("compiler", "master"):
+            if m[t] is None:
+                why.append(f"s{i} names no {t}")
         for t in ("candidate", "master"):
             if m[f"{t}_src"] is None:
                 why.append(f"s{i} names no {t} sources hash (an output "
                            f"from before run.py printed them)")
+        if (m["candidate_src"] is not None and
+                m["candidate_src"] == m["master_src"]):
+            why.append(f"s{i} times one tree against itself")
     for key, what in (("compiler", "compiler or host"),
                       ("master", "master"),
                       ("candidate_src", "candidate sources"),
@@ -1463,52 +1457,58 @@ def r1_method(paths, metas, sessions):
     return "; ".join(why) if why else None
 
 
-def within(cell, kmax):
-    """Whether a session's (ratio, decimals) is within kmax. Rows of
-    --cost master print RDIGITS decimals, the value it judged; an older
-    output's 3 decimals hide up to half a unit, so such a value counts
-    within only if the largest ratio it stands for is."""
-    if cell is None:
-        return False
-    r, d = cell
-    if d < RDIGITS:
-        r += 0.5 * 10**-d
-    return r <= kmax
+def session_geomean(rs):
+    """A session's geomean over the G-perf set, to RDIGITS decimals, or
+    None if a kernel of the set failed or didn't run."""
+    if any(rs.get(k) is None for k in gperf()):
+        return None
+    return round(geomean([rs[k] for k in gperf()]), RDIGITS)
 
 
-def majority(sessions, kmax, why=None):
-    """Rule R1's verdict line over sessions, each {kernel: (ratio,
-    decimals) or None}: a 2.0 kernel passes when it is within kmax in
-    more than half of R1SESSIONS sessions, one missing from a session,
-    or failed there, counting against it. A kernel outside 2.0
-    (NOT20_KERNELS) keeps §10.3's single-session rule, so it must be
-    within in every session. why, from r1_method, refuses a verdict."""
-    head = (f"# R1 (§10.3 under GCC), every 2.0 kernel <= {kmax:.2f}x in "
-            f"a majority of {R1SESSIONS} sessions, 3.0's in all")
-    if len(sessions) != R1SESSIONS:
-        return (f"{head}: no verdict ({len(sessions)} sessions given, R1 "
-                f"takes {R1SESSIONS})")
+def median(sessions, k):
+    """Kernel k's median over the sessions, or None if one lacks it."""
+    rs = sorted(s[k] for s in sessions if s.get(k) is not None)
+    return rs[len(rs)//2] if len(rs) == len(sessions) else None
+
+
+def gate(sessions, why=None):
+    """The gate's verdict line over GATE_SESSIONS sessions, each {kernel:
+    ratio, or None}. A kernel that failed in a session, or that only some
+    of them ran, fails it. why, from gate_method, refuses a verdict."""
+    gmax = COSTS["master"][2]
+    head = (f"# §10.3's regression gate, geomean <= {gmax:.2f}x in each of "
+            f"{GATE_SESSIONS} sessions,\n#   every kernel's median <= "
+            f"{GATE_KERNEL:.2f}x")
+    if len(sessions) != GATE_SESSIONS:
+        return (f"{head}: no verdict ({len(sessions)} sessions given, it "
+                f"takes {GATE_SESSIONS})")
     if why:
         return f"{head}: no verdict ({why})"
-    names = []
-    for rs in sessions:
-        names += [k for k in rs if k not in names]
+    names = [k for k, _, _ in KERNELS if any(k in rs for rs in sessions)]
+    left = [k for k in gperf() if k not in names]
+    if left:
+        return f"{head}: no verdict ({', '.join(left)} not run)"
     bad = []
+    med = {k: median(sessions, k) for k in names}
+    for i, g in enumerate(map(session_geomean, sessions), 1):
+        if g is not None and g > gmax:
+            bad.append(f"s{i}'s geomean {g:.{RDIGITS}f}x")
     for k in names:
-        ok = sum(within(rs.get(k), kmax) for rs in sessions)
-        if k in NOT20_KERNELS:
-            if ok < len(sessions):
-                bad.append(f"{k} {ok}/{len(sessions)}, 3.0: needs all")
-        elif 2*ok <= len(sessions):
-            bad.append(f"{k} {ok}/{len(sessions)}")
+        if med[k] is None:
+            bad.append(f"{k} not measured in every session")
+        elif med[k] > GATE_KERNEL:
+            bad.append(f"{k}'s median {med[k]:.{RDIGITS}f}x")
     if bad:
         return f"{head}: FAIL ({', '.join(bad)})"
-    return f"{head}: PASS ({len(names)} kernels)"
+    worst = max(names, key=lambda k: med[k])
+    watch = [k for k in names if med[k] > GATE_WATCH]
+    return (f"{head}: PASS (worst median {worst} {med[worst]:.{RDIGITS}f}x"
+            + (f"; watch, above {GATE_WATCH:.2f}x: {', '.join(watch)}"
+               if watch else "") + ")")
 
 
 def combine(args):
-    """--sessions: rule R1 over saved --cost master outputs."""
-    kmax = COSTS["master"][3]
+    """--sessions: the gate over saved --cost master outputs."""
     sessions, metas = [], []
     for i, path in enumerate(args.sessions, 1):
         head, meta, rs = read_session(path)
@@ -1520,22 +1520,17 @@ def combine(args):
     names = []
     for rs in sessions:
         names += [k for k in rs if k not in names]
-    print(f"{'kernel':<9} " +
-          " ".join(f"{'s' + str(i):>7}" for i in range(1, len(sessions) + 1))
-          + f" {'within':>7}")
+
+    def row(name, cells):
+        print(f"{name:<9} " + " ".join(
+            f"{c:.{RDIGITS}f}x" if c else f"{'-':>7}" for c in cells))
+    print(f"{'kernel':<9} " + " ".join(
+        f"{h:>7}" for h in [f"s{i}" for i in range(1, len(sessions) + 1)]
+        + ["median"]))
     for k in names:
-        cs = [s.get(k) for s in sessions]
-        ok = sum(within(c, kmax) for c in cs)
-        print(f"{label(k):<9} " +
-              " ".join(f"{c[0]:.{c[1]}f}x" if c else f"{'-':>6}"
-                       for c in cs) +
-              f" {ok:>5}/{len(cs)}")
-    if any(c and c[1] < RDIGITS for s in sessions for c in s.values()):
-        print(f"# a session prints ratios to fewer than {RDIGITS} "
-              f"decimals: such a ratio counts\n#   within only if the "
-              f"largest value it rounds from is")
-    line = majority(sessions, kmax,
-                    r1_method(args.sessions, metas, sessions))
+        row(label(k), [s.get(k) for s in sessions] + [median(sessions, k)])
+    row("geomean", map(session_geomean, sessions))
+    line = gate(sessions, gate_method(args.sessions, metas, sessions))
     print(line)
     return 0 if ": PASS (" in line else 1
 
@@ -1838,57 +1833,59 @@ def selftest():
     if GC_JUDGED - GC_KERNELS or any(by_default(k) for k in
                                       GC_KERNELS | LIN_KERNELS):
         errs.append("the GC kernel sets disagree")
-    # R1: a majority of three sessions within 5%, kernel by kernel.
-    def cells(d):
-        return {k: None if r is None else (r, RDIGITS) for k, r in d.items()}
-    s1 = cells({"vm": 1.075, "fib": 1.01})
-    s2 = cells({"vm": 1.014, "fib": 1.06})
-    s3 = cells({"vm": 1.021, "fib": 1.01})
-    want(majority([s1, s2, s3], 1.05), ": PASS (2 kernels)")
-    want(majority([s1, s2, s1], 1.05), ": FAIL (vm 1/3)")
-    want(majority([s1, s2, cells({"vm": 1.0})], 1.05), ": FAIL (fib 1/3)")
-    want(majority([s1, s2, s3 | {"fib": None}], 1.05), ": FAIL (fib 1/3)")
-    want(majority([s2, s3], 1.05), "no verdict (2 sessions")
-    want(majority([s1, s2, s3], 1.05, "why"), "no verdict (why)")
-    # 3.0's tailcall keeps the single-session rule: 1.06x in one of
-    # three sessions fails it, where a 2.0 kernel would pass.
-    t = [s | cells({"tailcall": r})
-         for s, r in ((s1, 1.06), (s2, 1.0), (s3, 1.0))]
-    want(majority(t, 1.05), ": FAIL (tailcall 2/3, 3.0: needs all)")
-    t = [s | cells({"tailcall": 1.01}) for s in (s1, s2, s3)]
-    want(majority(t, 1.05), ": PASS (3 kernels)")
-    # A ratio printed to 3 decimals counts within only if its largest
-    # value does: 1.050x may be 1.0504x, which its session failed.
-    if within((1.05, 3), 1.05) or not within((1.049, 3), 1.05):
-        errs.append("within: 3 decimals")
-    if not within((1.05, 4), 1.05) or within((1.0501, 4), 1.05):
-        errs.append("within: 4 decimals")
-    # R1's preconditions on the sessions' headers.
-    good = {"reps": 25, "nice": 0, "compiler": "g++-16", "master": "/m",
+    # The regression gate: each session's geomean within 1.03x, and each
+    # kernel's median over the three within 1.10x.
+    even = {k: 1.0 for k in allg} | {"tailcall": 1.0}
+    s1 = even | {"vm": 1.12, "fib": 1.01}
+    s2 = even | {"vm": 1.04, "fib": 1.06}
+    s3 = even | {"vm": 1.09, "fib": 1.01}
+    want(gate([s1, s2, s3]), ": PASS (worst median vm 1.0900x; watch",
+         "1.05x: vm)")
+    want(gate([s1, s2, s1]), ": FAIL (vm's median 1.1200x)")
+    want(gate([s | {"tailcall": 1.11} for s in (s1, s2, s3)]),
+         ": FAIL (tailcall's median 1.1100x)")
+    # Every kernel 4.5% slower passes each kernel's limit, not the
+    # geomean's. One such session is enough.
+    slow = {k: 1.045 for k in even}
+    want(gate([slow] * 3), ": FAIL (s1's geomean 1.0450x, s2's", "s3's")
+    want(gate([even, slow, even]), ": FAIL (s2's geomean 1.0450x)")
+    want(gate([{k: 1.03 for k in even}] * 3), ": PASS")
+    want(gate([{k: 1.0301 for k in even}] * 3), ": FAIL")
+    want(gate([s2, s3, s3 | {"fib": None}]),
+         ": FAIL (fib not measured in every session)")
+    want(gate([s2, s3, {k: r for k, r in s3.items() if k != "tailcall"}]),
+         ": FAIL (tailcall not measured in every session)")
+    want(gate([{"vm": 1.0, "fib": 1.0}] * 3), ": no verdict (sieve, ")
+    want(gate([s2, s3]), "no verdict (2 sessions")
+    want(gate([s1, s2, s3], "why"), "no verdict (why)")
+    # Its preconditions on the sessions' headers.
+    good = {"reps": 11, "nice": 0, "compiler": "g++-16", "master": "/m",
             "session": None, "candidate_src": "c0ffee",
             "master_src": "beef"}
     rows = [s1, s2, s3]
-    got = r1_method(["a", "b", "c"], [good] * 3, rows)
-    if got:
-        errs.append(f"r1_method refused good sessions: {got}")
+    for c in ("g++-16", "clang++", "g++ on biron.local"):
+        got = gate_method(["a", "b", "c"], [good | {"compiler": c}] * 3,
+                          rows)
+        if got:
+            errs.append(f"gate_method refused good sessions: {got}")
     ids = [good | {"session": f"2026-12-11T10:0{i}:00 pid {i}"}
            for i in range(3)]
-    got = r1_method(["a", "b", "c"], ids, rows)
+    got = gate_method(["a", "b", "c"], ids, rows)
     if got:
-        errs.append(f"r1_method refused sessions with ids: {got}")
+        errs.append(f"gate_method refused sessions with ids: {got}")
     # One session in three files: the same id, or the same rows.
-    want(r1_method(["a", "b", "c"], [ids[0], ids[1], ids[0]], rows),
+    want(gate_method(["a", "b", "c"], [ids[0], ids[1], ids[0]], rows),
          "s1 and s3 are one session")
-    want(r1_method(["a", "b", "c"], [good] * 3, [s1, s2, s1]),
+    want(gate_method(["a", "b", "c"], [good] * 3, [s1, s2, s1]),
          "s1 and s3 have the same rows")
-    want(r1_method(["a", "b", "c"], ids, [s1, s2, s2]),
+    want(gate_method(["a", "b", "c"], ids, [s1, s2, s2]),
          "s2 and s3 have the same rows")
     for paths, change, part in (
             (["a", "a", "c"], {}, "given twice"),
             (["a", "b", "./a"], {}, "given twice"),
-            (["a", "b", "c"], {"reps": 5}, "best of 5, not 25"),
+            (["a", "b", "c"], {"reps": 5}, "best of 5, not 11"),
             (["a", "b", "c"], {"nice": 9}, "niceness 9, not 0"),
-            (["a", "b", "c"], {"compiler": "clang++"}, "not GCC"),
+            (["a", "b", "c"], {"compiler": None}, "names no compiler"),
             (["a", "b", "c"], {"compiler": "g++ on biron.local"},
              "compiler or host differ"),
             (["a", "b", "c"], {"master": "/n"}, "master differ"),
@@ -1902,15 +1899,11 @@ def selftest():
             (["a", "b", "c"], {"candidate_src": None},
              "s3 names no candidate sources hash"),
             (["a", "b", "c"], {"master_src": None},
-             "s3 names no master sources hash")):
-        got = r1_method(paths, [good, good, good | change], rows)
+             "s3 names no master sources hash"),
+            (["a", "b", "c"], {"master_src": "c0ffee"},
+             "s3 times one tree against itself")):
+        got = gate_method(paths, [good, good, good | change], rows)
         want(got, part)
-    for c, g in (("g++-16", True), ("g++ on biron.local", True),
-                 ("x86_64-w64-mingw32-g++", True), ("gcc", True),
-                 ("clang++", False), ("clang++ on biron.local", False),
-                 ("", False)):
-        if is_gcc(c) != g:
-            errs.append(f"is_gcc({c!r}) is not {g}")
     # The idle check on a remote host's load samples.
     if host_busy(["68", "2", "3"]) or host_busy(["0", "1", "4"]):
         errs.append("host_busy: a quiet sample read busy")
@@ -1922,7 +1915,7 @@ def selftest():
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "s.txt")
         with open(path, "w", encoding="utf-8") as f:
-            f.write("# best of 25 CPU times (s); load average 1.00; "
+            f.write("# best of 11 CPU times (s); load average 1.00; "
                     "niceness 0; 1 swashm load per run\n"
                     "# --cost master: candidate against master, swashm "
                     "built by g++-16; the two alternate run by run\n"
@@ -1935,7 +1928,7 @@ def selftest():
                     f"{'simd*':<9} {4000:>8} {'0.100':>9} {'-':>9} "
                     f"{'-':>8}\n")
         _, meta, rs = read_session(path)
-        if rs != {"vm": (1.01, 3), "fib": (1.0504, 4), "simd": None}:
+        if rs != {"vm": 1.01, "fib": 1.0504, "simd": None}:
             errs.append(f"read_session: {rs}")
         if meta != good:
             errs.append(f"read_session: {meta}")
@@ -1977,6 +1970,43 @@ def selftest():
         if (meta["master"], meta["master_src"],
                 meta["candidate_src"]) != ("/m", None, None):
             errs.append(f"read_session: an old output: {meta}")
+    # Made-up timings through --cost master: a slower candidate reads as
+    # slower, fails its session, and is slower still when read back. The
+    # arms' runs vary, so that only the best ones have the right ratio.
+    if os.name == "posix":
+        table = read_kernels()
+        ns = argparse.Namespace(
+            cost="master", against=ROOT, build_dir="b", cxx="c++", reps=3,
+            loads=1, load=False, swashm_args="", markdown=False)
+        saved = {f: globals()[f] for f in ("run_cpu", "build_swashm")}
+        with tempfile.TemporaryDirectory() as d:
+            for slow in (1.045, 0.9):
+                noise = {}
+
+                def fake(cmd):
+                    k = os.path.basename(cmd[-2])[:-5]
+                    if cmd[-1] != str(table[k][0]):
+                        return 0.1, 0, f"checksum: {table[k][3]}\n"
+                    master = "swashm-master" in cmd[0]
+                    t = noise.setdefault((k, cmd[0]), [1.1, 1.0, 1.3] if
+                                         master else [1.2, 1.4, 1.0]).pop()
+                    return (t * (0.2 if master else 0.2 * slow), 0,
+                            f"checksum: {table[k][1]}\n")
+                globals()["run_cpu"] = fake
+                globals()["build_swashm"] = lambda b, *_, **__: b
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    cost(ns, names, table)
+                got = out.getvalue()
+                want(got, f"geomean <= 1.03x: {'FAIL' if slow > 1 else 'PASS'}"
+                          f" (geomean {slow:.4f}x", "best of 11 at")
+                path = os.path.join(d, "s")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(got)
+                rs = read_session(path)[2]
+                if rs != {k: slow for k in names}:
+                    errs.append(f"cost: {slow} read back as {rs}")
+        globals().update(saved)
     # tree_id tells sources apart, whatever their path, and ignores
     # what stage_remote would not copy.
     with tempfile.TemporaryDirectory() as d:

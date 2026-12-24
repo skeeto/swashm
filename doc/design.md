@@ -5163,16 +5163,16 @@ Each milestone's gate is a set of these (§12):
   against `--slice 2^62`, or `-O0` against `-O2`. `--cost master
   --against MASTER` times this tree's default build against the one
   in MASTER, a checkout of master (on `--host`, built there from a
-  copy too), and judges §10.3's 5% and rule R2's 2% (§10.2) on every
-  kernel, printing and judging ratios to 4 decimals; `--sessions F...`
-  reads three saved outputs of it and judges rule R1 (§10.3), a
-  majority of sessions per 2.0 kernel and all three for `tailcall`. It
+  copy too), and judges a session of §10.3's regression gate, its
+  geomean, printing and judging ratios to 4 decimals; `--sessions F...`
+  reads three saved outputs of it and judges the gate, each session's
+  geomean and each kernel's median over them. It
   gives no verdict unless the files are three distinct sessions (no
   two with identical rows), each naming the same candidate and master
   sources hash (`# candidate:` and `# master:` header lines, SHA-256 of
   src/, swashm.h, CMakeLists.txt and the bench driver; M9 fix bench
-  v1), each
-  best of 25 at niceness 0, of one GCC build on one host against one
+  v1), and not the same one for both, each
+  best of 11 at niceness 0, by one compiler on one host against one
   master: each output's `# session:` line (time and pid) must differ,
   and no two may print the same rows (a copied session). With `--host` the header samples the host's CPU load three
   times, 3 s apart after staging, and warns when every sample read is
@@ -5256,11 +5256,11 @@ The geometric mean is 5.7x native.
 from M10 by §10.3). After M5, M5's fuel target also passes if, in the
 same session as the failed `--cost fuel`, the candidate's fuel build is
 within 2% of master's fuel build on every kernel, best of 25 alternating
-(`run.py --cost master --against MASTER`, §10.1). The reason: the nofuel
-build is a reference, not a product, and a change can speed it alone; on
-biron at M7 gate round 8 m7's fuel build equalled master's (sha256 0.420
-s against 0.419 s) and only the nofuel build got faster, which failed
-the ratio.
+(`run.py --cost master --against MASTER`, §10.1, which judged it too until
+0.5.0). The reason: the nofuel build is a reference, not a product, and a
+change can speed it alone; on biron at M7 gate round 8 m7's fuel build
+equalled master's (sha256 0.420 s against 0.419 s) and only the nofuel
+build got faster, which failed the ratio.
 
 R2 under GCC on the M4 (M8 review; the owner accepted it on 2026-12-12;
 §17). There one session cannot decide R2: byte-identical arms, master
@@ -5270,10 +5270,11 @@ of 9 while run() was master's instruction for instruction (§10.3's R1
 reason says why). So for GCC builds on the M4, R2 is judged over R1's
 three sessions at R1's terms: the fuel target passes if the candidate,
 whose default build is its fuel build, passes R1 against master
-(`run.py --sessions`; each 2.0 kernel within 5% in a majority, 3.0's in
-all three), and each session's single-session R2 line is advisory.
-clang on the M4 and the pinned biron keep one session at 2% (biron's R2
-sessions sit within 0.4-1.5%, clang's master-against-master vm 0.996x).
+(`run.py --sessions` judged by it until 0.5.0; each 2.0 kernel within 5%
+in a majority, 3.0's in all three), and each session's single-session R2
+line is advisory. clang on the M4 and the pinned biron keep one session
+at 2% (biron's R2 sessions sit within 0.4-1.5%, clang's
+master-against-master vm 0.996x).
 A rerun of `--cost fuel` alone is not a rule: a gate may record one,
 but the verdict is the first run's or R2's.
 
@@ -5384,7 +5385,7 @@ It is not a feature, and the library has no switch to disable metering.
 - **Rule R1, GCC** (M6-M9; the owner's decision, 2026-12-10, M7; §17). For
   GCC builds on any host, a 2.0 kernel passes if it is within 5% of
   master in a majority of three independent sessions, each one as
-  above (`run.py --sessions S1 S2 S3` combines their saved outputs).
+  above (`run.py --sessions` judged by this rule until 0.5.0).
   R1 covers 2.0 kernels only: 3.0's `tailcall` keeps the single-session
   rule, so it must be within 5% in each of the three.
   The reason: under GCC one binary's vm time is bimodal within a
@@ -17035,3 +17036,11 @@ Additions from the review of this design, binding on implementers:
     for at least 8 bytes, since M4: in `swashm_Config` and
     `swashm_ExecConfig` 0 means the default. Both are usage errors now.
     `run/cap-zero`, `run/stack-zero`. `swashm-wasi` still does the same.
+  - **`run.py` still judged by M9's rules**, which §10.3's regression
+    gate replaced at M10. `--cost master` printed "§10.3 target ... PASS"
+    for a candidate 4.5% slower on every kernel, 1.5 times the geomean's
+    limit, and FAIL for one kernel at 1.07x, which the gate allows. And
+    `--sessions` refused every session of the gate: they are best of 11,
+    and it wanted 25 and GCC. Now both apply the gate, and a tree against
+    itself gets no verdict. `run.py --self-test` puts made-up timings
+    through both. R1 and R2 are out of the script.
