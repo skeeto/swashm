@@ -16198,3 +16198,8 @@ Additions from the review of this design, binding on implementers:
     IPA-SRA here, GCC 16 compiles `run()` to other code. On big-endian
     AArch64, add and mul go by lanes: their asm was wrong there with
     clang (§7.9). `unit_simd_exact`, `cross-beasm`, and `simdmix`.
+  - **`v128.const` stored its value in halves**, since M3, and the op
+    that reads it loads it whole, so it had to wait for both to reach the
+    cache. Now `CONSTV` copies it whole: `simdmix` takes 14% less time on
+    biron and `simd` 3%. `sha256` takes 4% more there, though its own
+    handlers are the same code: some moved by 8 bytes.

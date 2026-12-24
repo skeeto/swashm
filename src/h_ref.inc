@@ -173,8 +173,8 @@ REFBRENTRIES
 #endif
 
 L_CONSTV:                                   // cells 2-3: the LE image
-    OD = ip[2].k;
-    fp[ip[1].r.d+1] = ip[3].k;
+    SPANCHECK(ip[1].r.d, 2);                // whole: the next op loads it so
+    __builtin_memcpy(fp + ip[1].r.d, ip + 2, 16);
     NEXT(4);
 
 // The M entries and memx (h_mem.inc's MEMXENTRIES) sit here, between
