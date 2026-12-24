@@ -835,41 +835,52 @@ static ExnLanding exnsearchstart(swashm_Exec *x, b32 tail)
     return r;
 }
 
-// Search one frame, adding a unit to r->work for whatever it looks at:
-// the frame if left behind, each clause tested, and each try_table that
-// has none or that catchat stepped over. Were one kind free, a throw
-// could look at as many as there are frames times try_tables for nothing.
+// Search frames until the search is done or unwind has to look between
+// two: the fuel no longer covers it, or an interrupt is pending. At least
+// one, adding a unit to r->work for whatever it looks at: a frame left
+// behind, each clause tested, and each try_table that has none or that
+// catchat stepped over. Were one kind free, a throw could look at as
+// many as there are frames times try_tables for nothing.
 static void exnsearch(swashm_Exec *x, swashm_Tag *tag, ExnLanding *r)
 {
-    Code *c = r->inst ? codeat(r->inst->module, r->ip) : 0;
-    if (c && !r->skip) {
-        i32 cell = (i32)(r->ip - c->ir) - r->back;
-        for (Catch *k = catchat(c, cell, &r->work); k;
-             k = k->parent<0 ? 0 : c->catches+k->parent) {
-            r->work += !k->nclauses;
-            for (i32 i = 0; i < k->nclauses; i++) {
-                Clause *cl = c->clauses + k->clause + i;
-                r->work++;
-                if (cl->kind==CL_CATCHALL || cl->kind==CL_CATCHALLREF ||
-                    r->inst->tags[cl->tag]==tag) {
-                    r->code   = c;
-                    r->clause = cl;
-                    r->done   = 1;
-                    return;
+    ExnLanding l = *r;              // in registers
+    do {
+        Code *c = l.inst ? codeat(l.inst->module, l.ip) : 0;
+        if (c && c->ncatches && !l.skip) {
+            i32 cell = (i32)(l.ip - c->ir) - l.back;
+            i64 passed = 0;
+            for (Catch *k = catchat(c, cell, &passed); k;
+                 k = k->parent<0 ? 0 : c->catches+k->parent) {
+                l.work += !k->nclauses;
+                for (i32 i = 0; i < k->nclauses; i++) {
+                    Clause *cl = c->clauses + k->clause + i;
+                    l.work++;
+                    if (cl->kind==CL_CATCHALL || cl->kind==CL_CATCHALLREF ||
+                        l.inst->tags[cl->tag]==tag) {
+                        l.work  += passed;
+                        l.code   = c;
+                        l.clause = cl;
+                        l.done   = 1;
+                        *r = l;
+                        return;
+                    }
                 }
             }
+            l.work += passed;
         }
-    }
-    r->work++;                      // this frame is passed
-    r->skip = 0;
-    r->back = 1;
-    if (r->rec<=x->recs || (--r->rec)->ret==x->stub+2) {
-        r->done = 1;
-        return;
-    }
-    r->ip   = r->rec->ret;
-    r->fp   = r->rec->fp;
-    r->inst = r->rec->inst;
+        l.work++;                   // this frame is passed
+        l.skip = 0;
+        l.back = 1;
+        if (l.rec<=x->recs || (--l.rec)->ret==x->stub+2) {
+            l.done = 1;
+            break;
+        }
+        l.ip   = l.rec->ret;
+        l.fp   = l.rec->fp;
+        l.inst = l.rec->inst;
+    } while (l.work<=x->fuel &&
+             !__atomic_load_n(&x->interrupt, __ATOMIC_RELAXED));
+    *r = l;
 }
 
 // Is ip a host call made by a tail call (§11.1), whose frame Wasm has
