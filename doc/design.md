@@ -16635,3 +16635,11 @@ Additions from the review of this design, binding on implementers:
     calling Wasm's included. Since M16 they work on the suspended exec
     too, so the adapter reads all its stops the same way, with less code.
     `wasi-unit`'s `dap`, "fuel in a host call".
+  - **The standard streams were less under the debugger**, since M15: with
+    rights to read or write alone, `poll_oneoff`, `fd_filestat_get` and
+    `fd_fdstat_set_flags` gave `NOTCAPABLE` for them, where without
+    `--dap` they work, so a program that polls its input before it reads
+    took another way when debugged. They now have those rights
+    (`R_VIRT`), as a terminal's would but for `fd_filestat_set_times`,
+    and are always ready, as `dapio` never waits. `wasi-unit`'s `dap`,
+    "other calls on stdio".

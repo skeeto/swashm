@@ -1125,6 +1125,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/ops.wasm",    {dap_ops,    countof(dap_ops)}},
         {"prog/mounts.wasm", {dap_mounts, countof(dap_mounts)}},
         {"prog/deep.wasm",   {dap_deep,   countof(dap_deep)}},
+        {"prog/stdio.wasm",  {dap_stdio,  countof(dap_stdio)}},
         {"prog/empty.wasm",  "\0asm\1\0\0\0"},
         {"prog/in.txt",      "in\xe2\x82"},
     };
@@ -2538,6 +2539,13 @@ static void testdap(Fixture *t)
 {"event":"output","body":{"category":"stderr","output":" \ufffd\n"}}
 {"event":"output","body":{"category":"stdout","output":"\ufffd\ufffd"}}
 {"event":"exited","body":{"exitCode":3}}
+)J");
+
+    dap("other calls on stdio", "", R"J(
+{"command":"launch","arguments":{"program":"prog/stdio.wasm","stdin":"prog/in.txt"}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"exited","body":{"exitCode":0}}
 )J");
 
     dap("no stdin", "", R"J(

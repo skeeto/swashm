@@ -232,6 +232,8 @@ enum : u64 {
     R_TTY  = R_FD_READ | R_FD_WRITE | R_FD_FDSTAT_SET_FLAGS |
              R_FD_FILESTAT_GET | R_FD_FILESTAT_SET_TIMES |
              R_POLL_FD_READWRITE,   // wasi-libc's isatty: no seek, no tell
+    R_VIRT = R_FD_FDSTAT_SET_FLAGS | R_FD_FILESTAT_GET |
+             R_POLL_FD_READWRITE,   // --dap's stdio, and to read or write
 };
 
 enum : u8 {
@@ -1138,7 +1140,7 @@ static i32 fdfdstatsetflags(Wasi *w, Mem, Arena, u64 *a)
     }
     i32 os = (flags&FDF_APPEND   ? OS_APPEND   : 0) |
              (flags&FDF_NONBLOCK ? OS_NONBLOCK : 0);
-    i32 e  = os_setflags(w->os, f->h, os);
+    i32 e  = f->virt ? 0 : os_setflags(w->os, f->h, os);
     if (!e) {
         f->flags = (u16)flags;      // the syncs are done here, per write
     }
@@ -1184,7 +1186,12 @@ static i32 fdfilestatget(Wasi *w, Mem m, Arena a, u64 *args)
     } else if (!inrange(m, out, 64)) {
         return E_FAULT;
     }
-    Stat s = os_stat(w->os, a, f->h, {});
+    Stat s = {};
+    if (f->virt) {
+        s.nlink = 1;                // and the rest unknown
+    } else {
+        s = os_stat(w->os, a, f->h, {});
+    }
     if (s.err) {
         return s.err;
     }
@@ -1973,6 +1980,7 @@ struct Sub {
     i64 deadline;                   // monotonic ns
     u64 nbytes;
     i32 poll;                       // index in the Poll array, or -1
+    b32 now;                        // ready without asking the system
     u16 err;
     u8  type;
 };
@@ -2035,6 +2043,8 @@ static i32 polloneoff(Wasi *w, Mem m, Arena a, u64 *args)
                 s->err = E_BADF;
             } else if (!(f->base & R_POLL_FD_READWRITE)) {
                 s->err = E_NOTCAPABLE;
+            } else if (f->virt) {
+                s->now = 1;         // --dap's stdio never waits
             } else {
                 s->poll = npoll;
                 Poll *q = polls + npoll++;
@@ -2053,7 +2063,7 @@ static i32 polloneoff(Wasi *w, Mem m, Arena a, u64 *args)
         } else {
             s->err = E_INVAL;
         }
-        ready |= !!s->err;
+        ready |= s->err || s->now;
     }
 
     for (;;) {
@@ -2083,7 +2093,7 @@ static i32 polloneoff(Wasi *w, Mem m, Arena a, u64 *args)
     for (u32 i = 0; i < n; i++) {
         Sub *s  = subs + i;
         Poll *q = s->poll>=0 ? polls+s->poll : 0;
-        if (!s->err && !(q && q->ready) &&
+        if (!s->err && !s->now && !(q && q->ready) &&
             !(s->deadline>=0 && s->deadline<=now)) {
             continue;
         }
@@ -2683,12 +2693,12 @@ static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
     for (i32 i = 0; i < 3; i++) {
         i32    fd = newfd(w);
         Handle s  = w->dap ? Handle{} : os_stdio(w->os, i);
-        if (w->dap) {               // dapio's: read or write, no more
+        if (w->dap) {               // dapio's: no handle
             Fd *f   = w->fds + fd;
             f->h    = -1;
             f->type = FT_CHAR;
             f->tty  = 1;
-            f->base = i ? R_FD_WRITE : R_FD_READ;
+            f->base = R_VIRT | (i ? R_FD_WRITE : R_FD_READ);
             f->keep = 1;
             f->virt = (u8)(1 + i);  // its stream, wherever fd_renumber
             f->open = 1;            // moves it
