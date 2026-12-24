@@ -199,11 +199,6 @@
 //             hold: [anyref] -> [i32], roots the word (swashm_root)
 //             held: [i32] -> [anyref], a root's word (swashm_rootget)
 //             unhold: [i32] -> [], drops a root (swashm_unroot)
-//             A host's throw is a rethrow at its call site, which no
-//             stop there can resume (swashm.h), so throw and rethrow
-//             first give the exec the budget's rest, as before a
-//             nested call: under --chunk the action runs unchunked
-//             from there.
 //
 // Output, all on standard output (usage errors go to standard error):
 //
@@ -2534,10 +2529,7 @@ static i32 hostreenter(swashm_Call *call)
 }
 
 // swashm.throw: [i32] -> [], throws a new exception of swashm.tag with
-// the argument (3.0). A host's throw is a rethrow at its call site,
-// which can't stop resumably (swashm.h), so before it the exec gets the
-// budget's rest, as before a nested call, and under --chunk the action
-// runs unchunked from there.
+// the argument (3.0).
 static i32 hostthrow(swashm_Call *call)
 {
     File      *f   = (File *)call->user;
@@ -2547,8 +2539,6 @@ static i32 hostthrow(swashm_Call *call)
     u64 exn = f->tag ? swashm_newexn(f->store, f->tag, &arg, 1) : 0;
     if (!exn) {
         return swashm_trap(call, swashm_str("swashm.throw: no exception"));
-    } else if (call->exec == f->exec) {
-        unpool(f, call->exec);
     }
     return swashm_throw(call, exn);
 }
@@ -2567,14 +2557,9 @@ static i32 hostnewexn(swashm_Call *call)
 
 // swashm.rethrow: [exnref] -> [], throws the exception the word names,
 // whatever made it (3.0); for a null or stale word, swashm_throw's
-// BADCALL, it traps "swashm.rethrow: bad word". The budget as for
-// swashm.throw.
+// BADCALL, it traps "swashm.rethrow: bad word".
 static i32 hostrethrow(swashm_Call *call)
 {
-    File *f = (File *)call->user;
-    if (call->exec == f->exec) {
-        unpool(f, call->exec);
-    }
     i32 r = swashm_throw(call, call->slots[0]);
     if (r == SWASHM_BADCALL) {
         return swashm_trap(call, swashm_str("swashm.rethrow: bad word"));

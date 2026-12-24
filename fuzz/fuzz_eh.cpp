@@ -12,18 +12,14 @@
 //   O  optimized, the same;
 //   S  optimized and sliced, as fuzz_resume's B: yields that stop,
 //      interrupts, and the same CALLFUEL in pieces at each OUTOFFUEL
-//      stop, so that stops land on throws, landings and collections,
-//      and resume from them (a host function that throws unpools
-//      first: smith.cpp's unpool); only when reentry uses the side
-//      exec, as in fuzz_resume, since a nested stop on the caller's
-//      exec cannot resume (§2.2); an interrupt at a host function's
-//      rethrow may end S's instantiation or call, not resumable, where
-//      O goes on (§11.7, smith.cpp's rethrowstop): then S and C stop
-//      for good, and P and O alone go on (sgone); for half the inputs
-//      with interrupts, the throw host also interrupts S as it throws,
-//      half the time (Host.throwints), so that two host throws pass
-//      with an interrupt pending, as in a loop that catches them, which
-//      smith's code alone rarely makes;
+//      stop, so that stops land on throws, a host function's too,
+//      landings and collections, and resume from them; only when reentry
+//      uses the side exec, as in fuzz_resume, since a nested stop on the
+//      caller's exec cannot resume (§2.2); for half the inputs with
+//      interrupts, the throw host also interrupts S as it throws, half
+//      the time (Host.throwints), so that the throw stops for that, as
+//      often as a loop catches one, which smith's code alone rarely
+//      makes;
 //   C  as S, and with S, but collecting its heap at every stop, until
 //      that has cost STOPWORK (smith.cpp's Slicer.collect), the stopped
 //      frames' reference maps and arguments then roots; with SHAPES at
@@ -309,14 +305,6 @@ static b32 tracks(Run *s, Outcome *a, Run *c, Outcome *b, i32 call)
     return 1;
 }
 
-// S's instantiation or call ended by an interrupt at a host function's
-// rethrow (§11.7), which checktop excused: O, never interrupted, goes
-// on, so S (and C with it) can be compared no further.
-static b32 sgone(swashm_Result res)
-{
-    return res.status==SWASHM_INTERRUPTED && !res.resumable;
-}
-
 // The result's exception, if its status has one.
 static u64 exnof(swashm_Result res)
 {
@@ -406,8 +394,6 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             s.r.host.throwints = at ? &ts : 0;
             c.r.host.throwints = at ? &tc : 0;
         }
-        s.r.host.slicer = &sl;
-        c.r.host.slicer = &slc;
     }
 
     // Instantiation: P and O at once, S and C sliced from no fuel
@@ -430,10 +416,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         r->inst  = inits[i].instance ? inits[i].instance : r->inst;
     }
     b32 ctrack = nruns == 4;            // C goes on as S does: see tracks
-    b32 gone   = nruns==4 && sgone(inits[2]);
-    if (gone) {
-        ctrack = 0;
-    } else if (nruns == 4) {
+    if (nruns == 4) {
         i64 co = CALLFUEL - oo.fuel + o.r.host.sidefuel;
         i64 cs = sl.given - is[2].fuel + s.r.host.sidefuel;
         if (!sameoutcome(&oo, is+2) || co!=cs) {
@@ -449,7 +432,6 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         heapcheck(runs[i], exnof(inits[i]));
         ready(&runs[i]->r);
     }
-    nruns = gone ? 2 : nruns;
 
     Exports e = exportsof(mo);
     b32 live = swashm_instancestate(o.r.inst)==SWASHM_READY && e.n;
@@ -494,16 +476,15 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             throws[0]!=throws[1]) {
             differ("plain and optimized calls differ", oc+0, oc+1, call);
         }
-        gone = nruns==4 && sgone(rr[2]);
-        if (nruns==4 && !gone && (!sameoutcome(oc+1, oc+2) ||
-                                  consumed[1]!=consumed[2])) {
+        if (nruns==4 && (!sameoutcome(oc+1, oc+2) ||
+                         consumed[1]!=consumed[2])) {
             fprintf(stderr, "fuzz_eh: consumed %lld unsliced, %lld sliced\n",
                     (long long)consumed[1], (long long)consumed[2]);
             differ("unsliced and sliced calls differ", oc+1, oc+2, call);
         }
         i64 nc = p.r.host.collected;
         check(nc==o.r.host.collected &&
-              (nruns<4 || gone || nc==s.r.host.collected),
+              (nruns<4 || nc==s.r.host.collected),
               "host functions collected unlike");
         b32 cthis = ctrack;
         ctrack = ctrack && tracks(&s.r, oc+2, &c.r, oc+3, call);
@@ -511,7 +492,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         for (swashm_Size i = 0; i < ne; i++) {
             u64 kp = globalkey(&p.r, i);
             check(kp==globalkey(&o.r, i) &&
-                  (nruns<4 || gone || kp==globalkey(&s.r, i)) &&
+                  (nruns<4 || kp==globalkey(&s.r, i)) &&
                   (!ctrack || kp==globalkey(&c.r, i)), "globals differ");
         }
         for (i32 i = 0; i < nruns; i++) {
@@ -522,7 +503,6 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             }
             heapcheck(runs[i], exnof(rr[i]));
         }
-        nruns = gone ? 2 : nruns;
     }
     u64 h = statehash(&p.r);
     check(h==statehash(&o.r) && (nruns<4 || h==statehash(&s.r)) &&

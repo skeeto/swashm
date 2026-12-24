@@ -22,13 +22,12 @@
 // views read.
 //
 // Abort. A hook's ABORT sets dbgabort, the pause and the interrupt: every
-// site and every refill then ends the activation running, INTERRUPTED
-// with noresume, and dbgsettle re-arms the interrupt as each nested
-// activation ends; enter (api.cpp) makes the status of any activation
-// that ends while dbgabort is set INTERRUPTED, for one that reached no
-// site or charge, so the host function between cannot swallow it. The
-// outermost one's end clears it all, and enter never suspends an
-// aborted call.
+// site and every refill then ends the activation running, INTERRUPTED,
+// and dbgsettle re-arms the interrupt as each nested activation ends;
+// enter (api.cpp) makes the status of any activation that ends while
+// dbgabort is set INTERRUPTED, for one that reached no site or charge, so
+// the host function between cannot swallow it. The outermost one's end
+// clears it all, and enter never suspends an aborted call.
 //
 // Views. The walk lists the live stack as swashm_backtrace lists a stop's
 // (api.cpp), from x->r and x->depth, with each frame's slots and, for
@@ -43,12 +42,6 @@
 
 
 // Events
-
-static i32 dbgaborted(swashm_Exec *x)
-{
-    x->noresume = 1;
-    return SWASHM_INTERRUPTED;
-}
 
 static void dbgarm(swashm_Exec *x)
 {
@@ -91,7 +84,7 @@ static i32 dbgcall(swashm_Exec *x, swashm_DebugEvent *e, u64 *payload)
     }
     x->dbgabort = 1;
     dbgarm(x);
-    return dbgaborted(x);
+    return SWASHM_INTERRUPTED;
 }
 
 // A PROBE that took its slow path: its site's marks decide the event,
@@ -99,7 +92,7 @@ static i32 dbgcall(swashm_Exec *x, swashm_DebugEvent *e, u64 *payload)
 static i32 dbgprobe(swashm_Exec *x)
 {
     if (x->dbgabort) {
-        return dbgaborted(x);
+        return SWASHM_INTERRUPTED;
     }
     Cell *ip    = x->r.ip;
     i32   marks = x->r.inst->dbgsites[ip[1].w.lo];
@@ -120,7 +113,7 @@ static i32 dbgprobe(swashm_Exec *x)
 static i32 dbgfuel(swashm_Exec *x, i64 need)
 {
     if (x->dbgabort) {
-        return dbgaborted(x);
+        return SWASHM_INTERRUPTED;
     }
     swashm_DebugEvent e = {};
     e.event = SWASHM_EV_OUTOFFUEL;
@@ -140,7 +133,7 @@ static i32 dbgthrow(swashm_Exec *x, swashm_Tag *tag, u64 *payload,
                     b32 caught)
 {
     if (x->dbgabort) {
-        return dbgaborted(x);
+        return SWASHM_INTERRUPTED;
     }
     swashm_DebugEvent e = {};
     e.event  = SWASHM_EV_THROW;

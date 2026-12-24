@@ -533,11 +533,10 @@ long long swashm_fuel(swashm_Exec *);
 // one call that may come from another thread. Only that stop clears the
 // request: one still pending at another stop, or when a call returns,
 // stops a later resume or call at its first refill. A throw (3.0) counts
-// as a refill, and so does each frame it searches for a handler. What a
-// host function throws can't stop there, since a resume would call the
-// host function again: after about a slice of such searches, one throw's
-// or a loop's that catches them, the call ends with SWASHM_INTERRUPTED,
-// not resumable. Anything but an exec is ignored.
+// as a refill, and so does each frame it searches for a handler. In a
+// nested call, which can't resume, what a host function throws goes on to
+// its handler first, but for about a slice of such searches at most, one
+// throw's or a loop's that catches them. Anything but an exec is ignored.
 void swashm_interrupt(swashm_Exec *);
 
 
@@ -765,14 +764,15 @@ typedef struct {
                                     //   for what that owes so far, then
                                     //   for its landing, which is paid
                                     //   whole or not at all). A resumable
-                                    //   stop in a host function needs what
-                                    //   that has spent, too, as it runs
-                                    //   again from its start: with need it
-                                    //   gets past the step if it does the
-                                    //   same again (doc/embedding.md has
-                                    //   more on one that sets the fuel). 0
-                                    //   if it stopped by itself, with
-                                    //   nothing to pay
+                                    //   stop in a host function, but not
+                                    //   in its throw, needs what that has
+                                    //   spent, too, as it runs again from
+                                    //   its start: with need it gets past
+                                    //   the step if it does the same
+                                    //   again (doc/embedding.md has more
+                                    //   on one that sets the fuel). 0 if
+                                    //   it stopped by itself, with nothing
+                                    //   to pay
     swashm_Str         message;     // static, or a host's trap text that
                                     //   lives until the exec runs again
     swashm_Instance   *instance;    // instantiate: the instance, also when
@@ -982,9 +982,9 @@ void swashm_abandon(swashm_Exec *);
 // goes, before each frame for those so far. When the fuel can't pay, it
 // spends what it can on the search, then on the collections, and stops
 // with SWASHM_OUTOFFUEL, nothing else changed, resumable as any stop:
-// the resume goes on from there, and may stop again. But a rethrow at a
-// host call site can't rerun the host function, so there such a stop
-// ends the call, not resumable.
+// the resume goes on from there, and may stop again. So does what a host
+// function throws, at its call: the function, which has returned, isn't
+// called again.
 
 // A new exception with a tag of this store and typed arguments, as the
 // tag's type says, references checked; or 0 on OOM, misuse, or a type
@@ -1232,7 +1232,9 @@ typedef struct {
 // makes up, or gets for misuse (BADCALL), counts as passed on if that
 // call ended with the same. There are none after a call or instantiation
 // that succeeded, that failed before it ran anything, or whose segment
-// trapped; misuse leaves the last ones. Valid until the exec runs again.
+// trapped; misuse leaves the last ones. While its throw is stopped, a host
+// function is the innermost, whatever it throws. Valid until the exec runs
+// again.
 swashm_Size swashm_backtrace(swashm_Exec *, swashm_Frame *, swashm_Size cap);
 
 

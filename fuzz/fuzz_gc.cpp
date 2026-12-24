@@ -19,14 +19,13 @@
 //      that stops land on allocations and the collections they run,
 //      and resume from them; only when reentry uses the side exec,
 //      since a nested stop on the caller's exec cannot resume (§2.2);
-//      an interrupt at a host function's rethrow may end S for good
-//      (fuzz_eh's sgone), after which P, O and T alone go on; for three
-//      inputs in four (by a hash of the bytes, as T's mode) S collects at
-//      its stops, major, minor or by turns with the exception heap
-//      (smith.cpp's stopcollect), until that has cost STOPWORK, and stops
-//      at every charge now and then, FINE times a call (Slicer.fine), so
-//      that the collector reads the maps of cells where no allocation is;
-//      its fuel is then its own, and it is compared as T is;
+//      for three inputs in four (by a hash of the bytes, as T's mode) S
+//      collects at its stops, major, minor or by turns with the
+//      exception heap (smith.cpp's stopcollect), until that has cost
+//      STOPWORK, and stops at every charge now and then, FINE times a
+//      call (Slicer.fine), so that the collector reads the maps of cells
+//      where no allocation is; its fuel is then its own, and it is
+//      compared as T is;
 //   T  optimized under stress mode (swashm_Test.gcstress: every
 //      allocation that can collect does, the heap verified before and
 //      after each collection), the hook set around T's own work alone;
@@ -377,7 +376,6 @@ static u64 foldon(GcRun *g, swashm_Exec *x, swashm_Func *reader, u64 w)
         // host function's, with no refill after it) stops the reader
         // at its first refill, as swashm_interrupt documents: take it,
         // as drive does, and read on.
-        rethrowstop(x, s);
         s = swashm_resume(x);
     }
     stress(0);
@@ -681,7 +679,6 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         if (sl.interruptpct) {
             s.r.host.interrupts = &hs;
         }
-        s.r.host.slicer = &sl;
     }
 
     Exports e  = exportsof(mo);
@@ -744,9 +741,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         s.r.inst = s.r.init.instance ? s.r.init.instance : s.r.inst;
         i64 co = CALLFUEL - oo.fuel + o.r.host.sidefuel;
         i64 cs = sl.given - os.fuel + s.r.host.sidefuel;
-        if (os.status==SWASHM_INTERRUPTED && !os.resumable) {
-            strack = 0;             // fuzz_eh's sgone
-        } else if (sl.collect) {
+        if (sl.collect) {
             strack = ttracks(&o, &oo, &s, &os, -1);
         } else if (!sameoutcome(&oo, &os) || co!=cs) {
             differ("unsliced and sliced instantiations differ", &oo, &os,
@@ -861,9 +856,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             differ("plain and optimized calls differ", oc+0, oc+1, call);
         }
         if (strack) {
-            if (rr[2].status==SWASHM_INTERRUPTED && !rr[2].resumable) {
-                strack = 0;
-            } else if (sl.collect) {
+            if (sl.collect) {
                 strack = ttracks(&o, oc+1, &s, oc+2, call);
             } else if (!sameoutcome(oc+1, oc+2) || consumed[1]!=consumed[2]) {
                 fprintf(stderr, "fuzz_gc: consumed %lld unsliced, %lld "

@@ -1730,20 +1730,19 @@ struct ExecObj {
     u64              exn;       // 3.0: exception in flight or uncaught, a
                                 //   root: swashm_throw's, a nested call's
                                 //   uncaught, Result.exn. Cleared by a
-                                //   call or resume (invoke, resume), a
-                                //   host function returning OK
-                                //   (callhostfn) and a catch (unwind)
+                                //   call or resume (invoke, resume, but
+                                //   for rethrow), a host function
+                                //   returning OK (callhostfn) and a
+                                //   catch (unwind)
     i64              debt;      // 3.0: collection fuel not yet charged
                                 //   (work / EXN_WORKFUEL), paid by the
                                 //   charge of the op that caused it, or
                                 //   as far as the fuel goes when that
                                 //   doesn't go on (runpay), the rest kept
                                 //   only over a resumable stop, or owed
-    b32              noresume;  // 3.0: run()'s stop ends the call even in
-                                //   the bottom activation: unwind's, of a
-                                //   rethrow at a host call (§16 question
-                                //   12), or the debug hook's abort. enter
-                                //   clears it
+    b32              rethrow;   // 3.0: suspended in the throw of a host
+                                //   function that has returned: a resume
+                                //   goes on throwing exn (runpay)
     b32              exnpend;   // 3.0: a host function's bare EXCEPTION
                                 //   throws exn: swashm_throw set it, or
                                 //   the last nested call or instantiation
@@ -1764,9 +1763,10 @@ struct ExecObj {
     b32              noroom;    // 3.0: stopped to pay x->debt, for which
                                 //   there was too little fuel, though the
                                 //   call has failed: no room (runpay)
-    i64              intwait;   // 3.0: what host throws cost since unwind
-                                //   found an interrupt pending; whatever
-                                //   consumes it clears this
+    i64              intwait;   // 3.0: what host throws in nested calls
+                                //   cost since unwind found an interrupt
+                                //   pending; whatever consumes it clears
+                                //   this
     // M14 (debug.cpp): the debug hook and the probes' state. A PROBE
     // stops if its site is marked SWASHM_MARK_BREAK, if dbgpause is set,
     // or if run()'s rec is at or below dbgbound and the site has every
@@ -1790,6 +1790,9 @@ struct ExecObj {
     // activation ends with one at most, so there is room
     i32              nkept;
     b32              exnthrown; // exn is swashm_throw's, no Result.exn
+    Regs             thrown;    // rethrow: stop, for stopdepth throwndepth,
+    i32              throwndepth;   // as a nested call that ended with exn
+                                    //   left it; 0 if none did
     i32              startdepth;    // depth in the activation that runs
                                     //   starting's start function
     i64              owed;      // 3.0: what nested calls that are over
@@ -2505,7 +2508,7 @@ static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
 // to settle. dbgfuel serves a throw that x->fuel can't pay (in unwind):
 // OK once the hook brought need and what x owes, else OUTOFFUEL. dbgthrow
 // precedes an exception's unwinding. Both return SWASHM_OK to go on, else
-// SWASHM_INTERRUPTED: an abort, the call to end, noresume set.
+// SWASHM_INTERRUPTED: an abort (dbgabort), the call to end.
 // dbgsettle settles x's debug state as activation d ends (enter).
 // dbgoffset: the offset of a debug module's instruction holding a cell
 // of c, by binary search of its sites, for swashm_backtrace (M16: the
@@ -2583,23 +2586,23 @@ static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
 //                      be paid: what there was has gone to the search,
 //                      x->need is what is still unpaid, and nothing else
 //                      changed. The landing's charge is paid whole or
-//                      not at all, so x->fuel may have some of it. At a
-//                      host call also x->noresume
-//   SWASHM_INTERRUPTED an interrupt was pending: at THROW or THROWREF,
-//                      before the search or between two of its frames,
-//                      those searched paid and nothing else changed; at
-//                      a host call only once host throws charged a slice
+//                      not at all, so x->fuel may have some of it
+//   SWASHM_INTERRUPTED an interrupt was pending, before the search or
+//                      between two of its frames: those searched paid,
+//                      and nothing else changed. For UW_HOST in a nested
+//                      activation only once host throws charged a slice
 //                      (x->intwait) since it was found, this one's
-//                      search so far included, and with x->noresume
+//                      search so far included
 //   SWASHM_TRAP        x->trap: NULLEXN for a null throw_ref, INTERNAL
 //                      for a word exnget rejects
 //   SWASHM_OOM         no room for an object, even after collecting
 // For every status but OK, x->r is as run() synced it, at the throw.
 // The charge is taken from x->fuel directly, as a refill. A resumable
-// stop (OUTOFFUEL or INTERRUPTED at a throw in the bottom activation)
-// keeps the search as far as it came (x->landing), and the rerun goes on
-// from there; any other outcome drops it. x->debt may be left with any
-// status but OK, for runpay (api.cpp).
+// stop (OUTOFFUEL or INTERRUPTED in the bottom activation) keeps the
+// search as far as it came (x->landing), and the rerun goes on from
+// there: run()'s, or for UW_HOST, which sets x->rethrow, runpay's. Any
+// other outcome drops it. x->debt may be left with any status but OK, for
+// runpay (api.cpp).
 //
 // exnnew makes an object of tag t holding t's parameter slots from
 // payload, already checked, and returns its handle, or 0 when the heap

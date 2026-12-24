@@ -448,7 +448,7 @@ static void forgefill(Arena a)
 
 static void checkresult(swashm_Result r, i64 fuel, Run *run)
 {
-    checktop(run->x, r);            // a known status, never BADCALL
+    checktop(r);                    // a known status, never BADCALL
     if (r.status == SWASHM_TRAP) {
         check(r.trap>=SWASHM_TRAP_UNREACHABLE &&
               r.trap<=SWASHM_TRAP_NULLI31, "unknown trap code");

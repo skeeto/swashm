@@ -256,7 +256,7 @@ static swashm_Result dsettle(Run *r, swashm_Result res)
             continue;
         }
         check(!dfz.pending, "a suspension that didn't stop");
-        checktop(r->x, res);
+        checktop(res);
         if (res.status!=SWASHM_YIELDED || !res.resumable) {
             return res;
         }

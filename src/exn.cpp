@@ -1011,18 +1011,18 @@ static i32 exnshort(swashm_Exec *x, ExnLanding *l, i64 due)
 // Stop the throw at x->r with status, its search paid as far as the fuel
 // went. A resume goes on from l; when none can, the call ends, and the
 // rest of the search is runpay's, with the debt.
-static i32 exnstop(swashm_Exec *x, ExnLanding *l, b32 bottom, i32 status)
+static i32 exnstop(swashm_Exec *x, ExnLanding *l, i32 how, i32 status)
 {
     STEPADD(debt, l->work);
-    if (bottom && !x->noresume) {   // (else the debug hook aborted)
+    if (x->depth==1 && !x->dbgabort) {
         x->landing = *l;
         x->landip  = x->r.ip;
         x->landfp  = x->r.fp;
         x->landrec = x->r.rec;
+        x->rethrow = how == UW_HOST;
     } else {
-        x->debt    += l->work;
-        x->landip   = 0;
-        x->noresume = 1;            // a rerun would call the host again
+        x->debt  += l->work;
+        x->landip = 0;
     }
     return status;
 }
@@ -1047,15 +1047,19 @@ static i32 exnstop(swashm_Exec *x, ExnLanding *l, b32 bottom, i32 status)
 // calls a host function that throws, never reaches a charge, so a loop
 // of them would never see an interrupt there. So THROW and THROWREF
 // look first, as refuel does, and before each frame, and stop with only
-// fuel spent, resumable like any stop at a charging instruction. A host
-// call can't be rerun, so there a pending interrupt waits for the
-// landing's next charge, and only once host throws have charged a whole
-// slice since it was found, this one's search so far included, does the
-// call end, not resumable, as for an unpayable rethrow there.
+// fuel spent, resumable like any stop at a charging instruction, and so
+// does a host function's throw in the bottom activation. Nothing resumes
+// a nested one, and its host function has already run. So there a pending
+// interrupt waits for the landing's next charge, and ends the nested call
+// only once host throws have charged a whole slice since it was found,
+// this one's search so far included.
 //
-// Resuming. Only a stop at THROW or THROWREF in the bottom activation
-// can resume, and the resume reruns the throw on frames frozen since.
-// That stop keeps the search (x->landing, its throw's registers as the
+// Resuming. Only a stop in the bottom activation can resume, and the
+// resume goes on with the throw on frames frozen since: run() reruns a
+// THROW or THROWREF, and for a host function's throw x->rethrow has
+// runpay (api.cpp) come here first, with the exception still in x->exn,
+// since a rerun of the call would run the host function again. The stop
+// keeps the search (x->landing, its throw's registers as the
 // key), done or not, and what is left of the debt; every other outcome
 // drops the one, and leaves the other to runpay, and execreset drops both
 // when a suspended call is abandoned. So the resumes of one throw search
@@ -1072,15 +1076,13 @@ static i32 unwind(swashm_Exec *x, i32 how)
     u64           word    = 0;
     Exn          *o       = 0;
     b32           tail    = 0;
-    b32           bottom  = x->depth==1 && how!=UW_HOST;
+    b32           stops   = x->depth==1 || how!=UW_HOST;
     b32           intr    = __atomic_load_n(&x->interrupt, __ATOMIC_RELAXED);
-    if (intr && (how!=UW_HOST || x->intwait>=x->slice)) {
+    if (intr && (stops || x->intwait>=x->slice)) {
         __atomic_store_n(&x->interrupt, 0, __ATOMIC_RELAXED);
         x->intwait = 0;
-        if (!bottom) {
-            x->noresume = 1;        // a rerun would call the host again
-            x->landip   = 0;
-        }
+        x->rethrow = x->depth==1 && how==UW_HOST;
+        x->landip  = x->depth==1 ? x->landip : 0;
         return SWASHM_INTERRUPTED;
     } else if (!intr) {
         x->intwait = 0;
@@ -1127,26 +1129,25 @@ static i32 unwind(swashm_Exec *x, i32 how)
     while (!l.done) {
         i32 status = l.work>x->fuel ? exnshort(x, &l, 0) : SWASHM_OK;
         intr = __atomic_load_n(&x->interrupt, __ATOMIC_RELAXED);
-        if (status==SWASHM_OK && intr &&
-            (how!=UW_HOST || x->intwait>=x->slice)) {
+        if (status==SWASHM_OK && intr && (stops || x->intwait>=x->slice)) {
             __atomic_store_n(&x->interrupt, 0, __ATOMIC_RELAXED);
             x->intwait = 0;
             status     = SWASHM_INTERRUPTED;
             exnpay(x, &l);
         }
         if (status != SWASHM_OK) {
-            return exnstop(x, &l, bottom, status);
+            return exnstop(x, &l, how, status);
         }
         i64 work = l.work;
         exnsearch(x, tag, &l);
         if (intr) {
-            x->intwait += l.work - work;    // a host throw's
+            x->intwait += l.work - work;    // a nested host throw's
         }
     }
     if (!told && x->dbghook) {
         exnpay(x, &l);                  // so that the hook sees it paid
         if (dbgthrow(x, tag, payload, l.clause!=0)) {   // M14: aborted
-            return exnstop(x, &l, bottom, SWASHM_INTERRUPTED);
+            return exnstop(x, &l, how, SWASHM_INTERRUPTED);
         }
     }
     x->landip = 0;
@@ -1176,7 +1177,7 @@ static i32 unwind(swashm_Exec *x, i32 how)
     if (l.work+due > x->fuel) {
         i32 status = exnshort(x, &l, due);
         if (status != SWASHM_OK) {
-            return exnstop(x, &l, bottom, status);
+            return exnstop(x, &l, how, status);
         }
     }
 
@@ -1185,7 +1186,7 @@ static i32 unwind(swashm_Exec *x, i32 how)
     STEPADD(debt, -x->debt);
     x->debt  = 0;
     if (intr) {
-        x->intwait += due;          // a host throw, interrupt pending
+        x->intwait += due;          // a nested host throw's, as above
     }
     if (made) {
         word = exnalloc(s, tag, payload);

@@ -3200,9 +3200,8 @@ static u64 unit_m10word;
 
 // By unit_m10mode: 0 return OK, after throwing unit_m10word; 1 throw it;
 // 2 return EXCEPTION with nothing pending; 3 return the word as a result;
-// 4 stop with OUTOFFUEL marked noresume, as unwind's unpayable rethrow at
-// a host call; 5 yield, unless resumed. Every mode takes three pins
-// first, as swashm_newexn would.
+// 5 yield, unless resumed. Every mode takes three pins first, as
+// swashm_newexn would.
 static int unit_hostm10(swashm_Call *call)
 {
     unit_hostcalls++;
@@ -3219,12 +3218,6 @@ static int unit_hostm10(swashm_Call *call)
     case 3:
         call->slots[0] = unit_m10word;
         return SWASHM_OK;
-    case 4:
-        x->noresume = 1;
-        x->fuel     = 0;
-        x->had      = 0;                    // no rerun to pay for
-        x->need     = 1;
-        return SWASHM_OUTOFFUEL;
     case 5:
         return call->resumed ? SWASHM_OK : SWASHM_YIELDED;
     }
@@ -3422,15 +3415,26 @@ static void unit_storem10()
     r = swashm_resume(x);
     expect(r.status==SWASHM_OK && !x->exn && s->exns.npins==npins);
 
-    // An unpayable rethrow at a host call ends the call even in the
-    // bottom activation: not resumable, and the mark goes
-    unit_m10mode = 4;
-    r = swashm_call(x, fv, 0, 0, 0, 0);
-    expect(r.status==SWASHM_OUTOFFUEL && !r.resumable && r.need==1);
-    expect(x->state==EXEC_IDLE && !x->noresume);
-    expect(s->exns.npins == npins);
-    expect(swashm_resume(x).status == SWASHM_BADCALL);
-    swashm_setfuel(x, SWASHM_FUELMAX);
+    // A throw that an interrupt stops is resumable, its exception still
+    // pending, and abandoning the call drops that
+    unit_m10word = w;
+    unit_m10mode = 1;
+    for (i32 i = 0; i < 2; i++) {
+        i32 calls = unit_hostcalls;
+        swashm_interrupt(x);
+        r = swashm_call(x, fv, 0, 0, 0, 0);
+        expect(r.status==SWASHM_INTERRUPTED && r.resumable && x->exn==w);
+        expect(x->rethrow && s->exns.npins==npins);
+        if (i) {
+            swashm_abandon(x);
+            expect(!x->rethrow && !x->exn);
+        } else {
+            r = swashm_resume(x);
+            expect(r.status==SWASHM_EXCEPTION && r.exn==w && !x->rethrow);
+        }
+        expect(x->state==EXEC_IDLE && unit_hostcalls==calls+1);
+        expect(swashm_resume(x).status == SWASHM_BADCALL);
+    }
 
     // Without a heap, swashm_newexn makes one if exnnew does
     u64 w2 = swashm_newexn(s2, tag2, 0, 0);

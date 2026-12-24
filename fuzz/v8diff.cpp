@@ -2283,9 +2283,7 @@ static int reenter(swashm_Call *c)
         sidetrap = x==c->exec ? sidetrap : trapof(x, r);
         return r.status;
     case SWASHM_EXCEPTION:
-        unpool(h, c->exec);
-        return hostthrew(c->exec, x==c->exec ? r.status
-                                             : swashm_throw(c, r.exn));
+        return x==c->exec ? r.status : swashm_throw(c, r.exn);
     }
     nested = r.status;
     return swashm_trap(c, swashm_str("a nested call ran out of something"));
@@ -2610,7 +2608,6 @@ static b32 runmode(Text *t, Module *m, Plan *plan, Bytes wasm, Bytes maker,
     b32           linked = relink(&r, m);
     swashm_Result res    = r.init;
     if (mode->stops) {
-        r.host.slicer = &sl;
         res = drive(&sl, &r, res);
     } else {
         res = finish(&r, res);

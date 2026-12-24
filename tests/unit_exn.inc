@@ -68,6 +68,7 @@ struct ExnUnit {
     u64              seen[4];       // after its collection: words alive
     swashm_TestExn   collected;
     i32              nested;
+    i64              intwait;       // the exec's after it
 };
 static ExnUnit eu;
 
@@ -309,6 +310,11 @@ static i32 euhost(swashm_Call *call)
         return SWASHM_EXCEPTION;
     case 6:                             // raise an interrupt, return
         swashm_interrupt(x);
+        return SWASHM_OK;
+    case 9:                             // a nested call, swallowed, of
+        eu.mode    = 7;                 //   one that calls this again
+        eu.nested  = invoke(x, eu.fptrs[eu.nested], x->r.top);
+        eu.intwait = x->intwait;
         return SWASHM_OK;
     case 8:                             // a nested call, swallowed
         eu.nested = invoke(x, eu.fptrs[eu.nested], x->r.top);
@@ -810,8 +816,9 @@ static void unit_exnthrow()
     expect(eucall(fh)==SWASHM_OK && x->stack[0]==thrown);
     expect(x->fuel == 1000 - (1 + 1 + 1 + 1)); // a frame passed, a clause
 
-    // An interrupt raised during the throw stops at the landing's first
-    // charge, after the catch, and the resume finishes
+    // An interrupt that a host function raises before it throws stops at
+    // the throw, the exception still a root. The resume finishes, and
+    // doesn't run the function again, which would return to a trap
     i32 fi = eufunc(EU_TII, 8, 1);
     ip = euop(IR_CALLX, 2);          ip[1].ri.d = 2;  ip[1].ri.i = host;
     ip = euop(IR_TRAP, 2);           ip[1].w.lo = SWASHM_TRAP_UNREACHABLE;
@@ -820,10 +827,15 @@ static void unit_exnthrow()
     eucatch(eucode(fi), 0, 2, -1);
     euclause(eucode(fi), CL_CATCHALLREF, 0, 4, 3, 0);
     eu.mode = 4;
+    x->fuel = 1000;
     expect(eucall(fi) == SWASHM_INTERRUPTED);
-    expect(x->r.ip==eucode(fi)->ir+4 && x->exn==0);
+    expect(x->state==EXEC_SUSPENDED && x->r.ip==eucode(fi)->ir);
+    expect(x->rethrow && x->exn==thrown && !x->interrupt && x->fuel==999);
+    eu.mode = 0;
     rr = swashm_resume(x);
     expect(rr.status==SWASHM_OK && x->stack[0]==thrown);
+    expect(!x->rethrow && !x->exn && !x->resumehost && !x->resumeip);
+    expect(x->fuel == 1000 - (1 + 1 + 1));
 
     // A loop whose catch lands straight on a throw never charges, so the
     // throw looks for an interrupt itself, and stops there, resumable
@@ -856,48 +868,78 @@ static void unit_exnthrow()
         swashm_abandon(x);
     }
 
-    // A loop of host throws: the call can't be rerun, so the interrupt
-    // waits for a charge, and after host throws charged a slice the call
-    // ends, not resumable
+    // A loop of host throws does so, too, at each interrupt. In a nested
+    // call, which nothing resumes, the interrupt waits for a charge, and
+    // ends the call after host throws have charged a slice
     i32 fu = eufunc(EU_TII, 4, 1);
     ip = euop(IR_CALLX, 2);          ip[1].ri.d = 2;  ip[1].ri.i = host;
     ip = euop(IR_TRAP, 2);           ip[1].w.lo = SWASHM_TRAP_UNREACHABLE;
     eucatch(eucode(fu), 0, 2, -1);
     euclause(eucode(fu), CL_CATCHALL, 0, 0, 0, 1);
     eu.mode = 7;
+    x->fuel = 100000;
+    expect(eucall(fu) == SWASHM_INTERRUPTED);
+    for (i32 i = 0; i < 10; i++) {
+        expect(x->state==EXEC_SUSPENDED && x->rethrow && !x->interrupt);
+        expect(x->fuel==100000-1-2*i && x->intwait==0);
+        expect(swashm_resume(x).status == SWASHM_INTERRUPTED);
+    }
+    swashm_abandon(x);
+    expect(!x->rethrow && !x->exn);
+    i32 fnest = eufunc(EU_T0, 4, 1);
+    ip = euop(IR_CALLX, 2);          ip[1].ri.d = 0;  ip[1].ri.i = host;
+    euop(IR_RETP, 1);
     i64 slice = x->slice;
     x->slice = 1000;
-    x->fuel  = 100000;
-    expect(eucall(fu) == SWASHM_INTERRUPTED);
-    expect(x->state==EXEC_IDLE && !x->interrupt && x->intwait==0);
-    expect(x->fuel == 100000-1-1000);   // 500 rounds of 2
-
-    // ... a slice charged since that interrupt was found: an interrupt
-    // refuel took leaves no count behind for the next one (M10 G-fuzz
-    // gf1, fuzz_resume), whose first host throw is charged
-    x->slice = 1;
-    x->fuel  = 1000;
-    expect(eucall(fi) == SWASHM_INTERRUPTED);   // at the landing's charge
-    expect(x->state==EXEC_SUSPENDED && x->intwait==0);
-    expect(swashm_resume(x).status == SWASHM_OK);
-    x->fuel  = 100000;
-    expect(eucall(fu) == SWASHM_INTERRUPTED);
-    expect(x->state==EXEC_IDLE && x->fuel==100000-1-2);     // one round
+    for (i32 i = 0; i < 2; i++) {
+        eu.mode   = 9;
+        eu.nested = fu;
+        x->fuel   = 100000;
+        expect(eucall(fnest)==SWASHM_OK && eu.nested==SWASHM_INTERRUPTED);
+        expect(!x->interrupt && x->intwait==0 && !x->rethrow);
+        expect(x->fuel == 100000-1-1-1000);     // 500 rounds of 2
+    }
     x->slice = slice;
 
-    // A rethrow at a host call that fuel can't pay ends the call, its
-    // search paid: it can't be resumed, since that would call the host
-    // function again
-    eu.mode = 1;
-    x->fuel = 2;
-    expect(eucall(ff) == SWASHM_OUTOFFUEL);
-    expect(x->need==2 && x->fuel==0 && !x->landip);
-    expect(x->noresume || x->state!=EXEC_SUSPENDED);
-    if (x->state == EXEC_SUSPENDED) {
-        swashm_abandon(x);              // enter() ends it from M10's embed
+    // A rethrow at a host call that fuel can't pay stops there, its
+    // search paid, and the resume goes on with it, in as many steps as it
+    // is given, or drops the exception with the call
+    for (i32 k = 0; k < 6; k++) {
+        eu.mode = 1;
+        x->fuel = 1 + (k+1)%3;
+        expect(eucall(ff) == SWASHM_OUTOFFUEL);
+        eu.mode = 0;                    // so that a rerun would trap
+        i64 rest = k%3 == 1;            // too little for the landing's 2
+        expect(x->need==(k%3==2 ? 3 : 2) && x->fuel==rest);
+        expect(x->state==EXEC_SUSPENDED && x->rethrow && x->exn==thrown);
+        expect(x->landip==x->r.ip && x->resumehost==eu.fptrs[host]);
+        if (k < 3) {
+            x->fuel = 1;
+            swashm_Result r1 = swashm_resume(x);
+            expect(r1.status==SWASHM_OUTOFFUEL && r1.resumable);
+            expect(r1.need==2 && x->fuel==(k!=2) && x->exn==thrown);
+            x->fuel = r1.need;
+            r1      = swashm_resume(x);
+            expect(r1.status==SWASHM_OK && x->stack[0]==thrown);
+            expect(!x->fuel && !x->rethrow && !x->landip && !x->exn);
+        } else {
+            swashm_abandon(x);
+            expect(!x->rethrow && !x->landip && x->state==EXEC_IDLE);
+            x->exn = 0;                 // a nested call's, for all it knows
+        }
     }
-    x->noresume = 0;
-    x->exn      = 0;
+    swashm_teststeps();
+
+    // A host function that is the call's own target has no frames to
+    // search, but an interrupt stops its throw, too
+    eu.mode = 4;
+    x->fuel = 1000;
+    expect(eucall(host) == SWASHM_INTERRUPTED);
+    expect(x->state==EXEC_SUSPENDED && x->r.ip==x->stub && x->rethrow);
+    eu.mode = 0;
+    rr = swashm_resume(x);
+    expect(rr.status==SWASHM_EXCEPTION && rr.exn==thrown && x->fuel==1000);
+    x->exn = 0;
 
     // No room for an object, even after collecting, with every object
     // reachable from the table and the region full: OOM before anything

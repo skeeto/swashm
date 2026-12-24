@@ -2723,9 +2723,14 @@ static void test_own(void)
     ownact = OWN_UNPAID;
     res = swashm_call(x, owngo, 0, 0, 0, 0);
     n   = swashm_backtrace(x, fr, COUNT(fr));
-    EXPECT(res.status==SWASHM_OUTOFFUEL && !res.resumable && res.need>0);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable && res.need>0);
     EXPECT(n==2 && fr[0].func==h && fr[1].func==owngo);
     swashm_setfuel(x, SWASHM_FUELMAX);
+    ownact = OWN_TRAP;                      // it isn't called again
+    res = swashm_resume(x);
+    n   = swashm_backtrace(x, fr, COUNT(fr));
+    EXPECT(res.status==SWASHM_EXCEPTION && n==3);
+    EXPECT(fr[0].func==ownfail && fr[1].func==h && fr[2].func==owngo);
     ownact = OWN_OUTER;
     res = swashm_call(x, owngo, 0, 0, 0, 0);
     n   = swashm_backtrace(x, fr, COUNT(fr));
@@ -5103,12 +5108,14 @@ static void test_m10(void)
     res = swashm_call(x, catchhost, &a, 1, &v, 1);
     EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
 
-    // A rethrow at the host call that fuel can't pay is no resumable stop
+    // A rethrow at the host call that fuel can't pay goes on when resumed
     m10mode = 6;
     res = swashm_call(x, catchhost, &a, 1, &v, 1);
-    EXPECT(res.status==SWASHM_OUTOFFUEL && !res.resumable);
-    EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
     swashm_setfuel(x, SWASHM_FUELMAX);
+    m10mode = 2;
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_OK && v.as.i32==42);
 
     // Wasm's exceptions: identity kept through globals and tables
     res = swashm_call(x, exportfunc(m10inst, "throw"), &a, 1, 0, 0);
@@ -5291,6 +5298,7 @@ enum {
     XS_INTR,                        // requests an interrupt, then throws
     XS_PASS,                        // calls f, and passes on its status
     XS_SWALLOW,                     // calls f, and returns OK
+    XS_NEST,                        //   which calls h, for XS_INTR
 };
 
 static struct {
@@ -5318,7 +5326,10 @@ static int xshost(swashm_Call *call)
     swashm_Val args[3] = {i32v(xs.n), i32v(3), i32v(0)};
     swashm_Val v       = i32v((int)(unsigned)call->slots[0]);
     xs.calls++;
-    if (xs.mode==XS_THROW || xs.mode==XS_INTR) {
+    if (xs.mode == XS_NEST) {
+        xs.mode = XS_INTR;
+        args[2] = i32v(1);
+    } else if (xs.mode==XS_THROW || xs.mode==XS_INTR) {
         if (xs.mode == XS_INTR) {
             swashm_interrupt(call->exec);
         }
@@ -5612,9 +5623,8 @@ static void test_search(void)
         EXPECT(xs.nevents==2 && xs.events[1]==SWASHM_EV_THROW);
     }
 
-    // A host function's throw costs the same. It can't be run again, so
-    // there a stop ends the call, once the fuel is spent on the search,
-    // unless the hook adds what is missing
+    // A host function's throw costs the same and stops as often, unless
+    // the hook adds what is missing. The function isn't run again
     xsreset(XS_THROW);
     swashm_debughook(x, 0, 0);
     res = xscall(x, 4, 1, 1000);
@@ -5623,9 +5633,17 @@ static void test_search(void)
         long long need = xsneed(4, k, &left);
         xsreset(XS_THROW);
         res = xscall(x, 4, 1, XS_RUN(4)+XS_HOST+k);
-        EXPECT(res.status==SWASHM_OUTOFFUEL && !res.resumable);
-        EXPECT(res.need==need && swashm_fuel(x)==left && xs.calls==1);
-        EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
+        long long used = XS_RUN(4)+XS_HOST+k - left;
+        EXPECT(res.need==need && swashm_fuel(x)==left);
+        for (int i = 0; res.status==SWASHM_OUTOFFUEL && i<16; i++) {
+            EXPECT(res.resumable && xs.calls==1);
+            swashm_setfuel(x, res.need);
+            used += res.need;
+            res   = swashm_resume(x);
+            used -= swashm_fuel(x);
+        }
+        EXPECT(xslanded(x, res, 0) && used==XS_HOST+XS_TOTAL(4));
+        EXPECT(xs.calls == 1);
     }
     swashm_debughook(x, xshook, 0);
     xsreset(XS_THROW);
@@ -5640,20 +5658,29 @@ static void test_search(void)
     EXPECT(xs.fuels[0] == 1000-XS_HOST-XS_RUN(4)-XS_SEARCH(4));
     swashm_debughook(x, 0, 0);
 
-    // With an interrupt pending, it goes on to the catch, and the call
-    // stops at the next charge, $id's, where it can resume; but only for
-    // about a slice: a longer search ends the call
+    // With an interrupt pending, it stops before it searches anything
     xsreset(XS_INTR);
     res = xscall(x, 8, 1, 1000);
     EXPECT(res.status==SWASHM_INTERRUPTED && res.resumable);
-    EXPECT(swashm_fuel(x) == 1000-XS_HOST-XS_RUN(8)-XS_CATCH(8));
+    EXPECT(swashm_fuel(x) == 1000-XS_HOST-XS_RUN(8));
     res = swashm_resume(x);
     EXPECT(xslanded(x, res, 1000-XS_HOST-XS_TOTAL(8)) && xs.calls==1);
-    xsreset(XS_INTR);
-    res = xscall(x16, 8, 1, 1000);
-    EXPECT(res.status==SWASHM_INTERRUPTED && !res.resumable);
-    EXPECT(swashm_fuel(x16) == 1000-XS_HOST-XS_RUN(8)-3*XS_FRAME);
-    EXPECT(swashm_resume(x16).status==SWASHM_BADCALL && xs.calls==1);
+
+    // In a nested call, which can't resume, it goes on to the catch, and
+    // the call ends at the next charge, $id's; but only for about a slice:
+    // a longer search ends it
+    for (int i = 0; i < 2; i++) {
+        swashm_Exec *y     = i ? x16 : x;
+        long long    above = XS_HOST + XS_RUN(0);
+        long long    paid  = XS_HOST + XS_RUN(8) + (i ? 3*XS_FRAME
+                                                      : XS_CATCH(8));
+        xsreset(XS_NEST);
+        xs.n = 8;
+        res  = xscall(y, 0, 1, 1000);
+        EXPECT(xs.nested.status==SWASHM_INTERRUPTED && xs.calls==2);
+        EXPECT(!xs.nested.resumable && xs.fuel==1000-above-paid);
+        EXPECT(xslanded(y, res, xs.fuel-XS_CATCH(0)-XS_ID));
+    }
     xsreset(XS_THROW);
     res = xscall(x16, 8, 1, 1000);
     EXPECT(xslanded(x16, res, 1000-XS_HOST-XS_TOTAL(8)));
@@ -5691,6 +5718,435 @@ static void test_search(void)
     swashm_setfuel(x, 1000);
     EXPECT(xslanded(x, swashm_resume(x), 1000-XS_FRAME-after));
     EXPECT(xs.calls == 1);
+}
+
+// A host function's throw stops where the fuel runs out or an interrupt is
+// pending, like Wasm's own, and the resume goes on with it: the function,
+// which has returned, isn't called again. rethrow.wat, where h throws or
+// passes on what "throw" does, how frames below f, in f itself (-2), or by
+// a tail call (-1), and f returns x or, for $g, 2x + 1000:
+//   (type $s (struct (field i32)))
+//   (import "env" "h" (func $h (param i32)))
+//   (import "env" "t" (tag $t (param i32)))
+//   (tag $g (param i32 (ref $s)))
+//   (func $deep (param $n i32) (param $x i32)
+//     (if (local.get $n)
+//       (then
+//         (call $deep (i32.sub (local.get $n) (i32.const 1)) (local.get $x)))
+//       (else (call $h (local.get $x)))))
+//   (func $tail (param i32) (return_call $h (local.get 0)))
+//   (func (export "throw") (param $x i32)
+//     (throw $g (local.get $x)
+//       (struct.new $s (i32.add (local.get $x) (i32.const 1000)))))
+//   (func (export "bare") (param i32) (call $h (local.get 0)))
+//   (func (export "f") (param $x i32) (param $how i32) (result i32)
+//     (block $c (result i32)
+//       (block $d (result i32 (ref $s))
+//         (try_table (catch $t $c) (catch $g $d)
+//           (if (i32.ge_s (local.get $how) (i32.const 0))
+//             (then (call $deep (local.get $how) (local.get $x)))
+//             (else
+//               (if (i32.eq (local.get $how) (i32.const -1))
+//                 (then (call $tail (local.get $x)))
+//                 (else (call $h (local.get $x)))))))
+//         (return (i32.const -1)))
+//       (i32.add (struct.get $s 0))))
+//   (func (export "loop") (param $n i32) (result i32) (local $sum i32)
+//     (loop $l
+//       (block $c (result i32)
+//         (try_table (catch $t $c) (call $h (local.get $n)))
+//         (return (i32.const -1)))
+//       (local.set $sum (i32.add (local.get $sum)))
+//       (br_if $l
+//         (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+//     (local.get $sum))
+//   (func (export "churn") (param $n i32)
+//     (loop $l
+//       (drop (struct.new $s (local.get $n)))
+//       (block $c (result exnref)
+//         (try_table (catch_all_ref $c) (throw $t (local.get $n)))
+//         (unreachable))
+//       (drop)
+//       (br_if $l
+//         (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+static unsigned char rethrowwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x25, 0x07, 0x5f,
+    0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x02, 0x7f, 0x64, 0x00,
+    0x00, 0x60, 0x02, 0x7f, 0x7f, 0x00, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+    0x60, 0x00, 0x02, 0x7f, 0x64, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x02,
+    0x12, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x68, 0x00, 0x01, 0x03, 0x65,
+    0x6e, 0x76, 0x01, 0x74, 0x04, 0x00, 0x01, 0x03, 0x08, 0x07, 0x03, 0x01,
+    0x01, 0x01, 0x04, 0x06, 0x01, 0x0d, 0x03, 0x01, 0x00, 0x02, 0x07, 0x23,
+    0x05, 0x05, 0x74, 0x68, 0x72, 0x6f, 0x77, 0x00, 0x03, 0x04, 0x62, 0x61,
+    0x72, 0x65, 0x00, 0x04, 0x01, 0x66, 0x00, 0x05, 0x04, 0x6c, 0x6f, 0x6f,
+    0x70, 0x00, 0x06, 0x05, 0x63, 0x68, 0x75, 0x72, 0x6e, 0x00, 0x07, 0x0a,
+    0xbd, 0x01, 0x07, 0x15, 0x00, 0x20, 0x00, 0x04, 0x40, 0x20, 0x00, 0x41,
+    0x01, 0x6b, 0x20, 0x01, 0x10, 0x01, 0x05, 0x20, 0x01, 0x10, 0x00, 0x0b,
+    0x0b, 0x06, 0x00, 0x20, 0x00, 0x12, 0x00, 0x0b, 0x0f, 0x00, 0x20, 0x00,
+    0x20, 0x00, 0x41, 0xe8, 0x07, 0x6a, 0xfb, 0x00, 0x00, 0x08, 0x01, 0x0b,
+    0x06, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0b, 0x3a, 0x00, 0x02, 0x7f, 0x02,
+    0x05, 0x1f, 0x40, 0x02, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x20, 0x01,
+    0x41, 0x00, 0x4e, 0x04, 0x40, 0x20, 0x01, 0x20, 0x00, 0x10, 0x01, 0x05,
+    0x20, 0x01, 0x41, 0x7f, 0x46, 0x04, 0x40, 0x20, 0x00, 0x10, 0x02, 0x05,
+    0x20, 0x00, 0x10, 0x00, 0x0b, 0x0b, 0x0b, 0x41, 0x7f, 0x0f, 0x0b, 0xfb,
+    0x02, 0x00, 0x00, 0x6a, 0x0b, 0x0b, 0x28, 0x01, 0x01, 0x7f, 0x03, 0x40,
+    0x02, 0x7f, 0x1f, 0x40, 0x01, 0x00, 0x00, 0x00, 0x20, 0x00, 0x10, 0x00,
+    0x0b, 0x41, 0x7f, 0x0f, 0x0b, 0x20, 0x01, 0x6a, 0x21, 0x01, 0x20, 0x00,
+    0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x20, 0x01, 0x0b, 0x23,
+    0x00, 0x03, 0x40, 0x20, 0x00, 0xfb, 0x00, 0x00, 0x1a, 0x02, 0x69, 0x1f,
+    0x40, 0x01, 0x03, 0x00, 0x20, 0x00, 0x08, 0x00, 0x0b, 0x00, 0x0b, 0x1a,
+    0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x00,
+    0x6a, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01, 0x10, 0x03, 0x00, 0x01, 0x68,
+    0x01, 0x04, 0x64, 0x65, 0x65, 0x70, 0x02, 0x04, 0x74, 0x61, 0x69, 0x6c,
+    0x02, 0x27, 0x05, 0x01, 0x02, 0x00, 0x01, 0x6e, 0x01, 0x01, 0x78, 0x03,
+    0x01, 0x00, 0x01, 0x78, 0x05, 0x02, 0x00, 0x01, 0x78, 0x01, 0x03, 0x68,
+    0x6f, 0x77, 0x06, 0x02, 0x00, 0x01, 0x6e, 0x01, 0x03, 0x73, 0x75, 0x6d,
+    0x07, 0x01, 0x00, 0x01, 0x6e, 0x03, 0x19, 0x03, 0x05, 0x02, 0x00, 0x01,
+    0x63, 0x01, 0x01, 0x64, 0x06, 0x02, 0x00, 0x01, 0x6c, 0x01, 0x01, 0x63,
+    0x07, 0x02, 0x00, 0x01, 0x6c, 0x01, 0x01, 0x63, 0x04, 0x04, 0x01, 0x00,
+    0x01, 0x73, 0x0b, 0x07, 0x02, 0x00, 0x01, 0x74, 0x01, 0x01, 0x67,
+};
+
+enum {
+    RT_NEW,                         // h throws a new exception of $t
+    RT_PASS,                        // calls "throw", passes on its status
+    RT_SIDE,                        //   on another exec, by swashm_throw
+};
+
+static struct {
+    swashm_Store      *s;
+    swashm_Exec       *side;
+    swashm_Tag        *tag;
+    swashm_Func       *inner;       // "throw"
+    swashm_Func       *churn;
+    int                mode;
+    int                interrupt;   // also request one before throwing
+    int                rivals;      // collect both heaps at each stop
+    int                calls;       // of h
+    unsigned long long exn;         // the last that h threw
+    int                stops;       // once h had returned
+    long long          used;        // by the call and its resumes
+} rt;
+
+static int rthost(swashm_Call *call)
+{
+    swashm_Val x = i32v((int)(unsigned)call->slots[0]);
+    rt.calls++;
+    if (rt.interrupt) {
+        swashm_interrupt(call->exec);
+    }
+    if (rt.mode == RT_NEW) {
+        rt.exn = swashm_newexn(rt.s, rt.tag, &x, 1);
+        return swashm_throw(call, rt.exn);
+    }
+    swashm_Exec  *y = rt.mode==RT_SIDE ? rt.side : call->exec;
+    swashm_Result r = swashm_call(y, rt.inner, &x, 1, 0, 0);
+    rt.exn = r.exn;
+    return rt.mode==RT_SIDE && r.exn ? swashm_throw(call, r.exn) : r.status;
+}
+
+// Have both heaps collected, by Wasm on the other exec, whose throws and
+// structs pass their thresholds, and by its call, for the host's garbage.
+static void rtcollect(void)
+{
+    swashm_Val n = i32v(5000);
+    for (int i = 0; i < 3000; i++) {
+        EXPECT(swashm_newexn(rt.s, rt.tag, &n, 1) != 0);
+    }
+    swashm_setfuel(rt.side, SWASHM_FUELMAX);
+    EXPECT(swashm_call(rt.side, rt.churn, &n, 1, 0, 0).status == SWASHM_OK);
+}
+
+// Resume x, whose call or resume ended with r, until it ends: with its
+// need as fuel, if q is 0, else with q units more.
+static swashm_Result rtresume(swashm_Exec *x, swashm_Result r, long long q)
+{
+    rt.stops = 0;
+    for (int i = 0; i<10000 && r.resumable; i++) {
+        int       calls = rt.calls;
+        long long fuel  = swashm_fuel(x);
+        EXPECT(r.status!=SWASHM_OUTOFFUEL || r.need>fuel);
+        EXPECT(r.status==SWASHM_OUTOFFUEL || r.status==SWASHM_INTERRUPTED);
+        rt.stops += calls == 1;
+        if (rt.rivals) {
+            rtcollect();
+        }
+        if (r.status == SWASHM_OUTOFFUEL) {
+            swashm_setfuel(x, q ? fuel+q : r.need);
+        }
+        rt.used += swashm_fuel(x) - fuel;
+        fuel     = swashm_fuel(x);
+        r        = swashm_resume(x);
+        // Its need is exactly enough, or it was for a part of the search
+        EXPECT(q || swashm_fuel(x)==0 || r.status!=SWASHM_OUTOFFUEL ||
+               r.need>swashm_fuel(x));
+    }
+    return r;
+}
+
+// The call f(arg, how) on fuel units, resumed until it ends.
+static swashm_Result rtcall(swashm_Exec *x, swashm_Func *f, int how,
+                            long long fuel, long long q, swashm_Val *out)
+{
+    swashm_Val args[2] = {i32v(7), i32v(how)};
+    int        n       = swashm_signature(swashm_functypeof(f)).nparams;
+    rt.calls = 0;
+    rt.used  = fuel;
+    *out     = i32v(0);
+    swashm_setfuel(x, fuel);
+    swashm_Result r = swashm_call(x, f, args, n, out, n-1);
+    r = rtresume(x, r, q);
+    rt.used -= swashm_fuel(x);
+    swashm_abandon(x);              // if it hasn't ended, which fails
+    return r;
+}
+
+static int rthook(void *ctx, swashm_DebugEvent *e)
+{
+    int *abort = (int *)ctx;
+    xs.events[xs.nevents++ & 63] = e->event;
+    return e->event==*abort ? SWASHM_DEBUG_ABORT : SWASHM_DEBUG_CONTINUE;
+}
+
+static void rethrows(unsigned flags)
+{
+    swashm_Arena      scratch = {0, 0};
+    swashm_Str        input   = {rethrowwasm, COUNT(rethrowwasm)};
+    swashm_LoadConfig lconf;
+    memset(&lconf, 0, sizeof(lconf));
+    lconf.flags = flags;
+    swashm_Module *m = swashm_load(&perm, scratch, input, &lconf).module;
+    swashm_Config  conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.gcyoung = 4096;
+    swashm_Arena  mem = heapregion(8<<20);
+    swashm_Arena  reg = mem;
+    swashm_Store *s   = swashm_newstore(&reg, &conf);
+    swashm_Exec  *x   = s ? swashm_newexec(s, 0) : 0;
+    memset(&rt, 0, sizeof(rt));
+    rt.s    = s;
+    rt.side = x ? swashm_newexec(s, 0) : 0;
+    EXPECT(m && rt.side);
+    if (!m || !rt.side) {
+        free(mem.beg);
+        return;
+    }
+    swashm_Type      ti = SWASHM_I32;
+    swashm_FuncType *t  = swashm_newfunctype(s, &ti, 1, 0, 0);
+    swashm_Func     *h  = swashm_newfunc(s, t, rthost, 0);
+    rt.tag = swashm_newtag(s, t);
+    swashm_Extern imports[2];
+    imports[0] = ext(SWASHM_EXTERN_FUNC, h);
+    imports[1] = ext(SWASHM_EXTERN_TAG, rt.tag);
+    swashm_Result r = swashm_instantiate(x, m, imports, 2);
+    EXPECT(r.status==SWASHM_OK && r.instance);
+    if (!r.instance) {
+        free(mem.beg);
+        return;
+    }
+    swashm_Func *f    = exportfunc(r.instance, "f");
+    swashm_Func *bare = exportfunc(r.instance, "bare");
+    swashm_Func *loop = exportfunc(r.instance, "loop");
+    rt.inner = exportfunc(r.instance, "throw");
+    rt.churn = exportfunc(r.instance, "churn");
+    swashm_Val v;
+
+    // On any fuel to begin with, then in grants of need or of any size:
+    // the outcome and the total are those of one grant. Collections of
+    // both heaps while the call waits change nothing: the exception is a
+    // root, and so is what its payload refers to, which moves. A nested
+    // call that stops is run again, and pays for its own collections, so
+    // its total varies, and slices too short for it would never end
+    static long long quanta[] = {0, 1, 7, 1000};
+    for (int mode = RT_NEW; mode <= RT_SIDE; mode++) {
+        rt.mode = mode;
+        for (int how = -2; how <= 6; how += how<1 ? 1 : 5) {
+            r = rtcall(x, f, how, 100000, 0, &v);
+            int       want = mode==RT_NEW ? 7 : 7+1007;
+            long long cost = rt.used;
+            EXPECT(r.status==SWASHM_OK && v.as.i32==want && rt.calls==1);
+            int stops = 0;
+            for (long long k = 0; k < cost; k++) {
+                for (int q = 0; q < COUNT(quanta); q++) {
+                    int before = failures;
+                    if (mode==RT_PASS && quanta[q] && quanta[q]<1000) {
+                        continue;
+                    }
+                    rt.rivals = q==0 && how>0;
+                    r = rtcall(x, f, how, k, quanta[q], &v);
+                    EXPECT(r.status==SWASHM_OK && v.as.i32==want);
+                    EXPECT(mode==RT_PASS || rt.calls==1);
+                    EXPECT(mode==RT_PASS || rt.used==cost);
+                    stops += rt.stops;
+                    if (failures != before) {
+                        fprintf(stderr, "api: mode %d, how %d, fuel %d+%d\n",
+                                mode, how, (int)k, (int)quanta[q]);
+                        k = cost;
+                        break;
+                    }
+                }
+            }
+            EXPECT(stops > 0);
+            rt.rivals = 0;
+        }
+    }
+
+    // Uncaught, also with h the function called: the exception is the
+    // result's, and the backtrace shows where it came from, a nested call
+    // or h. While the call waits, h is innermost, for the debugger too
+    for (int i = 0; i < 4; i++) {
+        swashm_Func      *g  = i&1 ? h : bare;
+        swashm_Size       nb = i&1 ? 1 : 2;
+        swashm_Frame      fr[4];
+        swashm_DebugFrame df[4];
+        swashm_Val        a  = i32v(7);
+        char              space[1<<14];
+        swashm_Arena      tmp = {space, space + sizeof(space)};
+        rt.mode      = i&2 ? RT_PASS : RT_NEW;
+        rt.interrupt = rt.mode==RT_NEW || g==h;
+        rt.calls     = 0;
+        swashm_setfuel(x, 1000);
+        if (!rt.interrupt) {            // just what comes before the throw
+            r = swashm_call(x, g, &a, 1, 0, 0);
+            EXPECT(r.status == SWASHM_EXCEPTION);
+            swashm_setfuel(x, 1000 - swashm_fuel(x) - 1);
+            rt.calls = 0;
+        } else if (rt.mode == RT_PASS) {
+            rt.interrupt = 0;           // or it would stop the nested call
+            r = swashm_call(x, g, &a, 1, 0, 0);
+            EXPECT(r.status==SWASHM_EXCEPTION && rt.calls==1);
+            continue;
+        }
+        r = swashm_call(x, g, &a, 1, 0, 0);
+        EXPECT(r.resumable && rt.calls==1);
+        EXPECT(r.status == (rt.interrupt ? SWASHM_INTERRUPTED
+                                         : SWASHM_OUTOFFUEL));
+        for (int k = 0; k < 2; k++) {   // stopped once more, the same
+            EXPECT(swashm_backtrace(x, fr, 4)==nb && fr[0].func==h);
+            EXPECT(swashm_debugframes(x, df, 4) == nb);
+            EXPECT(df[0].frame.func==h && df[0].frame.funcidx==-1);
+            EXPECT(nb<2 || (fr[1].func==bare && df[1].frame.func==bare));
+            EXPECT(swashm_debugstack(x, 1, 0, 0, tmp) ==
+                   (nb==2 && flags ? 0 : -1));
+            if (!k) {
+                swashm_interrupt(x);
+                r = swashm_resume(x);
+                EXPECT(r.status==SWASHM_INTERRUPTED && r.resumable);
+            }
+        }
+        swashm_setfuel(x, 1000);
+        r = swashm_resume(x);
+        EXPECT(r.status==SWASHM_EXCEPTION && !r.resumable && rt.calls==1);
+        EXPECT(r.exn==rt.exn && swashm_exnargs(s, r.exn, &a, 1)>=1);
+        EXPECT(a.as.i32 == 7);
+        swashm_Size n = swashm_backtrace(x, fr, 4);
+        if (rt.mode == RT_PASS) {
+            EXPECT(n==3 && fr[0].func==rt.inner && fr[1].func==h);
+            EXPECT(n==3 && fr[2].func==bare);
+        } else {
+            EXPECT(n==nb && fr[0].func==h && (nb<2 || fr[1].func==bare));
+        }
+    }
+    rt.mode      = RT_NEW;
+    rt.interrupt = 0;
+
+    // Abandoned: the exception is garbage, though not a nested call's,
+    // which is promised until the exec runs again, and the next call
+    // neither pays for the throw nor sees it
+    r = rtcall(x, f, 6, 100000, 0, &v);
+    long long whole = rt.used;
+    for (int mode = RT_NEW; mode <= RT_SIDE; mode++) {
+        swashm_Val args[2] = {i32v(7), i32v(6)};
+        rt.mode  = mode;
+        rt.calls = 0;
+        swashm_setfuel(x, 100000);
+        r = swashm_call(x, f, args, 2, &v, 1);
+        EXPECT(r.status == SWASHM_OK);
+        swashm_setfuel(x, 100000 - swashm_fuel(x) - 5);
+        r = swashm_call(x, f, args, 2, &v, 1);
+        EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable && rt.calls==2);
+        rtcollect();
+        EXPECT(swashm_exntag(s, rt.exn) != 0);
+        swashm_abandon(x);
+        EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
+        rtcollect();
+        EXPECT(!swashm_exntag(s, rt.exn) == (mode!=RT_PASS));
+        rt.mode = RT_NEW;
+        r = rtcall(x, f, 6, 100000, 0, &v);
+        EXPECT(r.status==SWASHM_OK && v.as.i32==7 && rt.used==whole);
+    }
+
+    // An interrupt before each of a loop's throws stops there each time,
+    // with nothing lost and nothing spent. So does one beside a stop for
+    // fuel
+    for (int k = 0; k < 2; k++) {
+        swashm_Val n = i32v(5);
+        rt.mode      = RT_NEW;
+        rt.interrupt = k;
+        rt.calls     = 0;
+        rt.used      = 0;
+        swashm_setfuel(x, 1000);
+        r = swashm_call(x, loop, &n, 1, &v, 1);
+        int stops = 0;
+        for (; r.status == SWASHM_INTERRUPTED; stops++) {
+            EXPECT(r.resumable && rt.calls==stops+1);
+            r = swashm_resume(x);
+        }
+        EXPECT(r.status==SWASHM_OK && v.as.i32==5+4+3+2+1);
+        EXPECT(rt.calls==5 && stops==5*k);
+        EXPECT(!k || whole==swashm_fuel(x));
+        whole = swashm_fuel(x);
+    }
+    rt.interrupt = 0;
+
+    // The debug hook hears of the throw once, however often it stops, and
+    // may end the call there or where the fuel runs out
+    r = rtcall(x, f, 1, 100000, 0, &v);
+    whole = rt.used;
+    for (int k = 0; k < 3; k++) {
+        int abort = k==1 ? SWASHM_EV_THROW : k==2 ? SWASHM_EV_OUTOFFUEL : -1;
+        int stops = 0;
+        swashm_debughook(x, rthook, &abort);
+        for (long long fuel = whole-1;; fuel--) {
+            swashm_Val args[2] = {i32v(7), i32v(1)};
+            xs.nevents = 0;
+            rt.calls   = 0;
+            swashm_setfuel(x, fuel);
+            r = swashm_call(x, f, args, 2, &v, 1);
+            if (!rt.calls) {            // it stops before h
+                swashm_abandon(x);
+                break;
+            }
+            stops++;
+            EXPECT(k || r.resumable);
+            r = rtresume(x, r, 1);
+            int throws = 0;
+            for (int i = 0; i<xs.nevents && i<64; i++) {
+                throws += xs.events[i] == SWASHM_EV_THROW;
+            }
+            EXPECT(rt.calls==1 && xs.nevents<64);
+            EXPECT(throws==1 || (k==2 && !throws));
+            if (k) {
+                EXPECT(r.status==SWASHM_INTERRUPTED && !r.resumable);
+                EXPECT(xs.events[(xs.nevents-1)&63] == abort);
+                EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
+            } else {
+                EXPECT(r.status==SWASHM_OK && v.as.i32==7);
+            }
+        }
+        EXPECT(stops >= 3);
+        swashm_debughook(x, 0, 0);
+    }
+    EXPECT(rtcall(x, f, 1, 100000, 0, &v).status == SWASHM_OK);
+    free(mem.beg);
+}
+
+static void test_rethrow(void)
+{
+    if (swashm_gcbytes(0, 0, 0) > 0) {
+        rethrows(0);
+        rethrows(SWASHM_LOAD_DEBUG);
+    }
 }
 #endif
 
@@ -12708,6 +13164,7 @@ int main(void)
     #if SWASHM_API_EXEC
     test_m10tee();
     test_search();
+    test_rethrow();
     test_m11();
     test_m11cage();
     test_m11mix();

@@ -711,13 +711,15 @@ A throw (3.0, §7) may stop more often. It pays for the search for its
 handler as it goes, a frame at a time, so a stop in the search has spent
 the fuel there was, and `need` is what the search owes so far. The rest
 is then one step, paid whole or not at all, but for a collection. A
-resume goes on from where the throw stopped: the total is the same
-however the fuel is cut up, unless others allocate in the store in between
-(see below).
+resume goes on from where the throw stopped, also if a host function threw
+the exception, which isn't called again: the total is the same however the
+fuel is cut up, unless others allocate in the store in between (see
+below).
 
 A stop inside a host function (§7), at a charge of its own, at an array or
 in a nested call, does lose something: the resume runs the function again
 from its start, so it pays again for all that it does before that step.
+(Only its throw is another matter, see above: it has returned by then.)
 `need` includes what that took: its charges, arrays and nested calls, with
 their collections. So a grant of `need` gets the function past the step if
 it does the same again. If it does less, since it kept what it had done,
@@ -999,8 +1001,9 @@ void interruptonctrlc(swashm_Exec *x)
 `swashm_interrupt(0)` does nothing, as does a pointer to anything but
 an exec. A host function that interrupts its own exec stops it at the
 exec's next refill: the first fuel check after the host function
-returns, unless the host function first makes a nested call on the
-exec, which then stops with `SWASHM_INTERRUPTED`, not resumable (§7).
+returns, or where it throws, unless the host function first makes a
+nested call on the exec, which then stops with `SWASHM_INTERRUPTED`, not
+resumable (§7).
 
 
 ## 7. Host functions and reentrancy
@@ -1284,11 +1287,11 @@ may declare, import and export tags, and throw and catch exceptions
   as it goes, so a throw the fuel can't pay spends what it can on the
   search and on its collections, changes nothing else, and stops with
   `SWASHM_OUTOFFUEL`, resumable, perhaps several times (§5). An
-  interrupt stops it in the search too. The exception is a rethrow at a
-  host function's call site: resuming would run the host function again,
-  so there running out of fuel ends the call, not resumable, and an
-  interrupt waits for the catch, or, once such searches have gone on for
-  about a slice, ends the call too.
+  interrupt stops it in the search too. That is so for what a host
+  function throws as well: a resume goes on with the throw, and doesn't
+  call the function again. Only in a nested call, which can't resume,
+  does an interrupt let such a throw go on to its catch, for about a slice
+  of searches at most.
 - **Region.** The heap takes 16 KiB blocks from the store region and
   reuses them, so its use is a high-water mark within
   `swashm_exnbytes(live, slots, roots)` (§3, "Sizing a store exactly").

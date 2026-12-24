@@ -22,7 +22,7 @@
 // hookcall).
 // Owners: M1 reader (loading and module introspection), M2 embed (the
 // rest); M10 embed the exception functions, tags in introspection, and
-// x->exn's and x->noresume's rules in invoke, enter and swashm_resume;
+// x->exn's and x->rethrow's rules in invoke, enter and swashm_resume;
 // M11 embed the GC functions and the cage's view in enter.
 //
 // This is free and unencumbered software released into the public domain.
@@ -52,9 +52,23 @@ static b32 isstop(i32 st)
 // can be resumed, it is out of fuel first, with x->noroom set. Then a
 // resume doesn't run anything, but pays the rest and gets the
 // SWASHM_OOM.
+//
+// Nor does a resume rerun a host function whose throw stopped (x->rethrow,
+// unwind). The throw goes on first, and run() from where it lands.
 static i32 runpay(swashm_Exec *x)
 {
-    i32 st = __builtin_expect(x->noroom, 0) ? SWASHM_OOM : run(x, 0);
+    i32 st = SWASHM_OK;
+    if (__builtin_expect(x->noroom | x->rethrow, 0)) {
+        x->rethrow = 0;
+        st = x->noroom ? SWASHM_OOM : unwind(x, UW_HOST);
+        if (st == SWASHM_OK) {
+            x->resumehost = 0;              // as run()'s unwinding exit
+            x->resumeip   = 0;
+        }
+    }
+    if (st == SWASHM_OK) {
+        st = run(x, 0);
+    }
     if (st==SWASHM_OK || !x->debt) {
         return st;
     }
@@ -97,10 +111,10 @@ static i32 runpay(swashm_Exec *x)
 // never shows under a later one, and so do the host function's own
 // failures (hostfailed) and calls that never ran (refused), whose status
 // may be the swallowed one's. A nested activation's stop can never be
-// resumed, so its resume marker goes with it. Nor can a stop unwind
-// marked noresume, a rethrow at a host call that fuel can't pay (M10, §16
-// question 12): resuming would run the host function again, so it ends
-// the call in the bottom activation too.
+// resumed, so its resume marker goes with it. A host function's throw that
+// stops in the bottom activation (x->rethrow) goes on when resumed, and if
+// nothing catches the exception, the snapshot is again where it came from:
+// until then x->thrown keeps a nested call's.
 //
 // The GC cage's state (M11, GcView) is the exec's while run() runs:
 // gcenter copies the store's in, since a collection, growth or new type
@@ -121,14 +135,18 @@ static i32 enter(swashm_Exec *x, i32 d)
     if (x->dbgabort) {
         // M14: an abort a host function swallowed, and no charge or site
         // since its return that would have ended this activation
-        st          = SWASHM_INTERRUPTED;
-        x->noresume = 1;
+        st = SWASHM_INTERRUPTED;
     }
     gcleave(x);
     s->depth--;
     swashm_Func *from = x->resumehost;
     if (st!=SWASHM_OK && (!from || x->stopdepth<=d+1 ||
                           x->stopstatus!=st)) {
+        if (x->rethrow) {
+            b32 nested = x->stopdepth>1 && x->stopstatus==SWASHM_EXCEPTION;
+            x->thrown      = x->stop;
+            x->throwndepth = nested ? x->stopdepth : 0;
+        }
         x->stop        = x->r;
         x->stop.target = from ? from : x->r.target;
         x->stopdepth   = d + 1;
@@ -148,7 +166,7 @@ static i32 enter(swashm_Exec *x, i32 d)
         x->why = 0;
     }
     x->exnpend = st == SWASHM_EXCEPTION;    // x->exn stays, as in forget
-    if (!d && isstop(st) && !x->noresume && !x->dbgabort) {
+    if (!d && isstop(st) && !x->dbgabort) {
         x->state = EXEC_SUSPENDED;
         x->depth = 0;
     } else if (d) {
@@ -165,7 +183,6 @@ static i32 enter(swashm_Exec *x, i32 d)
     if (x->state!=EXEC_SUSPENDED || st!=SWASHM_DEBUGSTOP) {
         x->dbgpast = 0;             // only a debug stop resumes past a site
     }
-    x->noresume = 0;
     if (x->dbgabort | x->dbgbound) {
         dbgsettle(x, d);
     }
@@ -1012,9 +1029,15 @@ swashm_Result swashm_resume(swashm_Exec *x)
     x->msglen    = 0;
     x->why       = 0;
     x->need      = 0;
-    x->exn       = 0;
     x->stopdepth = 0;
-    resumecheck(x);
+    if (x->rethrow) {                       // still in flight, and the
+        x->stop       = x->thrown;          //   host function isn't rerun
+        x->stopdepth  = x->throwndepth;
+        x->stopstatus = SWASHM_EXCEPTION;
+    } else {
+        x->exn = 0;
+        resumecheck(x);
+    }
     payowed(x);
 
     i32 st = enter(x, 0);
@@ -1046,6 +1069,9 @@ void swashm_abandon(swashm_Exec *x)
     using namespace swashm_internal;
     if (!isexec(x) || !isstore(x->store) || x->state!=EXEC_SUSPENDED) {
         return;
+    }
+    if (x->rethrow && x->exnthrown && !x->nkept) {
+        x->exn = 0;                 // no call's Result.exn
     }
     execreset(x);
     x->state      = EXEC_IDLE;

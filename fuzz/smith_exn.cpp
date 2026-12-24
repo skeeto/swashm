@@ -49,8 +49,8 @@
 // one (fuzz_run, fuzz_eh).
 // The harness's side (smith.cpp's SWASHM_H part): the tags and exception
 // hosts at setup, Result.exn's tag and arguments in Outcome, exnref
-// values by nullness alone, hostreenter passing a nested call's
-// exception on, and unpool for the sliced runs.
+// values by nullness alone, and hostreenter passing a nested call's
+// exception on.
 // Owner: M10 tests.
 //
 // This is free and unencumbered software released into the public domain.

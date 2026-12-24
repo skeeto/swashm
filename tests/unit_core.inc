@@ -2504,7 +2504,8 @@ static void unit_coreintwait()
     i32 fv = eufunc(EU_TII, 4, 1);      // an uncaught host throw
     Cell *ip = euop(IR_CALLX, 2);    ip[1].ri.d = 2;  ip[1].ri.i = host;
     ip = euop(IR_TRAP, 2);           ip[1].w.lo = SWASHM_TRAP_UNREACHABLE;
-    i32 fw = eufunc(EU_TII, 4, 1);      // charges, no throw
+    i32 fw = eufunc(EU_TII, 4, 1);      // calls that, then charges
+    ip = euop(IR_CALLX, 2);          ip[1].ri.d = 2;  ip[1].ri.i = host;
     ip = euop(IR_FUEL, 2);           ip[1].w.lo = 1;
     ip = euop(IR_RET1, 2);           ip[1].r.a = 0;
 
@@ -2512,23 +2513,19 @@ static void unit_coreintwait()
     x->slice  = 1;
     x->fuel   = 1000;
 
-    // The host throws with an interrupt pending: under a slice, so the
-    // call ends with the exception, the interrupt still pending
-    eu.mode = 7;
-    expect(eucall(fv) == SWASHM_EXCEPTION);
-    expect(x->interrupt && x->intwait>0);
-    x->exn = 0;
-
-    // A charge consumes it, resumable, and starts the count over
-    expect(eucall(fw, 5) == SWASHM_INTERRUPTED);
-    expect(!x->interrupt && x->intwait==0);
-    swashm_Result rr = swashm_resume(x);
-    expect(rr.status==SWASHM_OK && x->stack[0]==5);
-
-    // A new interrupt: the first host throw since doesn't end the call
-    expect(eucall(fv) == SWASHM_EXCEPTION);
-    expect(x->interrupt && x->intwait>0);
-    x->exn = 0;
+    // In a nested call the host throws with an interrupt pending: under a
+    // slice, so the call ends with the exception, the interrupt pending
+    // until a charge consumes it, resumable, and starts the count over. So
+    // the next one's first host throw doesn't end its call, either
+    for (i32 i = 0; i < 2; i++) {
+        eu.mode   = 9;
+        eu.nested = fv;
+        expect(eucall(fw, 5) == SWASHM_INTERRUPTED);
+        expect(eu.nested==SWASHM_EXCEPTION && !x->interrupt);
+        expect(eu.intwait>0 && x->intwait==0);
+        swashm_Result rr = swashm_resume(x);
+        expect(rr.status==SWASHM_OK && x->stack[0]==5);
+    }
 
     x->slice = slice;
 }

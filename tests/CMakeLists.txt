@@ -107,11 +107,6 @@
 #                    through the target's oracles (§9.5), when the
 #                    directory exists at configure time; with SWASHM_FUZZ
 #                    fuzz/CMakeLists.txt registers them instead
-#   fuzz-regress/fuzz_eh-order
-#                    two fuzz_eh inputs in one process, in order: the
-#                    first ends with an interrupt the library never
-#                    took, and the second's stores reuse its blocks, so
-#                    the harness must forget the first's rethrow notes
 #   smith-census, smith-census-diff
 #                    every SIMD opcode in smith's modules at least 8
 #                    times in 1500, plain and with config.diff
@@ -1306,12 +1301,6 @@ foreach(t load json verify run resume stack oom chaos diff api eh gc debug)
     add_test(NAME fuzz-regress/fuzz_${t}
              COMMAND swashm-replay-${t} ${regress})
     set_tests_properties(fuzz-regress/fuzz_${t} PROPERTIES
-      LABELS fuzz-regress)
-  endif()
-  if(NOT SWASHM_FUZZ AND t STREQUAL "eh")
-    add_test(NAME fuzz-regress/fuzz_eh-order COMMAND swashm-replay-eh
-             ${regress}/m10-order-1 ${regress}/m10-order-2)
-    set_tests_properties(fuzz-regress/fuzz_eh-order PROPERTIES
       LABELS fuzz-regress)
   endif()
   if(t MATCHES "^(load|json)$" AND NOT seeddir STREQUAL "")

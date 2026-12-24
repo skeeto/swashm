@@ -116,9 +116,8 @@
 // stream, recording outcomes, hashing memories, globals and tables.
 // Every result the harness gets checks against §2.2: never BADCALL, and
 // resumable exactly for a stop in an exec's bottom activation (checktop
-// at the top level, hostreenter for reentrant calls), but for M10's
-// rethrow stop: a stop at the rethrow of a host function's exception at
-// its call site ends the call, not resumable (§11.7, rethrowstop).
+// at the top level, hostreenter for reentrant calls), also in a host
+// function's throw (§11.7).
 // The host functions check that nothing is above the i32s and f32s in
 // the slots of their arguments (maybecollect), and leave something above
 // those that they return, which swashm ignores.
@@ -2246,8 +2245,6 @@ static i32 below(Stream *s, i32 n)
 
 // Host functions
 
-struct Slicer;
-
 // M13: a GC cage hook's state (swashm_Config.gcalloc; cagehook below):
 // one reservation at a time from buf, reserved once per process, whose
 // uncommitted bytes hold CAGEFILL (and under ASan are poisoned), so a
@@ -2283,7 +2280,6 @@ struct Host {
     swashm_Store *store;
     swashm_Tag   *tag;              // "host" "tag", [i32], once imported
     i64           throws;           // host functions that threw (M10)
-    Slicer       *slicer;           // the sliced run's, for unpool
     swashm_Exec *main;
     swashm_Exec *side;              // reentry target unless sameexec
     b32          sameexec;
@@ -2349,6 +2345,7 @@ static void readsteps(Host *h)
 // SWASHM_EXCEPTION, or Wasm on x throws past a host call or the exec's
 // bottom, which the harness sees as a reentrant call's SWASHM_EXCEPTION
 // (the outermost call's is its Result.exn). A catch clears it unseen,
+// and swashm_abandon may, where a host function's throw had stopped,
 // so a noted word is only one the exec may hold: fuzz_eh's heapcheck
 // counts it, and its arguments, as maybe live, never as reachable.
 [[maybe_unused]]
@@ -2359,138 +2356,6 @@ static void holds(Host *h, swashm_Exec *x, u64 w)
     } else if (x == h->side) {
         h->held[1] = w;
     }
-}
-
-// M10's rethrow stop (§11.7, §16 question 12): when a host function's
-// exception is rethrown at its call site, a rerun would call the host
-// function again, so a stop there ends the call, not resumable, even in
-// the exec's bottom activation: OUTOFFUEL when fuel can't pay the
-// rethrow, whose search takes what it can of it, so that need exceeds
-// what is left; INTERRUPTED once host throws have charged a slice since
-// an interrupt was found, so at the first host throw after the harness
-// interrupted (interrupt) while none was pending (an INTERRUPTED result
-// takes it) only if that one's search has taken a slice. The harness
-// notes each exec it makes, with its slice (noteexec), and whether its
-// latest host function returned SWASHM_EXCEPTION (hostthrew), which it
-// forgets when a host function starts on the exec (maybecollect) or a
-// result on it is anything else (rethrowstop): only then is a stop that
-// isn't resumable excused. A host exception that Wasm catches, followed
-// by an INTERRUPTED from refuel in the same activation with no host
-// call between, is excused too, and host throws count from when the
-// interrupt was made, not found: the oracle is that much weaker than
-// the library's rule.
-struct Rethrow {
-    swashm_Exec *x;
-    i64          slice;             // x's, or 0 when not known
-    b32          rethrown;          // the latest host function threw
-    i64          fuel;              //   as it returned
-    i64          throws;            // host throws since interrupt(x)
-    b32          pending;           //   made it, no INTERRUPTED since
-};
-enum { MAXRETHROWS = 32 };          // more than a target has execs
-static Rethrow rethrows[MAXRETHROWS];
-static i32     nextrethrow;
-
-// x's note, made when make is set, else 0 when it has none.
-static Rethrow *rethrowof(swashm_Exec *x, b32 make)
-{
-    Rethrow *t = 0;
-    for (i32 i = 0; i<MAXRETHROWS && !t; i++) {
-        t = rethrows[i].x==x ? rethrows+i : 0;
-    }
-    for (i32 i = 0; i<MAXRETHROWS && !t && make; i++) {
-        t = !rethrows[i].x ? rethrows+i : 0;
-    }
-    if (!t && make) {
-        t = rethrows + nextrethrow;         // an old one, round robin
-        nextrethrow = (nextrethrow + 1) % MAXRETHROWS;
-    }
-    if (t && t->x!=x) {
-        *t   = Rethrow{};
-        t->x = x;
-    }
-    return t;
-}
-
-// Forget every note on an exec in region, where a new store goes. The
-// notes are keyed by address, and setup reuses the same blocks from one
-// input to the next, so a new exec could otherwise take an old one's
-// note: an interrupt the library never took would stay pending, and
-// throws counted for another input would excuse a stop on this one.
-[[maybe_unused]]
-static void forgetregion(swashm_Arena region)
-{
-    uz beg = (uz)region.beg;
-    uz end = (uz)region.end;
-    for (i32 i = 0; i < MAXRETHROWS; i++) {
-        uz x = (uz)rethrows[i].x;
-        if (x>=beg && x<end) {
-            rethrows[i] = Rethrow{};
-        }
-    }
-}
-
-// Start the note of a new exec, of this configured slice.
-[[maybe_unused]]
-static void noteexec(swashm_Exec *x, i64 slice)
-{
-    check(!rethrowof(x, 0), "stale note");
-    rethrowof(x, 1)->slice = slice ? slice : 1<<20;     // the default
-}
-
-static void forgetrethrow(swashm_Exec *x)
-{
-    Rethrow *t = rethrowof(x, 0);
-    if (t) {
-        t->rethrown = 0;
-    }
-}
-
-// Interrupt x, as the harness always does.
-[[maybe_unused]]
-static void interrupt(swashm_Exec *x)
-{
-    Rethrow *t = rethrowof(x, 1);
-    if (!t->pending) {
-        t->pending = 1;
-        t->throws  = 0;
-    }
-    swashm_interrupt(x);
-}
-
-// A host function on x returns status: rethrown at the call when
-// SWASHM_EXCEPTION.
-[[maybe_unused]]
-static i32 hostthrew(swashm_Exec *x, i32 status)
-{
-    if (status == SWASHM_EXCEPTION) {
-        Rethrow *t = rethrowof(x, 1);
-        t->rethrown = 1;
-        t->fuel     = swashm_fuel(x);
-        t->throws++;
-    }
-    return status;
-}
-
-// Whether res, a result on x, is the rethrow stop; forgets x otherwise.
-// A result may be checked more than once (drive, then outcome).
-[[maybe_unused]]
-static b32 rethrowstop(swashm_Exec *x, swashm_Result res)
-{
-    Rethrow *t    = rethrowof(x, 0);
-    i64      left = swashm_fuel(x);
-    i64      paid = t ? t->fuel-left : 0;   // by the rethrow's search
-    b32 r = t && t->rethrown && !res.resumable && paid>=0 &&
-            ((res.status==SWASHM_INTERRUPTED &&
-              (t->throws>=2 || (paid && paid>=t->slice))) ||
-             (res.status==SWASHM_OUTOFFUEL && res.need>left));
-    if (!r) {
-        forgetrethrow(x);
-    }
-    if (t && res.status==SWASHM_INTERRUPTED) {
-        t->pending = 0;
-    }
-    return r;
 }
 
 // With Host.collect (fuzz_eh's, fuzz_chaos's choice), a host function
@@ -2528,7 +2393,6 @@ static void maybecollect(swashm_Call *c)
 {
     enum { COLLECTS = 64, EVERY = 1024, HOSTLIVE = 1<<20 };
     Host *h = (Host *)c->user;
-    forgetrethrow(c->exec);         // a host function runs on it now
     swashm_Signature sig = swashm_signature(c->type);
     check(h->scribbled || cleanslots(sig.params, sig.nparams, c->slots),
           "a host function's i32 or f32 has something above it");
@@ -2551,7 +2415,7 @@ static void maybecollect(swashm_Call *c)
 static void maybeinterrupt(Host *h)
 {
     if (h->interrupts && !below(h->interrupts, 4)) {
-        interrupt(h->main);
+        swashm_interrupt(h->main);
     }
 }
 
@@ -2581,12 +2445,6 @@ static b32 isstop(i32 status)
     return status==SWASHM_OUTOFFUEL || status==SWASHM_INTERRUPTED ||
            status==SWASHM_YIELDED;
 }
-
-// Before a host function throws: a sliced run (fuzz_resume) grants the
-// main exec the rest of its budget, since a rethrow at a host call site
-// that fuel can't pay ends the call (§11.7), where the unsliced run,
-// with all of it, would go on.
-static void unpool(Host *, swashm_Exec *);
 
 // An exnref's type, nullable or not: its words are compared by
 // nullness alone, since heaps may differ in their handles.
@@ -2831,9 +2689,7 @@ static int hostreenter(swashm_Call *c)
     for (i32 n = 0;; n++) {
         check(r.status>=SWASHM_OK && r.status<SWASHM_BADCALL,
               "a reentrant call's status is unknown or BADCALL");
-        b32 rethrown = rethrowstop(x, r);
-        check(r.resumable == (isstop(r.status) && outer) ||
-              (outer && rethrown),
+        check(r.resumable == (isstop(r.status) && outer),
               "a reentrant stop's resumability breaks §2.2");
         stopped |= isstop(r.status);
         if (r.status == SWASHM_EXCEPTION) {
@@ -2868,15 +2724,14 @@ static int hostreenter(swashm_Call *c)
         // Rethrown at the call site (§11.7): pending on this exec
         // already, or passed on from the side's
         h->throws++;
-        unpool(h, c->exec);
         if (x == c->exec) {
-            return hostthrew(c->exec, SWASHM_EXCEPTION);
+            return SWASHM_EXCEPTION;
         }
         i32 s = swashm_throw(c, r.exn);
         if (s == SWASHM_EXCEPTION) {
             holds(h, c->exec, r.exn);
         }
-        return hostthrew(c->exec, s);
+        return s;
     }
     if (r.status != SWASHM_OK) {
         h->oom |= r.status == SWASHM_OOM;   // M13: H's small cage
@@ -3112,15 +2967,14 @@ static int hostexnthrow(swashm_Call *c)
         return swashm_trap(c, swashm_str("host throw: no room"));
     }
     h->throws++;
-    unpool(h, c->exec);
     if (h->throwints && !below(h->throwints, 2)) {
-        interrupt(h->main);         // §11.7's interrupt at a host throw
+        swashm_interrupt(h->main);  // §11.7's interrupt at a host throw
     }
     i32 s = swashm_throw(c, e);
     if (s == SWASHM_EXCEPTION) {
         holds(h, c->exec, e);
     }
-    return hostthrew(c->exec, s);
+    return s;
 }
 
 [[maybe_unused]]
@@ -3133,13 +2987,12 @@ static int hostexnrethrow(swashm_Call *c)
     maybecollect(c);
     check(!live || swashm_exntag(h->store, c->slots[0]),
           "a host function's exnref argument collected");
-    unpool(h, c->exec);
     i32 s = swashm_throw(c, c->slots[0]);
     h->throws += s == SWASHM_EXCEPTION;
     if (s == SWASHM_EXCEPTION) {
         holds(h, c->exec, c->slots[0]);
     }
-    return hostthrew(c->exec, s);   // fuzz_chaos forges words: no check
+    return s;                       // fuzz_chaos forges words: no check
 }
 
 [[maybe_unused]]
@@ -3402,7 +3255,6 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     iz size = (iz)(rc->region ? rc->region : REGION);
     swashm_Arena  region = {(char *)block, (char *)block + size};
     swashm_Config conf   = {};
-    forgetregion(region);
     conf.mempages   = SMITH_MEMPAGES;
     conf.tableelems = SMITH_TABLEELEMS;
     conf.gcyoung    = rc->gcyoung;
@@ -3428,8 +3280,6 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     if (rc->debugpause) {
         swashm_debugpause(r->x);
     }
-    noteexec(r->x, rc->exec.slice);
-    noteexec(r->side, 0);
     r->host.store     = r->store;
     r->host.main      = r->x;
     r->host.side      = r->side;
@@ -3847,21 +3697,20 @@ static swashm_Result startcall(Run *r, Exports *e, Args *a, swashm_Val *res)
 // at the top level, correctly: a known status, never BADCALL (which
 // only misuse earns, such as a call on an exec left suspended), and
 // resumable exactly for a stop, since a stop at the top level is in the
-// exec's bottom activation (§2.2), but for the rethrow stop on x.
+// exec's bottom activation (§2.2).
 [[maybe_unused]]
-static void checktop(swashm_Exec *x, swashm_Result res)
+static void checktop(swashm_Result res)
 {
     check(res.status>=SWASHM_OK && res.status<SWASHM_BADCALL,
           "a top-level status is unknown or BADCALL");
-    b32 rethrown = rethrowstop(x, res);
-    check(res.resumable == isstop(res.status) || rethrown,
+    check(res.resumable == isstop(res.status),
           "a top-level stop isn't resumable, or a non-stop is");
 }
 
 [[maybe_unused]]
 static Outcome outcome(Run *r, swashm_Result res, swashm_Val *vals, i32 n)
 {
-    checktop(r->x, res);
+    checktop(res);
     check(res.status!=SWASHM_TRAP || res.trap!=SWASHM_TRAP_INTERNAL,
           "a trap for a broken invariant of swashm's own");
     Outcome o   = {};
@@ -4175,10 +4024,10 @@ static swashm_Module *loadsmith(Arena *a, u8 *wasm, iz len, b32 plain)
 [[maybe_unused]]
 static swashm_Result settle(Run *r, swashm_Result res)
 {
-    checktop(r->x, res);
+    checktop(res);
     while (res.status==SWASHM_YIELDED && res.resumable) {
         res = swashm_resume(r->x);
-        checktop(r->x, res);
+        checktop(res);
     }
     return res;
 }
@@ -4236,17 +4085,6 @@ struct Slicer {
     i32     burst;                  //   in a row
 };
 
-static void unpool(Host *h, swashm_Exec *x)
-{
-    Slicer *sl = h->slicer;
-    if (sl && x==h->main && sl->given<sl->budget) {
-        i64 fuel = swashm_fuel(x) + (sl->budget - sl->given);
-        sl->given = sl->budget;
-        swashm_setfuel(x, fuel);
-        sl->last  = swashm_fuel(x);
-    }
-}
-
 [[maybe_unused]]
 static i64 chunk(Stream *s)
 {
@@ -4273,7 +4111,7 @@ static void startslices(Slicer *sl, Run *r)
     sl->last  = sl->given;
     swashm_setfuel(r->x, sl->given);
     if (below(sl->s, 100) < sl->interruptpct) {
-        interrupt(r->x);
+        swashm_interrupt(r->x);
     }
 }
 
@@ -4284,7 +4122,7 @@ static void startslices(Slicer *sl, Run *r)
 static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
 {
     b32 again = 0;                  // the last stop was for fuel too
-    checktop(r->x, res);
+    checktop(res);
     while (res.resumable) {
         i64 fuel = swashm_fuel(r->x);
         b32 same = again && fuel==sl->last;
@@ -4309,7 +4147,7 @@ static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
                   res.status==SWASHM_YIELDED, "a resumable non-stop");
         }
         if (!step && below(sl->s, 100)<sl->interruptpct) {
-            interrupt(r->x);
+            swashm_interrupt(r->x);
         }
         if (sl->collect && sl->spent<STOPWORK && !(same && again)) {
             // Once a step: an allocation that has to collect does it
@@ -4317,7 +4155,7 @@ static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
             sl->spent += stopcollect(r, sl->collect, &sl->turn);
         }
         res = swashm_resume(r->x);
-        checktop(r->x, res);
+        checktop(res);
     }
     check(swashm_fuel(r->x) <= sl->last, "fuel increased");
     return res;

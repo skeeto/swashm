@@ -6,13 +6,13 @@
 // with wat2wasm and the 2.0 flags from the wat beside its bytes:
 // runonce, loadsized and the sandbox, sizedstore, runquanta against a
 // bulk operation larger than its budget and beside an exec that takes the
-// room its call needs, hostprint and report, hostforeach,
-// the memory hooks (mmap or VirtualAlloc, and the buffer pool), on
-// POSIX calltimed, loaddebug, tracehook, tracecall and breakat (M14),
-// and M16's siteinfunc, suspendhook, showstop, debugrun, starthook,
-// instantiatebreaking, printval, printgc and faulthook (dbgwasm, and
-// gcwasm from wasm-tools parse). Prints what the recipes print, then a
-// count of the checks; exits nonzero if any failed.
+// room its call needs, hostprint and report, hostforeach, hostfail
+// (under runquanta, too), the memory hooks (mmap or VirtualAlloc, and the
+// buffer pool), on POSIX calltimed, loaddebug, tracehook, tracecall and
+// breakat (M14), and M16's siteinfunc, suspendhook, showstop, debugrun,
+// starthook, instantiatebreaking, printval, printgc and faulthook
+// (dbgwasm, and gcwasm from wasm-tools parse). Prints what the recipes
+// print, then a count of the checks; exits nonzero if any failed.
 //
 // This is free and unencumbered software released into the public domain.
 #include "embedding.c"
@@ -37,6 +37,42 @@ static unsigned char squarewasm[] = {
     0x66, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x00,
     0x6c, 0x0b, 0x00, 0x0a, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x02, 0x03, 0x01,
     0x00, 0x00,
+};
+
+// (import "env" "fail" (func $fail (param i32)))
+// (import "env" "failed" (tag $t (param i32)))
+// (func $deep (param $depth i32) (param $code i32)
+//   (if (local.get $depth)
+//     (then (call $deep (i32.sub (local.get $depth) (i32.const 1))
+//                       (local.get $code)))
+//     (else (call $fail (local.get $code)))))
+// (func (export "run") (param $n i32) (result i32) (local $sum i32)
+//   (loop $l
+//     (block $c (result i32)
+//       (try_table (catch $t $c) (call $deep (i32.const 40) (local.get $n)))
+//       (unreachable))
+//     (local.set $sum (i32.add (local.get $sum)))
+//     (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+//   (local.get $sum)), by
+// wasm-tools parse
+static unsigned char failwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x03, 0x60,
+    0x01, 0x7f, 0x00, 0x60, 0x02, 0x7f, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01,
+    0x7f, 0x02, 0x1a, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x04, 0x66, 0x61, 0x69,
+    0x6c, 0x00, 0x00, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x66, 0x61, 0x69, 0x6c,
+    0x65, 0x64, 0x04, 0x00, 0x00, 0x03, 0x03, 0x02, 0x01, 0x02, 0x07, 0x07,
+    0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x02, 0x0a, 0x40, 0x02, 0x15, 0x00,
+    0x20, 0x00, 0x04, 0x40, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x20, 0x01, 0x10,
+    0x01, 0x05, 0x20, 0x01, 0x10, 0x00, 0x0b, 0x0b, 0x28, 0x01, 0x01, 0x7f,
+    0x03, 0x40, 0x02, 0x7f, 0x1f, 0x40, 0x01, 0x00, 0x00, 0x00, 0x41, 0x28,
+    0x20, 0x00, 0x10, 0x01, 0x0b, 0x00, 0x0b, 0x20, 0x01, 0x6a, 0x21, 0x01,
+    0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x20, 0x01,
+    0x0b, 0x00, 0x41, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01, 0x0d, 0x02, 0x00,
+    0x04, 0x66, 0x61, 0x69, 0x6c, 0x01, 0x04, 0x64, 0x65, 0x65, 0x70, 0x02,
+    0x1a, 0x02, 0x01, 0x02, 0x00, 0x05, 0x64, 0x65, 0x70, 0x74, 0x68, 0x01,
+    0x04, 0x63, 0x6f, 0x64, 0x65, 0x02, 0x02, 0x00, 0x01, 0x6e, 0x01, 0x03,
+    0x73, 0x75, 0x6d, 0x03, 0x09, 0x01, 0x02, 0x02, 0x00, 0x01, 0x6c, 0x01,
+    0x01, 0x63, 0x0b, 0x04, 0x01, 0x00, 0x01, 0x74,
 };
 
 // (type $b (array (mut i8)))  (type $s (struct))
@@ -449,6 +485,53 @@ static void testhost(void)
     free(lf.mem);
 }
 
+// hostfail's exceptions, caught 40 frames up, under runquanta: a throw
+// that a quantum can't pay goes on with the next one, so all of them take
+// no more fuel than one grant would, and each is made once
+static void testfail(void)
+{
+    Loaded  ld = loadsized(WASM(failwasm));
+    Sandbox sb = newsandbox(16<<20, 64);
+    EXPECT(ld.module && sb.store);
+    if (!ld.module || !sb.store) {
+        return;
+    }
+    swashm_Exec     *x   = swashm_newexec(sb.store, 0);
+    swashm_Type      i32 = SWASHM_I32;
+    swashm_FuncType *t   = swashm_newfunctype(sb.store, &i32, 1, 0, 0);
+    FailTag          ft  = {sb.store, swashm_newtag(sb.store, t)};
+    swashm_Extern    imports[2];
+    imports[0].kind    = SWASHM_EXTERN_FUNC;
+    imports[0].as.func = swashm_newfunc(sb.store, t, hostfail, &ft);
+    imports[1].kind    = SWASHM_EXTERN_TAG;
+    imports[1].as.tag  = ft.tag;
+    swashm_Result r = swashm_instantiate(x, ld.module, imports, 2);
+    EXPECT(r.status == SWASHM_OK);
+    if (!r.instance) {
+        return;
+    }
+    swashm_Func *run = exportfn(r.instance, "run");
+    swashm_Val   a   = i32val(1000);
+    swashm_Val   v;
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    EXPECT(swashm_call(x, run, &a, 1, &v, 1).status == SWASHM_OK);
+    long long whole = SWASHM_FUELMAX - swashm_fuel(x);
+    EXPECT(v.as.i32 == 500500);
+    static long long quanta[] = {1, 7, 30, 1000, 10000};
+    for (int i = 0; i < 5; i++) {
+        v = i32val(0);
+        // Each turn's second grant replaces what the first left, which
+        // is less than its need
+        EXPECT(runquanta(x, run, &a, 1, &v, 1, quanta[i], 2*whole) ==
+               SWASHM_OK);
+        EXPECT(v.as.i32 == 500500);
+        EXPECT(runquanta(x, run, &a, 1, &v, 1, quanta[i], whole-1) ==
+               SWASHM_OUTOFFUEL);
+    }
+    freesandbox(&sb);
+    free(ld.mem);
+}
+
 // A memory from a hook grows in place to its max, and no further
 static void testhook(swashm_Store *s, swashm_Module *m, int max)
 {
@@ -761,6 +844,7 @@ int main(void)
     testrunquanta();
     testshare();
     testhost();
+    testfail();
     testhooks();
     #ifndef _WIN32
     testcalltimed();

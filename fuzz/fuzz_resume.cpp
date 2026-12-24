@@ -10,7 +10,10 @@
 //   B  the slice from the input (1 to 2^16 or the default), yields that
 //      stop, interrupts at random before each start or resume and from
 //      host functions, and the same CALLFUEL handed out in pieces of 1
-//      to 2^20 at each OUTOFFUEL stop until it is spent.
+//      to 2^20 at each OUTOFFUEL stop until it is spent; with SHAPES also
+//      just what the step needs, at FINE stops a call, one charge after
+//      another (smith.cpp's Slicer.fine), so that few places where a
+//      call can stop are left out, a host function's throw among them.
 // Both make the same calls with the same arguments, and abandon a final
 // OUTOFFUEL stop. Oracles, each a trap after a message on stderr:
 //   - B ends each instantiation and call as A does: status, trap code,
@@ -23,15 +26,7 @@
 //     instantiation (smith.cpp's checksteps).
 // Smith's 3.0 features are on (config.features: tail calls, extended
 // constants, peer imports, multi-memory, memory64, relaxed SIMD, typed
-// function references, exceptions). A host function that throws, or
-// passes a nested call's exception on, first grants B's exec the rest
-// of its budget (smith.cpp's unpool): a rethrow at a host call site
-// that fuel can't pay ends the call (§11.7), where A goes on. An
-// interrupt can't stop resumably at such a rethrow either: once host
-// throws have charged a slice since it was found, B's call ends
-// INTERRUPTED, not resumable (§11.7, smith.cpp's rethrowstop), where A,
-// never interrupted, goes on; comparing ends there. Seeds: any bytes.
-// Owner: M2 smith.
+// function references, exceptions). Seeds: any bytes. Owner: M2 smith.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -62,12 +57,6 @@ static void compare(Outcome *a, i64 ca, Outcome *b, i64 cb, i32 call)
                 (long long)ca, (long long)cb);
         differ("fuel differs", a, b, call);
     }
-}
-
-// B's call ended by an interrupt at a host rethrow, where A goes on.
-static b32 interruptended(swashm_Result res)
-{
-    return res.status==SWASHM_INTERRUPTED && !res.resumable;
 }
 
 extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
@@ -103,6 +92,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     sl.s            = &st;
     sl.budget       = CALLFUEL;
     sl.interruptpct = below(&st, 4) * 15;
+    sl.fine         = sm.features&SMITH_SHAPES ? FINE : 0;
 
     static Run ua, sb;
     check(setup(&ua, regionblock(0), m, &ra) == SETUP_OK, "setup failed for A");
@@ -113,7 +103,6 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (sl.interruptpct) {
         sb.host.interrupts = &hs;
     }
-    sb.host.slicer = &sl;           // host throws unpool (smith.cpp)
 
     Outcome oa = outcome(&ua, ua.init, 0, 0);
     if (ua.init.resumable) {
@@ -124,11 +113,10 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     sl.given = 0;
     sl.last  = 0;
+    sl.left  = sl.fine;
+    sl.burst = BURST;
     swashm_Result rbi = drive(&sl, &sb, sb.init);
     Outcome ob = outcome(&sb, rbi, 0, 0);
-    if (interruptended(rbi)) {
-        return 0;
-    }
     if (rbi.resumable) {
         swashm_abandon(sb.x);
     }
@@ -166,9 +154,6 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         ob = outcome(&sb, rb2, vb, nres);
         i64 cb = sl.given - ob.fuel + sb.host.sidefuel - side;
         checksteps(&sb, cb);
-        if (interruptended(rb2)) {
-            return 0;
-        }
         if (rb2.resumable) {
             swashm_abandon(sb.x);
         }

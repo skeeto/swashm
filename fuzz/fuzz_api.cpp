@@ -149,7 +149,6 @@ static void setupq(Run *r, u8 *block, swashm_Module *m, RunConfig *rc,
     r->module = m;
     swashm_Arena  region = {(char *)block, (char *)block + REGION};
     swashm_Config conf   = {};
-    forgetregion(region);
     conf.mempages   = SMITH_MEMPAGES;
     conf.tableelems = SMITH_TABLEELEMS;
     conf.alloc      = hookalloc;
@@ -159,8 +158,6 @@ static void setupq(Run *r, u8 *block, swashm_Module *m, RunConfig *rc,
     r->x    = swashm_newexec(r->store, &rc->exec);
     r->side = swashm_newexec(r->store, 0);
     check(r->x && r->side, "Q's execs failed");
-    noteexec(r->x, rc->exec.slice);
-    noteexec(r->side, 0);
     r->host.store     = r->store;
     r->host.main      = r->x;
     r->host.side      = r->side;
@@ -839,7 +836,7 @@ static void opcall(Pair *pr, Stream *st)
                                    sig.nresults);
     swashm_Result rq = swashm_callraw(pr->q->x, qf, pr->qslots, n);
     sameres(pr, rp, rq, "calls differ");
-    checktop(pr->p->x, rp);         // a correct call while idle
+    checktop(rp);                   // a correct call while idle
     sameexn(pr, rp, rq);
     pr->sig  = sig;
     pr->qsig = storesig(qf);
@@ -861,7 +858,7 @@ static void opresume(Pair *pr)
         check(rp.status == SWASHM_BADCALL, "a resume while idle");
         return;
     }
-    checktop(pr->p->x, rp);
+    checktop(rp);
     sameexn(pr, rp, rq);
     if (rp.status != SWASHM_OK) {
         sametrace(pr);
@@ -1370,7 +1367,7 @@ static void opinstantiate(Pair *pr)
         check(rp.status == SWASHM_BADCALL, "instantiate while suspended");
         return;
     }
-    checktop(pr->p->x, rp);
+    checktop(rp);
     pr->suspended = rp.resumable;
     pr->pending   = 0;
     if (rp.status != SWASHM_OK) {
@@ -1535,7 +1532,7 @@ static void opexn(Pair *pr, Stream *st)
         }
         sameres(pr, rs[0], rs[1], "host throws differ");
         if (isstop(rs[0].status)) {     // fuel 0, or a pending interrupt
-            checktop(pr->p->x, rs[0]);
+            checktop(rs[0]);
             swashm_abandon(pr->p->x);
             swashm_abandon(pr->q->x);
         } else if (swashm_exntag(pr->p->store, word)) {
@@ -1705,11 +1702,11 @@ static void ophostfunc(Pair *pr, Stream *st)
     if (!argsfit) {
         check(rp.status == SWASHM_BADCALL, "a host call with misfits");
     } else if (isstop(rp.status)) {
-        checktop(pr->p->x, rp);     // a pending interrupt: not resumed,
+        checktop(rp);               // a pending interrupt: not resumed,
         swashm_abandon(pr->p->x);   //   as res is this frame's
         swashm_abandon(pr->q->x);
     } else {
-        checktop(pr->p->x, rp);
+        checktop(rp);
         if (!hp->unsure && hp->bad) {
             check(rp.status==SWASHM_TRAP && rp.trap==SWASHM_TRAP_HOST,
                   "a host's invalid reference didn't trap");
@@ -1892,8 +1889,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             samestate(&pr);
         } break;
         case OP_INTERRUPT:
-            interrupt(p.x);
-            interrupt(q.x);
+            swashm_interrupt(p.x);
+            swashm_interrupt(q.x);
             break;
         case OP_GLOBAL:      opglobal(&pr, &st);                break;
         case OP_TABLE:       optable(&pr, &st, 0);              break;

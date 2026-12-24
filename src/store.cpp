@@ -663,8 +663,8 @@ void swashm_release(swashm_Store *s)
 }
 namespace swashm_internal {
 
-// Return an idle exec to its base: no frames, nothing running. A throw's
-// kept search and what the call still owes go with the frames.
+// Return an idle exec to its base: no frames, nothing running. A stopped
+// throw, its search and what the call still owes go with the frames.
 static void execreset(swashm_Exec *x)
 {
     x->r        = Regs{};
@@ -677,6 +677,7 @@ static void execreset(swashm_Exec *x)
     x->landip   = 0;
     x->debt     = 0;
     x->noroom   = 0;
+    x->rethrow  = 0;
     x->owed     = 0;
 }
 

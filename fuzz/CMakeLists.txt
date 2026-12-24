@@ -25,8 +25,7 @@
 # own libFuzzer-compatible driver instead, which works as well.
 #
 # CTests: fuzz-regress/<target> replays fuzz/regress/<target>/, every
-# finding, when it exists at configure time (label fuzz-regress),
-# fuzz-regress/fuzz_eh-order two of its inputs in one process, and
+# finding, when it exists at configure time (label fuzz-regress), and
 # fuzz-campaign-selftest tests campaign.sh's G-fuzz check (-T); builds
 # without SWASHM_FUZZ replay it through tests/CMakeLists.txt instead,
 # every target but fuzz_validdiff, which needs libwabt. A new target
@@ -154,13 +153,6 @@ foreach(t fuzz_load fuzz_json fuzz_verify fuzz_run fuzz_resume fuzz_stack
     set_tests_properties(fuzz-regress/${t} PROPERTIES LABELS fuzz-regress)
   endif()
 endforeach()
-
-# Two fuzz_eh inputs in one process, in this order (tests/CMakeLists.txt)
-set(regress ${CMAKE_CURRENT_SOURCE_DIR}/regress/fuzz_eh)
-add_test(NAME fuzz-regress/fuzz_eh-order
-         COMMAND fuzz_eh ${regress}/m10-order-1 ${regress}/m10-order-2)
-set_tests_properties(fuzz-regress/fuzz_eh-order PROPERTIES
-  LABELS fuzz-regress)
 
 # G-fuzz's check, campaign.sh -O (which targets owe their budget, from
 # the ledger and git), on its fixture repository; skipped without git
