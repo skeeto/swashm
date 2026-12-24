@@ -1028,6 +1028,7 @@ struct CanonType {              // one canonical defined type, per store
                                 //   store-relative: swashm_signature's
     u64           hash;         // of the whole rec group
     CanonType    *child[4];     // registry hash trie
+    CanonType    *same;         // the next group of the same hash
     swashm_Store *store;
     u32           gcrec;        // M11: DT_STRUCT, DT_ARRAY: its record's
                                 //   offset in the store's type table
@@ -1953,9 +1954,12 @@ struct Xlat {                   // one function body, validator and translator
 // canonbytes bounds the region bytes canonadd takes for all of a
 // module's groups, each counted as new: the CanonTypes, displays, vals,
 // sig, byid growth and alignment. canonadd runs after that sizing (§8.1)
-// and cannot fail. canonhost interns a host type as a singleton final
-// group, found exactly as canonfind finds a module's; it returns 0, with
-// nothing changed, for a bad type, a full region, or 2^16 probes spent.
+// and cannot fail; it takes the map as canonfind's lookups of the group
+// and of every earlier one left it, and registers only what they did not
+// find, without looking again. canonhost interns a host type as a
+// singleton final group, found exactly as canonfind finds a module's; it
+// returns 0, with nothing changed, for a bad type, a full region, or
+// 2^16 probes spent.
 // Canonical value types (CV_*) convert: cvpublic to swashm_Type with
 // store-relative ids, from one without CV_REC; cvcheck from a host's
 // swashm_Type, 0 if it is not valid in the store; cvfromvt from a

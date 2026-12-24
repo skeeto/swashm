@@ -2,7 +2,8 @@
 // the display, the registry budget (§9.3); from M9, 3.0's type decoders,
 // the type section's rec groups and sub types under FUNCREFS, and
 // canonical subtyping (cvsub, cvcheck); from M11, GC's struct and array
-// types, layouts, patterns and the store's type table
+// types, layouts, patterns and the store's type table; the word hash
+// (base.cpp) and the registry's chains of one hash
 //
 // Included by unit.cpp, which provides expect and has included the whole
 // unity build, after unit_reader.inc, whose loading helpers it uses. The
@@ -136,6 +137,31 @@ static void unit_typecanon()
         distinct &= r.module->types[i].canon == i;
     }
     expect(distinct);
+
+    // Each of 19 copies of a rec group of 99 ()->() is compared with the
+    // first at a unit of work per type, though no value is compared. So
+    // past the cost of an empty type section, 20 copies take at least
+    // that much more than 20 times one
+    static i32 const copies[3] = {0, 1, 20};
+    i64 used[3] = {};
+    for (i32 j = 0; j < 3; j++) {
+        n = 0;
+        many[n++] = (char)copies[j];
+        for (i32 g = 0; g < copies[j]; g++) {
+            many[n++] = 0x4e;
+            many[n++] = 99;
+            for (i32 i = 0; i < 99; i++) {
+                many[n++] = 0x60;
+                many[n++] = 0;
+                many[n++] = 0;
+            }
+        }
+        r = unitmod(0, 0, 1, many, (i32)n, -1);
+        expect(unitverdict(r, SWASHM_OK, ""));
+        used[j] = swashm_testwork().used;
+    }
+    expect(r.module && r.module->types[19*99].canon==0);
+    expect(used[2]-used[0] - 20*(used[1]-used[0]) >= 19*99);
 }
 
 // A store around a provided region, as M2 will build them.
@@ -148,6 +174,19 @@ static swashm_Store *unitstore(byte *mem, iz len)
     s->lo     = (uptr)mem;
     s->span   = (uptr)len;
     return s;
+}
+
+// Register group g of m as plan() and build() do: canonfind, the map
+// filled for what it found, then canonadd.
+static CanonType *planadd(swashm_Store *s, swashm_Module *m, i32 g,
+                          CanonType **map)
+{
+    i64        budget = 1<<30;
+    CanonType *c      = canonfind(s, m, g, map, &budget);
+    for (i32 k = 0; c && k<m->types[g].ngroup; k++) {
+        map[g+k] = s->byid[c->id+(u32)k];
+    }
+    return canonadd(s, m, g, map);
 }
 
 static void unit_registry()
@@ -260,7 +299,7 @@ static void unit_canonmodule()
     byte      *beg  = s->region.beg;
     CanonType *map[4] = {};
     for (i32 g = 0; g < m->ntypes; g += m->types[g].ngroup) {
-        expect(canonadd(s, m, g, map) == map[g]);
+        expect(planadd(s, m, g, map) == map[g]);
     }
     expect(s->region.beg-beg <= need && need>0);
     expect(map[0]==h && map[2]==h && map[1]!=h && map[3]!=map[1]);
@@ -275,7 +314,7 @@ static void unit_canonmodule()
     beg = s->region.beg;
     CanonType *again[4] = {};
     for (i32 g = 0; g < m->ntypes; g++) {
-        canonadd(s, m, g, again);
+        planadd(s, m, g, again);
     }
     expect(s->region.beg==beg && s->ntypes==3);
     expect(again[1]==map[1] && again[3]==map[3]);
@@ -287,7 +326,7 @@ static void unit_canonmodule()
     beg  = s2->region.beg;
     CanonType *map2[4] = {};
     for (i32 g = 0; g < m->ntypes; g++) {
-        canonadd(s2, m, g, map2);
+        planadd(s2, m, g, map2);
     }
     expect(s2->region.beg-beg <= need);
     expect(s2->ntypes==3 && map2[0]==map2[2] && map2[0]->id==0);
@@ -296,6 +335,309 @@ static void unit_canonmodule()
     // A module type and a host type of one signature are one CanonType
     swashm_Type v[2] = {SWASHM_V128, SWASHM_FUNCREF};
     expect(canonhost(s2, v, 2, 0, 0) == map2[3]);
+}
+
+// SipHash-1-3 over words (base.cpp) against vectors from a separate
+// implementation of the published algorithm, itself checked against the
+// paper's vectors and CPython's siphash13: k of the words that hold the
+// bytes 0, 1, 2, ... in little-endian order, under each seed, alone and
+// then with SipHash's length block, which makes it SipHash-1-3 with key
+// (seed, 0) over those bytes. Then the three hashes built on it, which
+// start at 0x100, 0x200 and 0x300: typehash's and canonhash's words for
+// (i32)->i32 are 1, 0x100, 0, 1 | 1<<32, 0x7f, 0x7f, and linkhash's for
+// "env" "f" are 3, 0x656e76, 1, 0x66.
+static void unit_wordhash()
+{
+    static u64 const seeds[4] = {0x100, 0x200, 0x300, ~0ull};
+    static i32 const ks[5]    = {0, 1, 2, 3, 8};
+    static u64 const plain[4][5] = {
+        {0xd6ab7ac378ea4d7au, 0x3d24035c39933f33u, 0x77284e8d1eb9dbbfu,
+         0xf5db7a8f4a095cbau, 0x781753cf0a09b0c7u},
+        {0x633e11f673ee5ac4u, 0xb1b0e8d69910ddbeu, 0x609edbb8c21baf5au,
+         0xd4752dda07011df5u, 0x09f2ddc06b98867cu},
+        {0x078609221d2fc8dbu, 0x6ce8a0b9e67e894fu, 0x0521e211ed8435d5u,
+         0xc3863f8b8fb29842u, 0x1fb20032d2091a39u},
+        {0xf08b7a64fcd7d12eu, 0x1aca867ebeadfc29u, 0x8c8708be091b4de4u,
+         0xead4acabe458669cu, 0x3a3bf37053564527u},
+    };
+    static u64 const sip[4][5] = {
+        {0xaff621d8eb0b00d9u, 0x35b5228e9f79e615u, 0xbafaa0145e89c8c7u,
+         0x5838f874ff660507u, 0x74e121820944e59eu},
+        {0xf1486e7ed760c351u, 0x8421619c9238ec9cu, 0x3050b28edaf93d35u,
+         0x286adf9de4ae074bu, 0xbba7a03ff72224cbu},
+        {0x834bec7260dc7093u, 0x875ae0d237743e30u, 0x569ffc2a0b1fe6bcu,
+         0x636f07c048831a5fu, 0xa67335172125eec7u},
+        {0xfc6fcc9f426fa39cu, 0xa78131c11dcd1660u, 0xc13efd861d3eb0cau,
+         0x43c336a04de09235u, 0xb4ebf8313adf41c0u},
+    };
+    for (i32 s = 0; s < 4; s++) {
+        for (i32 j = 0; j < 5; j++) {
+            WordHash h = hashinit(seeds[s]);
+            for (i32 i = 0; i < ks[j]; i++) {
+                u64 w = 0;
+                for (i32 b = 7; b >= 0; b--) {
+                    w = w<<8 | (u64)(8*i + b);
+                }
+                hashword(&h, w);
+            }
+            WordHash full = h;
+            hashword(&full, (u64)(8*ks[j] & 0xff) << 56);
+            expect(hashdone(&h) == plain[s][j]);
+            expect(hashdone(&full) == sip[s][j]);
+        }
+    }
+
+    swashm_Load r = MOD(SEC(1, "\x01\x60\x01\x7f\x01\x7f"));
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        CanonForm f = canonmodule(r.module, 0, 0);
+        expect(typehash(r.module, 0) == 0xfe17362472409c2cu);
+        expect(canonhash(&f).hash == 0x362a030c7d61510fu);
+    }
+    expect(linkhash(cstr("env"), cstr("f")) == 0xa897194fcae0b357u);
+    expect(linkhash(cstr(""), cstr("0123456789")) == 0x909d62c2fce0f8c3u);
+}
+
+// The registry's chains of groups of one hash, which real collisions no
+// longer make, so the hash is chosen here: each group found again at a
+// unit per group visited and canonequal's unit per type and per value
+// compared, a budget that runs out inside the chain, the empty slot at
+// its end, a new group placed second, and the longest way to a chain:
+// 32 groups whose hashes share ever longer prefixes with its hash.
+static void unit_registrychain()
+{
+    // ()->(), (i32)->(), (i64)->(), (i32)->(i32), ()->(f32), (f64)->()
+    static u64 vals[6][2] = {
+        {}, {VT_I32}, {VT_I64}, {VT_I32, VT_I32}, {VT_F32}, {VT_F64},
+    };
+    static i32 const np[6] = {0, 1, 1, 1, 0, 1};
+    static i32 const nr[6] = {0, 0, 0, 1, 1, 0};
+    DefType   d[6] = {};
+    CanonForm f[6] = {};
+    for (i32 i = 0; i < 6; i++) {
+        d[i].kind     = DT_FUNC;
+        d[i].final    = 1;
+        d[i].ngroup   = 1;
+        d[i].super    = -1;
+        d[i].nparams  = np[i];
+        d[i].nresults = nr[i];
+        f[i].n    = 1;
+        f[i].host = d + i;
+        f[i].vals = vals[i];
+    }
+
+    alignas(16) static byte mem[1<<16];
+    swashm_Store *s    = unitstore(mem, countof(mem));
+    u64           hash = 0x9e3779b97f4a7c15u;
+    CanonType    *c[5] = {};
+    for (i32 i = 0; i < 4; i++) {
+        i64         budget = 100;
+        CanonType **slot   = canonslot(s, f+i, hash, &budget);
+        expect(slot && !*slot);
+        c[i] = canonnew(s, f+i, hash, slot);
+    }
+    expect(s->registry==c[0] && c[0]->same==c[1] && c[1]->same==c[2]);
+    expect(c[2]->same==c[3] && !c[3]->same && !c[1]->child[0]);
+    static i64 const cost[4] = {2, 5, 8, 10};
+    for (i32 i = 0; i < 4; i++) {
+        i64         budget = 100;
+        CanonType **slot   = canonslot(s, f+i, hash, &budget);
+        expect(slot && *slot==c[i] && budget==100-cost[i]);
+    }
+    i64 budget = 7;                         // c[3]'s type is the eighth
+    expect(!canonslot(s, f+3, hash, &budget) && budget<0);
+    budget = 100;
+    expect(canonslot(s, f+5, hash, &budget) == &c[3]->same);
+
+    CanonType **at = canonplace(s, hash);
+    expect(at == &c[0]->same);
+    c[4] = canonnew(s, f+4, hash, at);
+    expect(c[0]->same==c[4] && c[4]->same==c[1]);
+    budget = 100;
+    expect(canonslot(s, f+4, hash, &budget)==at && budget==100-5);
+
+    // Group k's hash differs from the chain's in digit k, the bits 63-2k
+    // and 62-2k, so it lies at depth k, and the chain's head at 32
+    alignas(16) static byte mem2[1<<16];
+    swashm_Store *t = unitstore(mem2, countof(mem2));
+    for (i32 k = 0; k < 32; k++) {
+        u64         h    = hash ^ (u64)1<<(62 - 2*k);
+        CanonType **slot = 0;
+        budget = 100;
+        slot   = canonslot(t, f, h, &budget);
+        expect(slot && !*slot && budget==100-k);
+        canonnew(t, f, h, slot);
+    }
+    budget = 100;
+    CanonType *head = canonnew(t, f+1, hash, canonslot(t, f+1, hash, &budget));
+    expect(budget==100-32 && canonplace(t, hash)==&head->same);
+    budget = 100;
+    expect(*canonslot(t, f+1, hash, &budget)==head && budget==100-35);
+}
+
+// 0.5.0's canonhash, whose step (h ^ w) * 1111111111111111111 a module
+// could steer.
+static u64 unit_oldcanonhash(CanonForm *f)
+{
+    u64 const m = 1111111111111111111u;
+    u64       h = (0x200 ^ (u64)f->n) * m;
+    for (i32 k = 0; k < f->n; k++) {
+        DefType *d = canondef(f, k);
+        h = (h ^ (d->kind | (u64)d->final<<8)) * m;
+        h = (h ^ canonsuperof(f, k)) * m;
+        h = (h ^ ((u32)d->nparams | (u64)(u32)d->nresults<<32)) * m;
+        for (i32 i = 0; i < d->nparams+d->nresults; i++) {
+            h = (h ^ canonval(f, k, i)) * m;
+        }
+    }
+    return h;
+}
+
+static i32 unit_colhost(swashm_Call *c)
+{
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+// A (ref null $id) param, a type index as an s33 under 8192.
+static void unit_colref(UnitMod *b, i32 id)
+{
+    umbyte(b, 0x63);
+    if (id < 64) {
+        umbyte(b, (u32)id);
+    } else {
+        umbyte(b, (u32)(id & 0x7f) | 0x80);
+        umbyte(b, (u32)id >> 7);
+    }
+}
+
+// 2,048 function types that had (i32)->i32's hash under 0.5.0, from
+// constants found offline by meet in the middle. In a store whose ids 0
+// to 1023 are a rec group of 1,024 ()->(), each type's first 12 params,
+// with no type index, give the low half of that hash (only the words'
+// low halves feed it), each of 11 blocks of three (ref null $id) takes
+// either of two id triples that reach one state, and 4 more refs reach
+// the high half. 0.5.0 kept them in one path of its trie, which its
+// canonadd walked unbudgeted for each, and every lookup of (i32)->i32
+// then walked it: 64 of them in a small module spent its budget (LIMIT
+// "module too complex"), as did a second instance of the same module.
+// Now the hashes are apart, lookups cost a few units, and both
+// instantiate.
+static void unit_collisions()
+{
+    static char const flat[] =      // i32 (ref func) f64 f64 (ref extern)
+        "\x7f\x64\x70\x7c\x7c\x64\x6f\x70\x70\x70\x70\x7e\x64\x70\x7f";
+    static i32 const blocks[11][6] = {
+        {23, 18, 0, 64, 0, 15},   {3, 54, 0, 80, 0, 1},
+        {49, 54, 0, 64, 0, 1},    {17, 18, 0, 64, 0, 3},
+        {19, 10, 0, 64, 8, 1},    {51, 118, 0, 64, 0, 1},
+        {31, 30, 0, 64, 0, 3},    {51, 50, 0, 64, 0, 1},
+        {17, 18, 0, 64, 0, 3},    {17, 246, 0, 64, 0, 1},
+        {17, 254, 0, 64, 0, 1},
+    };
+    static i32 const ends[4] = {259, 586, 84, 272};
+
+    static u8 wasm[512<<10];
+    UnitMod b = {wasm, 0, countof(wasm), 0};
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&b, (u8)WASMHDR[i]);
+    }
+    umbegin(&b, 1);
+    umu32(&b, 1 + 2048);
+    umbyte(&b, 0x4e);
+    umu32(&b, 1024);
+    for (i32 i = 0; i < 1024; i++) {
+        umbyte(&b, 0x60);
+        umbyte(&b, 0);
+        umbyte(&b, 0);
+    }
+    for (i32 i = 0; i < 2048; i++) {
+        umbyte(&b, 0x60);
+        umu32(&b, 12 + 3*11 + 4);
+        for (i32 k = 0; k < countof(flat)-1; k++) {
+            umbyte(&b, (u8)flat[k]);
+        }
+        for (i32 j = 0; j < 11; j++) {
+            i32 const *ids = blocks[j] + 3*(i>>j & 1);
+            for (i32 k = 0; k < 3; k++) {
+                unit_colref(&b, ids[k]);
+            }
+        }
+        for (i32 k = 0; k < 4; k++) {
+            unit_colref(&b, ends[k]);
+        }
+        umbyte(&b, 0);
+    }
+    umend(&b);
+    expect(b.len < b.cap);
+
+    swashm_LoadConfig lc   = {SWASHM_F_V2 | SWASHM_F_FUNCREFS, 0};
+    swashm_Arena      perm = {unitperm, unitperm + countof(unitperm)};
+    swashm_Load       r    = swashm_load(&perm, swashm_Arena{},
+                                         swashm_Str{wasm, b.len}, &lc);
+    expect(r.status == SWASHM_OK);
+    swashm_Module *m = r.module;
+
+    // 64 types (i32)->i32 and an import of that type
+    static u8 small[512];
+    UnitMod   sb = {small, 0, countof(small), 0};
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&sb, (u8)WASMHDR[i]);
+    }
+    umbegin(&sb, 1);
+    umu32(&sb, 64);
+    for (i32 i = 0; i < 64; i++) {
+        for (i32 k = 0; k < 5; k++) {
+            umbyte(&sb, (u8)"\x60\x01\x7f\x01\x7f"[k]);
+        }
+    }
+    umend(&sb);
+    umbegin(&sb, 2);
+    for (i32 k = 0; k < 9; k++) {
+        umbyte(&sb, (u8)"\x01\x03" "env" "\x01" "f\x00\x00"[k]);
+    }
+    umend(&sb);
+    expect(sb.len < sb.cap);
+    alignas(16) static byte smallperm[1<<16];
+    swashm_Arena sp = {smallperm, smallperm + countof(smallperm)};
+    swashm_Load  sr = swashm_load(&sp, swashm_Arena{},
+                                  swashm_Str{small, sb.len}, &lc);
+    expect(sr.status == SWASHM_OK);
+    if (!m || !sr.module) {
+        return;
+    }
+
+    alignas(64) static byte mem[8<<20];
+    swashm_Arena  region = {mem, mem + countof(mem)};
+    swashm_Store *s      = swashm_newstore(&region, 0);
+    swashm_Exec  *x      = swashm_newexec(s, 0);
+    swashm_Result res    = swashm_instantiate(x, m, 0, 0);
+    expect(res.status == SWASHM_OK);
+    if (!res.instance) {
+        return;
+    }
+    CanonType **map  = res.instance->types;
+    CanonForm   form = canonmodule(sr.module, 0, 0);
+    u64         want = unit_oldcanonhash(&form);
+    b32         old  = map[0]->id==0 && map[1023]->id==1023;
+    for (i32 g = 1024; g < 1024+2048; g++) {
+        form = canonmodule(m, g, map);
+        old &= unit_oldcanonhash(&form) == want;
+    }
+    expect(old);
+
+    swashm_Type      ti32 = SWASHM_I32;
+    swashm_FuncType *ft   = swashm_newfunctype(s, &ti32, 1, &ti32, 1);
+    expect(ft != 0);
+    i64 budget = 100;
+    expect(canonfind(s, sr.module, 0, 0, &budget) == (CanonType *)ft);
+    swashm_Extern imp = {};
+    imp.kind    = SWASHM_EXTERN_FUNC;
+    imp.as.func = swashm_newfunc(s, ft, unit_colhost, 0);
+    res = swashm_instantiate(x, sr.module, &imp, 1);
+    expect(res.status == SWASHM_OK);
+    res = swashm_instantiate(x, m, 0, 0);
+    expect(res.status == SWASHM_OK);
 }
 
 // Canonical value types and the public encoding.
@@ -773,7 +1115,7 @@ static void unit_cvsub()
     byte      *beg  = s->region.beg;
     CanonType *map[5] = {};
     for (i32 g = 0; g < m->ntypes; g += m->types[g].ngroup) {
-        canonadd(s, m, g, map);
+        planadd(s, m, g, map);
     }
     expect(s->region.beg-beg <= need);
     expect(map[3]==h && map[0]!=h && s->ntypes==5);
@@ -808,7 +1150,7 @@ static void unit_cvsub()
         beg = s->region.beg;
         CanonType *map2[5] = {};
         for (i32 g = 0; g < 5; g += r2.module->types[g].ngroup) {
-            canonadd(s, r2.module, g, map2);
+            planadd(s, r2.module, g, map2);
         }
         expect(s->region.beg==beg && s->ntypes==5);
         for (i32 i = 0; i < 5; i++) {
@@ -1160,7 +1502,7 @@ static void unit_gcrecords()
     byte      *beg  = s->region.beg;
     CanonType *map[5] = {};
     for (i32 g = 0; g < m->ntypes; g += m->types[g].ngroup) {
-        canonadd(s, m, g, map);
+        planadd(s, m, g, map);
     }
     expect(s->region.beg-beg <= need && need<=canonbound(m));
     GcHeap *h   = &s->gc;
@@ -1218,7 +1560,7 @@ static void unit_gcrecords()
     beg = s->region.beg;
     CanonType *again[5] = {};
     for (i32 g = 0; g < m->ntypes; g++) {
-        canonadd(s, m, g, again);
+        planadd(s, m, g, again);
     }
     canontab(s);
     expect(s->region.beg==beg && h->view.tab==tab && again[1]==map[1]);
@@ -1246,7 +1588,7 @@ static void unit_gcrecords()
         beg  = s->region.beg;
         CanonType *big[40] = {};
         for (i32 g = 0; g < m->ntypes; g++) {
-            canonadd(s, m, g, big);
+            planadd(s, m, g, big);
         }
         expect(s->region.beg-beg <= need && need<=canonbound(m));
         expect(h->captab==1024 && h->view.tabmask==1023);
@@ -1302,7 +1644,7 @@ static void unit_gcmut()
     }
     CanonType *map[7] = {};
     for (i32 g = 0; g < m->ntypes; g += m->types[g].ngroup) {
-        canonadd(s, m, g, map);
+        planadd(s, m, g, map);
     }
     u32 *tab = s->gc.view.tab;
     u32  fin = 1u<<7;
@@ -1346,6 +1688,9 @@ static void unit_types()
     unit_typecanon();
     unit_registry();
     unit_canonmodule();
+    unit_wordhash();
+    unit_registrychain();
+    unit_collisions();
     unit_cv();
     unit_readers();
     unit_rectypes();

@@ -463,17 +463,25 @@ static b32 islinker(swashm_Linker *l)
     return l && l->magic==M_LINKER && isstore(l->store);
 }
 
+static void hashstr(WordHash *h, swashm_Str s)
+{
+    hashword(h, (u64)s.len);
+    u64 w = 0;
+    for (iz i = 0; i < s.len; i++) {
+        w = w<<8 | s.data[i];
+        if ((i&7)==7 || i==s.len-1) {
+            hashword(h, w);
+            w = 0;
+        }
+    }
+}
+
 static u64 linkhash(swashm_Str module, swashm_Str name)
 {
-    u64 h = 0x100;
-    for (iz i = 0; i < module.len; i++) {
-        h = (h ^ module.data[i]) * 1111111111111111111u;
-    }
-    h = (h ^ (u64)module.len) * 1111111111111111111u;
-    for (iz i = 0; i < name.len; i++) {
-        h = (h ^ name.data[i]) * 1111111111111111111u;
-    }
-    return h;
+    WordHash h = hashinit(0x300);
+    hashstr(&h, module);
+    hashstr(&h, name);
+    return hashdone(&h);
 }
 
 // The trie slot of (module, name): its entry, or the null child where

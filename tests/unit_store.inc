@@ -1002,6 +1002,79 @@ static void unit_storelink()
     }
 }
 
+// Entries on the longest path from e down the linker's trie.
+static i32 unit_linkdepth(LinkEntry *e)
+{
+    i32 depth = 0;
+    for (i32 i = 0; e && i < 4; i++) {
+        i32 d = unit_linkdepth(e->child[i]);
+        depth = d>depth ? d : depth;
+    }
+    return e ? depth+1 : 0;
+}
+
+// 1,024 names that had one linkhash under "env" in 0.5.0, whose step
+// (h ^ byte) * 1111111111111111111 export names could steer: each takes
+// one of the two 10-byte blocks of each pair, and a pair's blocks reach
+// one state (found offline by lattice reduction). 0.5.0 kept them in one
+// path of the linker's trie, which each definition walked. Now each is
+// found again, and no path is longer than 33 entries, as many as
+// distinct hashes allow.
+static void unit_linkcollide()
+{
+    static char const blocks[10][2][11] = {
+        {":^jY.)~3%b", "VU|](V5uwG"}, {"vd,r:I=$$=", "rxrN-c2#z4"},
+        {"FUd<'Ma/AM", "T=(0)J,djG"}, {"D=:n~K508J", "@)`*O-81jM"},
+        {"srs=a1o[}C", "<&!>,;cx7o"}, {"|gfm7)=(#r", "PrL-[JtlUW"},
+        {"=lgMV&$;RS", "-l@iXo4]<]"}, {"*fQ2RY32J]", "4rU*$|@y5W"},
+        {"iMC>]`#.JT", "w%[67-TaqZ"}, {"H~gz%%J&,E", "du{4mH#nlb"},
+    };
+    alignas(64) static byte mem[2<<20];
+    swashm_Arena   region = {mem, mem + countof(mem)};
+    swashm_Store  *s      = swashm_newstore(&region, 0);
+    swashm_Linker *l      = swashm_newlinker(s);
+    expect(l != 0);
+    if (!l) {
+        return;
+    }
+
+    swashm_Str env = swashm_str("env");
+    u64 const  m   = 1111111111111111111u;
+    u64        h0  = 0x100;
+    for (iz i = 0; i < env.len; i++) {
+        h0 = (h0 ^ env.data[i]) * m;
+    }
+    h0 = (h0 ^ (u64)env.len) * m;
+
+    static u8             names[1024][100];
+    static swashm_Global *globals[1024];
+    swashm_ExternType     gt   = globaltype(SWASHM_I32, 0);
+    u64                   want = 0;
+    b32                   old  = 1;
+    b32                   ok   = 1;
+    for (i32 i = 0; i < 1024; i++) {
+        u64 h = h0;
+        for (i32 k = 0; k < 100; k++) {
+            names[i][k] = (u8)blocks[k/10][i>>(k/10) & 1][k%10];
+            h = (h ^ names[i][k]) * m;
+        }
+        want = i ? want : h;
+        old &= h == want;
+        globals[i] = swashm_newglobal(s, &gt, vali32(i));
+        swashm_Str name = {names[i], 100};
+        ok &= swashm_define(l, env, name, extglobal(globals[i])) == 0;
+    }
+    expect(old && ok);
+    b32 found = 1;
+    for (i32 i = 0; i < 1024; i++) {
+        swashm_Str  name = {names[i], 100};
+        LinkEntry **e    = linkslot(l, env, name);
+        found &= *e && (*e)->ext.as.global==globals[i];
+    }
+    expect(found);
+    expect(unit_linkdepth(l->root) <= 33);
+}
+
 static void unit_storeinit()
 {
     swashm_Arena   region = storeregion(4<<20);
@@ -3133,6 +3206,7 @@ static void unit_store()
     unit_storerefs();
     unit_storestale();
     unit_storelink();
+    unit_linkcollide();
     unit_storeinit();
     unit_storeoom();
     unit_storecall();

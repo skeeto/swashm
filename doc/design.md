@@ -150,7 +150,8 @@ swashm.h                public C API; the only header, at the root
 CMakeLists.txt          library target; tests and tools when top level
 src/swashm.cpp          unity root: guards, pragmas, then every file below
 src/base.cpp            guarded base block, affirm/harden, xcpy/xmov/xset,
-                        make/makeback/makebytes, string helpers, merge sort
+                        make/makeback/makebytes, string helpers, the word
+                        hash (SipHash-1-3), merge sort
 src/limits.inc          structural limits, each #ifndef-overridable
 src/defs.cpp            internal structs and cross-file prototypes: the
                         frozen interface between agents
@@ -903,7 +904,7 @@ cage and no reserve.
 |---|---|---|
 | Store | `newstore` | about 300 B |
 | Exec | `newexec` | stack bytes + frames × 24 B + reentry × 80 B + about 700 B (1.4 MiB by default) |
-| CanonType | `instantiate`, `newfunctype` | about 80 B + 8 B per value |
+| CanonType | `instantiate`, `newfunctype` | 152 B (100 to 104 B on 32-bit hosts) + 24 B per value + a pointer per display entry |
 | Instance | `instantiate` | about 120 B + 8 B per type, function, table, memory, global, tag, plus 2 bitsets |
 | Func | `instantiate` (own functions), `newfunc` | 56 B |
 | Memory | `instantiate`, `newmemory` | 80 B, plus pages unless hooked |
@@ -1386,8 +1387,9 @@ struct DefType {                // a type section entry
 
 The type section is canonicalized within the module at load:
 - Each rec group is hashed in a form whose internal references are
-  group-relative. Equal groups, compared structurally on a hash match,
-  share an id. Probes and comparisons charge the work budget.
+  group-relative, with the registry's hash (§4.3). Equal groups,
+  compared structurally on a hash match, share an id. Each probe, and
+  each type and value compared, charges the work budget.
 - Validation then compares types by `canon`, an integer compare,
   including 3.0's iso-recursive equivalence.
 - In 2.0 every type is a singleton group, and `canon` merely dedupes
@@ -1419,6 +1421,7 @@ struct CanonType {              // one canonical defined type, per store
     u64          *cvs;          // the same as types of the store
     u64           hash;         // of the whole rec group
     CanonType    *child[4];     // registry hash trie
+    CanonType    *same;         // the next group of the same hash
     swashm_Store *store;
 };
 ```
@@ -1432,14 +1435,29 @@ struct CanonType {              // one canonical defined type, per store
   ids: every collector by `cvgctraced`, which affirms that it gets no
   `CV_REC`. Only `hostref` still resolves for itself (§7.4).
 - **The registry** is a 4-ary hash trie of rec groups keyed by a 64-bit
-  hash of that form. Equal hashes compare structurally.
-  - Lookups and inserts charge probes to an instantiation work budget:
-    16 × type-section bytes + 2^16.
+  hash of that form: SipHash-1-3 over its words with a fixed key
+  (`base.cpp`), whose 256-bit state a module can't steer. A hash's
+  first group is its node, the others chain from it (`same`), and a
+  lookup compares the groups of its hash structurally.
+  - Two hashes part within 32 digits, so a lookup passes at most 32
+    groups of other hashes before its hash's chain. The key is no
+    secret, so collisions can be found, but generic search takes about
+    2^(64(k-1)/k) tries for k groups of one hash.
+  - Lookups charge an instantiation work budget of 16 × type-section
+    bytes + 2^16, with 3 + params + results standing in for a type's
+    bytes (`typebudget`): a unit per group visited and per type and
+    value compared. An honest module's lookup of a group costs at most
+    33 units and one per type and value in it, below the 48 per type
+    and 16 per value it adds to the budget.
   - Running out of budget fails instantiation with `SWASHM_LIMIT`
-    "module too complex". Only a module built to collide hashes gets
-    there.
-  - There is no hash seed. Determinism matters more, and the budget
-    bounds the damage.
+    "module too complex", with nothing registered: `plan()` looks up
+    every group before `build()` registers any.
+  - `canonadd` (in `build()` and `registertype`) registers what those
+    lookups did not find, as the type map they filled says, without
+    looking again: a new group goes second in its hash's chain, or into
+    the empty child, in at most 33 steps.
+  - There is no hash seed. Determinism matters more, and a hash that
+    can't be steered keeps chains short.
 - **Instances** map module type indexes to canonical pointers
   (`inst->types`). `swashm_FuncType *` is a `CanonType *` cast at the
   API.
@@ -2029,7 +2047,8 @@ per byte. Each instruction charges one unit plus:
 - one per operand it pops or pushes beyond two;
 - one per `br_table` target, plus arity × distinct labels;
 - one per entry scanned for aliases (§6.4);
-- one per comparison in export sorting and type canonicalization.
+- one per comparison in export sorting, and in type canonicalization
+  one per group probed and per type and value compared.
 
 Each function body also charges one unit per local, parameters
 included, when it expands them, before its first instruction. Functions
@@ -4454,12 +4473,12 @@ converted by wasm-tools like `types/` and needing `EXCEPTIONS`
 | `unit_valid.inc` | every instruction class, control frames and unreachable code, branch typing, the work budget, the frame bound, error order and messages |
 | `unit_simdv.inc` | the 0xFD prefix's immediates, lane indexes, memargs and operand types |
 | `unit_numeric.inc` | conversions and rounding against EX §1's tables; a nightly exhaustive run over all 2^32 f32 inputs |
-| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13) |
+| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13); the word hash against vectors (`unit_wordhash`), chains of one hash (`unit_registrychain`), and 2,048 function types of one 0.5.0 hash (`unit_collisions`) |
 | `unit_xlat.inc` | golden IR: §6.11's examples, disassembled and compared as text; M14: `unit_xboth`'s third run, the debug translation, against the plain one (status, fuel, values, ops but `PROBE`), and `unit_xprobe`'s sites and operand tops, none in dead code |
 | `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected; M14's three `PROBE` cases |
 | `unit_fuel.inc` | charge sites, `FUEL` splits, `need`, slices, interrupts |
-| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks |
+| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks; 1,024 linker names of one 0.5.0 hash (`unit_linkcollide`) |
 | `unit_memref.inc` | the memory, table, reference, global, select and copy handlers, and `bulk.cpp`, on hand-linked IR |
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
@@ -9364,7 +9383,7 @@ static iz         canonbytes(swashm_Store *, swashm_Module *); // sizing
 static iz         canonbound(swashm_Module *);  // store-independent (§3.8)
 static iz         canonhostbytes(i32 nvals);    // one canonhost, likewise
 static CanonType *canonadd(swashm_Store *, swashm_Module *, i32 group,
-                           CanonType **map);    // after sizing: infallible
+                           CanonType **map);    // after canonfind and sizing
 static CanonType *canonhost(swashm_Store *, swashm_Type *params, i32 np,
                             swashm_Type *results, i32 nr);
 static swashm_Type cvpublic(u64 cv);            // canonical value types
@@ -15830,3 +15849,16 @@ Additions from the review of this design, binding on implementers:
     (§11.8), what `fuzz_diff` gives wasm3 (§9.5), aliases under §6.4's
     rule 8, and the units of the type lookups' budget. `embedding_main.c`
     tests both recipes.
+  - **Modules could steer the type and link hashes**, since M1 (the
+    linker's since M2). Under `(h ^ w) * 1111111111111111111`, types
+    built to share a hash made one path of the registry's trie, which
+    `canonadd` walked unbudgeted for each new group, whatever the fuel:
+    one 2.35 MB module took 40 s, and then the store refused
+    `(i32) -> i32`. Export names did the same to the linker, and rec
+    groups of empty types to the load, whose type comparisons were
+    free. Now the three hashes are SipHash-1-3 with a fixed key, groups
+    of one hash chain at one node, each type compared costs a unit, and
+    `canonadd` takes what `plan()` found. A budget alone can't do it
+    (`build()` can't fail, and a long path makes the store refuse its
+    hash), and a seed would cost determinism. `unit_collisions`,
+    `unit_registrychain`, `unit_wordhash`, `unit_linkcollide`.

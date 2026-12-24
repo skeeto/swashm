@@ -11,16 +11,18 @@
 // structurally, in a hash trie at the front of perm that it gives back.
 // Equal groups share canons, so validation compares types by integer.
 //
-// The store's registry is a 4-ary hash trie of rec groups (§4.3). A
-// group's CanonTypes are contiguous with contiguous ids, and its first
-// type is the trie node. canonfind, canonadd and canonhost hash and
-// compare one canonical form (CanonForm), so a host type and a module's
-// singleton final group of the same signature are one CanonType, and
-// call_indirect and import matching compare pointers. canonadd takes
-// space without failpoint(), since instantiate sized it with canonbytes
-// and checked it in one comparison (§8.1). canonfind and canonadd resolve
-// outside references (3.0, M9) through the map of the module's earlier
-// groups; with no map, or no entry, such a group is reported absent.
+// The store's registry is a 4-ary hash trie of rec groups (§4.3), with
+// the groups of one hash in a chain (same). A group's CanonTypes are
+// contiguous with contiguous ids, and its first type is the trie node.
+// canonfind and canonhost hash and compare one canonical form
+// (CanonForm), so a host type and a module's singleton final group of
+// the same signature are one CanonType, and call_indirect and import
+// matching compare pointers. canonadd registers what canonfind did not
+// find without looking again, and takes space without failpoint(),
+// since instantiate sized it with canonbytes and checked it in one
+// comparison (§8.1). canonfind and canonadd resolve outside references
+// (3.0, M9) through the map of the module's earlier groups; with no map,
+// or no entry, such a group is reported absent.
 //
 // Under FUNCREFS (M9, §11.6) the type section is 3.0's: rec groups of
 // sub types, decoded with 3.0's readers, readvaltype, readreftype and
@@ -302,11 +304,6 @@ static u64 cvfromvt(ValType t, CanonType **types)
 
 // The type section (§4.2)
 
-static u64 typemix(u64 h, u64 w)
-{
-    return (h ^ w) * 1111111111111111111u;
-}
-
 // A value type as the reference reads one: a 1-byte s7, so a byte with
 // its top bit set is "integer representation too long", and an unknown
 // type is the last alternative's error (BV §1.5). Under FUNCREFS, 3.0's
@@ -583,21 +580,23 @@ static u64 typeat(swashm_Module *m, i32 g, DefType *t, i32 i)
 
 static u64 typehash(swashm_Module *m, i32 g)
 {
-    i32 n = m->types[g].ngroup;
-    u64 h = typemix(0x100, (u64)n);
+    i32      n = m->types[g].ngroup;
+    WordHash h = hashinit(0x100);
+    hashword(&h, (u64)n);
     for (i32 k = 0; k < n; k++) {
         DefType *t = m->types + g + k;
-        h = typemix(h, t->kind | (u64)t->final<<8);
-        h = typemix(h, typesuper(m, g, t->super));
-        h = typemix(h, (u32)t->nparams | (u64)(u32)t->nresults<<32);
+        hashword(&h, t->kind | (u64)t->final<<8);
+        hashword(&h, typesuper(m, g, t->super));
+        hashword(&h, (u32)t->nparams | (u64)(u32)t->nresults<<32);
         for (i32 i = 0; i < t->nparams+t->nresults; i++) {
-            h = typemix(h, typeat(m, g, t, i));
+            hashword(&h, typeat(m, g, t, i));
         }
     }
-    return h;
+    return hashdone(&h);
 }
 
-// Are the groups at a and b equivalent? Charges a work unit per value.
+// Are the groups at a and b equivalent? Charges a work unit per type
+// and per value.
 static b32 typeequal(Loader *ld, i32 a, i32 b)
 {
     swashm_Module *m = ld->m;
@@ -606,6 +605,9 @@ static b32 typeequal(Loader *ld, i32 a, i32 b)
         return 0;
     }
     for (i32 k = 0; k < n; k++) {
+        if (--ld->work < 0) {
+            return 0;               // typecanon reports it
+        }
         DefType *x = m->types + a + k;
         DefType *y = m->types + b + k;
         if (x->kind!=y->kind || x->final!=y->final ||
@@ -649,7 +651,7 @@ static i32 typecanon(Loader *ld)
         i32 *slot  = &root;
         i32  found = -1;
         nodes[g].hash = h;
-        for (u64 key = h; *slot; key <<= 2) {
+        for (u64 key = h; *slot && ld->work>=0; key <<= 2) {
             i32 j = *slot - 1;
             ld->work--;
             if (nodes[j].hash==h && typeequal(ld, g, j)) {
@@ -661,12 +663,12 @@ static i32 typecanon(Loader *ld)
         for (i32 k = 0; k < m->types[g].ngroup; k++) {
             m->types[g+k].canon = found<0 ? g+k : m->types[found+k].canon;
         }
-        if (found < 0) {
-            *slot = g + 1;
-        }
         if (ld->work < 0) {
             fail(&ld->err, SWASHM_LIMIT, "module too complex");
             break;
+        }
+        if (found < 0) {
+            *slot = g + 1;
         }
     }
 #ifdef SWASHM_TEST
@@ -1321,32 +1323,33 @@ struct CanonHash {
 static CanonHash canonhash(CanonForm *f)
 {
     CanonHash r = {};
-    u64       h = typemix(0x200, (u64)f->n);
+    WordHash  h = hashinit(0x200);
+    hashword(&h, (u64)f->n);
     for (i32 k = 0; k < f->n; k++) {
         DefType *d = canondef(f, k);
         u64      s = canonsuperof(f, k);
         if (s == ~0ull) {
             return r;
         }
-        h = typemix(h, d->kind | (u64)d->final<<8);
-        h = typemix(h, s);
-        h = typemix(h, (u32)d->nparams | (u64)(u32)d->nresults<<32);
+        hashword(&h, d->kind | (u64)d->final<<8);
+        hashword(&h, s);
+        hashword(&h, (u32)d->nparams | (u64)(u32)d->nresults<<32);
         for (i32 i = 0; i < d->nparams+d->nresults; i++) {
             u64 cv = canonval(f, k, i);
             if (!cv) {
                 return r;
             }
-            h = typemix(h, cv);
+            hashword(&h, cv);
         }
     }
-    r.hash = h;
+    r.hash = hashdone(&h);
     r.ok   = 1;
     return r;
 }
 
 // Is the registered group led by c the form? Its members are byid[c->id
 // + k] while their group is c, which also finds its size. Charges a unit
-// per value compared.
+// per type and per value compared.
 static b32 canonequal(swashm_Store *s, CanonType *c, CanonForm *f,
                       i64 *budget)
 {
@@ -1356,6 +1359,9 @@ static b32 canonequal(swashm_Store *s, CanonType *c, CanonForm *f,
         if (k == f->n) {
             return !more;
         } else if (!more) {
+            return 0;
+        }
+        if (--*budget < 0) {
             return 0;
         }
         CanonType *t = s->byid[id];
@@ -1375,22 +1381,43 @@ static b32 canonequal(swashm_Store *s, CanonType *c, CanonForm *f,
 }
 
 // The registry slot of the form: its group if registered, else the empty
-// child where it would go. A unit per probe from *budget; 0 once spent.
+// slot where it would go, a child or the end of its hash's chain. A unit
+// per group visited from *budget, and canonequal's; 0 once spent. Two
+// hashes part within 32 digits, so a lookup passes at most 32 groups of
+// other hashes, then the chain of its own, which only collisions grow.
 static CanonType **canonslot(swashm_Store *s, CanonForm *f, u64 hash,
                              i64 *budget)
 {
     CanonType **slot = &s->registry;
-    for (u64 key = hash; *slot; key <<= 2) {
+    for (u64 key = hash; *slot;) {
         if (--*budget < 0) {
             return 0;
         }
         CanonType *c = *slot;
-        if (c->hash==hash && canonequal(s, c, f, budget)) {
+        if (c->hash != hash) {
+            slot = c->child + (key>>62);
+            key <<= 2;
+        } else if (canonequal(s, c, f, budget)) {
             return slot;
         } else if (*budget < 0) {
             return 0;
+        } else {
+            slot = &c->same;
         }
-        slot = c->child + (key>>62);
+    }
+    return slot;
+}
+
+// Where a new group of this hash goes: second in its hash's chain, or
+// the empty child, so 33 steps at most, with no budget to charge.
+static CanonType **canonplace(swashm_Store *s, u64 hash)
+{
+    CanonType **slot = &s->registry;
+    for (u64 key = hash; *slot; key <<= 2) {
+        if ((*slot)->hash == hash) {
+            return &(*slot)->same;
+        }
+        slot = (*slot)->child + (key>>62);
     }
     return slot;
 }
@@ -1476,8 +1503,8 @@ static iz canonhostbytes(i32 nvals)
            nvals*(iz)sizeof(u64) + 8;
 }
 
-// Register the form's group at slot, the empty child canonslot found,
-// with ids from s->ntypes. The space is there.
+// Register the form's group at slot, an empty one from canonslot or one
+// from canonplace, with ids from s->ntypes. The space is there.
 static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
                            CanonType **slot)
 {
@@ -1563,23 +1590,36 @@ static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
             *count += cvgctraced(s, t->cvs[i]);
         }
     }
+    c->same = *slot;
     *slot = c;
     return c;
 }
 
+// The group's types with no second lookup: the map's if canonfind found
+// the group, else an earlier equal group's (its canon) if m has one,
+// else registered now.
 static CanonType *canonadd(swashm_Store *s, swashm_Module *m, i32 group,
                            CanonType **map)
 {
+    i32 n = m->types[group].ngroup;
+    if (map[group]) {
+        return map[group];
+    } else if (m->types[group].canon != group) {
+        for (i32 k = 0; k < n; k++) {
+            map[group+k] = map[m->types[group+k].canon];
+        }
+        return map[group];
+    }
     CanonForm f = canonmodule(m, group, map);
     CanonHash h = canonhash(&f);
     affirm(h.ok);
-    i64         budget = 0x7fffffffffffffff;    // canonfind charged it
-    CanonType **slot   = canonslot(s, &f, h.hash, &budget);
-    CanonType  *c      = *slot;
-    if (!c) {
-        c = canonnew(s, &f, h.hash, slot);  // else an equal group is in
-    }
-    for (i32 k = 0; k < f.n; k++) {
+#ifdef SWASHM_TEST
+    i64         budget = 1<<30;
+    CanonType **found  = canonslot(s, &f, h.hash, &budget);
+    affirm(found && !*found);           // canonfind looked first
+#endif
+    CanonType *c = canonnew(s, &f, h.hash, canonplace(s, h.hash));
+    for (i32 k = 0; k < n; k++) {
         map[group+k] = s->byid[c->id+(u32)k];
     }
     return c;

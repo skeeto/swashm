@@ -1,4 +1,5 @@
-// base.cpp: foundation: types, assertions, arena allocation, strings, sort
+// base.cpp: foundation: types, assertions, arena allocation, strings,
+// hashing, sort
 //
 // The guarded block is the house base. A host that includes swashm.cpp
 // into its own unity build defines SWASHM_HOSTBASE and provides those
@@ -220,6 +221,54 @@ static T *makeback(Arena *a, iz count = 1)
         }
     }
     return a.len<b.len ? -1 : a.len>b.len;
+}
+
+
+// Hashing
+
+// SipHash-1-3 with key (seed, 0) over 64-bit words, for the hash tries
+// that keep what modules give them: the registry's and the linker's
+// (§4.3). Its state is too wide for a module to steer, so k inputs of
+// one hash take about 2^(64(k-1)/k) tries to find. Whole words need no
+// padding, so SipHash's last block, the byte length, is left out; each
+// stream starts with a count, so no two inputs make one stream.
+struct WordHash {
+    u64 a, b, c, d;
+};
+
+static u64 rotl64(u64 x, i32 n)
+{
+    return x<<n | x>>(64 - n);
+}
+
+static void hashround(WordHash *h)
+{
+    h->a += h->b;  h->b = rotl64(h->b, 13) ^ h->a;  h->a = rotl64(h->a, 32);
+    h->c += h->d;  h->d = rotl64(h->d, 16) ^ h->c;
+    h->a += h->d;  h->d = rotl64(h->d, 21) ^ h->a;
+    h->c += h->b;  h->b = rotl64(h->b, 17) ^ h->c;  h->c = rotl64(h->c, 32);
+}
+
+[[maybe_unused]] static WordHash hashinit(u64 seed)
+{
+    return {seed ^ 0x736f6d6570736575u, 0x646f72616e646f6du,
+            seed ^ 0x6c7967656e657261u, 0x7465646279746573u};
+}
+
+[[maybe_unused]] static void hashword(WordHash *h, u64 w)
+{
+    h->d ^= w;
+    hashround(h);
+    h->a ^= w;
+}
+
+[[maybe_unused]] static u64 hashdone(WordHash *h)
+{
+    h->c ^= 0xff;
+    hashround(h);
+    hashround(h);
+    hashround(h);
+    return h->a ^ h->b ^ h->c ^ h->d;
 }
 
 
