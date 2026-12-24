@@ -44,6 +44,9 @@
 # references into a type's own rec group (design 11.8); no line moved.
 # Then carried values, a unit per 4 slots (design 6.6): func moved, and
 # gc/type-subtyping, for functions of 16, 8 and 4 results, and the total.
+# Then frames in collections, a unit each (design 11.7, 11.8): a command
+# of gc/array, gc/array_copy, gc/array_init_data and gc/struct each has a
+# collection under one frame, and the total.
 address: digest: 523ae2cd0f15be90 commands 259
 align: digest: c35d6330714e4afb commands 119
 annotations: digest: 24222ce1f0c6d75e commands 10
@@ -92,10 +95,10 @@ float_misc: digest: 64d1c7780f540145 commands 471
 forward: digest: 007872f092ff81c7 commands 5
 func: digest: 85a36dcaebf35509 commands 152
 func_ptrs: digest: 26289ed220a25422 commands 36
-gc/array: digest: 78801483d4b221be commands 54
-gc/array_copy: digest: 9fa725e1352a72d9 commands 35
+gc/array: digest: fb5cf790a231fef7 commands 54
+gc/array_copy: digest: 95deff95231e11c6 commands 35
 gc/array_fill: digest: 88e964c3c2c7ef72 commands 17
-gc/array_init_data: digest: b307ab09becc0039 commands 46
+gc/array_init_data: digest: 922219c630f8cad8 commands 46
 gc/array_init_elem: digest: 41bce2783f5f47c5 commands 23
 gc/array_new_data: digest: c0e324ebe38c4890 commands 28
 gc/array_new_elem: digest: 38aaad9e32594987 commands 22
@@ -107,7 +110,7 @@ gc/i31: digest: 01e1fa7c064ca233 commands 72
 gc/ref_cast: digest: 73448aca92f928af commands 45
 gc/ref_eq: digest: a5d6291908b87da7 commands 89
 gc/ref_test: digest: 23dad3e8bc8ba7ec commands 71
-gc/struct: digest: 39df568429c0ece7 commands 29
+gc/struct: digest: 8e451e9953754ace commands 29
 gc/type-subtyping: digest: ce2d2cbaa1603c7a commands 106
 global: digest: 167f4a414e67fdeb commands 120
 i32: digest: 1283e0c8b8bdd32c commands 458
@@ -302,4 +305,4 @@ utf8-custom-section-id: digest: c0b576a30c0422af commands 176
 utf8-import-field: digest: 2a769fdd8d7f40e6 commands 176
 utf8-import-module: digest: 30bdd943f58664fa commands 176
 utf8-invalid-encoding: digest: 4606e51fac5ac546 commands 0
-total: digest 3d83f22699f59f63 files 258
+total: digest 368419782c355506 files 258

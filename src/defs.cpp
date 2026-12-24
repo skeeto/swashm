@@ -994,6 +994,7 @@ struct CanonType {              // one canonical defined type, per store
     i32           nparams, nresults;    // DT_STRUCT, DT_ARRAY: the
                                         //   fields, 1 for an array; 0
     i32           pslots, rslots;   // slot counts, v128 counted twice
+    i32           ptraced, rtraced; // DT_FUNC: GC-traced params, results
     u64          *vals;         // canonical value types, params then
                                 //   results; the fields' storage types
                                 //   with CV_MUT for DT_STRUCT, DT_ARRAY.
@@ -1070,8 +1071,9 @@ struct Activation {             // one nested run() activation
 // Fuel (§6.6, §16 question 6): a new object costs size / EXN_BYTEFUEL,
 // a collection work / EXN_WORKFUEL, rounded down, as debt (x->debt) that
 // the throw which caused it pays with the rest of its charge. Work
-// counts words examined: root slots, table elements, payload slots
-// traced, objects and slots swept.
+// counts words examined: root slots, table elements, the payload values
+// of live objects, objects and slots swept; and EXN_WORKFUEL per frame,
+// which is no root word below.
 //
 // The trigger: an allocation of a class of b bytes first collects when
 // allocated + b would pass threshold. After a collection, allocated is

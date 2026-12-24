@@ -391,6 +391,9 @@ struct ExnMark {
     ExnHeap      *h;
     i32           gray;             // the gray stack's top slot, or -1
     i64           work;             // words examined
+    i64           walked;           // work for the frames walked, apart
+                                    //   from their root words, which
+                                    //   alone set the threshold
     // M11, a joint mark with the GC heap (§11.8): GC-traced payload
     // slots go through gcexnmark into gc, gcexntrace's mark, and the
     // extra roots of exncollect are its GC roots too
@@ -414,19 +417,19 @@ static void exnmark(ExnMark *m, u64 w)
 }
 
 // Trace o's payload: its exnref slots marked, and in a joint mark its
-// GC-traced slots through gcexnmark. Work counts the traced slots.
+// GC-traced slots through gcexnmark. Work counts every value, traced or
+// not: a live exception is gone through in every collection.
 static void exntrace(ExnMark *m, Exn *o)
 {
     CanonType *t     = o->tag->type;
     u64       *slots = exnpayload(o);
+    m->work += t->nparams;
     for (i32 i = 0, k = 0; i < t->nparams; i++) {
         u64 cv = t->cvs[i];
         if (cvtraced(cv)) {
             exnmark(m, slots[k]);
-            m->work++;
         } else if (m->cross && cvgctraced(m->s, cv)) {
             gcexnmark(m->s, slots[k]);
-            m->work++;
         }
         k += (cv & 0xff)==VT_V128 ? 2 : 1;
     }
@@ -567,6 +570,7 @@ static void exnmarkregs(ExnMark *m, swashm_Exec *x, Regs *r)
         if (c) {
             exnmarkframe(m, inst->module, c, fp, (i32)(ip - c->ir));
         }
+        m->walked += EXN_WORKFUEL;      // this frame, whatever it holds
         if (rec <= x->recs) {
             return;
         }
@@ -639,6 +643,7 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
         m.work += (i64)tab->size;
     }
     i64 rootwords = m.work;
+    m.work += m.walked;
 
     // Trace payloads, by each object's tag type; in a store with GC
     // objects holding exnrefs, jointly with a mark of the GC heap

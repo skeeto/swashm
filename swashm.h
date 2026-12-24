@@ -1147,9 +1147,10 @@ swashm_Object swashm_newarray(swashm_Call *, swashm_Type type,
 //          to 4 bytes; plus 12 per externref internalized whose payload
 //          is 2^30 or more;
 //   young  the store's swashm_Config.gcyoung, 0 for its default;
-//   roots  the most GC words a collection scans: per root, GC global,
-//          element of GC tables and eager segments, and GC local or
-//          operand in live frames.
+//   roots  the most GC and exnref words a collection scans: per root, GC
+//          global, element of GC tables and eager segments, local or
+//          operand in live frames, and value that a live exception
+//          carries.
 // The cage takes 64 KiB once, then grows to about twice the live bytes
 // (at least 64 KiB more, and 8 bytes per root word) plus the young
 // generation, plus about 1/13 of it and 16 KiB for the collector. With

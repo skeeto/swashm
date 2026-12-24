@@ -2356,8 +2356,8 @@ release; what changed from 1, 0.5.0's, follows the table):
 | collection (3.0) | its work / 8, as debt, paid in the charge of the throw that caused it (§11.7) |
 | GC object (M11) | + bytes / 32 when one is allocated, before it is written |
 | `array.fill`, `array.copy`, `array.init_data`, `array.init_elem` (M11) | + n × element bytes / 32, after the bounds checks and before any work; from M12 + `x->debt` in the same charge, which clears it |
-| GC collection (M11) | its work / 8, as debt, paid in the charge of the allocation that caused it; the work counts root words, objects, fields, bitmap words walked, runs and granules moved (§11.8) |
-| minor collection (M12) | its work / 8, as debt, as a major's; the work counts root words (frames in Wasm terms, host roots, remembered globals and tables, young spans, store buffer entries, payloads with `exnyoung`, and after an overflow the old objects and fields walked), young objects, fields, bitmap words over the young range, runs and granules moved (§11.8) |
+| GC collection (M11) | its work / 8, as debt, paid in the charge of the allocation that caused it; the work counts root words, the frames, exceptions and payload values gone through to find them, objects, fields, bitmap words walked, runs and granules moved (§11.8) |
+| minor collection (M12) | its work / 8, as debt, as a major's; the work counts root words (frames in Wasm terms, host roots, remembered globals and tables, young spans, store buffer entries, payloads with `exnyoung`, and after an overflow the old objects and fields walked), frames, exceptions and payload values as a major's, young objects, fields, bitmap words over the young range, runs and granules moved (§11.8) |
 | write barrier (M12) | nothing beyond its instruction's cost. A bulk op into an old array pays its charge (with the debt) before it counts its young words; if they would not fit the store buffer it moves that charge into `x->debt` instead of paying it (it paid for the count), leaves through the collecting exit (a minor, whose work / 8 joins the debt) and reruns, and the rerun's charge pays the op, the count and the minor: every unit of work is paid within the op, on a normal return too |
 
 The default fuel is `SWASHM_FUELMAX` (2^62), effectively unlimited.
@@ -2367,6 +2367,10 @@ Divisions round down.
 - a collection: its root words count the GC references whose types lie in
   the rec group of the function or tag type that holds them. Version 1
   left them out, and didn't trace them (§11.8);
+- a collection, again, for what it goes through to find those words: a
+  unit per frame, an eighth per slot of the exception heap and per value
+  of a payload. In version 1 the frames were free, and so was all but
+  the references in the exceptions (§11.7, §11.8);
 - the values that a branch, a return, a tail call or a catch carries,
   from 4 slots on. In version 1 they were free, all 16 KB of them.
 
@@ -5932,12 +5936,16 @@ funcrefs never die.
 The sweep frees unmarked objects (incrementing generations), rebuilds the
 free lists, and returns blocks with no live object to the empty list.
 Collection work is counted in words examined: root slots, table
-elements, payload slots traced, objects and slots swept. A frame's root
-slots are the slots its spans cover (reflocals and the map's nodes); a
-payload's, and an activation's arguments not yet in a frame (one at
-`ENTER`), count traced slots only, so untraced arguments never change
-collection fuel (M10 round r1: `--reenter`'s trampoline activation had
-moved the debt). Its fuel is work
+elements, the payload values of live objects, whatever their types, and
+objects and slots swept. A frame's root slots are the slots its spans
+cover (reflocals and the map's nodes); an activation's arguments not yet
+in a frame (one at `ENTER`) count traced slots only, so untraced
+arguments never change collection fuel (M10 round r1: `--reenter`'s
+trampoline activation had moved the debt). Besides its root slots, a
+frame is `EXN_WORKFUEL` of work, so one unit: finding its Code and map
+takes as long without a reference in it. That is no root word, though,
+and the threshold leaves it out, or a deep stack would take the heap
+past `swashm_exnbytes`, whose `roots` are references. Its fuel is work
 / 8, as debt, charged by the throw that caused it (§6.6). Work is
 host-independent, so fuel stays deterministic.
 
@@ -6597,7 +6605,10 @@ store at a pause point:
 
 The work, each term a function of the heap, the set of root objects and
 Wasm-level counts only: one per root word (Wasm terms, as above; a
-table's size, a span's length, every host root entry); one per object
+table's size, a span's length, every host root entry); `GC_WORKFUEL`, so
+one unit, per frame, and one per slot of the exception heap and per value
+of each payload, traced or not, since a program can have a lot of each
+without a root word among them; one per object
 marked; one per traced field scanned, in the mark and again in the
 update; one per bitmap word walked by any pass (every mark pass from its
 start, the expansion, the count, the update and slide; review S6); one
@@ -6605,7 +6616,10 @@ per run; and one per granule moved, so a compaction pays for its
 `memmove` at 64 bytes per fuel (review S5: a forced collection that
 moves a large young array behind dying older objects is paid by the
 bytes it moves, not by the run). Root words also set the trigger:
-threshold = max(64 KiB, kept, 8 × root words).
+threshold = max(64 KiB, kept, 8 × root words). They alone do
+(`GcMark.roots`): what is only gone through (`GcMark.walked`) must not
+raise it, or a deep stack would take the heap past `swashm_gcbytes`,
+whose `roots` are references.
 
 **Candidates** (review S3, safety S4). The collector, `gcexntrace` and
 `gcverify` treat every root word and every header-derived value as
@@ -7202,6 +7216,8 @@ global; a remembered table's size; a young span's length;
 the traced payload slots with `exnyoung`; two per store buffer entry,
 one in each phase, unless `sbover`; with `sbover`, one per old object
 walked and one per traced field),
+plus a major's terms for the frames and, with `exnyoung`, for the
+exceptions and payload values gone through,
 plus objects marked, traced fields scanned in the mark and again in the
 update, bitmap words walked over [f0, f1) by every pass, runs, and
 granules moved. Every term is a function of the heap, the remembered
@@ -15667,3 +15683,19 @@ Additions from the review of this design, binding on implementers:
     `tests/wast/fuelmove.wast`, `gc/fuelmove.wast` and `eh/fuel.wast`,
     `unit_fsplits`, `test_fuelsplit` in `tests/api.c`, and the twin
     (§9.5), which counts it from the Wasm's own labels.
+  - **Collections went through frames and exceptions for free.** They
+    paid for the references they found. So with none to find, 16,000
+    frames cost 18 ns a unit of fuel, a million live exceptions 2,100,
+    and 10,000 frames under a function of 1,000 results, whose types
+    every frame below a call looked through, 3,500, where ordinary code
+    runs 0.5 to 2. Now a frame is a unit, a slot of the exception heap
+    and a payload value an eighth each (§11.7, §11.8), for 6, 18 and 4
+    ns; a function type keeps the number of its traced parameters and
+    results (`CanonType.ptraced`, `rtraced`); and a frame's spans are
+    cut at the call's base before the loop over them, not in it. None of
+    this counts as root words, which set the thresholds: with 10,000
+    frames the heap would have committed 896 KiB where `swashm_gcbytes`
+    says 305. That function's `roots` left out what does count, exnrefs
+    in frames and the references in live exceptions; the header names
+    them now. `tests/wast/gc/walkfuel.wast` and `eh/walkfuel.wast`,
+    `unit_exnthrow`, and `test_gcbound` in `tests/api.c`.

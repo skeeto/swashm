@@ -1554,6 +1554,15 @@ static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
         s->byid[first+(u32)k] = t;
     }
     s->ntypes += n;
+    for (i32 k = 0; k < n; k++) {       // now that byid has the whole group
+        CanonType *t = c + k;
+        t->ptraced = 0;
+        t->rtraced = 0;
+        for (i32 i = 0; t->kind==DT_FUNC && i < t->nparams+t->nresults; i++) {
+            i32 *count = i<t->nparams ? &t->ptraced : &t->rtraced;
+            *count += cvgctraced(s, t->cvs[i]);
+        }
+    }
     *slot = c;
     return c;
 }

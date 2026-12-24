@@ -361,7 +361,7 @@ static void unit_exnheap()
     eu.global.val[0] = px;
     r = swashm_testcollect(s);
     expect(r.live == 2);
-    expect(r.work == 1 + 1 + 16 + 1 + 2 + 512);
+    expect(r.work == 1 + 1 + 16 + 3 + 2 + 512);
     eu.global.val[0] = 0;
     swashm_testcollect(s);
 
@@ -811,6 +811,29 @@ static void unit_exnthrow()
         expect(!euget(wa) && !euget(wc));
     }
 
+    // A deep stack without an exnref: the collection pays for its frames,
+    // which are no root words, so the threshold stays, and with it the
+    // heap's bound (swashm_exnbytes)
+    swashm_ExecConfig dc = {};
+    dc.stack  = 64<<10;
+    dc.frames = 2000;
+    eu.x = swashm_newexec(s, &dc);
+    if (!eu.x) {
+        __builtin_trap();
+    }
+    i32 fdeep = eufunc(EU_T0, 4, 1);
+    ip = euop(IR_CALL, 3);          ip[1].r.d = 2;  ip[2].p = eucode(fdeep);
+    euop(IR_RETP, 1);
+    swashm_testcollect(s);
+    i64 idle = swashm_testcollect(s).work;
+    eu.x->fuel = 1500;
+    expect(eucall(fdeep) == SWASHM_OUTOFFUEL);
+    swashm_TestExn deep = swashm_testcollect(s);
+    expect(deep.work == idle + 1500*EXN_WORKFUEL);
+    expect(s->exns.threshold == EXN_MINTHRESH);
+    swashm_abandon(eu.x);
+    eu.x = x;
+
     // An activation stopped at ENTER: the target's arguments are roots
     i32 fq = eufunc(EU_TX, 4, 5);
     euop(IR_RETP, 1);
@@ -860,13 +883,13 @@ static void unit_exnloops()
 
     // catch_ref and drop: exactly one collection by the 4,097th round
     // (4,096 x 16 B fill the threshold), whose work, as debt, the throw
-    // pays: roots (x->exn, slot 1, the global, 16 elements), 4,096
-    // slots and 4 blocks of 1,024 cells swept
+    // pays: roots (x->exn, slot 1, the global, 16 elements), the one
+    // frame, 4,096 slots and 4 blocks of 1,024 cells swept
     cl->clauses[0].kind = CL_CATCHREF;
     x->fuel = SWASHM_FUELMAX;
     expect(eucall(fl, 4097) == SWASHM_OK);
     expect(h->ncollect==1 && h->nslots==4096 && h->nblocks==4);
-    i64 work = 1 + 1 + 1 + 16 + 4096 + 4*1024;
+    i64 work = 1 + 1 + 1 + 16 + EXN_WORKFUEL + 4096 + 4*1024;
     expect(x->fuel == SWASHM_FUELMAX - (1 + 3*4097 - 1 + work/8));
     expect(x->debt == 0);
 

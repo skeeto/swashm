@@ -7777,6 +7777,83 @@ static void test_fuelsplit(void)
     free(mem.data);
 }
 
+// The most bytes that a new store's GC heap commits, through the cage
+// hook, in a call of name(a, b), which must return.
+enum { PEAKYOUNG = 1<<16 };
+
+static swashm_Size gcpeak(unsigned char *wasm, swashm_Size len,
+                          char const *name, int a, int b)
+{
+    swashm_Config c;
+    memset(&c, 0, sizeof(c));
+    c.gcyoung    = PEAKYOUNG;
+    c.gcmax      = 64<<20;
+    c.gcalloc    = m13hook;
+    c.gcallocctx = &m13hookfrees;
+    m13hooklimit = 0;
+    m13committed = 0;
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<20;
+    xc.frames = 11000;
+    M16Bytes       mem = m16bytes(4<<20);
+    swashm_Arena   r   = {(char *)mem.data, (char *)mem.data + mem.cap};
+    swashm_Module *m   = load(wasm, len);
+    swashm_Store  *s   = swashm_newstore(&r, &c);
+    swashm_Exec   *x   = s ? swashm_newexec(s, &xc) : 0;
+    EXPECT(m && x);
+    if (!m || !x) {
+        free(mem.data);
+        return -1;
+    }
+    swashm_Result res = swashm_instantiate(x, m, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Val args[2] = {i32v(a), i32v(b)};
+    res = swashm_call(x, exportfunc(res.instance, name), args, 2, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    swashm_Size peak = m13committed;
+    swashm_release(s);
+    free(mem.data);
+    return res.status==SWASHM_OK ? peak : -1;
+}
+
+// swashm_gcbytes against what programs commit. A deep stack without a
+// reference in it adds nothing: collections pay for its frames, but the
+// heap's size follows only from what they find. bound.wat:
+//   (type $bytes (array (mut i8)))
+//   (type $ring (array (mut (ref null $bytes))))
+//   "deep" d n: under d more frames, n arrays of 1000 bytes, the last 16
+//   kept by a $ring in a global, so minor collections promote garbage
+//   and major ones follow
+static void test_gcbound(void)
+{
+    static unsigned char wasm[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x03,
+        0x5e, 0x78, 0x01, 0x5e, 0x63, 0x00, 0x01, 0x60, 0x02, 0x7f, 0x7f,
+        0x00, 0x03, 0x02, 0x01, 0x02, 0x06, 0x07, 0x01, 0x63, 0x01, 0x01,
+        0xd0, 0x01, 0x0b, 0x07, 0x08, 0x01, 0x04, 0x64, 0x65, 0x65, 0x70,
+        0x00, 0x00, 0x0a, 0x36, 0x01, 0x34, 0x00, 0x20, 0x00, 0x04, 0x40,
+        0x20, 0x00, 0x41, 0x01, 0x6b, 0x20, 0x01, 0x10, 0x00, 0x0f, 0x0b,
+        0x41, 0x10, 0xfb, 0x07, 0x01, 0x24, 0x00, 0x03, 0x40, 0x23, 0x00,
+        0x20, 0x01, 0x41, 0x0f, 0x71, 0x41, 0xe8, 0x07, 0xfb, 0x07, 0x00,
+        0xfb, 0x0e, 0x01, 0x20, 0x01, 0x41, 0x01, 0x6b, 0x22, 0x01, 0x0d,
+        0x00, 0x0b, 0x0b,
+    };
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Size live  = 8 + 16*4 + 17*(8 + 1000);
+    swashm_Size bound = swashm_gcbytes(live, PEAKYOUNG, 8) + (1<<16);
+    for (int depth = 0; depth <= 10000; depth += 10000) {
+        swashm_Size peak = gcpeak(wasm, COUNT(wasm), "deep", depth, 4000);
+        EXPECT(peak>PEAKYOUNG && peak<=bound);
+        if (peak > bound) {
+            fprintf(stderr, "api: gcbound: depth %d: %ld of %ld\n", depth,
+                    (long)peak, (long)bound);
+        }
+    }
+}
+
 static void test_m16(void)
 {
     EXPECT(SWASHM_DEBUGSTOP==SWASHM_YIELDED+1 &&
@@ -7884,6 +7961,7 @@ int main(void)
     test_m14();
     test_m16();
     test_fuelsplit();
+    test_gcbound();
     test_exec();
     test_v128();
     test_nest();

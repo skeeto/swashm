@@ -22,8 +22,9 @@
 // then roots rewritten, and per live run, oldest first, its objects'
 // traced fields rewritten and the run slid up toward top by memmove
 // (skipped at displacement 0), so address order stays age order. Its
-// work, root words, objects and fields traced, bitmap words walked,
-// runs and granules moved, is paid as debt (GC_WORKFUEL). The bitmaps,
+// work, root words, frames, exceptions and payload values gone through,
+// objects and fields traced, bitmap words walked, runs and granules
+// moved, is paid as debt (GC_WORKFUEL). The bitmaps,
 // counts and stack live in the reserve below the claim (gcreserve), so
 // a collection never needs region it does not have. Part of the TCB
 // (§9.1). Owner: M11 heap, M12 heap.
@@ -105,6 +106,9 @@ struct GcMark {
                                 //   scratch (gcverifyold)
     i64           work;         // objects, fields, bitmap words, moves
     i64           roots;        // root words, in Wasm terms (§11.8)
+    i64           walked;       // frames, exceptions and payload values
+                                //   gone through to find them: work, but
+                                //   no part of the threshold
 };
 
 static u32 gcload32(u8 *p)
@@ -862,14 +866,10 @@ static b32 gcpatbit(swashm_Module *mod, i32 pat, i32 k)
     return pat<0 || (mod->refbits[pat + k/32]>>(k%32) & 1);
 }
 
-// The number of the same.
-static i64 gctracedcount(swashm_Store *s, CanonType *t, i32 first, i32 n)
+// How many of the n slots at slot lie below clip.
+static i32 gcclipped(u64 *slot, i32 n, u64 *clip)
 {
-    i64 k = 0;
-    for (i32 i = first; i < first+n; i++) {
-        k += cvgctraced(s, t->cvs[i]);
-    }
-    return k;
+    return !clip || n<=clip-slot ? n : clip>slot ? (i32)(clip - slot) : 0;
 }
 
 // A GC module's frame of c at fp paused at cell (§11.8's exact maps):
@@ -888,20 +888,22 @@ static void gcvisitframe(GcMark *m, swashm_Module *mod, Code *c, u64 *fp,
         return;                     // no exact map: never in a GC store
     }
     for (i32 i = 0; i < c->nreflocals; i++) {
-        RefSpan r = c->reflocals[i];
-        for (i32 j = 0; j < r.n; j++) {
+        RefSpan r  = c->reflocals[i];
+        i32     rn = gcclipped(fp + r.slot, r.n, clip);
+        for (i32 j = 0; j < rn; j++) {
             u64 *slot = fp + r.slot + j;
-            if (gcpatbit(mod, cg->spanpats[i], j) && (!clip || slot<clip)) {
+            if (gcpatbit(mod, cg->spanpats[i], j)) {
                 gcvisit(m, slot);
             }
         }
     }
     RefMap *map = c->nrefmaps ? refmapat(c, cell) : 0;
     for (i32 n = map ? map->top : -1; n >= 0; n = c->refnodes[n].up) {
-        RefNode *r = c->refnodes + n;
-        for (i32 j = 0; j < r->n; j++) {
+        RefNode *r  = c->refnodes + n;
+        i32      rn = gcclipped(fp + r->slot, r->n, clip);
+        for (i32 j = 0; j < rn; j++) {
             u64 *slot = fp + r->slot + j;
-            if (gcpatbit(mod, cg->nodepats[n], j) && (!clip || slot<clip)) {
+            if (gcpatbit(mod, cg->nodepats[n], j)) {
                 gcvisit(m, slot);
             }
         }
@@ -970,7 +972,7 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
         if (t->pslots && r->top==plain+t->pslots) {
             gcvisitvals(m, t, 0, t->nparams, r->top - t->pslots);
         }
-        k = gctracedcount(m->s, t, 0, t->nparams);
+        k = t->ptraced;
     }
     if (ip == y->stub) {
         if (!inprog && r->target) {
@@ -985,6 +987,7 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
         if (c) {
             gcvisitframe(m, inst->module, c, fp, (i32)(ip - c->ir), clip, k);
         }
+        m->walked += GC_WORKFUEL;       // this frame, whatever it holds
         if (rec <= y->recs) {
             return;
         }
@@ -993,7 +996,7 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
             return;
         }
         CanonType *t = c && inst ? gccodetype(inst, c) : 0;
-        k    = t ? gctracedcount(m->s, t, t->nparams, t->nresults) : 0;
+        k    = t ? t->rtraced : 0;
         clip = fp;
         ip   = rec->ret;
         fp   = rec->fp;
@@ -1072,7 +1075,10 @@ static void gcvisitold(GcMark *m)
 // Every root of s, by m's mode: every exec's frames, the host's roots,
 // traced globals and tables, eager segments, and with m->payloads every
 // allocated exception's traced payload slots, counting root words in
-// m->roots. A minor's (m->minor) are the frames and the host's roots,
+// m->roots, and in m->walked the rest of the walk, which programs could
+// otherwise make long for nothing: GC_WORKFUEL per frame, 1 per slot of
+// the exception heap and per payload value. A minor's (m->minor) are the
+// frames and the host's roots,
 // then the remembered set alone: the remembered globals and tables, the
 // spans since the last collection, the payloads when exnyoung (the
 // caller's m->payloads), and the store buffer, or with sbover the old
@@ -1133,8 +1139,10 @@ static void gcvisitroots(GcMark *m)
             if (o) {
                 CanonType *t = o->tag->type;
                 gcvisitvals(m, t, 0, t->nparams, exnpayload(o));
+                m->walked += t->nparams;
             }
         }
+        m->walked += h->nslots;
     }
     if (m->minor && g->sbover) {
         gcvisitold(m);
@@ -1283,6 +1291,7 @@ static i64 gcrun(swashm_Store *s)
     gcclear(&m);
     gcvisitroots(&m);
     i64 rootwords = m.roots;
+    i64 rootwork  = m.roots + m.walked;
     gctrace(&m);
     i64 live = gcexpand(&m);
     m.mode = GW_UPDATE;
@@ -1303,7 +1312,7 @@ static i64 gcrun(swashm_Store *s)
     if (gcstressed()) {
         harden(gcsettled(s) && gcverifyheap(s));
     }
-    return m.work + rootwords;
+    return m.work + rootwork;
 }
 
 static i64 gccollect(swashm_Store *s)
@@ -1333,7 +1342,7 @@ static i64 gcminorrun(swashm_Store *s)
     m.payloads = g->exnyoung;
     gcclear(&m);
     gcvisitroots(&m);
-    i64 rootwords = m.roots;
+    i64 rootwork = m.roots + m.walked;
     gctrace(&m);
     i64 live = gcexpand(&m);
     m.mode = GW_UPDATE;
@@ -1351,7 +1360,7 @@ static i64 gcminorrun(swashm_Store *s)
         harden(gcsettled(s) && (full ? gcverifyheap(s) :
                                        gcverifyyoung(s, lo)));
     }
-    return m.work + rootwords;
+    return m.work + rootwork;
 }
 
 static i64 gcminor(swashm_Store *s)
@@ -1718,7 +1727,7 @@ static i64 gcexntrace(swashm_Store *s)
     gctrace(&m);
     e->gc = 0;
     gcpoison(s, 1);
-    return m.work + m.roots;
+    return m.work + m.roots + m.walked;
 }
 
 static void gcexnmark(swashm_Store *s, u64 w)
