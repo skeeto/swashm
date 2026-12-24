@@ -14,6 +14,10 @@
 ;; modes stop at every charge, the tail calls' included, and resume.
 ;; tailcallfuel.wast runs out of fuel at such calls.
 ;;
+;; Then arguments in place but for an i32.wrap_i64: the caller's i64
+;; where the callee has an i32, whose upper half must not come along
+;; (wrap.wast). gc/tailinplace.wast has references among them.
+;;
 ;; This is free and unencumbered software released into the public domain.
 
 (module
@@ -208,3 +212,152 @@
 (assert_return (invoke "throw" (i32.const 100000)) (i32.const 200000))
 (assert_exhaustion (invoke "exhaust" (i32.const 0)) "call stack exhausted")
 (assert_return (invoke "inplace" (i32.const 9) (i32.const 2)) (i32.const 7))
+
+;; Each argument the caller's own parameter at its place, or that wrapped,
+;; or another's, or computed. All results are the callee's view of its
+;; parameters' whole slots
+(module
+  (type $whole (func (param i32 i32 i32) (result i64 i64 i64)))
+  (table funcref (elem $whole))
+  (func $whole (export "whole") (type $whole)
+    (i64.extend_i32_u (local.get 0))
+    (i64.extend_i32_u (local.get 1))
+    (i64.extend_i32_u (local.get 2)))
+  (func $wholef (param i32 f32) (result i64 i64)
+    (i64.extend_i32_u (local.get 0))
+    (i64.extend_i32_u (i32.reinterpret_f32 (local.get 1))))
+
+  (func (export "same") (type $whole)
+    (return_call $whole (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "first") (param i64 i32 i32) (result i64 i64 i64)
+    (return_call $whole
+      (i32.wrap_i64 (local.get 0)) (local.get 1) (local.get 2)))
+  (func (export "middle") (param i32 i64 i32) (result i64 i64 i64)
+    (return_call $whole
+      (local.get 0) (i32.wrap_i64 (local.get 1)) (local.get 2)))
+  (func (export "last") (param i32 i32 i64) (result i64 i64 i64)
+    (return_call $whole
+      (local.get 0) (local.get 1) (i32.wrap_i64 (local.get 2))))
+  (func (export "every") (param i64 i64 i64) (result i64 i64 i64)
+    (return_call $whole
+      (i32.wrap_i64 (local.get 0))
+      (i32.wrap_i64 (local.get 1))
+      (i32.wrap_i64 (local.get 2))))
+  (func (export "float") (param i32 i64) (result i64 i64)
+    (return_call $wholef
+      (local.get 0) (f32.reinterpret_i32 (i32.wrap_i64 (local.get 1)))))
+  (func (export "swapped") (param i64 i64 i32) (result i64 i64 i64)
+    (return_call $whole
+      (i32.wrap_i64 (local.get 1))
+      (i32.wrap_i64 (local.get 0))
+      (local.get 2)))
+  (func (export "around") (param i32 i64 i32) (result i64 i64 i64)
+    (return_call $whole
+      (local.get 2) (i32.wrap_i64 (local.get 1)) (local.get 0)))
+  (func (export "another") (param i32 i32 i32 i64) (result i64 i64 i64)
+    (return_call $whole
+      (local.get 0) (i32.wrap_i64 (local.get 3)) (local.get 2)))
+  (func (export "computed") (param i32 i64 i32) (result i64 i64 i64)
+    (return_call $whole
+      (local.get 0)
+      (i32.wrap_i64 (i64.mul (local.get 1) (i64.const 3)))
+      (local.get 2)))
+
+  ;; Through a table, the index wrapped too
+  (func (export "same-indirect") (param i32 i32 i32 i64) (result i64 i64 i64)
+    (return_call_indirect (type $whole)
+      (local.get 0) (local.get 1) (local.get 2)
+      (i32.wrap_i64 (local.get 3))))
+  (func (export "middle-indirect") (param i32 i64 i32 i64)
+    (result i64 i64 i64)
+    (return_call_indirect (type $whole)
+      (local.get 0) (i32.wrap_i64 (local.get 1)) (local.get 2)
+      (i32.wrap_i64 (local.get 3))))
+  (func (export "swapped-indirect") (param i64 i64 i32 i64)
+    (result i64 i64 i64)
+    (return_call_indirect (type $whole)
+      (i32.wrap_i64 (local.get 1))
+      (i32.wrap_i64 (local.get 0))
+      (local.get 2)
+      (i32.wrap_i64 (i64.mul (local.get 3) (i64.const 3)))))
+
+  ;; $n rounds between two functions, each back in place, $x growing by
+  ;; one and by 2^32, which the wrap drops again
+  (func $wide (export "rounds") (param $n i32) (param $x i64) (result i64)
+    (if (i32.eqz (local.get $n)) (then (return (local.get $x))))
+    (return_call $narrow (local.get $n) (i32.wrap_i64 (local.get $x))))
+  (func $narrow (param $n i32) (param $x i32) (result i64)
+    (return_call $wide
+      (i32.sub (local.get $n) (i32.const 1))
+      (i64.add (i64.extend_i32_u (local.get $x)) (i64.const 0x100000001))))
+)
+(register "tail")
+(assert_return (invoke "same" (i32.const 1) (i32.const -2) (i32.const 3))
+               (i64.const 1) (i64.const 0xfffffffe) (i64.const 3))
+(assert_return (invoke "first" (i64.const 0x9e3779b600000001)
+                               (i32.const 2) (i32.const 3))
+               (i64.const 1) (i64.const 2) (i64.const 3))
+(assert_return (invoke "middle" (i32.const 1) (i64.const 0x9e3779b600000002)
+                                (i32.const 3))
+               (i64.const 1) (i64.const 2) (i64.const 3))
+(assert_return (invoke "last" (i32.const 1) (i32.const 2)
+                              (i64.const 0x7f4a7c15ffffffff))
+               (i64.const 1) (i64.const 2) (i64.const 0xffffffff))
+(assert_return (invoke "every" (i64.const 0x9e3779b600000001)
+                               (i64.const 0x7f4a7c1580000000)
+                               (i64.const 0x9e3779b600000003))
+               (i64.const 1) (i64.const 0x80000000) (i64.const 3))
+(assert_return (invoke "float" (i32.const 1) (i64.const 0x9e3779b63f800000))
+               (i64.const 1) (i64.const 0x3f800000))
+(assert_return (invoke "swapped" (i64.const 0x9e3779b600000001)
+                                 (i64.const 0x7f4a7c1500000002)
+                                 (i32.const 3))
+               (i64.const 2) (i64.const 1) (i64.const 3))
+(assert_return (invoke "around" (i32.const 1) (i64.const 0x9e3779b600000002)
+                                (i32.const 3))
+               (i64.const 3) (i64.const 2) (i64.const 1))
+(assert_return (invoke "another" (i32.const 1) (i32.const 2) (i32.const 3)
+                                 (i64.const 0x9e3779b600000004))
+               (i64.const 1) (i64.const 4) (i64.const 3))
+(assert_return (invoke "computed" (i32.const 1) (i64.const 0x9e3779b600000002)
+                                  (i32.const 3))
+               (i64.const 1) (i64.const 6) (i64.const 3))
+(assert_return (invoke "same-indirect" (i32.const 1) (i32.const 2)
+                                       (i32.const 3)
+                                       (i64.const 0x9e3779b600000000))
+               (i64.const 1) (i64.const 2) (i64.const 3))
+(assert_return (invoke "middle-indirect" (i32.const 1)
+                                         (i64.const 0x9e3779b600000002)
+                                         (i32.const 3)
+                                         (i64.const 0x9e3779b600000000))
+               (i64.const 1) (i64.const 2) (i64.const 3))
+(assert_return (invoke "swapped-indirect" (i64.const 0x9e3779b600000001)
+                                          (i64.const 0x7f4a7c1500000002)
+                                          (i32.const 3)
+                                          (i64.const 0x9e3779b600000000))
+               (i64.const 2) (i64.const 1) (i64.const 3))
+(assert_return (invoke "rounds" (i32.const 0) (i64.const 0x9e3779b600000001))
+               (i64.const 0x9e3779b600000001))
+(assert_return (invoke "rounds" (i32.const 1000)
+                                (i64.const 0x9e3779b600000001))
+               (i64.const 0x1000003e9))
+
+;; And to an import, another instance's function
+(module
+  (import "tail" "whole"
+    (func $whole (param i32 i32 i32) (result i64 i64 i64)))
+  (func (export "middle") (param i32 i64 i32) (result i64 i64 i64)
+    (return_call $whole
+      (local.get 0) (i32.wrap_i64 (local.get 1)) (local.get 2)))
+  (func (export "swapped") (param i64 i64 i32) (result i64 i64 i64)
+    (return_call $whole
+      (i32.wrap_i64 (local.get 1))
+      (i32.wrap_i64 (local.get 0))
+      (local.get 2))))
+(assert_return (invoke "middle" (i32.const 1) (i64.const 0x9e3779b600000002)
+                                (i32.const 3))
+               (i64.const 1) (i64.const 2) (i64.const 3))
+(assert_return (invoke "swapped" (i64.const 0x9e3779b600000001)
+                                 (i64.const 0x7f4a7c1500000002)
+                                 (i32.const 3))
+               (i64.const 2) (i64.const 1) (i64.const 3))
