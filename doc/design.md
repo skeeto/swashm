@@ -356,6 +356,9 @@ Why this split:
 #else
 #  pragma GCC push_options                // no SLP: see interp.cpp's run()
 #  pragma GCC optimize("fp-contract=off", "no-tree-slp-vectorize")
+#  if defined(__APPLE__)
+#    pragma GCC optimize("no-section-anchors")
+#  endif
 #endif
 #pragma push_macro("countof")
 #undef countof
@@ -440,6 +443,10 @@ using uptr = decltype((uz)0);
   never inlines across a mismatch of optimize attributes, and the
   pragma gives every function one, so with the attribute `run()` called
   every float op, compare and unaligned load.
+- **No section anchors on macOS.** GCC leaves them off there, since the
+  linker takes data apart by symbol, but its `optimize` pragma turns them
+  on again. Data reached through another symbol's address then goes
+  missing under `ld -dead_strip`.
 - `uptr` is `uz` because every supported target has `size_t` as wide as
   a pointer.
 
@@ -16972,3 +16979,12 @@ Additions from the review of this design, binding on implementers:
     project's, and `CMAKE_COMPILE_WARNING_AS_ERROR`, whose `-Werror` comes
     last of all, by property. A named `-Werror=shadow` still counts: only
     `-w` would undo every one. `tests/cconsumer` has such flags now.
+  - **Built by GCC on macOS and linked with `-dead_strip`, swashm
+    crashed**, or refused valid modules, or gave a relaxed dot product
+    the wrong lanes. GCC's `optimize` pragma, here since M2 (§1.2), turned
+    on section anchors, which GCC leaves off on macOS, and the linker
+    dropped the tables reached through them. Now a second pragma turns
+    them off. No kernel's instruction count changed. A flag in
+    `CMakeLists.txt` would miss hosts that compile `swashm.cpp`
+    themselves. The spec runners link that way now, so both suites show
+    it in a GCC tree on a Mac.

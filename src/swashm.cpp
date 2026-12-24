@@ -58,6 +58,12 @@
 #else
 #  pragma GCC push_options                // no SLP: see interp.cpp's run()
 #  pragma GCC optimize("fp-contract=off", "no-tree-slp-vectorize")
+#  if defined(__APPLE__)
+// The pragma above also turns on section anchors, which GCC leaves off
+// on macOS: they reach data through another symbol's address, and the
+// linker's -dead_strip then drops or moves it unseen.
+#    pragma GCC optimize("no-section-anchors")
+#  endif
 #endif
 #pragma push_macro("countof")
 #undef countof
