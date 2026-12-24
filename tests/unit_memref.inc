@@ -1099,6 +1099,82 @@ static void unit_memref_brtable(MrEnv *e)
     expect(run(x, 0)==SWASHM_OK && e->stack[7]==100 && x->fuel==999);
 }
 
+// COPYCOPY (§6.13), hand-linked: the cells of COPYs, all but the last
+// labeled as the pair they begin, run from cell 2*from.
+static i32 mrcopies(MrEnv *e, i32 n, u16 (*c)[2], i32 from)
+{
+    mrreset(e);
+    for (i32 i = 0; i < 16; i++) {
+        e->stack[i] = 0x1111111111111111 * (u64)i;
+    }
+    for (i32 i = 0; i < n; i++) {
+        Cell *ip = mrop(e, i<n-1 ? IR_COPYCOPY : IR_COPY);
+        ip[1].r = {c[i][0], c[i][1], 0, 0};
+    }
+    Cell *exit = mrop(e, IR_EXIT);
+    e->code.len = e->len;
+    swashm_Exec *x = &e->x;
+    x->r.ip   = e->ir + 2*from;
+    x->r.fp   = e->stack;
+    x->r.rec  = e->recs;
+    x->r.inst = &e->inst;
+    i32 status = run(x, 0);
+    expect(x->r.ip==exit && x->fuel==1000);
+    return status;
+}
+
+static void unit_memref_copycopy(MrEnv *e)
+{
+    u64 k = 0x1111111111111111;
+
+    // Each copy reads what the one before it wrote: in a pair, from one
+    // pair to the next, and with one left over
+    u16 chain[][2] = {{8, 3}, {9, 8}, {10, 9}, {11, 10}, {12, 11}};
+    for (i32 n = 2; n <= 5; n++) {
+        expect(mrcopies(e, n, chain, 0) == SWASHM_OK);
+        for (i32 i = 0; i < 5; i++) {
+            expect(e->stack[8+i] == k*(u64)(i<n ? 3 : 8+i));
+        }
+    }
+
+    // A jump to a pair's second COPY runs it and not the first, whether
+    // it is the last or begins a pair itself
+    expect(mrcopies(e, 2, chain, 1) == SWASHM_OK);
+    expect(e->stack[8]==8*k && e->stack[9]==8*k && e->stack[10]==10*k);
+    expect(mrcopies(e, 4, chain, 1) == SWASHM_OK);
+    expect(e->stack[8]==8*k && e->stack[9]==8*k && e->stack[10]==8*k);
+    expect(e->stack[11]==8*k && e->stack[12]==12*k);
+
+    // Each other's slots: no swap, as the second reads after the first
+    // wrote. Through a third slot, a swap
+    u16 both[][2] = {{1, 2}, {2, 1}};
+    expect(mrcopies(e, 2, both, 0) == SWASHM_OK);
+    expect(e->stack[1]==2*k && e->stack[2]==2*k);
+    u16 swap[][2] = {{9, 1}, {1, 2}, {2, 9}};
+    expect(mrcopies(e, 3, swap, 0) == SWASHM_OK);
+    expect(e->stack[1]==2*k && e->stack[2]==k && e->stack[9]==k);
+
+    // Up and down one slot, and one slot twice
+    u16 up[][2] = {{4, 3}, {3, 2}};
+    expect(mrcopies(e, 2, up, 0) == SWASHM_OK);
+    expect(e->stack[4]==3*k && e->stack[3]==2*k);
+    u16 same[][2] = {{4, 3}, {4, 5}};
+    expect(mrcopies(e, 2, same, 0) == SWASHM_OK);
+    expect(e->stack[4]==5*k && e->stack[5]==5*k && e->stack[3]==3*k);
+
+    // The halves of a v128, which the next instruction reads whole, byte
+    // by byte, since a slot has its bytes in Wasm's order on any host
+    mrreset(e);
+    e->stack[0] = 0xffffffffffffffff;
+    e->stack[1] = 0x0123456789abcdef;
+    mrop(e, IR_COPYCOPY)[1].r = {6, 0, 0, 0};
+    mrop(e, IR_COPY)[1].r     = {7, 1, 0, 0};
+    mrop(e, IR_I8X16ADD)[1].r = {8, 6, 6, 0};
+    expect(mrgo(e) == SWASHM_OK);
+    expect(e->stack[6]==e->stack[0] && e->stack[7]==e->stack[1]);
+    expect(e->stack[8]==0xfefefefefefefefe && e->stack[9]==0x02468ace12569ade);
+}
+
 static void unit_memref()
 {
     static MrEnv env;
@@ -1117,4 +1193,5 @@ static void unit_memref()
     unit_memref_table(&env);
     unit_memref_misc(&env);
     unit_memref_brtable(&env);
+    unit_memref_copycopy(&env);
 }

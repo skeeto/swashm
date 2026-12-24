@@ -3238,7 +3238,8 @@ the contract set to reject them, admits them in a GC module.
 - it picks the call variant by the callee's `zcount` (`CALLZ0` for none,
   `CALLZ4` up to four, else `CALL`, §6.7);
 - outside plain mode (§6.12), it picks the `LINKED` ops, below:
-  `I32LOAD8UBRTABLE` for an `I32LOAD8U` before the `BRTABLE` it indexes.
+  `I32LOAD8UBRTABLE` for an `I32LOAD8U` before the `BRTABLE` it indexes,
+  and `COPYCOPY` for a `COPY` before a `COPY`.
 
 It runs from `module.cpp` once every body is translated, not from
 `xfinish`, since a call variant depends on a callee that may come later.
@@ -3246,7 +3247,7 @@ It runs from `module.cpp` once every body is translated, not from
 **`LINKED` ops** are the linker's picks alone: rows in `irops_*.inc`
 for their labels, never emitted by the translator, and rejected by the
 verifier in input IR as a `STUB` op is (`fuzz/slowverify.cpp` too). The
-one so far, from the speed review of 2026-12-15 (§17), is
+first, from the speed review of 2026-12-15 (§17), is
 `I32LOAD8UBRTABLE`: an `I32LOAD8U` whose next instruction is a
 `BRTABLE` with `r.a` its `ri.d` takes that label, with its cells
 unchanged, and the `BRTABLE` keeps its own. Its handler does the
@@ -3271,6 +3272,16 @@ links none, so
 separate handlers. The disassembler names the op from its label, and
 the chaos hook runs between the two halves, as between any two
 instructions. `vm` executes it for about a tenth of its dispatches.
+
+The second, from the review of 2026-12-23, is `COPYCOPY`: a `COPY` whose
+next instruction is a `COPY` takes that label, so in a run of copies
+each but the last is labeled as the pair it begins. Its handler copies,
+steps to the second `COPY` and copies again. It reads the second source
+after the first write, as when each had its dispatch (I11, §7.7), so a
+chain of copies, or a swap through a third slot, leaves the same slots.
+A jump to the second, a loop's head say, finds its own label. Neither
+half traps, charges or pauses. Where the handler goes depends on the
+compiler (`COPYPLACE`, `h_ref.inc`).
 
 ### 6.14 Offset maps
 
@@ -3808,7 +3819,9 @@ The rules keep `run()`'s frame small at every optimization level:
    `static` helper in `numeric.cpp` or `simd.cpp`: conversions, rounding,
    v128 operations, bulk memory, host calls, unwinding. Values cross by
    bits (u32/u64) or by slot pointers.
-3. **Read all operands before writing the destination** (I11).
+3. **Read all operands before writing the destination** (I11). A `LINKED`
+   op's handler (§6.13) runs two instructions, and the second reads its
+   operands once the first has written.
 4. **Floats cross helper boundaries as bits**, never as `float` or
    `double`. A non-inlined helper returning `float` on i686 returns
    through x87 `st(0)`, which quiets signaling NaNs (EX §0.1).
@@ -4613,7 +4626,7 @@ There are three parties:
 | I8 | every linear-memory and table access is bounds-checked in u64 before a pointer is formed | handlers | unit tests; `fuzz_chaos` |
 | I9 | a reference word is followed only after a check: funcrefs where they enter from slots or the API, exnref handles on every use (§4.7); a funcref word passes only as a function the store registered (`funcs[id] == word`, never the bytes at the word), and one that fails leaves for the host only as null, by any path (values, raw results, host function arguments) | handlers, API, `funcadd` at every function's making | `fuzz_chaos` (forged function images in linear memory); API tests (`forgefunc`) |
 | I10 | every cycle consumes fuel: backward edges cost ≥ 1, calling functions have entry cost ≥ 1, `FUEL` costs ≥ 1 | translator | verifier |
-| I11 | a handler reads all its operands before writing its destination | handlers | review; plain-vs-optimized differential |
+| I11 | a handler reads all its operands before writing its destination, a `LINKED` op's (§6.13) those of each of its two instructions in turn | handlers | review; plain-vs-optimized differential |
 | I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates, which an `i32.wrap_i64` left out relies on (§6.4, rule 9) | handlers | `SWASHM_TEST` slot checks; differential; `unit_numeric.inc`'s and `unit_simd.inc`'s dirty inputs; the `wrap.wast` scripts (§9.2) and `test_hostslots` (§9.3); smith's wraps (§9.5) |
 | I13 | a GC object word is followed only after the cage check against `x->gc` (`w - fe <= ext - fe`, fe ≤ `GC_PAD` ≤ ext; without a cage the stand-in's 16 bytes, fe ≤ 16, no struct field op), an array element also after the index and element-end checks, a bulk range with the one element size it moves (from the op's static type); a header's record is used by handlers only masked (`tabmask`, `GC_TABSLACK`), by `gc.cpp` only after the exact record-start check; a host word becomes an array view (`swashm_arrayview`, M13) only after `gcobject`'s candidate checks and only for a numeric array record (`GR_ARRAY`, element kind at most `GK_V128`), so the view spans the object's own elements and never a traced word; the collector marks, rewrites and moves only candidate objects (cage, record start, overflow-checked size within the cage), fields within their object within one run, bitmap indexes within ext / `GC_GRAIN`; the region's end stays at the claim, `top - claim - gcreserve(claim)` (`GcHeap.claim`, at or above `limit`; M11's claim was `limit`), so no front allocation lies where the bump writes, or, with a `swashm_Config.gcalloc` hook (M13), the hook's committed bytes at the block's end cover the claim and its reserve (`gcneed`), checked by `gcverifyview`; the GC collector reads no slot at or above a call in progress's base (§11.8); M12: candidates 0 mod `GC_GRAIN` and sized in granules, a header's record read at fe `GC_HEADER` (4) and an array's length only at fe `GC_ARRAYHEADER` (8), a 4-byte object read at fe 8 still inside the cage (w ≥ `GC_PAD` + its size), a minor's bitmap indexes within the young range, a set's barrier logs only the slot it wrote, of an object that passed the check (sw = w - fe + s, or w - `GC_ARRAYHEADER` - i × s), and a bulk op only its checked destination range's slots, store buffer entries used only as slot words within the old range (`GC_PAD` + 4 ≤ sw ≤ old), each slot rewritten once per minor (two phases through the scratch), the store buffer and its scratch within the pad (`8 × GC_SBCAP` ≤ `GC_PAD`); a bulk op counts and logs only words in (old, ext] (`gcisyoungin`), so its collect-first rerun never collects again | handlers, `gc.cpp`, translator (maps) | verifier (fe between size and `GC_MAXSTRUCT`, struct field ops only in a module with records, layout immediates, cast depth); `affirm`s on the claim; `gcverify` under stress mode; `fuzz_gc`, `fuzz_chaos` (header and field scribbles with forced collections) |
 
@@ -5658,7 +5671,7 @@ After M5, in order:
 | 2 | compare + `select` fusion (the condition through `acc` since the speed review of 2026-12-15: `SELECT_AC`, §6.10 row 8f) | profile |
 | 3 | store of an immediate | profile |
 | 4 | **CG4**: 16-byte instructions whose handler is a 4-byte offset from an anchor (perf) | the dispatch gate on both compilers, with the compare-first charge; ≥ 5% geomean gain on the M4 and the i9 |
-| 5 | more profile-picked pairs (IN §4.11, priority 3), beyond M2's | profile |
+| 5 | more profile-picked pairs (IN §4.11, priority 3), beyond M2's (two `COPY`s since the review of 2026-12-23: `COPYCOPY`, §6.13) | profile |
 
 Rejected at M2: unmerging clang's shared taken and fall-through blocks
 of the compare+branch handlers, with an `asm` per dispatch. It gave 392
@@ -17781,3 +17794,15 @@ Additions from the review of this design, binding on implementers:
     loading a module, which is small, 50 KB, to keep the `.wasm` at 0.4 MB:
     the profile of loading a large one is the same. CTest
     `bench/selfload`.
+  - **Two `COPY`s in a row took two dispatches.** In 24 compiled programs
+    2.6% of all dispatches go from a `COPY` to a `COPY`, in `sha256` 14%.
+    The linker now makes the first a `COPYCOPY` (§6.13), so the IR stays as
+    it was. Against the commit before, on the i9 (GCC) and the M4 (clang,
+    GCC), `sha256` runs at 0.84x, 0.92x and 0.91x, `selfload` at 0.99x,
+    0.98x and 0.98x, G-perf's geomean at 0.97x, 0.99x and 1.00x, C, C++ and
+    Rust programs at 0.98x, 0.99x and 0.99x, Go's at 1.00x. The handler's
+    place decides the rest: x86-64 GCC's `heapsort` ran at 1.06x with it at
+    `run()`'s end, AArch64 GCC's Go programs at 1.02x with it before
+    `TABLESET`. GCC's `hostcall` on the M4 can't judge a place: aligning
+    `callhost()` alone moves its median by 7% to 18%. `unit_xcopycopy`,
+    `unit_memref_copycopy`, `unit_verify_link`, `test_copybreak`, fused.wast.

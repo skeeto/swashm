@@ -1712,6 +1712,72 @@ static void unit_xbrcopy()
     expect(o.status==0 && o.fuel==46 && o.vals[0]==1003);
 }
 
+// Copies in a row, from Wasm to linked IR (§6.13): local.set's COPY
+// before a loop and the one at its head link into COPYCOPY, and the
+// loop's br_if still lands on the second, which keeps a label of its
+// own. Plain mode links none, and a debug module has a PROBE between
+// them, so a stop there finds the first done and the second to come.
+static void unit_xcopycopy()
+{
+    XT *x = &unit_xt;
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "ii:i");
+    XFUNC(x, 1,
+        0x01, 0x02, 0x7f,               // (local $a i32) (local $b i32)
+        0x20, 0x00, 0x21, 0x02,         // a = p
+        0x03, 0x40,                     // loop
+        0x20, 0x02, 0x21, 0x03,         //   b = a
+        0x20, 0x02, 0x41, 0x03, 0x6a,
+        0x21, 0x02,                     //   a = a + 3
+        0x20, 0x01, 0x41, 0x7f, 0x6a,
+        0x22, 0x01, 0x0d, 0x00,         //   br_if 0 (n = n - 1)
+        0x0b,
+        0x20, 0x03,                     // b
+        0x0b);
+    void *const *labels = 0;
+    run(0, &labels);
+    Code *c  = x->codes + 1;
+    Cell *ir = c->ir;
+    for (i32 mode = 0; mode < 3; mode++) {
+        x->plain = mode == 1;
+        x->debug = mode == 2;
+        expect(unit_xok(unit_xload(x)) && unit_xcheck(c));
+        ir = c->ir;
+        if (mode == 2) {
+            i32 at[3] = {-1, -1, -1};       // the first COPYs
+            i32 n     = 0;
+            for (i32 i = 0; i<c->len && n<3; i += unit_xlen(c, i)) {
+                if (ir[i].op == IR_COPY) {
+                    at[n++] = i;
+                }
+            }
+            expect(n==3 && at[0]+4<=at[1] && at[1]+4<=at[2]);
+            expect(ir[at[1]-2].op==IR_PROBE && ir[at[2]-2].op==IR_PROBE);
+        } else if (mode == 0) {
+            expect(unit_xcell(ir+0, IR_COPY, 2, 0, 0, 0));
+            expect(unit_xcell(ir+2, IR_COPY, 3, 2, 0, 0));
+            expect(ir[4].op==IR_I32ADDI && ir[6].op==IR_BRADDNEI);
+            expect(unit_xbr(ir+9, 9, 2, 11));
+        }
+        linkcode(&x->t.m, c, labels, x->plain | x->debug);
+        i32 pairs = 0;
+        for (i32 i = 0; i+1 < c->len; i++) {
+            pairs += ir[i].h == labels[IR_COPYCOPY];
+        }
+        expect(pairs == !mode);
+        if (!mode) {
+            expect(ir[0].h==labels[IR_COPYCOPY] && ir[2].h==labels[IR_COPY]);
+        }
+    }
+    x->plain = 0;
+    x->debug = 0;
+    for (u32 n = 1; n < 4; n++) {
+        u64 args[2] = {100, n};
+        u64 w[1]    = {100 + 3*(n - 1)};
+        unit_xboth(x, 1, args, 2, 0, w, 1, 3 + 11*(i64)n);
+    }
+}
+
 // i64 stores of one value off one base, each 8 below the last, fuse in
 // pairs into I64STORE2 at the lower offset, which keeps the first
 // store's offset map entry: its one check fails just when the first
@@ -4294,6 +4360,7 @@ static void unit_xlat()
     unit_xprobe();
     unit_xentryzero();
     unit_xbrcopy();
+    unit_xcopycopy();
     unit_xstore2();
     unit_xmisc();
     unit_xmirror64();

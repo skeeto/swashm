@@ -1086,7 +1086,7 @@ static void unit_verify_link()
             "18  RETP\n")));
     }
 
-    // The LINKED op (§6.13): an I32LOAD8U before a BRTABLE indexed by its
+    // The LINKED ops (§6.13). An I32LOAD8U before a BRTABLE indexed by its
     // r.d links to I32LOAD8UBRTABLE, the table keeping its own label;
     // not in plain mode, nor for another index slot. Input IR holding it
     // fails both checkers.
@@ -1125,6 +1125,50 @@ static void unit_verify_link()
     uvemit(f, IR_RETP);
     uvto(f, bt+3, f->len-1);                    UVOK;
     ld[0].op = IR_I32LOAD8UBRTABLE;             UVBAD;
+
+    // COPYCOPY, the other one: each COPY before a COPY links, and
+    // the last of a run, or one before another op, stays. The cells are
+    // unchanged, so a branch to a pair's second COPY finds that COPY, or
+    // the pair it begins itself. None in plain mode, and input IR holding
+    // it fails both checkers.
+    for (i32 plain = 0; plain < 2; plain++) {
+        f = uvbegin(16);
+        Cell *cp[5];
+        for (i32 i = 0; i < 5; i++) {
+            if (i == 3) {
+                uvemit(f, IR_I32EQZ)[1].r = {4, 3, 0, 0};
+            }
+            cp[i] = uvemit(f, IR_COPY);
+            cp[i][1].r = {(u16)(i<3 ? i+1 : 5), (u16)(i<3 ? i : 4), 0, 0};
+        }
+        for (i32 i = 1; i < 3; i++) {
+            Cell *br = uvemit(f, IR_BRNZ);
+            br[1].r = {0, 5, 0, 0};
+            br[2].br.cost = 1;
+            uvto(f, br+2, 2*i);
+        }
+        uvemit(f, IR_RETP);
+        expect(uvrun(f));
+        cp[0][0].op = IR_COPYCOPY;              UVBAD;
+        cp[0][0].op = IR_COPY;
+        linkcode(&uvmod.m, &f->code, fakelabels, plain);
+        for (i32 i = 0; i < 5; i++) {
+            i32 want = !plain && (i<2 || i==3) ? IR_COPYCOPY : IR_COPY;
+            expect(cp[i][0].h == fakelabels[want]);
+        }
+        Arena a = {uvscratch, uvscratch + countof(uvscratch)};
+        swashm_Str s = disasm(&a, &uvmod.m, &f->code, fakelabels);
+        expect(plain || streq(s, cstr(
+            " 0  COPYCOPY s1, s0\n"
+            " 2  COPYCOPY s2, s1\n"
+            " 4  COPY    s3, s2\n"
+            " 6  I32EQZ  s4, s3\n"
+            " 8  COPYCOPY s5, s4\n"
+            "10  COPY    s5, s4\n"
+            "12  BRNZ    s5                    fuel 1/0   → 2\n"
+            "15  BRNZ    s5                    fuel 1/0   → 4\n"
+            "18  RETP\n")));
+    }
 }
 
 // §6.11's examples, disassembled from the IR the text shows.

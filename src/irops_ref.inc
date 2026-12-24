@@ -46,6 +46,11 @@ IR(CONSTV,     DV,   2, PRODUCES)                        // also v128.const
 IR(COPY,       DA,   1, PRODUCES)
 IR(MOVE,       MOVE, 1, PRODUCES)                        // r.b slots from r.a to r.d, memmove
 
+// Linked only (LINKED, §6.13): linkcode's pick for a COPY whose next
+// instruction is a COPY. Its cells are the first's: it copies r.a to r.d,
+// then runs that second COPY, which may read the slot just written
+IR(COPYCOPY,   DA,   1, PRODUCES|LINKED)
+
 // M7: the 64 forms, as the header says
 IR(TABLEGET64,  DX,   1, PRODUCES|TRAPS|X1TABLE)
 IR(TABLESET64,  DX,   1, TRAPS|X1TABLE)

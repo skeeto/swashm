@@ -848,6 +848,9 @@ static void linkcode(swashm_Module *m, Code *c, void *const *labels,
         } else if (op==IR_I32LOAD8U && !plain && len<c->len-i &&
                    ip[len].op==IR_BRTABLE && ip[len+1].r.a==ip[1].ri.d) {
             op = IR_I32LOAD8UBRTABLE;       // a verified BRTABLE: 3+ cells
+        } else if (op==IR_COPY && !plain && len<c->len-i &&
+                   ip[len].op==IR_COPY) {
+            op = IR_COPYCOPY;
         }
         ip[0]   = Cell{};
         ip[0].h = labels[op];

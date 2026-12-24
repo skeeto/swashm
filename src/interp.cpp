@@ -1313,6 +1313,11 @@ static i32 run(swashm_Exec *x, void *const **labels)
     #if MEMXLATE == 2           // x86-64 GCC's M entries (h_mem.inc)
     MEMXENTRIES
     #endif
+    #if COPYPLACE == 1          // AArch64 GCC's COPYCOPY (h_ref.inc)
+    COPYCOPYENTRY
+    #endif
+    #undef COPYCOPYENTRY
+    #undef COPYPLACE
     #undef MEMXENTRIES
     #undef MEMXLATE
 

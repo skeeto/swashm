@@ -1618,9 +1618,8 @@ static i32 fvunlink(swashm_Module *m, Code *c, Cell *ir)
         if (op < 0) {
             return -1;
         }
-        if (op == IR_I32LOAD8UBRTABLE) {
-            op = IR_I32LOAD8U;              // LINKED: the op it came from
-        }
+        op = op==IR_I32LOAD8UBRTABLE ? IR_I32LOAD8U :   // LINKED: the op
+             op==IR_COPYCOPY         ? IR_COPY : op;    //   it came from
         ir[i].k = 0;
         ir[i].op = (u64)op;
         i32 len = irlen(ir+i, c->len-i);

@@ -2469,9 +2469,11 @@ struct TryClause {
 // linkcode rewrites op numbers to labels[op], CALL code indexes to
 // Code *, and picks call variants (CALLZ0, CALLZ4) by the callee and,
 // unless plain (§6.12), the LINKED ops: I32LOAD8UBRTABLE for an
-// I32LOAD8U followed by a BRTABLE indexed by its r.d. Such an op runs
-// its load, then the BRTABLE after it on the loaded value, which also
-// stays in r.d: a jump to the BRTABLE, or a refuel there, reads the slot.
+// I32LOAD8U followed by a BRTABLE indexed by its r.d, and COPYCOPY for a
+// COPY followed by a COPY. The first runs its load, then the BRTABLE
+// after it on the loaded value, which also stays in r.d: a jump to the
+// BRTABLE, or a refuel there, reads the slot. COPYCOPY runs both COPYs,
+// in order.
 [[maybe_unused]] static b32  verify(swashm_Module *, Code *, Arena scratch);
 [[maybe_unused]] static i32  irlen(Cell *, i32 avail);
 [[maybe_unused]] static void linkcode(swashm_Module *, Code *,

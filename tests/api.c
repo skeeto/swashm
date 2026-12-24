@@ -7655,6 +7655,62 @@ static void test_m14(void)
     EXPECT(res.status==SWASHM_OK && out.as.i32==15 && m14.n==0);
 }
 
+// A breakpoint between two copies. swap.wat's "swap" returns its two
+// parameters exchanged, by local.get 0, local.get 1, local.set 0 (at 29)
+// and local.set 1 (2b), whose copies a normal load runs in one step
+// (design §6.13). Loaded for debugging, it stops at 2b with the first
+// done, the second not, and the value for it on the stack.
+static unsigned char swapwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x01, 0x60,
+    0x02, 0x7f, 0x7f, 0x02, 0x7f, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x08,
+    0x01, 0x04, 0x73, 0x77, 0x61, 0x70, 0x00, 0x00, 0x0a, 0x10, 0x01, 0x0e,
+    0x00, 0x20, 0x00, 0x20, 0x01, 0x21, 0x00, 0x21, 0x01, 0x20, 0x00, 0x20,
+    0x01, 0x0b,
+};
+
+static void test_copybreak(void)
+{
+    for (int debug = 0; debug < 2; debug++) {
+        static char perm[SWASHM_LOAD_PERM_PER_BYTE_DEBUG*COUNT(swapwasm) +
+                         SWASHM_LOAD_PERM_FIXED];
+        swashm_Arena      p       = {perm, perm + sizeof(perm)};
+        swashm_Arena      scratch = {0, 0};
+        swashm_Str        input   = {swapwasm, COUNT(swapwasm)};
+        swashm_LoadConfig conf;
+        memset(&conf, 0, sizeof(conf));
+        conf.flags = debug ? SWASHM_LOAD_DEBUG : 0;
+        swashm_Load   ld = swashm_load(&p, scratch, input, &conf);
+        swashm_Arena  r  = region(2<<20);
+        swashm_Store *s  = swashm_newstore(&r, 0);
+        swashm_Exec  *x  = swashm_newexec(s, 0);
+        EXPECT(ld.module && x);
+        if (!ld.module || !x) {
+            return;
+        }
+        swashm_Result res = swashm_instantiate(x, ld.module, 0, 0);
+        EXPECT(res.status == SWASHM_OK);
+        if (!res.instance) {
+            return;
+        }
+        m14reset(M14_LOG);
+        swashm_debughook(x, m14hook, 0);
+        int mark = swashm_debugmark(res.instance, 0x2b, SWASHM_MARK_BREAK);
+        EXPECT(mark == (debug ? 0 : -1));
+        swashm_Val args[2] = {i32v(11), i32v(22)};
+        swashm_Val out[2];
+        res = swashm_call(x, exportfunc(res.instance, "swap"), args, 2, out,
+                          2);
+        EXPECT(res.status==SWASHM_OK && m14.n==debug);
+        EXPECT(out[0].as.i32==22 && out[1].as.i32==11);
+        if (debug) {
+            EXPECT(m14.events[0]==SWASHM_EV_BREAK && m14.offsets[0]==0x2b);
+            EXPECT(m14.nlocals == 2);
+            EXPECT(m14.locals[0].as.i32==22 && m14.locals[1].as.i32==22);
+            EXPECT(m14.nstack==1 && m14.stack[0].as.i32==11);
+        }
+    }
+}
+
 
 // M16: suspending at a debug stop and the GC readers. The hook may
 // return SUSPEND at a site in the store's only running call: the call
@@ -12660,6 +12716,7 @@ int main(void)
     test_ownrec();
     test_m13();
     test_m14();
+    test_copybreak();
     test_m16();
     test_ends();
     test_debugscratch();

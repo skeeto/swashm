@@ -29,12 +29,34 @@
 //
 // This is free and unencumbered software released into the public domain.
 
+// COPYCOPY, linked only (§6.13): a COPY, then the COPY after it, which
+// may read the slot just written, so its source is read after that write
+// (I11). Where run() expands it is a layout choice, as REFPLACE's are
+// (h_ctl.inc): before TABLESET, but under AArch64 GCC after h_gc.inc
+// (interp.cpp), since before TABLESET Go programs ran at 1.02x on the M4.
+// With it at the end x86-64 GCC's heapsort ran at 1.06x on the i9.
+#if defined(__aarch64__) && !defined(__clang__)
+#  define COPYPLACE 1
+#else
+#  define COPYPLACE 0
+#endif
+#define COPYCOPYENTRY                                                       \
+L_COPYCOPY:                                                                 \
+    OD = OA;                                                                \
+    ip += 2;                                                                \
+    CHAOS;                                                                  \
+    OD = OA;                                                                \
+    NEXT(2);
+
 L_TABLEGET:                                 // ri.d value, ri.a i; ri.i table
     tab = inst->tables[ip[1].ri.i];
     t0  = (u32)OA;
     if (t0 >= tab->size) TRAP(SWASHM_TRAP_TABLE);
     OD = tab->elems[(uptr)t0];
     NEXT(2);
+#if COPYPLACE == 0
+COPYCOPYENTRY
+#endif
 L_TABLESET:                                 // ri.d value, ri.a i; ri.i table
     tab = inst->tables[ip[1].ri.i];
     t0  = (u32)OA;

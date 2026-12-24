@@ -284,3 +284,11 @@ spills 4707 GNU-16 pe-i386 cet=0
 928 GNU-16-O0 mach-o arm64 cet=0
 spills 261 Clang-23-O0 mach-o arm64 cet=0
 spills 4 GNU-16-O0 mach-o arm64 cet=0
+# The review of 2026-12-23, COPYCOPY (design §6.13): one more handler, the
+# LINKED pair of COPYs, with one dispatch. Measured against its base
+# (c5ea400e) on the Mac, the same way as SELECT_AC, every count +1: Clang
+# arm64 992 -> 993, GNU-16 arm64 1009 -> 1010, Clang x86-64 cet=0 1002 ->
+# 1003, GNU-16 pe-x86-64 990 -> 991, pe-i386 981 -> 982, Clang-23-O0 928 ->
+# 929, GNU-16-O0 928 -> 929; spills unchanged but pe-i386's, 4851 -> 4852.
+# Within 2%, so the baselines stay. Not measured: Clang x86-64 cet=1, Clang
+# i386, Clang pe-x86-64 and GNU-15.

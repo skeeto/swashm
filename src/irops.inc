@@ -37,7 +37,7 @@
 // The acc variants (irops_acc.inc) add _A and the field read from acc,
 // one of A, B, C and D: I32ADD_AB, I32STORE_AD.
 // A LINKED op, the linker's pick (§6.13), joins its two ops' names:
-// I32LOAD8UBRTABLE.
+// I32LOAD8UBRTABLE, COPYCOPY.
 // There is no SUBI: x - k is ADDI with -k. Ops with
 // no single Wasm counterpart have descriptive names: MEMSIZE, MEMGROW,
 // MEMFILL, MEMCOPY, MEMINIT, DATADROP, TABLE*, CONST32, CONST64, CONSTV,
