@@ -30,7 +30,9 @@ typedef struct {
     int    gcstress;        // nonzero (M11): every GC allocation that
                             //   can collect does, and gcverify checks
                             //   the heap before and after. M12: 1, a
-                            //   major collection each time (M11's);
+                            //   major collection each time (M11's), or
+                            //   a minor at some once a store's majors
+                            //   have cost it much (gc.cpp);
                             //   2, a minor one each time, majors by
                             //   the trigger; 3, as 2 with every barrier
                             //   overflowing the store buffer, so each

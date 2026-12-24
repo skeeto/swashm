@@ -1500,6 +1500,12 @@ struct GcHeap {                 // the store's GC heap (M11, §11.8)
     b32             exnyoung;   // an exception made since the last
                                 //   collection holds a young word
     u64             nocage[GC_NOCAGE/8];    // the stand-in: zero for life
+    #ifdef SWASHM_TEST
+    i64             stresskept;         // gcstressmajor's: the objects
+                                        //   that majors kept, for life,
+    Cell           *stresscells[64][2]; //   and the cells that got one,
+                                        //   each with its caller's
+    #endif
 };
 
 // Make g's view the stand-in for a store without a cage (above), in

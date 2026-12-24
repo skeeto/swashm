@@ -618,11 +618,7 @@ endfunction()
 # hook and suspended, and walks the stack more, so they take as long as
 # the debug digests (spec2 19 s against 20 s, spec3 44 s against 44 s,
 # on the M4 in Debug). Primes, so a loop's sites take turns being
-# inspected. The GC stress modes, slow by design, get the digests'
-# limits: wast-stress/gc/deep (mode 1, a major collection at every
-# allocation) took 830 to 1127 s alone on ppc32 in Debug, and passed
-# its 1200 s only by a margin the rest of the matrix's load on the VM
-# took away (M16).
+# inspected.
 set(swashm_spectimeout 300)
 set(swashm_digesttimeout 600)
 set(swashm_debugevery 3)
@@ -668,9 +664,10 @@ function(swashm_add_spec_test suite stem level json)
     elseif(mode STREQUAL "stress")
       # M11: GC stress (swashm_Test.gcstress), for the GC files alone:
       # spec3's gc/ and tests/wast/gc/ (§11.8). M12: stress mode 1, a
-      # major collection at every allocation, as "stress"; mode 2, a
-      # minor one, as "stress2"; and for tests/wast/gc/ mode 3, every
-      # write barrier overflowing, as "stress3".
+      # major collection at every allocation (at fewer in a long
+      # script), as "stress"; mode 2, a minor one, as "stress2"; and for
+      # tests/wast/gc/ mode 3, every write barrier overflowing, as
+      # "stress3".
       if(NOT stem MATCHES "^gc/")
         continue()
       endif()
@@ -692,7 +689,7 @@ function(swashm_add_spec_test suite stem level json)
         string(REGEX REPLACE "/.*" "" lab "${name}")
         set_tests_properties("${name}" PROPERTIES
           LABELS "spec;${lab}" SKIP_RETURN_CODE 77
-          TIMEOUT ${swashm_digesttimeout})
+          TIMEOUT ${swashm_spectimeout})
       endforeach()
       continue()
     elseif(mode STREQUAL "gcstops")

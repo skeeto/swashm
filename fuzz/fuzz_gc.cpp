@@ -31,9 +31,10 @@
 //      allocation that can collect does, the heap verified before and
 //      after each collection), the hook set around T's own work alone;
 //      M12: the mode rotates by input (a hash of its bytes, so the
-//      stream's draws are M11's): 1, a major collection each time; 2, a
-//      minor one; 3, a minor one with every write barrier overflowing
-//      the store buffer, so each minor walks the old generation;
+//      stream's draws are M11's): 1, a major collection each time (or
+//      a minor, where a store's majors have cost it much); 2, a minor
+//      one; 3, a minor one with every write barrier overflowing the
+//      store buffer, so each minor walks the old generation;
 //   W  the twin, optimized, with TWINSCALE times the fuel;
 //   Y  M12: optimized with a 4 KiB young generation
 //      (swashm_Config.gcyoung), so minor collections run every few

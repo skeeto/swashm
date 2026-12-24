@@ -10,8 +10,8 @@
 ;; the store stays usable, its live objects intact, and once the live
 ;; set shrinks, allocation succeeds again. An array length whose bytes
 ;; overflow any cage is OOM too, never a wrapped size. Stress mode is
-;; left out: its 1.3 million allocations, each collecting a live set of
-;; up to 256 KiB, would take hours (the M11 gate ran a scaled copy).
+;; left out: 1.3 million allocations that each collect would take too
+;; long on an emulated host (the M11 gate ran a scaled copy).
 ;;
 ;; This is free and unencumbered software released into the public domain.
 

@@ -966,6 +966,73 @@ static void unit_gcstressyoung()
     expect(gcverify(s));
 }
 
+// How many of x's next n allocations, all of garbage, run a major? Each
+// runs a collection.
+static i64 gumajors(swashm_Exec *x, i64 n)
+{
+    GcHeap *g  = &x->store->gc;
+    i64     c0 = g->ncollect;
+    i64     m0 = g->nminor;
+    for (i64 i = 0; i < n; i++) {
+        gubumpnode(x, 0, 0);
+    }
+    expect(g->ncollect == c0+n);
+    return n - (g->nminor - m0);
+}
+
+// Stress mode 1's choice (gcstressmajor): a major at every allocation
+// until they have kept GC_STRESSKEPT objects, then as many as the
+// collections pay for, but one at the first from each pair of cells
+static void unit_gcstressmajor()
+{
+    swashm_Exec  *x = guexec();
+    swashm_Store *s = x->store;
+    GcHeap       *g = &s->gc;
+    swashm_Test   t = {};
+    t.gcstress = GS_MAJOR;
+    swashm_testset(&t);
+
+    // A list of n nodes, each of which has a major before it
+    i64 n    = 3*GC_STRESSEACH;
+    i32 root = gchold(s, 0);
+    for (i64 i = 0; i < n; i++) {
+        g->roots[root-1] = gubumpnode(x, 0, gcheld(s, root));
+    }
+    expect(!g->nminor && g->stresskept==n*(n-1)/2);
+    expect(gumajors(x, 100) == 100);
+
+    // They have used it up: a cell's first, then every third
+    Regs  r         = x->r;
+    Cell  cells[80] = {};
+    x->r.ip       = cells;
+    g->stresskept = GC_STRESSKEPT + GC_STRESSEACH*(g->ncollect + 1);
+    expect(gumajors(x, 1) == 1);
+    i64 some = gumajors(x, 300);
+    expect(some>=98 && some<=100);
+
+    // With no more live than a collection pays for, every one again
+    g->roots[root-1] = 0;
+    for (i64 i = 0; i < GC_STRESSEACH; i++) {
+        g->roots[root-1] = gubumpnode(x, 0, gcheld(s, root));
+    }
+    expect(gumajors(x, 300) == 300);
+
+    // Nothing left to pay with: a cell's first, a return cell's first
+    // under it, and no more once the table is full
+    g->stresskept = (i64)1<<40;
+    expect(gumajors(x, 10) == 0);
+    x->r.rec = x->recs + 1;
+    for (i32 i = 1; i < countof(cells); i++) {
+        x->r.ip        = cells + i/2;
+        x->recs[0].ret = cells + i%2;
+        expect(gumajors(x, 2) == (i < countof(g->stresscells)));
+    }
+    x->r = r;
+    gcleave(x);
+    swashm_testset(0);
+    expect(gcverify(s));
+}
+
 // Minors: promotion, the store buffer's slots, a slot logged twice
 // (forwarding is not idempotent), the buffer's soft limit and overflow,
 // and the old-object walk that replaces it
@@ -3205,6 +3272,7 @@ static void unit_gc()
     unit_gcloops();
     unit_gcstress();
     unit_gcstressyoung();
+    unit_gcstressmajor();
     unit_gcminor();
     unit_gcxlog();
     unit_gcremembered();

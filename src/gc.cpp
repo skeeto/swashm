@@ -136,9 +136,10 @@ static void gcstore64(u8 *p, u64 v)
     __builtin_memcpy(p, &v, 8);
 }
 
-// Stress mode (swashm_Test.gcstress, §11.8): 0 none; 1 a major
-// collection at every allocation; 2 a minor one; 3 as 2, with a store
-// buffer of no entries, so every barrier overflows. Other values are 1.
+// Stress mode (swashm_Test.gcstress, §11.8), a collection at every
+// allocation: 0 none; 1 a major one, or a minor where gcstressmajor saves
+// time; 2 a minor one; 3 as 2, with a store buffer of no entries, so
+// every barrier overflows. Other values are 1.
 enum : i32 { GS_NONE, GS_MAJOR, GS_MINOR, GS_OVERFLOW };
 
 static i32 gcstressmode()
@@ -1309,6 +1310,48 @@ static b32 gcstressfull(GcHeap *g)
     return (u64)g->nminor%k == 0;
 }
 
+// Stress mode 1's choice (§11.8): does this allocation run a major, or a
+// minor? A major goes through all that is live, so with one at every
+// allocation a script takes time in the square of what it builds. What
+// they have cost so far is stresskept, the objects that the store's
+// majors kept. Until that passes GC_STRESSKEPT, as it never does in a
+// short script, every allocation runs one. Each collection pays for
+// GC_STRESSEACH objects more, so from then on, with n live, about one
+// allocation in n/GC_STRESSEACH does, and every one while n is less. But
+// a minor frees and moves only the newest objects, so it can miss a wrong
+// map that a major shows. The first allocation from each cell, for each
+// cell that its caller waits at, runs a major all the same, while
+// stresscells has room.
+enum : i64 { GC_STRESSKEPT = 4<<20, GC_STRESSEACH = 128 };
+
+#ifdef SWASHM_TEST
+static b32 gcstressmajor(swashm_Exec *x)
+{
+    GcHeap *g = &x->store->gc;
+    if (g->stresskept <= GC_STRESSKEPT + GC_STRESSEACH*g->ncollect) {
+        return 1;
+    }
+    Cell *ip  = x->r.ip;
+    Cell *ret = x->r.rec>x->recs ? x->r.rec[-1].ret : 0;
+    for (iz i = 0; i < countof(g->stresscells); i++) {
+        Cell **pair = g->stresscells[i];
+        if (!pair[0]) {
+            pair[0] = ip;
+            pair[1] = ret;
+            return 1;
+        } else if (pair[0]==ip && pair[1]==ret) {
+            return 0;
+        }
+    }
+    return 0;
+}
+#else
+static b32 gcstressmajor(swashm_Exec *)
+{
+    return 0;
+}
+#endif
+
 // A whole collection from the exact roots, the major (M11's). Returns
 // its work.
 static i64 gcrun(swashm_Store *s)
@@ -1330,6 +1373,11 @@ static i64 gcrun(swashm_Store *s)
     i64 rootwords = m.roots;
     i64 rootwork  = m.roots + m.walked;
     gctrace(&m);
+    #ifdef SWASHM_TEST
+    for (i64 i = 0; i < m.nw; i++) {
+        g->stresskept += __builtin_popcountll(m.starts[i]);
+    }
+    #endif
     i64 live = gcexpand(&m);
     m.mode = GW_UPDATE;
     gcvisitroots(&m);
@@ -1470,7 +1518,8 @@ static i64 gcmajor(swashm_Store *s)
 // young or for a bulk op's request (size 0), a major when the old part
 // passes T, or T + Y with this object, then the claim and limit; if the
 // object still does not fit, a major (if none ran) and a retry. Stress
-// mode 1 runs a major instead of the minor, 2 and 3 a minor always.
+// mode 1 runs a major instead of the minor where gcstressmajor says so,
+// else a minor always, as 2 and 3 do.
 [[gnu::noinline]]
 static i32 gcalloc(swashm_Exec *x, u64 size)
 {
@@ -1484,7 +1533,7 @@ static i32 gcalloc(swashm_Exec *x, u64 size)
     i32 stress = gcstressmode();
     i64 work   = 0;
     b32 major  = 0;
-    if (stress == GS_MAJOR) {
+    if (stress==GS_MAJOR && gcstressmajor(x)) {
         work += gcmajor(s);
         major = 1;
     } else if (stress || g->view.ext>g->view.old || !size) {

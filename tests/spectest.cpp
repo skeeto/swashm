@@ -60,8 +60,10 @@
 //                     are the same, fuel is not (a collection's debt)
 //   --gcstress N      test build only (M12): stress mode N, 1 to 3: 1
 //                     is --stress, a major collection at every
-//                     allocation; 2 a minor one; 3 a minor one with
-//                     every write barrier overflowing the store buffer
+//                     allocation, or in a long script at as many as
+//                     take linear time; 2 a minor one; 3 a minor one
+//                     with every write barrier overflowing the store
+//                     buffer
 //   --gcmax N         swashm_Config.gcmax, the GC heap's cap (M11)
 //   --gcyoung N       swashm_Config.gcyoung, the young generation's
 //                     bytes (M12; 0, the default, for the library's)
