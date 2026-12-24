@@ -217,6 +217,10 @@ static Handle os_open(Os *, Arena a, iz dir, Str name, i32 flags)
             r.err = r.err ? r.err : E_INTR;
         }
         return r;
+    } else if (flags & OS_SEARCH) {
+        r.h    = fd;
+        r.type = FT_DIR;            // by O_DIRECTORY
+        return r;
     }
 
     struct stat st;

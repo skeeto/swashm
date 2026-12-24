@@ -16716,3 +16716,6 @@ Additions from the review of this design, binding on implementers:
     system call, and its manual sends everybody but generators to
     `arc4random_buf`, which the kernel seeds. That takes 0.23 ms for 1
     MiB where it took 4.3, and 16 bytes take a fifth of the time.
+  - **A walk on POSIX took an `fstat` per directory** on the way, to
+    learn the type that `O_DIRECTORY` had vouched for. Without it,
+    `path_filestat_get` of `d1/d2/d3/f` takes 18% less time.
