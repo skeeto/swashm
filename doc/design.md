@@ -1935,8 +1935,9 @@ static u32 readu32(Reader *r)
 - **Constant expressions** are validated at load:
   - 2.0 allows `*.const`, `ref.null`, `ref.func` and `global.get` of an
     imported global (C′, BV §2.5).
-  - `EXTCONST` adds `i32`/`i64` `add`, `sub` and `mul`, and `global.get`
-    of any earlier immutable global.
+  - `EXTCONST` adds `i32`/`i64` `add`, `sub` and `mul`. Either it or
+    `GC`, whose proposal it is, adds `global.get` of any earlier
+    immutable global.
 - **`ref.func` declarations**: a `ref.func` in a body must name a
   function in C.refs (exports, element segments, constant expressions
   outside bodies), else "undeclared function reference".
@@ -2100,9 +2101,11 @@ use more than 25% of its budget.
 - Each feature-dependent decode point tests `m->features`.
 - A disabled feature gets the verdict of the specification without it.
   Usually that is MALFORMED ("illegal opcode", "malformed memop flags",
-  "zero byte expected"), and sometimes INVALID ("multiple memories").
+  "zero byte expected", and for the data count and tag sections
+  "malformed section id"), and sometimes INVALID ("multiple memories").
   That is how a 2.0 mask reproduces the 29 verdicts that changed in 3.0
-  (TE §5.6).
+  (TE §5.6). `test_features` in `tests/api.c` is the table: 67 modules,
+  each with one thing of one feature, loaded without it.
 - **Dependencies are normalized at load**:
   - `RELAXEDSIMD` brings `SIMD`;
   - `FUNCREFS` and `EXCEPTIONS` bring `POSTMVP`, and `EXCEPTIONS`
@@ -2112,8 +2115,9 @@ use more than 25% of its budget.
 - **GC constructs** get `SWASHM_LIMIT` "unsupported feature: gc" when the
   mask includes 3.0 typing (`FUNCREFS`) but not `GC`: struct and array
   types, the 0xFB prefix, `ref.eq` (0xD3), the GC abstract heap types and
-  GC constant expressions. Under a 2.0 mask they are MALFORMED, as 2.0
-  says. From M11, `GC` brings `FUNCREFS` and lifts the refusal; it
+  GC constant expressions, also in a body that is only decoded
+  (`walkstep`). Under a 2.0 mask they are MALFORMED, as 2.0 says. From
+  M11, `GC` brings `FUNCREFS` and lifts the refusal; it
   joins the implemented mask and `SWASHM_F_V3` at M11's integration,
   and until then `features()` strips it, so every verdict and message
   under any mask is master's (§11.8).
@@ -4245,8 +4249,8 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
 **Phase 3: private initialization, which cannot trap.**
 - **Globals**, in order. Each initializer runs on a small evaluator over
   the validated bytes, using the exec's slots above `x->r.top`. It sees
-  the imported globals and, with `EXTCONST`, the earlier own globals.
-  `i32`/`i64` arithmetic wraps, so nothing traps.
+  the imported globals and, with `EXTCONST` or `GC`, the earlier own
+  globals. `i32`/`i64` arithmetic wraps, so nothing traps.
 - **Table initializers** (3.0) fill each own table's min elements. They
   see only imported globals (EX §7.4; validation enforces it).
 - Nothing outside the new objects has changed yet.
@@ -5361,7 +5365,8 @@ compiles the shared path, as before.
 
 - `module.cpp` accepts `i32`/`i64` `add`, `sub` and `mul` in constant
   expressions, and `global.get` of imported or earlier immutable globals
-  in global initializers (BV §3.1, §3.5). Table initializers still see
+  in global initializers (BV §3.1, §3.5; the latter is GC's proposal's,
+  so `GC` alone allows it too). Table initializers still see
   only imported globals, and segment offsets see every immutable
   global. A mutable global is "constant expression required", an index
   out of range "unknown global N". Typing follows the reference's
@@ -16306,3 +16311,14 @@ Additions from the review of this design, binding on implementers:
     answers -1 as it should. Now it subtracts. `test_ends` in
     `tests/api.c` gives every function with an index, an offset or a
     count its type's ends; under UBSan nothing else overflowed.
+  - **Some features stayed on when left out** (§5.6). The data count
+    section, which came with bulk memory, loaded under the MVP features
+    alone, since M1. A GC instruction in a constant expression, for a
+    global, a table or a segment of a type that isn't GC's, was
+    MALFORMED with `FUNCREFS` but not `GC`, since M9, where GC's things
+    are LIMIT; so it was in a body that is only decoded. And an earlier
+    global in a constant expression, which GC's proposal allows, took
+    `EXTCONST`. Under the MVP features a local's or a block's type had
+    2.0's message, not 1.0's. No other verdict changed of 6,147 valid
+    modules, the suites' and wasm-smith's, under 12 masks.
+    `test_features` in `tests/api.c`, and `unit_funcrefs`.

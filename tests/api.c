@@ -3139,6 +3139,339 @@ static void test_framelimit(void)
 }
 
 
+// Every feature but f, and but those that would bring it (§5.6)
+static unsigned without(unsigned f)
+{
+    if (f & SWASHM_F_POSTMVP) {
+        f |= SWASHM_F_FUNCREFS;
+    }
+    if (f & SWASHM_F_FUNCREFS) {
+        f |= SWASHM_F_EXCEPTIONS | SWASHM_F_GC;
+    }
+    if (f & SWASHM_F_SIMD) {
+        f |= SWASHM_F_RELAXEDSIMD;
+    }
+    return SWASHM_F_V3 & ~f;
+}
+
+// Things that each feature adds, one to a module: it loads with every
+// feature, and with the least that will do, but with everything except
+// that feature it gets the verdict of the specification without it, or
+// LIMIT for GC's, which are MALFORMED to 2.0. The modules are wasm-tools
+// 1.264's of the text, stripped, after their first 8 bytes.
+static void test_features(void)
+{
+    enum {
+        POSTMVP     = SWASHM_F_POSTMVP,
+        SIMD        = SWASHM_F_SIMD,
+        TAILCALL    = SWASHM_F_TAILCALL,
+        EXTCONST    = SWASHM_F_EXTCONST,
+        MULTIMEMORY = SWASHM_F_MULTIMEMORY,
+        MEMORY64    = SWASHM_F_MEMORY64,
+        RELAXEDSIMD = SWASHM_F_RELAXEDSIMD,
+        FUNCREFS    = SWASHM_F_FUNCREFS,
+        EXCEPTIONS  = SWASHM_F_EXCEPTIONS,
+        GC          = SWASHM_F_GC
+    };
+    #define W(s) s, sizeof(s)-1
+    static struct {
+        unsigned    out;            // the feature left out
+        unsigned    least;          // the least mask with it
+        int         status;
+        char const *message;
+        char const *sections;
+        size_t      len;
+    } const rows[] = {
+        // (func (param i32) (result i32) (i32.extend8_s (local.get 0)))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x06\x01\x60\x01\x7f\x01\x7f\x03\x02\x01\x00\x0a\x07\x01"
+           "\x05\x00\x20\x00\xc0\x0b")},
+        // (func (param f32) (result i32) (i32.trunc_sat_f32_s (local.get 0)))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x06\x01\x60\x01\x7d\x01\x7f\x03\x02\x01\x00\x0a\x08\x01"
+           "\x06\x00\x20\x00\xfc\x00\x0b")},
+        // (type (func (result i32 i32)))
+        {POSTMVP, POSTMVP, SWASHM_INVALID, "invalid result arity",
+         W("\x01\x06\x01\x60\x00\x02\x7f\x7f")},
+        // (func (i32.const 0) (block (param i32) (drop)))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed value type",
+         W("\x01\x08\x02\x60\x00\x00\x60\x01\x7f\x00\x03\x02\x01\x00\x0a"
+           "\x0a\x01\x08\x00\x41\x00\x02\x01\x1a\x0b\x0b")},
+        // (type (func (param externref)))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed value type",
+         W("\x01\x05\x01\x60\x01\x6f\x00")},
+        // (func (local funcref))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed value type",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x06\x01\x04\x01"
+           "\x01\x70\x0b")},
+        // (global (import "" "") funcref)
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed value type",
+         W("\x02\x06\x01\x00\x00\x03\x70\x00")},
+        // (table 1 externref)
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed reference type",
+         W("\x04\x04\x01\x6f\x00\x01")},
+        // (table 1 funcref) (table 1 funcref)
+        {POSTMVP, POSTMVP, SWASHM_INVALID,
+         "multiple tables are not allowed (yet)",
+         W("\x04\x07\x02\x70\x00\x01\x70\x00\x01")},
+        // (func (drop (ref.null func)))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x07\x01\x05\x00"
+           "\xd0\x70\x1a\x0b")},
+        // (func (export "") (drop (ref.func 0)))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x07\x04\x01\x00\x00"
+           "\x00\x0a\x07\x01\x05\x00\xd2\x00\x1a\x0b")},
+        // (func (drop (select (result i32) (i32.const 1) (i32.const 2)
+        //   (i32.const 3))))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x0e\x01\x0c\x00"
+           "\x41\x01\x41\x02\x41\x03\x1c\x01\x7f\x1a\x0b")},
+        // (table 1 funcref) (func (drop (table.get 0 (i32.const 0))))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x04\x04\x01\x70\x00"
+           "\x01\x0a\x09\x01\x07\x00\x41\x00\x25\x00\x1a\x0b")},
+        // (table 1 funcref) (func (drop (table.size 0)))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x04\x04\x01\x70\x00"
+           "\x01\x0a\x08\x01\x06\x00\xfc\x10\x00\x1a\x0b")},
+        // (table 1 funcref) (table 1 funcref) (func (call_indirect 1
+        //   (i32.const 0)))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "zero byte expected",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x04\x07\x02\x70\x00"
+           "\x01\x70\x00\x01\x0a\x09\x01\x07\x00\x41\x00\x11\x00\x01\x0b")},
+        // (memory 1) (func (memory.fill (i32.const 0) (i32.const 0)
+        //   (i32.const 0)))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x05\x03\x01\x00\x01"
+           "\x0a\x0d\x01\x0b\x00\x41\x00\x41\x00\x41\x00\xfc\x0b\x00\x0b")},
+        // (table 1 funcref) (func (table.copy (i32.const 0) (i32.const 0)
+        //   (i32.const 0)))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x04\x04\x01\x70\x00"
+           "\x01\x0a\x0e\x01\x0c\x00\x41\x00\x41\x00\x41\x00\xfc\x0e\x00"
+           "\x00\x0b")},
+        // (data "")
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed data segment kind",
+         W("\x0b\x03\x01\x01\x00")},
+        // (elem func)
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed elements segment kind",
+         W("\x09\x04\x01\x01\x00\x00")},
+        // an empty data count section
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed section id",
+         W("\x0c\x01\x00")},
+        // (memory 1) (data "") (func (data.drop 0))
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed section id",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x05\x03\x01\x00\x01"
+           "\x0c\x01\x01\x0a\x07\x01\x05\x00\xfc\x09\x00\x0b\x0b\x03\x01"
+           "\x01\x00")},
+        // (global (import "" "") (mut i32))
+        {POSTMVP, POSTMVP, SWASHM_INVALID,
+         "mutable globals cannot be imported",
+         W("\x02\x06\x01\x00\x00\x03\x7f\x01")},
+        // (global (export "") (mut i32) (i32.const 0))
+        {POSTMVP, POSTMVP, SWASHM_INVALID,
+         "mutable globals cannot be exported",
+         W("\x06\x06\x01\x7f\x01\x41\x00\x0b\x07\x04\x01\x00\x03\x00")},
+        // (type (func (param v128)))
+        {SIMD, SIMD, SWASHM_MALFORMED, "malformed reference type",
+         W("\x01\x05\x01\x60\x01\x7b\x00")},
+        // (func (local v128))
+        {SIMD, SIMD, SWASHM_MALFORMED, "malformed reference type",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x06\x01\x04\x01"
+           "\x01\x7b\x0b")},
+        // (func (drop (v128.const i64x2 0 0)))
+        {SIMD, SIMD, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x17\x01\x15\x00"
+           "\xfd\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+           "\x00\x00\x00\x1a\x0b")},
+        // (memory 1) (func (drop (v128.load (i32.const 0))))
+        {SIMD, SIMD, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x05\x03\x01\x00\x01"
+           "\x0a\x0b\x01\x09\x00\x41\x00\xfd\x00\x04\x00\x1a\x0b")},
+        // (func (return_call 0))
+        {TAILCALL, TAILCALL, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x06\x01\x04\x00"
+           "\x12\x00\x0b")},
+        // (table 1 funcref) (func (return_call_indirect (i32.const 0)))
+        {TAILCALL, TAILCALL, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x04\x04\x01\x70\x00"
+           "\x01\x0a\x09\x01\x07\x00\x41\x00\x13\x00\x00\x0b")},
+        // (type (func)) (func (return_call_ref 0 (ref.null 0)))
+        {TAILCALL, TAILCALL | FUNCREFS, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x08\x01\x06\x00"
+           "\xd0\x00\x15\x00\x0b")},
+        // (global i32 (i32.add (i32.const 1) (i32.const 2)))
+        {EXTCONST, EXTCONST, SWASHM_INVALID, "constant expression required",
+         W("\x06\x09\x01\x7f\x00\x41\x01\x41\x02\x6a\x0b")},
+        // (memory 1) (data (i32.mul (i32.const 1) (i32.const 2)) "")
+        {EXTCONST, EXTCONST, SWASHM_INVALID, "constant expression required",
+         W("\x05\x03\x01\x00\x01\x0b\x09\x01\x00\x41\x01\x41\x02\x6c\x0b"
+           "\x00")},
+        // (global i32 (i32.const 1)) (global i32 (global.get 0))
+        {EXTCONST | GC, EXTCONST, SWASHM_INVALID, "unknown global 0",
+         W("\x06\x0b\x02\x7f\x00\x41\x01\x0b\x7f\x00\x23\x00\x0b")},
+        // (global i32 (i32.const 1)) (global i32 (global.get 0))
+        {EXTCONST | GC, GC, SWASHM_INVALID, "unknown global 0",
+         W("\x06\x0b\x02\x7f\x00\x41\x01\x0b\x7f\x00\x23\x00\x0b")},
+        // (memory 1) (global i32 (i32.const 1)) (data (global.get 0) "")
+        {EXTCONST | GC, EXTCONST, SWASHM_INVALID, "unknown global 0",
+         W("\x05\x03\x01\x00\x01\x06\x06\x01\x7f\x00\x41\x01\x0b\x0b\x06"
+           "\x01\x00\x23\x00\x0b\x00")},
+        // (memory 1) (global i32 (i32.const 1)) (data (global.get 0) "")
+        {EXTCONST | GC, GC, SWASHM_INVALID, "unknown global 0",
+         W("\x05\x03\x01\x00\x01\x06\x06\x01\x7f\x00\x41\x01\x0b\x0b\x06"
+           "\x01\x00\x23\x00\x0b\x00")},
+        // (global funcref (ref.null func)) (elem funcref (global.get 0))
+        {EXTCONST | GC, GC, SWASHM_INVALID, "unknown global 0",
+         W("\x06\x06\x01\x70\x00\xd0\x70\x0b\x09\x07\x01\x05\x70\x01\x23"
+           "\x00\x0b")},
+        // (memory 1) (memory 1)
+        {MULTIMEMORY, MULTIMEMORY, SWASHM_INVALID,
+         "multiple memories are not allowed (yet)",
+         W("\x05\x05\x02\x00\x01\x00\x01")},
+        // (memory 1) (memory 1) (func (drop (i32.load 1 (i32.const 0))))
+        {MULTIMEMORY, MULTIMEMORY, SWASHM_MALFORMED, "malformed memop flags",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x05\x05\x02\x00\x01"
+           "\x00\x01\x0a\x0b\x01\x09\x00\x41\x00\x28\x42\x01\x00\x1a\x0b")},
+        // (memory 1) (memory 1) (func (drop (memory.size 1)))
+        {MULTIMEMORY, MULTIMEMORY, SWASHM_MALFORMED, "zero byte expected",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x05\x05\x02\x00\x01"
+           "\x00\x01\x0a\x07\x01\x05\x00\x3f\x01\x1a\x0b")},
+        // (memory 1) (memory 1) (func (memory.copy 1 0 (i32.const 0)
+        //   (i32.const 0) (i32.const 0)))
+        {MULTIMEMORY, MULTIMEMORY | POSTMVP, SWASHM_MALFORMED,
+         "zero byte expected",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x05\x05\x02\x00\x01"
+           "\x00\x01\x0a\x0e\x01\x0c\x00\x41\x00\x41\x00\x41\x00\xfc\x0a"
+           "\x01\x00\x0b")},
+        // (memory i64 1)
+        {MEMORY64, MEMORY64, SWASHM_MALFORMED, "integer too large",
+         W("\x05\x03\x01\x04\x01")},
+        // (table i64 1 funcref)
+        {MEMORY64, MEMORY64, SWASHM_MALFORMED, "integer too large",
+         W("\x04\x04\x01\x70\x04\x01")},
+        // (func (param v128) (drop (i8x16.relaxed_swizzle (local.get 0)
+        //   (local.get 0))))
+        {RELAXEDSIMD, RELAXEDSIMD, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x05\x01\x60\x01\x7b\x00\x03\x02\x01\x00\x0a\x0c\x01\x0a"
+           "\x00\x20\x00\x20\x00\xfd\x80\x02\x1a\x0b")},
+        // (type (func)) (type (func (param (ref 0))))
+        {FUNCREFS, FUNCREFS, SWASHM_MALFORMED, "malformed reference type",
+         W("\x01\x09\x02\x60\x00\x00\x60\x01\x64\x00\x00")},
+        // (type (func (param nullfuncref)))
+        {FUNCREFS, FUNCREFS, SWASHM_MALFORMED, "malformed reference type",
+         W("\x01\x05\x01\x60\x01\x73\x00")},
+        // (rec (type (func)) (type (func)))
+        {FUNCREFS, FUNCREFS, SWASHM_MALFORMED, "malformed function type",
+         W("\x01\x09\x01\x4e\x02\x60\x00\x00\x60\x00\x00")},
+        // (type (sub (func)))
+        {FUNCREFS, FUNCREFS, SWASHM_MALFORMED, "malformed function type",
+         W("\x01\x06\x01\x50\x00\x60\x00\x00")},
+        // (type (func)) (func (unreachable) (call_ref 0))
+        {FUNCREFS, FUNCREFS, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x07\x01\x05\x00"
+           "\x00\x14\x00\x0b")},
+        // (func (unreachable) (ref.as_non_null) (drop))
+        {FUNCREFS, FUNCREFS, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x07\x01\x05\x00"
+           "\x00\xd4\x1a\x0b")},
+        // (func (unreachable) (br_on_null 0) (drop))
+        {FUNCREFS, FUNCREFS, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x08\x01\x06\x00"
+           "\x00\xd5\x00\x1a\x0b")},
+        // (tag)
+        {EXCEPTIONS, EXCEPTIONS, SWASHM_MALFORMED, "malformed section id",
+         W("\x01\x04\x01\x60\x00\x00\x0d\x03\x01\x00\x00")},
+        // (tag (import "" ""))
+        {EXCEPTIONS, EXCEPTIONS, SWASHM_MALFORMED, "malformed import kind",
+         W("\x01\x04\x01\x60\x00\x00\x02\x06\x01\x00\x00\x04\x00\x00")},
+        // (type (func (param exnref)))
+        {EXCEPTIONS, EXCEPTIONS, SWASHM_MALFORMED, "malformed reference type",
+         W("\x01\x05\x01\x60\x01\x69\x00")},
+        // (func (drop (ref.null exn)))
+        {EXCEPTIONS, EXCEPTIONS, SWASHM_MALFORMED, "malformed heap type",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x07\x01\x05\x00"
+           "\xd0\x69\x1a\x0b")},
+        // (func (try_table))
+        {EXCEPTIONS, EXCEPTIONS, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x08\x01\x06\x00"
+           "\x1f\x40\x00\x0b\x0b")},
+        // (func (unreachable) (throw_ref))
+        {EXCEPTIONS, EXCEPTIONS, SWASHM_MALFORMED, "illegal opcode",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x06\x01\x04\x00"
+           "\x00\x0a\x0b")},
+        // (type (struct))
+        {GC, GC, SWASHM_LIMIT, "unsupported feature: gc",
+         W("\x01\x03\x01\x5f\x00")},
+        // (type (array i8))
+        {GC, GC, SWASHM_LIMIT, "unsupported feature: gc",
+         W("\x01\x04\x01\x5e\x78\x00")},
+        // (type (func (param anyref)))
+        {GC, GC, SWASHM_LIMIT, "unsupported feature: gc",
+         W("\x01\x05\x01\x60\x01\x6e\x00")},
+        // (func (local i31ref))
+        {GC, GC, SWASHM_LIMIT, "unsupported feature: gc",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x06\x01\x04\x01"
+           "\x01\x6c\x0b")},
+        // (func (drop (ref.null none)))
+        {GC, GC, SWASHM_LIMIT, "unsupported feature: gc",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x07\x01\x05\x00"
+           "\xd0\x71\x1a\x0b")},
+        // (func (drop (ref.i31 (i32.const 1))))
+        {GC, GC, SWASHM_LIMIT, "unsupported feature: gc",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x09\x01\x07\x00"
+           "\x41\x01\xfb\x1c\x1a\x0b")},
+        // (func (unreachable) (ref.eq) (drop))
+        {GC, GC, SWASHM_LIMIT, "unsupported feature: gc",
+         W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x07\x01\x05\x00"
+           "\x00\xd3\x1a\x0b")},
+        // (global externref (extern.convert_any (ref.i31 (i32.const 1))))
+        {GC, GC, SWASHM_LIMIT, "unsupported feature: gc",
+         W("\x06\x0a\x01\x6f\x00\x41\x01\xfb\x1c\xfb\x1b\x0b")},
+        // (table 1 externref (extern.convert_any (ref.i31 (i32.const 1))))
+        {GC, GC, SWASHM_LIMIT, "unsupported feature: gc",
+         W("\x04\x0d\x01\x40\x00\x6f\x00\x01\x41\x01\xfb\x1c\xfb\x1b\x0b")},
+        // (elem externref (extern.convert_any (ref.i31 (i32.const 1))))
+        {GC, GC, SWASHM_LIMIT, "unsupported feature: gc",
+         W("\x09\x0b\x01\x05\x6f\x01\x41\x01\xfb\x1c\xfb\x1b\x0b")},
+    };
+    #undef W
+    static unsigned char wasm[256] = {0, 'a', 's', 'm', 1, 0, 0, 0};
+    swashm_Arena mem = heapregion(1<<20);
+    for (int i = 0; i < (int)COUNT(rows); i++) {
+        struct {
+            unsigned features;
+            int      status;
+        } loads[] = {
+            {0,                    SWASHM_OK},
+            {SWASHM_F_V3,          SWASHM_OK},
+            {rows[i].least,        SWASHM_OK},
+            {without(rows[i].out), rows[i].status},
+            {SWASHM_F_V2,          SWASHM_MALFORMED},
+        };
+        EXPECT(rows[i].len <= sizeof(wasm)-8);
+        memcpy(wasm+8, rows[i].sections, rows[i].len);
+        for (int k = 0; k < (rows[i].out==GC ? 5 : 4); k++) {
+            swashm_Arena      p       = mem;
+            swashm_Arena      scratch = {0, 0};
+            swashm_Str        input   = {wasm, (swashm_Size)rows[i].len + 8};
+            swashm_LoadConfig conf    = {loads[k].features, 0};
+            swashm_Load       ld      = swashm_load(&p, scratch, input, &conf);
+            int ok = ld.status==loads[k].status &&
+                     (k!=3 || streq(ld.message, rows[i].message));
+            EXPECT(ok);
+            if (!ok) {
+                fprintf(stderr, "api: features: row %d, mask %#x: %d "
+                        "\"%.*s\"\n", i, loads[k].features, ld.status,
+                        (int)ld.message.len, (char *)ld.message.data);
+            }
+        }
+    }
+    free(mem.beg);
+}
+
+
 // Every function's documented misuse (§2.1, §2.6) not checked above:
 // null and foreign objects, bad counts and types, wrong exec states,
 // and stores that were released. Each is refused, never followed.
@@ -10600,6 +10933,7 @@ int main(void)
     test_own();
     test_left();
     test_framelimit();
+    test_features();
     test_misuse();
     test_suspendother();
     test_region();

@@ -1430,7 +1430,7 @@ static void unit_gcdecode()
     MAL(MODG(SEC(6, "\x01\x7f\x00\xd0\x6e\xfb\x18\x04\x00\x6e\x6e\x0b")),
         "malformed br_on_cast flags");
     MAL(MODG(SEC(6, "\x01\x7f\x00\xfb\x1f\x0b")), "illegal opcode");
-    MAL(MOD3(SEC(6, "\x01\x7f\x00\xfb\x1c\x0b")), "illegal opcode");
+    LIM(MOD3(SEC(6, "\x01\x7f\x00\xfb\x1c\x0b")), "unsupported feature: gc");
     // array.new_data needs the data count section, as memory.init
     // (skimmed, behind an unknown function type)
     MAL(MODG(SEC(1, "\x02\x5e\x7f\x00\x60\x00\x00"), SEC(3, "\x01\x05"),

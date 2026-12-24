@@ -292,7 +292,8 @@ features listed in `swashm.h` (`SWASHM_F_*`, such as tail calls and
 extended constants), so a module using them loads. A host that must
 accept exactly what a 2.0 engine accepts passes `SWASHM_F_V2`: a module
 using a feature outside the mask then gets the 2.0 verdict, usually
-`SWASHM_MALFORMED`.
+`SWASHM_MALFORMED`. Under a mask that leaves out only GC, a module that
+uses it is `SWASHM_LIMIT`, "unsupported feature: gc".
 
 **The store region**, for everything at run time. `swashm_newstore`
 takes all of the region it is given and leaves `*region` empty. Out of

@@ -1355,6 +1355,14 @@ static void unit_funcrefs()
     LIM(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x05"),
              SEC(10, "\x01\x05\x01\x01\x64\x6e\x0b")),
         "unsupported feature: gc");
+    LIM(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x05"),
+             SEC(10, "\x01\x07\x00\x41\x01\xfb\x1c\x1a\x0b")),
+        "unsupported feature: gc");
+    LIM(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x05"),
+             SEC(10, "\x01\x05\x00\x00\xd3\x1a\x0b")),
+        "unsupported feature: gc");
+    MAL(MODX(f2x, 0, T_EMPTY, SEC(3, "\x01\x05"),
+             SEC(10, "\x01\x05\x00\x00\xd3\x1a\x0b")), "illegal opcode");
     MAL(MODX(f3, 0, T_EMPTY, SEC(3, "\x01\x05"),
              SEC(10, "\x01\x09\x00\x02\x80\x80\x80\x80\x08\x0b\x0b")),
         "integer representation too long");

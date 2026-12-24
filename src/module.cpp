@@ -801,7 +801,12 @@ static Instr walkstep(Decode *d, Reader *r, Walk *w)
     }
 
     i32 row = -1;
-    if (op==0xfc || op==0xfd || op==0xfb) {
+    if ((op==0xfb || op==0xd3) &&       // 0xfb, ref.eq: §5.6, as vinstr
+        (d->ld.features & SWASHM_F_FUNCREFS) &&
+        !(d->ld.features & SWASHM_F_GC)) {
+        failat(r, in.at, SWASHM_LIMIT, "unsupported feature: gc");
+        return in;
+    } else if (op==0xfc || op==0xfd || op==0xfb) {
         u32 feature = op==0xfc ? SWASHM_F_POSTMVP
                     : op==0xfd ? SWASHM_F_SIMD
                     :            SWASHM_F_GC;
@@ -1125,14 +1130,16 @@ static Const constant(Decode *d, Reader *r, ValType want, i32 nglobals)
 }
 
 // The globals a constant expression may name (§11.2): 2.0's only the
-// imported ones. With EXTCONST a global's initializer sees those before
-// it, own is its index among the own globals, a segment's offset or
-// item (own -1) every global, and a table initializer (own -2), checked
-// before the globals as in the reference, still the imported ones.
+// imported ones. With EXTCONST, or GC, whose proposal it is, a global's
+// initializer sees those before it, own is its index among the own
+// globals, a segment's offset or item (own -1) every global, and a table
+// initializer (own -2), checked before the globals as in the reference,
+// still the imported ones.
 static i32 constglobals(Decode *d, i32 own)
 {
-    swashm_Module *m = d->ld.m;
-    if (!(d->ld.features & SWASHM_F_EXTCONST) || own==-2) {
+    swashm_Module *m   = d->ld.m;
+    u32            all = SWASHM_F_EXTCONST | SWASHM_F_GC;
+    if (!(d->ld.features & all) || own==-2) {
         return m->nglobalimports;
     } else if (own == -1) {
         return m->nglobals;
@@ -1147,8 +1154,9 @@ static i32 constglobals(Decode *d, i32 own)
 // validates any (§5.1). Its decoding errors are validfunc's for the
 // same bytes, down to its "too many locals" and its messages for a body
 // that runs out (vtruncated) or has bytes after its end (vfinish), but
-// no LIMIT applies. Allocates nothing that outlives it, and scratch not
-// at all, so a body beyond the scratch bound costs nothing.
+// no LIMIT applies, save that of GC's things when it is left out (§5.6).
+// Allocates nothing that outlives it, and scratch not at all, so a body
+// beyond the scratch bound costs nothing.
 static void skimbody(Decode *d, Reader *r)
 {
     u8 *at    = r->beg;
@@ -1207,10 +1215,12 @@ static i32 sectionrank(u32 id)
     return id<14 ? ranks[id] : -1;
 }
 
-// The last section id: the tag section's 13 under EXCEPTIONS (M10).
+// The last section id: the tag section's 13 under EXCEPTIONS (M10), the
+// data count's 12 with bulk memory, which is POSTMVP.
 static u32 lastsecid(Decode *d)
 {
-    return d->ld.features&SWASHM_F_EXCEPTIONS ? 13 : 12;
+    return d->ld.features&SWASHM_F_EXCEPTIONS ? 13 :
+           d->ld.features&SWASHM_F_POSTMVP    ? 12 : 11;
 }
 
 // Section headers up to the first framing or order problem, which the

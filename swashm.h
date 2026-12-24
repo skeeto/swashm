@@ -251,7 +251,8 @@ typedef struct {
 // implemented; any other mask selects exactly its features plus their
 // dependencies, MVP always included. With a feature off, a module that
 // uses it gets the verdict the older specification gave it (usually
-// SWASHM_MALFORMED), so a 2.0 mask reproduces the 2.0 test suite.
+// SWASHM_MALFORMED), so a 2.0 mask reproduces the 2.0 test suite. With
+// SWASHM_F_FUNCREFS but not SWASHM_F_GC, one that uses GC is SWASHM_LIMIT.
 enum {
     SWASHM_F_MVP         = 1<<0,    // 1.0; implied by any nonzero mask
     SWASHM_F_POSTMVP     = 1<<1,    // 2.0 except SIMD: sign extension,

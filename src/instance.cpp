@@ -996,7 +996,7 @@ static ItemWord evalitem(swashm_Instance *inst, ElemSeg *e, i32 k, u64 *sp,
 // Phases 3 and 4
 
 // Phase 3: the globals, in order, each seeing those before it (with
-// EXTCONST; else only the imported ones). Then the table initializers
+// EXTCONST or GC; else only the imported ones). Then the table initializers
 // (3.0), which validation lets see only the imported globals. Neither
 // traps: phase 1 checked that m->constdepth slots fit above x->r.top.
 // An initializer is evaluated once for all of its table's elements, as

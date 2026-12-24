@@ -129,12 +129,15 @@ static b32 voom(Xlat *x)
 
 // A byte that is not a value or reference type. The reference decodes
 // it as a signed LEB first, so a continuation bit is a long encoding.
-static void vbadtype(Reader *r, u8 *at)
+// The message without reference types is 1.0's, as module.cpp's valtype.
+static void vbadtype(Xlat *x, Reader *r, u8 *at)
 {
     if (*at & 0x80) {
         failat(r, at+1, SWASHM_MALFORMED, "integer representation too long");
     } else {
-        failat(r, at, SWASHM_MALFORMED, "malformed reference type");
+        failat(r, at, SWASHM_MALFORMED,
+               x->m->features & SWASHM_F_POSTMVP ? "malformed reference type"
+                                                 : "malformed value type");
     }
 }
 
@@ -690,7 +693,7 @@ static ValType vvaltype(Xlat *x, Reader *r)
     u8     *at = r->beg;
     ValType t  = vvaltypeof(x, readbyte(r));
     if (!t && !r->err->status) {
-        vbadtype(r, at);
+        vbadtype(x, r, at);
     }
     return t;
 }
@@ -729,7 +732,7 @@ static b32 vblocktype(Xlat *x, Reader *r, Ctl *c)
         // multi-value is POSTMVP; the reference wraps the s33 to an i32,
         // so an index of 2^31 and up is negative to it, hence malformed
         if (!v3) {
-            vbadtype(r, at);
+            vbadtype(x, r, at);
             return 0;
         }
         t = readvaltype(r, features);       // 3.0: its error, if any
@@ -1184,7 +1187,7 @@ static void vref(Xlat *x, Reader *r, i32 wop)
             t = b==HT_FUNC   ? VT_FUNCREF   :
                 b==HT_EXTERN ? VT_EXTERNREF : VT_BOT;
             if (!t) {
-                vbadtype(r, at);
+                vbadtype(x, r, at);
                 return;
             }
         }
