@@ -259,9 +259,9 @@ fuzz/regress/           every finding, replayed by CTest
 fuzz/ledger.md          one line per fuzzing campaign
 fuzz/campaign.sh        runs a campaign's CPU-hour budget per target (M4)
 bench/kernels/          the interp-bench kernels (IN §4.14), plus simd,
-                        hostcall, big, tailcall and throw (§10.1), and
-                        from M11 the gc_* kernels with their linear-memory
-                        twins (§11.8)
+                        simdmix, hostcall, big, tailcall and throw
+                        (§10.1), and from M11 the gc_* kernels with their
+                        linear-memory twins (§11.8)
 bench/swashm-bench.cpp  load, instantiate, run(n), print checksum and time
 bench/run.py            harness, run with `uv run`
 tools/symcheck.cmake    undefined-symbol allowlist gate
@@ -3725,7 +3725,9 @@ M4, every G-perf kernel under 4.3x:
   `i32x4.replace_lane`, and on AArch64 alone, in asm, its one or two
   instructions for `i8x16.add_sat_s` and `sub_sat_s`, `f32x4.min`,
   `max`, `floor` and `nearest`, `i32x4.trunc_sat_f32x4_s` and
-  `i16x8.narrow_i32x4_s` (48 B more frame with clang).
+  `i16x8.narrow_i32x4_s` (48 B more frame with clang). `simdmix`
+  (§10.1) went from 7.7x to 4.1x with clang and from 4.1x to 1.5x with
+  GCC.
 
 ### 7.8 Numerics without UB
 
@@ -4876,6 +4878,7 @@ Each milestone's gate is a set of these (§12):
   | Kernel | Measures | From |
   |---|---|---|
   | `simd` | a `-msimd128` dot product and blur | M3 |
+  | `simdmix` | SIMD intrinsics, for ops that `simd` lacks or hardly uses: saturating bytes, min and max, rounding, splats, vectors made a lane at a time | after 0.5.0 |
   | `hostcall` | a loop calling an imported host function: call overhead into and out of the host | M4 |
   | `big` | a 10 MB module of 20,000 functions from smith at a fixed seed: load throughput and the verifier's share | M5 |
   | `tailcall` | mutual recursion through `return_call` | M6 |
@@ -16194,4 +16197,4 @@ Additions from the review of this design, binding on implementers:
     a loop, and helpers are `gnu::noclone`: with `load32` there, or
     IPA-SRA here, GCC 16 compiles `run()` to other code. On big-endian
     AArch64, add and mul go by lanes: their asm was wrong there with
-    clang (§7.9). `unit_simd_exact` and `cross-beasm`.
+    clang (§7.9). `unit_simd_exact`, `cross-beasm`, and `simdmix`.

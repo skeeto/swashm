@@ -1266,3 +1266,37 @@ Its seconds, timed by hand in M10's gate rounds before it joined
 |---|---:|---:|---:|
 | throw! | 1000000 | 0.066-0.069 s | 0.068-0.074 s |
 | throw! | 3000000 | 0.197-0.203 s | 0.208-0.220 s |
+
+## The simdmix kernel (after 0.5.0)
+
+`bench/kernels/simdmix.c` is SIMD as programs write it by hand, with
+clang's `wasm_simd128.h`, for ops that the `simd` kernel lacks:
+`i8x16.add_sat_s` and `sub_sat_s`, `f32x4.min`, `max`, `nearest` and
+`floor`, `i32x4.trunc_sat_f32x4_s` and `i16x8.narrow_i32x4_s`; and for
+splats and `replace_lane`, which `simd` has outside its innermost loops
+only. A round is 64 vectors of a video deblocking filter, 512 floats to
+bytes, 64 points through a matrix and 128 values of noise, a quarter of
+the time each, about. It is 2,390 bytes of 2.0 SIMD, never relaxed.
+Natively GNU C vectors stand in for the intrinsics, in 0.06 s at n 100000
+on the M4, so that n makes it as long as the other kernels.
+
+The checksum is 1370402259 at n 100000 and 1465119594 at the smoke n 4,
+from clang 23, GCC 16 and Apple clang for x86-64 (under Rosetta), and
+from wabt's `wasm-interp` at the smoke n; ASan and UBSan are clean
+natively. Like `simd*` it has no wasm3 time and stays out of the geomeans
+and the targets, but counts for each cost mode's "every kernel".
+
+It came with the v128 helpers that take whole vectors (design §7.9). Its
+seconds under the helpers before (9253d8dd) and after, best of 5, are
+rough: on the Mac others kept the load average at 92 to 127, and biron,
+pinned to a P-core, was at 2%:
+
+| kernel | n | Mac clang 23 | Mac GCC 16 | biron GCC 16 | the same, `-msse4.1` |
+|---|---:|---:|---:|---:|---:|
+| simdmix* | 100000 | 3.09 → 0.48 | 1.51 → 0.50 | 1.88 → 1.05 | 1.84 → 0.72 |
+
+Its `-O0` time is within §10.2's 5x of `-O2`: 4.13x with clang 23 and
+1.49x with GCC 16 on the Mac (best of 7, load average 57 to 67), 3.78x
+on biron. As calls, its ops' helpers made that 7.7x, 4.05x and 3.90x;
+design §7.7 has the inline forms. `simd*` is over the limit with clang,
+5.6x in the same runs and at 9253d8dd too.

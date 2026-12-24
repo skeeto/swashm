@@ -15,7 +15,9 @@
 # native ratios and geometric means, then the verdict on the M2 target
 # (geomean <= 1.5x, no kernel above 2x; --target picks M5's).
 #
-# SIMD kernels (simd, marked "*" in the table) are built with -msimd128.
+# SIMD kernels (simd and simdmix, marked "*" in the table) are built with
+# -msimd128: simd is plain C that clang vectorizes, simdmix intrinsics
+# for ops that simd lacks (saturating bytes, min, max, rounding).
 # wasm3 has no SIMD, so they run on swashm and natively only: their
 # wasm3 cells read "n/a", and they are left out of every geomean and of
 # the target, which stay over the G-perf set, the ten kernels of IN
@@ -233,8 +235,9 @@ KDIR = os.path.join(HERE, "kernels")
 # wasm3 cannot run, is sized by its native time instead, 0.04 s, inside
 # the others' native range (0.02-0.2 s). wabt's wasm-interp takes 24 s
 # on it, against about 37 s on nbody, so an interpreter's time should
-# land in the others' range too. hostcall's n makes wasm3 take about
-# 0.3 s on the M4. throw's n takes swashm about 0.07 s on the M4 (§17).
+# land in the others' range too. simdmix's n takes 0.06 s natively.
+# hostcall's n makes wasm3 take about 0.3 s on the M4. throw's n takes
+# swashm about 0.07 s on the M4 (§17).
 KERNELS = [
     ("fib",      35,       20),
     ("sieve",    30,       1),
@@ -247,6 +250,7 @@ KERNELS = [
     ("nbody",    3000000,  1000),
     ("memops",   2000000,  10000),
     ("simd",     4000,     4),
+    ("simdmix",  100000,   4),
     ("hostcall", 20000000, 1000),
     ("tailcall", 200000,   100),
     ("throw",    1000000,  1000),
@@ -272,9 +276,9 @@ KERNELS = [
 # The GC kernels' n make their twins take 0.1-0.2 s under swashm on the
 # M4 (the GC kernels could not be timed before the heap).
 
-# Kernels that use SIMD (design §10.1's simd: a -msimd128 dot product and
-# blur). wasm3 has no SIMD; see the header.
-SIMD_KERNELS = {"simd"}
+# Kernels that use SIMD (design §10.1's simd, a -msimd128 dot product and
+# blur, and simdmix). wasm3 has no SIMD; see the header.
+SIMD_KERNELS = {"simd", "simdmix"}
 
 # Kernels that import env.hostfn: wasm3 runs them through wasm3host, and
 # wabt's wasm-interp cannot check them.
