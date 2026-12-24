@@ -1152,10 +1152,12 @@ static void vbulk(Xlat *x, Reader *r, i32 wop)
     vdonesig(x, &s);
 }
 
+// Is function f in C.refs? Without them the body validated before
+// (vstackat), and it is.
 static b32 vdeclared(Xlat *x, u32 f)
 {
     u8 *refs = x->ld->refs;
-    return refs && refs[f>>3]>>(f&7) & 1;
+    return !refs || (refs[f>>3]>>(f&7) & 1);
 }
 
 // ref.null, ref.is_null, ref.func, and ref.as_non_null (M9). Under

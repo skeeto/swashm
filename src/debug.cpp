@@ -743,12 +743,8 @@ swashm_Size swashm_debugstack(swashm_Exec *x, swashm_Size frame,
     ld.features  = m->features;
     ld.flags     = m->flags;
     ld.plain     = 1;
-    ld.datacount = m->ndatas;           // declared, as it validated
-    ld.refs      = (u8 *)makebytes(&ar, ((iz)m->nfuncs + 7)/8 + 1, 1);
-    if (!ld.refs) {
-        return -1;
-    }
-    xset(ld.refs, 0xff, ((iz)m->nfuncs + 7)/8 + 1);
+    ld.datacount = m->ndatas;           // declared, as it validated, like
+                                        //   ref.func's functions (refs 0)
     Reader   body = {g->bytes+g->body[i], g->bytes+g->body[i]+g->size[i],
                      g->bytes, &ld.err};
     i32      n    = 0;

@@ -9147,6 +9147,157 @@ static void m16loadbound(void)
     free(m.data);
 }
 
+// swashm_debugstack's scratch follows from the function's body alone: at
+// a fault under operands that fill the frame, the least that will do is
+// within swashm.h's promise, and the same however many functions the
+// module has. The module, n imports more or fewer:
+//   (import "" "" (func $k (result i32 ... x1000)))
+//   (import "" "" (func $m (result i32 ... x535)))
+//   (import "" "" (func)) x n
+//   (func $f (export "f")
+//     (drop (ref.func $f)) (call $k) x65 (call $m) (unreachable))
+static struct {
+    int         calls;
+    swashm_Size promise;
+    swashm_Size least;
+} viewed;
+
+static int viewhook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    if (e->event != SWASHM_EV_FAULT) {
+        return SWASHM_DEBUG_CONTINUE;
+    }
+    viewed.calls++;
+    swashm_Arena mem = heapregion(2*viewed.promise);
+    swashm_Size  lo  = 0;
+    swashm_Size  hi  = mem.end - mem.beg;
+    while (lo < hi) {
+        swashm_Size  mid     = lo + (hi - lo)/2;
+        swashm_Arena scratch = {mem.beg, mem.beg + mid};
+        if (swashm_debugstack(e->exec, 0, 0, 0, scratch) == 65535) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    viewed.least = lo;
+    free(mem.beg);
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+static void test_debugscratch(void)
+{
+    static int const counts[] = {0, 400000};
+    swashm_Size      least    = 0;
+    for (int i = 0; i < (int)COUNT(counts); i++) {
+        int      n = 2 + counts[i];
+        M16Bytes m = m16bytes(4*n + (1<<12));
+        M16Bytes s = m16bytes(4*n + (1<<12));
+        m16put(&m, 0x00, 1);
+        m16put(&m, 0x61, 1);
+        m16put(&m, 0x73, 1);
+        m16put(&m, 0x6d, 1);
+        m16put(&m, 0x01, 1);
+        m16put(&m, 0x00, 3);
+
+        m16uleb(&s, 3);                 // types
+        m16functype(&s, 0x7f, 0, 0, 1000);
+        m16functype(&s, 0x7f, 0, 0, 535);
+        m16functype(&s, 0x7f, 0, 0, 0);
+        m16section(&m, 1, &s);
+        s.len = 0;                      // imports
+        m16uleb(&s, n);
+        for (int k = 0; k < n; k++) {
+            m16put(&s, 0x00, 3);
+            m16put(&s, k<2 ? k : 2, 1);
+        }
+        m16section(&m, 2, &s);
+        s.len = 0;                      // functions
+        m16uleb(&s, 1);
+        m16uleb(&s, 2);
+        m16section(&m, 3, &s);
+        s.len = 0;                      // exports
+        m16uleb(&s, 1);
+        m16uleb(&s, 1);
+        m16put(&s, 'f', 1);
+        m16put(&s, 0x00, 1);
+        m16uleb(&s, n);
+        m16section(&m, 7, &s);
+        enum { BODY = 1 + 5 + 66*2 + 2 };
+        s.len = 0;                      // code
+        m16uleb(&s, 1);
+        m16uleb(&s, BODY);
+        m16put(&s, 0x00, 1);
+        m16put(&s, 0xd2, 1);            // the index in 3 bytes, for any n
+        m16put(&s, 0x80 | (n & 0x7f), 1);
+        m16put(&s, 0x80 | (n>>7 & 0x7f), 1);
+        m16put(&s, n>>14, 1);
+        m16put(&s, 0x1a, 1);
+        for (int k = 0; k < 66; k++) {
+            m16put(&s, 0x10, 1);
+            m16put(&s, k<65 ? 0 : 1, 1);
+        }
+        m16put(&s, 0x00, 1);
+        m16put(&s, 0x0b, 1);
+        m16section(&m, 10, &s);
+
+        swashm_LoadConfig conf;
+        memset(&conf, 0, sizeof(conf));
+        conf.flags = SWASHM_LOAD_DEBUG | SWASHM_LOAD_BORROW;
+        swashm_Arena   code    = heapregion(32<<20);
+        swashm_Arena   p       = code;
+        swashm_Arena   scratch = {0, 0};
+        swashm_Str     wasm    = {m.data, m.len};
+        swashm_Module *mod     = swashm_load(&p, scratch, wasm, &conf).module;
+        swashm_Extern *imp     = (swashm_Extern *)malloc((size_t)n*
+                                                         sizeof(*imp));
+        EXPECT(mod && imp);
+        if (!mod || !imp) {
+            return;
+        }
+        swashm_Arena  mem = heapregion(swashm_storebytes() +
+                                       swashm_execbytes(0, 0) +
+                                       swashm_instancebytes(mod, 0) +
+                                       (1<<16));
+        swashm_Arena  r   = mem;
+        swashm_Store *st  = swashm_newstore(&r, 0);
+        swashm_Exec  *x   = swashm_newexec(st, 0);
+        for (int k = 0; k < n; k++) {
+            imp[k] = k<3 ? ext(SWASHM_EXTERN_FUNC, swashm_newfunc(st,
+                               swashm_importtype(st, mod, k), nop, 0))
+                         : imp[2];
+        }
+        swashm_Result res = swashm_instantiate(x, mod, imp, n);
+        EXPECT(res.status == SWASHM_OK);
+        if (!res.instance) {
+            return;
+        }
+        viewed.calls   = 0;
+        viewed.least   = 0;
+        viewed.promise = (SWASHM_LOAD_PERM_PER_BYTE_DEBUG +
+                          SWASHM_LOAD_SCRATCH_PER_BYTE)*BODY +
+                         SWASHM_LOAD_SCRATCH_FIXED;
+        swashm_debughook(x, viewhook, 0);
+        res = swashm_call(x, exportfunc(res.instance, "f"), 0, 0, 0, 0);
+        EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+        EXPECT(viewed.calls == 1);
+        int ok = viewed.least<=viewed.promise && (!i || viewed.least==least);
+        EXPECT(ok);
+        if (!ok) {
+            fprintf(stderr, "api: debugscratch: %d functions: %ld bytes, "
+                    "promised %ld\n", n+1, (long)viewed.least,
+                    (long)viewed.promise);
+        }
+        least = viewed.least;
+        free(imp);
+        free(mem.beg);
+        free(code.beg);
+        free(m.data);
+        free(s.data);
+    }
+}
+
 // A region split (§6.6) where a function returns GC references: the
 // FUEL is a stop like any other, so other calls may collect there, which
 // moves the objects, before a resume. n nops put the split before each
@@ -10183,6 +10334,7 @@ int main(void)
     test_m13();
     test_m14();
     test_m16();
+    test_debugscratch();
     test_fuelsplit();
     test_tracesites();
     test_growlast();

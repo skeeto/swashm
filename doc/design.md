@@ -4009,7 +4009,9 @@ from M16 while the exec is suspended (below):
   re-validated one (an `affirm` in test builds). A caller's stack is
   the entries below its callee's frame. The scratch needed is
   `(PERM_PER_BYTE_DEBUG + SCRATCH_PER_BYTE)` per body byte plus
-  `SCRATCH_FIXED`; short of it, -1.
+  `SCRATCH_FIXED`; short of it, -1. That follows from the body alone,
+  so nothing here may take space by the module: `Loader.refs` is 0,
+  every function declared, as the body was valid when loaded.
 - **The payload** at `THROW`: the tag's parameter types over its
   slots.
 
@@ -16289,3 +16291,11 @@ Additions from the review of this design, binding on implementers:
     stays in the region, which no document said. The store's other lists
     are within their bounds: each fits alone, just past every doubling
     up to a million entries. `test_gcroots` in `tests/api.c`.
+  - **`swashm_debugstack` could need more scratch than promised**, since
+    M14, in a module of some 270,000 functions or more: it validates the
+    body again, and first made a set of the declared functions, a bit
+    each, all on. Under operands that fill the frame, which take the
+    promise but for 33 KB, it returned -1. Now a body validated again has
+    no such set (§7.10). Of 2,795 shapes of frames at the limit, the
+    worst takes 99.4% of the promise. `test_debugscratch` in
+    `tests/api.c`.

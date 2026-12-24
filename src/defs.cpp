@@ -1845,7 +1845,9 @@ struct Loader {                 // one swashm_load
     u32            flags;       // SWASHM_LOAD_*
     b32            plain;       // plain translation (§6.12): test builds
                                 //   take it from testhooks.plain
-    u8            *refs;        // C.refs, one bit per function (§5.3)
+    u8            *refs;        // C.refs, one bit per function (§5.3); 0
+                                //   when re-validating: all of them, as
+                                //   scratch has no room for a bit each
     i32            datacount;   // the data count section's count, or -1;
                                 //   m->ndatas takes it at once (XK_DATA)
     void *const   *labels;      // run()'s label table, for linkcode
