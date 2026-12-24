@@ -580,14 +580,7 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
 
     swashm_Memory *mems = take<swashm_Memory>(a, m->nmems - nm);
     for (i32 i = nm; i < m->nmems; i++) {
-        swashm_Memory *mem = mems + (i - nm);
-        if (p->bases) {
-            meminit(s, mem, m->mems[i], p->bases[i-nm], 1);
-        } else {
-            u8 *base = takebytes(a, m->mems[i].min*PAGE, 1);
-            meminit(s, mem, m->mems[i], base, 0);
-        }
-        inst->mems[i] = mem;
+        inst->mems[i] = mems + (i - nm);    // the pages come last
     }
     inst->mem0 = m->nmems ? inst->mems[0] : &s->empty;
 
@@ -615,6 +608,17 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
         t->type  = inst->types[m->tagtypes[i]];
         t->store = s;
         inst->tags[i] = t;
+    }
+
+    // The pages last: the last memory's are then the region's newest
+    // block, which memgrow extends in place
+    for (i32 i = nm; i < m->nmems; i++) {
+        if (p->bases) {
+            meminit(s, inst->mems[i], m->mems[i], p->bases[i-nm], 1);
+        } else {
+            u8 *base = takebytes(a, m->mems[i].min*PAGE, 1);
+            meminit(s, inst->mems[i], m->mems[i], base, 0);
+        }
     }
     return inst;
 }

@@ -307,7 +307,10 @@ it come:
 - tables, which grow by doubling and abandon their old storage;
 - memories, unless a hook provides them (§4). A memory in the region
   grows geometrically and abandons its old blocks, so it uses up to 3
-  times its final size of region.
+  times its final size of region. The last memory that an instance
+  defines comes last in it, and grows in place, taking just its size,
+  until something else takes region: another instance, a table that
+  grows, a first exception.
 
 Running out of region is never unsafe: instantiation, growth or a host
 constructor fails with `OOM`, and `memory.grow` or `table.grow`

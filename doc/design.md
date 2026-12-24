@@ -1025,7 +1025,9 @@ reservation up front (a 7.6 MB body would need about 245 MB of headroom).
   - after a catch (3.0).
 - **Garbage**: geometric growth bounds a memory's abandoned blocks below
   its final capacity, so a memory uses at most 3x its final size of
-  region. `memory_grow.wast` (804 pages) needs about 160 MB.
+  region. `memory_grow.wast` (804 pages) needs about 160 MB. The
+  region's newest block grows in place, which an instance's last memory
+  is as it starts (§8.1).
 
 **Optional: fixed base through `swashm_Alloc`.**
 - `instantiate` and `newmemory` call
@@ -4059,8 +4061,10 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
    into the registry. This comes after the last fallible step, so no
    registry node can ever point at reclaimed memory.
 4. **Objects.** The instance, its arrays, its functions, tables (elements
-   null), memories (zeroed, or hooked), globals and tags. Every
-   allocation is `affirm`ed: the sizing made them infallible.
+   null), memories, globals and tags, and last the memories' pages
+   (zeroed, or hooked), so that the last memory can grow in place
+   (`memgrow`). Every allocation is `affirm`ed: the sizing made them
+   infallible.
 
 **Phase 3: private initialization, which cannot trap.**
 - **Globals**, in order. Each initializer runs on a small evaluator over
@@ -15764,3 +15768,11 @@ Additions from the review of this design, binding on implementers:
     `br_if` makes `exnref`. Every other op reads an alias where it is or
     writes it home; plain and debug translation have none.
     `test_m10tee` in `tests/api.c`, and `unit_xexn`.
+  - **The first growth of a memory copied it**, since M2, in any module
+    with a global or a tag: they came after its pages in the region, so
+    it wasn't the newest block. The first `memory.grow` of a memory of
+    256 pages took 1.5 ms, and the region had to hold it twice, or
+    three times. Now `build` takes the pages last (§8.1), and the growth
+    takes 0.006 ms, for an instance's last memory, as long as nothing
+    else takes region first. Hosts with a hook gain nothing.
+    `test_growlast` in `tests/api.c`.

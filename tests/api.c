@@ -7862,6 +7862,64 @@ static void test_fuelsplit(void)
     free(mem.data);
 }
 
+// An instance's last memory grows in place, whatever else the module
+// defines, so it takes no more region than its size. grow.wat:
+//   (memory (export "first") 1)  (memory (export "last") 17)
+//   (table 10 funcref)  (global (mut i32) (i32.const 1))  (tag)
+//   (elem (i32.const 0) func $grow)  (data (memory 1) (i32.const 5) "x")
+//   (func $grow (export "grow") (param i32) (result i32)
+//     (memory.grow 1 (local.get 0)))
+static void test_growlast(void)
+{
+    static unsigned char wasm[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x02,
+        0x60, 0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01,
+        0x01, 0x04, 0x04, 0x01, 0x70, 0x00, 0x0a, 0x05, 0x05, 0x02, 0x00,
+        0x01, 0x00, 0x11, 0x0d, 0x03, 0x01, 0x00, 0x00, 0x06, 0x06, 0x01,
+        0x7f, 0x01, 0x41, 0x01, 0x0b, 0x07, 0x17, 0x03, 0x05, 0x66, 0x69,
+        0x72, 0x73, 0x74, 0x02, 0x00, 0x04, 0x6c, 0x61, 0x73, 0x74, 0x02,
+        0x01, 0x04, 0x67, 0x72, 0x6f, 0x77, 0x00, 0x00, 0x09, 0x07, 0x01,
+        0x00, 0x41, 0x00, 0x0b, 0x01, 0x00, 0x0a, 0x08, 0x01, 0x06, 0x00,
+        0x20, 0x00, 0x40, 0x01, 0x0b, 0x0b, 0x08, 0x01, 0x02, 0x01, 0x41,
+        0x05, 0x0b, 0x01, 0x78,
+    };
+    enum { PAGE = 1<<16, MORE = 40 };
+    swashm_Module *m = LOAD(wasm);
+    if (!m) {
+        return;
+    }
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 16;
+    swashm_Size   n    = swashm_storebytes() + swashm_execbytes(&xc, 0) +
+                         swashm_instancebytes(m, 0) + MORE*PAGE;
+    M16Bytes      mem  = m16bytes(n);
+    swashm_Arena  r    = {(char *)mem.data, (char *)mem.data + n};
+    swashm_Store *s    = swashm_newstore(&r, 0);
+    swashm_Exec  *x    = s ? swashm_newexec(s, &xc) : 0;
+    swashm_Result res;
+    memset(&res, 0, sizeof(res));
+    if (x) {
+        res = swashm_instantiate(x, m, 0, 0);
+    }
+    EXPECT(x && res.status==SWASHM_OK);
+    if (x && res.instance) {
+        swashm_Func   *grow = exportfunc(res.instance, "grow");
+        swashm_Memory *last = swashm_export(res.instance, S("last")).as.memory;
+        unsigned char *base = swashm_membytes(last).data;
+        for (int i = 0; i < MORE; i++) {
+            swashm_Val v = i32v(1);
+            res = swashm_call(x, grow, &v, 1, &v, 1);
+            EXPECT(res.status==SWASHM_OK && v.as.i32==17+i);
+        }
+        swashm_Str now = swashm_membytes(last);
+        EXPECT(now.data==base && now.len==(17 + MORE)*PAGE);
+        EXPECT(now.data[5]=='x' && !now.data[now.len-1]);
+    }
+    free(mem.data);
+}
+
 // swashm_exnbytes against a deep stack where nearly every exception is
 // dead: each frame waits for the exnref result of a call, in whose slot
 // the callee left the word of an exception it dropped. stale.wat:
@@ -8166,6 +8224,7 @@ int main(void)
     test_m14();
     test_m16();
     test_fuelsplit();
+    test_growlast();
     test_exnbound();
     test_gcbound();
     test_gcdeadexn();
