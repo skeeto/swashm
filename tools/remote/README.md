@@ -21,7 +21,8 @@ and digests copied back, and the digests compared (G-det, §9.7).
 | `selftest.sh` | the Mac, Linux | the scripts' own tests against a stub runner (CTest `remote/selftest`) |
 
 Ctrl-C ends `matrix.sh` alone. The runs it has started go on, each on
-its host, until `stop.sh` stops them.
+its host, until `stop.sh` stops them. While a host is still starting its
+run there is nothing to stop yet: `stop.sh` says so, with status 1.
 
 ## What a run does
 

@@ -9,16 +9,16 @@
 # here: no host, compiler or spec tree is needed. Checks the PID that is
 # polled and stopped, BUSY, a stopped run and its children, matrix.sh
 # interrupted, two runs at once, two starts that replace a dead one, the
-# tarballs left behind, a PID reused by another process, a program that
-# only seems to be under host.sh, the DONE race in the poll, stderr
-# noise around the poll's status line, the deadline of a held start
-# command (biron's DETACH=0), a start or a fetch that fails, a failed
-# pack with an old tarball in a reused DIR, report.sh's verdicts
-# (spec2's and spec3's G-det each on its own), and host.sh's own: its
-# PID file, both suites' steps and modes, a digest exit status of 77 and
-# an unknown profile, both failures, its XP flags against
-# CMakeLists.txt's, and hosts.sh's work directories (the ppc row's in
-# /tmp, apart).
+# tarballs left behind, stop.sh without an answer or during a start, a
+# PID reused by another process, a program that only seems to be under
+# host.sh, the DONE race in the poll, stderr noise around the poll's
+# status line, the deadline of a held start command (biron's DETACH=0),
+# a start or a fetch that fails, a failed pack with an old tarball in a
+# reused DIR, report.sh's verdicts (spec2's and spec3's G-det each on
+# its own), and host.sh's own: its PID file, both suites' steps and
+# modes, a digest exit status of 77 and an unknown profile, both
+# failures, its XP flags against CMakeLists.txt's, and hosts.sh's work
+# directories (the ppc row's in /tmp, apart).
 # Registered as the CTest remote/selftest (not on Windows). Exits 0
 # if every check passes.
 #
@@ -321,6 +321,10 @@ check "BUSY keeps no tarball" [ ! -e "$W.tgz" ]
 rm -f "$W/DONE" "$W/pid"
 check "poll of a start" [ "$(pollscript mac | xsh mac)" = \
     "RUNNING its start" ]
+out=$(sh "$HERE/stop.sh" mac)
+check "stop.sh during a start: status" [ $? -eq 1 ]
+check "stop.sh during a start" [ "$out" = \
+    "mac: starting: try again in a minute" ]
 touch -t 202001010000 "$W.start"
 out=$(pollscript mac | xsh mac)
 check "poll of a dead start" [ "${out%% *}" = DEAD ]
@@ -375,6 +379,20 @@ check "a start that died replacing one" sh -c '. "$1/hosts.sh"
     eval "$(procfuncs)"
     claim "$2/z" && starting "$2/z" && [ ! -d "$2/z.start.start" ]' - \
     "$HERE" "$T"
+
+# 4d. stop.sh says so when it could not reach a host
+mkdir -p "$T/deadbin"
+printf '#!/bin/sh\n[ "$1" = -s ] && exit 255\nexec /bin/sh "$@"\n' \
+    > "$T/deadbin/sh"
+chmod +x "$T/deadbin/sh"
+out=$(PATH="$T/deadbin:$PATH" /bin/sh "$HERE/stop.sh" mac)
+check "stop.sh, no answer: status" [ $? -eq 1 ]
+check "stop.sh, no answer" [ "$out" = \
+    "mac: no answer: its run may go on" ]
+sh "$HERE/stop.sh" 2>/dev/null
+check "stop.sh, no host: usage" [ $? -eq 2 ]
+sh "$HERE/stop.sh" nosuch 2>/dev/null
+check "stop.sh, unknown host" [ $? -eq 2 ]
 
 # 5. A PID reused by another process is neither polled nor killed
 sleep 600 &

@@ -359,7 +359,8 @@ EOF
 }
 
 # stopscript HOST: if the run's host.sh still runs, kill it and the
-# processes under it; prints "stopped PID" or "not running"
+# processes under it; prints "stopped PID", "not running", or "starting"
+# while a start is under way, whose host.sh isn't up yet
 stopscript() {
     hostinfo "$1"
     echo "$PREFIX"
@@ -369,6 +370,8 @@ W="$BASE/$WORK"
 if ours "\$W" "$RUN" && [ ! -f "\$W/DONE" ] && p=\$(hostpid "\$W"); then
     killtree "\$p"
     echo "stopped \$p"
+elif starting "\$W" && ours "\$W.start" "$RUN"; then
+    echo "starting: try again in a minute"
 else
     echo "not running"
 fi

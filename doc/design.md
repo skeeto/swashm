@@ -17147,3 +17147,11 @@ Additions from the review of this design, binding on implementers:
     macro tells of it, but the size of `1.0` does, so now `swashm.cpp`
     refuses it like `-ffast-math`. The `refused` CTest, which also
     checks the other refusals, untested until now.
+  - **`stop.sh` said nothing when it couldn't reach the host**, since M4,
+    and its exit status was 0, so a run that went on looked stopped, or
+    as if there had been none. Now it says "no answer: its run may go on",
+    status 1, and an unknown host or none at all is a usage error. While
+    a host unpacked a run it said "not running", and `host.sh` came up a
+    moment later. Now it says that one is starting, status 1 too.
+    `tools/remote/selftest.sh`, 4c and 4d; 10b holds `host.sh`'s XP flags
+    to `CMakeLists.txt`'s.
