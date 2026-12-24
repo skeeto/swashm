@@ -1428,10 +1428,13 @@ set_tests_properties(smith-census smith-census-diff smith-census-m6
   LABELS fuzz-regress)
 
 # swashm against V8 (fuzz/v8diff.cpp, v8diff.mjs), a few seconds of it. Any
-# seeds must agree. In these, 0.5.0's local.tee fault shows over ten times,
-# and each fault made up for the review of 2026-12-23 at least once. A
-# change to smith makes other modules of them, which may miss a fault: then
-# pick them again, with old faults put back in copies of the library.
+# seeds must agree. Of these, half have SMITH_RECFUNCS and half have
+# SMITH_SHAPES. 0.5.0 fails 256 of the 1,700, its local.tee fault alone 17,
+# and each fault made up for the review of 2026-12-23 at least one, unless
+# V8 can't show it (§9.5). A change to smith or v8diff.cpp makes other
+# modules of them, which may miss a fault: then pick them again, with old
+# faults put back in copies of the library. Count by going on with the seed
+# after each one at which the script says that the program ended.
 # --single-threaded keeps V8 to one core, and is no slower here.
 add_executable(swashm-v8diff ${fuzzdir}/v8diff.cpp)
 target_link_libraries(swashm-v8diff PRIVATE swashm-testlib)
@@ -1452,7 +1455,7 @@ elseif(SWASHM_NODE)
 endif()
 if(nov8 STREQUAL "")
   add_test(NAME v8diff COMMAND "${SWASHM_NODE}" --single-threaded
-           ${fuzzdir}/v8diff.mjs $<TARGET_FILE:swashm-v8diff> 1100 2000)
+           ${fuzzdir}/v8diff.mjs $<TARGET_FILE:swashm-v8diff> 300 1700)
   set_tests_properties(v8diff PROPERTIES LABELS fuzz-regress TIMEOUT 600)
 else()
   message(STATUS "swashm: ${nov8}: no comparison with V8 (v8diff)")

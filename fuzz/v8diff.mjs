@@ -9,14 +9,16 @@
 // same here, and compares every outcome, result, global, table and
 // memory, and for a trap its kind, function and offset. Prints each
 // difference and a summary; -v prints all that is compared, and -o writes
-// the modules of each difference to DIR: SEED.wasm, SEED.host.wasm and
-// SEED.driver.wasm. V8's own flags go before the script: --single-threaded
-// is no slower and leaves the other cores alone, and --no-liftoff compares
-// with its optimizing compiler, which has a fault of its own (§9.5).
+// the modules of each difference to DIR: SEED.wasm, SEED.host.wasm,
+// SEED.driver.wasm and SEED.maker.wasm if there is one. V8's own flags go
+// before the script: --single-threaded is no slower and leaves the other
+// cores alone, and --no-liftoff compares with its optimizing compiler,
+// which has a fault of its own (§9.5).
 //
-// Exits 0 if all agree, 1 if any differ, and 2 for trouble: bad usage, or
+// Exits 0 if all agree, 1 if any differ, and 2 for trouble: bad usage,
 // anything out of V8 that this script doesn't know, which it never passes
-// over.
+// over, or an early end of V8DIFF, which may well be swashm's fault. Then
+// it has compared the modules before that and says at which seed it was.
 //
 // --probe exits 0 if this node's V8 has every feature the modules use,
 // else 1: for CMake.
@@ -41,6 +43,8 @@
 //   - Relaxed SIMD, where V8 takes what the machine gives. On arm64 that
 //     is what swashm defines, for the operations v8diff.cpp leaves in;
 //     elsewhere the modules have none.
+//   - Fuel, with what a collection costs, and what a heap holds: V8 tells
+//     neither.
 //
 // This is free and unencumbered software released into the public domain.
 import {spawn} from 'node:child_process';
@@ -207,14 +211,17 @@ function memories(exports) {
 }
 
 // Compiled modules by their bytes in base64, to keep: the peer, and the
-// host modules, most of which are alike
+// host modules, most of which are alike. The oldest makes room.
 const kept = new Map();
 function compile(base64, keep) {
   let m = kept.get(base64);
   if (!m) {
     m = new WebAssembly.Module(Buffer.from(base64, 'base64'));
-    if (keep && kept.size < 256) {
+    if (keep) {
       kept.set(base64, m);
+      if (kept.size > 256) {
+        kept.delete(kept.keys().next().value);
+      }
     }
   }
   return m;
@@ -290,9 +297,11 @@ class Run {
     }
     Object.values(this.smith).filter(x => typeof x === 'function')
           .forEach((f, i) => this.funcs.set(f, i));
-    this.driver = new WebAssembly.Instance(compile(rec.driver), {
-      js, host: this.host, smith: this.smith,
-    }).exports;
+    const uses = {js, host: this.host, smith: this.smith};
+    if (rec.maker) {
+      uses.maker = new WebAssembly.Instance(compile(rec.maker), uses).exports;
+    }
+    this.driver = new WebAssembly.Instance(compile(rec.driver), uses).exports;
   }
 
   // A function's number, v8diff.cpp's funcnumber: its index among the
@@ -432,9 +441,11 @@ function probe() {
 
 function save(dir, rec) {
   for (const [k, ext] of [['wasm', ''], ['host', '.host'],
-                          ['driver', '.driver']]) {
-    fs.writeFileSync(path.join(dir, `${rec.seed}${ext}.wasm`),
-                     Buffer.from(rec[k], 'base64'));
+                          ['maker', '.maker'], ['driver', '.driver']]) {
+    if (rec[k]) {
+      fs.writeFileSync(path.join(dir, `${rec.seed}${ext}.wasm`),
+                       Buffer.from(rec[k], 'base64'));
+    }
   }
 }
 
@@ -505,7 +516,9 @@ async function main(argv) {
               `${ok+trap+thrown} calls: ${ok} ok, ${trap} trap, ` +
               `${thrown} throw`);
   if (status !== 0) {
-    throw new Trouble(`${exe} ended with ${status}`);
+    const at = peer && sum.modules < count          // the module it was at
+      ? ` at seed ${BigInt(first) + BigInt(sum.modules)}` : '';
+    throw new Trouble(`${exe} ended with ${status}${at}`);
   } else if (sum.modules !== Number(count)) {
     throw new Trouble(`${exe} made ${sum.modules} modules`);
   }

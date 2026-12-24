@@ -7,14 +7,17 @@
 // translations shows in no fuzzer. V8 has all of 3.0. This program makes
 // COUNT modules from the seeds FIRST and up, runs them in swashm, and
 // writes a line of JSON for each: the module, what the calls gave, and
-// two more modules that let V8 do the same. fuzz/v8diff.mjs starts this
-// program, does the same in node's V8, and compares.
+// two or three more modules that let V8 do the same. fuzz/v8diff.mjs
+// starts this program, does the same in node's V8, and compares.
 //
-// A module is smith's, of the features FEATURES in any mix, made fit to
-// compare (adapt):
+// A module is smith's, of the features FEATURES in any mix, three of four
+// with function types that name the GC types (smith_rec.cpp), shapes
+// (smith_shape.cpp) or both, made fit to compare (adapt):
 //   - every memory and table has a max close to its min, below any
-//     engine's limit, and array.new and array.new_default at most 65,535
-//     elements;
+//     engine's limit, and smith's array.new and array.new_default make at
+//     most 64 KiB each, so that no module fills the store's region. This
+//     program's own (exercise) make up to 32,768 elements now and then,
+//     which is at most 512 KiB: a fault in large objects shows there;
 //   - a NaN whose bits the specification leaves open is made canonical,
 //     as config.diff does, so that everything else compares bit for bit.
 //     (config.diff itself would leave the imports out.);
@@ -22,7 +25,8 @@
 //     shows wherever it went: a number whole, a reference by whether it is
 //     null, and with GC by what smith's reader makes of it (smith_gc.cpp's
 //     genfold) or a ref.test right there, which goes by the type that the
-//     validator gave it (after a br_on_cast, say), a function's too. Half
+//     validator gave it (after a br_on_cast, say), a function's too, and
+//     which may be for that very type, so that only null fails it. Half
 //     the references go into a table instead (keep), so that the final
 //     state shows which they are;
 //   - some ref.nulls read a local of the bottom type instead (nullref,
@@ -34,19 +38,28 @@
 //     addresses, indexes and lengths stay within what is there; and most
 //     call_indirects, which seldom find a function of their type, find one
 //     put there just before, or are a call of it, or are gone where the
-//     module has none (tame);
+//     module has none (tame). Now and then one asks for another type like
+//     the function's instead;
 //   - code of this program's comes between smith's here and there, which
 //     leaves the stack as it was (exercise): with GC it makes a struct or
 //     an array, writes it with each instruction there is, nearly always in
 //     bounds, and reads it back; or tests, casts or branches on a reference
 //     of any hierarchy, each way; or compares two. With exceptions it
 //     throws one to two clauses of any kind and reads what lands. Or it
-//     moves a null from a local to one of a wider type. Smith's own seldom
-//     get that far;
+//     moves a null from a local to one of a wider type, has a br_if make a
+//     reference its label's type, or takes one round a loop whose param
+//     came in as a null. Smith's own seldom get that far;
+//   - but three of four functions with shapes are light: they get no such
+//     code and keep their drops, since most shapes are instructions next
+//     to each other. Their locals become part of "seen" at the end. What
+//     the points above do to nulls, NaNs, addresses, indexes, lengths and
+//     call_indirects is done here too, which puts code before one
+//     instruction in 20;
 //   - with GC the module gets what smith's lack: a passive segment for an
-//     array of references, a few types, and a global whose constant
-//     expression makes an object of operands (add*). And one in eight gets
-//     a start function;
+//     array of references, a few types, some of them like its own but for
+//     one thing or for their place, and a global whose constant expression
+//     makes an object of operands (add*). And one in eight gets a start
+//     function;
 //   - half the modules are the fuel twin, whose count and throws tell
 //     which way the code went.
 // With -r a module may use relaxed SIMD, its operations with a result of
@@ -58,16 +71,27 @@
 //   nogc    for a module without GC, without the feature: exnrefs are
 //           traced another way there;
 //   stress  for one with GC, collecting at every allocation, or with a
-//           young generation of 4 KiB (by the seed).
+//           young generation of 4 KiB (by the seed);
+//   stops   in place of stress for half the modules with GC, and of nogc
+//           for half of those with exceptions alone: a call stops at one
+//           charge after another, and each stop collects. So a map that is
+//           wrong at a charge shows; the others collect where they allocate.
+// In half of the nogc and stress runs, if the module has tags, the host
+// leaves dropped exceptions before each call and as some of its functions
+// return, enough for a collection right there (litter). The call's
+// arguments or the function's results may be all that holds an object or
+// an exception then.
 // Runs that agree share one record. Each export is called once, then some
 // again, all on one instance. The modules loop, call and allocate too
 // little to run out of fuel, stack or memory here, so that is a fault.
+// A fault in what a collection costs shows in fuzz_gc alone: V8 has no
+// fuel.
 //
 // What a call or the final state comes to is a string of words, which the
 // driver, a module that imports everything smith's exports, tells V8's
 // side word for word (wordval, putsee): the arguments, v128 results and
 // exnrefs can't pass through JavaScript, nor can a NaN's payload. The
-// other module holds the host functions (smith.cpp's harness) as Wasm
+// next module holds the host functions (smith.cpp's harness) as Wasm
 // functions, and smith's imported tags and memories: a trap or an
 // exception in them, and a reference through them, is then what it is in
 // swashm. Only reenter and grow go through JavaScript, to the driver,
@@ -75,6 +99,26 @@
 // nothing there: a yield stops swashm, which resumes. When a start
 // function throws, there is no instance and so no driver, and the host
 // module tells the exception, by the tags that it has.
+//
+// The third, where a call takes them, makes the objects and exceptions
+// that no host can: the maker (makermodule). swashm runs it too, so its
+// objects go from one instance to another, and the types that the two
+// modules declare, whole rec groups, must be the same or not in swashm as
+// in V8. Driver, host module and maker declare smith's types as it does.
+//
+// Two things of smith's harness would show as differences:
+//   - an echo function or a tag whose type is in the GC types' rec group,
+//     or otherwise declared, gets a plain type from it, unless the
+//     signature names a type of the module's. That must fail to link, and
+//     then the import gets its own type (relink);
+//   - an echo that yields leaves null where its arguments were. swashm puts
+//     back what a collection can move, and promises no more, so no i31ref.
+//     A module that imports an echo of one runs without yields (echoesi31).
+//
+// What the modules lack: fields of GC types that aren't nullable, which
+// smith never makes; v128 operands and host references in constant
+// expressions; functions of the maker's among its values; and host
+// functions that return an object which isn't an argument.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdarg.h>
@@ -89,7 +133,8 @@
 #pragma GCC diagnostic pop
 
 enum : u32 {
-    FEATURES = SMITH_M6 | SMITH_M7 | SMITH_M9 | SMITH_M10 | SMITH_M11,
+    FEATURES = SMITH_M6 | SMITH_M7 | SMITH_M9 | SMITH_M10 | SMITH_M11 |
+               SMITH_MORE,
 };
 
 enum : i64 {
@@ -106,7 +151,8 @@ enum {
     DEPTH    = 3,                   // exceptions within exceptions told
     MAXSAID  = 1024,                // words of one value
     HOSTREFS = 10,                  // host references the arguments use
-    ARRAYLEN = 0xffff,              // array.new's length is masked with it
+    ARRAYLEN = 0xffff,              // the length of smith's array.new, times
+                                    //   an element's bytes, is masked with it
     HOSTTAG  = 1000,                // tagid's for the harness's tag
     MAXREENTER = 16,                // reenter's calls within calls: well
                                     //   within swashm's 32
@@ -126,6 +172,7 @@ struct Adapt {
     i32     depth;                  // the blocks open at its end
     i32     nest;                   // exceptions in the making (makeexn)
     i32     own;                    // f's locals before scratch adds any
+    b32     light;                  // f stays close to smith's (adaptfunc)
     i32     nans[2];                // canonical NaN lanes in f's pool, of
                                     //   32 and 64 bits; -1 not yet there
     i32     seen;                   // the global, or -1
@@ -149,20 +196,25 @@ static void put(Adapt *p, i32 op, i32 a = 0, i32 b = 0, i64 k = 0)
     append(p, Ins{op, a, b, 0, k});
 }
 
-// The index of a local of type t that smith's code doesn't use, or -1
-// when the function has no room for another.
+// The index of a local of type t that smith's code doesn't use; one that
+// it does when the function has no room for another, unless the function
+// is light; or -1.
 static i32 scratch(Adapt *p, u8 t)
 {
     Func *f  = p->f;
-    i32   np = p->m->types[f->type].np;
+    Type *ft = p->m->types + f->type;
     for (i32 i = p->own; i < f->nlocals; i++) {
-        if (f->locals[i] == t) return np + i;
+        if (f->locals[i] == t) return ft->np + i;
     }
-    if (f->nlocals == countof(f->locals)) {
-        return -1;
+    if (f->nlocals < countof(f->locals)) {
+        f->locals[f->nlocals] = t;
+        return ft->np + f->nlocals++;
     }
-    f->locals[f->nlocals] = t;
-    return np + f->nlocals++;
+    for (i32 i = 0; !p->light && i<ft->np+f->nuser; i++) {
+        u8 has = i<ft->np ? ft->p[i] : f->locals[i - ft->np];
+        if (has == t) return i;
+    }
+    return -1;
 }
 
 // The lane width of the instruction's result when the bits of a NaN in it
@@ -231,18 +283,38 @@ static void mixseen(Adapt *p)
 static u8 reftop(u8 t)
 {
     switch (t) {
-    case T_EXNREF:    case SWASHM_NULLEXNREF:       return T_EXNREF;
-    case T_EXTERNREF: case SWASHM_NULLEXTERNREF:    return T_EXTERNREF;
-    case SWASHM_NULLREF:                            return T_ANYREF;
-    case SWASHM_NULLFUNCREF:                        return T_FUNCREF;
+    case T_EXNREF:    case T_NULLEXN:       return T_EXNREF;
+    case T_EXTERNREF: case T_NULLEXTERN:    return T_EXTERNREF;
+    case T_NULLREF:                         return T_ANYREF;
+    case T_NULLFUNC:                        return T_FUNCREF;
     }
     return isgc(t) ? T_ANYREF : isfuncfamily(t) ? T_FUNCREF : 0;
 }
 
-// Type t's heap type, for putgcheap: an index below 64 as it is
+// Type t's heap type for an instruction on casts: a function type's index
+// in Module.types, below 64, until numberheaps gives it the type section's,
+// which putgcheap writes as it is
 static i32 heapof(u8 t)
 {
     return isconcrete(t) ? heapidx(t) : nullableof(t);
+}
+
+static void numberheaps(Module *m)
+{
+    for (i32 f = 0; f < m->nfuncs; f++) {
+        Func *fn = m->funcs + f;
+        for (i32 i = 0; i < fn->len; i++) {
+            Ins *in = fn->code + i;
+            switch (in->op) {
+            case 0xfb14: case 0xfb15: case 0xfb16: case 0xfb17:
+                in->a = in->a<64 ? typeindex(in->a) : in->a;
+                break;
+            case 0xfb18: case 0xfb19:
+                in->b = in->b<64 ? typeindex(in->b) : in->b;
+                in->k = in->k<64 ? typeindex((i32)in->k) : in->k;
+            }
+        }
+    }
 }
 
 // Whether every a but null is also a b, by its type
@@ -262,10 +334,12 @@ static void observeref(Adapt *p, u8 t)
         T_EQREF, T_I31REF, T_STRUCTREF, T_ARRAYREF, T_NULLREF,
     };
     Module *m    = p->m;
-    i32     how  = m->fold ? below(p->s, 4) : 0;
+    i32     how  = m->fold ? below(p->s, 5) : 0;
     i32     test = 0xfb14 + (how & 1);      // ref.test, ref.test null
     i32     k    = below(p->s, m->ngc + countof(abstract));
-    if (how>=2 && (isgc(t) || t==T_EXTERNREF)) {
+    if (how == 4) {                         // for its own type: whether it
+        put(p, 0xfb14, heapof(t));          //   may be null decides
+    } else if (how>=2 && (isgc(t) || t==T_EXTERNREF)) {
         if (t == T_EXTERNREF) {
             put(p, 0xfb1a);                 // any.convert_extern
         }
@@ -466,18 +540,64 @@ static void maskwith(Adapt *p, b32 wide, i64 mask)
     put(p, wide ? 0x83 : 0x71);
 }
 
-// A call_indirect, or a return_call_indirect, made to work (tame)
+// Whether type b is a, but for which of the module's types its references
+// name, of the same kind, and whether they may be null
+static b32 liketype(Type *a, Type *b)
+{
+    b32 r = a->np==b->np && a->nr==b->nr;
+    for (i32 i = 0; r && i<a->np+a->nr; i++) {
+        u8 x = i<a->np ? a->p[i] : a->r[i-a->np];
+        u8 y = i<a->np ? b->p[i] : b->r[i-a->np];
+        r = x==y || (isconcrete(x) && isconcrete(y)) ||
+            (isgcconcrete(x) && isgcconcrete(y));
+    }
+    return r;
+}
+
+// Whether a call at type b, like a, can stand where one at type a does
+static b32 standsin(Module *m, Type *a, Type *b)
+{
+    b32 r = 1;
+    for (i32 i = 0; i < a->np; i++) {
+        r = r && (a->p[i]==b->p[i] || refsub(m, a->p[i], b->p[i]));
+    }
+    for (i32 i = 0; i < a->nr; i++) {
+        r = r && (a->r[i]==b->r[i] || refsub(m, b->r[i], a->r[i]));
+    }
+    return r;
+}
+
+// Another of the module's types like type t, or t itself: the same one
+// again, or one apart by its declaration, its rec group or a reference; one
+// for a call in t's place if call
+static i32 picktwin(Adapt *p, i32 t, b32 call)
+{
+    Module *m  = p->m;
+    Type   *a  = m->types + t;
+    i32     at = below(p->s, m->ntypes);
+    for (i32 i = 0; i < m->ntypes; i++) {
+        i32   k = (at + i) % m->ntypes;
+        Type *b = m->types + k;
+        if (k!=t && liketype(a, b) && (!call || standsin(m, a, b))) {
+            return k;
+        }
+    }
+    return t;
+}
+
+// A call_indirect, or a return_call_indirect, made to work (tame); but now
+// and then it asks for another type like the function's, which then is or
+// isn't the same one
 static void tamecall(Adapt *p, Ins *in)
 {
     Module *m    = p->m;
     Type   *t    = m->types + in->a;
     Table  *tab  = m->tables + in->b;
     b32     tail = in->op == 0x13;
-    i32     f    = -1;
-    for (i32 i = 0, at = below(p->s, m->nfuncs); i<m->nfuncs && f<0; i++) {
-        i32 k = (at + i) % m->nfuncs;
-        f = m->funcs[k].type==in->a ? k : f;
-    }
+    i32     cand[MAXFUNCS];
+    i32     n    = refcands(m, (u8)(T_REF | in->a), cand);
+    i32     f    = n ? cand[below(p->s, n)] : -1;
+    i32     twin = below(p->s, 4) ? in->a : picktwin(p, in->a, 1);
     if (f < 0) {
         put(p, 0x1a);
         for (i32 i = t->np-1; i >= 0; i--) {
@@ -489,17 +609,29 @@ static void tamecall(Adapt *p, Ins *in)
         *in = Ins{tail ? 0x0f : 0x01, 0, 0, 0, 0};
         return;
     }
-    i32 l = scratch(p, tab->addr64 ? T_I64 : T_I32);
-    if (l<0 || tab->type!=T_FUNCREF || below(p->s, 2)) {
+    b32 direct = twin==in->a && !below(p->s, 4);
+    if (direct || !refsub(m, (u8)(T_REF | m->funcs[f].type), tab->type)) {
         put(p, 0x1a);
         *in = Ins{tail ? 0x12 : 0x10, m->nhosts + f, 0, 0, 0};
         return;
     }
-    maskwith(p, tab->addr64, 7);
-    put(p, 0x22, l);
+    in->a = twin;
+    i32 l = below(p->s, 4) ? scratch(p, tab->addr64 ? T_I64 : T_I32) : -1;
+    i32 k = below(p->s, 8);
+    if (l < 0) {
+        put(p, 0x1a);
+        put(p, tab->addr64 ? 0x42 : 0x41, 0, 0, k);
+    } else {
+        maskwith(p, tab->addr64, 7);
+        put(p, 0x22, l);
+    }
     put(p, 0xd2, m->nhosts + f);
     put(p, 0x26, in->b);
-    put(p, 0x20, l);
+    if (l < 0) {
+        put(p, tab->addr64 ? 0x42 : 0x41, 0, 0, k);
+    } else {
+        put(p, 0x20, l);
+    }
 }
 
 // Make a trap at the instruction, whose next one is next, less likely (see
@@ -561,11 +693,12 @@ static void tame(Adapt *p, Ins *in, Ins *next)
 // The bottom of reference type t's hierarchy, nullable, by its code
 static u8 bottomof(u8 t)
 {
-    switch (t) {
-    case T_EXNREF:    return SWASHM_NULLEXNREF;
-    case T_EXTERNREF: return SWASHM_NULLEXTERNREF;
+    switch (reftop(t)) {
+    case T_EXNREF:    return T_NULLEXN;
+    case T_EXTERNREF: return T_NULLEXTERN;
+    case T_ANYREF:    return T_NULLREF;
     }
-    return isgc(t) ? SWASHM_NULLREF : SWASHM_NULLFUNCREF;
+    return T_NULLFUNC;
 }
 
 // Code between smith's (see the header)
@@ -661,9 +794,7 @@ static i32 picksegment(Adapt *p, i32 h, i32 *n)
         if (size && m->datas[i].mode==SEG_PASSIVE) {
             *n = m->datas[i].len / size;
             return i;
-        } else if (!size && e->mode==SEG_PASSIVE &&
-                   (e->type==t || (isgc(t) && isgc(e->type) &&
-                                   heapsub(m, e->type, t)))) {
+        } else if (!size && e->mode==SEG_PASSIVE && refis(m, e->type, t)) {
             *n = e->n;
             return i;
         }
@@ -699,7 +830,7 @@ static void exercisearray(Adapt *p, i32 h, i32 l)
         how = -1;
         len = p->madelen;
     } else if (how<2 && !below(p->s, 16)) {
-        len = 1 + below(p->s, 1<<15);
+        len = 1 + below(p->s, 1<<15);       // past 64 KiB, too (header)
     }
     switch (how) {
     case 0:
@@ -815,9 +946,14 @@ static Pushed pushref(Adapt *p, u8 top)
         put(p, 0xfb1a);                     // the host's, internalized
         return Pushed{top, 1, 0};
     }
-    t = nullableof(makeref(p, top));
+    t = below(p->s, 8) ? nullableof(makeref(p, top)) : 0;
     if (!t) {
+        l = scratch(p, top);
         put(p, 0xd0, top);
+        if (l >= 0) {
+            put(p, 0x21, l);
+            put(p, 0x20, l);
+        }
         return Pushed{top, 1, 0};
     }
     l = below(p->s, 2) ? scratch(p, top) : -1;
@@ -855,14 +991,8 @@ static u8 picktarget(Adapt *p, u8 top, u8 made)
         return (u8)(T_REFNULL | t);
     } else if (how<4 && isgcconcrete(made)) {
         return (u8)(T_GCREF + ancestor(p, gcidx(made), -1));
-    } else if (how==4 && isconcrete(made)) {    // a type apart, or the same
-        i32 at = below(p->s, m->ntypes);        //   one again
-        for (i32 i = 0; i < m->ntypes; i++) {
-            i32 t = (at + i) % m->ntypes;
-            if (sametype(m->types+t, m->types+heapidx(made))) {
-                return (u8)(T_REFNULL | t);
-            }
-        }
+    } else if (how==4 && isconcrete(made)) {
+        return (u8)(T_REFNULL | picktwin(p, heapidx(made), 0));
     } else if (how%4 && func) {
         return (u8)(T_REFNULL | below(p->s, m->ntypes));
     } else if (how%2 && top==T_ANYREF) {
@@ -885,8 +1015,22 @@ static void exercisecast(Adapt *p, u8 top)
     observe(p, cast ? to : (u8)T_I32);
 }
 
+// A br_if's condition: a constant, or what one of smith's loop counters says
+static void pushcondition(Adapt *p)
+{
+    Func *f = p->f;
+    if (p->own==f->nuser || below(p->s, 2)) {   // addstart's has none
+        putint(p, below(p->s, 2));
+        return;
+    }
+    put(p, 0x20, p->m->types[f->type].np + f->nuser + below(p->s, MAXLOOPS));
+    putint(p, 1);
+    put(p, below(p->s, 2) ? 0x71 : 0x46);   // i32.and, i32.eq
+}
+
 // A branch on what a reference of top's hierarchy is, op one of br_on_null,
-// br_on_non_null, br_on_cast and br_on_cast_fail. Now and then a number
+// br_on_non_null, br_on_cast and br_on_cast_fail; or a br_if with it, which
+// makes it a top where it stands, whatever it was. Now and then a number
 // goes along, or is left behind, so that the branch has to move values, or
 // it leaves two blocks:
 //   block (result i32? top?)             ; br_on_null leaves the reference
@@ -914,7 +1058,23 @@ static void exercisebranch(Adapt *p, u8 top, i32 op)
     if (more) putint(p, 6);
 
     Pushed r = pushref(p, top);
-    if (!cast) {
+    if (op == 0x0d) {
+        pushcondition(p);
+        put(p, op, deep);
+        i32 l = below(p->s, 2) ? scratch(p, top) : -1;
+        if (l >= 0) {
+            put(p, 0x22, l);
+        }
+        if (m->ngc) {
+            u8 to = picktarget(p, top, r.made);
+            put(p, 0xfb14 + below(p->s, 2), heapof(to));
+        }
+        observe(p, m->ngc ? (u8)T_I32 : top);
+        if (l >= 0) {
+            put(p, 0x20, l);
+            observe(p, top);
+        }
+    } else if (!cast) {
         put(p, op, deep);
         if (!with) observe(p, r.type);
     } else {
@@ -940,6 +1100,64 @@ static void exercisebranch(Adapt *p, u8 top, i32 op)
     if (more) observe(p, T_I32);
 }
 
+// A loop whose param, a reference of top's hierarchy, comes in as a null
+// that the translator can tell is one, and goes round as something: then
+// the param alone holds it over a collection.
+//   block (result top)
+//     null  i32?  null?
+//     loop (param top i32? top?)
+//       a collection or more  the others dropped  br_on_non_null 1
+//       reference  i32?  null?  br 0
+//     end
+//     unreachable
+//   end
+static void exerciseloop(Adapt *p, u8 top)
+{
+    Module *m  = p->m;
+    i32     l  = below(p->s, 2) ? scratch(p, bottomof(top)) : -1;
+    Type    bt = {};
+    bt.p[bt.np++] = top;
+    if (below(p->s, 2)) {
+        bt.p[bt.np++] = T_I32;
+        bt.p[bt.np++] = top;
+    }
+    i32 t = addtype(m, bt);
+    if (t < 0) {
+        return;                             // the type table is full
+    }
+    put(p, 0x02, 0, 0, (i64)top - 0x80);
+    for (i32 k = 0; k < bt.np; k++) {
+        if (bt.p[k] == T_I32) {
+            putint(p, 8);
+        } else {
+            put(p, l<0 ? 0xd0 : 0x20, l<0 ? (i32)top : l);
+        }
+    }
+    put(p, 0x03, 0, 0, t);
+    if (m->ngc) {
+        disturb(p);
+    } else if (makeexn(p)) {
+        observe(p, T_EXNREF);
+    }
+    for (i32 k = bt.np-1; k > 0; k--) {
+        observe(p, bt.p[k]);
+    }
+    put(p, 0xd6, 1);
+    if (!makeref(p, top)) {                 // once is all, then
+        put(p, 0xd0, top);
+        put(p, 0x0c, 1);
+    } else {
+        for (i32 k = 1; k < bt.np; k++) {
+            put(p, bt.p[k]==T_I32 ? 0x41 : 0xd0, bt.p[k]==T_I32 ? 0 : top);
+        }
+        put(p, 0x0c, 0);
+    }
+    put(p, 0x0b);
+    put(p, 0x00);
+    put(p, 0x0b);
+    observe(p, top);
+}
+
 // Throw an exception to two clauses, in a try_table of this code's own:
 //   block (result i32)
 //     block (result ...)
@@ -961,8 +1179,9 @@ static void exerciseexn(Adapt *p)
     Func   *f = p->f;
     i32     hosts[NXHOSTS] = {-1, -1, -1};
     for (i32 i = 0; i < m->nhosts; i++) {
-        if (m->hosts[i] >= XHBASE) {
-            hosts[m->hosts[i] - XHBASE] = i;
+        i32 h = m->hosts[i] - XHBASE;
+        if (h>=0 && h<NXHOSTS) {
+            hosts[h] = i;
         }
     }
     i32     x = below(p->s, m->ntags);
@@ -979,7 +1198,7 @@ static void exerciseexn(Adapt *p)
             cl[i].kind = CL_CATCHALL;
             *t         = Type{};
         }
-        b32 index = t->nr>1 || (t->nr && istyped(t->r[0]));
+        b32 index = t->nr>1 || (t->nr && needsindex(t->r[0]));
         codes[i] = !t->nr ? -64 : index ? addtype(m, *t) : (i64)t->r[0]-0x80;
         if (index && codes[i]<0) {
             return;                         // the type table is full
@@ -1099,10 +1318,15 @@ static void exercise(Adapt *p)
     if (k == 0) {
         exercisenull(p);
         return;
-    } else if (k < 4) {
-        static u8 tops[] = {T_FUNCREF, T_EXTERNREF, T_EXNREF, T_ANYREF};
+    } else if (k < 6) {
+        static u8  tops[] = {T_FUNCREF, T_EXTERNREF, T_EXNREF, T_ANYREF};
+        static i32 ops[]  = {0xd5, 0xd6, 0x0d};
         u8 top = tops[below(p->s, m->ngc ? 4 : 3)];
-        exercisebranch(p, top, 0xd5 + below(p->s, 2));
+        exercisebranch(p, top, ops[below(p->s, countof(ops))]);
+        return;
+    } else if (k < 9) {
+        static u8 tops[] = {T_EXNREF, T_ANYREF, T_EXTERNREF};   // traced
+        exerciseloop(p, tops[m->ngc ? below(p->s, countof(tops)) : 0]);
         return;
     } else if (m->ntags && (!m->ngc || !below(p->s, 3))) {
         exerciseexn(p);
@@ -1128,9 +1352,15 @@ static void exercise(Adapt *p)
     }
 }
 
+// With SHAPES most functions are light: what their code is there for goes
+// where this puts any of its own between their instructions. So their drops
+// stay drops, the constants dropped stay constants, and they get no
+// exercises, but for a look at every local at their end. They are tamed as
+// the others are, since smith's code traps early.
 static void adaptfunc(Adapt *p, Arena *a)
 {
     Func *f  = p->f;
+    p->light   = (p->m->features & SMITH_SHAPES) && below(p->s, 4);
     p->len     = 0;
     p->cap     = 64*(f->len + 16);
     p->code    = alloc<Ins>(a, p->cap);
@@ -1146,6 +1376,7 @@ static void adaptfunc(Adapt *p, Arena *a)
 
     i32 np    = p->m->types[f->type].np;
     i32 every = p->seen>=0 && (p->m->ngc || p->m->ntags) ? 16 : 0;
+    every = p->light ? 0 : every;
     for (i32 i = 0; i < f->len; i++) {
         Ins in = f->code[i];
         if (every && i>1 && p->depth<MAXDEPTH-5 && !below(p->s, every)) {
@@ -1158,17 +1389,26 @@ static void adaptfunc(Adapt *p, Arena *a)
             }
         }
         if (in.op==0xfb06 || in.op==0xfb07) {
-            maskwith(p, 0, ARRAYLEN);
+            i32 size = elemsize(p->m->gctypes[in.a].f[0]);
+            maskwith(p, 0, ARRAYLEN / (size ? size : 8));
         }
+        for (i32 k = 0; p->light && i==f->len-1 && k<f->nuser; k++) {
+            put(p, 0x20, np + k);
+            observe(p, f->locals[k]);
+        }
+        Ins *next = f->code + (i<f->len-1 ? i+1 : i);
         if (mostly(p)) {
-            tame(p, &in, f->code + (i<f->len-1 ? i+1 : i));
+            tame(p, &in, next);
         }
         switch (in.op) {
         case 0x1a:
+            if (p->light) {
+                break;
+            }
             observe(p, (u8)in.a);
             continue;
         case 0xd0: {
-            i32 how = below(p->s, 8);
+            i32 how = p->light && next->op==0x1a ? 7 : below(p->s, 8);
             i32 l   = -1;
             if (how<5 && makeref(p, (u8)in.a)) {
                 continue;
@@ -1230,7 +1470,7 @@ static void addsegment(Module *m, Stream *s)
     for (i32 i = 0; i<m->ngc && m->nelems<MAXELEMS; i++) {
         GcType *g = m->gctypes + (at + i)%m->ngc;
         u8      t = g->f[0];
-        if (!g->array || (t!=T_FUNCREF && !isgc(t))) {
+        if (!g->array || (!isfuncfamily(t) && !isgc(t))) {
             continue;
         }
         Elem *e  = m->elems + m->nelems++;
@@ -1238,6 +1478,8 @@ static void addsegment(Module *m, Stream *s)
         e->type  = t;
         e->exprs = 1;
         e->n     = MAXELEMLEN;
+        i32 funcs[MAXFUNCS];
+        i32 nfuncs = isconcrete(t) ? refcands(m, t, funcs) : 0;
         for (i32 k = 0; k < e->n; k++) {
             i32 cand[MAXGC];
             i32 n = 0;
@@ -1246,6 +1488,10 @@ static void addsegment(Module *m, Stream *s)
             }
             b32 i31 = t==T_ANYREF || t==T_EQREF || t==T_I31REF;
             e->items[k] = below(s, 3) ? below(s, nallfuncs(m)) : -1;
+            if (isconcrete(t) && e->items[k]>=0) {
+                i32 f = nfuncs ? funcs[below(s, nfuncs)] : -1;
+                e->items[k] = f<0 ? f : m->nhosts + f;
+            }
             if (i31 && below(s, 3)) {
                 e->gcitems[k] = GI_I31 | (i64)drawbits(s, 4)<<16;
             } else if (n) {                 // an array's length tells it
@@ -1256,15 +1502,55 @@ static void addsegment(Module *m, Stream *s)
     }
 }
 
+// Change one of t's references to a type of the module's: whether it may be
+// null, or to the GC type next to its own. False if t has none.
+static b32 nearmiss(Module *m, Stream *s, Type *t)
+{
+    i32 n = t->np + t->nr;
+    for (i32 i = 0, at = below(s, n); i < n; i++) {
+        i32 k = (at + i) % n;
+        u8 *v = k<t->np ? t->p + k : t->r + (k - t->np);
+        if (isgcconcrete(*v) && m->ngc>1 && below(s, 2)) {
+            i32 g = (gcidx(*v) + 1) % m->ngc;
+            *v = (u8)((nonnull(*v) ? T_GCNN : T_GCREF) + g);
+            return 1;
+        } else if (isgcconcrete(*v)) {
+            *v = (u8)((nonnull(*v) ? T_GCREF : T_GCNN) + gcidx(*v));
+            return 1;
+        } else if (isconcrete(*v)) {
+            *v = (u8)((nonnull(*v) ? T_REFNULL : T_REF) | heapidx(*v));
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Types that smith's modules have seldom or never: a GC type that extends
 // the open one with the most ancestors, one that holds an exnref and a
-// typed function reference, or an array of either, and a function type that
-// differs from another in not being final, alone.
+// typed function reference, or an array of either, a function type that is
+// another's equal, or differs from it in not being final alone, or in one
+// reference (nearmiss); and twins of a GC type and of a function's, which
+// nothing but its place in the GC types' rec group tells from it.
+// (Module.nrec counts that one for encode, though it isn't next to
+// smith's.)
 static void addtypes(Module *m, Stream *s)
 {
     i32 f             = m->funcs[below(s, m->nfuncs)].type;
+    Type near         = m->types[f];        // like that of one of m's
+    b32  miss         = 0;
+    i32 early         = -1;                 // one the group can name
     i32 depths[MAXGC] = {};
     i32 deep          = -1;
+    for (i32 i = 0, at = below(s, m->nfuncs); i < m->nfuncs; i++) {
+        i32 t = m->funcs[(at + i) % m->nfuncs].type;
+        early = early<0 && m->decls[t].place!=PL_AFTER ? t : early;
+        Type a = m->types[t];
+        if (!miss && plaindecl(m->decls+t) && nearmiss(m, s, &a)) {
+            f    = t;
+            near = a;
+            miss = 1;
+        }
+    }
     for (i32 h = 0; h < m->ngc; h++) {      // ancestors come first
         GcType *t = m->gctypes + h;
         depths[h] = t->super ? depths[t->super-1] + 1 : 0;
@@ -1280,12 +1566,25 @@ static void addtypes(Module *m, Stream *s)
         i32     k = m->ntags && below(s, 2);
         t->array  = below(s, 2);
         t->nf     = t->array ? 1 : 2;
-        t->f[k]   = (u8)(T_REFNULL | f);
+        t->f[k]   = early<0 ? (u8)T_FUNCREF : (u8)(T_REFNULL | early);
         t->f[!k]  = m->ntags ? (u8)T_EXNREF : t->f[k];
         t->mut[0] = t->mut[1] = 1;
     }
+    if (m->ngc && m->ngc<MAXGC && below(s, 2)) {
+        m->gctypes[m->ngc] = m->gctypes[below(s, m->ngc)];
+        m->ngc++;
+    }
     if (m->ngc && m->ntypes<MAXTYPES && plaindecl(m->decls+f)) {
-        declare(m, m->types[f], 0, 1, 0);
+        miss  = miss && below(s, 2);
+        i32 t = declare(m, miss ? near : m->types[f], 0,
+                        !miss && below(s, 4), 0);
+        m->decls[t].place = m->decls[f].place;
+    }
+    if (m->ngc && m->ntypes<MAXTYPES && early>=0 && below(s, 2)) {
+        Decl *d = m->decls + early;
+        i32   t = declare(m, m->types[early], d->super, d->open, 0);
+        m->decls[t].place = PL_GROUP;
+        m->recfirst = m->nrec++ ? m->recfirst : below(s, 2);
     }
 }
 
@@ -1308,6 +1607,12 @@ static void constindex(Cexpr *e, i32 i)
 {
     putcop(e, 0x80 | i, 0);
     putcop(e, 0, 0);
+}
+
+// The index of reference type t's own type, which settypeindex gave it
+static i32 indexof(u8 t)
+{
+    return isconcrete(t) ? typeindex(heapidx(t)) : gcbase + gcidx(t);
 }
 
 static void constvalue(Module *m, Stream *s, Cexpr *e, u8 t)
@@ -1337,7 +1642,7 @@ static void constvalue(Module *m, Stream *s, Cexpr *e, u8 t)
         constindex(e, below(s, nallfuncs(m)));
     } else if (isgcconcrete(t) || isconcrete(t)) {
         putcop(e, 0xd0, 0);
-        constindex(e, isconcrete(t) ? heapidx(t) : m->ntypes + gcidx(t));
+        constindex(e, indexof(t));
     } else {
         putcop(e, 0xd0, 0);
         putcop(e, t, 0);
@@ -1378,7 +1683,7 @@ static void addconstant(Adapt *p)
     }
 }
 
-// Its expression, once no function type is to come before the GC types
+// Its expression, once the types have their indexes
 static void writeconstant(Adapt *p)
 {
     Module *m    = p->m;
@@ -1397,7 +1702,7 @@ static void writeconstant(Adapt *p)
     }
     putcop(e, 0xfb, 0);                     // struct.new, array.new or
     putcop(e, !t->array ? 0 : each ? 8 : 6, 0);     // array.new_fixed
-    constindex(e, m->ntypes + p->madetype);
+    constindex(e, gcbase + p->madetype);
     if (each) {
         putcop(e, p->madelen, 0);
     }
@@ -1477,6 +1782,8 @@ static void adapt(Module *m, Stream *s, Arena *a)
             adaptfunc(&p, a);
         }
     }
+    settypeindex(m);                // there are no more types to come
+    numberheaps(m);
     if (p.made >= 0) {
         writeconstant(&p);
     }
@@ -1492,7 +1799,8 @@ enum {
     A_HOST,                         // host reference lo, internalized for
     A_I31,                          //   a GC type; an i31, externalized
     A_EXN,                          //   for externref; a new exception of
-};                                  //   the harness's tag, of lo
+    A_MADE,                         //   the harness's tag, of lo; or what
+};                                  //   the maker makes (makermodule)
 
 struct Arg {
     i32 kind;
@@ -1503,6 +1811,7 @@ struct Arg {
 
 struct Planned {
     i32 func;
+    u32 seed;                       // what the maker makes its values of
     Arg args[MAXPARAMS];
 };
 
@@ -1511,8 +1820,42 @@ struct Plan {
     i32     n;
 };
 
+// Whether the maker has values for a parameter of type t: objects of the
+// module's GC types that fit it, or exceptions of its tags
+static b32 ismade(Module *m, u8 t)
+{
+    b32 r = t==T_EXNREF && m->ntags;
+    for (i32 h = 0; h < m->ngc; h++) {
+        r |= t==T_EXTERNREF || (isgc(t) && fitsalloc(m, h, t));
+    }
+    return r;
+}
+
+// The types among function func's parameters for which it does
+static i32 madetypes(Module *m, i32 func, u8 *types)
+{
+    Type *t = m->types + m->funcs[func].type;
+    i32   n = 0;
+    for (i32 i = 0; i < t->np; i++) {
+        if (ismade(m, t->p[i])) types[n++] = t->p[i];
+    }
+    return n;
+}
+
+// Whether any function has one
+static b32 hasmaker(Module *m)
+{
+    b32 r = 0;
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        u8 types[MAXPARAMS];
+        r |= madetypes(m, i, types) > 0;
+    }
+    return r;
+}
+
 // An argument of type t. A function is one that ref.func gives the type,
 // as smith's code takes them (refcands): a non-null type always has one.
+// Only the maker has objects, and so all that a (ref $g) takes.
 static Arg pickarg(Module *m, Stream *s, u8 t)
 {
     static u32 i32s[] = {0, 1, 0xffffffff, 0x80000000, 0x7fffffff, 2, 100};
@@ -1545,20 +1888,21 @@ static Arg pickarg(Module *m, Stream *s, u8 t)
         r.hi = k<7 ? f64s[k] : drawbits(s, 8);
         return r;
     case T_EXNREF:
-        r.kind = k<5 ? A_NULL : A_EXN;
+        r.kind = k<3 ? A_NULL : k<6 || !ismade(m, t) ? A_EXN : A_MADE;
         r.lo   = drawbits(s, 1);
         return r;
     case T_EXTERNREF: case T_ANYREF:
-        r.kind = k<3 ? A_NULL : k<7 || !m->ngc ? A_HOST : A_I31;
+        r.kind = k<2 ? A_NULL : k<5 || !m->ngc ? A_HOST : k<7 ? A_I31 : A_MADE;
         r.lo   = r.kind==A_I31 ? drawbits(s, 4) : (u64)below(s, HOSTREFS);
         r.lo  &= r.kind==A_HOST && t==T_ANYREF ? ~(u64)1 : ~(u64)0;
         return r;
     case T_EQREF: case T_I31REF:
-        r.kind = k<3 ? A_NULL : A_I31;
+        r.kind = k<2 ? A_NULL : k<5 || !ismade(m, t) ? A_I31 : A_MADE;
         r.lo   = drawbits(s, 4);
         return r;
-    case T_STRUCTREF: case T_ARRAYREF:
-        r.kind = A_NULL;
+    }
+    if (isgc(t) || isnulltype(t)) {
+        r.kind = ismade(m, t) && (nonnull(t) || k>=2) ? A_MADE : A_NULL;
         return r;
     }
     i32 cand[MAXFUNCS];
@@ -1577,6 +1921,7 @@ static Plan makeplan(Module *m, Stream *s)
     for (i32 i = 0; i < p.n; i++) {
         Planned *c = p.calls + i;
         c->func    = i<m->nfuncs ? i : below(s, m->nfuncs);
+        c->seed    = (u32)drawbits(s, 4);
         Type *t    = m->types + m->funcs[c->func].type;
         for (i32 k = 0; k < t->np; k++) {
             c->args[k] = pickarg(m, s, t->p[k]);
@@ -1693,14 +2038,15 @@ static i64 tagnumber(Run *r, swashm_Tag *tag)
 static void wordval(Said *w, Run *r, swashm_Val v, i32 depth)
 {
     u32 c = (u32)(v.type & 0xff);
-    if (isfuncval(v.type)) {
+    if (isgcconc(r->inst, v.type) || isgcval(v.type) ||
+        c==SWASHM_EXTERNREF || c==SWASHM_NULLEXTERNREF) {
+        wordref(w, r, v.as.ref);
+        return;
+    } else if (isfuncval(v.type) || c==SWASHM_NULLFUNCREF) {
         i64 id = v.as.func ? funcnumber(r, v.as.func) : -1;
         id<0 ? word(w, id==-1 ? "null" : "unknown") : word(w, "func %lld", id);
         return;
-    } else if (isgcval(v.type) || c==SWASHM_EXTERNREF) {
-        wordref(w, r, v.as.ref);
-        return;
-    } else if (c == SWASHM_EXNREF) {
+    } else if (c==SWASHM_EXNREF || c==SWASHM_NULLEXNREF) {
         if (!v.as.ref || !depth) {
             word(w, v.as.ref ? "deep" : "null");
             return;
@@ -1818,20 +2164,37 @@ struct Trap {
 static Trap sidetrap;               // the side exec's that reenter passed
                                     //   on: its caller's is a host's
 
+static swashm_Func *makers[MAXFUNCS];   // the maker's functions
+static b32          unmade;             // one of them failed
+
+// Have the maker make the values for parameters of smith's function func,
+// its results, which last until Wasm runs again.
+static void make(swashm_Exec *x, i32 func, u32 seed, swashm_Val *vals)
+{
+    u8         types[MAXPARAMS];
+    i32        n   = madetypes(current, func, types);
+    swashm_Val arg = {SWASHM_I32, {}};
+    arg.as.i32 = (i32)seed;
+    if (n) {
+        swashm_Result r = swashm_call(x, makers[func], &arg, 1, vals, n);
+        unmade |= r.status != SWASHM_OK;
+    }
+}
+
 static u64 const REENTERMUL = 0x9e3779b97f4a7c15;
 
-// h with a value's word mixed in, for reenter's result, as putreenter does
-static u64 reenterword(u64 h, swashm_Val v)
+// h with the word of a value of smith's type t mixed in, for reenter's
+// result, as putreenter does
+static u64 reenterword(u64 h, u8 t, swashm_Value v)
 {
-    swashm_V128 x = v.as.v128;
-    switch (v.type) {
-    case SWASHM_I32:  return mix64(h, (u32)v.as.i32);
-    case SWASHM_F32:  return mix64(h, v.as.f32);
-    case SWASHM_I64:  return mix64(h, (u64)v.as.i64);
-    case SWASHM_F64:  return mix64(h, v.as.f64);
-    case SWASHM_V128: return mix64(mix64(h, half(x, 1)), half(x, 0));
+    switch (t) {
+    case T_I32:  return mix64(h, (u32)v.i32);
+    case T_F32:  return mix64(h, v.f32);
+    case T_I64:  return mix64(h, (u64)v.i64);
+    case T_F64:  return mix64(h, v.f64);
+    case T_V128: return mix64(mix64(h, half(v.v128, 1)), half(v.v128, 0));
     }
-    return mix64(h, isfuncval(v.type) ? !!v.as.func : !!v.as.ref);
+    return mix64(h, reftop(t)==T_FUNCREF ? !!v.func : !!v.ref);
 }
 
 static Trap trapof(swashm_Exec *x, swashm_Result r)
@@ -1855,8 +2218,9 @@ static Trap trapof(swashm_Exec *x, swashm_Result r)
 
 // smith.cpp's hostreenter for this comparison: no call starves, and the
 // result depends on nothing that V8's side can't see. The argument picks
-// a defined function and makes its arguments; -1 before the instance is
-// ready, when V8's side has no driver yet, and in calls too deep.
+// a defined function and makes its arguments, some by way of the maker; -1
+// before the instance is ready, when V8's side has no driver yet, and in
+// calls too deep.
 static int reenter(swashm_Call *c)
 {
     maybecollect(c);
@@ -1872,11 +2236,20 @@ static int reenter(swashm_Call *c)
     Type        *t    = m->types + m->funcs[k].type;
     swashm_Func *f    = swashm_exportat(c->caller, k).as.func;
     swashm_Type *type = swashm_signature(swashm_functypeof(f)).params;
+    swashm_Exec *x    = h->sameexec ? c->exec : h->side;
+    swashm_Val   made[MAXPARAMS] = {};
     swashm_Val   args[MAXPARAMS] = {};
     swashm_Val   res[MAXRESULTS] = {};
-    for (i32 i = 0; i < t->np; i++) {
+    make(x, k, arg, made);
+    if (unmade) {
+        return swashm_trap(c, swashm_str("the maker failed"));
+    }
+    for (i32 i = 0, j = 0; i < t->np; i++) {
         args[i].type    = type[i];
         args[i].as.v128 = swashm_V128{};
+        if (ismade(m, t->p[i])) {
+            args[i].as = made[j++].as;
+        }
         switch (t->p[i]) {
         case T_I32: case T_F32:
             args[i].as.i32 = (i32)(arg + (u32)i);
@@ -1892,7 +2265,6 @@ static int reenter(swashm_Call *c)
         }
     }
 
-    swashm_Exec *x = h->sameexec ? c->exec : h->side;
     h->depth++;                     // no yield stops below here
     swashm_Result r = swashm_call(x, f, args, t->np, res, t->nr);
     h->depth--;
@@ -1903,7 +2275,7 @@ static int reenter(swashm_Call *c)
     case SWASHM_OK: {
         u64 sum = 0x100;
         for (i32 i = t->nr-1; i >= 0; i--) {
-            sum = reenterword(sum, res[i]);
+            sum = reenterword(sum, t->r[i], res[i].as);
         }
         c->slots[0] = (u32)sum;
     } return SWASHM_OK;
@@ -1911,6 +2283,7 @@ static int reenter(swashm_Call *c)
         sidetrap = x==c->exec ? sidetrap : trapof(x, r);
         return r.status;
     case SWASHM_EXCEPTION:
+        unpool(h, c->exec);
         return hostthrew(c->exec, x==c->exec ? r.status
                                              : swashm_throw(c, r.exn));
     }
@@ -1933,14 +2306,21 @@ struct Mode {
     b32         gc;                 // load with SWASHM_F_GC
     i32         stress;             // swashm_Test.gcstress
     u64         young;              // swashm_Config.gcyoung
+    i32         stops;              // SC_*: hand out the fuel in pieces, and
+                                    //   collect whenever one is used up
+    b32         litters;            // see litter
 };
 
-static swashm_Module *load(u8 *block, u8 *wasm, iz len, b32 gc)
+struct Bytes {
+    u8 *data;
+    iz  len;
+};
+
+static swashm_Module *load(swashm_Arena *perm, Bytes b, b32 gc)
 {
-    swashm_Arena      perm = {(char *)block, (char *)block + LOADBYTES};
     swashm_LoadConfig conf = {};
     conf.features = gc ? SWASHM_F_V3 : SWASHM_F_V3 & ~SWASHM_F_GC;
-    swashm_Load ld = swashm_load(&perm, swashm_Arena{}, {wasm, len}, &conf);
+    swashm_Load ld = swashm_load(perm, swashm_Arena{}, {b.data, b.len}, &conf);
     if (!ld.module) {
         fprintf(stderr, "%s: module rejected: status %d, offset %lld: "
                 "%.*s\n", fuzzname, ld.status, (long long)ld.offset,
@@ -1948,6 +2328,78 @@ static swashm_Module *load(u8 *block, u8 *wasm, iz len, b32 gc)
         exit(1);
     }
     return ld.module;
+}
+
+// Whether a type is one that no type of the harness's own can be, though it
+// names none of the module's: by its place in a rec group, or its
+// declaration
+static b32 isapart(Module *m, i32 type)
+{
+    Type *t = m->types + type;
+    b32   r = !plaindecl(m->decls + type);
+    for (i32 i = 0; i < t->np+t->nr; i++) {
+        u8 v = i<t->np ? t->p[i] : t->r[i-t->np];
+        r &= !isconcrete(v) && !isgcconcrete(v);
+    }
+    return r;
+}
+
+// Smith's harness gives an import of such a type, an echo or a tag, one of
+// a type of its own (needsimport), so that the module must not link. Then
+// make those of the types that the module has, and link it again. False
+// when it linked though it must not.
+static b32 relink(Run *r, Module *m)
+{
+    b32 apart = 0;
+    for (i32 i = 0; i < m->nhosts; i++) {
+        apart |= m->hosts[i]>=EHBASE && isapart(m, m->hosttype[i]);
+    }
+    for (i32 i = 0; i < m->ntagimp; i++) {
+        apart |= m->tags[i].import && isapart(m, m->tags[i].type);
+    }
+    if (!apart || r->init.status!=SWASHM_LINKERR) {
+        return !apart;
+    }
+    i32 tag0 = r->nimports - m->ntagimp;
+    for (i32 i = 0; i < r->nimports; i++) {
+        i32 t = i - tag0;
+        if (i<m->nhosts && m->hosts[i]>=EHBASE) {
+            swashm_FuncType *ft = importtype(r, i);
+            r->imports[i] = ft ? swashm_newfunc(r->store, ft, hostecho,
+                                                &r->host) : 0;
+            r->externs[i].as.func = r->imports[i];
+        } else if (t>=0 && m->tags[t].import) {
+            swashm_FuncType *ft = importtype(r, i);
+            r->externs[i].as.tag = ft ? swashm_newtag(r->store, ft) : 0;
+            for (i32 k = t-1; k >= 0; k--) {    // one tag per name
+                if (m->tags[k].import == m->tags[t].import) {
+                    r->externs[i] = r->externs[tag0+k];
+                }
+            }
+        }
+    }
+    r->init = swashm_instantiate(r->x, r->module, r->externs, r->nimports);
+    r->inst = r->init.instance;
+    return 1;
+}
+
+// Instantiate the maker for a run whose instance is ready.
+static void startmaker(Run *r, Module *m, swashm_Module *maker)
+{
+    swashm_Extern imports[(i32)MAXFUNCS + MAXTAGS] = {};
+    swashm_Size   ne = swashm_exportcount(r->module);
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        imports[i] = swashm_exportat(r->inst, i);
+    }
+    for (i32 i = 0; i < m->ntags; i++) {
+        imports[m->nfuncs+i] = swashm_exportat(r->inst, ne - m->ntags + i);
+    }
+    swashm_Result res = swashm_instantiate(r->x, maker, imports,
+                                           m->nfuncs + m->ntags);
+    unmade = res.status != SWASHM_OK;
+    for (i32 i = 0; i<m->nfuncs && !unmade; i++) {
+        makers[i] = swashm_exportat(res.instance, i).as.func;
+    }
 }
 
 // A host reference is by its number. An odd one, always an externref, has a
@@ -1981,17 +2433,57 @@ static swashm_Val argval(Run *r, swashm_Type type, Arg *a)
     return v;
 }
 
+static b32 litters;                 // the running mode's
+
+// With litters, make so many exceptions, and drop them, that the next
+// outermost call collects them as it starts, or a host function as it
+// returns (§11.7). Then the call's arguments, the function's results or
+// what it throws may be all that holds an object or an exception.
+static void litter(Host *h)
+{
+    enum { THRESHOLD = 1<<16, SIZE = 32 };      // the least; an i32's
+    swashm_Val n = {SWASHM_I32, {}};
+    for (i32 i = 0; litters && i<=THRESHOLD/SIZE; i++) {
+        check(swashm_newexn(h->store, h->tag, &n, 1) != 0,
+              "no room for litter");
+    }
+}
+
+// F, one of smith's host functions, that litters as it returns
+template<swashm_HostFunc F>
+static int littering(swashm_Call *c)
+{
+    int r = F(c);
+    litter((Host *)c->user);
+    return r;
+}
+
+// As smith's settle. An echo has yielded just before it returns.
+static swashm_Result finish(Run *r, swashm_Result res)
+{
+    while (litters && res.status==SWASHM_YIELDED && res.resumable) {
+        litter(&r->host);
+        res = swashm_resume(r->x);
+    }
+    return settle(r, res);
+}
+
 // Say how a call or an instantiation on x ended, but for its values.
 // False when it ran out of something, or one within it did: say of what.
 static b32 sayend(Text *t, swashm_Exec *x, swashm_Result res)
 {
     Trap trap = {};
+    if (unmade) {
+        say(t, "maker");
+        return 0;
+    }
     switch (nested ? nested : res.status) {
     case SWASHM_OK:        say(t, "ok");      return 1;
     case SWASHM_EXCEPTION: say(t, "throw");   return 1;
     case SWASHM_EXHAUSTED: say(t, "stack");   return 0;
     case SWASHM_OUTOFFUEL: say(t, "fuel");    return 0;
     case SWASHM_OOM:       say(t, "memory");  return 0;
+    case SWASHM_LINKERR:   say(t, "link");    return 0;
     case SWASHM_TRAP:
         trap = trapof(x, res);
         if (trap.kind==SWASHM_TRAP_HOST && sidetrap.kind) {
@@ -2051,66 +2543,130 @@ static void saystate(Text *t, Run *r, Module *m, b32 ok)
     }
 }
 
+// Whether an echo has an i31ref parameter. When smith's (hostecho) yields,
+// it leaves null in its arguments' slots, for the rerun to find what
+// swashm puts back. But that is only what a collection may have moved,
+// never an i31: the host may not write one and then stop (swashm_Call).
+static b32 echoesi31(Module *m)
+{
+    b32 r = 0;
+    for (i32 i = 0; i < m->nhosts; i++) {
+        Type *t = m->types + m->hosttype[i];
+        for (i32 k = 0; m->hosts[i]>=EHBASE && k<t->np; k++) {
+            r |= t->p[k] == T_I31REF;
+        }
+    }
+    return r;
+}
+
 // Run the module's calls in one mode, on region block slot, and say what
 // came of them, as v8diff.mjs reads it: JSON, but for the mode's name.
 // False when it ran out of something, and then the rest is missing.
-static b32 runmode(Text *t, Module *m, Plan *plan, u8 *wasm, iz len,
+static b32 runmode(Text *t, Module *m, Plan *plan, Bytes wasm, Bytes maker,
                    Mode *mode, i32 slot, Stream s)
 {
-    static u8 *perm;
-    if (!perm) {
-        perm = (u8 *)malloc((uz)LOADBYTES);
-        check(!!perm, "out of memory");
+    static u8 *block;
+    if (!block) {
+        block = (u8 *)malloc((uz)LOADBYTES);
+        check(!!block, "out of memory");
     }
-    swashm_Module *mod = load(perm, wasm, len, mode->gc);
+    swashm_Arena   perm = {(char *)block, (char *)block + LOADBYTES};
+    swashm_Module *mod  = load(&perm, wasm, mode->gc);
+    swashm_Module *mk   = maker.len ? load(&perm, maker, mode->gc) : 0;
 
     i64       fuel = mode->stress || mode->young ? GCFUEL : FUEL;
     RunConfig rc   = {};
     rc.sameexec = below(&s, 2) ^ slot;      // the modes differ in these too
     rc.collect  = below(&s, 2) ^ slot;
-    rc.yields   = 1;
+    rc.yields   = !echoesi31(m);
     rc.fuel     = fuel;
     rc.sidefuel = fuel;
     rc.gc       = mode->gc && m->ngc;
     rc.gcyoung  = mode->young;
+    Slicer sl = {};
+    if (mode->stops) {                      // fuzz_gc's S run, whose nested
+        rc.sameexec = 0;                    //   calls can't stop either
+        rc.fuel     = 0;
+        sl.s        = &s;
+        sl.budget   = fuel;
+        sl.collect  = mode->stops;
+        sl.fine     = sl.left = FINE;
+        sl.burst    = BURST;
+    }
     swashm_Test hooks = {};
     hooks.gcstress = mode->stress;
     swashm_testset(&hooks);
 
     static Run r;
     current  = m;
-    binary   = wasm;
+    binary   = wasm.data;
     nested   = 0;
+    unmade   = 0;
+    litters  = 0;
     sidetrap = Trap{};
     check(setup(&r, regionblock(slot), mod, &rc)==SETUP_OK, "setup failed");
-    swashm_Result res = settle(&r, r.init);
+    litters = mode->litters;
+    check(!litters || hosttag(&r), "no room for a tag");
+    b32           linked = relink(&r, m);
+    swashm_Result res    = r.init;
+    if (mode->stops) {
+        r.host.slicer = &sl;
+        res = drive(&sl, &r, res);
+    } else {
+        res = finish(&r, res);
+    }
     say(t, "\"init\":\"");
     b32 going = sayend(t, r.x, res);
     b32 live  = going && res.status==SWASHM_OK;
     if (going && res.status==SWASHM_EXCEPTION) {
         saythrown(t, &r, -1, res.exn);
     }
+    if (!linked) {
+        say(t, " though an import's type isn't its own");
+        going = 0;
+    }
     ready(&r);
+    if (live && mk) {
+        swashm_setfuel(r.x, fuel);
+        startmaker(&r, m, mk);
+    }
     say(t, "\",\"calls\":[");
     for (i32 i = 0; live && going && i<plan->n; i++) {
         Planned     *c = plan->calls + i;
         swashm_Func *f = r.funcs[c->func];
         swashm_Signature sig = swashm_signature(swashm_functypeof(f));
+        swashm_Val made[MAXPARAMS]  = {};
         swashm_Val args[MAXPARAMS]  = {};
         swashm_Val vals[MAXRESULTS] = {};
-        for (i32 k = 0; k < sig.nparams; k++) {
+        swashm_setfuel(r.x, fuel);
+        swashm_setfuel(r.side, fuel);
+        if (!unmade) {
+            make(r.x, c->func, c->seed, made);
+        }
+        for (i32 k = 0, j = 0; k < sig.nparams; k++) {
             args[k] = argval(&r, sig.params[k], c->args+k);
+            if (c->args[k].kind == A_MADE) {
+                args[k].as = made[j].as;
+            }
+            j += ismade(m, m->types[m->funcs[c->func].type].p[k]);
         }
         swashm_Val budget = {SWASHM_I32, {}};
         budget.as.i32 = BUDGET;
         swashm_Extern g = swashm_exportat(r.inst, m->nfuncs + m->special);
         check(swashm_globalset(g.as.global, budget) == SWASHM_OK,
               "no budget");
-        swashm_setfuel(r.x, fuel);
-        swashm_setfuel(r.side, fuel);
         sidetrap = Trap{};
-        res = settle(&r, swashm_call(r.x, f, args, sig.nparams,
-                                     vals, sig.nresults));
+        if (unmade) {
+            res = swashm_Result{};
+        } else if (mode->stops) {
+            startslices(&sl, &r);
+            res = drive(&sl, &r, swashm_call(r.x, f, args, sig.nparams,
+                                             vals, sig.nresults));
+        } else {
+            litter(&r.host);
+            res = finish(&r, swashm_call(r.x, f, args, sig.nparams, vals,
+                                         sig.nresults));
+        }
         say(t, i ? ",\"" : "\"");
         going = sayend(t, r.x, res);
         if (going && res.status==SWASHM_OK) {
@@ -2203,16 +2759,365 @@ static void putmodulename(Buf *b, char const *name)
     putname(b, name, -1);
 }
 
-// The driver's functions: its imports, smith's functions, then its own. The
-// host module has the first imports and the first of its own like it: they
-// tell values.
+// The groups of smith's module's type section, for another module to have
+// first in its own: then they are the same types there, by the same indexes
+struct Typesec {
+    Bytes groups;
+    i32   ngroups;
+    i32   ntypes;
+};
+
+static Typesec typesof(Module *m, Bytes wasm)
+{
+    affirm(wasm.data[8] == 1);              // it comes first
+    u8 *p   = wasm.data + 9;
+    u8 *end = 0;
+    i32 n[2] = {};                          // the section's bytes, groups
+    for (i32 k = 0; k < 2; k++) {
+        for (i32 shift = 0;; shift += 7) {
+            n[k] |= (*p & 0x7f) << shift;
+            if (!(*p++ & 0x80)) break;
+        }
+        end = k ? end : p + n[0];
+    }
+    return Typesec{{p, end - p}, n[1], m->ntypes + m->ngc};
+}
+
+// (elem declare func ...) of functions 0 to n-1, for ref.func
+static void putdeclared(Buf *out, Buf *sec, i32 first, i32 n)
+{
+    putuleb(sec, 1);
+    putbyte(sec, 3);
+    putbyte(sec, 0);
+    putuleb(sec, (u64)n);
+    for (i32 i = 0; i < n; i++) {
+        putuleb(sec, (u64)(first + i));
+    }
+    putsection(out, 9, sec);
+}
+
+// The maker of the arguments that no host can make: objects of the module's
+// GC types and exceptions of its tags, whose types it declares as smith's
+// module does. swashm runs these same bytes, so what goes from one instance
+// to the other has to be of one type there too. It has a function
+//   for each GC type h, [i32] -> [(ref null $h)]: null for 0, one time in
+//     four the object that it made last, else a new one;
+//   for each tag, [i32] -> [exnref]: null for 0, else an exception, thrown
+//     and caught;
+//   for each of smith's functions, exported, [i32] -> [...]: the arguments
+//     that the maker makes for it (madetypes), one now and then again in
+//     place of another.
+// They compute the values from their parameter, x: numbers from all of it,
+// and objects within an object or an exception from its bits past MAKESHIFT,
+// so that these go no more than three deep.
+//
+// It declares the GC types' rec group once more, half the time with one
+// difference, which makes each of its types another. Some of the objects
+// are of these types, only for an abstract type if there is a difference.
+enum { MAKESHIFT = 11 };
+
+struct Maker {
+    Module *m;
+    Stream  s;
+    Buf     b;                      // the function that it writes
+    i32     again;                  // the second group's GC types' first,
+    b32     same;                   //   and whether they are the first's
+};
+
+// Push what the maker's function gets for a value: in one that makes
+// arguments (first) or for a type that isn't nullable, not 0.
+static void putseed(Maker *p, b32 first, b32 some)
+{
+    Buf *b = &p->b;
+    putopi(b, 0x20, 0);
+    putconst(b, 0x41, first ? (i32)drawbits(&p->s, 4) | 1 : (i32)MAKESHIFT);
+    putop(b, first ? 0x6c : 0x76);          // i32.mul, i32.shr_u
+    if (first || some) {
+        putconst(b, 0x41, 4);
+        putop(b, 0x72);
+    }
+}
+
+// Push a value of storage type t.
+static void putmade(Maker *p, u8 t, b32 first)
+{
+    Module *m    = p->m;
+    Stream *s    = &p->s;
+    Buf    *b    = &p->b;
+    b32     wide = t == T_I64;
+    switch (t) {
+    case T_I8: case T_I16: case T_I32: case T_I64:
+        putopi(b, 0x20, 0);
+        if (wide) putop(b, 0xad);
+        putconst(b, wide ? 0x42 : 0x41, (i64)drawbits(s, 8) | 1);
+        putop(b, wide ? 0x7e : 0x6c);
+        return;
+    case T_F32: putconst(b, 0x43, (i64)drawbits(s, 4));  return;
+    case T_F64: putconst(b, 0x44, (i64)drawbits(s, 8));  return;
+    case T_V128:
+        putopi(b, 0x20, 0);
+        putopi(b, 0xfd, 17);                // i32x4.splat
+        return;
+    }
+    i32 cand[(i32)MAXFUNCS + MAXGC];
+    i32 n    = 0;
+    b32 some = nonnull(t);
+    u8  as   = t==T_EXTERNREF && m->ngc ? (u8)T_ANYREF : t;
+    b32 i31  = as==T_ANYREF || as==T_EQREF || as==T_I31REF;
+    if (isfuncfamily(t)) {
+        n = refcands(m, t, cand);
+        if (n && (some || below(s, 4))) {
+            putopi(b, 0xd2, cand[below(s, n)]);
+            return;
+        }
+    } else if (t==T_EXNREF && m->ntags) {
+        putseed(p, first, 0);
+        putopi(b, 0x10, m->nfuncs + m->ngc + below(s, m->ntags));
+        return;
+    }
+    for (i32 h = 0; isgc(as) && h<m->ngc; h++) {
+        if (fitsalloc(m, h, as)) cand[n++] = h;
+    }
+    i32 k = isgc(as) && n+i31 ? below(s, n + i31) : -1;
+    if (k < 0) {
+        putop(b, 0xd0);
+        putheaptype(b, t);
+        return;
+    } else if (k == n) {
+        putopi(b, 0x20, 0);
+        putop(b, 0xfb1c);                   // ref.i31
+    } else if ((p->same || !isgcconcrete(as)) && !below(s, 4)) {
+        b32 array = m->gctypes[cand[k]].array;
+        if (array) putconst(b, 0x41, below(s, 4));
+        putopi(b, array ? 0xfb07 : 0xfb01, p->again + cand[k]);
+    } else {
+        putseed(p, first, some);
+        putopi(b, 0x10, m->nfuncs + cand[k]);
+        if (some) putop(b, 0xd4);           // ref.as_non_null
+    }
+    if (as != t) {
+        putop(b, 0xfb1b);                   // extern.convert_any
+    }
+}
+
+// Make one difference in the GC types' rec group, if where this looks
+// there can be one: whether a type is final, a field's mutability, or a
+// reference to one of its types
+static b32 altergroup(Module *m, Stream *s)
+{
+    i32     h      = below(s, m->ngc);
+    GcType *t      = m->gctypes + h;
+    b32     parent = 0;
+    for (i32 i = 0; i < m->ngc; i++) {
+        parent |= m->gctypes[i].super == h+1;
+    }
+    i32 k = below(s, 4);
+    for (i32 i = 0; !k && i<m->ntypes; i++) {
+        Decl *d = m->decls + i;
+        if (d->place==PL_GROUP && !d->super && !d->open &&
+            nearmiss(m, s, m->types+i)) {
+            return 1;
+        }
+    }
+    if (parent || (k>1 && (t->super || !t->nf))) {
+        return 0;
+    } else if (k < 2) {
+        t->open = !t->open;
+        return 1;
+    }
+    k = below(s, t->nf);
+    if (isgcconcrete(t->f[k]) && m->ngc>1) {
+        t->f[k] = (u8)(T_GCREF + (gcidx(t->f[k]) + 1)%m->ngc);
+    } else {
+        t->mut[k] = !t->mut[k];
+    }
+    return 1;
+}
+
+// Write that group again, as encode does, its first type's index first.
+static void putagain(Buf *sec, Maker *p, i32 first)
+{
+    static GcType gctypes[MAXGC];
+    static Type   types[MAXTYPES];
+    Module *m = p->m;
+    memcpy(gctypes, m->gctypes, sizeof(gctypes));
+    memcpy(types, m->types, sizeof(types));
+    p->same  = below(&p->s, 2) || !altergroup(m, &p->s);
+    p->again = first + (m->recfirst ? m->nrec : 0);
+    for (i32 i = 0; i < m->ntypes; i++) {
+        if (m->decls[i].place == PL_GROUP) {
+            typeindexes[i] += p->again - gcbase;
+        }
+    }
+    gcbase = p->again;
+    putbyte(sec, 0x4e);
+    putuleb(sec, (u64)(m->ngc + m->nrec));
+    if (m->recfirst) putfunctypes(sec, m, PL_GROUP);
+    putgctypes(sec, m);
+    if (!m->recfirst) putfunctypes(sec, m, PL_GROUP);
+    memcpy(m->gctypes, gctypes, sizeof(gctypes));
+    memcpy(m->types, types, sizeof(types));
+    settypeindex(m);
+}
+
+static iz makermodule(u8 *dst, Module *m, Bytes wasm, Stream s, Arena scratch)
+{
+    Buf     out  = {dst, 0, MAXOUT};
+    Buf     sec  = newbuf(&scratch, 1<<16);
+    Maker   p    = {m, s, newbuf(&scratch, 1<<14), 0, 0};
+    Buf    *body = &p.b;
+    Typesec ts   = typesof(m, wasm);
+    i32     nown = m->ngc + m->ntags + m->nfuncs;
+    u8      param[] = {T_I32};
+    putmagic(&out);
+
+    putuleb(&sec, (u64)(ts.ngroups + m->ngc + 1 + m->nfuncs + (m->ngc>0)));
+    putbytes(&sec, ts.groups.data, ts.groups.len);
+    for (i32 h = 0; h <= m->ngc; h++) {
+        u8 r[] = {h<m->ngc ? (u8)(T_GCREF + h) : (u8)T_EXNREF};
+        puttype(&sec, param, 1, r, 1);
+    }
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        u8  r[MAXPARAMS];
+        i32 n = madetypes(m, i, r);
+        puttype(&sec, param, 1, r, n);
+    }
+    if (m->ngc) {
+        putagain(&sec, &p, ts.ntypes + m->ngc + 1 + m->nfuncs);
+    }
+    putsection(&out, 1, &sec);
+
+    putuleb(&sec, (u64)(m->nfuncs + m->ntags));
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        putimport(&sec, "smith", "f", i, 0);
+        putuleb(&sec, (u64)typeindex(m->funcs[i].type));
+    }
+    for (i32 i = 0; i < m->ntags; i++) {
+        putimport(&sec, "smith", "tag", i, 4);
+        putbyte(&sec, 0);
+        putuleb(&sec, (u64)typeindex(m->tags[i].type));
+    }
+    putsection(&out, 2, &sec);
+
+    putuleb(&sec, (u64)nown);
+    for (i32 i = 0; i < nown; i++) {
+        i32 t = i<m->ngc ? i : i<m->ngc+m->ntags ? m->ngc : i-m->ntags+1;
+        putuleb(&sec, (u64)(ts.ntypes + t));
+    }
+    putsection(&out, 3, &sec);
+
+    putuleb(&sec, (u64)m->ngc);             // the object made last, of each
+    for (i32 h = 0; h < m->ngc; h++) {
+        putvaltype(&sec, (u8)(T_GCREF + h));
+        putbyte(&sec, 1);
+        putinit(&sec, 0xd0, T_GCREF + h);
+    }
+    putsection(&out, 6, &sec);
+
+    putuleb(&sec, (u64)m->nfuncs);
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        putexport(&sec, "m", i, 0, m->nfuncs + m->ngc + m->ntags + i);
+    }
+    putsection(&out, 7, &sec);
+    putdeclared(&out, &sec, 0, m->nfuncs);
+
+    putuleb(&sec, (u64)nown);
+    for (i32 h = 0; h < m->ngc; h++) {
+        GcType *t = m->gctypes + h;
+        putuleb(body, 1);
+        putuleb(body, 1);
+        putvaltype(body, (u8)(T_GCNN + h));
+        putopi(body, 0x02, 0x40);
+        putopi(body, 0x20, 0);
+        putop(body, 0x45);
+        putopi(body, 0x04, 0x40);
+        putop(body, 0xd0);
+        putheaptype(body, (u8)(T_GCREF + h));
+        putop(body, 0x0f);
+        putop(body, 0x0b);
+        putopi(body, 0x20, 0);
+        putconst(body, 0x41, 3);
+        putop(body, 0x71);
+        putopi(body, 0x0d, 0);
+        putopi(body, 0x23, h);
+        putopi(body, 0xd5, 0);             // br_on_null
+        putop(body, 0x0f);
+        putop(body, 0x0b);
+        i32 n = t->array ? 1 + below(&p.s, 4) : t->nf;
+        for (i32 k = 0; k < n; k++) {
+            putmade(&p, t->f[t->array ? 0 : k], 0);
+        }
+        putopi(body, t->array ? 0xfb08 : 0xfb00, gcbase + h);
+        if (t->array) putuleb(body, (u64)n);
+        putopi(body, 0x22, 1);
+        putopi(body, 0x24, h);
+        putopi(body, 0x20, 1);
+        putop(body, 0x0b);
+        putcode(&sec, body);
+    }
+    for (i32 i = 0; i < m->ntags; i++) {
+        Type *t = tagtype(m, i);
+        putuleb(body, 0);
+        putopi(body, 0x20, 0);
+        putop(body, 0x45);
+        putopi(body, 0x04, 0x40);
+        putopi(body, 0xd0, T_EXNREF);
+        putop(body, 0x0f);
+        putop(body, 0x0b);
+        putopi(body, 0x02, T_EXNREF);
+        putopi(body, 0x1f, 0x40);
+        putuleb(body, 1);
+        putopi(body, CL_CATCHALLREF, 0);
+        for (i32 k = 0; k < t->np; k++) {
+            putmade(&p, t->p[k], 0);
+        }
+        putopi(body, 0x08, i);
+        putop(body, 0x0b);
+        putop(body, 0x00);
+        putop(body, 0x0b);
+        putop(body, 0x0b);
+        putcode(&sec, body);
+    }
+    for (i32 i = 0; i < m->nfuncs; i++) {
+        u8  types[MAXPARAMS];
+        i32 n = madetypes(m, i, types);
+        putuleb(body, (u64)n);
+        for (i32 k = 0; k < n; k++) {
+            putuleb(body, 1);
+            putvaltype(body, types[k]);
+        }
+        for (i32 k = 0; k < n; k++) {
+            i32 j = below(&p.s, 4) ? k : below(&p.s, k+1);
+            if (j<k && refsub(m, types[j], types[k])) {
+                putopi(body, 0x20, 1 + j);
+            } else {
+                putmade(&p, types[k], 1);
+            }
+            putopi(body, 0x22, 1 + k);
+        }
+        putop(body, 0x0b);
+        putcode(&sec, body);
+    }
+    putsection(&out, 10, &sec);
+    putmodulename(&out, "maker");
+    return out.len;
+}
+
+// The driver's functions: its imports, smith's functions, the maker's for
+// them if there is one, then its own. The host module has the first imports
+// and the first of its own like it: they tell values.
 enum { D_NUM, D_FUNC, D_REF, D_MARK, D_HOST, D_NEWEXN, D_SMITH };
 enum {
     D_SEEV128, D_SEEREF, D_SEEEXN, D_MIX, D_REENTER, D_GROW, D_STATE, D_OWN,
 };
 
+static i32 driverown(Module *m)
+{
+    return D_SMITH + m->nfuncs + (hasmaker(m) ? m->nfuncs : 0);
+}
+
 // The driver's types, after smith's, then a block type per tag, the
-// harness's first
+// harness's first, and the maker's functions'
 enum {
     DT_VOID, DT_NUM, DT_FUNC, DT_REF, DT_MARK, DT_HOST, DT_NEWEXN, DT_V128,
     DT_EXN, DT_MIX, DT_I32, DT_TAGS,
@@ -2260,11 +3165,11 @@ static void putsee(Buf *b, i32 own, u8 t, i32 depth)
     case T_V128:
         putopi(b, 0x10, own + D_SEEV128);
         return;
-    case T_EXTERNREF:
+    case T_EXTERNREF: case T_NULLEXTERN:
         putconst(b, 0x41, 0);
         putopi(b, 0x10, own + D_SEEREF);
         return;
-    case T_EXNREF:
+    case T_EXNREF: case T_NULLEXN:
         if (depth < 0) {
             putopi(b, 0x20, 1);
             putconst(b, 0x41, 1);
@@ -2275,7 +3180,7 @@ static void putsee(Buf *b, i32 own, u8 t, i32 depth)
         putopi(b, 0x10, own + D_SEEEXN);
         return;
     }
-    if (isgc(t)) {
+    if (reftop(t) == T_ANYREF) {
         putop(b, 0xfb1b);           // extern.convert_any
         putconst(b, 0x41, 1);
         putopi(b, 0x10, own + D_SEEREF);
@@ -2386,8 +3291,10 @@ enum {
 // The module "host" of smith's imports (see the header): js.trap notes
 // that a trap is the host's. Its "thrown" tells an exception, when a start
 // function's ended the instantiation, so that there is no driver: js.raise
-// throws it.
-static iz hostmodule(u8 *dst, Module *m, Arena scratch)
+// throws it. When an echo or a tag is of a type that only smith's module's
+// type section has, it begins with that. Else it is one of a few, which
+// v8diff.mjs compiles once.
+static iz hostmodule(u8 *dst, Module *m, Bytes wasm, Arena scratch)
 {
     static struct {
         u8  p[4];
@@ -2429,7 +3336,7 @@ static iz hostmodule(u8 *dst, Module *m, Arena scratch)
         0, 0x20, 0, 0xd1, 0x04, 0x40, 0x10, HM_TRAP, 0x00, 0x0b, 0x20, 0,
         0x0a, 0x0b,
     };
-    static u8 newexn[]  = {                 // throw, and return the exnref
+    u8 newexn[]  = {                        // throw, and return the exnref
         1, 1, 0x69, 0x02, 7, 0x1f, 0x40, 1, 1, 0, 0, 0x20, 0, 0x08, 0,
         0x0b, 0x00, 0x0b, 0x21, 1, 0x1a, 0x20, 1, 0x0b,
     };
@@ -2437,7 +3344,7 @@ static iz hostmodule(u8 *dst, Module *m, Arena scratch)
         0, 0x02, T_EXNREF, 0x1f, 0x40, 1, 3, 0, 0x10, HM_RAISE, 0x0b, 0x00,
         0x0b, 0x41, DEPTH, 0x10, HM_SEEEXN, 0x0b,
     };
-    static struct {
+    struct {
         char const *name;
         u8          type;
         u8         *code;
@@ -2477,10 +3384,25 @@ static iz hostmodule(u8 *dst, Module *m, Arena scratch)
         if (!again) mems[nmems++] = i;
     }
 
+    i32 echoes[NECHOS] = {};                // imports, of 1 up
+    i32 nechoes = 0;
+    b32 smiths  = 0;
+    for (i32 i = 0; i < m->nhosts; i++) {
+        if (m->hosts[i] >= EHBASE) echoes[nechoes++] = i;
+    }
+    for (i32 i = 0; i < ntags; i++) {
+        Decl *d = m->decls + m->tags[tags[i]].type;
+        smiths |= !plaindecl(d) || d->place!=PL_BEFORE;
+    }
+    smiths |= nechoes > 0;
+    Typesec ts = smiths ? typesof(m, wasm) : Typesec{};
+    newexn[4] = (u8)(newexn[4] + ts.ntypes);        // below 64
+
     Buf out = {dst, 0, MAXOUT};
     Buf sec = newbuf(&scratch, 1<<16);
     putmagic(&out);
-    putuleb(&sec, (u64)(countof(types) + 2*ntags));
+    putuleb(&sec, (u64)(ts.ngroups + countof(types) + 2*ntags));
+    putbytes(&sec, ts.groups.data, ts.groups.len);
     for (i32 i = 0; i < countof(types); i++) {
         puttype(&sec, types[i].p, types[i].np, types[i].r, types[i].nr);
     }
@@ -2501,16 +3423,19 @@ static iz hostmodule(u8 *dst, Module *m, Arena scratch)
     putuleb(&sec, (u64)countof(js));
     for (i32 i = 0; i < countof(js); i++) {
         putimport(&sec, "js", js[i].name, -1, 0);
-        putuleb(&sec, js[i].type);
+        putuleb(&sec, (u64)(ts.ntypes + js[i].type));
     }
     putsection(&out, 2, &sec);
 
-    putuleb(&sec, (u64)(HM_HOSTS - HM_OWN + countof(funcs)));
-    putuleb(&sec, 11);                      // D_SEEV128, D_SEEREF, D_SEEEXN
-    putuleb(&sec, 10);
-    putuleb(&sec, 12);
+    putuleb(&sec, (u64)(HM_HOSTS - HM_OWN + countof(funcs) + nechoes));
+    putuleb(&sec, (u64)(ts.ntypes + 11));   // D_SEEV128, D_SEEREF, D_SEEEXN
+    putuleb(&sec, (u64)(ts.ntypes + 10));
+    putuleb(&sec, (u64)(ts.ntypes + 12));
     for (i32 i = 0; i < countof(funcs); i++) {
-        putuleb(&sec, funcs[i].type);
+        putuleb(&sec, (u64)(ts.ntypes + funcs[i].type));
+    }
+    for (i32 i = 0; i < nechoes; i++) {
+        putuleb(&sec, (u64)typeindex(m->hosttype[echoes[i]]));
     }
     putsection(&out, 3, &sec);
 
@@ -2524,16 +3449,21 @@ static iz hostmodule(u8 *dst, Module *m, Arena scratch)
 
     putuleb(&sec, (u64)(1 + ntags));
     putbyte(&sec, 0);
-    putuleb(&sec, 0);
+    putuleb(&sec, (u64)ts.ntypes);
     for (i32 i = 0; i < ntags; i++) {
         putbyte(&sec, 0);
-        putuleb(&sec, (u64)(countof(types) + ntags + i));
+        putuleb(&sec, (u64)(smiths ? typeindex(m->tags[tags[i]].type)
+                                   : countof(types) + ntags + i));
     }
     putsection(&out, 13, &sec);
 
-    putuleb(&sec, (u64)(countof(funcs) + nmems + 1 + ntags));
+    putuleb(&sec, (u64)(countof(funcs) + nechoes + nmems + 1 + ntags));
     for (i32 i = 0; i < countof(funcs); i++) {
         putexport(&sec, funcs[i].name, -1, 0, HM_HOSTS + i);
+    }
+    for (i32 i = 0; i < nechoes; i++) {
+        putexport(&sec, importspec(m->hosts[echoes[i]])->name, -1, 0,
+                  HM_HOSTS + countof(funcs) + i);
     }
     for (i32 i = 0; i < nmems; i++) {
         putexport(&sec, "mem", m->mems[mems[i]].name, 2, i);
@@ -2545,16 +3475,25 @@ static iz hostmodule(u8 *dst, Module *m, Arena scratch)
     putsection(&out, 7, &sec);
 
     Buf body = newbuf(&scratch, 1<<12);
-    putuleb(&sec, (u64)(HM_HOSTS - HM_OWN + countof(funcs)));
+    putuleb(&sec, (u64)(HM_HOSTS - HM_OWN + countof(funcs) + nechoes));
     putseev128(&body);
     putcode(&sec, &body);
     putseeref(&body, -1);
     putcode(&sec, &body);
-    putseeexn(&body, HM_OWN, m, tags, 1 + ntags, countof(types)-1);
+    putseeexn(&body, HM_OWN, m, tags, 1 + ntags,
+              ts.ntypes + (i32)countof(types) - 1);
     putcode(&sec, &body);
     for (i32 i = 0; i < countof(funcs); i++) {
         putuleb(&sec, (u64)funcs[i].len);
         putbytes(&sec, funcs[i].code, funcs[i].len);
+    }
+    for (i32 i = 0; i < nechoes; i++) {     // their parameters
+        putuleb(&body, 0);
+        for (i32 k = 0; k < m->types[m->hosttype[echoes[i]]].np; k++) {
+            putopi(&body, 0x20, k);
+        }
+        putop(&body, 0x0b);
+        putcode(&sec, &body);
     }
     putsection(&out, 10, &sec);
     putmodulename(&out, "host");
@@ -2604,15 +3543,46 @@ static void putarg(Buf *b, Arg *a)
     putbytes(b, bytes, 16);
 }
 
+// Locals for what the maker makes for function func: returns how many, each
+// a run of its own.
+static i32 putmadelocals(Buf *b, Module *m, i32 func)
+{
+    u8  types[MAXPARAMS];
+    i32 n = madetypes(m, func, types);
+    for (i32 i = 0; i < n; i++) {
+        putuleb(b, 1);
+        putvaltype(b, types[i]);
+    }
+    return n;
+}
+
+// Have it make them, of the seed on the stack, into n locals from first on.
+static void putmake(Buf *b, Module *m, i32 func, i32 first, i32 n)
+{
+    putopi(b, 0x10, D_SMITH + m->nfuncs + func);
+    for (i32 i = n-1; i >= 0; i--) {
+        putopi(b, 0x21, first + i);
+    }
+}
+
 // What reenter calls in V8, its own work (see it): param 0 its argument,
-// then locals k, the sum, a word and a v128
+// then locals k, the sum, a word and a v128, and the maker's
 static void putreenter(Buf *b, Module *m)
 {
-    i32 own = D_SMITH + m->nfuncs;
-    putuleb(b, 3);
+    i32 own    = driverown(m);
+    i32 nmade  = 0;
+    i32 first  = 5;
+    u8  types[MAXPARAMS];
+    for (i32 k = 0; k < m->nfuncs; k++) {
+        nmade += madetypes(m, k, types);
+    }
+    putuleb(b, (u64)(3 + nmade));
     putuleb(b, 1);  putbyte(b, T_I32);
     putuleb(b, 2);  putbyte(b, T_I64);
     putuleb(b, 1);  putbyte(b, T_V128);
+    for (i32 k = 0; k < m->nfuncs; k++) {
+        putmadelocals(b, m, k);
+    }
     putopi(b, 0x20, 0);
     putconst(b, 0x41, m->nfuncs);
     putop(b, 0x70);                         // i32.rem_u
@@ -2625,10 +3595,17 @@ static void putreenter(Buf *b, Module *m)
         putconst(b, 0x41, k);
         putop(b, 0x46);
         putopi(b, 0x04, 0x40);
+        nmade = madetypes(m, k, types);
+        if (nmade) {
+            putopi(b, 0x20, 0);
+            putmake(b, m, k, first, nmade);
+        }
         for (i32 i = 0; i < t->np; i++) {
             u8  p = t->p[i];
             i32 cand[MAXFUNCS];
-            if (p==T_I32 || p==T_F32) {
+            if (ismade(m, p)) {
+                putopi(b, 0x20, first++);
+            } else if (p==T_I32 || p==T_F32) {
                 putopi(b, 0x20, 0);
                 putconst(b, 0x41, i);
                 putop(b, 0x6a);
@@ -2728,32 +3705,21 @@ static void putstate(Buf *b, i32 own, Module *m, i32 nglobals)
 // The driver of a module, its bytes in wasm: "c0".. make the plan's
 // calls, "state" tells the globals and tables, and "reenter" and "grow"
 // serve the module's host.
-static iz drivermodule(u8 *dst, Module *m, Plan *plan, u8 *wasm, b32 twin,
+static iz drivermodule(u8 *dst, Module *m, Plan *plan, Bytes wasm, b32 twin,
                        Arena scratch)
 {
     Buf out  = {dst, 0, MAXOUT};
     Buf sec  = newbuf(&scratch, 1<<18);
     Buf body = newbuf(&scratch, 1<<16);
-    i32 own  = D_SMITH + m->nfuncs;
+    i32 own  = driverown(m);
+    i32 made = own - D_SMITH - m->nfuncs;   // the maker's functions
     b32 mem  = m->hasmem;
     b32 m64  = mem && (m->features & SMITH_M7) && m->mems[0].addr64;
     i32 nglobals = m->nglobals + twin + (twin && m->ntags);
     putmagic(&out);
 
-    // smith's types first, as they are, so that they keep their indexes
-    // and are the same types; its type section comes first
-    affirm(wasm[8] == 1);
-    u8 *p = wasm + 9;
-    i32 n[2] = {};                          // the section's bytes, groups
-    u8 *end = 0;
-    for (i32 k = 0; k < 2; k++) {
-        for (i32 shift = 0;; shift += 7) {
-            n[k] |= (*p & 0x7f) << shift;
-            if (!(*p++ & 0x80)) break;
-        }
-        end = k ? end : p + n[0];
-    }
-    i32 ntypes = m->ntypes + m->ngc;
+    Typesec ts     = typesof(m, wasm);
+    i32     ntypes = ts.ntypes;
     static struct {
         u8  p[2];
         i32 np;
@@ -2772,8 +3738,8 @@ static iz drivermodule(u8 *dst, Module *m, Plan *plan, u8 *wasm, b32 twin,
         {{T_I64, T_I64}, 2, {T_I64}, 1},    // DT_MIX
         {{T_I32}, 1, {T_I32}, 1},           // DT_I32
     };
-    putuleb(&sec, (u64)(n[1] + DT_TAGS + 1 + m->ntags));
-    putbytes(&sec, p, end - p);
+    putuleb(&sec, (u64)(ts.ngroups + DT_TAGS + 1 + m->ntags + made));
+    putbytes(&sec, ts.groups.data, ts.groups.len);
     for (i32 i = 0; i < DT_TAGS; i++) {
         puttype(&sec, extra[i].p, extra[i].np, extra[i].r, extra[i].nr);
     }
@@ -2782,10 +3748,14 @@ static iz drivermodule(u8 *dst, Module *m, Plan *plan, u8 *wasm, b32 twin,
     for (i32 i = 0; i < m->ntags; i++) {
         puttype(&sec, 0, 0, tagtype(m, i)->p, tagtype(m, i)->np);
     }
+    for (i32 i = 0; i < made; i++) {
+        u8  types[MAXPARAMS];
+        i32 n = madetypes(m, i, types);
+        puttype(&sec, hosttagtype, 1, types, n);
+    }
     putsection(&out, 1, &sec);
 
-    putuleb(&sec, (u64)(D_SMITH + m->nfuncs + nglobals + m->ntables + mem +
-                        1 + m->ntags));
+    putuleb(&sec, (u64)(own + nglobals + m->ntables + mem + 1 + m->ntags));
     static char const *js[] = {"num", "func", "ref", "mark", "host"};
     for (i32 i = 0; i < countof(js); i++) {
         putimport(&sec, "js", js[i], -1, 0);
@@ -2795,7 +3765,11 @@ static iz drivermodule(u8 *dst, Module *m, Plan *plan, u8 *wasm, b32 twin,
     putuleb(&sec, (u64)(ntypes + DT_NEWEXN));
     for (i32 i = 0; i < m->nfuncs; i++) {
         putimport(&sec, "smith", "f", i, 0);
-        putuleb(&sec, (u64)m->funcs[i].type);
+        putuleb(&sec, (u64)typeindex(m->funcs[i].type));
+    }
+    for (i32 i = 0; i < made; i++) {
+        putimport(&sec, "maker", "m", i, 0);
+        putuleb(&sec, (u64)(ntypes + DT_TAGS + 1 + m->ntags + i));
     }
     for (i32 i = 0; i < nglobals; i++) {
         if (i < m->nglobals) {
@@ -2831,7 +3805,7 @@ static iz drivermodule(u8 *dst, Module *m, Plan *plan, u8 *wasm, b32 twin,
     for (i32 i = 0; i < m->ntags; i++) {
         putimport(&sec, "smith", "tag", i, 4);
         putbyte(&sec, 0);
-        putuleb(&sec, (u64)m->tags[i].type);
+        putuleb(&sec, (u64)typeindex(m->tags[i].type));
     }
     putsection(&out, 2, &sec);
 
@@ -2853,14 +3827,7 @@ static iz drivermodule(u8 *dst, Module *m, Plan *plan, u8 *wasm, b32 twin,
     }
     putsection(&out, 7, &sec);
 
-    putuleb(&sec, 1);                       // (elem declare func ...)
-    putbyte(&sec, 3);
-    putbyte(&sec, 0);
-    putuleb(&sec, (u64)m->nfuncs);
-    for (i32 i = 0; i < m->nfuncs; i++) {
-        putuleb(&sec, (u64)(D_SMITH + i));
-    }
-    putsection(&out, 9, &sec);
+    putdeclared(&out, &sec, D_SMITH, m->nfuncs);
 
     putuleb(&sec, (u64)(D_OWN + plan->n));
     putseev128(&body);                      // D_SEEV128
@@ -2906,15 +3873,27 @@ static iz drivermodule(u8 *dst, Module *m, Plan *plan, u8 *wasm, b32 twin,
     for (i32 i = 0; i < plan->n; i++) {     // D_OWN and up: "c0"..
         Planned *c = plan->calls + i;
         Type    *t = m->types + m->funcs[c->func].type;
-        putuleb(&body, 0);
+        u8  types[MAXPARAMS];
+        i32 nmade = madetypes(m, c->func, types);
+        putuleb(&body, (u64)nmade);
+        putmadelocals(&body, m, c->func);
         putopi(&body, 0x02, T_EXNREF);
         putopi(&body, 0x1f, 0x40);
         putuleb(&body, 1);
         putopi(&body, CL_CATCHALLREF, 0);
         putconst(&body, 0x41, BUDGET);
         putopi(&body, 0x24, m->special);
-        for (i32 k = 0; k < t->np; k++) {
-            putarg(&body, c->args+k);
+        if (nmade) {
+            putconst(&body, 0x41, (i32)c->seed);
+            putmake(&body, m, c->func, 0, nmade);
+        }
+        for (i32 k = 0, j = 0; k < t->np; k++) {
+            if (c->args[k].kind == A_MADE) {
+                putopi(&body, 0x20, j);
+            } else {
+                putarg(&body, c->args+k);
+            }
+            j += ismade(m, t->p[k]);
         }
         putopi(&body, 0x10, D_SMITH + c->func);
         putmark(&body, SAY_OK);
@@ -2961,7 +3940,8 @@ static void writemodule(char const *name, u8 *p, iz len)
     printf("\"");
 }
 
-// The record of seed n
+// The record of seed n. One module in four has none of smith's newer
+// features (SMITH_MORE), the others one or both.
 static void record(u64 n, u32 features)
 {
     static char name[64];           // for smith.cpp's check
@@ -2976,21 +3956,43 @@ static void record(u64 n, u32 features)
     for (iz i = 0; i < len; i++) {
         in[i] = (u8)drawbits(&s, 1);
     }
-    in[0] = (u8)((in[0] & 0x7f) | (below(&s, 3) ? 0x80 : 0));   // GC more
+    i32 more = below(&s, 4);
+    b32 lead = more != 0;
+    in[lead] = (u8)((in[lead] & 0x7f) | (below(&s, 3) ? 0x80 : 0));
+    if (lead) {                     // the bit above is GC's: often too
+        in[0] = (u8)(SMITH_LEADMORE | more);
+    }
     Src     src = {in, len, 0};
     Module *m   = alloc<Module>(&a);
     m->cfg.features = features;
     genmodule(m, &src, &a);
     adapt(m, &s, &a);
-    b32  twin = below(&s, 2);
-    u8  *wasm = alloc<u8>(&a, MAXOUT);
-    iz   size = encode(wasm, m, twin, a);
+    b32   twin  = below(&s, 2);
+    Bytes wasm  = {alloc<u8>(&a, MAXOUT), 0};
+    Bytes maker = {};
+    wasm.len  = encode(wasm.data, m, twin, a);
     Plan plan = makeplan(m, &s);
+    if (hasmaker(m)) {              // apart from s, which goes on
+        Stream ms  = s;
+        ms.rng     = mix64(0x101, n);
+        maker.data = alloc<u8>(&a, MAXOUT);
+        maker.len  = makermodule(maker.data, m, wasm, ms, a);
+    }
 
-    Mode modes[2] = {{"gc", 1, 0, 0}, {"nogc", 0, 0, 0}};
-    if (m->ngc) {
-        modes[1] = Mode{"stress", 1, below(&s, 4), 0};
+    Mode modes[2] = {
+        {"gc", 1, 0, 0, SC_NONE, 0}, {"nogc", 0, 0, 0, SC_NONE, 0},
+    };
+    if (m->ngc && below(&s, 2)) {
+        modes[1] = Mode{"stress", 1, below(&s, 4), 0, SC_NONE, 0};
         modes[1].young = modes[1].stress ? 0 : 4096;
+    } else if (m->ngc) {
+        modes[1] = Mode{"stops", 1, 0, 0, SC_MAJOR + below(&s, 3), 0};
+        modes[1].young = below(&s, 2) ? 0 : 4096;
+    } else if (m->ntags && below(&s, 2)) {
+        modes[1] = Mode{"stops", 0, 0, 0, SC_EXN, 0};
+    }
+    if (!modes[1].stops && m->ntags) {
+        modes[1].litters = below(&s, 2);
     }
     static Text texts[countof(modes)];
     i32 nruns = 0;                  // one, if that shows a fault already
@@ -3001,13 +4003,17 @@ static void record(u64 n, u32 features)
             check(!!t->data, "out of memory");
         }
         t->len = 0;
-        going  = runmode(t, m, &plan, wasm, size, modes+nruns, nruns, s);
+        going  = runmode(t, m, &plan, wasm, maker, modes+nruns, nruns, s);
     }
 
     printf("{\"seed\":%llu", n);
-    writemodule("wasm", wasm, size);
+    writemodule("wasm", wasm.data, wasm.len);
+    if (maker.len) {
+        writemodule("maker", maker.data, maker.len);
+    }
+    settypeindex(m);                // the peer had it (peermodule)
     u8 *dst = alloc<u8>(&a, MAXOUT);
-    writemodule("host", dst, hostmodule(dst, m, a));
+    writemodule("host", dst, hostmodule(dst, m, wasm, a));
     writemodule("driver", dst, drivermodule(dst, m, &plan, wasm, twin, a));
     printf(",\"plan\":[");
     for (i32 i = 0; i < plan.n; i++) {
@@ -3023,6 +4029,7 @@ static void record(u64 n, u32 features)
                texts[1].data);
     }
     printf("]}\n");
+    fflush(stdout);                 // the next module may end the program
 }
 
 int main(int argc, char **argv)
@@ -3041,6 +4048,10 @@ int main(int argc, char **argv)
     u64 count = strtoull(argv[i+1], 0, 0);
     hostfuncs[H_REENTER] = reenter;
     hostfuncs[H_GROW]    = grow;
+    hostfuncs[H_REFS]    = littering<hostrefs>;
+    exnhostfuncs[XH_THROW]   = littering<hostexnthrow>;
+    exnhostfuncs[XH_RETHROW] = littering<hostexnrethrow>;
+    exnhostfuncs[XH_NEWEXN]  = littering<hostexnnew>;
 
     // The peer (smith_tail.cpp) is one module for all
     Arena   a  = inputarena();

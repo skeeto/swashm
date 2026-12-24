@@ -4833,7 +4833,7 @@ contract).
 | `smith-census-m9`, `smith-census-m9-recurse` | with M9's features too (`-w`, M8's included), also `call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null`, `br_on_non_null`, declared subtypes, explicit rec groups and non-null locals, each at least 8 times in 3000 modules: the CTest proof that smith generates M9's features (§11); no `-diff`, wasm3 having no typed references |
 | `smith-census-m10`, `smith-census-m10-recurse` | with M10's too (`-v`, M9's included), also `throw`, `throw_ref`, `try_table`, each clause kind and `ref.is_null` of an exnref in code that may run, and modules with exnref locals, globals, tables and params, defined tags, the host's tag and `tag<k>` imports, and each exception host (smith_exn.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone, since no body runs; no `-diff`, as for M9 |
 | `smith-census-m11`, `smith-census-m11-recurse` | with M11's GC too (`-u`, M10's included), also every 0xFB instruction and `ref.eq` in code that may run (the reader aside), and modules with declared GC subtypes, allocating GC globals, GC tables and segments with allocating items (smith_gc.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone; no `-diff`, as for M9 |
-| `v8diff` | `fuzz/v8diff.mjs` on 2,000 of smith's modules (§9.5): swashm and V8 agree on all that they do, the second engine for GC, exceptions and typed function references; where node is found at configure time and its V8 has all of 3.0 (`--probe`), else a message says why not |
+| `v8diff` | `fuzz/v8diff.mjs` on 1,700 of smith's modules (§9.5): swashm and V8 agree on all that they do, the second engine for GC, exceptions and typed function references; where node is found at configure time and its V8 has all of 3.0 (`--probe`), else a message says why not |
 | `smith-census-more`, `smith-census-more-recurse` | with smith's own later features too (`-g`, M11's included), also calls, `call_indirect`, `call_ref`, tail calls, blocks, throws and catch clauses at function types that name the GC types, and modules with each way such a type comes to be there (smith_rec.cpp), and each of the shapes of smith_shape.cpp, each at least 8 times in 4000 modules; with `-r` the module items and the shapes; no `-diff`, as for M9 |
 | `gate-oom/spec2`, `gate-oom/spec3`, `gate-oom/wast` | G-oom (§9.7, M4; spec3 M6): `fuzz_oom`'s sweep over the converted spec2 and spec3 trees and `tests/wast`; not under a cross-compiling emulator |
 | `fuzz-seeds/*`, `fuzz-seeds/spec3/*` | `fuzz_load` and `fuzz_json` replaying every module and script of the converted spec2 and spec3 trees (spec3 M6) |
@@ -4975,13 +4975,39 @@ function and offset.
   writes, copies, reads and compares objects, tests, casts and branches
   on references of all four hierarchies, or throws to handlers of any
   kind. A global's constant expression makes an object, too.
+- **smith's newer modules.** Three of four have function types that name
+  the GC types (`smith_rec.cpp`), shapes (`smith_shape.cpp`) or both.
+  Code put between the instructions of a shape would undo it, and so
+  would another use for its drops. So with shapes three functions of four
+  get none of that code but a look at their locals at the end, and keep
+  their drops. Their addresses, indexes, nulls and NaNs are still made
+  fit, which puts code before one instruction in 20 and leaves at least
+  three of four shapes of each kind whole. The modules also get types
+  that are like one of theirs but for one thing, as whether a parameter
+  may be null, or but for their place in a rec group, and casts and
+  `call_indirect`s ask for those.
 - **Runs.** One with `SWASHM_F_GC`. The other is without it for a module
   that has no GC, since exnrefs are traced another way there, and else
-  under stress or with a young generation of 4 KiB.
+  under stress or with a young generation of 4 KiB. In half of the
+  modules with GC or exceptions the other run stops at its charges
+  instead, and each stop collects. In half of the others, if they have
+  tags, the host makes and drops 64 KiB of exceptions before each call,
+  and as its functions return, so that swashm collects there, with little
+  but the arguments or the results as roots (§11.7). smith's modules
+  throw too few for that. The heap verifier checks what stress and stops
+  collect, so a lost reference mostly ends the program there, before V8
+  has a say. The modules before that one are still compared, and the
+  script says at which seed the program ended.
 - **Values.** JavaScript holds no `v128`, no exnref and no NaN's payload.
   So a second module, the driver, imports what the first exports, makes
   the calls and tells the results word by word, objects through smith's
-  reader, and a third has the host functions, as Wasm.
+  reader, and a third has the host functions, as Wasm. A fourth, the
+  maker, makes the objects and exceptions that calls get as arguments,
+  all that a `(ref $g)` parameter takes. It declares smith's rec groups
+  itself and runs in swashm too, so there as well two instances have to
+  agree on which types are the same. It declares the GC types' group a
+  second time, half the time with one difference, and gives smith's code
+  objects of both.
 - **What may differ.** No call goes uncompared. Running out of fuel, stack
   or memory is a fault, since no module comes near it: with all three
   excluded at first, a handler that covered one instruction too many made
@@ -4994,16 +5020,26 @@ function and offset.
   function throws a tag of the module's own, JavaScript can't get at the
   tag, so only that much is compared. And swashm's host can't tell a
   reference in a box (§11.8) from another until it is an `externref`.
+  V8 has no fuel, so a fault in what a collection costs shows in
+  `fuzz_gc` alone, such as an `xrefclash` that always says no.
+- **smith's harness** gives some imports a type that isn't theirs, an echo
+  or a tag in the GC types' rec group whose signature names none of the
+  module's types. That must fail to link, and then they get their own.
+  And its echo functions leave null in place of their arguments when they
+  yield. swashm puts back only what a collection can move, and promises
+  nothing (`swashm_Call`), so a module that imports an echo of an
+  `i31ref` runs without yields.
 - **V8's optimizing compiler** runs only when asked for (`--no-liftoff`),
   and then alone. It misplaces a `throw_ref` of null and a host function's
   call, so their places aren't compared. And in 14.6, on arm64, it has a
   fault: a branch on `i32.wrap_i64` of an `i64.and` whose constant has
-  bits past the 32nd tests all 64. One module of 100,000 shows it.
-- **What the modules lack**, since smith does: declared GC types that
-  aren't nullable, and function types and tags that name a module's own GC
-  types. A constant expression's object has no `v128` operands and no
-  host's reference. And no object goes from one instance of swashm's to
-  another, which would have to agree on its type.
+  bits past the 32nd tests all 64. One of the first 100,000 modules
+  showed it, and none of 400,000 since they have smith's newer features.
+- **What the modules lack**: a field of a GC type that isn't nullable, as
+  all of smith's have a default. A constant expression's object has no
+  `v128` operands and no host's reference. The maker gives no functions,
+  so all come from smith's module or the host. And a host function
+  returns no object but an argument, which its caller's frame holds, too.
 - **Relaxed SIMD** is compared on arm64 alone, where V8 gives what swashm
   defines, and without `madd`, `nmadd` and the dot products.
 
