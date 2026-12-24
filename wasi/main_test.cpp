@@ -1127,6 +1127,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/deep.wasm",   {dap_deep,   countof(dap_deep)}},
         {"prog/stdio.wasm",  {dap_stdio,  countof(dap_stdio)}},
         {"prog/create.wasm", {dap_create, countof(dap_create)}},
+        {"prog/args.wasm",   {dap_args,   countof(dap_args)}},
         {"prog/empty.wasm",  "\0asm\1\0\0\0"},
         {"prog/in.txt",      "in\xe2\x82"},
     };
@@ -2107,6 +2108,27 @@ static void testdap(Fixture *t)
 {"command":"variables","body":{"variables":[{"name":"fuel","value":"99998*"}]}}
 {"command":"evaluate","body":{"result":"99998*"}}
 {"command":"disconnect","success":true}
+)J");
+
+    dap("arguments, the command line's", "--dap prog/args.wasm a b", R"J(
+{"command":"launch","arguments":{}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"output","body":{"output":"prog/args.wasm\u0000a\u0000b\u0000"}}
+)J");
+
+    dap("arguments, launch's", "--dap prog/args.wasm a b", R"J(
+{"command":"launch","arguments":{"args":["x"]}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"output","body":{"output":"prog/args.wasm\u0000x\u0000"}}
+)J");
+
+    dap("arguments, another program's", "--dap prog/calc.wasm a b", R"J(
+{"command":"launch","arguments":{"program":"prog/args.wasm"}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"output","body":{"output":"prog/args.wasm\u0000"}}
 )J");
 
     dap("entry", "", R"J(

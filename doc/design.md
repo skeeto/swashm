@@ -16650,3 +16650,7 @@ Additions from the review of this design, binding on implementers:
     and `stopOnEntry` and `noDebug` be booleans. An unknown argument of
     `launch` itself has to pass, since editors add their own.
     `wasi-unit`'s `dap`, "launch errors" and "a read-only mount".
+  - **`launch`'s `args` needed a `program`**, since M15: given without one,
+    for the program on the command line, they were ignored, and it ran
+    with the command line's ARGs. They now replace those. `wasi-unit`'s
+    `dap`, "arguments, launch's".

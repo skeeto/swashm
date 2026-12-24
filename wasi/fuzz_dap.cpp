@@ -47,6 +47,7 @@ static Str programs[] = {
     "prog/nans.wasm", "prog/sigs.wasm", "prog/refs.wasm",
     "prog/order.wasm", "prog/ops.wasm", "prog/mounts.wasm",
     "prog/deep.wasm", "prog/empty.wasm", "prog/create.wasm",
+    "prog/stdio.wasm", "prog/args.wasm",
     "prog/in.txt", "prog/none.wasm",
 };
 

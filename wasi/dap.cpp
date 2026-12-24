@@ -3404,22 +3404,26 @@ static Str launchoptions(Dap *d, Json *a, Options *o)
         }
     }
 
-    Str program = jsonstr(a, "program");
+    // Without a program, the command line's, with its arguments unless
+    // there are some
+    Str   program = jsonstr(a, "program");
+    Json *args    = jsonget(a, "args");
+    args = args && args->type==JSON_ARRAY ? args : 0;
     if (program.data) {
-        Json *args = jsonget(a, "args");
-        iz    n    = args && args->type==JSON_ARRAY ? args->len : 0;
-        o->path    = dupstr(perm, program);
-        o->args    = alloc<Str>(perm, n+1);
+        o->path = dupstr(perm, program);
+    } else if (!o->path.data) {
+        return "launch: no program";
+    }
+    if (program.data || args) {
+        o->args    = alloc<Str>(perm, (args ? args->len : 0) + 1);
         o->nargs   = 1;
         o->args[0] = o->path;
-        for (Json *j = n ? args->child : 0; j; j = j->next) {
+        for (Json *j = args ? args->child : 0; j; j = j->next) {
             if (j->type != JSON_STRING) {
                 return "launch: args holds a non-string";
             }
             o->args[o->nargs++] = dupstr(perm, j->str);
         }
-    } else if (!o->path.data) {
-        return "launch: no program";
     }
 
     Json *mounts = jsonget(a, "mounts");

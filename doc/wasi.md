@@ -177,7 +177,8 @@ directory read-write, and a path or an argument with a NUL in it.
 
 Options before `--dap` are defaults: `launch`'s mounts and variables add
 to them, and its fuel replaces `-f`. A FILE.wasm and ARGs after `--dap`
-are the default program, so `launch` may leave them out.
+are the default program, so `launch` may leave them out, or give other
+`args` for it.
 
 For [nvim-dap][], an adapter and a configuration:
 
