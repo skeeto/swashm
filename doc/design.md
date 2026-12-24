@@ -2165,8 +2165,14 @@ use more than 25% of its budget.
   "zero byte expected", and for the data count and tag sections
   "malformed section id"), and sometimes INVALID ("multiple memories").
   That is how a 2.0 mask reproduces the 29 verdicts that changed in 3.0
-  (TE §5.6). `test_features` in `tests/api.c` is the table: 67 modules,
+  (TE §5.6). `test_features` in `tests/api.c` is the table: 69 modules,
   each with one thing of one feature, loaded without it.
+- **Segments without `POSTMVP`**: in 1.0 the number that starts an
+  element or data segment is its table's or memory's index. Bulk memory
+  made that number the segment's kind, since it could only be 0. So a
+  segment of kind 1 has index 1 without it: "unknown memory 1", or valid
+  with `MULTIMEMORY` and two memories, unless the rest isn't a segment
+  of 1.0 at all.
 - **Dependencies are normalized at load**:
   - `RELAXEDSIMD` brings `SIMD`;
   - `FUNCREFS` and `EXCEPTIONS` bring `POSTMVP`, and `EXCEPTIONS`
@@ -17457,3 +17463,10 @@ Additions from the review of this design, binding on implementers:
     (`GR_START`). To ask the type that the id at its end names is as
     exact, but `gc_tree` took 0.7% more instructions and `gc_young` 1.3%;
     the bit takes none. `unit_gcstart`.
+  - **A segment for table or memory 1 was MALFORMED to Wasm 1.0**, that
+    is with `SWASHM_F_POSTMVP` off, since M1: "malformed data segment
+    kind". There are no kinds in 1.0. The number is an index, so the
+    module is well-formed and INVALID, "unknown memory 1" (§5.6). A
+    module with a passive segment now gets what 1.0 makes of its bytes,
+    which can be either: `(data "")` is still MALFORMED, its offset
+    without an end. `unit_segments`, `test_features`.

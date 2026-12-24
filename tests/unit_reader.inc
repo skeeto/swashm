@@ -666,8 +666,6 @@ static void unit_segments()
     expect(r.module && r.module->elems[0].type==VT_EXTERNREF);
     MAL(MOD(SEGS, SEC(9, "\x01\x08")), "malformed elements segment kind");
     MAL(MOD(SEGS, SEC(9, "\x01\x01\x01\x00")), "malformed element kind");
-    MAL(MODX(SWASHM_F_MVP, 0, SEGS, SEC(9, "\x01\x01\x00\x00")),
-        "malformed elements segment kind");
     MAL(MOD(SEGS, SEC(9, "\x01\x05\x7f\x00")), "malformed reference type");
     OK(MOD(SEGS, SEC(9, "\x01\x81\x00\x00\x00")));  // a padded flag
     INV(MOD(SEGS, SEC(9, "\x01\x02\x01\x41\x00\x0b\x00\x00")),
@@ -684,6 +682,16 @@ static void unit_segments()
         "constant expression required");
     INV(MOD(SEGS, SEC(9, "\x01\x01\x00\x01\x09")), "unknown function 9");
     INV(MOD(SEGS, SEC(9, "\x01\x05\x70\x01\x23\x00\x0b")), "unknown global 0");
+
+    // To Wasm 1.0 the first number is the table's index, not a kind
+    r = MODX(SWASHM_F_MVP, 0, SEGS, SEC(9, "\x01\x01\x41\x00\x0b\x00"));
+    expect(unitverdict(r, SWASHM_INVALID, "unknown table 1"));
+    expect(r.offset == unitlen-5);
+    INV(MODX(SWASHM_F_MVP, 0, SEGS, SEC(9, "\x01\x08\x41\x00\x0b\x00")),
+        "unknown table 8");
+    OK(MODX(SWASHM_F_MVP, 0, SEGS, SEC(9, "\x01\x80\x00\x41\x00\x0b\x00")));
+    MAL(MODX(SWASHM_F_MVP, 0, SEGS, SEC(9, "\x01\x01\x00\x00")),
+        "unexpected end of section or function");   // no end in the offset
 
     // Data segments
     r = MODX(0, SWASHM_LOAD_BORROW, SEGS,
@@ -707,8 +715,6 @@ static void unit_segments()
         expect((byte *)ds[0].bytes.data >= unitperm);
     }
     MAL(MOD(SEGS, SEC(11, "\x01\x03\x00")), "malformed data segment kind");
-    MAL(MODX(SWASHM_F_MVP, 0, SEGS, SEC(11, "\x01\x01\x00")),
-        "malformed data segment kind");
     MAL(MOD(SEGS, SEC(11, "\x01\x01\x02" "a")),
         "unexpected end of section or function");
     MAL(MOD(SEGS, SEC(11, "\x01\x01\x04" "a")), "length out of bounds");
@@ -716,6 +722,26 @@ static void unit_segments()
     INV(MOD(SEGS, SEC(11, "\x01\x02\x01\x42\x00\x0b\x00")), "unknown memory 1");
     INV(MOD(SEGS, SEC(11, "\x01\x00\x42\x00\x0b\x00")), "type mismatch");
     INV(MOD(SEC(11, "\x01\x00\x41\x00\x0b\x00")), "unknown memory 0");
+
+    // To Wasm 1.0 it is the memory's index, which may be another one with
+    // multiple memories
+    r = MODX(SWASHM_F_MVP, 0, SEGS, SEC(11, "\x01\x01\x41\x00\x0b\x00"));
+    expect(unitverdict(r, SWASHM_INVALID, "unknown memory 1"));
+    expect(r.offset == unitlen-5);
+    INV(MODX(SWASHM_F_MVP, 0, SEGS, SEC(11, "\x01\x03\x41\x00\x0b\x00")),
+        "unknown memory 3");
+    OK(MODX(SWASHM_F_MVP, 0, SEGS, SEC(11, "\x01\x80\x00\x41\x00\x0b\x00")));
+    MAL(MODX(SWASHM_F_MVP, 0, SEGS, SEC(11, "\x01\x01\x00")),
+        "unexpected end of section or function");   // no end in the offset
+    r = MODX(SWASHM_F_MVP | SWASHM_F_MULTIMEMORY, 0,
+             SEC(5, "\x02\x00\x01\x00\x01"),
+             SEC(11, "\x01\x01\x41\x00\x0b\x02" "ab"));
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        DataSeg *ds = r.module->datas;
+        expect(ds[0].mode==SEG_ACTIVE && ds[0].memory==1);
+        expect(streq(ds[0].bytes, cstr("ab")));
+    }
 
     // "unknown <kind> <index>" as valid.ml words them, the index decimal
     // up to 9 and left off past that (messages are static)

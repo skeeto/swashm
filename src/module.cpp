@@ -1824,7 +1824,9 @@ static void startsection(Decode *d, Reader *r)
 // FUNCREFS the segment's type comes first, and kinds 0-3, a vector of
 // function indexes, are (ref func). In a GC module (M11) an item that is
 // no lone ref.null, ref.func or global.get is ITEM_EXPR, its expression
-// in exprs at its own index, made on the first one.
+// in exprs at its own index, made on the first one. Wasm 1.0, without
+// bulk memory, has no kinds: the number is the table's index, and kind
+// 0's form follows.
 static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
 {
     swashm_Module *m   = d->ld.m;
@@ -1832,7 +1834,10 @@ static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
     u32            flag = readu32(r);
     if (r->err->status) {
         return;
-    } else if (flag>7 || (flag && !(d->ld.features & SWASHM_F_POSTMVP))) {
+    } else if (!(d->ld.features & SWASHM_F_POSTMVP)) {
+        s->table = flag;
+        flag     = 0;
+    } else if (flag > 7) {
         failat(r, sat, SWASHM_MALFORMED, "malformed elements segment kind");
         return;
     }
@@ -1849,7 +1854,7 @@ static void elemsegment(Decode *d, Reader *r, ElemSeg *s, b32 kept)
     Pend tableerr = {};
     Pend offseterr = {};
     if (s->mode == SEG_ACTIVE) {
-        u8 *tat = r->beg;
+        u8 *tat = s->table ? sat : r->beg;
         if (flag & 2) {
             s->table = readu32(r);
         }
@@ -2143,6 +2148,8 @@ static void codesection(Decode *d, Reader *r)
     }
 }
 
+// The data segments. In Wasm 1.0 the number that starts one is its
+// memory's index, as in elemsegment.
 static void datasection(Decode *d, Reader *r)
 {
     swashm_Module *m  = d->ld.m;
@@ -2164,7 +2171,10 @@ static void datasection(Decode *d, Reader *r)
         *s = {};
         if (r->err->status) {
             return;
-        } else if (flag>2 || (flag && !(d->ld.features & SWASHM_F_POSTMVP))) {
+        } else if (!(d->ld.features & SWASHM_F_POSTMVP)) {
+            s->memory = flag;
+            flag      = 0;
+        } else if (flag > 2) {
             failat(r, sat, SWASHM_MALFORMED, "malformed data segment kind");
             return;
         }
@@ -2172,7 +2182,7 @@ static void datasection(Decode *d, Reader *r)
         Pend err = {};
         s->mode = flag==1 ? SEG_PASSIVE : SEG_ACTIVE;
         if (s->mode == SEG_ACTIVE) {
-            u8 *mat = r->beg;
+            u8 *mat = s->memory ? sat : r->beg;
             if (flag == 2) {
                 s->memory = readu32(r);
             }

@@ -3594,12 +3594,23 @@ static void test_features(void)
          W("\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x04\x04\x01\x70\x00"
            "\x01\x0a\x0e\x01\x0c\x00\x41\x00\x41\x00\x41\x00\xfc\x0e\x00"
            "\x00\x0b")},
-        // (data "")
-        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed data segment kind",
+        // (data ""), for memory 1 to Wasm 1.0, but it has no offset
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED,
+         "unexpected end of section or function",
          W("\x0b\x03\x01\x01\x00")},
-        // (elem func)
-        {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed elements segment kind",
+        // (elem func), for table 1 to Wasm 1.0, likewise
+        {POSTMVP, POSTMVP, SWASHM_MALFORMED,
+         "unexpected end of section or function",
          W("\x09\x04\x01\x01\x00\x00")},
+        // (data "\00\0b\3e----..."), 65 bytes, which Wasm 1.0 reads as 62
+        // for memory 1 at (i32.const 0)
+        {POSTMVP, POSTMVP, SWASHM_INVALID, "unknown memory 1",
+         W("\x0b\x44\x01\x01\x41\x00\x0b\x3e"
+           "-------------------------------"
+           "-------------------------------")},
+        // (table 1 funcref) (elem (i32.const 0) funcref), for table 4
+        {POSTMVP, POSTMVP, SWASHM_INVALID, "unknown table 4",
+         W("\x04\x04\x01\x70\x00\x01\x09\x06\x01\x04\x41\x00\x0b\x00")},
         // an empty data count section
         {POSTMVP, POSTMVP, SWASHM_MALFORMED, "malformed section id",
          W("\x0c\x01\x00")},
