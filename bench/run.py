@@ -124,7 +124,8 @@
 # Verdicts: a target's geomean test is judged only when all ten G-perf
 # kernels ran (naming fewer judges "every kernel" alone, and says so),
 # and a kernel that failed in either arm or engine, simd and hostcall
-# included, fails the verdict.
+# included, fails the verdict. --cost and --sessions count the kernels
+# that a run without names would have timed and this one didn't.
 #
 # Remote Windows host (§10.1's pinning on biron.local):
 #
@@ -582,13 +583,20 @@ def gperf():
     return [k for k, _, _ in KERNELS if in_gset(k)]
 
 
-def judge(target, rs, judged, failed, gmax, kmax, digits):
+def unrun(names):
+    """How a verdict on "every kernel" tells of those that a run without
+    names times and this one didn't, or "" if there are none."""
+    n = sum(by_default(k) and k not in names for k, _, _ in KERNELS)
+    return f"; {n} not run" if n else ""
+
+
+def judge(target, rs, judged, failed, gmax, kmax, digits, left=""):
     """The verdict line on a target. rs maps kernels to their ratios;
     judged lists the kernels run that the target covers; failed, every
     kernel run that failed in either arm or engine, whether or not the
     target covers it. The geomean test needs the whole G-perf set: on
     fewer kernels it is left out, and the line says so. Any failure is
-    a FAIL, since "every kernel" was not measured."""
+    a FAIL, since "every kernel" was not measured. left is unrun's."""
     gset = gperf()
     full = all(k in judged for k in gset)
     tests = []
@@ -597,11 +605,11 @@ def judge(target, rs, judged, failed, gmax, kmax, digits):
     if kmax is not None:
         tests.append(f"every kernel <= {kmax:.2f}x")
     head = f"# {target} target, {' and '.join(tests)}"
-    partial = ""
+    partial = left
     if gmax is not None and not full:
         n = sum(k in judged for k in gset)
-        partial = (f";\n#   {n} of the {len(gset)} G-perf kernels ran, so "
-                   f"the geomean <= {gmax:.2f}x test is not judged")
+        partial += (f";\n#   {n} of the {len(gset)} G-perf kernels ran, so "
+                    f"the geomean <= {gmax:.2f}x test is not judged")
     if not tests:
         return f"# {target} target: no verdict{partial}"
     if failed:
@@ -1408,11 +1416,12 @@ def cost(args, names, table):
             print(f"# design §10.3 judges best of {GATE_REPS} at niceness 0 "
                   f"(--reps {GATE_REPS}); this is\n#   best of {args.reps} at "
                   f"niceness {os.nice(0)}")
-        print(judge("§10.3 session", rs, names, failed, gmax, kmax, digits))
+        print(judge("§10.3 session", rs, names, failed, gmax, kmax, digits,
+                    unrun(names)))
         print(f"# each kernel is judged by its median over {GATE_SESSIONS} "
               f"such sessions: --sessions")
         return 0 if ok else 1
-    line = judge("M5", rs, names, failed, gmax, kmax, 3)
+    line = judge("M5", rs, names, failed, gmax, kmax, 3, unrun(names))
     if line:
         print(line)
     return 0 if ok else 1
@@ -1562,7 +1571,7 @@ def gate(sessions, why=None):
     watch = [k for k in names if med[k] > GATE_WATCH]
     return (f"{head}: PASS (worst median {worst} {med[worst]:.{RDIGITS}f}x"
             + (f"; watch, above {GATE_WATCH:.2f}x: {', '.join(watch)}"
-               if watch else "") + ")")
+               if watch else "") + unrun(names) + ")")
 
 
 def combine(args):
@@ -1861,6 +1870,13 @@ def selftest():
         errs.append(f"subset judged a geomean: {got}")
     want(judge("M5", {"fib": 1.0}, ["fib"], [], 1.02, None, 3),
          "no verdict", "1 of the 10")
+    # A target without a geomean says how many it left out, too.
+    default = [k for k, _, _ in KERNELS if by_default(k)]
+    want(judge("M5", {"fib": 1.0}, ["fib"], [], None, 5.0, 3,
+               unrun(["fib"])),
+         f"PASS (worst fib 1.000x; {len(default) - 1} not run)")
+    if unrun(default):
+        errs.append(f"unrun: every kernel, but {unrun(default)!r}")
     # Over the limit.
     want(judge("M5", every | {"vm": 1.11}, names, [], 1.03, 1.10, 3),
          ": FAIL (geomean", "worst vm 1.110x")
@@ -1911,7 +1927,9 @@ def selftest():
     s2 = even | {"vm": 1.04, "fib": 1.06}
     s3 = even | {"vm": 1.09, "fib": 1.01}
     want(gate([s1, s2, s3]), ": PASS (worst median vm 1.0900x; watch",
-         "1.05x: vm)")
+         f"1.05x: vm{unrun(even)})")
+    want(gate([{k: 1.0 for k in default}] * 3), ": PASS (worst median",
+         "1.0000x)")
     want(gate([s1, s2, s1]), ": FAIL (vm's median 1.1200x)")
     want(gate([s | {"tailcall": 1.11} for s in (s1, s2, s3)]),
          ": FAIL (tailcall's median 1.1100x)")
@@ -2070,13 +2088,22 @@ def selftest():
                     cost(ns, names, table)
                 got = out.getvalue()
                 want(got, f"geomean <= 1.03x: {'FAIL' if slow > 1 else 'PASS'}"
-                          f" (geomean {slow:.4f}x", "best of 11 at")
+                          f" (geomean {slow:.4f}x", "best of 11 at",
+                     f"x{unrun(names)})")
                 path = os.path.join(d, "s")
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(got)
                 rs = read_session(path)[2]
                 if rs != {k: slow for k in names}:
                     errs.append(f"cost: {slow} read back as {rs}")
+            # One kernel by name isn't "every kernel": its verdict says so.
+            ns.cost = "O0"
+            noise.clear()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cost(ns, ["fib"], table)
+            want(out.getvalue(), "every kernel <= 5.00x: PASS (worst fib",
+                 f"x{unrun(['fib'])})")
             # --load: one failed load in a rep is a failure, whatever the
             # other reps say.
             ns.load, ns.swashm, ns.build_dir, calls = True, None, d, []

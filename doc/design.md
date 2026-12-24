@@ -17169,3 +17169,8 @@ Additions from the review of this design, binding on implementers:
     and stops when it passes that to a function. An `if` gives a plain
     `u64`, and the same `-O2` code on eight targets. No other old GCC was
     at hand. `gate-debug-arm64`.
+  - **`run.py --cost O0 fib` said "every kernel <= 5.00x: PASS"**, since
+    M5, as `--cost fuel` did for the ten kernels without simd: only a
+    geomean that wasn't judged showed that kernels were left out. Now the
+    verdicts of `--cost` and `--sessions` count them, "13 not run", as
+    `--gc`'s does. `run.py --self-test`.
