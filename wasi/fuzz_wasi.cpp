@@ -73,7 +73,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             u32 at  = (u32)take(&in, 2);
             iz  len = (iz)take(&in, 1) & 63;
             len = len<in.len ? len : in.len;
-            len = len<MEMLEN-at ? len : MEMLEN-at;
+            len = len<(iz)(MEMLEN-at) ? len : (iz)(MEMLEN-at);
             copybytes(mem+at, (void *)in.data, len);
             in.data += len;
             in.len  -= len;
@@ -96,7 +96,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             } else if (sel < 0xc0) {
                 args[i++] = take(&in, 4);
             } else {
-                args[i++] = take(&in, imp->params[i]=='I' ? 8 : 4);
+                args[i] = take(&in, imp->params[i]=='I' ? 8 : 4);
+                i++;
             }
         }
         i32 e = imp->fn(t->w, t->m, t->w->scratch, args);

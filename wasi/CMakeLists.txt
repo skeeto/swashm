@@ -23,6 +23,10 @@
 #                         base) named by SWASHM_WASI_TESTSUITE, run by
 #                         spec.cmake as its JSON spec says (label
 #                         wasi-suite)
+#   fuzz-regress/fuzz_wasi, fuzz-regress/fuzz_dap
+#                         the findings of the fuzz targets below, in
+#                         fuzz/regress, replayed (labels fuzz-regress and
+#                         wasi)
 # With SWASHM_FUZZ too, the fuzz targets fuzz_wasi (fuzz_wasi.cpp, random
 # calls on that platform) and fuzz_dap (fuzz_dap.cpp, random --dap
 # sessions on it), built as fuzz/CMakeLists.txt's targets are.
@@ -97,6 +101,22 @@ if(SWASHM_TESTS)
               -P ${CMAKE_CURRENT_SOURCE_DIR}/dap.cmake)
     set_tests_properties(wasi-dap/${name} PROPERTIES LABELS wasi)
   endforeach()
+
+  # The fuzz targets' findings, replayed in every build, as
+  # tests/CMakeLists.txt does for the others: here without SWASHM_FUZZ
+  if(NOT SWASHM_FUZZ)
+    foreach(t wasi dap)
+      add_executable(swashm-replay-${t}
+        fuzz_${t}.cpp ${PROJECT_SOURCE_DIR}/fuzz/main_fuzz.cpp)
+      swashm_flags(swashm-replay-${t})
+      target_link_libraries(swashm-replay-${t} PRIVATE swashm::swashm)
+      add_test(NAME fuzz-regress/fuzz_${t}
+        COMMAND swashm-replay-${t}
+                ${PROJECT_SOURCE_DIR}/fuzz/regress/fuzz_${t})
+      set_tests_properties(fuzz-regress/fuzz_${t} PROPERTIES
+                           LABELS "fuzz-regress;wasi")
+    endforeach()
+  endif()
 endif()
 if(SWASHM_FUZZ)
   foreach(target fuzz_wasi fuzz_dap)
