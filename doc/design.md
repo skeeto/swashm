@@ -17054,3 +17054,11 @@ Additions from the review of this design, binding on implementers:
     built is refused, by what CMake recorded, and a native is built
     again. LLVM went from 23.1.6 to 23.1.8 on 2026-12-22 on the Mac.
     `run.py --self-test`.
+  - **`run.py` ignored options that its mode doesn't take**, since M5:
+    `--cost master --swashm PATH` timed the checkout's own build and
+    never PATH's, so a candidate twice as slow passed, and `--load
+    --swashm-args=--debug` timed the default load. `--only`, `--target`,
+    kernel names and others went the same way in some modes. Now `--load`
+    passes the arguments on, and an option that isn't in `READS`, the
+    table of what each mode reads, is a usage error, as is `--reps 0`.
+    `run.py --self-test`.

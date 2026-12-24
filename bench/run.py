@@ -55,7 +55,8 @@
 # the library implements GC a GC kernel's load is refused (an
 # implementation limit), so those fail, the twins pass.
 #
-# Modes besides the comparison (design §10.2's M5 targets):
+# Modes besides the comparison (design §10.2's M5 targets). An option
+# that the mode doesn't read is a usage error:
 #
 #   --cost fuel       swashm against a benchmark-only build without fuel
 #                     charges (-DSWASHM_BENCH_NOFUEL): fuel's cost per
@@ -187,18 +188,19 @@
 #                     other sources, so give each compiler and checkout
 #                     its own
 #   --swashm PATH     use this swashm-bench instead of building one, e.g.
-#                     swashm-bench-test with --swashm-args=--plain
+#                     swashm-bench-test with --swashm-args=--plain. Not
+#                     with --cost or --against, which build their arms
 #   --swashm-args S   extra arguments for swashm-bench (--fuel, --slice)
 #   --loads N         swashm-bench's --loads in timed runs (1, one load
 #                     like wasm3); 0 for its own 20 ms of loads, the
 #                     method before M5, for comparison with old results.
-#                     --load keeps its 20 ms means either way
+#                     Not with --load, which times 20 ms means
 #   --wasm3 PATH      use this wasm3 instead of building one
 #   --only ENGINE     time one engine: swashm, wasm3 or native
 #   --nice N          raise this process's niceness first (children
 #                     inherit it); lowering it needs root
 #   --markdown        print the table as Markdown
-#   --target M2|M5    which §10.2 target to judge (M2)
+#   --target M2|M5    which §10.2 target the comparison judges (M2)
 #   --wasm3-src DIR   wasm3's sources (~/src/wasm3, read-only)
 #
 # Exit status: 0 when every run succeeded with the right checksum, else
@@ -1622,7 +1624,8 @@ def load(args):
     errors = []
     for _ in range(args.reps):
         for nf, path, _ in mods:
-            _, status, out = run_cpu([exe, "--load-only", path])
+            _, status, out = run_cpu([exe, "--load-only"] +
+                                     args.swashm_args.split() + [path])
             m = LOADLINE.search(out)
             if status or not m:
                 errors.append(f"{path}: {out.strip()}")
@@ -2061,6 +2064,81 @@ def selftest():
                 if rs != {k: slow for k in names}:
                     errs.append(f"cost: {slow} read back as {rs}")
         globals().update(saved)
+    # An option that the mode would ignore is refused.
+    for argv, part in (
+            ("--cost fuel --swashm x", "--cost builds both"),
+            ("--cost master --against x --swashm y", "--cost builds both"),
+            ("--gc --against x --swashm y", "--against builds both"),
+            ("--cost slice --only swashm", "--cost takes no --only"),
+            ("--cost fuel --target M5", "--cost takes no --target"),
+            ("--load --wasm3 x", "--load takes no --wasm3"),
+            ("--load --loads 0", "--load takes no --loads"),
+            ("--load fib", "--load takes no kernels"),
+            ("--load --cost fuel", "separate modes"),
+            ("--gc --cost O0", "separate modes"),
+            ("--build-kernels --cost O0", "separate modes"),
+            ("--sessions a b c --cost fuel", "separate modes"),
+            ("--sessions a b c --nice 5", "--sessions takes no --nice"),
+            ("--sessions a b c --host h", "--sessions takes no --host"),
+            ("fib --sessions a b c", "--sessions takes no kernels"),
+            ("--gc --markdown", "--gc takes no --markdown"),
+            ("--only native --swashm-args=--debug", "takes no --swashm-args"),
+            ("--only swashm --wasm3 x", "--only swashm takes no --wasm3"),
+            ("--only swashm --target M5", "takes no --target"),
+            ("--host h --cxx x", "with --host takes no --cxx"),
+            ("--host h --swashm x", "with --host takes no --swashm"),
+            ("--cost O0 --pin 4", "go with --host"),
+            ("--cost master", "needs --against"),
+            ("--reps 0", "--reps"), ("--loads -1", "--loads"),
+            ("--gcyoung 9", "takes no --gcyoung")):
+        want(misuse(parser().parse_args(argv.split())), part)
+    for argv in ("", "fib --only swashm --swashm x --loads 0",
+                 "--only wasm3 --wasm3-src x", "--target M5 --cxx x --cc x",
+                 "--gc --swashm x", "--load --swashm x --swashm-args=--debug",
+                 "--cost master --against x vm --markdown --nice 5",
+                 "--gc --against x --gcyoung 9 --host h --pin 4",
+                 "--host h --remote-dir d --only swashm --wasm3-src x",
+                 "--load --host h --cxx x", "--sessions a b c",
+                 "--build-kernels fib --wasm-cc x --cc x"):
+        got = misuse(parser().parse_args(argv.split()))
+        if got:
+            errs.append(f"misuse: {argv!r}: {got}")
+    # main asks it before it does anything.
+    saved = {f: globals()[f] for f in ("combine", "load")}
+    argv = sys.argv
+    globals().update(combine=lambda _: 0, load=lambda _: 0)
+    for a in ("--sessions a --reps 9", "--load fib"):
+        sys.argv = argv[:1] + a.split()
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                got = main()
+        except SystemExit as e:
+            got = e.code
+        if got != 2:
+            errs.append(f"main: {a}: status {got}")
+    sys.argv = argv
+    globals().update(saved)
+    # --load passes --swashm-args on.
+    if os.name == "posix":
+        saved = {f: globals()[f] for f in ("run_cpu", "build_swashm", "check")}
+        calls = []
+
+        def fake(cmd):
+            calls.append(cmd)
+            return 0.1, 0, "load:     0.000100 s (99.0 MB/s, mean of 9 loads)\n"
+
+        def generate(cmd):
+            with open(cmd[-1], "wb") as f:
+                f.write(bytes(int(cmd[1])))
+        globals().update(run_cpu=fake, check=generate,
+                         build_swashm=lambda b, *_, **__: b)
+        with tempfile.TemporaryDirectory() as d, \
+                contextlib.redirect_stdout(io.StringIO()):
+            load(parser().parse_args(["--load", "--swashm-args=--debug",
+                                      "--build-dir", d]))
+        globals().update(saved)
+        if calls[0][1:3] != ["--load-only", "--debug"]:
+            errs.append(f"load: --swashm-args not in {calls[0]}")
     # tree_id tells sources apart, whatever their path, and ignores
     # what stage_remote would not copy.
     with tempfile.TemporaryDirectory() as d:
@@ -2251,10 +2329,7 @@ def selftest():
     return 1 if errs else 0
 
 
-def main():
-    global REMOTE, SSHCTL
-    if sys.argv[1:] == ["--self-test"]:
-        return selftest()
+def parser():
     p = argparse.ArgumentParser(description="swashm against wasm3")
     p.add_argument("kernels", nargs="*")
     p.add_argument("--build-kernels", action="store_true")
@@ -2283,26 +2358,92 @@ def main():
     p.add_argument("--remote-dir", default="swashm-bench")
     p.add_argument("--against")
     p.add_argument("--sessions", nargs="+")
-    args = p.parse_args()
+    return p
+
+
+# The options that each mode reads, by their names in args. --host adds
+# --pin and --remote-dir, and builds with the host's own gcc and g++.
+READS = {
+    "--sessions":      "sessions",
+    "--build-kernels": "build_kernels kernels cc wasm_cc build_dir nice",
+    "--cost":          "cost kernels reps cxx build_dir swashm_args loads "
+                       "nice markdown against host",
+    "--gc":            "gc kernels reps cxx build_dir swashm swashm_args "
+                       "loads nice against gcyoung host",
+    "--load":          "load reps cxx build_dir swashm swashm_args nice "
+                       "markdown host",
+    "the comparison":  "kernels reps cc cxx wasm3_cc wasm3_src build_dir "
+                       "swashm swashm_args loads wasm3 only nice markdown "
+                       "target host",
+}
+# Those of the comparison that only some engines' runs read, for --only.
+# --target judges swashm against wasm3, so it needs both.
+ARMS = {
+    "native": {"cc"},
+    "wasm3":  {"cc", "wasm3", "wasm3_cc", "wasm3_src"},
+    "swashm": {"cxx", "swashm", "swashm_args", "loads"},
+}
+
+
+def misuse(args):
+    """What is wrong with these options, or None. One that the mode, or
+    the engine that --only names, doesn't read is an error, since its
+    user expects it to count."""
+    default = vars(parser().parse_args([]))
+    given = {k for k, v in vars(args).items() if v != default[k]}
+    modes = [m for m in READS if m[2:].replace("-", "_") in given]
+    if len(modes) > 1:
+        return f"{' and '.join(modes)} are separate modes"
+    if args.cost == "master" and not args.against:
+        return "--cost master needs --against DIR"
+    if args.against and args.cost != "master" and not args.gc:
+        return "--against DIR goes with --cost master or --gc"
+    if args.swashm and (args.cost or args.against):
+        return (f"--swashm: {'--cost' if args.cost else '--against'} builds "
+                f"both of its arms")
+    what = modes[0] if modes else "the comparison"
+    reads = set(READS[what].split())
+    if args.only and not modes:
+        what = f"--only {args.only}"
+        reads -= {"target"}.union(*ARMS.values()) - ARMS[args.only]
+    if args.host and "host" in reads:
+        what += " with --host"
+        reads -= {"cc", "cxx", "swashm", "wasm3", "wasm3_cc"}
+        reads |= {"pin", "remote_dir"}
+        if args.load:
+            reads.add("cxx")            # its modules are made here
+        elif not modes:
+            reads.add("wasm3_src")      # staged whatever --only says
+    elif given & {"pin", "remote_dir"}:
+        return "--pin and --remote-dir go with --host"
+    extra = sorted(given - reads)
+    if extra:
+        return (f"{what} takes no " + ("kernels" if extra[0] == "kernels"
+                                       else f"--{extra[0].replace('_', '-')}"))
+    if args.gcyoung < 0:
+        return "--gcyoung: expected 0 or more bytes"
+    if args.reps < 1:
+        return "--reps: expected 1 or more"
+    if not 0 <= args.loads <= 10000:
+        return "--loads: expected 0 to 10000"
+    return None
+
+
+def main():
+    global REMOTE, SSHCTL
+    if sys.argv[1:] == ["--self-test"]:
+        return selftest()
+    args = parser().parse_args()
+    if misuse(args):
+        die(misuse(args))
     if args.sessions:
         return combine(args)
-    if args.cost == "master" and not args.against:
-        die("--cost master needs --against DIR")
-    if args.against and args.cost != "master" and not args.gc:
-        die("--against DIR goes with --cost master or --gc")
-    if args.gcyoung and not args.gc:
-        die("--gcyoung goes with --gc")
-    if args.gcyoung < 0:
-        die("--gcyoung: expected 0 or more bytes")
     if args.against:
         args.against = os.path.abspath(args.against)
         if not os.path.exists(os.path.join(args.against, "src",
                                            "swashm.cpp")):
             die(f"--against {args.against}: no src/swashm.cpp")
     args.build_dir = os.path.abspath(args.build_dir)
-    if not 0 <= args.loads <= 10000:
-        die("--loads: expected 0 to 10000")
-
     if args.nice:
         os.nice(args.nice)
     known = {k for k, _, _ in KERNELS}
@@ -2313,8 +2454,6 @@ def main():
         build_kernels(args, args.kernels)
         return 0
     if args.host:
-        if args.swashm or args.wasm3:
-            die("--host builds its own engines")
         os.makedirs(args.build_dir, exist_ok=True)
         SSHCTL = sshctl()
         REMOTE = (args.host, args.pin, args.remote_dir)
@@ -2323,8 +2462,6 @@ def main():
 
     table = read_kernels()
     if args.gc:
-        if args.cost:
-            die("--gc and --cost are separate modes")
         if any(k not in GC_KERNELS for k in args.kernels):
             die("--gc times GC kernels (their twins with them)")
         names = args.kernels or [k for k, _, _ in KERNELS
