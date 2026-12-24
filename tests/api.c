@@ -2992,6 +2992,176 @@ static void test_left(void)
     free(mem.beg);
 }
 
+// swashm_Result.exn is good until its exec runs again, or a host function
+// on it returns OK, or throws and Wasm catches it, though swashm_throw
+// puts another exception in its place (§11.7). keephost calls itself
+// through Wasm, KEEPS deep, and once a nested call has ended throws two
+// exceptions of its own, then ends as its character of keepends says: x
+// with the second one, t with a trap, o with OK. The outermost may also
+// yield (y) or throw to "catch" (c), and is then called again. With a w
+// at the end the deepest calls "throw", whose exception is Wasm's own.
+// Between any two steps another exec has the heap collected, and what
+// must be good is, and nothing else, nor what the call before left. From
+// wasm-tools 1.264 (parse, strip --all):
+//   (import "env" "h" (func $h))
+//   (import "env" "t" (tag $t (param i32)))
+//   (func (export "go") (call $h))
+//   (func (export "throw") (throw $t (i32.const 7)))
+//   (func (export "catch")
+//     (block $c (try_table (catch_all $c) (call $h)))
+//     (call $h))
+static unsigned char keepwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60,
+    0x00, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x02, 0x12, 0x02, 0x03, 0x65, 0x6e,
+    0x76, 0x01, 0x68, 0x00, 0x00, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x74, 0x04,
+    0x00, 0x01, 0x03, 0x04, 0x03, 0x00, 0x00, 0x00, 0x07, 0x16, 0x03, 0x02,
+    0x67, 0x6f, 0x00, 0x01, 0x05, 0x74, 0x68, 0x72, 0x6f, 0x77, 0x00, 0x02,
+    0x05, 0x63, 0x61, 0x74, 0x63, 0x68, 0x00, 0x03, 0x0a, 0x1d, 0x03, 0x04,
+    0x00, 0x10, 0x00, 0x0b, 0x06, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0b, 0x0f,
+    0x00, 0x02, 0x40, 0x1f, 0x40, 0x01, 0x02, 0x00, 0x10, 0x00, 0x0b, 0x0b,
+    0x10, 0x00, 0x0b,
+};
+enum { KEEPS = 6 };                     // "throw" throws KEEPS + 1
+
+static char const        *keepends;     // the outermost call's first
+static int                keepdepth;
+static unsigned long long keepexn[KEEPS+1];     // the results, k calls
+static int                keeplive[KEEPS+1];    //   deep, of value k + 1
+static unsigned long long keepold[KEEPS+1];     // the outermost call's
+static swashm_Store      *keepstore;            //   before
+static swashm_Tag        *keeptag;
+static swashm_Func       *keepgo;
+static swashm_Func       *keepthrow;
+static swashm_Exec       *keepother;
+
+static unsigned long long keepnew(int arg)
+{
+    swashm_Val v = i32v(arg);
+    return swashm_newexn(keepstore, keeptag, &v, 1);
+}
+
+static void keepcheck(void)
+{
+    int bad = 0;
+    for (int i = 0; i < 3000; i++) {        // each uncaught, so dropped:
+        bad += swashm_call(keepother, keepgo, 0, 0, 0, 0).status !=
+               SWASHM_EXCEPTION;            //   72 KB, past the threshold
+    }
+    EXPECT(!bad);
+    for (int k = 0; k <= KEEPS; k++) {
+        swashm_Val v    = i32v(0);
+        int        live = swashm_exntag(keepstore, keepexn[k]) == keeptag;
+        EXPECT(live == keeplive[k]);
+        EXPECT(!live || (swashm_exnargs(keepstore, keepexn[k], &v, 1)==1 &&
+                         v.as.i32==k+1));
+        EXPECT(!swashm_exntag(keepstore, keepold[k]));
+    }
+}
+
+static int keephost(swashm_Call *call)
+{
+    if (call->exec == keepother) {
+        return swashm_throw(call, keepnew(-1));
+    }
+    int k = ++keepdepth;
+    if (k > KEEPS) {                        // again: x ran since
+        memset(keeplive, 0, sizeof(keeplive));
+        keepcheck();
+        return SWASHM_OK;
+    }
+    if (k<KEEPS || keepends[KEEPS]) {
+        swashm_Func  *f = k<KEEPS ? keepgo : keepthrow;
+        swashm_Result r = swashm_call(call->exec, f, 0, 0, 0, 0);
+        keepexn[k]  = r.exn;
+        keeplive[k] = r.status == SWASHM_EXCEPTION;
+        keepcheck();
+    }
+    EXPECT(swashm_throw(call, keepnew(-1)) == SWASHM_EXCEPTION);
+    keepcheck();
+    int status = swashm_throw(call, keepnew(k));
+    keepcheck();
+    switch (keepends[k-1]) {
+    case 't':
+        return swashm_trap(call, S("keep"));
+    case 'y':
+        return SWASHM_YIELDED;
+    case 'o':
+        memset(keeplive, 0, sizeof(keeplive));
+        return SWASHM_OK;
+    }
+    return status;
+}
+
+static void test_keep(void)
+{
+    static char const *const ends[] = {
+        "xxxxxx",  "xxxxxt",  "xxtxxx",  "txxxxx",  "xtxtxt",  "xxxoxx",
+        "oxxxxx",  "yxxxxx",  "cxxxxx",
+        "xxxxxxw", "xxxxxtw", "txxxxxw", "xxxoxxw", "yxxxxxw", "cxxxxxw",
+    };
+    swashm_Arena  mem = heapregion(2<<20);
+    swashm_Arena  r   = mem;
+    swashm_Config c;
+    memset(&c, 0, sizeof(c));
+    c.reentry = KEEPS + 1;                  // keepother's call the last
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 4<<10;
+    xc.frames = 32;
+    swashm_Store    *s  = swashm_newstore(&r, &c);
+    swashm_Exec     *x  = swashm_newexec(s, &xc);
+    swashm_FuncType *vv = swashm_newfunctype(s, 0, 0, 0, 0);
+    swashm_Type      ti = SWASHM_I32;
+    keepstore = s;
+    keepother = swashm_newexec(s, &xc);
+    keeptag   = swashm_newtag(s, swashm_newfunctype(s, &ti, 1, 0, 0));
+    swashm_Extern imp[2] = {
+        ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s, vv, keephost, 0)),
+        ext(SWASHM_EXTERN_TAG, keeptag),
+    };
+    swashm_Result res = swashm_instantiate(x, LOAD(keepwasm), imp, 2);
+    EXPECT(res.status == SWASHM_OK);
+    if (!res.instance) {
+        return;
+    }
+    keepgo    = exportfunc(res.instance, "go");
+    keepthrow = exportfunc(res.instance, "throw");
+    swashm_Func *caught = exportfunc(res.instance, "catch");
+    swashm_Func *quiet  = swashm_newfunc(s, vv, nop, 0);
+    memset(keepexn, 0, sizeof(keepexn));
+    for (int i = 0; i < 2*(int)COUNT(ends); i++) {
+        int  before = failures;
+        char first  = ends[i/2][0];
+        keepends  = ends[i/2];
+        keepdepth = 0;
+        memcpy(keepold, keepexn, sizeof(keepold));
+        memset(keepexn, 0, sizeof(keepexn));
+        memset(keeplive, 0, sizeof(keeplive));
+        res = swashm_call(x, first=='c' ? caught : keepgo, 0, 0, 0, 0);
+        EXPECT(res.status == (first=='x' ? SWASHM_EXCEPTION :
+                              first=='t' ? SWASHM_TRAP      :
+                              first=='y' ? SWASHM_YIELDED   : SWASHM_OK));
+        EXPECT(keepdepth == KEEPS + (first=='c'));
+        keepexn[0]  = res.exn;
+        keeplive[0] = res.status == SWASHM_EXCEPTION;
+        keepcheck();
+        if (first == 'y') {
+            res = swashm_resume(x);
+            EXPECT(res.status==SWASHM_OK && keepdepth==KEEPS+1);
+        }
+        if (i%2) {                          // else a call like it is next
+            res = swashm_call(x, quiet, 0, 0, 0, 0);
+            EXPECT(res.status == SWASHM_OK);
+            memset(keeplive, 0, sizeof(keeplive));
+            keepcheck();
+        }
+        if (failures != before) {
+            fprintf(stderr, "api: keep: %s, %d\n", ends[i/2], i%2);
+        }
+    }
+    free(mem.beg);
+}
+
 // Functions at the frame limit, 65,535 slots (§6.3), whose translation
 // takes slots that no push has checked: past them the load fails with
 // LIMIT at the instruction, for debugging or not, and one local fewer
@@ -10932,6 +11102,7 @@ int main(void)
     test_tailbt();
     test_own();
     test_left();
+    test_keep();
     test_framelimit();
     test_features();
     test_misuse();

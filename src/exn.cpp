@@ -647,6 +647,9 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
     for (swashm_Exec *x = s->execs; x; x = x->next) {
         exnmark(&m, x->exn);
         m.work++;
+        for (i32 i = 0; x->exn && i<x->nkept; i++) {
+            exnmark(&m, x->acts[i].kept);   // the host's doing: uncounted
+        }
         if (x->state == EXEC_IDLE) {
             continue;
         }
@@ -1120,7 +1123,9 @@ static i32 unwind(swashm_Exec *x, i32 how)
         word = exnalloc(s, tag, payload);
     }
     if (!cl) {
-        x->exn = word;
+        x->nkept     = x->exn ? x->nkept : 0;   // Wasm's own: x ran since
+        x->exn       = word;
+        x->exnthrown = 0;           // now the call's Result.exn
         return SWASHM_EXCEPTION;
     }
     u64 *to = l.fp + cl->br.br.x;

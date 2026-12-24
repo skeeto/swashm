@@ -933,7 +933,9 @@ void swashm_abandon(swashm_Exec *);
 // safe, but meaningless; don't mix stores). A word stays valid while
 // Wasm can reach its exception (a global, a table, a live frame, an
 // exception in flight), and otherwise:
-//   - swashm_Result.exn: until its exec runs again (a call or resume);
+//   - swashm_Result.exn: until its exec runs again (a call, a resume or
+//     a start function), or a host function on it returns SWASHM_OK, or
+//     throws and Wasm catches it;
 //   - one swashm_newexn made inside a host function: until that host
 //     function returns;
 //   - any other: until Wasm next runs in the store.

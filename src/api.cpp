@@ -1071,6 +1071,13 @@ int swashm_throw(swashm_Call *call, unsigned long long exn)
     }
     if (x->exn != exn) {            // else the nested call's, passed on
         hostfailed(x, SWASHM_EXCEPTION);
+        if (!x->exn) {
+            x->nkept = 0;           // x ran since
+        } else if (!x->exnthrown) {
+            affirm(x->nkept < x->store->conf.reentry);
+            x->acts[x->nkept++].kept = x->exn;  // still a call's result
+        }
+        x->exnthrown = 1;
     }
     x->exn     = exn;               // a root until it is thrown, caught,
     x->exnpend = 1;                 //   or the exec runs again

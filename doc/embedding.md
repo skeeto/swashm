@@ -1147,11 +1147,14 @@ may declare, import and export tags, and throw and catch exceptions
   `swashm_exntag` and `swashm_exnargs` read one.
 - **How long a word stays valid.** As long as Wasm can reach its
   exception (a global, a table, a frame, an exception in flight), and
-  otherwise: `swashm_Result.exn` until its exec runs again; one that
-  `swashm_newexn` made inside a host function of the same store, while
-  that store runs it, until that function returns; any other until Wasm next runs in the store. Copy out what
-  you need before then, or store the word in an exnref global or table,
-  which keeps it alive.
+  otherwise: `swashm_Result.exn` until its exec runs again (a call, a
+  resume or a start function), or a host function on it returns
+  `SWASHM_OK`, or throws and Wasm catches it, but not when that function
+  only gives `swashm_throw` another exception; one that `swashm_newexn`
+  made inside a host function of the same store, while that store runs
+  it, until that function returns; any other until Wasm next runs in the
+  store. Copy out what you need before then, or store the word in an
+  exnref global or table, which keeps it alive.
 - **Uncaught** exceptions end a call with `SWASHM_EXCEPTION` and the
   exception in `swashm_Result.exn`. Like a trap, it discards the call's
   frames and is never resumable; a trap is never caught.

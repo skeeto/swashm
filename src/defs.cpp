@@ -1095,6 +1095,8 @@ struct Regs {                   // an activation's saved state
 struct Activation {             // one nested run() activation
     Regs             outer;     // the outer activation at its host call
     swashm_Func     *host;      // the host function in between
+    u64              kept;      // 3.0: an exnref word, no part of this
+                                //   activation (ExecObj.nkept)
 };
 
 // The exception heap (M10, §11.7). Objects live in EXN_BLOCK-byte
@@ -1731,6 +1733,12 @@ struct ExecObj {
     swashm_DebugEvent *dbgev;   // the hook's event while it runs, else 0
     u64             *dbgpay;    //   THROW: the payload's slots
     swashm_Exec     *next;      // the store's list
+    // 3.0: a Result.exn is good until the exec runs again (swashm.h), so
+    // swashm_throw, putting another exception in exn, keeps it as a root
+    // in acts[0..nkept).kept, which holds while exn isn't 0. An
+    // activation ends with one at most, so there is room
+    i32              nkept;
+    b32              exnthrown; // exn is swashm_throw's, no Result.exn
 };
 
 }   // namespace swashm_internal
@@ -2495,7 +2503,8 @@ static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
 //                      landing's, the clause's values written, x->exn 0;
 //                      run() reloads its registers and the memory pair
 //                      from them and dispatches
-//   SWASHM_EXCEPTION   uncaught: x->exn holds the handle
+//   SWASHM_EXCEPTION   uncaught: x->exn holds the handle, the call's
+//                      Result.exn
 //   SWASHM_OUTOFFUEL   the search so far, or the landing's charge, can't
 //                      be paid: what there was has gone to the search,
 //                      x->need is what is still unpaid, and nothing else

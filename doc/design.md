@@ -908,7 +908,7 @@ cage and no reserve.
 | Object | Allocated by | Size |
 |---|---|---|
 | Store | `newstore` | about 300 B |
-| Exec | `newexec` | stack bytes + frames × 24 B + reentry × 80 B + about 700 B (1.4 MiB by default) |
+| Exec | `newexec` | stack bytes + frames × 24 B + reentry × 88 B + about 700 B (1.4 MiB by default) |
 | CanonType | `instantiate`, `newfunctype` | 152 B (100 to 104 B on 32-bit hosts) + 24 B per value + a pointer per display entry |
 | Instance | `instantiate` | about 120 B + 8 B per type, function, table, memory, global, tag, plus 2 bitsets |
 | Func | `instantiate` (own functions), `newfunc` | 56 B |
@@ -1631,6 +1631,7 @@ struct Regs {                   // an activation's saved state
 struct Activation {             // one nested run() activation
     Regs             outer;     // the outer activation at its host call
     swashm_Func     *host;      // the host function in between
+    u64              kept;      // 3.0: a displaced Result.exn (§11.7)
 };
 
 struct swashm_Exec {
@@ -2469,6 +2470,9 @@ Divisions round down.
   of the results, the callee's until it returns, are no part of it any
   more. In version 1 what they cost, and which exceptions they kept,
   depended on the translation (§11.7);
+- a collection of either heap, for an exception that a host function got
+  from a call and then displaced with `swashm_throw`, and for what its
+  payload reaches: version 1 freed them too soon (§11.7);
 - the values that a branch, a return, a tail call or a catch carries,
   from 4 slots on. In version 1 they were free, all 16 KB of them;
 - a throw, for each `try_table` its search looks at that has no clauses
@@ -6225,7 +6229,8 @@ are exact:
   records: traced locals, plus the map at the frame's paused cell;
 - an activation stopped at `ENTER`, before its first frame: the
   arguments at `x->r.top`, typed by `x->r.target`'s type;
-- `x->exn` of every exec: the exception in flight or uncaught;
+- `x->exn` of every exec: the exception in flight or uncaught, and
+  uncounted those that it displaced (`x->nkept`, below);
 - the pins (below);
 - every traced global and table element in the store;
 - transitively, the exnref payload slots of every marked object, by its
@@ -6287,7 +6292,15 @@ host-independent, so fuel stays deterministic.
 - **Exnref results** from host functions are checked like funcrefs; a
   bad one is `SWASHM_TRAP_HOST`.
 - **`Result.exn`** is `x->exn`, a root until the exec runs again: a call
-  or resume clears it, and so does a host function returning normally.
+  or resume clears it, and so does a host function returning normally,
+  or a catch. When a host function that got one gives `swashm_throw`
+  another exception, which takes its place, it moves to
+  `x->acts[x->nkept++].kept`, a root while `x->exn` isn't 0. What
+  `swashm_throw` put there doesn't move, being no call's result
+  (`x->exnthrown`), so there is one for each activation that has ended
+  since the exec ran, at most, and `acts` has room. The list adds no root
+  words to a collection's work, but both heaps' collections go through
+  its exceptions' payloads as through any live one's (§6.6).
 - **Other host-held words** are not roots. They stay valid until Wasm
   next runs in the store, unless Wasm can reach them (the header's
   rule).
@@ -16322,3 +16335,14 @@ Additions from the review of this design, binding on implementers:
     2.0's message, not 1.0's. No other verdict changed of 6,147 valid
     modules, the suites' and wasm-smith's, under 12 masks.
     `test_features` in `tests/api.c`, and `unit_funcrefs`.
+  - **`Result.exn` could go stale too soon**, since M10. swashm.h has it
+    good until its exec runs again. But when the host function that got
+    it gave `swashm_throw` another exception, to wrap it or just to
+    probe, that one took its place in `x->exn`, its only root, and a
+    collection that another exec caused freed it. Now it moves to a list
+    of roots (`x->nkept`, §11.7), with room for one from each activation
+    that has ended since the exec ran: with a single second root, host
+    functions that each wrap the exception of the call inside would
+    lose all but the last. The header now also says that such a word
+    ends when a host function on its exec returns OK, or throws and Wasm
+    catches it, as it always did. `test_keep` in `tests/api.c`.
