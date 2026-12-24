@@ -11,6 +11,7 @@
 // This is free and unencumbered software released into the public domain.
 #define _FILE_OFFSET_BITS 64
 #define _TIME_BITS 64
+#define _DARWIN_UNLIMITED_SELECT    // for descriptors past FD_SETSIZE
 #include "wasi.cpp"
 
 #include <dirent.h>
@@ -823,6 +824,41 @@ static i32 os_random(Os *, u8 *buf, iz len)
     return 0;
 }
 
+// poll, except on macOS, where select has to do: see isready. poll is asked
+// too then, as only it tells a hangup.
+static i32 pollfds(Arena a, struct pollfd *fds, i32 n, i32 ms)
+{
+    #if __APPLE__
+    i32 nfds = 0;
+    for (i32 i = 0; i < n; i++) {
+        nfds = fds[i].fd<nfds ? nfds : fds[i].fd+1;
+    }
+    u32 *in  = alloc<u32>(&a, nfds/32+1);
+    u32 *out = alloc<u32>(&a, nfds/32+1);
+    for (i32 i = 0; i < n; i++) {
+        u32 *set = fds[i].events==POLLIN ? in : out;
+        set[fds[i].fd/32] |= 1u << fds[i].fd%32;
+    }
+    struct timeval t = {};
+    t.tv_sec  = ms / 1000;
+    t.tv_usec = ms % 1000 * 1000;
+    i32 r = select(nfds, (fd_set *)in, (fd_set *)out, 0, ms<0 ? 0 : &t);
+    if (r > 0) {
+        poll(fds, (nfds_t)n, 0);
+        for (i32 i = 0; i < n; i++) {
+            u32 *set  = fds[i].events==POLLIN ? in : out;
+            b32 ready = set[fds[i].fd/32]>>fds[i].fd%32 & 1;
+            fds[i].revents &= POLLHUP;
+            fds[i].revents |= ready ? fds[i].events : 0;
+        }
+    }
+    return r;
+    #else
+    (void)a;
+    return poll(fds, (nfds_t)n, ms);
+    #endif
+}
+
 static i32 os_poll(Os *, Arena a, Poll *p, i32 n, i64 timeout)
 {
     if (interrupted) {
@@ -844,7 +880,7 @@ static i32 os_poll(Os *, Arena a, Poll *p, i32 n, i64 timeout)
     }
     i64 ms = timeout<0 ? -1 : timeout/1000000 + (timeout%1000000 != 0);
     ms = ms>INT_MAX ? INT_MAX : ms;
-    if (poll(fds, (nfds_t)n, (i32)ms) < 0) {
+    if (pollfds(a, fds, n, (i32)ms) < 0) {
         return lasterr();
     }
     for (i32 i = 0; i < n; i++) {

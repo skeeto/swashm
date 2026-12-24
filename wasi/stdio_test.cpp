@@ -51,6 +51,7 @@ struct Stream {
 
 static char const *wasi;
 static char const *wasm;
+static char const *dir;             // mounted at /
 static char        path[4096];      // DIR/stream: the last file or FIFO
 static char        test[128];       // the one in progress
 static bool        sealed;          // make some that nobody can open
@@ -180,7 +181,9 @@ static void start(int in, int out, int err, char const *cmd, char const *arg)
         dup2(in, 0);
         dup2(out, 1);
         dup2(err, 2);
-        execl(wasi, wasi, wasm, cmd, arg, (char *)0);
+        char mount[4096];
+        snprintf(mount, sizeof(mount), "%s::/", dir);
+        execl(wasi, wasi, "-r", mount, wasm, cmd, arg, (char *)0);
         _exit(127);
     }
     ctty = -1;
@@ -412,13 +415,31 @@ static void testwait(Kind k)
     begin("wait", k);
     Stream in  = newstream(k, 0);
     Stream out = newstream(PIPE, 1);
-    start(in.guest, out.guest, 2, "wait", "");
+    start(in.guest, out.guest, 2, "wait", k==PIPE || k==SOCKET ? "h" : "");
     close(out.guest);
     expectoutput(out.test, "wait\n");
     put(in.test, "data\n");
     expectoutput(out.test, "data\n");
-    finish(0);
+    if (k==TERMINAL || k==DEVTTY) {
+        put(in.test, "\4");         // ^D
+        finish(0);
+        close(in.test);
+    } else {
+        close(in.test);
+        finish(0);
+    }
     close(out.test);
+    close(in.guest);
+}
+
+static void testmany()
+{
+    begin("many", PIPE);
+    Stream file = newstream(REGULAR, 0);    // which it opens by name
+    Stream in   = newstream(PIPE, 0);
+    start(in.guest, 1, 2, "many", "");
+    finish(0);
+    closestream(file);
     closestream(in);
 }
 
@@ -492,8 +513,9 @@ int main(int argc, char **argv)
     }
     wasi = argv[1];
     wasm = argv[2];
-    mkdir(argv[3], 0700);
-    snprintf(path, sizeof(path), "%s/stream", argv[3]);
+    dir  = argv[3];
+    mkdir(dir, 0700);
+    snprintf(path, sizeof(path), "%s/stream", dir);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGALRM, ontimeout);
 
@@ -539,6 +561,7 @@ int main(int argc, char **argv)
         testwait(FIFO);
         testwait(SOCKET);
         testwait(TERMINAL);
+        testwait(DEVTTY);
         testswap(PIPE);
         testswap(FIFO);
         testswap(SOCKET);
@@ -548,6 +571,7 @@ int main(int argc, char **argv)
     testfill(PIPE, PIPE_BUF);
     testfill(FIFO, PIPE_BUF);
     sealed = false;
+    testmany();
 
     testcopy(PIPE);
     testcopy(FIFO);

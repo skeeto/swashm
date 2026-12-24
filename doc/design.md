@@ -16421,3 +16421,10 @@ Additions from the review of this design, binding on implementers:
     `O_TRUNC` ask for it. Without them the other two rights go, as
     nothing backs them: to truncate such a file is `ENOTCAPABLE`, where
     wasmtime says `EINVAL`. `wasi-test/goopen`, `wasi-unit`.
+  - **`poll_oneoff` missed a FIFO's end on macOS**, since 0.3.0: `poll`
+    there says nothing when the last writer closes, so a guest that
+    waited for more slept forever. It also calls `/dev/tty` invalid, and
+    every device that isn't a terminal, which `os_poll` took for ready:
+    a Go program waiting on `< /dev/tty` spun. `select` knows them all.
+    Its sets are as long as the highest descriptor needs, past
+    `FD_SETSIZE`, and `poll` is asked only who hung up. `wasi-stdio`.

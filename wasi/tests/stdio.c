@@ -15,7 +15,9 @@
 //   stdio fill         write lines until there's no room, tell stderr how
 //                      much went in, and when stdin ends expect no reader
 //   stdio flood        write without end
-//   stdio wait         say so when there's nothing to read yet
+//   stdio wait [h]     say so when there's nothing to read yet, and wait
+//                      for it, until the end, a hangup if h
+//   stdio many         wait for a descriptor past select's FD_SETSIZE
 //   stdio swap N       write N bytes while reading them back
 //   stdio copy         copy without touching a flag
 //
@@ -116,13 +118,25 @@ int main(int argc, char **argv)
             CHECK(write(1, data, SIZE)>0 || errno==EAGAIN);
         }
     } else if (!strcmp(cmd, "wait")) {
+        struct pollfd p = {.fd = 0, .events = POLLIN};
         setflags(0, O_NONBLOCK);
         CHECK(read(0, buf, SIZE)<0 && errno==EAGAIN);
+        CHECK(poll(&p, 1, 10) == 0);
         CHECK(write(1, "wait\n", 5) == 5);
-        struct pollfd p = {.fd = 0, .events = POLLIN};
-        CHECK(poll(&p, 1, -1) == 1);
-        CHECK((n = read(0, buf, SIZE)) > 0);
-        CHECK(write(1, buf, (size_t)n) == n);
+        do {
+            CHECK(poll(&p, 1, -1) == 1);
+            CHECK((n = read(0, buf, SIZE)) >= 0);
+            CHECK(write(1, buf, (size_t)n) == n);
+        } while (n);
+        CHECK(*arg!='h' || p.revents&POLLHUP);
+    } else if (!strcmp(cmd, "many")) {
+        struct pollfd p[] = {{.fd = 0, .events = POLLIN},
+                             {.fd = 0, .events = POLLIN}};
+        for (int fd = 0; fd>=0 && fd<1100;) {   // or as many as it may
+            p[1].fd = fd;
+            fd = open("/stream", O_RDONLY);
+        }
+        CHECK(poll(p, 2, -1)==1 && !p[0].revents && p[1].revents==POLLIN);
     } else if (!strcmp(cmd, "swap")) {
         int size = atoi(arg);
         setflags(0, O_NONBLOCK);
