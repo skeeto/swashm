@@ -2453,6 +2453,82 @@ static void testdap(Fixture *t)
 {"event":"exited","body":{"exitCode":9}}
 )J");
 
+    // Out of fuel before the first instruction: what was to stop there or
+    // after it still does. In chunks, or the requests behind a continue
+    // would pause the program at its first site, whatever is armed
+    t->os->inchunk = 1;
+    dap("the entry stop after a fuel stop", "", R"J(
+{"command":"launch","arguments":{"program":"prog/start.wasm","fuel":0,"stopOnEntry":true}}
+{"command":"configurationDone"}
+{"command":"scopes","arguments":{"frameId":1}}
+{"command":"readMemory","arguments":{"memoryReference":"mem0","offset":8,"count":6}}
+{"command":"evaluate","arguments":{"expression":"fuel = 1000"}}
+{"command":"continue"}
+{"command":"stackTrace"}
+{"command":"continue"}
+{"command":"threads"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception","description":"out of fuel*"}}
+{"command":"scopes","body":{"scopes":[{"name":"Globals"},{"name":"Fuel"}]}}
+{"command":"readMemory","body":{"data":"c3RhcnQK"}}
+{"event":"stopped","body":{"reason":"entry"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$init","line":6}],"totalFrames":1}}
+!{"event":"stopped"}
+{"event":"output","body":{"output":"start\n"}}
+{"event":"exited","body":{"exitCode":9}}
+)J");
+
+    dap("a breakpoint after a fuel stop", "", R"J(
+{"command":"launch","arguments":{"program":"prog/start.wasm","fuel":0}}
+{"command":"setBreakpoints","arguments":{"source":{"sourceReference":1},"breakpoints":[{"line":11}]}}
+{"command":"configurationDone"}
+{"command":"evaluate","arguments":{"expression":"fuel = 1000"}}
+{"command":"continue"}
+{"command":"stackTrace"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception"}}
+{"event":"stopped","body":{"reason":"breakpoint"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$init","line":11}]}}
+)J");
+
+    dap("next after a fuel stop", "", R"J(
+{"command":"launch","arguments":{"program":"prog/start.wasm","fuel":0}}
+{"command":"configurationDone"}
+{"command":"evaluate","arguments":{"expression":"fuel = 1000"}}
+{"command":"next"}
+{"command":"stackTrace"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception"}}
+{"event":"stopped","body":{"reason":"step"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$init","line":6}]}}
+)J");
+
+    dap("stepIn after a fuel stop", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm","fuel":0}}
+{"command":"configurationDone"}
+{"command":"evaluate","arguments":{"expression":"fuel = 1000"}}
+{"command":"stepIn"}
+{"command":"stackTrace"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception"}}
+{"event":"stopped","body":{"reason":"step"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$_start","line":33}]}}
+)J");
+
+    dap("stepOut after a fuel stop", "", R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm","fuel":0}}
+{"command":"configurationDone"}
+{"command":"evaluate","arguments":{"expression":"fuel = 1000"}}
+{"command":"stepOut"}
+{"command":"threads"}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception"}}
+!{"event":"stopped"}
+{"event":"output","body":{"output":"hello\n"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+    t->os->inchunk = 0;
+
     dap("noDebug", "", R"J(
 {"command":"launch","arguments":{"program":"prog/calc.wasm","noDebug":true,"stopOnEntry":true}}
 {"command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"square"}]}}

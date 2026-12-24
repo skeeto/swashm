@@ -16567,3 +16567,15 @@ Additions from the review of this design, binding on implementers:
     blocks for the guest's WASI state could not be had, no later launch
     tried again. `wasi-unit`'s `dap` fails each allocation of a launch
     in turn ("a failed allocation").
+  - **A fuel stop before the first instruction lost what was to come
+    there** in the debug adapter, since M15. At its first site a program
+    gives its instance, for the breakpoints, and makes the entry stop,
+    and the step to that site, armed as the program begins, ended with
+    the client's `continue` or step from the fuel stop. So in a start
+    function no breakpoint stopped, though verified, and no globals or
+    memories were shown; `stopOnEntry` stopped in `_start` after it, or
+    never; and `next` and `stepIn` ran to the end. Now that step stays
+    until the first site (`setstep`), which ends `next` and `stepIn`
+    (`atentry`), and the first event of any kind gives the instance
+    (`daphook`). `wasi-unit`'s `dap`, "the entry stop after a fuel stop"
+    and the four after it.

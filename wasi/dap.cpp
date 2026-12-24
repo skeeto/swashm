@@ -1820,7 +1820,7 @@ struct Dap {
     iz           *globexps;         // a global's first export, by the
                                     //   global, or -1
     iz            nglobexps;
-    swashm_Instance *inst;          // once its first site or instantiate
+    swashm_Instance *inst;          // from its first event or instantiate
     Arena         views;            // swashm_debugstack's scratch
     b32           nodebug;
     b32           unlimited;        // fuel, as launched or evaluated
@@ -3586,7 +3586,9 @@ static void setstep(Dap *d, i32 how)
     if (how==SWASHM_STEP_OVER || how==SWASHM_STEP_OUT) {
         d->stepto = wasmdepth(d) - (how==SWASHM_STEP_OUT);
     }
-    swashm_debugstep(d->exec, how, 0);
+    // From before the first site, to it in any case: atentry says there
+    // whether to stop
+    swashm_debugstep(d->exec, d->entry ? SWASHM_STEP_INTO : how, 0);
 }
 
 static i32 serve(Dap *, Req *, i32 where);
@@ -3699,29 +3701,6 @@ static i32 drain(Dap *d)
     return act;
 }
 
-// The program's first site: its instance, now known, gets the marks.
-// The stop it makes, if any.
-static i32 atentry(Dap *d)
-{
-    d->entry = 0;
-    swashm_DebugFrame f0 = {};
-    swashm_debugframes(d->exec, &f0, 1);
-    if (f0.frame.instance) {
-        d->inst = f0.frame.instance;
-        applymarks(d);
-    }
-    if (d->stoponentry) {
-        d->pausereq = 0;            // the entry stop is that pause
-        return WHY_ENTRY;
-    } else if (d->pausereq) {       // asked for before it ran
-        d->pausereq = 0;
-        return WHY_PAUSE;
-    } else if (ismarked(d, f0.frame.offset)) {
-        return WHY_BREAK;
-    }
-    return WHY_NONE;
-}
-
 // Whether the site the program is at ends the step in progress.
 static b32 stepdone(Dap *d)
 {
@@ -3731,6 +3710,25 @@ static b32 stepdone(Dap *d)
     case SWASHM_STEP_OUT:  return wasmdepth(d) <= d->stepto;
     }
     return 0;
+}
+
+// The program's first site, which a stop out of fuel may come before. The
+// stop it makes, if any.
+static i32 atentry(Dap *d)
+{
+    d->entry = 0;
+    swashm_DebugFrame f0 = {};
+    swashm_debugframes(d->exec, &f0, 1);
+    if (d->stoponentry) {
+        d->pausereq = 0;            // the entry stop is that pause
+        return WHY_ENTRY;
+    } else if (d->pausereq) {       // asked for before it ran
+        d->pausereq = 0;
+        return WHY_PAUSE;
+    } else if (ismarked(d, f0.frame.offset)) {
+        return WHY_BREAK;
+    }
+    return stepdone(d) ? WHY_STEP : WHY_NONE;
 }
 
 static i32 stopfor(Dap *d, swashm_DebugEvent *e)
@@ -3793,7 +3791,13 @@ static int daphook(void *ctx, swashm_DebugEvent *e)
         return SWASHM_DEBUG_ABORT;
     }
 
-    d->ev    = e;
+    d->ev = e;
+    if (!d->inst) {                 // the first event: the instance that
+        swashm_DebugFrame f0 = {};  //   it is in gets the marks
+        swashm_debugframes(d->exec, &f0, 1);
+        d->inst = f0.frame.instance;
+        applymarks(d);
+    }
     i32 stop = stopfor(d, e);
     i32 act  = A_NONE;
     if (!stop) {
