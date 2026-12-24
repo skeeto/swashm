@@ -599,9 +599,9 @@ static b32 utf8ok(Str s)
 
 enum {
     FDMAX   = 1<<16,                // descriptors open at once
-    NAMEMAX = 256,                  // a directory entry name kept for
-                                    //   re-reading it
-};
+    NAMEMAX = 1<<10,                // a directory entry's name, kept to
+};                                  //   read it again: at most 765 bytes
+                                    //   on Windows, and 1,023 on macOS
 
 struct DirState {                   // a directory's listing in progress
     DirState *next;                 // on the free list

@@ -1886,6 +1886,32 @@ static i64 nextcookie(Fixture *t, u32 dir, u64 cookie)
     return e ? -e : ld32(t->m.base+OUT) ? (i64)ld64(t->m.base+BUF) : 0;
 }
 
+// Remove a directory's files as a listing gives them, n bytes at a time,
+// from the last whole entry on. How many there were.
+static i32 removeall(Fixture *t, u32 dir, u32 n)
+{
+    i32 count = 0;
+    u32 used  = n;
+    for (u64 cookie = 0; used == n;) {
+        expect(simplefd(t, fdreaddir, dir, BUF, n, cookie), 0);
+        used = ld32(t->m.base+OUT);
+        for (u32 off = 0; used-off >= 24;) {
+            u8 *e   = t->m.base + BUF + off;
+            u32 len = ld32(e+16);
+            if (len > used-off-24) {
+                break;
+            }
+            if (e[20] != FT_DIR) {
+                expect(simple(t, pathunlinkfile, dir, {e+24, (iz)len}), 0);
+                count++;
+            }
+            cookie = ld64(e);
+            off   += 24 + len;
+        }
+    }
+    return count;
+}
+
 // The fuel that seek.wasm takes to run on /mount/many, each stop out of it
 // given as much as the next step needs, or all that it can take at once.
 static i64 seekfuel(Fixture *t, b32 stops)
@@ -1955,6 +1981,18 @@ static void testcookies(Fixture *t)
         expect(t->w->spent - spent, seeks[i].fuel);
     }
     expect(wclose(t, dir), 0);
+
+    // Nearly every buffer ends within an entry, which is read again. If
+    // that took a new count, the files gone since would shift it.
+    iz lens[] = {4, 255, 256, 257, 765, 1023};
+    for (iz i = 0; i < countof(lens); i++) {
+        mkmany(t, "mount/dir/empty/", 200, lens[i]);
+        expect(wopen(t, 3, "dir/empty", 0, OF_DIRECTORY, R_DIR, 0, &dir), 0);
+        expect(removeall(t, dir, 4096), 200);
+        expect(wclose(t, dir), 0);
+        expect(simple(t, pathremovedirectory, 3, "dir/empty"), 0);
+        expect(simple(t, pathcreatedirectory, 3, "dir/empty"), 0);
+    }
 
     // The same total, whether or not the fuel runs out on the way: 2,395
     // entries, 4 times 16 to open it, and 9 calls, besides what Wasm takes

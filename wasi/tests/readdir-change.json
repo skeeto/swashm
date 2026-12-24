@@ -1,0 +1,11 @@
+{
+  "wasm": "readdir.wasm",
+  "args": [
+    "change"
+  ],
+  "files": {
+    "keep": ""
+  },
+  "stdout": "ok\n",
+  "wasmtime": false
+}

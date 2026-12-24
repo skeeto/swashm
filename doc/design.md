@@ -16681,3 +16681,10 @@ Additions from the review of this design, binding on implementers:
     takes leave to search the directory, not only to read it. Now it
     reads a duplicate of the descriptor, from offset 0, and an error is
     returned at once. `wasi-test/readdir-odd`, `wasi-unit`.
+  - **Listing long names was slow and missed files**, since 0.3.0. Most
+    buffers end within an entry, which the program reads again, and only
+    names of up to 256 bytes were kept for that. macOS and Windows have
+    names of 765. These took a new listing and a count: 52 s for 15,000.
+    To a program that removes files as it reads them, as `rm -r` does,
+    the count was off, and it left files behind. `NAMEMAX` is now 1,024.
+    `wasi-test/readdir-change`, `wasi-unit`'s `cookies`.
