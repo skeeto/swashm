@@ -34,7 +34,7 @@ platform layer against the library:
 | `-e NAME[=VALUE]` | set an environment variable, or pass the host's NAME through |
 | `-E` | pass the host's whole environment |
 | `-f N` | fuel for the whole run (default unlimited) |
-| `-p N` | cap on each memory, in 64 KiB pages |
+| `-p N` | cap on each memory, in 64 KiB pages, at least 1 |
 | `-s N` | value stack bytes, at least 8 (default 1 MiB) |
 | `-R N` | store region, in MiB (default 1024; 256 on 32-bit hosts) |
 | `--dap` | be a debug adapter on the standard streams (see [Debugging](#debugging)) |

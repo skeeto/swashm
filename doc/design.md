@@ -17083,7 +17083,7 @@ Additions from the review of this design, binding on implementers:
     GiB for an i32 one, and `-s 0` gave the default stack, though it asks
     for at least 8 bytes, since M4: in `swashm_Config` and
     `swashm_ExecConfig` 0 means the default. Both are usage errors now.
-    `run/cap-zero`, `run/stack-zero`. `swashm-wasi` still does the same.
+    `run/cap-zero`, `run/stack-zero`.
   - **`run.py` still judged by M9's rules**, which §10.3's regression
     gate replaced at M10. `--cost master` printed "§10.3 target ... PASS"
     for a candidate 4.5% slower on every kernel, 1.5 times the geomean's
@@ -17238,3 +17238,8 @@ Additions from the review of this design, binding on implementers:
     success. To list a drive's errors instead wouldn't do, as the kernel
     has many errnos for them, such as `ETIMEDOUT`, `EBUSY` and `EDEVERR`.
     `wasi-posix`, which calls the layer on a system whose syncs can fail.
+  - **`swashm-wasi -p 0` capped no memory** but gave each the default, 4
+    GiB for an i32 one, and `-s 0` gave the default stack, though it asks
+    for at least 8 bytes, since 0.3.0: in `swashm_Config` and
+    `swashm_ExecConfig` 0 means the default. Both are usage errors now.
+    `wasi-unit`'s `options`.

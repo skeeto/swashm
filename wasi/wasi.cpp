@@ -12,7 +12,7 @@
 //   -e NAME[=VALUE]   set an environment variable, or pass the host's
 //   -E                pass the host's whole environment
 //   -f N              fuel for the whole run (unlimited)
-//   -p N              cap on memories, in 64 KiB pages
+//   -p N              cap on memories, in 64 KiB pages, at least 1
 //   -s N              value stack bytes, at least 8 (1 MiB)
 //   -R N              store region, MiB (1024; 256 on 32-bit hosts)
 //   --dap             serve the Debug Adapter Protocol on stdin and
@@ -2428,7 +2428,7 @@ static void usage(Buf *err)
         "  -e NAME[=VALUE]   set a variable, or pass the host's NAME\n"
         "  -E                pass the host's whole environment\n"
         "  -f N              fuel limit (unlimited)\n"
-        "  -p N              memory cap in 64 KiB pages\n"
+        "  -p N              memory cap in 64 KiB pages, at least 1\n"
         "  -s N              value stack bytes, at least 8 (1 MiB)\n"
         "  -R N              store region in MiB\n"
         "  --dap             debug adapter on stdin and stdout, where\n"
@@ -2569,9 +2569,13 @@ static Parsed parseargs(Arena *a, Str *argv, i32 argc, Buf *err)
             o->fuel = (i64)n.bits;
         } else if (arg == Str("-p")) {
             o->pages = n.bits;
+            if (!n.bits) {          // to swashm, 0 is its default
+                usage(err);
+                return r;
+            }
         } else if (arg == Str("-s")) {
             o->stack = (iz)n.bits;
-            if ((u64)o->stack!=n.bits || (n.bits && n.bits<8)) {
+            if ((u64)o->stack!=n.bits || n.bits<8) {
                 usage(err);
                 return r;
             }
