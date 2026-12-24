@@ -16607,3 +16607,9 @@ Additions from the review of this design, binding on implementers:
     double arithmetic to be right, and `putfloat`'s last is off by one for
     1 in 17 random values. `wasi-unit`'s `dap`, "immediates", with every
     kind of immediate.
+  - **`launch`'s mounts kept backslashes in the guest's names**, since M15,
+    where `-d` writes slashes: mounted as `C:\proj` with no guest name,
+    a directory was `C:/proj` for `swashm-wasi -d` and `C:\proj` under
+    the debugger, where wasi-libc finds no file in it by a path with
+    slashes. Both now go through `parsemount` and `guestname`
+    (`wasi.cpp`). `wasi-unit`'s `dap`, "mounts".

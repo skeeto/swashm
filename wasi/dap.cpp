@@ -3415,20 +3415,14 @@ static Str launchoptions(Dap *d, Json *a, Options *o)
         for (Json *j = mounts->child; j; j = j->next) {
             Mount *mt = m + o->nmounts++;
             if (j->type == JSON_STRING) {
-                mt->host = j->str;
-                for (iz k = 0; k+1 < j->str.len; k++) {
-                    if (j->str[k]==':' && j->str[k+1]==':') {
-                        mt->host  = takehead(j->str, k);
-                        mt->guest = cuthead(j->str, k+2);
-                        break;
-                    }
-                }
+                *mt = parsemount(perm, j->str);
             } else {
                 mt->host  = jsonstr(j, "host");
                 mt->guest = jsonstr(j, "guest");
+                mt->guest = mt->guest.data ? mt->guest
+                                           : guestname(perm, mt->host);
                 mt->ro    = jsonbool(j, "readOnly", 0);
             }
-            mt->guest = mt->guest.data ? mt->guest : mt->host;
             if (!mt->host.len || !mt->guest.len) {
                 return "launch: a mount needs a host directory";
             }

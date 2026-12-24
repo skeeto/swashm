@@ -2375,6 +2375,33 @@ static Int parseint(Str s)
     return r;
 }
 
+// A mount's guest name when none is given: the host's, backslashes as
+// slashes.
+static Str guestname(Arena *a, Str host)
+{
+    Str r = {alloc<u8>(a, host.len), host.len};
+    for (iz i = 0; i < host.len; i++) {
+        r[i] = host[i]=='\\' ? '/' : host[i];
+    }
+    return r;
+}
+
+// A mount as -d takes it, HOST[::GUEST], read-write.
+static Mount parsemount(Arena *a, Str s)
+{
+    Mount r = {};
+    r.host = s;
+    for (iz i = 0; i+1 < s.len; i++) {
+        if (s[i]==':' && s[i+1]==':') {
+            r.host  = takehead(s, i);
+            r.guest = cuthead(s, i+2);
+            return r;
+        }
+    }
+    r.guest = guestname(a, s);
+    return r;
+}
+
 struct Parsed {
     Options opt;
     i32     status;                 // -1 to run, else exit with it
@@ -2414,22 +2441,8 @@ static Parsed parseargs(Arena *a, Str *argv, i32 argc, Buf *err)
         Str v = argv[++i];
         if (arg==Str("-d") || arg==Str("-r")) {
             Mount *mt = o->mounts + o->nmounts++;
+            *mt       = parsemount(a, v);
             mt->ro    = arg == Str("-r");
-            mt->host  = v;
-            for (iz j = 0; j+1 < v.len; j++) {
-                if (v[j]==':' && v[j+1]==':') {
-                    mt->host  = takehead(v, j);
-                    mt->guest = cuthead(v, j+2);
-                    break;
-                }
-            }
-            if (!mt->guest.data) {
-                mt->guest.data = alloc<u8>(a, v.len);
-                mt->guest.len  = v.len;
-                for (iz j = 0; j < v.len; j++) {
-                    mt->guest[j] = v[j]=='\\' ? '/' : v[j];
-                }
-            }
             if (!mt->host.len || !mt->guest.len) {
                 usage(err);
                 return r;

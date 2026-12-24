@@ -1117,6 +1117,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/refs.wasm",   {dap_refs,   countof(dap_refs)}},
         {"prog/order.wasm",  {dap_order,  countof(dap_order)}},
         {"prog/ops.wasm",    {dap_ops,    countof(dap_ops)}},
+        {"prog/mounts.wasm", {dap_mounts, countof(dap_mounts)}},
         {"prog/empty.wasm",  "\0asm\1\0\0\0"},
         {"prog/in.txt",      "in\xe2\x82"},
     };
@@ -2595,6 +2596,24 @@ static void testdap(Fixture *t)
 )J", R"J(
 {"event":"output","body":{"category":"stdout","output":"x\n"}}
 {"event":"output","body":{"category":"stderr","output":"e\n"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    mkmount(t->os, "win\\dir");
+    dap("mounts", "-d win\\dir --dap", R"J(
+{"command":"launch","arguments":{"program":"prog/mounts.wasm","mounts":["::a"]}}
+{"command":"launch","arguments":{"program":"prog/mounts.wasm","mounts":[{"guest":"a"}]}}
+{"command":"launch","arguments":{"program":"prog/mounts.wasm","mounts":["win\\dir","win\\dir::a\\b",{"host":"win\\dir"},{"host":"win\\dir","guest":"c\\d"}]}}
+{"command":"configurationDone"}
+)J", R"J(
+{"command":"launch","success":false,"message":"launch: a mount needs a host directory"}
+{"command":"launch","success":false,"message":"launch: a mount needs a host directory"}
+{"command":"launch","success":true}
+{"event":"output","body":{"output":"win/dir\n"}}
+{"event":"output","body":{"output":"win/dir\n"}}
+{"event":"output","body":{"output":"a\\b\n"}}
+{"event":"output","body":{"output":"win/dir\n"}}
+{"event":"output","body":{"output":"c\\d\n"}}
 {"event":"exited","body":{"exitCode":0}}
 )J");
 
