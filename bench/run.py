@@ -2294,6 +2294,24 @@ def selftest():
                 except SystemExit:
                     got = err.getvalue()
                 want(got, part)
+            # vshare.py's ssh socket is sshctl's too, not in its own
+            # --build-dir, whose path may be too long for one.
+            args = os.path.join(d, "args")
+            open(args, "w").close()
+            with open(os.path.join(d, "ssh"), "w") as f:
+                f.write(f"#!/bin/sh\necho \"$@\" >> '{args}'\nexit 255\n")
+            subprocess.run([sys.executable, os.path.join(HERE, "vshare.py"),
+                            "--host", "h", "--build-dir",
+                            os.path.join(d, "b" * 90),
+                            os.path.join(KDIR, "fib.wasm")],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+            with open(args) as f:
+                ctl = re.search(r"ControlPath=(\S+)", f.read())
+            if not ctl:
+                errs.append("vshare.py --host: no ssh with a ControlPath")
+            elif len(ctl[1]) - 2 + 40 + 17 >= 104:
+                errs.append(f"vshare.py: {ctl[1]!r} too long for a socket")
         REMOTE, SSHCTL, os.environ["PATH"] = saved
     # --host's ssh socket stays under macOS's 104 bytes whatever
     # --build-dir is: %C expands to 40 hex digits, and ssh first

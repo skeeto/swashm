@@ -120,7 +120,7 @@ def remote(a, bd, nov, files):
     sys.path.insert(0, os.path.join(ROOT, 'bench'))
     sys.dont_write_bytecode = True   # no bench/__pycache__
     import run as rp
-    rp.SSHCTL = os.path.join(bd, 'ssh-%h')
+    rp.SSHCTL = rp.sshctl()
     rp.REMOTE = (a.host, a.pin, a.remote_dir)
     names = {f'm/{i}-{os.path.basename(f)}': f for i, f in enumerate(files)}
     tarpath = os.path.join(bd, a.remote_dir + '.tar')

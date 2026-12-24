@@ -17073,3 +17073,7 @@ Additions from the review of this design, binding on implementers:
     itself, and the PowerShell line ends with a word of ours. Exit
     statuses might do, but theirs with nothing to list weren't tried on
     a host. `run.py --self-test`, with a stub ssh; no real host.
+  - **`vshare.py --host` kept its ssh socket in `--build-dir`**, where a
+    deep path is too long for one (104 bytes on macOS), and left the
+    connection open behind it. M5 cured `run.py` of that and not
+    `vshare.py`, which now uses the same `sshctl`.
