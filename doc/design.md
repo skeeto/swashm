@@ -16550,3 +16550,11 @@ Additions from the review of this design, binding on implementers:
     the canonical NaN as the text format does, `-nan:0x200001`. The
     adapter reads no floats: `evaluate` takes the fuel alone.
     `wasi-unit`'s `dap`, "NaN payloads".
+  - **An import's signature was listed whole**, since M15: 4 bytes of an
+    84 KB module, whose type had 1,000 parameters and as many results,
+    became 25 KB of the debug adapter's listing, 521 MB in all, and the
+    million imports that a module may have would take 26 GB. Functions
+    are bounded, since the load charges for their types (§5.5). Now
+    `putsig` stops after 128 bytes of parameters and of results
+    (`SIGMAX`), for 6 MB: less for a byte than calls of long names take.
+    `wasi-unit`'s `dap`, "long signatures".

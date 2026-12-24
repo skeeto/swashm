@@ -1110,6 +1110,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/reads.wasm",  {dap_reads,  countof(dap_reads)}},
         {"prog/casts.wasm",  {dap_casts,  countof(dap_casts)}},
         {"prog/nans.wasm",   {dap_nans,   countof(dap_nans)}},
+        {"prog/sigs.wasm",   {dap_sigs,   countof(dap_sigs)}},
         {"prog/in.txt",      "in\xe2\x82"},
     };
     for (iz i = 0; i < countof(progs); i++) {
@@ -2253,6 +2254,13 @@ static void testdap(Fixture *t)
 {"command":"variables","body":{"variables":[{"name":"$a","value":"-5 (0xfffffffb)","type":"i32"},{"name":"$b","value":"4886718345 (0x0000000123456789)","type":"i64"},{"name":"$c","value":"0.100000001 (0x3dcccccd)","type":"f32"},{"name":"$d","value":"-1e+300 (0xfe37e43c8800759c)","type":"f64"},{"name":"$e","value":"i32x4 0x00000001 0x00000002 0x00000003 0xffffffff","type":"v128"},{"name":"$f","value":"func","type":"funcref"},{"name":"$g","value":"null","type":"externref"}]}}
 {"command":"variables","body":{"variables":[{"name":"$pi","value":"3.14159265358979 (0x400921fb54442d18)","type":"f64"},{"name":"$big","value":"-1 (0xffffffffffffffff)","type":"i64"},{"name":"memory 0"}]}}
 {"command":"variables","body":{"variables":[{"value":"nan (0x7fc00000)"},{"value":"inf (0x7ff0000000000000)"},{"value":"1e-7 (0x3e7ad7f29abcaf48)"},{"value":"123456.5 (0x40fe240800000000)"}]}}
+)J");
+
+    dap("long signatures", "", R"J(
+{"command":"launch","arguments":{"program":"prog/sigs.wasm"}}
+{"command":"source","arguments":{"sourceReference":1}}
+)J", R"J(
+{"command":"source","body":{"content":";; sigs.wasm: its code, an instruction a line (swashm-wasi --dap)\n(import \"\" \"\" (func (;0;) (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 ...)))\n\n(func $g (;1;) (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 ...)\n  unreachable\nend)\n\n(func (;2;)\nend)"}}
 )J");
 
     dap("NaN payloads", "", R"J(

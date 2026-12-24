@@ -47,9 +47,10 @@
 //
 // Memory: every buffer is a fixed block but the listing's, which is
 // measured first. Input is bounded (MSGMAX), so its parse is; names are
-// shown cut short (SHOWMAX), so are lists (LISTMAX) and disassembly's
-// text, so replies fit the send arena, and one that still doesn't is
-// refused as too large rather than sent.
+// shown cut short (SHOWMAX), so are signatures (SIGMAX), lists (LISTMAX)
+// and disassembly's text, so the listing is linear in the program and
+// replies fit the send arena, and one that still doesn't is refused as
+// too large rather than sent.
 //
 // Included by wasi.cpp after start(), before run().
 //
@@ -1064,24 +1065,30 @@ static void puttype(Out *o, swashm_Type t)
     }
 }
 
+enum : iz {
+    SIGMAX = 1<<7,                  // bytes of parameters shown, and of
+};                                  //   results, then "..."
+
+// A signature's parameters or results, cut short: an import takes a few
+// bytes of a module, and its type, shared, may have a thousand of each.
+static void puttypes(Out *o, Str what, swashm_Type *types, i32 n)
+{
+    iz end = o->len + SIGMAX;
+    for (i32 i = 0; i < n; i++) {
+        if (o->len > end) {
+            put(o, " ...");
+            break;
+        }
+        put(o, i ? Str(" ") : what);
+        puttype(o, types[i]);
+    }
+    put(o, n ? Str(")") : Str(""));
+}
+
 static void putsig(Out *o, swashm_Signature sig)
 {
-    if (sig.nparams) {
-        put(o, " (param");
-        for (i32 i = 0; i < sig.nparams; i++) {
-            putbyte(o, ' ');
-            puttype(o, sig.params[i]);
-        }
-        putbyte(o, ')');
-    }
-    if (sig.nresults) {
-        put(o, " (result");
-        for (i32 i = 0; i < sig.nresults; i++) {
-            putbyte(o, ' ');
-            puttype(o, sig.results[i]);
-        }
-        putbyte(o, ')');
-    }
+    puttypes(o, " (param ",  sig.params,  sig.nparams);
+    puttypes(o, " (result ", sig.results, sig.nresults);
 }
 
 static void putmemarg(Out *o, Rd *r, u32 natural)

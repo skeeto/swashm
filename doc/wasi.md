@@ -234,9 +234,10 @@ A request's body is at most 64 KiB; a longer one ends the session, as
 framing that can't be followed does, with a message on stderr: the
 requests before it are answered up to the first that resumes the
 program or waits for a stop it makes itself, then the program is
-aborted. Names longer
-than 256 bytes are shown cut short, and control characters in them as
-`?`, but breakpoints find functions by their whole names.
+aborted. Names longer than 256 bytes are shown cut short, and control
+characters in them as `?`, but breakpoints find functions by their whole
+names. A signature shows about 128 bytes of its parameters and as much
+of its results, some 30 of `i32` or 10 of `(ref null 0)`, then `...`.
 
 Requests are answered in the order they come. One that needs a stopped
 program (a view, a step, `continue`) waits for the next stop, and the
