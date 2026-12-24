@@ -49,8 +49,8 @@ Contents:
 Goals:
 - **Wasm 2.0 complete**, then the 3.0 features: tail calls, extended
   constant expressions, multi-memory, memory64 and table64, relaxed SIMD
-  (deterministic), typed function references, exception handling. GC is
-  deferred, but its representation is reserved now (§11.3).
+  (deterministic), typed function references, exception handling and
+  garbage collection.
 - **Airtight.** For any input bytes and any execution, swashm never
   accesses host memory outside what it was given, never executes UB, and
   never recurses natively without bound. Fuzzing verifies this (§9.5).
@@ -909,7 +909,7 @@ cage and no reserve.
 | Memory | `instantiate`, `newmemory` | 80 B, plus pages unless hooked |
 | Table | `instantiate`, `newtable`, growth | 64 B + 8 B per element; doubles on growth |
 | Global, Tag | `instantiate`, `newglobal`, `newtag` | 48 B, 32 B |
-| Linker entry | `define` | about 64 B + names |
+| Linker entry | `define` | 80 B (40 on 32-bit hosts) + names |
 | exception objects (3.0) | catch with `_ref`, an uncaught throw, `newexn` | 16 B + 8 B per payload slot, in 16 KiB blocks reused after collections, within `swashm_exnbytes` |
 | GC objects (M11) | allocating GC instructions, GC constant expressions | 4 B header + fields packed at 4 (an array's header 8 B; M11: 8 B header, fields at 8), in the cage at the region's back (§11.8), within `swashm_gcbytes` |
 
@@ -2277,9 +2277,10 @@ The rules:
    A reordered, repeated or partial match materializes every argument
    as before, as do imports, `return_call_indirect` and
    `return_call_ref`, whose callee may be a host function returning
-   through `RETN base, R`. A traced argument is
-   never an alias (M10), so its call never qualifies, and the reference
-   maps are unchanged. The frame's peak keeps the home base, so every
+   through `RETN base, R`. Outside GC modules a traced argument is
+   never an alias (M10), so its call never qualifies; in one it may be,
+   and then sits in a traced local, so the reference maps are right
+   either way. The frame's peak keeps the home base, so every
    frame size and stack check is unchanged; fuel is too, since a `COPY`
    charges nothing. Plain mode has no aliases. `tailcall`'s `step`,
    `even` and `odd` pass their four parameters on this way; before, each
@@ -4248,7 +4249,7 @@ The bounds that hold for any input:
 | frame records | `ExecConfig.frames` | I6 | `EXHAUSTED` |
 | time in Wasm | the fuel; an interrupt within a slice | I10 and the charges | `OUTOFFUEL`, `INTERRUPTED` |
 | time and memory in load | 16 × bytes + 2^20 work units; perm 64 B per byte + 64 KiB, scratch 160 B per body byte + 5 MiB; with DEBUG 96 B and 192 B | the work budget (§5.5) | `LIMIT`, `OOM` |
-| time in instantiation | linear in the module and the min sizes; 16 × type bytes + 2^16 type probes | §4.3, §8.1 | `LIMIT` |
+| time in instantiation | linear in the module and the min sizes; 16 × type-section bytes + 2^16 units of type lookup | §4.3, §8.1 | `LIMIT` |
 | memory at run time | the region or the hook; `mempages`; `tableelems` | growth returns -1 | -1 |
 | exception objects (3.0) | the region | collection first (§11.7) | `OOM` |
 | GC objects (M11) | the region or the `gcalloc` hook (M13), `gcmax`, 2^32 - 8 bytes of cage | collection first (§11.8); the host's arrays never collect | `OOM` |
@@ -4596,7 +4597,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_oom` | any module, a failure index k, an arena size | the k-th allocation fails: always `OOM` with `*perm` restored exactly; a larger arena never fails where a smaller one succeeded; O2 (§3.8): a region of exactly the sizing functions' sum, hooked and not, at an offset from the input, instantiates at fuel 0 as a 48 MiB one does, never `OOM`, in the gate-oom sweeps and every case |
 | `fuzz_chaos` | a smith module and a chaos stream | a test hook writes arbitrary values into live slots between instructions, and from M11 into GC object fields and headers in the cage, then forces collections (`swashm_testgc`): any outcome but a crash or sanitizer report; M12: store buffer entries scribbled in the pad, and an `array.fill` of more than 8,192 elements of a forged word above ext into an old array, also under stress mode 3, finishing (no collect-first loop); the M16 review's fix: forged function words, the address of a copy of a function in linear memory (the one a frame slot holds, so its type fits) with its host function swapped for one that fails the run if called |
 | `fuzz_verify` | a smith module, then random IR mutations | `verify()` and an independent slow checker (`fuzz/slowverify.cpp`, sharing only the format table) agree; accepted IR runs under ASan in chaos mode without a crash; M14: generated `PROBE`s, often, in the built-in module loaded for debugging (`\0DB\0`), and half the raw modules loaded so |
-| `fuzz_diff` | a smith module | results equal wasm3's (2.0 without SIMD; built out of tree) and libwabt's interpreter (in process, linked from `/opt/homebrew/opt/wabt/lib`), NaNs compared by class |
+| `fuzz_diff` | a smith module | results equal wasm3's (2.0 without SIMD, with multi-memory, memory64, table64, extended constants and two of the tail calls; built out of tree) and libwabt's interpreter (in process, linked from `/opt/homebrew/opt/wabt/lib`), NaNs compared by class |
 | `fuzz_json` | raw bytes | the runner's JSON parser: no crash |
 | `fuzz_validdiff` (M1) | raw bytes | `swashm_load`'s verdict and category (malformed or invalid) equal libwabt's reader and validator cut back to 2.0; built only with `SWASHM_FUZZ_WABT` |
 | `fuzz_api` (M4) | a smith module and an API script | a region store and a hooked store driven through the linker and `swashm_callraw` agree; misuse gets its documented status, never a crash |
@@ -6488,7 +6489,7 @@ reach, review P8):
   then `ext = e`, the header at `top - e` (its type `inst->gcrecs[t]`),
   the fields from the operand slots, references read after the bump (a
   rerun after `gcalloc` may have moved them), and the word e to d.
-  `STRUCTNEW4` and `STRUCTNEW8` store field i at `8 + 4i` or `8 + 8i`
+  `STRUCTNEW4` and `STRUCTNEW8` store field i at `4 + 4i` or `4 + 8i`
   straight from slot base + i; `STRUCTNEW` walks the record's field
   list. `ARRAYNEWDATA` and `ARRAYNEWELEM` check their source range
   (`MEMORY`, `TABLE`) before computing b and before the collecting exit
@@ -10102,7 +10103,7 @@ the default):
 | Budget | Value | Exceeded |
 |---|---|---|
 | validation work | 16 × module bytes + 2^20 units, checked per instruction | `LIMIT` "module too complex" |
-| type registry probes, per instantiation | 16 × type-section bytes + 2^16 | `LIMIT` "module too complex" |
+| type registry lookups, per instantiation: groups visited, types and values compared | 16 × type-section bytes + 2^16 | `LIMIT` "module too complex" |
 | perm | 64 bytes per module byte + 64 KiB, 96 with `SWASHM_LOAD_DEBUG`, 12 per byte of custom sections other than "name" | an `affirm` in test builds; hosts size arenas from it |
 | scratch | 160 bytes per byte of the largest body + 5 MiB, 192 with `SWASHM_LOAD_DEBUG` | `OOM`; never within it, as `fuzz_load`, the census and `m16loadbound` check; hosts size arenas from it |
 | IR | 32 bytes per body byte + 64 per function, plus relaxed dot_add's excess (§6.12) | an `affirm` in test builds |
@@ -15817,3 +15818,15 @@ Additions from the review of this design, binding on implementers:
     for 0.004 s. Checkpoints in the map would bound every case, at a
     cost in perm that no host has needed. `test_tracesites` in
     `tests/api.c`.
+  - **What the documents got wrong.** embedding.md: `runquanta` never
+    ended if a host function returned a bare `OUTOFFUEL`, whose `need` is
+    0; `instantiatebreaking` cancelled its step when instantiation only
+    stopped for fuel; `sizedstore`'s bound left out GC objects; "always
+    the same fuel" isn't true of one call made twice, once collections
+    are paid for; and a host function's results go in its arguments'
+    slots, so one that stops must not have written any. swashm.h: what
+    `LIMIT` means, and which call a step from a host function acts on.
+    Here: GC as deferred (§0.1), the field offsets of M11's larger header
+    (§11.8), what `fuzz_diff` gives wasm3 (§9.5), aliases under §6.4's
+    rule 8, and the units of the type lookups' budget. `embedding_main.c`
+    tests both recipes.

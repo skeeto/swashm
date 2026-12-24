@@ -247,8 +247,16 @@ static void testsized(void)
     free(ld.mem);
 }
 
+// A host function that stops for fuel without saying how much it needs,
+// but not forever, or a recipe that never gives up would never end
+static int hoststall(swashm_Call *call)
+{
+    return ++*(int *)call->user<1000 ? SWASHM_OUTOFFUEL : SWASHM_OK;
+}
+
 // runquanta keeps to its budget even when one step needs more than a
-// quantum, and finishes the call when the budget allows
+// quantum, or doesn't say what it needs, and finishes the call when the
+// budget allows
 static void testrunquanta(void)
 {
     Loaded  ld = loadsized(WASM(fillwasm));
@@ -277,6 +285,11 @@ static void testrunquanta(void)
     v = i32val(0);
     EXPECT(runquanta(x, f, &a, 1, &v, 1, 1000, 1<<20) == SWASHM_OK);
     EXPECT(v.as.i32==5 && mem.data[0]==1 && mem.data[(1<<24)-1]==1);
+    int calls = 0;
+    f = swashm_newfunc(sb.store, swashm_newfunctype(sb.store, 0, 0, 0, 0),
+                       hoststall, &calls);
+    EXPECT(runquanta(x, f, 0, 0, 0, 0, 1000, 10000) == SWASHM_OUTOFFUEL);
+    EXPECT(calls == 10);
     freesandbox(&sb);
     free(ld.mem);
 }
@@ -497,7 +510,8 @@ static void testdebug(void)
 }
 
 // M16's recipes on dbgwasm: a breakpoint in the start function
-// suspends instantiate; siteinfunc clamps past dead code; the event loop
+// suspends instantiate, also after a stop for fuel before the function's
+// first site; siteinfunc clamps past dead code; the event loop
 // suspends at a loop's first inner site on each iteration, at its own
 // once per entry, and steps over from a breakpoint to every site a
 // trace sees, also across fuel slices
@@ -515,9 +529,13 @@ static void testsuspend(void)
     swashm_Exec     *x      = swashm_newexec(sb.store, 0);
     swashm_Size      off[1] = {0x44};
     StartBreaks      brk    = {m, off, 1, 0};
+    swashm_setfuel(x, 0);
     swashm_Result    r      = instantiatebreaking(x, &brk, 0, 0);
     swashm_Instance *inst   = r.instance;
-    EXPECT(r.status==SWASHM_DEBUGSTOP && r.resumable && inst);
+    EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable && !brk.instance);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    r = swashm_resume(x);
+    EXPECT(r.status==SWASHM_DEBUGSTOP && r.resumable && r.instance==inst);
     if (!inst) {
         free(sb.mem);
         free(ld.mem);

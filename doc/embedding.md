@@ -301,7 +301,9 @@ it come:
 - each exec: its value stack (1 MiB by default), its frame records
   (16384 of 24 bytes, 12 on 32-bit hosts) and room for `reentry` nested
   runs: about 1.4 MiB with the defaults, or less with a smaller
-  `swashm_ExecConfig`;
+  `swashm_ExecConfig`. A new exec zeroes its stack, so a host that makes
+  many, such as one per request, does better with small ones: with a 64
+  KiB stack and 1,024 frames one takes about 4 µs, with the defaults 60;
 - each instance: its functions, globals and tables, in proportion to
   what the module declares;
 - tables, which grow by doubling and abandon their old storage;
@@ -405,7 +407,8 @@ typedef struct {
 // instance, and an exception heap for up to live bytes of exceptions
 // reachable at once, of at most 16 payload slots each (32 + 16 per
 // slot bytes apiece). Calls never need more region, however long the
-// store lives, unless the module grows a memory or a table.
+// store lives, unless the module grows a memory or a table, or makes GC
+// objects, whose heap swashm_gcbytes bounds.
 SizedStore sizedstore(swashm_Module *m, swashm_Size live)
 {
     SizedStore        r;
@@ -657,8 +660,10 @@ region on 32-bit hosts (`-r`); its tests run both.
 
 Every exec has fuel, which Wasm spends at about one unit per
 instruction, and per 32 bytes that one moves, by a fixed schedule
-(`SWASHM_FUELVERSION`): the same module and inputs always spend the same
-fuel, on every host. A new exec has
+(`SWASHM_FUELVERSION`): the same calls, made in the same order in a new
+store, always spend the same fuel, on every host. One call made twice
+may not, if the module throws exceptions or makes GC objects: whichever
+allocation starts a collection pays for it. A new exec has
 `SWASHM_FUELMAX`, 2^62, which is unlimited in practice.
 
 When the fuel can't pay for the next step, the call stops with
@@ -705,7 +710,7 @@ int runquanta(swashm_Exec *x, swashm_Func *f, swashm_Val *args, int nargs,
     while (r.status==SWASHM_OUTOFFUEL && r.resumable) {
         fuel = quantum>r.need ? quantum : r.need;   // at least the step's
         fuel = fuel<left ? fuel : left;
-        if (fuel < r.need) {
+        if (!fuel || fuel<r.need) {     // need may be a host function's 0
             swashm_abandon(x);          // the exec is idle again
             break;
         }
@@ -932,11 +937,13 @@ message is copied, up to 255 bytes), or a stop: `SWASHM_YIELDED`,
 `SWASHM_OUTOFFUEL` or `SWASHM_INTERRUPTED`. A stop suspends the exec
 *before* the host call. On `swashm_resume` the host function runs again
 from the start, with `call->resumed` set, so it must not repeat effects
-it already had. It may also pass on any status from a nested call (see
-below), such as `SWASHM_EXHAUSTED` or `SWASHM_OOM`, which ends the
-outer call with that status; in a start function, one instantiation
-can't report becomes a trap. A value that is not a status becomes a
-trap.
+it already had. Its arguments are still in the slots then, unless it
+wrote over them: results go in the same slots, so write them only once
+nothing can stop the function any more. It may also pass on any status
+from a nested call (see below), such as `SWASHM_EXHAUSTED` or
+`SWASHM_OOM`, which ends the outer call with that status; in a start
+function, one instantiation can't report becomes a trap. A value that is
+not a status becomes a trap.
 
 Host functions are made per store and provided as imports, in module
 order to `swashm_instantiate`, or by name through a linker:
@@ -1898,9 +1905,9 @@ all of the wanted marks (0: any site) and lies in any frame
 host functions too), or above it (`OUT`). Depth counts Wasm frames, so
 for `OVER` a frame at the stopped one's depth also qualifies, such as a
 host function's next nested call. A stop at a site clears the step;
-other events leave it. Outside the hook only `INTO` and `NONE`, for
-the next call or resume, but on a suspended exec (below) `OVER` and
-`OUT` too.
+other events leave it. Outside the hook only `INTO` and `NONE` work,
+for the next call or resume, or in a host function for the call that is
+running it; on a suspended exec (below) `OVER` and `OUT` do too.
 
 A tracer steps into every site and prints where it is and how deep its
 operand stack is. The stack view validates the function's body again up
@@ -2122,12 +2129,13 @@ Stops in other modules' code, an imported start's, step on.
 
 `swashm_debuginfo` tells which kind of start a module has: `startfunc`
 is -1 for none (then don't arm), and below `nfuncimports` for an
-imported one, which may never reach the module, so cancel the step
-with `SWASHM_STEP_NONE` once instantiation returns; otherwise it would
-stop in the next call. An instantiation is an outermost call, so the
-hook may also suspend there: `swashm_instantiate` then returns
-`SWASHM_DEBUGSTOP` with `r.instance` set, which the host marks before
-it resumes.
+imported one, which may never reach the module, so cancel the step with
+`SWASHM_STEP_NONE` once instantiation returns for good; otherwise it
+would stop in the next call. If it only stopped, `resumable`, such as
+for fuel, the start function may be yet to run, and the step waits for
+the resume. An instantiation is an outermost call, so the hook may also
+suspend there: `swashm_instantiate` then returns `SWASHM_DEBUGSTOP` with
+`r.instance` set, which the host marks before it resumes.
 
 ```c
 // The breakpoints to set in a module's new instance, and the instance
@@ -2174,7 +2182,9 @@ swashm_Result instantiatebreaking(swashm_Exec *x, StartBreaks *sb,
         swashm_debugstep(x, SWASHM_STEP_INTO, 0);
     }
     swashm_Result r = swashm_instantiate(x, sb->module, imports, n);
-    swashm_debugstep(x, SWASHM_STEP_NONE, 0);   // if it never got here
+    if (!r.resumable) {
+        swashm_debugstep(x, SWASHM_STEP_NONE, 0);   // if it never got here
+    }
     return r;
 }
 ```

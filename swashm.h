@@ -122,8 +122,8 @@ enum {
     SWASHM_OK,
     SWASHM_MALFORMED,       // load: not a well-formed binary
     SWASHM_INVALID,         // load: well-formed but fails validation
-    SWASHM_LIMIT,           // exceeds an implementation limit, or uses an
-                            //   unimplemented feature (GC)
+    SWASHM_LIMIT,           // exceeds an implementation limit, or uses a
+                            //   feature that the load's config leaves out
     SWASHM_OOM,             // an arena or the swashm_Alloc hook ran out
     SWASHM_LINKERR,         // instantiate: missing or mismatched import
     SWASHM_TRAP,            // a Wasm trap, see swashm_Result.trap
@@ -651,7 +651,10 @@ typedef struct {
     swashm_Func        *func;       // the function being called
     swashm_FuncType    *type;       // its type
     void               *user;       // the user pointer from swashm_newfunc
-    unsigned long long *slots;      // arguments in, results out
+    unsigned long long *slots;      // arguments in, results out, in the
+                                    //   same slots: write no result and
+                                    //   then stop, or the rerun reads it
+                                    //   as its argument
     int                 nparams;    // argument slots
     int                 nresults;   // result slots
     int                 resumed;    // nonzero when called again after this
@@ -1331,9 +1334,10 @@ int swashm_debugmark(swashm_Instance *, swashm_Size offset, int marks);
 // function's next nested call. A host function in frame 0 is at its
 // caller's depth, and a callee not yet entered one deeper. A tail call
 // takes the place of its caller's frame. NONE cancels. Outside the hook
-// only INTO and NONE, which apply to the next call or resume, but on a
-// suspended exec, where OVER and OUT also work, from the stopped frame,
-// for the resume. SWASHM_OK, or SWASHM_BADCALL.
+// only INTO and NONE, which apply to the next call or resume, or in a
+// host function to the call that is running it; but on a suspended exec
+// OVER and OUT also work, from the stopped frame, for the resume.
+// SWASHM_OK, or SWASHM_BADCALL.
 enum {
     SWASHM_STEP_NONE,
     SWASHM_STEP_INTO,

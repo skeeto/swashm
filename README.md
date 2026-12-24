@@ -1,11 +1,12 @@
 # Swashm: Wasm 3.0 runtime, interpreted, stdlib-free C++, C API
 
 Swashm is interpreted, not JIT, and typically runs Wasm programs ~3–11x
-slower than native. Wasm program are safely contained, optionally limited
-by fuel, and cannot access outside its linear memory. The runtime is C++
-but does not use the C++ standard library, and it requires only `memcpy`,
-`memmove`, and `memset` from the C standard library. Its C API allocates
-from caller-supplied memory regions.
+slower than native, or ~25x if written in Go. Wasm programs are safely
+contained, optionally limited by fuel, and cannot access outside their
+linear memory. The runtime is C++ but does not use the C++ standard
+library, and it requires only `memcpy`, `memmove`, and `memset` from the
+C standard library. Its C API allocates from caller-supplied memory
+regions.
 
 Supports the entire Wasm 3.0 specification, garbage collection included.
 

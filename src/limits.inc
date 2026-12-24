@@ -74,7 +74,7 @@
                                             //   are u16
 #ifndef SWASHM_MAXFIELDS
 #  define SWASHM_MAXFIELDS    10000         // struct fields, array.new_fixed
-#endif                                      //   operands: reserved for GC
+#endif                                      //   operands
 
 // Runtime defaults (§14)
 

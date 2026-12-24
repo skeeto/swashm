@@ -37,7 +37,7 @@
 //                  record's field list;
 //   STRUCTNEW4     every field 4 bytes (i32, f32, any-hierarchy words),
 //   STRUCTNEW8     or every field 8 bytes (i64, f64, funcref, extern,
-//                  exnref): field i at 8 + 4i or 8 + 8i from slot base + i
+//                  exnref): field i at 4 + 4i or 4 + 8i from slot base + i
 //   STRUCTNEWD     ri.d the result, ri.i the type (X1): struct.new_default
 //   ARRAYNEW       r.d the result, r.a the initial value, r.b the length,
 //   ARRAYNEWV      r.c the element size's log2; cell 2 w.lo the type
