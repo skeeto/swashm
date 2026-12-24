@@ -251,14 +251,27 @@ foreach(v CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS
     list(APPEND cconsumer_options "-D${v}=${value}")
   endif()
 endforeach()
+# A multi-config generator is told the configuration to build and test.
+foreach(t cconsumer odr)
+  set(${t}_build "")
+  set(${t}_test "")
+endforeach()
+if(CMAKE_CONFIGURATION_TYPES)
+  set(cconsumer_build --build-config $<CONFIG>)
+  set(cconsumer_test  -C $<CONFIG>)
+  set(odr_build --build-config Release)
+  set(odr_test  -C Release)
+endif()
 add_test(NAME cconsumer
   COMMAND ${CMAKE_CTEST_COMMAND}
     --build-and-test ${CMAKE_CURRENT_SOURCE_DIR}/cconsumer
                      ${CMAKE_CURRENT_BINARY_DIR}/cconsumer
     --build-generator ${CMAKE_GENERATOR}
     --build-makeprogram ${CMAKE_MAKE_PROGRAM}
+    ${cconsumer_build}
     --build-options ${cconsumer_options}
-    --test-command ${CMAKE_CTEST_COMMAND} --output-on-failure)
+    --test-command ${CMAKE_CTEST_COMMAND} ${cconsumer_test}
+                   --output-on-failure)
 set_tests_properties(cconsumer PROPERTIES LABELS build TIMEOUT 600)
 
 # swashm's internal types are in a namespace, so a host's same-named
@@ -300,8 +313,10 @@ else()
                          ${CMAKE_CURRENT_BINARY_DIR}/odr
         --build-generator ${CMAKE_GENERATOR}
         --build-makeprogram ${CMAKE_MAKE_PROGRAM}
+        ${odr_build}
         --build-options ${odr_options}
-        --test-command ${CMAKE_CTEST_COMMAND} --output-on-failure)
+        --test-command ${CMAKE_CTEST_COMMAND} ${odr_test}
+                       --output-on-failure)
     set_tests_properties(odr PROPERTIES LABELS build TIMEOUT 600)
   endif()
 endif()

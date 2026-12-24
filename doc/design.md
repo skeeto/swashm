@@ -17155,3 +17155,8 @@ Additions from the review of this design, binding on implementers:
     moment later. Now it says that one is starting, status 1 too.
     `tools/remote/selftest.sh`, 4c and 4d; 10b holds `host.sh`'s XP flags
     to `CMakeLists.txt`'s.
+  - **The `cconsumer` and `odr` tests failed under a multi-config
+    generator**, since M1 and 0.1.1: neither their inner builds nor
+    their inner ctests were told which configuration, and `odr` built
+    Debug for the Release it means. All else passes in Debug with `Ninja
+    Multi-Config`.
