@@ -797,6 +797,15 @@ static void printbacktrace(Buf *err, swashm_Exec *x)
     }
 }
 
+// The end of a run, once Wasm may have run: its output comes first.
+static i32 leave(Buf *out, Buf *err, swashm_Store *s, i32 status)
+{
+    flush(out);
+    flush(err);
+    swashm_release(s);
+    return status ? status : out->err ? 2 : 0;
+}
+
 static i32 run(Arena a, Str *argv, i32 argc)
 {
     Buf *out = newbuf(&a, 1, 1<<12);
@@ -925,10 +934,7 @@ static i32 run(Arena a, Str *argv, i32 argc)
         printbacktrace(err, x);
     }
     if (r.status || !opt.name.data) {
-        flush(out);
-        flush(err);
-        swashm_release(s);
-        return r.status ? 1 : out->err ? 2 : 0;
+        return leave(out, err, s, r.status ? 1 : 0);
     }
 
     // The export and its arguments
@@ -941,9 +947,7 @@ static i32 run(Arena a, Str *argv, i32 argc)
         print(err, "swashm-run: no exported function ");
         printquoted(err, opt.name);
         print(err, "\n");
-        flush(err);
-        swashm_release(s);
-        return 2;
+        return leave(out, err, s, 2);
     }
     // Its types as -l lists them, module-relative, for messages and
     // results; the store's for the call
@@ -963,9 +967,7 @@ static i32 run(Arena a, Str *argv, i32 argc)
         print(err, " takes ");
         printsig(err, msig);
         print(err, "\n");
-        flush(err);
-        swashm_release(s);
-        return 2;
+        return leave(out, err, s, 2);
     }
     swashm_Val *args    = alloc<swashm_Val>(&a, sig.nparams);
     swashm_Val *results = alloc<swashm_Val>(&a, sig.nresults);
@@ -977,9 +979,7 @@ static i32 run(Arena a, Str *argv, i32 argc)
             print(err, " is not ");
             printtype(err, msig.params[i]);
             print(err, "\n");
-            flush(err);
-            swashm_release(s);
-            return 2;
+            return leave(out, err, s, 2);
         }
     }
 
@@ -995,10 +995,7 @@ static i32 run(Arena a, Str *argv, i32 argc)
             swashm_abandon(x);
         }
     }
-    flush(out);
-    flush(err);
-    swashm_release(s);
-    return r.status ? 1 : out->err ? 2 : 0;
+    return leave(out, err, s, r.status ? 1 : 0);
 }
 
 

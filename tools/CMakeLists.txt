@@ -377,7 +377,8 @@ endif()
 # swashm-run (M4 embed), under SWASHM_TOOLS: the command-line runner and
 # embedding example. With SWASHM_TESTS and wabt's wat2wasm, run/* CTests
 # (label "tool") run it on swashm-run-test.wat: results, host imports,
-# traps with backtraces, fuel, both memory modes, arguments, misuse.
+# traps with backtraces, fuel, both memory modes, arguments, misuse; and
+# on swashm-run-start.wat, whose start function prints.
 
 if(SWASHM_TOOLS)
   add_executable(swashm-run swashm-run.cpp)
@@ -400,6 +401,12 @@ if(SWASHM_TOOLS AND SWASHM_TESTS AND SWASHM_WAT2WASM)
             ${CMAKE_CURRENT_SOURCE_DIR}/swashm-run-test.wat -o ${runwasm}
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/swashm-run-test.wat VERBATIM)
   add_custom_target(swashm-run-test-wasm ALL DEPENDS ${runwasm})
+  set(startwasm ${CMAKE_CURRENT_BINARY_DIR}/swashm-run-start.wasm)
+  add_custom_command(OUTPUT ${startwasm}
+    COMMAND ${SWASHM_WAT2WASM} --debug-names
+            ${CMAKE_CURRENT_SOURCE_DIR}/swashm-run-start.wat -o ${startwasm}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/swashm-run-start.wat VERBATIM)
+  add_custom_target(swashm-run-start-wasm ALL DEPENDS ${startwasm})
 
   # run/NAME: swashm-run with ARGS must exit with STATUS (0 success, 1 a
   # failed module, 2 usage) and print exactly what REGEX matches, stdout
@@ -458,6 +465,16 @@ if(SWASHM_TOOLS AND SWASHM_TESTS AND SWASHM_WAT2WASM)
   swashm_runtest(stack-small 2 "${usage}" -s 7 ${w} add 1 2)
   swashm_runtest(stack-region 2 "swashm-run: store region too small for the stack [(]-R, -s[)]\n"
                  -R 4 -s 0x10000000 ${w} add 1 2)
+
+  # What the start function printed comes out whatever is wrong next
+  set(w ${startwasm})
+  swashm_runtest(start 0 "started\ni32 7\n" ${w} id 7)
+  swashm_runtest(start-noexport 2 "started\nswashm-run: no exported function \"nope\"\n"
+                 ${w} nope)
+  swashm_runtest(start-badcount 2 "started\nswashm-run: \"id\" takes [[]i32[]] -> [[]i32[]]\n"
+                 ${w} id)
+  swashm_runtest(start-badarg 2 "started\nswashm-run: argument \"x\" is not i32\n"
+                 ${w} id x)
 
   # Typed references (M9): names, module-relative indexes, null
   # arguments, never a host pointer. wat2wasm can't convert them.

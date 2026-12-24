@@ -275,6 +275,8 @@ tools/symfixture.cpp    the symbol gate's fixture, one of each violation
 tools/swashm-run.cpp    CLI: run an export with fuel and limits
 tools/swashm-run-test.wat
                         the module the run/* CTests run (M4)
+tools/swashm-run-start.wat
+                        run/start-*'s, whose start function prints
 tools/swashm-run-refs.wat
                         run/refs-*'s typed references, by wasm-tools (M9)
 tools/remote/           scripts for the remote host matrix (§9.6)
@@ -17008,3 +17010,7 @@ Additions from the review of this design, binding on implementers:
     its `try_compile` had no directory of its own. With one, 3.22.1
     configures and builds it with GCC for Linux. On a Mac a CMake that
     old can't do GCC's link-time optimization, so it skips the test.
+  - **`swashm-run` lost what a start function had printed** when the
+    export or its arguments were then wrong, since M4: those three ways
+    out wrote their message and left the output buffer behind. All now
+    leave through `leave`, which writes the output first. `run/start-*`.
