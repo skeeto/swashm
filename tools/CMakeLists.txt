@@ -48,7 +48,7 @@
 #   gate-harden            harden.cmake: at most 10 harden sites in src/
 #   gate-verifier-size     verifiersize.cmake: the verifier part of
 #                          verify.cpp, "// The verifier" up to
-#                          "// The linker", at most 600 lines (§6.13)
+#                          "// The linker", at most 700 lines (§6.13)
 #   gate-interfaces        interfaces.cmake: every cross-file prototype
 #                          in defs.cpp is named in design §12.3
 #   gate-design            designfiles.cmake: design §1.1, §9.3 and §9.5

@@ -321,6 +321,9 @@ Why this split:
 //
 // This is free and unencumbered software released into the public domain.
 #include "../swashm.h"
+#ifdef SWASHM_TEST
+#  include "../swashm_test.h"
+#endif
 
 #if !defined(__GNUC__)
 #  error "swashm: GCC or Clang required"
@@ -333,6 +336,10 @@ Why this split:
 #endif
 #if defined(__FAST_MATH__) || __FINITE_MATH_ONLY__
 #  error "swashm: -ffast-math breaks Wasm floating point"
+#endif
+#if defined(__ASSOCIATIVE_MATH__) || defined(__RECIPROCAL_MATH__) || \
+    defined(__NO_SIGNED_ZEROS__)
+#  error "swashm: unsafe math optimizations break Wasm floating point"
 #endif
 #if defined(__i386__) && !defined(__SSE2_MATH__)
 #  error "swashm: i686 needs -msse2 -mfpmath=sse"
@@ -373,21 +380,26 @@ namespace swashm_internal {             // §1.3
 #include "defs.cpp"
 #include "numeric.cpp"
 #include "simd.cpp"
+#include "bulk.cpp"
 #include "reader.cpp"
 #include "types.cpp"
 #include "module.cpp"
 #include "xlat.cpp"
 #include "xlat_simd.cpp"
 #include "xlat_exn.cpp"
+#include "xlat_gc.cpp"
 #include "valid.cpp"
 #include "valid_simd.cpp"
 #include "valid_exn.cpp"
+#include "valid_gc.cpp"
 #include "verify.cpp"
 #include "interp.cpp"
 #include "store.cpp"
 #include "exn.cpp"
+#include "gc.cpp"
 #include "instance.cpp"
 #include "api.cpp"
+#include "debug.cpp"
 }   // namespace swashm_internal
 #include "end.inc"
 ```
@@ -423,7 +435,7 @@ using uptr = decltype((uz)0);
 
 #ifndef affirm
 #  define SWASHM_AFFIRM 1
-#  if defined(SWASHM_TEST) || defined(SWASHM_TRAP)
+#  if defined(SWASHM_TEST) || defined(SWASHM_CHECKED)
 #    define affirm(c)  while (!(c)) __builtin_trap()
 #  else
 #    define affirm(c)  while (!(c)) __builtin_unreachable()
@@ -434,7 +446,7 @@ using uptr = decltype((uz)0);
 ```
 
 - **`affirm`** states an internal invariant. It traps in `SWASHM_TEST`
-  and `SWASHM_TRAP` builds and is an optimization hint otherwise. It is
+  and `SWASHM_CHECKED` builds and is an optimization hint otherwise. It is
   never placed on a path hostile input can reach.
 - **`harden`** is a fail-stop check kept in release builds. It goes only
   where a broken internal invariant would otherwise become a wild host
@@ -554,52 +566,59 @@ error whatever its name.
 
 ### 1.4 CMake
 
+The rules in short; `CMakeLists.txt` has the reasons beside each:
+
 ```cmake
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)                      # PROJECT_IS_TOP_LEVEL
 project(swashm VERSION 0.5.0 LANGUAGES CXX)
 
-if(NOT DEFINED PROJECT_IS_TOP_LEVEL)                      # CMake < 3.21
-  string(COMPARE EQUAL "${CMAKE_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}"
-         PROJECT_IS_TOP_LEVEL)
+option(SWASHM_TESTS  "Build tests and spec suites" ${PROJECT_IS_TOP_LEVEL})
+option(SWASHM_TOOLS  "Build swashm-run" ${PROJECT_IS_TOP_LEVEL})
+option(SWASHM_WASI   "Build swashm-wasi, a WASI host" OFF)
+option(SWASHM_FUZZ   "Build fuzz targets" OFF)
+option(SWASHM_BENCH  "Build benchmarks" OFF)
+option(SWASHM_WERROR "Treat warnings as errors" ${PROJECT_IS_TOP_LEVEL})
+
+if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
 endif()
-option(SWASHM_TESTS "Build tests and spec suites" ${PROJECT_IS_TOP_LEVEL})
-option(SWASHM_TOOLS "Build swashm-run" ${PROJECT_IS_TOP_LEVEL})
-option(SWASHM_FUZZ  "Build fuzz targets" OFF)
-option(SWASHM_BENCH "Build benchmarks" OFF)
+
+# SWASHM_BASEFLAGS (§1.5), SWASHM_WARNINGS, SWASHM_DEBUG (UBSan, trapping):
+# what the compiler and its target need, by compile checks
+
+function(swashm_flags target)        # each target that compiles swashm.cpp
+  set_target_properties(${target} PROPERTIES
+    CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
+    INTERPROCEDURAL_OPTIMIZATION_DEBUG OFF)
+  target_compile_options(${target} PRIVATE
+    ${SWASHM_BASEFLAGS} ${SWASHM_WARNINGS}
+    "$<$<CONFIG:Debug>:-Og;-g3;${SWASHM_DEBUG};${SWASHM_DEBUGPLACE}>"
+    "$<$<CONFIG:Release>:-O2>")
+  target_compile_definitions(${target} PRIVATE
+    "$<$<CONFIG:Debug>:SWASHM_CHECKED>")
+  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    target_compile_options(${target} PRIVATE -O2)         # no -O0 by accident
+  endif()
+endfunction()
 
 add_library(swashm STATIC src/swashm.cpp)                 # never SHARED
 add_library(swashm::swashm ALIAS swashm)
 target_include_directories(swashm PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>)
-target_compile_features(swashm PRIVATE cxx_std_20)
-target_compile_options(swashm PRIVATE
-  -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-stack-protector
-  -ffp-contract=off -fno-math-errno
-  $<$<CONFIG:Debug>:-Og -g3>)
-target_compile_definitions(swashm PRIVATE $<$<CONFIG:Debug>:SWASHM_TRAP>)
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  target_compile_options(swashm PRIVATE -O2)              # no -O0 by accident
-endif()
-if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND
-   CMAKE_SYSTEM_PROCESSOR MATCHES "^(i.86|x86|x86_64|AMD64)$")
-  target_compile_options(swashm PRIVATE -msse2 -mfpmath=sse)
-endif()
-include(CheckCXXCompilerFlag)
-check_cxx_compiler_flag(-fsanitize-trap=undefined SWASHM_HAVE_UBTRAP)
-if(SWASHM_HAVE_UBTRAP)
-  target_compile_options(swashm PRIVATE
-    $<$<CONFIG:Debug>:-fsanitize=undefined -fsanitize-trap=undefined>)
-endif()
+swashm_flags(swashm)
 
 if(SWASHM_TESTS)
   enable_testing()                  # never include(CTest) in a library
   add_subdirectory(tests)
 endif()
-if(SWASHM_TOOLS)
+if(SWASHM_TOOLS OR SWASHM_TESTS)    # the gates are tests
   add_subdirectory(tools)
 endif()
 if(SWASHM_FUZZ)
   add_subdirectory(fuzz)
+endif()
+if(SWASHM_WASI)
+  add_subdirectory(wasi)
 endif()
 if(SWASHM_BENCH)
   add_subdirectory(bench)
@@ -607,15 +626,25 @@ endif()
 ```
 
 - **STATIC only.** A shared build would follow `BUILD_SHARED_LIBS` and
-  link a C++ runtime.
-- The i686 test matches `x86_64`/`AMD64` too, because w64devkit and
-  `-m32` builds report the host processor.
-- The Debug configuration uses `-Og`: it runs at `-O2` speed (IN §3.14).
-  Its UBSan needs no runtime.
+  link a C++ runtime. The object isn't position independent unless the
+  project asks for it (`CMAKE_POSITION_INDEPENDENT_CODE`), so on ELF a
+  host's own shared library has to.
+- The i686 test asks the compiler for `__i386__`: w64devkit and `-m32`
+  builds report the host's processor.
+- Release is `-O2` rather than CMake's `-O3`, the level that the gates
+  and the benchmarks measure.
+- The Debug configuration uses `-Og`, which alone runs at `-O2` speed (IN
+  §3.14). With its checks the bench kernels take 2.1 times the cycles of
+  Release (clang on the M4). Its UBSan needs no runtime. `SWASHM_CHECKED`
+  makes `affirm` trap.
+- A parent project's flags come before these, so its `-Wpedantic` and
+  `-Werror` are undone here, unless `SWASHM_WERROR` is on.
 - Under FetchContent nothing test-related is configured (TE §6.1).
-- clang's `-mllvm -tail-dup-*` flags are *not* set: they slowed the call
-  micro-benchmark from 0.51 to 1.08-1.32 ns (judge measurement). The
-  dispatch gate (§9.4) watches for clang merging dispatch blocks instead.
+- clang's `-mllvm -tail-dup-*` flags are *not* set in Release: they
+  slowed the call micro-benchmark from 0.51 to 1.08-1.32 ns (judge
+  measurement). The dispatch gate (§9.4) watches for clang merging
+  dispatch blocks instead. Debug has one, `SWASHM_DEBUGPLACE`, without
+  which it compiles for minutes.
 
 ### 1.5 Flags
 
@@ -4788,7 +4817,7 @@ Sanitizer and configuration runs:
 
 | Build | Compilers | Runs | Hosts |
 |---|---|---|---|
-| Debug: `-Og`, UBSan in trap mode, `SWASHM_TRAP` | GCC, clang | everything | all |
+| Debug: `-Og`, UBSan in trap mode, `SWASHM_CHECKED` | GCC, clang | everything | all |
 | ASan + UBSan, `SWASHM_TEST` | GCC, clang | unit, API, spec2, spec3, fuzz regressions | macOS, Linux VM |
 | MSan | clang | unit, spec2 | Linux VM |
 | TSan | clang | the interrupt test (another thread calls `swashm_interrupt`) | Linux VM |
@@ -4830,7 +4859,7 @@ don't use it.
 | design files | `tools/designfiles.cmake` (`gate-design`, M4) | §1.1 names every `tests/*.{c,cpp,cmake}`, `fuzz/*.{cpp,sh}` and `tools/*.{cpp,cmake,wat}` (by path or glob) and every unit fragment's area; §9.3 every `unit_*.inc`; §9.5 every `fuzz_*` target; §17 `spectest.cpp`'s digest constants |
 | design code | `tools/designcode.cmake` (`gate-design-code`, M5) | the version agrees in `swashm.h`, `CMakeLists.txt`, §1.4 and `doc/embedding.md`'s `GIT_TAG` (§16 question 10); §7.1 names every macro of `run()`'s vocabulary; §7.4's host-call listing is `interp.cpp`'s, comments aside, and so is `h_tail.inc`'s copy `tailhost` but for its label (§11.1, M6); §6.13 names `verify.cpp`'s constexpr tables and the `defs.cpp` functions `verify()` calls, its linker paragraph every op `linkcode()` names, and its Tables item every `X2FTABLE` op; §7.3 names every other host-call block (`tailhost`) and §7.4's step 2 every op `callhostfn()` gives the index slot (M6); §9.2's `--strict-text` row names every strict suite and its CTest wiring every spec timeout, §9.3 every `smith-census*` test (M6); §9.5 says of no target with regress inputs that it has none; §12.1 or §12.2 names every `src/*.{cpp,inc}`, and a milestone's §12.2 table has a row for every agent its result names (M6); §6.13 has an item for each milestone item of `verify.cpp`'s header and no "until Mk" for a milestone reached, §7.4's `hoststatus` list names every status but `OK` that `callhostfn()`'s switch handles on its own, and §11.7's first size class, step 1's tail calls and pin-count saver agree with `exnclasses`, `exntailcall()` and `interp.cpp` (M10 fix design v1); no experiment-report phrases; each "N runs, worst ..." in `bench/baseline.md` lists N ratios; §11.8 and §12.2 state `bench/run.py`'s `GC_LIMIT` as the GC kernels' limit (M11 fix design w1) |
 | self-tests | `tools/gateselftest.cmake`, `tools/dispatchselftest.cmake` | harden, verifier size, interfaces, design files and design code fail on fixtures past their limits; the dispatch gate reads canned `objdump` output of each toolchain right |
-| warnings | CI flags | `-Wall -Wextra -Werror` for the library and tests |
+| warnings | `SWASHM_WERROR` | `-Wall -Wextra -Wconversion -Werror` for the library and tests, on by default in a build of swashm alone |
 | build cost | nightly | compile time and peak memory of `swashm.cpp` at `-O2`: growth over 25% needs review, against the baseline last accepted in §17 (M3's) |
 
 **Dispatch baselines.** Each line of `tools/dispatch-baselines.txt` is
@@ -17095,3 +17124,8 @@ Additions from the review of this design, binding on implementers:
     load; the `-O2` code is the same on eight targets. sha256 is back at
     4.4x, the worst, and simd at 3.3x, so the limit still tells
     something. `gate-dispatch-O0`.
+  - **§1.2 and §1.4 described the build of M1**: CMake 3.20 where it
+    needs 3.21, no `SWASHM_WASI` or `SWASHM_WERROR`, half of the unity
+    build's files, and `SWASHM_TRAP` for the macro that is
+    `SWASHM_CHECKED`, `SWASHM_TRAP` being a status. Both follow the files
+    again.

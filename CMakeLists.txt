@@ -89,11 +89,11 @@ else()
   list(APPEND SWASHM_WARNINGS -Wno-error)
 endif()
 
-# Debug builds optimize a little (-Og runs at -O2 speed), trap on
+# Debug builds optimize a little (-Og alone runs at -O2 speed), trap on
 # undefined behavior with no sanitizer runtime, and make affirm trap
-# (SWASHM_CHECKED). GCC 12 lacks -fsanitize-trap, so the older spelling
-# stands in. i686 drops the alignment check: 8-byte fields are 4-aligned
-# in its structs.
+# (SWASHM_CHECKED): about half of Release's speed in all. GCC 12 lacks
+# -fsanitize-trap, so the older spelling stands in. i686 drops the
+# alignment check: 8-byte fields are 4-aligned in its structs.
 set(SWASHM_DEBUG "")
 include(CheckCXXCompilerFlag)
 check_cxx_compiler_flag(-fsanitize-trap=undefined SWASHM_HAVE_UBTRAP)
