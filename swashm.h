@@ -949,7 +949,7 @@ void swashm_abandon(swashm_Exec *);
 // catch_all_ref or uncaught throw); and the collections it caused, work
 // / 8. Then it continues at the catch. It pays for the search as it
 // goes, before each frame for those so far. When the fuel can't pay, it
-// spends what there is on the search and stops with SWASHM_OUTOFFUEL,
+// spends what it can on the search and stops with SWASHM_OUTOFFUEL,
 // nothing else changed, resumable as any stop: the resume goes on from
 // there, and may stop again. But a rethrow at a host call site can't
 // rerun the host function, so there such a stop ends the call, not

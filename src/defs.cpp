@@ -2367,9 +2367,9 @@ static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
 // an exec with a hook, or a PROBE's stop, DBG_PROBE (h_debug.inc): it
 // serves the stops and failures run() returned, the probes, fuel stops
 // and faults, and runs on while the hook lets it, returning the status
-// to settle. dbgfuel serves what x->fuel can't pay of a throw, need (in
-// unwind): OK once the hook added it, else OUTOFFUEL. dbgthrow precedes
-// an exception's unwinding. Both return SWASHM_OK to go on, else
+// to settle. dbgfuel serves a throw that x->fuel can't pay (in unwind):
+// OK once the hook brought the fuel to need, else OUTOFFUEL. dbgthrow
+// precedes an exception's unwinding. Both return SWASHM_OK to go on, else
 // SWASHM_INTERRUPTED: an abort, the call to end, noresume set.
 // dbgsettle settles x's debug state as activation d ends (enter).
 // dbgoffset: the offset of a debug module's instruction holding a cell

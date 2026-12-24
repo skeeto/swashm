@@ -4613,7 +4613,7 @@ static struct {
     int           events[64];
     long long     needs[64];
     long long     fuels[64];        // what it saw left
-    int           abort;            // the call at the THROW
+    int           abort;            // the call at this kind of event, or 0
     int           refill;           // at OUTOFFUEL: set the fuel to need
     long long     add;              //   and this, which may be negative
     int           interrupt;        // the event to request one at, or 0
@@ -4650,8 +4650,7 @@ static int xshook(void *ctx, swashm_DebugEvent *e)
     if (xs.nevents == xs.interrupt) {
         swashm_interrupt(e->exec);
     }
-    return e->event==SWASHM_EV_THROW && xs.abort ? SWASHM_DEBUG_ABORT
-                                                 : SWASHM_DEBUG_CONTINUE;
+    return e->event==xs.abort ? SWASHM_DEBUG_ABORT : SWASHM_DEBUG_CONTINUE;
 }
 
 static void xsreset(int mode)
@@ -4690,9 +4689,10 @@ static int xscount(int event)
     return r;
 }
 
-// What f(n) lacks if it has k units, too few, at its throw, and what it
-// has left when it stops: before each frame the fuel must cover the
-// frames so far, and it goes to them first.
+// The need of f(n)'s stop if it has k units, too few, at its throw, and
+// what it has left there: before each frame the fuel must cover the
+// frames so far, and it goes to them first. The landing's charge is paid
+// whole or not at all, so what is left there counts toward its need.
 static long long xsneed(int n, long long k, long long *left)
 {
     long long work = 0;
@@ -4757,9 +4757,9 @@ static void test_search(void)
     }
     xs.f = exportfunc(res.instance, "f");
 
-    // The schedule. With less, a call stops with need exactly what it
-    // lacks, and granted just that, each time, it lands, having spent
-    // the same in all
+    // The schedule. With less, a call stops with need exactly what is
+    // still unpaid, and with its fuel brought to just that, each time, it
+    // lands, having spent the same in all
     long long left;
     for (int n = 0; n <= 4; n += 2) {
         res = xscall(x, n, 0, 1000);
@@ -4817,7 +4817,7 @@ static void test_search(void)
     EXPECT(xslanded(x, res, 1000 + XS_RUN(4)+XS_FRAME - XS_TOTAL(4)));
 
     // The debug hook sees every stop's OUTOFFUEL before it, with the
-    // stop's need, and the throw once, when its search is done
+    // stop's need and balance, and the throw once, when its search is done
     swashm_debughook(x, xshook, 0);
     for (long long k = 0; k < XS_TOTAL(4)-XS_RUN(4); k++) {
         int       stops = 0;
@@ -4828,6 +4828,7 @@ static void test_search(void)
             int last = xs.nevents - 1;
             EXPECT(last>=0 && xs.events[last]==SWASHM_EV_OUTOFFUEL);
             EXPECT(last>=0 && xs.needs[last]==res.need);
+            EXPECT(last>=0 && xs.fuels[last]==swashm_fuel(x));
             stops++;
             paid += res.need - swashm_fuel(x);
             EXPECT(xscount(SWASHM_EV_OUTOFFUEL) == stops);
@@ -4862,10 +4863,23 @@ static void test_search(void)
         swashm_abandon(x);
     }
     xsreset(XS_THROW);
-    xs.abort = 1;
+    xs.abort = SWASHM_EV_THROW;
     res = xscall(x, 4, 0, 1000);
     EXPECT(res.status==SWASHM_INTERRUPTED && !res.resumable);
     EXPECT(swashm_fuel(x) == 1000-XS_RUN(4)-XS_SEARCH(4));
+
+    // Likewise if it aborts where the fuel runs out, in the search or at
+    // the landing, and nothing is left to the next call
+    for (long long k = 0; k < XS_CATCH(4); k++) {
+        xsneed(4, k, &left);
+        xsreset(XS_THROW);
+        xs.abort = SWASHM_EV_OUTOFFUEL;
+        res = xscall(x, 4, 0, XS_RUN(4)+k);
+        EXPECT(res.status==SWASHM_INTERRUPTED && !res.resumable);
+        EXPECT(xscount(SWASHM_EV_OUTOFFUEL)==1 && swashm_fuel(x)==left);
+    }
+    xsreset(XS_THROW);
+    EXPECT(xslanded(x, xscall(x, 4, 0, 1000), 1000-XS_TOTAL(4)));
 
     // Fuel that it adds pays as the host's would. With exactly need the
     // call never stops, though it runs short for each $deep, for f and
@@ -4875,6 +4889,7 @@ static void test_search(void)
     res = xscall(x, 4, 0, XS_RUN(4));
     EXPECT(xslanded(x, res, 0));
     EXPECT(xs.nevents==5+1+1+1 && xscount(SWASHM_EV_THROW)==1);
+    EXPECT(xs.events[5]==SWASHM_EV_THROW && xs.fuels[5]==0);
     xsreset(XS_THROW);
     xs.refill = 1;
     xs.add    = -1;
@@ -4924,6 +4939,11 @@ static void test_search(void)
     res = xscall(x, 4, 1, XS_RUN(4)+XS_HOST);
     EXPECT(xslanded(x, res, 0) && xs.calls==1);
     EXPECT(xs.nevents==5+1+1+1 && xscount(SWASHM_EV_THROW)==1);
+    EXPECT(xs.events[5]==SWASHM_EV_THROW && xs.fuels[5]==0);
+    xsreset(XS_THROW);
+    res = xscall(x, 4, 1, 1000);
+    EXPECT(xslanded(x, res, 1000-XS_HOST-XS_TOTAL(4)) && xs.nevents==1);
+    EXPECT(xs.fuels[0] == 1000-XS_HOST-XS_RUN(4)-XS_SEARCH(4));
     swashm_debughook(x, 0, 0);
 
     // With an interrupt pending, it goes on to the catch, and the call

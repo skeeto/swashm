@@ -964,13 +964,13 @@ static i32 exnstop(swashm_Exec *x, ExnLanding *l, b32 bottom, i32 status)
 //
 // Fuel. The search has no bound but the stack's frames times a
 // function's try_tables, so it is paid as it goes: before each frame the
-// fuel must cover the frames so far. A stop takes what fuel there is,
-// even one that ends the call: a host function may swallow a nested
-// call's, and Wasm make that call again. The landing, the object and the
-// debt are then charged at once, before anything changes. So where a
-// throw stops, and what it has paid there, depends on the fuel it got
-// alone, never on the pieces the fuel came in, but for what a debug hook
-// adds short of need, which the next resume spends.
+// fuel must cover the frames so far. A stop pays for those as far as the
+// fuel goes, even one that ends the call: a host function may swallow a
+// nested call's, and Wasm make that call again. The landing, the object
+// and the debt are then charged at once, before anything changes. So
+// where a throw stops, and what it has paid there, depends on the fuel
+// it got alone, never on the pieces the fuel came in, but for what a
+// debug hook adds short of need, which the next resume spends.
 //
 // Interrupts. unwind's charge is a refill: it takes from x->fuel and
 // leaves run()'s register empty. A landing that only throws again, or

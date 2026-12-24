@@ -1752,8 +1752,8 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     } else if (status!=SWASHM_OK && status!=x->stopstatus) {
         x->stopdepth = 0;
     }
-    // need is what the stopped step lacks: if the total covers it,
-    // it came from a nested stop f swallowed, and f stopped on its own
+    // need is what the stopped step costs: if the total covers it, it
+    // came from a nested stop f swallowed, and f stopped on its own
     if (status==SWASHM_OUTOFFUEL && x->fuel>=x->need) {
         x->need = 0;
     }

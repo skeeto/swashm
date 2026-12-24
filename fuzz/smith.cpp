@@ -2095,7 +2095,7 @@ static void holds(Host *h, swashm_Exec *x, u64 w)
 // exception is rethrown at its call site, a rerun would call the host
 // function again, so a stop there ends the call, not resumable, even in
 // the exec's bottom activation: OUTOFFUEL when fuel can't pay the
-// rethrow, whose search takes what there is, so that its need exceeds
+// rethrow, whose search takes what it can of it, so that need exceeds
 // what is left; INTERRUPTED once host throws have charged a slice since
 // an interrupt was found, so at the first host throw after the harness
 // interrupted (interrupt) while none was pending (an INTERRUPTED result
