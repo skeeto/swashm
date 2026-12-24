@@ -5,9 +5,11 @@
 // operations on a fresh fixture (main_test.cpp): writes into guest
 // memory, and calls of the 46 functions with arguments the input picks,
 // often names from a dictionary of paths in guest memory: escapes,
-// symlinks, loops, slashes. The platform traps on any violation of its
-// side of the API, a sanitizer on any memory error, and here: an errno
-// out of range, or a handle still open once every descriptor is closed.
+// symlinks, loops, slashes. An input of odd length has a directory and
+// files for standard streams, in the place of pipes. The platform traps
+// on any violation of its side of the API, a sanitizer on any memory
+// error, and here: an errno out of range, or a handle still open once
+// every descriptor is closed.
 //
 // This is free and unencumbered software released into the public domain.
 #define WASI_FUZZ 1
@@ -58,7 +60,14 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     Arena    a = {heap, heap+cap};
     Fixture *t = newfixture(&a, mem, (iz)1<<18);
-    u32      p = DICT;
+    if (size & 1) {
+        Mount   mounts[] = {{"/mount", "/", 0}, {"/ro", "/ro", 1}};
+        Options o        = {};
+        o.mounts  = mounts;
+        o.nmounts = countof(mounts);
+        filestreams(t, &o);
+    }
+    u32 p = DICT;
     for (iz i = 0; i < countof(dictionary); i++) {
         offsets[i] = p;
         copybytes(mem+p, dictionary[i].data, dictionary[i].len);

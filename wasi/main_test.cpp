@@ -1071,7 +1071,7 @@ static void closeall(Fixture *t)
 }
 
 
-// Start over with o's mounts. (The fuzzers have no use for it.)
+// Start over with o's mounts. (fuzz_dap has no use for this or the next.)
 [[maybe_unused]] static void restart(Fixture *t, Options *o)
 {
     closeall(t);
@@ -1080,6 +1080,31 @@ static void closeall(Fixture *t)
     if (!openfds(t->w, o, t->w->scratch, 0)) {
         __builtin_trap();
     }
+}
+
+// The same with a directory, a file and another opened to append for
+// standard streams. What the directory holds is outside, as the streams
+// are no mounts.
+[[maybe_unused]] static void filestreams(Fixture *t, Options *o)
+{
+    Os    *os      = t->os;
+    Inode *nodes[] = {
+        mknode(os, "given", FT_DIR, {}),
+        mknode(os, "out", FT_REG, "written"),
+        mknode(os, "log", FT_REG, "logged\n"),
+    };
+    i32 flags[] = {OS_READ, OS_READ|OS_WRITE, OS_WRITE|OS_APPEND};
+    mknode(os, "given/file", FT_REG, "");
+    mknode(os, "given/dir", FT_DIR, {});
+
+    for (i32 i = 0; i < 3; i++) {
+        nodes[i]->outside  = 0;
+        os->stdio[i]       = nodes[i];
+        os->opens[i].node  = nodes[i];
+        os->opens[i].pos   = 0;
+        os->opens[i].flags = flags[i];
+    }
+    restart(t, o);
 }
 
 
@@ -1818,21 +1843,6 @@ static void testfds(Fixture *t)
     }
 }
 
-// Start over without mounts, on these standard streams, opened with
-// these flags. They're outside but for the nodes themselves.
-static void restream(Fixture *t, Inode **nodes, i32 *flags)
-{
-    for (i32 i = 0; i < 3; i++) {
-        nodes[i]->outside     = 0;
-        t->os->stdio[i]       = nodes[i];
-        t->os->opens[i].node  = nodes[i];
-        t->os->opens[i].pos   = 0;
-        t->os->opens[i].flags = flags[i];
-    }
-    Options o = {};
-    restart(t, &o);
-}
-
 static i32 simplefd(Fixture *t, Impl fn, u32 fd, u64 a, u64 b, u64 c)
 {
     u64 args[] = {fd, a, b, c, OUT};
@@ -1843,16 +1853,9 @@ static i32 simplefd(Fixture *t, Impl fn, u32 fd, u64 a, u64 b, u64 c)
 // is behind it takes a mount.
 static void teststreams(Fixture *t)
 {
-    Os    *os      = t->os;
-    Inode *nodes[] = {
-        mknode(os, "given", FT_DIR, {}),
-        mknode(os, "out", FT_REG, "written"),
-        mknode(os, "log", FT_REG, "logged\n"),
-    };
-    i32 flags[] = {OS_READ, OS_READ|OS_WRITE, OS_WRITE|OS_APPEND};
-    mknode(os, "given/file", FT_REG, "");
-    mknode(os, "given/dir", FT_DIR, {});
-    restream(t, nodes, flags);
+    Options o = {};
+    filestreams(t, &o);
+    Inode **nodes = t->os->stdio;
 
     // A directory: its attributes alone
     u32 fd;

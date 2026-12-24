@@ -384,7 +384,7 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 
 | Test | What |
 |---|---|
-| `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, `fd_readdir`, options, DAP sessions |
+| `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, standard streams, `fd_readdir`, options, DAP sessions |
 | `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, rights, ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
 | `wasi-test/NAME` | `wasi/tests/NAME.json`: our own programs, in C and WAT, built by `wasi/tests/build.sh`, with the `.wasm` committed |
 | `wasi-wasmtime/NAME` | the same programs under wasmtime, when it is installed (not on Windows), for the same results. Those it can't run, such as on a `-r` mount, pass at once |
@@ -414,8 +414,10 @@ Developer Mode or the privilege.
 
 `fuzz_wasi`, built when `SWASHM_FUZZ` is also on, makes random calls of
 the 46 functions on the in-memory platform. Its arguments are often names
-from a dictionary of escapes, symlinks and loops. It runs under ASan and
-UBSan and checks every errno, and it checks that no handle leaks.
+from a dictionary of escapes, symlinks and loops. The standard streams are
+pipes, or for inputs of odd length a directory and two files. It runs
+under ASan and UBSan and checks every errno, and it checks that no handle
+leaks.
 `fuzz_dap` plays random DAP sessions on the same platform: requests from
 templates with random arguments, and raw bodies and bytes. The programs
 are the tests', or one of them with some bytes changed and random names,
