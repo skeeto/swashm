@@ -16712,3 +16712,7 @@ Additions from the review of this design, binding on implementers:
     program left it non-blocking. So a trap could end in status 134 and
     nothing else. Now it waits for room, as `--dap`'s messages always
     did (`waitready`). `wasi-stdio`.
+  - **`random_get` on macOS was slow**: `getentropy` gives 256 bytes per
+    system call, and its manual sends everybody but generators to
+    `arc4random_buf`, which the kernel seeds. That takes 0.23 ms for 1
+    MiB where it took 4.3, and 16 bytes take a fifth of the time.

@@ -32,8 +32,7 @@
 #include <time.h>
 #include <unistd.h>
 #if __APPLE__
-#  include <stdlib.h>               // ptsname
-#  include <sys/random.h>
+#  include <stdlib.h>               // ptsname, arc4random_buf
 #  include <sys/select.h>
 #endif
 
@@ -817,6 +816,11 @@ static i64 os_clockres(Os *, i32 id)
 
 static i32 os_random(Os *, u8 *buf, iz len)
 {
+    #if __APPLE__
+    // Its manual sends all but generators here: the kernel seeds this one,
+    // and it needs no system call for each 256 bytes
+    arc4random_buf(buf, (uz)len);
+    #else
     for (iz off = 0; off < len;) {
         iz n = len-off<256 ? len-off : 256;
         if (getentropy(buf+off, (uz)n)) {
@@ -824,6 +828,7 @@ static i32 os_random(Os *, u8 *buf, iz len)
         }
         off += n;
     }
+    #endif
     return 0;
 }
 
