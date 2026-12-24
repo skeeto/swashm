@@ -744,26 +744,36 @@ static i32 ntopen(uz *h, uz dir, Str16 name, u32 access, u32 disp, u32 opts)
     return nterr(s);
 }
 
+struct Name {
+    Str16 s;
+    i32   err;
+};
+
+// A single name of a platform call for the system, with its checks.
+static Name widename(Arena *a, Str name)
+{
+    Name r = {};
+    if (!winname(name)) {
+        r.err = E_INVAL;
+        return r;
+    }
+    r.s   = towide(a, name);
+    r.err = r.s.len>255 ? E_NAMETOOLONG : 0;
+    return r;
+}
+
 struct Opened {
     uz  h;
     i32 err;
 };
 
-// Open a single name for a platform call, with its checks.
+// Open a single name for a platform call.
 static Opened openname(Arena a, iz dir, Str name, u32 access, u32 disp,
                        u32 opts)
 {
     Opened r = {};
-    if (!winname(name)) {
-        r.err = E_INVAL;
-        return r;
-    }
-    Str16 w = towide(&a, name);
-    if (w.len > 255) {
-        r.err = E_NAMETOOLONG;
-        return r;
-    }
-    r.err = ntopen(&r.h, (uz)dir, w, access, disp, opts);
+    Name   n = widename(&a, name);
+    r.err = n.err ? n.err : ntopen(&r.h, (uz)dir, n.s, access, disp, opts);
     return r;
 }
 
@@ -1557,8 +1567,9 @@ static i32 renameopen(Arena a, uz h, iz to, Str16 name)
 
 static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
 {
-    if (!winname(toname)) {
-        return E_INVAL;
+    Name to16 = widename(&a, toname);
+    if (to16.err) {
+        return to16.err;
     }
     Opened src = openname(a, dir, name, ACCESS_DELETE|FILE_READ_ATTRIBUTES,
                           FILE_OPEN, 0);
@@ -1567,7 +1578,6 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
     }
     AttrTag st = attrtag(src.h);
     i32     e  = st.err;
-    Str16   to16 = towide(&a, toname);
 
     // POSIX rules for what is already there: a file for a file, an
     // empty directory for a directory, and nothing for the same file.
@@ -1631,7 +1641,7 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
     if (!e) {
         u32         size = 0;
         RenameInfo *ri   = renameinfo(&a, RENAME_REPLACE|RENAME_POSIX, to,
-                                      to16, &size);
+                                      to16.s, &size);
         IoStatus    io   = {};
         i32 s = NtSetInformationFile(src.h, &io, ri, size, CLASS_RENAME_EX);
         if (s==NT_INVALID_PARAMETER || s==NT_INVALID_INFO_CLASS ||
@@ -1662,8 +1672,9 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
 
 static i32 os_link(Os *, Arena a, iz dir, Str name, iz to, Str toname)
 {
-    if (!winname(toname)) {
-        return E_INVAL;
+    Name to16 = widename(&a, toname);
+    if (to16.err) {
+        return to16.err;
     }
     Opened src = openname(a, dir, name, FILE_READ_ATTRIBUTES, FILE_OPEN, 0);
     if (src.err) {
@@ -1673,8 +1684,7 @@ static i32 os_link(Os *, Arena a, iz dir, Str name, iz to, Str toname)
     i32     e = t.err ? t.err : isdir(t) ? E_PERM : 0;
     if (!e) {
         u32         size = 0;
-        Str16       w    = towide(&a, toname);
-        RenameInfo *li   = renameinfo(&a, 0, to, w, &size);
+        RenameInfo *li   = renameinfo(&a, 0, to, to16.s, &size);
         IoStatus    io   = {};
         e = nterr(NtSetInformationFile(src.h, &io, li, size, CLASS_LINK));
     }
@@ -1685,8 +1695,9 @@ static i32 os_link(Os *, Arena a, iz dir, Str name, iz to, Str toname)
 static i32 os_symlink(Os *, Arena a, Str target, iz dir, Str name,
                       b32 targetdir)
 {
-    if (!winname(name)) {
-        return E_INVAL;
+    Name n = widename(&a, name);
+    if (n.err) {
+        return n.err;
     }
     for (iz i = 0; i < target.len; i++) {
         if (target[i]=='\\' || target[i]==':') {
@@ -1709,13 +1720,9 @@ static i32 os_symlink(Os *, Arena a, Str target, iz dir, Str name,
     if (!len || len>=cap) {
         return len ? E_NAMETOOLONG : lasterr();
     }
-    Str16 n = towide(&a, name);
-    if (n.len > 255) {
-        return E_NAMETOOLONG;
-    }
     path[len++] = '\\';
-    copybytes(path+len, n.data, n.len*2);
-    path[len+(u32)n.len] = 0;
+    copybytes(path+len, n.s.data, n.s.len*2);
+    path[len+(u32)n.s.len] = 0;
 
     Str16 t = towide(&a, target);
     for (iz i = 0; i < t.len; i++) {

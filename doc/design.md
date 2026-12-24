@@ -17243,3 +17243,8 @@ Additions from the review of this design, binding on implementers:
     for at least 8 bytes, since 0.3.0: in `swashm_Config` and
     `swashm_ExecConfig` 0 means the default. Both are usage errors now.
     `wasi-unit`'s `options`.
+  - **Windows: a rename or link to a name that is too long was `EINVAL`**,
+    since 0.3.0. Every other call, and other systems for all of them, say
+    `ENAMETOOLONG` past 255 characters. These two passed the name to the
+    system unchecked. Now all calls check a name in one place
+    (`widename`). `wasi-test/rename`.
