@@ -1000,13 +1000,14 @@ static void regionfull(swashm_Module *m)
     expect(t.steps>20*30*(live - 1) && !t.debt && !t.types && !t.init);
     expect(t.steps <= SWASHM_STEPFUEL*fuel + SWASHM_STEPBASE);
 
-    // Stopped with a collection made and not paid, then resumed
+    // Stopped with a collection made and paid in part, then resumed
     n = vali32(1);
     swashm_setfuel(x, 1000);
     o = swashm_call(x, drop, &n, 1, 0, 0);
     t = swashm_teststeps();
-    expect(o.status==SWASHM_OUTOFFUEL && o.resumable);
-    expect(t.debt==x->debt && t.debt>30*(live - 1)/EXN_WORKFUEL);
+    expect(o.status==SWASHM_OUTOFFUEL && o.resumable && !swashm_fuel(x));
+    expect(t.debt==x->debt && o.need>t.debt);
+    expect(t.debt+1000 > 30*(live - 1)/EXN_WORKFUEL);
     expect(t.steps <= SWASHM_STEPFUEL*(1000 + t.debt) + SWASHM_STEPBASE);
     fuel = t.debt;
     swashm_setfuel(x, SWASHM_FUELMAX);

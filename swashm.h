@@ -516,7 +516,12 @@ swashm_Exec *swashm_newexec(swashm_Store *, swashm_ExecConfig *);
 // Set the exec's fuel, clamped to [0, SWASHM_FUELMAX]. A unit is about
 // one Wasm instruction; the schedule is in doc/design.md and is fixed
 // for each SWASHM_FUELVERSION. Fuel is not refunded: a trap, exception
-// or stop forfeits what was prepaid for the code it skips.
+// or stop forfeits what was prepaid for the code it skips. A collection
+// (3.0) is paid for by the call that needed it, however that call ends.
+// What a nested call can't pay for one, or for a throw's search, the exec
+// owes until its outermost call ends or is abandoned. The next fuel set
+// goes there first: at once if the exec is running (swashm_fuel then tells
+// less), and if it is suspended, as it resumes.
 void swashm_setfuel(swashm_Exec *, long long fuel);
 
 // The exec's remaining fuel.
@@ -745,15 +750,18 @@ typedef struct {
     swashm_Size        import;      // SWASHM_LINKERR: import index, else -1,
                                     //   as for a nested instantiation's
                                     //   that a host function passes on
-    long long          need;        // SWASHM_OUTOFFUEL: fuel the stopped
-                                    //   step needs (a GC bulk op that
-                                    //   collects first stops once more,
-                                    //   spending nothing, with a larger
-                                    //   need; a throw may stop often: in
-                                    //   its search, with nothing left,
-                                    //   for what that owes so far, then
-                                    //   for its landing, which is paid
-                                    //   whole or not at all)
+    long long          need;        // SWASHM_OUTOFFUEL: what the exec owes
+                                    //   (swashm_setfuel) and the stopped
+                                    //   step needs (what a collection
+                                    //   costs is known once it is done:
+                                    //   then the fuel there is goes to
+                                    //   that, and need has the rest, so a
+                                    //   GC bulk op may stop twice; a
+                                    //   throw may stop often: in its
+                                    //   search, with nothing left, for
+                                    //   what that owes so far, then for
+                                    //   its landing, which is paid whole
+                                    //   or not at all)
     swashm_Str         message;     // static, or a host's trap text that
                                     //   lives until the exec runs again
     swashm_Instance   *instance;    // instantiate: the instance, also when
@@ -896,7 +904,11 @@ long long swashm_tablegrow(swashm_Table *, unsigned long long n,
 // over any number of calls once its execs and instances exist. A throw
 // that finds no room for its exception, or a GC allocation for its
 // object, even after a collection, ends the call with SWASHM_OOM, not
-// resumable; the exec is idle again and the store usable.
+// resumable; the exec is idle again and the store usable. The call has
+// paid for the collection: when its fuel doesn't cover that, it stops
+// first, with SWASHM_OUTOFFUEL and no fuel left, and gets the SWASHM_OOM
+// from the resume that brings the rest. A nested call can't stop, so it
+// ends at once, and leaves the rest to its exec (swashm_setfuel).
 
 // Call a function on the exec with typed arguments, checked against its
 // type, and receive typed results. From a host function this is a
@@ -957,11 +969,11 @@ void swashm_abandon(swashm_Exec *);
 // catch_all_ref or uncaught throw); and the collections it caused, work
 // / 8. Then it continues at the catch. It pays for the search as it
 // goes, before each frame for those so far. When the fuel can't pay, it
-// spends what it can on the search and stops with SWASHM_OUTOFFUEL,
-// nothing else changed, resumable as any stop: the resume goes on from
-// there, and may stop again. But a rethrow at a host call site can't
-// rerun the host function, so there such a stop ends the call, not
-// resumable.
+// spends what it can on the search, then on the collections, and stops
+// with SWASHM_OUTOFFUEL, nothing else changed, resumable as any stop:
+// the resume goes on from there, and may stop again. But a rethrow at a
+// host call site can't rerun the host function, so there such a stop
+// ends the call, not resumable.
 
 // A new exception with a tag of this store and typed arguments, as the
 // tag's type says, references checked; or 0 on OOM, misuse, or a type
@@ -1035,7 +1047,7 @@ swashm_Size swashm_exnbytes(swashm_Size live, int slots, swashm_Size roots);
 // one that is no such function traps where Wasm calls, casts or stores
 // it in a table, and reaches the host as null, in values and raw slots
 // alike. Fuel: an allocation pays its object's bytes / 32, and the
-// collections it causes their work / 8.
+// collections it causes their work / 8, even if they make no room.
 // A store's modules must all be loaded with SWASHM_F_GC, or all
 // without: instantiating the other kind is SWASHM_BADCALL. The first
 // module instantiated, or whose types swashm_storetype or
@@ -1316,7 +1328,8 @@ typedef struct {
                                     //   call) of the exec; else it reaches
                                     //   the host
     swashm_Tag  *tag;               // THROW
-    long long    need;              // OUTOFFUEL: the charge
+    long long    need;              // OUTOFFUEL: the charge, and what the
+                                    //   exec owes (swashm_setfuel)
     int          suspendable;       // SUSPEND would suspend: BREAK, STEP or
                                     //   PAUSE in the store's only call
                                     //   (the hook's writes to the event

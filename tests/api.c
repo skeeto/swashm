@@ -7,8 +7,8 @@
 // memories by index (3.0, M7), typed function references (3.0, M9),
 // exceptions (3.0, M10), region sizing (§3.8), debugging (M14) with
 // suspension at debug stops and the GC object readers (M16), the load
-// scratch bound (M16), i32s in raw slots (hostslots), and every
-// function's misuse
+// scratch bound (M16), what collections cost a call that fails (debt),
+// i32s in raw slots (hostslots), and every function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
@@ -5643,12 +5643,15 @@ static void test_search(void)
 
     // A nested call's throw pays the same. Its stop is final, so if the
     // host function passes it on, the resume runs all of that call again,
-    // and if it doesn't, its caller goes on with what is left, nothing
+    // and if it doesn't, its caller goes on with what is left, nothing.
+    // The resume first pays for what was searched, and wasn't paid
     long long above = XS_RUN(0) + XS_HOST;
     long long after = XS_CATCH(0) + XS_ID;
     xs.n = 4;
     for (long long k = 0; k < XS_CATCH(4); k++) {
         long long need = xsneed(4, k, &left);
+        long long owed = XS_SEARCH(4) - k;
+        owed = owed<0 ? 0 : owed<need ? owed : need;
         xsreset(XS_PASS);
         res = xscall(x, 0, 1, above + XS_RUN(4)+k);
         EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
@@ -5658,16 +5661,17 @@ static void test_search(void)
         swashm_setfuel(x, 1000);
         res = swashm_resume(x);
         EXPECT(xs.nested.status==SWASHM_OK && xs.calls==2);
-        EXPECT(xs.fuel == 1000-XS_TOTAL(4));
+        EXPECT(xs.fuel == 1000-owed-XS_TOTAL(4));
         EXPECT(xslanded(x, res, xs.fuel-after));
     }
     xsreset(XS_SWALLOW);
     res = xscall(x, 0, 1, above + XS_RUN(4)+XS_FRAME);
     EXPECT(xs.nested.status==SWASHM_OUTOFFUEL && xs.fuel==0);
     EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
-    EXPECT(res.need==XS_FRAME && xs.calls==1);
+    EXPECT(res.need==2*XS_FRAME && xs.calls==1);    // its own frame, too
     swashm_setfuel(x, 1000);
-    EXPECT(xslanded(x, swashm_resume(x), 1000-after) && xs.calls==1);
+    EXPECT(xslanded(x, swashm_resume(x), 1000-XS_FRAME-after));
+    EXPECT(xs.calls == 1);
 }
 #endif
 
@@ -5992,10 +5996,10 @@ static void test_m12(void)
 }
 
 // M12 (embedding.md §5): a bulk op on an old array whose young words
-// won't fit the store buffer collects first and stops once more, having
-// spent nothing, with a larger need. A host that grants exactly need
-// each time still finishes, and a stop that spends nothing always needs
-// more than the one before it. need.wat:
+// won't fit the store buffer collects first and stops once more, for the
+// collection. A host that grants exactly need each time still finishes,
+// and no stop after such a grant has spent nothing: the second pays for
+// the collection with the fuel there was. need.wat:
 //   (type $s (struct (field i32)))  (type $bytes (array (mut i8)))
 //   (type $refs (array (mut anyref)))
 //   "mkarr" n: array.new_default $refs n; "make" v: struct.new $s v;
@@ -6067,21 +6071,17 @@ static void test_m12need(void)
     };
     swashm_setfuel(x, 3);
     res = swashm_call(x, exportfunc(inst, "afill"), args, 2, 0, 0);
-    int       stops = 0, stalls = 0;
-    long long last  = -1;
+    int       stops   = 0;
+    long long granted = 0;
     while (res.status==SWASHM_OUTOFFUEL && res.resumable && stops<16) {
-        if (swashm_fuel(x) == last) {       // nothing spent since: once,
-            EXPECT(stops && res.need>last); //   and a larger need
-            stalls++;
-        }
         EXPECT(res.need > 0);
-        last = res.need;
-        swashm_setfuel(x, res.need);
+        EXPECT(!stops || swashm_fuel(x)<granted);
+        granted = res.need;
+        swashm_setfuel(x, granted);
         res = swashm_resume(x);
         stops++;
     }
-    EXPECT(res.status == SWASHM_OK);
-    EXPECT(stalls == 1);                    // the collect-first rerun
+    EXPECT(res.status==SWASHM_OK && stops>=3);
 
     swashm_setfuel(x, SWASHM_FUELMAX);
 
@@ -10512,6 +10512,477 @@ static void test_gcdeadexn(void)
     EXPECT(peak>PEAKYOUNG && peak<=bound);
 }
 
+// What a collection costs is paid whatever becomes of the call that needed
+// it (the review of 2026-12-23): of an allocation without room even so, in
+// the GC heap or the exception heap, or with too little fuel left. Up to
+// 0.5.0 those were free, and with a host function that swallowed the
+// status Wasm could have one whole collection after another. What a nested
+// call can't pay, its exec owes, and the next fuel pays that first.
+// debt.wat:
+//   (type $s (struct (field i32)))  (type $a (array (mut (ref null $s))))
+//   (type $b (array (mut i8)))
+//   (import "env" "h" (func $h (param i32)))  (tag $e (param i64 i64))
+//   "keep" n: n structs, held by an $a in a global; "fill" i: an $e, held
+//   by a table at i; "big" n: a $b of n bytes, dropped; "throw" i: an $e,
+//   caught by its reference and dropped; "loop" n i: n times $h of i, 8
+//   more each time, then DT_TAIL units more; "after" n: $h of n, then a
+//   $b of n bytes, dropped, no charge of the call's own between them
+// debtstart.wat: a start function that makes a $b of 2,000,000 bytes
+static unsigned char debtwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x1e, 0x07, 0x5f,
+    0x01, 0x7f, 0x00, 0x5e, 0x63, 0x00, 0x01, 0x5e, 0x78, 0x01, 0x60, 0x01,
+    0x7f, 0x00, 0x60, 0x02, 0x7e, 0x7e, 0x00, 0x60, 0x00, 0x01, 0x69, 0x60,
+    0x02, 0x7f, 0x7f, 0x00, 0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01,
+    0x68, 0x00, 0x03, 0x03, 0x08, 0x07, 0x05, 0x03, 0x03, 0x03, 0x03, 0x06,
+    0x03, 0x04, 0x05, 0x01, 0x69, 0x00, 0xc0, 0x3e, 0x0d, 0x03, 0x01, 0x00,
+    0x04, 0x06, 0x07, 0x01, 0x63, 0x01, 0x01, 0xd0, 0x01, 0x0b, 0x07, 0x2c,
+    0x06, 0x04, 0x6b, 0x65, 0x65, 0x70, 0x00, 0x02, 0x04, 0x66, 0x69, 0x6c,
+    0x6c, 0x00, 0x03, 0x03, 0x62, 0x69, 0x67, 0x00, 0x04, 0x05, 0x74, 0x68,
+    0x72, 0x6f, 0x77, 0x00, 0x05, 0x04, 0x6c, 0x6f, 0x6f, 0x70, 0x00, 0x06,
+    0x05, 0x61, 0x66, 0x74, 0x65, 0x72, 0x00, 0x07, 0x0a, 0x7a, 0x07, 0x12,
+    0x00, 0x02, 0x69, 0x1f, 0x40, 0x01, 0x03, 0x00, 0x42, 0x01, 0x42, 0x02,
+    0x08, 0x00, 0x0b, 0x00, 0x0b, 0x0b, 0x23, 0x00, 0x20, 0x00, 0xfb, 0x07,
+    0x01, 0x24, 0x00, 0x03, 0x40, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x21, 0x00,
+    0x23, 0x00, 0x20, 0x00, 0x20, 0x00, 0xfb, 0x00, 0x00, 0xfb, 0x0e, 0x01,
+    0x20, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x08, 0x00, 0x20, 0x00, 0x10, 0x01,
+    0x26, 0x00, 0x0b, 0x08, 0x00, 0x20, 0x00, 0xfb, 0x07, 0x02, 0x1a, 0x0b,
+    0x05, 0x00, 0x10, 0x01, 0x1a, 0x0b, 0x1c, 0x00, 0x03, 0x40, 0x20, 0x01,
+    0x10, 0x00, 0x20, 0x01, 0x41, 0x08, 0x6a, 0x21, 0x01, 0x20, 0x00, 0x41,
+    0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x20, 0x01, 0x1a, 0x0b, 0x0c,
+    0x00, 0x20, 0x00, 0x10, 0x00, 0x20, 0x00, 0xfb, 0x07, 0x02, 0x1a, 0x0b,
+};
+
+static unsigned char debtstartwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x02, 0x5e,
+    0x78, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x08, 0x01, 0x00,
+    0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x41, 0x80, 0x89, 0xfa, 0x00, 0xfb, 0x07,
+    0x00, 0x1a, 0x0b,
+};
+
+enum {
+    DT_FUEL = 100000000,
+    DT_TAIL = 2,
+    DT_OWN  = 500                   // DT_BUDGET's nested call's fuel
+};
+
+enum {                              // what env.h does:
+    DT_RETURN,                      // call f, swallow its status, return
+    DT_AGAIN,                       // the same, but with two calls
+    DT_BUDGET,                      // ... a call with DT_OWN units
+    DT_YIELD,                       // ... and a yield before it returns
+    DT_AFTER,                       // ... of "after", whose env.h calls f
+    DT_START,                       // ... an instantiation of start
+    DT_NONE,                        // nothing
+    DT_INTR                         // request an interrupt
+};
+
+static struct {
+    swashm_Func   *f;               // what env.h calls
+    swashm_Exec   *x;               //   and on which exec, 0 for its own
+    int            how;             // DT_*
+    swashm_Func   *after;
+    swashm_Module *start;
+    int            calls;
+    int            status;          // the last call's
+    long long      need;            //   its need,
+    long long      left;            //   and the fuel after it
+    long long      used;            // by all of them
+    int            nofuel;          // the hook's events: OUTOFFUEL,
+    int            fault;           //   FAULT, and what that was
+    int            refill;          // it brings the fuel to need, or with
+                                    //   -1 one unit less
+} dt;
+
+static int dthost(swashm_Call *call)
+{
+    swashm_Exec  *x   = dt.x ? dt.x : call->exec;
+    swashm_Func  *f   = dt.f;
+    swashm_Val    arg = i32v((int)(unsigned)call->slots[0]);
+    long long     had = swashm_fuel(x);
+    int           how = dt.how;
+    if (how >= DT_NONE) {
+        if (how == DT_INTR) {
+            swashm_interrupt(x);
+        }
+        return SWASHM_OK;
+    } else if (how==DT_YIELD && call->resumed) {
+        return SWASHM_OK;
+    } else if (how == DT_BUDGET) {
+        swashm_setfuel(x, DT_OWN);
+    } else if (how == DT_AFTER) {
+        f      = dt.after;
+        dt.how = DT_RETURN;
+    }
+    swashm_Result r = how==DT_START ? swashm_instantiate(x, dt.start, 0, 0)
+                                    : swashm_call(x, f, &arg, 1, 0, 0);
+    dt.how = how;
+    if (r.resumable) {
+        swashm_abandon(x);
+    } else if (r.status==SWASHM_OUTOFFUEL && swashm_fuel(x)==had) {
+        return r.status;            // it didn't start: once there is fuel
+    }
+    dt.calls++;
+    dt.status = r.status;
+    dt.need   = r.need;
+    dt.left   = swashm_fuel(x);
+    dt.used  += had - dt.left;
+    if (how == DT_AGAIN) {
+        r = swashm_call(x, f, &arg, 1, 0, 0);
+        EXPECT(r.status==(had<DT_FUEL/2 ? SWASHM_OUTOFFUEL : dt.status));
+    } else if (how == DT_BUDGET) {
+        swashm_setfuel(x, had);
+    }
+    return how==DT_YIELD ? SWASHM_YIELDED : SWASHM_OK;
+}
+
+static int dthook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    if (e->event == SWASHM_EV_OUTOFFUEL) {
+        dt.nofuel++;
+        if (dt.refill) {
+            EXPECT(!swashm_fuel(e->exec));
+            swashm_setfuel(e->exec, e->need - (dt.refill<0));
+        }
+    } else if (e->event == SWASHM_EV_FAULT) {
+        dt.fault = e->status;
+    }
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+static void dtreset(swashm_Func *f, swashm_Exec *x)
+{
+    memset(&dt, 0, sizeof(dt));
+    dt.f = f;
+    dt.x = x;
+}
+
+// "loop" n arg on fuel units, and what it used.
+static long long dtloop(swashm_Exec *x, swashm_Instance *inst, int n, int arg,
+                        long long fuel, int want)
+{
+    swashm_Val args[2] = {i32v(n), i32v(arg)};
+    swashm_setfuel(x, fuel);
+    int st = swashm_call(x, exportfunc(inst, "loop"), args, 2, 0, 0).status;
+    EXPECT(st == want);
+    if (st == SWASHM_OUTOFFUEL) {
+        swashm_abandon(x);
+    }
+    return fuel - swashm_fuel(x);
+}
+
+// "loop" 3 arg in grants of q, or of what a stop needs if that is more: it
+// makes the same calls, and takes want units, as in one piece. With q a
+// nested call gets to its collection.
+static void dtgrants(swashm_Exec *x, swashm_Instance *inst, int arg,
+                     long long q, long long want)
+{
+    swashm_Val args[2] = {i32v(3), i32v(arg)};
+    long long  grant   = q;
+    long long  used    = 0;
+    int        stops   = 0;
+    dt.calls = 0;
+    swashm_setfuel(x, q);
+    swashm_Result r = swashm_call(x, exportfunc(inst, "loop"), args, 2, 0, 0);
+    for (; r.status==SWASHM_OUTOFFUEL && r.resumable && stops<99; stops++) {
+        EXPECT(r.need > swashm_fuel(x));
+        used += grant - swashm_fuel(x);
+        grant = r.need>q ? r.need : q;
+        swashm_setfuel(x, grant);
+        r = swashm_resume(x);
+    }
+    used += grant - swashm_fuel(x);
+    EXPECT(r.status==SWASHM_OK && dt.calls==3 && used==want);
+}
+
+// "loop" 1 arg takes whole units, but gets to the DT_TAIL after its loop
+// on less than its nested call's collection costs. What it needs there is
+// all that it hasn't paid. The next fuel goes to the collection first, but
+// only as it resumes, and the tail is paid whole. Given up there, it
+// leaves nothing to a later call.
+static void dtowes(swashm_Exec *x, swashm_Instance *inst, int arg,
+                   long long whole)
+{
+    swashm_Val args[2] = {i32v(1), i32v(arg)};
+    for (int k = 0; k < 8; k++) {
+        long long fuel = 100 + whole/12*k;
+        long long rest = whole - fuel;
+        swashm_setfuel(x, fuel);
+        swashm_Result r = swashm_call(x, exportfunc(inst, "loop"), args, 2,
+                                      0, 0);
+        if (dt.how == DT_YIELD) {
+            EXPECT(r.status==SWASHM_YIELDED && r.resumable && !r.need);
+            r = swashm_resume(x);
+        }
+        EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable);
+        EXPECT(r.need==rest && !swashm_fuel(x));
+        swashm_setfuel(x, rest/2);
+        EXPECT(swashm_fuel(x) == rest/2);
+        r = swashm_resume(x);
+        EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable);
+        EXPECT(r.need==rest-rest/2 && !swashm_fuel(x));
+        swashm_setfuel(x, r.need-1);
+        r = swashm_resume(x);
+        EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable);
+        EXPECT(r.need==DT_TAIL && swashm_fuel(x)==DT_TAIL-1);
+        if (k%2) {
+            swashm_setfuel(x, DT_TAIL);
+            EXPECT(swashm_resume(x).status==SWASHM_OK && !swashm_fuel(x));
+        }
+        swashm_abandon(x);
+    }
+}
+
+// f(arg) finds no room, however it is called. Returns what that costs,
+// once an earlier call has made every object old.
+static long long dtnoroom(swashm_Exec *x, swashm_Exec *x2,
+                          swashm_Instance *inst, swashm_Func *f, int arg)
+{
+    swashm_Val    a = i32v(arg);
+    swashm_Result r;
+    long long     cost = 0;
+    for (int i = 0; i < 3; i++) {
+        swashm_setfuel(x, DT_FUEL);
+        r = swashm_call(x, f, &a, 1, 0, 0);
+        EXPECT(r.status==SWASHM_OOM && !r.resumable && !r.need);
+        EXPECT(i<2 || DT_FUEL-swashm_fuel(x)==cost);
+        cost = DT_FUEL - swashm_fuel(x);
+    }
+
+    // In grants, too small to pay it all at once, the same in all. Given
+    // up halfway, no later call pays the rest
+    for (int k = 1; k <= 4; k++) {
+        long long grant = cost/k - 1;
+        long long given = grant;
+        int       stops = 0;
+        swashm_setfuel(x, grant);
+        r = swashm_call(x, f, &a, 1, 0, 0);
+        while (r.status==SWASHM_OUTOFFUEL && r.resumable && stops<9) {
+            EXPECT(!swashm_fuel(x) && r.need==cost-given);
+            stops++;
+            given += grant;
+            swashm_setfuel(x, grant);
+            r = swashm_resume(x);
+        }
+        EXPECT(r.status==SWASHM_OOM && !r.resumable && stops==k);
+        EXPECT(given-swashm_fuel(x) == cost);
+
+        swashm_setfuel(x, grant);
+        r = swashm_call(x, f, &a, 1, 0, 0);
+        EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable);
+        swashm_abandon(x);
+        swashm_setfuel(x, DT_FUEL);
+        r = swashm_call(x, f, &a, 1, 0, 0);
+        EXPECT(r.status==SWASHM_OOM && DT_FUEL-swashm_fuel(x)==cost);
+    }
+
+    // Swallowed by a host function: Wasm goes on, and has paid each time,
+    // a frame more for the caller's
+    long long used[4];
+    for (int n = 1; n < 4; n++) {
+        dtreset(f, 0);
+        used[n] = dtloop(x, inst, n, arg, DT_FUEL, SWASHM_OK);
+        EXPECT(dt.calls==n && dt.status==SWASHM_OOM);
+        EXPECT(dt.used>=n*cost && dt.used<=n*(cost + 2));
+        EXPECT(used[n]>dt.used && used[n]<dt.used+20*n);
+    }
+    EXPECT(used[3]-used[2] == used[2]-used[1]);
+    dtowes(x, inst, arg, used[1]);
+    for (long long q = 20; q < 5*cost; q *= 7) {
+        dtgrants(x, inst, arg, q, used[3]);
+    }
+
+    // A call on another exec is no nested one, and its exec pays
+    dtreset(f, x2);
+    swashm_setfuel(x2, DT_FUEL);
+    used[0] = dtloop(x, inst, 3, arg, DT_FUEL, SWASHM_OK);
+    EXPECT(dt.calls==3 && dt.status==SWASHM_OOM && used[0]<20*3);
+    EXPECT(dt.used>=3*cost && dt.used<=3*(cost + 2));
+
+    // With less fuel than that, Wasm has none left to go on with
+    dtreset(f, 0);
+    EXPECT(dtloop(x, inst, 3, arg, cost/2, SWASHM_OUTOFFUEL) == cost/2);
+    EXPECT(dt.calls==1 && dt.status==SWASHM_OOM && !dt.left);
+    return cost;
+}
+
+static void test_debt(void)
+{
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Type   ti = SWASHM_I32;
+    swashm_Val    a;
+    swashm_Result r;
+    long long     cost[2] = {0, 0};
+    for (int debug = 0; debug < 2; debug++) {
+        swashm_Module *m = M16LOAD(debtwasm, debug ? SWASHM_LOAD_DEBUG : 0,
+                                   0);
+        swashm_Config  conf;
+        memset(&conf, 0, sizeof(conf));
+        conf.gcmax = 1<<20;
+        swashm_Arena  mem = heapregion(12<<20);
+        swashm_Arena  reg = mem;
+        swashm_Store *s   = swashm_newstore(&reg, &conf);
+        swashm_Exec  *x   = s ? swashm_newexec(s, 0) : 0;
+        swashm_Exec  *x2  = x ? swashm_newexec(s, 0) : 0;
+        EXPECT(m && x2);
+        if (!m || !x2) {
+            free(mem.beg);
+            return;
+        }
+        swashm_Extern h = ext(SWASHM_EXTERN_FUNC, swashm_newfunc(
+            s, swashm_newfunctype(s, &ti, 1, 0, 0), dthost, 0));
+        r = swashm_instantiate(x, m, &h, 1);
+        EXPECT(r.status == SWASHM_OK);
+        swashm_Instance *inst  = r.instance;
+        swashm_Func     *big   = exportfunc(inst, "big");
+        swashm_Func     *after = exportfunc(inst, "after");
+        swashm_Module   *start = M16LOAD(debtstartwasm, 0, 0);
+
+        // 20,000 structs, which each major collection goes through. The
+        // price is the same with plain translation, and for a debugger
+        a = i32v(20000);
+        r = swashm_call(x, exportfunc(inst, "keep"), &a, 1, 0, 0);
+        EXPECT(r.status == SWASHM_OK);
+        cost[debug] = dtnoroom(x, x2, inst, big, 2000000);
+        EXPECT(cost[debug] == 10668);
+
+        // However the nested call was made, and whatever its host function
+        // does then. A second one can't start, so it doesn't collect. Two,
+        // one in the other, both do. What a host function gives a call of
+        // its own is no part of the price
+        dtreset(big, 0);
+        long long whole = dtloop(x, inst, 1, 2000000, DT_FUEL, SWASHM_OK);
+        for (int how = DT_AGAIN; how <= DT_START; how++) {
+            dtreset(big, 0);
+            dt.how   = how;
+            dt.after = after;
+            dt.start = start;
+            long long price = how==DT_BUDGET ? whole-DT_OWN : whole;
+            if (how==DT_AFTER || how==DT_START) {
+                price = dtloop(x, inst, 1, 2000000, DT_FUEL, SWASHM_OK);
+                EXPECT(price > (how==DT_AFTER ? 2*cost[debug] : cost[debug]));
+            } else if (how == DT_BUDGET) {
+                EXPECT(dtloop(x, inst, 1, 2000000, DT_FUEL, SWASHM_OK)==price);
+            }
+            dtowes(x, inst, 2000000, price);
+        }
+
+        // What is owed as the outermost call ends is no later call's
+        dtreset(big, 0);
+        a = i32v(2000000);
+        swashm_setfuel(x, 100);
+        r = swashm_call(x, h.as.func, &a, 1, 0, 0);
+        EXPECT(r.status==SWASHM_OK && dt.status==SWASHM_OOM);
+        EXPECT(dt.need==0 && !swashm_fuel(x));
+        EXPECT(dtloop(x, inst, 1, 2000000, DT_FUEL, SWASHM_OK) == whole);
+
+        // An array for which there is room after a collection, but too
+        // little fuel, and a larger one each time, which needs another
+        dtreset(big, 0);
+        EXPECT(dtloop(x, inst, 50, 600000, 2000, SWASHM_OUTOFFUEL) == 2000);
+        EXPECT(dt.calls==1 && dt.status==SWASHM_OUTOFFUEL && !dt.left);
+
+        // In an outermost call: it needs what it hasn't paid. An interrupt
+        // between the collection and the charge for both finds the first
+        // one paid, and changes nothing in all
+        dtreset(0, 0);
+        dt.how = DT_NONE;
+        a      = i32v(600000);
+        for (int i = 0; i < 3; i++) {           // each collects the last one
+            swashm_setfuel(x, DT_FUEL);
+            EXPECT(swashm_call(x, after, &a, 1, 0, 0).status == SWASHM_OK);
+            whole = DT_FUEL - swashm_fuel(x);
+        }
+        EXPECT(whole > cost[debug]/2 + 600008/32);
+        swashm_setfuel(x, 1000);
+        r = swashm_call(x, after, &a, 1, 0, 0);
+        EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable);
+        EXPECT(r.need==whole-1000 && !swashm_fuel(x));
+        swashm_setfuel(x, r.need);
+        EXPECT(swashm_resume(x).status==SWASHM_OK && !swashm_fuel(x));
+        dt.how = DT_INTR;
+        swashm_setfuel(x, whole);
+        r = swashm_call(x, after, &a, 1, 0, 0);
+        EXPECT(r.status==SWASHM_INTERRUPTED && r.resumable);
+        EXPECT(swashm_fuel(x) == 600008/32);
+        EXPECT(swashm_resume(x).status==SWASHM_OK && !swashm_fuel(x));
+
+        // In a nested call a debugger can bring the fuel. With one unit
+        // less it ends there, but has paid for the collection
+        for (int refill = 1; debug && refill >= -1; refill -= 2) {
+            dtreset(big, 0);
+            dt.refill = refill;
+            swashm_debughook(x, dthook, 0);
+            swashm_Val args[2] = {i32v(1), a};
+            swashm_setfuel(x, 1000);
+            r = swashm_call(x, exportfunc(inst, "loop"), args, 2, 0, 0);
+            EXPECT(r.status == SWASHM_OK);
+            if (refill > 0) {
+                EXPECT(dt.status==SWASHM_OK && dt.nofuel==2);
+                EXPECT(!swashm_fuel(x));
+            } else {
+                EXPECT(dt.status==SWASHM_OUTOFFUEL && dt.nofuel==1);
+                EXPECT(dt.need==600008/32 && dt.left==dt.need-1);
+                EXPECT(swashm_fuel(x) == dt.left-DT_TAIL);
+            }
+            swashm_debughook(x, 0, 0);
+        }
+
+        // A debugger hears of the fuel first and of the room last, and may
+        // pay on the way
+        for (int refill = 0; debug && refill<2; refill++) {
+            dtreset(0, 0);
+            dt.refill = refill;
+            swashm_debughook(x, dthook, 0);
+            swashm_setfuel(x, 1000);
+            a = i32v(2000000);
+            r = swashm_call(x, big, &a, 1, 0, 0);
+            if (!refill) {
+                EXPECT(r.status==SWASHM_OUTOFFUEL && r.need==cost[0]-1000);
+                EXPECT(dt.nofuel==1 && !dt.fault);
+                swashm_setfuel(x, r.need);
+                r = swashm_resume(x);
+            }
+            EXPECT(r.status==SWASHM_OOM && !swashm_fuel(x));
+            EXPECT(dt.nofuel==1 && dt.fault==SWASHM_OOM);
+            swashm_debughook(x, 0, 0);
+        }
+
+        // A start function without room traps, once it has paid
+        swashm_setfuel(x, 1000);
+        r = swashm_instantiate(x, start, 0, 0);
+        EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable && r.instance);
+        EXPECT(swashm_instancestate(r.instance) == SWASHM_INITIALIZING);
+        swashm_setfuel(x, r.need);
+        r = swashm_resume(x);
+        EXPECT(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST);
+        EXPECT(streq(r.message, "out of memory in the start function"));
+        EXPECT(swashm_instancestate(r.instance)==SWASHM_FAILED);
+        EXPECT(!swashm_fuel(x));
+
+        // 4,000 exceptions that a table holds, and no room in the region
+        // for another block of them
+        swashm_Val null = typed(SWASHM_FUNCREF);
+        int        n    = 0;
+        for (r.status = SWASHM_OK; r.status==SWASHM_OK && n<8000; n++) {
+            for (unsigned k = 1<<20; n==4000 && k; k /= 2) {
+                swashm_ExternType t = limits(SWASHM_EXTERN_TABLE,
+                                             SWASHM_FUNCREF, k, 0, 0);
+                while (swashm_newtable(s, &t, null)) {}
+            }
+            swashm_setfuel(x, DT_FUEL);
+            a = i32v(n);
+            r = swashm_call(x, exportfunc(inst, "fill"), &a, 1, 0, 0);
+        }
+        EXPECT(r.status==SWASHM_OOM && n>4000);
+        long long exn = dtnoroom(x, x2, inst, exportfunc(inst, "throw"), 0);
+        EXPECT(exn > 5*n/8);        // slot, cell, element and two values
+        free(mem.beg);
+    }
+}
+
 // i32s and f32s in raw slots. Wasm made each from an i64 whose upper half
 // isn't zero, by i32.wrap_i64, and nothing of that half may show where
 // the host reads a whole slot: a host function's arguments, by any kind
@@ -11374,6 +11845,7 @@ int main(void)
     test_exnbound();
     test_gcbound();
     test_gcdeadexn();
+    test_debt();
     test_hostslots();
     test_gcroots();
     test_exec();

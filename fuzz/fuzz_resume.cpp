@@ -153,7 +153,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             swashm_abandon(ua.x);
         }
         ca = CALLFUEL - oa.fuel + ua.host.sidefuel - side;
-        checksteps(ca);
+        checksteps(&ua, ca);
 
         arm(&sb, &e, 0, SIDEFUEL);
         side = sb.host.sidefuel;
@@ -162,7 +162,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         swashm_Result rb2 = drive(&sl, &sb, startcall(&sb, &e, &args, vb));
         ob = outcome(&sb, rb2, vb, nres);
         i64 cb = sl.given - ob.fuel + sb.host.sidefuel - side;
-        checksteps(cb);
+        checksteps(&sb, cb);
         if (interruptended(rb2)) {
             return 0;
         }

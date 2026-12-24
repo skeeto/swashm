@@ -2856,16 +2856,22 @@ struct RunConfig {
 };
 
 // The oracle of unpaid work (§9.5): since the last read of the steps
-// (arm's, setup's) code used fuel, main and side, and the library did no
-// more for it than that can pay for.
+// (arm's, setup's) r's code used fuel, main and side, and the library did
+// no more for it than that can pay for, but for what throws had to do
+// again after collections that charged nobody. It owes something only if
+// it has used all there was: the main exec, or the side, which gets more
+// after a stop (hostreenter).
 [[maybe_unused]]
-static void checksteps(i64 fuel)
+static void checksteps(Run *r, i64 fuel)
 {
     swashm_TestSteps s = swashm_teststeps();
-    if (s.steps > SWASHM_STEPFUEL*(fuel + s.debt) + s.refill +
-                  SWASHM_STEPBASE) {
+    b32 spent = !swashm_fuel(r->x) || r->host.nestedstop;
+    i64 pays  = fuel + (spent ? s.debt : 0);
+    if (s.steps > SWASHM_STEPFUEL*pays + s.refill + SWASHM_STEPBASE ||
+        (!spent && s.debt>0)) {
         fprintf(stderr, "%s: unpaid work: %lld steps for %lld fuel, %lld "
-                "debt\n", fuzzname, s.steps, (long long)fuel, s.debt);
+                "debt, %lld refill\n", fuzzname, s.steps, (long long)fuel,
+                s.debt, s.refill);
         __builtin_trap();
     }
 }
@@ -3138,7 +3144,7 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     swashm_teststeps();
     r->init = swashm_instantiate(r->x, m, imports, n);
     r->inst = r->init.instance;
-    checksteps(rc->fuel - swashm_fuel(r->x) + r->host.sidefuel);
+    checksteps(r, rc->fuel - swashm_fuel(r->x) + r->host.sidefuel);
     return SETUP_OK;
 }
 
@@ -3382,6 +3388,7 @@ static void arm(Run *r, Exports *e, i64 fuel, i64 sidefuel)
     }
     swashm_setfuel(r->side, sidefuel);
     swashm_setfuel(r->x, fuel);
+    r->host.nestedstop = 0;
 }
 
 // Start a call; results land in res when it completes, now or later.

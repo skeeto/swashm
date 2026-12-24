@@ -764,7 +764,8 @@ static void unit_gcloops()
         gcstore32(x->gc.top - w + GU_NEXT, (u32)g->roots[0]);   // moved
         g->roots[0] = w;                // the chain keeps everything
     }
-    expect(st == SWASHM_OOM && !x->debt);
+    expect(st==SWASHM_OOM && x->debt>0);    // runpay's
+    x->debt = 0;
     gcleave(x);
     expect(gcverify(s));
     g->roots[0] = 0;

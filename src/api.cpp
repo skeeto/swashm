@@ -33,6 +33,53 @@ static b32 isstop(i32 st)
            st==SWASHM_YIELDED || st==SWASHM_DEBUGSTOP;
 }
 
+// run(), and what x then still owes for collections (x->debt). The op
+// that needed one pays for it with its own charge, but only if it goes
+// on: not when there is no room even so, too little fuel, or an interrupt
+// pending. Wasm may go on all the same, though, since a host function can
+// swallow the status of a call that it made, on this exec or another, and
+// have it made again, each time with a whole collection. So the debt is
+// paid here, whatever the status and whoever made the call, as far as the
+// fuel goes. Past that a stop keeps it for its resume, but nothing resumes
+// a nested call, and Wasm may go on below it with fuel that the host
+// brings later. So what a nested call can't pay, the exec owes (x->owed):
+// the next fuel goes there first (payowed). The outermost call's end drops
+// what is owed then, since no other call ought to pay it.
+//
+// One that finds no room has nothing to resume, yet it may have to stop
+// too: if it paid only what one of several small grants has left, fuel
+// would depend on the grants. So in the bottom activation, where a stop
+// can be resumed, it is out of fuel first, with x->noroom set. Then a
+// resume doesn't run anything, but pays the rest and gets the
+// SWASHM_OOM.
+static i32 runpay(swashm_Exec *x)
+{
+    i32 st = __builtin_expect(x->noroom, 0) ? SWASHM_OOM : run(x, 0);
+    if (st==SWASHM_OK || !x->debt) {
+        return st;
+    }
+    if (x->depth > 1) {
+        x->need -= x->debt;                 // a part of it, if st has one
+        x->owed += x->debt;
+        x->debt  = 0;
+        payowed(x);
+        return st;
+    }
+    i64 n = x->debt<x->fuel ? x->debt : x->fuel;
+    x->fuel -= n;
+    x->debt -= n;
+    STEPADD(debt, -n);
+    x->noroom = 0;
+    if (st == SWASHM_OUTOFFUEL) {
+        x->need -= n;                       // the debt is a part of it
+    } else if (st==SWASHM_OOM && x->debt) {
+        x->noroom = 1;
+        x->need   = x->debt;
+        st        = SWASHM_OUTOFFUEL;
+    }
+    return st;
+}
+
 // Run activation d of x from x->r, then settle it. A stop in the bottom
 // activation suspends the exec with x->r as run() left it. Anything else
 // ends the activation: back to the outer activation's registers, or to
@@ -49,10 +96,8 @@ static b32 isstop(i32 st)
 // never shows under a later one, and so do the host function's own
 // failures (hostfailed) and calls that never ran (refused), whose status
 // may be the swallowed one's. A nested activation's stop can never be
-// resumed, so its resume marker goes with it, and so does the collection
-// debt the stop kept (x->debt, M10 and M11): nobody pays it, as for a
-// throw that ends the call (unwind). Nor can a stop unwind marked
-// noresume, a rethrow at a host call that fuel can't pay (M10, §16
+// resumed, so its resume marker goes with it. Nor can a stop unwind
+// marked noresume, a rethrow at a host call that fuel can't pay (M10, §16
 // question 12): resuming would run the host function again, so it ends
 // the call in the bottom activation too.
 //
@@ -68,7 +113,7 @@ static i32 enter(swashm_Exec *x, i32 d)
     x->depth = d + 1;
     s->depth++;
     gcenter(x);
-    i32 st = run(x, 0);
+    i32 st = runpay(x);
     if (x->dbghook || st==DBG_PROBE) {
         st = dbgrun(x, st);         // M14: events out of run()
     }
@@ -111,7 +156,6 @@ static i32 enter(swashm_Exec *x, i32 d)
         x->depth      = d;
         x->resumehost = 0;
         x->resumeip   = 0;
-        x->debt       = 0;
     } else {
         execreset(x);
         x->state = EXEC_IDLE;
@@ -968,6 +1012,7 @@ swashm_Result swashm_resume(swashm_Exec *x)
     x->exn       = 0;
     x->stopdepth = 0;
     resumecheck(x);
+    payowed(x);
 
     i32 st = enter(x, 0);
     if (x->starting) {

@@ -1478,7 +1478,6 @@ static i32 gcalloc(swashm_Exec *x, u64 size)
     GcHeap       *g = &s->gc;
     gcleave(x);
     if (size>GC_MAXEXT-GC_PAD || !gcinit(s)) {     // the first: the cage
-        x->debt = 0;
         gcenter(x);
         return SWASHM_OOM;
     }
@@ -1502,11 +1501,7 @@ static i32 gcalloc(swashm_Exec *x, u64 size)
         ok    = gclimits(s, size);
     }
     STEPADD(debt, work / GC_WORKFUEL);
-    if (ok) {
-        x->debt += work / GC_WORKFUEL;
-    } else {
-        x->debt = 0;                // the call ends: nobody pays it
-    }
+    x->debt += work / GC_WORKFUEL;  // the op's charge has it, or runpay
     gcenter(x);
     return ok ? SWASHM_OK : SWASHM_OOM;
 }

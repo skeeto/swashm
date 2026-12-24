@@ -477,7 +477,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             i64 given   = x ? x->given : (i64)CALLFUEL;
             consumed[i] = given - oc[i].fuel + r->host.sidefuel - side;
             throws[i]   = hostthrows(r) - thr;
-            checksteps(consumed[i]);
+            checksteps(r, consumed[i]);
         }
         if (!sameoutcome(oc+0, oc+1) || oc[0].fuel!=oc[1].fuel ||
             throws[0]!=throws[1]) {

@@ -998,8 +998,8 @@ static i32 exnshort(swashm_Exec *x, ExnLanding *l, i64 due)
 }
 
 // Stop the throw at x->r with status, its search paid as far as the fuel
-// went. A resume goes on from l; when none can, the call ends, and
-// nobody pays the debt.
+// went. A resume goes on from l; when none can, the call ends, and the
+// rest of the search is runpay's, with the debt.
 static i32 exnstop(swashm_Exec *x, ExnLanding *l, b32 bottom, i32 status)
 {
     STEPADD(debt, l->work);
@@ -1009,7 +1009,7 @@ static i32 exnstop(swashm_Exec *x, ExnLanding *l, b32 bottom, i32 status)
         x->landfp  = x->r.fp;
         x->landrec = x->r.rec;
     } else {
-        x->debt     = 0;
+        x->debt    += l->work;
         x->landip   = 0;
         x->noresume = 1;            // a rerun would call the host again
     }
@@ -1024,10 +1024,12 @@ static i32 exnstop(swashm_Exec *x, ExnLanding *l, b32 bottom, i32 status)
 // fuel must cover the frames so far. A stop pays for those as far as the
 // fuel goes, even one that ends the call: a host function may swallow a
 // nested call's, and Wasm make that call again. The landing, the object
-// and the debt are then charged at once, before anything changes. So
-// where a throw stops, and what it has paid there, depends on the fuel
-// it got alone, never on the pieces the fuel came in, but for what a
-// debug hook adds short of need, which the next resume spends.
+// and the debt are then charged at once, before anything changes. If the
+// fuel can't cover them all, what there is goes to the debt first
+// (runpay). So where a throw stops, and what it has paid there, depends
+// on the fuel it got alone, never on the pieces the fuel came in, but
+// for what a debug hook adds short of need, which the next resume
+// spends.
 //
 // Interrupts. unwind's charge is a refill: it takes from x->fuel and
 // leaves run()'s register empty. A landing that only throws again, or
@@ -1043,11 +1045,11 @@ static i32 exnstop(swashm_Exec *x, ExnLanding *l, b32 bottom, i32 status)
 // Resuming. Only a stop at THROW or THROWREF in the bottom activation
 // can resume, and the resume reruns the throw on frames frozen since.
 // That stop keeps the search (x->landing, its throw's registers as the
-// key), done or not, and the debt; every other outcome drops both, as
-// execreset does when a suspended call is abandoned. So the resumes of
-// one throw search each frame once, however small the fuel steps, and
-// the collections an abandoned throw caused are charged to no later
-// call.
+// key), done or not, and what is left of the debt; every other outcome
+// drops the one, and leaves the other to runpay, and execreset drops both
+// when a suspended call is abandoned. So the resumes of one throw search
+// each frame once, however small the fuel steps, and the collections an
+// abandoned throw caused are charged to no later call.
 [[gnu::noinline]]
 static i32 unwind(swashm_Exec *x, i32 how)
 {
@@ -1066,7 +1068,6 @@ static i32 unwind(swashm_Exec *x, i32 how)
         x->intwait = 0;
         if (!bottom) {
             x->noresume = 1;        // a rerun would call the host again
-            x->debt     = 0;
             x->landip   = 0;
         }
         return SWASHM_INTERRUPTED;
@@ -1082,7 +1083,6 @@ static i32 unwind(swashm_Exec *x, i32 how)
     case UW_THROWREF:
         word = x->r.fp[ip[1].r.a];
         if (!word) {
-            x->debt   = 0;
             x->landip = 0;
             x->trap   = SWASHM_TRAP_NULLEXN;
             return SWASHM_TRAP;
@@ -1099,7 +1099,6 @@ static i32 unwind(swashm_Exec *x, i32 how)
     if (how != UW_THROW) {
         o = exnget(h, word);
         if (!o) {
-            x->debt   = 0;
             x->landip = 0;
             x->trap   = SWASHM_TRAP_INTERNAL;
             return SWASHM_TRAP;
@@ -1153,9 +1152,8 @@ static i32 unwind(swashm_Exec *x, i32 how)
     STEPADD(debt, x->debt);         // so what it added
     gcenter(x);
     if (!room) {
-        exnpay(x, &l);
         STEPADD(debt, l.work);
-        x->debt = 0;
+        x->debt += l.work;              // all that runpay has to look for
         return SWASHM_OOM;
     }
     i32 n    = tag->type->pslots;

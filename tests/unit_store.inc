@@ -3802,9 +3802,20 @@ struct StoreChurn {
     swashm_Func *churn;
     i64          fuel;      // the nested call's fuel, 0 for no call
     i32          status;
-    i64          debt;
+    i64          debt;      // x->debt and x->owed after it
+    i64          owed;
+    b32          hook;      // a debug hook brings it a unit less than need
+    i32          stops;
 };
 static StoreChurn storechurn;
+
+static i32 storechurnhook(void *, swashm_DebugEvent *e)
+{
+    expect(e->event==SWASHM_EV_OUTOFFUEL && !swashm_fuel(e->exec));
+    storechurn.stops++;
+    swashm_setfuel(e->exec, e->need-1);
+    return SWASHM_DEBUG_CONTINUE;
+}
 
 static i32 storechurnhost(swashm_Call *c)
 {
@@ -3814,25 +3825,32 @@ static i32 storechurnhost(swashm_Call *c)
         swashm_Val n = {};
         n.type   = SWASHM_I32;
         n.as.i32 = 100000;
+        swashm_debughook(x, storechurn.hook ? storechurnhook : 0, 0);
         swashm_Result r = swashm_call(x, storechurn.churn, &n, 1, 0, 0);
+        swashm_debughook(x, 0, 0);
         storechurn.status = r.status;
         storechurn.debt   = x->debt;
+        storechurn.owed   = x->owed;
+        expect(r.need==x->owed && !swashm_fuel(x));
     }
     swashm_setfuel(x, 1000000);
     return SWASHM_OK;
 }
 
-// A fresh store with wchurn instantiated, h its host function.
+// A fresh store with wchurn instantiated, h its host function, where the
+// last one was.
 static swashm_Instance *storechurnnew(swashm_Exec **px)
 {
     static swashm_Module *m;
+    static swashm_Arena   region;
     if (!m) {
-        m = LOADW(wchurn);
+        m      = LOADW(wchurn);
+        region = storeregion(1<<20);
     }
     swashm_ExecConfig xc = {};
     xc.stack  = 1<<14;
     xc.frames = 64;
-    swashm_Arena  r = storeregion(1<<20);
+    swashm_Arena  r = region;
     swashm_Store *s = swashm_newstore(&r, 0);
     swashm_Exec  *x = swashm_newexec(s, &xc);
     expect(m && s && x);
@@ -3853,8 +3871,9 @@ static swashm_Instance *storechurnnew(swashm_Exec **px)
 
 // Collection debt is kept only over a resumable stop (§11.8, as M10's):
 // a nested call that stops at the charge paying its own collection
-// leaves no debt for the host's next call or the outer activation's
-// next allocation, which pays its bytes and nothing more.
+// leaves no debt to the outer activation's next allocation, which pays
+// its bytes and nothing more. The exec owes it (§7.5), and the fuel that
+// the host function sets next pays it first.
 static i64 storechurnouter(i64 fuel)
 {
     swashm_Exec     *x    = 0;
@@ -3896,13 +3915,20 @@ static void unit_storem11debt()
     swashm_abandon(x);
     expect(!x->debt);
 
-    // The same fuel for a nested churn: the stop is not resumable, so
-    // its debt goes with it
+    // The same fuel for a nested churn, whose stop is not resumable. The
+    // struct costs nothing by itself, so with a unit less than the stop
+    // needs, from a debug hook, only that is left to pay
     i64 base = storechurnouter(0);
-    i64 used = storechurnouter(given);
-    expect(storechurn.status == SWASHM_OUTOFFUEL);
-    expect(storechurn.debt == 0);
-    expect(base>=0 && used==base);
+    for (i32 hook = 0; hook < 2; hook++) {
+        storechurn.hook  = hook;
+        storechurn.stops = 0;
+        i64 used = storechurnouter(given);
+        expect(storechurn.status==SWASHM_OUTOFFUEL && !storechurn.debt);
+        expect(hook ? storechurn.owed==1 : storechurn.owed>1);
+        expect(storechurn.stops == hook);
+        expect(base>=0 && used==base+storechurn.owed);
+    }
+    storechurn.hook = 0;
 }
 
 // (module (type $s (struct (field i32)))

@@ -679,25 +679,39 @@ gives up with `swashm_abandon`. While an exec is suspended,
 `BADCALL`; `swashm_setfuel`, `swashm_fuel`, `swashm_interrupt` and
 `swashm_backtrace` still work.
 
-One step may stop twice (GC, §7): a bulk op that stores references
-into an old array (`array.fill`, `array.copy`, `array.init_elem`)
-sometimes must first collect the young objects. It then stops once
-more, having spent nothing, with a larger `need` that includes the
-collection's work / 8; the heap has changed, but no word the host holds
-through a root, global or table is lost. Grant that need and it runs.
-So a stop that spent no fuel since the last grant is a stall only if
-its `need` did not grow.
+Some steps need a collection first (GC and exceptions, §7), and what one
+costs, its work / 8, is known only once it is done. It is then paid for
+at once, as far as the fuel goes. If the rest of the step can't be paid,
+the call stops, and `need` is what is still missing. So a bulk op that
+stores references into an old array (`array.fill`, `array.copy`,
+`array.init_elem`) may stop twice: for its own cost, then for the young
+objects it had to collect before it could start. The heap has changed
+then, but no word the host holds through a root, global or table is
+lost. After a grant of its `need`, a call that stops again has always
+spent some of it, so one that hasn't is a stall.
+
+A call that fails has paid for its collections as well. When an
+allocation or a throw finds no room even after one, and the fuel doesn't
+cover that, the call stops like any other, resumable, with no fuel left.
+A resume that brings its `need` then ends it, with `SWASHM_OOM`.
 
 A throw (3.0, §7) may stop more often. It pays for the search for its
 handler as it goes, a frame at a time, so a stop in the search has spent
 the fuel there was, and `need` is what the search owes so far. The rest
-is then one step, paid whole or not at all. A resume goes on from where
-the throw stopped: the total is the same however the fuel is cut up.
+is then one step, paid whole or not at all, but for a collection. A
+resume goes on from where the throw stopped: the total is the same
+however the fuel is cut up.
 
 A stop inside a host function's nested call (§7) does lose something,
 the nested progress: the resume runs the host function again from the
 start. Its nested work must fit in the fuel of one resume, or it never
-finishes.
+finishes. What a nested call spent is gone, however it ended, and its
+collections are a part of that. If the fuel couldn't cover one, none is
+left, and the exec owes the rest: whatever fuel it gets next, from a
+resume, the host function or a debug hook, goes there first, and `need`
+includes it. So a host function may swallow such a status, and Wasm go
+on, but not without paying, however small the quanta. Only what is still
+owed when the outermost call ends or is abandoned is forgotten.
 
 That makes cooperative scheduling straightforward: run each guest for a
 quantum of fuel, then switch. A step may need more than a quantum (a
@@ -1178,13 +1192,13 @@ may declare, import and export tags, and throw and catch exceptions
   `catch_ref`, `catch_all_ref` or an uncaught `throw`), and the
   collections the throw needed their work / 8. It pays for the search
   as it goes, so a throw the fuel can't pay spends what it can on the
-  search, changes nothing else, and stops with `SWASHM_OUTOFFUEL`,
-  resumable, perhaps several times (§5). An interrupt stops it in the
-  search too. The exception is a rethrow at a host function's call
-  site: resuming would run the host function again, so there running
-  out of fuel ends the call, not resumable, and an interrupt waits for
-  the catch, or, once such searches have gone on for about a slice,
-  ends the call too.
+  search and on its collections, changes nothing else, and stops with
+  `SWASHM_OUTOFFUEL`, resumable, perhaps several times (§5). An
+  interrupt stops it in the search too. The exception is a rethrow at a
+  host function's call site: resuming would run the host function again,
+  so there running out of fuel ends the call, not resumable, and an
+  interrupt waits for the catch, or, once such searches have gone on for
+  about a slice, ends the call too.
 - **Region.** The heap takes 16 KiB blocks from the store region and
   reuses them, so its use is a high-water mark within
   `swashm_exnbytes(live, slots, roots)` (§3, "Sizing a store exactly").
@@ -1192,7 +1206,8 @@ may declare, import and export tags, and throw and catch exceptions
   later throw or, free of fuel, when a host function called from Wasm
   returns or the next outermost call of a Wasm function starts. A
   throw that finds no room even after collecting ends the call with
-  `SWASHM_OOM`, not resumable; the exec is idle and the store usable.
+  `SWASHM_OOM`, not resumable, once it has paid for that (§5); the exec
+  is idle and the store usable.
 
 ```c
 typedef struct {
@@ -1303,10 +1318,11 @@ At the API:
   `swashm_Config.gcmax` bytes (0: the region's room, at most 4 GiB), or
   with a cage hook (below) in the hook's block, taking no region. An
   allocation that finds no room even after a collection ends the call
-  with `SWASHM_OOM`, not resumable; the exec is idle and the store
-  usable. `swashm_gcbytes(live, young, roots)` bounds the heap's
-  region over the store's life (§3, "Sizing a store exactly"): pass
-  the store's `swashm_Config.gcyoung` as `young`, 0 for the default.
+  with `SWASHM_OOM`, not resumable, once it has paid for that (§5); the
+  exec is idle and the store usable. `swashm_gcbytes(live, young, roots)`
+  bounds the heap's region over the store's life (§3, "Sizing a store
+  exactly"): pass the store's `swashm_Config.gcyoung` as `young`, 0 for
+  the default.
 - **Generations.** The collector is generational. Objects made since
   the last collection are young; each time Wasm has allocated about
   `swashm_Config.gcyoung` bytes (0: 256 KiB) a minor collection marks
@@ -1324,8 +1340,8 @@ At the API:
   values): swashm notes every young word put there, so no word the host
   stores is lost to a minor collection.
 - **Fuel.** An allocation pays its object's bytes / 32, and the
-  collections it causes their work / 8. A bulk op on an old array that
-  collects first stops once more with a larger `need` (§5).
+  collections it causes their work / 8, even if they make no room. A bulk
+  op on an old array that collects first may stop twice (§5).
 - **A module's types, for checking.** `swashm_moduletype(m, typeidx)`
   says what a type of the module is: `SWASHM_DEF_FUNC`,
   `SWASHM_DEF_STRUCT` with its `nfields`, or `SWASHM_DEF_ARRAY` with
@@ -1918,7 +1934,8 @@ call, with every frame intact, at:
 - a charge the fuel can't pay (`OUTOFFUEL`): fuel the hook adds with
   `swashm_setfuel`, if it covers `need`, pays the charge and the call
   goes on, even in a nested call, where a stop could not resume. A
-  throw's search may raise it several times, before the `THROW`.
+  throw's search may raise it several times, before the `THROW`. If the
+  charge is for a collection that made no room, `FAULT` comes next.
 
 The hook may take as long as it likes: a debugger waits there for its
 user, unless the call can suspend (below). Meanwhile the store is

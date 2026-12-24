@@ -274,7 +274,7 @@ static u64 fold(GcRun *g, swashm_Func *reader, u64 w)
         s = swashm_resume(r->x);
     }
     stress(0);
-    checksteps(CALLFUEL - swashm_fuel(r->x));
+    checksteps(r, CALLFUEL - swashm_fuel(r->x));
     if (s.resumable) {
         swashm_abandon(r->x);
     }
@@ -617,7 +617,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             i64 given   = g==&s ? sl.given : fuel;
             consumed[i] = given - oc[i].fuel + r->host.sidefuel - side;
             charged[i]  = r->host.charged - chg;
-            checksteps(consumed[i]);
+            checksteps(r, consumed[i]);
             throws[i]   = r->host.throws - thr;
         }
         if (!sameoutcome(oc+0, oc+1) || oc[0].fuel!=oc[1].fuel) {

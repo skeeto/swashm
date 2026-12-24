@@ -54,8 +54,9 @@ typedef struct {            // work done outside the handlers (§9.5), in
                             //   it is done, whatever is charged for it
     long long steps;        // for running Wasm code, which has to pay
     long long debt;         // fuel charged for some of that and not yet
-                            //   paid, or never: a collection's, a
-                            //   search's. Negative when paid since
+                            //   paid, or never, there being too little: a
+                            //   collection's, a search's. Negative when
+                            //   paid since
     long long refill;       // steps that throws may take for nothing: to
                             //   fill blocks with free cells again, after
                             //   a collection that charged nobody, of the
@@ -82,20 +83,24 @@ typedef struct {            // work done outside the handlers (§9.5), in
 // The steps counted since the last read, which this one ends.
 swashm_TestSteps swashm_teststeps(void);
 
-// What should hold for whatever Wasm code runs, in one piece or many,
-// from its call's start:
+// What holds for whatever Wasm code runs, in one piece or many, from its
+// call's start (§9.5):
 //   steps <= SWASHM_STEPFUEL * (fuel used + debt) + refill +
 //            SWASHM_STEPBASE
-// and does, but for the work that no fuel pays for yet (§9.5 lists it).
-// The most that a unit buys is 8 of a collection's work, each of up to 4
-// steps: a reference in a frame, with none beside it, takes a round of
-// two loops, over the frame's spans and over the references in each, to
-// mark and again to rewrite. The base is for what comes once in a store.
-// The first exception of each size class takes a block, clears it and
-// fills it with free cells, at most 5,950 steps more than all these
-// throws pay for; and the first box makes the GC heap's cage, 2,048, if
-// no module of the store has a GC type. unit_gc.inc and unit_exn.inc
-// derive them.
+// and debt is above 0 only if no fuel is left. The next fuel pays it first,
+// until the exec's outermost call ends. Nobody pays what is left then: at
+// most a collection, or a frame's search, for each of the exec's calls that
+// was open when the fuel ran out. Only calls in a row of a host function
+// with dozens of parameters and results can break this, whose number is up
+// to the host (§9.5). The most that a unit buys is 8 of a collection's
+// work, each of up to 4 steps: a reference in a frame, with none beside it,
+// takes a round of two loops, over the frame's spans and over the
+// references in each, to mark and again to rewrite. The base is for what
+// comes once in a store. The first exception of each size class takes a
+// block, clears it and fills it with free cells, at most 5,950 steps more
+// than all these throws pay for; and the first box makes the GC heap's
+// cage, 2,048, if no module of the store has a GC type. unit_gc.inc and
+// unit_exn.inc derive them.
 enum {
     SWASHM_STEPFUEL = 32,
     SWASHM_STEPBASE = 8192

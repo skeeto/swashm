@@ -310,6 +310,9 @@ static i32 euhost(swashm_Call *call)
     case 6:                             // raise an interrupt, return
         swashm_interrupt(x);
         return SWASHM_OK;
+    case 8:                             // a nested call, swallowed
+        eu.nested = invoke(x, eu.fptrs[eu.nested], x->r.top);
+        return SWASHM_OK;
     case 7:                             // a new exception, interrupt
         swashm_interrupt(x);            //   pending
         // fallthrough
@@ -879,7 +882,7 @@ static void unit_exnthrow()
 
     // No room for an object, even after collecting, with every object
     // reachable from the table and the region full: OOM before anything
-    // changes, the search paid
+    // changes, the search paid, and the collection
     static u64 hold[1<<16];
     swashm_testcollect(s);              // no garbage left to free
     byte *end = s->region.end;
@@ -894,12 +897,88 @@ static void unit_exnthrow()
     expect(nhold < countof(hold));
     eu.table.elems = hold;
     eu.table.size  = (u64)nhold;
-    x->fuel = 1000;
+    x->fuel = 100000;
     expect(eucall(fc) == SWASHM_OOM);
-    expect(x->fuel == 1000-2-2);        // the entry, a clause and a frame
-    expect(x->debt==0 && x->exn==0);    // nobody pays the collection
-    expect(x->state == EXEC_IDLE);
-    for (iz n = 0; n < nhold; n++) {
+    expect(x->debt==0 && x->exn==0);
+    expect(x->state==EXEC_IDLE && !x->noroom);
+    i64 cost = 100000 - x->fuel - 2-2;  // the entry, a clause and a frame
+    expect(cost > 5*nhold/EXN_WORKFUEL);    // slot, cell, element, 2 values
+
+    // With too little fuel for that it stops first, and a resume pays the
+    // rest without running anything, in as many steps as it is given
+    i64 ncollect = s->exns.ncollect;
+    for (i32 abandon = 0; abandon < 2; abandon++) {
+        x->fuel = 2+2 + 10;
+        expect(eucall(fc) == SWASHM_OUTOFFUEL);
+        expect(s->exns.ncollect==ncollect+1+abandon && !x->fuel);
+        expect(x->noroom && x->debt==cost-10 && x->need==cost-10);
+        x->fuel = 5;
+        expect(swashm_resume(x).status == SWASHM_OUTOFFUEL);
+        expect(!x->fuel && x->need==cost-15);
+        x->fuel = x->need+7;
+        if (abandon) {
+            swashm_abandon(x);
+            expect(!x->noroom && !x->debt && x->fuel==cost-15+7);
+        } else {
+            swashm_Result r1 = swashm_resume(x);
+            expect(r1.status==SWASHM_OOM && !r1.resumable && !r1.need);
+            expect(x->state==EXEC_IDLE && !x->noroom && x->fuel==7);
+        }
+        expect(s->exns.ncollect == ncollect+1+abandon);
+    }
+
+    // A nested call can't stop, so it takes what there is and fails. Its
+    // exec owes the rest, and pays that before it goes on
+    i32 swallow = euhostfunc(euhost);
+    i32 fo      = eufunc(EU_T0, 4, 1);
+    ip = euop(IR_CALLX, 2);         ip[1].ri.d = 0;  ip[1].ri.i = swallow;
+    euop(IR_FUEL, 2)[1].w.lo = 1;
+    euop(IR_RETP, 1);
+    for (i32 k = 0; k < 2; k++) {
+        eu.mode   = 8;                      // call fc, return OK
+        eu.nested = fc;
+        x->fuel   = k ? 100000 : 1+2+2 + 20;
+        swashm_teststeps();
+        expect(eucall(fo) == (k ? SWASHM_OK : SWASHM_OUTOFFUEL));
+        expect(eu.nested==SWASHM_OOM && !x->debt && !x->noroom);
+        if (k) {                            // one frame more, the caller's
+            expect(x->fuel == 100000 - 1-2-2 - cost-1 - 1);
+        } else {
+            expect(!x->fuel && x->need==1 && x->owed==cost+1-20);
+            expect(swashm_teststeps().debt == x->owed);
+            x->fuel = 5;
+            swashm_Result r1 = swashm_resume(x);
+            expect(r1.status==SWASHM_OUTOFFUEL && !x->fuel);
+            expect(x->need==1 && r1.need==1+cost+1-25);
+            expect(swashm_teststeps().debt == -5);
+            swashm_abandon(x);
+            expect(!x->owed);
+        }
+    }
+
+    // With one of them dead there is room, so what ends the nested call is
+    // the charge for its own exception, a unit, and for the collection,
+    // which gets all that there is. The first call's is the second's dead
+    hold[0] = 0;
+    i64 price = 0;
+    for (i32 k = 0; k < 2; k++) {
+        eu.mode   = 8;
+        eu.nested = fc;
+        x->fuel   = k ? 1+2+2 + 20 : 100000;
+        expect(eucall(fo) == (k ? SWASHM_OUTOFFUEL : SWASHM_OK));
+        expect(eu.nested == (k ? SWASHM_OUTOFFUEL : SWASHM_EXCEPTION));
+        expect(s->exns.ncollect == ncollect+5+k);
+        if (k) {
+            expect(!x->fuel && !x->debt && x->need==1);
+            expect(price == 1+2+2+20 + x->owed + 1 + 1);
+            swashm_abandon(x);
+        } else {
+            price = 100000 - x->fuel;
+            expect(price > cost);
+        }
+    }
+    eu.mode = 0;
+    for (iz n = 1; n < nhold; n++) {
         expect(euget(hold[n]) != 0);
     }
     eu.table.elems = eu.elems;

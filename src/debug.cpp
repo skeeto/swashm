@@ -122,12 +122,12 @@ static i32 dbgfuel(swashm_Exec *x, i64 need)
     }
     swashm_DebugEvent e = {};
     e.event = SWASHM_EV_OUTOFFUEL;
-    e.need  = need;
+    e.need  = need + x->owed;
     i32 r = dbgcall(x, &e, 0);
     if (r != SWASHM_OK) {
         return r;
     }
-    if (x->fuel < need) {
+    if (x->owed || x->fuel<need) {
         x->dbgfueled = 1;
         return SWASHM_OUTOFFUEL;
     }
@@ -204,7 +204,8 @@ static i32 dbgrun(swashm_Exec *x, i32 status)
             }
             x->r.ip += 2;           // the instruction after it
             break;
-        case SWASHM_OUTOFFUEL:      // a charge's, run() rerunning it
+        case SWASHM_OUTOFFUEL:      // a charge's, run() rerunning it, or
+                                    //   a debt's (runpay)
             if (fueled || dbgathost(x) || !x->dbghook) {
                 return status;      // told, or the host's own stop
             }
@@ -233,7 +234,7 @@ static i32 dbgrun(swashm_Exec *x, i32 status)
         default:
             return status;
         }
-        status = run(x, 0);
+        status = runpay(x);
     }
 }
 

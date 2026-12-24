@@ -2306,20 +2306,21 @@ static void unpool(File *f, swashm_Exec *x)
 }
 
 // The oracle of unpaid work, in the test build (§9.5): what the library
-// did for the action or instantiation just ended with status, which used
-// fuel, against what may pay for it. Fuel pays for all that running code
-// does, and so does what is still owed, unless the call returned: then
-// nobody will pay it.
+// did for the action or instantiation just ended, which used fuel,
+// against what may pay for it. Fuel pays for all that running code does,
+// and only once the budget is used up may it have done more, for which it
+// owes the rest: a debt while there is fuel is unpaid work of itself.
 // Nobody pays for an instantiation, of m, up to its start function: its
 // type lookups have the budget of §4.3, 16 for each byte of the type
 // section, here of the module, and 2^16. The rest is linear in the module
 // and in what it takes of the region and the GC heap: an array.new in an
 // initializer writes an i8 a step, besides clearing it.
-static void checksteps(File *f, i64 fuel, i32 status, swashm_Module *m)
+static void checksteps(File *f, i64 fuel, swashm_Module *m)
 {
     #ifdef SWASHM_TEST
     swashm_TestSteps s = swashm_teststeps();
-    i64 pays = fuel + (status==SWASHM_OK ? 0 : s.debt);
+    b32 left = fuelleft(f) > 0;
+    i64 pays = fuel + (left ? 0 : s.debt);
     struct {
         Str name;
         i64 n, most;
@@ -2329,7 +2330,7 @@ static void checksteps(File *f, i64 fuel, i32 status, swashm_Module *m)
         {", init ",  s.init,  8*f->modbytes + 2*s.took + SWASHM_STEPBASE},
     };
     i32 n    = m ? 3 : 1;
-    b32 over = 0;
+    b32 over = left && s.debt>0;
     for (i32 i = 0; i < n; i++) {
         over |= c[i].n > c[i].most;
     }
@@ -2353,7 +2354,6 @@ static void checksteps(File *f, i64 fuel, i32 status, swashm_Module *m)
     #else
     (void)f;
     (void)fuel;
-    (void)status;
     (void)m;
     #endif
 }
@@ -3222,10 +3222,9 @@ enum : i32 {
 // OUTOFFUEL stop with another grant while the budget lasts, and abandon
 // any other resumable stop, so that the exec is idle for the next
 // command. A grant pays at least the stopped step, unless it is the
-// budget's last and too small, so another stop that used no fuel since,
-// and needs no more, is a stall: counted, and abandoned. (M12: a bulk op
-// that collects first moves its charge into the debt unpaid, so its
-// rerun stops again with nothing spent but a larger need, once.) A
+// budget's last and too small, so another stop that used no fuel since is
+// a stall: counted, and abandoned. (M12: a bulk op that collects first
+// stops again for that, but has paid what it could.) A
 // DEBUGSTOP is neither: it uses no fuel, the hook's site having paid,
 // and leaves no trace in the outcome, so the digest is the default's.
 // The message is copied into a first, since a host's trap text lives
@@ -3235,7 +3234,6 @@ static swashm_Result settle(File *f, swashm_Result r, Arena *a)
     swashm_Instance *inst   = r.instance;
     i32              yields = 0;
     i64              last   = -1;
-    i64              lneed  = 0;
     while (r.resumable) {
         if (f->r->dbgsuspend) {
             dbgstopped(f, &r);
@@ -3246,7 +3244,7 @@ static swashm_Result settle(File *f, swashm_Result r, Arena *a)
             yields++;
         } else if (r.status==SWASHM_OUTOFFUEL && f->r->chunk) {
             i64 used = spent(f);
-            if (used==last && r.need<=lneed) {
+            if (used == last) {
                 f->stalls++;
                 break;
             }
@@ -3255,8 +3253,7 @@ static swashm_Result settle(File *f, swashm_Result r, Arena *a)
             if (!g.ok) {
                 break;
             }
-            last  = g.fuel<r.need ? -1 : used;
-            lneed = r.need;
+            last = g.fuel<r.need ? -1 : used;
             swashm_setfuel(f->exec, g.fuel);
             f->unpaid = g.unpaid;
             f->grants++;
@@ -3291,7 +3288,7 @@ static swashm_Result makeinstance(File *f, swashm_Module *m, Arena *a)
         f->dbgbadviews += r.status==SWASHM_DEBUGSTOP && !r.instance;
         r    = settle(f, r, a);
         used = spent(f);
-        checksteps(f, used, r.status, m);
+        checksteps(f, used, m);
     }
     u64 h = digbyte(f->digest, DIG_INST);
     h = digu64(h, (u64)r.status);
@@ -3443,7 +3440,7 @@ static Outcome perform(File *f, Cmd *c, Arena *a)
                                   o.results, o.nresults);
     o.r    = settle(f, r, a);
     o.fuel = spent(f);
-    checksteps(f, o.fuel, o.r.status, 0);
+    checksteps(f, o.fuel, 0);
     if (f->r->reenter) {
         o.error = passedon(o.r, f->inner, f->ncalls);
         o.r     = f->ncalls ? f->inner : o.r;

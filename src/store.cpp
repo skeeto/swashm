@@ -664,7 +664,7 @@ void swashm_release(swashm_Store *s)
 namespace swashm_internal {
 
 // Return an idle exec to its base: no frames, nothing running. A throw's
-// kept search and unpaid collection debt (unwind) go with the frames.
+// kept search and what the call still owes go with the frames.
 static void execreset(swashm_Exec *x)
 {
     x->r        = Regs{};
@@ -676,6 +676,22 @@ static void execreset(swashm_Exec *x)
     x->depth    = 0;
     x->landip   = 0;
     x->debt     = 0;
+    x->noroom   = 0;
+    x->owed     = 0;
+}
+
+// Pay what x owes for nested calls (x->owed, runpay in api.cpp), as far as
+// the fuel goes. Fuel comes in by swashm_setfuel alone, so that calls this
+// while x runs, for the host functions and the debug hook, and
+// swashm_resume does for what x got while suspended. So no Wasm has fuel
+// while x owes any: it gets as far as its next charge, like any that has
+// run out.
+static void payowed(swashm_Exec *x)
+{
+    i64 n = x->owed<x->fuel ? x->owed : x->fuel;
+    x->fuel -= n;
+    x->owed -= n;
+    STEPADD(debt, -n);
 }
 
 // An exec config with its defaults filled in, or ok 0 if newexec
@@ -765,6 +781,9 @@ void swashm_setfuel(swashm_Exec *x, long long fuel)
     using namespace swashm_internal;
     if (isexec(x)) {
         x->fuel = fuel<0 ? 0 : fuel>SWASHM_FUELMAX ? SWASHM_FUELMAX : fuel;
+        if (x->state == EXEC_RUNNING) {
+            payowed(x);
+        }
     }
 }
 
@@ -1484,7 +1503,7 @@ static swashm_Result runresult(swashm_Exec *x, i32 st)
         }
         break;
     case SWASHM_OUTOFFUEL:
-        r.need = x->need;
+        r.need = x->need + x->owed;
         [[fallthrough]];
     case SWASHM_INTERRUPTED:
     case SWASHM_YIELDED:

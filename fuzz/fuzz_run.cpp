@@ -413,7 +413,7 @@ static Outcome docall(Run *r, Exports *e, Args *a, i64 fuel, Delta *d)
     d->side       = r->host.sidefuel - side;
     d->charged    = r->host.charged - charged;
     d->consumed   = fuel - o.fuel + d->side - d->charged;
-    checksteps(fuel - o.fuel + d->side);
+    checksteps(r, fuel - o.fuel + d->side);
     d->nestedstop = r->host.nestedstop;
     d->throws     = r->host.throws - throws;
     return o;

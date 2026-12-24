@@ -1676,7 +1676,7 @@ struct ExecObj {
     i32              depth;     // run() activations on this exec
     i64              fuel;      // the reserve; outside run() all the fuel
     i64              slice;
-    i64              need;      // the last stop's
+    i64              need;      // the last stop's, but for owed
     i32              interrupt; // set by swashm_interrupt, atomically
     Regs             r;         // valid when suspended, stopped, or in a
                                 //   host call
@@ -1711,8 +1711,10 @@ struct ExecObj {
                                 //   (callhostfn) and a catch (unwind)
     i64              debt;      // 3.0: collection fuel not yet charged
                                 //   (work / EXN_WORKFUEL), paid by the
-                                //   charge of the throw that caused it,
-                                //   kept only over a resumable stop
+                                //   charge of the op that caused it, or
+                                //   as far as the fuel goes when that
+                                //   doesn't go on (runpay), the rest kept
+                                //   only over a resumable stop, or owed
     b32              noresume;  // 3.0: run()'s stop ends the call even in
                                 //   the bottom activation: unwind's, of a
                                 //   rethrow at a host call (§16 question
@@ -1735,6 +1737,9 @@ struct ExecObj {
                                 //   recs, in which the mark now running or
                                 //   last run met a word of the part that
                                 //   its collection moves
+    b32              noroom;    // 3.0: stopped to pay x->debt, for which
+                                //   there was too little fuel, though the
+                                //   call has failed: no room (runpay)
     i64              intwait;   // 3.0: what host throws cost since unwind
                                 //   found an interrupt pending; whatever
                                 //   consumes it clears this
@@ -1763,6 +1768,11 @@ struct ExecObj {
     b32              exnthrown; // exn is swashm_throw's, no Result.exn
     i32              startdepth;    // depth in the activation that runs
                                     //   starting's start function
+    i64              owed;      // 3.0: what nested calls that are over
+                                //   couldn't pay of their debt (runpay),
+                                //   until the outermost call ends. While
+                                //   the exec runs, 0 if there is any fuel
+                                //   (payowed)
 };
 
 }   // namespace swashm_internal
@@ -2461,7 +2471,7 @@ static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
 // serves the stops and failures run() returned, the probes, fuel stops
 // and faults, and runs on while the hook lets it, returning the status
 // to settle. dbgfuel serves a throw that x->fuel can't pay (in unwind):
-// OK once the hook brought the fuel to need, else OUTOFFUEL. dbgthrow
+// OK once the hook brought need and what x owes, else OUTOFFUEL. dbgthrow
 // precedes an exception's unwinding. Both return SWASHM_OK to go on, else
 // SWASHM_INTERRUPTED: an abort, the call to end, noresume set.
 // dbgsettle settles x's debug state as activation d ends (enter).
@@ -2555,8 +2565,9 @@ static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
 // For every status but OK, x->r is as run() synced it, at the throw.
 // The charge is taken from x->fuel directly, as a refill. A resumable
 // stop (OUTOFFUEL or INTERRUPTED at a throw in the bottom activation)
-// keeps x->debt and the search as far as it came (x->landing), and the
-// rerun goes on from there; any other outcome drops both.
+// keeps the search as far as it came (x->landing), and the rerun goes on
+// from there; any other outcome drops it. x->debt may be left with any
+// status but OK, for runpay (api.cpp).
 //
 // exnnew makes an object of tag t holding t's parameter slots from
 // payload, already checked, and returns its handle, or 0 when the heap
@@ -2706,9 +2717,10 @@ enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
 // the handler reruns, and its charge pays the object's bytes and (its
 // debt path) the debt before it writes. It returns SWASHM_OK, or
 // SWASHM_OOM when size does not fit even after a collection, which ends
-// the call (not resumable) and leaves the store usable. x->r is synced,
-// every frame of every exec in s is at a pause point, and x->gc is the
-// cage's state (gcleave and gcenter inside).
+// the call, once runpay (api.cpp) has the debt paid, and leaves the
+// store usable. x->r is synced, every frame of every exec in s is at a
+// pause point, and x->gc is the cage's state (gcleave and gcenter
+// inside).
 //
 // gcnew makes an object outside run(): for constant expressions and
 // eager element segments (instance.cpp). rec its record, len an array's
