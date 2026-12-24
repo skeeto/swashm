@@ -734,9 +734,23 @@ static Str os_readfile(Os *os, Arena, Str path)
         path = cuthead(path, i+1);
     }
 }
-static void os_free(byte *, iz) {}
 
-// Big blocks for run(), never freed: runargs resets the pool.
+#if defined(__SANITIZE_ADDRESS__)
+#  define TEST_ASAN 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define TEST_ASAN 1
+#  endif
+#endif
+#ifdef TEST_ASAN
+extern "C" void __asan_poison_memory_region(void const volatile *, uz);
+extern "C" void __asan_unpoison_memory_region(void const volatile *, uz);
+#endif
+
+// Big blocks for run(), not reused before runargs resets the pool. Under
+// ASan the rest of a block's last page is poisoned. The pool may still
+// hold what the last run's store poisoned, its abandoned lists, so a
+// block is unpoisoned first.
 static byte pool[1<<27];
 static iz   pooluse;
 
@@ -745,11 +759,27 @@ static byte *os_alloc(iz len)
     if (len > countof(pool)-pooluse) {
         return 0;
     }
-    byte *r = pool + pooluse;
-    pooluse += (len + 4095) & -4096;
+    byte *r   = pool + pooluse;
+    iz    cap = (len + 4095) & -4096;
+    pooluse  += cap;
+    #ifdef TEST_ASAN
+    __asan_unpoison_memory_region(r, (uz)len);
+    __asan_poison_memory_region(r+len, (uz)(cap-len));
+    #endif
     __builtin_memset(r, 0, (uz)len);
     return r;
 }
+
+// A freed block is junk, or poisoned.
+static void os_free(byte *p, iz len)
+{
+    #ifdef TEST_ASAN
+    __asan_poison_memory_region(p, (uz)len);
+    #else
+    __builtin_memset(p, 0xa5, (uz)len);
+    #endif
+}
+
 static void os_oninterrupt(Os *, swashm_Exec *) {}
 // Linear memory from the pool, its max reserved, up to 4 MiB.
 static void *os_memhook(void *, void *ptr, iz, iz size, iz max)

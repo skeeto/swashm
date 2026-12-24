@@ -16523,3 +16523,11 @@ Additions from the review of this design, binding on implementers:
     exnref fields, execs and host calls' arguments, and all that a failed
     nested call leaves; and what a memory or a table moves as it grows.
     The scripts `*steps.wast` and `gc/full*.wast`, and `unit_gcsteps`.
+  - **`fuzz_dap` stopped at its second launch**, as `wasi-unit` did under
+    ASan, since 0.5.0's table of function words: swashm-wasi's 46 host
+    functions make the store's list grow, ASan builds poison the copy
+    it leaves, and `main_test.cpp`'s `os_alloc` gave the same bytes to
+    the next session. `fuzz-regress` had one input for it, so it passed.
+    `os_alloc` now unpoisons what it gives and poisons the rest of the
+    page, and `os_free` poisons a block or fills it with junk.
+    `fuzz/regress/fuzz_dap/relaunch-1` and `relaunch-2`.
