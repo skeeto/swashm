@@ -28,6 +28,8 @@
     defined(__NO_SIGNED_ZEROS__)
 #  error "swashm: unsafe math optimizations break Wasm floating point"
 #endif
+static_assert(sizeof(1.0)==8,
+              "swashm: -fsingle-precision-constant breaks Wasm floating point");
 #if defined(__i386__) && !defined(__SSE2_MATH__)
 #  error "swashm: i686 needs -msse2 -mfpmath=sse"
 #endif

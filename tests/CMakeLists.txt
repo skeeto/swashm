@@ -15,6 +15,8 @@
 #   globaltypes      every compiler: swashm.cpp, then a global struct
 #                    named after each type src/ defines; none may clash
 #                    (globaltypes.cmake, §1.3)
+#   refused          swashm.cpp stops the compiler, with a message, under
+#                    flags that break Wasm's floats (refused.cmake, §1.2)
 #   unityhost        ssg's base.cpp, then SWASHM_HOSTBASE and swashm.cpp,
 #                    in one TU with ssg's flags and -Werror (§1.3)
 #   unityhost-alone  swashm.cpp alone with -Wall -Wextra -Werror
@@ -271,6 +273,16 @@ add_test(NAME globaltypes
           "-DFLAGS=${SWASHM_BASEFLAGS}"
           -P ${CMAKE_CURRENT_SOURCE_DIR}/globaltypes.cmake)
 set_tests_properties(globaltypes PROPERTIES LABELS build)
+set(gnu OFF)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set(gnu ON)
+endif()
+add_test(NAME refused
+  COMMAND ${CMAKE_COMMAND} -DCXX=${CMAKE_CXX_COMPILER}
+          -DSRC=${PROJECT_SOURCE_DIR}/src/swashm.cpp
+          "-DFLAGS=${SWASHM_BASEFLAGS}" -DGNU=${gnu}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/refused.cmake)
+set_tests_properties(refused PROPERTIES LABELS build)
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   message(STATUS "swashm: odr: not GCC, skipping")
 else()

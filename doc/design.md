@@ -223,6 +223,7 @@ tests/unityhost/        house base.cpp, then swashm.cpp, in one TU
 tests/odr/              GCC+LTO: host types named like swashm's, linked
                         with -Werror=odr (§1.3, §17)
 tests/globaltypes.cmake no internal type at global scope, any compiler
+tests/refused.cmake     swashm.cpp refuses flags that break it (§1.2)
 tests/spectest.cpp      spec runner on the public API (§9.2)
 tests/json.cpp          arena JSON parser for the converters' output
 tests/main_posix.cpp    runner platform layer (files, memory, threads)
@@ -341,6 +342,8 @@ Why this split:
     defined(__NO_SIGNED_ZEROS__)
 #  error "swashm: unsafe math optimizations break Wasm floating point"
 #endif
+static_assert(sizeof(1.0)==8,
+              "swashm: -fsingle-precision-constant breaks Wasm floating point");
 #if defined(__i386__) && !defined(__SSE2_MATH__)
 #  error "swashm: i686 needs -msse2 -mfpmath=sse"
 #endif
@@ -4793,6 +4796,7 @@ contract).
 | `tests/cconsumer/` | `project(app LANGUAGES C)` fetching swashm, linked by the C driver, running a tiny embedded module |
 | `tests/unityhost/` | the unity inclusion test (§1.3) |
 | `tests/odr/` | GCC where LTO links: a C++ program with its own `Arena`, `Patch`, `Code`, ... linked with swashm under `-Werror=odr`, after a canary (§1.3, §17) |
+| `refused` | `swashm.cpp` with `-ffast-math`, C++17 and, under GCC, `-fsingle-precision-constant` and more: each must stop the compiler with swashm's own message (§1.2) |
 | `globaltypes` | every compiler: `swashm.cpp`, then a global struct named after each type `src/` defines, `-fsyntax-only`; none may clash (§1.3) |
 | `cross-syntax/*`, `cross-neonf32`, `cross-beasm` | clang only: `swashm.cpp` for armv7a and mips with `-fsyntax-only`; no f32 NEON instruction for armv7a, and no asm on vectors for big-endian AArch64 (§7.9) |
 | `runner/*` | the runner's self-tests, `tests/specfiles.cmake`'s helpers, and the failure paths of `--expect`, the census, `--steps` and an empty replay |
@@ -17137,3 +17141,9 @@ Additions from the review of this design, binding on implementers:
     on x86-64, but on AArch64 and ARM it does, with text relocations and
     no word from GNU ld 2.44. `-fPIE`, many Linux compilers' default,
     links on all three without them. README.md names the compilers now.
+  - **GCC's `-fsingle-precision-constant` broke `i32.trunc_f64_s`**,
+    since M2: -2147483648.9 trapped, for the limit -2147483649.0 had
+    become a float. Embedded projects set that flag for all their code. No
+    macro tells of it, but the size of `1.0` does, so now `swashm.cpp`
+    refuses it like `-ffast-math`. The `refused` CTest, which also
+    checks the other refusals, untested until now.
