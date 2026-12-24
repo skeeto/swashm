@@ -16958,8 +16958,10 @@ Additions from the review of this design, binding on implementers:
     that Go opens to read. `FlushFileBuffers` wants write access. To call
     the refusal a success would hide that nothing was flushed, so
     `os_sync` opens the file or directory again, to append, and flushes
-    that. Only if it can't is there nothing to do, a success.
-    `wasi-test/sync`, and `sync-flush`, which times such a sync.
+    that. Only if it can't is there nothing to do, a success. It does so
+    on a `-r` mount too: to skip that would claim that what others wrote
+    there is safe. `wasi-test/sync`, and `sync-flush`, which times such a
+    sync by either kind of mount.
   - **Windows: a seek far into a large directory ended the host**, with
     status 125, since 0.3.0. `os_readdir` took room for every name, in
     UTF-16 and then UTF-8, from the arena of the call, and `fd_readdir`

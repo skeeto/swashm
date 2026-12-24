@@ -1972,6 +1972,16 @@ static void testsync(Fixture *t)
         u64 out[] = {1, IOV, 1, OUT};
         expect(call(t, fdwrite, out), 0);
     }
+
+    // What a program reads from a read-only mount isn't surely on the disk
+    // either, as others may have written it
+    expect(wopen(t, 4, "file", 0, 0, R_FD_SYNC|R_FD_DATASYNC, 0, &fd), 0);
+    os->syncerr = E_IO;
+    expect(simplefd(t, fdsync, fd, 0, 0, 0), E_IO);
+    expect(os->dataonly, 0);
+    expect(simplefd(t, fddatasync, fd, 0, 0, 0), E_IO);
+    expect(os->dataonly, 1);
+    os->syncerr = 0;
 }
 
 static void testreaddir(Fixture *t)

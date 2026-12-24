@@ -1128,6 +1128,8 @@ static i32 syncfd(Wasi *w, u32 fd, b32 dataonly)
     } else if (!(f->base & (dataonly ? R_FD_DATASYNC : R_FD_SYNC))) {
         return E_NOTCAPABLE;
     }
+    // On a read-only mount too: what is there to be synced came from
+    // another program, or by another mount
     return os_sync(w->os, f->h, dataonly);
 }
 

@@ -365,8 +365,11 @@ The adapter's own exit status is 0 unless it couldn't start.
   beneath it is open: `EACCES`.
 - **Syncs**: Windows flushes only what is open for writing. So for a
   file or directory that is open only for reading, `fd_sync` opens it a
-  second time, to append, while it flushes. If that's refused, as for a
-  file marked read-only, it does nothing and succeeds.
+  second time, to append, while it flushes. It does on a `-r` mount too,
+  as what is there to flush may come from another program. That changes
+  nothing, but a program that opens the file just then and denies others
+  to write gets a sharing violation. If the second open is refused, as for
+  a file marked read-only, `fd_sync` does nothing and succeeds.
 - **Symlinks** come in a file kind and a directory kind. swashm-wasi
   picks the kind from what the target is, resolved within the mount.
   Creating one needs Developer Mode or the "Create symbolic links"

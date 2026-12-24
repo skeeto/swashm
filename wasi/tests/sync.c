@@ -2,7 +2,8 @@
 // too, which wasmtime refuses (EBADF)
 //
 //   sync         all kinds of them
-//   sync flush   and it writes out what came through another
+//   sync flush   and it writes out what came through another, by the same
+//                mount and by a read-only one of the same directory
 #include "check.h"
 #include <fcntl.h>
 #include <string.h>
@@ -28,11 +29,11 @@ static long long now(void)
 // Write 32 MiB, sync a descriptor that only reads, then the writer. If
 // the first sync did its work, the second has little left and takes less
 // time. One try in three is enough: the disk may be busy with others.
-static int flushes(void)
+static int flushes(char const *path)
 {
     static char buf[1<<20];
     int w = open("big", O_CREAT|O_WRONLY|O_EXCL, 0666);
-    int r = open("big", O_RDONLY);
+    int r = open(path, O_RDONLY);
     CHECK(w>=0 && r>=0);
     int ok = 0;
     for (int i = 0; !ok && i<3; i++) {
@@ -46,6 +47,8 @@ static int flushes(void)
         long long t2 = now();
         ok = t1-t0 > t2-t1;
     }
+    close(w);
+    close(r);
     CHECK(!unlink("big"));
     return ok;
 }
@@ -53,7 +56,8 @@ static int flushes(void)
 int main(int argc, char **argv)
 {
     if (argc>1 && !strcmp(argv[1], "flush")) {
-        CHECK(flushes());
+        CHECK(flushes("big"));
+        CHECK(flushes("/ro/big"));
         puts("ok");
         return 0;
     }

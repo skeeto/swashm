@@ -7,5 +7,9 @@
   "files": {
     "keep": ""
   },
+  "options": [
+    "-r",
+    "@ROOT@::/ro"
+  ],
   "stdout": "ok\n"
 }
