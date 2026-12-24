@@ -75,6 +75,9 @@ struct Os {
     Str    errout;                  // os_print's text
     iz     readfail;                // os_readdir fails after so many
                                     //   entries, if not 0
+    i32    syncerr;                 // os_sync's result, but for a pipe
+    i32    nsyncs;                  // calls of it, and whether the last was
+    b32    dataonly;                //   for the data alone
 
     // --dap: input in chunks of inchunk bytes (0: all at once), output
     // captured, and the input "thread" run by os_wait on the caller's
@@ -347,10 +350,11 @@ static Count os_seek(Os *os, iz h, i64 off, i32 whence)
     return r;
 }
 
-static i32 os_sync(Os *os, iz h, b32)
+static i32 os_sync(Os *os, iz h, b32 dataonly)
 {
-    gethandle(os, h);
-    return 0;
+    os->nsyncs++;
+    os->dataonly = dataonly;
+    return gethandle(os, h)->node->pipe ? E_INVAL : os->syncerr;
 }
 
 static i32 os_truncate(Os *os, iz h, i64 size)
@@ -1871,6 +1875,40 @@ static void teststreams(Fixture *t)
             expect(nodes[k]->mtim != 1, 1);
         }
         expect(call(t, fdrenumber, renumber), i ? E_BADF : 0);
+    }
+}
+
+// Writes with the flags SYNC and DSYNC are on the disk when they return,
+// or fail. A pipe has no disk, nor has a file in /proc.
+static void testsync(Fixture *t)
+{
+    Os *os = t->os;
+    u32 fd;
+    st32(t->m.base+IOV+0, BUF);
+    st32(t->m.base+IOV+4, putstr(t, BUF, "text"));
+    u32 flags[] = {0, FDF_SYNC, FDF_DSYNC, FDF_SYNC|FDF_DSYNC, FDF_RSYNC};
+    for (iz i = 0; i < countof(flags); i++) {
+        b32 sync = !!(flags[i] & (FDF_SYNC|FDF_DSYNC));
+        expect(wopen(t, 3, "file", 0, 0, R_FD_WRITE|R_FD_SEEK, flags[i], &fd),
+               0);
+        u64 write[]  = {fd, IOV, 1, OUT};
+        u64 pwrite[] = {fd, IOV, 1, 0, OUT};
+        os->nsyncs   = 0;
+        expect(call(t, fdwrite, write), 0);
+        expect(os->nsyncs, sync);
+        expect(!sync || os->dataonly==!(flags[i]&FDF_SYNC), 1);
+        os->syncerr = E_IO;
+        expect(call(t, fdwrite, write), sync ? E_IO : 0);
+        expect(call(t, fdpwrite, pwrite), sync ? E_IO : 0);
+        os->syncerr = E_INVAL;
+        expect(call(t, fdwrite, write), 0);
+        expect(call(t, fdpwrite, pwrite), 0);
+        os->syncerr = 0;
+        expect(wclose(t, fd), 0);
+
+        expect(setflags(t, 1, flags[i]), 0);
+        u64 out[] = {1, IOV, 1, OUT};
+        expect(call(t, fdwrite, out), 0);
     }
 }
 
@@ -3566,6 +3604,7 @@ int main()
         {"rights",   testrights},
         {"fds",      testfds},
         {"streams",  teststreams},
+        {"sync",     testsync},
         {"readdir",  testreaddir},
         {"cookies",  testcookies},
         {"misc",     testmisc},

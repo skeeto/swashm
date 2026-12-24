@@ -271,6 +271,23 @@ static void testpread(Kind k)
     closestream(out);
 }
 
+// A file in /proc is regular by its type, but Linux can't sync it. That
+// mustn't fail a synchronous write, which worked. Only the process itself
+// may write to this one.
+static void testproc()
+{
+    #if __linux__
+    begin("proc", REGULAR);
+    guest = must(fork());
+    if (!guest) {
+        dup2(open("/proc/self/comm", O_RDWR), 1);
+        execl(wasi, wasi, wasm, "write", "s", (char *)0);
+        _exit(127);
+    }
+    finish(0);
+    #endif
+}
+
 // One stream as stdin and stdout. The guest leads a session on /dev/tty,
 // so its exit waits until what it wrote there is read.
 static void testempty(Kind k, char const *want)
@@ -564,6 +581,10 @@ int main(int argc, char **argv)
     testwrite(APPENDED, "n",  "old\nnew\n");
     testwrite(APPENDED, "0",  "old\nnew\n");
     testwrite(PIPE,     "na", "new\n");
+    testwrite(REGULAR,  "s",  "new\n");
+    testwrite(PIPE,     "s",  "new\n");
+    testwrite(TERMINAL, "s",  "new\r\n");
+    testproc();
 
     testwhole(REGULAR);
     testwhole(DEVNULL);

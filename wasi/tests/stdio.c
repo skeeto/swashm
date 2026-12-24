@@ -4,7 +4,8 @@
 //   stdio flags [a]    read and set the flags of 0-2, which came with
 //                      APPEND set if a, and leave both on
 //   stdio write HOW    write "new" after setting flags: n for NONBLOCK
-//                      too, as Go does, a for APPEND, 0 for none
+//                      too, as Go does, a for APPEND, s for SYNC, 0 for
+//                      none
 //   stdio whole        read to the end, then write SIZE bytes at once
 //   stdio pread        positioned transfers, which no pipe has
 //   stdio empty        nothing to read, but room to write
@@ -73,7 +74,8 @@ int main(int argc, char **argv)
     } else if (!strcmp(cmd, "write")) {
         for (; *arg; arg++) {
             setflags(1, *arg=='n' ? getflags(1)|O_NONBLOCK :
-                        *arg=='a' ? O_APPEND : 0);
+                        *arg=='a' ? O_APPEND :
+                        *arg=='s' ? O_SYNC   : 0);
         }
         CHECK(write(1, "new\n", 4) == 4);
     } else if (!strcmp(cmd, "whole")) {

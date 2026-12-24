@@ -16701,3 +16701,9 @@ Additions from the review of this design, binding on implementers:
     takes it when the file is open: a failed open must not use one up.
     A call that finds none costs a single unit of fuel now, so a full
     table isn't searched again (`lowfree`). `wasi-unit`'s `fds`.
+  - **A synchronous write kept quiet when its sync failed**, since 0.3.0.
+    With `FDFLAGS_SYNC` or `DSYNC` an `fsync` follows each write, and
+    its result was dropped, so a program took for stored what may not
+    be. Now the write fails as that did, but for `EINVAL`: a pipe has
+    nothing to sync, and nor has a file in Linux's `/proc`, though its
+    type is regular. `wasi-unit`'s `sync`, `wasi-stdio`.

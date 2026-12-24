@@ -360,7 +360,8 @@ static Count  os_read(Os *, Arena, iz h, Iov *, i32 n, i64 off);  // -1
 static Count  os_write(Os *, Arena, iz h, Iov *, i32 n, i64 off); // at the
                                     // position, -2 at the end (append)
 static Count  os_seek(Os *, iz h, i64 off, i32 whence);
-static i32    os_sync(Os *, iz h, b32 dataonly);
+static i32    os_sync(Os *, iz h, b32 dataonly);     // EINVAL if h can't
+                                    // be synced: a pipe, a file in /proc
 static i32    os_truncate(Os *, iz h, i64 size);
 static i32    os_setflags(Os *, iz h, i32 flags);    // OS_APPEND, NONBLOCK,
                                     // for this program alone: others share
@@ -1331,7 +1332,8 @@ static i32 fdio(Wasi *w, Mem m, Arena a, u64 *args, b32 put, b32 at)
         i64 where = at ? (i64)off : f->flags&FDF_APPEND ? -2 : -1;
         c = os_write(w->os, a, f->h, v.v, v.n, where);
         if (!c.err && f->flags&(FDF_SYNC|FDF_DSYNC)) {
-            os_sync(w->os, f->h, !(f->flags & FDF_SYNC));
+            i32 s = os_sync(w->os, f->h, !(f->flags & FDF_SYNC));
+            c.err = s==E_INVAL ? 0 : s;     // nothing there to sync
         }
     } else {
         c = os_read(w->os, a, f->h, v.v, v.n, at ? (i64)off : -1);
