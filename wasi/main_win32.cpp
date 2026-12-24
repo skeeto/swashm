@@ -75,6 +75,7 @@ enum : u32 {
     DISPOSE_IGNORE_RO      = 0x10,
     RENAME_REPLACE         = 0x1,
     RENAME_POSIX           = 0x2,
+    RENAME_IGNORE_RO       = 0x40,
 
     FSCTL_GET_REPARSE      = 0x900a8,
     SYMLINK_RELATIVE       = 1,
@@ -1639,11 +1640,16 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
     }
 
     if (!e) {
-        u32         size = 0;
-        RenameInfo *ri   = renameinfo(&a, RENAME_REPLACE|RENAME_POSIX, to,
-                                      to16.s, &size);
-        IoStatus    io   = {};
+        u32         size  = 0;
+        u32         flags = RENAME_REPLACE | RENAME_POSIX;
+        RenameInfo *ri    = renameinfo(&a, flags|RENAME_IGNORE_RO, to, to16.s,
+                                       &size);
+        IoStatus    io    = {};
         i32 s = NtSetInformationFile(src.h, &io, ri, size, CLASS_RENAME_EX);
+        if (s == NT_INVALID_PARAMETER) {
+            ri->flags = flags;      // the last is from Windows 10 1809
+            s = NtSetInformationFile(src.h, &io, ri, size, CLASS_RENAME_EX);
+        }
         if (s==NT_INVALID_PARAMETER || s==NT_INVALID_INFO_CLASS ||
             s==NT_NOT_SUPPORTED) {
             ri->flags = 1;          // ReplaceIfExists, without POSIX

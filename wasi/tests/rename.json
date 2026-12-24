@@ -1,6 +1,9 @@
 {
   "files": {
-    "keep": ""
+    "locked": "old\n"
+  },
+  "modes": {
+    "locked": "444"
   },
   "stdout": "ok\n"
 }

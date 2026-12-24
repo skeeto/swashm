@@ -17248,3 +17248,11 @@ Additions from the review of this design, binding on implementers:
     `ENAMETOOLONG` past 255 characters. These two passed the name to the
     system unchecked. Now all calls check a name in one place
     (`widename`). `wasi-test/rename`.
+  - **Windows: a rename onto a read-only file was `EACCES`**, since 0.3.0,
+    though `path_unlink_file` removes such a file, and elsewhere a file's
+    mode has no say in either. So a program that saves by writing a new
+    file and renaming it failed. Now `os_rename` has the system ignore
+    the attribute of what it replaces, as `removeopen` did. Windows 10
+    before 1809 doesn't know that flag, so it's left out on a second try.
+    Over SMB both calls are `EACCES` still. `wasi-test/rename`, for which
+    a spec's `modes` set the attribute.

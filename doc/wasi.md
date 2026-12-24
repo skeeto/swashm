@@ -360,9 +360,9 @@ The adapter's own exit status is 0 unless it couldn't start.
   the case alone.
 - **Files** are opened with full sharing. Deletes and renames use POSIX
   semantics where the file system supports them, so a file can be
-  removed or replaced while it is open. A rename over an empty directory
-  works, as POSIX says. But a directory can't be renamed while anything
-  beneath it is open: `EACCES`.
+  removed or replaced while it is open, or though it is marked read-only.
+  A rename over an empty directory works, as POSIX says. But a directory
+  can't be renamed while anything beneath it is open: `EACCES`.
 - **Syncs**: Windows flushes only what is open for writing. So for a
   file or directory that is open only for reading, `fd_sync` opens it a
   second time, to append, while it flushes. It does on a `-r` mount too,

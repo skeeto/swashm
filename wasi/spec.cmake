@@ -20,7 +20,8 @@
 #   links      an object of paths and targets, symlinks made the same way
 #   junctions  the same for Windows junctions, to absolute targets
 #   modes      an object of paths under WORK/root and modes, such as
-#              "444", which they have while the program runs
+#              "444", which they have while the program runs. On Windows
+#              that's the read-only attribute, or nothing
 #   host       "windows": the test passes at once elsewhere, and "posix":
 #              it does on Windows
 #   options    swashm-wasi options before FILE.wasm
@@ -225,7 +226,11 @@ list(APPEND cmd ${args})
 jsonkeys(modes modes)
 foreach(m IN LISTS modes)
   string(JSON v GET "${json}" modes ${m})
-  execute_process(COMMAND chmod ${v} ${WORK}/root/${m})
+  if(NOT CMAKE_HOST_WIN32)
+    execute_process(COMMAND chmod ${v} ${WORK}/root/${m})
+  elseif(v MATCHES "^[0145]")       # its owner can't write to it
+    file(CHMOD ${WORK}/root/${m} PERMISSIONS OWNER_READ)
+  endif()
 endforeach()
 
 execute_process(COMMAND ${cmd}

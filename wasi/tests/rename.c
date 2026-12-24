@@ -1,6 +1,7 @@
 // rename.c: a rename that changes only a name's case, which a system
 // that ignores case must still do, one between two names of one file,
-// which does nothing, and names that are too long, for other calls too
+// which does nothing, one to the name of "locked", a file that can't be
+// written to, and names that are too long, for other calls too
 #include "check.h"
 #include <dirent.h>
 #include <errno.h>
@@ -57,9 +58,22 @@ int main(void)
     CHECK(!rename("Sub/File", "File"));
     CHECK(lists("Sub", "File") && lists(".", "File"));
 
-    // 255 characters are the most, and one more is an error of its own
-    char        name[257] = {0};
+    // A file is replaced whether or not it can be written to, or is open
     struct stat st;
+    char        buf[8];
+    fd = open("locked", O_RDONLY);
+    CHECK(fd >= 0);
+    put("new");
+    CHECK(!rename("new", "locked"));
+    CHECK(access("new", F_OK) && !stat("locked", &st) && !st.st_size);
+    CHECK(read(fd, buf, sizeof(buf))==4 && !memcmp(buf, "old\n", 4));
+    close(fd);
+    fd = open("locked", O_WRONLY);
+    CHECK(fd >= 0);
+    close(fd);
+
+    // 255 characters are the most, and one more is an error of its own
+    char name[257] = {0};
     memset(name, 'n', 255);
     CHECK(!rename("File", name) && !rename(name, "File"));
     name[255] = 'n';
