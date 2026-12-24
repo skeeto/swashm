@@ -362,10 +362,12 @@ The adapter's own exit status is 0 unless it couldn't start.
   semantics where the file system supports them, so a file can be
   removed or replaced while it is open, or though it is marked read-only.
   A rename over an empty directory works, as POSIX says. But a directory
-  can't be renamed while anything beneath it is open: `EACCES`.
+  can't be renamed while anything beneath it is open: `EACCES`. Nor can a
+  read-only file that has another hard link be replaced before Windows 10
+  1809.
 - **Network shares** (SMB) have no POSIX semantics. On a mount there:
-  - A file can't be replaced while any program has it open, nor replaced
-    or removed while it is marked read-only: `EACCES`. All files then
+  - A file can't be replaced while any program has it open, nor if it is
+    marked read-only and has another hard link: `EACCES`. All files then
     stay as they were.
   - What is removed while it is open is gone only when it is closed.
     Until then its directory lists it, to open it is `ENOENT`, and

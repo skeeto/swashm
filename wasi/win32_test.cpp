@@ -33,14 +33,45 @@ W32(uz,     CreateNamedPipeW(c16 *, u32, u32, u32, u32, u32, u32, uz));
 W32(b32,    CreatePipe(uz *, uz *, uz, u32));
 W32(b32,    SetStdHandle(u32, uz));
 
-static b32 noposix;                 // refuse what asks for POSIX semantics,
-                                    //   as Windows does over SMB
+// What else the system is to behave like, by what it refuses.
+enum : i32 {
+    LIKE_ITSELF,
+    LIKE_1803,                      // Windows 10 before 1809: can't ignore
+                                    //   the read-only mark
+    LIKE_SMB,                       // no POSIX semantics
+    LIKE_FAT,                       // nor those, and it has a status of its
+                                    //   own for a read-only file in the way
+};
+static i32 like;
+
+// Whether to rename h would replace another file, one marked read-only that
+// has no more links, as none has on FAT.
+static b32 ontomarked(uz h, RenameInfo *ri)
+{
+    uz    to   = 0;
+    Str16 name = {ri->name, (iz)ri->namelen/2};
+    if (ntopen(&to, ri->root, name, FILE_READ_ATTRIBUTES, FILE_OPEN, 0)) {
+        return 0;
+    }
+    Stat s = statof(to);
+    b32  r = attrtag(to).attrs&ATTR_READONLY && s.nlink<2 &&
+             !samefile(h, to, statof(h), s);
+    CloseHandle(to);
+    return r;
+}
 
 template<typename H, typename S, typename T, typename L, typename C>
 static int NtSetInformationFile(H h, S *io, T *info, L len, C c) noexcept
 {
-    if (noposix && (c==CLASS_RENAME_EX || c==CLASS_DISPOSITION_EX)) {
+    u32 flags = c==CLASS_RENAME_EX || c==CLASS_DISPOSITION_EX
+              ? *(u32 *)info : 0;
+    u32 ro    = c==CLASS_RENAME_EX ? (u32)RENAME_IGNORE_RO
+                                   : (u32)DISPOSE_IGNORE_RO;
+    if (like==LIKE_1803 ? flags&ro : like && flags) {
         return NT_INVALID_PARAMETER;
+    } else if (like==LIKE_FAT && c==CLASS_RENAME &&
+               ontomarked((uz)h, (RenameInfo *)info)) {
+        return NT_NAME_COLLISION;
     }
     return NtSetInformationFile(h, io, (void *)info, (u32)len, (u32)c);
 }
@@ -150,6 +181,20 @@ static i32 get(Os *os, Arena a, iz dir, Str name)
     return c;
 }
 
+// Whether a file is marked read-only, once it's marked so if set.
+static b32 readonly(Arena a, iz dir, Str name, b32 set)
+{
+    u32    access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    Opened o      = openname(a, dir, name, access, FILE_OPEN, 0);
+    CHECK(!o.err);
+    if (set) {
+        setattrs(o.h, ATTR_READONLY);
+    }
+    AttrTag t = attrtag(o.h);
+    CloseHandle(o.h);
+    return t.attrs & ATTR_READONLY;
+}
+
 // Remove all that a directory holds. How many entries it had.
 static i32 clear(Os *os, Arena a, iz dir)
 {
@@ -188,16 +233,47 @@ static void testreplace(Os *os, Arena a, iz top, Str name)
     iz h = os_open(os, a, dir, "old", OS_READ).h;
     put(os, a, dir, "new", 'N');
     e = os_rename(os, a, dir, "new", dir, "old");
-    CHECK(e==E_ACCES || (!e && !noposix));
+    CHECK(e==E_ACCES || (!e && like<LIKE_SMB));
     CHECK(get(os, a, dir, "old") == (e ? 'n' : 'N'));
     CHECK(get(os, a, dir, "new") == (e ? 'N' : -E_NOENT));
     os_close(os, h);
     CHECK(!e || !os_rename(os, a, dir, "new", dir, "old"));
     CHECK(get(os, a, dir, "old")=='N' && get(os, a, dir, "new")==-E_NOENT);
 
+    // Marked read-only, it's replaced as well, unless without POSIX
+    // semantics another link would lose its mark. What stays keeps it
+    CHECK(readonly(a, dir, "old", 1));
+    put(os, a, dir, "new", 'r');
+    CHECK(!os_rename(os, a, dir, "new", dir, "old"));
+    CHECK(get(os, a, dir, "old")=='r' && !readonly(a, dir, "old", 0));
+    CHECK(readonly(a, dir, "old", 1));
+    h = os_open(os, a, dir, "old", OS_READ).h;
+    put(os, a, dir, "new", 'R');
+    e = os_rename(os, a, dir, "new", dir, "old");
+    CHECK(e==E_ACCES || (!e && like<LIKE_SMB));
+    CHECK(get(os, a, dir, "old") == (e ? 'r' : 'R'));
+    CHECK(readonly(a, dir, "old", 0) == !!e);
+    os_close(os, h);
+    CHECK(readonly(a, dir, "old", 1));
+    CHECK(!os_link(os, a, dir, "old", dir, "link"));
+    put(os, a, dir, "new", 'n');
+    e = os_rename(os, a, dir, "new", dir, "old");
+    CHECK(e==E_ACCES || (!e && like<LIKE_SMB));
+    CHECK(readonly(a, dir, "old", 0)==!!e && readonly(a, dir, "link", 0));
+
+    // To remove one takes the mark off no other link
+    CHECK(!e || !os_unlink(os, a, dir, "old"));
+    CHECK(readonly(a, dir, "link", 0));
+    CHECK(!os_unlink(os, a, dir, "link"));
+    CHECK(!e || !os_rename(os, a, dir, "new", dir, "old"));
+    CHECK(get(os, a, dir, "old") == 'n');
+    CHECK(lists(os, dir, "new")==0 && lists(os, dir, "link")==0);
+
     // The same file: its name in another case, and its other name
+    CHECK(readonly(a, dir, "old", 1));
     CHECK(!os_rename(os, a, dir, "old", dir, "OLD"));
     CHECK(lists(os, dir, "OLD")==1 && lists(os, dir, "old")==0);
+    CHECK(readonly(a, dir, "OLD", 0));
     CHECK(!os_link(os, a, dir, "OLD", dir, "link"));
     CHECK(!os_rename(os, a, dir, "OLD", dir, "link"));
     CHECK(lists(os, dir, "OLD")==1 && lists(os, dir, "link")==1);
@@ -206,6 +282,7 @@ static void testreplace(Os *os, Arena a, iz top, Str name)
     // Directories: an empty one is replaced, unless the other can't be
     // moved, as a file in it is open
     CHECK(!os_mkdir(os, a, dir, "from") && !os_mkdir(os, a, dir, "to"));
+    CHECK(readonly(a, dir, "to", 1));
     CHECK(!os_rename(os, a, dir, "from", dir, "to"));
     CHECK(lists(os, dir, "from")==0 && lists(os, dir, "to")==1);
     iz to = os_open(os, a, dir, "to", OS_READ|OS_DIR).h;
@@ -332,9 +409,10 @@ int main(int argc, char **argv)
         iz dir = os_mount(&os, a, ".").h;
         testrename(&os, a, dir);
         testreplace(&os, a, dir, "replace");
-        noposix = 1;
-        testreplace(&os, a, dir, "replace");
-        noposix = 0;
+        for (like = LIKE_1803; like <= LIKE_FAT; like++) {
+            testreplace(&os, a, dir, "replace");
+        }
+        like = LIKE_ITSELF;
         testpipe(&os, a);
         testoverlapped(&os, a);
     }

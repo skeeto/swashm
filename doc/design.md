@@ -17379,8 +17379,7 @@ Additions from the review of this design, binding on implementers:
     file and renaming it failed. Now `os_rename` has the system ignore
     the attribute of what it replaces, as `removeopen` did. Windows 10
     before 1809 doesn't know that flag, so it's left out on a second try.
-    Over SMB both calls are `EACCES` still. `wasi-test/rename`, for which
-    a spec's `modes` set the attribute.
+    `wasi-test/rename`, for which a spec's `modes` set the attribute.
   - **Collections at the stops.** The fused `br`'s wrong map shows at a
     charge, where a call may stop and its host collect; stress mode
     collects at allocations alone, and no test did so anywhere else. The
@@ -17540,3 +17539,13 @@ Additions from the review of this design, binding on implementers:
     files on one, for what doc/wasi.md lists, and `windows` since no
     junction can be made there. `readdir-change` fails now and then, as
     before: a directory whose files were just made isn't renamed.
+  - **Windows: a read-only file couldn't be removed or replaced over SMB**,
+    since 0.3.0: `EACCES`. The system can't ignore the mark there, and a
+    program can't take it off, since WASI has no call for that. `rm -f`
+    and `mv -f` do that first. Now so does the layer, only where it has
+    to, which is on FAT and before Windows 10 1809 too. It puts the mark
+    back if the call fails after all, though a crash just then can leave
+    the file without it. When one of a file's links is removed, the others
+    get the mark back. After a rename nothing leads to the replaced file
+    any more, so if that has another link, it's `EACCES` still.
+    `wasi-win32`, which plays all three, and `wasi-win32-share`.

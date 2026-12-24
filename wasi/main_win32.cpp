@@ -50,9 +50,11 @@ enum : u32 {
 
     OBJ_CASE_INSENSITIVE   = 0x40,
 
+    ATTR_READONLY          = 0x1,
     ATTR_DIRECTORY         = 0x10,
     ATTR_NORMAL            = 0x80,
     ATTR_REPARSE           = 0x400,
+    ATTR_SETTABLE          = 0x31a7,        // SetFileAttributesW's
     TAG_SURROGATE          = 0x20000000,    // the tag names another file
     TAG_MOUNT_POINT        = 0xa0000003,    // a junction
     TAG_SYMLINK            = 0xa000000c,
@@ -116,11 +118,14 @@ enum : i32 {                        // NTSTATUS
     NT_INVALID_INFO_CLASS  = (i32)0xc0000003,
     NT_INVALID_PARAMETER   = (i32)0xc000000d,
     NT_NO_SUCH_FILE        = (i32)0xc000000f,
+    NT_ACCESS_DENIED       = (i32)0xc0000022,
+    NT_NAME_COLLISION      = (i32)0xc0000035,
     NT_DELETE_PENDING      = (i32)0xc0000056,
     NT_NOT_SUPPORTED       = (i32)0xc00000bb,
     NT_FILE_IS_A_DIRECTORY = (i32)0xc00000ba,
     NT_DIRECTORY_NOT_EMPTY = (i32)0xc0000101,
     NT_NOT_A_DIRECTORY     = (i32)0xc0000103,
+    NT_CANNOT_DELETE       = (i32)0xc0000121,
     NT_NOT_A_REPARSE_POINT = (i32)0xc0000275,
 };
 
@@ -1407,8 +1412,18 @@ static i32 os_mkdir(Os *, Arena a, iz dir, Str name)
     return o.err;
 }
 
+static void setattrs(uz h, u32 attrs)
+{
+    IoStatus  io = {};
+    BasicInfo b  = {};
+    b.attrs = (attrs & ATTR_SETTABLE) | ATTR_NORMAL;
+    NtSetInformationFile(h, &io, &b, sizeof(b), CLASS_BASIC);
+}
+
 // Delete an open file, at once even while others have it open where the
-// file system can, else when the last handle closes.
+// file system can, else when the last handle closes. A read-only file
+// too: where the system can't ignore the mark, it's taken off for the
+// moment, and back on for the file's other links.
 static i32 removeopen(uz h)
 {
     IoStatus io = {};
@@ -1420,6 +1435,18 @@ static i32 removeopen(uz h)
         u8 del = 1;
         s = NtSetInformationFile(h, &io, &del, sizeof(del),
                                  CLASS_DISPOSITION);
+        AttrTag t    = s==NT_CANNOT_DELETE ? attrtag(h) : AttrTag{};
+        uz      w    = 0;
+        c16     none = 0;
+        Str16   self = {&none, 0};
+        if (t.attrs&ATTR_READONLY &&
+            !ntopen(&w, h, self, FILE_WRITE_ATTRIBUTES, FILE_OPEN, 0)) {
+            setattrs(w, t.attrs & ~(u32)ATTR_READONLY);
+            s = NtSetInformationFile(h, &io, &del, sizeof(del),
+                                     CLASS_DISPOSITION);
+            setattrs(w, t.attrs);
+            CloseHandle(w);
+        }
     }
     return nterr(s);
 }
@@ -1566,6 +1593,18 @@ static i32 renameopen(Arena a, uz h, iz to, Str16 name)
     return nterr(NtSetInformationFile(h, &io, ri, size, CLASS_RENAME));
 }
 
+// Set a name's attributes. False if it can't be opened for that.
+static b32 markname(Arena a, iz dir, Str name, u32 attrs)
+{
+    Opened o = openname(a, dir, name, FILE_WRITE_ATTRIBUTES, FILE_OPEN, 0);
+    if (o.err) {
+        return 0;
+    }
+    setattrs(o.h, attrs);
+    CloseHandle(o.h);
+    return 1;
+}
+
 static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
 {
     Name to16 = widename(&a, toname);
@@ -1588,6 +1627,8 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
                             FILE_OPEN, 0);
     b32    aside = 0;
     Str16  back  = {};              // its name, to put it back
+    u32    mark  = 0;               // a replaced file's attributes, if it's
+                                    //   read-only and has no other link
     if (!e && !dst.err) {
         AttrTag dt = attrtag(dst.h);
         Stat    ss = statof(src.h);
@@ -1632,6 +1673,8 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
                 e = renameopen(a, dst.h, to, wide);
                 aside = !e;
             }
+        } else if (dt.attrs&ATTR_READONLY && ds.nlink<2) {
+            mark = dt.attrs;
         }
     }
 
@@ -1644,16 +1687,27 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
         u32         flags = RENAME_REPLACE | RENAME_POSIX;
         RenameInfo *ri    = renameinfo(&a, flags|RENAME_IGNORE_RO, to, to16.s,
                                        &size);
+        u32         how   = CLASS_RENAME_EX;
         IoStatus    io    = {};
-        i32 s = NtSetInformationFile(src.h, &io, ri, size, CLASS_RENAME_EX);
+        i32 s = NtSetInformationFile(src.h, &io, ri, size, how);
         if (s == NT_INVALID_PARAMETER) {
             ri->flags = flags;      // the last is from Windows 10 1809
-            s = NtSetInformationFile(src.h, &io, ri, size, CLASS_RENAME_EX);
+            s = NtSetInformationFile(src.h, &io, ri, size, how);
         }
         if (s==NT_INVALID_PARAMETER || s==NT_INVALID_INFO_CLASS ||
             s==NT_NOT_SUPPORTED) {
             ri->flags = 1;          // ReplaceIfExists, without POSIX
-            s = NtSetInformationFile(src.h, &io, ri, size, CLASS_RENAME);
+            how = CLASS_RENAME;
+            s = NtSetInformationFile(src.h, &io, ri, size, how);
+        }
+        // The mark wasn't ignored: FAT calls that a collision
+        if (mark && !(ri->flags & RENAME_IGNORE_RO) &&
+            (s==NT_ACCESS_DENIED || s==NT_NAME_COLLISION) &&
+            markname(a, to, toname, mark & ~(u32)ATTR_READONLY)) {
+            s = NtSetInformationFile(src.h, &io, ri, size, how);
+            if (s < 0) {
+                markname(a, to, toname, mark);
+            }
         }
         e = nterr(s);
     }
@@ -1664,8 +1718,8 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
         if (e) {
             renameopen(a, dst.h, to, back);     // put it back
         } else {
-            // Rarely fails (FAT with a read-only directory, or another
-            // process filling it): the rename stands, as does the aside
+            // Rarely fails (another process filling it): the rename
+            // stands, as does the aside
             removeopen(dst.h);
         }
         CloseHandle(dst.h);
