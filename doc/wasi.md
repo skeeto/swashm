@@ -143,7 +143,8 @@ What it gives:
   its instruction pointer; each frame's locals and operand stack; the
   globals and memories; the fuel; `readMemory` on `mem0`, `mem1`, ....
   Values show as decimal and hex, floats with their exact bits, v128 as
-  lanes.
+  lanes. A NaN other than the canonical one shows its payload, as
+  `nan:0x200001`.
 - **Refueling.** `evaluate` takes `fuel`, `fuel = N`, `fuel += N` and
   `fuel = unlimited`, so a program stopped out of fuel can go on. Fuel
   can run out in a WASI call too (its bytes cost fuel): the stop is

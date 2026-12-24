@@ -16544,3 +16544,9 @@ Additions from the review of this design, binding on implementers:
     writes `(ref null eq)` or `(ref eq)`, as the text format does, by
     the opcode's low bit. `br_on_cast`'s two flags were right.
     `wasi-unit`'s `dap`, "casts".
+  - **The debug adapter dropped NaN payloads**, since M15: `putfloat`
+    wrote `nan` for each, in the listing, where nothing else has the
+    bits, and in values, which have them beside. It now writes any but
+    the canonical NaN as the text format does, `-nan:0x200001`. The
+    adapter reads no floats: `evaluate` takes the fuel alone.
+    `wasi-unit`'s `dap`, "NaN payloads".

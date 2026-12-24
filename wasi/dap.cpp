@@ -744,31 +744,24 @@ static void jhex(Out *o, u64 x)
 // Floats as decimal text, for display only: 9 significant digits for
 // f32, 15 for f64, shortest of them and of exponent form. The platform
 // layers have no C library to lean on, and every layer must print the
-// same; values carry their exact bits beside.
+// same; values carry their exact bits beside. A NaN shows its payload, as
+// the text format writes it, unless it's the canonical one.
 static void putfloat(Out *o, u64 bits, b32 f32)
 {
-    b32 neg;
-    i32 exp;
-    u64 mant;
     i32 digits = f32 ? 9 : 15;
-    if (f32) {
-        neg  = (bits >> 31) & 1;
-        exp  = (i32)(bits >> 23 & 0xff);
-        mant = bits & 0x7fffff;
-        if (exp == 0xff) {
-            put(o, neg ? Str("-") : Str(""));
-            put(o, mant ? Str("nan") : Str("inf"));
-            return;
+    i32 frac   = f32 ? 23 : 52;     // the fraction's bits
+    u64 max    = f32 ? 0xff : 0x7ff;
+    b32 neg    = bits >> (f32 ? 31 : 63) & 1;
+    u64 exp    = bits >> frac & max;
+    u64 mant   = bits & (((u64)1<<frac) - 1);
+    if (exp == max) {
+        put(o, neg ? Str("-") : Str(""));
+        put(o, mant ? Str("nan") : Str("inf"));
+        if (mant && mant!=(u64)1<<(frac-1)) {
+            putbyte(o, ':');
+            puthex(o, mant, 1);
         }
-    } else {
-        neg  = (i32)(bits >> 63);
-        exp  = (i32)(bits >> 52 & 0x7ff);
-        mant = bits & (((u64)1<<52) - 1);
-        if (exp == 0x7ff) {
-            put(o, neg ? Str("-") : Str(""));
-            put(o, mant ? Str("nan") : Str("inf"));
-            return;
-        }
+        return;
     }
     double x;
     if (f32) {

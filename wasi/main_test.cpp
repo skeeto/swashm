@@ -1105,6 +1105,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/louder.wasm", {dap_louder, countof(dap_louder)}},
         {"prog/reads.wasm",  {dap_reads,  countof(dap_reads)}},
         {"prog/casts.wasm",  {dap_casts,  countof(dap_casts)}},
+        {"prog/nans.wasm",   {dap_nans,   countof(dap_nans)}},
         {"prog/in.txt",      "in\xe2\x82"},
     };
     for (iz i = 0; i < countof(progs); i++) {
@@ -2248,6 +2249,19 @@ static void testdap(Fixture *t)
 {"command":"variables","body":{"variables":[{"name":"$a","value":"-5 (0xfffffffb)","type":"i32"},{"name":"$b","value":"4886718345 (0x0000000123456789)","type":"i64"},{"name":"$c","value":"0.100000001 (0x3dcccccd)","type":"f32"},{"name":"$d","value":"-1e+300 (0xfe37e43c8800759c)","type":"f64"},{"name":"$e","value":"i32x4 0x00000001 0x00000002 0x00000003 0xffffffff","type":"v128"},{"name":"$f","value":"func","type":"funcref"},{"name":"$g","value":"null","type":"externref"}]}}
 {"command":"variables","body":{"variables":[{"name":"$pi","value":"3.14159265358979 (0x400921fb54442d18)","type":"f64"},{"name":"$big","value":"-1 (0xffffffffffffffff)","type":"i64"},{"name":"memory 0"}]}}
 {"command":"variables","body":{"variables":[{"value":"nan (0x7fc00000)"},{"value":"inf (0x7ff0000000000000)"},{"value":"1e-7 (0x3e7ad7f29abcaf48)"},{"value":"123456.5 (0x40fe240800000000)"}]}}
+)J");
+
+    dap("NaN payloads", "", R"J(
+{"command":"launch","arguments":{"program":"prog/nans.wasm"}}
+{"command":"source","arguments":{"sourceReference":1}}
+{"command":"configurationDone"}
+{"command":"variables","arguments":{"variablesReference":1}}
+{"command":"variables","arguments":{"variablesReference":2}}
+)J", R"J(
+{"command":"source","body":{"content":";; nans.wasm: its code, an instruction a line (swashm-wasi --dap)\n\n(func $show (;0;) (param f32 f32 f64 f64)\n  local.get $b\n  local.get $d\n  throw 0\nend)\n\n(func $_start (;1;)\n  f32.const nan\n  f32.const -nan:0x200001\n  f64.const -nan\n  f64.const nan:0xfffffffffffff\n  call $show\nend)"}}
+{"event":"stopped","body":{"description":"exception thrown, uncaught: -nan:0x200001 (0xffa00001), nan:0xfffffffffffff (0x7fffffffffffffff)"}}
+{"command":"variables","body":{"variables":[{"name":"$a","value":"nan (0x7fc00000)"},{"name":"$b","value":"-nan:0x200001 (0xffa00001)"},{"name":"$c","value":"-nan (0xfff8000000000000)"},{"name":"$d","value":"nan:0xfffffffffffff (0x7fffffffffffffff)"}]}}
+{"command":"variables","body":{"variables":[{"value":"-nan:0x200001 (0xffa00001)"},{"value":"nan:0xfffffffffffff (0x7fffffffffffffff)"}]}}
 )J");
 
     dap("trap", "", R"J(
