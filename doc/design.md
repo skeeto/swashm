@@ -16747,3 +16747,10 @@ Additions from the review of this design, binding on implementers:
     callee wrote over the name: `EINVAL`. No other call has the mistake.
     The tests had run on Windows only in GCC's builds, and there
     `wasi-test/files`, which fails in clang's, passed.
+  - **Windows: a `readv` from a pipe waited though data had come**, since
+    0.3.0, if that just filled a buffer and another followed: `os_read`
+    went on to fill that one. So a program that reads a header and what
+    may follow it in one call hung when its peer waited for an answer.
+    Now only a file's read goes on. A pipe's, or a device's, ends once
+    something has come. For `wasi-test/pipe-read`, a spec can have
+    another run of the program at the other end of a pipe (`pipe`).

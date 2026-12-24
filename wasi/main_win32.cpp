@@ -577,6 +577,7 @@ static Str16 widepath(Arena *a, Str path)
 
 struct Os {
     uz  stdio[3];                   // as fds 0-2 began
+    b32 stream[3];                  // not a file: a pipe, console, device
     b32 console[3];
     u8  pending[4];                 // console output: an incomplete
     i32 npending;                   //   UTF-8 sequence, held for more
@@ -799,6 +800,19 @@ static b32 isdir(AttrTag t)
     return t.attrs&ATTR_DIRECTORY && !islink(t);
 }
 
+// The standard stream with this handle that is a pipe, a console or
+// another device, or -1. No other handle is: a mount has none of these,
+// whatever its names.
+static i32 streamof(Os *os, iz h)
+{
+    for (i32 i = 0; i < 3; i++) {
+        if (os->stream[i] && os->stdio[i]==(uz)h) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static b32 isconsole(Os *os, iz h)
 {
     for (i32 i = 0; i < 3; i++) {
@@ -992,6 +1006,7 @@ static Count os_read(Os *os, Arena, iz h, Iov *v, i32 n, i64 off)
         r.err = lasterr();
         return r;
     }
+    b32 stream = streamof(os, h) >= 0;
     for (i32 i = 0; i < n; i++) {
         for (iz done = 0; done < v[i].len;) {
             Overlapped  ov  = {};
@@ -1016,9 +1031,9 @@ static Count os_read(Os *os, Arena, iz h, Iov *v, i32 n, i64 off)
             }
             done += len;
             r.n  += len;
-            if (!len || done<v[i].len) {
-                goto out;           // the end, or all there is for now
-            }
+            if (!len || done<v[i].len || stream) {
+                goto out;           // the end, or all there is for now:
+            }                       //   a stream would wait for more
         }
     }
     out:
@@ -1783,6 +1798,7 @@ static Handle os_stdio(Os *os, i32 fd)
              t==FILE_TYPE_CHAR ? FT_CHAR : FT_UNKNOWN;
     r.tty  = t==FILE_TYPE_CHAR && GetConsoleMode(h, &m);
     os->stdio[fd]   = h;
+    os->stream[fd]  = t != FILE_TYPE_DISK;
     os->console[fd] = r.tty;
     return r;
 }

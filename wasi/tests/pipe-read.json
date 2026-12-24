@@ -1,0 +1,13 @@
+{
+  "wasm": "pipe.wasm",
+  "args": [
+    "read"
+  ],
+  "pipe": [
+    "send"
+  ],
+  "files": {
+    "keep": ""
+  },
+  "stdout": "ok\n"
+}

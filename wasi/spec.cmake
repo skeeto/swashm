@@ -25,6 +25,9 @@
 #              it does on Windows
 #   options    swashm-wasi options before FILE.wasm
 #   stdin      standard input's text (none), like a file's contents
+#   pipe       arguments for another run of the program, alongside, whose
+#              standard output is this one's input by a pipe, in the
+#              place of stdin, which goes to that run
 #   trap       true: the program must trap, an exit status of 134, or 3
 #              on Windows, unless exit_code says otherwise
 #   wasmtime   false: never compared with wasmtime
@@ -186,6 +189,7 @@ if(NOT err AND n GREATER 0)
   endforeach()
 endif()
 jsonlist(args args)
+jsonlist(pipe pipe)
 
 if(RUNNER STREQUAL "wasmtime")
   string(JSON ok ERROR_VARIABLE err GET "${json}" wasmtime)
@@ -209,10 +213,14 @@ if(RUNNER STREQUAL "wasmtime")
       set(prev "")
     endif()
   endforeach()
-  list(APPEND cmd -- ${WASM} ${args})
+  list(APPEND cmd -- ${WASM})
 else()
-  set(cmd ${WASI} ${opts} ${WASM} ${args})
+  set(cmd ${WASI} ${opts} ${WASM})
 endif()
+if(pipe)                            # two commands for execute_process
+  set(cmd ${cmd} ${pipe} COMMAND ${cmd})
+endif()
+list(APPEND cmd ${args})
 
 jsonkeys(modes modes)
 foreach(m IN LISTS modes)
