@@ -839,6 +839,20 @@ static void putresults(CanonType *t, u64 *slots, swashm_Val *results)
     }
 }
 
+// Results of type t from the stack's slots to a raw call's.
+static void rawresults(CanonType *t, u64 *from, u64 *to)
+{
+    for (i32 i = 0; i < t->nresults; i++) {
+        swashm_Type rt = t->sig[t->nparams+i];
+        if (rt == SWASHM_V128) {
+            *to++ = *from++;
+        } else if (typeisref(rt)) {
+            funcclean(t->store, &rt, 1, from);
+        }
+        *to++ = *from++;
+    }
+}
+
 }   // namespace swashm_internal
 swashm_Result swashm_call(swashm_Exec *x, swashm_Func *f,
                           swashm_Val *args, int nargs,
@@ -890,30 +904,32 @@ swashm_Result swashm_callraw(swashm_Exec *x, swashm_Func *f,
     if (nslots<need || (need && !slots)) {
         return badcall();
     }
-    swashm_Store *s = x->store;
-    for (i32 i = 0, k = 0; i < t->nparams; i++) {
-        if (!slotok(s, t->sig[i], slots[k])) {
-            return badcall();
-        }
-        k += typewidth(t->sig[i]);
-    }
-    u64 *base = x->r.top;
+    swashm_Store *s    = x->store;
+    u64          *base = x->r.top;
     if (x->stackend-base < need) {
         return outcome(refused(x, SWASHM_EXHAUSTED));
     }
 
-    xmov(base, slots, t->pslots*(iz)sizeof(u64));   // slots may be a host
-    for (i32 i = 0, k = 0; i < t->nparams; i++) {   //   function's own
-        swashm_Type v = t->sig[i];                  // "upper bits ignored":
-        if (v==SWASHM_I32 || v==SWASHM_F32) {       //   zero them (I12)
-            base[k] = (u32)base[k];
+    // One pass, as this is the call for hot paths. slots may be a host
+    // function's own, which end below base
+    u64 *from = slots;
+    u64 *to   = base;
+    for (i32 i = 0; i < t->nparams; i++) {
+        swashm_Type v = t->sig[i];
+        u64         w = *from++;
+        if (v==SWASHM_I32 || v==SWASHM_F32) {
+            w = (u32)w;                     // "upper bits ignored" (I12)
+        } else if (v == SWASHM_V128) {
+            *to++ = w;
+            w     = *from++;
+        } else if (!slotok(s, v, w)) {
+            return badcall();
         }
-        k += typewidth(t->sig[i]);
+        *to++ = w;
     }
     i32 st = invoke(x, f, base);
     if (st == SWASHM_OK) {
-        funcclean(s, t->sig+t->nparams, t->nresults, base);
-        xmov(slots, base, t->rslots*(iz)sizeof(u64));
+        rawresults(t, base, slots);
     } else if (x->state == EXEC_SUSPENDED) {
         x->r.rawslots = slots;              // for swashm_resume
         x->r.nresults = t->nresults;
@@ -955,8 +971,7 @@ swashm_Result swashm_resume(swashm_Exec *x)
             putresults(t, x->stack, results);
         }
         if (raw) {
-            funcclean(s, t->sig+t->nparams, t->nresults, x->stack);
-            xmov(raw, x->stack, t->rslots*(iz)sizeof(u64));
+            rawresults(t, x->stack, raw);
         }
     }
     swashm_Result r = runresult(x, st);

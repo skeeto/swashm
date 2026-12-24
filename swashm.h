@@ -903,7 +903,8 @@ swashm_Result swashm_call(swashm_Exec *, swashm_Func *,
 
 // As swashm_call, but with raw slots in the swashm_Call encoding:
 // arguments in, results out, at least max(param, result) slots.
-// References are still checked; other values are taken as bits.
+// References are still checked; other values are taken as bits, the
+// upper ones of an i32 or f32 ignored. In a result those are zero.
 swashm_Result swashm_callraw(swashm_Exec *, swashm_Func *,
                              unsigned long long *slots, int nslots);
 

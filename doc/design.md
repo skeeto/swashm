@@ -15990,3 +15990,11 @@ Additions from the review of this design, binding on implementers:
     a lone aliased local doesn't move, change the verdict. Of 9,086
     functions of the suite, the bench and the tests, padded to the
     limit, no other verdict changed. `tests/api.c`: `test_framelimit`.
+  - **`swashm_callraw` was slower than `swashm_call`**, though it is the
+    one for hot paths: it went over the arguments three times, to check,
+    copy and zero-extend them, and over the results twice. One pass each
+    now (`rawresults`, `swashm_resume`'s too): a call with one `i32` in
+    and out takes 61 cycles on the M4, not 78, and with three parameters
+    61, not 82, where `swashm_call` takes 70 and 65. As there, a call
+    with no room on the stack is `EXHAUSTED` before its references are
+    checked.
