@@ -375,7 +375,7 @@ configurations and modules alone without allocating:
 | `swashm_externbytes(type, conf)` | each extern the host makes (`swashm_newfunc` with its `swashm_newfunctype`, `swashm_newtable`, `swashm_newglobal`, `swashm_newmemory`, `swashm_newtag`), at its type |
 | `swashm_linkerbytes(entries, namebytes)` | each linker, by the names it defines |
 | `swashm_exnbytes(live, slots, roots)` | the exception heap (3.0), from the most exception bytes reachable at once, the largest payload and the exnref words a collection scans |
-| `swashm_gcbytes(live, young, roots)` | the GC heap (`SWASHM_F_GC`), from the most object bytes reachable at once, the config's `gcyoung` (0 for its default) and the GC words a collection scans |
+| `swashm_gcbytes(live, young, roots)` | the GC heap (`SWASHM_F_GC`), from the most object bytes reachable at once, the config's `gcyoung` (0 for its default) and the GC words a collection scans, your roots among them |
 
 Their sum, with one config, holds all of these made in any order, and
 calls add nothing beyond the exception and GC heaps' bounds, whatever
@@ -455,7 +455,8 @@ A host that makes host functions or other externs adds
 with the hook: memories then count only their records. A GC host counts
 all of a module's `swashm_storetype` and `swashm_importtype` calls,
 however many, as one more `swashm_instancebytes` of it, and with a cage
-hook the GC heap takes no region (§7, "Garbage collection").
+hook the GC heap takes no region but 32 bytes for each root that you
+hold at once (§7, "Garbage collection").
 
 `swashm-run` uses one fixed-size region (`-R`, in MiB), takes the store
 from it, and reports a store region too small for its setup.
@@ -1428,7 +1429,9 @@ At the API:
   As for memories, the block never moves, the hook must not call into
   its store, and `swashm_release` frees the block, `alloc(ctx, ptr,
   old, 0, max)`, before the region is discarded. `swashm_gcbytes` then
-  bounds the hook's committed bytes, not region.
+  bounds the hook's committed bytes, not region, of which the heap takes
+  only the list of your roots (`swashm_root`): 32 bytes for each that
+  you hold at once.
 
 ```c
 // Make a point through the module's exported make(x, y) -> (ref $point),

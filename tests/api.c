@@ -9986,6 +9986,95 @@ static void test_hostslots(void)
     free(mem.data);
 }
 
+// swashm_gcbytes counts the store's list of the host's roots, which
+// doubles as it grows: n roots, each of an object of its own, fit a
+// region of exactly the bounds' sum. With a cage hook that list alone is
+// in the region, for 32 bytes a root. rooted.wat:
+//   (type $s (struct (field i32)))
+//   "make" v: a new $s of v
+//   "churn" n: n more, each dropped at once
+static void test_gcroots(void)
+{
+    static unsigned char wasm[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x03,
+        0x5f, 0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x64, 0x00, 0x60,
+        0x01, 0x7f, 0x00, 0x03, 0x03, 0x02, 0x01, 0x02, 0x07, 0x10, 0x02,
+        0x04, 0x6d, 0x61, 0x6b, 0x65, 0x00, 0x00, 0x05, 0x63, 0x68, 0x75,
+        0x72, 0x6e, 0x00, 0x01, 0x0a, 0x1e, 0x02, 0x07, 0x00, 0x20, 0x00,
+        0xfb, 0x00, 0x00, 0x0b, 0x14, 0x00, 0x03, 0x40, 0x20, 0x00, 0xfb,
+        0x00, 0x00, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d,
+        0x00, 0x0b, 0x0b,
+    };
+    static int const counts[] = {10000, 1000000};
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Module *m = LOAD(wasm);
+    if (!m) {
+        return;
+    }
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<12;
+    xc.frames = 16;
+    for (int i = 0; i < 2*(int)COUNT(counts); i++) {
+        int           n    = counts[i/2];
+        int           hook = i%2;
+        swashm_Size   heap = swashm_gcbytes(8*(n + 1), 0, n + 1);
+        swashm_Config c;
+        memset(&c, 0, sizeof(c));
+        c.gcmax      = 64<<20;
+        c.gcalloc    = hook ? m13hook : 0;
+        c.gcallocctx = &m13hookfrees;
+        m13hooklimit = 0;
+        swashm_Size   len  = swashm_storebytes() + swashm_execbytes(&xc, &c) +
+                             swashm_instancebytes(m, &c) +
+                             (hook ? 32*(swashm_Size)n : heap);
+        swashm_Arena  mem  = heapregion(len);
+        int          *root = (int *)malloc((size_t)n*sizeof(*root));
+        swashm_Arena  r    = mem;
+        swashm_Store *s    = swashm_newstore(&r, &c);
+        swashm_Exec  *x    = s ? swashm_newexec(s, &xc) : 0;
+        EXPECT(root && x);
+        if (!root || !x) {
+            return;
+        }
+        swashm_Result res = swashm_instantiate(x, m, 0, 0);
+        EXPECT(res.status == SWASHM_OK);
+        swashm_Func *make  = exportfunc(res.instance, "make");
+        swashm_Func *churn = exportfunc(res.instance, "churn");
+        int k = 0;
+        for (; k < n; k++) {
+            swashm_Val v = i32v(k);
+            swashm_Val o;
+            res     = swashm_call(x, make, &v, 1, &o, 1);
+            root[k] = res.status ? 0 : swashm_root(s, o.as.ref);
+            if (!root[k]) {
+                break;
+            }
+        }
+        EXPECT(k == n);
+        if (k != n) {
+            fprintf(stderr, "api: gcroots: root %d of %d failed, hook %d\n",
+                    k, n, hook);
+        } else {
+            swashm_Val v = i32v(3*n);
+            res = swashm_call(x, churn, &v, 1, 0, 0);
+            EXPECT(res.status == SWASHM_OK);
+            int wrong = 0;
+            for (k = 0; k < n; k++) {
+                v = swashm_gcget(s, swashm_rootget(s, root[k]), 0);
+                wrong += v.type!=SWASHM_I32 || v.as.i32!=k;
+            }
+            EXPECT(!wrong);
+            EXPECT(!hook || m13committed<=heap+(1<<16));
+        }
+        swashm_release(s);
+        free(root);
+        free(mem.beg);
+    }
+}
+
 static void test_m16(void)
 {
     EXPECT(SWASHM_DEBUGSTOP==SWASHM_YIELDED+1 &&
@@ -10101,6 +10190,7 @@ int main(void)
     test_gcbound();
     test_gcdeadexn();
     test_hostslots();
+    test_gcroots();
     test_exec();
     test_v128();
     test_nest();

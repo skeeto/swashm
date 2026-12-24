@@ -207,7 +207,8 @@ static void unit_gcclaim()
     u64 e1 = GC_PAD + 200002 + 6 + GC_YOUNG;    // rounded up to 8
     expect(gcbound(100001, 0, 0) == (iz)(e1 + gcreserve(e1)));
     u64 e2 = GC_PAD + 1000 + 8*100000 + GC_YOUNG;
-    expect(gcbound(1000, 0, 100000) == (iz)(e2 + gcreserve(e2)));
+    expect(gcbound(1000, 0, 100000) ==      // and the host's list of roots
+           (iz)(e2 + gcreserve(e2)) + 100000*4*(iz)sizeof(u64));
     u64 e3 = GC_PAD + GC_MINTHRESH + 8;         // young 1: a granule, 8
     expect(gcbound(0, 1, 0) == (iz)(e3 + gcreserve(e3)));
     u64 e4 = GC_PAD + GC_MINTHRESH + (1<<20);

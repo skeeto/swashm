@@ -884,9 +884,9 @@ long long swashm_tablegrow(swashm_Table *, unsigned long long n,
 //   - the GC heap (GC), within swashm_gcbytes;
 //   - API calls made by host functions that take region outside a call:
 //     constructors, swashm_newexn, swashm_newarray (in the GC heap),
-//     swashm_storetype, swashm_importtype, swashm_tablegrow,
-//     swashm_memgrow of a memory without a hook, swashm_instantiate
-//     and linkers.
+//     swashm_root, swashm_storetype, swashm_importtype,
+//     swashm_tablegrow, swashm_memgrow of a memory without a hook,
+//     swashm_instantiate and linkers.
 // So when code uses none of these, a store's region use stays fixed
 // over any number of calls once its execs and instances exist. A throw
 // that finds no room for its exception, or a GC allocation for its
@@ -1166,16 +1166,18 @@ swashm_Object swashm_newarray(swashm_Call *, swashm_Type type,
 //          to 4 bytes; plus 12 per externref internalized whose payload
 //          is 2^30 or more;
 //   young  the store's swashm_Config.gcyoung, 0 for its default;
-//   roots  the most GC and exnref words a collection scans: per root, GC
-//          global, element of GC tables and eager segments, local or
-//          operand in live frames, and value that a live exception
-//          carries.
+//   roots  the most GC and exnref words a collection scans: per root
+//          held at once (swashm_root), GC global, element of GC tables
+//          and eager segments, local or operand in live frames, and
+//          value that a live exception carries.
 // The cage takes 64 KiB once, then grows to about twice the live bytes
 // (at least 64 KiB more, and 8 bytes per root word) plus the young
-// generation, plus about 1/13 of it and 16 KiB for the collector. With
-// a gcalloc hook the cage takes none of the region: the bound plus
-// 64 KiB is then of the hook's committed bytes, and the hook reserves
-// gcmax plus about 1/13 of it and 16 KiB. -1 for a negative argument.
+// generation, plus about 1/13 of it and 16 KiB for the collector. The
+// store also lists the host's roots, for 32 bytes per root word here,
+// since any may be one. With a gcalloc hook that list alone, 32 bytes a
+// root, is in the region: the bound plus 64 KiB is then of the hook's
+// committed bytes, and the hook reserves gcmax plus about 1/13 of it and
+// 16 KiB. -1 for a negative argument.
 swashm_Size swashm_gcbytes(swashm_Size live, swashm_Size young,
                            swashm_Size roots);
 

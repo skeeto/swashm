@@ -1599,7 +1599,9 @@ static iz gcrootbound(i32 ng, i32 nt, i32 ns)
 
 // swashm_gcbytes (§3.8, §11.8): e = GC_PAD + l + max(64 KiB, l, 8r) +
 // Y, Y young or GC_YOUNG for 0 (gcyoungof), rounded up to 8, plus its
-// reserve, saturating; -1 for a negative argument.
+// reserve and the list of the host's roots (gchold), which any of the r
+// words may be, amortized as gcrootbound's lists; saturating. -1 for a
+// negative argument.
 static iz gcbound(i64 live, i64 young, i64 roots)
 {
     if (live<0 || roots<0 || young<0) {
@@ -1614,7 +1616,8 @@ static iz gcbound(i64 live, i64 young, i64 roots)
     e = satadd(e, 7) & ~(u64)7;
     u64 unit  = 64*(u64)GC_GRAIN;               // gcreserve's
     u64 words = satadd(e, unit-1) / unit;
-    return satsize(satadd(e, satadd(satmul(20, words), 4*(u64)GC_STACK)));
+    e = satadd(e, satadd(satmul(20, words), 4*(u64)GC_STACK));
+    return satsize(satadd(e, satmul(4*sizeof(u64), (u64)roots)));
 }
 
 // The host's roots: entries of g->roots, a free one holding GC_FREEROOT

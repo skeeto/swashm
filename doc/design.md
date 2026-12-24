@@ -1112,16 +1112,19 @@ before `swashm_newstore`, and no creep once it runs.
   a call (constructors, `swashm_newexn`, `swashm_storetype`,
   `swashm_importtype`, `swashm_tablegrow`, `swashm_memgrow` of an
   unhooked memory, `swashm_instantiate`, linkers; `swashm_newarray`
-  takes from the GC heap, within its bound below).
+  takes from the GC heap, and `swashm_root` for its list, both within
+  the GC heap's bound below).
 - The exception heap's use is a high-water mark within
   `swashm_exnbytes(live, slots, roots)`. There is no cap on the heap of
   its own; the region is the cap.
-- The GC heap's cage (M11) stays within `swashm_gcbytes(live, young,
-  roots)`, young as `swashm_Config.gcyoung` (M12; 0 for `GC_YOUNG`),
-  capped by `swashm_Config.gcmax` when that is smaller; it
-  shrinks after compactions, so its use is not a high-water mark. A
-  cage held by a `swashm_Config.gcalloc` hook (M13, §11.8) takes no
-  region at all: the same bound is then of the hook's committed bytes.
+- The GC heap's cage (M11), with the list of the host's roots, stays
+  within `swashm_gcbytes(live, young, roots)`, young as
+  `swashm_Config.gcyoung` (M12; 0 for `GC_YOUNG`), capped by
+  `swashm_Config.gcmax` when that is smaller; it shrinks after
+  compactions, so its use is not a high-water mark. A cage held by a
+  `swashm_Config.gcalloc` hook (M13, §11.8) takes no region at all, the
+  list 32 bytes a root: the same bound is then of the hook's committed
+  bytes.
 - Running out of region stays a clean `SWASHM_OOM`: a throw that finds
   no room even after a collection ends the call, not resumable, the
   exec idle and the store usable (§3.4, §11.7).
@@ -1252,9 +1255,10 @@ reserves the cap + `gcreserve(cap)` + 8 bytes once. The GC root lists
 (traced globals, tables and eager segments, `gcroot`, `gcspan`) follow
 the exception heap's: 4 entries per registration in `externbytes` and
 `instancebytes` (`gcrootbound`), and `storebytes`' slack for their
-doublings; the host's roots (`swashm_root`) double the same way, a
-constructor's region outside calls. Running out stays a clean
-`SWASHM_OOM`, as a throw's.
+doublings. The host's roots (`swashm_root`) double the same way, and no
+constructor's bound counts them, so `gcbytes` adds their 4 entries, 32
+bytes, for every word of `roots`, since any may be one. Running out
+stays a clean `SWASHM_OOM`, as a throw's.
 
 **The entry collection.** `invoke` (api.cpp) calls `exnsettle` when an
 outermost call (no activation running in the store) of a Wasm function
@@ -7160,9 +7164,10 @@ swashm_Size        swashm_gcbytes(swashm_Size live, swashm_Size young,
   `(ref.extern N)` results use it.
 - **`swashm_gcbytes(live, young, roots)`**: e = `GC_PAD` + l + max(64
   KiB, l, 8 × r) + Y, Y = young or `GC_YOUNG` for 0 (M12, as
-  `swashm_Config.gcyoung`), rounded up to 8, plus `gcreserve(e)`,
-  saturating; -1 for a negative argument (§3.8 has the derivation; M11
-  had no Y and rejected a nonzero young).
+  `swashm_Config.gcyoung`), rounded up to 8, plus `gcreserve(e)` and,
+  for the list of the host's roots, 32 × r, saturating; -1 for a
+  negative argument (§3.8 has the derivation; M11 had no Y and rejected
+  a nonzero young).
 
 **The host's GC API** (M13, Prospero's request; §13 record 53;
 `swashm.h` governs):
@@ -7699,9 +7704,10 @@ nothing young and the remembered set empty.
 
 **`swashm_gcbytes(live, young, roots)`** (heap's `gcbound`): e =
 `GC_PAD` + l + max(64 KiB, l, 8 × r) + Y, Y = young or `GC_YOUNG` for 0
-(as `swashm_Config.gcyoung`), rounded up to 8, plus `gcreserve(e)`,
-saturating; -1 for a negative argument. §3.8 has the derivation; the
-store buffer lives in the pad and adds nothing.
+(as `swashm_Config.gcyoung`), rounded up to 8, plus `gcreserve(e)` and
+32 × r for the host's own list of roots, saturating; -1 for a negative
+argument. §3.8 has the derivation; the store buffer lives in the pad
+and adds nothing.
 
 **Benchmarks** (tests). Two classes, judged against master a312af4d
 with clang on the M4, best of 11, M12's and master's builds in the same
@@ -16273,3 +16279,13 @@ Additions from the review of this design, binding on implementers:
     matched by index or `struct.get_s` without a sign. A collector that
     doesn't rewrite a frame stopped at a `PROBE` fails `fuzz_debug`'s
     inputs `gc-view-moved-*`, and passed all it had.
+  - **`swashm_gcbytes` left out the host's own roots**, since M11. The
+    store lists them in the region, doubling the list as it grows, and
+    no bound counted that: in a store of exactly the documented size
+    `swashm_root` failed at root 8,192 of 10,000. Now the bound has 32
+    bytes for each of `roots`, 4 entries, as the other lists' bounds have
+    for theirs (§3.8). It can't tell the host's roots from other words,
+    so it charges a large GC table too. With a `gcalloc` hook the list
+    stays in the region, which no document said. The store's other lists
+    are within their bounds: each fits alone, just past every doubling
+    up to a million entries. `test_gcroots` in `tests/api.c`.
