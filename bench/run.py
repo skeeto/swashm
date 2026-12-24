@@ -145,12 +145,13 @@
 #                     the two arms alternate run by run, each run pinned
 #                     to --pin. With --load, the ladder's modules are
 #                     made here and copied, and each swashm-bench
-#                     --load-only runs pinned. Before timing and again
-#                     after, run.py lists the host's wintime.exe
-#                     processes (tasklist) and every process pinned to
-#                     fewer than all processors, and stops if one holds
-#                     --pin or its hyper-threading sibling (--pin ^ 1):
-#                     two pinned benchmarks would share the core unseen.
+#                     --load-only runs pinned. Before staging, before
+#                     timing and again after, run.py lists the host's
+#                     wintime.exe processes (tasklist) and every process
+#                     pinned to fewer than all processors, and stops if
+#                     one holds --pin or its hyper-threading sibling
+#                     (--pin ^ 1), or if it gets no such list: two
+#                     pinned benchmarks would share the core unseen.
 #                     The header samples the host's CPU load three
 #                     times, 3 s apart after staging, and warns when it
 #                     reads none or every one read is above 10%
@@ -162,7 +163,8 @@
 #   --pin CPU         the logical processor for --host (2; on the
 #                     i9-12900, 0-15 are the P-cores' threads)
 #   --remote-dir D    the staging directory under the host's %TMP%
-#                     (swashm-bench)
+#                     (swashm-bench): a name, not a path. It is deleted
+#                     first, so two runs at once need one each
 #
 #   --build-kernels   rebuild bench/kernels/*.wasm and kernels.txt (needs
 #                     a wasm32 clang and wasm-ld) instead of timing; with
@@ -1688,8 +1690,13 @@ def send_remote(tarpath, script):
     """scp tarpath to REMOTE's staging directory under %TMP%, unpack it
     there and run script, a w64devkit sh script, in it; print its
     "remote:" lines. The script goes on stdin by itself, the archive by
-    scp, never both through one stdin (~/.claude/test-hosts.md)."""
+    scp, never both through one stdin (~/.claude/test-hosts.md). The
+    directory is deleted first, from under another run if there is one,
+    so the core is checked before."""
     host, _, rdir = REMOTE
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", rdir):
+        die(f"--remote-dir {rdir}: expected a name")
+    check_core()
     check(["scp", "-q", "-o", "BatchMode=yes", tarpath,
            f"{host}:AppData/Local/Temp/{rdir}.tar"])
     full = f"""set -e
@@ -1714,24 +1721,31 @@ def check_core():
     our core.
     Lists wintime.exe (tasklist) and every process with an affinity
     narrower than the machine; stops if one includes --pin or its
-    hyper-threading sibling (pin ^ 1, P-cores on the i9-12900)."""
+    hyper-threading sibling (pin ^ 1, P-cores on the i9-12900). An empty
+    list would look idle, so each answer needs a sign that the command
+    ran: tasklist lists itself, and the other prints "listed" last."""
     host, pin, _ = REMOTE
-    r = subprocess.run(ssh(host) + [
-        'tasklist /fi "imagename eq wintime.exe" /fo csv /nh'],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL, text=True)
-    wt = [l for l in r.stdout.splitlines() if l.startswith('"wintime.exe"')]
-    r = subprocess.run(ssh(host) + [
-        'powershell -NoProfile -Command "$all = [int64][math]::Pow(2, '
-        '[Environment]::ProcessorCount) - 1; Get-Process -ErrorAction '
-        'SilentlyContinue | ForEach-Object { try { $a = [int64]'
-        '$_.ProcessorAffinity; if ($a -and $a -ne $all) '
-        '{ \\"$($_.Name) $($_.Id) $a\\" } } catch {} }"'],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL, text=True)
+
+    def answer(cmd, sign):
+        r = subprocess.run(ssh(host) + [cmd], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, text=True)
+        lines = r.stdout.splitlines()
+        if r.returncode == 255 or not any(l.startswith(sign) for l in lines):
+            die(f"cannot tell what runs on {host}: "
+                f"{' '.join(lines[-3:]) or 'no answer'}")
+        return lines
+    wt = [l for l in answer("tasklist /fo csv /nh", '"tasklist.exe"')
+          if l.startswith('"wintime.exe"')]
     mine = (1 << pin) | (1 << (pin ^ 1))
     pinned = []
-    for line in r.stdout.splitlines():
+    for line in answer(
+            'powershell -NoProfile -Command "$all = [int64][math]::Pow(2, '
+            '[Environment]::ProcessorCount) - 1; Get-Process -ErrorAction '
+            'SilentlyContinue | ForEach-Object { try { $a = [int64]'
+            '$_.ProcessorAffinity; if ($a -and $a -ne $all) '
+            '{ \\"$($_.Name) $($_.Id) $a\\" } } catch {} }; '
+            "'listed'\"", "listed"):
         f = line.split()
         if len(f) == 3 and f[2].isdigit():
             pinned.append((f[0], f[1], int(f[2])))
@@ -2234,6 +2248,53 @@ def selftest():
             errs.append("stale_source: took other sources")
         if not stale_source({}, src):
             errs.append("stale_source: took a cache without sources")
+    # check_core stops when ssh can't reach the host, or a command fails
+    # there, rather than call it idle, and send_remote takes no path to
+    # delete.
+    if os.name == "posix":
+        global REMOTE, SSHCTL
+        saved = REMOTE, SSHCTL, os.environ["PATH"]
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("ssh", "scp"):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(f"#!/bin/sh\necho '{name}: no route'\nexit 255\n")
+                os.chmod(os.path.join(d, name), 0o755)
+            os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
+            for rdir, part in (("swashm-bench", "what runs on h: ssh: no"),
+                               ("", "expected a name"),
+                               ("/", "expected a name"),
+                               ("../x", "expected a name"),
+                               ("a b", "expected a name")):
+                REMOTE, SSHCTL = ("h", 2, rdir), "s"
+                err = io.StringIO()
+                try:
+                    with contextlib.redirect_stderr(err):
+                        send_remote("x.tar", "")
+                except SystemExit:
+                    want(err.getvalue(), part)
+                else:
+                    errs.append(f"send_remote: took {rdir!r}")
+            tl = '"tasklist.exe","9","Services","0","9,000 K"'
+            for tasks, pins, part in (
+                    (tl, "x 7 16\nlisted", "idle"),
+                    (tl, "x 7 4\nlisted", "2 or 3 is taken: x 7;"),
+                    (tl, "x 7 8\nlisted", "2 or 3 is taken: x 7;"),
+                    ("ERROR: Access denied", "listed", "h: ERROR: Access"),
+                    (tl, "'powershell' is not known", "h: 'powershell' is"),
+                    (tl, "x 7 16", "h: x 7 16"), (tl, "", "h: no answer")):
+                with open(os.path.join(d, "ssh"), "w") as f:
+                    f.write(f"#!/bin/sh\ncase $* in\n*tasklist*) cat <<'EOF'\n"
+                            f"{tasks}\nEOF\n;;\n*) cat <<'EOF'\n{pins}\n"
+                            f"EOF\nesac\nexit 1\n")
+                REMOTE, err, got = ("h", 2, "d"), io.StringIO(), "idle"
+                try:
+                    with contextlib.redirect_stderr(err), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        check_core()
+                except SystemExit:
+                    got = err.getvalue()
+                want(got, part)
+        REMOTE, SSHCTL, os.environ["PATH"] = saved
     # --host's ssh socket stays under macOS's 104 bytes whatever
     # --build-dir is: %C expands to 40 hex digits, and ssh first
     # listens on the path plus 17 bytes.

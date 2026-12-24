@@ -5212,9 +5212,10 @@ Each milestone's gate is a set of these (§12):
   modules go by scp, and only the build script goes on stdin; every arm
   is built there with g++, and every timed run is pinned to logical
   processor N by `bench/wintime.c`, which reports the pinned process's
-  wall time. Before and after a session the scripts list the host's
-  `wintime.exe` processes and every process pinned to fewer than all
-  processors, and stop if one holds N or its hyper-threading sibling.
+  wall time. Before staging, before timing and after it the scripts list
+  the host's `wintime.exe` processes and every process pinned to fewer
+  than all processors, and stop if one holds N or its hyper-threading
+  sibling, or if either list doesn't come whole.
 - **Pinning.** Linux runs under `taskset` on one core. On biron, every
   timed process runs under wintime pinned to one P-core, after the check
   above. On macOS, runs need an idle machine; under load, ratios from
@@ -17062,3 +17063,13 @@ Additions from the review of this design, binding on implementers:
     passes the arguments on, and an option that isn't in `READS`, the
     table of what each mode reads, is a usage error, as is `--reps 0`.
     `run.py --self-test`.
+  - **`run.py --host` took a host it couldn't reach for an idle one**,
+    since M5: its check that no other benchmark holds the core read
+    ssh's error, or the host's own, as an empty list. It also checked
+    only after staging, which begins by deleting the directory that a
+    benchmark under way runs from, and put `--remote-dir` into that
+    `rm -rf` as it was, `/` included. Now it checks first too, takes only
+    a name, and wants a sign that each list is whole: `tasklist` lists
+    itself, and the PowerShell line ends with a word of ours. Exit
+    statuses might do, but theirs with nothing to list weren't tried on
+    a host. `run.py --self-test`, with a stub ssh; no real host.
