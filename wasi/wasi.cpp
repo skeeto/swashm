@@ -1981,6 +1981,10 @@ static i64 addsat(i64 a, u64 b)
     return b>max-(u64)a ? (i64)max : (i64)((u64)a + b);
 }
 
+enum {
+    POLLFUEL = 2,                   // fuel per subscription: a file's takes
+};                                  //   two system calls
+
 struct Sub {
     u64 userdata;
     i64 deadline;                   // monotonic ns
@@ -2002,6 +2006,10 @@ static i32 polloneoff(Wasi *w, Mem m, Arena a, u64 *args)
     } else if (!inrange(m, in, (u64)n*48) || !inrange(m, out, (u64)n*32) ||
                !inrange(m, np, 4)) {
         return E_FAULT;
+    }
+    i32 e = charge(w, (u64)n*POLLFUEL<<5);
+    if (e) {
+        return e;
     } else if (!fits<Sub>(&a, n)) {
         return E_NOMEM;
     }
@@ -2081,7 +2089,7 @@ static i32 polloneoff(Wasi *w, Mem m, Arena a, u64 *args)
             timeout = d>(u64)-1>>1 ? (i64)((u64)-1>>1) : (i64)d;
         }
         if (npoll || timeout) {
-            i32 e = os_poll(w->os, a, polls, npoll, timeout);
+            e = os_poll(w->os, a, polls, npoll, timeout);
             if (e) {
                 return e;           // E_INTR stops the exec
             }

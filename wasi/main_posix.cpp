@@ -833,8 +833,13 @@ static i32 pollfds(Arena a, struct pollfd *fds, i32 n, i32 ms)
     for (i32 i = 0; i < n; i++) {
         nfds = fds[i].fd<nfds ? nfds : fds[i].fd+1;
     }
-    u32 *in  = alloc<u32>(&a, nfds/32+1);
-    u32 *out = alloc<u32>(&a, nfds/32+1);
+    i32 len = nfds/32 + 1;
+    if (!fits<u32>(&a, 2*len)) {
+        errno = ENOMEM;
+        return -1;
+    }
+    u32 *in  = alloc<u32>(&a, 2*len);
+    u32 *out = in + len;
     for (i32 i = 0; i < n; i++) {
         u32 *set = fds[i].events==POLLIN ? in : out;
         set[fds[i].fd/32] |= 1u << fds[i].fd%32;
@@ -873,6 +878,9 @@ static i32 os_poll(Os *, Arena a, Poll *p, i32 n, i64 timeout)
         return 0;
     }
 
+    if (!fits<struct pollfd>(&a, n)) {
+        return E_NOMEM;             // the guest chose n
+    }
     struct pollfd *fds = alloc<struct pollfd>(&a, n);
     for (i32 i = 0; i < n; i++) {
         fds[i].fd     = (i32)p[i].h;

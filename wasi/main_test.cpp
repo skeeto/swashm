@@ -1894,6 +1894,12 @@ static void testmisc(Fixture *t)
     poll[2] = 0;
     expect(call(t, polloneoff, poll), E_INVAL);
 
+    // Each subscription is paid for
+    poll[2]     = 40;
+    i64 charged = t->w->spent;
+    expect(call(t, polloneoff, poll), 0);
+    expect(t->w->spent - charged, 2*40);
+
     u64 code[] = {42};
     expect(call(t, procexit, code), 0);
     expect(t->w->exited, 1);

@@ -16661,3 +16661,9 @@ Additions from the review of this design, binding on implementers:
     `O_APPEND`. Now `R_STDIO` bounds a stream's rights, which leaves of a
     directory's only its attributes, and a positioned write to a stream
     opened to append is `ESPIPE`. `wasi-stdio`, `wasi-unit`.
+  - **`poll_oneoff` worked for free, and could end the host**, since
+    0.3.0: it cost a unit however many subscriptions it had, though a
+    file's takes two system calls, so 100 units bought 2.7 s. And 300,000
+    of them left no room for `main_posix.cpp`'s `pollfd` array, whose
+    allocation wasn't checked: status 125. Now each costs `POLLFUEL`, 2
+    units, and too many are `ENOMEM`. `wasi-test/poll`, `poll-fuel`.

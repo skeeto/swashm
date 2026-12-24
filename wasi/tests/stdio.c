@@ -17,7 +17,8 @@
 //   stdio flood        write without end
 //   stdio wait [h]     say so when there's nothing to read yet, and wait
 //                      for it, until the end, a hangup if h
-//   stdio many         wait for a descriptor past select's FD_SETSIZE
+//   stdio many         wait for a descriptor past select's FD_SETSIZE,
+//                      alone and beside thousands of others
 //   stdio swap N       write N bytes while reading them back
 //   stdio copy         copy without touching a flag
 //   stdio given        what takes a mount: list and change stdin, a
@@ -36,6 +37,7 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <wasi/api.h>
 
 #define CHECK(c) do if (!(c)) _exit(__LINE__); while (0)
 
@@ -142,6 +144,26 @@ int main(int argc, char **argv)
             fd = open("/stream", O_RDONLY);
         }
         CHECK(poll(p, 2, -1)==1 && !p[0].revents && p[1].revents==POLLIN);
+
+        // Too many for poll's own arrays: all on stdin, which is quiet, and
+        // a clock. It's the first to be ready, then that descriptor is.
+        enum { N = 3000 };
+        static __wasi_subscription_t subs[N];
+        static __wasi_event_t        events[N];
+        __wasi_size_t                got = 0;
+        for (int i = 0; i < N-1; i++) {
+            subs[i].u.tag = __WASI_EVENTTYPE_FD_READ;
+        }
+        subs[N-1].u.tag             = __WASI_EVENTTYPE_CLOCK;
+        subs[N-1].u.u.clock.id      = __WASI_CLOCKID_MONOTONIC;
+        subs[N-1].u.u.clock.timeout = 10*1000*1000;
+        CHECK(!__wasi_poll_oneoff(subs, events, N, &got));
+        CHECK(got==1 && events[0].type==__WASI_EVENTTYPE_CLOCK);
+        subs[N-1].u.u.clock.timeout = 600ull*1000*1000*1000;
+        subs[N/2].userdata          = 1;
+        subs[N/2].u.u.fd_read.file_descriptor = p[1].fd;
+        CHECK(!__wasi_poll_oneoff(subs, events, N, &got));
+        CHECK(got==1 && events[0].userdata==1 && !events[0].error);
     } else if (!strcmp(cmd, "swap")) {
         int size = atoi(arg);
         setflags(0, O_NONBLOCK);

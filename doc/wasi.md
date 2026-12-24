@@ -114,8 +114,9 @@ A trap, interrupt or fuel exhaustion prints the status and a backtrace on
 standard error, with function names when the module has a name section.
 
 Fuel (`-f`) covers the host's work too: a WASI call costs a unit, plus a
-unit per 32 bytes moved, per iovec examined, and 16 per path component
-walked, so no single call does unbounded work for free.
+unit per 32 bytes moved and per iovec examined, 2 per subscription of
+`poll_oneoff`, and 16 per path component walked, so no single call does
+unbounded work for free.
 
 The first Ctrl-C stops the program at its next fuel slice, which also
 cuts short a blocked read or sleep. A second Ctrl-C kills the process.

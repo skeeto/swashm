@@ -1,0 +1,15 @@
+{
+  "wasm": "poll.wasm",
+  "args": [
+    "fuel"
+  ],
+  "files": {
+    "file": "data\n"
+  },
+  "options": [
+    "-f",
+    "1500000"
+  ],
+  "trap": true,
+  "wasmtime": false
+}

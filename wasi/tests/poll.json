@@ -1,0 +1,10 @@
+{
+  "args": [
+    "most"
+  ],
+  "files": {
+    "file": "data\n"
+  },
+  "stdout": "ok\n",
+  "wasmtime": false
+}
