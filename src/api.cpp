@@ -90,12 +90,15 @@ static i32 enter(swashm_Exec *x, i32 d)
     if (st == SWASHM_OK) {
         x->stopdepth = 0;           // a nested failure some host swallowed
     }
-    if (st != SWASHM_TRAP) {        // and its trap, need or exception,
-        x->trap   = 0;              //   which a bare status from the host
-        x->msglen = 0;              //   function that made this call would
-    }                               //   pass on
+    if (st != SWASHM_TRAP) {        // and its trap, need, reason or
+        x->trap   = 0;              //   exception, which a bare status from
+        x->msglen = 0;              //   the host function that made this
+    }                               //   call would pass on
     if (st != SWASHM_OUTOFFUEL) {
         x->need = 0;
+    }
+    if (x->why && whyrefused(x->why).status!=st) {
+        x->why = 0;
     }
     x->exnpend = st == SWASHM_EXCEPTION;    // x->exn stays, as in forget
     if (!d && isstop(st) && !x->noresume && !x->dbgabort) {
@@ -154,6 +157,7 @@ static i32 invoke(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->resumeip   = 0;
     x->trap       = 0;
     x->msglen     = 0;
+    x->why        = 0;
     x->need       = 0;
     x->exn        = 0;
     x->stopdepth  = 0;              // the last failure is this call's
@@ -957,6 +961,7 @@ swashm_Result swashm_resume(swashm_Exec *x)
     u64        *raw     = x->r.rawslots;
     x->trap      = 0;
     x->msglen    = 0;
+    x->why       = 0;
     x->need      = 0;
     x->exn       = 0;
     x->stopdepth = 0;

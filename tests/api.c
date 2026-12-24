@@ -2500,8 +2500,9 @@ static void test_own(void)
         {3, SWASHM_OOM,       OWN_INST,      "out of memory"},
         {3, SWASHM_OOM,       OWN_ARRAY,     "out of memory"},
         {3, SWASHM_OOM,       OWN_ARRAYLONG, "out of memory"},
-        {5, SWASHM_LINKERR,   OWN_LINK,      "link error"},
-        {5, SWASHM_LIMIT,     OWN_LIMIT,     "implementation limit"},
+        {5, SWASHM_LINKERR,   OWN_LINK,      "unknown import"},
+        {5, SWASHM_LIMIT,     OWN_LIMIT,
+         "table size exceeds the store's limit"},
         {4, SWASHM_OUTOFFUEL, OWN_ARRAYFUEL, "out of fuel"},
         {4, SWASHM_OUTOFFUEL, OWN_CHARGE,    "out of fuel"},
     };
@@ -2729,17 +2730,21 @@ static void test_own(void)
 
 // What a failure leaves in its exec (§7.6). lefthost does what
 // leftscript's next characters say, and a nested call of go has it go on
-// with the characters after, so that each case is a line. From
-// wasm-tools 1.264 (parse, strip --all):
+// with the characters after, so that each case is a line. The outermost
+// call is go's too, but with a ! before the script trap's, and with an &
+// twice's. From wasm-tools 1.264 (parse, strip --all):
 //   (import "env" "h" (func $h))
 //   (func (export "go") (call $h))
 //   (func (export "trap") (call $h) (unreachable))
+//   (func (export "twice") (call $h) (call $h))
 static unsigned char leftwasm[] = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
     0x00, 0x00, 0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x68, 0x00,
-    0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x07, 0x0d, 0x02, 0x02, 0x67, 0x6f,
-    0x00, 0x01, 0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x02, 0x0a, 0x0c, 0x02,
-    0x04, 0x00, 0x10, 0x00, 0x0b, 0x05, 0x00, 0x10, 0x00, 0x00, 0x0b,
+    0x00, 0x03, 0x04, 0x03, 0x00, 0x00, 0x00, 0x07, 0x15, 0x03, 0x02, 0x67,
+    0x6f, 0x00, 0x01, 0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x02, 0x05, 0x74,
+    0x77, 0x69, 0x63, 0x65, 0x00, 0x03, 0x0a, 0x13, 0x03, 0x04, 0x00, 0x10,
+    0x00, 0x0b, 0x05, 0x00, 0x10, 0x00, 0x00, 0x0b, 0x06, 0x00, 0x10, 0x00,
+    0x10, 0x00, 0x0b,
 };
 
 // (func $f (unreachable)) (start $f)
@@ -2759,7 +2764,8 @@ static unsigned char leftinitwasm[] = {
 
 static char const        *leftscript;
 static swashm_Func       *leftgo;
-static swashm_Module     *leftmods[7];
+static swashm_Extern      leftimp;              // lefthost
+static swashm_Module     *leftmods[9];
 static swashm_Store      *leftstore;
 static swashm_Tag        *lefttag;
 static unsigned long long leftexn;              // the last nested call's
@@ -2783,9 +2789,20 @@ static int lefthost(swashm_Call *call)
         case 'M':                           //   misused
             r = swashm_call(x, leftgo, 0, 1, 0, 0);
             break;
+        case 'p':                           // probe swashm_trap
+            swashm_trap(call, S("probe"));
+            break;
         case 'L':                           // a nested instantiation, its
             r = swashm_instantiate(x, leftmods[6], &none, 1);   // import
             break;                                              // missing
+        case 'K':                           //   or one of another kind
+            none = ext(SWASHM_EXTERN_TAG, lefttag);
+            r = swashm_instantiate(x, leftmods[6], &none, 1);
+            memset(&none, 0, sizeof(none));
+            break;
+        case 'S':                           //   or whose start function is
+            r = swashm_instantiate(x, leftmods[8], &leftimp, 1);    // this
+            break;
         default:                            //   or with none, misuse for 6
             r = swashm_instantiate(x, leftmods[c-'0'], 0, 0);
             break;
@@ -2811,6 +2828,10 @@ static int lefthost(swashm_Call *call)
             return SWASHM_OUTOFFUEL;
         case 'b':
             return SWASHM_BADCALL;
+        case 'l':
+            return SWASHM_LINKERR;
+        case 'i':
+            return SWASHM_LIMIT;
         }
     }
 }
@@ -2892,6 +2913,34 @@ static void test_left(void)
          "host function returned an invalid status"},
         {"x",     SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
          "host function returned an invalid status"},
+
+        // A nested instantiation's LINKERR or LIMIT, passed on, keeps its
+        // message, whatever else the host function tries, but gives it to
+        // no status that isn't it
+        {"L)",    SWASHM_LINKERR, 0, 0, 2, "unknown import"},
+        {"K)",    SWASHM_LINKERR, 0, 0, 2, "incompatible import type"},
+        {"7)",    SWASHM_LIMIT, 0, 0, 2,
+         "table size exceeds the store's limit"},
+        {"(L))",  SWASHM_LINKERR, 0, 0, 4, "unknown import"},
+        {"((K)))", SWASHM_LINKERR, 0, 0, 6, "incompatible import type"},
+        {"(7))",  SWASHM_LIMIT, 0, 0, 4,
+         "table size exceeds the store's limit"},
+        {"Lpl",   SWASHM_LINKERR, 0, 0, 2, "unknown import"},
+        {"LMl",   SWASHM_LINKERR, 0, 0, 2, "unknown import"},
+        {"7K)",   SWASHM_LINKERR, 0, 0, 2, "incompatible import type"},
+        {"l",     SWASHM_LINKERR, 0, 0, 2, "link error"},
+        {"i",     SWASHM_LIMIT, 0, 0, 2, "implementation limit"},
+        {"Li",    SWASHM_LIMIT, 0, 0, 2, "implementation limit"},
+        {"7l",    SWASHM_LINKERR, 0, 0, 2, "link error"},
+        {"L4l",   SWASHM_LINKERR, 0, 0, 2, "link error"},
+        {"L5l",   SWASHM_LINKERR, 0, 0, 2, "link error"},
+        {"L0l",   SWASHM_LINKERR, 0, 0, 2, "link error"},
+        {"L(.l",  SWASHM_LINKERR, 0, 0, 2, "link error"},
+        {"(L.l",  SWASHM_LINKERR, 0, 0, 2, "link error"},
+        {"(L)i",  SWASHM_LIMIT, 0, 0, 2, "implementation limit"},
+        {"(Ltl",  SWASHM_LINKERR, 0, 0, 2, "link error"},
+        {"Lt",    SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function trapped"},
         {"(X(x)", SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 4,
          "host function returned an invalid status"},
         {"E",     SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
@@ -2899,8 +2948,23 @@ static void test_left(void)
         {"e",     SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
          "host function threw an invalid exception"},
 
-        // Through "trap": a swallowed host trap, then one of Wasm's own
-        {"(T.",   SWASHM_TRAP, SWASHM_TRAP_UNREACHABLE, 0, 1,
+        // What a host function swallowed is no part of what the Wasm
+        // function's next host call returns
+        {"&(T.t", SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function trapped"},
+        {"&(F.f", SWASHM_OUTOFFUEL, 0, 0, 2, "out of fuel"},
+        {"&(X.x", SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function returned an invalid status"},
+        {"&L.l",  SWASHM_LINKERR, 0, 0, 2, "link error"},
+        {"&7.i",  SWASHM_LIMIT, 0, 0, 2, "implementation limit"},
+
+        // A status that instantiation can't report of a start function
+        // becomes a trap, and is that status no more
+        {"SL)l",  SWASHM_LINKERR, 0, 0, 2, "link error"},
+        {"S7)i",  SWASHM_LIMIT, 0, 0, 2, "implementation limit"},
+
+        // A swallowed host trap, then one of Wasm's own
+        {"!(T.",  SWASHM_TRAP, SWASHM_TRAP_UNREACHABLE, 0, 1,
          "unreachable"},
     };
     swashm_Arena  mem = heapregion(2<<20);
@@ -2916,10 +2980,9 @@ static void test_left(void)
     swashm_Exec     *x  = swashm_newexec(s, &xc);
     swashm_Exec     *y  = swashm_newexec(s, &xc);
     swashm_FuncType *vv = swashm_newfunctype(s, 0, 0, 0, 0);
-    swashm_Extern    h  = ext(SWASHM_EXTERN_FUNC,
-                              swashm_newfunc(s, vv, lefthost, 0));
+    leftimp     = ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s, vv, lefthost, 0));
     leftmods[6] = LOAD(leftwasm);
-    swashm_Result res = swashm_instantiate(x, leftmods[6], &h, 1);
+    swashm_Result res = swashm_instantiate(x, leftmods[6], &leftimp, 1);
     EXPECT(res.status == SWASHM_OK);
     if (!res.instance) {
         return;
@@ -2931,10 +2994,13 @@ static void test_left(void)
     leftmods[3] = LOAD(leftstartwasm);
     leftmods[4] = LOAD(emptywasm);
     leftmods[5] = LOAD(ownhugewasm);        // OOM
+    leftmods[7] = LOAD(ownlongwasm);        // LIMIT
+    leftmods[8] = LOAD(hoststartwasm);
     leftstore   = s;
     lefttag     = swashm_newtag(s, vv);
     leftgo      = exportfunc(res.instance, "go");
-    swashm_Func *trap = exportfunc(res.instance, "trap");
+    swashm_Func *trap  = exportfunc(res.instance, "trap");
+    swashm_Func *twice = exportfunc(res.instance, "twice");
 
     for (int i = 0; i < 2*(int)COUNT(cases); i++) {
         int         before = failures;
@@ -2943,8 +3009,13 @@ static void test_left(void)
         char const *end    = cases[k].script + strlen(cases[k].script);
         swashm_debughook(x, hook ? lefthook : 0, 0);
         swashm_setfuel(x, 1000);
-        leftscript = cases[k].script;
-        res = swashm_call(x, k==COUNT(cases)-1 ? trap : leftgo, 0, 0, 0, 0);
+        leftscript       = cases[k].script;
+        leftfaulttrap    = 0;
+        leftfaulttext[0] = 0;
+        swashm_Func *f = *leftscript=='!' ? trap  :
+                         *leftscript=='&' ? twice : leftgo;
+        leftscript += f != leftgo;
+        res = swashm_call(x, f, 0, 0, 0, 0);
         EXPECT(leftscript == end);
         EXPECT(res.status==cases[k].status && res.trap==cases[k].trap);
         EXPECT(res.need == cases[k].need);

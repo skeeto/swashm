@@ -852,7 +852,7 @@ int swashm_trap(swashm_Call *call, swashm_Str message)
     iz len = strok(message) ? message.len : 0;
     len = len<(iz)sizeof(x->msg)-1 ? len : (iz)sizeof(x->msg)-1;
     xcpy(x->msg, message.data, len);
-    x->msglen = (i32)len;
+    x->msglen = (u16)len;
     x->trap   = SWASHM_TRAP_HOST;
     return hostfailed(x, SWASHM_TRAP);
 }
@@ -1389,6 +1389,29 @@ static swashm_Result badcall()
     return outcome(SWASHM_BADCALL);
 }
 
+// The result of an instantiation refused for why, WHY_*; OK for none.
+static swashm_Result whyrefused(i32 why)
+{
+    swashm_Str msg = {};
+    switch (why) {
+    case WHY_UNKNOWN:  msg = swashm_str("unknown import");          break;
+    case WHY_MISMATCH: msg = swashm_str("incompatible import type"); break;
+    case WHY_COMPLEX:  msg = swashm_str("module too complex");      break;
+    case WHY_MEMORY:
+        msg = swashm_str("memory size exceeds the store's limit");
+        break;
+    case WHY_TABLE:
+        msg = swashm_str("table size exceeds the store's limit");
+        break;
+    case WHY_STACK:
+        msg = swashm_str("exec stack too small for initializers");
+        break;
+    default:
+        return outcome(SWASHM_OK);
+    }
+    return outcome(why<=WHY_MISMATCH ? SWASHM_LINKERR : SWASHM_LIMIT, msg);
+}
+
 static swashm_Str trapmsg(i32 trap)
 {
     switch (trap) {
@@ -1463,6 +1486,11 @@ static swashm_Result runresult(swashm_Exec *x, i32 st)
     case SWASHM_EXCEPTION:
         r.exn = x->exn;
         break;
+    case SWASHM_LINKERR:
+    case SWASHM_LIMIT: {
+        swashm_Result w = whyrefused(x->why);
+        r.message = w.status==st ? w.message : r.message;
+    } break;
     }
     return r;
 }
@@ -1475,6 +1503,7 @@ static void forget(swashm_Exec *x)
 {
     x->trap      = 0;
     x->msglen    = 0;
+    x->why       = 0;
     x->need      = 0;
     x->exnpend   = 0;
     x->stopdepth = 0;

@@ -1640,6 +1640,14 @@ struct InstanceObj {
     i32              foreignroot;   //   without any; its first, + 1
 };
 
+// Why an instantiation was refused with LINKERR or LIMIT, for its message
+// (whyrefused), which a host function that passes the status on keeps
+// (ExecObj.why, §7.6).
+enum : u16 {
+    WHY_NONE, WHY_UNKNOWN, WHY_MISMATCH, WHY_COMPLEX, WHY_MEMORY, WHY_TABLE,
+    WHY_STACK,
+};
+
 struct ExecObj {
     u32              magic;     // M_EXEC
     i32              state;     // EXEC_*
@@ -1675,8 +1683,9 @@ struct ExecObj {
     swashm_Func     *resumehost;
     Cell            *resumeip;
     swashm_Instance *starting;  // instance whose start function runs here
-    i32              trap;
-    i32              msglen;
+    i32              trap;      // these three in 8 bytes, which each host
+    u16              msglen;    //   call clears in one store
+    u16              why;       // WHY_*
     u8               msg[256];  // a host trap's text
     Regs             stop;      // backtrace snapshot of the last trap or stop
     i32              stopdepth;

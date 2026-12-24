@@ -673,10 +673,12 @@ typedef struct {
 // from a nested call may be passed through: SWASHM_EXCEPTION from an
 // uncaught nested call on this exec rethrows that exception at the call
 // site, where Wasm may catch it; from a call on another exec, pass it on
-// with swashm_throw(call, result.exn). SWASHM_EXCEPTION with none
-// pending, neither swashm_throw's nor the last nested call's, and other
-// values become traps. An exnref result must be a live exception of this
-// store, as with swashm_exntag, or the call traps.
+// with swashm_throw(call, result.exn). SWASHM_LINKERR or SWASHM_LIMIT
+// from a nested instantiation on this exec keeps its message.
+// SWASHM_EXCEPTION with none pending, neither swashm_throw's nor the
+// last nested call's, and other values become traps. An exnref result
+// must be a live exception of this store, as with swashm_exntag, or the
+// call traps.
 typedef int (*swashm_HostFunc)(swashm_Call *);
 
 // Create a host function. Returns 0 on OOM or a type from another store.
@@ -740,7 +742,9 @@ typedef struct {
     int                status;      // SWASHM_*
     int                trap;        // SWASHM_TRAP_* for SWASHM_TRAP
     int                resumable;   // a stop swashm_resume can continue
-    swashm_Size        import;      // SWASHM_LINKERR: import index, else -1
+    swashm_Size        import;      // SWASHM_LINKERR: import index, else -1,
+                                    //   as for a nested instantiation's
+                                    //   that a host function passes on
     long long          need;        // SWASHM_OUTOFFUEL: fuel the stopped
                                     //   step needs (a GC bulk op that
                                     //   collects first stops once more,

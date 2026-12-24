@@ -1443,7 +1443,7 @@ static i32 run(swashm_Exec *x, void *const **labels)
 // Record a static trap message for a host trap.
 static void hostmsg(swashm_Exec *x, swashm_Str s)
 {
-    x->msglen = (i32)s.len;
+    x->msglen = (u16)s.len;
     xcpy(x->msg, s.data, s.len);
 }
 
@@ -1711,6 +1711,7 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->resumeip   = 0;
     x->trap       = 0;          // so a bare SWASHM_TRAP is told apart
     x->msglen     = 0;
+    x->why        = 0;          //   and a bare LINKERR or LIMIT
     x->need       = 0;          //   and a bare SWASHM_OUTOFFUEL
 
     // A nested call that fails takes a fresh stop snapshot, and one that

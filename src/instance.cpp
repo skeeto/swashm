@@ -48,6 +48,7 @@
 
 struct Plan {
     swashm_Result r;            // phase 1's failure, status 0 if none
+    u16           why;          //   WHY_*, for LINKERR and LIMIT
     CanonType   **map;          // per module type index: phase 1's lookups,
                                 //   then the registered types
     u8          **bases;        // per own memory: its hooked block
@@ -307,6 +308,13 @@ static b32 instancefits(swashm_Module *m, swashm_Config *c)
            m->mostelems<=0xffffffff;
 }
 
+static Plan planrefuse(Plan p, u16 why)
+{
+    p.r   = whyrefused(why);
+    p.why = why;
+    return p;
+}
+
 // Phase 1: every check that needs no change, and the temporary arrays
 // at the region's back, which the caller releases.
 static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
@@ -342,8 +350,7 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
     for (i32 g = 0; g < m->ntypes; g = groupend(m, g)) {
         CanonType *c = canonfind(s, m, g, p.map, &budget);
         if (budget < 0) {
-            p.r = outcome(SWASHM_LIMIT, swashm_str("module too complex"));
-            return p;
+            return planrefuse(p, WHY_COMPLEX);
         }
         for (i32 k = 0; c && g+k<groupend(m, g); k++) {
             p.map[g+k] = s->byid[c->id+(u32)k];
@@ -353,14 +360,10 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
     for (iz i = 0; i < n; i++) {
         Import       *imp = m->imports + i;
         swashm_Extern e   = imports[i];
-        swashm_Str    msg = {};
-        if (!e.kind) {
-            msg = swashm_str("unknown import");
-        } else if (e.kind!=imp->kind || !importmatch(s, m, imp, e, p.map)) {
-            msg = swashm_str("incompatible import type");
-        }
-        if (msg.data) {
-            p.r = outcome(SWASHM_LINKERR, msg);
+        b32           ok  = e.kind==imp->kind &&
+                            importmatch(s, m, imp, e, p.map);
+        if (!ok) {
+            p = planrefuse(p, e.kind ? WHY_MISMATCH : WHY_UNKNOWN);
             p.r.import = i;
             return p;
         }
@@ -368,9 +371,7 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
 
     for (i32 i = m->nmemimports; i < m->nmems; i++) {   // instancefits
         if (m->mems[i].min > s->conf.mempages) {
-            p.r = outcome(SWASHM_LIMIT,
-                          swashm_str("memory size exceeds the store's limit"));
-            return p;
+            return planrefuse(p, WHY_MEMORY);
         } else if (m->mems[i].min > (u64)maxsize()/PAGE) {
             p.r = outcome(SWASHM_OOM);
             return p;
@@ -379,15 +380,11 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
     for (i32 i = m->ntableimports; i < m->ntables; i++) {
         u64 min = m->tables[i].lim.min;     // never 2^32 (§11.4)
         if (min>s->conf.tableelems || min>0xffffffff) {
-            p.r = outcome(SWASHM_LIMIT,
-                          swashm_str("table size exceeds the store's limit"));
-            return p;
+            return planrefuse(p, WHY_TABLE);
         }
     }
     if (x->stackend-x->r.top < m->constdepth) {
-        p.r = outcome(SWASHM_LIMIT,
-                      swashm_str("exec stack too small for initializers"));
-        return p;
+        return planrefuse(p, WHY_STACK);
     }
 
     i32 ownmems = m->nmems - m->nmemimports;
@@ -1127,6 +1124,7 @@ static i32 startstatus(swashm_Exec *x, i32 st)
     case SWASHM_LINKERR:
     case SWASHM_BADCALL:
         x->trap       = SWASHM_TRAP_HOST;
+        x->why        = 0;
         x->stopstatus = SWASHM_TRAP;    // so a host passing it on keeps it
         hostmsg(x, st==SWASHM_OOM
                    ? cstr("out of memory in the start function")
@@ -1176,6 +1174,7 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
         a->end = end;
         if (p.r.status != SWASHM_BADCALL) {     // misuse changes nothing
             refused(x, p.r.status);
+            x->why = p.why;             // a host may pass it on
         }
         return p.r;
     }

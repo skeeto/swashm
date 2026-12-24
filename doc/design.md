@@ -1650,7 +1650,8 @@ struct swashm_Exec {
     Cell             stub[3];   // ENTER (2 cells), EXIT: under every activation
     swashm_Instance *starting;  // instance whose start function runs here
     i32              trap;
-    i32              msglen;
+    u16              msglen;
+    u16              why;       // WHY_*, a refused instantiation's (§7.6)
     u8               msg[256];  // a host trap's text
     Regs             stop;      // backtrace snapshot of the last trap or stop
     i32              stopdepth;
@@ -3607,6 +3608,12 @@ or on another exec of the same store:
   instantiation that makes its instance clears it all first (`forget`),
   as a call does (`invoke`), and so does a refused one. The word in
   `x->exn` stays, as `Result.exn` is promised until the exec runs again.
+  One refused with `LINKERR` or `LIMIT` then leaves its reason
+  (`x->why`), which gives that status its message again when a host
+  function passes it on (`whyrefused`). It is a code, so that it shares
+  the 8 bytes of `x->trap` and `x->msglen`, which each host call clears
+  in one store. The import's index isn't kept: it means nothing to a
+  caller that gave no imports.
 
 ### 7.7 Handler rules, and a usable -O0
 
@@ -16346,3 +16353,11 @@ Additions from the review of this design, binding on implementers:
     lose all but the last. The header now also says that such a word
     ends when a host function on its exec returns OK, or throws and Wasm
     catches it, as it always did. `test_keep` in `tests/api.c`.
+  - **A nested instantiation's message got lost**, since M2. A host
+    function that passed on its `LINKERR` or `LIMIT` ended the outer
+    call with "link error" or "implementation limit", where a trap
+    passed on keeps its message. Now the exec keeps the reason
+    (`x->why`), by the same rule (§7.6), and the outer result says
+    "unknown import". No host call does more for it. The result's
+    `import` stays -1, an index into imports that the outer caller
+    never saw. `test_left` in `tests/api.c`.

@@ -1739,7 +1739,8 @@ interrupt request was pending) shows that function with offset -1.
 A host function that returns the status of its last nested call or
 instantiation, which failed, passing it on, keeps that call's frames
 above its own, the stack the failure came from, and a trap's code and
-message. So does one that throws the call's exception on with
+message, or the message of an instantiation's `LINKERR` or `LIMIT` (but
+not its `import`). So does one that throws the call's exception on with
 `swashm_throw`. A host function that fails any other way is itself the
 innermost frame, also after swallowing a nested failure of the same
 status: with `swashm_trap`, by throwing another exception, or by
