@@ -182,9 +182,10 @@
 #   --wasm3-cc CC     a different compiler for wasm3
 #   --build-dir DIR   build tree (build/bench). A tree keeps the compiler
 #                     and sources it was configured with: run.py stops if
-#                     --cxx or --cc names another compiler, or --against
-#                     or this checkout other sources, so give each
-#                     compiler and checkout its own
+#                     --cxx or --cc names another compiler, or the same
+#                     one upgraded since, or --against or this checkout
+#                     other sources, so give each compiler and checkout
+#                     its own
 #   --swashm PATH     use this swashm-bench instead of building one, e.g.
 #                     swashm-bench-test with --swashm-args=--plain
 #   --swashm-args S   extra arguments for swashm-bench (--fuel, --slice)
@@ -215,6 +216,8 @@
 #
 # This is free and unencumbered software released into the public domain.
 import argparse
+import functools
+import glob
 import hashlib
 import math
 import os
@@ -445,6 +448,43 @@ def stale_source(cache, src):
     return None
 
 
+@functools.lru_cache
+def compiler_version(cc):
+    """A compiler's version, "23.1.8", from its macros, or None."""
+    try:
+        r = subprocess.run([cc, "-dM", "-E", "-x", "c", os.devnull],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL, text=True)
+    except OSError:
+        return None
+    d = dict(re.findall(r"^#define (\w+) (\S+)$", r.stdout, re.M))
+    names = (("__clang_major__", "__clang_minor__", "__clang_patchlevel__")
+             if "__clang__" in d else
+             ("__GNUC__", "__GNUC_MINOR__", "__GNUC_PATCHLEVEL__"))
+    return ".".join(d[n] for n in names) if all(n in d for n in names) \
+        else None
+
+
+def stale_version(build, defs):
+    """(name, version, version now) of a compiler in defs that is another
+    version than when CMake recorded it in the tree, else None. An
+    upgrade changes no path, and ninja doesn't rebuild for it, so a tree
+    whose sources stayed, as master's do, would keep the old compiler's
+    code and be timed against the new one's."""
+    for var, lang in (("CMAKE_C_COMPILER", "C"),
+                      ("CMAKE_CXX_COMPILER", "CXX")):
+        new = compiler_version(defs[var]) if var in defs else None
+        for path in glob.glob(os.path.join(glob.escape(build), "CMakeFiles",
+                                           "*", f"CMake{lang}Compiler.cmake")):
+            with open(path) as f:
+                m = re.search(rf'^set\(CMAKE_{lang}_COMPILER_VERSION '
+                              rf'"([\d.]+)"\)', f.read(), re.M)
+            # Apple clang's has a fourth number there
+            if new and m and not f"{m[1]}.".startswith(f"{new}."):
+                return defs[var], m[1], new
+    return None
+
+
 def cmake_build(src, build, defs, targets):
     cache = read_cache(build)
     configured = os.path.exists(os.path.join(build, "build.ninja"))
@@ -458,6 +498,10 @@ def cmake_build(src, build, defs, targets):
             k, old, v = compilers[0]
             die(f"{build} was configured with {k}={old}, not {v}: pick "
                 f"another --build-dir (one per compiler)")
+        stale = stale_version(build, defs)
+        if stale:
+            die(f"{build} was built by {stale[0]} {stale[1]}, which is "
+                f"{stale[2]} now: remove it, or pick another --build-dir")
         configured = not others     # reconfigure with the new values
     if not configured:
         check(["cmake", "-G", "Ninja", "-S", src, "-B", build] +
@@ -595,10 +639,20 @@ def build_native(build, cc, kernel):
     exe = os.path.join(build, kernel)
     deps = [src, os.path.join(KDIR, "common.h"),
             os.path.join(KDIR, "native.c")]
-    if (not os.path.exists(exe) or
+    # Beside it, the compiler that built it: another one, or another
+    # version, builds it again
+    stamp = f"{exe}.cc"
+    ident = f"{shutil.which(cc)} {compiler_version(cc)}\n"
+    was = ""
+    if os.path.exists(stamp):
+        with open(stamp) as f:
+            was = f.read()
+    if (not os.path.exists(exe) or was != ident or
             os.path.getmtime(exe) < max(map(os.path.getmtime, deps))):
         check([cc, "-O2", "-ffp-contract=off", f'-DKERNEL="{src}"', "-o",
                exe, os.path.join(KDIR, "native.c")])
+        with open(stamp, "w") as f:
+            f.write(ident)
     return exe
 
 
@@ -2049,6 +2103,48 @@ def selftest():
                                   "CMAKE_BUILD_TYPE": "O0"})
         if c or [x[0] for x in o] != ["CMAKE_BUILD_TYPE"]:
             errs.append(f"stale_defs: {c} {o}")
+        # The compiler upgraded in place, a new version behind one path:
+        # the tree is refused, and a native reference built again.
+        if os.name == "posix":
+            cc = os.path.join(d, "clang++")
+            files = os.path.join(d, "CMakeFiles", "4.5.2")
+            os.makedirs(files)
+            with open(os.path.join(files, "CMakeCXXCompiler.cmake"),
+                      "w") as f:
+                f.write('set(CMAKE_CXX_COMPILER_VERSION "23.1.6")\n')
+            open(os.path.join(d, "build.ninja"), "w").close()
+            with open(os.path.join(d, "CMakeCache.txt"), "w") as f:
+                f.write(f"CMAKE_CXX_COMPILER:STRING={cc}\n"
+                        f"CMAKE_HOME_DIRECTORY:INTERNAL={d}\n")
+            for patch, stale in (("6", None),
+                                 ("8", (cc, "23.1.6", "23.1.8"))):
+                with open(cc, "w") as f:
+                    f.write("#!/bin/sh\n[ \"$1\" = -dM ] && cat <<'EOF'\n"
+                            "#define __clang__ 1\n#define __GNUC__ 4\n"
+                            "#define __clang_major__ 23\n"
+                            "#define __clang_minor__ 1\n"
+                            f"#define __clang_patchlevel__ {patch}\nEOF\n"
+                            "for a; do [ \"$p\" = -o ] && "
+                            f"echo {patch} > \"$a\"; p=$a; done\nexit 0\n")
+                os.chmod(cc, 0o755)
+                compiler_version.cache_clear()
+                got = stale_version(d, {"CMAKE_CXX_COMPILER": cc})
+                if got != stale:
+                    errs.append(f"stale_version: {got}, not {stale}")
+                saved, err = check, io.StringIO()
+                globals()["check"] = lambda cmd: print(cmd[0], file=err)
+                try:
+                    with contextlib.redirect_stderr(err):
+                        cmake_build(d, d, {"CMAKE_CXX_COMPILER": cc}, [])
+                except SystemExit:
+                    pass
+                globals()["check"] = saved
+                want(err.getvalue(), "which is 23.1.8 now" if stale
+                     else "ninja")
+                with open(build_native(os.path.join(d, "n"), cc,
+                                       "fib")) as f:
+                    if f.read() != f"{patch}\n":
+                        errs.append("build_native: kept another version's")
         # A tree keeps its sources: another --against, or checkout, is
         # refused, the same one by another spelling is not.
         src = os.path.join(d, "master")

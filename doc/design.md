@@ -5187,8 +5187,9 @@ Each milestone's gate is a set of these (§12):
   all ten G-perf kernels ran, and a kernel that failed in either arm
   fails it. Each `--build-dir` keeps the compiler and the source tree
   it was configured with: run.py stops if `--cxx` or `--cc` names
-  another compiler, or if another tree (another `--against`, another
-  checkout) would reuse it, so give each source tree its own.
+  another compiler, or one upgraded since, or if another tree (another
+  `--against`, another checkout) would reuse it, so give each source
+  tree its own.
 - **The fuel cost per kernel** (§10.2's 10%) is judged on the M4 as
   best of 61 (`--cost fuel --reps 61`), not the default 5: at best of
   15 the nofuel arm's best moves by 10-30% on `hostcall` (0.11-0.19 s
@@ -17044,3 +17045,12 @@ Additions from the review of this design, binding on implementers:
     and it wanted 25 and GCC. Now both apply the gate, and a tree against
     itself gets no verdict. `run.py --self-test` puts made-up timings
     through both. R1 and R2 are out of the script.
+  - **After a compiler upgrade `run.py` timed the old compiler's code
+    against the new one's**, since M5's check of a kept tree, which
+    compares paths. ninja doesn't rebuild for an upgrade, so in `--cost
+    master` a candidate that changed got the new compiler and master, which
+    hadn't, kept the old. The native references looked at the kernels'
+    dates alone, not even at `--cc`. Now a tree that another version
+    built is refused, by what CMake recorded, and a native is built
+    again. LLVM went from 23.1.6 to 23.1.8 on 2026-12-22 on the Mac.
+    `run.py --self-test`.
