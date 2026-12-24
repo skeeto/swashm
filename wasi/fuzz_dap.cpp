@@ -71,18 +71,28 @@ static Str memrefs[] = {
 
 // Templates: each % takes a hole from the input. %n a number, %u one for
 // fuel, %p a program, %f a function name, %e an expression, %x a filter,
-// %m a memory reference, %b a boolean.
+// %m a memory reference, %b a boolean, %s a string of up to 15 raw bytes,
+// too few to ask for much fuel. reads.wasm runs through several slices of
+// fuel without debugging, and then ends.
 static Str templates[] = {
     "\"command\":\"initialize\",\"arguments\":{}}",
     "\"command\":\"launch\",\"arguments\":{\"program\":%p,"
         "\"stopOnEntry\":%b,\"fuel\":%u}}",
     "\"command\":\"launch\",\"arguments\":{\"program\":%p,"
-        "\"stdin\":%p,\"noDebug\":%b,\"args\":[%f],\"mounts\":[\"prog\"]}}",
+        "\"stdin\":%p,\"noDebug\":%b,\"args\":[%f],\"mounts\":[\"prog\"],"
+        "\"fuel\":%u}}",
+    "\"command\":\"launch\",\"arguments\":{\"program\":%p,"
+        "\"env\":{\"A\":%s,%f:null},\"args\":[%s],"
+        "\"mounts\":[{\"host\":\"prog\",\"guest\":%s,\"readOnly\":%b}]}}",
+    "\"command\":\"launch\",\"arguments\":{\"program\":\"prog/reads.wasm\","
+        "\"noDebug\":true,\"fuel\":100000000}}",
     "\"command\":\"configurationDone\"}",
     "\"command\":\"threads\"}",
     "\"command\":\"setBreakpoints\",\"arguments\":{\"source\":"
         "{\"sourceReference\":%n},\"breakpoints\":[{\"line\":%n},"
         "{\"line\":%n}]}}",
+    "\"command\":\"setBreakpoints\",\"arguments\":{\"source\":"
+        "{\"name\":%s},\"breakpoints\":[{\"line\":%n,\"condition\":%s}]}}",
     "\"command\":\"setFunctionBreakpoints\",\"arguments\":"
         "{\"breakpoints\":[{\"name\":%f},{\"name\":%f}]}}",
     "\"command\":\"setInstructionBreakpoints\",\"arguments\":"
@@ -239,7 +249,16 @@ static void request(Out *o, Arena scratch, Input *in, i64 seq, b32 own)
                 break;
             case 'x': putname(body, filters, countof(filters), in); break;
             case 'm': putname(body, memrefs, countof(memrefs), in); break;
-            case 'b': put(body, take(in, 1)&1 ? Str("true") : "false");
+            case 'b': put(body, take(in, 1)&1 ? Str("true") : "false"); break;
+            case 's': {
+                iz len = (iz)take(in, 1) & 15;
+                len = len<in->len ? len : in->len;
+                putbyte(body, '"');
+                put(body, {(u8 *)in->data, len});
+                putbyte(body, '"');
+                in->data += len;
+                in->len  -= len;
+            } break;
             }
         }
     }
