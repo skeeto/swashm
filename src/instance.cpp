@@ -1087,6 +1087,9 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
     Plan p = plan(x, m, imports, n);        // phase 1: read-only
     if (p.r.status) {
         a->end = end;
+        if (p.r.status != SWASHM_BADCALL) {     // misuse changes nothing
+            refused(x, p.r.status);
+        }
         return p.r;
     }
 
@@ -1094,7 +1097,7 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
     u64 avail = (u64)(a->end - a->beg);
     if (p.bytes>avail || failpoint()) {
         a->end = end;
-        return outcome(SWASHM_OOM);
+        return outcome(refused(x, SWASHM_OOM));
     }
     for (i32 i = m->nmemimports; p.bases && i < m->nmems; i++) {
         p.bases[i-m->nmemimports] = hooknew(s, m->mems[i]);
@@ -1103,7 +1106,7 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
                 hookfree(s, p.bases[k-m->nmemimports], m->mems[k]);
             }
             a->end = end;
-            return outcome(SWASHM_OOM);
+            return outcome(refused(x, SWASHM_OOM));
         }
     }
     if (m->gcrecords && s->conf.gcalloc && !gcinit(s)) {
@@ -1112,7 +1115,7 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
             hookfree(s, p.bases[k-m->nmemimports], m->mems[k]);
         }
         a->end = end;
-        return outcome(SWASHM_OOM);
+        return outcome(refused(x, SWASHM_OOM));
     }
     swashm_Instance *inst = build(s, m, imports, &p);
     a->end = end;

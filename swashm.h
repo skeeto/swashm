@@ -682,7 +682,9 @@ swashm_Func *swashm_newfunc(swashm_Store *, swashm_FuncType *,
                             swashm_HostFunc, void *user);
 
 // Record a trap message, copied (up to 255 bytes), and return
-// SWASHM_TRAP for the host function to return.
+// SWASHM_TRAP for the host function to return. The trap is the host
+// function's own: to pass on a nested call's, with its trap code and its
+// frames in swashm_backtrace, return that call's status instead.
 int swashm_trap(swashm_Call *, swashm_Str message);
 
 // Consume fuel for host work. Returns SWASHM_OK, or consumes nothing and
@@ -1188,8 +1190,14 @@ typedef struct {
 } swashm_Frame;
 
 // Fill up to cap frames of the stack at the exec's last trap, exception
-// or stop, innermost first, and return the full count. Valid until the
-// exec runs again.
+// or stop, innermost first, and return the full count. A host function
+// that passes on the failure of its last nested call, returning its
+// status or throwing its exception on, keeps that call's frames above
+// its own; one that fails by itself is the innermost. But a status it
+// makes up, or gets for misuse (BADCALL), counts as passed on if that
+// call ended with the same. There are none after a call that succeeded,
+// or a call or instantiation that failed before it ran anything; misuse
+// leaves the last ones. Valid until the exec runs again.
 swashm_Size swashm_backtrace(swashm_Exec *, swashm_Frame *, swashm_Size cap);
 
 
@@ -1311,8 +1319,8 @@ typedef struct {
 // search's before its THROW, which comes once, when the search is done
 // and caught is known, and its landing's after. A FAULT is reported where
 // Wasm faults or a host function traps, once: not again as its status
-// passes outward through host functions, nor for a host function's
-// failure with the status of a nested call that failed in it, which
+// passes outward through host functions, nor for a host function that
+// returns the bare status of a nested call that failed in it, which
 // counts as passing that one on (swashm_backtrace's rule).
 typedef int (*swashm_DebugHook)(void *ctx, swashm_DebugEvent *);
 

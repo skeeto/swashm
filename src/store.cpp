@@ -854,7 +854,7 @@ int swashm_trap(swashm_Call *call, swashm_Str message)
     xcpy(x->msg, message.data, len);
     x->msglen = (i32)len;
     x->trap   = SWASHM_TRAP_HOST;
-    return SWASHM_TRAP;
+    return hostfailed(x, SWASHM_TRAP);
 }
 
 int swashm_charge(swashm_Call *call, long long fuel)
@@ -866,7 +866,7 @@ int swashm_charge(swashm_Call *call, long long fuel)
     swashm_Exec *x = call->exec;            // outside run() x->fuel is
     if (fuel > x->fuel) {                   //   all of it (§7.5)
         x->need = fuel;
-        return SWASHM_OUTOFFUEL;
+        return hostfailed(x, SWASHM_OUTOFFUEL);
     }
     x->fuel -= fuel;
     return SWASHM_OK;
@@ -1465,4 +1465,15 @@ static swashm_Result runresult(swashm_Exec *x, i32 st)
         break;
     }
     return r;
+}
+
+// st, for a call or an instantiation that failed before anything ran on
+// x: no stack or reentry left for the call, an import missing, no room
+// for the instance. It is the exec's last failure, and has no frames, so
+// an earlier one's snapshot goes, for swashm_backtrace and for a host
+// function passing st on (§7.6). Not for BADCALL: misuse changes nothing.
+static i32 refused(swashm_Exec *x, i32 st)
+{
+    x->stopdepth = 0;
+    return st;
 }

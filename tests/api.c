@@ -1,11 +1,12 @@
 // api.c: a C test of swashm.h: stores, host objects, linking,
 // instantiation, segments, globals, tables, the memory hook, calls,
 // v128 through host function slots and raw calls, backtraces (with
-// those after 3.0 tail calls), i64 memories and tables and memories by
-// index (3.0, M7), typed function references (3.0, M9), exceptions
-// (3.0, M10), region sizing (§3.8), debugging (M14) with suspension at
-// debug stops and the GC object readers (M16), the load scratch bound
-// (M16), and every function's misuse
+// those after 3.0 tail calls, and of a host function's own failure after
+// a nested one), i64 memories and tables and memories by index (3.0,
+// M7), typed function references (3.0, M9), exceptions (3.0, M10),
+// region sizing (§3.8), debugging (M14) with suspension at debug stops
+// and the GC object readers (M16), the load scratch bound (M16), and
+// every function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
@@ -383,6 +384,20 @@ static swashm_Arena region(swashm_Size len)
     r.beg = poolmem + poolused;
     r.end = r.beg + len;
     poolused += len;
+    return r;
+}
+
+// Memory of its own for a test to free when done with its stores: the
+// pool gives nothing back
+static swashm_Arena heapregion(swashm_Size len)
+{
+    swashm_Arena r;
+    r.beg = (char *)malloc((size_t)len);
+    if (!r.beg) {
+        fprintf(stderr, "api: out of memory\n");
+        exit(2);
+    }
+    r.end = r.beg + len;
     return r;
 }
 
@@ -1116,6 +1131,8 @@ static int           nestmode;
 static swashm_Func  *nestg;
 static swashm_Func  *nestt2;
 static swashm_Func  *nestcallf;
+static swashm_Exec  *nestidle;              // idle after a trap
+static swashm_Exec  *neststopped;           // suspended in a yield
 static int           nestystatus;
 static int           nestycalls;
 static int           nestyresumed;
@@ -1147,6 +1164,14 @@ static int nestf(swashm_Call *call)
         return call->resumed ? SWASHM_OK : SWASHM_YIELDED;
     case 5:                                 // recursion to the reentry cap
         r = swashm_call(call->exec, nestcallf, &arg, 1, &res, 1);
+        if (nestidle) {                     // where other execs are refused
+            EXPECT(swashm_backtrace(nestidle, 0, 0) == 1);
+            r = swashm_call(nestidle, nestt2, &arg, 1, &res, 1);
+            EXPECT(r.status == SWASHM_EXHAUSTED);
+            EXPECT(swashm_backtrace(nestidle, 0, 0) == 0);
+            EXPECT(swashm_resume(neststopped).status == SWASHM_EXHAUSTED);
+            nestidle = 0;
+        }
         return r.status;
     }
     return SWASHM_OK;
@@ -1250,13 +1275,33 @@ static void test_nest(void)
     EXPECT(res.status==SWASHM_OK && out.as.i32==1);
 
     // Each activation passes the reentry cap's EXHAUSTED on: every
-    // level shows, host and caller, the deepest first
+    // level shows, host and caller, the deepest first. There a call on an
+    // idle exec is refused too, and drops its last backtrace, while a
+    // resume refused leaves the exec suspended, with its stop's
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack    = 4<<10;
+    xc.frames   = 8;
+    nestidle    = swashm_newexec(s, &xc);
+    neststopped = swashm_newexec(s, &xc);
+    EXPECT(nestidle && neststopped);
+    arg = i32v(5);
+    res = swashm_call(nestidle, nestt2, &arg, 1, &out, 1);
+    EXPECT(res.status == SWASHM_TRAP);
+    arg = i32v(1);
+    res = swashm_call(neststopped, nestcallf, &arg, 1, &out, 1);
+    EXPECT(res.status==SWASHM_YIELDED && res.resumable);
     nestmode = 5;
     res = swashm_call(x, nestcallf, &arg, 1, &out, 1);
     EXPECT(res.status == SWASHM_EXHAUSTED);
     EXPECT(swashm_backtrace(x, fr, 8) == 6);
     EXPECT(fr[0].func==hf && fr[1].func==nestcallf);
     EXPECT(fr[4].func==hf && fr[5].func==nestcallf);
+    EXPECT(!nestidle && swashm_backtrace(neststopped, fr, 8)==2);
+    EXPECT(fr[0].func==hf && fr[1].func==nestcallf);
+    nestmode = 4;
+    res = swashm_resume(neststopped);
+    EXPECT(res.status==SWASHM_OK && out.as.i32==1);
     nestmode = 0;
 }
 
@@ -2212,6 +2257,471 @@ static void test_tailbt(void)
     EXPECT(res.status==SWASHM_TRAP && tailbt(x, deep, 2));
     EXPECT(stops>0 && attail>0 && attail<stops);
     swashm_setfuel(x, SWASHM_FUELMAX);
+}
+
+
+// A host function's own failures (§7.6). ownhost makes a nested call of
+// fail, which fails, then fails by itself with the same status, which
+// alone would mean that failure passed on: it must be the innermost
+// frame, with its own message and need, and a debug hook must hear of it
+// (FAULT). So must a host call the stack has no room for, a call or
+// instantiation refused before it runs, and an exception passed on whose
+// rethrow can't be paid. From wasm-tools 1.264 (parse, strip --all):
+//   (type $a (array (mut i8)))
+//   (import "env" "h" (func $h))
+//   (import "env" "r" (func $r (result funcref)))
+//   (import "env" "w" (func $w (param i64 i64 i64 i64 i64 i64 i64 i64)))
+//   (import "env" "b" (func $b))
+//   (tag $e)
+//   (func $rec (call $rec))
+//   (func (export "fail") (param i32)
+//     (block $5 (block $4 (block $3 (block $2 (block $1 (block $0
+//       (br_table $0 $1 $2 $3 $4 $5 (local.get 0)))
+//       (unreachable))
+//       (throw $e))
+//       (call $rec))
+//       (drop (array.new_default $a (i32.const 16000000))))
+//       (loop $l (br $l)))
+//     (call $b))
+//   (func (export "go") (call $h))
+//   (func (export "ref") (drop (call $r)))
+//   (func (export "later") (call $h) (drop (call $r)))
+//   (func (export "wide") (local i64)
+//     (call $h)
+//     (call $w (local.get 0) x8))
+static unsigned char ownwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x1a, 0x05, 0x5e,
+    0x78, 0x01, 0x60, 0x00, 0x00, 0x60, 0x00, 0x01, 0x70, 0x60, 0x08, 0x7e,
+    0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x00, 0x60, 0x01, 0x7f, 0x00,
+    0x02, 0x21, 0x04, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x68, 0x00, 0x01, 0x03,
+    0x65, 0x6e, 0x76, 0x01, 0x72, 0x00, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x01,
+    0x77, 0x00, 0x03, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x62, 0x00, 0x01, 0x03,
+    0x07, 0x06, 0x01, 0x04, 0x01, 0x01, 0x01, 0x01, 0x0d, 0x03, 0x01, 0x00,
+    0x01, 0x07, 0x22, 0x05, 0x04, 0x66, 0x61, 0x69, 0x6c, 0x00, 0x05, 0x02,
+    0x67, 0x6f, 0x00, 0x06, 0x03, 0x72, 0x65, 0x66, 0x00, 0x07, 0x05, 0x6c,
+    0x61, 0x74, 0x65, 0x72, 0x00, 0x08, 0x04, 0x77, 0x69, 0x64, 0x65, 0x00,
+    0x09, 0x0a, 0x66, 0x06, 0x04, 0x00, 0x10, 0x04, 0x0b, 0x33, 0x00, 0x02,
+    0x40, 0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x20,
+    0x00, 0x0e, 0x05, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x0b, 0x00, 0x0b,
+    0x08, 0x00, 0x0b, 0x10, 0x04, 0x0b, 0x41, 0x80, 0xc8, 0xd0, 0x07, 0xfb,
+    0x07, 0x00, 0x1a, 0x0b, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b, 0x10, 0x03,
+    0x0b, 0x04, 0x00, 0x10, 0x00, 0x0b, 0x05, 0x00, 0x10, 0x01, 0x1a, 0x0b,
+    0x07, 0x00, 0x10, 0x00, 0x10, 0x01, 0x1a, 0x0b, 0x18, 0x01, 0x01, 0x7e,
+    0x10, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00,
+    0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x10, 0x02, 0x0b,
+};
+
+// (memory 100)
+static unsigned char ownhugewasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x03, 0x01, 0x00,
+    0x64,
+};
+
+// (table 10000001 funcref), one element past the default tableelems
+static unsigned char ownlongwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x04, 0x07, 0x01, 0x70,
+    0x00, 0x81, 0xad, 0xe2, 0x04,
+};
+
+// (type (array i8)) x8
+static unsigned char ownarrayswasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x19, 0x08, 0x5e,
+    0x78, 0x00, 0x5e, 0x78, 0x00, 0x5e, 0x78, 0x00, 0x5e, 0x78, 0x00, 0x5e,
+    0x78, 0x00, 0x5e, 0x78, 0x00, 0x5e, 0x78, 0x00, 0x5e, 0x78, 0x00,
+};
+
+enum {                              // what ownhost does after the nested
+    OWN_PASS,                       //   call: pass its status on,
+    OWN_PROBE,                      //   also after other failures,
+    OWN_RETHROW,                    //   or its exception by swashm_throw
+    OWN_UNPAID,                     //   or by status, with no fuel left;
+    OWN_SWALLOW,                    // return OK, ref's callee the next
+    OWN_REF,                        //   time, or now, with a bad funcref;
+    OWN_TRAP,                       // or fail by itself (ownfailure)
+    OWN_BADTHROW,
+    OWN_THROW,
+    OWN_CALL,
+    OWN_CALLRAW,
+    OWN_INST,
+    OWN_LINK,
+    OWN_LIMIT,
+    OWN_ARRAY,
+    OWN_ARRAYLONG,
+    OWN_ARRAYFUEL,
+    OWN_CHARGE,
+    OWN_MISUSE,
+    OWN_OUTER                       // or call go, with OWN_UNPAID, instead
+};
+
+enum { OWNBIG = 600 };              // more slots than x's stack has
+
+static int                ownact;
+static int                ownkind;      // fail's argument
+static int                ownstatus;    //   and the status it ends with
+static swashm_Store      *ownstore;
+static swashm_Module     *ownmod;
+static swashm_Module     *ownhuge;      // more memory than the region
+static swashm_Module     *ownlong;      // a table past the store's limit
+static swashm_Func       *owngo;
+static swashm_Func       *ownfail;
+static swashm_Func       *ownbig;       // of OWNBIG parameters
+static swashm_Tag        *owntag;
+static swashm_Type        owntype;      // $a
+static int                ownfaults;    // the hook's FAULT events,
+static swashm_Func       *ownfault;     //   the last's innermost frame
+static swashm_Val         ownargs[OWNBIG];
+static unsigned long long ownslots[OWNBIG];
+
+static int ownhook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    if (e->event == SWASHM_EV_FAULT) {
+        swashm_DebugFrame fr;
+        EXPECT(swashm_debugframes(e->exec, &fr, 1) > 0);
+        ownfaults++;
+        ownfault = fr.frame.func;
+    }
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+static int ownbare(swashm_Call *call)
+{
+    (void)call;
+    return ownstatus;
+}
+
+// A hook for memories or the GC cage that has no room
+static void *ownrefuse(void *ctx, void *ptr, swashm_Size old,
+                       swashm_Size size, swashm_Size max)
+{
+    (void)ctx;
+    (void)ptr;
+    (void)old;
+    (void)size;
+    (void)max;
+    return 0;
+}
+
+// Fail as act says: from ownhost, or between calls, where call has only
+// its exec
+static int ownfailure(swashm_Call *call, int act)
+{
+    swashm_Exec  *x = call->exec;
+    swashm_Extern none[4];
+    memset(none, 0, sizeof(none));
+    switch (act) {
+    case OWN_TRAP:
+        return swashm_trap(call, S("own"));
+    case OWN_BADTHROW:
+        return swashm_throw(call, 0);
+    case OWN_THROW:
+        return swashm_throw(call, swashm_newexn(ownstore, owntag, 0, 0));
+    case OWN_CALL:                          // no room for the arguments
+        return swashm_call(x, ownbig, ownargs, OWNBIG, 0, 0).status;
+    case OWN_CALLRAW:
+        return swashm_callraw(x, ownbig, ownslots, OWNBIG).status;
+    case OWN_INST:
+        return swashm_instantiate(x, ownhuge, 0, 0).status;
+    case OWN_LINK:
+        return swashm_instantiate(x, ownmod, none, 4).status;
+    case OWN_LIMIT:
+        return swashm_instantiate(x, ownlong, 0, 0).status;
+    case OWN_ARRAY:                         // past gcmax
+        return swashm_newarray(call, owntype, 16000000).status;
+    case OWN_ARRAYLONG:                     // past any cage
+        return swashm_newarray(call, owntype,
+                               (swashm_Size)((size_t)-1/2)).status;
+    case OWN_ARRAYFUEL:                     // (8 + 160000)/32 = 5000 fuel
+        return swashm_newarray(call, owntype, 160000).status;
+    case OWN_CHARGE:
+        return swashm_charge(call, 5000);
+    case OWN_MISUSE:                        // go has no parameters
+        return swashm_call(x, owngo, ownargs, 1, 0, 0).status;
+    }
+    return SWASHM_OK;
+}
+
+static int ownhost(swashm_Call *call)
+{
+    swashm_Exec  *x   = call->exec;
+    swashm_Val    arg = i32v(ownkind);
+    swashm_Result r;
+    if (ownact==OWN_SWALLOW && call->nresults) {
+        call->slots[0] = 1;                 // no function
+        return SWASHM_OK;
+    } else if (ownact == OWN_OUTER) {
+        ownact = OWN_UNPAID;
+        r = swashm_call(x, owngo, 0, 0, 0, 0);
+        EXPECT(r.status==SWASHM_OUTOFFUEL && !r.resumable);
+        return r.status;
+    }
+    r = swashm_call(x, ownfail, &arg, 1, 0, 0);
+    EXPECT(r.status==ownstatus && !r.resumable);
+    switch (ownact) {
+    case OWN_UNPAID:
+        swashm_setfuel(x, 0);
+        return r.status;
+    case OWN_PROBE:
+        EXPECT(ownfailure(call, OWN_CHARGE) == SWASHM_OUTOFFUEL);
+        swashm_setfuel(x, SWASHM_FUELMAX);
+        EXPECT(ownfailure(call, OWN_ARRAY) == SWASHM_OOM);
+        EXPECT(swashm_trap(call, r.message) == SWASHM_TRAP);
+        return r.status;
+    case OWN_PASS:
+        return r.status;
+    case OWN_RETHROW:
+        return swashm_throw(call, r.exn);
+    case OWN_REF:
+        call->slots[0] = 1;
+        return SWASHM_OK;
+    }
+    return ownfailure(call, ownact);
+}
+
+static void test_own(void)
+{
+    static struct {
+        int kind, status, act;
+        char const *message;
+    } cases[] = {
+        {0, SWASHM_TRAP,      OWN_TRAP,      "own"},
+        {0, SWASHM_TRAP,      OWN_REF,
+         "host function returned an invalid reference"},
+        {0, SWASHM_TRAP,      OWN_BADTHROW,
+         "host function threw an invalid exception"},
+        {5, SWASHM_BADCALL,   OWN_BADTHROW,
+         "host function threw an invalid exception"},
+        {1, SWASHM_EXCEPTION, OWN_THROW,     "uncaught exception"},
+        {2, SWASHM_EXHAUSTED, OWN_CALL,      "call stack exhausted"},
+        {2, SWASHM_EXHAUSTED, OWN_CALLRAW,   "call stack exhausted"},
+        {3, SWASHM_OOM,       OWN_INST,      "out of memory"},
+        {3, SWASHM_OOM,       OWN_ARRAY,     "out of memory"},
+        {3, SWASHM_OOM,       OWN_ARRAYLONG, "out of memory"},
+        {5, SWASHM_LINKERR,   OWN_LINK,      "link error"},
+        {5, SWASHM_LIMIT,     OWN_LIMIT,     "implementation limit"},
+        {4, SWASHM_OUTOFFUEL, OWN_ARRAYFUEL, "out of fuel"},
+        {4, SWASHM_OUTOFFUEL, OWN_CHARGE,    "out of fuel"},
+    };
+    swashm_Arena  mem = heapregion(1<<20);
+    swashm_Arena  r   = mem;
+    swashm_Config c;
+    memset(&c, 0, sizeof(c));
+    c.gcmax = 256<<10;
+    swashm_Store     *s = swashm_newstore(&r, &c);
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 4<<10;
+    xc.frames = 16;
+    swashm_Exec *x = swashm_newexec(s, &xc);
+
+    swashm_Type tf = SWASHM_FUNCREF;
+    swashm_Type ti[OWNBIG];
+    for (int i = 0; i < OWNBIG; i++) {
+        ti[i]      = SWASHM_I64;
+        ownargs[i] = typed(SWASHM_I64);
+    }
+    swashm_FuncType *vv = swashm_newfunctype(s, 0, 0, 0, 0);
+    swashm_FuncType *vf = swashm_newfunctype(s, 0, 0, &tf, 1);
+    swashm_FuncType *w8 = swashm_newfunctype(s, ti, 8, 0, 0);
+    swashm_Func     *h  = swashm_newfunc(s, vv, ownhost, 0);
+    swashm_Func     *hr = swashm_newfunc(s, vf, ownhost, 0);
+    swashm_Func     *w  = swashm_newfunc(s, w8, nop, 0);
+    swashm_Func     *b  = swashm_newfunc(s, vv, ownbare, 0);
+    ownstore = s;
+    ownmod   = LOAD(ownwasm);
+    ownhuge  = LOAD(ownhugewasm);
+    ownlong  = LOAD(ownlongwasm);
+    owntag   = swashm_newtag(s, vv);
+    ownbig   = swashm_newfunc(s, swashm_newfunctype(s, ti, OWNBIG, 0, 0),
+                              nop, 0);
+    swashm_Extern imp[4] = {
+        ext(SWASHM_EXTERN_FUNC, h), ext(SWASHM_EXTERN_FUNC, hr),
+        ext(SWASHM_EXTERN_FUNC, w), ext(SWASHM_EXTERN_FUNC, b),
+    };
+    swashm_Result res = swashm_instantiate(x, ownmod, imp, 4);
+    EXPECT(res.status==SWASHM_OK && ownhuge && ownlong && owntag && ownbig);
+    if (!res.instance) {
+        return;
+    }
+    owntype = swashm_storetype(s, ownmod, 0, 1);
+    ownfail = exportfunc(res.instance, "fail");
+    owngo   = exportfunc(res.instance, "go");
+    swashm_Func *ref   = exportfunc(res.instance, "ref");
+    swashm_Func *later = exportfunc(res.instance, "later");
+    swashm_Func *wide  = exportfunc(res.instance, "wide");
+
+    // Each failure of fail passed on, its frames first, then swallowed
+    // and followed by ownhost's own; without a debug hook, then with one
+    swashm_Frame fr[32];
+    swashm_Size  n;
+    for (int i = 0; i < 4*(int)COUNT(cases); i++) {
+        int before = failures;
+        int k      = i/4;
+        int own    = i%2;
+        int hook   = i/2%2;
+        ownkind   = cases[k].kind;
+        ownstatus = cases[k].status;
+        ownact    = own ? cases[k].act : OWN_PASS;
+        ownfaults = 0;
+        swashm_Func *f    = ownact==OWN_REF ? ref : owngo;
+        int          want = ownact==OWN_BADTHROW ? SWASHM_TRAP : ownstatus;
+        swashm_debughook(x, hook ? ownhook : 0, 0);
+        swashm_setfuel(x, ownkind==4 ? 1000 : SWASHM_FUELMAX);
+        res = swashm_call(x, f, 0, 0, 0, 0);
+        n   = swashm_backtrace(x, fr, COUNT(fr));
+        EXPECT(res.status == want);
+        if (own) {
+            EXPECT(n==2 && fr[0].func==(f==ref ? hr : h) && fr[1].func==f);
+            EXPECT(streq(res.message, cases[k].message));
+            EXPECT(want!=SWASHM_TRAP || res.trap==SWASHM_TRAP_HOST);
+            EXPECT(want!=SWASHM_OUTOFFUEL || res.need==5000);
+        } else {
+            EXPECT(n>2 && n<=COUNT(fr) && fr[0].func!=h);
+            EXPECT(n>2 && fr[n-2].func==h && fr[n-1].func==f);
+        }
+        if (hook) {
+            int faults = ownstatus==SWASHM_TRAP || ownstatus==SWASHM_OOM ||
+                         ownstatus==SWASHM_EXHAUSTED;
+            faults += own && (want==SWASHM_TRAP || want==SWASHM_OOM ||
+                              want==SWASHM_EXHAUSTED);
+            EXPECT(ownfaults == faults);
+            EXPECT(!faults || ownfault==fr[0].func);
+        }
+        if (failures != before) {
+            fprintf(stderr, "api: case %d, own %d, hook %d\n", k, own, hook);
+        }
+        swashm_abandon(x);
+    }
+    swashm_debughook(x, 0, 0);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+
+    // A failure passed on after others of ownhost's, with other statuses,
+    // keeps its frames, as does an exception passed on by swashm_throw.
+    // One whose rethrow fuel can't pay stops at the host function, there
+    // and passed on again
+    ownkind   = 2;
+    ownstatus = SWASHM_EXHAUSTED;
+    ownact    = OWN_PROBE;
+    swashm_setfuel(x, 1000);
+    res = swashm_call(x, owngo, 0, 0, 0, 0);
+    n   = swashm_backtrace(x, fr, COUNT(fr));
+    EXPECT(res.status==SWASHM_EXHAUSTED && n>3 && n<=COUNT(fr));
+    EXPECT(fr[0].func==fr[1].func && fr[n-2].func==h);
+    ownkind   = 1;
+    ownstatus = SWASHM_EXCEPTION;
+    ownact    = OWN_RETHROW;
+    res = swashm_call(x, owngo, 0, 0, 0, 0);
+    n   = swashm_backtrace(x, fr, COUNT(fr));
+    EXPECT(res.status==SWASHM_EXCEPTION && n==3);
+    EXPECT(fr[0].func==ownfail && fr[1].func==h && fr[2].func==owngo);
+    ownact = OWN_UNPAID;
+    res = swashm_call(x, owngo, 0, 0, 0, 0);
+    n   = swashm_backtrace(x, fr, COUNT(fr));
+    EXPECT(res.status==SWASHM_OUTOFFUEL && !res.resumable && res.need>0);
+    EXPECT(n==2 && fr[0].func==h && fr[1].func==owngo);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    ownact = OWN_OUTER;
+    res = swashm_call(x, owngo, 0, 0, 0, 0);
+    n   = swashm_backtrace(x, fr, COUNT(fr));
+    EXPECT(res.status==SWASHM_OUTOFFUEL && n==4);
+    EXPECT(fr[0].func==h && fr[1].func==owngo);
+    EXPECT(fr[2].func==h && fr[3].func==owngo);
+    swashm_abandon(x);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+
+    // Misuse changes nothing: its BADCALL, after a nested one, is that
+    ownkind   = 5;
+    ownstatus = SWASHM_BADCALL;
+    ownact    = OWN_MISUSE;
+    res = swashm_call(x, owngo, 0, 0, 0, 0);
+    n   = swashm_backtrace(x, fr, COUNT(fr));
+    EXPECT(res.status==SWASHM_BADCALL && n==4);
+    EXPECT(fr[0].func==b && fr[1].func==ownfail);
+
+    // A failure an earlier host call swallowed is no part of a later
+    // one's: a bad reference, and arguments whose copy (a GC store's)
+    // the stack has no room for, over every small stack
+    ownkind   = 0;
+    ownstatus = SWASHM_TRAP;
+    ownact    = OWN_SWALLOW;
+    res = swashm_call(x, later, 0, 0, 0, 0);
+    n   = swashm_backtrace(x, fr, COUNT(fr));
+    EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_HOST);
+    EXPECT(n==2 && fr[0].func==hr && fr[1].func==later);
+    ownkind   = 2;
+    ownstatus = SWASHM_EXHAUSTED;
+    xc.frames = 8;
+    int atentry = 0;
+    int atcall  = 0;
+    for (int slots = 1; slots <= 64; slots++) {
+        xc.stack = 8*slots;
+        swashm_Exec *t = swashm_newexec(s, &xc);
+        EXPECT(t != 0);
+        res = swashm_call(t, wide, 0, 0, 0, 0);
+        n   = swashm_backtrace(t, fr, COUNT(fr));
+        if (res.status != SWASHM_OK) {
+            EXPECT(res.status==SWASHM_EXHAUSTED && n>0);
+            EXPECT(n<1 || n>32 || fr[n-1].func==wide);
+            EXPECT(n==1 || (n==2 && fr[0].func==w));
+            atentry += n == 1;
+            atcall  += n == 2;
+        }
+    }
+    EXPECT(res.status==SWASHM_OK && atentry>0 && atcall>0);
+
+    // On an exec between calls: a call or an instantiation that fails
+    // before it runs leaves no backtrace, not the last failure's; misuse
+    // and a failed swashm_newarray leave that one
+    static struct { int kind, status, act, want, n; } idle[] = {
+        {0, SWASHM_TRAP,      OWN_CALL,      SWASHM_EXHAUSTED, 0},
+        {0, SWASHM_TRAP,      OWN_CALLRAW,   SWASHM_EXHAUSTED, 0},
+        {0, SWASHM_TRAP,      OWN_INST,      SWASHM_OOM,       0},
+        {0, SWASHM_TRAP,      OWN_LINK,      SWASHM_LINKERR,   0},
+        {0, SWASHM_TRAP,      OWN_LIMIT,     SWASHM_LIMIT,     0},
+        {0, SWASHM_TRAP,      OWN_MISUSE,    SWASHM_BADCALL,   3},
+        {3, SWASHM_OOM,       OWN_ARRAY,     SWASHM_OOM,       3},
+        {4, SWASHM_OUTOFFUEL, OWN_ARRAYFUEL, SWASHM_OUTOFFUEL, 3},
+    };
+    for (int i = 0; i < (int)COUNT(idle); i++) {
+        ownkind   = idle[i].kind;
+        ownstatus = idle[i].status;
+        ownact    = OWN_PASS;
+        swashm_setfuel(x, ownkind==4 ? 1000 : SWASHM_FUELMAX);
+        res = swashm_call(x, owngo, 0, 0, 0, 0);
+        EXPECT(res.status==ownstatus && swashm_backtrace(x, 0, 0)==3);
+        swashm_Call call;
+        memset(&call, 0, sizeof(call));
+        call.exec = x;
+        EXPECT(ownfailure(&call, idle[i].act) == idle[i].want);
+        EXPECT(swashm_backtrace(x, 0, 0) == idle[i].n);
+        swashm_abandon(x);
+    }
+    free(mem.beg);
+
+    // The same with no region left to plan the instance in, and with a
+    // hook that refuses the memory or the cage
+    swashm_Module *arrays = LOAD(ownarrayswasm);
+    ownstatus = SWASHM_BADCALL;
+    for (int i = 0; i < 3; i++) {
+        mem = heapregion(64<<10);
+        r   = mem;
+        memset(&c, 0, sizeof(c));
+        c.alloc   = i==1 ? ownrefuse : 0;
+        c.gcalloc = i==2 ? ownrefuse : 0;
+        s  = swashm_newstore(&r, &c);
+        x  = swashm_newexec(s, &xc);
+        vv = swashm_newfunctype(s, 0, 0, 0, 0);
+        b  = swashm_newfunc(s, vv, ownbare, 0);
+        while (!i && (swashm_newfunc(s, vv, nop, 0) || swashm_newtag(s, vv))) {
+            // fill it
+        }
+        res = swashm_call(x, b, 0, 0, 0, 0);
+        EXPECT(res.status==SWASHM_BADCALL && swashm_backtrace(x, 0, 0)==1);
+        res = swashm_instantiate(x, i==1 ? ownhuge : arrays, 0, 0);
+        EXPECT(res.status==SWASHM_OOM && !res.instance);
+        EXPECT(swashm_backtrace(x, 0, 0) == 0);
+        free(mem.beg);
+    }
 }
 
 
@@ -8753,6 +9263,7 @@ int main(void)
     test_hostfuel();
     test_backtrace();
     test_tailbt();
+    test_own();
     test_misuse();
     test_suspendother();
     test_region();

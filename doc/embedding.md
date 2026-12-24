@@ -1722,14 +1722,24 @@ outer frames are their call instructions. After a stop the innermost
 frame is where the resume goes on: the instruction that runs next, or a
 host function that stopped, which runs again. A stop before the called
 function's first instruction (its entry can't be paid for, or an
-interrupt request was pending) shows that function with offset -1. A
-host function that returns the status of its last nested call, which
+interrupt request was pending) shows that function with offset -1.
+
+A host function that returns the status of its last nested call, which
 failed, passing it on, keeps that call's frames above its own: the
-stack the failure came from. A host function that fails any other way,
-such as after swallowing a nested trap, is itself the innermost frame.
-A successful call or a trapping segment leaves an empty backtrace.
-Failures that run nothing, `LINKERR` and `BADCALL`, leave the previous
-one as it was.
+stack the failure came from. So does one that throws the call's
+exception on with `swashm_throw`. A host function that fails any other
+way is itself the innermost frame, also after swallowing a nested
+failure of the same status: with `swashm_trap`, by throwing another
+exception, or by returning the status it got from `swashm_charge`,
+`swashm_newarray`, or a call or instantiation that failed before it ran
+anything. Any other status, one it makes up or a misused call's
+`BADCALL`, counts as passed on if the last nested call ended with the
+same.
+
+A successful call or a trapping segment leaves an empty backtrace, and
+so does a call or instantiation that fails before it runs anything, with
+`EXHAUSTED`, `OOM`, `LINKERR` or `LIMIT`. Misuse, `BADCALL`, leaves the
+previous one as it was, and a refused `swashm_resume` that of the stop.
 
 A tail call (`return_call`, `return_call_indirect`) replaces its
 caller's frame, so that frame is gone from the backtrace: a Wasm callee

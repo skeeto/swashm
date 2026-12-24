@@ -16,8 +16,10 @@
 // outcome discards the activation's frames by restoring the registers.
 // The exec's stop snapshot, for backtraces, is taken at every outcome
 // but OK, except that a host function passing on the status of its last
-// nested call, which failed, keeps the nested call's (§7.6). Calls into
-// a store from its swashm_Alloc hook are misuse (store.cpp's hookcall).
+// nested call, which failed, keeps the nested call's (§7.6), and dropped
+// by a call or instantiation that fails before it runs (refused). Calls
+// into a store from its swashm_Alloc hook are misuse (store.cpp's
+// hookcall).
 // Owners: M1 reader (loading and module introspection), M2 embed (the
 // rest); M10 embed the exception functions, tags in introspection, and
 // x->exn's and x->noresume's rules in invoke, enter and swashm_resume;
@@ -40,9 +42,13 @@ static b32 isstop(i32 st)
 // (hoststatus sets x->resumehost), the snapshot's target is that host
 // function, the innermost frame. If it passed on the status of its last
 // nested call, which failed, callhost left that call's deeper snapshot,
-// which stays: the stack the failure came from (§7.6). Any activation
-// that ends OK drops the snapshot, so a failure a host function swallowed
-// never shows under a later one. A nested activation's stop can never be
+// which stays: the stack the failure came from (§7.6). Not when st is
+// another status: a nested call's exception, passed on, whose rethrow at
+// the call the fuel can't pay or an interrupt stops. Any activation that
+// ends OK drops the snapshot, so a failure a host function swallowed
+// never shows under a later one, and so do the host function's own
+// failures (hostfailed) and calls that never ran (refused), whose status
+// may be the swallowed one's. A nested activation's stop can never be
 // resumed, so its resume marker goes with it, and so does the collection
 // debt the stop kept (x->debt, M10 and M11): nobody pays it, as for a
 // throw that ends the call (unwind). Nor can a stop unwind marked
@@ -74,7 +80,8 @@ static i32 enter(swashm_Exec *x, i32 d)
     gcleave(x);
     s->depth--;
     swashm_Func *from = x->resumehost;
-    if (st!=SWASHM_OK && (!from || x->stopdepth<=d+1)) {
+    if (st!=SWASHM_OK && (!from || x->stopdepth<=d+1 ||
+                          x->stopstatus!=st)) {
         x->stop        = x->r;
         x->stop.target = from ? from : x->r.target;
         x->stopdepth   = d + 1;
@@ -120,7 +127,7 @@ static i32 invoke(swashm_Exec *x, swashm_Func *f, u64 *args)
 {
     swashm_Store *s = x->store;
     if (s->depth >= s->conf.reentry) {
-        return SWASHM_EXHAUSTED;
+        return refused(x, SWASHM_EXHAUSTED);
     }
     i32 d = x->depth;
     if (d) {
@@ -842,7 +849,7 @@ swashm_Result swashm_call(swashm_Exec *x, swashm_Func *f,
     swashm_Store *s    = x->store;
     u64          *base = x->r.top;
     if (x->stackend-base < callslots(t)) {
-        return outcome(SWASHM_EXHAUSTED);
+        return outcome(refused(x, SWASHM_EXHAUSTED));
     }
     u64 *slot = base;
     for (i32 i = 0; i < nargs; i++) {
@@ -884,7 +891,7 @@ swashm_Result swashm_callraw(swashm_Exec *x, swashm_Func *f,
     }
     u64 *base = x->r.top;
     if (x->stackend-base < need) {
-        return outcome(SWASHM_EXHAUSTED);
+        return outcome(refused(x, SWASHM_EXHAUSTED));
     }
 
     xmov(base, slots, t->pslots*(iz)sizeof(u64));   // slots may be a host
@@ -914,7 +921,8 @@ swashm_Result swashm_resume(swashm_Exec *x)
     }
     swashm_Store *s = x->store;
     if (s->depth >= s->conf.reentry) {
-        return outcome(SWASHM_EXHAUSTED);    // still suspended
+        return outcome(SWASHM_EXHAUSTED);   // still suspended, its stop
+                                            //   and backtrace as they were
     }
     if (x->dbgpast) {                       // M16: past the PROBE it
         x->r.ip   += 2;                     //   suspended at
@@ -1033,9 +1041,11 @@ int swashm_throw(swashm_Call *call, unsigned long long exn)
     }
     swashm_Exec *x = call->exec;
     if (!exnget(&x->store->exns, exn)) {
-        x->trap = SWASHM_TRAP_HOST;     // returned, BADCALL traps with
-        hostmsg(x, badthrowmsg());      //   this (callhostfn)
-        return SWASHM_BADCALL;
+        swashm_trap(call, badthrowmsg());   // returned, BADCALL traps
+        return hostfailed(x, SWASHM_BADCALL);   //   with this (callhostfn)
+    }
+    if (x->exn != exn) {            // else the nested call's, passed on
+        hostfailed(x, SWASHM_EXCEPTION);
     }
     x->exn = exn;                   // a root until it is thrown, caught,
     return SWASHM_EXCEPTION;        //   or the exec runs again
@@ -1175,21 +1185,22 @@ swashm_Object swashm_newarray(swashm_Call *call, swashm_Type type,
     if (len && vtisref((ValType)(elem & 0xff)) && !(elem & VT_NULLABLE)) {
         return r;                   // no default element
     }
-    r.status = SWASHM_OOM;
     u64 size = s->gc.view.tab ? s->gc.view.tab[t->gcrec+GT_SIZE] : 0;
     if (!size || (u64)len>0xffffffffu ||
         (u64)len>(GC_MAXEXT-GC_ARRAYHEADER)/size) {
+        r.status = hostfailed(x, SWASHM_OOM);
         return r;
     }
     u64 fuel = ((GC_ARRAYHEADER + (u64)len*size + GC_GRAIN - 1) &
                 ~(u64)(GC_GRAIN - 1)) / GC_BYTEFUEL;
     if ((i64)fuel > x->fuel) {
         x->need  = (i64)fuel;
-        r.status = SWASHM_OUTOFFUEL;
+        r.status = hostfailed(x, SWASHM_OUTOFFUEL);
         return r;
     }
     u32 w = gcnew(s, t->gcrec, (u32)len);
     if (!w) {
+        r.status = hostfailed(x, SWASHM_OOM);
         return r;
     }
     x->fuel -= (i64)fuel;

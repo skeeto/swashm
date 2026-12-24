@@ -1447,6 +1447,19 @@ static void hostmsg(swashm_Exec *x, swashm_Str s)
     xcpy(x->msg, s.data, s.len);
 }
 
+// The host function running on x failed by itself, with st. If a nested
+// call of its had failed with the same status, callhostfn would take st
+// for that failure passed on, and the snapshot for st's (§7.6): drop it.
+// Between calls (swashm_newarray) nothing is to pass on, and the exec's
+// last snapshot stays.
+static i32 hostfailed(swashm_Exec *x, i32 st)
+{
+    if (x->state==EXEC_RUNNING && x->stopstatus==st) {
+        x->stopdepth = 0;
+    }
+    return st;
+}
+
 // swashm_throw's trap for a bad word (M10), which it records before
 // returning SWASHM_BADCALL: a host function returning that traps with it.
 static swashm_Str badthrowmsg()
@@ -1515,7 +1528,8 @@ static i32 hostresults(swashm_Exec *x, CanonType *t, u64 *args,
         if (code==VT_I32 || code==VT_F32) {
             hostzext(args + slot);
         } else if (!hostref(x->store, t, cv, args[slot])) {
-            x->trap = SWASHM_TRAP_HOST;
+            x->trap      = SWASHM_TRAP_HOST;
+            x->stopdepth = 0;       // it returned OK: no nested failure's
             hostmsg(x, cstr("host function returned an invalid "
                             "reference"));
             return SWASHM_TRAP;
@@ -1681,6 +1695,7 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
         hc.saved = 0;
         if (t->pslots) {
             if (x->stackend-top < t->pslots) {
+                x->stopdepth = 0;   // not one an earlier host call swallowed
                 return SWASHM_EXHAUSTED;
             }
             hc.saved = top;
@@ -1708,8 +1723,9 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     // A nested call that fails takes a fresh stop snapshot, and one that
     // succeeds drops it. If f passes the failure on, returning the same
     // status, the snapshot stays, as where its failure came from. If f
-    // fails alone, or with another status (it swallowed a trap, then
-    // yields), stopdepth 0 has enter() take one at the call (§7.6).
+    // fails alone, with another status (it swallowed a trap, then
+    // yields), or with the same one by itself (hostfailed), stopdepth 0
+    // has enter() take one at the call (§7.6).
     i32 stopdepth = x->stopdepth;
     x->stopdepth  = 0;
     swashm_Func *target = x->r.target;
