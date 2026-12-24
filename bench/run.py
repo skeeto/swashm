@@ -1638,7 +1638,7 @@ def load(args):
         print(f"run.py: {err}", file=sys.stderr)
     if REMOTE:
         check_core()
-    if len(best) != len(mods):
+    if errors:
         return 1
 
     if args.markdown:
@@ -2077,6 +2077,28 @@ def selftest():
                 rs = read_session(path)[2]
                 if rs != {k: slow for k in names}:
                     errs.append(f"cost: {slow} read back as {rs}")
+            # --load: one failed load in a rep is a failure, whatever the
+            # other reps say.
+            ns.load, ns.swashm, ns.build_dir, calls = True, None, d, []
+            ns.swashm_args = "--debug"
+
+            def fake(cmd):
+                calls.append(cmd)
+                bad = len(calls) == 3
+                return 0.1, int(bad), "" if bad else \
+                    "load:     0.000100 s (99.0 MB/s, mean of 9 loads)\n"
+
+            def generate(cmd):
+                with open(cmd[-1], "wb") as f:
+                    f.write(bytes(int(cmd[1])))
+            saved["check"] = check
+            globals().update(run_cpu=fake, check=generate)
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                if load(ns) != 1:
+                    errs.append("load: a failed load passed")
+            if calls[0][1:3] != ["--load-only", "--debug"]:
+                errs.append(f"load: --swashm-args not in {calls[0]}")
         globals().update(saved)
     # An option that the mode would ignore is refused.
     for argv, part in (
@@ -2132,27 +2154,6 @@ def selftest():
             errs.append(f"main: {a}: status {got}")
     sys.argv = argv
     globals().update(saved)
-    # --load passes --swashm-args on.
-    if os.name == "posix":
-        saved = {f: globals()[f] for f in ("run_cpu", "build_swashm", "check")}
-        calls = []
-
-        def fake(cmd):
-            calls.append(cmd)
-            return 0.1, 0, "load:     0.000100 s (99.0 MB/s, mean of 9 loads)\n"
-
-        def generate(cmd):
-            with open(cmd[-1], "wb") as f:
-                f.write(bytes(int(cmd[1])))
-        globals().update(run_cpu=fake, check=generate,
-                         build_swashm=lambda b, *_, **__: b)
-        with tempfile.TemporaryDirectory() as d, \
-                contextlib.redirect_stdout(io.StringIO()):
-            load(parser().parse_args(["--load", "--swashm-args=--debug",
-                                      "--build-dir", d]))
-        globals().update(saved)
-        if calls[0][1:3] != ["--load-only", "--debug"]:
-            errs.append(f"load: --swashm-args not in {calls[0]}")
     # tree_id tells sources apart, whatever their path, and ignores
     # what stage_remote would not copy.
     with tempfile.TemporaryDirectory() as d:

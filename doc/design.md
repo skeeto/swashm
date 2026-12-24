@@ -17077,3 +17077,6 @@ Additions from the review of this design, binding on implementers:
     deep path is too long for one (104 bytes on macOS), and left the
     connection open behind it. M5 cured `run.py` of that and not
     `vshare.py`, which now uses the same `sshctl`.
+  - **`run.py --load` passed with loads that had failed**, since M5, as
+    long as another rep of the same module had not: exit status 0 and a
+    verdict. Now any failure is status 1, as in the other modes.
