@@ -42,11 +42,12 @@
 // offset map so far supplies the earlier pause points, which held none.
 // A map at a cell takes the latest state there: an op's start, at its
 // hook, after its operands; a call's return cell, at the next
-// instruction's step, after its results. A return cell's map keeps its
-// count: an op that would start there with another, since what changed
-// it emitted nothing, gets its own cell (xrefsplit), and fusions that
-// would move one there don't happen (xrefclash), so plain and optimized
-// translations have the same pause points with the same counts.
+// instruction's step, after its results. A return cell keeps its map: an
+// op that would start there with other values, since what changed them
+// emitted nothing, gets its own cell (xrefsplit), and fusions that would
+// move one there don't happen (xrefclash), so plain and optimized
+// translations have the same pause points, whose maps name the same
+// values and count as many.
 //
 // In a GC module (M11, §11.8, owner M11 xlat) the maps are exact: every
 // vtgctraced type is traced, nodes and spans carry patterns (pats,
@@ -438,25 +439,30 @@ static void xrefunmap(Xlat *x, i32 cell)
     }
 }
 
-// Would a map made now cost a collection what map i does? In a GC module
-// if it counts as many values. Elsewhere every traced value has a node,
-// and nothing pushes one without emitting, so if the top node is i's.
+// Does a map made now keep alive what map i does, at the same cost? If
+// its top node is i's: a node that a map names never changes, nor do
+// those below it, and nothing fills their slots again without emitting.
+// In a GC module only if it counts as many values, too, since an alias
+// has no node. The count alone isn't enough: a drop of a temp and a
+// local.get of a traced local leave it as it was, and emit nothing in
+// optimized code. Nodes that differ may still name the same slots, as
+// when an end pushes a call's results again: that costs a cell.
 static b32 xrefsame(Xlat *x, i32 i)
 {
     Xstate *t = x->t;
-    if (t->gc) {
-        return t->mapwasm[i] == xrefcount(x);
+    if (t->gc && t->mapwasm[i]!=xrefcount(x)) {
+        return 0;
     }
     xrefsync(x, x->top);
     return t->maps[i].top == t->reftop;
 }
 
-// A return cell's map counts its caller's values, results included, for
-// a collection while the callee runs (without the results, §11.8); a
-// pause point starting there with another count, as after a drop or an
-// alias's push that emit nothing, would overwrite it, and plain mode,
-// emitting more, keeps both. So such an op first gets a cell of its
-// own: a COPY of slot 0 to itself, fused with nothing.
+// A return cell's map has its caller's values, results included, for a
+// collection while the callee runs (without the results, §11.8); a pause
+// point starting there with others, as after a drop or an alias's push
+// that emit nothing, would overwrite it, and plain mode, emitting more,
+// keeps both. So such an op first gets a cell of its own: a COPY of slot
+// 0 to itself, fused with nothing.
 static void xrefsplit(Xlat *x)
 {
     Xstate *t = x->t;
@@ -471,7 +477,7 @@ static void xrefsplit(Xlat *x)
 }
 
 // Would a pause point moved to cell by a fusion meet a map there with
-// another count (xrefsplit)? Then the fusion is skipped. The cell is one
+// other values (xrefsplit)? Then the fusion is skipped. The cell is one
 // of the last instructions', so few maps lie at or above it.
 static b32 xrefclash(Xlat *x, i32 cell)
 {

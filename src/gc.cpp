@@ -915,9 +915,8 @@ static void gcvisitslots(GcMark *m, swashm_Module *mod, i32 pat, u64 *slots,
 // at or above clip (a call in progress's base, or 0) left alone. Root
 // work in Wasm terms: nlocals + mapwasm - k, k the clipped call's
 // traced values by type (gcvisitregs), never by the node slots past
-// clip, whose layout is the translation's: a return cell's map may be
-// a later op's of the same count (xlat_exn.cpp's xrefsplit). A Code may
-// have maps and no nodes, its traced values all aliases.
+// clip, whose layout is the translation's. A Code may have maps and no
+// nodes, its traced values all aliases.
 static void gcvisitframe(GcMark *m, swashm_Module *mod, Code *c, u64 *fp,
                          i32 cell, u64 *clip, i64 k)
 {

@@ -2619,7 +2619,11 @@ so the region bounds all those of a store's life together (§3.5).
   block. And a collection doesn't pay for the block's cells, which could
   be 128 units (§11.7);
 - a collection of the exceptions where a host function returns to Wasm. In
-  version 2 it was free (§3.8).
+  version 2 it was free (§3.8);
+- a collection of either heap during a call, in a GC module, for a
+  reference that the caller drops once the call is over: it stays alive
+  until then. In version 2 it didn't always, and that depended on the
+  translation (§11.8).
 
 **Regions are Wasm basic blocks.** A region is a maximal run of
 instructions entered only at its first instruction and left only at its
@@ -2658,7 +2662,11 @@ safe's 12.2% overhead on fib.
   ends before its next charge, consumes less (§7.5).
 - **Version stability.** Regions are defined on Wasm, so fusion, imm
   forms and the plain mode don't change any charge. Both translations of
-  a module consume identical fuel (§6.12).
+  a module consume identical fuel (§6.12), if loaded with the same
+  features. With `SWASHM_F_GC` a frame's maps are exact, but without it
+  they may take in what lies between two exnrefs (§11.7), so a module
+  with exceptions can pay more or less for its collections, even one that
+  uses no GC type.
 - **`need` stays small.** A chain never passes a conditional branch, so
   even a slice of 1 makes progress. That fixes perf's livelock with
   65,535-unit prepayments and no `need`.
@@ -7447,6 +7455,20 @@ every traced type, plus:
   translation (§6.12), for both collectors in a GC module, but for a
   frame with a call in progress (next item). Non-GC modules keep M10's
   span counts.
+- **A return cell's map is the call's own.** What comes after the call
+  may drop a reference and push another without emitting a cell, and the
+  next op would start at the return cell, with a map that counts as many
+  values but names others. Such an op gets a cell of its own (`xrefsplit`),
+  or isn't fused into one there (`xrefclash`), unless its map has the same
+  top node as well as the same count (`xrefsame`). Then the two name the
+  same slots, since a node that a map names never changes, and differ in
+  aliases at most, which no map names. It also keeps apart some maps
+  that mean the same to the call, whose results are no part of what a
+  collection looks at then (next item), though their nodes count here. So
+  after `(drop (call $f))`, a `local.get` of a reference that waits below
+  the next pause costs a `COPY`, or a compare its fusion with a `br_if`.
+  Comparing only the nodes below the call's base would save that, and no
+  fuel would change.
 - **A call in progress** (review S2). M10's maps are conservative where
   a callee owns the slots: a return cell's map includes the call's
   results, and a `CALLS` start's map its arguments. While a Wasm callee
@@ -7466,12 +7488,10 @@ every traced type, plus:
   `cvgctraced` (the frame
   above's function type, or the host function's): Wasm terms, so plain
   and optimized still agree. Never the node slots past the base: their
-  layout is the translation's, and a return cell's map may be a later
-  op's of the same count (`xrefsplit`), whose nodes differ between plain
-  and optimized (review maps-xlat-1). Maps are looked up wherever a
-  Code has them (`nrefmaps`), nodes or not: a frame whose traced values
-  are all aliases has maps and no nodes (maps-xlat-2). An innermost
-  frame paused at the
+  layout is the translation's (review maps-xlat-1). Maps are looked up
+  wherever a Code has them (`nrefmaps`), nodes or not: a frame whose
+  traced values are all aliases has maps and no nodes (maps-xlat-2). An
+  innermost frame paused at the
   same cells (a fuel stop at the call's charge, a return cell that
   starts the next `CHARGES` op) traces its whole map: the values there
   are its own. The host's copies of its arguments go stale as any word a
@@ -16723,7 +16743,7 @@ Additions from the review of this design, binding on implementers:
     stop there or during the call that returns to it, took whatever the
     slot held for a reference. One call, with no import and no stop,
     could return a host address, or an `externref` of the module's
-    choice; `xrefclash` compares counts, and they were equal. Now such
+    choice; `xrefclash` compared counts, and they were equal. Now such
     a pair stays apart (`xbrcopy`). No bench kernel loses a `BRCOPY`,
     nor do 60 C, C++, Go and Rust programs (2,006 of them). Neither
     clearing `t->last` in `xrefmatall` (a `nullref` alias as a block's
@@ -18000,3 +18020,15 @@ Additions from the review of this design, binding on implementers:
     again for it. To collect before it runs, where a call can stop, would
     leave each call's last collection to the next one's free entry.
     `test_hostret`, `unit_region`; `fuzz_eh`, `fuzz_gc`, `fuzz_resume`.
+  - **Optimized code could free what a caller drops after a call**, since
+    M11, and so pay for other collections than plain and debug code. After
+    the call a `drop` and a `local.get` of a traced local emit nothing, and
+    the count stays as it was, which was all that `xrefsame` compared: so
+    the next op's map took the place of the call's (§11.8), and a
+    collection during the call freed what was still to be dropped. Nothing
+    could use it, so only fuel told. With an elided cast of an `i31ref`,
+    plain code did so and the others didn't. Now the maps' top nodes must
+    be the same too. That can keep apart maps that mean the same, at a
+    `COPY` each (§11.8): none in the bench kernels, which have 146 maps,
+    and one in the other scripts of `tests/wast`. For a GC compiler's code
+    the cost isn't measured. `gc/livemap.wast`, by its digests.

@@ -2401,9 +2401,10 @@ static void unit_gcspill()
 //     (local.get $p) (call $step n d) (struct.get $s 0)
 //   $step (n, d): (call $a $base n d-1) if d, else (call $f n); dropped
 //   "ret" (k) and "alias" (k): k calls of $r 64 32, or $a $base 64 32
-// In optimized $r the alias leaves no node, so struct.new_default's map
-// lands on the call's return cell (xrefsplit: equal counts) while a
-// plain COPY keeps the result's node there: a waiting frame's k comes
+// In optimized $r the alias leaves no node and emits nothing, so
+// struct.new_default would start at the call's return cell, and its map,
+// which counts as many, take the place of the call's: it gets a cell of
+// its own (xrefsplit), as a plain COPY gives it. A waiting frame's k comes
 // from its callee's type, not from node slots past its call's base. In
 // optimized $a the alias is the only traced value: maps and no nodes,
 // which both collectors must still find.
