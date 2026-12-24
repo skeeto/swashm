@@ -39,7 +39,7 @@
 // way every time. A request that comes during a long host call
 // (poll_oneoff) waits for its return. Fuel that runs out in a host
 // call's own charge, which the library makes no event, stops it there
-// too, outside the hook, with fewer views (onfuel).
+// too, outside the hook, its exec suspended, with the same views (onfuel).
 // Under noDebug, with no sites, the program runs in slices of fuel
 // (start()'s onslice), and requests are answered between them: those
 // that need a stop are refused, since none comes. A failed write means
@@ -1831,7 +1831,7 @@ struct Dap {
     b32           lost;             // framing lost: the run ends once
                                     //   what came before is served
     b32           outside;          // stopped in a host function's charge,
-                                    //   outside the hook: no views
+                                    //   outside the hook
     u8           *chunk;            // dapio's, CHUNK bytes
     swashm_Exec  *exec;             // to pause, once launched
 
@@ -2731,34 +2731,22 @@ static void setexceptionbreakpoints(Dap *d, Req *r)
 }
 
 
-// Views, valid while stopped
+// Views, valid while stopped: in the hook, or outside it on an exec
+// suspended in a host function
 
-// The frames' count: the hook's, or outside it the stop's.
 static iz nframes(Dap *d)
 {
-    return d->outside ? swashm_backtrace(d->exec, 0, 0)
-                      : swashm_debugframes(d->exec, 0, 0);
+    return swashm_debugframes(d->exec, 0, 0);
 }
 
 // The frames, up to cap of them in scratch, where all fit: an exec has
-// 16,384 frame records by default. The count, all. Outside the hook, the
-// stop's, as for modules not for debugging: no locals.
+// 16,384 frame records by default. The count, all.
 static swashm_DebugFrame *frames(Dap *d, iz cap, iz *n)
 {
     iz all = nframes(d);
-    cap     = cap<all ? cap : all;
+    cap    = cap<all ? cap : all;
     swashm_DebugFrame *f = alloc<swashm_DebugFrame>(&d->scratch, cap);
-    if (d->outside) {
-        Arena         tmp = d->scratch;
-        swashm_Frame *b   = alloc<swashm_Frame>(&tmp, cap);
-        swashm_backtrace(d->exec, b, cap);
-        for (iz i = 0; i < cap; i++) {
-            f[i].frame   = b[i];
-            f[i].nlocals = -1;
-        }
-    } else {
-        swashm_debugframes(d->exec, f, cap);
-    }
+    swashm_debugframes(d->exec, f, cap);
     *n = all;
     return f;
 }
@@ -3639,8 +3627,8 @@ static void resume(Dap *d)
 
 static void setstep(Dap *d, i32 how)
 {
-    // Outside the hook, in a host function: every step ends at the next
-    // site, after it returns, as the library allows only INTO there
+    // Outside the hook, in a host function: it calls no Wasm, so every step
+    // ends at the next site, after it returns
     how        = d->outside && how!=SWASHM_STEP_NONE ? SWASHM_STEP_INTO
                                                      : how;
     d->stephow = how;

@@ -2766,13 +2766,36 @@ static void testdap(Fixture *t)
 {"event":"stopped","body":{"reason":"exception","description":"out of fuel: the next step needs 2050"}}
 {"command":"stackTrace","body":{"stackFrames":[{"name":"$fd_write (host)"},{"line":28}]}}
 {"command":"scopes","body":{"scopes":[{"name":"Globals"},{"name":"Fuel"}]}}
-{"command":"scopes","body":{"scopes":[{"name":"Globals"},{"name":"Fuel"}]}}
+{"command":"scopes","body":{"scopes":[{"name":"Locals"},{"name":"Stack"},{"name":"Globals"},{"name":"Fuel"}]}}
 {"command":"evaluate","success":true}
 {"event":"output","body":{"output":"aaaa*"}}
 {"event":"stopped","body":{"reason":"step"}}
 {"command":"stackTrace","body":{"stackFrames":[{"line":29}]}}
 {"command":"scopes","body":{"scopes":[{"name":"Locals"},{"name":"Stack"},{"name":"Globals"},{"name":"Fuel"}]}}
 {"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("fuel in a host call, its caller", "", R"J(
+{"command":"launch","arguments":{"program":"prog/mounts.wasm","mounts":["prog"],"fuel":37}}
+{"command":"configurationDone"}
+{"command":"stackTrace"}
+{"command":"variables","arguments":{"variablesReference":1}}
+{"command":"variables","arguments":{"variablesReference":5}}
+{"command":"variables","arguments":{"variablesReference":6}}
+{"command":"evaluate","arguments":{"expression":"fuel = 100"}}
+{"command":"stepOut"}
+{"command":"variables","arguments":{"variablesReference":2}}
+)J", R"J(
+{"event":"stopped","body":{"reason":"exception","description":"out of fuel: the next step needs 1"}}
+{"command":"stackTrace","body":{"stackFrames":[{"name":"$fd_write (host)"},{"name":"$_start","line":37}]}}
+{"command":"variables","body":{"variables":[]}}
+{"command":"variables","body":{"variables":[{"name":"$fd","value":"3 (0x00000003)"},{"name":"$len","value":"4 (0x00000004)"}]}}
+{"command":"variables","body":{"variables":[]}}
+{"command":"evaluate","success":true}
+{"command":"stepOut","success":true}
+{"event":"output","body":{"output":"prog\n"}}
+{"event":"stopped","body":{"reason":"step"}}
+{"command":"variables","body":{"variables":[{"value":"0 (0x00000000)"}]}}
 )J");
 
     dap("fuel in a host call, declined", "", R"J(

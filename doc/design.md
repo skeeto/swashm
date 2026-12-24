@@ -16629,3 +16629,9 @@ Additions from the review of this design, binding on implementers:
     types', in signatures, block types and values' types. They are now
     `nullref`, `nullfuncref`, `nullexternref` and `nullexnref`, as in the
     text format. `wasi-unit`'s `dap`, "references".
+  - **At a fuel stop in a WASI call no frame had locals or a stack** in
+    the debug adapter, since M15, when the views worked in the hook only,
+    and that stop is outside it: `scopes` offered them for no frame, the
+    calling Wasm's included. Since M16 they work on the suspended exec
+    too, so the adapter reads all its stops the same way, with less code.
+    `wasi-unit`'s `dap`, "fuel in a host call".
