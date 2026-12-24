@@ -3664,7 +3664,8 @@ or on another exec of the same store:
     grants of 1,000, with 200,000 live structs. Left beside the fuel that
     a host function set, until a resume or another nested call, it would
     make an interrupt, which is resumed, change what a program does, and
-    one callback's collection use up what its host gives the next.
+    one callback's collection use up what its host gives the next, even
+    if the host sets the exec's own fuel back in between.
   - `swashm_abandon` and the outermost call's end drop what is left, and
     no later call pays it. A call that is over doesn't stop once more to
     pay: every host would have to expect that.
@@ -5003,7 +5004,8 @@ builds count the work itself, in steps, and hold it against the fuel:
   search's. Both are paid for as far as the fuel goes, whatever becomes of
   the call, and the rest first from the next fuel (§7.5). So a debt with
   fuel left fails by itself, and only a call that has used all its fuel
-  may have done more than that pays for.
+  may have done more than that pays for. (A debug hook that brings a
+  throw less than its `need` leaves both, §11.7; no test's hook does.)
   `refill` is 2,724 steps for each collection of exceptions that charges
   nobody, the host's or a test's. It empties blocks, so throws have to
   fill one of each size class with free cells again; a collection that

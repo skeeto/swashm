@@ -87,9 +87,10 @@ swashm_TestSteps swashm_teststeps(void);
 // call's start (§9.5):
 //   steps <= SWASHM_STEPFUEL * (fuel used + debt) + refill +
 //            SWASHM_STEPBASE
-// and debt is above 0 only if no fuel is left. The next fuel pays it first,
+// and debt is above 0 only if no fuel is left, but for what a debug hook
+// brings when that is less than a throw needs. The next fuel pays it first,
 // until the exec's outermost call ends. Nobody pays what is left then: at
-// most a collection, or a frame's search, for each of the exec's calls that
+// most a collection and a frame's search for each of the exec's calls that
 // was open when the fuel ran out. Only calls in a row of a host function
 // with dozens of parameters and results can break this, whose number is up
 // to the host (§9.5). The most that a unit buys is 8 of a collection's

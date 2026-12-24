@@ -719,7 +719,10 @@ left, and the exec owes the rest: whatever fuel it gets next, from a
 resume, the host function or a debug hook, goes there first, and `need`
 includes it. So a host function may swallow such a status, and Wasm go
 on, but not without paying, however small the quanta. Only what is still
-owed when the outermost call ends or is abandoned is forgotten.
+owed when the outermost call ends or is abandoned is forgotten. A host
+function that gives each of several nested calls a budget of its own
+should set the exec's own fuel back after each one: what the call still
+owes is then paid from that, and not from the next call's budget.
 
 That makes cooperative scheduling straightforward: run each guest for a
 quantum of fuel, then switch. A step may need more than a quantum (a

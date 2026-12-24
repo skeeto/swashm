@@ -6,8 +6,8 @@
 ;; go through the frames by the same maps. Up to 0.5.0 one tested each slot
 ;; between a frame's first exnref and its last, for the one unit of fuel
 ;; that the frame costs: 6.5 steps a unit here, and 350 in frames of 996
-;; parameters. Each 16th exception here makes a collection, 10 in all, that
-;; goes through frames, each
+;; parameters. Each 16th exception here makes a collection, 9 in params and
+;; 10 in held, that goes through frames, each
 ;;   - params: with a reference before and one after 50 v128 parameters;
 ;;   - held: with two results of a call, before and after 50 v128s, twice.
 ;;
