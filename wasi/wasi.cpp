@@ -1255,7 +1255,11 @@ static i32 fdfilestatsettimes(Wasi *w, Mem, Arena a, u64 *args)
 }
 
 // A guest iovec array as host buffers, up to IOVMAX of them and IOCAP
-// bytes in all: a short read or write is always allowed.
+// bytes in all: a short read or write is always allowed. Each entry costs
+// a unit of fuel, whatever comes, and before it's read, as there may be
+// 2^29 that are empty. They are paid for IOVMAX at a time, and then for
+// as many as so far: a call that runs out of fuel begins anew, so with
+// even steps a long array would take forever in slices.
 enum {
     IOVMAX = 1024,
     IOCAP  = 1<<30,
@@ -1265,21 +1269,29 @@ struct Iovs {
     Iov *v;
     i32  n;
     u64  total;
-    u64  scanned;                   // entries examined, for fuel
     i32  err;
 };
 
-static Iovs getiovs(Mem m, Arena *a, u32 ptr, u32 n)
+static Iovs getiovs(Wasi *w, Mem m, Arena *a, u32 ptr, u32 n)
 {
     Iovs r = {};
     if (!inrange(m, ptr, (u64)n*8)) {
         r.err = E_FAULT;
         return r;
     }
-    i32 cap = n<IOVMAX ? (i32)n : IOVMAX;
+    i32 cap  = n<IOVMAX ? (i32)n : IOVMAX;
+    u32 paid = 0;
     r.v = alloc<Iov>(a, cap);
     for (u32 i = 0; i<n && r.n<cap && r.total<IOCAP; i++) {
-        r.scanned++;
+        if (i == paid) {
+            u32 step = paid<IOVMAX ? (u32)IOVMAX : paid;
+            step  = step<n-paid ? step : n-paid;
+            r.err = charge(w, (u64)step<<5);
+            if (r.err) {
+                return r;
+            }
+            paid += step;
+        }
         u8 *p   = m.base + ptr + 8*(u64)i;
         u32 buf = ld32(p);
         u64 len = ld32(p+4);
@@ -1314,17 +1326,16 @@ static i32 fdio(Wasi *w, Mem m, Arena a, u64 *args, b32 put, b32 at)
     } else if (at && off>(u64)-1>>1) {
         return E_INVAL;
     }
-    Iovs v = getiovs(m, &a, (u32)args[1], (u32)args[2]);
-    i32  e = charge(w, v.scanned<<5);   // a unit per entry, whatever comes
-    if (e) {
-        return e;
-    } else if (v.err) {
+    Iovs v = getiovs(w, m, &a, (u32)args[1], (u32)args[2]);
+    if (v.err) {
         return v.err;
     } else if (!inrange(m, out, 4)) {
         return E_FAULT;
     } else if (put && f->ro) {
         return E_ROFS;
-    } else if ((e = charge(w, v.total))) {
+    }
+    i32 e = charge(w, v.total);
+    if (e) {
         return e;
     }
     Count c = {};

@@ -1,0 +1,9 @@
+{
+  "options": [
+    "-f",
+    "1000"
+  ],
+  "trap": true,
+  "stderr": "swashm-wasi: out of fuel (the next step needs 1024)\n",
+  "wasmtime": false
+}

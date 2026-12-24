@@ -17204,3 +17204,12 @@ Additions from the review of this design, binding on implementers:
     platform, as `EINVAL`, on a `-r` mount too, and never passes on both
     flags. So the Windows layer's own check is gone, and the in-memory
     platform traps on them. `wasi-unit`'s `paths`, `wasi-test/create`.
+  - **A call read all its iovecs before it paid for them**, since 0.3.0.
+    An array can have 2^29, and empty ones don't count toward the 1,024
+    that a read or write takes. So `fd_write` with 2^28 of them and 10
+    units of fuel went through 2 GiB, for 0.25 s, before the program was
+    stopped. Now `getiovs` pays before it reads: for 1,024, then for as
+    many as so far, as long as there's use for more. Even steps wouldn't
+    do. A call out of fuel begins anew, so in slices of fuel, which
+    `--dap` gives a run with `noDebug`, that array would take hours.
+    `wasi-unit`'s `iovs`, `wasi-test/iovs`.

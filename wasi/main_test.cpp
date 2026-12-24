@@ -1172,7 +1172,8 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/values.wasm", {dap_values, countof(dap_values)}},
         {"prog/spin.wasm",   {dap_spin,   countof(dap_spin)}},
         {"prog/start.wasm",  {dap_start,  countof(dap_start)}},
-        {"prog/seek.wasm",   {dap_seek,   countof(dap_seek)}},  // seekfuel's
+        {"prog/seek.wasm",   {dap_seek,   countof(dap_seek)}},  // runfuel's
+        {"prog/iovs.wasm",   {dap_iovs,   countof(dap_iovs)}},  //   too
         {"prog/trap.wasm",   {dap_trap,   countof(dap_trap)}},
         {"prog/renum.wasm",  {dap_renum,  countof(dap_renum)}},
         {"prog/split.wasm",  {dap_split,  countof(dap_split)}},
@@ -2090,42 +2091,50 @@ static i32 removeall(Fixture *t, u32 dir, u32 n)
     return count;
 }
 
-// The fuel that seek.wasm takes to run on /mount/many, each stop out of it
-// given as much as the next step needs, or all that it can take at once.
-static i64 seekfuel(Fixture *t, b32 stops)
+struct Run {
+    i64 fuel;                       // what the program took
+    i32 stops;                      // how often it was out of it
+};
+
+// Run a program on /mount/many, begun with this much fuel, and then at each
+// stop given as much as the next step needs.
+static Run runfuel(Fixture *t, Str wasm, i64 fuel)
 {
+    Run     run   = {};
     Mount   mount = {"/mount/many", "/", 0};
     Options o     = {};
     o.mounts  = &mount;
     o.nmounts = 1;
-    o.fuel    = stops ? 0 : 1<<20;
+    o.fuel    = fuel;
     o.region  = (iz)8 << 20;
-    o.path    = "seek.wasm";
+    o.path    = "prog.wasm";
     pooluse   = 0;
     Arena a   = t->w->perm;
     Buf  *err = newbuf(&a, t->os, 256);
     Wasi *w   = newwasi(t->os, a, &o, t->w->scratch, err, 0);
     Program p = {};
     p.w = w;
-    expect(setup(&p, &o, {dap_seek, countof(dap_seek)}, 0, err), -1);
+    expect(setup(&p, &o, wasm, 0, err), -1);
 
     swashm_Extern externs[2];
-    swashm_Result r = swashm_resolve(p.linker, p.module, externs, 2);
-    r = swashm_instantiate(p.exec, p.module, externs, 2);
-    swashm_Extern mem = swashm_export(r.instance, swashm_str("memory"));
-    swashm_Extern run = swashm_export(r.instance, swashm_str("_start"));
+    iz            n = swashm_importcount(p.module);
+    swashm_Result r = swashm_resolve(p.linker, p.module, externs, n);
+    r = swashm_instantiate(p.exec, p.module, externs, n);
+    swashm_Extern mem   = swashm_export(r.instance, swashm_str("memory"));
+    swashm_Extern start = swashm_export(r.instance, swashm_str("_start"));
     w->memory = mem.as.memory;
-    i64 given = o.fuel;
-    r = runslices(&p, swashm_call(p.exec, run.as.func, 0, 0, 0, 0));
-    while (r.status==SWASHM_OUTOFFUEL && r.resumable) {
-        given += r.need;
+    run.fuel  = o.fuel;
+    r = runslices(&p, swashm_call(p.exec, start.as.func, 0, 0, 0, 0));
+    while (r.status==SWASHM_OUTOFFUEL && r.resumable && run.stops<10000) {
+        run.fuel += r.need;
+        run.stops++;
         swashm_setfuel(p.exec, swashm_fuel(p.exec) + r.need);
         r = runslices(&p, swashm_resume(p.exec));
     }
     expect(r.status, SWASHM_OK);
-    i64 left = swashm_fuel(p.exec);
+    run.fuel -= swashm_fuel(p.exec);
     closefd(w, 3);                  // not the streams, which it shares
-    return given - left;
+    return run;
 }
 
 // A listing read from any cookie. Each entry on the way there costs a unit
@@ -2175,9 +2184,62 @@ static void testcookies(Fixture *t)
     // The same total, whether or not the fuel runs out on the way: 2,395
     // entries, 4 times 16 to open it, and 9 calls, besides what Wasm takes
     mkmany(t, "mount/many/", 1000, 4);
-    i64 fuel = seekfuel(t, 0);
+    Str seek = {dap_seek, countof(dap_seek)};
+    i64 fuel = runfuel(t, seek, 1<<20).fuel;
     expect(fuel > 2395+64+9, 1);
-    expect(seekfuel(t, 1), fuel);
+    expect(runfuel(t, seek, 0).fuel, fuel);
+}
+
+// Each iovec is paid for, whatever is in it: all of them up to 1,024, and
+// of more as many as it takes to fill that many buffers, in steps.
+static void testiovs(Fixture *t)
+{
+    u32 fd;
+    expect(wopen(t, 3, "file", 0, 0, R_FD_READ|R_FD_SEEK, 0, &fd), 0);
+    struct {
+        u32 n;
+        u32 empty;                  // the first ones. The rest have a byte
+        i64 fuel;
+    } reads[] = {
+        {0,    0,    0},
+        {1,    1,    1},
+        {1000, 1000, 1000},
+        {3000, 3000, 3000},
+        {6000, 6000, 6000},
+        {3000, 0,    1024+32},
+        {3000, 100,  1024*2+32},
+        {6000, 2000, 1024*4+32},
+    };
+    for (iz i = 0; i < countof(reads); i++) {
+        for (u32 k = 0; k < reads[i].n; k++) {
+            st32(t->m.base+IOV+8*k+0, BUF);
+            st32(t->m.base+IOV+8*k+4, k>=reads[i].empty);
+        }
+        i64 spent = t->w->spent;
+        expect(simplefd(t, fdpread, fd, IOV, reads[i].n, 0), 0);
+        expect(t->w->spent - spent, reads[i].fuel);
+    }
+
+    // None is read before it's paid for: the first is out of bounds here,
+    // which a call that can't pay for it doesn't get to see
+    Arena       a      = t->w->scratch;
+    swashm_Call nofuel = {};        // any charge to it fails
+    st32(t->m.base+IOV+4, 0xffffffff);
+    expect(getiovs(t->w, t->m, &a, IOV, 1).err, E_FAULT);
+    t->w->call = &nofuel;
+    expect(getiovs(t->w, t->m, &a, IOV, 1).err, STOP_FUEL);
+    t->w->call      = 0;
+    t->w->outoffuel = 0;
+
+    // But they aren't paid for so few at a time that a long array takes a
+    // run for each few
+    mkmount(t->os, "mount/many");
+    Str iovs = {dap_iovs, countof(dap_iovs)};
+    Run once = runfuel(t, iovs, 1<<20);
+    Run many = runfuel(t, iovs, 0);
+    expect(once.fuel > 1<<17, 1);
+    expect(many.fuel, once.fuel);
+    expect(many.stops>8 && many.stops<20, 1);
 }
 
 static void testmisc(Fixture *t)
@@ -3667,6 +3729,7 @@ int main()
         {"sync",     testsync},
         {"readdir",  testreaddir},
         {"cookies",  testcookies},
+        {"iovs",     testiovs},
         {"misc",     testmisc},
         {"options",  testoptions},
         {"dap",      testdap},
