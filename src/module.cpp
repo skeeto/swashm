@@ -2545,6 +2545,34 @@ static void debugfinish(swashm_Module *m, Arena *perm, swashm_Str wasm,
     }
 }
 
+// codeat's index: the defined functions' IR in blocks of a power of two
+// bytes, the smallest that makes no more blocks than functions. Few
+// functions don't need one. 0 on OOM.
+static b32 codeindex(swashm_Module *m, Arena *perm)
+{
+    i32 n = m->nfuncs - m->nfuncimports;
+    if (n < 8) {
+        return 1;
+    }
+    uptr first = (uptr)m->codes[0].ir;
+    uptr span  = (uptr)m->codes[n-1].ir - first;
+    i32  shift = 0;
+    for (; span>>shift >= (uptr)n; shift++) {}
+    iz   blocks = (iz)(span>>shift) + 1;
+    u32 *idx    = make<u32>(perm, blocks+1);
+    if (!idx) {
+        return 0;
+    }
+    i32 k = 0;
+    for (iz b = 0; b <= blocks; b++) {
+        for (; k<n && (uptr)m->codes[k].ir-first<=(uptr)b<<shift; k++) {}
+        idx[b] = (u32)k;
+    }
+    m->codeidx   = idx;
+    m->codeshift = shift;
+    return 1;
+}
+
 static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
                               swashm_LoadConfig conf)
 {
@@ -2612,6 +2640,9 @@ static swashm_Load loadmodule(Arena *perm, Arena scratch, swashm_Str wasm,
     }
     if (!e.status && m->debug) {
         debugfinish(m, perm, wasm, d.code, &e);
+    }
+    if (!e.status && !codeindex(m, perm)) {
+        fail(&e, SWASHM_OOM, "out of memory");
     }
     if (!e.status) {
         for (i32 i = 0; i < d.ndefined; i++) {

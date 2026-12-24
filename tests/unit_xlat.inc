@@ -3421,6 +3421,59 @@ static void unit_xexnperm()
     }
 }
 
+// codeat for every cell of a module's IR, those between two functions'
+// and around them all too, with and without codeindex's table, functions
+// of about one size or one much longer than the rest.
+static void unit_codeindex()
+{
+    static i32 const nfuncs[] = {1, 2, 7, 8, 9, 100, 1000};
+    for (i32 i = 0; i < 2*countof(nfuncs); i++) {
+        i32     n = nfuncs[i/2];
+        UnitMod b = {};
+        b.buf = unitbuf;
+        b.cap = countof(unitbuf);
+        for (i32 k = 0; k < 8; k++) {
+            umbyte(&b, (u8)WASMHDR[k]);
+        }
+        umvec(&b, 1, 1, "\x60\x01\x7f\x00", 4);
+        umvec(&b, 3, n, "\x00", 1);
+        umbegin(&b, 10);
+        umu32(&b, (u32)n);
+        for (i32 f = 0; f < n; f++) {
+            i32 k = i&1 && f==n/2 ? 3000 : f*7%11;
+            umu32(&b, (u32)(2 + 4*k));
+            umbyte(&b, 0);
+            for (; k; k--) {                // local.get 0  i32.eqz  drop
+                umbyte(&b, 0x20);
+                umbyte(&b, 0x00);
+                umbyte(&b, 0x45);
+                umbyte(&b, 0x1a);
+            }
+            umbyte(&b, 0x0b);
+        }
+        umend(&b);
+        expect(b.len < b.cap);
+
+        swashm_Arena perm = {unit_vmem, unit_vmem+countof(unit_vmem)};
+        swashm_Load  r    = swashm_load(&perm, swashm_Arena{},
+                                        swashm_Str{b.buf, b.len}, 0);
+        expect(unitverdict(r, SWASHM_OK, ""));
+        if (!r.module) {
+            return;
+        }
+        Code *c   = r.module->codes;
+        i32   at  = -1;
+        i32   bad = 0;
+        expect(!r.module->codeidx == (n < 8));
+        for (Cell *ip = c->ir-8; ip < c[n-1].ir+c[n-1].len+8; ip++) {
+            at += at+1<n && c[at+1].ir==ip;
+            Code *want = at>=0 && ip<c[at].ir+c[at].len ? c+at : 0;
+            bad += codeat(r.module, ip) != want;
+        }
+        expect(at==n-1 && !bad);
+    }
+}
+
 // GC modules (M11, §11.8): exact maps, through the validator with
 // externref values, which a GC module traces, and the GC ops through
 // their hooks, whose IR is inspected unfinished until the verifier
@@ -4066,6 +4119,7 @@ static void unit_xlat()
         unit_xexn();
         unit_xexnret();
         unit_xexnperm();
+    unit_codeindex();
         unit_xgc();
     }
 }

@@ -1523,6 +1523,7 @@ struct swashm_Module {
     i32         nimports;   Import    *imports;
     i32         nfuncs,     nfuncimports;     u32       *functypes;
     Code       *codes;                        // [nfuncs - nfuncimports]
+    u32        *codeidx;    i32 codeshift;    // codes by IR address (§6.14)
     i32         ntables,    ntableimports;    TableDef  *tables;
     i32         nmems,      nmemimports;      Limits    *mems;
     i32         nglobals,   nglobalimports;   GlobalDef *globals;
@@ -3093,7 +3094,13 @@ module. Each function's IR is built in place at the front of perm, in
 function order (§3.2), so `m->codes[i].ir` increases with i, which the
 linker affirms.
 A binary search over `m->codes` then finds the function containing any
-cell. Backtraces and the 3.0 throw search (§11.7) use it.
+cell (`codeat`). Backtraces use it, and for every frame they pass the
+3.0 throw search (§11.7) and the collectors, so from 8 functions on an
+index narrows it: `codeindex` cuts the module's IR at load into blocks of
+the least power of two bytes that makes no more blocks than functions,
+and keeps, for each block's start, how many functions start by it. The
+search is left with those that start in one block, one or none where
+functions are of about one size. That is 4 bytes a function in perm.
 
 
 ## 7. Interpreter
@@ -15784,3 +15791,8 @@ Additions from the review of this design, binding on implementers:
     0.5 ns per 32 bytes, which are what a unit of fuel pays for, and no
     loss from 1 element on. `run()` compiles to the same code.
     `unit_gcsplat`.
+  - **An index finds a frame's function** (§6.14). For every frame that a
+    throw or a collection passes, `codeat` searched all of the module's
+    functions: a throw through 8 frames took 60 ns with 20 functions,
+    140 with 1,000 and 220 with 20,000. With `codeindex` it takes 40 with
+    any of these. `unit_codeindex`.

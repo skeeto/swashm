@@ -772,6 +772,8 @@ struct ModuleObj {
     i32         nimports;   Import    *imports;
     i32         nfuncs,     nfuncimports;     u32       *functypes;
     Code       *codes;                        // [nfuncs - nfuncimports]
+    u32        *codeidx;    i32 codeshift;    // codeat's index of codes by
+                                               //   blocks of their IR, or 0
     i32         ntables,    ntableimports;    TableDef  *tables;
     i32         nmems,      nmemimports;      Limits    *mems;
     i32         nglobals,   nglobalimports;   GlobalDef *globals;
@@ -819,7 +821,12 @@ namespace swashm_internal {
 
 // The Code whose IR holds ip, or 0 (the exec stub, or no module). Each
 // body's IR is built at perm->beg in turn, so codes[i].ir increases with
-// i (§6.14). For offsets and backtraces, and run()'s SWASHM_TEST checks.
+// i (§6.14). For offsets and backtraces, and run()'s SWASHM_TEST checks,
+// and once per frame of a throw or a collection, for which codeindex
+// (module.cpp) cut the IR into about as many blocks of 1 << codeshift
+// bytes as there are functions: codeidx[b] is how many codes start by
+// the start of block b, so those that start by ip are at least that
+// many, and at most codeidx[b+1].
 [[maybe_unused]] static Code *codeat(swashm_Module *m, Cell *ip)
 {
     if (!m) {
@@ -827,6 +834,19 @@ namespace swashm_internal {
     }
     i32 lo = 0;
     i32 hi = m->nfuncs - m->nfuncimports;
+    if (m->codeidx) {
+        uptr first = (uptr)m->codes[0].ir;
+        uptr last  = (uptr)m->codes[hi-1].ir;
+        if ((uptr)ip < first) {
+            return 0;
+        } else if ((uptr)ip < last) {
+            uptr b = ((uptr)ip - first) >> m->codeshift;
+            lo = (i32)m->codeidx[b];
+            hi = (i32)m->codeidx[b+1];
+        } else {
+            lo = hi;
+        }
+    }
     while (lo < hi) {                       // the first code past ip
         i32 mid = lo + (hi - lo)/2;
         if ((uptr)m->codes[mid].ir <= (uptr)ip) {
