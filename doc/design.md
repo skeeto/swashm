@@ -248,7 +248,8 @@ tests/wast/gc/          swashm's GC scripts: fuel, collections, limits,
 
 fuzz/smith.cpp          generator of valid modules, with fuel twin;
 fuzz/smith_*.cpp          per-area fragments (core, simd, tail, mem,
-                          refs, exn, gc)
+                          refs, exn, gc); smith_debug.cpp, the hook and
+                          driver of fuzz_run's and fuzz_gc's debug runs
 fuzz/fuzz_*.cpp         targets (§9.5), fuzz_validdiff included;
                         fuzz/main_fuzz.cpp drives AFL++ and corpus replay
 fuzz/slowverify.cpp     independent IR checker for fuzz_verify
@@ -4930,7 +4931,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_validdiff` (M1) | raw bytes | `swashm_load`'s verdict and category (malformed or invalid) equal libwabt's reader and validator cut back to 2.0; built only with `SWASHM_FUZZ_WABT` |
 | `fuzz_api` (M4) | a smith module and an API script | a region store and a hooked store driven through the linker and `swashm_callraw` agree; misuse gets its documented status, never a crash |
 | `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized |
-| `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three, dead exceptions collected first, as before every major (§11.8); fuel equal in the first three, and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`) |
+| `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three, dead exceptions collected first, as before every major (§11.8); fuel equal in the first two, and in the sliced one unless it collects at its stops (below), and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`); the review of 2026-12-23: for three inputs in four the sliced store collects at each of its stops (major, minor, or by turns with the exception heap), many of them at one charge after another; for half, a store with the debug load joins, its hook and driver `fuzz_run`'s, and collects where it suspends, at any site; and for half, the 4 KiB `gcyoung` is every store's but the fifth, so those that agree on fuel do so on that of many collections |
 | `fuzz_dap` (M15; `wasi/`, with `SWASHM_WASI`) | a `--dap` session: requests from templates whose numbers, names, offsets and expressions the input picks, raw bodies and raw bytes, delivered in chunks of a size it picks, over main_test's programs but the endless one, and over a program it makes from one of those, with up to seven bytes changed and a name section of its own bytes; an allocation may fail | swashm-wasi's adapter on its in-memory platform, which traps on misuse of the lock, the condition variable and the threads (the reader alone reads, the program's thread alone writes); exit status 0, or 125 when a failed allocation kept the adapter from starting; output framed, every body JSON, seqs from 1 in order |
 | `fuzz_wasi` (`wasi/`, with `SWASHM_WASI`) | operations: guest memory writes and calls of the 46 WASI functions, with names from a dictionary of escapes and symlinks, and pipes or files as the standard streams | swashm-wasi's core on its in-memory platform (`wasi/main_test.cpp`), which traps on any misuse of the platform API (a name that isn't one component, a node outside the mounts, a closed handle); every errno in range; no handle left open at the end |
 
@@ -7962,7 +7963,7 @@ runner counts a stop that spent no fuel since a grant of its need as a
 stall, also at a bulk op that collects first: its rerun stops once more,
 but has paid for that as far as the grant went (§7.5). What stress mode
 can't reach, the map of a cell that pauses only for a charge,
-`--gcstops` does (§9.2).
+`--gcstops` does (§9.2), and `fuzz_gc`'s sliced and debug stores (§9.5).
 
 **`gcverify`'s generational checks** (heap): `GC_PAD` ≤ old ≤ ext ≤
 limit ≤ claim, each 0 mod `GC_GRAIN` (contract: written), the region's
@@ -17273,3 +17274,15 @@ Additions from the review of this design, binding on implementers:
     at one place every other passes: an allocation that has to collect
     does it again after each collection there, for a debt that the grant
     didn't cover, and one in `storage.wast` went round 221,000 times.
+  - **The same in `fuzz_gc`.** Its sliced store S only stopped, and never
+    collected there; now it does for three inputs in four, at up to 96
+    charges a call one after another as well as at its random stops. It
+    never loaded for debugging, either: for half the inputs it has a
+    store D now, driven as `fuzz_run`'s (`smith_debug.cpp`), which also
+    checks every GC word in the views and collects where it suspends, so
+    at any instruction. Each is compared with the others but for fuel.
+    That is no slower: execs' stacks are 256 KiB instead of 1 MiB,
+    whose zeroing took 40% of a small input's time, so an input takes 4%
+    fewer instructions over the corpus, and a third fewer from an empty
+    one. A limit on what such collections cost an input (`STOPWORK`) also
+    halves `fuzz_eh`'s time over its corpus.

@@ -2329,6 +2329,16 @@ static b32 isgcval(swashm_Type t)
            ((c>=SWASHM_ARRAYREF && c<=SWASHM_ANYREF) || c==SWASHM_NULLREF);
 }
 
+// Whether t, relative to the store of inst, is (ref $t) or (ref null $t)
+// of a struct or array type of inst's module
+[[maybe_unused]]
+static b32 isgcconc(swashm_Instance *inst, swashm_Type t)
+{
+    swashm_Size i = t&SWASHM_CONCRETE ? swashm_moduletypeof(inst, t) : -1;
+    return i>=0 && swashm_moduletype(swashm_moduleof(inst), i).kind !=
+                   SWASHM_DEF_FUNC;
+}
+
 // A GC or externref word as a key: null, an i31 and a host reference
 // as themselves, an object as 8, since heaps that collected at other
 // times give one object other words (fuzz_gc compares objects through
@@ -2836,6 +2846,7 @@ static swashm_Tag *hosttag(Run *r);
 
 struct RunConfig {
     swashm_ExecConfig exec;
+    swashm_ExecConfig side;         // the side exec's, zero for defaults
     b32               sameexec;
     b32               yields;
     i64               fuel;         // for the start function
@@ -3019,7 +3030,7 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
         return SETUP_FAIL;
     }
     r->x    = swashm_newexec(r->store, &rc->exec);
-    r->side = swashm_newexec(r->store, 0);
+    r->side = swashm_newexec(r->store, &rc->side);
     if (!r->x || !r->side) {
         return SETUP_FAIL;
     }
@@ -3518,13 +3529,13 @@ static u64 statehash(Run *r)
 // scribbled funcref naming a stale function of an earlier input, which
 // did not reproduce alone. Stale objects within one input remain, as
 // that input's own sequence makes them. Slots 0-3 are REGION bytes
-// (regionblock), slot 4 any size (fuzz_api's PREGION), slot 5 another
-// (fuzz_gc's H, M13). On POSIX a scrub maps fresh pages over the block,
-// which costs only the pages the input touched (a memset of every block
-// cost chaos and gc replays 23% and 40%); elsewhere it is a memset. ASan
-// builds unpoison it, as a new store would: the last store poisoned its
-// abandoned blocks and its GC cage's free part, and the shadow outlives
-// the pages.
+// (regionblock), slot 4 any size (fuzz_api's PREGION), slots 5 and 6
+// others (fuzz_gc's H, M13, and D). On POSIX a scrub maps fresh pages
+// over the block, which costs only the pages the input touched (a memset
+// of every block cost chaos and gc replays 23% and 40%); elsewhere it is
+// a memset. ASan builds unpoison it, as a new store would: the last store
+// poisoned its abandoned blocks and its GC cage's free part, and the
+// shadow outlives the pages.
 #if defined(__SANITIZE_ADDRESS__)
 #  define SMITH_ASAN 1
 #elif defined(__has_feature)
@@ -3561,9 +3572,9 @@ static u8 *freshpages(u8 *p, iz size)
 #endif
 
 struct Blocks {
-    u8 *data[6];
-    iz  size[6];
-    i64 seen[6];                    // the input that last used it
+    u8 *data[7];
+    iz  size[7];
+    i64 seen[7];                    // the input that last used it
     i64 input;                      // inputs started (inputarena)
 };
 static Blocks regionblocks;
@@ -3753,15 +3764,57 @@ static swashm_Result settle(Run *r, swashm_Result res)
     return res;
 }
 
+// What a run collects at its stops, whose stopped frames, or arguments
+// of a call stopped at entry, are then roots: nothing; its exception
+// heap (M10); or its GC heap, verified after, by a major collection,
+// after one of the exceptions as in gcmajor, by a minor one, or by each
+// of the three in turn. Stress mode collects at allocations alone, so it
+// never reads the map of a cell where only a charge or a debug site
+// pauses. Returns what it cost: the collector's work, and a unit for
+// each frame and for 8 live bytes, which the verifier goes through.
+enum { SC_NONE, SC_EXN, SC_MAJOR, SC_MINOR, SC_TURNS };
+
+[[maybe_unused]]
+static i64 stopcollect(Run *r, i32 how, i32 *turn)
+{
+    i64 cost = swashm_backtrace(r->x, 0, 0);
+    if (how == SC_TURNS) {
+        how = SC_EXN + (*turn)++%3;
+    }
+    if (how != SC_MINOR) {
+        cost += swashm_testcollect(r->store).work;
+    }
+    if (how == SC_EXN) {
+        return cost;
+    }
+    swashm_TestGc t = how==SC_MAJOR ? swashm_testgc(r->store)
+                                    : swashm_testgcminor(r->store);
+    check(!!t.verified, "the GC heap failed to verify at a stop");
+    return cost + t.work + t.livebytes/8;
+}
+
 // Fuel handed out in pieces, with interrupts: the sliced side of the
-// resume oracles. given counts the fuel set so far, of budget.
+// resume oracles. given counts the fuel set so far, of budget. With
+// fine, a call starts on none, and up to fine of its OUTOFFUEL stops,
+// BURST after each piece, get just what the stopped step needs, so that
+// it stops at BURST charges in a row, wherever the pieces, whose sizes
+// are random, have taken it. Those stops draw nothing from s. With
+// collect, an input's stops collect until they have cost STOPWORK in
+// all: most cost under 100,000 units, but one with a deep stack and many
+// small pieces took 46 s.
+enum { FINE = 96, BURST = 32, STOPWORK = 1<<22 };
 struct Slicer {
     Stream *s;
     i64     budget;
     i64     given;
     i64     last;                   // the fuel after the latest setfuel
     i32     interruptpct;
-    b32     collect;                // collect the heap at every stop (M10)
+    i32     collect;                // SC_*: at every stop
+    i32     turn;                   //   for SC_TURNS
+    i64     spent;                  //   what those have cost
+    i32     fine;                   // such stops per call, 0 or FINE,
+    i32     left;                   //   those left in this call, and
+    i32     burst;                  //   in a row
 };
 
 static void unpool(Host *h, swashm_Exec *x)
@@ -3793,6 +3846,11 @@ static void startslices(Slicer *sl, Run *r)
 {
     sl->given = chunk(sl->s);
     sl->given = sl->given<sl->budget ? sl->given : sl->budget;
+    sl->left  = sl->fine;
+    sl->burst = BURST;
+    if (sl->fine) {
+        sl->given = 0;
+    }
     sl->last  = sl->given;
     swashm_setfuel(r->x, sl->given);
     if (below(sl->s, 100) < sl->interruptpct) {
@@ -3806,16 +3864,23 @@ static void startslices(Slicer *sl, Run *r)
 [[maybe_unused]]
 static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
 {
+    b32 again = 0;                  // the last stop was for fuel too
     checktop(r->x, res);
     while (res.resumable) {
         i64 fuel = swashm_fuel(r->x);
+        b32 same = again && fuel==sl->last;
+        b32 step = 0;
+        again = res.status == SWASHM_OUTOFFUEL;
         check(fuel <= sl->last, "fuel increased");
         if (res.status == SWASHM_OUTOFFUEL) {
             check(res.need>0 && fuel<res.need, "a stop that fuel could pay");
             if (sl->given == sl->budget) {
                 break;
             }
-            i64 g = chunk(sl->s);
+            step = sl->left>0 && sl->burst>0;
+            sl->left  -= step;
+            sl->burst  = step ? sl->burst-1 : (i32)BURST;
+            i64 g = step ? res.need-fuel : chunk(sl->s);
             g = g<sl->budget-sl->given ? g : sl->budget-sl->given;
             sl->given += g;
             sl->last   = fuel + g;
@@ -3824,11 +3889,13 @@ static swashm_Result drive(Slicer *sl, Run *r, swashm_Result res)
             check(res.status==SWASHM_INTERRUPTED ||
                   res.status==SWASHM_YIELDED, "a resumable non-stop");
         }
-        if (below(sl->s, 100) < sl->interruptpct) {
+        if (!step && below(sl->s, 100)<sl->interruptpct) {
             interrupt(r->x);
         }
-        if (sl->collect) {
-            swashm_testcollect(r->store);   // the stopped frames are roots
+        if (sl->collect && sl->spent<STOPWORK && !(same && again)) {
+            // Once a step: an allocation that has to collect does it
+            // again after each of these, for more debt than the grant
+            sl->spent += stopcollect(r, sl->collect, &sl->turn);
         }
         res = swashm_resume(r->x);
         checktop(r->x, res);

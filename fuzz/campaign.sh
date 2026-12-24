@@ -62,9 +62,9 @@
 #             included: the library (src/, swashm.h, swashm_test.h),
 #             fuzz/main_fuzz.cpp, fuzz/CMakeLists.txt, its own source
 #             and what that includes (smith.cpp and each smith_*.cpp it
-#             #includes, slowverify.cpp, or the spec runner for
-#             fuzz_json). Prints a line per target; exits 1
-#             if any owes, 3 outside a git checkout
+#             or the target #includes, slowverify.cpp, or the spec runner
+#             for fuzz_json). Prints a line per target; exits 1 if any
+#             owes, 3 outside a git checkout
 #   -T        self-test -O on a fixture repository (exit 77 without git)
 #
 # CPU time is the campaign's own: other jobs on the machine slow it in
@@ -139,10 +139,11 @@ selftest() {
     mkdir -p "$repo/src" "$repo/fuzz" "$repo/tests"
     for f in src/xlat.cpp swashm.h fuzz/smith.cpp fuzz/slowverify.cpp \
              fuzz/smith_tail.cpp fuzz/smith_notes.cpp fuzz/fuzz_load.cpp \
-             tests/json.cpp README; do
+             fuzz/fuzz_run.cpp tests/json.cpp README; do
         echo 1 > "$repo/$f"
     done
     echo '#include "smith_tail.cpp"' >> "$repo/fuzz/smith.cpp"
+    echo '#include "smith_notes.cpp"' >> "$repo/fuzz/fuzz_run.cpp"
     g() {
         git -C "$repo" -c user.name=t -c user.email=t@t \
             -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@" ||
@@ -209,7 +210,7 @@ fuzz_oom fuzz_chaos fuzz_diff fuzz_api fuzz_eh fuzz_gc fuzz_debug"
     done
     expect 9 0 ""
     echo 2 > "$repo/fuzz/smith_notes.cpp"
-    expect 10 0 ""                              # not #included by smith
+    expect 10 1 "fuzz_run"                      # #included by it alone
     echo 2 > "$repo/fuzz/smith_tail.cpp"
     expect 11 1 "$smith"                        # #included by smith
     g checkout -q -- fuzz/smith_tail.cpp fuzz/smith_notes.cpp
@@ -266,8 +267,9 @@ seconds=$((budget / jobs))          # the first round's wall time
 min=$(awk -v h="$hours" 'BEGIN { printf "%.4f", h*0.99 }')
 
 # The paths a target's binary is built from, as -O counts them. The
-# smith targets take smith.cpp's own #include "smith_*.cpp" list, so a
-# new generator file counts as soon as smith.cpp includes it.
+# smith targets take the #include "smith_*.cpp" lines of smith.cpp and
+# of their own source, so a new such file counts as soon as one of them
+# includes it.
 deps() {
     d="src swashm.h swashm_test.h fuzz/main_fuzz.cpp fuzz/CMakeLists.txt"
     d="$d fuzz/$1.cpp"
@@ -277,7 +279,8 @@ deps() {
     fuzz_load|fuzz_validdiff) ;;
     *)           d="$d fuzz/smith.cpp $(sed -n \
                      's|^#include "\(smith_[A-Za-z0-9_]*\.cpp\)".*|fuzz/\1|p' \
-                     "$src/fuzz/smith.cpp" 2>/dev/null)" ;;
+                     "$src/fuzz/smith.cpp" "$src/fuzz/$1.cpp" \
+                     2>/dev/null)" ;;
     esac
     echo $d
 }

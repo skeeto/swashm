@@ -7,9 +7,9 @@
 // left out since its module loads without SWASHM_F_GC, and a store
 // takes modules of one kind (§11.8): with the lead byte's bit 7 clear
 // smith makes a module without GC, which still loads and runs as one.
-// The module and its twin load with
-// SWASHM_F_GC, the module plainly and optimized, and up to seven runs
-// follow, each in its own store, reentering on a side exec:
+// The module and its twin load with SWASHM_F_GC, the module plainly,
+// optimized and for debugging, and up to seven runs follow (D or H, not
+// both), each in its own store, reentering on a side exec:
 //   P  plain, each of instantiation and the calls under CALLFUEL;
 //   O  optimized, the same;
 //   S  optimized and sliced, as fuzz_resume's B: yields that stop,
@@ -18,7 +18,13 @@
 //      and resume from them; only when reentry uses the side exec,
 //      since a nested stop on the caller's exec cannot resume (§2.2);
 //      an interrupt at a host function's rethrow may end S for good
-//      (fuzz_eh's sgone), after which P, O and T alone go on;
+//      (fuzz_eh's sgone), after which P, O and T alone go on; for three
+//      inputs in four (by a hash of the bytes, as T's mode) S collects at
+//      its stops, major, minor or by turns with the exception heap
+//      (smith.cpp's stopcollect), until that has cost STOPWORK, and stops
+//      at every charge now and then, FINE times a call (Slicer.fine), so
+//      that the collector reads the maps of cells where no allocation is;
+//      its fuel is then its own, and it is compared as T is;
 //   T  optimized under stress mode (swashm_Test.gcstress: every
 //      allocation that can collect does, the heap verified before and
 //      after each collection), the hook set around T's own work alone;
@@ -30,13 +36,22 @@
 //   Y  M12: optimized with a 4 KiB young generation
 //      (swashm_Config.gcyoung), so minor collections run every few
 //      dozen allocations, between the stores into old objects, globals
-//      and tables that smith_gc.cpp makes;
+//      and tables that smith_gc.cpp makes; for half the inputs (by the
+//      hash) every run but Y has that instead and Y the default, 256
+//      KiB, so that the runs that must agree on fuel must on that of
+//      many collections;
 //   H  M13, for half the inputs (by a hash of its bytes, as T's mode):
 //      optimized, its cage from a gcalloc hook (smith.cpp's cagehook,
 //      which checks that nothing touches what it hasn't committed) with
 //      a small gcmax, 128 KiB to 4 MiB, the hook now and then refusing
 //      commits past 256 KiB or the reservation itself; compared as T
-//      is, and no longer once it ran out of room anywhere (OOM).
+//      is, and no longer once it ran out of room anywhere (OOM);
+//   D  for the other half: loaded with SWASHM_LOAD_DEBUG, its hook and
+//      driver fuzz_run's (smith_debug.cpp), which step, mark, pause,
+//      suspend and read every view at random at its first DEVENTS events,
+//      and for three inputs in four collect as S does wherever the call
+//      suspends or stops, at any instruction of a debug function; P's
+//      outcomes and fuel, or compared as T is when it collects.
 // M13: for three inputs in four (by the same hash), every run has host
 // arrays (RunConfig.hostarrays): the module's array types registered
 // by swashm_storetype before instantiation, the host functions made
@@ -48,17 +63,19 @@
 // heaps, the GC heap through swashm_testgc (smith.cpp's maybecollect
 // with Host.gc), while Wasm frames below it hold references.
 // Oracles, each a trap after a message on stderr:
-//   - P, O and S end each instantiation and call alike: status, trap
-//     code, need, results (GC words by smith.cpp's gcwordkey: null, i31
-//     and host words exactly, objects as one key), uncaught exceptions;
-//     P and O with the same fuel left, S with the same fuel consumed;
-//   - T and Y each end each alike too while neither it nor O ran out of
-//     fuel (its collections, so its debt, differ: §11.8), and stop being
-//     compared once either did, or they differ only in that, or a
-//     nested call stopped in either (fuzz_eh's tracks: the host's
-//     reentry hands the side what fuel the caller has left, so with
-//     other debt it may stop elsewhere, and the module's state differ
-//     while the outer call ends alike);
+//   - P and O, and S if it collects nothing at its stops, end each
+//     instantiation and call alike: status, trap code, need, results (GC
+//     words by smith.cpp's gcwordkey: null, i31 and host words exactly,
+//     objects as one key), uncaught exceptions; P and O with the same
+//     fuel left, S with the same fuel consumed;
+//   - T and Y, and S and D when they collect at their stops, each end
+//     each alike too while neither it nor O ran out of fuel (its
+//     collections, so its debt, differ: §11.8), and stop being compared
+//     once either did, or they differ only in that, or a nested call
+//     stopped in either (fuzz_eh's tracks: the host's reentry hands the
+//     side what fuel the caller has left, so with other debt it may stop
+//     elsewhere, and the module's state differ while the outer call ends
+//     alike);
 //   - W agrees with O while it tracks O, as fuzz_run's W does (fuel
 //     aside), and for each instantiation and call that completed,
 //     its counter grew by no more than O consumed, less the host's
@@ -94,9 +111,13 @@
 //     reader's fold of it (Wasm's array.len and array.get) equals the
 //     fold computed from the view; and each reads alike (fold, bytes)
 //     in every run compared; H's hook sees only legal requests, and its
-//     block is released with the store.
+//     block is released with the store;
+//   - D's views hold together, every GC word in them a GC value of its
+//     store, before and after a collection at a stop, and a failure or a
+//     fuel stop in Wasm had its event (fuzz_run's oracles for its D).
 // Seeds: fuzz/corpus/fuzz_gc's have the lead byte's bit 7 (M11) set.
-// Owner: M11 tests; M12's runs and oracles, M12 tests; M13's, M13 fuzz.
+// Owner: M11 tests; M12's runs and oracles, M12 tests; M13's, M13 fuzz;
+// D and the collections at stops, the review of 2026-12-23.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -105,6 +126,7 @@
 #include "../swashm.h"
 #include "../swashm_test.h"
 #include "smith.cpp"
+#include "smith_debug.cpp"
 
 enum : u32 {
     GCFEATURES = (SMITH_M6 & ~SMITH_PEER) | SMITH_M7 | SMITH_M8 | SMITH_M9 |
@@ -114,7 +136,11 @@ enum : u32 {
 enum {
     MAXROOTS = 16,                  // results kept rooted per run
     YOUNG    = 4096,                // Y's swashm_Config.gcyoung (M12)
-    NRUNS    = 7,                   // P, O, S, T, W, Y, H
+    NRUNS    = 8,                   // P, O, S, T, W, Y, H, D
+    DEVENTS  = 100,                 // D's debug events with views
+    STACK    = 256<<10,             // each exec's: zeroing 1 MiB, the
+                                    //   default, 14 times took 40% of a
+                                    //   small input's time
 };
 
 // Stress mode, 1 to 3, around T's work alone (swashm_testset replaces
@@ -135,6 +161,29 @@ static i32 stresslevel(u8 const *p, iz len)
         h = (h ^ p[i]) * 0x01000193;
     }
     return 1 + (i32)(h % 3);
+}
+
+// What S and D collect at their stops, and whether every run but Y has
+// Y's small young generation, and Y the default one, from the same
+// hash's highest bits
+struct Stops {
+    i32 s;                          // SC_*
+    i32 d;
+    b32 young;
+};
+
+static Stops stopsof(u8 const *p, iz len)
+{
+    u32 h = 0x811c9dc5;
+    for (iz i = 0; i < len; i++) {
+        h = (h ^ p[i]) * 0x01000193;
+    }
+    static i32 hows[] = {SC_NONE, SC_MAJOR, SC_MINOR, SC_TURNS};
+    Stops r = {};
+    r.s     = hows[h>>27 & 3];
+    r.d     = hows[h>>29 & 3];
+    r.young = (i32)(h >> 31);
+    return r;
 }
 
 // M13's choices for an input, from the same hash's higher bits
@@ -163,11 +212,12 @@ static M13 m13of(u8 const *p, iz len)
 }
 
 struct GcRun {
-    Run  r;
-    i32  stress;                    // T's stress mode, else 0
-    i32  roots[MAXROOTS];           // swashm_root's, 0 for none
-    i32  nroots;
-    i64  live;                      // the latest collection's livebytes
+    Run         r;
+    char const *what;               // how it differs from O, for messages
+    i32         stress;             // T's stress mode, else 0
+    i32         roots[MAXROOTS];    // swashm_root's, 0 for none
+    i32         nroots;
+    i64         live;               // the latest collection's livebytes
 };
 
 static void differ(char const *what, Outcome *a, Outcome *b, i32 call)
@@ -192,21 +242,18 @@ static b32 wtracks(Run *o, Outcome *oo)
 // call: not once either stopped, or a nested call did in either, since
 // T's collections change its fuel (§11.8), so where a reentrant call
 // on the side runs out (smith.cpp's hostreenter reads what is left).
-// While it does, the two must end alike. Y, with its small young
-// generation (M12), likewise.
+// While it does, the two must end alike. Y, with its other young
+// generation (M12), likewise, and S and D when they collect at stops.
 static b32 ttracks(GcRun *o, Outcome *oo, GcRun *t, Outcome *ot, i32 call)
 {
     if (isstop(oo->status) || isstop(ot->status) ||
         o->r.host.nestedstop || t->r.host.nestedstop) {
         return 0;
     } else if (!sameoutcome(oo, ot)) {
-        b32 young = !t->stress;
-        differ(call<0 ? (young ? "a small young generation changed an "
-                                 "instantiation"
-                               : "stress mode changed an instantiation") :
-                        (young ? "a small young generation changed a call"
-                               : "stress mode changed a call"),
-               oo, ot, call);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s changed %s", t->what,
+                 call<0 ? "an instantiation" : "a call");
+        differ(msg, oo, ot, call);
     }
     return 1;
 }
@@ -222,6 +269,23 @@ static b32 htracks(GcRun *o, Outcome *oo, GcRun *h, Outcome *oh, i32 call)
     } else if (!sameoutcome(oo, oh)) {
         differ(call<0 ? "a hooked cage changed an instantiation" :
                         "a hooked cage changed a call", oo, oh, call);
+    }
+    return 1;
+}
+
+// Whether D, the debug load, still tracks O. It ends every instantiation
+// and call as O does, fuel included, whatever its hook does, and a
+// failure or a fuel stop in Wasm had its event (dfaulted). When it
+// collects at its stops, it tracks O as T does.
+static b32 dtracks(GcRun *o, Outcome *oo, GcRun *d, Outcome *od, i32 call)
+{
+    Trace b = od->status ? traceof(&d->r) : Trace{};
+    dfaulted(od->status, &b, call);
+    if (dfz.collect) {
+        return ttracks(o, oo, d, od, call);
+    } else if (!sameoutcome(oo, od) || oo->fuel!=od->fuel) {
+        differ(call<0 ? "a debug load instantiates otherwise" :
+                        "a debug load calls otherwise", oo, od, call);
     }
     return 1;
 }
@@ -264,6 +328,10 @@ static u64 fold(GcRun *g, swashm_Func *reader, u64 w)
     swashm_setfuel(r->x, CALLFUEL);
     swashm_teststeps();
     stress(g->stress);
+    b32 hooked = r==dfz.run;        // D's hook is for the module's calls
+    if (hooked) {
+        swashm_debughook(r->x, 0, 0);
+    }
     swashm_Result s = swashm_call(r->x, reader, &arg, 1, &res, 1);
     while (s.status==SWASHM_INTERRUPTED && s.resumable) {
         // An interrupt S's call ended before taking (the slicer's or a
@@ -277,6 +345,9 @@ static u64 fold(GcRun *g, swashm_Func *reader, u64 w)
     checksteps(r, CALLFUEL - swashm_fuel(r->x));
     if (s.resumable) {
         swashm_abandon(r->x);
+    }
+    if (hooked) {
+        swashm_debughook(r->x, dhook, &dfz);
     }
     swashm_setfuel(r->x, fuel);
     return s.status==SWASHM_OK ? (u64)res.as.i64 : 0xdead0000u + (u64)s.status;
@@ -302,6 +373,22 @@ static void gccheck(GcRun *g, b32 reference)
     check(!!t.verified, "the GC heap failed to verify");
     check(t.livebytes>=0 && t.livebytes<=t.extent, "live bytes");
     g->live = t.livebytes;
+}
+
+// Run g's call or instantiation ended in res: a resumable stop is
+// abandoned, D's viewed first (smith_debug.cpp).
+static void letgo(GcRun *g, swashm_Result res)
+{
+    b32 dbg = &g->r == dfz.run;
+    if (dbg && res.resumable) {
+        dstopped(&g->r, res);
+    }
+    if (res.resumable) {
+        swashm_abandon(g->r.x);
+    }
+    if (dbg) {
+        didle(&g->r);
+    }
 }
 
 // The reader as run g has it, or 0
@@ -421,7 +508,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     swashm_Module *mw = loadsmithf(&a, sm.twin, sm.twinlen, 0, SWASHM_F_GC);
 
     static long long slices[] = {0, 1, 2, 3, 7, 64, 1000, 1<<16};
-    M13 m13 = m13of(input, len);   // consumes nothing from st
+    M13   m13   = m13of(input, len);    // these consume nothing from st
+    Stops stops = stopsof(input, len);
     RunConfig rc = {};
     rc.sameexec  = below(&st, 2);
     rc.fuel      = CALLFUEL;
@@ -429,6 +517,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     rc.collect   = below(&st, 2);
     rc.gc        = 1;
     rc.hostarrays = m13.hostarrays;
+    rc.gcyoung    = stops.young ? YOUNG : 0;
+    rc.exec.stack = STACK;
+    rc.side.stack = STACK;
     RunConfig rs = rc;
     rs.yields     = 1;
     rs.exec.slice = slices[below(&st, countof(slices))];
@@ -436,6 +527,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     RunConfig rw = rc;
     rw.fuel      = TWINSCALE*CALLFUEL;
     rw.sidefuel  = TWINSCALE*SIDEFUEL;
+    rw.exec.stack = 2*STACK;        // the twin's frames are larger
+    rw.side.stack = 2*STACK;
 
     Stream hs = newstream(input, len, len);     // S's host interrupts
     hs.rng ^= drawbits(&st, 8);
@@ -443,17 +536,23 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     sl.s            = &st;
     sl.budget       = CALLFUEL;
     sl.interruptpct = below(&st, 4) * 15;
+    sl.collect      = stops.s;
+    sl.fine         = stops.s ? FINE : 0;
 
     // regionblock has four blocks, for P, O, T and S, and sizedblock a
-    // fifth, Y's, and a sixth, H's (M13); W's is its own
-    static GcRun p, o, s, t, w, y, h;
+    // fifth, Y's, a sixth, H's (M13), and a seventh, D's; W's is its own
+    static GcRun p, o, s, t, w, y, h, d;
     static Cage  cage;              // H's hook (M13)
-    GcRun *runs[] = {&p, &o, &s, &t, &w, &y, &h};
+    GcRun *runs[] = {&p, &o, &s, &t, &w, &y, &h, &d};
     static_assert(countof(runs) == NRUNS);
     for (i32 i = 0; i < countof(runs); i++) {
         *runs[i] = GcRun{};
     }
     t.stress = stresslevel(input, len);
+    t.what   = "stress mode";
+    y.what   = "another young generation";
+    s.what   = "collecting at S's stops";
+    d.what   = "collecting at D's stops";
     b32 hasS = !rc.sameexec;
     check(setup(&p.r, regionblock(0), mp, &rc)==SETUP_OK, "setup failed: P");
     check(setup(&o.r, regionblock(1), mo, &rc)==SETUP_OK, "setup failed: O");
@@ -462,7 +561,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     stress(0);
     check(ts == SETUP_OK, "setup failed: T");
     RunConfig ry = rc;
-    ry.gcyoung   = YOUNG;
+    ry.gcyoung   = stops.young ? 0 : YOUNG;
     check(setup(&y.r, sizedblock(4, REGION), mo, &ry)==SETUP_OK,
           "setup failed: Y");
     static u8 *wblock;
@@ -481,6 +580,18 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         cage.reserves = cage.releases = 0;
         check(setup(&h.r, sizedblock(5, REGION), mo, &rh)==SETUP_OK,
               "setup failed: H");
+    }
+    b32 hasD = !hasH;
+    if (hasD) {
+        swashm_Module *md = loadsmithf(&a, sm.wasm, sm.len, 0, SWASHM_F_GC,
+                                       SWASHM_LOAD_DEBUG);
+        RunConfig rd = rc;
+        rd.debughook = dhook;
+        rd.debugctx  = &dfz;
+        wasmlen      = sm.len;
+        dstart(&d.r, input, len, DEVENTS, stops.d);
+        check(setup(&d.r, sizedblock(6, REGION), md, &rd)==SETUP_OK,
+              "setup failed: D");
     }
     if (hasS) {
         check(setup(&s.r, regionblock(3), mo, &rs)==SETUP_OK,
@@ -516,6 +627,12 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     }
     b32 ttrack = ttracks(&o, &oo, &t, &ot, -1);    // T still compared
     b32 ytrack = ttracks(&o, &oo, &y, &oy, -1);    // Y likewise
+    b32 dtrack = 0;                                 // D, by dtracks
+    if (hasD) {
+        d.r.init   = dsettle(&d.r, d.r.init);
+        Outcome od = outcome(&d.r, d.r.init, 0, 0);
+        dtrack     = dtracks(&o, &oo, &d, &od, -1);
+    }
     b32 htrack = 0;                                 // H (M13) as T
     if (hasH) {
         Outcome oh = outcome(&h.r, h.r.init, 0, 0);
@@ -538,6 +655,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (hasS) {
         sl.given = 0;
         sl.last  = 0;
+        sl.left  = sl.fine;
+        sl.burst = BURST;
         s.r.init = drive(&sl, &s.r, s.r.init);
         Outcome os = outcome(&s.r, s.r.init, 0, 0);
         s.r.inst = s.r.init.instance ? s.r.init.instance : s.r.inst;
@@ -545,6 +664,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         i64 cs = sl.given - os.fuel + s.r.host.sidefuel;
         if (os.status==SWASHM_INTERRUPTED && !os.resumable) {
             strack = 0;             // fuzz_eh's sgone
+        } else if (sl.collect) {
+            strack = ttracks(&o, &oo, &s, &os, -1);
         } else if (!sameoutcome(&oo, &os) || co!=cs) {
             differ("unsliced and sliced instantiations differ", &oo, &os,
                    -1);
@@ -557,10 +678,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         if ((g==&s && !hasS) || g->r.store==0) {
             continue;
         }
-        swashm_Result res = g->r.init;
-        if (res.resumable) {
-            swashm_abandon(g->r.x);
-        }
+        letgo(g, g->r.init);
         gccheck(g, g==&p);
         ready(&g->r);
     }
@@ -572,6 +690,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (wtrack) cmp[ncmp++] = &w;
     if (ytrack) cmp[ncmp++] = &y;
     if (htrack) cmp[ncmp++] = &h;
+    if (dtrack) cmp[ncmp++] = &d;
     for (i32 i = 1; i < ncmp; i++) {
         check(cmp[i]->live == p.live, "live bytes differ after instantiate");
     }
@@ -594,7 +713,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             Run   *r = &g->r;
             if ((g==&s && !strack) || (g==&t && !ttrack) ||
                 (g==&w && !wtrack) || (g==&y && !ytrack) ||
-                (g==&h && !htrack)) {
+                (g==&h && !htrack) || (g==&d && !dtrack)) {
                 continue;
             }
             Exports *ex   = g==&w ? &ew : &e;
@@ -609,6 +728,10 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             if (g == &s) {
                 startslices(&sl, r);
                 rr[i] = drive(&sl, r, startcall(r, ex, &args, vals[i]));
+            } else if (g == &d) {
+                dfz.faulted = 0;
+                dfz.call    = call;
+                rr[i] = dsettle(r, startcall(r, ex, &args, vals[i]));
             } else {
                 rr[i] = settle(r, startcall(r, ex, &args, vals[i]));
             }
@@ -626,6 +749,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         if (strack) {
             if (rr[2].status==SWASHM_INTERRUPTED && !rr[2].resumable) {
                 strack = 0;
+            } else if (sl.collect) {
+                strack = ttracks(&o, oc+1, &s, oc+2, call);
             } else if (!sameoutcome(oc+1, oc+2) || consumed[1]!=consumed[2]) {
                 fprintf(stderr, "fuzz_gc: consumed %lld unsliced, %lld "
                         "sliced\n", (long long)consumed[1],
@@ -638,6 +763,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         }
         if (ytrack) {
             ytrack = ttracks(&o, oc+1, &y, oc+5, call);
+        }
+        if (dtrack) {
+            dtrack = dtracks(&o, oc+1, &d, oc+7, call);
         }
         if (htrack) {
             htrack = htracks(&o, oc+1, &h, oc+6, call);
@@ -663,6 +791,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         if (wtrack) cmp[ncmp++] = &w;
         if (ytrack) cmp[ncmp++] = &y;
         if (htrack) cmp[ncmp++] = &h;
+        if (dtrack) cmp[ncmp++] = &d;
         i32 idx[NRUNS];
         for (i32 i = 0; i < ncmp; i++) {
             for (idx[i] = 0; runs[idx[i]] != cmp[i]; idx[i]++) {}
@@ -685,10 +814,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             }
         }
         for (i32 i = 0; i < ncmp; i++) {
-            GcRun *g = cmp[i];
-            if (rr[idx[i]].resumable) {
-                swashm_abandon(g->r.x);
-            }
+            letgo(cmp[i], rr[idx[i]]);
         }
         // M13: an array made between calls in each, the execs idle, before
         // the collection; H no longer compared once it found no room
@@ -765,6 +891,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     check(hp==statehash(&o.r) && (!strack || hp==statehash(&s.r)) &&
           (!ttrack || hp==statehash(&t.r)) &&
           (!ytrack || hp==statehash(&y.r)) &&
+          (!dtrack || hp==statehash(&d.r)) &&
           (!htrack || hp==statehash(&h.r)), "states differ");
     if (hasH) {
         swashm_release(h.r.store);  // the cage back to the hook

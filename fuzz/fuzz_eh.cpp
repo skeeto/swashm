@@ -21,11 +21,12 @@
 //      half the time (Host.throwints), so that two host throws pass
 //      with an interrupt pending, as in a loop that catches them, which
 //      smith's code alone rarely makes;
-//   C  as S, and with S, but collecting its heap at every stop
-//      (smith.cpp's Slicer.collect), the stopped frames' reference maps
-//      and arguments then roots; the same calls, until either run stops
-//      for good or a nested call stops (fuel alone may differ: a
-//      collection moves later ones' timing and debt).
+//   C  as S, and with S, but collecting its heap at every stop, until
+//      that has cost STOPWORK (smith.cpp's Slicer.collect), the stopped
+//      frames' reference maps and arguments then roots; the same calls,
+//      until either run stops for good or a nested call stops (fuel
+//      alone may differ: a collection moves later ones' timing and
+//      debt).
 // After instantiation and after each call, every run collects its heap
 // (swashm_testcollect, which charges nothing; all of them, so that their
 // heaps and the fuel of later collections stay in step). For half the
@@ -378,7 +379,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     ts.rng ^= 0x7468726f77;             //   apart from hs so that its
     Stream tc  = ts;                    //   draws stay as they were
     Slicer slc = sl;                    // C's slicer: S's, collecting
-    slc.collect = 1;
+    slc.collect = SC_EXN;
     Slicer *slicers[] = {0, 0, &sl, &slc};
     check(setup(&p.r, regionblock(0), mp, &rc)==SETUP_OK, "setup failed: P");
     check(setup(&o.r, regionblock(1), mo, &rc)==SETUP_OK, "setup failed: O");
