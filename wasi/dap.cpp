@@ -1423,9 +1423,13 @@ static Shape disasm(Out *o, OpMap *map, Names *nm, iz func, Str code,
         }
         break;
     case DI_REFTYPE:
-    case DI_HEAPTYPE:
         putbyte(o, ' ');
         putheap(o, rdsleb(&r));
+        break;
+    case DI_HEAPTYPE:               // two opcodes of one name: the odd
+        put(o, op&1 ? Str(" (ref null ") : Str(" (ref "));  // takes null
+        putheap(o, rdsleb(&r));
+        putbyte(o, ')');
         break;
     case DI_BRCAST: {
         u8 flags = rdbyte(&r);

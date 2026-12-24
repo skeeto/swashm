@@ -16538,3 +16538,9 @@ Additions from the review of this design, binding on implementers:
     hashes. The key is fixed, so names can still be picked by trial, but
     one whose search takes k steps takes about 1.5^k tries.
     `wasi-unit`'s `index`.
+  - **The debug adapter listed `ref.test` and `ref.cast` alike with `null`
+    and without**, since M15: `wasmops_gc.inc` has a row for each opcode,
+    with one name, and the listing wrote the heap type alone. It now
+    writes `(ref null eq)` or `(ref eq)`, as the text format does, by
+    the opcode's low bit. `br_on_cast`'s two flags were right.
+    `wasi-unit`'s `dap`, "casts".

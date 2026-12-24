@@ -1104,6 +1104,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/loud.wasm",   {dap_loud,   countof(dap_loud)}},
         {"prog/louder.wasm", {dap_louder, countof(dap_louder)}},
         {"prog/reads.wasm",  {dap_reads,  countof(dap_reads)}},
+        {"prog/casts.wasm",  {dap_casts,  countof(dap_casts)}},
         {"prog/in.txt",      "in\xe2\x82"},
     };
     for (iz i = 0; i < countof(progs); i++) {
@@ -2220,6 +2221,15 @@ static void testdap(Fixture *t)
 {"command":"source","success":false}
 {"command":"disassemble","body":{"instructions":[{"address":"0x74","presentationHint":"invalid"},{"address":"0x75","instructionBytes":"20 00","instruction":"local.get $x","symbol":"$square","line":5},{"address":"0x77","instruction":"local.get $x"}]}}
 {"command":"disassemble","body":{"instructions":[{"address":"0x7f","instruction":"block","symbol":"$sum"},{"address":"0x81","instruction":"loop"}]}}
+)J");
+
+    dap("casts", "", R"J(
+{"command":"launch","arguments":{"program":"prog/casts.wasm"}}
+{"command":"source","arguments":{"sourceReference":1}}
+{"command":"disassemble","arguments":{"memoryReference":"0x33","instructionCount":1}}
+)J", R"J(
+{"command":"source","body":{"content":";; casts.wasm: its code, an instruction a line (swashm-wasi --dap)\n\n(func $casts (;0;) (param anyref) (result anyref)\n  local.get $x\n  ref.test (ref 0)\n  drop\n  local.get $x\n  ref.test (ref null 0)\n  drop\n  local.get $x\n  ref.cast (ref null eq)\n  drop\n  local.get $x\n  br_on_cast 0 (ref null any) (ref null 0)\n  br_on_cast 0 (ref any) (ref eq)\n  drop\n  local.get $x\n  br_on_cast_fail 0 (ref null any) (ref i31)\n  drop\n  local.get $x\n  ref.cast (ref struct)\nend)\n*"}}
+{"command":"disassemble","body":{"instructions":[{"instructionBytes":"fb 15 00","instruction":"ref.test (ref null 0)"}]}}
 )J");
 
     dap("values", "", R"J(
