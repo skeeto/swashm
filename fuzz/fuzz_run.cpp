@@ -54,11 +54,11 @@
 //     consumed, main and side exec, less the host's swashm_charge
 //     total; when anything threw (the twin's "throws" or a host's), a
 //     throw's charge beyond its landing's region is the twin's to miss
-//     (§11.7: frames passed, clauses examined, object bytes, collection
-//     debt), but each search costs at least a unit (a clause examined
-//     or a frame passed), so the count plus the throws is at most the
-//     fuel consumed, and a throw that charges nothing for its search
-//     fails.
+//     (§11.7: frames passed, clauses examined, try_tables without any or
+//     closed, object bytes, collection debt), but each search costs at
+//     least a unit (a clause examined or a frame passed), so the count
+//     plus the throws is at most the fuel consumed, and a throw that
+//     charges nothing for its search fails.
 // With config.features, smith adds the 3.0 features (tail calls,
 // extended constants, multi-memory, memory64, relaxed SIMD, typed
 // function references, exceptions) and imports from the peer instance; the twin

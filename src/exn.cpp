@@ -3,15 +3,16 @@
 //
 // The heap: EXN_BLOCK-byte blocks from the store region, one size class
 // each, objects named by generation-checked handles (defs.cpp). unwind:
-// THROW's, THROWREF's and a host function's exception, searched, made
-// room for, charged and committed in that order. collect: a non-moving
-// mark and sweep from exact roots (every exec's frames through their
-// reference maps, x->exn, the pins, traced globals and tables), its work
-// paid as debt. Part of the TCB (§9.1): every word is checked with
-// exnget before anything follows it. Owner: M10 exnheap; M11 heap for
-// the GC hooks: frames of GC modules read through their exact maps,
-// and in a store whose GC objects hold exnrefs a joint mark with the GC
-// heap (§11.8: gcexntrace, exnmarkword, gcexnmark).
+// THROW's, THROWREF's and a host function's exception, its handler
+// searched for, paying on the way, then made room for, charged and
+// committed in that order. collect: a non-moving mark and sweep from
+// exact roots (every exec's frames through their reference maps, x->exn,
+// the pins, traced globals and tables), its work paid as debt. Part of
+// the TCB (§9.1): every word is checked with exnget before anything
+// follows it. Owner: M10 exnheap; M11 heap for the GC hooks: frames of
+// GC modules read through their exact maps, and in a store whose GC
+// objects hold exnrefs a joint mark with the GC heap (§11.8:
+// gcexntrace, exnmarkword, gcexnmark).
 //
 // Free cells. A block's cells are all live objects or free cells, told
 // apart by Exn.nslots, EXN_FREECELL in a free one, whose tag field links
@@ -32,8 +33,9 @@
 enum : u32 { EXN_FREECELL = 0xffffffff };   // Exn.nslots of a free cell
 
 // The innermost Catch of c holding cell, or 0: the last entry starting
-// at or before cell, then up its parents (defs.cpp's ordering).
-static Catch *catchat(Code *c, i32 cell)
+// at or before cell, then up its parents (defs.cpp's ordering), counting
+// in *passed those that end before cell.
+static Catch *catchat(Code *c, i32 cell, i64 *passed)
 {
     i32 lo = 0;
     i32 hi = c->ncatches;
@@ -49,6 +51,7 @@ static Catch *catchat(Code *c, i32 cell)
         if (cell < c->catches[i].end) {
             return c->catches + i;
         }
+        ++*passed;
     }
     return 0;
 }
@@ -819,52 +822,54 @@ namespace swashm_internal {
 // from its caller, outward to the activation's bottom frame, the one
 // returning to the stub's EXIT, for the first clause catching tag. A
 // frame's cell is its ip's, a caller's the cell before its return cell,
-// inside its call. Every frame left behind costs a unit, and every
-// clause tested.
-static ExnLanding exnsearch(swashm_Exec *x, swashm_Tag *tag, b32 tail)
+// inside its call.
+static ExnLanding exnsearchstart(swashm_Exec *x, b32 tail)
 {
-    ExnLanding       r    = {};
-    Cell            *ip   = x->r.ip;
-    u64             *fp   = x->r.fp;
-    swashm_Instance *inst = x->r.inst;
-    Frame           *rec  = x->r.rec;
-    i32              back = 0;
-    if (ip == x->stub) {
-        return r;                   // a host function called by ENTER
-    }
-    for (b32 skip = tail;; skip = 0, back = 1) {
-        Code *c = inst ? codeat(inst->module, ip) : 0;
-        if (c && !skip) {
-            i32 cell = (i32)(ip - c->ir) - back;
-            for (Catch *k = catchat(c, cell); k;
-                 k = k->parent<0 ? 0 : c->catches+k->parent) {
-                for (i32 i = 0; i < k->nclauses; i++) {
-                    Clause *cl = c->clauses + k->clause + i;
-                    r.work++;
-                    if (cl->kind==CL_CATCHALL || cl->kind==CL_CATCHALLREF ||
-                        inst->tags[cl->tag]==tag) {
-                        r.rec    = rec;
-                        r.fp     = fp;
-                        r.inst   = inst;
-                        r.code   = c;
-                        r.clause = cl;
-                        return r;
-                    }
+    ExnLanding r = {};
+    r.ip   = x->r.ip;
+    r.fp   = x->r.fp;
+    r.inst = x->r.inst;
+    r.rec  = x->r.rec;
+    r.skip = tail;
+    r.done = r.ip == x->stub;       // a host function called by ENTER
+    return r;
+}
+
+// Search one frame, adding a unit to r->work for whatever it looks at:
+// the frame if left behind, each clause tested, and each try_table that
+// has none or that catchat stepped over. Were one kind free, a throw
+// could look at as many as there are frames times try_tables for nothing.
+static void exnsearch(swashm_Exec *x, swashm_Tag *tag, ExnLanding *r)
+{
+    Code *c = r->inst ? codeat(r->inst->module, r->ip) : 0;
+    if (c && !r->skip) {
+        i32 cell = (i32)(r->ip - c->ir) - r->back;
+        for (Catch *k = catchat(c, cell, &r->work); k;
+             k = k->parent<0 ? 0 : c->catches+k->parent) {
+            r->work += !k->nclauses;
+            for (i32 i = 0; i < k->nclauses; i++) {
+                Clause *cl = c->clauses + k->clause + i;
+                r->work++;
+                if (cl->kind==CL_CATCHALL || cl->kind==CL_CATCHALLREF ||
+                    r->inst->tags[cl->tag]==tag) {
+                    r->code   = c;
+                    r->clause = cl;
+                    r->done   = 1;
+                    return;
                 }
             }
         }
-        r.work++;                   // this frame is passed
-        if (rec <= x->recs) {
-            return r;
-        }
-        rec--;
-        if (rec->ret == x->stub+2) {
-            return r;
-        }
-        ip   = rec->ret;
-        fp   = rec->fp;
-        inst = rec->inst;
     }
+    r->work++;                      // this frame is passed
+    r->skip = 0;
+    r->back = 1;
+    if (r->rec<=x->recs || (--r->rec)->ret==x->stub+2) {
+        r->done = 1;
+        return;
+    }
+    r->ip   = r->rec->ret;
+    r->fp   = r->rec->fp;
+    r->inst = r->rec->inst;
 }
 
 // Is ip a host call made by a tail call (§11.1), whose frame Wasm has
@@ -906,26 +911,75 @@ static b32 exnmakeroom(swashm_Exec *x, i32 k, CanonType *t, u64 *payload,
     return exnroom(s, k);
 }
 
+// Pay what the fuel can of the search so far.
+static void exnpay(swashm_Exec *x, ExnLanding *l)
+{
+    i64 n = l->work<x->fuel ? l->work : x->fuel;
+    x->fuel -= n;
+    l->work -= n;
+}
+
+// The fuel can't pay the search so far and due, the landing's charge,
+// which is paid whole or not at all. What there is goes to the search,
+// and need is what is still unpaid of both. OK if the debug hook then
+// brings the fuel to that, else the stop's status.
+static i32 exnshort(swashm_Exec *x, ExnLanding *l, i64 due)
+{
+    exnpay(x, l);
+    x->need = l->work + due;
+    return x->dbghook ? dbgfuel(x, x->need) : SWASHM_OUTOFFUEL;
+}
+
+// Stop the throw at x->r with status, its search paid as far as the fuel
+// went. A resume goes on from l; when none can, the call ends, and
+// nobody pays the debt.
+static i32 exnstop(swashm_Exec *x, ExnLanding *l, b32 bottom, i32 status)
+{
+    if (bottom && !x->noresume) {   // (else the debug hook aborted)
+        x->landing = *l;
+        x->landip  = x->r.ip;
+        x->landfp  = x->r.fp;
+        x->landrec = x->r.rec;
+    } else {
+        x->debt     = 0;
+        x->landip   = 0;
+        x->noresume = 1;            // a rerun would call the host again
+    }
+    return status;
+}
+
 // Out of line and cold: inlined into run(), it took registers from every
 // handler (§9.4's dispatch gate).
+//
+// Fuel. The search has no bound but the stack's frames times a
+// function's try_tables, so it is paid as it goes: before each frame the
+// fuel must cover the frames so far. A stop takes what fuel there is,
+// even one that ends the call: a host function may swallow a nested
+// call's, and Wasm make that call again. The landing, the object and the
+// debt are then charged at once, before anything changes. So where a
+// throw stops, and what it has paid there, depends on the fuel it got
+// alone, never on the pieces the fuel came in, but for what a debug hook
+// adds short of need, which the next resume spends.
 //
 // Interrupts. unwind's charge is a refill: it takes from x->fuel and
 // leaves run()'s register empty. A landing that only throws again, or
 // calls a host function that throws, never reaches a charge, so a loop
 // of them would never see an interrupt there. So THROW and THROWREF
-// look first, as refuel does, and stop with nothing changed, resumable
-// like any stop at a charging instruction. A host call can't be rerun,
-// so there a pending interrupt waits for the landing's next charge, and
-// only once host throws have charged a whole slice since it was found
-// does the call end, not resumable, as for an unpayable rethrow there.
+// look first, as refuel does, and before each frame, and stop with only
+// fuel spent, resumable like any stop at a charging instruction. A host
+// call can't be rerun, so there a pending interrupt waits for the
+// landing's next charge, and only once host throws have charged a whole
+// slice since it was found, this one's search so far included, does the
+// call end, not resumable, as for an unpayable rethrow there.
 //
 // Resuming. Only a stop at THROW or THROWREF in the bottom activation
 // can resume, and the resume reruns the throw on frames frozen since.
 // That stop keeps the search (x->landing, its throw's registers as the
-// key) and the debt; every other outcome drops both, as execreset does
-// when a suspended call is abandoned. So a failed attempt costs O(1)
-// after the first, however small the fuel steps, and the collections an
-// abandoned throw caused are charged to no later call.
+// key), done or not, and the debt; every other outcome drops both, as
+// execreset does when a suspended call is abandoned. So the resumes of
+// one throw search each frame once, however small the fuel steps, and
+// the collections an abandoned throw caused are charged to no later
+// call.
 [[gnu::noinline]]
 static i32 unwind(swashm_Exec *x, i32 how)
 {
@@ -986,19 +1040,39 @@ static i32 unwind(swashm_Exec *x, i32 how)
         payload = exnpayload(o);
     }
 
-    // Search (or the kept search), make room, charge
-    ExnLanding l = {};
-    if (x->landip==ip && x->landfp==x->r.fp && x->landrec==x->r.rec) {
-        l = x->landing;
-    } else {
-        l = exnsearch(x, tag, tail);
-        if (x->dbghook && dbgthrow(x, tag, payload, l.clause!=0)) {
-            x->debt   = 0;              // M14: aborted, the call ends
-            x->landip = 0;
-            return SWASHM_INTERRUPTED;
+    // Search, or go on where a stop left off
+    b32        kept = x->landip==ip && x->landfp==x->r.fp &&
+                      x->landrec==x->r.rec;
+    ExnLanding l    = kept ? x->landing : exnsearchstart(x, tail);
+    b32        told = kept && l.done;   // the debug hook knows this throw
+    while (!l.done) {
+        i32 status = l.work>x->fuel ? exnshort(x, &l, 0) : SWASHM_OK;
+        intr = __atomic_load_n(&x->interrupt, __ATOMIC_RELAXED);
+        if (status==SWASHM_OK && intr &&
+            (how!=UW_HOST || x->intwait>=x->slice)) {
+            __atomic_store_n(&x->interrupt, 0, __ATOMIC_RELAXED);
+            x->intwait = 0;
+            status     = SWASHM_INTERRUPTED;
+            exnpay(x, &l);
+        }
+        if (status != SWASHM_OK) {
+            return exnstop(x, &l, bottom, status);
+        }
+        i64 work = l.work;
+        exnsearch(x, tag, &l);
+        if (intr) {
+            x->intwait += l.work - work;    // a host throw's
+        }
+    }
+    if (!told && x->dbghook) {
+        exnpay(x, &l);                  // so that the hook sees it paid
+        if (dbgthrow(x, tag, payload, l.clause!=0)) {   // M14: aborted
+            return exnstop(x, &l, bottom, SWASHM_INTERRUPTED);
         }
     }
     x->landip = 0;
+
+    // Make room, charge
     Clause *cl   = l.clause;
     b32     made = !o && (!cl || cl->kind==CL_CATCHREF ||
                           cl->kind==CL_CATCHALLREF);
@@ -1008,6 +1082,7 @@ static i32 unwind(swashm_Exec *x, i32 how)
     b32     room = exnmakeroom(x, k, tag->type, payload, word);
     gcenter(x);
     if (!room) {
+        exnpay(x, &l);
         x->debt = 0;
         return SWASHM_OOM;
     }
@@ -1015,33 +1090,20 @@ static i32 unwind(swashm_Exec *x, i32 how)
     i32 vals = !cl                    ? 0 :         // as a branch's (§6.6)
                cl->kind==CL_CATCH     ? n :
                cl->kind==CL_CATCHREF  ? n + 1 : 0;
-    i64 cost = l.work + (cl ? cl->br.br.cost : 0) + vals/4 +
-               size/EXN_BYTEFUEL + x->debt;
-    if (cost>x->fuel && x->dbghook && dbgfuel(x, cost)==SWASHM_INTERRUPTED) {
-        x->debt = 0;                    // M14: aborted, the call ends
-        return SWASHM_INTERRUPTED;
-    }                                   //   (else dbgfuel told dbgrun)
-    if (cost > x->fuel) {
-        x->need = cost;
-        if (bottom) {
-            x->landing = l;
-            x->landip  = ip;
-            x->landfp  = x->r.fp;
-            x->landrec = x->r.rec;
-        } else {
-            x->debt = 0;            // the call ends: nobody pays it
-            if (how == UW_HOST) {
-                x->noresume = 1;    // a rerun would call the host again
-            }
+    i64 due  = (cl ? cl->br.br.cost : 0) + vals/4 + size/EXN_BYTEFUEL +
+               x->debt;
+    if (l.work+due > x->fuel) {
+        i32 status = exnshort(x, &l, due);
+        if (status != SWASHM_OK) {
+            return exnstop(x, &l, bottom, status);
         }
-        return SWASHM_OUTOFFUEL;
     }
 
     // Commit
-    x->fuel -= cost;
+    x->fuel -= l.work + due;
     x->debt  = 0;
     if (intr) {
-        x->intwait += cost;         // a host throw, interrupt pending
+        x->intwait += due;          // a host throw, interrupt pending
     }
     if (made) {
         word = exnalloc(s, tag, payload);

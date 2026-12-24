@@ -31,10 +31,11 @@
 //     throws, which ends the call with EXCEPTION, never OK);
 //   - B ends as R does (status, trap code, need, results), with the same
 //     entries and the same fuel consumed, main and side: exhaustion at
-//     the same depth, and a throw's unwinding (a unit per frame passed
-//     and clause examined, §11.7) costs the same in slices; unless an
-//     interrupt at a host function's rethrow ends B's call, not
-//     resumable (§11.7, smith.cpp's rethrowstop), where R goes on;
+//     the same depth, and a throw's search (a unit per frame passed,
+//     clause examined, and try_table without a clause or closed, §11.7)
+//     costs the same in slices; unless an interrupt at a host function's
+//     rethrow ends B's call, not resumable (§11.7, smith.cpp's
+//     rethrowstop), where R goes on;
 //   - C stops with OUTOFFUEL, never EXHAUSTED, at no more entries than
 //     R: running out of fuel and of stack never stand in for each other;
 //     or, as B may, with that interrupt;

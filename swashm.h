@@ -525,11 +525,12 @@ long long swashm_fuel(swashm_Exec *);
 // within about one slice of instructions. The one call that may come
 // from another thread. Only that stop clears the request: one still
 // pending at another stop, or when a call returns, stops a later resume
-// or call at its first refill. A throw (3.0) counts as a refill. A loop
-// that catches what a host function throws can't stop there, since a
-// resume would call the host function again: after about a slice, the
-// call ends with SWASHM_INTERRUPTED, not resumable. Anything but an exec
-// is ignored.
+// or call at its first refill. A throw (3.0) counts as a refill, and so
+// does each frame it searches for a handler. What a host function throws
+// can't stop there, since a resume would call the host function again:
+// after about a slice of such searches, one throw's or a loop's that
+// catches them, the call ends with SWASHM_INTERRUPTED, not resumable.
+// Anything but an exec is ignored.
 void swashm_interrupt(swashm_Exec *);
 
 
@@ -739,7 +740,11 @@ typedef struct {
                                     //   step needs (a GC bulk op that
                                     //   collects first stops once more,
                                     //   spending nothing, with a larger
-                                    //   need)
+                                    //   need; a throw may stop often: in
+                                    //   its search, with nothing left,
+                                    //   for what that owes so far, then
+                                    //   for its landing, which is paid
+                                    //   whole or not at all)
     swashm_Str         message;     // static, or a host's trap text that
                                     //   lives until the exec runs again
     swashm_Instance   *instance;    // instantiate: the instance, also when
@@ -930,15 +935,21 @@ void swashm_abandon(swashm_Exec *);
 //
 // An uncaught exception ends a call with SWASHM_EXCEPTION and the
 // exception in swashm_Result.exn, discarding the call's frames like a
-// trap; it is never resumable. Traps are never caught. Fuel: a throw
-// pays a unit for every frame it passes and every catch clause it
-// examines, the landing's cost, with a unit for every 4 slots of values
-// caught, an exception object's bytes / 32 when one is made (a
-// catch_ref, catch_all_ref or uncaught throw), and the collections it
-// caused, work / 8; then it continues at the catch. One
-// fuel can't pay stops with SWASHM_OUTOFFUEL before anything changes,
-// resumable as any stop, except a rethrow at a host call site, which
-// can't rerun the host function and so ends the call, not resumable.
+// trap; it is never resumable. Traps are never caught.
+//
+// Fuel: a throw pays a unit for every frame it passes, every catch
+// clause it examines, and every try_table it comes across that has no
+// clauses or has ended before the throw or call in its frame; the
+// landing's cost, with a unit for every 4 slots of values caught; an
+// exception object's bytes / 32 when one is made (a catch_ref,
+// catch_all_ref or uncaught throw); and the collections it caused, work
+// / 8. Then it continues at the catch. It pays for the search as it
+// goes, before each frame for those so far. When the fuel can't pay, it
+// spends what there is on the search and stops with SWASHM_OUTOFFUEL,
+// nothing else changed, resumable as any stop: the resume goes on from
+// there, and may stop again. But a rethrow at a host call site can't
+// rerun the host function, so there such a stop ends the call, not
+// resumable.
 
 // A new exception with a tag of this store and typed arguments, as the
 // tag's type says, references checked; or 0 on OOM, misuse, or a type
@@ -1296,11 +1307,13 @@ typedef struct {
 
 // At OUTOFFUEL, fuel the hook adds with swashm_setfuel pays the charge if
 // it covers need, even in a nested call, where a stop could not resume;
-// otherwise the call stops as usual. A FAULT is reported where Wasm
-// faults or a host function traps, once: not again as its status passes
-// outward through host functions, nor for a host function's failure
-// with the status of a nested call that failed in it, which counts as
-// passing that one on (swashm_backtrace's rule).
+// otherwise the call stops as usual. A throw may raise several: its
+// search's before its THROW, which comes once, when the search is done
+// and caught is known, and its landing's after. A FAULT is reported where
+// Wasm faults or a host function traps, once: not again as its status
+// passes outward through host functions, nor for a host function's
+// failure with the status of a nested call that failed in it, which
+// counts as passing that one on (swashm_backtrace's rule).
 typedef int (*swashm_DebugHook)(void *ctx, swashm_DebugEvent *);
 
 // Set or, with a null hook, clear the exec's debug hook. Not while the

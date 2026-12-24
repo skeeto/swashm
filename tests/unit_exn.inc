@@ -36,10 +36,10 @@ struct ExnUnit {
     void *const     *labels;
     swashm_Module    mod;
     swashm_Instance  inst;
-    Code             codes[16];
+    Code             codes[20];
     i32              ncodes;
-    swashm_Func      funcs[20];
-    swashm_Func     *fptrs[20];
+    swashm_Func      funcs[24];
+    swashm_Func     *fptrs[24];
     i32              nfuncs;
     Cell             ir[512];
     i32              len;
@@ -475,6 +475,57 @@ static void unit_exnheap()
     s->region.end = end;
 }
 
+// catchat on random nests, empty ranges and all: the entry covering the
+// cell that opened last, and, for what the search pays, how many closed
+// ones it stepped over, from the last to open before the cell outward
+static void unit_exncatchat()
+{
+    u32 rng = 1;
+    for (i32 round = 0; round < 1000; round++) {
+        Catch k[24]   = {};
+        i32   deep[24];                 // how many are around each
+        Code  c       = {};
+        i32   cell    = 0;
+        i32   top     = -1;             // the innermost open one
+        c.catches = k;
+        while (c.ncatches<countof(k) || top>=0) {
+            rng = rng*0x41c64e6d + 12345;
+            switch (rng>>16 & 3) {
+            case 0:
+                if (c.ncatches < countof(k)) {
+                    i32 i = c.ncatches++;
+                    deep[i]     = top<0 ? 0 : deep[top]+1;
+                    k[i].start  = cell;
+                    k[i].parent = top;
+                    top = i;
+                }
+                break;
+            case 1:
+                if (top >= 0) {
+                    k[top].end = cell;
+                    top = k[top].parent;
+                }
+                break;
+            default:
+                cell++;
+            }
+        }
+        for (i32 at = 0; at <= cell; at++) {
+            i32 last = -1;
+            i32 want = -1;
+            for (i32 i = 0; i < c.ncatches; i++) {
+                last = k[i].start<=at ? i : last;
+                want = k[i].start<=at && at<k[i].end ? i : want;
+            }
+            i64    passed = 100;        // added to, not set
+            Catch *got    = catchat(&c, at, &passed);
+            expect(got == (want<0 ? 0 : k+want));
+            expect(passed-100 == (last<0 ? 0 : deep[last]+1) -
+                                 (want<0 ? 0 : deep[want]+1));
+        }
+    }
+}
+
 // Throw and catch through hand-built IR: payloads, clause kinds, nested
 // entries, frames passed, fuel, host throws, roots in frames
 static void unit_exnthrow()
@@ -506,12 +557,13 @@ static void unit_exnthrow()
     expect(h->allocated==0 && h->nblocks==0 && h->nslots==0);
     expect(s->region.beg == before);
 
-    // Out of fuel at the throw: nothing changes, and the resume charges
-    // the same total and lands
+    // Out of fuel at the throw: only the search is paid, need is the
+    // landing's charge, and the resume pays the rest of the same total
+    // and lands
     x->fuel = 3 + 3;
     x->stack[4] = 0xdeadbeef;
     expect(eucall(fa) == SWASHM_OUTOFFUEL);
-    expect(x->state==EXEC_SUSPENDED && x->need==4 && x->fuel==3);
+    expect(x->state==EXEC_SUSPENDED && x->need==2 && x->fuel==1);
     expect(x->r.ip==eucode(fa)->ir+4 && x->stack[4]==0xdeadbeef);
     x->fuel += 10;
     swashm_Result rr = swashm_resume(x);
@@ -523,10 +575,11 @@ static void unit_exnthrow()
     // would see; an abandoned stop drops the kept search
     x->fuel = 3 + 3;
     expect(eucall(fa) == SWASHM_OUTOFFUEL);
-    expect(x->landip==eucode(fa)->ir+4 && x->landing.work==2);
+    expect(x->landip==eucode(fa)->ir+4 && x->landing.done);
+    expect(x->landing.work == 0);       // paid
     eucode(fa)->clauses[0].tag = EU_TAGIJ;
     expect(swashm_resume(x).status == SWASHM_OUTOFFUEL);  // kept again
-    expect(x->need==4 && x->landip==eucode(fa)->ir+4);
+    expect(x->need==2 && x->landip==eucode(fa)->ir+4);
     x->fuel += 10;
     rr = swashm_resume(x);
     expect(rr.status==SWASHM_OK && x->fuel==9 && x->stack[0]==141);
@@ -538,6 +591,37 @@ static void unit_exnthrow()
     x->fuel = 1000;
     expect(eucall(fa)==SWASHM_TRAP && x->trap==SWASHM_TRAP_UNREACHABLE);
     eucode(fa)->clauses[0].tag = EU_TAGB;
+
+    // A stop in the middle of a search keeps its place: the resume goes
+    // on with the next frame, here the first caller, and searches the
+    // ones before it no more. So a clause changed to match while the call
+    // is suspended is found in a frame ahead, and not in one behind,
+    // where the throw goes on to the caller's catch_all
+    i32 fj = eufunc(EU_T0, 4, 1);
+    ip = euop(IR_THROW, 2);          ip[1].ri.d = 0;  ip[1].ri.i = EU_TAG0;
+    ip = euop(IR_TRAP, 2);           ip[1].w.lo = SWASHM_TRAP_UNREACHABLE;
+    eucatch(eucode(fj), 0, 2, -1);
+    euclause(eucode(fj), CL_CATCH, EU_TAGB, 2, 0, 0);
+    i32 fk = eufunc(EU_T0, 4, 1);
+    ip = euop(IR_CALL, 3);           ip[1].r.d = 0;   ip[2].p = eucode(fj);
+    ip = euop(IR_TRAP, 2);           ip[1].w.lo = SWASHM_TRAP_UNREACHABLE;
+    euop(IR_RETP, 1);                // cell 5
+    eucatch(eucode(fk), 0, 3, -1);
+    euclause(eucode(fk), CL_CATCH, EU_TAGB, 5, 0, 3);
+    euclause(eucode(fk), CL_CATCHALL, 0, 5, 0, 1);
+    for (i32 behind = 0; behind < 2; behind++) {
+        x->fuel = 2 + 1;                // the entries, one unit of fj's 2
+        expect(eucall(fk) == SWASHM_OUTOFFUEL);
+        expect(x->state==EXEC_SUSPENDED && x->need==1 && x->fuel==0);
+        expect(x->landip==eucode(fj)->ir && !x->landing.done);
+        expect(x->landing.work==1 && x->landing.ip==eucode(fk)->ir+3);
+        eucode(behind ? fj : fk)->clauses[0].tag = EU_TAG0;
+        x->fuel = 10;
+        expect(swashm_resume(x).status==SWASHM_OK && !x->landip);
+        // the unit owed, then fk's clauses, one or both, and a landing
+        expect(x->fuel == 10-1 - (behind ? 2+1 : 1+3));
+        eucode(behind ? fj : fk)->clauses[0].tag = EU_TAGB;
+    }
 
     // Debt is paid by the next throw, with the rest of its charge
     x->fuel = 1000;
@@ -695,9 +779,10 @@ static void unit_exnthrow()
         expect(eucall(fn2, thrown) == SWASHM_INTERRUPTED);
         expect(x->state==EXEC_SUSPENDED && x->r.ip==eucode(fn2)->ir+2);
         expect(x->fuel==100000-1 && !x->interrupt);
-        x->fuel = 7;                    // resumes the loop
+        x->fuel = 7;                    // resumes the loop: 3 rounds
         expect(swashm_resume(x).status == SWASHM_OUTOFFUEL);
-        expect(x->fuel==1 && x->r.ip==eucode(fn2)->ir+2);
+        expect(x->fuel==0 && x->need==1);   // the 4th's search, a clause
+        expect(x->r.ip == eucode(fn2)->ir+2);
         swashm_abandon(x);
     }
 
@@ -730,12 +815,13 @@ static void unit_exnthrow()
     expect(x->state==EXEC_IDLE && x->fuel==100000-1-2);     // one round
     x->slice = slice;
 
-    // A rethrow at a host call that fuel can't pay ends the call: it
-    // can't be resumed, since that would call the host function again
+    // A rethrow at a host call that fuel can't pay ends the call, its
+    // search paid: it can't be resumed, since that would call the host
+    // function again
     eu.mode = 1;
     x->fuel = 2;
     expect(eucall(ff) == SWASHM_OUTOFFUEL);
-    expect(x->need == 3);
+    expect(x->need==2 && x->fuel==0 && !x->landip);
     expect(x->noresume || x->state!=EXEC_SUSPENDED);
     if (x->state == EXEC_SUSPENDED) {
         swashm_abandon(x);              // enter() ends it from M10's embed
@@ -745,7 +831,7 @@ static void unit_exnthrow()
 
     // No room for an object, even after collecting, with every object
     // reachable from the table and the region full: OOM before anything
-    // changes, the collection's fuel left as debt
+    // changes, the search paid
     static u64 hold[1<<16];
     swashm_testcollect(s);              // no garbage left to free
     byte *end = s->region.end;
@@ -762,7 +848,8 @@ static void unit_exnthrow()
     eu.table.size  = (u64)nhold;
     x->fuel = 1000;
     expect(eucall(fc) == SWASHM_OOM);
-    expect(x->fuel==1000-2 && x->debt==0 && x->exn==0);   // nobody pays
+    expect(x->fuel == 1000-2-2);        // the entry, a clause and a frame
+    expect(x->debt==0 && x->exn==0);    // nobody pays the collection
     expect(x->state == EXEC_IDLE);
     for (iz n = 0; n < nhold; n++) {
         expect(euget(hold[n]) != 0);
@@ -902,8 +989,8 @@ static void unit_exnloops()
         i64 ncollect = h->ncollect;
         x->fuel = 2;
         expect(eucall(fl, 1) == SWASHM_OUTOFFUEL);
-        expect(h->ncollect==ncollect+1 && x->debt>0 && x->fuel==1);
-        expect(x->need == 1 + 1 + x->debt);
+        expect(h->ncollect==ncollect+1 && x->debt>0);
+        expect(x->fuel==0 && x->need==1+x->debt);   // the clause paid
         if (!abandon) {
             x->fuel = x->need;
             expect(swashm_resume(x).status == SWASHM_OK);
@@ -997,6 +1084,7 @@ static void unit_exnloops()
 static void unit_exn()
 {
     unit_exnheap();
+    unit_exncatchat();
     unit_exnthrow();
     unit_exnloops();
 }

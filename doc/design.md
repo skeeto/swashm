@@ -2376,7 +2376,7 @@ release; what changed from 1, 0.5.0's, follows the table):
 | `memory.grow` | + 2048 per page, after the limit check and before allocating; kept if the allocation fails (§3.5) |
 | `table.grow` | + n / 4, likewise |
 | a host function | the call instruction only; the host charges more with `swashm_charge` |
-| throw (3.0) | frames passed + clauses examined, before unwinding |
+| throw (3.0) | frames passed + clauses examined + `try_table`s looked at that have no clauses or have ended, each frame's paid before the next is searched, all before unwinding (§11.7) |
 | the values that a catch's label takes (3.0) | + n / 4 slots, in the throw's charge |
 | exception object (3.0) | + bytes / 32 when one is allocated |
 | collection (3.0) | its work / 8, as debt, paid in the charge of the throw that caused it (§11.7), or of the allocation, before a major GC collection (§11.8) |
@@ -2404,7 +2404,12 @@ Divisions round down.
   more. In version 1 what they cost, and which exceptions they kept,
   depended on the translation (§11.7);
 - the values that a branch, a return, a tail call or a catch carries,
-  from 4 slots on. In version 1 they were free, all 16 KB of them.
+  from 4 slots on. In version 1 they were free, all 16 KB of them;
+- a throw, for each `try_table` its search looks at that has no clauses
+  or has ended before the throw or call in its frame. In version 1 those
+  were free. The search is also paid frame by frame, so a throw that the
+  fuel can't pay has spent what there was, where it spent nothing
+  (§11.7).
 
 **Regions are Wasm basic blocks.** A region is a maximal run of
 instructions entered only at its first instruction and left only at its
@@ -3807,10 +3812,13 @@ status is `DBG_PROBE`:
   through host functions (`dbgathost` with `stopdepth` deeper: a
   nested call's failure is that call's). An instantiation's segments
   run no Wasm and raise none.
-- **`THROW`** comes from `unwind` (`exn.cpp`) after a fresh search
-  (a resumed unwind keeps its search and raises none), with `caught`
-  from it; a throw's charge that `x->fuel` can't pay goes to
-  `dbgfuel`, as `OUTOFFUEL`.
+- **`THROW`** comes from `unwind` (`exn.cpp`) once per throw, when its
+  search is done (one that resumes with a done search raises none),
+  with `caught` from it. The search is paid by then, as far as the fuel
+  goes, so the balance that the hook sees doesn't depend on the fuel's
+  pieces either. What `x->fuel` can't pay of a throw goes to
+  `dbgfuel`, as `OUTOFFUEL`: in the search, so before `THROW`, as often
+  as it runs short, and at the landing's charge, after it.
 
 `run()` gains the include and the handler only: clang's x86-64 count
 is 377 within its limit of 377 (master's 375), both new operands in the
@@ -4322,7 +4330,7 @@ have landed; `tests/spec3.digest` is its reference):
 | Flag | CTest label | What it proves |
 |---|---|---|
 | `--plain` | `spec2-plain`, `wast-plain` | the plain translation (§6.12) agrees on every command |
-| `--chunk Q`, Q = 1, 7, 1000 | `spec2-chunk1`, `-chunk7`, `-chunk1000`, and `wast-` likewise | every action runs on fuel grants of max(Q, `need`), resuming until done: same results and the same total fuel as one grant |
+| `--chunk Q`, Q = 1, 7, 1000 | `spec2-chunk1`, `-chunk7`, `-chunk1000`, and `wast-` likewise | every action runs on fuel grants of max(Q, `need`), resuming until done or out of its budget, whose rest is the last grant even if short of `need` (a throw's search spends it, §11.7): same results and the same total fuel as one grant |
 | `--reenter` | `spec2-reenter`, `wast-reenter` | every action goes through a host function that makes a nested `swashm_call`: nesting, status and trap propagation |
 | `--alloc` | `spec2-alloc`, `wast-alloc` | memories come from a reserve-and-commit hook (`mmap` or `VirtualAlloc`): the fixed-base path |
 | `--canon` | `spec2-canon`, `wast-canon` | with `SWASHM_LOAD_CANONNAN`, every NaN assertion still passes |
@@ -4459,9 +4467,10 @@ runner's wiring (tests, M9; `tests/CMakeLists.txt`, `wasmtools.cmake`,
 **Exception-handling tests** (M10) need nothing more: wasm-tools
 converts `exceptions/` exactly, so the split-and-hand-encode plan of
 earlier drafts (`wastsplit.cmake`) is dropped. `tests/wast/eh/` holds
-swashm's own exception scripts instead (fuel, host throws, the heap),
-converted by wasm-tools like `types/` and needing `EXCEPTIONS`
-(`features.inc`'s `eh/` row; M10's contract).
+swashm's own exception scripts instead (fuel, budgets that end in a
+search, nests, host throws, the heap), converted by wasm-tools like
+`types/` and needing `EXCEPTIONS` (`features.inc`'s `eh/` row; M10's
+contract).
 
 ### 9.3 Unit, API and build tests
 
@@ -4482,10 +4491,10 @@ converted by wasm-tools like `types/` and needing `EXCEPTIONS`
 | `unit_memref.inc` | the memory, table, reference, global, select and copy handlers, and `bulk.cpp`, on hand-linked IR |
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
-| `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots |
+| `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots; `catchat` and its count on random nests; a search stopped between frames going on from there |
 | `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, the mark stack's overflow and restart passes, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap; `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8); M12: the boundary after minor and major collections, promotion, the barrier's condition (old object, young value, previous word), the soft limit and overflow, the bulk ops' collect-first (its debt paid by the rerun on a call that then returns, and the rerun not collecting again), remembered globals, tables, spans and payloads, `gcverify` catching a missing entry, `swashm_gcbytes` with `young`, `swashm_testgcminor`'s livebytes (extent less `GC_PAD`) after a major then a promoting minor; duplicate entries (review S1): one old slot set young, then null (and i31), then young again in one nursery, and an `array.copy` over a logged slot, each with a dead young object below live ones, then a minor, the slot naming its own object; with `sbover` set as well; the remembered lists past their initial capacity (more globals and tables registered than it, each set young, then a minor, under ASan) and a failed second allocation in `gcroot` changing nothing; the elements that `array.new` and `array.fill` store, of every size, against `gcput`'s (`unit_gcsplat`) |
 | `unit_region.inc` | §3.8: the sizing functions' contracts, refusals and exact sizes; regions of exactly the bounds' sum at all 16 offsets, hooked and not; the shared lists' amortization; a fragmenting exception adversary; `exnroom`'s rewind; the entry collection. CTest `unit-steady` (`swashm-unit steady`): a million mixed calls of every outcome in an exact region, worker stores, the use settling, and an OOM replay at growth steps |
-| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); M13's host GC API (`test_m13`): `swashm_moduletype`'s shapes (packed elements, mutability, fields, finality, rec group size, supertype, out of range) and `swashm_Port.typeidx` for imports and exports, all of a module's `swashm_storetype` and `swashm_importtype` calls, repeated and in either order, within one `swashm_instancebytes` of it (with a plain module of 100 types, `m13types`, whose registry is most of that bound), store types nullable or not with one id per type, an import declared in a rec group that only `swashm_importtype` matches, views of Wasm's arrays filled by a host import and of the host's arrays read by Wasm, no view of a struct, a reference array or junk, `swashm_newarray` between calls (a `swashm_Call` with only `exec`) and its `BADCALL`s (a struct or abstract type, a negative len, a non-nullable element with len above 0, no call) and `OOM` for a huge len, a rooted host array moved by collections with its contents intact, `OUTOFFUEL` from a host function rerun on resume, the mode refusals both ways, and the `gcalloc` hook: no cage in the region, collections within `gcmax`, nothing written below the committed bytes, a refused reservation and refused commits as `OOM`, and `swashm_release` freeing the block; M14's debugging (`test_m14`): the perm bound, `swashm_debuginfo`, `debugfunc` and `debugsite` (dead code has no site), marks and break counts, the store locked in the hook, the views refused outside it, stepping into, over and out (through a host function's nested call too), FAULT and EXHAUSTED events with the frames `swashm_backtrace` lists after, THROW caught, uncaught and from the host with its payload, OUTOFFUEL refilled (in a nested call too) and declined, abort and its stickiness, pause, every value type in locals, stacks and globals, a non-debug frame among debug ones; M16's suspension and readers (`test_m16`): suspend and resume at each kind of site with a `CONTINUE` run's results and fuel, steps over and out while suspended, the views on every resumable stop and their refusal on idle and running execs, `SUSPEND` continuing where it can't suspend (nested, a side exec) as `suspendable` says, abandon, a refused resume and its retry, a hook cleared while suspended, a start function suspended in `swashm_instantiate`, a suspended frame's struct surviving another exec's collection, GC reads in the hook at a fault, the GC object readers across the storage types (packed, v128, references, i31, null, a box), the event's marks and `debugmark`'s read, `funcinfo`, `funcof`, `debuginfo`'s new fields and `debugfuncat`; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
+| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); M13's host GC API (`test_m13`): `swashm_moduletype`'s shapes (packed elements, mutability, fields, finality, rec group size, supertype, out of range) and `swashm_Port.typeidx` for imports and exports, all of a module's `swashm_storetype` and `swashm_importtype` calls, repeated and in either order, within one `swashm_instancebytes` of it (with a plain module of 100 types, `m13types`, whose registry is most of that bound), store types nullable or not with one id per type, an import declared in a rec group that only `swashm_importtype` matches, views of Wasm's arrays filled by a host import and of the host's arrays read by Wasm, no view of a struct, a reference array or junk, `swashm_newarray` between calls (a `swashm_Call` with only `exec`) and its `BADCALL`s (a struct or abstract type, a negative len, a non-nullable element with len above 0, no call) and `OOM` for a huge len, a rooted host array moved by collections with its contents intact, `OUTOFFUEL` from a host function rerun on resume, the mode refusals both ways, and the `gcalloc` hook: no cage in the region, collections within `gcmax`, nothing written below the committed bytes, a refused reservation and refused commits as `OOM`, and `swashm_release` freeing the block; M14's debugging (`test_m14`): the perm bound, `swashm_debuginfo`, `debugfunc` and `debugsite` (dead code has no site), marks and break counts, the store locked in the hook, the views refused outside it, stepping into, over and out (through a host function's nested call too), FAULT and EXHAUSTED events with the frames `swashm_backtrace` lists after, THROW caught, uncaught and from the host with its payload, OUTOFFUEL refilled (in a nested call too) and declined, abort and its stickiness, pause, every value type in locals, stacks and globals, a non-debug frame among debug ones; M16's suspension and readers (`test_m16`): suspend and resume at each kind of site with a `CONTINUE` run's results and fuel, steps over and out while suspended, the views on every resumable stop and their refusal on idle and running execs, `SUSPEND` continuing where it can't suspend (nested, a side exec) as `suspendable` says, abandon, a refused resume and its retry, a hook cleared while suspended, a start function suspended in `swashm_instantiate`, a suspended frame's struct surviving another exec's collection, GC reads in the hook at a fault, the GC object readers across the storage types (packed, v128, references, i31, null, a box), the event's marks and `debugmark`'s read, `funcinfo`, `funcof`, `debuginfo`'s new fields and `debugfuncat`; a throw's search for its handler (`test_search`, §11.7): its cost, `need` and stops for every budget and in grants of every small size, given up halfway, interrupted before and during it, under the debug hook, and at a host function's own throw and in a nested call, whose stops end the call; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
 | `tests/interrupt.c` | CTest `interrupt` (M4, POSIX threads): `swashm_interrupt` from another thread, the TSan row below; M14: `swashm_debugpause` from another thread, every pause answered at a site, and random pauses during a run that ends on a normal run's fuel |
 | `doc-embedding`, `doc-embedding-win32` | `tests/embedding.cmake` compiles `doc/embedding.md`'s C blocks, the Win32 ones with a MinGW cross compiler when there is one (M4) |
 | `doc-embedding-run` | `tests/embedding_main.c` links the extracted blocks and runs them: `runonce`, the sandbox, `runquanta`, the host functions, the hook recipes, `report` (M4); the debugging recipes (M14); M16's event-loop debugger (suspending at breakpoints, a loop's per-iteration site, stepping over, across fuel slices), breakpoints in a start function, `siteinfunc` past dead code, and the GC printers between calls and in a fault's hook |
@@ -4639,11 +4648,11 @@ so agents extend it in parallel) turns input bytes into a valid module:
   twin's counter must equal the fuel the original consumed. When
   anything threw (3.0: the twin counts its throws in an exported
   `throws` global, the harness the host's), a throw's charge beyond
-  its landing's region (§11.7: frames passed, clauses examined, values
-  caught, object bytes, collection debt) is not the twin's to count, but
-  each throw's
-  search costs at least a unit, so the counter plus the throws must be
-  at most the fuel consumed.
+  its landing's region (§11.7: frames passed, clauses examined,
+  `try_table`s without any or closed, values caught, object bytes,
+  collection debt) is not the twin's to count, but each throw's search
+  costs at least a unit, so the counter plus the throws must be at most
+  the fuel consumed.
 - smith also encodes modules for the hand-written binary tests (§9.2).
 
 **Infrastructure:**
@@ -5729,7 +5738,7 @@ X-lists and the wasmops rows hold it):
 - no throw/catch loop leaks, although exnrefs escape into globals and
   tables;
 - every unit of work is paid in fuel, collection included;
-- a stop happens only before anything changes;
+- a stop happens only before anything but the fuel changes;
 - a stale or forged exnref is rejected, never followed.
 
 **Translation.** `try_table` emits no IR. It adds a `Catch` entry to its
@@ -5909,36 +5918,39 @@ static Exn *exnget(ExnHeap *h, u64 w)
 `SWASHM_EXCEPTION` all call one out-of-line routine, after `SYNC` and
 after folding the fuel register into `x->fuel`. It runs four steps, and
 only the last changes program state:
-1. **Search, read-only.** From the throwing frame outward: find the
-   frame's `Code` from its cell and instance (§6.14); find the innermost
-   `Catch` containing the frame's cell (the record's return cell minus
-   one, for callers) by binary search and `parent` links; test each
-   clause in order, then the parent's. `catch x` matches when the
-   exception's tag *is* `inst->tags[x]` in the handler's instance;
-   `catch_all` always matches. The search stops at the activation's
-   bottom record, the one returning to the stub's `EXIT`. It counts its
-   work: frames passed plus clauses examined. When a host function
-   reached through `TCALLX`, `TCALLI`, `TCALLI64` or `TCALLR` throws,
-   the search starts at the caller's frame instead, because Wasm has
-   already replaced the frame that made the tail call (§11.1).
+1. **Search, read-only, paid as it goes.** From the throwing frame
+   outward, one frame at a time: find the frame's `Code` from its cell
+   and instance (§6.14); find the innermost `Catch` containing the
+   frame's cell (the record's return cell minus one, for callers) by
+   binary search and `parent` links; test each clause in order, then the
+   parent's. `catch x` matches when the exception's tag *is*
+   `inst->tags[x]` in the handler's instance; `catch_all` always
+   matches. The search stops at the activation's bottom record, the one
+   returning to the stub's `EXIT`. When a host function reached through
+   `TCALLX`, `TCALLI`, `TCALLI64` or `TCALLR` throws, the search starts
+   at the caller's frame instead, because Wasm has already replaced the
+   frame that made the tail call (§11.1).
+
+   Its work is a unit for each frame passed, each clause examined, each
+   `Catch` without clauses looked at for one, and each `Catch` that has
+   ended but had to be stepped over to find the innermost: the last to
+   start at or before the cell, and those around it that ended too.
+   Before each frame, the fuel must cover the work so far. If it can't,
+   it all goes to that work, and the exec stops with `SWASHM_OUTOFFUEL`,
+   `need` exactly what is still owed: nobody knows yet what the search
+   will cost in all, and a host that grants what a stop asks for would
+   overpay for a guess.
 2. **Make room.** An object is needed when the clause is a `_ref` kind,
    or the exception is uncaught, and the exception has no object yet
    (`throw` creates none). Allocation may collect, which changes no
    program state and adds its work to `x->debt`. No room even then:
    `SWASHM_OOM`.
-3. **Charge** work + the clause's cost + a unit for every 4 slots its
-   label takes + (an object's bytes / 32 when one is needed) + `x->debt`,
-   all at once. If the fuel can't pay, the
-   exec stops with `SWASHM_OUTOFFUEL`, `need` set, and `ip` still at the
-   throw. The stop keeps the search's result and the debt in the exec,
-   so resuming charges without searching again (a failed attempt costs
-   O(1) after the first, however small the fuel steps: M10 fix HT5),
-   finds the room already made, and charges the same total. Every other
-   outcome drops both, as does abandoning the stopped call, so no later
-   call pays an abandoned throw's collections (HT4). A rethrow at a host
-   call site cannot be resumable, because resuming would run the host
-   function again, so there the call ends with a non-resumable
-   `SWASHM_OUTOFFUEL`.
+3. **Charge** what the search still owes + the clause's cost + a unit for
+   every 4 slots its label takes + (an object's bytes / 32 when one is
+   needed) + `x->debt`, all at once. If the fuel can't pay, it goes to
+   the search, and the exec stops as above, `need` what is still unpaid.
+   All but the search is paid whole or not at all, so here a stop can
+   leave fuel, which counts toward `need`.
 4. **Commit.** Allocate the object if needed, copying the payload into
    it. Pop the records, set `fp`, `inst` and the memory pair to the
    handler frame's, `memmove` the payload to the clause's slots (`catch`,
@@ -5946,24 +5958,46 @@ only the last changes program state:
    at the landing. Uncaught: store the handle in `x->exn`, reset the
    activation and return `SWASHM_EXCEPTION`.
 
+A stop leaves `ip` at the throw, and keeps the debt and the search, done
+or not, in the exec (`x->landing`). So the resumes of one throw search
+each frame once, however small the fuel steps (M10 fix HT5), find the
+room already made, and charge the same total. Every other outcome drops
+both, as does abandoning the stopped call, so no later call pays an
+abandoned throw's collections (HT4). A rethrow at a host call site
+cannot be resumable, because resuming would run the host function again,
+so there a stop ends the call.
+
+Every stop pays for the search so far, also one that ends the call or
+comes after the search, and so does a throw that finds no room. So where
+a throw stops, and what it has paid there, depends on the fuel it got in
+all and not on its pieces, which the sliced runs check (§9.2, §9.5), but
+for fuel that a debug hook adds short of `need`: the next resume spends
+that; and
+when a host function swallows a nested call's `SWASHM_OUTOFFUEL`, Wasm
+can't have the same search run again for nothing.
+
 - `throw_ref` of null traps `SWASHM_TRAP_NULLEXN`, and of a word that
   fails `exnget` traps `SWASHM_TRAP_INTERNAL`. It never allocates: the
   object keeps its identity.
 - Traps are never caught.
-- **The work is paid**: every frame passed and every clause examined
-  costs a unit, so deep stacks and long clause chains cannot amplify
-  time per unit of fuel. That fixes safe's and embed's uncharged scans.
+- **The work is paid**: whatever the search looks at costs a unit, paid
+  before it looks at the next frame. So deep stacks, long clause chains
+  and nests of `try_table`s, open or closed, cannot amplify time per
+  unit of fuel; a throw gets ahead of its fuel by at most one frame's
+  search, that is one function's `try_table`s and clauses. That fixes
+  safe's and embed's uncharged scans.
 - **Interrupts** (M10 fix HT2). The throw's charge is a refill: it
   takes from `x->fuel` and leaves the register empty. A landing that
   only throws again never reaches a charge, so `THROW` and `THROWREF`
-  look for a pending interrupt first, as `refuel` does, and stop with
-  `SWASHM_INTERRUPTED` before anything changes, resumable. A host
-  call's rethrow can't stop resumably, so there the interrupt waits for
-  the landing's next charge, and once host throws have charged a slice
-  since it was found (`x->intwait`) the call ends, not resumable, as an
-  unpayable rethrow there does. Whatever takes the interrupt, that stop
-  or `refuel`'s, clears the count, so the next interrupt counts afresh
-  (M10 G-fuzz, §17).
+  look for a pending interrupt first, as `refuel` does, and again before
+  each frame, and stop with `SWASHM_INTERRUPTED`, the frames so far paid
+  and nothing else changed, resumable. A host call's rethrow can't stop
+  resumably, so there the interrupt waits for the landing's next charge,
+  and once host throws have charged a slice since it was found
+  (`x->intwait`), one throw's search so far included, the call ends, not
+  resumable, as an unpayable rethrow there does. Whatever takes the
+  interrupt, that stop or `refuel`'s, clears the count, so the next
+  interrupt counts afresh (M10 G-fuzz, §17).
 
 **Collection** is a non-moving, stop-the-world mark and sweep. Its roots
 are exact:
@@ -6087,7 +6121,8 @@ reasons). Where it is more exact than the text above, it governs.
   `unwinding` exit with `t0 = UW_THROW` or `UW_THROWREF`.
 - **Tables.** `Catch` entries in try_table order (start never
   decreasing, a parent before its children, ranges nested, empty ones
-  allowed), found by `catchat`; each `Clause.br` a branch cell outside
+  allowed), found by `catchat`, which also counts the ended ones it
+  steps over; each `Clause.br` a branch cell outside
   the IR whose `disp` is the landing's absolute cell, `x` the label's
   base, `cost` the landing's charge; values at `x`: the tag's params
   (`catch`), then the handle (`catch_ref`), nothing (`catch_all`), the
@@ -9525,7 +9560,8 @@ static void    exnsettle(swashm_Store *, CanonType *t, u64 *args);
                                                 // an outermost call's entry
 static void    exnhostret(swashm_Exec *, CanonType *t, u64 *args,
                           i32 status);          // a host function's return
-static Catch  *catchat(Code *, i32 cell);       // innermost, or 0
+static Catch  *catchat(Code *, i32 cell, i64 *passed);  // innermost, or 0;
+                                                // the ended ones, counted
 static RefMap *refmapat(Code *, i32 cell);      // exactly at cell, or 0
 static void    exnmarkword(swashm_Store *, u64 w);  // M11: a GC object's
                                                 //   exnref field (gcexntrace)
@@ -9580,8 +9616,8 @@ static void gcremember(swashm_Store *, swashm_Global *g, swashm_Table *t);
 // follows run() in enter for an exec with a hook, or a PROBE's stop
 // (DBG_PROBE): it raises the events of the status run() returned and
 // runs on while the hook lets it, returning the status to settle.
-// dbgfuel serves a throw's charge x->fuel can't pay (unwind): OK once
-// the hook paid it, else OUTOFFUEL; dbgthrow precedes an exception's
+// dbgfuel serves what x->fuel can't pay of a throw (unwind): OK once
+// the hook added it, else OUTOFFUEL; dbgthrow precedes an exception's
 // unwinding; both return SWASHM_INTERRUPTED, noresume set, for an
 // abort. dbgsettle settles the debug state as activation d ends.
 static i32  dbgrun(swashm_Exec *, i32 status);
@@ -9770,11 +9806,11 @@ Each record: what was chosen, over what, and why.
     over none (embed) or a check at `end` (safe).
 
 **3.0**
-40. **Exceptions: read-only search charged before unwinding, a per-store
-    block heap with handles, exact maps from persistent stacks, and
-    collection paid as debt**, over safe's fixed pool with conservative
-    scanning and embed's free-at-catch with raw pointers: no leak, no
-    time amplification, no stale pointer.
+40. **Exceptions: read-only search charged frame by frame, before
+    unwinding, a per-store block heap with handles, exact maps from
+    persistent stacks, and collection paid as debt**, over safe's fixed
+    pool with conservative scanning and embed's free-at-catch with raw
+    pointers: no leak, no time amplification, no stale pointer.
 41. **A non-resumable stop for a rethrow at a host call site that can't
     be paid**, over resuming, which would run the host function again
     (§16).
@@ -15862,3 +15898,16 @@ Additions from the review of this design, binding on implementers:
     (`build()` can't fail, and a long path makes the store refuse its
     hash), and a seed would cost determinism. `unit_collisions`,
     `unit_registrychain`, `unit_wordhash`, `unit_linkcollide`.
+  - **A throw's search for its handler ignored fuel and interrupts**,
+    since M10. A `try_table` without clauses, or one that had ended, cost
+    nothing, and the fuel and the interrupt flag were looked at only
+    before the search and after it: one throw in an 800 KB module ran for
+    seconds on 80,008 units, and nothing could stop it. Now whatever it
+    looks at costs a unit, so such throws cost more, and between frames
+    it pays, or stops, to go on from there later (§11.7). A stop has to
+    pay even when it ends the call, or a host function that swallows a
+    nested one lets Wasm search for free. An interrupt can't stop a host
+    function's own throw resumably, so there it still waits, now for at
+    most about a slice of searching. `eh/fuel.wast`, `eh/fuelout.wast`,
+    `eh/nested.wast`, `unit_exn.inc`, `api.c`'s `test_search`; regress
+    `fuzz_eh/throw-search-slice{,-orig}`.

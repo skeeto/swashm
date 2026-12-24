@@ -12,8 +12,9 @@
 // (api.cpp) hands that status, and every status of an exec with a hook,
 // to dbgrun, which raises the event from the stopped registers and runs
 // run() again: past the PROBE, with the charge refilled, or not at all
-// for a fault. unwind (exn.cpp) calls dbgthrow after a fresh search, and
-// dbgfuel when the throw's charge can't be paid. Each runs the hook with
+// for a fault. unwind (exn.cpp) calls dbgthrow once per throw, when its
+// search is done, and dbgfuel whenever the fuel can't pay the throw,
+// also during the search, so before dbgthrow. Each runs the hook with
 // x->r synced and the fuel folded, and with the store locked, as
 // store.cpp's hookcall locks it for a swashm_Alloc hook: its magic word
 // cleared, so a call into it from the hook is misuse, BADCALL or 0.

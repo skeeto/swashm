@@ -1197,9 +1197,12 @@ struct ExnHeap {                // 3.0: the store's exception heap (§11.7)
     return h->slots[i].gen==(u32)(w >> 32) ? h->slots[i].obj : 0;
 }
 
-// Where a throw lands, as unwind's search found it (exn.cpp): the
-// landing frame's registers, its Code and the matching clause (0:
-// uncaught), and the work, frames passed plus clauses examined.
+// Where a throw lands, as unwind's search found it (exn.cpp), or how far
+// the search has come: once done, the landing frame's registers, its
+// Code and the matching clause (0: uncaught); until then the next frame
+// to search. work is what the search still owes: a unit for each frame
+// passed, each clause examined, and each try_table looked at that has no
+// clauses or that catchat stepped over.
 struct ExnLanding {
     i64              work;
     Frame           *rec;
@@ -1207,6 +1210,10 @@ struct ExnLanding {
     swashm_Instance *inst;
     Code            *code;
     Clause          *clause;
+    Cell            *ip;        // the next frame's: the throw, or a caller's
+    b32              back;      //   return cell, its call the cell before
+    b32              skip;      // pass it unsearched: a tail call left it
+    b32              done;
 };
 
 // The GC heap (M11, §11.8; generational since M12). A store's GC
@@ -1652,12 +1659,13 @@ struct ExecObj {
                                 //   charge of the throw that caused it,
                                 //   kept only over a resumable stop
     b32              noresume;  // 3.0: run()'s stop ends the call even in
-                                //   the bottom activation: unwind's rethrow
-                                //   at a host call that fuel can't pay
-                                //   (§16 question 12). enter clears it
-    // 3.0: unwind's search, kept over a resumable stop at the throw at
-    // landip (its frame at landfp and landrec), so that the resume
-    // charges without searching again; landip 0 when none. execreset
+                                //   the bottom activation: unwind's, of a
+                                //   rethrow at a host call (§16 question
+                                //   12), or the debug hook's abort. enter
+                                //   clears it
+    // 3.0: unwind's search as far as it came, kept over a resumable stop
+    // at the throw at landip (its frame at landfp and landrec), so that
+    // the resume searches no frame again; landip 0 when none. execreset
     // clears it, with the debt that stop kept
     ExnLanding       landing;
     Cell            *landip;
@@ -1667,9 +1675,9 @@ struct ExecObj {
                                 //   recs, in which the mark now running or
                                 //   last run met a word of the part that
                                 //   its collection moves
-    i64              intwait;   // 3.0: fuel unwind charged at host throws
-                                //   since it found an interrupt pending;
-                                //   whatever consumes it clears this
+    i64              intwait;   // 3.0: what host throws cost since unwind
+                                //   found an interrupt pending; whatever
+                                //   consumes it clears this
     // M14 (debug.cpp): the debug hook and the probes' state. A PROBE
     // stops if its site is marked SWASHM_MARK_BREAK, if dbgpause is set,
     // or if run()'s rec is at or below dbgbound and the site has every
@@ -2350,8 +2358,8 @@ static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
 // an exec with a hook, or a PROBE's stop, DBG_PROBE (h_debug.inc): it
 // serves the stops and failures run() returned, the probes, fuel stops
 // and faults, and runs on while the hook lets it, returning the status
-// to settle. dbgfuel serves a throw's charge that x->fuel can't pay (in
-// unwind): OK once the hook paid it, else OUTOFFUEL. dbgthrow precedes
+// to settle. dbgfuel serves what x->fuel can't pay of a throw, need (in
+// unwind): OK once the hook added it, else OUTOFFUEL. dbgthrow precedes
 // an exception's unwinding. Both return SWASHM_OK to go on, else
 // SWASHM_INTERRUPTED: an abort, the call to end, noresume set.
 // dbgsettle settles x's debug state as activation d ends (enter).
@@ -2416,30 +2424,36 @@ static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
 // inst->tags[ri.i]), THROWREF (UW_THROWREF: the word at fp[r.a]) and a
 // host function's SWASHM_EXCEPTION (UW_HOST: the word in x->exn), with
 // x->r synced, ip at the throwing instruction or the host call, and
-// run()'s fuel register folded into x->fuel. It searches, makes room,
-// charges and commits, in that order (§11.7), and only the commit
-// changes program state. A host call made by a tail call (the label at
-// x->r.ip is TCALLX's, TCALLI's, TCALLI64's or TCALLR's, from run(0,
-// &labels)) searches from the caller's frame. It returns:
+// run()'s fuel register folded into x->fuel. It searches, paying as it
+// goes, makes room, charges and commits, in that order (§11.7), and only
+// the commit changes program state. A host call made by a tail call (the
+// label at x->r.ip is TCALLX's, TCALLI's, TCALLI64's or TCALLR's, from
+// run(0, &labels)) searches from the caller's frame. It returns:
 //   SWASHM_OK          caught: x->r.ip, fp, rec and inst are the
 //                      landing's, the clause's values written, x->exn 0;
 //                      run() reloads its registers and the memory pair
 //                      from them and dispatches
 //   SWASHM_EXCEPTION   uncaught: x->exn holds the handle
-//   SWASHM_OUTOFFUEL   the charge can't be paid: x->need set, nothing
-//                      changed; at a host call also x->noresume
+//   SWASHM_OUTOFFUEL   the search so far, or the landing's charge, can't
+//                      be paid: what there was has gone to the search,
+//                      x->need is what is still unpaid, and nothing else
+//                      changed. The landing's charge is paid whole or
+//                      not at all, so x->fuel may have some of it. At a
+//                      host call also x->noresume
 //   SWASHM_INTERRUPTED an interrupt was pending: at THROW or THROWREF,
-//                      nothing changed; at a host call only once host
-//                      throws charged a slice (x->intwait) since it was
-//                      found, and with x->noresume
+//                      before the search or between two of its frames,
+//                      those searched paid and nothing else changed; at
+//                      a host call only once host throws charged a slice
+//                      (x->intwait) since it was found, this one's
+//                      search so far included, and with x->noresume
 //   SWASHM_TRAP        x->trap: NULLEXN for a null throw_ref, INTERNAL
 //                      for a word exnget rejects
 //   SWASHM_OOM         no room for an object, even after collecting
 // For every status but OK, x->r is as run() synced it, at the throw.
 // The charge is taken from x->fuel directly, as a refill. A resumable
 // stop (OUTOFFUEL or INTERRUPTED at a throw in the bottom activation)
-// keeps x->debt and the search (x->landing), which the rerun reuses;
-// any other outcome drops both.
+// keeps x->debt and the search as far as it came (x->landing), and the
+// rerun goes on from there; any other outcome drops both.
 //
 // exnnew makes an object of tag t holding t's parameter slots from
 // payload, already checked, and returns its handle, or 0 when the heap
@@ -2467,9 +2481,10 @@ static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
 // arguments typed by t. exnhostret likewise, where a host function
 // called from Wasm returns with status (interp.cpp's callhostfn), its
 // results at args, typed by t, roots when status is OK.
-// catchat is the innermost Catch of c holding cell, or 0; refmapat the
-// map of c at cell, or 0 (§11.7's tables, above). swashm_testcollect
-// (swashm_test.h) is exn.cpp's too.
+// catchat is the innermost Catch of c holding cell, or 0, adding the
+// closed ones it passes to *passed; refmapat the map of c at cell, or 0
+// (§11.7's tables, above). swashm_testcollect (swashm_test.h) is
+// exn.cpp's too.
 enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
 [[maybe_unused]] static i32     unwind(swashm_Exec *, i32 how);
 [[maybe_unused]] static u64     exnnew(swashm_Store *, swashm_Tag *,
@@ -2485,7 +2500,7 @@ enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
                                           u64 *args);
 [[maybe_unused]] static void    exnhostret(swashm_Exec *, CanonType *t,
                                            u64 *args, i32 status);
-[[maybe_unused]] static Catch  *catchat(Code *, i32 cell);
+[[maybe_unused]] static Catch  *catchat(Code *, i32 cell, i64 *passed);
 [[maybe_unused]] static RefMap *refmapat(Code *, i32 cell);
 
 // exn.cpp → gc.cpp and back (M11, §11.8): an exception collection in a

@@ -47,6 +47,9 @@
 # Then frames in collections, a unit each (design 11.7, 11.8): a command
 # of gc/array, gc/array_copy, gc/array_init_data and gc/struct each has a
 # collection under one frame, and the total.
+# Then a throw's search, a unit for a try_table without clauses or
+# already closed (design 11.7): exceptions/try_table, one command,
+# exceptions/throw_ref, seven uncaught ones, and the total.
 address: digest: 523ae2cd0f15be90 commands 259
 align: digest: c35d6330714e4afb commands 119
 annotations: digest: 24222ce1f0c6d75e commands 10
@@ -78,8 +81,8 @@ elem: digest: f56a1d997de7f0c5 commands 148
 endianness: digest: d31ae3ea4afd7938 commands 69
 exceptions/tag: digest: 3241b47a7c2041bd commands 8
 exceptions/throw: digest: c85d4de7e9257b5b commands 13
-exceptions/throw_ref: digest: 983aa012ddac6173 commands 15
-exceptions/try_table: digest: 0759aa94313b348c commands 59
+exceptions/throw_ref: digest: 1e4dcd7d4a375aac commands 15
+exceptions/try_table: digest: 393efa0a6e08d375 commands 59
 exports: digest: f1c5fca5343bc145 commands 97
 f32: digest: 79b523eb87bf7cd8 commands 2512
 f32_bitwise: digest: 05ec8812429827ab commands 364
@@ -305,4 +308,4 @@ utf8-custom-section-id: digest: c0b576a30c0422af commands 176
 utf8-import-field: digest: 2a769fdd8d7f40e6 commands 176
 utf8-import-module: digest: 30bdd943f58664fa commands 176
 utf8-invalid-encoding: digest: 4606e51fac5ac546 commands 0
-total: digest 368419782c355506 files 258
+total: digest 1d99bcf349c23c5a files 258

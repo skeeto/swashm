@@ -10,8 +10,8 @@
 // unwind (exn.cpp) through run()'s unwinding exit, which charges the
 // throw's work, the clause's cost, a new object's bytes and the debt
 // (§6.6): CHARGES, so each has a reference map and an offset map entry,
-// and a stop reruns it whole. Their own region's static cost is paid
-// before them as for any instruction.
+// and a stop reruns it, its search going on from where it was. Their own
+// region's static cost is paid before them as for any instruction.
 //   THROW     ri.d the payload's base: the tag's parameters,
 //             materialized in their home slots like call arguments;
 //             ri.i the tag index (X1TAG). The 't' role checks base + P

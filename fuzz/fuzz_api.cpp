@@ -155,7 +155,8 @@ static void setupq(Run *r, u8 *block, swashm_Module *m, RunConfig *rc,
     r->x    = swashm_newexec(r->store, &rc->exec);
     r->side = swashm_newexec(r->store, 0);
     check(r->x && r->side, "Q's execs failed");
-    check(!rethrowof(r->x, 0) && !rethrowof(r->side, 0), "stale note");
+    noteexec(r->x, rc->exec.slice);
+    noteexec(r->side, 0);
     r->host.store     = r->store;
     r->host.main      = r->x;
     r->host.side      = r->side;

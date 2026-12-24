@@ -684,10 +684,15 @@ through a root, global or table is lost. Grant that need and it runs.
 So a stop that spent no fuel since the last grant is a stall only if
 its `need` did not grow.
 
-The other exception is a stop inside a host function's nested call
-(§7): the nested progress is lost, and the resume runs the host
-function again from the start. Its nested work must fit in the fuel of one resume, or
-it never finishes.
+A throw (3.0, §7) may stop more often. It pays for the search for its
+handler as it goes, a frame at a time, so each stop in it has spent the
+fuel there was, and `need` is what the search lacks so far. The resume
+goes on from there: the total is the same however the fuel is cut up.
+
+A stop inside a host function's nested call (§7) does lose something,
+the nested progress: the resume runs the host function again from the
+start. Its nested work must fit in the fuel of one resume, or it never
+finishes.
 
 That makes cooperative scheduling straightforward: run each guest for a
 quantum of fuel, then switch. A step may need more than a quantum (a
@@ -1158,14 +1163,20 @@ may declare, import and export tags, and throw and catch exceptions
 - **Host results** of type exnref are checked like references: a stale
   word, or null for `(ref exn)`, traps "host function returned an
   invalid reference".
-- **Fuel.** A throw pays a unit for every frame it unwinds and every
-  catch clause it examines, plus the landing's cost; making an
+- **Fuel.** A throw pays a unit for every frame it unwinds, every catch
+  clause it examines, and every `try_table` it comes across that has no
+  clauses or has already ended, plus the landing's cost; making an
   exception object costs its size / 32 (an object is made only for
   `catch_ref`, `catch_all_ref` or an uncaught `throw`), and the
-  collections the throw needed their work / 8. A throw the fuel can't
-  pay stops with `SWASHM_OUTOFFUEL` before anything changes, resumable,
-  except a rethrow at a host function's call site: resuming would run
-  the host function again, so that call ends, not resumable.
+  collections the throw needed their work / 8. It pays for the search
+  as it goes, so a throw the fuel can't pay spends what there is on the
+  search, changes nothing else, and stops with `SWASHM_OUTOFFUEL`,
+  resumable, perhaps several times (§5). An interrupt stops it in the
+  search too. The exception is a rethrow at a host function's call
+  site: resuming would run the host function again, so there running
+  out of fuel ends the call, not resumable, and an interrupt waits for
+  the catch, or, once such searches have gone on for about a slice,
+  ends the call too.
 - **Region.** The heap takes 16 KiB blocks from the store region and
   reuses them, so its use is a high-water mark within
   `swashm_exnbytes(live, slots, roots)` (§3, "Sizing a store exactly").
@@ -1874,12 +1885,13 @@ call, with every frame intact, at:
   (`PAUSE`), which, like `swashm_interrupt`, may come from any thread;
 - a trap, stack exhaustion or failed collection in Wasm, before the
   frames are dropped (`FAULT`), once, where it happened;
-- an exception thrown or rethrown, before it unwinds (`THROW`), with
-  whether a handler awaits it in Wasm (`caught`) and its values
-  (`swashm_debugpayload`);
+- an exception thrown or rethrown, before it unwinds (`THROW`), once
+  the search for a handler is done, with whether one awaits it in Wasm
+  (`caught`) and its values (`swashm_debugpayload`);
 - a charge the fuel can't pay (`OUTOFFUEL`): fuel the hook adds with
   `swashm_setfuel`, if it covers `need`, pays the charge and the call
-  goes on, even in a nested call, where a stop could not resume.
+  goes on, even in a nested call, where a stop could not resume. A
+  throw's search may raise it several times, before the `THROW`.
 
 The hook may take as long as it likes: a debugger waits there for its
 user, unless the call can suspend (below). Meanwhile the store is

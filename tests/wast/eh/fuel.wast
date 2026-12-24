@@ -2,15 +2,22 @@
 ;;
 ;; runner: --level 3.0
 ;;
-;; A throw pays a unit for every frame it passes and every clause it
-;; examines, the landing's region, a unit for every 4 slots of values
-;; the clause's label takes, and an object's bytes / 32 when it makes
-;; one (§6.6, §11.7, swashm.h). Each case here measures two throws
+;; A throw pays a unit for every frame it passes, every clause it
+;; examines, and every try_table it looks at that has no clauses or is
+;; already closed, the landing's region, a unit for every 4 slots of
+;; values the clause's label takes, and an object's bytes / 32 when it
+;; makes one (§6.6, §11.7, swashm.h). Each case here measures two throws
 ;; that differ in one of these alone, with swashm.fuel read before and
 ;; after (the reads' own regions are the same in both), and checks the
 ;; difference, which doesn't depend on how the frames and clauses
 ;; common to both are counted:
 ;;   - two more clauses that don't match: 2;
+;;   - around the throw, a try_table without clauses: 1, three: 3, and
+;;     one around the call in a frame it passes: 1;
+;;   - before the throw, a closed try_table, whatever its clauses: 1,
+;;     also where the frame has no other; two nested ones: 2; two side
+;;     by side: 1, since the search looks at the last before the throw
+;;     and those around it;
 ;;   - one more frame, a callee whose entry region costs 1: 2; one
 ;;     replaced by a tail call costs its region alone: 1;
 ;;   - catch_ref against catch, whose landing drops one value more:
@@ -67,6 +74,79 @@
   (func (export "clauses") (result i64)
     (i64.sub (call $c3) (call $c1)))
 
+  ;; Try_tables without clauses
+  (func $n1 (result i64)
+    (local $f i64)
+    (local.set $f (call $fuel))
+    (block $h (result i32)
+      (try_table (catch $e1 $h)
+        (try_table (throw $e1 (i32.const 1))))
+      (unreachable))
+    (drop)
+    (i64.sub (local.get $f) (call $fuel)))
+  (func $n3 (result i64)
+    (local $f i64)
+    (local.set $f (call $fuel))
+    (block $h (result i32)
+      (try_table (catch $e1 $h)
+        (try_table (try_table (try_table (throw $e1 (i32.const 1))))))
+      (unreachable))
+    (drop)
+    (i64.sub (local.get $f) (call $fuel)))
+  (func (export "no-clauses") (result i64)
+    (i64.sub (call $n1) (call $c1)))
+  (func (export "no-clauses-3") (result i64)
+    (i64.sub (call $n3) (call $c1)))
+
+  ;; Closed ones
+  (func $p0 (result i64)
+    (local $f i64)
+    (local.set $f (call $fuel))
+    (block $h (result i32)
+      (try_table (catch $e1 $h)
+        (nop)
+        (throw $e1 (i32.const 1)))
+      (unreachable))
+    (drop)
+    (i64.sub (local.get $f) (call $fuel)))
+  (func $p1 (result i64)
+    (local $f i64)
+    (local.set $f (call $fuel))
+    (block $h (result i32)
+      (try_table (catch $e1 $h)
+        (try_table (catch $e1b $h) (catch $e1 $h) (nop))
+        (throw $e1 (i32.const 1)))
+      (unreachable))
+    (drop)
+    (i64.sub (local.get $f) (call $fuel)))
+  (func $pnest (result i64)
+    (local $f i64)
+    (local.set $f (call $fuel))
+    (block $h (result i32)
+      (try_table (catch $e1 $h)
+        (try_table (catch $e1b $h) (try_table (nop)))
+        (throw $e1 (i32.const 1)))
+      (unreachable))
+    (drop)
+    (i64.sub (local.get $f) (call $fuel)))
+  (func $ppair (result i64)
+    (local $f i64)
+    (local.set $f (call $fuel))
+    (block $h (result i32)
+      (try_table (catch $e1 $h)
+        (try_table (catch $e1b $h) (nop))
+        (try_table (catch $e1b $h))
+        (throw $e1 (i32.const 1)))
+      (unreachable))
+    (drop)
+    (i64.sub (local.get $f) (call $fuel)))
+  (func (export "closed") (result i64)
+    (i64.sub (call $p1) (call $p0)))
+  (func (export "closed-nest") (result i64)
+    (i64.sub (call $pnest) (call $p0)))
+  (func (export "closed-pair") (result i64)
+    (i64.sub (call $ppair) (call $p0)))
+
   ;; Frames passed
   (func $f0 (result i64)
     (local $f i64)
@@ -96,6 +176,39 @@
     (i64.sub (call $f1) (call $f0)))
   (func (export "frames-tail") (result i64)
     (i64.sub (call $f2) (call $f0)))
+
+  ;; Both kinds of try_table in a frame passed
+  (func $g1 (try_table (call $t0)))
+  (func $g2 (nop) (call $t0))
+  (func $g3 (try_table (nop)) (call $t0))
+  (func $fg1 (result i64)
+    (local $f i64)
+    (local.set $f (call $fuel))
+    (block $h (result i32)
+      (try_table (catch $e1 $h) (call $g1))
+      (unreachable))
+    (drop)
+    (i64.sub (local.get $f) (call $fuel)))
+  (func $fg2 (result i64)
+    (local $f i64)
+    (local.set $f (call $fuel))
+    (block $h (result i32)
+      (try_table (catch $e1 $h) (call $g2))
+      (unreachable))
+    (drop)
+    (i64.sub (local.get $f) (call $fuel)))
+  (func $fg3 (result i64)
+    (local $f i64)
+    (local.set $f (call $fuel))
+    (block $h (result i32)
+      (try_table (catch $e1 $h) (call $g3))
+      (unreachable))
+    (drop)
+    (i64.sub (local.get $f) (call $fuel)))
+  (func (export "frame-no-clauses") (result i64)
+    (i64.sub (call $fg1) (call $f1)))
+  (func (export "frame-closed") (result i64)
+    (i64.sub (call $fg3) (call $fg2)))
 
   ;; Objects: catch_ref against catch
   (func $o1 (result i64)
@@ -282,7 +395,14 @@
 )
 
 (assert_return (invoke "clauses") (i64.const 2))
+(assert_return (invoke "no-clauses") (i64.const 1))
+(assert_return (invoke "no-clauses-3") (i64.const 3))
+(assert_return (invoke "closed") (i64.const 1))
+(assert_return (invoke "closed-nest") (i64.const 2))
+(assert_return (invoke "closed-pair") (i64.const 1))
 (assert_return (invoke "frames") (i64.const 2))
+(assert_return (invoke "frame-no-clauses") (i64.const 1))
+(assert_return (invoke "frame-closed") (i64.const 1))
 (assert_return (invoke "frames-tail") (i64.const 1))
 (assert_return (invoke "object-i32") (i64.const 1))
 (assert_return (invoke "object-6") (i64.const 3))

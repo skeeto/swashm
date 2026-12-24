@@ -2095,13 +2095,14 @@ static void holds(Host *h, swashm_Exec *x, u64 w)
 // exception is rethrown at its call site, a rerun would call the host
 // function again, so a stop there ends the call, not resumable, even in
 // the exec's bottom activation: OUTOFFUEL when fuel can't pay the
-// rethrow, which changes nothing, so its need exceeds the fuel left as
-// the host function returned; INTERRUPTED once host throws have charged
-// a slice since an interrupt was found, so not at the first host throw
-// after the harness interrupted (interrupt) while none was pending (an
-// INTERRUPTED result takes it). The harness notes each
-// exec whose latest host function returned SWASHM_EXCEPTION (hostthrew),
-// and forgets it when a host function starts on it (maybecollect) or a
+// rethrow, whose search takes what there is, so that its need exceeds
+// what is left; INTERRUPTED once host throws have charged a slice since
+// an interrupt was found, so at the first host throw after the harness
+// interrupted (interrupt) while none was pending (an INTERRUPTED result
+// takes it) only if that one's search has taken a slice. The harness
+// notes each exec it makes, with its slice (noteexec), and whether its
+// latest host function returned SWASHM_EXCEPTION (hostthrew), which it
+// forgets when a host function starts on the exec (maybecollect) or a
 // result on it is anything else (rethrowstop): only then is a stop that
 // isn't resumable excused. A host exception that Wasm catches, followed
 // by an INTERRUPTED from refuel in the same activation with no host
@@ -2110,12 +2111,13 @@ static void holds(Host *h, swashm_Exec *x, u64 w)
 // the library's rule.
 struct Rethrow {
     swashm_Exec *x;
+    i64          slice;             // x's, or 0 when not known
     b32          rethrown;          // the latest host function threw
     i64          fuel;              //   as it returned
     i64          throws;            // host throws since interrupt(x)
     b32          pending;           //   made it, no INTERRUPTED since
 };
-enum { MAXRETHROWS = 16 };
+enum { MAXRETHROWS = 32 };          // more than a target has execs
 static Rethrow rethrows[MAXRETHROWS];
 static i32     nextrethrow;
 
@@ -2158,6 +2160,14 @@ static void forgetregion(swashm_Arena region)
     }
 }
 
+// Start the note of a new exec, of this configured slice.
+[[maybe_unused]]
+static void noteexec(swashm_Exec *x, i64 slice)
+{
+    check(!rethrowof(x, 0), "stale note");
+    rethrowof(x, 1)->slice = slice ? slice : 1<<20;     // the default
+}
+
 static void forgetrethrow(swashm_Exec *x)
 {
     Rethrow *t = rethrowof(x, 0);
@@ -2197,11 +2207,13 @@ static i32 hostthrew(swashm_Exec *x, i32 status)
 [[maybe_unused]]
 static b32 rethrowstop(swashm_Exec *x, swashm_Result res)
 {
-    Rethrow *t = rethrowof(x, 0);
-    b32 r = t && t->rethrown && !res.resumable &&
-            ((res.status==SWASHM_INTERRUPTED && t->throws>=2) ||
-             (res.status==SWASHM_OUTOFFUEL && res.need>0 &&
-              swashm_fuel(x)==t->fuel && t->fuel<res.need));
+    Rethrow *t    = rethrowof(x, 0);
+    i64      left = swashm_fuel(x);
+    i64      paid = t ? t->fuel-left : 0;   // by the rethrow's search
+    b32 r = t && t->rethrown && !res.resumable && paid>=0 &&
+            ((res.status==SWASHM_INTERRUPTED &&
+              (t->throws>=2 || (paid && paid>=t->slice))) ||
+             (res.status==SWASHM_OUTOFFUEL && res.need>left));
     if (!r) {
         forgetrethrow(x);
     }
@@ -2997,7 +3009,8 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     if (rc->debugpause) {
         swashm_debugpause(r->x);
     }
-    check(!rethrowof(r->x, 0) && !rethrowof(r->side, 0), "stale note");
+    noteexec(r->x, rc->exec.slice);
+    noteexec(r->side, 0);
     r->host.store     = r->store;
     r->host.main      = r->x;
     r->host.side      = r->side;

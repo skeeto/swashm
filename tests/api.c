@@ -3609,6 +3609,450 @@ static void test_m10tee(void)
     }
 }
 
+// A throw's search for its handler (§11.7) is paid as it goes, so fuel
+// and interrupts can stop it anywhere, and it goes on from there.
+// search.wat, whose f calls $deep n + 1 frames deep, where it throws x or
+// calls h, which may; $t's clause in f returns x + 1000:
+//   (import "env" "h" (func $h (param i32)))
+//   (import "env" "t" (tag $t (param i32)))
+//   (tag $u (param i32))
+//   (func $deep (param $n i32) (param $x i32) (param $host i32)
+//     (try_table (try_table (try_table
+//       (try_table (catch_all 0) (try_table (nop)))
+//       (if (local.get $n)
+//         (then
+//           (call $deep (i32.sub (local.get $n) (i32.const 1))
+//                       (local.get $x) (local.get $host)))
+//         (else
+//           (if (local.get $host) (then (call $h (local.get $x))))
+//           (throw $t (local.get $x))))))))
+//   (func $id (param i32) (result i32) (local.get 0))
+//   (func (export "f") (param $n i32) (param $x i32) (param $host i32)
+//         (result i32)
+//     (block $c (result i32)
+//       (drop
+//         (block $d (result i32)
+//           (try_table (catch $u $d) (catch $t $c)
+//             (call $deep (local.get $n) (local.get $x) (local.get $host)))
+//           (return (i32.const -1))))
+//       (return (i32.const -2)))
+//     (i32.add (call $id) (i32.const 1000)))
+static unsigned char searchwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x17, 0x04, 0x60,
+    0x01, 0x7f, 0x00, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x00, 0x60, 0x01, 0x7f,
+    0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, 0x02, 0x12, 0x02,
+    0x03, 0x65, 0x6e, 0x76, 0x01, 0x68, 0x00, 0x00, 0x03, 0x65, 0x6e, 0x76,
+    0x01, 0x74, 0x04, 0x00, 0x00, 0x03, 0x04, 0x03, 0x01, 0x02, 0x03, 0x0d,
+    0x03, 0x01, 0x00, 0x00, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x03, 0x0a,
+    0x66, 0x03, 0x37, 0x00, 0x1f, 0x40, 0x00, 0x1f, 0x40, 0x00, 0x1f, 0x40,
+    0x00, 0x1f, 0x40, 0x01, 0x02, 0x00, 0x1f, 0x40, 0x00, 0x01, 0x0b, 0x0b,
+    0x20, 0x00, 0x04, 0x40, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x20, 0x01, 0x20,
+    0x02, 0x10, 0x01, 0x05, 0x20, 0x02, 0x04, 0x40, 0x20, 0x01, 0x10, 0x00,
+    0x0b, 0x20, 0x01, 0x08, 0x00, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x04, 0x00,
+    0x20, 0x00, 0x0b, 0x27, 0x00, 0x02, 0x7f, 0x02, 0x7f, 0x1f, 0x40, 0x02,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02,
+    0x10, 0x01, 0x0b, 0x41, 0x7f, 0x0f, 0x0b, 0x1a, 0x41, 0x7e, 0x0f, 0x0b,
+    0x10, 0x02, 0x41, 0xe8, 0x07, 0x6a, 0x0b,
+};
+
+// f(n)'s fuel: XS_RUN up to the throw, XS_SEARCH for its search, and then
+// XS_LAND and XS_ID. When h throws instead, XS_HOST more, all before
+enum {
+    XS_FRAME = 6,                   // a $deep: two closed try_tables, three
+                                    //   without clauses, the frame
+    XS_LAST  = 2,                   // f: $u's clause, then $t's
+    XS_LAND  = 3,                   // the landing, up to f's return
+    XS_ID    = 1,                   // $id
+    XS_HOST  = 2,                   // h's call, prepaid with what follows
+};
+#define XS_RUN(n)    (9*(n) + 13)
+#define XS_SEARCH(n) (XS_FRAME*((n) + 1) + XS_LAST)
+#define XS_CATCH(n)  (XS_SEARCH(n) + XS_LAND)
+#define XS_TOTAL(n)  (XS_RUN(n) + XS_CATCH(n) + XS_ID)
+
+enum {
+    XS_THROW,                       // h throws $t
+    XS_INTR,                        // requests an interrupt, then throws
+    XS_PASS,                        // calls f, and passes on its status
+    XS_SWALLOW,                     // calls f, and returns OK
+};
+
+static struct {
+    swashm_Store *s;
+    swashm_Tag   *tag;
+    swashm_Func  *f;
+    swashm_Val    out;              // f's result
+    int           mode;             // h's
+    int           calls;            // of h
+    int           n;                // f's argument in h's nested call
+    swashm_Result nested;           // that call's outcome
+    long long     fuel;             // and the exec's fuel after it
+    int           nevents;          // the debug hook's
+    int           events[64];
+    long long     needs[64];
+    long long     fuels[64];        // what it saw left
+    int           abort;            // the call at the THROW
+    int           refill;           // at OUTOFFUEL: set the fuel to need
+    long long     add;              //   and this, which may be negative
+    int           interrupt;        // the event to request one at, or 0
+} xs;
+
+static int xshost(swashm_Call *call)
+{
+    swashm_Val args[3] = {i32v(xs.n), i32v(3), i32v(0)};
+    swashm_Val v       = i32v((int)(unsigned)call->slots[0]);
+    xs.calls++;
+    if (xs.mode==XS_THROW || xs.mode==XS_INTR) {
+        if (xs.mode == XS_INTR) {
+            swashm_interrupt(call->exec);
+        }
+        return swashm_throw(call, swashm_newexn(xs.s, xs.tag, &v, 1));
+    }
+    xs.nested = swashm_call(call->exec, xs.f, args, 3, &v, 1);
+    xs.fuel   = swashm_fuel(call->exec);
+    return xs.mode==XS_PASS ? xs.nested.status : SWASHM_OK;
+}
+
+static int xshook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    if (xs.nevents < 64) {
+        xs.events[xs.nevents] = e->event;
+        xs.needs[xs.nevents]  = e->need;
+        xs.fuels[xs.nevents]  = swashm_fuel(e->exec);
+    }
+    xs.nevents++;
+    if (e->event==SWASHM_EV_OUTOFFUEL && xs.refill) {
+        swashm_setfuel(e->exec, e->need + xs.add);
+    }
+    if (xs.nevents == xs.interrupt) {
+        swashm_interrupt(e->exec);
+    }
+    return e->event==SWASHM_EV_THROW && xs.abort ? SWASHM_DEBUG_ABORT
+                                                 : SWASHM_DEBUG_CONTINUE;
+}
+
+static void xsreset(int mode)
+{
+    xs.mode      = mode;
+    xs.calls     = 0;
+    xs.nevents   = 0;
+    xs.abort     = 0;
+    xs.refill    = 0;
+    xs.add       = 0;
+    xs.interrupt = 0;
+}
+
+// f(n, 7, host) on fuel units.
+static swashm_Result xscall(swashm_Exec *x, int n, int host, long long fuel)
+{
+    swashm_Val args[3] = {i32v(n), i32v(7), i32v(host)};
+    xs.out = i32v(0);
+    swashm_setfuel(x, fuel);
+    return swashm_call(x, xs.f, args, 3, &xs.out, 1);
+}
+
+// f returned the exception's x + 1000, with left units left.
+static int xslanded(swashm_Exec *x, swashm_Result r, long long left)
+{
+    return r.status==SWASHM_OK && xs.out.as.i32==1007 && swashm_fuel(x)==left;
+}
+
+// How many of the hook's events were of this kind.
+static int xscount(int event)
+{
+    int r = 0;
+    for (int i = 0; i<xs.nevents && i<64; i++) {
+        r += xs.events[i] == event;
+    }
+    return r;
+}
+
+// What f(n) lacks if it has k units, too few, at its throw, and what it
+// has left when it stops: before each frame the fuel must cover the
+// frames so far, and it goes to them first.
+static long long xsneed(int n, long long k, long long *left)
+{
+    long long work = 0;
+    *left = 0;
+    for (int i = 0; i <= n+1; i++) {
+        if (work > k) {
+            return work - k;
+        }
+        work += i<=n ? XS_FRAME : XS_LAST;
+    }
+    if (k >= work+XS_LAND) {
+        return XS_ID;                       // it landed
+    }
+    *left = k>work ? k-work : 0;
+    return work + XS_LAND - (k - *left);
+}
+
+// f(n, 7, 0) on budget units, in grants of q, or what a stop lacks when
+// that is more, until it ends or the budget does.
+static swashm_Result xssliced(swashm_Exec *x, int n, long long q,
+                              long long budget)
+{
+    long long     more = q<budget ? q : budget;
+    long long     left = budget - more;
+    swashm_Result r    = xscall(x, n, 0, more);
+    while (r.status==SWASHM_OUTOFFUEL && r.resumable && left) {
+        long long fuel = swashm_fuel(x);
+        EXPECT(r.need > fuel);
+        more  = r.need-fuel>q ? r.need-fuel : q;
+        more  = more<left ? more : left;
+        left -= more;
+        swashm_setfuel(x, fuel + more);
+        r = swashm_resume(x);
+    }
+    return r;
+}
+
+static void test_search(void)
+{
+    swashm_Module    *m = LOAD(searchwasm);
+    swashm_Arena      r = region(1<<18);
+    swashm_Store     *s = swashm_newstore(&r, 0);
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 16<<10;
+    xc.frames = 64;
+    swashm_Exec *x = swashm_newexec(s, &xc);
+    xc.slice = 16;
+    swashm_Exec     *x16 = swashm_newexec(s, &xc);
+    swashm_Type      ti  = SWASHM_I32;
+    swashm_FuncType *t   = swashm_newfunctype(s, &ti, 1, 0, 0);
+    memset(&xs, 0, sizeof(xs));
+    xs.s   = s;
+    xs.tag = swashm_newtag(s, t);
+    swashm_Extern imports[2];
+    imports[0] = ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s, t, xshost, 0));
+    imports[1] = ext(SWASHM_EXTERN_TAG, xs.tag);
+    swashm_Result res = swashm_instantiate(x, m, imports, 2);
+    EXPECT(m && x16 && res.status==SWASHM_OK && res.instance);
+    if (!x16 || !res.instance) {
+        return;
+    }
+    xs.f = exportfunc(res.instance, "f");
+
+    // The schedule. With less, a call stops with need exactly what it
+    // lacks, and granted just that, each time, it lands, having spent
+    // the same in all
+    long long left;
+    for (int n = 0; n <= 4; n += 2) {
+        res = xscall(x, n, 0, 1000);
+        EXPECT(xslanded(x, res, 1000-XS_TOTAL(n)));
+        for (long long k = 0; k < XS_TOTAL(n)-XS_RUN(n); k++) {
+            long long need = xsneed(n, k, &left);
+            long long used = XS_RUN(n) + k;
+            res = xscall(x, n, 0, used);
+            EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+            EXPECT(res.need==need && swashm_fuel(x)==left);
+            used -= left;
+            for (int i = 0; res.status==SWASHM_OUTOFFUEL && i<16; i++) {
+                swashm_setfuel(x, res.need);
+                used += res.need;
+                res   = swashm_resume(x);
+                used -= swashm_fuel(x);
+            }
+            EXPECT(xslanded(x, res, 0) && used==XS_TOTAL(n));
+        }
+    }
+
+    // In grants of any size: the same outcome as from one grant, also
+    // where the budget ends, in the search or after it
+    for (long long q = 1; q <= XS_TOTAL(4)+1; q++) {
+        res = xssliced(x, 4, q, XS_TOTAL(4));
+        EXPECT(xslanded(x, res, 0));
+    }
+    for (long long q = 1; q <= 8; q++) {
+        for (long long k = 0; k < XS_TOTAL(2)-XS_RUN(2); k++) {
+            long long need = xsneed(2, k, &left);
+            res = xssliced(x, 2, q, XS_RUN(2)+k);
+            EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+            EXPECT(res.need==need && swashm_fuel(x)==left);
+            swashm_abandon(x);
+        }
+    }
+
+    // A search given up halfway leaves nothing to the next call, though
+    // its throw has the same frame
+    res = xscall(x, 4, 0, XS_RUN(4)+XS_FRAME);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+    swashm_abandon(x);
+    EXPECT(xslanded(x, xscall(x, 4, 0, 1000), 1000-XS_TOTAL(4)));
+
+    // An interrupt that finds the call suspended in a search stops the
+    // resume before it searches or spends anything, then not again
+    res = xscall(x, 4, 0, XS_RUN(4)+XS_FRAME);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.need==XS_FRAME);
+    swashm_interrupt(x);
+    swashm_setfuel(x, 1000);
+    res = swashm_resume(x);
+    EXPECT(res.status==SWASHM_INTERRUPTED && res.resumable);
+    EXPECT(swashm_fuel(x) == 1000);
+    res = swashm_resume(x);
+    EXPECT(xslanded(x, res, 1000 + XS_RUN(4)+XS_FRAME - XS_TOTAL(4)));
+
+    // The debug hook sees every stop's OUTOFFUEL before it, with the
+    // stop's need, and the throw once, when its search is done
+    swashm_debughook(x, xshook, 0);
+    for (long long k = 0; k < XS_TOTAL(4)-XS_RUN(4); k++) {
+        int       stops = 0;
+        long long paid  = k;                // since the throw
+        xsreset(XS_THROW);
+        res = xscall(x, 4, 0, XS_RUN(4)+k);
+        while (res.status==SWASHM_OUTOFFUEL && stops<16) {
+            int last = xs.nevents - 1;
+            EXPECT(last>=0 && xs.events[last]==SWASHM_EV_OUTOFFUEL);
+            EXPECT(last>=0 && xs.needs[last]==res.need);
+            stops++;
+            paid += res.need - swashm_fuel(x);
+            EXPECT(xscount(SWASHM_EV_OUTOFFUEL) == stops);
+            EXPECT(xscount(SWASHM_EV_THROW) == (paid>XS_SEARCH(4)));
+            swashm_setfuel(x, res.need);
+            res = swashm_resume(x);
+        }
+        EXPECT(xslanded(x, res, 0));
+        EXPECT(xs.nevents==stops+1 && xscount(SWASHM_EV_THROW)==1);
+    }
+
+    // At the THROW it sees the search paid, however the fuel came, and
+    // so it is if it aborts the call there
+    for (long long q = 1; q <= 2*XS_TOTAL(4); q++) {
+        long long given = q;
+        xsreset(XS_THROW);
+        res = xscall(x, 4, 0, q);
+        while (res.status==SWASHM_OUTOFFUEL && !xscount(SWASHM_EV_THROW)) {
+            long long more = res.need - swashm_fuel(x);
+            more   = more>q ? more : q;
+            given += more;
+            swashm_setfuel(x, swashm_fuel(x) + more);
+            res = swashm_resume(x);
+        }
+        int       at    = 0;
+        long long spare = given - XS_RUN(4) - XS_SEARCH(4);
+        while (at<xs.nevents && at<64 && xs.events[at]!=SWASHM_EV_THROW) {
+            at++;
+        }
+        EXPECT(at<xs.nevents && at<64);
+        EXPECT(at<64 && xs.fuels[at]==(spare>0 ? spare : 0));
+        swashm_abandon(x);
+    }
+    xsreset(XS_THROW);
+    xs.abort = 1;
+    res = xscall(x, 4, 0, 1000);
+    EXPECT(res.status==SWASHM_INTERRUPTED && !res.resumable);
+    EXPECT(swashm_fuel(x) == 1000-XS_RUN(4)-XS_SEARCH(4));
+
+    // Fuel that it adds pays as the host's would. With exactly need the
+    // call never stops, though it runs short for each $deep, for f and
+    // the landing, and for $id; one unit less, and it stops there
+    xsreset(XS_THROW);
+    xs.refill = 1;
+    res = xscall(x, 4, 0, XS_RUN(4));
+    EXPECT(xslanded(x, res, 0));
+    EXPECT(xs.nevents==5+1+1+1 && xscount(SWASHM_EV_THROW)==1);
+    xsreset(XS_THROW);
+    xs.refill = 1;
+    xs.add    = -1;
+    res = xscall(x, 4, 0, XS_RUN(4));
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+    EXPECT(res.need==XS_FRAME && swashm_fuel(x)==XS_FRAME-1);
+    xs.add = 0;
+    swashm_setfuel(x, res.need);
+    EXPECT(xslanded(x, swashm_resume(x), 0));
+
+    // An interrupt in the middle of a search, here from the hook, stops
+    // it before the next frame, whatever fuel there is: only the frames
+    // up to there are paid, and nobody has heard of the throw yet
+    for (int k = 0; k < 9; k++) {
+        xsreset(XS_THROW);
+        xs.refill    = 1;
+        xs.add       = 1000;
+        xs.interrupt = 1;
+        res = xscall(x, 8, 0, XS_RUN(8)+XS_FRAME*k);
+        EXPECT(res.status==SWASHM_INTERRUPTED && res.resumable);
+        EXPECT(swashm_fuel(x) == 1000);
+        EXPECT(xs.nevents==1 && xs.events[0]==SWASHM_EV_OUTOFFUEL);
+        res = swashm_resume(x);
+        EXPECT(xslanded(x, res, 1000 + XS_RUN(8)+XS_FRAME*(k+1) -
+                                XS_TOTAL(8)));
+        EXPECT(xs.nevents==2 && xs.events[1]==SWASHM_EV_THROW);
+    }
+
+    // A host function's throw costs the same. It can't be run again, so
+    // there a stop ends the call, once the fuel is spent on the search,
+    // unless the hook adds what is missing
+    xsreset(XS_THROW);
+    swashm_debughook(x, 0, 0);
+    res = xscall(x, 4, 1, 1000);
+    EXPECT(xslanded(x, res, 1000-XS_HOST-XS_TOTAL(4)));
+    for (long long k = 0; k < XS_CATCH(4); k++) {
+        long long need = xsneed(4, k, &left);
+        xsreset(XS_THROW);
+        res = xscall(x, 4, 1, XS_RUN(4)+XS_HOST+k);
+        EXPECT(res.status==SWASHM_OUTOFFUEL && !res.resumable);
+        EXPECT(res.need==need && swashm_fuel(x)==left && xs.calls==1);
+        EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
+    }
+    swashm_debughook(x, xshook, 0);
+    xsreset(XS_THROW);
+    xs.refill = 1;
+    res = xscall(x, 4, 1, XS_RUN(4)+XS_HOST);
+    EXPECT(xslanded(x, res, 0) && xs.calls==1);
+    EXPECT(xs.nevents==5+1+1+1 && xscount(SWASHM_EV_THROW)==1);
+    swashm_debughook(x, 0, 0);
+
+    // With an interrupt pending, it goes on to the catch, and the call
+    // stops at the next charge, $id's, where it can resume; but only for
+    // about a slice: a longer search ends the call
+    xsreset(XS_INTR);
+    res = xscall(x, 8, 1, 1000);
+    EXPECT(res.status==SWASHM_INTERRUPTED && res.resumable);
+    EXPECT(swashm_fuel(x) == 1000-XS_HOST-XS_RUN(8)-XS_CATCH(8));
+    res = swashm_resume(x);
+    EXPECT(xslanded(x, res, 1000-XS_HOST-XS_TOTAL(8)) && xs.calls==1);
+    xsreset(XS_INTR);
+    res = xscall(x16, 8, 1, 1000);
+    EXPECT(res.status==SWASHM_INTERRUPTED && !res.resumable);
+    EXPECT(swashm_fuel(x16) == 1000-XS_HOST-XS_RUN(8)-3*XS_FRAME);
+    EXPECT(swashm_resume(x16).status==SWASHM_BADCALL && xs.calls==1);
+    xsreset(XS_THROW);
+    res = xscall(x16, 8, 1, 1000);
+    EXPECT(xslanded(x16, res, 1000-XS_HOST-XS_TOTAL(8)));
+
+    // A nested call's throw pays the same. Its stop is final, so if the
+    // host function passes it on, the resume runs all of that call again,
+    // and if it doesn't, its caller goes on with what is left, nothing
+    long long above = XS_RUN(0) + XS_HOST;
+    long long after = XS_CATCH(0) + XS_ID;
+    xs.n = 4;
+    for (long long k = 0; k < XS_CATCH(4); k++) {
+        long long need = xsneed(4, k, &left);
+        xsreset(XS_PASS);
+        res = xscall(x, 0, 1, above + XS_RUN(4)+k);
+        EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+        EXPECT(res.need==need && swashm_fuel(x)==left && xs.calls==1);
+        EXPECT(xs.nested.status==SWASHM_OUTOFFUEL && !xs.nested.resumable);
+        EXPECT(xs.nested.need==need && xs.fuel==left);
+        swashm_setfuel(x, 1000);
+        res = swashm_resume(x);
+        EXPECT(xs.nested.status==SWASHM_OK && xs.calls==2);
+        EXPECT(xs.fuel == 1000-XS_TOTAL(4));
+        EXPECT(xslanded(x, res, xs.fuel-after));
+    }
+    xsreset(XS_SWALLOW);
+    res = xscall(x, 0, 1, above + XS_RUN(4)+XS_FRAME);
+    EXPECT(xs.nested.status==SWASHM_OUTOFFUEL && xs.fuel==0);
+    EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
+    EXPECT(res.need==XS_FRAME && xs.calls==1);
+    swashm_setfuel(x, 1000);
+    EXPECT(xslanded(x, swashm_resume(x), 1000-after) && xs.calls==1);
+}
+#endif
+
+#if SWASHM_API_EXEC
 // M11 (GC): roots, i31 words, gckind, GC globals and tables, eager
 // segments, the store's mode and OOM in an initializer. gc.wat:
 //   (type $pt (struct (field i32) (field (mut i64))))
@@ -8282,6 +8726,7 @@ int main(void)
     test_m10();
     #if SWASHM_API_EXEC
     test_m10tee();
+    test_search();
     test_m11();
     test_m11cage();
     test_m11mix();

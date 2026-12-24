@@ -2230,18 +2230,20 @@ static b32 loaded(File *f, Cmd *c, Loaded *ld)
 struct Grant {
     i64 fuel;                       // the exec's new fuel
     i64 unpaid;                     // the budget still not granted
-    b32 ok;                         // 0: the budget can't pay the step
+    b32 ok;                         // 0: nothing left to grant
 };
 
 // After a stop needing need, with rem left in the exec: grant max(q,
-// need) more, within what is unpaid, if that pays the step. A step the
-// whole budget can't pay is a real OUTOFFUEL, as without --chunk.
+// need) more, within what is unpaid. That may be less than the step
+// needs, and the exec gets it all the same, as without --chunk: a throw
+// spends it on its search before it stops (§11.7), any other step
+// nothing.
 static Grant regrant(i64 q, i64 rem, i64 unpaid, i64 need)
 {
     Grant g  = {rem, unpaid, 0};
     i64 more = need>q ? need : q;
     more     = more<unpaid ? more : unpaid;
-    if (more<=0 || need>rem+more) {
+    if (more <= 0) {
         return g;
     }
     g.fuel   = rem + more;
@@ -3145,14 +3147,15 @@ enum : i32 {
 // viewing every stop first (dbgstopped), and under --chunk after each
 // OUTOFFUEL stop with another grant while the budget lasts, and abandon
 // any other resumable stop, so that the exec is idle for the next
-// command. Every grant pays at least the stopped step, so a stop that
-// used no fuel since the last, and needs no more, is a stall: counted,
-// and abandoned. (M12: a bulk op that collects first moves its charge
-// into the debt unpaid, so its rerun stops again with nothing spent but
-// a larger need, once.) A DEBUGSTOP is neither: it uses no fuel, the
-// hook's site having paid, and leaves no trace in the outcome, so the
-// digest is the default's. The message is copied into a first, since a
-// host's trap text lives only until the exec runs again.
+// command. A grant pays at least the stopped step, unless it is the
+// budget's last and too small, so another stop that used no fuel since,
+// and needs no more, is a stall: counted, and abandoned. (M12: a bulk op
+// that collects first moves its charge into the debt unpaid, so its
+// rerun stops again with nothing spent but a larger need, once.) A
+// DEBUGSTOP is neither: it uses no fuel, the hook's site having paid,
+// and leaves no trace in the outcome, so the digest is the default's.
+// The message is copied into a first, since a host's trap text lives
+// only until the exec runs again.
 static swashm_Result settle(File *f, swashm_Result r, Arena *a)
 {
     swashm_Instance *inst   = r.instance;
@@ -3173,13 +3176,13 @@ static swashm_Result settle(File *f, swashm_Result r, Arena *a)
                 f->stalls++;
                 break;
             }
-            last  = used;
-            lneed = r.need;
             Grant g = regrant(f->r->chunk, swashm_fuel(f->exec), f->unpaid,
                               r.need);
             if (!g.ok) {
                 break;
             }
+            last  = g.fuel<r.need ? -1 : used;
+            lneed = r.need;
             swashm_setfuel(f->exec, g.fuel);
             f->unpaid = g.unpaid;
             f->grants++;
@@ -4830,8 +4833,9 @@ static void testgrants(Checks *k)
         {1,    0, 100,   5,   5,  95, 1},   // need over q
         {7,    2, 100,   5,   9,  93, 1},   // q over need, rem kept
         {1000, 0,  10,   5,  10,   0, 1},   // the budget's rest
-        {1,    2,   2,   5,   2,   2, 0},   // the budget can't pay
+        {1,    2,   2,   5,   4,   0, 1},   // its rest, short of need
         {1,    0,   0,   1,   0,   0, 0},   // nothing left
+        {1,    2,   0,   5,   2,   0, 0},   // likewise
         {1,    3, 1000, 100, 103, 900, 1},  // a large step, whole
     };
     for (iz i = 0; i < countof(cases); i++) {
