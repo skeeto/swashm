@@ -3267,11 +3267,19 @@ offsets too), and the
 verifier checks that, the cells below `len` and each LEB128 at most 10
 bytes; it only skips the offsets. A fused compare+branch takes the
 `br_if`'s offset. It costs about 2-3 bytes per entry, against safe's
-15-25% trap-map overhead. Traps and backtraces decode it linearly; they
-are rare. A backtrace keeps the 16 offsets it found last, by cell, since
-the frames of a recursion return to few places. A debug module's
-backtraces search its sites instead (§7.10):
-from M16 every `PROBE` has an entry, and a debugger asks at every stop.
+15-25% trap-map overhead.
+
+**Reading on from a mark.** A backtrace decodes the map for each frame
+(`offsetat`), but from the last mark at or before the frame's cell. A
+`MapMark` has the cell and the offset that a pair came to, and where the
+next pair begins. There is one for each 4 KiB of the map (`MAPSTEP`), just
+in front of it, made from the finished map (`xmapmarks`), so a function
+with a shorter one has none. A frame then costs at most the 2,048 pairs of
+a step and a look at each mark, of which the longest body has a few
+thousand: one to three microseconds. Nearly every delta is a byte, which
+`readdelta` reads inline: under GCC, which calls `readuleb`, it took up to
+10. A debug module's backtraces search its sites instead (§7.10): from M16
+every `PROBE` has an entry, and a debugger asks at every stop.
 
 **Finding a frame's function.** A frame's instance is known (`inst` for
 the running frame, the record's `inst` for its caller), and so is its
@@ -16478,9 +16486,9 @@ Additions from the review of this design, binding on implementers:
     was left out.
   - **A backtrace decoded a function's offset map for each frame**, since
     M4, from its start: 1,000 frames of a recursion through a body of
-    7.5 MB took 1.9 s. It now keeps the last offsets it found (§6.14),
-    for 0.004 s. Checkpoints in the map would bound every case, at a
-    cost in perm that no host has needed. `test_tracesites` in
+    7.5 MB took 1.9 s. Keeping the last 16 offsets that it found made
+    that 0.004 s, but only for recursions through few places. Marks in
+    the map have replaced that (below). `test_tracesites` in
     `tests/api.c`.
   - **What the documents got wrong.** embedding.md: `runquanta` never
     ended if a host function returned a bare `OUTOFFUEL`, whose `need` is
@@ -17489,3 +17497,16 @@ Additions from the review of this design, binding on implementers:
     under GCC, nor did forced inlining, and one loop for both kinds of
     object cost it 2%. It mends no fault, so no test is new: the suites
     under GC stress go through all three modes.
+  - **A recursion through many places of a long function still made slow
+    backtraces**, since M4: in a body of 7.65 MB each offset took 2 to 3
+    ms with clang on the M4, more with GCC, so a guest could make 32
+    frames cost a host 0.1 s at each trap, and 1,000 frames 3 s. Now the
+    map has a mark for each 4 KiB (§6.14), and with either they take 0.05
+    to 0.1 ms and 1 to 3. If a module is all one such function, the marks
+    take 0.03% of its memory and 1 to 3% of the load, with GCC up to 7. A
+    recursion through one place, which the 16 kept offsets had served, now
+    reads up to a step for each frame: with 2,000 pairs before the call,
+    1,000 frames take 2 ms, not 0.01. To sort the frames and read each map
+    once was more code, took 3 ms for any number, and did nothing for
+    `swashm_debugframes`. `unit_offmarks` holds a lookup to a step's pairs,
+    and `test_tracesites` has a long function too.

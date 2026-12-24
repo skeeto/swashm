@@ -146,6 +146,13 @@ static u32 readu32(Reader *r)
     return (u32)readuleb(r, 32);
 }
 
+// readu32 for a delta of an offset map, usually a byte: GCC leaves
+// readuleb out of line, which takes four times as long here.
+static u32 readdelta(Reader *r)
+{
+    return r->beg<r->end && *r->beg<0x80 ? *r->beg++ : readu32(r);
+}
+
 static i32 reads32(Reader *r)
 {
     return (i32)(u32)readsleb(r, 32);

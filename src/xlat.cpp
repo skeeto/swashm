@@ -29,7 +29,7 @@
 // two unsigned LEB128 deltas from the previous entry (the first from 0,
 // 0), the op's cell index, then the module byte offset of its Wasm
 // instruction. noffmap counts its bytes. A fused compare+branch takes
-// the br_if's or if's offset.
+// the br_if's or if's offset. In perm a long map has marks before it.
 //
 // Owner: M2 xlat; M6 tail adds the tail calls, M7 memx the M and 64
 // forms of memory and table ops (§11.4), M9 refx call_ref, the null
@@ -2104,10 +2104,27 @@ static u16 xread(Xlat *x, i32 k)
     return xloc(x, xopd(x, k));
 }
 
+// Set the marks of c's offset map.
+static void xmapmarks(Code *c)
+{
+    Err      err   = {};
+    Reader   r     = {c->offmap, c->offmap+c->noffmap, c->offmap, &err};
+    MapMark *marks = mapmarks(c);
+    MapMark  m     = {};
+    for (i32 k = 0; k<c->noffmap/MAPSTEP && !err.status;) {
+        m.cell += (i32)readdelta(&r);
+        m.at   += readdelta(&r);
+        m.pos   = (i32)(r.beg - r.base);
+        if (m.pos >= (k + 1)*MAPSTEP) {
+            marks[k++] = m;
+        }
+    }
+}
+
 // Finish the Code: the frame covers every slot the IR touches (xpeak),
 // the locals padded to zfrom + 4 (§6.7), and the results; the entry cost
-// adds the zeroing (§6.6); the offset map follows the IR in perm. Then
-// the verifier, which must accept it (§6.13).
+// adds the zeroing (§6.6); the offset map follows the IR in perm, its
+// marks first. Then the verifier, which must accept it (§6.13).
 static iz vfneed(i32);                  // verify.cpp
 
 static void xfinish(Xlat *x)
@@ -2133,14 +2150,16 @@ static void xfinish(Xlat *x)
     #endif
 
     if (t->nmap) {
-        u8 *map = (u8 *)makebytes(x->perm, t->nmap, 1);
-        if (!map) {
+        iz    marks = t->nmap/MAPSTEP*(iz)sizeof(MapMark);
+        byte *p     = makebytes(x->perm, marks+t->nmap, alignof(MapMark));
+        if (!p) {
             fail(x->err, SWASHM_OOM, "out of memory");
             return;
         }
-        xcpy(map, t->map, t->nmap);
-        c->offmap  = map;
+        c->offmap  = (u8 *)(p + marks);
         c->noffmap = t->nmap;
+        xcpy(c->offmap, t->map, t->nmap);
+        xmapmarks(c);
     }
     if (!xexnfinish(x)) {
         return;

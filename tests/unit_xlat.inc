@@ -3528,6 +3528,104 @@ static void unit_codeindex()
     }
 }
 
+// offsetat for every cell of a function, against the map read from its
+// start, and the marks it reads on from (§6.14): maps with no mark, with
+// the last at their very end, and with several, some pairs longer so that
+// they lie across a step's end. A lookup may take a round for each mark
+// and one for each pair between two, whatever the map's length.
+static void unit_offmarks()
+{
+    static struct {
+        i32 sites, wide;        // each wide-th site is far from the last
+    } const cases[] = {
+        {1, 0}, {MAPSTEP/2-1, 0}, {MAPSTEP/2, 0}, {MAPSTEP/2+1, 0},
+        {MAPSTEP, 0}, {3*MAPSTEP, 5}, {3*MAPSTEP, 7},
+    };
+    for (i32 i = 0; i < countof(cases); i++) {
+        i32     sites = cases[i].sites;
+        i32     wide  = cases[i].wide;
+        UnitMod b     = {};
+        b.buf = unitbuf;
+        b.cap = countof(unitbuf);
+        for (i32 k = 0; k < 8; k++) {
+            umbyte(&b, (u8)WASMHDR[k]);
+        }
+        umvec(&b, 1, 1, "\x60\x01\x7f\x00", 4);
+        umvec(&b, 3, 1, "\x00", 1);
+        umbegin(&b, 10);
+        umbyte(&b, 1);
+        iz size = b.len;
+        for (i32 k = 0; k < 5; k++) {
+            umbyte(&b, 0);
+        }
+        umbyte(&b, 0);
+        for (i32 k = 0; k < sites; k++) {
+            if (wide && k%wide==wide-1) {
+                for (i32 n = 0; n < 123; n++) { // 128 bytes on: 0x80 0x01
+                    umbyte(&b, 0x01);           // nop: bytes, no cells
+                }
+                for (i32 n = 0; k&1 && n<70; n++) {
+                    umbyte(&b, 0x41);           // i32.const n
+                    umbyte(&b, (u32)n%64);
+                    umbyte(&b, 0x21);           // local.set 0
+                    umbyte(&b, 0x00);
+                }
+            }
+            umbyte(&b, 0x20);                   // local.get 0
+            umbyte(&b, 0x00);
+            umbyte(&b, 0xb2);                   // f32.convert_i32_s
+            umbyte(&b, 0xa8);                   // i32.trunc_f32_s: traps
+            umbyte(&b, 0x1a);                   // drop
+        }
+        umbyte(&b, 0x0b);
+        umsize(&b, size, (u32)(b.len - size - 5));
+        umend(&b);
+        expect(b.len < b.cap);
+
+        swashm_Arena perm = {unit_vmem, unit_vmem+countof(unit_vmem)};
+        swashm_Load  r    = swashm_load(&perm, swashm_Arena{},
+                                        swashm_Str{b.buf, b.len}, 0);
+        expect(unitverdict(r, SWASHM_OK, ""));
+        if (!r.module) {
+            return;
+        }
+        Code *c     = r.module->codes;
+        i32   marks = c->noffmap/MAPSTEP;
+        expect(wide ? marks>=6 : c->noffmap==2*sites);
+
+        u8 *map  = c->offmap;
+        u8 *end  = map + c->noffmap;
+        i32 next = (i32)unit_xuleb(&map, end);  // the pair read last, and
+        i32 off  = (i32)unit_xuleb(&map, end);  //   what it ends
+        i32 want = -1;
+        i32 seen = 0;
+        i32 bad  = 0;
+        i64 most = 0;
+        for (i32 cell = 0; cell < c->len; cell++) {
+            while (next>=0 && next<=cell) {
+                i32 pos = (i32)(map - c->offmap);
+                if (seen<marks && pos>=(seen + 1)*MAPSTEP) {
+                    MapMark m = mapmarks(c)[seen++];
+                    bad += m.pos!=pos || m.cell!=next || m.at!=(u32)off;
+                }
+                want = off;
+                if (map == end) {
+                    next = -1;
+                } else {
+                    next += (i32)unit_xuleb(&map, end);
+                    off  += (i32)unit_xuleb(&map, end);
+                }
+            }
+            swashm_teststeps();
+            bad += offsetat(c, cell) != want;
+            i64 steps = swashm_teststeps().host;        // no Wasm runs
+            most = steps>most ? steps : most;
+        }
+        expect(!bad && seen==marks && next<0);
+        expect(most>0 && most<=MAPSTEP/2+marks+1);
+    }
+}
+
 // GC modules (M11, §11.8): exact maps, through the validator with
 // externref values, which a GC module traces, and the GC ops through
 // their hooks, whose IR is inspected unfinished until the verifier
@@ -4208,7 +4306,8 @@ static void unit_xlat()
         unit_xexn();
         unit_xexnret();
         unit_xexnperm();
-    unit_codeindex();
+        unit_codeindex();
+        unit_offmarks();
         unit_xgc();
     }
 }

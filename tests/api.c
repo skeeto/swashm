@@ -10202,17 +10202,19 @@ static void test_fuelsplit(void)
     free(mem.data);
 }
 
-// A backtrace of a recursion through more places than swashm_backtrace
-// keeps the offsets of, each frame's its own. sites.wat, for SITES sites:
+// A backtrace of a recursion through many places of one function, each
+// frame's offset its own. sites.wat, for SITES sites, with pad truncations
+// after each, which could trap, to make the offset map longer:
 //   (func $f (export "f") (param i32)
 //     (if (i32.eq (local.get 0) (i32.const 1))
 //       (then (call $f (i32.sub (local.get 0) (i32.const 1)))))
+//     (drop (i32.trunc_f32_s (f32.convert_i32_s (local.get 0))))
 //     ... and so for 2 to SITES
 //     (unreachable))
 // so the innermost frame is f(0)'s, its caller's site is the first, ...
-static void test_tracesites(void)
+static void tracesites(int pad)
 {
-    enum { SITES = 60, SITE = 15 };
+    enum { SITES = 60, SITE = 15, PAD = 5 };
     static unsigned char const head[] = {
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01,
         0x60, 0x01, 0x7f, 0x00, 0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01,
@@ -10222,27 +10224,41 @@ static void test_tracesites(void)
         0x20, 0x00, 0x41, 0x00, 0x46, 0x04, 0x40,       // the constant at 3
         0x20, 0x00, 0x41, 0x01, 0x6b, 0x10, 0x00, 0x0b, // the call at 12
     };
-    unsigned char wasm[COUNT(head) + 6 + SITES*SITE + 2];
-    int body = 1 + SITES*SITE + 2;
-    int n    = COUNT(head);
-    memcpy(wasm, head, sizeof(head));
-    wasm[n++] = (unsigned char)((body + 3)&0x7f) | 0x80;    // section size
-    wasm[n++] = (unsigned char)((body + 3) >> 7);
-    wasm[n++] = 1;
-    wasm[n++] = (unsigned char)(body&0x7f) | 0x80;
-    wasm[n++] = (unsigned char)(body >> 7);
-    wasm[n++] = 0;
-    int first = n;
-    for (int i = 0; i < SITES; i++, n += SITE) {
-        memcpy(wasm+n, site, SITE);
-        wasm[n+3] = (unsigned char)(i + 1);
+    static unsigned char const trunc[PAD] = {
+        0x20, 0x00, 0xb2, 0xa8, 0x1a,
+    };
+    int      step = SITE + pad*PAD;
+    int      body = 1 + SITES*step + 2;
+    M16Bytes b    = m16bytes(COUNT(head) + 7 + body);
+    for (int i = 0; i < COUNT(head); i++) {
+        b.data[b.len++] = head[i];
     }
-    wasm[n++] = 0x00;
-    wasm[n++] = 0x0b;
-    EXPECT(n == COUNT(wasm));
+    for (int i = 0; i < 2; i++) {               // the section's size, and,
+        int size = i ? body : body+4;           //   after a count, the body's
+        b.data[b.len++] = (unsigned char)(size&0x7f) | 0x80;
+        b.data[b.len++] = (unsigned char)(size>>7 & 0x7f) | 0x80;
+        b.data[b.len++] = (unsigned char)(size >> 14);
+        if (!i) {
+            b.data[b.len++] = 1;
+        }
+    }
+    b.data[b.len++] = 0;
+    int first = (int)b.len;
+    for (int i = 0; i < SITES; i++) {
+        memcpy(b.data+b.len, site, SITE);
+        b.data[b.len+3] = (unsigned char)(i + 1);
+        b.len += SITE;
+        for (int k = 0; k < pad; k++, b.len += PAD) {
+            memcpy(b.data+b.len, trunc, PAD);
+        }
+    }
+    b.data[b.len++] = 0x00;
+    b.data[b.len++] = 0x0b;
+    EXPECT(b.len == b.cap);
 
-    swashm_Module *m = load(wasm, n);
+    swashm_Module *m = load(b.data, b.len);
     if (!m) {
+        free(b.data);
         return;
     }
     swashm_ExecConfig xc;
@@ -10263,11 +10279,18 @@ static void test_tracesites(void)
         swashm_Frame fr[SITES+1];
         EXPECT(swashm_backtrace(x, fr, SITES+1) == SITES+1);
         for (int i = 0; i <= SITES; i++) {
-            int want = i ? first+(i-1)*SITE+12 : first+SITES*SITE;
+            int want = i ? first+(i-1)*step+12 : first+SITES*step;
             EXPECT(fr[i].func==f && fr[i].offset==want);
         }
     }
     free(mem.data);
+    free(b.data);
+}
+
+static void test_tracesites(void)
+{
+    tracesites(0);
+    tracesites(200);            // an offset map of 24 KiB (§6.14)
 }
 
 // An instance's last memory grows in place, whatever else the module

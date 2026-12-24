@@ -739,6 +739,13 @@ struct CodeGc {
     i32  nlocals;               // traced locals, params included
 };
 
+// A place in a function's offset map to read on from (§6.14): after the
+// pair that ends at byte pos, for cell and module offset at. There is one
+// for each MAPSTEP bytes of the map, in order, just in front of it, so
+// that a backtrace reads no more than those for a frame.
+struct MapMark { i32 pos, cell; u32 at; };
+enum : i32 { MAPSTEP = 4096 };
+
 struct Code {                   // one translated function, shared by instances
     Cell    *ir;                // linked IR
     i32      len;               // cells
@@ -757,6 +764,11 @@ struct Code {                   // one translated function, shared by instances
                                         //   ascending, always scanned
     CodeGc  *gc;                        // M11: GC modules only (above)
 };
+
+static MapMark *mapmarks(Code *c)       // [noffmap/MAPSTEP]
+{
+    return (MapMark *)(void *)c->offmap - c->noffmap/MAPSTEP;
+}
 
 // A debug module's function's declared locals, for the views: its runs of
 // one type but the empty ones, of which a body may have millions, and

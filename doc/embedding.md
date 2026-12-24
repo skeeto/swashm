@@ -1785,12 +1785,16 @@ void report(swashm_Exec *x, swashm_Result r)
 ```
 
 Offsets match `wasm-objdump -d`, so a frame maps straight back to the
-disassembly. The innermost frame of a trap is the trapping instruction;
-outer frames are their call instructions. After a stop the innermost
-frame is where the resume goes on: the instruction that runs next, or a
-host function that stopped, which runs again. A stop before the called
-function's first instruction (its entry can't be paid for, or an
-interrupt request was pending) shows that function with offset -1.
+disassembly. A guest decides how deep it recurses, and `cap` how much of
+that costs you: at most two or three microseconds for each frame that is
+described, however long its function. One that is only counted takes a few
+nanoseconds, or some tens in a recursion through very many functions. The
+innermost frame of a trap is the trapping instruction; outer frames are
+their call instructions. After a stop the innermost frame is where the
+resume goes on: the instruction that runs next, or a host function that
+stopped, which runs again. A stop before the called function's first
+instruction (its entry can't be paid for, or an interrupt request was
+pending) shows that function with offset -1.
 
 A host function that returns the status of its last nested call or
 instantiation, which failed, passing it on, keeps that call's frames

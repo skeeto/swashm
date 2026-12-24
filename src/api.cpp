@@ -1490,17 +1490,10 @@ namespace swashm_internal {
 
 // Diagnostics (M2 embed)
 
-// A backtrace being made, and the offsets it found lately: offsetat reads
-// a function's map from its start, and the frames of a recursion return
-// to few places.
 struct Trace {
     swashm_Frame *frames;
     iz            cap;
     iz            n;
-    struct {
-        Cell *at;
-        iz    offset;
-    } seen[16];
 };
 
 static void traceput(Trace *t, swashm_Frame f)
@@ -1522,17 +1515,25 @@ static void tracehost(Trace *t, swashm_Func *f)
 
 // The byte offset of the instruction holding cell index `cell` of c:
 // the last offset map entry at or before it, or -1. The map is pairs of
-// unsigned LEB128 deltas, (cell, byte offset), noffmap bytes in all.
+// unsigned LEB128 deltas, (cell, byte offset), noffmap bytes in all, read
+// from the last mark at or before the cell.
 static iz offsetat(Code *c, i64 cell)
 {
-    Err    err  = {};
-    Reader r    = {c->offmap, c->offmap+c->noffmap, c->offmap, &err};
-    i64    at   = 0;
-    i64    off  = 0;
-    iz     best = -1;
-    while (c->offmap && r.beg<r.end) {
-        at  += readu32(&r);
-        off += readu32(&r);
+    i32 n = c->noffmap/MAPSTEP;
+    while (n && mapmarks(c)[n-1].cell>cell) {
+        STEPS(1);
+        n--;
+    }
+    MapMark m    = n ? mapmarks(c)[n-1] : MapMark{};
+    Err     err  = {};
+    Reader  r    = {c->offmap+m.pos, c->offmap+c->noffmap, c->offmap, &err};
+    i64     at   = m.cell;
+    i64     off  = m.at;
+    iz      best = n ? (iz)off : -1;
+    while (r.beg < r.end) {
+        STEPS(1);
+        at  += readdelta(&r);
+        off += readdelta(&r);
         if (err.status || at>cell) {
             break;
         }
@@ -1564,16 +1565,9 @@ static b32 tracewasm(Trace *t, swashm_Instance *inst, Cell *ip, b32 ret,
     fr.func     = i<(u32)m->nfuncs ? inst->funcs[i] : 0;
     fr.instance = inst;
     fr.funcidx  = (i32)i;
-    fr.offset   = -1;
-    if (!entry) {
-        auto *seen = t->seen + (uptr)at/sizeof(Cell)%countof(t->seen);
-        if (seen->at != at) {
-            seen->at     = at;
-            seen->offset = m->debug ? dbgoffset(m, c, at - c->ir)
-                                    : offsetat(c, at - c->ir);
-        }
-        fr.offset = seen->offset;
-    }
+    fr.offset   = entry    ? -1 :
+                  m->debug ? dbgoffset(m, c, at - c->ir) :
+                             offsetat(c, at - c->ir);
     if (m->funcnames && i<(u32)m->nfuncs) {
         fr.name = m->funcnames[i];
     }
@@ -1589,7 +1583,7 @@ swashm_Size swashm_backtrace(swashm_Exec *x, swashm_Frame *frames,
     if (!isexec(x) || cap<0 || (cap && !frames)) {
         return 0;
     }
-    Trace t = {frames, cap, 0, {}};
+    Trace t = {frames, cap, 0};
     Regs  r = x->stop;
     for (i32 k = x->stopdepth; k > 0;) {
         // The host function whose status ended the innermost activation,
