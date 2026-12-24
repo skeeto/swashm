@@ -1441,7 +1441,8 @@ static void unit_gcwork()
 // What a collection goes through to find its roots is work, whether or
 // not there is one in it: each exec, table and segment, one without
 // words or dropped too. It is no root, which would raise the threshold.
-// unit_gcframes has a host call's parameters
+// unit_gcframes has a host call's parameters. And a field that a mark
+// goes past is work, an exnref too, though it is the other heap's
 static void unit_gcwalked()
 {
     enum { X = 100, N = 9000 };
@@ -1483,6 +1484,18 @@ static void unit_gcwalked()
     expect(g->threshold == (u64)GC_MINTHRESH);
     dropped[0] = 0;                                 // 8 segments back
     expect(swashm_testgc(s).work == major+3*N+8*2);
+
+    // A box is as large as a struct of one exnref, and has none
+    static_assert(GU_BOX == GU_EXS);
+    i64 work[2] = {};
+    for (i32 k = 0; k < 2; k++) {
+        i32 r = gchold(s, gcnew(s, k ? gu.exs : (u32)GC_BOXREC, 0));
+        expect(gcheld(s, r));
+        work[k] = swashm_testgc(s).work;
+        gcdrop(s, r);
+        swashm_testgc(s);                           // or the next one moves
+    }
+    expect(work[1] == work[0]+2);                   // to mark, to rewrite
 }
 
 // The triggers (§11.8): run()'s exit with the nursery full, the bump

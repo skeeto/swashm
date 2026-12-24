@@ -2487,6 +2487,9 @@ so the region bounds all those of a store's life together (§3.5).
   progress that has a reference among them. In version 1 all that was
   free but the references, and in an exception collection the execs and
   the heap's slots (§11.7, §11.8);
+- a GC collection, for the exnref fields of the structs it goes through:
+  an eighth for each, to mark and again to rewrite, as for a reference it
+  follows. In version 1 they were free (§11.8);
 - a major GC collection, for the exception collection that now comes
   before it if the store has an exception (§11.8);
 - an exception collection, for a frame that waits for a call: the slots
@@ -4939,7 +4942,6 @@ builds count the work itself, in steps, and hold it against the fuel:
     parameters, up to the last reference, and likewise in what one call or
     block left on the stack: the collector goes through each (57 with 61
     frames of 998 `v128` between two `anyref`; 1,310 in a full heap);
-  - the `exnref` fields of structs, which a GC collection goes past (147);
   - the collections of a nested call that failed, when the host function
     that made it goes on, since their debt ended with the call (139,000).
 - **Who checks**: the runner's test build, after every action and
@@ -4952,7 +4954,8 @@ builds count the work itself, in steps, and hold it against the fuel:
   `gc/fullroots.wast` and `gc/fullheap.wast` one at each allocation, with
   a lot of one kind of root or object after the other, under 5 to 20.
   Those of `gc/emptyroots.wast` go through 3,000 lists without a root in
-  them, under 16. Undoing any one charge, of a throw, a collection, a
+  them, under 16, and those of `gc/exnfields.wast` through objects full of
+  exnrefs, under 9. Undoing any one charge, of a throw, a collection, a
   value carried or a bulk operation, fails one of these or a test of exact
   fuel or work.
 - **What it can't see**: a charge too small for the work to pass the
@@ -7059,13 +7062,13 @@ since a program can have a lot of each without a root word among them
 others are the host's, so that with a count for them, or for the
 parameters of their calls, `--reenter`'s trampoline would change what a
 program costs); one per object marked; one per traced field scanned, in
-the mark and again in the update; one per bitmap word walked by any pass
-(every mark pass from its start, the expansion, the count, the update and
-slide; review S6); one per run; and one per granule moved, so a
-compaction pays for its `memmove` at 64 bytes per fuel (review S5: a
-forced collection that moves a large young array behind dying older
-objects is paid by the bytes it moves, not by the run). Root words also
-set the trigger:
+the mark and again in the update, an exnref's too, which only a joint
+mark follows; one per bitmap word walked by any pass (every mark pass
+from its start, the expansion, the count, the update and slide; review
+S6); one per run; and one per granule moved, so a compaction pays for its
+`memmove` at 64 bytes per fuel (review S5: a forced collection that moves
+a large young array behind dying older objects is paid by the bytes it
+moves, not by the run). Root words also set the trigger:
 threshold = max(64 KiB, kept, 8 × root words). They alone do
 (`GcMark.roots`): what is only gone through (`GcMark.walked`) must not
 raise it, or a deep stack would take the heap past `swashm_gcbytes`,
@@ -16549,6 +16552,17 @@ Additions from the review of this design, binding on implementers:
     through if none is traced, and activations can't count: the runner's
     trampoline adds one (§11.8). `gc/emptyroots.wast`, `unit_gcwalked`,
     `unit_gcframes`, `unit_exnheap`, `unit_exnthrow`.
+  - **A GC collection went past exnref fields for nothing**, since M11.
+    The other heap's collector follows them, by a joint mark (§11.8),
+    but every collection goes through an object's traced fields one by
+    one, to mark and to rewrite, and counted only those that it followed
+    itself. Minor collections through 1,000 old structs of 8,000 exnrefs,
+    after the store buffer overflowed, got 191 steps for a unit of fuel.
+    Now each field gone past is work, whatever its kind; an array has
+    only one kind, so it is left at once if that isn't followed. With the
+    exnrefs last in a record's list a mark could stop before them, but
+    fields so rare aren't worth another count in every record.
+    `gc/exnfields.wast`, `unit_gcwalked`.
   - **`fuzz_dap` stopped at its second launch**, as `wasi-unit` did under
     ASan, since 0.5.0's table of function words: swashm-wasi's 46 host
     functions make the store's list grow, ASan builds poison the copy

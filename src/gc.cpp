@@ -719,14 +719,19 @@ static void gcmarkword(GcMark *m, u64 w)
 
 // The traced fields of o, by mode: marked (GW_MARK), rewritten
 // (GW_UPDATE) or checked (GW_VERIFY). A field is used only when it lies
-// within the object.
+// within the object. An exnref among a struct's is only for a joint mark,
+// but any mark has to go past it, so each field is work.
 static void gcscan(GcMark *m, GcObj *o)
 {
+    if (!gctraces(o, m->exn)) {
+        return;                     // such as an array of another kind
+    }
     u32 n    = o->rec.kind==GR_ARRAY ? o->len : o->rec.ntraced;
     u32 ek   = o->rec.count;
     u64 step = ek<=GK_EXN ? gksizes[ek] : 0;
     for (u32 i = 0; i < n; i++) {
         STEPS(1);
+        m->work++;
         u64 off  = 0;
         u32 kind = 0;
         if (o->rec.kind == GR_ARRAY) {
@@ -738,14 +743,10 @@ static void gcscan(GcMark *m, GcObj *o)
         }
         if (kind==GK_EXN && m->exn) {
             if (off+8 <= o->b) {
-                m->work++;
                 exnmarkword(m->s, gcload64(o->p + off));
             }
             continue;
         } else if (kind!=GK_ANY && kind!=GK_EXTERN) {
-            if (o->rec.kind == GR_ARRAY) {
-                return;             // no element is traced
-            }
             continue;
         }
         u64 size = gksizes[kind];
@@ -759,11 +760,9 @@ static void gcscan(GcMark *m, GcObj *o)
         u64 w = size==4 ? gcload32(p) : gcload64(p);
         switch (m->mode) {
         case GW_MARK:
-            m->work++;
             gcmarkword(m, w);
             break;
         case GW_UPDATE: {
-            m->work++;
             u64 nw = gcforward(m, w);
             if (nw == w) {
             } else if (size == 4) {
