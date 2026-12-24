@@ -84,6 +84,12 @@ while getopts o:r:wk:s:t:b:e:E:d: opt; do
     esac
 done
 shift $((OPTIND - 1))
+# These end up between double quotes in a script for the host's shell
+case $BUILDS$EXPECT$EXPECT3$DIGEST in
+*[\"\$\`\\]*)
+    echo 'matrix.sh: no ", $, ` or \ in -b, -d, -e or -E' >&2
+    exit 2 ;;
+esac
 HOSTS=${*:-mac ubuntu ppc win biron xp}
 
 . "$HERE/hosts.sh"

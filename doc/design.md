@@ -17174,3 +17174,10 @@ Additions from the review of this design, binding on implementers:
     geomean that wasn't judged showed that kernels were left out. Now the
     verdicts of `--cost` and `--sessions` count them, "13 not run", as
     `--gc`'s does. `run.py --self-test`.
+  - **`matrix.sh` let the host's shell read its options' values**, since
+    M4: they go between double quotes into the script that starts
+    `host.sh`, so a command in `-d` ran there, and an odd quote broke the
+    script. No build type, count or digest needs `"`, `$`, a backquote or
+    a backslash, so those are usage errors now, rather than escaped:
+    `host.sh` splits `-d` at spaces and would take a quote literally.
+    `tools/remote/selftest.sh`, 4e.
