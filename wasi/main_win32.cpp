@@ -820,6 +820,12 @@ static b32 isconsole(Os *os, iz h)
     return 0;
 }
 
+// A pipe has no offsets, but the system ignores one rather than say so.
+static b32 ispipe(Os *os, iz h)
+{
+    return streamof(os, h)>=0 && GetFileType((uz)h)==FILE_TYPE_PIPE;
+}
+
 static u8 filetypeof(uz h, AttrTag t)
 {
     if (islink(t)) {
@@ -995,6 +1001,9 @@ static Count os_read(Os *os, Arena, iz h, Iov *v, i32 n, i64 off)
     Count r = {};
     if (isconsole(os, h)) {
         return consoleread(os, h, v, n);
+    } else if (off>=0 && ispipe(os, h)) {
+        r.err = E_SPIPE;
+        return r;
     }
 
     // A read at an offset leaves the position as it was
@@ -1129,6 +1138,9 @@ static Count os_write(Os *os, Arena a, iz h, Iov *v, i32 n, i64 off)
     Count r = {};
     if (isconsole(os, h)) {
         return consolewrite(os, a, h, v, n);
+    } else if (off>=0 && ispipe(os, h)) {
+        r.err = E_SPIPE;
+        return r;
     }
 
     i64 pos = 0;

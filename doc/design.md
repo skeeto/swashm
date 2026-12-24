@@ -16775,3 +16775,7 @@ Additions from the review of this design, binding on implementers:
     up to 1.4 s late. Only a standard stream can have anything to wait
     for, so now each of the three is asked about once.
     `wasi-test/pipe-poll`.
+  - **Windows: `fd_pread` and `fd_pwrite` ignored the offset on a pipe**,
+    since 0.3.0, as the system does, and took or sent the next bytes. So
+    a program that tries `pread` to see whether its input can seek lost
+    some of it. Now it's `ESPIPE`. `wasi-test/pipe-read`.

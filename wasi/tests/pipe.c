@@ -3,10 +3,11 @@
 //
 //   pipe send   write "head", wait for the file, then write "tail"
 //   pipe read   read "head" as soon as it comes, though it fills the
-//               first of two buffers
+//               first of two buffers, and nothing at an offset
 //   pipe poll   wait for more after "head" with 100,000 subscriptions,
 //               until a deadline, on next to no CPU time
 #include "check.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/uio.h>
@@ -82,6 +83,8 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    CHECK(pread(0, a, 1, 0)<0 && errno==ESPIPE);
+    CHECK(pwrite(1, "x", 1, 0)<0 && errno==ESPIPE);
     struct iovec v[2] = {{a, sizeof(a)}, {b, sizeof(b)}};
     CHECK(readv(0, v, 2)==4 && !memcmp(a, "head", 4));
     got();
