@@ -1,0 +1,14 @@
+{
+  "files": {
+    "file": "data\n",
+    "dir/keep": "",
+    "../ro/file": "data\n",
+    "../ro/dir/keep": ""
+  },
+  "options": [
+    "-r",
+    "@WORK@/ro::/ro"
+  ],
+  "stdout": "ok\n",
+  "wasmtime": false
+}

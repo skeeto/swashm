@@ -1185,12 +1185,28 @@ static Count os_seek(Os *, iz h, i64 off, i32 whence)
     return r;
 }
 
+// The system flushes only through a handle with write access, where
+// fsync takes any descriptor. Open the file again for such a handle. If
+// that's refused there's nothing to do, nor on a file system that knows
+// no flush of a directory (SMB): a success, as POSIX systems have it.
 static i32 os_sync(Os *, iz h, b32)
 {
     if (GetFileType((uz)h) != FILE_TYPE_DISK) {
         return E_INVAL;
+    } else if (FlushFileBuffers((uz)h)) {
+        return 0;
+    } else if (GetLastError() != ERR_ACCESS_DENIED) {
+        return lasterr();
     }
-    return FlushFileBuffers((uz)h) ? 0 : lasterr();
+    i32   e    = 0;
+    uz    w    = 0;
+    c16   none = 0;
+    Str16 self = {&none, 0};
+    if (!ntopen(&w, (uz)h, self, FILE_APPEND_DATA, FILE_OPEN, 0)) {
+        e = FlushFileBuffers(w) ? 0 : lasterr();
+        CloseHandle(w);
+    }
+    return e==E_INVAL ? 0 : e;
 }
 
 static i32 os_truncate(Os *, iz h, i64 size)

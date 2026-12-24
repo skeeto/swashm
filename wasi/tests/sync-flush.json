@@ -1,0 +1,11 @@
+{
+  "host": "windows",
+  "wasm": "sync.wasm",
+  "args": [
+    "flush"
+  ],
+  "files": {
+    "keep": ""
+  },
+  "stdout": "ok\n"
+}

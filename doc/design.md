@@ -16754,3 +16754,10 @@ Additions from the review of this design, binding on implementers:
     Now only a file's read goes on. A pipe's, or a device's, ends once
     something has come. For `wasi-test/pipe-read`, a spec can have
     another run of the program at the other end of a pipe (`pipe`).
+  - **Windows: `fd_sync` failed on what is open only for reading**, with
+    `EACCES`, since 0.3.0, and since the fix of `path_open` above on all
+    that Go opens to read. `FlushFileBuffers` wants write access. To call
+    the refusal a success would hide that nothing was flushed, so
+    `os_sync` opens the file or directory again, to append, and flushes
+    that. Only if it can't is there nothing to do, a success.
+    `wasi-test/sync`, and `sync-flush`, which times such a sync.
