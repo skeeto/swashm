@@ -2323,10 +2323,12 @@ static void testdap(Fixture *t)
 
     dap("references", "", R"J(
 {"command":"launch","arguments":{"program":"prog/refs.wasm"}}
+{"command":"source","arguments":{"sourceReference":1}}
 {"command":"configurationDone"}
 {"command":"variables","arguments":{"variablesReference":1}}
 {"command":"variables","arguments":{"variablesReference":3}}
 )J", R"J(
+{"command":"source","body":{"content":";; refs.wasm: its code, an instruction a line (swashm-wasi --dap)\n(import \"wasi_snapshot_preview1\" \"sched_yield\" (func $sched_yield (;0;) (result i32)))\n\n(func $f (;1;) (param f64) (result f32)\n  f32.const 0\nend)\n\n(func (;2;) (param f64) (result f32)\n  f32.const 0\nend)\n\n(func $init (;3;)\n  ref.func $f\n  local.set $a\n  ref.func 2\n  local.set $b\n  ref.func 2\n  global.set $g\n  i32.const 7\n  struct.new 1\n  local.set $d\n  local.get $d\n  local.set $e\n  i32.const -3\n  ref.i31\n  local.set $h\n  local.get $e\n  extern.convert_any\n  local.set $i\n  local.get $h\n  extern.convert_any\n  local.set $j\n  ref.func $sched_yield\n  local.tee $k\n  call_ref 19\n  drop\n  block (result exnref)\n    try_table (catch_all_ref 0)\n      throw 1\n    end\n    unreachable\n  end\n  local.set $l\n  ref.func $f\n  i32.const 5\n  ref.i31\n  local.get $d\n  ref.as_non_null\n  throw 0\nend)\n\n(func (;4;)\nend)\n\n(func (;5;) (param nullref nullfuncref nullexternref nullexnref (ref none))\n  block (result nullexternref)\n    local.get 2\n  end\n  drop\nend)"}}
 {"event":"stopped","body":{"description":"exception thrown, uncaught: $f, i31 5, ref 0x*"}}
 {"command":"variables","body":{"variables":[{"name":"$a","value":"$f","type":"(ref null 0)"},{"name":"$b","value":"func[2]","type":"funcref"},{"name":"$c","value":"null","type":"(ref null 0)"},{"name":"$d","value":"ref 0x*","type":"(ref null 1)"},{"name":"$e","value":"ref 0x*","type":"anyref"},{"name":"$h","value":"i31 -3","type":"i31ref"},{"name":"$i","value":"ref 0x*","type":"externref"},{"name":"$j","value":"i31 -3","type":"externref"},{"name":"$k","value":"$sched_yield (host)","type":"(ref null 19)"},{"name":"$l","value":"ref 0x*","type":"exnref"}]}}
 {"command":"variables","body":{"variables":[{"name":"$g","value":"func[2]","type":"(ref null 0)"}]}}

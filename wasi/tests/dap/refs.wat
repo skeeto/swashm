@@ -1,6 +1,7 @@
 ;; refs.wat: swashm-wasi --dap's test program for how references look, to
 ;; functions, structs, i31s and an exception, by types of the module's own
-;; numbers, in a start function that calls a WASI function by reference
+;; numbers, in a start function that calls a WASI function by reference,
+;; and the null types' names
 (module
   (type $id (func (param f64) (result f32)))
   (type $pt (struct (field i32)))
@@ -65,4 +66,9 @@
     throw $t)
   (start $init)
   (func (export "_start"))
+  (func (param nullref nullfuncref nullexternref nullexnref (ref none))
+    block (result nullexternref)
+      local.get 2
+    end
+    drop)
   (elem declare func $f 2 $yield))

@@ -1008,6 +1008,21 @@ static void putheap(Out *o, i64 ht)
     }
 }
 
+// A nullable reference to the heap type of this code, by its short name:
+// the bottom types' are not made from theirs.
+static void putnullable(Out *o, u8 code)
+{
+    Str name = heapname(code);
+    switch (code) {
+    case 0x71: put(o, "nullref");       return;
+    case 0x72: put(o, "nullexternref"); return;
+    case 0x73: put(o, "nullfuncref");   return;
+    case 0x74: put(o, "nullexnref");    return;
+    }
+    put(o, name.data ? name       : Str("?"));
+    put(o, name.data ? Str("ref") : Str(""));
+}
+
 // A binary value type: a code, or 0x63/0x64 and a heap type.
 static void putvaltype(Out *o, Rd *r)
 {
@@ -1025,13 +1040,7 @@ static void putvaltype(Out *o, Rd *r)
         putbyte(o, ')');
         return;
     }
-    Str name = heapname(b);
-    if (name.data) {
-        put(o, name);
-        put(o, "ref");
-    } else {
-        put(o, "?");
-    }
+    putnullable(o, b);
 }
 
 static void putblocktype(Out *o, Rd *r)
@@ -1072,16 +1081,12 @@ static void puttype(Out *o, swashm_Type t)
     case SWASHM_F64:  put(o, "f64");  return;
     case SWASHM_V128: put(o, "v128"); return;
     }
-    Str name = heapname(code);
-    if (!name.data) {
-        put(o, "?");
-    } else if (nonnull) {
+    if (nonnull) {
         put(o, "(ref ");
-        put(o, name);
+        putheap(o, (i64)code - 0x80);
         putbyte(o, ')');
     } else {
-        put(o, name);
-        put(o, "ref");
+        putnullable(o, code);
     }
 }
 

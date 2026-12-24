@@ -16624,3 +16624,8 @@ Additions from the review of this design, binding on implementers:
     and a NUL cut a path or an argument short, so
     `prog.wasm\u0000.txt` opened `prog.wasm`. Both are refused now, as
     a bad `fuel` or variable was. `wasi-unit`'s `dap`, "launch errors".
+  - **The debug adapter made up names for the null types**, since M15:
+    `noneref`, `nofuncref`, `noexternref` and `noexnref`, from the heap
+    types', in signatures, block types and values' types. They are now
+    `nullref`, `nullfuncref`, `nullexternref` and `nullexnref`, as in the
+    text format. `wasi-unit`'s `dap`, "references".
