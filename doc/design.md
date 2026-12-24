@@ -2266,8 +2266,9 @@ last column says:
 | `DABI` | 2 | `r.d`, `r.a`, `r.b` slots; `r.c` a shift count | slots |
 | `DASI` | 3 | `r.d` value, `r.a` index, `r.b` a shift count; cell 2 `w.lo` offset | slots; `w.hi` = 0 |
 
-The last four came with M2's superinstructions (§6.10). A shift count
-uses role `i`, and the handler masks it to the operand width.
+`BRCK` and the rows after it came with M2's superinstructions (§6.10),
+but for `BRDA`. A shift count uses role `i`, and the handler masks it to
+the operand width.
 
 ### 6.2 The X-lists
 
@@ -5668,14 +5669,79 @@ After M5, in order:
 | # | Item | Gate |
 |---|---|---|
 | 1 | a frame constant pool for f64 constants in loops | nbody/mandel gain ≥ 5% |
-| 2 | compare + `select` fusion (the condition through `acc` since the speed review of 2026-12-15: `SELECT_AC`, §6.10 row 8f) | profile |
-| 3 | store of an immediate | profile |
+| 2 | compare + `select` fusion (the condition through `acc` since the speed review of 2026-12-15: `SELECT_AC`, §6.10 row 8f; constant arms measured and dropped after the review of 2026-12-23, below) | profile |
+| 3 | store of an immediate: measured and dropped at M5 (E4, §17), and again after the review of 2026-12-23 (below) | - |
 | 4 | **CG4**: 16-byte instructions whose handler is a 4-byte offset from an anchor (perf) | the dispatch gate on both compilers, with the compare-first charge; ≥ 5% geomean gain on the M4 and the i9 |
 | 5 | more profile-picked pairs (IN §4.11, priority 3), beyond M2's (two `COPY`s since the review of 2026-12-23: `COPYCOPY`, §6.13) | profile |
 
 Rejected at M2: unmerging clang's shared taken and fall-through blocks
 of the compare+branch handlers, with an `asm` per dispatch. It gave 392
 indirect branches and no measurable gain on the M4.
+
+Rejected after the review of 2026-12-23: two forms that keep a constant
+in the instruction, in an imm16, so that it needs no dispatch of its own.
+Below, 1.00x is the tree before `COPYCOPY` (§6.13), and the i9's builds
+are GCC's.
+
+The store of a constant (row 3), as `I32STOREI` and `I64STOREI`. On the
+M4 `selfload` ran at 0.96x to 0.97x in 41 repetitions and at 0.98x in
+three sessions of all kernels, whose geomean was 1.00x. But the i9 lost
+more than 5% on a kernel in each of three places, one session each: at
+run()'s end `sha256` ran at 1.12x and the geomean at 1.02x, before
+`TABLESET` `tailcall` at 1.09x and `fib` at 1.06x, before `MEMINIT`
+`sha256` at 1.07x. With a byte store too, `sieve` ran at 1.09x to 1.16x.
+As linked ops (§6.13) the stores gained 1% to 2%. Next to `COPYCOPY`,
+before `TABLESET`, no kernel of the i9's was above 1.05x in one session,
+the geomean was 0.99x and `selfload` 0.96x, but C, C++ and Rust programs
+ran at 1.00x, where `COPYCOPY` alone has 0.98x.
+
+The constant arms of a `select` (row 2), as `SELECTKA`, `SELECTKB` and
+`SELECTKK`, for the first arm, the second or both, which the translator
+picked. In five compiled modules 19% to 69% of the selects have such an
+arm. By the least time, the author's medians of three sessions, and after
+the slash a reviewer's one session (`selfload` on the M4: its medians).
+The author's programs had two sessions on the i9, one on the M4:
+
+| | i9, GCC 16 | M4, clang 23 | M4, GCC 16 |
+|---|---|---|---|
+| G-perf's geomean, `COPYCOPY` alone | 0.970 / 0.969 | 0.987 | 1.000 / 0.999 |
+| with the selects | 0.988 / 0.989 | 0.982 | 0.987 |
+| `selfload`, `COPYCOPY` alone | 0.987 / 0.982 | 0.976 / 0.978 | 0.977 |
+| with the selects | 0.975 / 0.968 | 0.942 / 0.945 | 0.952 |
+| C, C++ and Rust programs, `COPYCOPY` alone | 0.984 / 0.979 | 0.99 | 0.99 |
+| with the selects | 1.002 / 1.002 | 0.98 | 0.98 |
+
+So on the i9 they take back all that `COPYCOPY` gains in those programs,
+`c-binarytrees` going from 0.96x to 1.04x and 1.06x, and over half of its
+gain in G-perf. Go programs ran at 0.98x to 1.00x either way. Without
+`COPYCOPY`, G-perf's geomean with GCC on the M4 was 1.008x, where the
+base against itself gave 0.998x. Other places were worse on the i9:
+before `I32SHRS` `heapsort` ran at 1.06x, at run()'s end the geomean at
+1.01x. Two other forms, on the M4: linked ops, a constant that runs the
+`select` after it, gained about 60% as much, below 2% with GCC, since the
+constant's slot is still written; variants that also read the condition
+from `acc` gained nothing sure with clang and cost GCC 0.5% of
+`selfload`.
+
+Nor do both go in together. With their five handlers and `COPYCOPY`'s,
+clang lays out run() anew, wherever they stand, and `vm` ran at 1.21x to
+1.30x on the M4. It did so in nine of ten builds with five or six
+handlers more than before the review, and in none with up to four; run()
+has one more now.
+
+**A fusion's own worth, and its handler's place.** x86-64 GCC lays out
+run() anew for any handler added: in nine builds with one to six more,
+fewer than half of the handlers kept their neighbour. So a measurement
+mixes what the fusion saves with the luck of a new layout: on the i9, two
+handlers that no code used moved G-perf's geomean by 2.4%. With
+`-freorder-blocks-algorithm=simple` they all keep their order, and a new
+one only moves the later ones by its own size. In one session on the i9
+`COPYCOPY` so ran the geomean, `selfload` and C, C++ and Rust programs at
+0.97x each, and the constant arms of `select` on top of it at 1.005x,
+0.96x and 1.00x; the medians are within 1% of these. So the selects' loss
+there is mostly GCC's placement, and worth another try only with a way to
+hold the handlers in place. That option is for measuring only: `fib` runs
+at 1.3x with it, the other nine at 1.005x together.
 
 CG4 saved a third of IR bytes in perf's measurements at equal speed, but
 it merged dispatch under clang with perf's charge form, so it is an
