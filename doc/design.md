@@ -1251,21 +1251,22 @@ throw collects before it would pass the threshold (§11.7), and where
 the host's own `swashm_newexn` objects have passed it, the return of a
 host function called from Wasm and an outermost call of a Wasm function
 collect, so resident object bytes stay within b = l + t.
-A block of size class k (unit U_k, the class bytes a block holds) is
-taken only when every block of the class is full and none is empty, so
-there are at most Σ (b / U_k + 1) blocks over the classes up to
-`slots`' class. Resident objects number at most l / 32 + t / 16, which
-bounds the slot table, its marks and the pins; each doubling list takes
-at most (4n + 32) elements and 15 bytes of pad per copy. `live` counts
-32 + 16n bytes per exception of n payload slots, twice its class bytes
-at most, and includes what `swashm_newexn` made since Wasm last ran:
-within one host function call (with what the host makes while it is
-suspended) or between two outermost calls, the stretches between two
-of those collection points; `roots` counts every exnref word a collection
-scans (§11.7's roots: execs, exnref globals, table elements at their
-largest, frames). Typical for Prospero, (1024, 1, 0): 10 blocks (160 KiB) and room for
-the slot table and its marks to double up to a threshold's worth of
-smallest objects, about 490 KiB in all.
+A size class k (unit U_k, the class bytes a block holds) gets a block
+only when all its own are full, and the heap takes a new one only when
+none is empty either, so there are at most Σ (b / U_k + 1) blocks over
+the classes up to `slots`' class. Resident objects number at most
+l / 32 + t / 16, which bounds the slot table, its marks and the pins;
+each doubling list takes at most (4n + 32) elements and 15 bytes of pad
+per copy. `live` counts 32 + 16n bytes per exception of n payload slots,
+twice its class bytes at most, and includes what `swashm_newexn` made
+since Wasm last ran: within one host function call (with what the host
+makes while it is suspended) or between two outermost calls, the
+stretches between two of those collection points; `roots` counts every
+exnref word a collection scans (§11.7's roots: execs, exnref globals,
+table elements at their largest, frames). Typical for Prospero,
+(1024, 1, 0): 10 blocks (160 KiB) and room for the slot table and its
+marks to double up to a threshold's worth of smallest objects, about 490
+KiB in all.
 Not counted: slots retired at a spent generation (§11.7), about 40 bytes
 per 2^32 exceptions made.
 
@@ -6480,6 +6481,13 @@ static Exn *exnget(ExnHeap *h, u64 w)
   called from Wasm, both free of fuel (§3.8), so a host that makes and
   drops exceptions between calls or within one, with no throw to
   collect them, stays within the bound.
+- **An empty block gets its class with its first object**, in
+  `exnalloc`. `exnroom` only sees to it that there is a free cell of the
+  class or an empty block, since a throw may stop between the two, to
+  pay for its object (steps 2 to 4 below). Up to 0.5.0 `exnroom` gave
+  the block the throw's class. Then two execs whose throws of two
+  classes stopped there in turn, with one block for both, could each
+  collect and take it back, and neither ever got on (`test_exnrivals`).
 - **The threshold** after a collection is
   `max(64 KiB, live bytes, 8 × root words scanned)`. So collection work
   is amortized O(1) per allocated byte, even beside a 10-million-entry
@@ -16924,6 +16932,17 @@ Additions from the review of this design, binding on implementers:
     `--reenter` cost more than the default; an `OOM` that couldn't stop to
     pay would cost less in slices. `tests/api.c`: `test_debt`,
     `test_search`; `unit_exnthrow`, `unit_storem11debt`.
+  - **Two throws could keep each other from ever getting on**, since
+    M10. `exnroom` gave an empty exception block the size class of the
+    throw that asked, before that one had paid. If it then stopped for
+    fuel, and a throw of another class on another exec came next, with no
+    other block to be had, that one collected, took the block for its own
+    class, and stopped too. Resumed in turn with just what each needed,
+    neither had got on after 100,000 resumes, all of them paid for. Now a
+    block stays empty until a throw has paid for its object (§11.7), so
+    whoever takes it has got on. Keeping it for the throw that stopped
+    first would be no fix: its call may wait for ever, or be abandoned.
+    `tests/api.c`: `test_exnrivals`; `unit_exnheap`.
   - **`fuzz_dap` stopped at its second launch**, as `wasi-unit` did under
     ASan, since 0.5.0's table of function words: swashm-wasi's 46 host
     functions make the store's list grow, ASan builds poison the copy

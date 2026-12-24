@@ -378,6 +378,13 @@ static void unit_exnheap()
     expect(r.live==0 && r.livebytes==0 && r.collections==1 && r.blocks==1);
     expect(!euget(a) && h->allocated==0 && h->threshold==EXN_MINTHRESH);
     expect(h->nempty == 1);             // its block emptied
+
+    // Room made for a class, as for a throw that then stops for fuel,
+    // keeps the block from no other class: one serves whichever comes
+    for (i32 k = 0; k < EXN_NCLASS; k++) {
+        expect(exnroom(s, k));
+    }
+    expect(h->nempty==1 && h->nblocks==1);
     before = s->region.beg;
     u64 b = exnnew(s, eu.tags+EU_TAG0, 0);
     expect(b==exnhandle(1, 0) && euget(b) && !euget(a));

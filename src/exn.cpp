@@ -148,11 +148,15 @@ static void exnpush(Exn **list, Exn *o)
 }
 
 // Make sure that an object of class k can be made without touching the
-// region: a free cell of the class, from an empty or new block if
-// needed, and a slot. Changes no program state, only the heap's spare
-// capacity. Returns 0 when the region has no room for either. A pair or
-// triple of arrays that doesn't fit whole gives back the part that did,
-// so a failed attempt takes only completed doublings (§11.7).
+// region: a slot, and a free cell of the class or an empty block, a new
+// one if need be. An empty block stays so until exnalloc: a throw may
+// stop here to pay for its object, and while it waits, another exec's of
+// another class can use the block too. Were it k's from here on, two
+// throws could take the last block from each other for ever (§11.7).
+// Changes no program state, only the heap's spare capacity. Returns 0
+// when the region has no room for either. A pair or triple of arrays
+// that doesn't fit whole gives back the part that did, so a failed
+// attempt takes only completed doublings (§11.7).
 static b32 exnroom(swashm_Store *s, i32 k)
 {
     ExnHeap *h = &s->exns;
@@ -180,54 +184,62 @@ static b32 exnroom(swashm_Store *s, i32 k)
         h->capslots = want;
         STEPMOVE(steps, grow);
     }
-    if (h->free[k]) {
+    if (h->free[k] || h->nempty) {
         return 1;
     }
 
-    i32 b = 0;
-    if (h->nempty) {
-        b = h->empty[--h->nempty];
-    } else {
-        if (h->nblocks == h->capblocks) {
-            STEPMARK(steps);
-            byte *at    = s->region.beg;
-            i32  want   = exndouble(h->capblocks);
-            iz   n      = h->nblocks;
-            u8 **blocks = (u8 **)exntake(s, want*(i64)sizeof(u8 *), 0);
-            u8  *cls    = blocks ? (u8 *)exntake(s, want, 0) : 0;
-            i32 *empty  = cls ? (i32 *)exntake(s, want*(i64)sizeof(i32), 0)
-                              : 0;
-            if (!empty) {
-                s->region.beg = at;
-                return 0;
-            }
-            xcpy(blocks, h->blocks, n*(iz)sizeof(u8 *));
-            xcpy(cls, h->class_, n);
-            abandon(h->blocks, (u64)h->capblocks*sizeof(u8 *));
-            abandon(h->class_, (u64)h->capblocks);
-            abandon(h->empty, (u64)h->capblocks*sizeof(i32));
-            xset(cls+n, 0, want-n);
-            h->blocks    = blocks;
-            h->class_    = cls;
-            h->empty     = empty;           // nempty is 0 here
-            h->capblocks = want;
-            STEPMOVE(steps, grow);
-        }
-        byte *p = exntake(s, EXN_BLOCK, 1);
-        if (!p) {
+    if (h->nblocks == h->capblocks) {
+        STEPMARK(steps);
+        byte *at     = s->region.beg;
+        i32   want   = exndouble(h->capblocks);
+        iz    n      = h->nblocks;
+        u8  **blocks = (u8 **)exntake(s, want*(i64)sizeof(u8 *), 0);
+        u8   *cls    = blocks ? (u8 *)exntake(s, want, 0) : 0;
+        i32  *empty  = cls ? (i32 *)exntake(s, want*(i64)sizeof(i32), 0)
+                           : 0;
+        if (!empty) {
+            s->region.beg = at;
             return 0;
         }
-        b = h->nblocks++;
-        h->blocks[b] = (u8 *)p;
+        xcpy(blocks, h->blocks, n*(iz)sizeof(u8 *));
+        xcpy(cls, h->class_, n);
+        abandon(h->blocks, (u64)h->capblocks*sizeof(u8 *));
+        abandon(h->class_, (u64)h->capblocks);
+        abandon(h->empty, (u64)h->capblocks*sizeof(i32));
+        xset(cls+n, 0, want-n);
+        h->blocks    = blocks;
+        h->class_    = cls;
+        h->empty     = empty;               // nempty is 0 here
+        h->capblocks = want;
+        STEPMOVE(steps, grow);
     }
-
-    iz size = exnclasses[k];
-    h->class_[b] = (u8)(k + 1);
-    for (iz off = EXN_BLOCK - size; off >= 0; off -= size) {
-        STEPS(1);
-        exnpush(h->free+k, (Exn *)(h->blocks[b] + off));
+    byte *p = exntake(s, EXN_BLOCK, 1);
+    if (!p) {
+        return 0;
     }
+    i32 b = h->nblocks++;
+    h->blocks[b] = (u8 *)p;                 // its class_ is 0 already
+    h->empty[h->nempty++] = b;
     return 1;
+}
+
+// A free cell of class k, after exnroom for it: from the class's list, or
+// from an empty block, which becomes the class's.
+static Exn *exncell(ExnHeap *h, i32 k)
+{
+    if (!h->free[k]) {
+        affirm(h->nempty > 0);
+        i32 b    = h->empty[--h->nempty];
+        iz  size = exnclasses[k];
+        h->class_[b] = (u8)(k + 1);
+        for (iz off = EXN_BLOCK - size; off >= 0; off -= size) {
+            STEPS(1);
+            exnpush(h->free+k, (Exn *)(h->blocks[b] + off));
+        }
+    }
+    Exn *o = h->free[k];
+    h->free[k] = exnnext(o);
+    return o;
 }
 
 // Does a payload of tag type t hold a young GC object's word (M12,
@@ -256,9 +268,8 @@ static u64 exnalloc(swashm_Store *s, swashm_Tag *t, u64 *payload)
     ExnHeap *h = &s->exns;
     i32      n = t->type->pslots;
     i32      k = exnclass(exnsize(n));
-    Exn     *o = h->free[k];
-    affirm(k>=0 && o);
-    h->free[k] = exnnext(o);
+    affirm(k >= 0);
+    Exn *o = exncell(h, k);
 
     i32 i = h->freeslot - 1;
     if (i >= 0) {
@@ -363,11 +374,11 @@ static u64 exngrowbound(u64 n, u64 size)
 // the most root words a collection scans. Pins add one root per 32
 // live bytes. Every threshold is at most t, so resident object bytes
 // stay within b: those live at the last collection plus those allocated
-// since. A block of a class is taken only when every block of that class
-// is full, so a class holds at most b / unit + 1 blocks, and the heap
-// takes a new one only when none is empty. Every object takes at least
-// 16 class bytes, and at least 32 in live's count. Slots retired at a
-// spent generation are not counted. -1 for a bad argument.
+// since. A class gets a block only when all its own are full, so it holds
+// at most b / unit + 1, and the heap takes a new one only when none is
+// empty either. Every object takes at least 16 class bytes, and at least
+// 32 in live's count. Slots retired at a spent generation are not
+// counted. -1 for a bad argument.
 static iz exnbound(i64 live, i32 slots, i64 roots)
 {
     if (live<0 || roots<0 || slots<0 || slots>2*SWASHM_MAXPARAMS) {

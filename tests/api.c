@@ -10430,6 +10430,115 @@ static void test_exnbound(void)
     }
 }
 
+// Two calls that throw can't keep each other from ever getting on (design
+// §11.7). An exception block has cells of one size, and here the region
+// has room for one block, which execs take turns to need for exceptions of
+// different sizes, each resumed with just its need. Up to 0.5.0 a throw
+// gave the block its size before it had paid, so the other one's found no
+// cell, collected, and took it back, for ever. rivals.wat:
+//   (tag $e0)  (tag $e1 (param i64))  (tag $e2 (param i64 x 8))
+//   "throws" k: for ever an $ek, caught by its reference, then dropped,
+//   and global "n" counts it
+static void test_exnrivals(void)
+{
+    static unsigned char wasm[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x17, 0x04,
+        0x60, 0x00, 0x00, 0x60, 0x01, 0x7e, 0x00, 0x60, 0x08, 0x7e, 0x7e,
+        0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x00, 0x60, 0x01, 0x7f, 0x00,
+        0x03, 0x02, 0x01, 0x03, 0x0d, 0x07, 0x03, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x02, 0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x07,
+        0x0e, 0x02, 0x01, 0x6e, 0x03, 0x00, 0x06, 0x74, 0x68, 0x72, 0x6f,
+        0x77, 0x73, 0x00, 0x00, 0x0a, 0x43, 0x01, 0x41, 0x00, 0x03, 0x40,
+        0x02, 0x69, 0x1f, 0x40, 0x01, 0x03, 0x00, 0x02, 0x40, 0x02, 0x40,
+        0x02, 0x40, 0x20, 0x00, 0x0e, 0x02, 0x00, 0x01, 0x02, 0x0b, 0x08,
+        0x00, 0x0b, 0x42, 0x00, 0x08, 0x01, 0x0b, 0x42, 0x00, 0x42, 0x00,
+        0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42,
+        0x00, 0x08, 0x02, 0x0b, 0x00, 0x0b, 0x1a, 0x23, 0x00, 0x41, 0x01,
+        0x6a, 0x24, 0x00, 0x0c, 0x00, 0x0b, 0x0b,
+    };
+    enum { WIDE = 1000, KEPT = 100, EXECS = 3 };
+    static swashm_Type wide[WIDE];
+    static swashm_Val  vals[WIDE];
+    for (int i = 0; i < WIDE; i++) {
+        wide[i] = SWASHM_V128;
+        vals[i] = typed(SWASHM_V128);
+    }
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 16;
+    swashm_Module *m = M16LOAD(wasm, 0, 0);
+    for (int n = 2; m && n<=EXECS; n++) {
+        swashm_Arena      mem = heapregion(1<<20);
+        swashm_Arena      reg = mem;
+        swashm_Store     *s   = swashm_newstore(&reg, 0);
+        swashm_Exec      *x[EXECS];
+        long long         need[EXECS];
+        for (int i = 0; i < n; i++) {
+            x[i] = swashm_newexec(s, &xc);
+        }
+        swashm_Result     r    = swashm_instantiate(x[0], m, 0, 0);
+        swashm_FuncType  *ft   = swashm_newfunctype(s, wide, WIDE, 0, 0);
+        swashm_Tag       *tag  = swashm_newtag(s, ft);
+        swashm_ExternType tt   = limits(SWASHM_EXTERN_TABLE, SWASHM_EXNREF,
+                                        KEPT, 0, 0);
+        swashm_Table     *kept = swashm_newtable(s, &tt,
+                                                 typed(SWASHM_EXNREF));
+        EXPECT(r.status==SWASHM_OK && tag && kept);
+        if (r.status || !tag || !kept) {
+            free(mem.beg);
+            return;
+        }
+        swashm_Func   *throws = exportfunc(r.instance, "throws");
+        swashm_Global *count  = swashm_export(r.instance, S("n")).as.global;
+
+        // Blocks with one live exception each, then tables where no more
+        // blocks go, leave no room at all. Then one exception dies
+        int nkept = 0;
+        for (; nkept < KEPT; nkept++) {
+            swashm_Val e = typed(SWASHM_EXNREF);
+            e.as.ref = swashm_newexn(s, tag, vals, WIDE);
+            if (!e.as.ref) {
+                break;
+            }
+            EXPECT(swashm_tableset(kept, nkept, e) == SWASHM_OK);
+        }
+        EXPECT(nkept>10 && nkept<KEPT);
+        for (int len = 8192; len; len /= 2) {
+            tt = limits(SWASHM_EXTERN_TABLE, SWASHM_FUNCREF, len, 0, 0);
+            swashm_newtable(s, &tt, typed(SWASHM_FUNCREF));
+        }
+        for (int i = 0; i < n; i++) {
+            swashm_Val k = i32v(i);
+            swashm_setfuel(x[i], 1000000);
+            r = swashm_call(x[i], throws, &k, 1, 0, 0);
+            EXPECT(r.status==SWASHM_OOM && swashm_globalget(count).as.i32==0);
+        }
+        swashm_tableset(kept, 0, typed(SWASHM_EXNREF));
+
+        for (int i = 0; i < n; i++) {
+            swashm_Val k = i32v(i);
+            swashm_setfuel(x[i], 0);
+            r = swashm_call(x[i], throws, &k, 1, 0, 0);
+            EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable);
+            need[i] = r.need;
+        }
+        int idle = 0;
+        for (int k = 0; k<3000 && idle<100; k++) {
+            int i   = k%n;
+            int was = swashm_globalget(count).as.i32;
+            swashm_setfuel(x[i], need[i]);
+            r = swashm_resume(x[i]);
+            EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable);
+            need[i] = r.need;
+            idle    = swashm_globalget(count).as.i32==was ? idle+1 : 0;
+            EXPECT(idle < 3*n);
+        }
+        EXPECT(swashm_globalget(count).as.i32 > 100);
+        free(mem.beg);
+    }
+}
+
 // The most bytes that a new store's GC heap commits, through the cage
 // hook, in a call of name(a, b), which must return.
 enum { PEAKYOUNG = 1<<16 };
@@ -12559,6 +12668,7 @@ int main(void)
     test_tracesites();
     test_growlast();
     test_exnbound();
+    test_exnrivals();
     test_gcbound();
     test_gcdeadexn();
     test_debt();
