@@ -379,7 +379,8 @@ static i32    os_link(Os *, Arena, iz dir, Str name, iz to, Str toname);
 static i32    os_symlink(Os *, Arena, Str target, iz dir, Str name,
                          b32 isdir);        // the target is a directory
 static Dir    os_opendir(Os *, iz h);
-static Entry  os_readdir(Os *, Arena *, OsDir *);  // no "." or ".."
+static Entry  os_readdir(Os *, OsDir *);    // no "." or ".."; the name is
+                                    // good until the next call
 static void   os_closedir(Os *, OsDir *);
 static Handle os_stdio(Os *, i32 fd);       // 0-2; err when closed
 static void   os_endstdio(Os *, iz h);      // the program closed it
@@ -1414,7 +1415,7 @@ static DirState *newdirstate(Wasi *w)
 // entries in its order. A null name at the end. Reading on from the last
 // cookie, or re-reading it, needs no rewind. Any other place is found by
 // counting, from the start if it's behind: a unit of fuel per entry.
-static Entry direntry(Wasi *w, Fd *f, Arena *a, u64 cookie)
+static Entry direntry(Wasi *w, Fd *f, Arena a, u64 cookie)
 {
     Entry     r = {};
     DirState *s = f->dir;
@@ -1429,7 +1430,7 @@ static Entry direntry(Wasi *w, Fd *f, Arena *a, u64 cookie)
     if (cookie < 2) {
         r.name = cookie ? Str("..") : Str(".");
         r.type = FT_DIR;
-        r.ino  = cookie ? 0 : os_stat(w->os, *a, f->h, {}).ino;
+        r.ino  = cookie ? 0 : os_stat(w->os, a, f->h, {}).ino;
         return r;
     }
 
@@ -1472,8 +1473,7 @@ static Entry direntry(Wasi *w, Fd *f, Arena *a, u64 cookie)
                 return r;           // the stream stays where it is
             }
         }
-        Arena t = *a;               // afresh: there may be millions
-        Entry e = os_readdir(w->os, &t, s->d);
+        Entry e = os_readdir(w->os, s->d);
         if (e.err) {
             os_closedir(w->os, s->d);
             s->d   = 0;
@@ -1491,7 +1491,6 @@ static Entry direntry(Wasi *w, Fd *f, Arena *a, u64 cookie)
             if (s->cookie) {
                 copybytes(s->name, e.name.data, e.name.len);
             }
-            *a = t;
             return e;
         }
     }
@@ -1517,8 +1516,7 @@ static i32 fdreaddir(Wasi *w, Mem m, Arena a, u64 *args)
     }
     u32 used = 0;
     for (; used<len && cookie<(u64)1<<62; cookie++) {
-        Arena t = a;
-        Entry d = direntry(w, f, &t, cookie);
+        Entry d = direntry(w, f, a, cookie);
         if (d.err) {
             return d.err;           // a short buffer would mean the end
         } else if (!d.name.data) {

@@ -722,7 +722,7 @@ static Dir os_opendir(Os *, iz h)
     return r;
 }
 
-static Entry os_readdir(Os *, Arena *, OsDir *od)
+static Entry os_readdir(Os *, OsDir *od)
 {
     DIR *d = (DIR *)od;
     for (;;) {

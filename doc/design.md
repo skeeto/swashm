@@ -16965,8 +16965,8 @@ Additions from the review of this design, binding on implementers:
     UTF-16 and then UTF-8, from the arena of the call, and `fd_readdir`
     gave none back while it passed over entries. So 13,148 names of 255
     characters that take three bytes each used up its 16 MiB. Now a
-    listing has room for one name, good until the next. Such a directory
-    takes seconds to make, so `wasi-win32` lists one with no arena left.
+    listing has room for one name, good until the next, and no platform's
+    `os_readdir` gets an arena any more, which leaves nothing to test.
   - **Windows: many subscriptions to a pipe kept a waiting `poll_oneoff`
     busy**, since 0.3.0. Pipes can only be asked, so `os_poll` asks every
     10 ms, and it did so for each subscription. To wait costs no fuel,

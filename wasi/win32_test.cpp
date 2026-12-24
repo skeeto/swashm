@@ -1,6 +1,6 @@
 // wasi-win32: swashm-wasi's Windows layer, called directly, for what no
 // guest and no spec (spec.cmake) can set up: paths too long for the
-// system, a call with no memory left, and a pipe with a second reader
+// system, and a pipe with a second reader
 //
 // $ g++ -std=c++20 -g3 -o wasi-win32 wasi/win32_test.cpp libswashm.a
 //       -lkernel32 -lntdll -lbcrypt
@@ -52,14 +52,14 @@ static iz pathlen(Arena a, iz h)
 }
 
 // How many entries have this name, in just this case.
-static i32 lists(Os *os, Arena a, iz dir, Str name)
+static i32 lists(Os *os, iz dir, Str name)
 {
     i32 r = 0;
     Dir d = os_opendir(os, dir);
     if (d.err) {
         return -1;
     }
-    for (Entry e; (e = os_readdir(os, &a, d.d)).name.data;) {
+    for (Entry e; (e = os_readdir(os, d.d)).name.data;) {
         r += e.name == name;
     }
     os_closedir(os, d.d);
@@ -97,31 +97,11 @@ static void testrename(Os *os, Arena a, iz dir)
     os_close(os, f.h);
     CHECK(!os_link(os, a, dir, x, dir, y));
     CHECK(!os_rename(os, a, dir, x, dir, y));
-    CHECK(lists(os, a, dir, x)==1 && lists(os, a, dir, y)==1);
+    CHECK(lists(os, dir, x)==1 && lists(os, dir, y)==1);
     CHECK(!os_unlink(os, a, dir, y));
     CHECK(!os_rename(os, a, dir, x, dir, X));
-    CHECK(lists(os, a, dir, X)==1 && lists(os, a, dir, x)==0);
+    CHECK(lists(os, dir, X)==1 && lists(os, dir, x)==0);
     CHECK(!os_unlink(os, a, dir, X));
-}
-
-// A listing takes nothing from the core's arena, since one fd_readdir may
-// pass over any number of names. Out of memory would end the test.
-static void testlisting(Os *os, Arena a)
-{
-    Handle h = os_mount(os, a, ".");
-    Dir    d = os_opendir(os, h.h);
-    CHECK(!h.err && !d.err);
-    a.beg = a.end;
-    for (iz n = 0;; n++) {
-        Entry e = os_readdir(os, &a, d.d);
-        CHECK(!e.err);
-        if (e.err || !e.name.data) {
-            CHECK(n);
-            break;
-        }
-    }
-    os_closedir(os, d.d);
-    os_close(os, h.h);
 }
 
 struct Pipe {
@@ -221,7 +201,6 @@ int main()
     QueryPerformanceFrequency(&os.qpf);
     interruptevent = CreateEventW(0, 1, 0, 0);
     testrename(&os, a, os_mount(&os, a, ".").h);
-    testlisting(&os, a);
     testpipe(&os, a);
     testoverlapped(&os, a);
     puts(failures ? "failed" : "ok");

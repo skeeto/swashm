@@ -1764,9 +1764,7 @@ static Dir os_opendir(Os *, iz h)
     return r;
 }
 
-// The name is good until the next call. None goes to the core's arena: a
-// call that passes over a large directory would use it up.
-static Entry os_readdir(Os *, Arena *, OsDir *d)
+static Entry os_readdir(Os *, OsDir *d)
 {
     for (;;) {
         Entry r = {};

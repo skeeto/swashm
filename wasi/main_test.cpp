@@ -61,7 +61,8 @@ struct OsDir {
     Ent **ents;                     // a snapshot of the entries
     iz    len;
     iz    next;
-};
+    u8   *name;                     // the last one read: the next call
+};                                  //   writes over it
 
 struct Os {
     Arena  arena;                   // the file system's own memory
@@ -583,11 +584,14 @@ static Dir os_opendir(Os *os, iz h)
         r.err = d ? E_MFILE : E_NOTDIR;
         return r;
     }
-    OsDir *s = alloc<OsDir>(&os->arena);
+    OsDir *s    = alloc<OsDir>(&os->arena);
+    iz     room = 0;
     for (Ent *e = d->kids; e; e = e->next) {
         s->len++;
+        room = e->name.len>room ? e->name.len : room;
     }
     s->ents = alloc<Ent *>(&os->arena, s->len);
+    s->name = alloc<u8>(&os->arena, room);
     iz i = 0;
     for (Ent *e = d->kids; e; e = e->next) {
         s->ents[i++] = e;
@@ -597,14 +601,15 @@ static Dir os_opendir(Os *os, iz h)
     return r;
 }
 
-static Entry os_readdir(Os *os, Arena *a, OsDir *s)
+static Entry os_readdir(Os *os, OsDir *s)
 {
     Entry r = {};
     if (os->readfail && s->next>=os->readfail) {
         r.err = E_IO;
     } else if (s->next < s->len) {
         Ent *e = s->ents[s->next++];
-        r.name = copystr(a, e->name);   // as on Windows
+        r.name = {s->name, e->name.len};
+        copybytes(s->name, e->name.data, e->name.len);
         r.ino  = e->node->ino;
         r.type = e->node->type;
     }
@@ -2093,7 +2098,7 @@ static i64 seekfuel(Fixture *t, b32 stops)
 }
 
 // A listing read from any cookie. Each entry on the way there costs a unit
-// of fuel, and none may stay in the call's memory.
+// of fuel.
 static void testcookies(Fixture *t)
 {
     u32 dir;
