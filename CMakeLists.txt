@@ -111,6 +111,21 @@ endif()
 if(SWASHM_DEBUG AND SWASHM_I686)
   list(APPEND SWASHM_DEBUG -fno-sanitize=alignment)
 endif()
+# With a trap for each of those checks, LLVM's block placement takes five
+# minutes or more over run(), whose thousand indirect branches each reach
+# every handler: it looks for tails to duplicate. Without that the
+# library compiles in half a minute, and runs as fast. Link-time
+# optimization would leave it to every link, so Debug has none.
+set(SWASHM_DEBUGPLACE "")
+if(SWASHM_DEBUG AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  set(CMAKE_REQUIRED_FLAGS "-mllvm -tail-dup-placement=0")
+  check_cxx_source_compiles("int main() { return 0; }"
+                            SWASHM_HAVE_TAILDUP)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(SWASHM_HAVE_TAILDUP)
+    set(SWASHM_DEBUGPLACE "SHELL:-mllvm -tail-dup-placement=0")
+  endif()
+endif()
 
 # Flags for swashm's own targets that compile swashm.cpp or its pieces:
 # the library, the unit tests, the unity hosts. Release is -O2 rather
@@ -119,10 +134,11 @@ endif()
 # accident.
 function(swashm_flags target)
   set_target_properties(${target} PROPERTIES
-    CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
+    INTERPROCEDURAL_OPTIMIZATION_DEBUG OFF)
   target_compile_options(${target} PRIVATE
     ${SWASHM_BASEFLAGS} ${SWASHM_WARNINGS}
-    "$<$<CONFIG:Debug>:-Og;-g3;${SWASHM_DEBUG}>"
+    "$<$<CONFIG:Debug>:-Og;-g3;${SWASHM_DEBUG};${SWASHM_DEBUGPLACE}>"
     "$<$<CONFIG:Release>:-O2>")
   target_compile_definitions(${target} PRIVATE
     "$<$<CONFIG:Debug>:SWASHM_CHECKED>")

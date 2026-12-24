@@ -16988,3 +16988,12 @@ Additions from the review of this design, binding on implementers:
     `CMakeLists.txt` would miss hosts that compile `swashm.cpp`
     themselves. The spec runners link that way now, so both suites show
     it in a GCC tree on a Mac.
+  - **clang took over five minutes to compile the Debug library**: 393 s
+    of CPU for `swashm.cpp` now, and 199 s for a whole Debug tree at M3.
+    LLVM's block placement looks for tails to duplicate, in time cubic
+    in `run()`'s dispatches once each UBSan check adds its trap; without
+    traps, or under `SWASHM_TEST`, it takes ten. Debug builds now switch
+    that off, `-mllvm -tail-dup-placement=0`: 30 s, and the kernels run
+    in the same number of cycles. Dropping checks instead takes three of
+    them (alignment, null, pointer overflow). Under link-time
+    optimization every link did it again, so Debug leaves that out too.
