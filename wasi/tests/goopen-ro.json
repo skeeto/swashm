@@ -1,0 +1,15 @@
+{
+  "wasm": "goopen.wasm",
+  "args": [
+    "/ro"
+  ],
+  "files": {
+    "../ro/file": "data\n",
+    "../ro/dir/keep": ""
+  },
+  "options": [
+    "-r",
+    "@WORK@/ro::/ro"
+  ],
+  "stdout": "ok\n"
+}

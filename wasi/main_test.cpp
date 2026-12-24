@@ -1203,6 +1203,19 @@ static i32 wclose(Fixture *t, u32 fd)
     return call(t, fdclose, args);
 }
 
+// A descriptor's rights, or ~0 if it's closed.
+static u64 getrights(Fixture *t, u32 fd)
+{
+    u64 args[] = {fd, OUT};
+    return call(t, fdfdstatget, args) ? ~0ull : ld64(t->m.base+OUT+8);
+}
+
+// Whether the system has a descriptor open for writing.
+static b32 iswritable(Fixture *t, u32 fd)
+{
+    return !!(gethandle(t->os, t->w->fds[fd].h)->flags & OS_WRITE);
+}
+
 // Open a path for reading and return the errno, closing it again.
 static i32 tryopen(Fixture *t, u32 dir, Str path, u32 lookup)
 {
@@ -1461,6 +1474,19 @@ static void testreadonly(Fixture *t)
     u64 size[] = {fd, 0};
     expect(call(t, fdfilestatsetsize, size), E_NOTCAPABLE);
     expect(wclose(t, fd), 0);
+
+    // Rights to change a file's size alone don't make it a write
+    u64 resize = R_FD_ALLOCATE | R_FD_FILESTAT_SET_SIZE;
+    expect(wopen(t, 4, "file", 0, 0, R_FD_READ|resize, 0, &fd), 0);
+    expect(getrights(t, fd), R_FD_READ);
+    expect(wclose(t, fd), 0);
+    expect(wopen(t, 4, "dir", 0, 0, R_DIR|resize, 0, &fd), 0);
+    expect(getrights(t, fd), R_DIR);
+    expect(wclose(t, fd), 0);
+    expect(wopen(t, 4, "file", 0, 0, R_FD_WRITE|resize, 0, &fd), E_ROFS);
+    expect(wopen(t, 4, "file", 0, OF_TRUNC, resize, 0, &fd), E_ROFS);
+    expect(wopen(t, 4, "dir", 0, 0, R_FD_WRITE|resize, 0, &fd), E_ISDIR);
+
     u32 dir;
     expect(wopen(t, 4, "dir", 0, OF_DIRECTORY, R_DIR, 0, &dir), 0);
     expect(writefile(t, dir, "file", "x"), E_ROFS);
@@ -1483,6 +1509,28 @@ static void testrights(Fixture *t)
     u64 narrow[] = {fd, 0, 0};
     expect(call(t, fdfdstatsetrights, narrow), 0);
     expect(call(t, fdread, rw), E_NOTCAPABLE);
+    expect(wclose(t, fd), 0);
+
+    // A file is open for writing for FD_WRITE and O_TRUNC, and without
+    // them has no right to change its size
+    u64 resize = R_FD_ALLOCATE | R_FD_FILESTAT_SET_SIZE;
+    expect(wopen(t, 3, "file", 0, 0, R_FD_READ|resize, 0, &fd), 0);
+    expect(iswritable(t, fd), 0);
+    expect(getrights(t, fd), R_FD_READ);
+    u64 size[] = {fd, 0};
+    expect(call(t, fdfilestatsetsize, size), E_NOTCAPABLE);
+    u64 allocate[] = {fd, 0, 100};
+    expect(call(t, fdallocate, allocate), E_NOTCAPABLE);
+    expect(wclose(t, fd), 0);
+    expect(wopen(t, 3, "file", 0, 0, R_FD_WRITE|resize, 0, &fd), 0);
+    expect(iswritable(t, fd), 1);
+    expect(getrights(t, fd), R_FD_WRITE|resize);
+    expect(call(t, fdallocate, allocate), 0);
+    expect(wclose(t, fd), 0);
+    expect(wopen(t, 3, "file", 0, OF_TRUNC, R_FD_READ|resize, 0, &fd), 0);
+    expect(iswritable(t, fd), 1);
+    expect(getrights(t, fd), R_FD_READ|resize);
+    expect(call(t, fdfilestatsetsize, size), 0);
     expect(wclose(t, fd), 0);
 
     // A directory's rights pass down, and only narrow

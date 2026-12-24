@@ -84,7 +84,9 @@ mount by any path:
   writes, creation, truncation, renames, links, deletions and time
   changes.
 - **Rights** are kept as preview 1 defines them. A descriptor's rights
-  only ever narrow.
+  only ever narrow. A file is opened for writing only if the program asks
+  for `FD_WRITE` or truncates it. If not, it gets no right to allocate
+  space or set the size, though Go asks for the latter even to read.
 
 What a mount does not protect against:
 - Another process changing the host directories at the same time.

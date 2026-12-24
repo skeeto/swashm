@@ -1689,13 +1689,14 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
     }
 
     // Rights come from the directory's inheriting rights, and access
-    // follows them. A read-only mount opens nothing for writing
+    // follows them. Only FD_WRITE and O_TRUNC ask to write: Go wants the
+    // right to set the size even to read. A read-only mount opens nothing
+    // for writing
     u64 eff   = base & d->inherit;
     u64 inh   = inherit & d->inherit;
     b32 ro    = d->ro;
     b32 trunc = oflags & OF_TRUNC;
-    b32 write = (eff & (R_FD_WRITE|R_FD_ALLOCATE|R_FD_FILESTAT_SET_SIZE)) ||
-                trunc;
+    b32 write = (eff & R_FD_WRITE) || trunc;
     b32 creat = oflags & OF_CREAT;
     b32 excl  = creat && oflags&OF_EXCL;
     i32 flags = (eff&R_FD_READ        ? OS_READ     : 0) |
@@ -1706,6 +1707,9 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
                 (oflags&OF_DIRECTORY  ? OS_DIR      : 0) |
                 (fdflags&FDF_APPEND   ? OS_APPEND   : 0) |
                 (fdflags&FDF_NONBLOCK ? OS_NONBLOCK : 0);
+    if (!write) {
+        eff &= ~(R_FD_ALLOCATE | R_FD_FILESTAT_SET_SIZE);
+    }
 
     Walk k = walk(w, &a, d->h, gstr(m, path, len));
     if (!k.err && ro && (write || creat)) {
@@ -1713,7 +1717,7 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
         Stat s = walkstat(w, &a, &k, dirflags&LOOKUP_FOLLOW);
         e = s.err==E_NOENT && creat ? E_ROFS :
             s.err                   ? s.err  :
-            s.type==FT_DIR && (eff&R_FD_WRITE || trunc) ? E_ISDIR :
+            s.type==FT_DIR && write ? E_ISDIR :
             excl                    ? E_EXIST :
             write                   ? E_ROFS  : 0;
         if (e) {
@@ -1748,7 +1752,7 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
         return e;
     }
 
-    b32 isdir = h.type==FT_DIR && (eff&R_FD_WRITE || trunc);
+    b32 isdir = h.type==FT_DIR && write;
     i32 fd    = isdir ? -1 : newfd(w);
     if (fd < 0) {
         os_close(w->os, h.h);

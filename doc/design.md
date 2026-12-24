@@ -16412,3 +16412,12 @@ Additions from the review of this design, binding on implementers:
     ready and writes only what a ready stream has room for: all at once
     would wait for the last byte's room, while the peer waits for the
     guest to read. macOS calls a pipe full at 16, not 64 KiB. `wasi-stdio`.
+  - **`path_open` opened for writing what Go only reads**, since 0.3.0.
+    It took any of `FD_WRITE`, `FD_ALLOCATE` and `FD_FILESTAT_SET_SIZE`
+    for a wish to write, and Go asks for the last one even to read. So
+    `os.ReadFile`, `os.Open` of a directory and `filepath.Walk` failed on
+    a `-r` mount with `EROFS`, and on any mount reading a file that the
+    user can't write failed with `EACCES`. Now only `FD_WRITE` and
+    `O_TRUNC` ask for it. Without them the other two rights go, as
+    nothing backs them: to truncate such a file is `ENOTCAPABLE`, where
+    wasmtime says `EINVAL`. `wasi-test/goopen`, `wasi-unit`.
