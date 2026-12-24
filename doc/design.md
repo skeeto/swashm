@@ -16734,3 +16734,9 @@ Additions from the review of this design, binding on implementers:
     for others the handles' final paths tell, since each link has its
     own. If they are too long for the system to give, both links stay.
     `wasi-test/rename`, and `wasi-win32` for the longest paths.
+  - **Windows: `O_CREAT` with `O_DIRECTORY` or a trailing slash left a
+    file behind**, since 0.3.0: `os_open` made it, then found that it is
+    no directory. Now that's `EINVAL` before anything is made, whatever
+    has the name, as on macOS, on Linux since 6.4 and in wasmtime. And
+    `O_EXCL` on a directory's name is `EEXIST`, not `EISDIR`.
+    `wasi-test/create`.

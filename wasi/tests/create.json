@@ -1,0 +1,7 @@
+{
+  "files": {
+    "file": "data\n",
+    "dir/keep": ""
+  },
+  "stdout": "ok\n"
+}

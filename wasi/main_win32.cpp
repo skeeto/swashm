@@ -832,7 +832,10 @@ static Handle os_open(Os *, Arena a, iz dir, Str name, i32 flags)
     u32    access = FILE_READ_ATTRIBUTES;
     u32    disp   = FILE_OPEN;
     u32    opts   = 0;
-    if (flags & OS_SEARCH) {
+    if (flags&OS_CREAT && flags&OS_DIR) {
+        r.err = E_INVAL;            // as on Linux and macOS, making nothing
+        return r;
+    } else if (flags & OS_SEARCH) {
         access |= FILE_TRAVERSE | FILE_READ_DATA;
     } else {
         if (flags & OS_WRITE) {
@@ -842,8 +845,10 @@ static Handle os_open(Os *, Arena a, iz dir, Str name, i32 flags)
         if (!(flags&OS_WRITE) || flags&OS_READ) {
             access |= FILE_READ_DATA | FILE_READ_EA;
         }
-        if (flags & OS_CREAT) {
-            disp = flags&OS_EXCL ? FILE_CREATE : FILE_OPEN_IF;
+        if (flags & OS_EXCL) {
+            disp = FILE_CREATE;     // EEXIST for a directory too
+        } else if (flags & OS_CREAT) {
+            disp = FILE_OPEN_IF;
             opts = FILE_NON_DIRECTORY;
         }
     }
