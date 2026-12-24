@@ -2,7 +2,7 @@
 //
 // Included by unit.cpp, which provides expect and has included the whole
 // unity build, and after unit_memref.inc, whose MrEnv (an instance with
-// one 64 KiB memory, an exec, 32 slots) these tests run in. Five layers:
+// one 64 KiB memory, an exec, 32 slots) these tests run in. Seven layers:
 // - The big-endian swaps, directly: each reverses the bytes of its
 //   lanes, twice is the identity, and the image accessors agree with a
 //   bytewise reading of the image, so a big-endian host's view is the
@@ -19,6 +19,9 @@
 //   other lane must match exactly. Each vector result is computed twice,
 //   into a fresh destination and in place over the first operand, and
 //   scalar operands carry garbage in their upper halves.
+// - The helpers that work on whole vectors where numeric.cpp has a scalar
+//   one, against that one to the bit, NaN payloads included, on every
+//   pair of float edges; saturating bytes on every pair.
 // - Hand-computed vectors for the edges the spec singles out: saturation,
 //   the minimum's abs, q15mulr's one overflow, dot's wrap, narrowing,
 //   trunc_sat's clamps and NaN, min/max of ±0 and NaN, pmin/pmax's
@@ -563,6 +566,34 @@ static u64 simdrng(u64 *s)
     return *s;
 }
 
+// Float edges: zeros, infinities, quiet and signaling NaNs with payloads
+// of either sign, halves, the integers' and conversions' bounds, and
+// where fractions end (2^22, 2^23; 2^51, 2^52)
+static u32 const simdf32s[] = {
+    0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000,
+    0x7fc00000, 0xffc00000, 0x7fa00001, 0x7f800001, 0xff812345,
+    0x3f000000, 0x3fc00000, 0x40200000, 0xc0200000, 0xbf000000,
+    0x4f000000, 0xcf000000, 0x4f800000, 0xcf000001, 0x4effffff,
+    0x00000001, 0x80000001, 0x007fffff, 0x7f7fffff, 0xff7fffff,
+    0x3effffff, 0x4b000001, 0x4b7fffff, 0x3f7fffff,
+    0x7fd55555, 0xffe00001, 0xbf000001, 0x4a800001, 0xca800003, 0xcaffffff,
+};
+static u64 const simdf64s[] = {
+    0, 0x8000000000000000, 0x3ff0000000000000, 0xbff0000000000000,
+    0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000,
+    0xfff8000000000000, 0x7ff4000000000001, 0x7ff0000000000001,
+    0x3fe0000000000000, 0x3ff8000000000000, 0x4004000000000000,
+    0xc004000000000000, 0x41e0000000000000, 0xc1e0000000000000,
+    0x41dfffffffc00000, 0xc1e0000000200000, 0x41efffffffe00000,
+    0x41f0000000000000, 0xc1dfffffffc00000, 0x0000000000000001,
+    0x000fffffffffffff, 0x7fefffffffffffff, 0x3810000000000000,
+    0x47efffffe0000000, 0x47efffff00000000, 0x36a0000000000000,
+    0x4330000000000001, 0x3fdfffffffffffff,
+    0x7ff80000deadbeef, 0xfffc000000000001, 0xfff00000ffffffff,
+    0xbfe0000000000001, 0x4320000000000001, 0xc320000000000003,
+    0xc32fffffffffffff,
+};
+
 // A lane of n bytes: an integer edge, a float edge of that width, or
 // random bits
 static u64 simdedge(u64 *rng, i32 n)
@@ -573,34 +604,14 @@ static u64 simdedge(u64 *rng, i32 n)
         0x7fffffffffffffff, 0x8000000000000000, ~(u64)0, ~(u64)1, 0x40,
         0xc000, 0x4000, 16, 15, 31, 32,
     };
-    static u32 const f32s[] = {
-        0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000,
-        0x7fc00000, 0xffc00000, 0x7fa00001, 0x7f800001, 0xff812345,
-        0x3f000000, 0x3fc00000, 0x40200000, 0xc0200000, 0xbf000000,
-        0x4f000000, 0xcf000000, 0x4f800000, 0xcf000001, 0x4effffff,
-        0x00000001, 0x80000001, 0x007fffff, 0x7f7fffff, 0xff7fffff,
-        0x3effffff, 0x4b000001, 0x4b7fffff, 0x3f7fffff,
-    };
-    static u64 const f64s[] = {
-        0, 0x8000000000000000, 0x3ff0000000000000, 0xbff0000000000000,
-        0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000,
-        0xfff8000000000000, 0x7ff4000000000001, 0x7ff0000000000001,
-        0x3fe0000000000000, 0x3ff8000000000000, 0x4004000000000000,
-        0xc004000000000000, 0x41e0000000000000, 0xc1e0000000000000,
-        0x41dfffffffc00000, 0xc1e0000000200000, 0x41efffffffe00000,
-        0x41f0000000000000, 0xc1dfffffffc00000, 0x0000000000000001,
-        0x000fffffffffffff, 0x7fefffffffffffff, 0x3810000000000000,
-        0x47efffffe0000000, 0x47efffff00000000, 0x36a0000000000000,
-        0x4330000000000001, 0x3fdfffffffffffff,
-    };
     u64 mask = n==8 ? ~(u64)0 : ((u64)1<<8*n) - 1;
     u64 r    = simdrng(rng);
     switch (r % 4) {
     case 0:  return ints[(r>>8) % countof(ints)] & mask;
     case 1:  return (ints[(r>>8) % countof(ints)] ^ mask) & mask;
     case 2:
-        if (n == 4) return f32s[(r>>8) % countof(f32s)];
-        if (n == 8) return f64s[(r>>8) % countof(f64s)];
+        if (n == 4) return simdf32s[(r>>8) % countof(simdf32s)];
+        if (n == 8) return simdf64s[(r>>8) % countof(simdf64s)];
         return (r >> 20) & mask;
     }
     return simdrng(rng) & mask;
@@ -720,10 +731,6 @@ static void unit_simd_swap()
     st64(w.s, l64);  expect(simdeq(w, v));
     stf32(w.s, ldf32(v.s));  expect(simdeq(w, v));
     stf64(w.s, ldf64(v.s));  expect(simdeq(w, v));
-    expect(rdle(img + 1, 3) == 0x131211);
-    u8 out[4] = {};
-    wrle(out, 0xaabbccdd, 3);
-    expect(out[0]==0xdd && out[1]==0xcc && out[2]==0xbb && out[3]==0);
 }
 
 
@@ -819,6 +826,105 @@ static void unit_simd_nanorder(MrEnv *e)
         f32s[i](r.s, s32.s, b32.s);  expect(simdeq(r, q32));
         f64s[i](r.s, a64.s, b64.s);  expect(simdeq(r, a64));
         f64s[i](r.s, s64.s, b64.s);  expect(simdeq(r, q64));
+    }
+}
+
+
+// Whole-vector helpers to the bit, where unit_simd_ref takes any NaN and
+// random lanes: min, max and rounding against numeric.cpp's helpers on
+// every pair of float edges, each in every lane, saturating bytes on
+// every pair, and lane loads at every lane, the destination apart and on
+// each operand.
+typedef void SimdBin(u64 *, u64 *, u64 *);
+typedef void SimdLoadLane(u64 *, u64 *, u8 *, i32);
+
+static void simdbin(MrEnv *e, i32 op, SimdBin *h, SimdV a, SimdV b, SimdV want)
+{
+    expect(simdeq(simdv(e, op, a, b), want));   // apart, and on a
+    h(b.s, a.s, b.s);
+    expect(simdeq(b, want));
+}
+
+static void unit_simd_exact(MrEnv *e)
+{
+    struct { i32 op; SimdBin *h; u32 (*f)(u32, u32); } mm32[] = {
+        {IR_F32X4MIN, f32x4min, f32min}, {IR_F32X4MAX, f32x4max, f32max},
+    };
+    struct { i32 op; u32 (*f)(u32); } rd32[] = {
+        {IR_F32X4CEIL,  f32ceil},  {IR_F32X4FLOOR,   f32floor},
+        {IR_F32X4TRUNC, f32trunc}, {IR_F32X4NEAREST, f32nearest},
+    };
+    i32 n32 = countof(simdf32s);
+    for (i32 t = 0; t < n32*n32; t++) {
+        SimdV a = {}, b = {}, want = {};
+        for (i32 i = 0; i < 4; i++) {
+            simdput(&a, 4, i, simdf32s[(t + i)/n32 % n32]);
+            simdput(&b, 4, i, simdf32s[(t + i) % n32]);
+        }
+        for (i32 k = 0; k < countof(mm32); k++) {
+            for (i32 i = 0; i < 4; i++) {
+                u32 x = (u32)simdlane(a, 4, i), y = (u32)simdlane(b, 4, i);
+                simdput(&want, 4, i, mm32[k].f(x, y));
+            }
+            simdbin(e, mm32[k].op, mm32[k].h, a, b, want);
+        }
+        for (i32 k = 0; t<n32 && k<countof(rd32); k++) {
+            for (i32 i = 0; i < 4; i++) {
+                simdput(&want, 4, i, rd32[k].f((u32)simdlane(b, 4, i)));
+            }
+            expect(simdeq(simdv(e, rd32[k].op, b), want));
+        }
+    }
+
+    struct { i32 op; SimdBin *h; u64 (*f)(u64, u64); } mm64[] = {
+        {IR_F64X2MIN, f64x2min, f64min}, {IR_F64X2MAX, f64x2max, f64max},
+    };
+    struct { i32 op; u64 (*f)(u64); } rd64[] = {
+        {IR_F64X2CEIL,  f64ceil},  {IR_F64X2FLOOR,   f64floor},
+        {IR_F64X2TRUNC, f64trunc}, {IR_F64X2NEAREST, f64nearest},
+    };
+    i32 n64 = countof(simdf64s);
+    for (i32 t = 0; t < n64*n64; t++) {
+        u64 x[2] = {simdf64s[t/n64], simdf64s[(t + 1)/n64 % n64]};
+        u64 y[2] = {simdf64s[t%n64], simdf64s[(t + 1) % n64]};
+        SimdV a = simd64(x[0], x[1]), b = simd64(y[0], y[1]);
+        for (i32 k = 0; k < countof(mm64); k++) {
+            simdbin(e, mm64[k].op, mm64[k].h, a, b,
+                    simd64(mm64[k].f(x[0], y[0]), mm64[k].f(x[1], y[1])));
+        }
+        for (i32 k = 0; t<n64 && k<countof(rd64); k++) {
+            expect(simdeq(simdv(e, rd64[k].op, b),
+                          simd64(rd64[k].f(y[0]), rd64[k].f(y[1]))));
+        }
+    }
+
+    for (i32 t = 0; t < 65536; t += 16) {
+        SimdV a = {}, b = {}, sum = {}, dif = {};
+        for (i32 i = 0; i < 16; i++) {
+            i32 x = (i8)((t + i)>>8), y = (i8)(t + i);
+            simdput(&a, 1, i, (u64)x);
+            simdput(&b, 1, i, (u64)y);
+            simdput(&sum, 1, i, (u64)clampi(x + y, -128, 127));
+            simdput(&dif, 1, i, (u64)clampi(x - y, -128, 127));
+        }
+        simdbin(e, IR_I8X16ADDSATS, i8x16addsats, a, b, sum);
+        simdbin(e, IR_I8X16SUBSATS, i8x16subsats, a, b, dif);
+    }
+
+    SimdLoadLane *loads[] = {
+        v128load8lane, v128load16lane, v128load32lane, v128load64lane,
+    };
+    u8 m[16];
+    for (i32 i = 0; i < 16; i++) m[i] = (u8)(0xf0 - 7*i);
+    for (i32 k = 0; k < 32*countof(loads); k++) {
+        i32   n = 1 << k/32;
+        SimdV v = simd64(0x0706050403020100, 0x0f0e0d0c0b0a0908);
+        SimdV want = v;
+        for (i32 i = 0; i < n; i++) {
+            simdput(&want, 1, n*(k % (16/n)) + i, m[k%8 + i]);
+        }
+        loads[k/32](v.s, v.s, m + k%8, k%32);
+        expect(simdeq(v, want));
     }
 }
 
@@ -1675,6 +1781,7 @@ static void unit_simd()
     unit_simd_mem(&env);
     unit_simd_subnormal(&env);
     unit_simd_nanorder(&env);
+    unit_simd_exact(&env);
     unit_simd_fused(&env);
     unit_simd_relaxed();
 }

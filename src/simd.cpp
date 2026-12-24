@@ -14,22 +14,25 @@
 // hosts reverse the bytes of each lane on the way in and out (ld16,
 // st16 and friends); SIMDBE is a constant, so both paths compile on every
 // host and the swap is free on little-endian ones. Bitwise operations,
-// whole loads and stores, shuffles and lane accesses work on the image's
-// bytes and never swap. The unit tests run the swap helpers directly.
+// shuffles, lane reads, stores, and whole and zero-extending loads work
+// on the image's bytes and never swap; lane inserts, splats and the other
+// loads do. The unit tests run the swap helpers directly.
 //
 // No undefined behavior in lanes: arithmetic is on unsigned lanes, which
 // vectors never promote to int; signed views are vector casts; shift
 // counts are masked to the lane width; products of promoted 16-bit lanes
-// are formed in u32. Float lanes reuse numeric.cpp's scalar helpers, so
-// min, max, rounding, sqrt (and its softsqrt policy), the saturating
-// truncations and the conversions are exactly the scalar instructions'
-// per lane, with the same NaN rules, and no float-to-int conversion runs
-// unchecked. add, sub, mul, div and the compares are vector operations,
-// one IEEE operation per lane as the scalar helpers' are, except f32
-// lanes on AArch32 with NEON (F32LANES): its Advanced SIMD unit flushes
-// subnormals to zero whatever FPSCR says and makes default NaNs, and
-// clang (not GCC) puts f32 vector operations there. Those go one lane at
-// a time through the scalar helpers, which stay on VFP, as do f64 lanes.
+// are formed in u32. Float lanes give the bits that numeric.cpp's scalar
+// helpers do, NaNs included, and no float-to-int conversion runs
+// unchecked. sqrt (and its softsqrt policy) and the conversions go one
+// lane at a time through those helpers. So do min, max, rounding and the
+// f32 saturating truncations, but where the host has instructions that
+// come to the same (FMINMAX, FROUND, FMAP). add, sub, mul, div and the
+// compares are vector operations, one IEEE operation per lane as the
+// scalar helpers' are, except f32 lanes on AArch32 with NEON (F32LANES):
+// its Advanced SIMD unit flushes subnormals to zero whatever FPSCR says
+// and makes default NaNs, and clang (not GCC) puts f32 vector operations
+// there. Those go one lane at a time through the scalar helpers, which
+// stay on VFP, as do f64 lanes.
 //
 // Out of line. Most helpers a handler calls are OUTLINE (noinline), so
 // run() holds a call and none of their vector code. The helpers' v128
@@ -100,8 +103,24 @@ enum : b32 { F32LANES = 1 };
 enum : b32 { F32LANES = 0 };
 #endif
 
-// A helper h_simd.inc calls: kept out of run() (see the header)
-#define OUTLINE [[gnu::noinline]] static
+// Whether helpers use AArch64's vector instructions in asm. Little-endian
+// hosts only: on big-endian ones clang hands asm a vector with its bytes
+// in memory order, so with those of each lane reversed, where GCC hands
+// it the lanes (cross-beasm checks that no build there has such asm).
+#if defined(__aarch64__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+#  define SIMDA64 1
+#else
+#  define SIMDA64 0
+#endif
+
+// A helper h_simd.inc calls: kept out of run() (see the header). GCC's
+// noclone keeps its parameters what they are, where IPA-SRA would have
+// run() load the byte for a helper that reads one.
+#if defined(__clang__)
+#  define OUTLINE [[gnu::noinline]] static
+#else
+#  define OUTLINE [[gnu::noinline, gnu::noclone]] static
+#endif
 
 // A cheap helper: a scalar memory copy, or a few vector instructions
 // with no constant to materialize, on a target with a vector unit (x86
@@ -226,22 +245,9 @@ static void  stf64(u64 *p, f64x2 v) { st64(p, (u64x2)v); }
 #endif
 
 
-// n little-endian bytes at p, n <= 8: memory and image lanes alike.
-static u64 rdle(u8 *p, i32 n)
-{
-    u64 r = 0;
-    for (i32 i = n-1; i >= 0; i--) {
-        r = r<<8 | p[i];
-    }
-    return r;
-}
-
-static void wrle(u8 *p, u64 v, i32 n)
-{
-    for (i32 i = 0; i < n; i++) {
-        p[i] = (u8)(v >> 8*i);
-    }
-}
+static u32 load16(u8 *);            // bulk.cpp: little-endian, unaligned
+static u32 load32(u8 *);
+static u64 load64(u8 *);
 
 // Copy an n-byte lane, n a power of two up to 8, with constant-size
 // copies only, so no path becomes a memcpy call.
@@ -291,40 +297,45 @@ CHEAP void v128store(u8 *p, u64 *v)
     __builtin_memcpy(p, v, 16);
 }
 
-// Extending loads: 8 bytes, as 8, 4 or 2 lanes widened to twice that
-static void loadext(u64 *d, u8 *p, i32 n, b32 sign)
-{
-    u8  b[16];
-    i32 shift = 64 - 8*n;
-    for (i32 k = 0; k < 8/n; k++) {
-        u64 v = rdle(p + n*k, n);
-        v = sign ? (u64)((i64)(v << shift) >> shift) : v;
-        wrle(b + 2*n*k, v, 2*n);
+// Extending loads: 8 bytes, the low half of an image of n-bit lanes, seen
+// as v, signed or unsigned, each converted to a w-bit lane of u
+#define LOADEXT(name, n, v, w, u, ...)                                  \
+    OUTLINE void name(u64 *d, u8 *p)                                    \
+    {                                                                   \
+        u64 b[2] = {};                                                  \
+        __builtin_memcpy(b, p, 8);                                      \
+        v x = (v)ld##n(b);                                              \
+        st##w(d, __builtin_convertvector(                               \
+            __builtin_shufflevector(x, x, __VA_ARGS__), u));            \
     }
-    __builtin_memcpy(d, b, 16);
+LOADEXT(v128load8x8s,  8,  i8x16, 16, u16x8, 0, 1, 2, 3, 4, 5, 6, 7)
+LOADEXT(v128load8x8u,  8,  u8x16, 16, u16x8, 0, 1, 2, 3, 4, 5, 6, 7)
+LOADEXT(v128load16x4s, 16, i16x8, 32, u32x4, 0, 1, 2, 3)
+LOADEXT(v128load16x4u, 16, u16x8, 32, u32x4, 0, 1, 2, 3)
+LOADEXT(v128load32x2s, 32, i32x4, 64, u64x2, 0, 1)
+LOADEXT(v128load32x2u, 32, u32x4, 64, u64x2, 0, 1)
+#undef LOADEXT
+
+// Splatting loads: every lane a copy of the bytes at p, one lane's
+OUTLINE void v128load8splat(u64 *d, u8 *p)
+{
+    st8(d, (u8x16){} + p[0]);
 }
 
-OUTLINE void v128load8x8s(u64 *d, u8 *p)  { loadext(d, p, 1, 1); }
-OUTLINE void v128load8x8u(u64 *d, u8 *p)  { loadext(d, p, 1, 0); }
-OUTLINE void v128load16x4s(u64 *d, u8 *p) { loadext(d, p, 2, 1); }
-OUTLINE void v128load16x4u(u64 *d, u8 *p) { loadext(d, p, 2, 0); }
-OUTLINE void v128load32x2s(u64 *d, u8 *p) { loadext(d, p, 4, 1); }
-OUTLINE void v128load32x2u(u64 *d, u8 *p) { loadext(d, p, 4, 0); }
-
-// Splatting loads: every lane a copy of the n bytes at p
-static void loadsplat(u64 *d, u8 *p, i32 n)
+OUTLINE void v128load16splat(u64 *d, u8 *p)
 {
-    u8 b[16];
-    for (i32 k = 0; k < 16; k += n) {
-        copylane(b + k, p, n);
-    }
-    __builtin_memcpy(d, b, 16);
+    st16(d, (u16x8){} + (u16)load16(p));
 }
 
-OUTLINE void v128load8splat(u64 *d, u8 *p)  { loadsplat(d, p, 1); }
-OUTLINE void v128load16splat(u64 *d, u8 *p) { loadsplat(d, p, 2); }
-OUTLINE void v128load32splat(u64 *d, u8 *p) { loadsplat(d, p, 4); }
-OUTLINE void v128load64splat(u64 *d, u8 *p) { loadsplat(d, p, 8); }
+OUTLINE void v128load32splat(u64 *d, u8 *p)
+{
+    st32(d, (u32x4){} + load32(p));
+}
+
+OUTLINE void v128load64splat(u64 *d, u8 *p)
+{
+    st64(d, (u64x2){} + load64(p));
+}
 
 // Zero-extending loads: n bytes into lane 0, zeros above
 static void loadzero(u64 *d, u8 *p, i32 n)
@@ -337,16 +348,27 @@ static void loadzero(u64 *d, u8 *p, i32 n)
 CHEAP void v128load32zero(u64 *d, u8 *p) { loadzero(d, p, 4); }
 CHEAP void v128load64zero(u64 *d, u8 *p) { loadzero(d, p, 8); }
 
-// Lane loads replace lane k of v with the n bytes at p; lane stores
-// store lane k of v. k is masked to the shape's lane count (LANEMEM).
-static void loadlane(u64 *d, u64 *v, u8 *p, i32 n, i32 k)
-{
-    u8 b[16];
-    __builtin_memcpy(b, v, 16);
-    copylane(b + n*(k & (16/n - 1)), p, n);
-    __builtin_memcpy(d, b, 16);
-}
+// setlaneW: d = v with lane k, W bits, replaced by x's low W bits, k
+// masked to the lane count (LANEMEM, LANESET). A select, not a store of
+// the lane into a copy: a load of 16 bytes just written in parts can't be
+// forwarded from the stores and waits for them, 20 cycles or so on x86.
+// So v is read in halves, too, as CONSTV and the zero-extending loads
+// write it (GCC does so; clang merges the two).
+#define SETLANE(w, V, ...)                                              \
+    static void setlane##w(u64 *d, u64 *v, u64 x, i32 k)                \
+    {                                                                   \
+        u64x2 h  = {v[0], v[1]};                                        \
+        V     at = (V)((V){__VA_ARGS__} == (u##w)(k & (128/w - 1)));    \
+        st##w(d, (ld##w((u64 *)&h) & ~at) | ((u##w)x & at));            \
+    }
+SETLANE(8,  u8x16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+SETLANE(16, u16x8, 0, 1, 2, 3, 4, 5, 6, 7)
+SETLANE(32, u32x4, 0, 1, 2, 3)
+SETLANE(64, u64x2, 0, 1)
+#undef SETLANE
 
+// Lane loads replace lane k of v with the bytes at p; lane stores store
+// lane k of v, masked alike.
 static void storelane(u8 *p, u64 *v, i32 n, i32 k)
 {
     copylane(p, (u8 *)v + n*(k & (16/n - 1)), n);
@@ -354,22 +376,22 @@ static void storelane(u8 *p, u64 *v, i32 n, i32 k)
 
 OUTLINE void v128load8lane(u64 *d, u64 *v, u8 *p, i32 k)
 {
-    loadlane(d, v, p, 1, k);
+    setlane8(d, v, p[0], k);
 }
 
 OUTLINE void v128load16lane(u64 *d, u64 *v, u8 *p, i32 k)
 {
-    loadlane(d, v, p, 2, k);
+    setlane16(d, v, load16(p), k);
 }
 
 OUTLINE void v128load32lane(u64 *d, u64 *v, u8 *p, i32 k)
 {
-    loadlane(d, v, p, 4, k);
+    setlane32(d, v, load32(p), k);
 }
 
 OUTLINE void v128load64lane(u64 *d, u64 *v, u8 *p, i32 k)
 {
-    loadlane(d, v, p, 8, k);
+    setlane64(d, v, load64(p), k);
 }
 
 CHEAP void v128store8lane(u8 *p, u64 *v, i32 k)  { storelane(p, v, 1, k); }
@@ -383,12 +405,11 @@ CHEAP void v128store64lane(u8 *p, u64 *v, i32 k) { storelane(p, v, 8, k); }
 // idx: SHUF's cells 2-3 as 16 bytes in memory order, byte i the index
 // of result lane i in the 32 bytes a then b, masked to 5 bits.
 //
-// Little-endian AArch64 has the byte table lookups the two ops are: tbl
-// gives 0 for an index past its table, and tbx leaves that byte alone,
-// so a then b is tbl on a, then tbx on b with the indexes less 16
-// (wrapping below 0, out of range). Elsewhere, byte by byte.
-#if defined(__aarch64__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
-#  define SIMDTBL 1
+// AArch64 has the byte table lookups the two ops are: tbl gives 0 for an
+// index past its table, and tbx leaves that byte alone, so a then b is
+// tbl on a, then tbx on b with the indexes less 16 (wrapping below 0, out
+// of range). Elsewhere, byte by byte.
+#if SIMDA64
 static u8x16 tbl(u8x16 t, u8x16 x)
 {
     u8x16 r;
@@ -401,13 +422,11 @@ static u8x16 tbx(u8x16 r, u8x16 t, u8x16 x)
     asm ("tbx %0.16b, {%1.16b}, %2.16b" : "+w"(r) : "w"(t), "w"(x));
     return r;
 }
-#else
-#  define SIMDTBL 0
 #endif
 
 OUTLINE void i8x16shuffle(u64 *d, u64 *a, u64 *b, u8 *idx)
 {
-    #if SIMDTBL
+    #if SIMDA64
     u8x16 x;
     __builtin_memcpy(&x, idx, 16);
     x &= 31;
@@ -426,7 +445,7 @@ OUTLINE void i8x16shuffle(u64 *d, u64 *a, u64 *b, u8 *idx)
 
 OUTLINE void i8x16swizzle(u64 *d, u64 *a, u64 *b)
 {
-    #if SIMDTBL
+    #if SIMDA64
     st8(d, tbl(ld8(a), ld8(b)));
     #else
     u8x16 s = ld8(a);
@@ -439,27 +458,26 @@ OUTLINE void i8x16swizzle(u64 *d, u64 *a, u64 *b)
     #endif
 }
 
-// Splats: the scalar's low n bytes into every lane. I32X4SPLAT and
+// Splats: the scalar's low bits into every lane. I32X4SPLAT and
 // I64X2SPLAT also serve f32x4.splat and f64x2.splat, the same bits.
-static void splat(u64 *d, u64 x, i32 n)
-{
-    u8 b[16];
-    for (i32 k = 0; k < 16; k += n) {
-        wrle(b + k, x, n);
-    }
-    __builtin_memcpy(d, b, 16);
-}
-
-OUTLINE void i8x16splat(u64 *d, u64 x) { splat(d, x, 1); }
-OUTLINE void i16x8splat(u64 *d, u64 x) { splat(d, x, 2); }
-OUTLINE void i32x4splat(u64 *d, u64 x) { splat(d, x, 4); }
-OUTLINE void i64x2splat(u64 *d, u64 x) { splat(d, x, 8); }
+OUTLINE void i8x16splat(u64 *d, u64 x) { st8(d,  (u8x16){} + (u8)x);  }
+OUTLINE void i16x8splat(u64 *d, u64 x) { st16(d, (u16x8){} + (u16)x); }
+OUTLINE void i32x4splat(u64 *d, u64 x) { st32(d, (u32x4){} + (u32)x); }
+OUTLINE void i64x2splat(u64 *d, u64 x) { st64(d, (u64x2){} + x);      }
 
 // Lane k of n bytes, k masked to the lane count (LANEGET), as slot bits:
-// a sign-extended lane is an i32, zero-extended to 64 bits (I12).
+// a sign-extended lane is an i32, zero-extended to 64 bits (I12). GCC
+// makes a loop of 4 and 8 bytes, but load32 and load64 here would change
+// run(): it keeps the result's slot in a register that these functions
+// don't touch (-fipa-ra).
 static u64 lane(u64 *a, i32 n, i32 k)
 {
-    return rdle((u8 *)a + n*(k & (16/n - 1)), n);
+    u8 *p = (u8 *)a + n*(k & (16/n - 1));
+    u64 r = 0;
+    for (i32 i = n-1; i >= 0; i--) {
+        r = r<<8 | p[i];
+    }
+    return r;
 }
 
 OUTLINE u64 i8x16extractlanes(u64 *a, i32 k)
@@ -492,32 +510,24 @@ OUTLINE u64 i64x2extractlane(u64 *a, i32 k)  // also f64x2.extract_lane
     return lane(a, 8, k);
 }
 
-static void replacelane(u64 *d, u64 *a, u64 x, i32 n, i32 k)
-{
-    u8 b[16];
-    __builtin_memcpy(b, a, 16);
-    wrle(b + n*(k & (16/n - 1)), x, n);
-    __builtin_memcpy(d, b, 16);
-}
-
 OUTLINE void i8x16replacelane(u64 *d, u64 *a, u64 x, i32 k)
 {
-    replacelane(d, a, x, 1, k);
+    setlane8(d, a, x, k);
 }
 
 OUTLINE void i16x8replacelane(u64 *d, u64 *a, u64 x, i32 k)
 {
-    replacelane(d, a, x, 2, k);
+    setlane16(d, a, x, k);
 }
 
 OUTLINE void i32x4replacelane(u64 *d, u64 *a, u64 x, i32 k)
 {
-    replacelane(d, a, x, 4, k);
+    setlane32(d, a, x, k);
 }
 
 OUTLINE void i64x2replacelane(u64 *d, u64 *a, u64 x, i32 k)
 {
-    replacelane(d, a, x, 8, k);
+    setlane64(d, a, x, k);
 }
 
 
@@ -651,6 +661,7 @@ static void zip32(u64 *d, u64 *a, u64 *b, u32 (*f)(u32, u32))
     st32(d, x);
 }
 
+[[maybe_unused]]
 static void zip64(u64 *d, u64 *a, u64 *b, u64 (*f)(u64, u64))
 {
     u64x2 x = ld64(a);
@@ -665,7 +676,8 @@ static void zip64(u64 *d, u64 *a, u64 *b, u64 (*f)(u64, u64))
 // Inlined, four lanes are SLP-vectorized back onto NEON: clang 23 does
 // so for the compares at -O2 and for add, sub and mul at -O3.
 #define LANEOP(f)                                       \
-    [[gnu::noinline]] static u32 l##f(u32 a, u32 b)     \
+    [[gnu::noinline, maybe_unused]]                     \
+    static u32 l##f(u32 a, u32 b)                       \
     {                                                   \
         return f(a, b);                                 \
     }
@@ -821,7 +833,8 @@ OUTLINE void i8x16popcnt(u64 *d, u64 *a)
 }
 
 // Saturating add and sub: unsigned by the carry or borrow mask, signed
-// by clamping the exact int sum
+// bytes by the overflow mask, signed 16-bit lanes by clamping the exact
+// int sum
 OUTLINE void i8x16addsatu(u64 *d, u64 *a, u64 *b)
 {
     u8x16 x = ld8(a);
@@ -850,26 +863,29 @@ OUTLINE void i16x8subsatu(u64 *d, u64 *a, u64 *b)
     st16(d, (x - y) & (u16x8)(x >= y));
 }
 
+// The saturated sum or difference: r, the wrapped one, but the limit of
+// x's sign in the lanes that overflowed, those where over is negative.
+// (Clang leaves a loop of 16 clamps scalar.)
+static u8x16 satsel(u8x16 x, u8x16 r, u8x16 over)
+{
+    u8x16 limit = (x >> 7) + 0x7f;
+    return bsel((u8x16)((i8x16)over < 0), limit, r);
+}
+
 OUTLINE void i8x16addsats(u64 *d, u64 *a, u64 *b)
 {
-    i8x16 x = (i8x16)ld8(a);
-    i8x16 y = (i8x16)ld8(b);
-    u8x16 r = {};
-    for (i32 i = 0; i < 16; i++) {
-        r[i] = sat8s(x[i] + y[i]);
-    }
-    st8(d, r);
+    u8x16 x = ld8(a);
+    u8x16 y = ld8(b);
+    u8x16 r = x + y;
+    st8(d, satsel(x, r, ~(x ^ y) & (x ^ r)));
 }
 
 OUTLINE void i8x16subsats(u64 *d, u64 *a, u64 *b)
 {
-    i8x16 x = (i8x16)ld8(a);
-    i8x16 y = (i8x16)ld8(b);
-    u8x16 r = {};
-    for (i32 i = 0; i < 16; i++) {
-        r[i] = sat8s(x[i] - y[i]);
-    }
-    st8(d, r);
+    u8x16 x = ld8(a);
+    u8x16 y = ld8(b);
+    u8x16 r = x - y;
+    st8(d, satsel(x, r, (x ^ y) & (x ^ r)));
 }
 
 OUTLINE void i16x8addsats(u64 *d, u64 *a, u64 *b)
@@ -1322,25 +1338,40 @@ OUTLINE void f64x2neg(u64 *d, u64 *a) { st64(d, ld64(a) ^ (u64)F64SIGN); }
 // commutative, and GCC at -O0 on x86-64 put b first, which the hardware
 // returns. VFOP(r, op, w, x, y) sets r = x op y for op add or mul, w-bit
 // lanes: one asm instruction on AArch64 and x86 SSE2, the order fixed,
-// so h_simd.inc's -O0 forms use it too; elsewhere x op y with y replaced
-// by x in the lanes where x is a NaN, which either order then gives.
-#if defined(__aarch64__)
+// so h_simd.inc's -O0 forms use it too, but where AArch64 is big-endian
+// (see SIMDA64) FOP for each lane, for the same NaNs; elsewhere x op y
+// with y replaced by x in the lanes where x is a NaN, which either order
+// then gives. Those instructions do min and max too (FMINMAX, below).
+#if SIMDA64
 #  define VFOP(r, op, w, x, y)                                          \
     __asm__("f" #op " %0." VFOP##w ", %1." VFOP##w ", %2." VFOP##w      \
             : "=w"(r) : "w"(x), "w"(y))
 #  define VFOP32 "4s"
 #  define VFOP64 "2d"
+#elif defined(__aarch64__)
+#  define VFOP(r, op, w, x, y)                                          \
+    do {                                                                \
+        __typeof__(r) vfop_y = y;                                       \
+        r = x;                                                          \
+        for (i32 vfop_i = 0; vfop_i < 128/w; vfop_i++) {                \
+            f##w vfop_z;                                                \
+            FOP(vfop_z, op, r[vfop_i], vfop_y[vfop_i]);                 \
+            r[vfop_i] = vfop_z;                                         \
+        }                                                               \
+    } while (0)
 #elif defined(__SSE2__) && defined(__AVX__)
 #  define VFOP(r, op, w, x, y)                                          \
     __asm__("v" #op VFOP##w " {%2, %1, %0|%0, %1, %2}"                  \
             : "=x"(r) : "x"(x), "x"(y))
 #  define VFOP32 "ps"
 #  define VFOP64 "pd"
+#  define VFOPV  "v"
 #elif defined(__SSE2__)
 #  define VFOP(r, op, w, x, y)                                          \
     __asm__(#op VFOP##w " {%2, %0|%0, %2}" : "=x"(r) : "0"(x), "x"(y))
 #  define VFOP32 "ps"
 #  define VFOP64 "pd"
+#  define VFOPV  ""
 #else
 #  define VFOP(r, op, w, x, y)                                          \
     do {                                                                \
@@ -1397,29 +1428,91 @@ FARITH32(OUTLINE, f32x4div, f32div, /)
 #undef FARITH32
 
 OUTLINE void f32x4sqrt(u64 *d, u64 *a)    { map32(d, a, f32sqrt);    }
-OUTLINE void f32x4ceil(u64 *d, u64 *a)    { map32(d, a, f32ceil);    }
-OUTLINE void f32x4floor(u64 *d, u64 *a)   { map32(d, a, f32floor);   }
-OUTLINE void f32x4trunc(u64 *d, u64 *a)   { map32(d, a, f32trunc);   }
-OUTLINE void f32x4nearest(u64 *d, u64 *a) { map32(d, a, f32nearest); }
 OUTLINE void f64x2sqrt(u64 *d, u64 *a)    { map64(d, a, f64sqrt);    }
-OUTLINE void f64x2ceil(u64 *d, u64 *a)    { map64(d, a, f64ceil);    }
-OUTLINE void f64x2floor(u64 *d, u64 *a)   { map64(d, a, f64floor);   }
-OUTLINE void f64x2trunc(u64 *d, u64 *a)   { map64(d, a, f64trunc);   }
-OUTLINE void f64x2nearest(u64 *d, u64 *a) { map64(d, a, f64nearest); }
 OUTLINE void canonf32x4(u64 *d, u64 *a)   { map32(d, a, f32canon);   }
 OUTLINE void canonf64x2(u64 *d, u64 *a)   { map64(d, a, f64canon);   }
 
-OUTLINE void f32x4min(u64 *d, u64 *a, u64 *b)
-{
-    zip32(d, a, b, F32LANES ? lf32min : f32min);
-}
+// FMAP defines the helper that applies a scalar one, f, to every lane: by
+// a64, an AArch64 instruction with the same results, or a lane at a time.
+// FROUND does so for rounding, which SSE4.1 has as well (mode is 8, for
+// no inexact exception, plus the direction). In asm, because a compiler's
+// own floor may return a signaling NaN as it is: these quiet it, and
+// don't look at the rounding mode, as numeric.cpp's code does.
+#if SIMDA64
+#  define FMAP(name, w, v, f, a64)                                      \
+    OUTLINE void name(u64 *d, u64 *a)                                   \
+    {                                                                   \
+        v r;                                                            \
+        __asm__(a64 " %0." VFOP##w ", %1." VFOP##w                      \
+                : "=w"(r) : "w"(ld##w(a)));                             \
+        st##w(d, r);                                                    \
+    }
+#else
+#  define FMAP(name, w, v, f, a64)                                      \
+    OUTLINE void name(u64 *d, u64 *a) { map##w(d, a, f); }
+#endif
+#if defined(__SSE4_1__)
+#  define FROUND(name, w, v, f, a64, mode)                              \
+    OUTLINE void name(u64 *d, u64 *a)                                   \
+    {                                                                   \
+        v r;                                                            \
+        __asm__(VFOPV "round" VFOP##w                                   \
+                " {$" mode ", %1, %0|%0, %1, " mode "}"                 \
+                : "=x"(r) : "x"(ld##w(a)));                             \
+        st##w(d, r);                                                    \
+    }
+#else
+#  define FROUND(name, w, v, f, a64, mode)  FMAP(name, w, v, f, a64)
+#endif
+FROUND(f32x4ceil,    32, u32x4, f32ceil,    "frintp", "10")
+FROUND(f32x4floor,   32, u32x4, f32floor,   "frintm", "9")
+FROUND(f32x4trunc,   32, u32x4, f32trunc,   "frintz", "11")
+FROUND(f32x4nearest, 32, u32x4, f32nearest, "frintn", "8")
+FROUND(f64x2ceil,    64, u64x2, f64ceil,    "frintp", "10")
+FROUND(f64x2floor,   64, u64x2, f64floor,   "frintm", "9")
+FROUND(f64x2trunc,   64, u64x2, f64trunc,   "frintz", "11")
+FROUND(f64x2nearest, 64, u64x2, f64nearest, "frintn", "8")
+#undef FROUND
+#undef VFOPV
 
-OUTLINE void f32x4max(u64 *d, u64 *a, u64 *b)
-{
-    zip32(d, a, b, F32LANES ? lf32max : f32max);
-}
-OUTLINE void f64x2min(u64 *d, u64 *a, u64 *b) { zip64(d, a, b, f64min); }
-OUTLINE void f64x2max(u64 *d, u64 *a, u64 *b) { zip64(d, a, b, f64max); }
+// min and max. AArch64 has them: a NaN gives what add does, and -0 is
+// less than 0. x86's give y unless x is less (or greater), so both ways
+// round they differ only for ±0, whose bits combine to the right one, and
+// for a NaN, which gives the sum instead, as in numeric.cpp. (No float
+// vector goes through a function or ?: here, where clang's
+// -fno-honor-nans would let it lose a NaN.) Elsewhere a lane at a time,
+// by f: VFOP is a vector add there, which on AArch32 may return another
+// of two NaNs than FOP.
+#if SIMDA64
+#  define FMINMAX(name, w, v, op, bits, f)                              \
+    OUTLINE void name(u64 *d, u64 *a, u64 *b)                           \
+    {                                                                   \
+        u8x16 r;                                                        \
+        VFOP(r, op, w, ld8(a), ld8(b));                                 \
+        st8(d, r);                                                      \
+    }
+#elif defined(__SSE2__)
+#  define FMINMAX(name, w, v, op, bits, f)                              \
+    OUTLINE void name(u64 *d, u64 *a, u64 *b)                           \
+    {                                                                   \
+        v x = (v)ld##w(a);                                              \
+        v y = (v)ld##w(b);                                              \
+        v r, t, sum;                                                    \
+        VFOP(r, op, w, x, y);                                           \
+        VFOP(t, op, w, y, x);                                           \
+        VFOP(sum, add, w, x, y);                                        \
+        u8x16 nan = (u8x16)((x != x) | (y != y));                       \
+        st8(d, bsel(nan, (u8x16)sum, (u8x16)r bits (u8x16)t));          \
+    }
+#else
+#  define FMINMAX(name, w, v, op, bits, f)                              \
+    OUTLINE void name(u64 *d, u64 *a, u64 *b) { zip##w(d, a, b, f); }
+#endif
+FMINMAX(f32x4min, 32, f32x4, min, |, F32LANES ? lf32min : f32min)
+FMINMAX(f32x4max, 32, f32x4, max, &, F32LANES ? lf32max : f32max)
+FMINMAX(f64x2min, 64, f64x2, min, |, f64min)
+FMINMAX(f64x2max, 64, f64x2, max, &, f64max)
+#undef FMINMAX
 
 // pmin is b < a ? b : a, pmax a < b ? b : a: a NaN compares false, so
 // the result is then a, bit for bit
@@ -1470,26 +1563,23 @@ OUTLINE void f64x2pmax(u64 *d, u64 *a, u64 *b)
 }
 
 
-// Conversions, each lane by its scalar instruction's helper: the
-// truncations clamp on the bits before converting, NaN gives 0
+// Conversions, each lane by its scalar instruction's helper or (FMAP) to
+// the same result: the truncations clamp on the bits before converting,
+// NaN gives 0
 
-OUTLINE void i32x4truncsatf32x4s(u64 *d, u64 *a)
+[[maybe_unused]] static u32 f32tos32(u32 x)
 {
-    u32x4 v = ld32(a);
-    for (i32 i = 0; i < 4; i++) {
-        v[i] = (u32)f32truncsat(v[i], CV_S32);
-    }
-    st32(d, v);
+    return (u32)f32truncsat(x, CV_S32);
 }
 
-OUTLINE void i32x4truncsatf32x4u(u64 *d, u64 *a)
+[[maybe_unused]] static u32 f32tou32(u32 x)
 {
-    u32x4 v = ld32(a);
-    for (i32 i = 0; i < 4; i++) {
-        v[i] = (u32)f32truncsat(v[i], CV_U32);
-    }
-    st32(d, v);
+    return (u32)f32truncsat(x, CV_U32);
 }
+
+FMAP(i32x4truncsatf32x4s, 32, u32x4, f32tos32, "fcvtzs")
+FMAP(i32x4truncsatf32x4u, 32, u32x4, f32tou32, "fcvtzu")
+#undef FMAP
 
 OUTLINE void f32x4converti32x4s(u64 *d, u64 *a) { map32(d, a, f32convs32); }
 OUTLINE void f32x4converti32x4u(u64 *d, u64 *a) { map32(d, a, f32convu32); }

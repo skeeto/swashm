@@ -23,6 +23,8 @@
 #                    -Werror -fsyntax-only (no ignored pragma warns)
 #   cross-neonf32    clang only: swashm.cpp for armv7a (NEON) at -O2 and
 #                    -O3 has no f32 NEON instruction (neonf32.cmake)
+#   cross-beasm      clang only: swashm.cpp for big-endian AArch64 has no
+#                    asm on vectors (beasm.cmake)
 #   spec2/..., spec3/..., wast/...
 #                    one test per .wast, converted at build time by
 #                    wast2json.cmake (TE §6.3), or by wasmtools.cmake
@@ -323,7 +325,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             -DSRC=${PROJECT_SOURCE_DIR}/src/swashm.cpp
             -DOUT=${CMAKE_CURRENT_BINARY_DIR}/neonf32
             -P ${CMAKE_CURRENT_SOURCE_DIR}/neonf32.cmake)
-  set_tests_properties(cross-neonf32 PROPERTIES LABELS build
+  add_test(NAME cross-beasm
+    COMMAND ${CMAKE_COMMAND} -DCXX=${CMAKE_CXX_COMPILER}
+            -DSRC=${PROJECT_SOURCE_DIR}/src/swashm.cpp
+            -DOUT=${CMAKE_CURRENT_BINARY_DIR}/beasm
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/beasm.cmake)
+  set_tests_properties(cross-neonf32 cross-beasm PROPERTIES LABELS build
     SKIP_REGULAR_EXPRESSION "unable to create target|No available targets")
 endif()
 

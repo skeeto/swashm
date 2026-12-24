@@ -68,9 +68,10 @@
 // them here, each one statement over the slots and memory with no
 // locals: an unaligned may_alias vector lvalue per operand (V8 to VF64),
 // the same lane arithmetic as simd.cpp's, the destination written last
-// (rule 3). AArch64's shuffle and swizzle are its tbl and tbx, as in
-// simd.cpp, the asm's output the destination itself. The other helpers
-// stay calls, and optimized builds never see any of this.
+// (rule 3). AArch64 has instructions for some of them: tbl and tbx, min,
+// max, rounding and truncation, as in simd.cpp, and saturation. Those are
+// asm, whose output is the destination itself. The other helpers stay
+// calls, and optimized builds never see any of this.
 #if O0INLINE && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
     (defined(__x86_64__) || defined(__aarch64__))
 #  define VINLINE 1
@@ -142,6 +143,9 @@
 #  define i16x8splat(d, x)      VSET(V16, d, (V16){} + (u16)(x))
 #  define i32x4splat(d, x)      VSET(V32, d, (V32){} + (u32)(x))
 #  define i64x2splat(d, x)      VSET(V64, d, (V64){} + (u64)(x))
+#  define VLANE32(k)            (V32)((V32){0, 1, 2, 3} == (u32)((k) & 3))
+#  define i32x4replacelane(d, a, x, k)                                      \
+    VSET(V32, d, (VV(V32, a) & ~VLANE32(k)) | ((u32)(x) & VLANE32(k)))
 // Bitwise
 #  define v128not(d, a)         VSET(V8, d, ~VV(V8, a))
 #  define v128and(d, a, b)      VSET(V8, d, VV(V8, a) & VV(V8, b))
@@ -167,6 +171,8 @@
                                     (V32)(VV(VI32, a) >> 31))
 #  define i8x16shl(d, a, n)     VSET(V8,  d, VV(V8,  a) << (i32)((n) & 7))
 #  define i8x16shru(d, a, n)    VSET(V8,  d, VV(V8,  a) >> (i32)((n) & 7))
+#  define i8x16shrs(d, a, n)    VSET(V8,  d, (V8)(VV(VI8, a) >>             \
+                                                  (i32)((n) & 7)))
 #  define i16x8shl(d, a, n)     VSET(V16, d, VV(V16, a) << (i32)((n) & 15))
 #  define i16x8shru(d, a, n)    VSET(V16, d, VV(V16, a) >> (i32)((n) & 15))
 #  define i16x8shrs(d, a, n)    VSET(V16, d, (V16)(VV(VI16, a) >>           \
@@ -209,6 +215,26 @@
 #  define f64x2sub(d, a, b)     VSET(VF64, d, VV(VF64, a) - VV(VF64, b))
 #  define f64x2mul(d, a, b)     VFOP(VV(VF64, d), mul, 64,                 \
                                      VV(VF64, a), VV(VF64, b))
+// One AArch64 instruction each, two for narrowing, for the bits that the
+// helpers give
+#  if defined(__aarch64__)
+#    define VA64(op, w, d, a)                                               \
+        __asm__ (op " %0." w ", %1." w : "=w"(VV(V8, d)) : "w"(VV(V8, a)))
+#    define VA64B(op, w, d, a, b)                                           \
+        __asm__ (op " %0." w ", %1." w ", %2." w                            \
+                 : "=w"(VV(V8, d)) : "w"(VV(V8, a)), "w"(VV(V8, b)))
+#    define i8x16addsats(d, a, b)     VA64B("sqadd", "16b", d, a, b)
+#    define i8x16subsats(d, a, b)     VA64B("sqsub", "16b", d, a, b)
+#    define f32x4min(d, a, b)         VA64B("fmin", "4s", d, a, b)
+#    define f32x4max(d, a, b)         VA64B("fmax", "4s", d, a, b)
+#    define f32x4floor(d, a)          VA64("frintm", "4s", d, a)
+#    define f32x4nearest(d, a)        VA64("frintn", "4s", d, a)
+#    define i32x4truncsatf32x4s(d, a) VA64("fcvtzs", "4s", d, a)
+#    define i16x8narrowi32x4s(d, a, b)                                      \
+        __asm__ ("sqxtn %0.4h, %1.4s\n\t"                                   \
+                 "sqxtn2 %0.8h, %2.4s"                                      \
+                 : "=&w"(VV(V8, d)) : "w"(VV(V8, a)), "w"(VV(V8, b)))
+#  endif
 #else
 #  define VINLINE 0
 #endif
@@ -649,6 +675,8 @@ L_I32X4MULK:                  i32x4mul(VD, VA, VK);                  NEXT(4);
 #  undef i16x8splat
 #  undef i32x4splat
 #  undef i64x2splat
+#  undef VLANE32
+#  undef i32x4replacelane
 #  undef v128not
 #  undef v128and
 #  undef v128andnot
@@ -668,6 +696,7 @@ L_I32X4MULK:                  i32x4mul(VD, VA, VK);                  NEXT(4);
 #  undef i32x4abs
 #  undef i8x16shl
 #  undef i8x16shru
+#  undef i8x16shrs
 #  undef i16x8shl
 #  undef i16x8shru
 #  undef i16x8shrs
@@ -693,6 +722,16 @@ L_I32X4MULK:                  i32x4mul(VD, VA, VK);                  NEXT(4);
 #  undef f64x2add
 #  undef f64x2sub
 #  undef f64x2mul
+#  undef VA64
+#  undef VA64B
+#  undef i8x16addsats
+#  undef i8x16subsats
+#  undef f32x4min
+#  undef f32x4max
+#  undef f32x4floor
+#  undef f32x4nearest
+#  undef i32x4truncsatf32x4s
+#  undef i16x8narrowi32x4s
 #endif
 #undef VINLINE
 #undef VFOP

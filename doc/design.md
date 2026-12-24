@@ -236,6 +236,7 @@ tests/digest.cmake      one spec run's --digest lines, compared (M4)
 tests/embedding.cmake   compiles doc/embedding.md's C blocks (M4)
 tests/embedding_main.c  runs the extracted blocks (doc-embedding-run, M4)
 tests/neonf32.cmake     no f32 NEON instruction in an armv7a build (§7.9)
+tests/beasm.cmake       no asm on vectors in a big-endian AArch64 build (§7.9)
 tests/features.inc      per-file feature needs for the spec runner
 tests/wast/*.wast       swashm's own scripts: fuel, limits, API behavior,
                           what the translator fuses and leaves out
@@ -631,9 +632,9 @@ endif()
   helpers, which the symbol gate allows.
 - **Big-endian hosts.** Slots hold native integers. Linear memory and
   v128 images stay little-endian: scalar loads and stores swap with
-  `__builtin_bswap*`, and SIMD lane helpers swap per lane. Moves,
-  loads, stores and bitwise v128 operations never swap (SI §4.9). ppc32
-  under QEMU gates every milestone.
+  `__builtin_bswap*`, and SIMD lane helpers swap per lane. Moves, whole
+  loads and stores and bitwise v128 operations never swap (SI §4.9).
+  ppc32 under QEMU gates every milestone.
 
 
 ## 2. Public API
@@ -3718,7 +3719,13 @@ M4, every G-perf kernel under 4.3x:
   x86-64: one 32-byte vector of both narrowing operands spilled 624 B,
   so it narrows each half), 0 B (GCC AArch64); 32-bit hosts and every
   `-O2` object are unchanged, byte for byte. Other 64-bit hosts
-  (ppc64, riscv64) keep the calls, untried.
+  (ppc64, riscv64) keep the calls, untried. After 0.5.0 ten more
+  joined, for ops that §7.9's whole vectors made much faster at `-O2`,
+  while `-O0` still paid for the calls: `i8x16.shr_s` and
+  `i32x4.replace_lane`, and on AArch64 alone, in asm, its one or two
+  instructions for `i8x16.add_sat_s` and `sub_sat_s`, `f32x4.min`,
+  `max`, `floor` and `nearest`, `i32x4.trunc_sat_f32x4_s` and
+  `i16x8.narrow_i32x4_s` (48 B more frame with clang).
 
 ### 7.8 Numerics without UB
 
@@ -3733,11 +3740,11 @@ The recipes are EX §1, verified there. Summary:
 | `clz`, `ctz` | `a ? __builtin_clz(a) : 32` |
 | `popcnt` | `__builtin_popcount` (libgcc helper allowed) |
 | `add`, `mul` | hardware, with the operand order pinned: given two NaNs the hardware returns the first (aarch64: unless only the second is signaling), and C compilers swap the operands of these ops (clang in `F64MULADDR`, GCC -O2 even in `F64ADD`). On aarch64, x86 SSE and 32-bit ARM VFP each is one asm instruction, which the compiler cannot reorder, nor merge with a following `sub` (armhf GCC -O2 made `F64MULSUB` and `F64MULSUBR` into VFP's double-rounding VNMLS and VMLS, which `-ffp-contract=off` allows but which return another NaN than plain mode's `mul` then `sub`); elsewhere `a op a` when `a` is a NaN, so a NaN first operand meets itself. Not that select everywhere: it put a compare on every add and mul's critical path and cost mandel 17% (§10.2). SIMD's `f32x4`/`f64x2` `add` and `mul` pin the order the same way (`VFOP` in `simd.cpp`, also in `h_simd.inc`'s `-O0` forms: GCC `-O0` on x86-64 put `b` first). `tests/wast/nanorder.wast` checks every form, `unit_numeric.inc` each host's bits, `tests/wast/simdnanorder.wast` and `unit_simd.inc` the SIMD forms |
-| `min`, `max` | NaN in either gives `a + b` (a quiet NaN, by the add rule); equal values give `a \| b` for min and `a & b` for max, which orders ±0 |
+| `min`, `max` | NaN in either gives `a + b` (a quiet NaN, by the add rule); equal values give `a \| b` for min and `a & b` for max, which orders ±0. SIMD's do so on whole vectors (`FMINMAX` in `simd.cpp`) on little-endian AArch64, whose `fmin` and `fmax` are Wasm's, and on x86; elsewhere through these helpers, a lane at a time |
 | `abs`, `neg`, `copysign` | bit operations, so NaN payloads are preserved exactly |
-| `trunc`, `floor`, `ceil`, `nearest` | integer code on the bits, testing NaN first. Never libm, and never GCC's inline SSE2 trunc, which returns an sNaN unquieted. Verified on all 2^32 f32 inputs |
+| `trunc`, `floor`, `ceil`, `nearest` | integer code on the bits, testing NaN first. Never libm, and never GCC's inline SSE2 trunc, which returns an sNaN unquieted. Verified on all 2^32 f32 inputs, as SIMD's are: one asm instruction (`FROUND`) on little-endian AArch64 (`frintp` and its like) and with SSE4.1 (`roundps`), which quiet a NaN and don't look at the rounding mode, and elsewhere this code, a lane at a time |
 | `sqrt` | `__builtin_elementwise_sqrt` (clang) or `__builtin_sqrt` with `-fno-math-errno` where `SWASHM_HWSQRT`, else the correctly rounded integer `softsqrt` |
-| float → int | range check on the bits before converting (EX §1.3.1 table); `trunc_sat` clamps |
+| float → int | range check on the bits before converting (EX §1.3.1 table); `trunc_sat` clamps, as AArch64's `fcvtzs` and `fcvtzu` do for `i32x4.trunc_sat_f32x4` |
 | u64 → f32, s64 → f32 | integer rounding with a sticky bit, avoiding double rounding through f64 (EX §1.3.3) |
 | promote, demote | hardware conversion; NaN results are quieted, which the spec allows |
 | reinterpret | bit copies |
@@ -3771,11 +3778,23 @@ The recipes are EX §1, verified there. Summary:
   dereference a vector pointer into slots or memory.
 - **Big-endian** hosts swap per lane on load from and store to the image.
   The swap is free on little-endian. Bitwise ops, moves, loads and stores
-  of whole v128s never swap (SI §4.9, option A).
+  of whole v128s never swap (SI §4.9, option A). Asm on AArch64's vectors
+  is for little-endian hosts (`SIMDA64`): on big-endian ones clang hands
+  it a vector's bytes in memory order, so each lane's reversed, and GCC
+  the lanes. So there `f32x4` and `f64x2` `add` and `mul`, which were
+  wrong with clang from M5 to 0.5.0, take the scalar's asm for each lane,
+  for the same bits. No test host is one: `cross-beasm` checks that such
+  a build has no asm on vectors.
 - **No UB in lanes**: unsigned lanes for arithmetic, masked shift counts,
   Wasm min/max NaN rules per lane, and `trunc_sat` clamps. Conversions
-  go lane by lane through `numeric.cpp`'s scalar helpers, never
-  `__builtin_convertvector`.
+  from and to floats go lane by lane through `numeric.cpp`'s scalar
+  helpers, or by an instruction with their results (§7.8), never
+  `__builtin_convertvector`, which serves integers only.
+- **Whole vectors.** Compilers often leave a loop over a vector's lanes
+  scalar, so the helpers avoid one where they do. `replace_lane` and the
+  lane loads select the new lane (`setlaneW`) rather than store it: a
+  16-byte load of bytes just stored in parts can't be forwarded from the
+  stores and waits for them, some 20 cycles on x86.
 - **Builtins.** `__builtin_shufflevector` needs GCC 12. Clang-only
   elementwise builtins sit behind `__has_builtin` with portable
   fallbacks.
@@ -4633,7 +4652,7 @@ contract).
 | `tests/unityhost/` | the unity inclusion test (§1.3) |
 | `tests/odr/` | GCC where LTO links: a C++ program with its own `Arena`, `Patch`, `Code`, ... linked with swashm under `-Werror=odr`, after a canary (§1.3, §17) |
 | `globaltypes` | every compiler: `swashm.cpp`, then a global struct named after each type `src/` defines, `-fsyntax-only`; none may clash (§1.3) |
-| `cross-syntax/*`, `cross-neonf32` | clang only: `swashm.cpp` for armv7a and mips with `-fsyntax-only`; no f32 NEON instruction for armv7a (§7.9) |
+| `cross-syntax/*`, `cross-neonf32`, `cross-beasm` | clang only: `swashm.cpp` for armv7a and mips with `-fsyntax-only`; no f32 NEON instruction for armv7a, and no asm on vectors for big-endian AArch64 (§7.9) |
 | `runner/*` | the runner's self-tests, `tests/specfiles.cmake`'s helpers, and the failure paths of `--expect`, the census and an empty replay |
 | `smith-census`, `smith-census-diff` | every SIMD opcode at least 8 times in smith's 1500 modules, plain and with `config.diff`; in every census, also functions with entry sets of zero before the prologue, and with a nonzero set first (`entrysets`, §6.4 rule 7) |
 | `smith-census-m6`, `smith-census-m6-diff`, `smith-census-m6-recurse` | with M6's features (`-x`), also `return_call`, `return_call_indirect`, extended constants and peer imports, and with `-r` tail-call prologues, each at least 8 times in 1500 modules: the CTest proof that smith generates M6's features (§11) |
@@ -16163,3 +16182,16 @@ Additions from the review of this design, binding on implementers:
     debugger that shows each frame's locals paid for the square of the
     stack: 0.42 s for 16,000 frames. Now `dbgwalk` passes over the
     records in between (§7.10), for 0.6 ms. `unit_debugwalk`.
+  - **SIMD helpers worked a lane at a time** where compilers left them
+    scalar, since M3: clang's `i8x16.add_sat_s` was 16 clamps, 122
+    cycles on the M4 and now 3, and GCC's `i32x4.splat` took 22. They
+    take whole vectors now, to the same bits (§7.8, §7.9), and loops of
+    such ops run up to 2.4 times as fast on the i9 and, with clang, 16
+    on the M4. min and max are x86's both ways round: the compares and
+    selects of the review's patch made a chain of `f64x2.min` slower
+    than a lane at a time. Its lane inserts, by shifts in the half that
+    has the lane, leave the wait (§7.9) to the next op. Lane reads stay
+    a loop, and helpers are `gnu::noclone`: with `load32` there, or
+    IPA-SRA here, GCC 16 compiles `run()` to other code. On big-endian
+    AArch64, add and mul go by lanes: their asm was wrong there with
+    clang (§7.9). `unit_simd_exact` and `cross-beasm`.
