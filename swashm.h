@@ -528,15 +528,16 @@ void swashm_setfuel(swashm_Exec *, long long fuel);
 long long swashm_fuel(swashm_Exec *);
 
 // Ask the exec to stop with SWASHM_INTERRUPTED at its next fuel refill,
-// within about one slice of instructions. The one call that may come
-// from another thread. Only that stop clears the request: one still
-// pending at another stop, or when a call returns, stops a later resume
-// or call at its first refill. A throw (3.0) counts as a refill, and so
-// does each frame it searches for a handler. What a host function throws
-// can't stop there, since a resume would call the host function again:
-// after about a slice of such searches, one throw's or a loop's that
-// catches them, the call ends with SWASHM_INTERRUPTED, not resumable.
-// Anything but an exec is ignored.
+// within about one slice of instructions. A collection (3.0) that has
+// begun is finished first, which can take seconds in a large heap. The
+// one call that may come from another thread. Only that stop clears the
+// request: one still pending at another stop, or when a call returns,
+// stops a later resume or call at its first refill. A throw (3.0) counts
+// as a refill, and so does each frame it searches for a handler. What a
+// host function throws can't stop there, since a resume would call the
+// host function again: after about a slice of such searches, one throw's
+// or a loop's that catches them, the call ends with SWASHM_INTERRUPTED,
+// not resumable. Anything but an exec is ignored.
 void swashm_interrupt(swashm_Exec *);
 
 

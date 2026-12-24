@@ -852,6 +852,17 @@ handler, at any time while the store's region exists. The exec checks
 it at the next slice refill and stops with `SWASHM_INTERRUPTED`, within
 about one slice of instructions.
 
+An instruction that has begun is finished first. That matters most for
+one that collects (GC and exceptions, §7): a collection takes longer the
+more is alive in the store, which `swashm_Config.gcmax` and the region
+bound. An Apple M4 Max goes through 100 MiB of small objects in about 0.2
+s if most lie close to what they refer to, in 1.5 s if they are lists in
+random order, and in 5 s in the worst case found so far; 256 MiB of that
+take 13 s. (With a `swashm_Config.gcyoung` as large as `gcmax` those are 6
+and 17 s.) Fuel doesn't show it: the last costs two and a half times the
+first's. So if a call must stop within a certain time, whatever its module
+does, choose a `gcmax` whose worst takes less.
+
 An interrupt is a stop like running out of fuel: when `resumable`, the
 exec is suspended and `swashm_resume` continues it as if nothing had
 happened, spending exactly the fuel an uninterrupted run would, unless

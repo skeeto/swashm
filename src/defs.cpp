@@ -1357,7 +1357,8 @@ enum : i32 {
     GC_ROOTWORDS  = 8,          // threshold >= this x root words
     GC_BYTEFUEL   = 32,         // an object costs its bytes / this
     GC_WORKFUEL   = 8,          // a collection costs its work / this
-    GC_STACK      = 4096,       // mark stack entries (u32 words)
+    GC_STACK      = 4096,       // mark stack entries (u32 words); a full
+                                //   one spills into the bitmap (gctrace)
     GC_BOXREC     = 8,          // the box's record (above)
     GC_FIRSTREC   = 16,         // the first type's record
     GC_TYPEMASK   = (1<<28) - 1,
@@ -1542,9 +1543,10 @@ struct GcHeap {                 // the store's GC heap (M11, §11.8)
 
 // Region bytes the collector borrows below the cage's claim for an
 // extent ext (§11.8): the start and mark bitmaps, one bit per granule
-// (GC_GRAIN bytes) each, a u32 prefix count per bitmap word, and the
-// mark stack. 0 for an unused cage. The region's end is top - claim -
-// gcreserve(claim). With M12's 4-byte granule, 20 bytes per 256.
+// (GC_GRAIN bytes) each, a u32 prefix count per bitmap word, which
+// links the mark's spill list until it is a count, and the mark stack. 0
+// for an unused cage. The region's end is top - claim - gcreserve(claim).
+// With M12's 4-byte granule, 20 bytes per 256.
 [[maybe_unused]] static u64 gcreserve(u64 ext)
 {
     u64 words = (ext + 64*GC_GRAIN - 1) / (64*GC_GRAIN);

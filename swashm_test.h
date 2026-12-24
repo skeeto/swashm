@@ -36,7 +36,9 @@ typedef struct {
                             //   2, a minor one each time, majors by
                             //   the trigger; 3, as 2 with every barrier
                             //   overflowing the store buffer, so each
-                            //   minor scans the whole old generation
+                            //   minor scans the whole old generation.
+                            //   In each a mark's stack has 4 entries,
+                            //   and none in every other collection
 } swashm_Test;
 
 // Replace every hook; a null pointer clears them all. Not thread-safe.

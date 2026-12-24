@@ -13,9 +13,10 @@
 // (interp.cpp's callhostfn), the host's roots, traced
 // globals and tables, eager segments, and every allocated exception's
 // traced payload slots) into a start bitmap, O(1) per root; trace by
-// passes over pending bits with the finger rule, each object traced
-// once, a GC_STACK-entry mark stack for back edges and restart passes
-// on overflow; expand starts into the mark bitmap, every granule of a
+// one pass over the pending bits with the finger rule, each object
+// traced once, a GC_STACK-entry mark stack for back edges and, for what
+// it can't hold, pending bits behind the finger, whose bitmap words are
+// listed; expand starts into the mark bitmap, every granule of a
 // live object; a prefix count per bitmap word, so that an object's new
 // word is GC_PAD + GC_GRAIN x the marked granules at or above it (a
 // popcount);
@@ -89,11 +90,14 @@ struct GcMark {
     u64           lo;           // the base word: GC_PAD, or old (a minor)
     u64          *starts;       // a bit per granule: an object's header
     u64          *marks;        // pending bits, then every live granule
-    u32          *counts;       // per marks word: live granules before it
+    u32          *counts;       // per marks word: live granules before it;
+                                //   while marking, the spill list's links
     u32          *stack;        // header granules, behind the finger
     i64           ng, nw;       // granules and bitmap words in use
-    i64           finger;       // the pass's granule
-    i64           restart;      // the lowest overflowed pending bit
+    i64           finger;       // the pass's granule, or past them all
+    u32           spill;        // the words with pending bits behind the
+                                //   finger's: the last one's index + 1, or
+                                //   0, as counts has the next for each
     i32           sp;
     i32           mode;         // GW_*
     b32           exn;          // a joint mark: GK_EXN fields too
@@ -682,6 +686,14 @@ static void gcmarkinit(GcMark *m, swashm_Store *s, i32 mode, u64 lo)
     gcpoison(s, 0);
 }
 
+// The mark stack's entries. The heaps that tests make seldom fill even 4,
+// so in the stress modes every other collection has none, and spills all
+// that it would push. That mustn't change what is live or what it costs.
+static i32 gcstackcap(GcMark *m)
+{
+    return !gcstressed() ? GC_STACK : m->g->ncollect&1 ? 0 : 4;
+}
+
 static void gcclear(GcMark *m)
 {
     xset(m->starts, 0, (iz)m->nw*(iz)sizeof(u64));
@@ -690,8 +702,10 @@ static void gcclear(GcMark *m)
 }
 
 // Mark the object w names, if any, once: its start bit, then, if it has
-// fields to follow, a pending bit ahead of the finger, else a push (a
-// pending bit and a restart when the stack is full).
+// fields to follow, a pending bit ahead of the finger, else a push, or a
+// pending bit when the stack is full. That one's word goes on the spill
+// list, unless it is there, having such a bit already, or is the word
+// that the pass is at, which it reads until no bit is left.
 // A minor's object must lie wholly in the young part, so that its
 // granules are the bitmaps' (a forged one may straddle old).
 static void gcmarkword(GcMark *m, u64 w)
@@ -711,11 +725,15 @@ static void gcmarkword(GcMark *m, u64 w)
         return;
     } else if (h > m->finger) {
         m->marks[h>>6] |= bit;
-    } else if (m->sp < GC_STACK) {
+    } else if (m->sp < gcstackcap(m)) {
         m->stack[m->sp++] = (u32)h;
     } else {
-        m->marks[h>>6] |= bit;
-        m->restart = h<m->restart ? h : m->restart;
+        i64 i = h >> 6;
+        if (!m->marks[i] && i!=m->finger>>6) {
+            m->counts[i] = m->spill;
+            m->spill     = (u32)i + 1;
+        }
+        m->marks[i] |= bit;
     }
 }
 
@@ -786,29 +804,45 @@ static void gctraceat(GcMark *m, i64 h)
     gcscan<MODE>(m, &o);
 }
 
-// Passes over the pending bits, the finger at each, the stack drained
-// after each object, until no pass leaves a restart mark.
+// The same, then what that pushes, until the stack is empty.
+static void gctracefrom(GcMark *m, i64 h)
+{
+    gctraceat<GW_MARK>(m, h);
+    while (m->sp) {
+        STEPS(1);
+        gctraceat<GW_MARK>(m, m->stack[--m->sp]);
+    }
+}
+
+// Trace all that is marked: a pass over the pending bits, the finger at
+// each, then the words on the spill list, until none is left. A word is
+// listed for a bit that it didn't have, and each bit is one object, never
+// marked again, so the list adds no more than the objects do. And no
+// work: what a collection costs mustn't depend on how full the stack got.
 static void gctrace(GcMark *m)
 {
-    for (i64 from = 0; from < m->ng;) {
-        m->restart = m->ng;
-        m->finger  = from - 1;
-        for (i64 i = from>>6; i < m->nw; i++) {
+    for (i64 i = 0; i < m->nw; i++) {
+        STEPS(1);
+        m->work++;
+        for (u64 bits; (bits = m->marks[i]);) {
             STEPS(1);
-            m->work++;
-            for (u64 bits; (bits = m->marks[i]);) {
-                STEPS(1);
-                i64 h = i*64 + __builtin_ctzll(bits);
-                m->marks[i] = bits & (bits - 1);
-                m->finger   = h;
-                gctraceat<GW_MARK>(m, h);
-                while (m->sp) {
-                    STEPS(1);
-                    gctraceat<GW_MARK>(m, m->stack[--m->sp]);
-                }
-            }
+            i64 h = i*64 + __builtin_ctzll(bits);
+            m->marks[i] = bits & (bits - 1);
+            m->finger   = h;
+            gctracefrom(m, h);
         }
-        from = m->restart;
+    }
+    m->finger = 64*m->nw;               // past the last word, all behind it
+    while (m->spill) {
+        STEPS(1);
+        i64 i    = (i64)m->spill - 1;
+        u64 bits = m->marks[i];
+        m->spill    = m->counts[i];
+        m->marks[i] = 0;                // off the list: it may come back
+        for (; bits; bits &= bits - 1) {
+            STEPS(1);
+            gctracefrom(m, i*64 + __builtin_ctzll(bits));
+        }
     }
 }
 

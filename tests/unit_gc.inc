@@ -338,9 +338,10 @@ static void unit_gccompact()
     expect(c.verified && !c.livebytes);
 }
 
-// The mark stack's overflow and restart passes, and the finger rule:
-// an array newer than GC_STACK nodes, each of which has a field, so
-// each is pushed behind the finger; and old nodes pointing at newer ones
+// The mark stack's overflow, and the finger rule: an array newer than
+// GC_STACK nodes, each of which has a field, so each is pushed behind the
+// finger, or spilled; and an old node, spilled, pointing at a newer one
+// than the pass went through. unit_gcspill has what the overflow costs
 static void unit_gcoverflow()
 {
     swashm_Store *s = gureset(8<<20);
@@ -356,34 +357,73 @@ static void unit_gcoverflow()
     for (i32 i = 0; i < n; i++) {
         guset32(s, arr, GU_ELEM+4*(u64)i, (u32)nodes[n-1-i]);
     }
-    // an old node pointing forward, at a new one only it reaches
-    u64 fwd = gunode(s, 77, 0);
-    expect(fwd);
+    // an old node pointing forward, at a new one only it reaches, and
+    // that at another
+    u64 end = gunode(s, 78, 0);
+    u64 fwd = gunode(s, 77, end);
+    expect(end && fwd);
     guset32(s, nodes[0], GU_NEXT, (u32)fwd);
     i32 root = gchold(s, arr);
     swashm_TestGc c = swashm_testgc(s);
     expect(c.verified);
-    expect(c.livebytes == (long long)(n*GU_NODE + GU_NODE +
+    expect(c.livebytes == (long long)(n*GU_NODE + 2*GU_NODE +
                                       gcround(GU_ELEM + 4*(u64)n)));
     u64 a = gcheld(s, root);
-    expect(a == (u64)c.extent - GU_NODE);       // fwd is newer still
+    expect(a == (u64)c.extent - 2*GU_NODE);     // these are newer still
     for (i32 i = 0; i < n; i++) {
         u64 w = guget32(s, a, GU_ELEM+4*(u64)i);
         expect(guget32(s, w, GU_VAL) == (u32)(n-1-i));
         u64 next = guget32(s, w, GU_NEXT);
         if (i == n-1) {
             expect(guget32(s, next, GU_VAL) == 77);
+            next = guget32(s, next, GU_NEXT);
+            expect(next && guget32(s, next, GU_VAL)==78);
         } else {
             expect(guget32(s, next, GU_VAL) == (u32)(n-2-i));
         }
     }
-    // the same heap traced without overflow does less bitmap work
     gcdrop(s, root);
     expect(!swashm_testgc(s).livebytes);
+
+    // Two spills into one bitmap word, that of three nodes in a row, each
+    // of a node that alone names another: the first while the pass is
+    // there, at the third node, whose array fills the stack; the second
+    // when it is at a newer such array
+    s     = gureset(8<<20);
+    nodes = make<u64>(&s->region, GC_STACK);
+    u64 only[2]  = {gunode(s, 100, 0), gunode(s, 101, 0)};
+    u64 three[3] = {};
+    u64 full[2]  = {};
+    for (i32 k = 0; k < 2; k++) {
+        for (i32 i = 0; i < GC_STACK; i++) {
+            nodes[i] = gunode(s, (u32)i, 0);
+        }
+        full[k] = gcnew(s, gu.aref, GC_STACK+1);
+        for (i32 i = 0; i < GC_STACK; i++) {
+            guset32(s, full[k], GU_ELEM+4*(u64)i, (u32)nodes[i]);
+        }
+        for (i32 i = 0; k==0 && i<3; i++) {
+            three[i] = gunode(s, (u32)i, i<2 ? only[i] : full[0]);
+        }
+        guset32(s, full[k], GU_ELEM+4*GC_STACK, (u32)three[k]);
+    }
+    expect((three[0]-GC_PAD-1)/GC_UNIT == (three[2]-GC_PAD-1)/GC_UNIT);
+    expect(gchold(s, three[2])==1 && gchold(s, full[1])==2);
+    u64 ext = s->gc.view.ext;
+    c = swashm_testgc(s);
+    expect(c.verified && c.extent==(long long)ext);
+    for (i32 k = 0; k < 2; k++) {
+        a = k ? gcheld(s, 2) : guget32(s, gcheld(s, 1), GU_NEXT);
+        u64 one = guget32(s, a, GU_ELEM+4*GC_STACK);
+        expect(guget32(s, one, GU_VAL) == (u32)k);
+        expect(guget32(s, guget32(s, one, GU_NEXT), GU_VAL) == (u32)(100+k));
+    }
 }
 
 // Random heaps of every kind, against a model: what is reachable
-// survives with its contents and identity, nothing else does
+// survives with its contents and identity, nothing else does. Each heap
+// is made twice, the second time for a mark in stress mode, whose stack
+// has a few entries: as much work
 struct GuObj {
     u32 rec, len;
     u64 b;
@@ -432,8 +472,10 @@ static void unit_gcrandom()
     static GuObj objs[MAXOBJ];
     static u64   expect64[MAXOBJ][MAXLEN + 4];  // the fields, as written
     static i32   stack[MAXOBJ*(MAXLEN + 4) + 64];
-    for (u64 seed = 1; seed <= 300; seed++) {
-        gu.rng = seed;
+    i64 work = 0;
+    for (u64 run = 2; run <= 601; run++) {
+        gu.rng = run/2;
+        b32 small = run & 1;
         swashm_Store *s = gureset();
         i32 n = (i32)gurand(MAXOBJ) + 1;
         for (i32 i = 0; i < n; i++) {
@@ -482,8 +524,13 @@ static void unit_gcrandom()
         }
         expect(gcverify(s));
 
+        swashm_Test t = {};
+        t.gcstress = small ? GS_MAJOR : GS_NONE;
+        swashm_testset(&t);
         swashm_TestGc c = swashm_testgc(s);
-        expect(c.verified);
+        swashm_testset(0);
+        expect(c.verified && (!small || c.work==work));
+        work = c.work;
 
         // Walk the model from the roots, matching the heap
         i32 sp   = 0;
@@ -2159,14 +2206,9 @@ static void unit_gchostview()
     s->gc.mode = GCM_NONE;
 }
 
-// The exception heap and the GC heap trace into each other (§11.8): a
-// payload's object lives while its exception does, an exnref field
-// keeps its exception, and a cycle through both dies
-static void unit_gcexn()
+// A tag of s for exceptions of one anyref.
+static swashm_Tag *gutag(swashm_Store *s)
 {
-    swashm_Store *s = gureset();
-    GcHeap       *g = &s->gc;
-    g->exnfields = 1;
     static CanonType  type;
     static u64        vals[1] = {HT_ANY | VT_NULLABLE};
     static CanonType *self;
@@ -2183,12 +2225,24 @@ static void unit_gcexn()
     tag.magic    = M_TAG;
     tag.type     = &type;
     tag.store    = s;
+    return &tag;
+}
+
+// The exception heap and the GC heap trace into each other (§11.8): a
+// payload's object lives while its exception does, an exnref field
+// keeps its exception, and a cycle through both dies
+static void unit_gcexn()
+{
+    swashm_Store *s   = gureset();
+    GcHeap       *g   = &s->gc;
+    swashm_Tag   *tag = gutag(s);
+    g->exnfields = 1;
 
     // The cycle: E's payload holds O, O's field holds E
     expect(gunode(s, 0, 0));                    // garbage, so O moves
     u64 o = gcnew(s, gu.exs, 0);
     u64 pay[1] = {o};
-    u64 e = exnnew(s, &tag, pay);
+    u64 e = exnnew(s, tag, pay);
     expect(o && e);
     guset64(s, o, GU_EXN, e);
     expect(swashm_testgc(s).livebytes == GU_EXS);   // the payload's a root
@@ -2202,7 +2256,7 @@ static void unit_gcexn()
     // Rooted at O: E lives through the exnref field, then dies with O
     o = gcnew(s, gu.exs, 0);
     pay[0] = o;
-    e = exnnew(s, &tag, pay);
+    e = exnnew(s, tag, pay);
     guset64(s, o, GU_EXN, e);
     i32 r = gchold(s, o);
     c = swashm_testcollect(s);
@@ -2216,7 +2270,7 @@ static void unit_gcexn()
     expect(gunode(s, 0, 0));
     o = gcnew(s, gu.exs, 0);
     pay[0] = o;
-    e = exnnew(s, &tag, pay);
+    e = exnnew(s, tag, pay);
     expect(exnpin(s, e));
     c = swashm_testcollect(s);
     expect(c.live == 1);
@@ -2228,13 +2282,94 @@ static void unit_gcexn()
     s->exns.npins = 0;
     o = gcnew(s, gu.exs, 0);
     pay[0] = o;
-    u64 e2 = exnnew(s, &tag, pay);
+    u64 e2 = exnnew(s, tag, pay);
     guset64(s, o, GU_EXN, e2);
     r = gchold(s, o);
     c = swashm_testcollect(s);
     expect(!exnget(&s->exns, e2) && !exnget(&s->exns, e));
     gcdrop(s, r);
     expect(swashm_testgc(s).verified);
+}
+
+// Arrays that each fill the mark stack before they name the next, and a
+// node beside the other arrays', so that its bitmap word is listed for
+// each; the last names exnrefs whose payloads fill the stack in a joint
+// mark. Every reference is to an older object, then to a newer one, in the
+// same heap back to front, for which nothing is pushed. Every kind of mark
+// has as much work for both, and takes no more steps than that pays for
+static void unit_gcspill()
+{
+    enum { C = 6, F = GC_STACK, E = F + 100, X = C + E, N = X+2 + C*(F+1) };
+    static u64 w[N];                // by age, or the opposite
+    i64 most = SWASHM_STEPFUEL / (i64)GC_WORKFUEL;
+    u64 sum  = (u64)(X + C*F)*GU_NODE +
+               C*gcround(GU_ELEM + 4*(u64)(F + 2)) +
+               gcround(GU_ELEM + 8*(u64)E);
+    u32 fill = (u32)(2*GC_UNIT - GU_ELEM - sum%GC_UNIT);
+    for (i32 mark = 0; mark < 3; mark++) {
+        i64 work[2] = {};
+        for (i32 newer = 0; newer < 2; newer++) {
+            swashm_Store *s   = gureset();
+            swashm_Tag   *tag = gutag(s);
+            u32 axs = gurecord(s, GR_ARRAY, 0, 0, 8, GK_EXN, 0, 0, 1);
+            s->gc.exnfields = 1;
+            expect(gcnew(s, gu.ai8, GC_UNIT-GU_ELEM));  // garbage: all move
+            for (i32 k = 0; k < N; k++) {
+                i32 i = newer ? N-1-k : k;
+                i32 a = i - X - 1;
+                w[i] = i==X   ? gcnew(s, axs, E) :
+                       i==N-1 ? gcnew(s, gu.ai8, fill) :
+                       a>=0 && a%(F+1)==F ? gcnew(s, gu.aref, F + 2) :
+                                gunode(s, (u32)i, 0);
+                expect(w[i]);
+            }
+            for (i32 i = 0; i < E; i++) {
+                u64 e = exnnew(s, tag, w+C+i);
+                expect(e);
+                guset64(s, w[X], GU_ELEM + 8*(u64)i, e);
+            }
+            i32 last = X;
+            for (i32 c = 0; c < C; c++) {
+                i32 a = last + F + 1;
+                for (i32 i = 0; i < F; i++) {
+                    guset32(s, w[a], GU_ELEM + 4*(u64)i, (u32)w[a-F+i]);
+                }
+                guset32(s, w[a], GU_ELEM + 4*F, (u32)w[last]);
+                guset32(s, w[a], GU_ELEM + 4*(F+1), (u32)w[c]);
+                last = a;
+            }
+            i32 root = gchold(s, w[last]);
+            expect(gchold(s, w[N-1]) && gcverify(s));
+
+            swashm_teststeps();
+            work[newer] = mark==0 ? gcminorrun(s) : mark==1 ? gcrun(s) :
+                                                swashm_testcollect(s).work;
+            i64 steps = swashm_teststeps().host;
+            expect(work[newer]>4*N && steps<=most*work[newer]);
+            expect(gcverify(s));
+            if (mark == 2) {
+                swashm_testgc(s);                       // now they move
+            }
+            expect(s->gc.view.ext == GC_PAD + sum + GU_ELEM + fill);
+            u64 a = gcheld(s, root);
+            expect(a == w[last]-GC_UNIT);
+            for (i32 c = C-1; c >= 0; c--) {
+                for (i32 i = 0; i < F; i++) {
+                    u64 o = guget32(s, a, GU_ELEM + 4*(u64)i);
+                    expect(guget32(s, o, GU_VAL) == (u32)(last-F+i));
+                }
+                u64 o = guget32(s, a, GU_ELEM + 4*(F+1));
+                expect(guget32(s, o, GU_VAL) == (u32)c);
+                a     = guget32(s, a, GU_ELEM + 4*F);
+                last -= F + 1;
+            }
+            for (i32 i = 0; i < E; i++) {
+                Exn *e = exnget(&s->exns, guget64(s, a, GU_ELEM + 8*(u64)i));
+                expect(e && guget32(s, exnpayload(e)[0], GU_VAL)==(u32)(C+i));
+            }
+        }
+        expect(work[0] == work[1]);
+    }
 }
 
 // Root work in Wasm terms (§11.8), through real modules: plain and
@@ -3286,6 +3421,7 @@ static void unit_gc()
     unit_gcframes();
     unit_gchostview();
     unit_gcexn();
+    unit_gcspill();
     unit_gcwasmroots();
     unit_gcstop();
     unit_gchostform();

@@ -3649,7 +3649,9 @@ or on another exec of the same store:
   - It stops with `OUTOFFUEL` and `need = pending` if the total can't pay.
   - Otherwise it takes `max(pending, slice)` (capped by the total) into
     the register and runs the charging handler again.
-- **Interrupt latency** is about one slice, 2^20 units by default.
+- **Interrupt latency** is about one slice, 2^20 units by default, or
+  a collection of either heap if that takes longer (§11.8, "What nothing
+  can interrupt").
 - **A stop is deterministic**: it happens at the first charge the total
   can't pay, however the fuel is sliced. Interrupt stops are not
   deterministic by nature.
@@ -4849,7 +4851,7 @@ contract).
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
 | `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots, and a collection's work exactly; what comes once in a store, against `SWASHM_STEPBASE` (§9.5); `catchat` and its count on random nests; a search stopped between frames going on from there |
-| `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, the mark stack's overflow and restart passes, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap, and which allocations run a major in mode 1 (`unit_gcstressmajor`); `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8); M12: the boundary after minor and major collections, promotion, the barrier's condition (old object, young value, previous word), the soft limit and overflow, the bulk ops' collect-first (its debt paid by the rerun on a call that then returns, and the rerun not collecting again), remembered globals, tables, spans and payloads, `gcverify` catching a missing entry, `swashm_gcbytes` with `young`, `swashm_testgcminor`'s livebytes (extent less `GC_PAD`) after a major then a promoting minor; duplicate entries (review S1): one old slot set young, then null (and i31), then young again in one nursery, and an `array.copy` over a logged slot, each with a dead young object below live ones, then a minor, the slot naming its own object; with `sbover` set as well; the remembered lists past their initial capacity (more globals and tables registered than it, each set young, then a minor, under ASan) and a failed second allocation in `gcroot` changing nothing; a major collection's work, term by term (`unit_gcwork`), and the most steps that one of it takes (`unit_gcsteps`, §9.5); what a collection goes through without a root in it, counted exactly (`unit_gcwalked`); the elements that `array.new` and `array.fill` store, of every size, against `gcput`'s (`unit_gcsplat`) |
+| `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, what the mark stack can't hold, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap, and which allocations run a major in mode 1 (`unit_gcstressmajor`); `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8); M12: the boundary after minor and major collections, promotion, the barrier's condition (old object, young value, previous word), the soft limit and overflow, the bulk ops' collect-first (its debt paid by the rerun on a call that then returns, and the rerun not collecting again), remembered globals, tables, spans and payloads, `gcverify` catching a missing entry, `swashm_gcbytes` with `young`, `swashm_testgcminor`'s livebytes (extent less `GC_PAD`) after a major then a promoting minor; duplicate entries (review S1): one old slot set young, then null (and i31), then young again in one nursery, and an `array.copy` over a logged slot, each with a dead young object below live ones, then a minor, the slot naming its own object; with `sbover` set as well; the remembered lists past their initial capacity (more globals and tables registered than it, each set young, then a minor, under ASan) and a failed second allocation in `gcroot` changing nothing; a major collection's work, term by term (`unit_gcwork`), and the most steps that one of it takes (`unit_gcsteps`, §9.5); what a collection goes through without a root in it, counted exactly (`unit_gcwalked`); heaps that keep the mark stack full, or don't, for the same work, in a minor, a major and a joint mark (`unit_gcspill`); the elements that `array.new` and `array.fill` store, of every size, against `gcput`'s (`unit_gcsplat`) |
 | `unit_region.inc` | §3.8: the sizing functions' contracts, refusals and exact sizes; regions of exactly the bounds' sum at all 16 offsets, hooked and not; the shared lists' amortization; a fragmenting exception adversary; `exnroom`'s rewind; throws in a region full of live exceptions, their steps against their fuel (`regionfull`, §9.5); the entry collection; what throws do again after the collections of the host's exceptions (`regionrefill`), and an instantiation's steps against what it takes (`regioninit`, §9.5). CTest `unit-steady` (`swashm-unit steady`): a million mixed calls of every outcome in an exact region, worker stores, the use settling, and an OOM replay at growth steps |
 | `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); a host function's own failure after a nested one with the same status, its backtrace, message and `FAULT` (`test_own`); a nested instantiation's trap passed on, and bare statuses after swallowed failures (`test_left`); a cast's scratch slot and a catch's values at the frame limit, and one past it, for debugging or not (`test_framelimit`); M13's host GC API (`test_m13`): `swashm_moduletype`'s shapes (packed elements, mutability, fields, finality, rec group size, supertype, out of range) and `swashm_Port.typeidx` for imports and exports, all of a module's `swashm_storetype` and `swashm_importtype` calls, repeated and in either order, within one `swashm_instancebytes` of it (with a plain module of 100 types, `m13types`, whose registry is most of that bound), store types nullable or not with one id per type, an import declared in a rec group that only `swashm_importtype` matches, views of Wasm's arrays filled by a host import and of the host's arrays read by Wasm, no view of a struct, a reference array or junk, `swashm_newarray` between calls (a `swashm_Call` with only `exec`) and its `BADCALL`s (a struct or abstract type, a negative len, a non-nullable element with len above 0, no call) and `OOM` for a huge len, a rooted host array moved by collections with its contents intact, `OUTOFFUEL` from a host function rerun on resume, the mode refusals both ways, and the `gcalloc` hook: no cage in the region, collections within `gcmax`, nothing written below the committed bytes, a refused reservation and refused commits as `OOM`, and `swashm_release` freeing the block; M14's debugging (`test_m14`): the perm bound, `swashm_debuginfo`, `debugfunc` and `debugsite` (dead code has no site), marks and break counts, the store locked in the hook, the views refused outside it, stepping into, over and out (through a host function's nested call too), FAULT and EXHAUSTED events with the frames `swashm_backtrace` lists after, THROW caught, uncaught and from the host with its payload, OUTOFFUEL refilled (in a nested call too) and declined, abort and its stickiness, pause, every value type in locals, stacks and globals, a non-debug frame among debug ones; M16's suspension and readers (`test_m16`): suspend and resume at each kind of site with a `CONTINUE` run's results and fuel, steps over and out while suspended, the views on every resumable stop and their refusal on idle and running execs, `SUSPEND` continuing where it can't suspend (nested, a side exec) as `suspendable` says, abandon, a refused resume and its retry, a hook cleared while suspended, a start function suspended in `swashm_instantiate`, a suspended frame's struct surviving another exec's collection, GC reads in the hook at a fault, the GC object readers across the storage types (packed, v128, references, i31, null, a box), the event's marks and `debugmark`'s read, `funcinfo`, `funcof`, `debuginfo`'s new fields and `debugfuncat`; `test_hostslots`, i32s and f32s that Wasm made by `i32.wrap_i64` from i64s with a nonzero upper half: whole and clean in the raw slots of a host function, by every kind of call, and in `swashm_callraw`'s and `swashm_resume`'s results, by every way out of a function (the `br_on_*` branches and a `try_table`'s clause too), right in globals, exceptions, GC objects and the debug views, a stopped `call_indirect`'s wrapped index finding its callee again, a negative i32 from the host zero-extended, and so the i32s that Wasm makes of signed constants, of loads with a fused address or from memory 1, and of grows that fail; a throw's search for its handler (`test_search`, §11.7): its cost, `need` and stops for every budget and in grants of every small size, given up halfway, interrupted before and during it, under the debug hook (its events, the fuel it sees, its aborts), and at a host function's own throw and in a nested call, whose stops end the call; what a collection costs a call that it doesn't help (`test_debt`, §7.5): out of room in either heap, called by the host, nested or on another exec, in one grant of fuel or several, too little of it, given up, interrupted before the charge, for a debugger and in a start function; and what a nested one leaves its exec to pay, whatever the host function does then; what a stop in a host function needs (`test_need`, §7.5), whatever that did before it and whoever called it, so that grants of just that get it done; calls whose room another exec takes at each stop (`test_starve`, §11.8): an array, a bulk copy and a throw, by fuel and by interrupts, what they pay and what gets them on, and calls that take the room from each other, one of them with no room left for its array; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
 | `tests/interrupt.c` | CTest `interrupt` (M4, POSIX threads): `swashm_interrupt` from another thread, the TSan row below; M14: `swashm_debugpause` from another thread, every pause answered at a site, and random pauses during a run that ends on a normal run's fuel |
@@ -5172,7 +5174,8 @@ builds count the work itself, in steps, and hold it against the fuel:
   them, under 16, those of `gc/exnfields.wast` through objects full of
   exnrefs, under 9, and those of `gc/widespans.wast` through frames with
   much between their references, under 3, as `eh/widespans.wast` has the
-  other heap's do, under 2. Undoing any one charge, of a
+  other heap's do, under 2. In `gc/spill.wast` a mark's stack overflows
+  again and again, under 4. Undoing any one charge, of a
   throw, a collection, a value carried or a bulk operation, fails one of
   these or a test of exact fuel or work.
 - **What it can't see**: a charge too small for the work to pass the
@@ -6898,7 +6901,8 @@ tagged words, so a plain store keeps M10's verdicts on odd words.
   claim. Below the claim lies the collector's reserve,
   `gcreserve(claim)`: the start bitmap and the mark bitmap (a bit per
   `GC_GRAIN`-byte granule each, 8 in M11, 4 since M12), a u32 prefix
-  count per bitmap word, and the `GC_STACK`-entry mark stack. **The
+  count per bitmap word, which while marking links the words on the spill
+  list (step 3 below), and the `GC_STACK`-entry mark stack. **The
   region's end is kept at `top - claim - gcreserve(claim)`**: a
   collection at any `ext <= limit <= claim` has its reserve, and every front allocation in the
   same run (`memory.grow`, `table.grow`, exception blocks, and from a
@@ -7335,9 +7339,10 @@ others are the host's, so that with a count for them, or for the
 parameters of their calls, `--reenter`'s trampoline would change what a
 program costs); one per object marked; one per traced field scanned, in
 the mark and again in the update, an exnref's too, which only a joint
-mark follows; one per bitmap word walked by any pass (every mark pass
-from its start, the expansion, the count, the update and slide; review
-S6); one per run; and one per granule moved, so a compaction pays for its
+mark follows; one per bitmap word walked by any pass (the mark's, the
+expansion, the count, the update and slide; review S6), but none for the
+mark's spill list (step 3); one per run; and one per granule moved, so a
+compaction pays for its
 `memmove` at 64 bytes per fuel (review S5: a forced collection that moves
 a large young array behind dying older objects is paid by the bytes it
 moves, not by the run). Root words also set the trigger:
@@ -7380,7 +7385,7 @@ bitmaps over [0, ext / g): *starts*
    bit is clear gets its start bit, and its *pending* bit (in the marks
    bitmap, unused until step 4) if its record has traced fields: O(1)
    per root, whatever the object's size (review S6).
-3. **Trace** (review P2, P3, S6, safety S7): passes over the pending
+3. **Trace** (review P2, P3, S6, safety S7): one pass over the pending
    bits in index order, a bitmap word at a time, skipping zero words,
    so a dead object is never touched. The finger f is the pass's
    position. At each pending bit, clear it and trace the object: each
@@ -7389,13 +7394,23 @@ bitmaps over [0, ext / g): *starts*
    mark stack when its header granule is below f (already passed), and
    otherwise gets its pending bit (the pass will reach it). After each
    object the stack is drained, depth first, each popped object traced
-   the same way. A push onto a full stack (`GC_STACK` entries) sets the
-   pending bit instead and lowers the pass's restart mark to that
-   index; a pass that ends with a restart mark starts a new pass there.
+   the same way. An object that finds the stack full (`GC_STACK`
+   entries) gets its pending bit too, behind f, and the bit's word goes on
+   the *spill list*, unless it had such a bit already, so is there, or is
+   the word that the pass is at, which it reads until no bit is left. The
+   links are the words' prefix counts, which nothing else uses before step
+   4 writes them all, so the list takes no room and can't overflow. After
+   the pass, f is past the last granule, and until the list is empty a
+   word is taken off it and its objects are traced, each with what it
+   pushes, as before; the word may come back for others.
    Every object is traced exactly once (when its pending bit is cleared
-   or it is popped); a pass costs the bitmap words it walks plus what it
-   traces. The result and the work depend only on the heap and the set
-   of root objects, not on the order the roots were found in, which
+   or it is popped), and a word is listed only for a bit it didn't have,
+   so the mark is linear in the heap and its roots: a new pass from the
+   lowest such bit to the heap's end, as often as that takes, is not
+   (§17). The list is no work, since it takes two steps for an object at
+   most, which that one's own work covers (§9.5). So the result and the
+   work depend only on the heap and the set of root objects, neither on
+   the stack's size nor on the order the roots were found in, which
    differs between plain and optimized frames.
 4. **Expand and count**: walking the start bitmap (zero words skipped),
    each start's object gets its granules in the marks bitmap; then a
@@ -7420,6 +7435,31 @@ bitmaps over [0, ext / g): *starts*
    set, `limit` recomputed and the claim with it (the region's end at
    `top - claim - gcreserve(claim)`), the freed bytes poisoned (ASan);
    then `gcenter`.
+
+**What nothing can interrupt.** A collection runs to its end, whatever
+`swashm_interrupt` asks, since halfway through the heap is of no use. One
+allocation has up to three: a minor, one of the exceptions and a major.
+Each is linear in the heaps and their roots, so `gcmax` and the region
+bound the time, but most of it depends on what the objects are. For 100
+MiB of small live ones an Apple M4 Max takes
+- 0.2 s if what they refer to is mostly close by, as in lists, trees and
+  arrays made in order. The heap that took time in the square of its size
+  (§17) is one of these now;
+- 1.5 s for lists whose cells lie in random order, a cache miss each; a
+  loop in C along the same cells takes about two thirds of that;
+- 3 s if the store also has a type with an exnref field, and an
+  exception, since the exceptions' collection then marks this heap too;
+- 4.5 s if besides each cell is of one of 100,000 types, 62 levels deep,
+  from a module of 4 MB;
+- 5 s, the most found so far with the default `gcyoung`, if the module has
+  also filled the store buffer, so that the minor before those two goes
+  through every old object.
+
+For 256 MiB it is 0.5, 4.5, 8, 11 and 13 s, and longer if the region has
+room for a lot of exceptions as well, or with a large `gcyoung`: one as
+large as `gcmax` lets the minor mark a whole heap of new cells, a third
+mark, for 6 and 17 s. Fuel doesn't show it: the last kind costs two and a
+half times the first's, and none 0.2 units a byte.
 
 **The allocation slow path** (`gcalloc(x, b)`, reached when `ext + b >
 limit`): if `ext + b` would pass the trigger (`GC_PAD` + live +
@@ -8132,7 +8172,14 @@ allocation (the claim and limit set to ext after each, so every
 allocation enters `gcalloc`), majors by the trigger; 3, as 2 with
 every `gcbarrier` overflowing and every bulk op with k > 0 collecting
 first (`GC_SBCAP` and `GC_SBSOFT` read as 0), so each minor scans
-the whole old generation. `gcverify` runs before and after every collection in each,
+the whole old generation. In all three the mark stack has 4 entries, and
+none in every other collection (`gcstackcap`), which then spills all that
+its mark would push. That must change neither what is live nor the fuel:
+the stress digests are the same with 4,096. They say little about it,
+though: one mark in nine spills, those of `gc/cycles`, `gc/deep` and
+`gc/midcall`, and with 4 entries every time one in 100, all in `gc/deep`.
+The tests of the list itself are `unit_gcspill`, `unit_gcoverflow` and
+`gc/spill.wast`. `gcverify` runs before and after every collection in each,
 but around a minor in full only at one in 1 + (ext - `GC_PAD`) /
 `GC_STRESSWALK` (1 KiB) of them, by its number, and at the others its
 view checks and the young part's header walk (`gcverifyyoung`): the
@@ -16943,6 +16990,19 @@ Additions from the review of this design, binding on implementers:
     whoever takes it has got on. Keeping it for the throw that stopped
     first would be no fix: its call may wait for ever, or be abandoned.
     `tests/api.c`: `test_exnrivals`; `unit_exnheap`.
+  - **A GC collection could take time in the square of the heap**, since
+    M11. A mark left the objects that its full stack had no room for in
+    the bitmap, and walked that again from the first of them to its end.
+    Arrays that each fill the stack, then name the next and one of the
+    heap's oldest objects, made it a walk for each: 4.6 s and 667 million
+    units for one collection of 256 MiB, by that rule 20 minutes for 4
+    GiB. It was all paid for, but nothing can interrupt a collection. Now
+    the bitmap's words with such objects are on a list (§11.8, step 3),
+    and that one takes 0.45 s and 25 million. A larger stack, or a second
+    bitmap, of those words, would only take a larger heap to fail. The
+    list isn't charged, or fuel would depend on the stack's size, which
+    stress mode now makes 4 or 0, with the same digests. What takes longest
+    now is cache misses (§11.8). `gc/spill.wast`; `unit_gcspill`.
   - **`fuzz_dap` stopped at its second launch**, as `wasi-unit` did under
     ASan, since 0.5.0's table of function words: swashm-wasi's 46 host
     functions make the store's list grow, ASan builds poison the copy
