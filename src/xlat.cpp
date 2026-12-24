@@ -1549,6 +1549,12 @@ static Cell *xbrcopy(Xlat *x)
         xrefclash(x, t->last)) {
         return 0;
     }
+    // The br's map may name the slot the COPY writes, and BRCOPY charges,
+    // so may stop, before it writes. Without GC, the only collector reads
+    // each slot as a handle it checks, so the fusion stays.
+    if (t->gc && t->ir[t->last+1].r.d>=x->ctl[0].base) {
+        return 0;
+    }
     Cell *c = t->ir + t->last;
     if (xcells(x, 1) == x->sink) {
         return 0;                           // out of memory

@@ -2519,7 +2519,7 @@ These are fused by in-place rewrite of the last instruction, under rule
 | 8e | `i32.add k` + `local.tee` + `br_if` on it, a loop counter (`BRADDNEI`, `BRADDNE`; `BRAI`, `BRAS`) | M2 (G-perf) |
 | 8f | write-through accumulator: a consumer reads a field from `acc`, which the instruction just before it wrote with its slot (`<op>_A<field>`, `irops_acc.inc`) | M5 (E1) |
 | 8g | two `i64.store`s of one value off one base, the second 8 bytes below the first (`I64STORE2`, `SAI`), as clang lowers a small memset: one check of 16 bytes fails exactly when the first store's does, so it keeps the first's offset map entry | M5 (E11) |
-| 8h | `local.set` (a `COPY`) + an unconditional `br` that moves nothing (`BRCOPY`, `BRDA`): copies, then branches, charging what `BR` does, since `COPY` is free; it takes the `br`'s offset map entry | M5 (E8) |
+| 8h | `local.set` (a `COPY`) + an unconditional `br` that moves nothing (`BRCOPY`, `BRDA`): copies, then branches, charging what `BR` does, since `COPY` is free; it takes the `br`'s offset map entry. In a GC module only a copy into an untraced local (§11.8's exact maps) | M5 (E8) |
 | 9 | a frame constant pool | after M5, if measured |
 
 Rows 5 and 6 are in M2 at the judges' request: without them every float
@@ -6464,6 +6464,13 @@ every traced type, plus:
   a call's arguments), every pending alias of a traced local is
   materialized with it, so the node stack is rebuilt once, from the
   deepest, and stays in operand order.
+- **A map names no slot its own op has yet to write.** A `CHARGES` op
+  stops before it writes, and the cell it starts at may be a return
+  cell, whose map holds for the whole call. `BRCOPY` alone charges and
+  then writes a slot that its map, the `br`'s, could name: the home of
+  an alias or of a block's result. So `xbrcopy` doesn't fuse a copy into
+  an operand slot in a GC module. A copy into an untraced local still
+  fuses; one into a traced local never did (`xlocal` clears `t->last`).
 - **Maps** sit where M10 puts them (every `PAUSES` start: `CHARGES`,
   `CALLS` and, in debug modules from M16, the `SUSPENDS` `PROBE`; every
   `CALLS` return cell) in every function that has a traced value
@@ -15593,3 +15600,17 @@ Additions from the review of this design, binding on implementers:
     disassembles the same as before at `-O2` with both clangs, so no
     perf run; `fuzz-regress` passes, and `fuzz_eh` ran 5 minutes on
     the public accessors, 74,215 inputs, clean, with no full G-fuzz.
+- **The review of 2026-12-23**, of 0.5.0, on master after it. Each fix is
+  a commit of its own, with a test that fails on 0.5.0:
+  - **A fused `br` gave the collector a wrong map**, since M11. `BRCOPY`
+    charges before it copies, but took the `br`'s map, which could name
+    the slot the copy writes (§11.8). A collection at that cell, at a
+    stop there or during the call that returns to it, took whatever the
+    slot held for a reference. One call, with no import and no stop,
+    could return a host address, or an `externref` of the module's
+    choice; `xrefclash` compares counts, and they were equal. Now such
+    a pair stays apart (`xbrcopy`). No bench kernel loses a `BRCOPY`,
+    nor do 60 C, C++, Go and Rust programs (2,006 of them). Neither
+    clearing `t->last` in `xrefmatall` (a `nullref` alias as a block's
+    result gets there too) nor copying before the charge (the call's
+    collections come first) is enough. `tests/wast/gc/brmap.wast`.
