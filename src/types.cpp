@@ -1548,6 +1548,7 @@ static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
         t->final    = d->final;
         t->group    = c;
         t->ingroup  = k;
+        t->index    = f->m ? f->g+k : -1;
         t->nparams  = d->nparams;
         t->nresults = d->nresults;
         t->hash     = hash;

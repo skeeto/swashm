@@ -1484,6 +1484,183 @@ static void unit_typetwins()
     expect(both && registertype(s, both, 0)==c[0] && s->ntypes==2);
 }
 
+// A module of nothing but n function types, type i the one that number
+// from + i*step stands for, all different, and then the first three of
+// them again.
+static swashm_Module *unit_nummod(swashm_Arena perm, i32 n, i32 from,
+                                  i32 step)
+{
+    static u8 buf[1<<15];
+    UnitMod   b = {buf, 0, countof(buf), 0};
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&b, (u8)WASMHDR[i]);
+    }
+    umbegin(&b, 1);
+    umu32(&b, (u32)(n + 3));
+    for (i32 i = 0; i < n+3; i++) {
+        i32 num = from + i%n*step;
+        umbyte(&b, 0x60);
+        umbyte(&b, 6);
+        for (i32 k = 0; k < 6; k++) {
+            umbyte(&b, (u32)(0x7f - (num>>(2*k) & 3)));
+        }
+        umbyte(&b, 0);
+    }
+    umend(&b);
+    expect(b.len < b.cap);
+    swashm_Load r = swashm_load(&perm, swashm_Arena{},
+                                swashm_Str{buf, b.len}, 0);
+    expect(r.status == SWASHM_OK);
+    return r.module;
+}
+
+// Instances in one store for the two tests below: of a module of 1,000
+// types, twice; of one that has half of those, in the opposite order,
+// among types of its own; of the first module loaded again; and of one of
+// 100 of its types, numbers 100 to 199, whose last three are its first
+// ones again, at the indexes that they have in the first module. The host
+// registered three of the types before.
+struct UnitTypeOf {
+    swashm_Store    *s;
+    swashm_Instance *inst[5];
+    i64              room[5];   // the region that each left of its plan
+};
+
+static UnitTypeOf unit_typeofstore()
+{
+    enum { PERM = 6<<20 };
+    alignas(16) static byte perm[4*PERM];
+    alignas(64) static byte mem[4<<20];
+    static i32 const mods[4][3] = {
+        {1000, 0, 1}, {1000, 1500, -1}, {1000, 0, 1}, {100, 100, 1},
+    };
+    swashm_Module *l[4] = {};
+    for (i32 i = 0; i < 4; i++) {
+        swashm_Arena a = {perm + i*PERM, perm + (i+1)*PERM};
+        l[i] = unit_nummod(a, mods[i][0], mods[i][1], mods[i][2]);
+    }
+    swashm_Module *m[5] = {l[0], l[0], l[1], l[2], l[3]};
+    swashm_Arena region = {mem, mem + countof(mem)};
+    UnitTypeOf   r      = {};
+    r.s = swashm_newstore(&region, 0);
+    static i32 const nums[3] = {3, 700, 1200};
+    for (i32 i = 0; i < 3; i++) {
+        swashm_Type p[6];
+        for (i32 k = 0; k < 6; k++) {
+            p[k] = (swashm_Type)(0x7f - (nums[i]>>(2*k) & 3));
+        }
+        expect(swashm_newfunctype(r.s, p, 6, 0, 0) != 0);
+    }
+    swashm_Exec *x = swashm_newexec(r.s, 0);
+    for (i32 i = 0; i < 5; i++) {
+        u64           plan = m[i] ? planbytes(r.s, m[i]) : 0;
+        byte         *beg  = r.s->region.beg;
+        swashm_Result res  = swashm_instantiate(x, m[i], 0, 0);
+        expect(res.status == SWASHM_OK);
+        r.inst[i] = res.instance;
+        r.room[i] = (i64)plan - (i64)(r.s->region.beg - beg);
+    }
+    return r;
+}
+
+// swashm_moduletypeof gives a type's first index, as a search from index
+// 0 would, or -1, but searches nothing: a type put at index 0 too, where
+// it isn't, is still found at its own.
+static void unit_moduletypeof()
+{
+    UnitTypeOf u = unit_typeofstore();
+    for (i32 k = 0; k<5 && u.inst[k]; k++) {
+        swashm_Instance *inst  = u.inst[k];
+        static i32       first[2048];
+        for (i32 id = 0; id < u.s->ntypes; id++) {
+            first[id] = -1;
+        }
+        for (i32 i = inst->module->ntypes-1; i >= 0; i--) {
+            first[inst->types[i]->id] = i;
+        }
+        CanonType *zero    = inst->types[0];
+        b32        ok      = 1;
+        b32        decoyed = 1;
+        i32        n       = 0;
+        for (i32 id = 0; id < u.s->ntypes; id++) {
+            swashm_Type t = cvpublic(VT_CONCRETE | (u64)id<<CV_INDEX);
+            ok &= swashm_moduletypeof(inst, t) == first[id];
+            ok &= swashm_moduletypeof(inst, t & ~(swashm_Type)SWASHM_NONNULL)
+                  == first[id];
+            if (first[id] > 0) {
+                n++;
+                inst->types[0] = u.s->byid[id];
+                decoyed &= swashm_moduletypeof(inst, t) == first[id];
+                inst->types[0] = zero;
+            }
+        }
+        expect(ok && u.s->ntypes==1501);
+        expect(decoyed && n==(k==4 ? 99 : 999));
+        expect(k!=4 || inst->types[0]->index==100);     // it's there too
+        expect(swashm_moduletypeof(inst, SWASHM_FUNCREF) == -1);
+        expect(swashm_moduletypeof(inst, cvpublic(VT_CONCRETE |
+                                   (u64)u.s->ntypes<<CV_INDEX)) == -1);
+    }
+}
+
+// What an instance keeps for that: only the types that the store had
+// from the host, or from another module at another index, in space that
+// its plan had for registering them, each at most 32 steps into the
+// trie, also when their ids share their low bits: one module more has 14
+// types of the first one's, 64 apart.
+static void unit_foreign()
+{
+    enum { PERM = 6<<20 };
+    alignas(16) static byte perm[PERM];
+    UnitTypeOf       u    = unit_typeofstore();
+    swashm_Module   *m    = unit_nummod(swashm_Arena{perm, perm+PERM}, 14,
+                                        896, -64);
+    swashm_Exec     *x    = swashm_newexec(u.s, 0);
+    swashm_Instance *last = swashm_instantiate(x, m, 0, 0).instance;
+    static i32 const want[6]  = {2, 2, 499, 2, 97, 14};
+    static i32 const least[6] = {0, 0, 8, 0, 6, 6};     // the longest path
+    static i32 const most[6]  = {1, 1, 12, 1, 9, 12};
+    for (i32 k = 0; k < 6; k++) {
+        swashm_Instance *inst = k<5 ? u.inst[k] : last;
+        expect(inst != 0);
+        if (!inst) {
+            return;
+        }
+        i32 n     = 0;
+        i32 depth = 0;
+        b32 ok    = 1;
+        for (i32 i = 0; i < inst->module->ntypes; i++) {
+            CanonType *c = inst->types[i];
+            if (inst->module->types[i].canon != i) {
+                continue;
+            } else if (typehint(inst, c) >= 0) {
+                ok &= typehint(inst, c)==i && !*foreignslot(inst, c->id);
+                continue;
+            }
+            n++;
+            i32 steps = 0;
+            i32 e     = inst->foreignroot;
+            for (u32 key = c->id; e && inst->foreign[e-1].index!=i;) {
+                e = inst->foreign[e-1].child[key & 1];
+                key >>= 1;
+                steps++;
+            }
+            ok   &= e != 0;
+            depth = steps>depth ? steps : depth;
+        }
+        expect(ok && n==want[k] && depth>=least[k] && depth<=most[k]);
+        expect(k==5 || u.room[k]>=0);
+    }
+
+    // It only reads, so it works while a debug hook has the store
+    CanonType *c = u.inst[2]->types[999];
+    expect(typehint(u.inst[2], c) < 0);
+    u.s->magic = M_DEBUGLOCK;
+    expect(swashm_moduletypeof(u.inst[2], cvpublic(VT_CONCRETE |
+                               (u64)c->id<<CV_INDEX)) == 999);
+    u.s->magic = M_STORE;
+}
+
 static void unit_storeinit()
 {
     swashm_Arena   region = storeregion(4<<20);
@@ -3619,6 +3796,8 @@ static void unit_store()
     unit_typeonce();
     unit_typemap();
     unit_typetwins();
+    unit_moduletypeof();
+    unit_foreign();
     unit_storeinit();
     unit_storeoom();
     unit_storecall();

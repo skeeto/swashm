@@ -1410,18 +1410,8 @@ swashm_Field swashm_modulefield(swashm_Module *m, swashm_Size typeidx,
 swashm_Size swashm_moduletypeof(swashm_Instance *inst, swashm_Type t)
 {
     using namespace swashm_internal;
-    u64 cv = cvform(t);
-    if (!isinstance(inst) || (cv & 0xff)!=VT_CONCRETE) {
-        return -1;
-    }
-    u64            id = cv >> CV_INDEX;
-    swashm_Module *m  = inst->module;
-    for (i32 i = 0; i < m->ntypes; i++) {
-        if (inst->types[i] && inst->types[i]->id==id) {
-            return i;
-        }
-    }
-    return -1;
+    CanonType *c = isinstance(inst) ? cvtype(inst->store, cvform(t)) : 0;
+    return c ? typeindex(inst, c) : -1;
 }
 
 unsigned long long swashm_i31(int v)

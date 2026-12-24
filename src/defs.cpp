@@ -1020,6 +1020,9 @@ struct CanonType {              // one canonical defined type, per store
                                         //   fields, 1 for an array; 0
     i32           pslots, rslots;   // slot counts, v128 counted twice
     i32           ptraced, rtraced; // DT_FUNC: GC-traced params, results
+    i32           index;        // its type index in the module that
+                                //   registered it, -1 for a host's type:
+                                //   where typeindex looks first
     u64          *vals;         // canonical value types, params then
                                 //   results; the fields' storage types
                                 //   with CV_MUT for DT_STRUCT, DT_ARRAY.
@@ -1588,6 +1591,15 @@ struct alignas(8) FuncObj {     // 8-aligned on every host: funcword checks
     u32              id;        // its index in the store's funcs (funcword),
 };                              //   last, so run()'s offsets stay M15's
 
+// A type of an instance's module that the store had already, registered
+// from another module at another index, or by the host (typeindex). The
+// others need no such entry. A binary trie by the type's id, from its
+// low bit.
+struct ForeignType {
+    i32 index;                  // the type's first index in the module
+    i32 child[2];               // entries + 1, 0 for none
+};
+
 struct InstanceObj {
     u32              magic;     // M_INSTANCE
     i32              state;     // SWASHM_READY, INITIALIZING, FAILED
@@ -1611,6 +1623,8 @@ struct InstanceObj {
                                 //   index in GcHeap.spans, or -1 (lazy)
     u8              *dbgsites;  // M14, debug modules: per site, its marks
                                 //   (SWASHM_MARK_*); PROBE reads them
+    ForeignType     *foreign;   // for swashm_moduletypeof (typeindex): 0
+    i32              foreignroot;   //   without any; its first, + 1
 };
 
 struct ExecObj {

@@ -1418,6 +1418,7 @@ struct CanonType {              // one canonical defined type, per store
     i32           ingroup;      // position within the group
     i32           nparams, nresults;
     i32           pslots, rslots;   // slot counts, v128 counted twice
+    i32           index;        // in the module that registered it (§7.10)
     u64          *vals;         // canonical value types, params then results
     u64          *cvs;          // the same as types of the store
     u64           hash;         // of the whole rec group
@@ -1699,6 +1700,8 @@ struct swashm_Instance {
     swashm_Tag     **tags;
     u8              *elemdropped;   // one bit per segment
     u8              *datadropped;
+    ForeignType     *foreign;   // types registered from elsewhere (§7.10)
+    i32              foreignroot;
 };
 
 struct swashm_Func {            // 8-aligned, so funcref words end in 00
@@ -4070,6 +4073,24 @@ read. `swashm.h`'s "Debugging" governs; §13 record 54 has the choices.
   read of `inst->types`, which `build` fills, where `storetype`
   registers and so is refused in the hook. An exnref is read with `exntag` and `exnargs`; a boxed
   host reference is opaque.
+- **A store type's index** (`swashm_moduletypeof`, `typeindex`). An
+  instance has no index by id: at 4 bytes a type, every host would pay
+  for a call that few make. Instead a type keeps the index at which it
+  was registered (`CanonType.index`, in what was padding on 64-bit
+  hosts), which holds in every instance of that module. `inst->types`
+  tells whether it holds in this one, whose module may have the type
+  there again, so its `canon` is the answer. Only the types that the
+  store had from the host, or from another module at another index, are
+  listed per instance (`ForeignType`), in a trie by id of at most 32
+  steps. Their 12 bytes are in what `canonbytes` counted for registering
+  them, so no bound grows, and `build` looks for them in 3 ns a type.
+  Weighed against it:
+  - an index for debug-loaded modules alone: but hosts print the GC
+    values of any module;
+  - a binary search by id: ids rise with the indexes only among the types
+    that one module registered;
+  - a search by hash: it would take one without the store's ids, kept
+    for every type of every module and store.
 - **Small readers.** The event's `marks` (the site's, as the stop
   read them); `swashm_debugmark` with -1 reads; `swashm_funcinfo` (a
   function's defining instance, index and name) and `swashm_funcof`
@@ -4587,7 +4608,7 @@ contract).
 | `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected; M14's three `PROBE` cases |
 | `unit_fuel.inc` | charge sites, `FUEL` splits, `need`, slices, interrupts |
-| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks; 1,024 linker names of one 0.5.0 hash (`unit_linkcollide`); a module's types registered by a call per import (`unit_typeonce`, `unit_typemap`), and two modules of types of one hash (`unit_typetwins`) |
+| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks; 1,024 linker names of one 0.5.0 hash (`unit_linkcollide`); a module's types registered by a call per import (`unit_typeonce`, `unit_typemap`), two modules of types of one hash (`unit_typetwins`), and a type's index found again (`unit_moduletypeof`, `unit_foreign`) |
 | `unit_memref.inc` | the memory, table, reference, global, select and copy handlers, and `bulk.cpp`, on hand-linked IR |
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
@@ -16112,3 +16133,10 @@ Additions from the review of this design, binding on implementers:
     (§11.8), 4 bytes a struct or array type, and a call takes 5 ns. An
     id before the display would move what casts and collectors index, and
     `GT_INFO` has no room for one. `unit_gccanon`.
+  - **`swashm_moduletypeof` searched the instance's types** from the
+    first, since M16: 0.3 ms for the last of 200,000, for each object
+    that a debugger names. Now it looks where the type says that the
+    module which registered it has it, then among the types that the
+    store had from elsewhere (§7.10, with what else was weighed): 3 ns,
+    or 0.3 µs where all 200,000 are such. `unit_moduletypeof`,
+    `unit_foreign`.

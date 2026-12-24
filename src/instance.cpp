@@ -510,6 +510,47 @@ static CanonType *registertype(swashm_Store *s, swashm_Module *m, i32 typeidx)
     return map[typeidx];
 }
 
+// The slot of inst's foreign type of this id: its entry's, or the empty
+// child where it would go. Two ids part within 32 steps.
+static i32 *foreignslot(swashm_Instance *inst, u32 id)
+{
+    i32 *slot = &inst->foreignroot;
+    for (u32 key = id; *slot; key >>= 1) {
+        ForeignType *f = inst->foreign + *slot - 1;
+        if (inst->types[f->index]->id == id) {
+            break;
+        }
+        slot = f->child + (key & 1);
+    }
+    return slot;
+}
+
+// The first index of store type c in inst's module, if c tells where to
+// look: a module's types that no other module and no host registered
+// first are where CanonType.index says, in each of its instances. Else -1.
+static i32 typehint(swashm_Instance *inst, CanonType *c)
+{
+    swashm_Module *m = inst->module;
+    i32            i = c->index;
+    return i>=0 && i<m->ntypes && inst->types[i]==c ? m->types[i].canon : -1;
+}
+
+// The first index of store type c in inst's module, or -1, without a
+// write or a search of the module: for swashm_moduletypeof.
+static i32 typeindex(swashm_Instance *inst, CanonType *c)
+{
+    i32 i = typehint(inst, c);
+    if (i < 0) {
+        i32 f = *foreignslot(inst, c->id);
+        i = f ? inst->foreign[f-1].index : -1;
+    }
+    return i;
+}
+
+// build has room for a ForeignType in what canonbytes counted for
+// registering that type: the store had it already.
+static_assert(sizeof(ForeignType) < sizeof(CanonType));
+
 // Phase 2, after the sizing check and the hook: register the types and
 // build the instance and its objects. Nothing here can fail.
 static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
@@ -545,6 +586,20 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
     for (i32 i = 0; i < m->ntypes; i++) {
         inst->types[i] = p->map[i];
     }
+
+    // The types that typehint misses, for typeindex
+    i32 nforeign = 0;
+    for (i32 i = 0; i < m->ntypes; i++) {
+        nforeign += m->types[i].canon==i && typehint(inst, inst->types[i])<0;
+    }
+    inst->foreign = nforeign ? take<ForeignType>(a, nforeign) : 0;
+    for (i32 i = 0, n = 0; n < nforeign; i++) {
+        if (m->types[i].canon==i && typehint(inst, inst->types[i])<0) {
+            inst->foreign[n].index = i;
+            *foreignslot(inst, inst->types[i]->id) = ++n;
+        }
+    }
+
     if (gcmodule(m)) {
         inst->gcrecs = take<u32>(a, m->ntypes);
         for (i32 i = 0; i < m->ntypes; i++) {
