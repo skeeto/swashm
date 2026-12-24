@@ -505,7 +505,33 @@ if(SWASHM_TOOLS AND SWASHM_TESTS AND SWASHM_WAT2WASM)
     swashm_runtest(refs-nullextern 0 "i32 1\n" ${w} next null)
     swashm_runtest(refs-list 0 "export \"nt\" func [[][]] -> [[][(]ref [$]1[)][]]\n(export [^\n]*\n)*export \"nofunc\" func [[][]] -> [[]nullfuncref[]]\nexport \"callr\" func [[][(]ref null [$]1[)][]] -> [[]i32[]]\n(export [^\n]*\n)*"
                    -l ${w})
+
+    # GC values (M11), and what an externref or an anyref of the other
+    # hierarchy holds
+    set(v3wasm ${CMAKE_CURRENT_BINARY_DIR}/swashm-run-v3.wasm)
+    add_custom_command(OUTPUT ${v3wasm}
+      COMMAND ${SWASHM_WASM_TOOLS} parse
+              ${CMAKE_CURRENT_SOURCE_DIR}/swashm-run-v3.wat -o ${v3wasm}
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/swashm-run-v3.wat VERBATIM)
+    add_custom_target(swashm-run-v3-wasm ALL DEPENDS ${v3wasm})
+    set(w ${v3wasm})
+    swashm_runtest(gc-abstract 0 "anyref struct\neqref i31 3\ni31ref i31 -5\nstructref struct\narrayref array\n"
+                   ${w} abstract)
+    swashm_runtest(gc-nulls 0 "anyref null\nnullref null\n[(]ref null [$]0[)] null\n"
+                   ${w} nulls)
+    swashm_runtest(gc-concrete 0 "[(]ref [$]0[)] struct\n[(]ref [$]1[)] array\n[(]ref [$]2[)] func\n"
+                   ${w} concrete)
+    swashm_runtest(gc-in 0 "anyref 42\n" ${w} in 42)
+    swashm_runtest(gc-in-max 0 "anyref 1073741823\n" ${w} in 0x3fffffff)
+    swashm_runtest(gc-in-big 0 "anyref extern\n" ${w} in 0x40000000)
+    swashm_runtest(gc-in-huge 0 "anyref extern\n" ${w} in 0x3fffffffffffffff)
+    swashm_runtest(gc-out 0 "externref struct\nexternref i31 6\n" ${w} out)
+    swashm_runtest(gc-null 0 "i32 1\ni32 1\n" ${w} isnull null null)
+    swashm_runtest(gc-badarg 2 "swashm-run: argument \"5\" is not anyref\n"
+                   ${w} isnull 5 null)
+    swashm_runtest(gc-list 0 "export \"tab\" table eqref 1\nexport \"glob\" global anyref\nexport \"abstract\" func [[][]] -> [[]anyref eqref i31ref structref arrayref[]]\nexport \"nulls\" func [[][]] -> [[]anyref nullref [(]ref null [$]0[)][]]\n(export [^\n]*\n)*"
+                   -l ${w})
   else()
-    message(STATUS "swashm: no wasm-tools, no run/refs-* tests")
+    message(STATUS "swashm: no wasm-tools, no run/refs-* or run/gc-* tests")
   endif()
 endif()

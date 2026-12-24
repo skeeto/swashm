@@ -25,8 +25,11 @@
 // references as null where nullable, or for extern references a payload
 // integer. Each result prints on its own line, as its type and value:
 // floats with their bits, so "f32 1.5 0x3fc00000"; function references
-// as func or null, so "(ref null $0) func". Types print as -l lists
-// them, concrete indexes relative to the module.
+// as func or null, so "(ref null $0) func"; GC references as null,
+// struct, array or i31 and its value, so "anyref i31 -5"; host
+// references as their payload, but in an anyref one of 2^30 or more only
+// as extern. Types print as -l lists them, concrete indexes relative to
+// the module.
 //
 // Imports from the module "host" are provided:
 //   print: [i32 ptr, i32 len] -> []   write caller memory 0 to stdout
@@ -319,6 +322,12 @@ static Str heapname(swashm_Type t)
     case SWASHM_NULLFUNCREF:   return "nofunc";
     case SWASHM_NULLEXTERNREF: return "noextern";
     case SWASHM_NULLEXNREF:    return "noexn";
+    case SWASHM_ANYREF:        return "any";
+    case SWASHM_EQREF:         return "eq";
+    case SWASHM_I31REF:        return "i31";
+    case SWASHM_STRUCTREF:     return "struct";
+    case SWASHM_ARRAYREF:      return "array";
+    case SWASHM_NULLREF:       return "none";
     }
     return {};
 }
@@ -406,6 +415,12 @@ static void printtype(Buf *b, swashm_Type t)
     case SWASHM_NULLFUNCREF:   print(b, "nullfuncref");    return;
     case SWASHM_NULLEXTERNREF: print(b, "nullexternref");  return;
     case SWASHM_NULLEXNREF:    print(b, "nullexnref");     return;
+    case SWASHM_ANYREF:        print(b, "anyref");         return;
+    case SWASHM_EQREF:         print(b, "eqref");          return;
+    case SWASHM_I31REF:        print(b, "i31ref");         return;
+    case SWASHM_STRUCTREF:     print(b, "structref");      return;
+    case SWASHM_ARRAYREF:      print(b, "arrayref");       return;
+    case SWASHM_NULLREF:       print(b, "nullref");        return;
     }
     Str heap = heapname(t);
     if (!heap.data) {
@@ -421,27 +436,50 @@ static void printtype(Buf *b, swashm_Type t)
     print(b, ")");
 }
 
+// What a value came from: its store, and its module, whose types say
+// whether a concrete reference is a function's. Null for host functions'
+// numeric arguments.
+struct Origin {
+    swashm_Store  *store;
+    swashm_Module *module;
+};
+
 // A reference value: func or null for function references (never the
-// host's pointer, which varies from run to run), an externref's payload
-static void printref(Buf *b, swashm_Val v)
+// host's pointer, which varies from run to run), a host reference's
+// payload, and what a GC reference names. An externref may hold a GC
+// value, and an anyref a host reference.
+static void printref(Buf *b, Origin o, swashm_Type shown, swashm_Val v)
 {
     swashm_Type heap = v.type & ~(swashm_Type)SWASHM_NONNULL;
-    if (heap==SWASHM_EXTERNREF || heap==SWASHM_NULLEXTERNREF) {
-        if (v.as.ref) {
-            printu64(b, swashm_externpayload(v.as.ref));
-        } else {
-            print(b, "null");
-        }
-    } else if (heap==SWASHM_EXNREF || heap==SWASHM_NULLEXNREF) {
-        print(b, v.as.ref ? Str("exn") : "null");
-    } else {
+    b32 func = heap==SWASHM_FUNCREF || heap==SWASHM_NULLFUNCREF;
+    if (v.type & SWASHM_CONCRETE) {
+        swashm_Size idx = (swashm_Size)(shown >> 32);
+        func = swashm_moduletype(o.module, idx).kind == SWASHM_DEF_FUNC;
+    }
+    if (func) {
         print(b, v.as.func ? Str("func") : "null");
+    } else if (!v.as.ref) {
+        print(b, "null");
+    } else if (heap==SWASHM_EXNREF || heap==SWASHM_NULLEXNREF) {
+        print(b, "exn");
+    } else if ((v.as.ref & 3) == 2) {
+        printu64(b, swashm_externpayload(v.as.ref));
+    } else {
+        switch (swashm_gckind(o.store, v.as.ref)) {
+        case SWASHM_GC_STRUCT: print(b, "struct");      break;
+        case SWASHM_GC_ARRAY:  print(b, "array");       break;
+        case SWASHM_GC_HOST:   print(b, "extern");      break;
+        case SWASHM_GC_I31:
+            print(b, "i31 ");
+            printi64(b, swashm_i31value(v.as.ref, 1));
+        }
     }
 }
 
 // A value, its type printed as shown: the declared type, which a
 // result's type equals exactly but with a module-relative index.
-static void printval(Buf *b, Arena scratch, swashm_Type shown, swashm_Val v)
+static void printval(Buf *b, Arena scratch, Origin o, swashm_Type shown,
+                     swashm_Val v)
 {
     printtype(b, shown);
     print(b, " ");
@@ -474,7 +512,7 @@ static void printval(Buf *b, Arena scratch, swashm_Type shown, swashm_Val v)
     } break;
     default:
         if (heapname(v.type).data) {
-            printref(b, v);
+            printref(b, o, shown, v);
         } else {
             printhex(b, v.as.i64, 16);
         }
@@ -569,7 +607,7 @@ static i32 hostprintval(swashm_Call *c)
     case SWASHM_F32: v.as.f32 = (u32)c->slots[0];       break;
     default:         v.as.f64 = c->slots[0];            // i64 too
     }
-    printval(h->out, h->scratch, v.type, v);
+    printval(h->out, h->scratch, {}, v.type, v);
     return SWASHM_OK;
 }
 
@@ -986,7 +1024,7 @@ static i32 run(Arena a, Str *argv, i32 argc)
     r = swashm_call(x, f, args, sig.nparams, results, sig.nresults);
     if (r.status == SWASHM_OK) {
         for (i32 i = 0; i < sig.nresults; i++) {
-            printval(out, a, msig.results[i], results[i]);
+            printval(out, a, {s, m}, msig.results[i], results[i]);
         }
     } else {
         printfailure(err, "", r);

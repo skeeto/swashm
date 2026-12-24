@@ -279,6 +279,8 @@ tools/swashm-run-start.wat
                         run/start-*'s, whose start function prints
 tools/swashm-run-refs.wat
                         run/refs-*'s typed references, by wasm-tools (M9)
+tools/swashm-run-v3.wat
+                        run/gc-*'s GC values, by wasm-tools
 tools/remote/           scripts for the remote host matrix (§9.6)
 wasi/                   swashm-wasi, a WASI preview 1 host on the public
                         API alone, under SWASHM_WASI: wasi.cpp the
@@ -17014,3 +17016,9 @@ Additions from the review of this design, binding on implementers:
     export or its arguments were then wrong, since M4: those three ways
     out wrote their message and left the output buffer behind. All now
     leave through `leave`, which writes the output first. `run/start-*`.
+  - **`swashm-run` didn't know GC types**, since M11. It listed `anyref`
+    as `type0x000000000000006e` and printed its values as raw words,
+    called a struct `func`, read a GC value in an `externref` as the
+    host's payload, and took no `null` for a GC parameter. Now it prints
+    what `swashm_gckind` says, and asks `swashm_moduletype` whether a
+    concrete type is a function's. `run/gc-*`.
