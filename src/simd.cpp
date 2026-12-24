@@ -408,7 +408,10 @@ CHEAP void v128store64lane(u8 *p, u64 *v, i32 k) { storelane(p, v, 8, k); }
 // AArch64 has the byte table lookups the two ops are: tbl gives 0 for an
 // index past its table, and tbx leaves that byte alone, so a then b is
 // tbl on a, then tbx on b with the indexes less 16 (wrapping below 0, out
-// of range). Elsewhere, byte by byte.
+// of range). x86 with SSSE3 has pshufb, which gives 0 for an index of 128
+// or more and else the byte that its low 4 bits name. Adding 0x70 takes
+// 16 to 143 past 127, and the or keeps the rest there. Elsewhere, byte by
+// byte.
 #if SIMDA64
 static u8x16 tbl(u8x16 t, u8x16 x)
 {
@@ -422,6 +425,12 @@ static u8x16 tbx(u8x16 r, u8x16 t, u8x16 x)
     asm ("tbx %0.16b, {%1.16b}, %2.16b" : "+w"(r) : "w"(t), "w"(x));
     return r;
 }
+#elif defined(__SSSE3__)
+static u8x16 pshufb(u8x16 t, u8x16 x)
+{
+    using c8x16 = char __attribute((vector_size(16)));
+    return (u8x16)__builtin_ia32_pshufb128((c8x16)t, (c8x16)x);
+}
 #endif
 
 OUTLINE void i8x16shuffle(u64 *d, u64 *a, u64 *b, u8 *idx)
@@ -431,6 +440,11 @@ OUTLINE void i8x16shuffle(u64 *d, u64 *a, u64 *b, u8 *idx)
     __builtin_memcpy(&x, idx, 16);
     x &= 31;
     st8(d, tbx(tbl(ld8(a), x), ld8(b), x - 16));
+    #elif defined(__SSSE3__)
+    u8x16 x;
+    __builtin_memcpy(&x, idx, 16);
+    x &= 31;
+    st8(d, pshufb(ld8(a), x + 0x70) | pshufb(ld8(b), x - 16));
     #else
     u8 s[32];
     __builtin_memcpy(s,    a, 16);
@@ -447,6 +461,9 @@ OUTLINE void i8x16swizzle(u64 *d, u64 *a, u64 *b)
 {
     #if SIMDA64
     st8(d, tbl(ld8(a), ld8(b)));
+    #elif defined(__SSSE3__)
+    u8x16 x = ld8(b);
+    st8(d, pshufb(ld8(a), (x + 0x70) | x));
     #else
     u8x16 s = ld8(a);
     u8x16 x = ld8(b);

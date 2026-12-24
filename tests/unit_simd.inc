@@ -21,7 +21,8 @@
 //   scalar operands carry garbage in their upper halves.
 // - The helpers that work on whole vectors where numeric.cpp has a scalar
 //   one, against that one to the bit, NaN payloads included, on every
-//   pair of float edges; saturating bytes on every pair.
+//   pair of float edges; saturating bytes on every pair, and swizzles and
+//   shuffles by every index.
 // - Hand-computed vectors for the edges the spec singles out: saturation,
 //   the minimum's abs, q15mulr's one overflow, dot's wrap, narrowing,
 //   trunc_sat's clamps and NaN, min/max of ±0 and NaN, pmin/pmax's
@@ -833,8 +834,8 @@ static void unit_simd_nanorder(MrEnv *e)
 // Whole-vector helpers to the bit, where unit_simd_ref takes any NaN and
 // random lanes: min, max and rounding against numeric.cpp's helpers on
 // every pair of float edges, each in every lane, saturating bytes on
-// every pair, and lane loads at every lane, the destination apart and on
-// each operand.
+// every pair, byte shuffles by every index in every lane, and lane loads
+// at every lane, the destination apart and on each operand.
 typedef void SimdBin(u64 *, u64 *, u64 *);
 typedef void SimdLoadLane(u64 *, u64 *, u8 *, i32);
 
@@ -909,6 +910,26 @@ static void unit_simd_exact(MrEnv *e)
         }
         simdbin(e, IR_I8X16ADDSATS, i8x16addsats, a, b, sum);
         simdbin(e, IR_I8X16SUBSATS, i8x16subsats, a, b, dif);
+    }
+
+    SimdV a = {}, b = {};
+    for (i32 i = 0; i < 16; i++) {
+        simdput(&a, 1, i, (u64)(0xa0 + i));
+        simdput(&b, 1, i, (u64)(0xb0 + i));
+    }
+    for (i32 t = 0; t < 256; t++) {
+        SimdV idx = {}, swizzle = {}, shuffle = {};
+        for (i32 i = 0; i < 16; i++) {
+            i32 x = (t + i) & 255;
+            simdput(&idx, 1, i, (u64)x);
+            simdput(&swizzle, 1, i, (u64)(x<16 ? 0xa0 + x : 0));
+            simdput(&shuffle, 1, i, (u64)(0xa0 + (x & 31)));
+        }
+        simdbin(e, IR_I8X16SWIZZLE, i8x16swizzle, a, idx, swizzle);
+        expect(simdeq(simdv(e, IR_I8X16SHUFFLE, a, b, idx), shuffle));
+        SimdV d = b;
+        i8x16shuffle(d.s, a.s, d.s, (u8 *)idx.s);
+        expect(simdeq(d, shuffle));
     }
 
     SimdLoadLane *loads[] = {

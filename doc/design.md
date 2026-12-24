@@ -3948,6 +3948,13 @@ The recipes are EX §1, verified there. Summary:
   lane loads select the new lane (`setlaneW`) rather than store it: a
   16-byte load of bytes just stored in parts can't be forwarded from the
   stores and waits for them, some 20 cycles on x86.
+- **Byte lookups.** `i8x16.shuffle` and `i8x16.swizzle` are `tbl` and
+  `tbx` on little-endian AArch64, and `pshufb` on x86 where the compiler
+  may use SSSE3: with `-mssse3` or `-march=x86-64-v2`, and on Macs by
+  default. Elsewhere they are loops over 16 bytes. x86-64 by itself lacks
+  SSSE3, so a default build for Linux or Windows gains nothing. There a
+  swizzle takes 44 cycles on the i9 with GCC and 317 with clang, against 7
+  (`bench/baseline.md`).
 - **Builtins.** `__builtin_shufflevector` needs GCC 12. Clang-only
   elementwise builtins sit behind `__has_builtin` with portable
   fallbacks.
@@ -11270,7 +11277,8 @@ Additions from the review of this design, binding on implementers:
     recur (pe64 852, pe32 809 indirect branches), and frames are as
     before except pe32 160 to 192 B. On little-endian AArch64, shuffle
     and swizzle use `tbl`/`tbx` inline asm; other targets keep the
-    byte loop. `tests/wast/fused_simd.wast` covers every fused form in
+    byte loop (after 0.5.0, x86 with SSSE3 uses `pshufb`, §7.9).
+    `tests/wast/fused_simd.wast` covers every fused form in
     both modes. The dispatch baselines were re-recorded (+30 to +41).
     The `simd` kernel went from 1.41 s to 0.76 s (native 0.046 s).
 - **M4:** hardening and embedding. Four agents: runner
@@ -17510,3 +17518,11 @@ Additions from the review of this design, binding on implementers:
     once was more code, took 3 ms for any number, and did nothing for
     `swashm_debugframes`. `unit_offmarks` holds a lookup to a step's pairs,
     and `test_tracesites` has a long function too.
+  - **`i8x16.swizzle` and `shuffle` were loops over the bytes on x86**,
+    since M3: 44 cycles a swizzle on the i9 with GCC and 317 with clang,
+    41 and 26 a shuffle. Now both are `pshufb` where the compiler may use
+    SSSE3 (§7.9), for 7 to 8 cycles, and the `simd` kernel, which
+    shuffles, runs 1.2 to 1.4 times as fast. A default x86-64 build gains
+    nothing. `i8x16.relaxed_swizzle` is the same op, and gives what it did
+    for every index. `unit_simd_exact` tries each in each lane, but a
+    build without SSSE3 tests the loops: no regular run has it.

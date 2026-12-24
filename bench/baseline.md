@@ -1302,3 +1302,24 @@ design §7.7 has the inline forms. `simd*` was over the limit with clang,
 5.6x in the same runs and at 9253d8dd too, until the debug probe's atomic
 load left `run()`: since then `simd*` takes 3.3x there and `simdmix*`
 3.1x (best of 7).
+
+
+## Byte lookups on x86 (after 0.5.0)
+
+`i8x16.swizzle` and `i8x16.shuffle` are `pshufb` where the compiler may
+use SSSE3 (design §7.9): with `-mssse3` or `-march=x86-64-v2`, and on Macs
+by default. A default x86-64 build for Linux or Windows keeps the loops
+over 16 bytes, so it gains nothing: its times are those before the arrow
+at `-mssse3`, to 1%. On biron, pinned to a P-core at 4.97 GHz and
+otherwise idle, best of 21, in cycles: an instruction with its dispatch,
+in a chain of 16, and 16 bytes of a hex encoder, which has two of each. A
+`v128.xor` in such a chain takes 7. `simd*` is in milliseconds at n 1000:
+
+| build | swizzle | shuffle | hex | simd* |
+|---|---:|---:|---:|---:|
+| GCC 16 `-mssse3` | 44 → 7 | 41 → 8 | 180 → 51 | 312 → 232 |
+| GCC 16 `-march=x86-64-v2` | 44 → 7 | 41 → 8 | 180 → 54 | 307 → 226 |
+| clang 23 `-mssse3` | 317 → 7 | 26 → 8 | 687 → 49 | 332 → 271 |
+| clang 23 `-march=x86-64-v2` | 317 → 7 | 26 → 8 | 681 → 56 | 210 → 155 |
+
+`simdmix*` has no such instruction and stays the same.
