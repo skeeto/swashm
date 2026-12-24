@@ -1,9 +1,11 @@
 // fuzz_eh.cpp: exceptions and the exception heap (§9.5, §11.7)
 //
 // Input: smith's bytes (fuzz/smith.cpp) with every 3.0 feature,
-// SMITH_M10 included, then the harness's: whether reentry uses the
-// caller's exec, the sliced run's slice and interrupt rate, and the
-// calls. The module loads plainly (swashm_testset) and optimized, and
+// SMITH_M10 included, and SHAPES (smith_shape.cpp), then the harness's:
+// whether reentry uses the caller's exec, the sliced run's slice and
+// interrupt rate, and the calls. The module loads plainly
+// (swashm_testset) and optimized, both without SWASHM_F_GC, so that
+// exnref locals are translated as such modules have them (§11.7), and
 // runs up to four times, each in its own store, reentering on a side exec:
 //   P  plain, each of instantiation and the calls under CALLFUEL;
 //   O  optimized, the same;
@@ -23,10 +25,11 @@
 //      smith's code alone rarely makes;
 //   C  as S, and with S, but collecting its heap at every stop, until
 //      that has cost STOPWORK (smith.cpp's Slicer.collect), the stopped
-//      frames' reference maps and arguments then roots; the same calls,
-//      until either run stops for good or a nested call stops (fuel
-//      alone may differ: a collection moves later ones' timing and
-//      debt).
+//      frames' reference maps and arguments then roots; with SHAPES at
+//      FINE more stops a call, one charge after another (Slicer.fine);
+//      the same calls, until either run stops for good or a nested call
+//      stops (fuel alone may differ: a collection moves later ones'
+//      timing and debt).
 // After instantiation and after each call, every run collects its heap
 // (swashm_testcollect, which charges nothing; all of them, so that their
 // heaps and the fuel of later collections stay in step). For half the
@@ -47,7 +50,8 @@
 //   - no run's instantiation or call does work that its fuel doesn't pay
 //     for (smith.cpp's checksteps): a throw's search, a collection;
 //   - Result.exn names a live exception (smith.cpp's outcome), and so
-//     does every non-null exnref result;
+//     does every non-null exnref result; and no call ends in
+//     SWASHM_TRAP_INTERNAL, as throwing one that was freed does;
 //   - with collections in host functions: as many in each run, and a
 //     host function's live exnref argument stays live across one
 //     (smith.cpp's hostexnrethrow), so a frame root the collector
@@ -73,7 +77,9 @@
 //     exception the host made outside any host function, which no root
 //     holds, after a collection.
 // Seeds: any bytes; fuzz/corpus/fuzz_eh's have the lead byte's bit 6
-// (M10) set, picked so that every 3.0 feature and instruction appears.
+// (M10) set, picked so that every 3.0 feature and instruction appears;
+// fuzz/regress/fuzz_eh/shape-set finds a br fused with the copy of a
+// local.set before it, as fuzz_gc's does.
 // Owner: M10 tests.
 //
 // This is free and unencumbered software released into the public domain.
@@ -82,6 +88,7 @@
 #include <string.h>
 #include "../swashm.h"
 #include "../swashm_test.h"
+#define SMITH_MUTATOR               // smith.cpp's LLVMFuzzerCustomMutator
 #include "smith.cpp"
 
 enum {
@@ -327,7 +334,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig cfg = {};
-    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10 |
+                   SMITH_SHAPES;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *mp = loadsmith(&a, sm.wasm, sm.len, 1);
@@ -380,6 +388,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     Stream tc  = ts;                    //   draws stay as they were
     Slicer slc = sl;                    // C's slicer: S's, collecting
     slc.collect = SC_EXN;
+    slc.fine    = sm.features&SMITH_SHAPES ? FINE : 0;
     Slicer *slicers[] = {0, 0, &sl, &slc};
     check(setup(&p.r, regionblock(0), mp, &rc)==SETUP_OK, "setup failed: P");
     check(setup(&o.r, regionblock(1), mo, &rc)==SETUP_OK, "setup failed: O");

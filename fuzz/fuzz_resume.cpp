@@ -1,9 +1,10 @@
 // fuzz_resume.cpp: sliced, interrupted and yielding runs (§9.5)
 //
-// Input: smith's bytes (fuzz/smith.cpp), then the harness's: the exec's
-// slice, the pieces fuel comes in, how often to interrupt, and the
-// calls. The module loads once, optimized, and runs twice, each in its
-// own store, reentering on a side exec (whose stops become traps):
+// Input: smith's bytes (fuzz/smith.cpp), SHAPES included
+// (smith_shape.cpp), then the harness's: the exec's slice, the pieces
+// fuel comes in, how often to interrupt, and the calls. The module loads
+// once, optimized, and runs twice, each in its own store, reentering on
+// a side exec (whose stops become traps):
 //   A  the reference: yields don't stop, no interrupts, and each of
 //      instantiation and the calls gets CALLFUEL at once;
 //   B  the slice from the input (1 to 2^16 or the default), yields that
@@ -38,6 +39,7 @@
 #include <string.h>
 #include "../swashm.h"
 #include "../swashm_test.h"
+#define SMITH_MUTATOR               // smith.cpp's LLVMFuzzerCustomMutator
 #include "smith.cpp"
 
 static void differ(char const *what, Outcome *a, Outcome *b, i32 call)
@@ -80,7 +82,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig    cfg = {};
-    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10 |
+                   SMITH_SHAPES;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, 0);

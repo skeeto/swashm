@@ -197,7 +197,7 @@ static i32 recsuper(Module *m, Src *s, i32 first, Type *t)
 // the tags that take them
 static void genrecfuncs(Module *m, Src *s)
 {
-    if (!m->nrec) {
+    if (!m->nrec && !(m->features & SMITH_SHAPES)) {
         return;
     }
     Type fold = {};                 // genfold's, sure of its place then
@@ -206,6 +206,9 @@ static void genrecfuncs(Module *m, Src *s)
     fold.nr   = 1;
     fold.r[0] = T_I64;
     addtype(m, fold);
+    if (!m->nrec) {
+        return;
+    }
     for (i32 i = 0; i < m->nrec; i++) {
         Type t     = recfunc(m, s, !i && m->ntags);
         i32  super = recsuper(m, s, m->recbase, &t);

@@ -1,13 +1,14 @@
 // fuzz_gc.cpp: GC and the GC heap (§9.5, §11.8)
 //
 // Input: smith's bytes (fuzz/smith.cpp) with every 3.0 feature but the
-// peer, SMITH_M11 included (smith_gc.cpp), and function types that name
-// GC's (smith_rec.cpp), then the harness's: whether
-// reentry uses the caller's exec, whether host functions collect, the
-// sliced run's slice and interrupt rate, and the calls. The peer is
-// left out since its module loads without SWASHM_F_GC, and a store
-// takes modules of one kind (§11.8): with the lead byte's bit 7 clear
-// smith makes a module without GC, which still loads and runs as one.
+// peer, SMITH_M11 included (smith_gc.cpp), function types that name
+// GC's (smith_rec.cpp) and SHAPES (smith_shape.cpp), then the harness's:
+// whether reentry uses the caller's exec, whether host functions
+// collect, the sliced run's slice and interrupt rate, and the calls. The
+// peer is left out since its module loads without SWASHM_F_GC, and a
+// store takes modules of one kind (§11.8): with the lead byte's bit 7
+// clear smith makes a module without GC, which still loads and runs as
+// one.
 // The module and its twin load with SWASHM_F_GC, the module plainly,
 // optimized and for debugging, and up to seven runs follow (D or H, not
 // both), each in its own store, reentering on a side exec:
@@ -138,7 +139,12 @@
 // see it: a payload, and a call's arguments at its entry, each also of a
 // non-null type alone; a host function's, while it runs and when it runs
 // again; a young value thrown; and an object that leads from a payload to
-// another exception, in the joint mark of both heaps.
+// another exception, in the joint mark of both heaps. shape-brcopy* find
+// a fused br whose map names a slot too early, the second by fuel alone;
+// shape-set a br fused with the copy of a local.set before it, whose map
+// lacks the slot copied from; and shape-clash-* each of the fusions that
+// would take a call's map (xlat_exn.cpp's xrefclash), but for the eqz one,
+// which the next check covers.
 // Owner: M11 tests; M12's runs and oracles, M12 tests; M13's, M13 fuzz;
 // D and the collections at stops, the review of 2026-12-23.
 //
@@ -148,12 +154,13 @@
 #include <string.h>
 #include "../swashm.h"
 #include "../swashm_test.h"
+#define SMITH_MUTATOR               // smith.cpp's LLVMFuzzerCustomMutator
 #include "smith.cpp"
 #include "smith_debug.cpp"
 
 enum : u32 {
     GCFEATURES = (SMITH_M6 & ~SMITH_PEER) | SMITH_M7 | SMITH_M8 | SMITH_M9 |
-                 SMITH_M10 | SMITH_M11 | SMITH_RECFUNCS,
+                 SMITH_M10 | SMITH_M11 | SMITH_MORE,
 };
 
 enum {
@@ -168,8 +175,9 @@ enum {
 
 // T's fuel for all of its calls together: under a deep stack each of its
 // allocations pays for a walk of every frame, and the verifier does
-// three more for nothing, so 16 calls of CALLFUEL took 15 s.
-enum : i64 { TFUEL = CALLFUEL };
+// three more for nothing, so 16 calls of CALLFUEL took 15 s. And less
+// for modules with SMITH_MORE, which allocate far more.
+enum : i64 { TFUEL = CALLFUEL, TFUELMORE = CALLFUEL/4 };
 
 // Stress mode, 1 to 3, around T's work alone (swashm_testset replaces
 // every hook); 0 clears it
@@ -770,7 +778,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     b32 live = swashm_instancestate(o.r.inst)==SWASHM_READY && e.n;
     i32 ncalls = live ? 1 + below(&st, MAXCALLS) : 0;
-    i64 tfuel  = TFUEL;
+    i64 tfuel  = sm.features&SMITH_MORE ? TFUELMORE : TFUEL;
     // In the order of runs, whether each is still compared, 0 for always
     b32 *track[] = {0, 0, &strack, &ttrack, &wtrack, &ytrack, &htrack,
                     &dtrack};

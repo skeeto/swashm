@@ -210,6 +210,13 @@ static void gengctypes(Module *m, Src *s)
             continue;
         }
         t->array = chance(s, 40);
+        if ((m->features & SMITH_SHAPES) && i==m->ngc-1 && burntype(m)<0) {
+            t->array  = 1;          // smith_shape.cpp's genshapeentry
+            t->nf     = 1;
+            t->f[0]   = T_I64;
+            t->mut[0] = 1;
+            continue;
+        }
         t->nf    = t->array ? 1 : choose(s, MAXGCFIELDS+1);
         for (i32 k = 0; k < t->nf; k++) {
             t->f[k]   = gcfieldtype(m, s);

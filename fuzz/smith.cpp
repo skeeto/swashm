@@ -12,9 +12,10 @@
 // 0 for none, M6's in its low two bits, M7's in the next two, M8's in
 // the fifth, M9's in the sixth, M10's in the seventh and M11's GC
 // (smith_gc.cpp) in the eighth; a byte before it, when there is one
-// (SMITH_LEADMORE), has smith's own later features, function types that
-// name the GC types (smith_rec.cpp). The next choice (the first without)
-// is whether it may use SIMD (smith_simd.cpp). Without a
+// (SMITH_LEADMORE), has smith's own later features: function types that
+// name the GC types (smith_rec.cpp), and code that the translator turns
+// into little or nothing (smith_shape.cpp). The next choice (the first
+// without) is whether it may use SIMD (smith_simd.cpp). Without a
 // feature, every later choice means what it meant before the feature,
 // so a 0 byte in front of an older input gives that input's module: 2.0
 // generation is unchanged with config.features 0 (bigwasm, the 2.0
@@ -147,7 +148,7 @@
 // (smith-census-m9). -v adds M10's, SMITH_M10 (wasm-tools too), and
 // smith_exn.cpp's census items (smith-census-m10), -u M11's, SMITH_M11,
 // and smith_gc.cpp's (smith-census-m11), and -g SMITH_MORE's, and
-// smith_rec.cpp's (smith-census-more).
+// smith_rec.cpp's and smith_shape.cpp's (smith-census-more).
 //
 // The targets on smith's modules, each documented in its own header:
 //   fuzz_run     plain, optimized and twin agree; fuel matches the twin
@@ -176,7 +177,8 @@
 // memory64 (smith_mem.cpp), M7 smith; relaxed SIMD, M8 relaxed; typed
 // function references (smith_refs.cpp), M9 tests; exceptions
 // (smith_exn.cpp), M10 tests; GC (smith_gc.cpp), M11 tests; function
-// types that name GC's (smith_rec.cpp), the review of 2026-12-23.
+// types that name GC's (smith_rec.cpp) and the shapes (smith_shape.cpp),
+// the review of 2026-12-23.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -214,6 +216,9 @@ enum : u8 {
     T_I8        = 0x78,             //   g-th GC type, and the packed
     T_I16       = 0x77,             //   storage types
     T_GCNN      = 0x49,             //   T_GCNN + g (ref $g), RECFUNCS
+    T_NULLEXTERN = 0x72,            // the other bottom types, SHAPES
+    T_NULLFUNC  = 0x73,             //   (smith_shape.cpp), and nullref,
+    T_NULLEXN   = 0x74,             //   T_NULLREF, as a value type too
 };
 
 enum {
@@ -253,6 +258,12 @@ static b32 isgc(u8 t)
 static i32 gcidx(u8 t)
 {
     return isgcnn(t) ? t - T_GCNN : t - T_GCREF;
+}
+
+// A bottom type (SHAPES): nullref, nullexternref, nullfuncref, nullexnref
+static b32 isnulltype(u8 t)
+{
+    return t>=T_NULLREF && t<=T_NULLEXN;
 }
 
 // Whether a block of the one result t needs a type index: a reference to
@@ -345,30 +356,31 @@ enum : u32 {
     SMITH_GC          = 1u<<10,
     SMITH_PEER        = 1u<<16,
     SMITH_RECFUNCS    = 1u<<17,     // smith_rec.cpp, implies GC, FUNCREFS
+    SMITH_SHAPES      = 1u<<18,     // smith_shape.cpp
     SMITH_M6          = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_PEER,
     SMITH_M7          = SMITH_MULTIMEMORY | SMITH_MEMORY64,
     SMITH_M8          = SMITH_RELAXEDSIMD,
     SMITH_M9          = SMITH_FUNCREFS,
     SMITH_M10         = SMITH_EXCEPTIONS,
     SMITH_M11         = SMITH_GC,
-    SMITH_MORE        = SMITH_RECFUNCS,     // SMITH_LEADMORE's
+    SMITH_MORE        = SMITH_RECFUNCS | SMITH_SHAPES,  // LEADMORE's
 };
 
 // The low bits of smith's 3.0 lead byte that mean anything (genmodule):
 // M6's two, M7's two, M8's one, M9's one, M10's one (bit 6) and M11's
 // one (bit 7), the whole byte. Later features have a byte before it: one
 // of SMITH_LEADMORE to SMITH_LEADMORE + 7, which no input made before
-// them starts with, has their bits in its low three (RECFUNCS's is the
-// first), and then comes the lead byte proper, any value. So older inputs
-// make the modules they made, and one of them behind SMITH_LEADMORE makes
-// its own too. Of the three bits the low SMITH_MOREBITS mean anything,
-// the others are reserved; fuzz/regress keeps the bits a feature claims
-// clear (corpusdigest -l), so that its inputs make the same modules once
-// a feature claims one.
+// them starts with, has their bits in its low three (RECFUNCS, SHAPES),
+// and then comes the lead byte proper, any value. So older inputs make
+// the modules they made, and one of them behind SMITH_LEADMORE makes its
+// own too. Of the three bits the low SMITH_MOREBITS mean anything, the
+// others are reserved; fuzz/regress keeps the bits a feature claims clear
+// (corpusdigest -l), so that its inputs make the same modules once a
+// feature claims one.
 enum {
     SMITH_LEADBITS = 8,
     SMITH_LEADMORE = 0xf0,
-    SMITH_MOREBITS = 1,
+    SMITH_MOREBITS = 2,
 };
 
 static b32 leadsmore(i32 k)
@@ -380,6 +392,7 @@ enum {
     MAXCOPS = 15,                   // a constant expression's operations
     MAXMEMS = 4,                    // with M7, imported ones included
     MAXTAGS = 4,                    // with M10, imported ones included
+    MAXSHAPES = 14,                 // smith_shape.cpp's census
 };
 
 
@@ -808,6 +821,7 @@ struct Module {
     i32         nlater;             //   group, how many, then how many
                                     //   declared after it
     b32         recfirst;           // they come first in the group
+    i32         shapes[MAXSHAPES];  // with SHAPES, how often each was made
 };
 
 static b32 sametype(Type *a, Type *b)
@@ -863,15 +877,23 @@ static i32 nallfuncs(Module *m)
 static u8 refvaltype(Module *, Src *);  // smith_refs.cpp
 static u8 gcvaltype(Module *, Src *);   // smith_gc.cpp
 static u8 recvaltype(Module *, Src *);  // smith_rec.cpp
+static u8 nulltype(Module *, Src *);    // smith_shape.cpp
 
 // Numbers twice as likely as references, and v128 when SIMD is allowed,
 // as often as a number (its 236 opcodes share the one type); without
 // SIMD, the same choice as before. With FUNCREFS, first whether to
 // make it a typed reference instead, and with GC first whether to make
 // it an abstract GC type. With RECFUNCS, before all of those, whether to
-// name one of the GC types, once they exist.
+// name one of the GC types, once they exist, and with SHAPES before that
+// whether to make it a bottom type.
 static u8 valtype(Module *m, Src *s)
 {
+    if ((m->features & SMITH_SHAPES) && chance(s, 8)) {
+        u8 t = nulltype(m, s);
+        if (t) {
+            return t;
+        }
+    }
     if ((m->features & SMITH_RECFUNCS) && m->nrec && chance(s, 12)) {
         return recvaltype(m, s);
     }
@@ -900,7 +922,7 @@ static i32 slots(u8 t)
 static b32 isref(u8 t)
 {
     return t==T_FUNCREF || t==T_EXTERNREF || t==T_EXNREF || istyped(t) ||
-           isgc(t);
+           isgc(t) || isnulltype(t);
 }
 
 static u64 memcap(Module *m)
@@ -936,6 +958,7 @@ static void addimport(Module *m, i32 catalog)
 #include "smith_exn.cpp"
 #include "smith_gc.cpp"
 #include "smith_rec.cpp"
+#include "smith_shape.cpp"
 
 
 // Extended constant expressions (EXTCONST)
@@ -1146,6 +1169,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
         if ((more & 1) && (m->cfg.features & SMITH_RECFUNCS)) {
             m->features |= SMITH_RECFUNCS | SMITH_GC | SMITH_FUNCREFS;
         }
+        m->features |= more&2 ? (u32)SMITH_SHAPES : 0;
         m->features &= m->cfg.features;
         if (m->features & SMITH_M11) {
             m->features &= ~(u32)SMITH_PEER;
@@ -1211,6 +1235,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
         }
         if (type < 0) {
             Type t = randtype(m, s, MAXPARAMS, MAXRESULTS);
+            t = shapetype(m, s, t); // with SHAPES, smith_shape.cpp
             if (m->features & SMITH_TAILCALL) {
                 t = tailtype(m, s, t, i);
             }
@@ -1222,12 +1247,13 @@ static void genmodule(Module *m, Src *s, Arena *a)
     retypetables(m, s);             // with FUNCREFS, typed tables
 
     m->nusergl = choose(s, MAXGLOBALS+1);
-    m->nusergl += m->nrec && !m->nusergl;
+    b32 sum = m->nrec || (m->features & SMITH_SHAPES);
+    m->nusergl += sum && !m->nusergl;
     for (i32 i = 0; i < m->nusergl; i++) {
         Global *g = m->globals + i;
         g->type = valtype(m, s);
         g->mut  = chance(s, 60);
-        if (m->nrec && !i) {        // genrecread's sum (smith_rec.cpp)
+        if (sum && !i) {            // genrecread's sum (smith_rec.cpp)
             g->type = T_I64;
             g->mut  = 1;
         }
@@ -1322,7 +1348,8 @@ static void genmodule(Module *m, Src *s, Arena *a)
         Func *f = m->funcs + i;
         i32 nuser = choose(s, MAXLOCALS+1);
         for (i32 k = 0; k < nuser; k++) {
-            f->locals[k] = gclocaltype(m, s, valtype(m, s));
+            u8 t = gclocaltype(m, s, valtype(m, s));
+            f->locals[k] = shapelocal(m, s, t, k ? f->locals[k-1] : (u8)0);
         }
         for (i32 k = 0; k < MAXLOOPS; k++) {
             f->locals[nuser+k] = T_I32;
@@ -2003,6 +2030,9 @@ static u32 usesfeatures(Module *m)
     r |= usesrefs(m) ? (u32)SMITH_FUNCREFS : 0;
     r |= usesgc(m) ? (u32)SMITH_GC : 0;
     r |= m->nrec ? (u32)SMITH_RECFUNCS : 0;
+    for (i32 i = 0; i < MAXSHAPES; i++) {
+        r |= m->shapes[i] ? (u32)SMITH_SHAPES : 0;
+    }
     return r;
 }
 
@@ -2013,6 +2043,11 @@ static u32 usesfeatures(Module *m)
 static u8 *smithlead;
 [[maybe_unused]]
 static iz  smithnlead;
+
+// The bits of the byte before the lead byte that the latest smith call's
+// target has the features for: the mutator's, below
+[[maybe_unused]]
+static i32 smithmore;
 
 // How many of them lead an input for a target configured with any
 [[maybe_unused]]
@@ -2032,6 +2067,8 @@ static Smith smith(Arena *a, u8 *data, iz len, SmithConfig cfg)
     genmodule(m, &s, a);
     smithlead  = cfg.features && len ? data : 0;
     smithnlead = smithlead ? leadbytes(data, len) : 0;
+    static_assert(SMITH_SHAPES == 2*SMITH_RECFUNCS);
+    smithmore  = (i32)((cfg.features & SMITH_MORE) / SMITH_RECFUNCS);
     r.used     = s.used;
     r.simd     = usessimd(m);
     r.features = usesfeatures(m);
@@ -2120,6 +2157,36 @@ static Stream newstream(u8 *data, iz len, iz used)
     s.len  = len - used;
     return s;
 }
+
+// libFuzzer's mutator for the targets with any of SMITH_MORE: its own,
+// but one time in eight it then sets which of them the input asks for,
+// with SMITH_LEADMORE's byte put before it if it has none. Left to
+// chance, they were in 1% of what a campaign from an empty corpus kept,
+// and a 32nd is all that a random first byte gives them. With a mutator
+// like this libFuzzer drops its length control, under which inputs of
+// such a campaign stayed at 8 bytes for tens of thousands of runs. The
+// other targets keep it.
+#if defined(SWASHM_LIBFUZZER) && defined(SMITH_MUTATOR)
+extern "C" uz LLVMFuzzerMutate(u8 *data, uz len, uz max);
+
+extern "C" uz LLVMFuzzerCustomMutator(u8 *data, uz len, uz max, unsigned seed)
+{
+    len = LLVMFuzzerMutate(data, len, max);
+    if (!smithmore || !len || seed%8) {
+        return len;
+    }
+    i32 bits = (i32)(seed>>8) & smithmore;
+    if (!leadsmore(data[0])) {
+        if (len == max) {
+            return len;
+        }
+        memmove(data+1, data, len);
+        len++;
+    }
+    data[0] = (u8)(SMITH_LEADMORE | (bits ? bits : smithmore));
+    return len;
+}
+#endif
 
 [[maybe_unused]]
 static u64 drawbits(Stream *s, i32 nbytes)
@@ -4248,12 +4315,14 @@ static void randinput(u64 *rng, SmithConfig cfg, i32 i, u8 *in, iz len)
 // calling through call_ref; and never a peer prologue passing a
 // function of a declared type. With M10's (-v), also smith_exn.cpp's
 // exncensus items, with M11's (-u) smith_gc.cpp's gccensus items, and
-// with SMITH_MORE's (-g) smith_rec.cpp's reccensus items.
+// with SMITH_MORE's (-g) smith_rec.cpp's reccensus items and
+// smith_shape.cpp's (Module.shapes).
 static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
 {
     i64 m10[NEXNCENSUS] = {};
     i64 m11[NGCCENSUS] = {};
     i64 mrec[NRECCENSUS] = {};
+    i64 shapes[MAXSHAPES] = {};
     static i64 counts[276];
     static i64 m7[NMEMCENSUS];
     i64 m9[10] = {};                // 0x14 0x15 0xd4 0xd5 0xd6, modules,
@@ -4321,6 +4390,9 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         exncensus(m, m10);
         gccensus(m, m11);
         reccensus(m, mrec);
+        for (i32 k = 0; k < MAXSHAPES; k++) {
+            shapes[k] += m->shapes[k];
+        }
     }
     i32 low = 0;
     static char const *whatentry[] = {
@@ -4393,6 +4465,13 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         if (mrec[i]<min && (!cfg.recurse || i>=RC_FUNCFIELD)) {
             printf("smith: %s appear %lld times, below %d\n",
                    reccensusname(i), (long long)mrec[i], min);
+            low++;
+        }
+    }
+    for (i32 i = 0; (cfg.features & SMITH_SHAPES) && i < MAXSHAPES; i++) {
+        if (shapes[i] < min) {
+            printf("smith: %s appear %lld times, below %d\n",
+                   shapecensusname(i), (long long)shapes[i], min);
             low++;
         }
     }

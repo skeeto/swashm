@@ -123,6 +123,7 @@ static struct {
     {SMITH_EXCEPTIONS,  "exceptions"},
     {SMITH_GC,          "gc"},
     {SMITH_RECFUNCS,    "recfuncs"},
+    {SMITH_SHAPES,      "shapes"},
 };
 
 static char const *exnopnames[] = {"throw", "throw_ref", "try_table"};
@@ -160,7 +161,8 @@ enum : u32 {
     API3   = NOPEER | SMITH_M9 | SMITH_M10,
     OOM3   = NOPEER | SMITH_M10 | SMITH_M11,
     CHAOS3 = ALL3 | SMITH_M11,
-    GC3    = (ALL3 & ~SMITH_PEER) | SMITH_M11 | SMITH_RECFUNCS,
+    GC3    = (ALL3 & ~SMITH_PEER) | SMITH_M11 | SMITH_MORE,
+    SHAPE3 = ALL3 | SMITH_SHAPES,
 };
 
 static Target targets[] = {
@@ -168,11 +170,11 @@ static Target targets[] = {
     {"fuzz_chaos",  IN_SMITH, 0, 0, CHAOS3, 0, 0},
     {"fuzz_debug",  IN_SMITH, 0, 0, CHAOS3, 1, 0},
     {"fuzz_diff",   IN_SMITH, 1, 0, NOPEER, 0, 0},
-    {"fuzz_eh",     IN_SMITH, 0, 0, ALL3, 1, 1<<6},
+    {"fuzz_eh",     IN_SMITH, 0, 0, SHAPE3, 1, 1<<6},
     {"fuzz_gc",     IN_SMITH, 0, 0, GC3, 1, 1<<7},
     {"fuzz_oom",    IN_OOM,   0, 0, OOM3, 0, 0},
-    {"fuzz_resume", IN_SMITH, 0, 0, ALL3, 0, 0},
-    {"fuzz_run",    IN_SMITH, 0, 0, ALL3, 0, 0},
+    {"fuzz_resume", IN_SMITH, 0, 0, SHAPE3, 0, 0},
+    {"fuzz_run",    IN_SMITH, 0, 0, SHAPE3, 0, 0},
     {"fuzz_stack",  IN_SMITH, 0, 1, ALL3, 0, 0},
 };
 

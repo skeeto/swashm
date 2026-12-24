@@ -1,17 +1,18 @@
 // fuzz_run.cpp: plain against optimized translation, and the fuel twin (§9.5)
 //
-// Input: smith's bytes (fuzz/smith.cpp), then the harness's: whether
-// reentry uses the caller's exec or a side exec, whether yields stop,
-// and the calls. Each input becomes a smith module and its twin. The
-// module loads three times, plainly (swashm_testset), optimized, and
-// for debugging (M14), and the twin once, optimized; each load must
+// Input: smith's bytes (fuzz/smith.cpp), SHAPES included
+// (smith_shape.cpp), then the harness's: whether reentry uses the
+// caller's exec or a side exec, whether yields stop, and the calls. Each
+// input becomes a smith module and its twin. The module loads, without
+// SWASHM_F_GC (§11.7), three times, plainly (swashm_testset), optimized,
+// and for debugging (M14), and the twin once, optimized; each load must
 // succeed. Four runs follow, each in its own store: P (plain), O
 // (optimized), W (the twin, with TWINSCALE times the fuel) and D (the
-// debug load, with a debug hook on both execs, dhook). Each instantiates (the start function under
-// CALLFUEL), then makes up to MAXCALLS export calls, the same in each
-// run, each under CALLFUEL with the call budget reset; a YIELDED call
-// is resumed until it ends, and in D a DEBUGSTOP (M16), any other
-// resumable stop abandoned.
+// debug load, with a debug hook on both execs, dhook). Each instantiates
+// (the start function under CALLFUEL), then makes up to MAXCALLS export
+// calls, the same in each run, each under CALLFUEL with the call budget
+// reset; a YIELDED call is resumed until it ends, and in D a DEBUGSTOP
+// (M16), any other resumable stop abandoned.
 // Oracles, each a trap after a message on stderr:
 //   - D agrees with P on every outcome, backtrace, host effect, global
 //     and the final state: its hook, at each event, at random marks or
@@ -76,6 +77,7 @@
 #include <string.h>
 #include "../swashm.h"
 #include "../swashm_test.h"
+#define SMITH_MUTATOR               // smith.cpp's LLVMFuzzerCustomMutator
 #include "smith.cpp"
 #include "smith_debug.cpp"
 
@@ -167,7 +169,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig cfg = {};
-    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10 |
+                   SMITH_SHAPES;
     Smith  sm = smith(&a, input, len, cfg);
     Stream st = newstream(input, len, sm.used);
     wasmlen = sm.len>sm.twinlen ? sm.len : sm.twinlen;  // W's frames too

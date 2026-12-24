@@ -89,6 +89,14 @@ static void genrecarg(Gen *, u8 t, i32 d);  // an object to pass as t
 static void genrecexn(Gen *, i32 d);        // an exnref for a field
 static void genrecparams(Gen *);            // read the params, at entry
 static void genrec(Gen *, i32 d);           // a statement on such types
+
+// Code that emits little, and subtypes, from smith_shape.cpp (SHAPES)
+static b32  gensub(Gen *, u8 t);            // a subtype's local, or not
+static b32  genteesub(Gen *, u8 t, i32 d);  // local.tee to one, or not
+static void genretype(Gen *, u8 t, i32 d);  // one that a br_if makes a t
+static void genshape(Gen *, i32 d);         // a statement
+static void genshapeentry(Gen *);           // garbage, at entry
+static i32  burntype(Module *);             //   and its type
 static Type recblock(Module *, Src *);      // a declared block type, maybe
 
 struct Frame {
@@ -402,6 +410,9 @@ static void genzero(Gen *g, u8 t)
 
 static void genleaf(Gen *g, u8 t)
 {
+    if (gensub(g, t)) {
+        return;
+    }
     switch (choose(g->s, 5)) {
     case 2: case 3: {
         i32 l = picklocal(g, t);
@@ -670,7 +681,7 @@ static void gencalli(Gen *g, u8 t, i32 d)
 enum {
     X_LEAF, X_NUM, X_TEE, X_SELECT, X_BLOCK, X_LOOP, X_IF, X_CALL, X_CALLI,
     X_LOAD, X_MEMSIZE, X_MEMGROW, X_TABSIZE, X_TABGROW, X_ISNULL, X_TABGET,
-    X_SIMD, X_ASNN, X_CALLREF, X_EXN, X_GC,
+    X_SIMD, X_ASNN, X_CALLREF, X_EXN, X_GC, X_RETYPE,
 };
 
 static void genexpr(Gen *g, u8 t, i32 d)
@@ -743,6 +754,9 @@ static void genexpr(Gen *g, u8 t, i32 d)
             opts[n++] = X_GC;
         }
     }
+    if ((m->features & SMITH_SHAPES) && isref(t)) {
+        opts[n++] = X_RETYPE;
+    }
 
     Type bt = {};
     bt.nr   = 1;
@@ -762,7 +776,13 @@ static void genexpr(Gen *g, u8 t, i32 d)
     case X_SIMD:
         gensimd(g, t, d);
         return;
+    case X_RETYPE:
+        genretype(g, t, d);
+        return;
     case X_TEE: {
+        if (genteesub(g, t, d)) {
+            return;
+        }
         i32 l = picklocal(g, t);
         if (l < 0) {
             genleaf(g, t);
@@ -1186,6 +1206,7 @@ enum {
     S_ELEMDROP, S_BLOCK, S_LOOP, S_IF, S_BR, S_BRIF, S_BRTABLE, S_RETURN,
     S_UNREACHABLE, S_CALL, S_CALLI, S_VSTORE, S_RETCALL, S_RETCALLI,
     S_CALLREF, S_BRONNULL, S_BRONNONNULL, S_RETCALLREF, S_EXN, S_GC, S_REC,
+    S_SHAPE,
 };
 
 static void dropresults(Gen *g, Type *t)
@@ -1321,6 +1342,9 @@ static void genstmt(Gen *g, i32 d)
     }
     for (i32 i = 0; m->nrec && i < 4; i++) {
         opts[n++] = S_REC;
+    }
+    for (i32 i = 0; (m->features & SMITH_SHAPES) && i < 8; i++) {
+        opts[n++] = S_SHAPE;
     }
 
     i32 opt = opts[choose(s, n)];
@@ -1547,6 +1571,9 @@ static void genstmt(Gen *g, i32 d)
     case S_REC:
         genrec(g, d);
         break;
+    case S_SHAPE:
+        genshape(g, d);
+        break;
     }
 }
 
@@ -1676,6 +1703,7 @@ static void genfunc(Module *m, Src *s, i32 index)
     i32 live = g.f->len;            // with config.recurse, no body runs
     initlocals(&g);                 // the non-null ones (FUNCREFS)
     genrecparams(&g);               // with RECFUNCS
+    genshapeentry(&g);              // with SHAPES
     genbody(&g, 5, 24);
     emit(&g, 0x0b);
     g.f->live = m->cfg.recurse ? live : g.f->len;

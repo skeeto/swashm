@@ -16,7 +16,8 @@
 # the function works from any directory.
 #
 # Where the compiler links libFuzzer (Homebrew clang, not Apple's), the
-# target is a libFuzzer binary. Elsewhere (GCC) fuzz/main_fuzz.cpp, the
+# target is a libFuzzer binary, and SWASHM_LIBFUZZER is defined, for
+# smith's mutator. Elsewhere (GCC) fuzz/main_fuzz.cpp, the
 # AFL++ persistent loop and corpus replayer, supplies main(); a compiler
 # without ASan gets trap-mode UBSan alone. For AFL++, configure with
 # afl-g++-fast as the compiler, so main_fuzz.cpp's persistent loop is the
@@ -71,6 +72,7 @@ target_compile_definitions(swashm-fuzzflags INTERFACE SWASHM_TEST)
 target_link_options(swashm-fuzzflags INTERFACE ${sanitize})
 if(SWASHM_HAVE_LIBFUZZER)
   target_compile_options(swashm-fuzzflags INTERFACE -fsanitize=fuzzer-no-link)
+  target_compile_definitions(swashm-fuzzflags INTERFACE SWASHM_LIBFUZZER)
   target_link_options(swashm-fuzzflags INTERFACE -fsanitize=fuzzer)
 endif()
 

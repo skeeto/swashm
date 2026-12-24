@@ -149,7 +149,8 @@
 #   smith-census-more, smith-census-more-recurse
 #                    the same with smith's own later features too (-g):
 #                    function types in the GC rec group and after it,
-#                    and calls, throws and catches at them
+#                    and calls, throws and catches at them; and code
+#                    that emits little, bottom types and subtypes
 #   fuzz-corpus-digest
 #                    smith's modules from fuzz/corpus against
 #                    fuzz/corpus.digest: the corpus keeps up with
@@ -1414,8 +1415,9 @@ add_test(NAME smith-census-m11-recurse COMMAND swashm-smith -u -r -c 8 3000)
 # The review of 2026-12-23: with smith's own later features too (-g, M11's
 # included), smith_rec.cpp's census: calls, tail calls, blocks, throws
 # and catch clauses at function types that name the GC types, and modules
-# with each way they come to be there, each at least 8 times in 4000
-# modules; with -r, the module items alone. No -d, as for M9.
+# with each way they come to be there, and smith_shape.cpp's shapes, each
+# at least 8 times in 4000 modules; with -r, the module items and the
+# shapes. No -d, as for M9.
 add_test(NAME smith-census-more COMMAND swashm-smith -g -c 8 4000)
 add_test(NAME smith-census-more-recurse COMMAND swashm-smith -g -r -c 8 4000)
 set_tests_properties(smith-census smith-census-diff smith-census-m6
