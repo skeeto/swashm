@@ -16947,3 +16947,11 @@ Additions from the review of this design, binding on implementers:
     `rmdir` and `mkdir` alone, the later of two starts can remove what
     the earlier has made. Tarballs whose start never came go after a day.
     `tools/remote/selftest.sh`, 4b and 4c.
+  - **Ctrl-C didn't stop `matrix.sh`**, since M4. It polls each host from
+    a background job, and a script's background jobs ignore Ctrl-C. So
+    the script went away while its loops polled on, for up to 12 hours,
+    and fetched results that nobody reported. Now it passes the signal
+    on to the loops that `ps` still shows as its children: the PID of one
+    that has ended may be another program's by then. The runs on the
+    hosts go on, as before, for `stop.sh` to stop.
+    `tools/remote/selftest.sh`, 4a.

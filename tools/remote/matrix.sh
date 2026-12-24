@@ -47,7 +47,8 @@
 # so far fetched; so is biron's, whose start command stays open. A
 # host whose results could not be fetched is "lost". Two runs may go at
 # once: a host takes one of them, the other finds it "busy", and a run
-# never reports what another one tested (RUN, hosts.sh). The rules of
+# never reports what another one tested (RUN, hosts.sh). Ctrl-C ends
+# this script, but no run that it started. The rules of
 # ~/.claude/test-hosts.md hold throughout: scp only, never an archive
 # piped into a remote shell (only the small control scripts go on
 # stdin), work in each host's temporary directory, never touch a VM's
@@ -260,7 +261,22 @@ endstart() {
     spid=
 }
 
-# Hosts on the Mac's cores in sequence, the rest in parallel
+# Hosts on the Mac's cores in sequence, the rest in parallel. A script's
+# background jobs ignore Ctrl-C, so it is passed on to them: they would
+# poll on, unseen, for hours. Only to those that still run, by ps this
+# script's children: the PID of one that has ended may be another
+# program's by now.
+loops=
+interrupted() {
+    trap - INT TERM HUP
+    for p in $loops; do
+        [ "$(ps -o ppid= -p "$p" | tr -d ' ')" = $$ ] && kill "$p"
+    done
+    wait $loops 2>/dev/null
+    log "stopped; runs on the hosts go on: stop one with stop.sh HOST"
+    exit 130
+}
+trap interrupted INT TERM HUP
 macgroup=
 for h in $HOSTS; do
     hostinfo "$h"
@@ -268,10 +284,15 @@ for h in $HOSTS; do
         macgroup="$macgroup $h"
     else
         runhost "$h" &
+        loops="$loops $!"
     fi
 done
-(for h in $macgroup; do runhost "$h"; done) &
+if [ -n "$macgroup" ]; then
+    (for h in $macgroup; do runhost "$h"; done) &
+    loops="$loops $!"
+fi
 wait
+trap - INT TERM HUP
 
 log "all hosts finished"
 sh "$HERE/report.sh" "$OUT" > "$OUT/report.txt"

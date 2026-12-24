@@ -7,16 +7,17 @@
 # local one, with SWR_MACBASE pointing into SCRATCHDIR) and host.sh's
 # "stub" profile, whose runner is a shell script, from a tarball made
 # here: no host, compiler or spec tree is needed. Checks the PID that is
-# polled and stopped, BUSY, a stopped run and its children, two runs at
-# once, two starts that replace a dead one, the tarballs left behind, a
-# PID reused by another process, a program that only seems to be under
-# host.sh, the DONE race in the poll, stderr noise around the poll's
-# status line, the deadline of a held start command (biron's DETACH=0),
-# a failed pack with an old tarball in a reused DIR, report.sh's
-# verdicts (spec2's and spec3's G-det each on its own), and host.sh's
-# own: its PID file, both suites' steps and modes, a digest exit status
-# of 77 and an unknown profile, both failures, and hosts.sh's work
-# directories (the ppc row's in /tmp, apart).
+# polled and stopped, BUSY, a stopped run and its children, matrix.sh
+# interrupted, two runs at once, two starts that replace a dead one, the
+# tarballs left behind, a PID reused by another process, a program that
+# only seems to be under host.sh, the DONE race in the poll, stderr
+# noise around the poll's status line, the deadline of a held start
+# command (biron's DETACH=0), a failed pack with an old tarball in a
+# reused DIR, report.sh's verdicts (spec2's and spec3's G-det each on
+# its own), and host.sh's own: its PID file, both suites' steps and
+# modes, a digest exit status of 77 and an unknown profile, both
+# failures, and hosts.sh's work directories (the ppc row's in /tmp,
+# apart).
 # Registered as the CTest remote/selftest (not on Windows). Exits 0
 # if every check passes.
 #
@@ -207,6 +208,39 @@ check "stopped child gone" \
     sh -c '! kill -0 "$(cat "$1")" 2>/dev/null' - "$T/pids.sleep"
 out=$(sh "$HERE/stop.sh" mac)
 check "stop.sh again" [ "$out" = "mac: not running" ]
+
+# 4a. A signal ends matrix.sh and its loops, but not the run. SIGTERM
+# stands in for Ctrl-C, which a background job here ignores. The loop of
+# xp, out of reach here, ended before: its PID may be another program's
+# by then, so it must get no signal (kill is a builtin: sh -x shows it).
+mkdir -p "$T/awaybin"
+printf '#!/bin/sh\necho "no route to host" >&2\nexit 255\n' \
+    > "$T/awaybin/ssh"
+chmod +x "$T/awaybin/ssh"
+rm -f "$T/pids.runner" "$T/pids.sleep"
+env PATH="$T/awaybin:$T/quickbin:$PATH" SWR_PROFILE=stub SWR_TIMEOUT=60 \
+    SWR_STUB_SLEEP=600 SWR_STUB_PIDS="$T/pids" \
+    sh -x "$HERE/matrix.sh" -k "$T/stub.tgz" -o "$T/run4sig" \
+    -e "" -E "" -b Release mac xp > "$T/run4sig.log" 2>&1 &
+m4=$!
+i=0
+while [ ! -s "$T/pids.sleep" ] || [ ! -s "$T/run4sig/xp/status" ]; do
+    [ $i -lt 60 ] || break
+    sleep 1
+    i=$((i + 1))
+done
+sleep 1
+loop=$(ps -A -o pid,ppid | awk -v p=$m4 '$2 == p { print $1 }')
+check "signal, one loop up" alive "$loop"
+kill $m4
+wait $m4
+check "signal exits 130" [ $? -eq 130 ]
+sleep 1
+check "signal ends the loop" sh -c '! kill -0 "$1" 2>/dev/null' - "$loop"
+check "signal, to that loop alone" \
+    [ "$(sed -n 's/^+* kill //p' "$T/run4sig.log" | xargs)" = "$loop" ]
+check "signal keeps the run" alive "$(cat "$W/pid")"
+sh "$HERE/stop.sh" mac > /dev/null
 
 # 4b. Two runs of two commits at once: the host tests one of them, and
 # only that run reports it

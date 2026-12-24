@@ -20,6 +20,9 @@ and digests copied back, and the digests compared (G-det, §9.7).
 | `stop.sh` | the Mac | kills a host's host.sh, by the PID it recorded, and the processes under it |
 | `selftest.sh` | the Mac, Linux | the scripts' own tests against a stub runner (CTest `remote/selftest`) |
 
+Ctrl-C ends `matrix.sh` alone. The runs it has started go on, each on
+its host, until `stop.sh` stops them.
+
 ## What a run does
 
 1. **Pack** (`pack.sh`). `git archive` of the commit (`-r REV`, default
