@@ -171,6 +171,9 @@ The program and its settings come from the `launch` request:
 | `stopOnEntry` | stop before its first instruction, in the start function if it has one (with too little fuel to begin it, the fuel stop comes first) |
 | `noDebug` | run it without debugging, at full speed: no stops, so requests that need one are refused and `pause` too, but `disconnect` and `terminate` end it within a few milliseconds |
 
+A `program`, `args`, `mounts`, `env` or `stdin` of another type is
+refused, and so is a path or an argument with a NUL in it.
+
 Options before `--dap` are defaults: `launch`'s mounts and variables add
 to them, and its fuel replaces `-f`. A FILE.wasm and ARGs after `--dap`
 are the default program, so `launch` may leave them out.

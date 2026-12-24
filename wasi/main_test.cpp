@@ -2017,10 +2017,21 @@ static void testdap(Fixture *t)
 {"command":"launch","arguments":{"program":"prog/calc.wasm","mounts":["/nonesuch"]}}
 {"command":"launch","arguments":{"program":"prog/calc.wasm","env":{"A":1}}}
 {"command":"launch","arguments":{"program":"prog/calc.wasm","fuel":-1}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm\u0000.txt"}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","stdin":"prog/in.txt\u0000x"}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","args":["a","b\u0000"]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","mounts":["prog","pr\u0000og::x"]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","mounts":[{"host":"prog","guest":"\u0000"}]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","env":{"A":"\u0000"}}}
+{"command":"launch","arguments":{"program":["prog/calc.wasm"]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","stdin":["prog/in.txt"]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","args":"a b"}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","mounts":"prog"}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","env":"A=1"}}
 {"command":"configurationDone"}
 {"command":"stackTrace"}
 {"command":"bogus"}
-{"command":"launch","arguments":{"program":"prog/calc.wasm"}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","args":null,"mounts":null,"env":null,"stdin":null}}
 {"command":"launch","arguments":{"program":"prog/calc.wasm"}}
 )J", R"J(
 {"request_seq":1,"success":false,"message":"launch: no program"}
@@ -2030,12 +2041,23 @@ static void testdap(Fixture *t)
 {"request_seq":5,"success":false,"message":"launch: cannot mount /nonesuch"}
 {"request_seq":6,"success":false,"message":"launch: env values are strings or null"}
 {"request_seq":7,"success":false,"message":"launch: fuel is a non-negative integer"}
-{"request_seq":8,"success":false,"command":"configurationDone"}
-{"request_seq":9,"success":false,"message":"not stopped"}
-{"request_seq":10,"success":false,"message":"unsupported request"}
-{"request_seq":11,"success":true}
+{"request_seq":8,"success":false,"message":"launch: a path or an argument holds a NUL"}
+{"request_seq":9,"success":false,"message":"launch: a path or an argument holds a NUL"}
+{"request_seq":10,"success":false,"message":"launch: a path or an argument holds a NUL"}
+{"request_seq":11,"success":false,"message":"launch: a path or an argument holds a NUL"}
+{"request_seq":12,"success":false,"message":"launch: a path or an argument holds a NUL"}
+{"request_seq":13,"success":false,"message":"launch: env holds an invalid variable"}
+{"request_seq":14,"success":false,"message":"launch: program is not a string"}
+{"request_seq":15,"success":false,"message":"launch: stdin is not a string"}
+{"request_seq":16,"success":false,"message":"launch: args is not an array"}
+{"request_seq":17,"success":false,"message":"launch: mounts is not an array"}
+{"request_seq":18,"success":false,"message":"launch: env is not an object"}
+{"request_seq":19,"success":false,"command":"configurationDone"}
+{"request_seq":20,"success":false,"message":"not stopped"}
+{"request_seq":21,"success":false,"message":"unsupported request"}
+{"request_seq":22,"success":true}
 {"type":"event","event":"initialized"}
-{"request_seq":12,"success":false,"message":"launch: already launched"}
+{"request_seq":23,"success":false,"message":"launch: already launched"}
 )J");
 
     dap("run", "", R"J(

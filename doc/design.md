@@ -16619,3 +16619,8 @@ Additions from the review of this design, binding on implementers:
     first calls, at the far end, could not be looked at. Only the
     replies' lists need that limit (`LISTMAX`): the frames of the whole
     stack fit the scratch. `wasi-unit`'s `dap`, "a deep stack".
+  - **`launch` ignored what it couldn't use**, since M15: `"mounts": "."`
+    or `"args": "a b"`, a string for an array, ran the program without,
+    and a NUL cut a path or an argument short, so
+    `prog.wasm\u0000.txt` opened `prog.wasm`. Both are refused now, as
+    a bad `fuel` or variable was. `wasi-unit`'s `dap`, "launch errors".

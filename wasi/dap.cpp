@@ -3388,6 +3388,25 @@ static Str launchoptions(Dap *d, Json *a, Options *o)
     Arena *perm = &d->perm;
     *o = *d->defaults;
 
+    // One of another type would be as good as missing: say so
+    static struct {
+        Str key;
+        u8  type;
+        Str what;
+    } types[] = {
+        {"program", JSON_STRING, " is not a string"},
+        {"stdin",   JSON_STRING, " is not a string"},
+        {"args",    JSON_ARRAY,  " is not an array"},
+        {"mounts",  JSON_ARRAY,  " is not an array"},
+    };
+    for (iz i = 0; i < countof(types); i++) {
+        Json *j = jsonget(a, types[i].key);
+        if (j && j->type!=JSON_NULL && j->type!=types[i].type) {
+            Str r = concat(&d->scratch, "launch: ", types[i].key);
+            return concat(&d->scratch, r, types[i].what);
+        }
+    }
+
     Str program = jsonstr(a, "program");
     if (program.data) {
         Json *args = jsonget(a, "args");
@@ -3455,6 +3474,21 @@ static Str launchoptions(Dap *d, Json *a, Options *o)
             e[o->nenvs++] = dupstr(perm, v);
         }
         o->envs = e;
+    } else if (env && env->type!=JSON_NULL) {
+        return "launch: env is not an object";
+    }
+
+    // As a path or an argument, cut short there without a word
+    b32 nul = findbyte(o->path, 0)>=0 || findbyte(jsonstr(a, "stdin"), 0)>=0;
+    for (i32 i = 0; i < o->nargs; i++) {
+        nul |= findbyte(o->args[i], 0) >= 0;
+    }
+    for (i32 i = 0; i < o->nmounts; i++) {
+        nul |= findbyte(o->mounts[i].host,  0) >= 0;
+        nul |= findbyte(o->mounts[i].guest, 0) >= 0;
+    }
+    if (nul) {
+        return "launch: a path or an argument holds a NUL";
     }
 
     i64 fuel = jsonint(a, "fuel", -1);
