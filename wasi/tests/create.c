@@ -22,6 +22,7 @@ int main(void)
     // The same for names that exist, whatever they are
     CHECK(refused("dir", O_RDONLY|O_DIRECTORY));
     CHECK(refused("dir/", O_RDONLY));
+    CHECK(refused(".", O_RDONLY|O_DIRECTORY));
     CHECK(refused("file", O_RDONLY|O_DIRECTORY));
     CHECK(refused("file/", O_WRONLY|O_TRUNC));
     CHECK(!stat("file", &st) && st.st_size==5);

@@ -859,10 +859,7 @@ static Handle os_open(Os *, Arena a, iz dir, Str name, i32 flags)
     u32    access = FILE_READ_ATTRIBUTES;
     u32    disp   = FILE_OPEN;
     u32    opts   = 0;
-    if (flags&OS_CREAT && flags&OS_DIR) {
-        r.err = E_INVAL;            // as on Linux and macOS, making nothing
-        return r;
-    } else if (flags & OS_SEARCH) {
+    if (flags & OS_SEARCH) {
         access |= FILE_TRAVERSE | FILE_READ_DATA;
     } else {
         if (flags & OS_WRITE) {

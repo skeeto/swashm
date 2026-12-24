@@ -285,7 +285,7 @@ struct OsDir;                       // a platform directory stream
 enum {                              // os_open flags
     OS_READ     = 1<<0,
     OS_WRITE    = 1<<1,
-    OS_CREAT    = 1<<2,
+    OS_CREAT    = 1<<2,             // never with OS_DIR
     OS_EXCL     = 1<<3,
     OS_TRUNC    = 1<<4,
     OS_DIR      = 1<<5,             // ENOTDIR unless a directory
@@ -1728,6 +1728,8 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
     } else if (dirflags&~LOOKUP_FOLLOW || oflags&~OF_ALL ||
                fdflags&~FDF_ALL) {
         return E_INVAL;
+    } else if (oflags&OF_CREAT && oflags&OF_DIRECTORY) {
+        return E_INVAL;             // Linux before 6.4 would make a file
     }
     i32 fd = newfd(w);              // now, before a file is made or
     if (fd < 0) {                   //   truncated for no descriptor
@@ -1766,7 +1768,8 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
     if (!k.err && ro && (write || creat)) {
         // Refuse a change before opening anything, as the system would
         Stat s = walkstat(w, &a, &k, dirflags&LOOKUP_FOLLOW);
-        e = s.err==E_NOENT && creat ? E_ROFS :
+        e = k.slash && creat        ? E_INVAL :
+            s.err==E_NOENT && creat ? E_ROFS :
             s.err                   ? s.err  :
             s.type==FT_DIR && write ? E_ISDIR :
             excl                    ? E_EXIST :
@@ -1780,7 +1783,10 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
     Handle h = {};
     while (!k.err) {
         i32 f = flags | (k.slash ? OS_DIR : 0);
-        if (!k.name.len) {
+        if (k.slash && creat) {
+            h.err = E_INVAL;        // a slash asks for a directory too
+            break;
+        } else if (!k.name.len) {
             if (excl) {
                 h.err = E_EXIST;
                 break;

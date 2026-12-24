@@ -17197,3 +17197,10 @@ Additions from the review of this design, binding on implementers:
     with an empty name, since M4: it ran `rm -rf /mac`, and so on for
     each host, wrote to `/run`, and called the hosts `unreachable`. Now
     it stops, status 2. `tools/remote/selftest.sh`, 4f.
+  - **`path_open` with `O_CREAT` could leave a file behind on older Linux**
+    too, since 0.3.0. Asked for a directory, by `O_DIRECTORY` or a slash
+    after the name, a kernel before 6.4 makes a file and then fails, and
+    before 5.7 it even opens that. Now the core refuses it for every
+    platform, as `EINVAL`, on a `-r` mount too, and never passes on both
+    flags. So the Windows layer's own check is gone, and the in-memory
+    platform traps on them. `wasi-unit`'s `paths`, `wasi-test/create`.

@@ -204,7 +204,9 @@ static Handle os_open(Os *os, Arena, iz dir, Str name, i32 flags)
     Handle r = {};
     Inode *d = dirof(os, dir);
     checkname(name);
-    if (!d) {
+    if (flags&OS_CREAT && flags&OS_DIR) {
+        __builtin_trap();           // on some systems it makes a file
+    } else if (!d) {
         r.err = E_NOTDIR;
         return r;
     }
@@ -218,9 +220,6 @@ static Handle os_open(Os *os, Arena, iz dir, Str name, i32 flags)
             n = reach(e->node);
         } else if (!(flags&OS_CREAT) || flags&OS_SEARCH || d->removed) {
             r.err = E_NOENT;
-            return r;
-        } else if (flags & OS_DIR) {
-            r.err = E_INVAL;        // as Linux says for O_CREAT|O_DIRECTORY
             return r;
         } else {
             n = newnode(os, FT_REG, d);
@@ -1585,6 +1584,38 @@ static void testpaths(Fixture *t)
     expect(twopath(t, pathrename, 3, "file", 3, "x"), E_ISDIR);
     expect(twopath(t, pathrename, 3, ".", 3, "y"), E_INVAL);
     expect(twopath(t, pathrename, 3, "x", 3, "dir/empty"), 0);
+
+    // To open can make no directory, which is what O_DIRECTORY and a slash
+    // ask for: whatever has the name, O_CREAT is refused then, on either
+    // mount, before the platform might make a file of it
+    struct {
+        Str path;
+        u32 oflags;
+    } creats[] = {
+        {"new",     OF_DIRECTORY},
+        {"new",     OF_DIRECTORY|OF_EXCL},
+        {"new/",    0},
+        {"new/",    OF_EXCL},
+        {"dir",     OF_DIRECTORY},
+        {"dir/",    0},
+        {"dir/",    OF_DIRECTORY|OF_TRUNC},
+        {"file",    OF_DIRECTORY},
+        {"file/",   OF_TRUNC},
+        {".",       OF_DIRECTORY},
+        {"./",      0},
+        {"slashed", 0},
+    };
+    mknode(t->os, "mount/slashed", FT_SYMLINK, "new/");
+    mknode(t->os, "ro/slashed", FT_SYMLINK, "new/");
+    for (iz i = 0; i < countof(creats); i++) {
+        u32 fd;
+        u32 oflags = OF_CREAT | creats[i].oflags;
+        expect(wopen(t, 3, creats[i].path, LOOKUP_FOLLOW, oflags, R_FD_READ,
+                     0, &fd), E_INVAL);
+        expect(wopen(t, 4, creats[i].path, LOOKUP_FOLLOW, oflags, R_FD_READ,
+                     0, &fd), E_INVAL);
+    }
+    expect(ptype(t, 3, "new", 0), 0x100+E_NOENT);
 }
 
 static void testreadonly(Fixture *t)
