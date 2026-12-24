@@ -329,7 +329,8 @@ xpconfig() {
     base="-std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics
           -fno-stack-protector -ffp-contract=off -fno-math-errno
           -msse2 -mfpmath=sse
-          -Wall -Wextra -Wconversion -Wno-sign-conversion -Wvla -Werror"
+          -Wall -Wextra -Wconversion -Wno-sign-conversion -Wvla
+          -Wno-pedantic -Werror"
     if [ "$1" = Debug ]; then
         opt="-Og -g3 -fsanitize=undefined -fsanitize-trap=undefined
              -fno-sanitize=alignment -DSWASHM_CHECKED"

@@ -16,8 +16,9 @@
 # pack with an old tarball in a reused DIR, report.sh's verdicts
 # (spec2's and spec3's G-det each on its own), and host.sh's own: its
 # PID file, both suites' steps and modes, a digest exit status of 77 and
-# an unknown profile, both failures, and hosts.sh's work directories
-# (the ppc row's in /tmp, apart).
+# an unknown profile, both failures, its XP flags against
+# CMakeLists.txt's, and hosts.sh's work directories (the ppc row's in
+# /tmp, apart).
 # Registered as the CTest remote/selftest (not on Windows). Exits 0
 # if every check passes.
 #
@@ -613,6 +614,22 @@ check "host.sh pid" [ "$(cat "$T/h10/pid")" = "$(cat "$T/h10/bgpid")" ]
 check "host.sh DONE" [ -f "$T/h10/DONE" ]
 check "unknown profile fails" \
     grep -q "profile${TAB}FAIL" "$T/h10/results/summary.tsv"
+
+# 10b. The XP laptop has no CMake, so host.sh has CMakeLists.txt's flags
+# by hand: the unconditional ones, and i686's
+cm=$HERE/../../CMakeLists.txt
+if [ -f "$cm" ]; then
+    xp=$(sed -n '/^xpconfig() {/,/^}/p' "$HERE/host.sh" | tr -s ' "\n' ' ')
+    n=0
+    for f in $(sed -n '/^set(SWASHM_BASEFLAGS$/,/)$/p
+                       /^set(SWASHM_WARNINGS /,/)$/p
+                       /APPEND SWASHM_BASEFLAGS -msse2/p' "$cm" |
+               grep -o -e ' -[^ )]*'); do
+        n=$((n + 1))
+        case $xp in *" $f "*) ;; *) fail "xp flags lack $f" ;; esac
+    done
+    check "xp flags compared" [ $n -ge 10 ]         # the lists were found
+fi
 
 # 11. hosts.sh: test-hosts.md's directories. The ppc row shares the
 # Ubuntu VM with the ubuntu row, so it works in /tmp under a name of
