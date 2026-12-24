@@ -522,6 +522,42 @@ static void testcopy(Kind k)
     close(out.test);
 }
 
+// A stderr that somebody else made non-blocking, and that has no room yet.
+// What swashm-wasi itself has to say must still get through.
+static void testmessage(Kind k)
+{
+    begin("message", k);
+    Stream err = newstream(k, 1);
+    must(fcntl(err.guest, F_SETFL, fcntl(err.guest, F_GETFL)|O_NONBLOCK));
+    static char buf[1<<16];
+    memset(buf, 0, sizeof(buf));
+    for (size_t n = sizeof(buf); n; n /= 2) {
+        while (write(err.guest, buf, n) > 0) {}
+    }
+    char const *program = wasm;
+    wasm = "/nonesuch";
+    start(0, 1, err.guest, "", "");
+    wasm = program;
+    close(err.guest);
+    usleep(50000);                  // most likely it's stuck by now
+    char        got[64] = {};
+    char const *want    = "swashm-wasi: cannot read /nonesuch\n";
+    size_t      len     = 0;
+    for (ssize_t n; (n = read(err.test, buf, sizeof(buf))) > 0;) {
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] && len<sizeof(got)-1) {
+                got[len++] = buf[i];
+            }
+        }
+    }
+    if (strcmp(got, want)) {
+        fprintf(stderr, "%s: got \"%s\", want \"%s\"\n", test, got, want);
+        failures++;
+    }
+    finish(125);
+    close(err.test);
+}
+
 // A guest without a mount there can't list or change a directory that it
 // has for its stdin, nor what a file held that it's to append to.
 static void testgiven()
@@ -630,6 +666,10 @@ int main(int argc, char **argv)
     testcopy(PIPE);
     testcopy(FIFO);
     testcopy(SOCKET);
+    testmessage(PIPE);
+    testmessage(FIFO);
+    testmessage(SOCKET);
+    testmessage(RAW);
 
     if (!failures) {
         puts("all passed");

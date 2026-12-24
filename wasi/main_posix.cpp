@@ -965,7 +965,7 @@ static void os_print(Os *, Str s)
     for (iz off = 0; !closedstdio[2] && off<s.len;) {
         iz n = write(2, s.data+off, (uz)(s.len - off));
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (waitready(2, POLLOUT)) continue;
             return;
         }
         off += n;

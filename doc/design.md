@@ -16707,3 +16707,8 @@ Additions from the review of this design, binding on implementers:
     be. Now the write fails as that did, but for `EINVAL`: a pipe has
     nothing to sync, and nor has a file in Linux's `/proc`, though its
     type is regular. `wasi-unit`'s `sync`, `wasi-stdio`.
+  - **swashm-wasi's own messages could be lost** on POSIX, since 0.3.0:
+    `os_print` gave up at `EAGAIN`, which a full stderr gives if another
+    program left it non-blocking. So a trap could end in status 134 and
+    nothing else. Now it waits for room, as `--dap`'s messages always
+    did (`waitready`). `wasi-stdio`.
