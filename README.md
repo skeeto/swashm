@@ -20,7 +20,8 @@ CMake makes it simpler:
 
 Or just compile `src/swashm.cpp` directly. For example in [w64devkit][]:
 
-    $ cc -shared -nostartfiles -O2 -fno-math-errno -o swashmd.dll src/swashm.cpp
+    $ cc -std=c++20 -shared -nostartfiles -O2 -fno-math-errno \
+         -o swashmd.dll src/swashm.cpp
 
 ## WASI
 
