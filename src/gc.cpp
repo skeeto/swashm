@@ -871,9 +871,14 @@ static void gcvisitvals(GcMark *m, CanonType *t, i32 first, i32 n, u64 *slots)
     }
 }
 
-static b32 gcpatbit(swashm_Module *mod, i32 pat, i32 k)
+// The traced ones by pattern pat of n slots of a frame.
+static void gcvisitslots(GcMark *m, swashm_Module *mod, i32 pat, u64 *slots,
+                         i32 n)
 {
-    return pat<0 || (mod->refbits[pat + k/32]>>(k%32) & 1);
+    for (i32 j = 0; (j = patnext(mod, pat, j, n)) < n; j++) {
+        STEPS(1);
+        gcvisit(m, slots + j);
+    }
 }
 
 // A GC module's frame of c at fp paused at cell (§11.8's exact maps):
@@ -893,28 +898,16 @@ static void gcvisitframe(GcMark *m, swashm_Module *mod, Code *c, u64 *fp,
     }
     for (i32 i = 0; i < c->nreflocals; i++) {
         STEPS(1);
-        RefSpan r  = c->reflocals[i];
-        i32     rn = clipped(fp + r.slot, r.n, clip);
-        for (i32 j = 0; j < rn; j++) {
-            STEPS(1);
-            u64 *slot = fp + r.slot + j;
-            if (gcpatbit(mod, cg->spanpats[i], j)) {
-                gcvisit(m, slot);
-            }
-        }
+        RefSpan r = c->reflocals[i];
+        gcvisitslots(m, mod, cg->spanpats[i], fp + r.slot,
+                     clipped(fp + r.slot, r.n, clip));
     }
     RefMap *map = c->nrefmaps ? refmapat(c, cell) : 0;
     for (i32 n = map ? map->top : -1; n >= 0; n = c->refnodes[n].up) {
         STEPS(1);
-        RefNode *r  = c->refnodes + n;
-        i32      rn = clipped(fp + r->slot, r->n, clip);
-        for (i32 j = 0; j < rn; j++) {
-            STEPS(1);
-            u64 *slot = fp + r->slot + j;
-            if (gcpatbit(mod, cg->nodepats[n], j)) {
-                gcvisit(m, slot);
-            }
-        }
+        RefNode *r = c->refnodes + n;
+        gcvisitslots(m, mod, cg->nodepats[n], fp + r->slot,
+                     clipped(fp + r->slot, r->n, clip));
     }
     i64 w = cg->nlocals + (map ? cg->mapwasm[map - c->refmaps] : 0);
     m->roots += w>k ? w-k : 0;

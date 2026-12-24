@@ -1347,9 +1347,9 @@ static void unit_gcremembered()
 // The most steps that one of work, an eighth of a unit, pays for, which
 // SWASHM_STEPFUEL allows (§9.5): 4, for a reference in a frame that has
 // none beside it. A collection goes through the frame's spans, and
-// through the slots of each, to mark and again to rewrite. A table of one
-// word takes as many, and one more to forget it if it was written, or
-// made, since the last collection. But it is work of its own, besides
+// through the references in each, to mark and again to rewrite. A table
+// of one word takes as many, and one more to forget it if it was written,
+// or made, since the last collection. But it is work of its own, besides
 // its word, and so is a segment
 static void unit_gcsteps()
 {

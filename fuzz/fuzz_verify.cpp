@@ -801,10 +801,11 @@ static void fvgcpost(Rd *r, swashm_Module *m, i32 op, Cell *ip, u32 t)
 static i32 fvpat(Rd *r, swashm_Module *m, i32 n)
 {
     i32 words = (n + 31)/32;
-    if (rdbyte(r)%2 || m->nrefbits<words) {
+    i32 front = words>1 ? PAT_FRONT : 0;
+    if (rdbyte(r)%2 || n>PAT_SLOTS || m->nrefbits<front+words) {
         return -1;
     }
-    return rdbelow(r, m->nrefbits - words + 1);
+    return front + rdbelow(r, m->nrefbits - front - words + 1);
 }
 
 // Generate a function of the module in place of code k: its Code in c,

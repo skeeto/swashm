@@ -82,7 +82,8 @@
 //   DAB and AX have nothing beyond their slots: each handler checks
 //   with the size it moves. A GC module's Code has a CodeGc, whose
 //   arrays parallel its nodes, reflocal spans and maps: each pattern -1
-//   or the start of a bitmap of its span's n bits within m->refbits,
+//   or the start of a bitmap of its span's n bits within m->refbits, at
+//   most PAT_SLOTS, with room in front of one longer than a word,
 //   nlocals and every mapwasm non-negative (vfcodegc), unless it has no
 //   nodes, maps or spans; other modules' Codes have none. M12's
 //   GLOBALSETREF and TABLESETREF are DX as GLOBALSET and TABLESET, ri.i
@@ -648,7 +649,8 @@ static b32 vfcodegc(swashm_Module *m, Code *c)
         b32 node = i < c->nrefnodes;
         i64 p = node ? g->nodepats[i] : g->spanpats[i-c->nrefnodes];
         i64 n = node ? c->refnodes[i].n : c->reflocals[i-c->nrefnodes].n;
-        ok &= p==-1 || (p>=0 && p+(n+31)/32<=m->nrefbits);
+        ok &= p==-1 || (p>=(n>32 ? PAT_FRONT : 0) && n<=PAT_SLOTS &&
+                        p+(n+31)/32<=m->nrefbits);
     }
     for (i32 i = 0; ok && i < c->nrefmaps; i++) {
         ok &= g->mapwasm[i] >= 0;

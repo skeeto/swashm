@@ -351,7 +351,8 @@ static b32 slowgc(SlowState *s, i64 at)
 
 // A GC module's CodeGc (M11, §11.8): arrays parallel to the nodes,
 // spans and maps, patterns -1 or bitmaps inside m->refbits covering
-// their n bits, nlocals and mapwasm non-negative. None elsewhere.
+// their n bits, a longer one than a word behind the two whose 64 bits say
+// which words to look at, nlocals and mapwasm non-negative. None elsewhere.
 static b32 slowcodegc(swashm_Module *m, Code *c)
 {
     CodeGc *g = c->gc;
@@ -375,7 +376,8 @@ static b32 slowcodegc(swashm_Module *m, Code *c)
         i64 n = i<c->nrefnodes ? c->refnodes[i].n
                                : c->reflocals[i-c->nrefnodes].n;
         i64 words = n/32 + (n%32 != 0);
-        if (p!=-1 && (p<0 || p+words>m->nrefbits)) {
+        i64 least = words<=1 ? 0 : 2;
+        if (p!=-1 && (p<least || words>64 || p+words>m->nrefbits)) {
             return 0;
         }
     }

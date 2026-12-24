@@ -713,6 +713,12 @@ struct RefSpan { u16 slot, n; };
 // its n slots, bit k (word k / 32, bit k % 32) set when slot + k is
 // traced. A call's results and a function's params take their type's
 // pattern (m->typepats), so a node per traced value is never needed.
+// What lies between a pattern's traced slots must cost a collection
+// nothing, since no fuel pays for it, how it lies being the
+// translation's. So a bitmap of more than one word has PAT_FRONT more in
+// front of it, a u64 in two halves, low first, whose bit i says that
+// word i has a bit set: patnext finds the next traced slot at once. And
+// every node and span ends with a traced slot, so has one.
 // Each map also counts the traced values on the Wasm operand stack at
 // its cell, whatever their representation (a temp, a local's alias, a
 // pending constant), and nlocals the function's traced locals, params
@@ -720,6 +726,12 @@ struct RefSpan { u16 slot, n; };
 // each), the same in plain and optimized translations (§6.12). The
 // arrays parallel refnodes, refmaps and reflocals; Code.gc is 0 in a
 // module without GC, whose maps keep M10's conservative meaning.
+enum : i32 {
+    PAT_FRONT = 2,
+    PAT_SLOTS = 64*32,          // a pattern's at most, with a bit in the
+};                              //   u64 for each word
+static_assert(2*SWASHM_MAXPARAMS<=PAT_SLOTS && 2*SWASHM_MAXRESULTS<=PAT_SLOTS,
+              "the words of a signature's pattern have a bit each in front");
 struct CodeGc {
     i32 *nodepats;              // per refnodes entry
     i32 *spanpats;              // per reflocals entry

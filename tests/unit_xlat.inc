@@ -3636,8 +3636,9 @@ static i32 unit_xgcmap(Code *c, i32 cell)
 // The Wasm-level root work of c's pause points in IR order, into w: each
 // CHARGES or CALLS op's map's count, and a call's return cell's minus
 // the callee's traced results (§11.8). Plain and optimized translations
-// must agree. Also checks that every map's nodes are sorted, disjoint
-// and their patterns inside m->refbits. Returns the count.
+// must agree. Also checks that every map's nodes are sorted, disjoint,
+// their patterns inside m->refbits and their last slot traced. Returns
+// the count.
 static i32 unit_xgcwork(XT *x, Code *c, i32 *w, i32 cap)
 {
     swashm_Module *m = &x->t.m;
@@ -3672,6 +3673,7 @@ static i32 unit_xgcwork(XT *x, Code *c, i32 *w, i32 cap)
             i32     pat = c->gc->nodepats[j];
             expect(r.n>=1 && r.slot+r.n<=hi);
             expect(pat<0 || pat+(r.n+31)/32<=m->nrefbits);
+            expect(patlen(m, pat, r.n) == r.n);
             hi = r.slot;
         }
     }
@@ -3769,6 +3771,39 @@ static void unit_xgcmaps()
         }
         i32 r = unit_xgcmap(k, call + unit_xlen(k, call));
         expect(r>=0 && k->gc->mapwasm[r]==4);
+    }
+
+    // Results [i e i e] of which some are dropped: the node ends with the
+    // last reference left, and is gone with the first, though an i32 of
+    // it stays
+    unit_xgcinit(x);
+    {
+        VT *t = &x->t;
+        unit_vtype(t, 1, "e:ieie");
+        i32 nbits = t->m.nrefbits;
+        unit_xgcpats[3] = unit_xgcpat(t, &nbits, t->types[1].vals + 1, 4);
+        t->m.nrefbits   = nbits;
+    }
+    XFUNC(x, 1, 0x00,
+          0x20,0x00, 0x10,0x02,             // local.get 0  call 2
+          0x1a,                             // drop: [i e i]
+          0x20,0x01, 0x04,0x40, 0x0b,       // local.get 1  if end
+          0x1a, 0x1a,                       // drop drop: [i]
+          0x20,0x01, 0x04,0x40, 0x0b,       // local.get 1  if end
+          0x1a, 0x20,0x00, 0x0b);           // drop  local.get 0
+    for (b32 plain = 0; plain < 2; plain++) {
+        if ((k = unit_xgcboth(x, plain))) {
+            i32 a = unit_xgcmap(k, unit_xmfind(k, IR_BRZ, 0));
+            i32 b = unit_xgcmap(k, unit_xmfind(k, IR_BRZ, 1));
+            expect(a>=0 && k->gc->mapwasm[a]==1 && k->refmaps[a].top>=0);
+            if (a>=0 && k->refmaps[a].top>=0) {
+                i32     top = k->refmaps[a].top;
+                RefNode r   = k->refnodes[top];
+                expect(r.slot==3 && r.n==2 && r.up==-1);
+                expect(k->gc->nodepats[top] == unit_xgcpats[3]);
+            }
+            expect(b>=0 && !k->gc->mapwasm[b] && k->refmaps[b].top==-1);
+        }
     }
 
     // A loop's params, traced at 3 and 5 with an i32 between: one node

@@ -56,11 +56,11 @@
 #endif                                      //   memory64.wast needs, beyond
                                             //   the JS API's 2^37 - 1
 #ifndef SWASHM_MAXPARAMS
-#  define SWASHM_MAXPARAMS    1000          // per function or block type
-#endif
+#  define SWASHM_MAXPARAMS    1000          // per function or block type; at
+#endif                                      //   most 1023 (EXN_BLOCK)
 #ifndef SWASHM_MAXRESULTS
-#  define SWASHM_MAXRESULTS   1000
-#endif
+#  define SWASHM_MAXRESULTS   1000          // likewise; at most 1024
+#endif                                      //   (PAT_SLOTS)
 #ifndef SWASHM_MAXBODY
 #  define SWASHM_MAXBODY      7654321       // function body bytes
 #endif

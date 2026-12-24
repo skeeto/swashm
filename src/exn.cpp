@@ -527,11 +527,9 @@ static void exnmarkexact(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
         STEPS(1);
         RefSpan r = c->reflocals[i];
         i32     p = cg->spanpats[i];
-        for (i32 j = 0; j < r.n; j++) {
+        for (i32 j = 0; (j = patnext(mod, p, j, r.n)) < r.n; j++) {
             STEPS(1);
-            if (p<0 || (mod->refbits[p + j/32]>>(j%32) & 1)) {
-                exnmark(m, fp[r.slot+j]);
-            }
+            exnmark(m, fp[r.slot+j]);
         }
     }
     RefMap *map = c->nrefmaps ? refmapat(c, cell) : 0;
@@ -540,11 +538,9 @@ static void exnmarkexact(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
         RefNode *r  = c->refnodes + n;
         i32      rn = clipped(fp + r->slot, r->n, clip);
         i32      p  = cg->nodepats[n];
-        for (i32 j = 0; j < rn; j++) {
+        for (i32 j = 0; (j = patnext(mod, p, j, rn)) < rn; j++) {
             STEPS(1);
-            if (p<0 || (mod->refbits[p + j/32]>>(j%32) & 1)) {
-                exnmark(m, fp[r->slot+j]);
-            }
+            exnmark(m, fp[r->slot+j]);
         }
     }
     i64 w = cg->nlocals + (map ? cg->mapwasm[map - c->refmaps] : 0);

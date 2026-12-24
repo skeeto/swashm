@@ -2121,9 +2121,10 @@ static void unit_verify_gc()
         uvgc(1);
     }
 
-    // Patterns: -1 or a run of (n+31)/32 words inside m->refbits, and
-    // the tables present wherever their counts say. FUEL at 0, CALL at
-    // 2, RETP at 5, a node at 3 and a span at 40, each of 33 slots.
+    // Patterns: -1 or a run of (n+31)/32 words inside m->refbits, more
+    // than one behind two more, and the tables present wherever their
+    // counts say. FUEL at 0, CALL at 2, RETP at 5, a node at 3 and a span
+    // at 40, each of 33 slots.
     {
         static RefNode ns[1];
         static RefMap  ms[3];
@@ -2131,7 +2132,7 @@ static void unit_verify_gc()
         static i32     mw[3];
         static i32     np[1];
         static i32     sp[1];
-        static u32     bits[3];
+        static u32     bits[5];
         UvFn *f = uvbegin(80);
         ip = uvemit(f, IR_FUEL);
         ip[1].w.lo = 1;
@@ -2155,16 +2156,28 @@ static void unit_verify_gc()
         uvmod.gc.spanpats  = sp;
         uvmod.gc.mapwasm   = mw;
         uvmod.m.refbits    = bits;
-        uvmod.m.nrefbits   = 3;                 UVOK;
-        np[0] = 1;                              UVOK;   // words 1 and 2
-        np[0] = 2;                              UVBAD;  // past nrefbits
+        uvmod.m.nrefbits   = 5;                 UVOK;
+        f->code.frameslots = 4000;              UVOK;
+        ls[0] = RefSpan{40, PAT_SLOTS+1};       UVOK;   // no pattern
+        uvmod.m.nrefbits   = 100;
+        sp[0] = 2;                              UVBAD;  // 65 words
+        ls[0].n = PAT_SLOTS;                    UVOK;
+        ls[0] = RefSpan{40, 33};
+        sp[0] = -1;
+        uvmod.m.nrefbits   = 5;
+        np[0] = 3;                              UVOK;   // words 1 to 4
+        np[0] = 4;                              UVBAD;  // past nrefbits
+        np[0] = 2;                              UVOK;
+        np[0] = 1;                              UVBAD;  // no room in front
         np[0] = -2;                             UVBAD;
         ns[0].n = 32;
-        np[0] = 2;                              UVOK;   // one word
+        np[0] = 4;                              UVOK;   // one word
+        np[0] = 0;                              UVOK;
         ns[0].n = 33;
         np[0] = -1;
-        sp[0] = 1;                              UVOK;
-        sp[0] = 2;                              UVBAD;
+        sp[0] = 3;                              UVOK;
+        sp[0] = 4;                              UVBAD;
+        sp[0] = 1;                              UVBAD;
         sp[0] = -2;                             UVBAD;
         sp[0] = -1;
         uvmod.gc.nodepats = 0;                  UVBAD;
@@ -2174,7 +2187,7 @@ static void unit_verify_gc()
         uvmod.gc.mapwasm  = 0;                  UVBAD;
         uvmod.gc.mapwasm  = mw;
         uvmod.m.nrefbits  = -1;                 UVBAD;  // refbits set
-        uvmod.m.nrefbits  = 3;
+        uvmod.m.nrefbits  = 5;
         uvmod.m.refbits   = 0;                  UVBAD;
         uvmod.m.refbits   = bits;
         uvmod.m.nrefbits  = 0;                  UVOK;   // patterns all -1

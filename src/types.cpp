@@ -858,9 +858,10 @@ static iz typerecs(Loader *ld, Reader *r, DefType *types, iz cap,
     return ntypes;
 }
 
-// The slot pattern of n values (M11, §11.8): bit k of the bitmap at
-// bits set when slot k holds a traced value (vtgctraced), a v128 taking
-// two untraced slots. Returns the words it fills, or with bits 0 counts
+// The slot pattern of n values (M11, §11.8): at bits, the two words in
+// front of a bitmap of more than one (CodeGc), then the bitmap, bit k set
+// when slot k holds a traced value (vtgctraced), a v128 taking two
+// untraced slots. Returns the words it fills, or with bits 0 counts
 // them; 0 when no value is traced, which needs no pattern.
 static i32 typebits(swashm_Module *m, ValType *vals, i32 n, u32 *bits)
 {
@@ -874,15 +875,72 @@ static i32 typebits(swashm_Module *m, ValType *vals, i32 n, u32 *bits)
         return 0;
     }
     i32 words = (slots + 31) / 32;
+    i32 front = words>1 ? PAT_FRONT : 0;
     if (bits) {
-        xset(bits, 0, words*(iz)sizeof(u32));
+        xset(bits, 0, (front + words)*(iz)sizeof(u32));
         for (i32 i = 0, k = 0; i < n; k += vtwidth(vals[i++])) {
             if (vtgctraced(m, vals[i])) {
-                bits[k>>5] |= 1u << (k & 31);
+                bits[front + (k>>5)] |= 1u << (k & 31);
+                if (front) {
+                    bits[k>>10] |= 1u << (k>>5 & 31);
+                }
             }
         }
     }
-    return words;
+    return front + words;
+}
+
+// The words of a pattern's bitmap that have a bit set, of one with more
+// than a word (CodeGc).
+static u64 patany(u32 *bits)
+{
+    return bits[-2] | (u64)bits[-1]<<32;
+}
+
+// The first slot at or after j that is traced among the n of a node or
+// span with pattern pat, or n (j if that is past them). No loop: the
+// slots before it cost a collection nothing.
+static i32 patnext(swashm_Module *m, i32 pat, i32 j, i32 n)
+{
+    if (pat<0 || j>=n) {
+        return j;
+    }
+    u32 *bits = m->refbits + pat;
+    i32  i    = j/32;
+    u32  w    = bits[i]>>(j%32);
+    if (!w) {
+        u64 any = 32*(i+1)<n ? patany(bits)>>i>>1 : 0;
+        if (!any) {
+            return n;
+        }
+        i += 1 + __builtin_ctzll(any);
+        j  = 32*i;
+        w  = j<n ? bits[i] : 0;
+    }
+    j = w ? j + __builtin_ctz(w) : n;
+    return j<n ? j : n;
+}
+
+// How many of a node's first n slots, n at least 1, its last traced one
+// among them ends: 0 if its pattern pat has none there.
+static i32 patlen(swashm_Module *m, i32 pat, i32 n)
+{
+    if (pat < 0) {
+        return n;
+    }
+    u32 *bits = m->refbits + pat;
+    i32  i    = (n - 1)/32;
+    u32  w    = bits[i]<<(31 - (n - 1)%32);     // slot n - 1 on top
+    if (!w && i) {
+        u64 any = patany(bits) & (((u64)1<<i) - 1);
+        if (!any) {
+            return 0;
+        }
+        i = 63 - __builtin_clzll(any);
+        n = 32*(i + 1);
+        w = bits[i];
+    }
+    return w ? n - __builtin_clz(w) : 0;
 }
 
 // A GC module's patterns (M11, §11.8): per type, m->typepats[2i] and
@@ -926,7 +984,8 @@ static i32 typepatterns(Loader *ld)
             ValType *vals  = t->vals + (part ? t->nparams : 0);
             i32      nvals = part ? t->nresults : t->nparams;
             i32      words = typebits(m, vals, nvals, bits+used);
-            pats[2*i+part] = words ? used : -1;
+            i32      front = words>1 ? PAT_FRONT : 0;
+            pats[2*i+part] = words ? used + front : -1;
             used += words;
         }
     }

@@ -9,7 +9,8 @@
 ;; dead objects of several size classes; a chain of exceptions, each
 ;; holding the previous one in its payload, kept alive through the
 ;; payloads alone and walked back after collections; exceptions held
-;; only by frames deep in the stack while collections run above them.
+;; only by frames deep in the stack while collections run above them;
+;; and some held only by operands, side by side and apart.
 ;;
 ;; This is free and unencumbered software released into the public domain.
 
@@ -136,6 +137,22 @@
         (local.set 0 (i32.sub (local.get 0) (i32.const 1)))
         (br $l))))
 
+  ;; Three exceptions on the operand stack alone, two of them together
+  ;; and one behind an i32, while a collection runs; each one's payload
+  (func $three (param i32) (result exnref exnref i32 exnref)
+    (call $make1 (local.get 0))
+    (call $make4 (i32.add (local.get 0) (i32.const 1)))
+    (i32.const 7)
+    (call $makebig (i32.add (local.get 0) (i32.const 2))))
+  (func $args (param exnref exnref i32 exnref) (result i32 i32 i32)
+    (call $arg (local.get 0))
+    (call $arg (local.get 1))
+    (call $arg (local.get 3)))
+  (func (export "operands") (param i32) (result i32 i32 i32)
+    (call $three (local.get 0))
+    (call $collect)
+    (call $args))
+
   ;; Exceptions held only by locals of frames n deep, while each level
   ;; makes garbage and collects
   (func $hold (param i32) (result i32)
@@ -164,3 +181,5 @@
 (assert_return (invoke "walk") (i32.const 4998000) (i32.const 4000))
 (assert_return (invoke "hold" (i32.const 200)) (i32.const 40200))
 (assert_return (invoke "hold" (i32.const 3000)) (i32.const 9003000))
+(assert_return (invoke "operands" (i32.const 40))
+               (i32.const 40) (i32.const 41) (i32.const 42))

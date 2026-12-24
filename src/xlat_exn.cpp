@@ -150,27 +150,32 @@ static void xrefset(Xlat *x, u16 n)
     xrefshape(x, t->nodes[t->reftop].slot, n, xrefpat(x, t->reftop));
 }
 
-// Pop the nodes at or above top, shrinking one straddling it: a pattern
-// still describes its node's prefix.
+// Pop the nodes at or above top, shrinking one straddling it to end with
+// its last traced slot below: a pattern still describes its node's
+// prefix. One with none left is popped too, or a collection would look at
+// it for nothing, and a frame could hold 60,000 of them, each what was
+// left of a call's results.
 static void xrefsync(Xlat *x, i32 top)
 {
     Xstate *t = x->t;
-    while (t->reftop>=0 && t->nodes[t->reftop].slot>=top) {
+    while (t->reftop >= 0) {
+        RefNode *r = t->nodes + t->reftop;
+        if (r->slot+r->n <= top) {
+            return;
+        }
+        i32 n = r->slot>=top ? 0 : patlen(x->m, xrefpat(x, t->reftop),
+                                          top - r->slot);
+        if (n) {
+            xrefset(x, (u16)n);
+            return;
+        }
         t->refgone  = t->reftop;
         t->gonefree = t->refnew == t->reftop;
         if (t->refnew == t->reftop) {
             t->refnew = -1;
         }
-        t->reftop = t->nodes[t->reftop].up;
+        t->reftop = r->up;
     }
-    if (t->reftop < 0) {
-        return;
-    }
-    RefNode *r = t->nodes + t->reftop;
-    if (r->slot+r->n <= top) {
-        return;
-    }
-    xrefset(x, (u16)(top - r->slot));
 }
 
 // GC modules: the traced values on the Wasm operand stack now, whatever

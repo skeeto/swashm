@@ -3128,8 +3128,9 @@ lists:
   module, exact maps:
   `CodeGc`'s arrays parallel to the node, reflocal and map tables, every
   pattern -1 or a bitmap inside `m->refbits` covering its span's n
-  bits, `mapwasm` and `nlocals` non-negative; a plain module's `Code`
-  has no `CodeGc` and no GC op, and its `TRAP` no GC trap code.
+  bits, at most `PAT_SLOTS`, with two words before it if n is over 32,
+  `mapwasm` and `nlocals` non-negative; a plain module's `Code` has no
+  `CodeGc` and no GC op, and its `TRAP` no GC trap code.
 - **Probes** (M14, §7.10): a `PROBE` only in a module loaded with
   `SWASHM_LOAD_DEBUG` (`m->debug`), its `w.lo` a site below `nprobes`,
   since the handler indexes the instance's marks with it, and its
@@ -4687,7 +4688,7 @@ contract).
 | `unit_valid.inc` | every instruction class, control frames and unreachable code, branch typing, the work budget, the frame bound, error order and messages |
 | `unit_simdv.inc` | the 0xFD prefix's immediates, lane indexes, memargs and operand types |
 | `unit_numeric.inc` | conversions and rounding against EX §1's tables; a nightly exhaustive run over all 2^32 f32 inputs |
-| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13) and their types (`unit_gccanon`); the word hash against vectors (`unit_wordhash`), chains of one hash (`unit_registrychain`), and 2,048 function types of one 0.5.0 hash (`unit_collisions`), the steps of their lookups (§9.5) included |
+| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13) and their types (`unit_gccanon`); the word hash against vectors (`unit_wordhash`), chains of one hash (`unit_registrychain`), and 2,048 function types of one 0.5.0 hash (`unit_collisions`), the steps of their lookups (§9.5) included; the search of a GC module's patterns for the next and the last traced slot, against a loop's (`unit_patterns`) |
 | `unit_xlat.inc` | golden IR: §6.11's examples, disassembled and compared as text; M14: `unit_xboth`'s third run, the debug translation, against the plain one (status, fuel, values, ops but `PROBE`), and `unit_xprobe`'s sites and operand tops, none in dead code |
 | `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected; M14's three `PROBE` cases |
@@ -4920,30 +4921,26 @@ builds count the work itself, in steps, and hold it against the fuel:
   of 8 MB there, a step for each element.
 - **32** is 4 steps for each of a collection's work, 8 to a unit: what a
   reference in a frame takes that has none beside it. That is a round of
-  two loops, over the frame's spans and over the slots of each, to mark
-  and again to rewrite (`unit_gcsteps`). Paid work gets there: a function
-  of 24,999 locals of the kind, an i32 between each two, comes to 31.9 a
-  unit when each of its allocations collects. A table of one word takes
-  5, the fifth to forget it if it was written since the last collection,
-  but pays for two, itself and the word: the first collection with 99,990
-  of them comes to 19.9, and those with 200,000 segments of one item to
-  16. The suites, without the scripts named below, come to 4, and to 14
-  under GC stress. The **8,192** are for what comes once in a store. The
-  first exception of a size class takes a block, clears it and fills it
-  with free cells: at most 5,950 steps more than all these pay for, each
-  the smallest of its class, its values for nothing. And a box may make
-  the cage, for 2,048. `unit_exn.inc` derives both, and `gc/once.wast` has
-  a call of 53 units that takes 8,210 steps.
-- **What nobody pays for yet.** The counts found this too. Each needs a
-  fix of its own, and until then a program can get more for a unit than
-  the bound allows, most of all in a heap that is all but full, where
-  each allocation collects. In parentheses, the steps a unit that one got:
-  - in a GC module's frame, the slots without a reference among the
-    parameters, up to the last reference, and likewise in what one call or
-    block left on the stack: the collector goes through each (57 with 61
-    frames of 998 `v128` between two `anyref`; 1,310 in a full heap);
-  - the collections of a nested call that failed, when the host function
-    that made it goes on, since their debt ended with the call (139,000).
+  two loops, over the frame's spans and over the references in each, to
+  mark and again to rewrite (`unit_gcsteps`); what lies between two is
+  no work (§11.8). Paid work gets there: a function of 24,999 locals of
+  the kind, an i32 between each two, comes to 31.9 a unit when each of
+  its allocations collects. A table of one word takes 5, the fifth to
+  forget it if it was written since the last collection, but pays for
+  two, itself and the word: the first collection with 99,990 of them
+  comes to 19.9, and those with 200,000 segments of one item to 16. The
+  suites, without the scripts named below, come to 4, and to 14 under GC
+  stress. The **8,192** are for what comes once in a store. The first
+  exception of a size class takes a block, clears it and fills it with
+  free cells: at most 5,950 steps more than all these pay for, each the
+  smallest of its class, its values for nothing. And a box may make the
+  cage, for 2,048. `unit_exn.inc` derives both, and `gc/once.wast` has a
+  call of 53 units that takes 8,210 steps.
+- **What nobody pays for yet**: the collections of a nested call that
+  failed, when the host function that made it goes on, since their debt
+  ended with the call. The counts found this too, and until it has a fix
+  a program can get more for a unit than the bound allows. One got
+  139,000 steps.
 - **Who checks**: the runner's test build, after every action and
   instantiation (§9.2), and four fuzzers after every call.
   `tests/wast/steps.wast`, `eh/steps.wast`, `gc/steps.wast` and
@@ -4954,10 +4951,12 @@ builds count the work itself, in steps, and hold it against the fuel:
   `gc/fullroots.wast` and `gc/fullheap.wast` one at each allocation, with
   a lot of one kind of root or object after the other, under 5 to 20.
   Those of `gc/emptyroots.wast` go through 3,000 lists without a root in
-  them, under 16, and those of `gc/exnfields.wast` through objects full of
-  exnrefs, under 9. Undoing any one charge, of a throw, a collection, a
-  value carried or a bulk operation, fails one of these or a test of exact
-  fuel or work.
+  them, under 16, those of `gc/exnfields.wast` through objects full of
+  exnrefs, under 9, and those of `gc/widespans.wast` through frames with
+  much between their references, under 3, as `eh/widespans.wast` has the
+  other heap's do, under 2. Undoing any one charge, of a
+  throw, a collection, a value carried or a bulk operation, fails one of
+  these or a test of exact fuel or work.
 - **What it can't see**: a charge too small for the work to pass the
   bound, which is for the tests of exact fuel, or of a collection's exact
   work (`unit_gcwork`, `unit_gcwalked`, `unit_exn.inc`), and the handlers'
@@ -6923,7 +6922,18 @@ every traced type, plus:
   function type by `types.cpp` in a GC module), so a 1000-result call
   alternating references and numbers is one node, not 500: §5.5's perm
   row holds. Other pushes are one value each, one node at most per
-  instruction.
+  instruction. A frame's references pay for a collection's walk of it
+  (below), and what lies between them can't, since that differs between
+  plain and optimized. So it must cost nothing:
+  - A bitmap of more than one word has two more in front
+    (`PAT_FRONT`), a bit for each of its words that has one set. With
+    them `patnext` finds the next traced slot without a loop. Testing 32
+    slots at a time isn't enough: a frame has room for 65 nodes of 1,000
+    slots, and with a stack of 64 MiB they came to 101 steps a unit.
+  - A node ends with a traced slot. What pops a part of it (`xrefsync`)
+    cuts it to the last one left (`patlen`), or pops it all if none is.
+    Such rests of a call's results could be 60,000 to a frame, a slot
+    each: 117 steps a unit with the default stack.
 - **Traced locals may be aliased** (§6.4): an alias's value lives in
   its local, which the reflocal spans trace, so the collector updates
   it there. M10's rule that `local.get` of a traced local always copies
@@ -7460,8 +7470,9 @@ access's ri.i (fe) with s <= fe <= `GC_MAXSTRUCT`, s the op's access
 size, and only in a module with records (`m->gcrecords`: its store has
 a cage, not the stand-in), which makes every field check sound (I13);
 the GC acc variants as `irops_acc.inc`'s; exact maps: node and span
-patterns inside `m->refbits` and covering n bits, `CodeGc` arrays
-parallel to their tables, `mapwasm` and `nlocals` non-negative. A wrong
+patterns inside `m->refbits` and covering n bits, at most `PAT_SLOTS`,
+with two words in front of more than one, `CodeGc` arrays parallel to
+their tables, `mapwasm` and `nlocals` non-negative. A wrong
 layout immediate that passed would give wrong values but no access
 outside the cage, since every handler check uses the size it moves.
 `verify()` and `slowverify` accept the ops from `IR_GCFIRST` only in a
@@ -10481,7 +10492,7 @@ static_assert(SWASHM_MAXLOCALS <= SWASHM_MAXFRAME, "locals live in the frame");
 | `SWASHM_MAXMEMORIES` | 100 | JS API |
 | i32 memory pages, min and max | 65,536 | the spec |
 | i64 memory pages, min and max | 2^48 | `memory64.wast` needs it; the JS API's 2^37 - 1 would fail that file |
-| `SWASHM_MAXPARAMS`, `MAXRESULTS` | 1,000 each | JS API; per function or block type |
+| `SWASHM_MAXPARAMS`, `MAXRESULTS` | 1,000 each | JS API; per function or block type; at most 1,023 (an exception fits a block, §11.7) and 1,024 (a pattern's front words, §11.8) |
 | `SWASHM_MAXBODY`, body bytes | 7,654,321 | JS API |
 | `SWASHM_MAXLOCALS`, including parameters | 50,000 | JS API; `LIMIT`. A total of 2^32 or more is `MALFORMED` |
 | `SWASHM_MAXFRAME`, slots per frame | 65,535 | u16 operands; the suite needs about 1,100 |
@@ -16563,6 +16574,19 @@ Additions from the review of this design, binding on implementers:
     exnrefs last in a record's list a mark could stop before them, but
     fields so rare aren't worth another count in every record.
     `gc/exnfields.wast`, `unit_gcwalked`.
+  - **A frame of a GC module could hold more than it paid for**, since
+    M11. Both collectors tested every slot between the first and the last
+    reference of a node or span, 47 steps a unit when a function has two
+    references 996 parameters apart, and looked at nodes whose references
+    were gone: 117, with 60,000 to a frame. A larger stack multiplies
+    that: 663 and 5,606 with one of 64 MiB. No charge can follow, since
+    what lies between references differs between plain and optimized. Now
+    `patnext` finds the next one without a loop, by two words in front of
+    a wide pattern, and a node ends with its last (§11.8), so a frame
+    takes no longer than its references pay for, whatever the stack.
+    Testing 32 slots at a time left 61 to 101 steps a unit there. No fuel
+    changes. `gc/widespans.wast`, `eh/widespans.wast`, `unit_patterns`,
+    `unit_xgcmaps`.
   - **`fuzz_dap` stopped at its second launch**, as `wasi-unit` did under
     ASan, since 0.5.0's table of function words: swashm-wasi's 46 host
     functions make the store's list grow, ASan builds poison the copy

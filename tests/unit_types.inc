@@ -1421,6 +1421,23 @@ static void unit_gcdecode()
         expect(p[6]==-1 && p[7]==1 && m->refbits[1]==1);
     }
 
+    // Past 32 slots, two words in front say which words have a bit
+    r = MODG(SEC(1, "\x02"
+        "\x60\x13\x6e\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b"
+            "\x7b\x7b\x7b\x7b\x7b\x6f"    // 0: (any v128 x17 extern)
+            "\x12\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b\x7b"
+            "\x7b\x7b\x7b\x7b\x6e"        //    -> (v128 x17 any)
+        "\x60\x01\x6e\x00"));            // 1: (any) -> ()
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (r.module) {
+        swashm_Module *m = r.module;
+        i32           *p = m->typepats;
+        u32           *b = m->refbits;
+        expect(m->nrefbits==9 && p[0]==2 && p[1]==6 && p[2]==8 && p[3]==-1);
+        expect(b[0]==3 && !b[1] && b[2]==1 && b[3]==8);     // slots 0, 35
+        expect(b[4]==2 && !b[5] && !b[6] && b[7]==4 && b[8]==1);    // 34
+    }
+
     // The constant walker decodes 0xFB and asks consttype (M11 valid);
     // non-constant GC instructions and bad flags as ever
     r = MODG(SEC(1, "\x01\x5f\x00"),
@@ -1443,6 +1460,63 @@ static void unit_gcdecode()
     r = MODX(SWASHM_F_V2 | SWASHM_F_GC, 0, SEC(1, "\x01\x5f\x00"));
     expect(unitverdict(r, SWASHM_OK, ""));
     expect(r.module && (r.module->features & SWASHM_F_FUNCREFS));
+}
+
+// patnext and patlen find by a pattern's words, without a loop, what one
+// over its slots finds: from every slot, for lengths around its words'
+// ends and others, in patterns of up to 63 words, most of them zero
+static void unit_patterns()
+{
+    static swashm_Module m;
+    static ValType vals[1000];
+    static u32     bits[1 + PAT_FRONT + 63];
+    static u8      traced[2000];
+    static i32     next[2001];
+    m = swashm_Module{};
+    m.features = SWASHM_F_V2 | SWASHM_F_FUNCREFS | SWASHM_F_GC;
+    m.refbits  = bits;
+    u64 rng = 1;
+    auto rand = [&rng](i32 n) {
+        rng = rng*0x5851f42d4c957f2dull + 0x14057b7ef767814full;
+        return (i32)((rng>>33) % (u64)n);
+    };
+    i32 bad  = 0;
+    i32 most = 0;
+    for (i32 round = 0; round < 100; round++) {
+        i32 n     = round ? 1 + rand(1000) : 1000;
+        i32 rare  = 1 + rand(round%2 ? 4 : 500);
+        i32 slots = 0;
+        for (i32 i = 0; i < n; i++) {
+            b32 ref = i==n-1 || !rand(rare);
+            vals[i] = ref ? HT_ANY | VT_NULLABLE : rand(8) ? VT_V128 : VT_I32;
+            traced[slots++] = (u8)ref;
+            if (vals[i] == VT_V128) {
+                traced[slots++] = 0;
+            }
+        }
+        i32 words = typebits(&m, vals, n, 0);
+        i32 front = slots>32 ? PAT_FRONT : 0;
+        most = words>most ? words : most;
+        bad += words != front + (slots + 31)/32;
+        bad += typebits(&m, vals, n, bits+1) != words;
+        for (i32 k = 0; k < 40; k++) {
+            i32 len = 32*(1 + rand(slots/32 + 1)) - 1 + rand(3);
+            len = k%2 && len<=slots ? len : 1 + rand(slots);
+            i32 last = 0;
+            next[len] = len;
+            for (i32 j = len-1; j >= 0; j--) {
+                next[j] = traced[j] ? j : next[j+1];
+                last    = traced[j] && !last ? j+1 : last;
+            }
+            bad += patlen(&m, 1+front, len) != last;
+            for (i32 j = 0; j <= len; j++) {
+                bad += patnext(&m, 1+front, j, len) != next[j];
+            }
+        }
+    }
+    expect(!bad && most>60);
+    expect(patnext(&m, -1, 7, 9)==7 && patnext(&m, -1, 9, 9)==9);
+    expect(patlen(&m, -1, 9) == 9);
 }
 
 // Struct field limits: SWASHM_MAXFIELDS fields, GC_MAXSTRUCT bytes.
@@ -1784,6 +1858,7 @@ static void unit_gcmut()
 static void unit_gctypes()
 {
     unit_gcdecode();
+    unit_patterns();
     unit_gclimits();
     unit_gcrecords();
     unit_gccanon();
