@@ -1810,6 +1810,8 @@ struct Operand {                // one operand stack entry
     ValType type;               // validator: the entry's type
     u8      kind;               // translator: E_TEMP (in its home slot),
                                 //   E_LOCAL (an alias) or E_CONST (pending)
+    u8      low;                // translator: an i32.wrap_i64 not emitted:
+                                //   the slot's upper half isn't zero yet
     u16     slot;               // validator: home slot, stackbase plus the
                                 //   widths of the entries below it
     u16     local;              // E_LOCAL: the aliased local's slot

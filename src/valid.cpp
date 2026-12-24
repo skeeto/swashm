@@ -318,6 +318,7 @@ static void vpushout(Xlat *x, ValType t)
         e->kind  = x->out.kind;
         e->local = x->out.local;
         e->imm   = x->out.imm;
+        e->low   = x->out.low;
         if (x->t) {
             xrefpush(x, e);
         }

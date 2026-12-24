@@ -2218,7 +2218,8 @@ fp[P+L .. frame)    operand stack: an entry's home slot is P + L + the
   it.
 - **Slot writes are full width.** i32 and f32 are zero-extended (I12), and
   every read truncates again, so a dirty upper half can never become a
-  large address.
+  large address. One i32 can have a dirty upper half: the result of an
+  `i32.wrap_i64`, whose slot still holds the i64 (§6.4, rule 9).
 - **v128** takes two consecutive slots holding its 16-byte little-endian
   image, with no alignment requirement. Handlers move it with
   `__builtin_memcpy`.
@@ -2317,6 +2318,23 @@ The rules:
    mode has no aliases. `tailcall`'s `step`, `even` and `odd` pass their
    four parameters on this way; before, each call copied them out with
    four `COPY`s and `tailentry` copied them back.
+9. **`i32.wrap_i64` emits nothing** (the review of 2026-12-23). Its result
+   is its operand, marked `Operand.low`: the slot, its home or an aliased
+   local's, holds the i64, and the i32 is the low half. An op that takes
+   an i32 reads no more than that, so unary and binary ops, conditions,
+   `br_table`'s index, and the addresses and stored values of a 2.0
+   memory access read it where it is (`xloclow`). Whatever keeps the slot
+   or hands it on whole gets the wrap first, an `I32WRAPI64` into the
+   home slot (`xmat`): call arguments, results, `return_call` in place
+   (rule 8), values carried by a branch, `select`'s arms, and the operands
+   of table, array, bulk, SIMD and multi-memory ops. `local.set` and
+   `local.tee` write the wrap straight into the local. An instruction
+   that pushes several values has them all written, so no reference map's
+   span covers such a slot. `i64.extend_i32_u` emits nothing either,
+   since every other i32 is zero-extended already (I12). Go's compiler
+   keeps everything in i64 and wraps before each memory access: its
+   programs run 11% faster on the M4 and 15% on biron, others the same.
+   Plain mode emits both.
 
 ### 6.5 Control flow
 
@@ -3102,8 +3120,9 @@ hosts and builds where acc variants read it, §6.10). So:
   the table charges as it did.
 Only the 2.0 row is linked: `I32LOAD8UM` (another memory or an i64
 memory 0), the acc variant `I32LOAD8U_AA` and the address forms
-`I32LOAD8UA` and `I32LOAD8UX` stay as they are, as does an
-`i64.load8_u` wrapped before the table. Plain mode links none, so
+`I32LOAD8UA` and `I32LOAD8UX` stay as they are. An `i64.load8_u` wrapped
+before the table is linked, since the wrap emits nothing. Plain mode
+links none, so
 `fuzz_run`'s twin and the `--plain` suites compare it against the two
 separate handlers. The disassembler names the op from its label, and
 the chaos hook runs between the two halves, as between any two
@@ -3566,7 +3585,9 @@ The rules keep `run()`'s frame small at every optimization level:
    `double`. A non-inlined helper returning `float` on i686 returns
    through x87 `st(0)`, which quiets signaling NaNs (EX §0.1).
 5. **Every slot write is 64 bits**, zero-extending i32 and f32 (I12).
-   Every read truncates (`(u32)OA`).
+   Every read truncates (`(u32)OA`): the translator counts on it (§6.4,
+   rule 9), so an i32 operand read as 64 bits is a bug that
+   `tests/wast/wrap.wast` looks for.
 6. **Mask shift and rotate counts.** clz and ctz handle 0. Division
    checks zero first, then `INT_MIN / -1`, and `rem_s` by -1 gives 0.
 7. **`SWASHM_TEST` builds check every slot access** against the current
@@ -4301,7 +4322,7 @@ There are three parties:
 | I9 | a reference word is followed only after a check: funcrefs where they enter from slots or the API, exnref handles on every use (§4.7); a funcref word passes only as a function the store registered (`funcs[id] == word`, never the bytes at the word), and one that fails leaves for the host only as null, by any path (values, raw results, host function arguments) | handlers, API, `funcadd` at every function's making | `fuzz_chaos` (forged function images in linear memory); API tests (`forgefunc`) |
 | I10 | every cycle consumes fuel: backward edges cost ≥ 1, calling functions have entry cost ≥ 1, `FUEL` costs ≥ 1 | translator | verifier |
 | I11 | a handler reads all its operands before writing its destination | handlers | review; plain-vs-optimized differential |
-| I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates | handlers | `SWASHM_TEST` slot checks; differential; `unit_numeric.inc`'s and `unit_simd.inc`'s dirty inputs; the `wrap.wast` scripts (§9.2) and `test_hostslots` (§9.3) |
+| I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates, which an `i32.wrap_i64` left out relies on (§6.4, rule 9) | handlers | `SWASHM_TEST` slot checks; differential; `unit_numeric.inc`'s and `unit_simd.inc`'s dirty inputs; the `wrap.wast` scripts (§9.2) and `test_hostslots` (§9.3) |
 | I13 | a GC object word is followed only after the cage check against `x->gc` (`w - fe <= ext - fe`, fe ≤ `GC_PAD` ≤ ext; without a cage the stand-in's 16 bytes, fe ≤ 16, no struct field op), an array element also after the index and element-end checks, a bulk range with the one element size it moves (from the op's static type); a header's record is used by handlers only masked (`tabmask`, `GC_TABSLACK`), by `gc.cpp` only after the exact record-start check; a host word becomes an array view (`swashm_arrayview`, M13) only after `gcobject`'s candidate checks and only for a numeric array record (`GR_ARRAY`, element kind at most `GK_V128`), so the view spans the object's own elements and never a traced word; the collector marks, rewrites and moves only candidate objects (cage, record start, overflow-checked size within the cage), fields within their object within one run, bitmap indexes within ext / `GC_GRAIN`; the region's end stays at the claim, `top - claim - gcreserve(claim)` (`GcHeap.claim`, at or above `limit`; M11's claim was `limit`), so no front allocation lies where the bump writes, or, with a `swashm_Config.gcalloc` hook (M13), the hook's committed bytes at the block's end cover the claim and its reserve (`gcneed`), checked by `gcverifyview`; the GC collector reads no slot at or above a call in progress's base (§11.8); M12: candidates 0 mod `GC_GRAIN` and sized in granules, a header's record read at fe `GC_HEADER` (4) and an array's length only at fe `GC_ARRAYHEADER` (8), a 4-byte object read at fe 8 still inside the cage (w ≥ `GC_PAD` + its size), a minor's bitmap indexes within the young range, a set's barrier logs only the slot it wrote, of an object that passed the check (sw = w - fe + s, or w - `GC_ARRAYHEADER` - i × s), and a bulk op only its checked destination range's slots, store buffer entries used only as slot words within the old range (`GC_PAD` + 4 ≤ sw ≤ old), each slot rewritten once per minor (two phases through the scratch), the store buffer and its scratch within the pad (`8 × GC_SBCAP` ≤ `GC_PAD`); a bulk op counts and logs only words in (old, ext] (`gcisyoungin`), so its collect-first rerun never collects again | handlers, `gc.cpp`, translator (maps) | verifier (fe between size and `GC_MAXSTRUCT`, struct field ops only in a module with records, layout immediates, cast depth); `affirm`s on the claim; `gcverify` under stress mode; `fuzz_gc`, `fuzz_chaos` (header and field scribbles with forced collections) |
 
 The bounds that hold for any input:
@@ -16034,3 +16055,14 @@ Additions from the review of this design, binding on implementers:
     checks fail. So does at least one for each of 55 single mistakes in
     such a translation, and for each handler made to use all 64 bits of
     an i32, shift counts aside.
+  - **`i32.wrap_i64` was an op of its own**, since M1, though whatever
+    reads an i32 reads the low half of its slot. In six Go programs it
+    was 19 to 30% of the dispatches. Now it emits nothing where that is
+    so, and neither does `i64.extend_i32_u` (§6.4, rule 9). Those
+    programs take 11% fewer cycles on the M4 and 15% less time on biron,
+    and the 18 in C, C++ and Rust the same. What it costs: a local that
+    is wrapped and then updated, as in `*p++`, needs a `COPY`, since its
+    old value has to move out of the way; the worst loops found take 1.1
+    and 1.8 times as long. Every place that keeps a slot as it is must
+    know of it, `xinplace` included, which the review's first version
+    missed: the tests above came first.

@@ -45,7 +45,8 @@
 //
 // One op serves several Wasm instructions when their bits agree, and the
 // wasmops rows name the op each one uses:
-//   I32WRAPI64     also i64.extend_i32_u (both zero-extend the low half)
+//   I32WRAPI64     also i64.extend_i32_u (both zero-extend the low half),
+//                  where the translator emits either (xsimple)
 //   I32LOAD        also f32.load and i64.load32_u
 //   I64LOAD        also f64.load
 //   I32LOAD8U      also i64.load8_u; likewise I32LOAD16U

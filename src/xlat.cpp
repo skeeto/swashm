@@ -657,6 +657,14 @@ static void xalias(Xlat *x, i32 l)
 static void xmat(Xlat *x, Operand *e)
 {
     Xstate *t = x->t;
+    if (e->low) {                           // the wrap, into its home
+        Cell *c = xemit(x, IR_I32WRAPI64);
+        c[1].r.d = e->slot;
+        c[1].r.a = e->kind==E_LOCAL ? e->local : e->slot;
+        xrelease(x, e);
+        e->low = 0;
+        return;
+    }
     switch (e->kind) {
     case E_LOCAL:
         if (t->tslot && t->tslot[e->local]) {
@@ -679,6 +687,16 @@ static void xmat(Xlat *x, Operand *e)
 // The slot to read e from: its local for an alias, else its home slot,
 // where a pending constant is materialized first.
 static u16 xloc(Xlat *x, Operand *e)
+{
+    if (e->kind==E_CONST || e->low) {
+        xmat(x, e);
+    }
+    return e->kind==E_LOCAL ? e->local : e->slot;
+}
+
+// The same for an op that reads the slot as an i32: its upper half may
+// be junk.
+static u16 xloclow(Xlat *x, Operand *e)
 {
     if (e->kind == E_CONST) {
         xmat(x, e);
@@ -967,7 +985,7 @@ static Cell *xcondbr(Xlat *x, Operand *cond, b32 invert)
             return xaddbr(x, c, m);
         }
     }
-    u16   s = xloc(x, cond);
+    u16   s = xloclow(x, cond);
     Cell *c = xemit(x, invert ? IR_BRZ : IR_BRNZ);
     c[1].r.a = s;
     return xaddbr(x, c, m);
@@ -1005,7 +1023,7 @@ static void xreturnop(Xlat *x)
     if (n == 1) {
         Operand *e = xopd(x, 0);
         i32      w = vtwidth(e->type);
-        if (e->kind == E_LOCAL) {
+        if (e->kind==E_LOCAL && !e->low) {
             xret(x, e->local, w);
         } else {
             xmat(x, e);
@@ -1104,6 +1122,17 @@ static void xsimple(Xlat *x, i32 irop, i32 npop, i32, ValType result)
         }
         return;
     }
+    if (!x->plain && x->wop==WOP_I32WRAPI64) {  // no code: read low
+        Operand *e = xopd(x, 0);
+        x->out.kind  = e->kind;
+        x->out.local = e->local;
+        x->out.imm   = (u32)e->imm;
+        x->out.low   = e->kind != E_CONST;
+        return;
+    }
+    if (!x->plain && x->wop==WOP_I64EXTENDI32U && !xopd(x, 0)->low) {
+        irop = IR_RETYPE;                       // I12: zero-extended already
+    }
     if (irop==IR_RETYPE || irop==IR_REFASNN) {  // the same bits, where
         Operand *e = xopd(x, 0);                //   they are
         if (irop == IR_REFASNN) {               // ref.as_non_null checks
@@ -1113,6 +1142,7 @@ static void xsimple(Xlat *x, i32 irop, i32 npop, i32, ValType result)
         x->out.kind  = e->kind;
         x->out.local = e->local;
         x->out.imm   = e->imm;
+        x->out.low   = e->low;              // f32.reinterpret_i32
         return;
     }
 
@@ -1121,7 +1151,7 @@ static void xsimple(Xlat *x, i32 irop, i32 npop, i32, ValType result)
     xpeak(x, home + vtwidth(result));
     if (npop == 1) {
         Operand *e    = xopd(x, 0);
-        u16      a    = xloc(x, e);
+        u16      a    = xloclow(x, e);      // every unary op's i32 is read low
         b32      prod = xcandlen(x) && e->kind==E_TEMP &&
                         t->ir[t->cand+1].r.d==e->slot;
         i32      from = prod ? t->cand : -1;
@@ -1136,7 +1166,7 @@ static void xsimple(Xlat *x, i32 irop, i32 npop, i32, ValType result)
     } else {                                // select
         u16   a = xloc(x, xopd(x, 2));
         u16   b = xloc(x, xopd(x, 1));
-        u16   s = xloc(x, xopd(x, 0));
+        u16   s = xloclow(x, xopd(x, 0));
         Cell *c = xemit(x, irop);
         c[1].r.d = (u16)home;
         c[1].r.a = a;
@@ -1317,7 +1347,7 @@ static void xbinary(Xlat *x, i32 irop, i32 home)
         b32 fits = type==VT_I32 || type==VT_F32 || type==VT_F64 ||
                    (type==VT_I64 && (i64)(i32)k==(i64)k);
         if (immop>=0 && fits) {
-            u16   a = xloc(x, l);
+            u16   a = xloclow(x, l);
             Cell *c = xemit(x, immop);
             c[1].r.d = (u16)home;
             c[1].r.a = a;
@@ -1331,8 +1361,8 @@ static void xbinary(Xlat *x, i32 irop, i32 home)
     }
     l = xopd(x, 1);                         // no imm form: irop's order
     r = xopd(x, 0);
-    u16 a = xloc(x, l);
-    u16 b = xloc(x, r);
+    u16 a = xloclow(x, l);
+    u16 b = xloclow(x, r);
     if (xfusebinary(x, irop, home, l, r, a, b)) {
         return;                             // still the candidate
     }
@@ -1373,7 +1403,18 @@ static void xlocal(Xlat *x, i32 wasmop, u32 index)
     if (r && wasmop==WOP_LOCALTEE && e->kind==E_LOCAL) {
         xmat(x, e);                         // nullexnref's: the result stays
     }                                       //   in its home slot
-    if (e->kind==E_LOCAL && e->local==l) {
+    if (e->low) {                           // the wrap, into the local
+        i32 src = e->kind==E_LOCAL ? e->local : e->slot;
+        xrelease(x, e);
+        e->low = 0;
+        if (src != l) {
+            xinvalidate(x, l);
+        }
+        Cell *c = xemit(x, IR_I32WRAPI64);
+        c[1].r.d = (u16)l;
+        c[1].r.a = (u16)src;
+        t->cand  = -1;
+    } else if (e->kind==E_LOCAL && e->local==l) {
         xrelease(x, e);                     // it is there already
     } else {
         u8  kind = e->kind;
@@ -1705,7 +1746,7 @@ static void xbrtable(Xlat *x, Ctl **targets, i32 n)
     xtickn(x, xcarried(x, targets[n-1], 1));
     Xmove    mv  = xcarry(x, targets[n-1], 1);
     Operand *idx = xopd(x, 0);
-    u16      s   = xloc(x, idx);
+    u16      s   = xloclow(x, idx);
     Cell    *c   = xemit(x, IR_BRTABLE);
     c[1].r.a  = s;
     c[1].r.b  = mv.src;
@@ -1754,7 +1795,7 @@ static b32 xinplace(Xlat *x, i32 np)
     i32 slot = 0;
     for (i32 k = np-1; k >= 0; k--) {
         Operand *e = xopd(x, k);
-        if (e->kind!=E_LOCAL || e->local!=slot) {
+        if (e->kind!=E_LOCAL || e->local!=slot || e->low) {
             return 0;
         }
         slot += vtwidth(e->type);
@@ -1936,8 +1977,8 @@ static void xmem(Xlat *x, i32 irop, u32 memidx, u64 offset)
     if (irinfo[irop].format == FMT_SAI) {
         Operand *a  = xopd(x, 1);
         Operand *v  = xopd(x, 0);
-        u16      as = xloc(x, a);
-        u16      vs = xloc(x, v);
+        u16      as = xloclow(x, a);
+        u16      vs = xloclow(x, v);        // stores write the low bytes
         if (!xfusemem(x, irop, a, vs, offset) &&
             !xstorepair(x, irop, as, vs, offset)) {
             Cell *c = xemit(x, irop);
@@ -1950,7 +1991,7 @@ static void xmem(Xlat *x, i32 irop, u32 memidx, u64 offset)
     } else {
         Operand *a    = xopd(x, 0);
         i32      home = a->slot;
-        u16      as   = xloc(x, a);
+        u16      as   = xloclow(x, a);
         if (!xfusemem(x, irop, a, (u16)home, offset)) {
             Cell *c = xemit(x, irop);
             c[1].ri.d = (u16)home;

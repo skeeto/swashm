@@ -9,9 +9,10 @@
 ;; that traps before the table, the loaded value also carried to the
 ;; target, a loop back to the load, a br straight to the table from a
 ;; loop parameter (the jump runs the table's own handler, from its
-;; slot), an i64 load wrapped first (not linked), and a load from
-;; memory 1 (an M op, not linked). The chunked modes stop at each charge, the table's included,
-;; and resume from the value in its slot.
+;; slot), an i64 load wrapped first (linked, as the wrap emits nothing
+;; but in plain mode), and a load from memory 1 (an M op, not linked).
+;; The chunked modes stop at each charge, the table's included, and
+;; resume from the value in its slot.
 ;;
 ;; This is free and unencumbered software released into the public domain.
 
