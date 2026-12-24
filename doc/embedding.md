@@ -672,11 +672,25 @@ region on 32-bit hosts (`-r`); its tests run both.
 
 Every exec has fuel, which Wasm spends at about one unit per
 instruction, and per 32 bytes that one moves, by a fixed schedule
-(`SWASHM_FUELVERSION`): the same calls, made in the same order in a new
-store, always spend the same fuel, on every host. One call made twice
-may not, if the module throws exceptions or makes GC objects: whichever
-allocation starts a collection pays for it. A new exec has
-`SWASHM_FUELMAX`, 2^62, which is unlimited in practice.
+(`SWASHM_FUELVERSION`). A new exec has `SWASHM_FUELMAX`, 2^62, which is
+unlimited in practice.
+
+The same calls, made in the same order in a new store, spend the same fuel
+on every host if these are the same, too:
+
+- The module, and the features it is loaded with.
+- The `swashm_Config` and `swashm_ExecConfig`, with `mempages` set. Its
+  default is smaller on 32-bit hosts, 16,384 pages and not 262,144, and a
+  `memory.grow` that it refuses isn't charged for its pages. So a host that
+  wants equal fuel everywhere sets `mempages` itself.
+- The region's size, with room to spare. A heap that has no more room to
+  grow, for its region or `gcmax`, is collected more often, which costs
+  more. When a region gets that full depends on the host's pointer size,
+  and with a `gcalloc` hook 32-bit hosts cap `gcmax` at 1 GiB.
+
+One call made twice may still differ, if the module throws exceptions or
+makes GC objects: whichever allocation starts a collection pays for it.
+How often that is depends on the store's `gcyoung`.
 
 When the fuel can't pay for the next step, the call stops with
 `SWASHM_OUTOFFUEL` before that step, and `need` says how much the exec has
@@ -701,6 +715,12 @@ stops again after a grant of its `need` may still be where it was, though
 it has spent some of that, if others allocated in between. Nor is one that
 has spent nothing at a standstill: a host function, say, may have found no
 room for its array when it ran again, and gone on without it.
+
+So whatever its fuel, a call may first run the collections of one
+allocation or throw to the end. A host that keeps calls short by giving
+them little fuel should therefore set `gcmax` as well (§6 has times): with
+8,000,000 live structs, calls of 1,000 units that each needed a collection
+took 114 ms on an Apple M4 Max.
 
 A call that fails has paid for its collections as well. When an
 allocation or a throw finds no room even after one, and the fuel doesn't
@@ -1280,7 +1300,8 @@ may declare, import and export tags, and throw and catch exceptions
   invalid reference".
 - **Fuel.** A throw pays a unit for every frame it unwinds, every catch
   clause it examines, and every `try_table` it comes across that has no
-  clauses or has already ended, plus the landing's cost; making an
+  clauses or has already ended, plus the landing's cost, with a unit for
+  every 4 slots of values that the catch's label takes; making an
   exception object costs its size / 32 (an object is made only for
   `catch_ref`, `catch_all_ref` or an uncaught `throw`), and the
   collections the throw needed their work / 8. It pays for the search

@@ -528,8 +528,9 @@ void swashm_setfuel(swashm_Exec *, long long fuel);
 long long swashm_fuel(swashm_Exec *);
 
 // Ask the exec to stop with SWASHM_INTERRUPTED at its next fuel refill,
-// within about one slice of instructions. A collection (3.0) that has
-// begun is finished first, which can take seconds in a large heap. The
+// within about one slice of instructions. One that has begun is finished
+// first: to fill, copy or grow a memory of 4 GiB can take a good part of
+// a second, and a collection (3.0) in a large heap several. The
 // one call that may come from another thread. Only that stop clears the
 // request: one still pending at another stop, or when a call returns,
 // stops a later resume or call at its first refill. A throw (3.0) counts

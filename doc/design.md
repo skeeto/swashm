@@ -2536,6 +2536,28 @@ table):
 The default fuel is `SWASHM_FUELMAX` (2^62), effectively unlimited.
 Divisions round down.
 
+When a collection runs is a part of what a program pays. So what decides
+that belongs to the schedule too, and to change any of it is a new
+version: the triggers and thresholds of both heaps (`EXN_MINTHRESH`,
+`GC_MINTHRESH` and what they are compared with), the default of
+`swashm_Config.gcyoung`, and the sizes of objects, with their headers,
+rounding and the exceptions' size classes and blocks.
+
+For one version, the same calls in a new store cost the same on every host
+for the same module, loaded with the same features, and the same configs
+and region size:
+- **Features.** Without `SWASHM_F_GC` a map may cover untraced slots
+  between exnrefs, which a collection of exceptions counts too (§11.7).
+- **`mempages`** has a smaller default on 32-bit hosts (§14), and a
+  `memory.grow` that it refuses isn't charged its pages. So a host that
+  wants equal fuel everywhere sets it: by default, a grow of 20,000 pages
+  costs 40,960,002 units on a 64-bit host, though the region has no room
+  for it, and 2 on a 32-bit one.
+- **`gcyoung`** moves the collections, and so does a `gcmax` or a region
+  that a heap has no more room to grow in. How full a region is depends on
+  the host's pointer size too, so near its end two hosts may differ, and
+  with a `gcalloc` hook a 32-bit host has a `gcmax` of 1 GiB at most.
+
 What a memory, a table or a heap's list held before it grew may have to
 move, and that is free. Each move takes more of the region than it moves,
 so the region bounds all those of a store's life together (§3.5).
@@ -3682,8 +3704,11 @@ or on another exec of the same store:
   - Otherwise it takes `max(pending, slice)` (capped by the total) into
     the register and runs the charging handler again.
 - **Interrupt latency** is about one slice, 2^20 units by default, or
-  a collection of either heap if that takes longer (§11.8, "What nothing
-  can interrupt"). What a host function throws in a nested call takes a
+  one instruction if that takes longer, as nothing looks for an interrupt
+  in the middle of one: a bulk operation or a grow (0.19 s for a
+  `memory.fill` of 4 GiB on the M4), or the collections of either heap
+  that an allocation or a throw needs (§11.8, "What nothing can
+  interrupt"). What a host function throws in a nested call takes a
   slice of its own (§11.7).
 - **A stop is deterministic**: it happens at the first charge the total
   can't pay, however the fuel is sliced. Interrupt stops are not
