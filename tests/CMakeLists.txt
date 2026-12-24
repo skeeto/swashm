@@ -143,6 +143,11 @@
 #                    every smith target's fuzz/regress inputs keep the
 #                    lead byte's reserved bits clear, and smith ignores
 #                    them, so a later feature's bit changes no finding
+#   v8diff           swashm against V8 on smith's modules, of the seeds
+#                    named there: GC, exceptions and typed function
+#                    references have no other second engine
+#                    (fuzz/v8diff.cpp); where node is found and its V8
+#                    has all of Wasm 3.0, else a message says why not
 #   fuzz-seeds/<target>, fuzz-seeds/spec3/<target>
 #                    the converted spec2 and spec3 trees, every module
 #                    and script, replayed the same way
@@ -156,6 +161,7 @@
 #
 # Cache variables: SWASHM_WAST2JSON, SWASHM_WASM_TOOLS (M9: the second
 # converter) and SWASHM_WASM_TOOLS_FILES (the spec3 files it converts),
+# SWASHM_NODE (v8diff's),
 # SWASHM_SPEC2_DIR, SWASHM_SPEC3_DIR, SWASHM_SPEC_EXCLUDE (TE §6.2);
 # SWASHM_SPEC2_JSON_DIR and SWASHM_SPEC3_JSON_DIR, pre-converted trees
 # for hosts without wabt, which replace conversion for their suite (TE
@@ -1187,7 +1193,7 @@ elseif(SWASHM_WAST2JSON AND IS_DIRECTORY "${SWASHM_SPEC3_DIR}")
 else()
   set(seeddir3 "")
 endif()
-foreach(t load json verify run resume stack oom chaos diff api eh gc)
+foreach(t load json verify run resume stack oom chaos diff api eh gc debug)
   add_executable(swashm-replay-${t}
     ${fuzzdir}/fuzz_${t}.cpp ${fuzzdir}/main_fuzz.cpp)
   if(t STREQUAL "verify")
@@ -1315,6 +1321,37 @@ set_tests_properties(smith-census smith-census-diff smith-census-m6
   smith-census-m11 smith-census-m11-recurse
   PROPERTIES
   LABELS fuzz-regress)
+
+# swashm against V8 (fuzz/v8diff.cpp, v8diff.mjs), a few seconds of it. Any
+# seeds must agree. In these, 0.5.0's local.tee fault shows over ten times,
+# and each fault made up for the review of 2026-12-23 at least once. A
+# change to smith makes other modules of them, which may miss a fault: then
+# pick them again, with old faults put back in copies of the library.
+# --single-threaded keeps V8 to one core, and is no slower here.
+add_executable(swashm-v8diff ${fuzzdir}/v8diff.cpp)
+target_link_libraries(swashm-v8diff PRIVATE swashm-testlib)
+swashm_flags(swashm-v8diff)
+find_program(SWASHM_NODE NAMES node DOC "node, for the comparison with V8")
+set(nov8 "node not found")
+if(CMAKE_CROSSCOMPILING)
+  set(nov8 "a cross build")
+elseif(SWASHM_NODE)
+  execute_process(COMMAND "${SWASHM_NODE}" ${fuzzdir}/v8diff.mjs --probe
+    RESULT_VARIABLE rc OUTPUT_VARIABLE nov8 ERROR_VARIABLE nov8
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(rc EQUAL 0)
+    set(nov8 "")
+  elseif(nov8 STREQUAL "")
+    set(nov8 "${SWASHM_NODE} failed (${rc})")
+  endif()
+endif()
+if(nov8 STREQUAL "")
+  add_test(NAME v8diff COMMAND "${SWASHM_NODE}" --single-threaded
+           ${fuzzdir}/v8diff.mjs $<TARGET_FILE:swashm-v8diff> 1100 2000)
+  set_tests_properties(v8diff PROPERTIES LABELS fuzz-regress TIMEOUT 600)
+else()
+  message(STATUS "swashm: ${nov8}: no comparison with V8 (v8diff)")
+endif()
 
 # fuzz/corpus keeps up with smith's input format (owner fuzz, M6): the
 # digest of the modules smith makes from the corpus of every target on

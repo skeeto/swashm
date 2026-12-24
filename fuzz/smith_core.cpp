@@ -203,13 +203,14 @@ static u64 f64pool[] = {
 
 // Emission and the stacks
 
+// A drop's a is its operand's type, for v8diff.cpp; no module shows it
 static Ins *emit(Gen *g, i32 op, i32 a = 0, i32 b = 0, i64 k = 0)
 {
     Func *f = g->f;
     affirm(f->len < MAXINS);
     Ins *r = f->code + f->len++;
     r->op  = op;
-    r->a   = a;
+    r->a   = op==0x1a && g->sp ? g->stack[g->sp-1] : a;
     r->b   = b;
     r->mem = 0;
     r->k   = k;

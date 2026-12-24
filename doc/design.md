@@ -255,6 +255,9 @@ fuzz/fuzz_verify_gc.wat fuzz_verify's built-in GC module (M11)
 fuzz/corpus/            minimized seeds per target
 fuzz/corpusdigest.cpp   smith's modules from the corpus against
                         fuzz/corpus.digest (M6)
+fuzz/v8diff.cpp         smith's modules in swashm, written with what came
+                        of each for fuzz/v8diff.mjs, which runs them in
+                        node's V8 and compares (§9.5)
 fuzz/regress/           every finding, replayed by CTest
 fuzz/ledger.md          one line per fuzzing campaign
 fuzz/campaign.sh        runs a campaign's CPU-hour budget per target (M4)
@@ -4663,6 +4666,7 @@ contract).
 | `smith-census-m9`, `smith-census-m9-recurse` | with M9's features too (`-w`, M8's included), also `call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null`, `br_on_non_null`, declared subtypes, explicit rec groups and non-null locals, each at least 8 times in 3000 modules: the CTest proof that smith generates M9's features (§11); no `-diff`, wasm3 having no typed references |
 | `smith-census-m10`, `smith-census-m10-recurse` | with M10's too (`-v`, M9's included), also `throw`, `throw_ref`, `try_table`, each clause kind and `ref.is_null` of an exnref in code that may run, and modules with exnref locals, globals, tables and params, defined tags, the host's tag and `tag<k>` imports, and each exception host (smith_exn.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone, since no body runs; no `-diff`, as for M9 |
 | `smith-census-m11`, `smith-census-m11-recurse` | with M11's GC too (`-u`, M10's included), also every 0xFB instruction and `ref.eq` in code that may run (the reader aside), and modules with declared GC subtypes, allocating GC globals, GC tables and segments with allocating items (smith_gc.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone; no `-diff`, as for M9 |
+| `v8diff` | `fuzz/v8diff.mjs` on 2,000 of smith's modules (§9.5): swashm and V8 agree on all that they do, the second engine for GC, exceptions and typed function references; where node is found at configure time and its V8 has all of 3.0 (`--probe`), else a message says why not |
 | `gate-oom/spec2`, `gate-oom/spec3`, `gate-oom/wast` | G-oom (§9.7, M4; spec3 M6): `fuzz_oom`'s sweep over the converted spec2 and spec3 trees and `tests/wast`; not under a cross-compiling emulator |
 | `fuzz-seeds/*`, `fuzz-seeds/spec3/*` | `fuzz_load` and `fuzz_json` replaying every module and script of the converted spec2 and spec3 trees (spec3 M6) |
 | `fuzz-corpus-digest` | `fuzz/corpusdigest.cpp`: the modules smith makes from `fuzz/corpus` for each target on smith, as `fuzz/corpus.digest` records, so the corpus keeps up with smith's input format (M6) |
@@ -4769,7 +4773,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 |---|---|---|
 | `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error"; M16: `SWASHM_LOAD_DEBUG` among the flags it picks and flips, which changes no verdict, and inputs padded with custom sections, against the custom rate |
 | `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), the counter plus the throws is at most it; M14's D run, the debug translation with a hook that marks, steps, pauses and reads every view at random but never refuels or aborts, agrees with the plain run on all of it and on backtraces, and a fault or fuel stop in Wasm (not a host function's own `swashm_charge`) had its event with the backtrace's frames; M16: the D run also suspends at random suspendable sites and resumes, still agreeing |
-| `fuzz_debug` (M14) | a smith module, calls and a seed | a trace run that stops at every site records every event; a replay with random marks, pauses and steps (into, over, out, wanting marks) stops exactly where the trace and the rules predict (§7.10), with the same kinds, and misses none; outcomes equal; M16: the replay suspends at random where `suspendable` allows, steps and views while suspended, and checks each event's marks, the model predicting the same stops |
+| `fuzz_debug` (M14) | a smith module, calls and a seed | a trace run that stops at every site records every event; a replay with random marks, pauses and steps (into, over, out, wanting marks) stops exactly where the trace and the rules predict (§7.10), with the same kinds, and misses none; outcomes equal; M16: the replay suspends at random where `suspendable` allows, steps and views while suspended, and checks each event's marks, the model predicting the same stops; since the review of 2026-12-23 GC modules too, by the lead byte: the views show the same in both runs, a reference by what it leads to, read with the readers of GC objects and exceptions, in the hook; while suspended the replay collects (minor, major or the exceptions), after which each reference in the views must be the word that a root of its object holds; if a run collected of itself, the two may differ in fuel, and in anything once either has run out of it |
 | `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run; fuel never increases |
 | `fuzz_stack` | a recursion-heavy smith module | exhaustion at the same depth under any slicing; `EXHAUSTED` and `OUTOFFUEL` never stand in for each other |
 | `fuzz_oom` | any module, a failure index k, an arena size | the k-th allocation fails: always `OOM` with `*perm` restored exactly; a larger arena never fails where a smaller one succeeded; O2 (§3.8): a region of exactly the sizing functions' sum, hooked and not, at an offset from the input, instantiates at fuel 0 as a 48 MiB one does, never `OOM`, in the gate-oom sweeps and every case |
@@ -4783,6 +4787,55 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three, dead exceptions collected first, as before every major (§11.8); fuel equal in the first three, and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`) |
 | `fuzz_dap` (M15; `wasi/`, with `SWASHM_WASI`) | a `--dap` session: requests from templates whose numbers, names, offsets and expressions the input picks, raw bodies and raw bytes, delivered in chunks of a size it picks, over main_test's programs but the endless one | swashm-wasi's adapter on its in-memory platform, which traps on misuse of the lock, the condition variable and the threads (the reader alone reads, the program's thread alone writes); exit status 0; output framed, every body JSON, seqs from 1 in order |
 | `fuzz_wasi` (`wasi/`, with `SWASHM_WASI`) | operations: guest memory writes and calls of the 46 WASI functions, with names from a dictionary of escapes and symlinks | swashm-wasi's core on its in-memory platform (`wasi/main_test.cpp`), which traps on any misuse of the platform API (a name that isn't one component, a node outside the mounts, a closed handle); every errno in range; no handle left open at the end |
+
+**V8 as a second engine** (`fuzz/v8diff.cpp` and `fuzz/v8diff.mjs`, CTest
+`v8diff`). `fuzz_diff`'s engines have no GC, no exceptions and no typed
+function references, and every other target compares swashm with itself,
+so a rule that both translations get wrong shows in none. V8 has all of
+3.0. The program makes smith's modules from a range of seeds, runs each
+in swashm in two ways and writes it with what came of it, a line of JSON
+each. The script, under node, does the same in V8 and compares every
+outcome, result, global, table and memory, and of a trap its kind,
+function and offset.
+- **Modules.** smith's, rewritten. A NaN whose bits are open is made
+  canonical. Most drops go into a global or a table, which the final
+  state shows. Most addresses, indexes and lengths are cut to fit and
+  most nulls replaced, since smith's code traps early, and what follows a
+  trap tells nothing. Between its instructions comes code that makes,
+  writes, copies, reads and compares objects, tests, casts and branches
+  on references of all four hierarchies, or throws to handlers of any
+  kind. A global's constant expression makes an object, too.
+- **Runs.** One with `SWASHM_F_GC`. The other is without it for a module
+  that has no GC, since exnrefs are traced another way there, and else
+  under stress or with a young generation of 4 KiB.
+- **Values.** JavaScript holds no `v128`, no exnref and no NaN's payload.
+  So a second module, the driver, imports what the first exports, makes
+  the calls and tells the results word by word, objects through smith's
+  reader, and a third has the host functions, as Wasm.
+- **What may differ.** No call goes uncompared. Running out of fuel, stack
+  or memory is a fault, since no module comes near it: with all three
+  excluded at first, a handler that covered one instruction too many made
+  modules loop, and passed, and so did a heap that refused large objects.
+  V8 has one message for several trap kinds. Mostly the instruction tells
+  which, but not for an indirect call of null or of another type, nor for
+  a float that is a NaN or out of range. Five instructions can have two
+  reasons to trap, of which each engine names its own; the script has a
+  table of them. A message it doesn't know ends the run. When a start
+  function throws a tag of the module's own, JavaScript can't get at the
+  tag, so only that much is compared. And swashm's host can't tell a
+  reference in a box (§11.8) from another until it is an `externref`.
+- **V8's optimizing compiler** runs only when asked for (`--no-liftoff`),
+  and then alone. It misplaces a `throw_ref` of null and a host function's
+  call, so their places aren't compared. And in 14.6, on arm64, it has a
+  fault: a branch on `i32.wrap_i64` of an `i64.and` whose constant has
+  bits past the 32nd tests all 64. One module of 100,000 shows it.
+- **What the modules lack**, since smith does: declared GC types that
+  aren't nullable, and function types and tags that name a module's own GC
+  types. A constant expression's object has no `v128` operands and no
+  host's reference. And no object goes from one instance of swashm's to
+  another, which would have to agree on its type.
+- **Relaxed SIMD** is compared on arm64 alone, where V8 gives what swashm
+  defines, and without `madd`, `nmadd` and the dot products.
 
 **smith** (`fuzz/smith.cpp`, with one `fuzz/smith_*.cpp` per feature area
 so agents extend it in parallel) turns input bytes into a valid module:
@@ -4820,6 +4873,10 @@ so agents extend it in parallel) turns input bytes into a valid module:
   when a target has none or one no longer makes an M7 module. Likewise
   `m8-exec-*` seeds, named for the relaxed opcodes they execute, and
   `fuzz-regress-m8` (`-8`), in every target on smith but `fuzz_stack`.
+  `fuzz_debug`'s `gc-view-*` have an object that moves, or an exception
+  that a collection must keep, in a frame stopped at a `PROBE`; in its
+  `gc-charge-out` a host function's charge is too much for one of the
+  two runs alone.
 - `fuzz/ledger.md`: one line per campaign: target, configuration, CPU
   hours, executions, coverage, findings.
 - Campaigns run on the Mac and the Linux VM. A milestone's G-fuzz gate
@@ -16203,3 +16260,16 @@ Additions from the review of this design, binding on implementers:
     cache. Now `CONSTV` copies it whole: `simdmix` takes 14% less time on
     biron and `simd` 3%. `sha256` takes 4% more there, though its own
     handlers are the same code: some moved by 8 bytes.
+  - **GC, exceptions and typed references had one judge, swashm.**
+    `fuzz_diff`'s engines have none of them, so a rule wrong in both
+    translations showed in no fuzzer, and `fuzz_debug` never turned GC
+    on. Now `fuzz/v8diff.mjs` compares smith's modules with node's V8
+    (§9.5, CTest `v8diff`), and `fuzz_debug` makes GC modules, collects
+    while suspended and follows the references in the views. No new
+    fault: 240,000 modules agree, and 100,000 more in V8's optimizing
+    compiler, but for one, where V8 is wrong (§9.5). 0.5.0 fails the test,
+    by its `local.tee` fault, in 13 of 2,000 modules. Each of 105 faults
+    made up fails it too, such as a cast that lets null pass, a tag
+    matched by index or `struct.get_s` without a sign. A collector that
+    doesn't rewrite a frame stopped at a `PROBE` fails `fuzz_debug`'s
+    inputs `gc-view-moved-*`, and passed all it had.

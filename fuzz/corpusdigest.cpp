@@ -134,18 +134,18 @@ struct Target {
     b32         diff;
     b32         recurse;
     u32         features;
-    b32         late;               // fuzz_eh, fuzz_gc: no -7 and -8
-};                                  //   inputs, -l once REGRESS has some
+    b32         late;               // fuzz_eh, fuzz_gc, fuzz_debug: no -7
+};                                  //   and -8 inputs, -l once REGRESS has
 
 // The targets on smith's modules and their configurations: every 3.0
 // feature, all but the peer (fuzz_api, whose store Q could not resolve
 // it), all but the peer, M9's and M10's (fuzz_diff has no oracle for
-// them); and with M11's GC, every feature (fuzz_chaos, whose GC modules
-// smith makes without the peer), all but the peer (fuzz_gc, which
-// loads every module with SWASHM_F_GC, as the peer's is not, and a
-// store takes modules of one kind) or all but the peer and M9's
-// (fuzz_oom, whose values know no concrete types; smith's GC modules
-// name only abstract GC types in signatures)
+// them); and with M11's GC, every feature (fuzz_chaos and fuzz_debug,
+// whose GC modules smith makes without the peer), all but the peer
+// (fuzz_gc, which loads every module with SWASHM_F_GC, as the peer's is
+// not, and a store takes modules of one kind) or all but the peer and
+// M9's (fuzz_oom, whose values know no concrete types; smith's GC
+// modules name only abstract GC types in signatures)
 enum : u32 {
     ALL3   = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10,
     NOPEER = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8,
@@ -158,6 +158,7 @@ enum : u32 {
 static Target targets[] = {
     {"fuzz_api",    IN_SMITH, 0, 0, API3, 0},
     {"fuzz_chaos",  IN_SMITH, 0, 0, CHAOS3, 0},
+    {"fuzz_debug",  IN_SMITH, 0, 0, CHAOS3, 1},
     {"fuzz_diff",   IN_SMITH, 1, 0, NOPEER, 0},
     {"fuzz_eh",     IN_SMITH, 0, 0, ALL3, 1},
     {"fuzz_gc",     IN_SMITH, 0, 0, GC3, 1},

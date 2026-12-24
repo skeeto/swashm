@@ -1,10 +1,12 @@
 // fuzz_debug.cpp: debug stops against a recorded trace (M14, §9.5)
 //
 // Input: smith's bytes (fuzz/smith.cpp), then the harness's: the export
-// calls, and a seed for the hook's choices. The module loads with
-// SWASHM_LOAD_DEBUG, and runs twice, each in its own store, with the
-// same calls, reentry on the main exec and no yields, each call and the
-// instantiation under DFUEL, never refilled:
+// calls, and a seed for the hook's choices. The lead byte's bit 7 gives a
+// module with GC (smith_gc.cpp), which loads with SWASHM_F_GC; without
+// it an input makes the module it made before GC came to this target.
+// The module loads with SWASHM_LOAD_DEBUG, and runs twice, each in its
+// own store, with the same calls, reentry on the main exec and no
+// yields, each call and the instantiation under DFUEL, never refilled:
 //   T  the trace: paused before anything runs, and at every event paused
 //      again and stepping into, so every site the exec reaches stops;
 //      it records each event, at a site or not, with its depth (Wasm
@@ -24,6 +26,9 @@
 // into, R's marks, pause and step, over and out included) from outside
 // the hook, on the suspended exec, and resumes. At other events, and at
 // random, the hook returns SUSPEND too, which acts as CONTINUE.
+// While R is suspended it also collects, by a third generator, when the
+// module has GC or exceptions (collectstopped): the exceptions, the young
+// objects or all, forced, so for no fuel; T never does.
 // Oracles, each a trap after a message on stderr:
 //   - R's events are those T predicts, in order: from the last one, the
 //     next of T's events that isn't at a site (FAULT, THROW, OUTOFFUEL:
@@ -43,10 +48,27 @@
 //     views from outside then showing the event's depth, function and
 //     offset;
 //   - R's outcomes are T's, and T's are those of the debug hook's
-//     absence, which fuzz_run's D checks against a plain load.
-// Seeds: any bytes. Owner: M14 debug.
+//     absence, which fuzz_run's D checks against a plain load;
+//   - the views show in R what they showed in T: at some of T's events T
+//     digests the locals of the first frames, the operand stacks of two
+//     and a throw's payload, in the hook, and R does the same where it
+//     stops at one. A reference counts for what it leads to, read with
+//     the readers of GC objects and exceptions (digestval), which must
+//     agree among themselves, so that where an object lies makes no
+//     difference;
+//   - a collection while R is suspended changes nothing that the views
+//     show, and each reference in them is then the word that a root of
+//     the same object holds.
+// A collection that a run makes itself charges fuel, and R's forced ones
+// change when that happens. So if either run has made one, their fuel may
+// differ, and once either has run out of it, everything may; any other
+// difference is a fault all the same (verdict). YOUNG keeps those rare:
+// mostly the first allocation, after constant expressions made objects.
+// Seeds: any bytes; fuzz/corpus/fuzz_debug's include GC modules. Owner:
+// M14 debug; GC, the review of 2026-12-23.
 //
 // This is free and unencumbered software released into the public domain.
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +83,13 @@ enum {
     MAXMARKS  = 32,
     DFRAMES   = 4096,
     START     = 255,                // a trace entry: a call starts
+    MAXVIEWS  = 48,                 // events whose views T digests
+    VFRAMES   = 3,                  // frames whose locals they cover, the
+    VSTACKS   = 2,                  //   first of them with their stacks
+    VVALUES   = 48,                 // values of each view
+    VDEPTH    = 3,                  // references followed from a value
+    VFIELDS   = 8,                  // fields or elements of each object
+    YOUNG     = 8<<20,              // swashm_Config.gcyoung
 };
 
 struct TEvent {
@@ -71,6 +100,7 @@ struct TEvent {
     i32 depth;                      // Wasm frames
     i32 funcidx;                    // the innermost frame's
     i64 offset;
+    u64 views;                      // T's digest of them, or 0
 };
 
 struct Mark {
@@ -81,6 +111,7 @@ struct Mark {
 enum { BOUND_NONE = -1, BOUND_ANY = 1<<30 };
 
 struct Dbg {
+    Run         *run;               // T's or R's
     swashm_Exec *x;                 // the exec of the first event: main
     b32          tracing;           // T, else R
     TEvent      *trace;
@@ -103,6 +134,23 @@ struct Dbg {
     TEvent       stop;
     swashm_Instance *indebug;
     i64          suspends;
+    i32          nviews;            // T's digests
+    // R's collections while suspended, by a generator of their own
+    b32          collects;
+    u64          crng;
+    i64          forced;            // of the GC heap
+    i64          forcedexn;         // of the exceptions
+    // How R differs from T, for the verdict
+    b32          failed;            // in an event or an outcome: R's hook
+                                    //   then lets it run
+    b32          fuel;              // in a call's fuel
+    b32          starved;           // T or R has run out of fuel, T before
+                                    //   where R is
+    i32          ended;             // the status of T's call, now R's. That
+                                    //   and R's own tell of a host function's
+                                    //   swashm_charge, which has no event
+    char         how[1024];
+    i32          howlen;
 };
 
 static TEvent tbuf[TMAX];
@@ -193,20 +241,175 @@ static TEvent eventof(swashm_DebugEvent *e, swashm_Instance **inst,
     return t;
 }
 
+// Add to what the verdict prints.
+[[gnu::format(printf, 1, 2)]]
+static void sayhow(char const *fmt, ...)
+{
+    Dbg    *d    = &dbg;
+    i32     room = countof(d->how) - d->howlen;
+    va_list ap;
+    va_start(ap, fmt);
+    i32 n = vsnprintf(d->how+d->howlen, (uz)room, fmt, ap);
+    va_end(ap);
+    d->howlen += n<room ? n : room-1;
+}
+
 static void sayevent(char const *what, TEvent *t)
 {
-    fprintf(stderr, "  %s: kind %d, status %d, trap %d, caught %d, depth %d,"
-            " f%d@%lld\n", what, t->kind, t->status, t->trap, t->caught,
-            t->depth, t->funcidx, (long long)t->offset);
+    sayhow("  %s: kind %d, status %d, trap %d, caught %d, depth %d,"
+           " f%d@%lld, views %llx\n", what, t->kind, t->status, t->trap,
+           t->caught, t->depth, t->funcidx, (long long)t->offset, t->views);
 }
 
 static void fail(char const *msg, TEvent *want, TEvent *got)
 {
-    fprintf(stderr, "fuzz_debug: %s, at R's event %lld\n", msg,
-            (long long)dbg.events);
+    dbg.failed = 1;
+    sayhow("fuzz_debug: %s, at R's event %lld\n", msg, (long long)dbg.events);
     if (want) sayevent("expected", want);
     if (got)  sayevent("got     ", got);
-    __builtin_trap();
+}
+
+
+// The views
+
+static u64 digestval(swashm_Store *, swashm_Instance *, swashm_Val, i32);
+
+// Element i of a numeric array's view, as valbits gives its value
+static u64 viewbits(swashm_ArrayView a, swashm_Size i)
+{
+    u8         *p = (u8 *)a.data + i*a.size;
+    u8          b1; unsigned short b2; u32 b4; u64 b8;
+    swashm_V128 b16;
+    switch (a.size) {
+    case 1:  memcpy(&b1, p, 1);   return b1;
+    case 2:  memcpy(&b2, p, 2);   return b2;
+    case 4:  memcpy(&b4, p, 4);   return b4;
+    case 8:  memcpy(&b8, p, 8);   return b8;
+    default: memcpy(&b16, p, 16); return v128key(b16);
+    }
+}
+
+// What an extern or any word leads to: null, an i31 or a host's reference
+// as itself, an object by its type and its first fields or elements, to
+// depth. The store may be locked (in the hook) or not.
+static u64 digestref(swashm_Store *s, swashm_Instance *inst, u64 w, i32 depth)
+{
+    swashm_GcInfo o = swashm_gcinfo(s, w);
+    check(o.kind>=0 && o.kind==swashm_gckind(s, w),
+          "a view's reference names nothing");
+    u64 h = mix64(0x100, (u64)o.kind);
+    if (o.kind!=SWASHM_GC_STRUCT && o.kind!=SWASHM_GC_ARRAY) {
+        return (w & 3) ? mix64(h, w) : h;       // no word of a box
+    }
+    swashm_Module *m = swashm_moduleof(inst);
+    swashm_Size    t = swashm_moduletypeof(inst, o.type);
+    check(t>=0 && swashm_instancetype(inst, t, 0)==o.type,
+          "an object's type isn't its module's");
+    h = mix64(mix64(h, (u64)t), (u64)o.len);
+    swashm_ArrayView a = swashm_arrayview(s, w);
+    check(!a.data || (o.kind==SWASHM_GC_ARRAY && a.len==o.len),
+          "an object's array view");
+    for (swashm_Size i = 0; depth && i<o.len && i<VFIELDS; i++) {
+        swashm_Size  k = o.kind==SWASHM_GC_ARRAY ? 0 : i;
+        swashm_Field f = swashm_typefield(s, o.type, k);
+        swashm_Field g = swashm_modulefield(m, t, k);
+        swashm_Val   v = swashm_gcget(s, w, i);
+        check(f.type && v.type && f.mut==g.mut &&
+              (f.type==g.type || (f.type & g.type & SWASHM_CONCRETE)),
+              "an object's field");
+        check(!a.data || (a.size==elemsize(f.type) && (!a.mut || f.mut) &&
+                          viewbits(a, i)==valbits(v)),
+              "an array's view differs from its elements");
+        h = mix64(h, digestval(s, inst, v, depth-1));
+    }
+    return h;
+}
+
+// What a value holds, in words that T and R share
+static u64 digestval(swashm_Store *s, swashm_Instance *inst, swashm_Val v,
+                     i32 depth)
+{
+    u32 c    = (u32)(v.type & 0xff);
+    b32 func = c==SWASHM_FUNCREF || c==SWASHM_NULLFUNCREF;
+    b32 num  = c>=SWASHM_V128 && c<=SWASHM_I32;
+    if (v.type & SWASHM_CONCRETE) {
+        swashm_Size t = swashm_moduletypeof(inst, v.type);
+        check(t >= 0, "a view's type isn't its module's");
+        func = swashm_moduletype(swashm_moduleof(inst), t).kind ==
+               SWASHM_DEF_FUNC;
+        num  = 0;
+    }
+    if (func) {
+        swashm_Frame f = swashm_funcinfo(v.as.func);
+        return !v.as.func ? 0 : mix64((u64)f.funcidx, f.instance==inst);
+    } else if (num) {
+        return mix64(c, valbits(v));
+    } else if (c!=SWASHM_EXNREF && c!=SWASHM_NULLEXNREF) {
+        return digestref(s, inst, v.as.ref, depth);
+    } else if (!v.as.ref) {
+        return 1;
+    }
+    swashm_Val args[MAXPARAMS] = {};
+    i32        n = swashm_exnargs(s, v.as.ref, args, MAXPARAMS);
+    check(n>=0 && swashm_exntag(s, v.as.ref), "a view's exnref is stale");
+    u64 h = mix64(0x69, (u64)n);
+    for (i32 i = 0; depth && i<n && i<MAXPARAMS; i++) {
+        h = mix64(h, digestval(s, inst, args[i], depth-1));
+    }
+    return h;
+}
+
+// The values that the views of an exec show, in its hook or suspended:
+// locals and operand stacks of its first frames, and in the hook a
+// throw's payload, each with its instance
+struct Views {
+    swashm_Val       v[(VFRAMES+VSTACKS+1)*VVALUES];
+    swashm_Instance *inst[(VFRAMES+VSTACKS+1)*VVALUES];
+    i32              n;
+};
+
+// Up to VVALUES of the n values just read at the end of w are inst's.
+static void addviews(Views *w, swashm_Size n, swashm_Instance *inst)
+{
+    n = n<(swashm_Size)VVALUES ? n : (swashm_Size)VVALUES;
+    for (; n > 0; n--) {
+        w->inst[w->n++] = inst;
+    }
+}
+
+static void readviews(Views *w, swashm_Exec *x)
+{
+    static char       scratch[8<<20];
+    swashm_DebugFrame f[VFRAMES];
+    swashm_Size       nf   = swashm_debugframes(x, f, VFRAMES);
+    swashm_Instance  *inst = 0;     // the innermost Wasm frame's
+    w->n = 0;
+    for (i32 i = 0; i<VFRAMES && i<nf; i++) {
+        inst = inst ? inst : f[i].frame.instance;
+        if (f[i].nlocals < 0) {
+            continue;
+        }
+        swashm_Size n = swashm_debuglocals(x, i, w->v+w->n, VVALUES);
+        check(n == f[i].nlocals, "a view's locals");
+        addviews(w, n, f[i].frame.instance);
+        if (i < VSTACKS) {          // -1: too large a body for scratch
+            swashm_Arena a = {scratch, scratch+sizeof(scratch)};
+            n = swashm_debugstack(x, i, w->v+w->n, VVALUES, a);
+            addviews(w, n, f[i].frame.instance);
+        }
+    }
+    if (inst) {
+        addviews(w, swashm_debugpayload(x, w->v+w->n, VVALUES), inst);
+    }
+}
+
+static u64 digestviews(swashm_Store *s, Views *w)
+{
+    u64 h = 0x100;
+    for (i32 i = 0; i < w->n; i++) {
+        h = mix64(h, digestval(s, w->inst[i], w->v[i], VDEPTH));
+    }
+    return h | 1;
 }
 
 // Whether R stops at T's entry t, and with which site event.
@@ -244,6 +447,7 @@ static void skipto(Dbg *d, b32 start)
             return;
         } else if (predict(d, t)) {
             fail("R missed an event", t, 0);
+            return;
         }
     }
 }
@@ -288,9 +492,10 @@ static void moves(Dbg *d, swashm_Exec *x, swashm_Instance *indebug,
 {
     u32 r = drand(d);
     if (r%4==0 && d->nsites) {      // mark or clear a site T reached
-        i64 at    = d->sites[drand(d) % (u32)d->nsites];
-        i32 marks = canmark(d, at) ? (i32)(drand(d) % 4) : -1;  // or read
-        i32 old   = swashm_debugmark(indebug, at, marks);
+        u32         i     = drand(d) % (u32)d->nsites;
+        swashm_Size at    = (swashm_Size)d->sites[i];
+        i32         marks = canmark(d, at) ? (i32)(drand(d) % 4) : -1;
+        i32         old   = swashm_debugmark(indebug, at, marks);   // -1: read
         if (old != markof(d, at)) {
             fprintf(stderr, "fuzz_debug: site %lld's marks %d, not %d\n",
                     (long long)at, old, markof(d, at));
@@ -341,9 +546,10 @@ static int dhook(void *ctx, swashm_DebugEvent *e)
     if (d->tracing && swashm_debugframes(e->exec, 0, 0)>DFRAMES) {
         d->overflow = 1;
     }
-    if (d->overflow) {
+    if (d->overflow || d->failed) {
         return SWASHM_DEBUG_CONTINUE;
     }
+    static Views     views;
     swashm_Instance *inst    = 0;
     swashm_Instance *indebug = 0;
     b32              hosted  = 0;
@@ -355,6 +561,12 @@ static int dhook(void *ctx, swashm_DebugEvent *e)
           "an event's marks aren't the model's");
 
     if (d->tracing) {
+        // The first few events' views, then one in 16's
+        if (d->nviews<MAXVIEWS && (d->len<8 || !(mix64(7, (u64)d->len)&15))) {
+            readviews(&views, e->exec);
+            t.views = digestviews(d->run->store, &views);
+            d->nviews++;
+        }
         if (d->len < TMAX) {
             d->trace[d->len++] = t;
         } else {
@@ -369,24 +581,30 @@ static int dhook(void *ctx, swashm_DebugEvent *e)
 
     // R: the next event T predicts
     d->events++;
+    d->starved |= e->event == SWASHM_EV_OUTOFFUEL;
     i32 kind = 0;
     for (;; d->len++) {
-        if (d->len >= d->tlen) {
-            fail("R's event past T's trace", 0, &t);
-        }
-        TEvent *p = &d->trace[d->len];
-        check(p->kind != START, "R's event past its call's end in T");
-        if ((kind = predict(d, p))) {
+        if (d->len>=d->tlen || d->trace[d->len].kind==START) {
+            d->starved |= d->ended == SWASHM_OUTOFFUEL;
+            fail("R's event past its call's end in T", 0, &t);
+            return SWASHM_DEBUG_CONTINUE;
+        } else if ((kind = predict(d, &d->trace[d->len]))) {
             break;
         }
     }
-    TEvent *p = &d->trace[d->len++];
-    i32 got = t.kind ? t.kind : e->event;
+    TEvent *p   = &d->trace[d->len++];
+    i32     got = t.kind ? t.kind : e->event;
+    d->starved |= p->kind == SWASHM_EV_OUTOFFUEL;
+    if (p->views) {
+        readviews(&views, e->exec);
+        t.views = digestviews(d->run->store, &views);
+    }
     if (got!=kind || t.kind!=p->kind || t.status!=p->status ||
         t.trap!=p->trap || t.caught!=p->caught || t.depth!=p->depth ||
-        t.funcidx!=p->funcidx || t.offset!=p->offset) {
-        fprintf(stderr, "fuzz_debug: predicted event %d, got %d\n", kind, got);
+        t.funcidx!=p->funcidx || t.offset!=p->offset || t.views!=p->views) {
+        sayhow("fuzz_debug: predicted event %d, got %d\n", kind, got);
         fail("R's event differs from T's prediction", p, &t);
+        return SWASHM_DEBUG_CONTINUE;
     }
     if (site) {                     // the stop clears the step and pause
         d->bound = BOUND_NONE;
@@ -403,9 +621,61 @@ static int dhook(void *ctx, swashm_DebugEvent *e)
     return r;
 }
 
+// Is v an extern or any word of the instance's store that a root can hold?
+static b32 rootable(swashm_Store *s, swashm_Instance *inst, swashm_Val v)
+{
+    u32 c = (u32)(v.type & 0xff);
+    if (v.type & SWASHM_CONCRETE) {
+        swashm_Size t = swashm_moduletypeof(inst, v.type);
+        return swashm_moduletype(swashm_moduleof(inst), t).kind !=
+               SWASHM_DEF_FUNC && swashm_gckind(s, v.as.ref)>=0;
+    }
+    return (isgcval(v.type) || c==SWASHM_EXTERNREF) &&
+           swashm_gckind(s, v.as.ref)>=0;
+}
+
+// R is suspended: half the time collect, and check that the views follow
+// (see the header).
+static void collectstopped(Dbg *d, swashm_Exec *x)
+{
+    static Views before, after;
+    static i32   roots[countof(before.v)];
+    swashm_Store *s   = d->run->store;
+    u32           how = next(&d->crng);
+    if (!d->collects || how%2) {
+        return;
+    }
+    readviews(&before, x);
+    u64 want = digestviews(s, &before);
+    for (i32 i = 0; i < before.n; i++) {
+        b32 ok = rootable(s, before.inst[i], before.v[i]);
+        roots[i] = ok ? swashm_root(s, before.v[i].as.ref) : 0;
+    }
+    how >>= 1;
+    if (how%4 == 0) {
+        swashm_testcollect(s);
+        d->forcedexn++;
+    } else {
+        swashm_TestGc g = how%4==1 ? swashm_testgc(s) : swashm_testgcminor(s);
+        check(g.verified, "the GC heap failed to verify");
+        d->forced += !!g.top;       // without a heap yet it counts nothing
+    }
+    readviews(&after, x);
+    check(after.n == before.n, "a collection changed what the views show");
+    for (i32 i = 0; i < after.n; i++) {
+        if (roots[i]) {
+            check(after.v[i].as.ref == swashm_rootget(s, roots[i]),
+                  "a view's reference is not its object's after a collection");
+            swashm_unroot(s, roots[i]);
+        }
+    }
+    check(digestviews(s, &after) == want,
+          "a collection changed what the views lead to");
+}
+
 // Settle: resume YIELDED, as settle does, and DEBUGSTOP (M16), only as
-// the hook asked, after checking the views from outside the hook and
-// making the event's moves.
+// the hook asked, after checking the views from outside the hook,
+// collecting (R) and making the event's moves.
 static swashm_Result rsettle(Run *r, swashm_Result res)
 {
     Dbg *d = &dbg;
@@ -423,11 +693,16 @@ static swashm_Result rsettle(Run *r, swashm_Result res)
             if (t.depth!=p->depth || t.funcidx!=p->funcidx ||
                 t.offset!=p->offset || indebug!=d->indebug || hosted) {
                 fail("a debug stop's views differ from its event's", p, &t);
+                fputs(d->how, stderr);
+                __builtin_trap();
             }
             if (d->tracing) {
                 tracemoves(r->x);
-            } else if (indebug) {
-                moves(d, r->x, indebug, t.depth, 1);
+            } else {
+                collectstopped(d, r->x);
+                if (indebug) {
+                    moves(d, r->x, indebug, t.depth, 1);
+                }
             }
             res = swashm_resume(r->x);
             continue;
@@ -466,11 +741,46 @@ static Outcome docall(Run *r, Exports *e, Args *a)
 
 static void compare(Outcome *a, Outcome *b, i32 call)
 {
-    if (!sameoutcome(a, b) || a->fuel!=b->fuel) {
-        fprintf(stderr, "fuzz_debug: T and R differ at call %d\n", call);
-        sayoutcome("T", a);
-        sayoutcome("R", b);
-        __builtin_trap();
+    Dbg *d    = &dbg;
+    b32  same = sameoutcome(a, b);
+    if (d->failed) {
+        return;
+    }
+    d->starved |= a->status==SWASHM_OUTOFFUEL || b->status==SWASHM_OUTOFFUEL;
+    if (!same || a->fuel!=b->fuel) {
+        d->failed = !same;
+        d->fuel   = 1;
+        sayhow("fuzz_debug: T and R differ at call %d: status %d and %d, trap "
+               "%d and %d, fuel %lld and %lld, first result %llx and %llx\n",
+               call, a->status, b->status, a->trap, b->trap,
+               (long long)a->fuel, (long long)b->fuel, a->results[0],
+               b->results[0]);
+    }
+}
+
+// Whether the run collected of itself, besides the forced collections and
+// the one of each heap made here to ask
+static b32 collected(Run *r, i64 forced, i64 forcedexn)
+{
+    swashm_TestGc g = swashm_testgc(r->store);
+    return g.collections > forced+!!g.top ||
+           swashm_testcollect(r->store).collections > forcedexn+1;
+}
+
+// R is over: whether how it differed from T, if it did, is a fault (see
+// the header).
+static void verdict(Run *t, Run *r)
+{
+    Dbg *d = &dbg;
+    if (d->failed || d->fuel) {
+        b32 excused = (d->starved || !d->failed) &&
+                      (d->forced || d->forcedexn) &&
+                      (collected(t, 0, 0) ||
+                       collected(r, d->forced, d->forcedexn));
+        if (!excused) {
+            fputs(d->how, stderr);
+            __builtin_trap();
+        }
     }
 }
 
@@ -486,11 +796,13 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (len) memcpy(input, data, size);
 
     SmithConfig cfg = {};
-    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10;
+    cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10 |
+                   SMITH_M11;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
-    swashm_Module *m  = loadsmithf(&a, sm.wasm, sm.len, 0, 0,
-                                   SWASHM_LOAD_DEBUG);
+    b32            gc = !!(sm.features & SMITH_GC);
+    swashm_Module *m  = loadsmithf(&a, sm.wasm, sm.len, 0,
+                                   gc ? SWASHM_F_GC : 0, SWASHM_LOAD_DEBUG);
     Exports        e  = exportsof(m);
     i32 ncalls = 1 + below(&st, DMAXCALLS);
     Args args[DMAXCALLS] = {};
@@ -506,10 +818,12 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     rc.sidefuel  = DFUEL;
     rc.debughook = dhook;
     rc.debugctx  = &dbg;
+    rc.gcyoung   = YOUNG;
 
     // T
     static Run t, r;
     dbg = {};
+    dbg.run       = &t;
     dbg.tracing   = 1;
     dbg.trace     = tbuf;
     dbg.srng      = 0x9e3779b97f4a7c15u ^ seed;
@@ -526,7 +840,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             dbg.overflow = 1;
             break;
         }
-        tbuf[dbg.len++] = TEvent{START, 0, 0, 0, 0, 0, 0};
+        tbuf[dbg.len++] = TEvent{START, 0, 0, 0, 0, 0, 0, 0};
         dbg.x = t.x;
         tout[i] = docall(&t, &e, &args[i]);
     }
@@ -537,11 +851,15 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     // R
     Dbg *d = &dbg;
+    d->run     = &r;
     d->tracing = 0;
+    d->ended   = tinit.status;
     d->len     = 0;
     d->tlen    = tlen;
     d->rng     = 0x2545f4914f6cdd1du ^ seed;
     d->srng    = 0x6a09e667f3bcc909u ^ seed;
+    d->crng    = 0xbb67ae8584caa73bu ^ seed;
+    d->collects = !!(sm.features & (SMITH_GC | SMITH_EXCEPTIONS));
     d->pending = 0;
     d->bound   = BOUND_NONE;
     d->pause   = arms & 1;
@@ -558,7 +876,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     d->x = r.x;
     Outcome rinit = initoutcome(&r);
     compare(&tinit, &rinit, -1);
-    for (i32 i = 0; live && i<ncalls; i++) {
+    for (i32 i = 0; live && i<ncalls && !d->failed; i++) {
         skipto(d, 1);
         arms = arms*0x2c1b3c6du + 0x297a2d39u;
         if (arms>>28 & 1) {
@@ -571,9 +889,13 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             swashm_debugpause(r.x);
             d->pause = 1;
         }
+        d->ended = tout[i].status;
         Outcome o = docall(&r, &e, &args[i]);
         compare(&tout[i], &o, i);
     }
-    skipto(d, 0);
+    if (!d->failed) {
+        skipto(d, 0);
+    }
+    verdict(&t, &r);
     return 0;
 }
