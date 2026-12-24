@@ -77,8 +77,8 @@ struct Xstate {
     Xframe  **frames;           // by control depth: Ctl.xframe - 1
     i32       capframes;
     u16      *lslot;            // each local's slot, 0 when all are i
-    u16      *aliases;          // per local slot: aliases on the stack
-    i32       naliases;
+    u16      *aliases;          // per local slot: its topmost alias on the
+    i32       naliases;         //   stack, index + 1, 0 for none (xlink)
     u8       *map;              // the offset map, in scratch
     i32       nmap, capmap;
     i32       mapcell, mapat;   // its last entry
@@ -628,27 +628,51 @@ static Operand *xopd(Xlat *x, i32 k)
     return x->opd + x->nopd - 1 - k;
 }
 
-// The innermost frame's operands leave: their aliases go.
+// Entry e leaves the stack, or its value went home: an alias leaves its
+// local's list.
 static void xrelease(Xlat *x, Operand *e)
 {
     Xstate *t = x->t;
     if (e->kind == E_LOCAL) {
-        t->aliases[e->local]--;
+        if (e->above) {
+            x->opd[e->above-1].below = e->below;
+        } else {
+            t->aliases[e->local] = e->below;
+        }
+        if (e->below) {
+            x->opd[e->below-1].above = e->above;
+        }
         t->naliases--;
-        t->ntalias -= t->tslot && t->tslot[e->local];
+        if (t->tslot) {
+            t->ntalias -= t->tslot[e->local];
+        }
         e->kind = E_TEMP;
+    }
+}
+
+// Entry e, new on top (xrefpush), is an alias: it heads its local's list,
+// which goes down the stack.
+static void xlink(Xlat *x, Operand *e)
+{
+    Xstate *t = x->t;
+    u16     k = (u16)x->nopd;               // e's index + 1, <= MAXFRAME
+    e->below = t->aliases[e->local];
+    affirm(e->below < k);                   // else one popped, not released
+    if (e->below) {
+        x->opd[e->below-1].above = k;
+    }
+    t->aliases[e->local] = k;
+    t->naliases++;
+    if (t->tslot) {
+        t->ntalias += t->tslot[e->local];
     }
 }
 
 // The result is an alias of the local at slot l.
 static void xalias(Xlat *x, i32 l)
 {
-    Xstate *t = x->t;
     x->out.kind  = E_LOCAL;
     x->out.local = (u16)l;
-    t->aliases[l]++;
-    t->naliases++;
-    t->ntalias += t->tslot && t->tslot[l];
 }
 
 // Write an alias or a pending constant into its home slot. In a GC
@@ -704,27 +728,24 @@ static u16 xloclow(Xlat *x, Operand *e)
     return e->kind==E_LOCAL ? e->local : e->slot;
 }
 
-// Before the local at slot l is written, materialize its aliases. The
-// scan stops at the last one and charges the work budget (§5.5).
+// Before the local at slot l is written, materialize its aliases, the
+// topmost first.
 static void xinvalidate(Xlat *x, i32 l)
 {
     Xstate *t = x->t;
-    for (i32 k = 0; t->aliases[l] && k<x->nopd; k++) {
-        Operand *e = xopd(x, k);
-        x->ld->work--;
-        if (e->kind==E_LOCAL && e->local==l) {
-            xmat(x, e);
-        }
+    while (t->aliases[l]) {
+        xmat(x, x->opd + t->aliases[l] - 1);
     }
 }
 
-// At a control entry, materialize every alias on the stack.
+// At a control entry, materialize every alias on the stack. The scan
+// stops at the last one, pushed since the previous scan, as was all above
+// it: no entry is scanned twice, so this needs no charge (§5.5).
 static void xunalias(Xlat *x)
 {
     Xstate *t = x->t;
     for (i32 k = 0; t->naliases && k<x->nopd; k++) {
         Operand *e = xopd(x, k);
-        x->ld->work--;
         if (e->kind == E_LOCAL) {
             xmat(x, e);
         }
@@ -2094,7 +2115,7 @@ static void xfinish(Xlat *x)
     Xstate *t = x->t;
     Code   *c = x->code;
     xrefstep(x);
-    affirm(!t->open && !t->naliases);
+    affirm(!t->open && !t->naliases && !t->ntalias);
     i32 frame = c->zfrom + (c->zcount>4 ? c->zcount : 4);
     frame = frame>t->peak ? frame : t->peak;
     frame = frame>c->rslots ? frame : c->rslots;

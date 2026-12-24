@@ -9974,6 +9974,120 @@ static void test_debugscratch(void)
     }
 }
 
+// SWASHM_LOAD_DEBUG changes no verdict: a load's work budget (§5.5) pays
+// for validation, not for what one way to translate does and the other
+// doesn't. Only optimized translation keeps aliases of locals (local.get)
+// on the operand stack, and these modules make it look for them deep
+// down, so often that a charge per entry passed would break the budget:
+//   0  12,000 constants over an alias of each of 400 locals, then a set
+//      of each local
+//   1  a block, 450 times, over an alias under a call's 1,000 results
+//   2  a reference local passed to a call, 400 times, over another alias
+//      of it under a call's 1,000 results: a GC module, where they go
+//      home together (§11.8)
+static void test_loadwork(void)
+{
+    enum { MANY = 1000, LOCALS = 400, CONSTS = 12000, CAP = 1<<17 };
+    for (int shape = 0; shape < 3; shape++) {
+        M16Bytes m = m16bytes(CAP);
+        M16Bytes s = m16bytes(CAP);
+        M16Bytes b = m16bytes(CAP);
+        m16put(&m, 0x00, 1);
+        m16put(&m, 0x61, 1);
+        m16put(&m, 0x73, 1);
+        m16put(&m, 0x6d, 1);
+        m16put(&m, 0x01, 1);
+        m16put(&m, 0x00, 3);
+
+        m16uleb(&s, 5);                         // types
+        m16functype(&s, 0x7f, 0, 0, MANY);
+        m16functype(&s, 0x7f, MANY, 0, 0);
+        m16functype(&s, 0x6e, 1, 0, 0);         // (param anyref)
+        m16functype(&s, 0x7f, 0, 0, 0);
+        m16put(&s, 0x5f, 1);                    // (struct)
+        m16put(&s, 0x00, 1);
+        m16section(&m, 1, &s);
+        s.len = 0;
+        m16uleb(&s, 3);                         // imports of types 0 to 2
+        for (int k = 0; k < 3; k++) {
+            m16put(&s, 0x00, 3);
+            m16put(&s, k, 1);
+        }
+        m16section(&m, 2, &s);
+        s.len = 0;
+        m16uleb(&s, 1);                         // a function of type 3
+        m16uleb(&s, 3);
+        m16section(&m, 3, &s);
+
+        m16uleb(&b, 1);                         // its locals
+        m16uleb(&b, shape ? 1 : LOCALS);
+        m16put(&b, shape==2 ? 0x6e : 0x7f, 1);
+        if (!shape) {
+            for (int k = 0; k < LOCALS; k++) {
+                m16put(&b, 0x20, 1);            // local.get
+                m16uleb(&b, k);
+            }
+            for (int k = 0; k < CONSTS; k++) {
+                m16put(&b, 0x41, 1);            // i32.const
+                m16put(&b, 0x00, 1);
+            }
+            for (int k = 0; k < LOCALS; k++) {
+                m16put(&b, 0x41, 1);            // i32.const
+                m16put(&b, 0x07, 1);
+                m16put(&b, 0x21, 1);            // local.set
+                m16uleb(&b, k);
+            }
+            m16put(&b, 0x1a, LOCALS + CONSTS);  // drop
+        }
+        for (int k = 0; k < (shape==1 ? 450 : shape==2 ? 400 : 0); k++) {
+            m16put(&b, 0x20, 1);                // local.get
+            m16put(&b, 0x00, 1);
+            m16put(&b, 0x10, 1);                // call
+            m16put(&b, 0x00, 1);
+            if (shape == 1) {
+                m16put(&b, 0x02, 1);            // block
+                m16put(&b, 0x40, 1);
+                m16put(&b, 0x0b, 1);            // end
+            } else {
+                m16put(&b, 0x20, 1);            // local.get
+                m16put(&b, 0x00, 1);
+                m16put(&b, 0x10, 1);            // call
+                m16put(&b, 0x02, 1);
+            }
+            m16put(&b, 0x10, 1);                // call
+            m16put(&b, 0x01, 1);
+            m16put(&b, 0x1a, 1);                // drop
+        }
+        m16put(&b, 0x0b, 1);
+        s.len = 0;
+        m16uleb(&s, 1);                         // code
+        m16uleb(&s, b.len);
+        m16cat(&s, &b);
+        m16section(&m, 10, &s);
+
+        for (int debug = 0; debug < 2; debug++) {
+            swashm_LoadConfig conf;
+            memset(&conf, 0, sizeof(conf));
+            conf.flags = debug ? SWASHM_LOAD_DEBUG : 0;
+            swashm_Arena mem     = heapregion(64<<20);
+            swashm_Arena p       = mem;
+            swashm_Arena scratch = {0, 0};
+            swashm_Str   wasm    = {m.data, m.len};
+            swashm_Load  ld      = swashm_load(&p, scratch, wasm, &conf);
+            EXPECT(ld.status == SWASHM_OK);
+            if (ld.status) {
+                fprintf(stderr, "api: loadwork: module %d, debug %d: "
+                        "%d \"%.*s\"\n", shape, debug, ld.status,
+                        (int)ld.message.len, (char *)ld.message.data);
+            }
+            free(mem.beg);
+        }
+        free(m.data);
+        free(s.data);
+        free(b.data);
+    }
+}
+
 // A region split (§6.6) where a function returns GC references: the
 // FUEL is a stop like any other, so other calls may collect there, which
 // moves the objects, before a resume. n nops put the split before each
@@ -11253,6 +11367,7 @@ int main(void)
     test_m16();
     test_ends();
     test_debugscratch();
+    test_loadwork();
     test_fuelsplit();
     test_tracesites();
     test_growlast();

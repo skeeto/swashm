@@ -958,6 +958,60 @@ static void unit_xalias()
     u64 w2[1] = {31};
     unit_xboth(x, 1, a2, 1, 0, w2, 1, 12);
 
+    // Aliases of two locals in turn, one consumed from between the
+    // others, and one of a third that a reinterpretation keeps: a set
+    // sends its own local's home, the top first, and no other's
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "iif:i");
+    XFUNC(x, 1,
+        0x00,
+        0x20, 0x00, 0x20, 0x01,         // local.get 0 local.get 1
+        0x20, 0x00, 0x20, 0x02,         // local.get 0 local.get 2
+        0xbc,                           // i32.reinterpret_f32
+        0x20, 0x00, 0x20, 0x00,         // local.get 0 local.get 0
+        0x20, 0x01, 0x6a,               // local.get 1 i32.add
+        0x43, 0x00, 0x00, 0x80, 0x3f,   // f32.const 1
+        0x21, 0x02,                     // local.set 2
+        0x41, 0x05, 0x21, 0x00,         // i32.const 5 local.set 0
+        0x41, 0x06, 0x21, 0x01,         // i32.const 6 local.set 1
+        0x6a, 0x6a, 0x6a, 0x6a, 0x6a,   // 2a + b + a + c + (a+b)
+        0x0b);
+    expect(unit_xok(unit_xload(x)));
+    ir = x->codes[1].ir;
+    expect(unit_xcell(ir+0, IR_I32ADD, 8, 0, 1, 0));
+    expect(unit_xcell(ir+2, IR_COPY, 6, 2, 0, 0));
+    expect(ir[4].op==IR_CONST32 && ir[5].ri.d==2 && ir[5].ri.i==0x3f800000);
+    expect(unit_xcell(ir+6, IR_COPY, 7, 0, 0, 0));
+    expect(unit_xcell(ir+8, IR_COPY, 5, 0, 0, 0));
+    expect(unit_xcell(ir+10, IR_COPY, 3, 0, 0, 0));
+    expect(ir[12].op==IR_CONST32 && ir[13].ri.d==0 && ir[13].ri.i==5);
+    expect(unit_xcell(ir+14, IR_COPY, 4, 1, 0, 0));
+    expect(ir[16].op==IR_CONST32 && ir[17].ri.d==1 && ir[17].ri.i==6);
+    u64 a5[3] = {10, 200, 3000};
+    u64 w5[1] = {4*10 + 2*200 + 3000};
+    unit_xboth(x, 1, a5, 3, 0, w5, 1, 20);
+
+    // Aliases that i32.wrap_i64 and i64.extend_i32_u take, whether these
+    // emit an op or leave them as they are: sets of their locals after
+    unit_xinit(x);
+    unit_vtype(&x->t, 0, "Ii:i");
+    XFUNC(x, 1,
+        0x00,
+        0x20, 0x01, 0xad,               // local.get 1 i64.extend_i32_u
+        0x20, 0x00, 0xa7,               // local.get 0 i32.wrap_i64
+        0x20, 0x00, 0xa7,               // local.get 0 i32.wrap_i64
+        0x42, 0x05, 0x21, 0x00,         // i64.const 5 local.set 0
+        0x41, 0x09, 0x21, 0x01,         // i32.const 9 local.set 1
+        0x6a,                           // i32.add: 2a
+        0x20, 0x00, 0xa7, 0x6a,         // + 5
+        0x20, 0x01, 0x6a,               // + 9
+        0xad, 0x7c, 0xa7,               // + b, as an i64
+        0x0b);
+    expect(unit_xok(unit_xload(x)));
+    u64 a6[2] = {0x0000000300000007ull, 100};
+    u64 w6[1] = {2*7 + 5 + 9 + 100};
+    unit_xboth(x, 1, a6, 2, 0, w6, 1, 19);
+
     // A pending constant crosses a block and a call, then is an imm
     unit_xinit(x);
     unit_vtype(&x->t, 0, "i:i");

@@ -293,6 +293,9 @@ static Operand *vpushe(Xlat *x, ValType t)
         return 0;
     }
     Operand *e = x->opd + x->nopd++;
+    if (e->kind == E_LOCAL) {
+        xrelease(x, e);         // an operand that its hook left as the result
+    }
     *e = Operand{};
     e->type = t;
     e->slot = (u16)x->top;

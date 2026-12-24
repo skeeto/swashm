@@ -1885,6 +1885,8 @@ struct Operand {                // one operand stack entry
     u16     slot;               // validator: home slot, stackbase plus the
                                 //   widths of the entries below it
     u16     local;              // E_LOCAL: the aliased local's slot
+    u16     above;              //   and the local's next aliases up and
+    u16     below;              //   down the stack, index + 1, 0 for none
     u64     imm;                // E_CONST: the slot bits (i32 and f32
                                 //   zero-extended); a v128 constant's is a
                                 //   handle the translator gives meaning to
@@ -2147,9 +2149,9 @@ struct Memarg { u64 offset; u32 mem; };
 // - The validator owns the operand and control stacks in Xlat. It checks
 //   types, pops operands, pushes results, and sets every entry's type and
 //   home slot (slot = depth, §6.3), in unreachable code too.
-// - The translator owns locations: Operand.kind, local and imm, and
-//   Ctl.xframe, which indexes the translator's own state for the frame
-//   (label, if-site, Catch entry); xblock may also set its
+// - The translator owns locations: Operand.kind, local, above, below and
+//   imm, and Ctl.xframe, which indexes the translator's own state for the
+//   frame (label, if-site, Catch entry); xblock may also set its
 //   frame's dead. At any hook it may rewrite the location of any entry,
 //   for example when it materializes aliases, but never a type, a slot
 //   or a stack height.
@@ -2190,6 +2192,10 @@ struct Memarg { u64 offset; u32 mem; };
 //   for an alias, E_CONST with out.imm for a pending constant. The
 //   validator copies kind, local and imm. Results of calls and blocks,
 //   and multiple results, are always E_TEMP.
+// - A local's aliases are linked (xrefpush), so a hook releases each one
+//   that its instruction pops (xrelease), but for an operand that it
+//   leaves as the result, x->out its location: the push, which takes the
+//   operand's place, releases that.
 //
 // Which hook each instruction calls
 //   nop                    xsimple(x, IR_NONE, 0, 0, VT_BOT)
@@ -2324,8 +2330,10 @@ struct Memarg { u64 offset; u32 mem; };
 // - Hooks never fail: they record errors with failat(x->err, x->at, ...),
 //   which keeps only the first, and return. The validator checks x->err
 //   once per instruction.
-// - The translator charges its alias scans to x->ld->work (§5.5), which
-//   the validator checks after every instruction.
+// - The translator charges nothing to x->ld->work (§5.5), which the
+//   validator checks after every instruction: the pushes of the entries
+//   that it scans have paid. What it does depends on x->plain, and no
+//   verdict may.
 // - x->plain selects plain translation (§6.12).
 // - In 3.0, xbr also serves the br_on_* family (br_on_null and
 //   br_on_non_null from M9); try_table has its own hook, xtry, and

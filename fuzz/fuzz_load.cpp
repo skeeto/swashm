@@ -30,8 +30,8 @@
 //     found by scanning for the pattern, lies in the scratch arena;
 //   - swashm_testwork after A: the budget 16 x bytes + 2^20, and the
 //     work used within it, but for LIMIT "module too complex";
-//   - B repeats A's status, function, offset, message and work; C its
-//     status, function, offset and message, so DEBUG changes no verdict;
+//   - B and C repeat A's status, function, offset, message and work, so
+//     DEBUG changes no verdict, at the budget's limit or below;
 //   - after a success, imports, exports and custom sections have valid
 //     UTF-8 names, and swashm_exportindex finds each export.
 // M0's stub (LIMIT "not implemented") skips the work checks. A
@@ -490,9 +490,11 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     conf.flags ^= flip;
     shared = {sb, sb + sharedboundc};
     before = shared;
-    swashm_Load c = swashm_load(&shared, swashm_Arena{}, wasm, &conf);
+    swashm_Load     c     = swashm_load(&shared, swashm_Arena{}, wasm, &conf);
+    swashm_TestWork workc = swashm_testwork();
     checkload(c, len, &shared, before, permboundc);
     check(sameload(a, c), S("the load flags changed the outcome"));
+    check(work.used == workc.used, S("the load flags changed the work"));
     if (c.module) {
         checkmodule(c.module);
     }

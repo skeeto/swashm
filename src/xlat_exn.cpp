@@ -265,16 +265,20 @@ static void xrefgroup(Xlat *x, i32 base, i32 type, b32 results)
     t->gpat  = type>=0 && m->typepats ? m->typepats[2*type + results] : -1;
 }
 
-// valid.cpp's pushes: entry e is new on top. Every traced push gets a
-// node, whatever its kind: a pending constant (ref.null exn, or a
-// local.tee of one) goes home first, as in plain mode, where it is
-// already a temp, so both modes build the same nodes. In a GC module an
-// alias of a traced local gets none: its value lives in the local,
-// which reflocals traces, and the count says it is there.
+// valid.cpp's pushes: entry e is new on top. An alias joins its local's
+// others (xlink). Every traced push gets a node, whatever its kind: a
+// pending constant (ref.null exn, or a local.tee of one) goes home
+// first, as in plain mode, where it is already a temp, so both modes
+// build the same nodes. In a GC module an alias of a traced local gets
+// none: its value lives in the local, which reflocals traces, and the
+// count says it is there.
 static void xrefpush(Xlat *x, Operand *e)
 {
     Xstate *t = x->t;
     Ctl    *c = x->ctl + x->nctl - 1;
+    if (e->kind == E_LOCAL) {
+        xlink(x, e);
+    }
     xrefsync(x, e->slot);
     b32 traced = xtraced(x, e->type);
     if (t->gc) {
@@ -483,15 +487,13 @@ static b32 xrefclash(Xlat *x, i32 cell)
 // are rebuilt in slot order around the new ones, so the stack stays
 // sorted: each node is copied at most once in its entry's life, since
 // no alias remains below it after, and the scan stops at the last
-// traced alias, so translation stays linear. Work is charged per entry
-// as xinvalidate's is (§5.5).
+// traced alias, so translation stays linear, as with xunalias's scan.
 static void xrefmatall(Xlat *x)
 {
     Xstate *t    = x->t;
     i32     deep = -1;
     for (i32 k = 0, left = t->ntalias; left && k<x->nopd; k++) {
         Operand *e = xopd(x, k);
-        x->ld->work--;
         if (e->kind==E_LOCAL && t->tslot[e->local]) {
             deep = k;
             left--;
@@ -518,7 +520,6 @@ static void xrefmatall(Xlat *x)
     i32 j = nkeep - 1;                      // the lowest kept node
     for (i32 k = deep; k >= 0; k--) {
         Operand *e = xopd(x, k);
-        x->ld->work--;
         for (; j>=0 && t->nodes[t->keep[j]].slot<e->slot; j--) {
             RefNode r = t->nodes[t->keep[j]];
             xrefnode(x, r.slot, r.n, t->pats[t->keep[j]]);

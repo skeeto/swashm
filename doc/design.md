@@ -1957,6 +1957,7 @@ struct Operand {                // one operand stack entry
     u8      kind;               // E_TEMP, E_LOCAL (alias), E_CONST (pending)
     u16     slot;               // home slot: the widths below it, summed
     u16     local;              // E_LOCAL: the local's slot
+    u16     above, below;       //   and its next aliases (§6.4)
     u64     imm;                // E_CONST: the bits
 };
 
@@ -2082,9 +2083,14 @@ call, or a `br_table` whose labels each carry many values, costs O(arity)
 per byte. Each instruction charges one unit plus:
 - one per operand it pops or pushes beyond two;
 - one per `br_table` target, plus arity × distinct labels;
-- one per entry scanned for aliases (§6.4);
 - one per comparison in export sorting, and in type canonicalization
   one per group probed and per type and value compared.
+
+The translator charges nothing, or a debug load, which has no aliases to
+look for (§6.12), could get another verdict. It needs no charge: a set
+finds its local's aliases in a list, and no other scan of the operand
+stack passes an entry that an earlier one of its kind did (§6.4). What
+the pushes charged pays for them all.
 
 Each function body also charges one unit per local, parameters
 included, when it expands them, before its first instruction. Functions
@@ -2298,15 +2304,20 @@ The rules:
    - at block, loop, if and try_table entry, for every alias on the
      stack (below).
 3. **Alias invalidation.** Before `local.set`/`local.tee` writes local x,
-   every alias of x is materialized. A per-local alias count skips the
-   scan when there are none, and scanned entries charge the work budget.
+   every alias of x is materialized, the topmost first. Each local's
+   aliases are linked, from the top down (`Xstate.aliases`,
+   `Operand.below`): to scan the stack for them would cost its depth at
+   every set. So an entry that leaves the stack must leave its list: the
+   hook releases it (`xrelease`), or when it stays as the result, the
+   push that takes its place does (`vpushe`).
 4. **Aliases don't cross control entries.** At every `block`, `loop`,
    `if` and `try_table`, all aliases on the virtual stack are
    materialized. Otherwise a write inside the block would materialize on
    only some paths, and the join would read a home slot that one path
-   never wrote. A running count of aliases skips this when there are
-   none. Constants may stay pending across control entries: they never
-   change.
+   never wrote. A running count of aliases ends the scan for them at the
+   last, or skips it. That one was pushed after the scan before, and so
+   was all above it, so no entry is scanned twice. Constants may stay
+   pending across control entries: they never change.
 5. **Retargeting.** `local.set x` (or `tee`) rewrites the last
    instruction's destination to x's slot when all of these hold:
    - the popped entry is a temp produced by the last emitted instruction;
@@ -4797,7 +4808,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 
 | Target | Input | Oracle |
 |---|---|---|
-| `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error"; M16: `SWASHM_LOAD_DEBUG` among the flags it picks and flips, which changes no verdict, and inputs padded with custom sections, against the custom rate |
+| `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error"; M16: `SWASHM_LOAD_DEBUG` among the flags it picks and flips, which changes neither the verdict nor the work, and inputs padded with custom sections, against the custom rate |
 | `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), the counter plus the throws is at most it; M14's D run, the debug translation with a hook that marks, steps, pauses and reads every view at random but never refuels or aborts, agrees with the plain run on all of it and on backtraces, and a fault or fuel stop in Wasm (not a host function's own `swashm_charge`) had its event with the backtrace's frames; M16: the D run also suspends at random suspendable sites and resumes, still agreeing |
 | `fuzz_debug` (M14) | a smith module, calls and a seed | a trace run that stops at every site records every event; a replay with random marks, pauses and steps (into, over, out, wanting marks) stops exactly where the trace and the rules predict (§7.10), with the same kinds, and misses none; outcomes equal; M16: the replay suspends at random where `suspendable` allows, steps and views while suspended, and checks each event's marks, the model predicting the same stops; since the review of 2026-12-23 GC modules too, by the lead byte: the views show the same in both runs, a reference by what it leads to, read with the readers of GC objects and exceptions, in the hook; while suspended the replay collects (minor, major or the exceptions), after which each reference in the views must be the word that a root of its object holds; if a run collected of itself, the two may differ in fuel, and in anything once either has run out of it |
 | `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run; fuel never increases |
@@ -9714,9 +9725,10 @@ static void   validsimd(Xlat *, Reader *, u32 code);
 //   types, pops operands, pushes results, and sets every entry's type
 //   and home slot (slot = depth). It does all of this in unreachable
 //   code too, where no hook runs and every pushed entry is E_TEMP.
-// - The translator owns the location fields (kind, local, imm) and the
-//   Ctl's translation fields (label, ifbranch, ...). It may rewrite the
-//   location of any entry, for example to materialize aliases.
+// - The translator owns the location fields (kind, local, above, below,
+//   imm) and the Ctl's translation fields (label, ifbranch, ...). It may
+//   rewrite the location of any entry, for example to materialize
+//   aliases.
 // - In reachable code, each hook runs after the instruction's operand
 //   types are checked and before the validator pops them, so the hook
 //   reads its operands where they are. A hook producing one result
@@ -16374,3 +16386,15 @@ Additions from the review of this design, binding on implementers:
     function passed the trap on, which counts as told. Now the hook
     hears of it where the host function returned (§7.10).
     `test_startstatus` in `tests/api.c`.
+  - **A debug load could get another verdict**, since M14. The work
+    budget (§5.5) paid for each entry that the translator passed as it
+    scanned the operand stack for aliases, and a debug load has none to
+    look for. So a valid module of 39 KB, which has aliases of 400
+    locals under 12,000 constants and then sets each local, failed with
+    `LIMIT` "module too complex" but for `SWASHM_LOAD_DEBUG`. Now a set
+    finds its local's aliases in a list, and the other scans, linear
+    anyway, charge nothing (§6.4). The IR of 79,000 modules, the
+    suites', smith's, some full of aliases and real programs, is what it
+    was, and both loads of each take the same work. Real programs load
+    in the cycles they took before, within 2%. `test_loadwork` in
+    `tests/api.c`, and `fuzz_load`, which now compares the work.
