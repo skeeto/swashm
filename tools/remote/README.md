@@ -56,6 +56,8 @@ its host, until `stop.sh` stops them.
    up. One left by a start that died counts for 15 minutes. The start
    deletes its tarball, and any that has lain there for a day because
    its own start never came.
+   A start whose answer got lost with the connection is polled all the
+   same, since `host.sh` may be up.
 3. **Poll** every 30 s (XP: 120 s) for `DONE`; a host whose `host.sh`
    is gone without `DONE` is `dead`. A PID counts only while it is
    still `host.sh` (below). Only the poll's status line is read, so a

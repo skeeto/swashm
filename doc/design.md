@@ -16955,3 +16955,12 @@ Additions from the review of this design, binding on implementers:
     that has ended may be another program's by then. The runs on the
     hosts go on, as before, for `stop.sh` to stop.
     `tools/remote/selftest.sh`, 4a.
+  - **A matrix run whose start got no answer was given up as `dead`**,
+    since M4, though `host.sh` may have been running: the connection was
+    lost, not the run. It went on for hours, unwatched, and the next run
+    found the host `busy`. Now such a run is polled like any other. The
+    start first puts the run's name beside the work directory, since the
+    directory has the last run's name until its tree is deleted, which
+    may take longer than the first poll waits. A run whose results came
+    but couldn't be unpacked is `lost`, where it was `done`.
+    `tools/remote/selftest.sh`, 7b and 7c.

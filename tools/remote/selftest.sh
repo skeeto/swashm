@@ -12,12 +12,12 @@
 # tarballs left behind, a PID reused by another process, a program that
 # only seems to be under host.sh, the DONE race in the poll, stderr
 # noise around the poll's status line, the deadline of a held start
-# command (biron's DETACH=0), a failed pack with an old tarball in a
-# reused DIR, report.sh's verdicts (spec2's and spec3's G-det each on
-# its own), and host.sh's own: its PID file, both suites' steps and
-# modes, a digest exit status of 77 and an unknown profile, both
-# failures, and hosts.sh's work directories (the ppc row's in /tmp,
-# apart).
+# command (biron's DETACH=0), a start or a fetch that fails, a failed
+# pack with an old tarball in a reused DIR, report.sh's verdicts
+# (spec2's and spec3's G-det each on its own), and host.sh's own: its
+# PID file, both suites' steps and modes, a digest exit status of 77 and
+# an unknown profile, both failures, and hosts.sh's work directories
+# (the ppc row's in /tmp, apart).
 # Registered as the CTest remote/selftest (not on Windows). Exits 0
 # if every check passes.
 #
@@ -302,7 +302,7 @@ out=$(RUN=b BUILDS=Release DIGEST=none SWR_PROFILE=stub SWR_STUB_SLEEP=600
       export SWR_STUB_SLEEP
       startscript mac | xsh mac 2>&1)
 hp=${out#STARTED }
-check "taken" [ "$(RUN=a; pollscript mac | xsh mac)" = \
+check "taken" [ "$(RUN=a; pollscript mac | xsh mac | cut -c1-20)" = \
     "TAKEN by another run" ]
 check "taken not fetched" sh -c '. "$1/hosts.sh"; RUN=a
     ! xfetch mac "$2"' - "$HERE" "$T/taken.tgz"
@@ -317,7 +317,12 @@ echo junk > "$W.tgz"
 out=$(startscript mac | xsh mac 2>&1)
 check "BUSY starting" [ "$out" = "BUSY starting" ]
 check "BUSY keeps no tarball" [ ! -e "$W.tgz" ]
+rm -f "$W/DONE" "$W/pid"
+check "poll of a start" [ "$(pollscript mac | xsh mac)" = \
+    "RUNNING its start" ]
 touch -t 202001010000 "$W.start"
+out=$(pollscript mac | xsh mac)
+check "poll of a dead start" [ "${out%% *}" = DEAD ]
 echo junk > "$W.tgz"
 out=$(startscript mac | xsh mac 2>&1)
 check "dead start" [ "$out" = "UNPACK FAILED" ]
@@ -463,6 +468,55 @@ PATH="$T/noisebin:$PATH" matrix run7
 check "noise exits 0" [ $? -eq 0 ]
 check "noise done" [ "$(status run7)" = done ]
 check "noise polls" [ "$(grep -c 'poll:' "$T/run7/mac/driver.log")" -eq 0 ]
+
+# 7b. The connection drops as the run starts, so the start command's
+# answer is lost, and at the first poll the host still deletes the last
+# run's tree: the run is followed all the same
+mkdir -p "$T/dropbin" "$T/slowbin"
+cat > "$T/dropbin/sh" <<EOF
+#!/bin/sh
+[ "\$1" = -s ] || exec /bin/sh "\$@"
+s=\$(cat)
+case \$s in
+*"host.sh -j"*)
+    (printf '%s\n' "\$s" |
+     PATH="$T/slowbin:\$PATH" /bin/sh -s > /dev/null 2>&1 &)
+    exit 255 ;;
+esac
+printf '%s\n' "\$s" | /bin/sh -s
+EOF
+cat > "$T/slowbin/rm" <<'EOF'
+#!/bin/sh
+case $* in */swashm-remote) sleep 3 ;; esac
+exec /bin/rm "$@"
+EOF
+chmod +x "$T/dropbin/sh" "$T/slowbin/rm"
+matrix run7b PATH="$T/dropbin:$PATH"
+check "lost answer exits 0" [ $? -eq 0 ]
+check "lost answer done" [ "$(status run7b)" = done ]
+check "lost answer polled" grep -q 'mac: its start$' "$T/run7b/mac/driver.log"
+
+# 7c. Results that cannot be copied back, or be unpacked, are not
+# reported as a pass
+mkdir -p "$T/cpbin" "$T/tarbin"
+cat > "$T/cpbin/cp" <<'EOF'
+#!/bin/sh
+case $1 in */swashm-remote/*.tgz) exit 1 ;; esac
+exec /bin/cp "$@"
+EOF
+cat > "$T/tarbin/tar" <<'EOF'
+#!/bin/sh
+case " $* " in *fetch.tgz" -C "*) exit 1 ;; esac
+exec /usr/bin/tar "$@"
+EOF
+chmod +x "$T/cpbin/cp" "$T/tarbin/tar"
+for d in cpbin tarbin; do
+    matrix run7c PATH="$T/$d:$T/quickbin:$PATH"
+    check "bad fetch, $d: exits 1" [ $? -eq 1 ]
+    check "bad fetch, $d: lost" [ "$(status run7c)" = lost ]
+    check "bad fetch, $d: said" \
+        grep -q 'fetching results failed' "$T/run7c/mac/driver.log"
+done
 
 # 8. A failed pack in a reused DIR: no old tarball is tested
 if git -C "$HERE" rev-parse --git-dir > /dev/null 2>&1; then

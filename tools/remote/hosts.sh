@@ -26,8 +26,9 @@
 #
 # RUN names one run of matrix.sh, which sets it. Another run may want the
 # same host at any time, so each copies its tarball under a name of its
-# own, and the work directory's file "run" says whose it is. With RUN
-# empty (stop.sh), any run will do.
+# own, and the work directory's file "run" says whose it is, as WORK.start's
+# does while a start is under way. With RUN empty (stop.sh), any run will
+# do.
 #
 # This is free and unencumbered software released into the public domain.
 
@@ -172,7 +173,8 @@ EOF
 # procfuncs: shell functions for the control scripts, which run on the
 # hosts. Every host's ps (procps, macOS, busybox-w32) takes "-A -o".
 #   age FILE    prints how long ago FILE was last written, in seconds
-#   ours W RUN  succeeds if W is RUN's work directory, or RUN is empty
+#   ours W RUN  succeeds if W is RUN's work directory, or RUN is empty;
+#               likewise W.start, for the start under way
 #   starting W  succeeds if a start into W is under way: it holds the
 #               directory W.start. A start that died leaves that behind,
 #               so it counts for 15 minutes, longer than any start takes.
@@ -294,6 +296,7 @@ if ! claim "\$W"; then
     echo "BUSY starting"
     exit 3
 fi
+echo "$RUN" > "\$W.start/run"
 if [ ! -f "\$W/DONE" ] && p=\$(hostpid "\$W"); then
     rm -rf "\$T" "\$W.start"
     echo "BUSY \$p"
@@ -327,18 +330,22 @@ EOF
     fi
 }
 
-# pollscript HOST: prints DONE, RUNNING and the last progress line,
-# DEAD (no DONE and no host.sh) with the end of host.log, or TAKEN when
-# the work directory is another run's by now. DONE is checked again
-# after the PID: host.sh may write it and exit between.
+# pollscript HOST: prints DONE, RUNNING and the last progress line, or
+# that the start is under way, DEAD (no DONE and no host.sh) with the end
+# of host.log, or TAKEN when the work directory isn't this run's: it is
+# another's by now, or the start never came. The start comes first, since
+# W names the last run until the start has deleted that one's tree. DONE
+# is checked again after the PID: host.sh may write it and exit between.
 pollscript() {
     hostinfo "$1"
     echo "$PREFIX"
     procfuncs
     cat <<EOF
 W="$BASE/$WORK"
-if ! ours "\$W" "$RUN"; then
-    echo "TAKEN by another run"
+if starting "\$W" && ours "\$W.start" "$RUN"; then
+    echo "RUNNING its start"
+elif ! ours "\$W" "$RUN"; then
+    echo "TAKEN by another run, or never started"
 elif [ -f "\$W/DONE" ]; then
     echo DONE
 elif hostpid "\$W" >/dev/null; then

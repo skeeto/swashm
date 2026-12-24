@@ -178,16 +178,13 @@ runhost() {
         out=$(xsh "$h" < "$d/start.sh" 2>&1)
     fi
     hlog "start: $out"
+    # No answer means that the connection was lost, perhaps after the
+    # start was: only polls can tell
     case $out in
     *STARTED*) ;;
     *BUSY*) state=busy ;;
-    *) state=dead ;;
+    *FAILED*|*NOPID*) state=dead ;;
     esac
-    if [ "$state" = dead ] && [ $(( $(date +%s) - t0 )) -gt "$TIMEOUT" ]
-    then
-        state=timeout
-        hlog "stopping: $(stopscript "$h" | xsh "$h" 2>/dev/null | tail -1)"
-    fi
     if [ -n "$state" ]; then
         endstart
         finish "$state"
@@ -234,9 +231,9 @@ runhost() {
         finish "$state"
         return
     fi
-    if retry "$TRIES" xfetch "$h" "$d/fetch.tgz" >> "$d/driver.log" 2>&1
-    then
-        tar -xzf "$d/fetch.tgz" -C "$d" && rm -f "$d/fetch.tgz"
+    if retry "$TRIES" xfetch "$h" "$d/fetch.tgz" >> "$d/driver.log" 2>&1 &&
+       tar -xzf "$d/fetch.tgz" -C "$d"; then
+        rm -f "$d/fetch.tgz"
     else
         hlog "fetching results failed"
         [ "$state" = done ] && state=lost
