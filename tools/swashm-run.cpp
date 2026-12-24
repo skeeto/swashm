@@ -559,6 +559,9 @@ static void printextern(Buf *b, swashm_ExternType t)
         printsig(b, t.sig);
         return;
     }
+    if (t.flags & SWASHM_ADDR64) {
+        print(b, "i64 ");
+    }
     printu64(b, t.min);
     if (t.flags & SWASHM_HASMAX) {
         print(b, " ");
@@ -1040,7 +1043,7 @@ static i32 run(Arena a, Str *argv, i32 argc)
 // Platform layers. The memory hook is design §3.5's recipe, which
 // doc/embedding.md explains: reserve the memory's whole max (at most
 // 256 MiB on 32-bit hosts; on 64-bit ones an i32 memory's max is at
-// most 4 GiB, and the 8 GiB cap waits for memory64), commit min, commit
+// most 4 GiB, and the 8 GiB cap is for i64 memories), commit min, commit
 // growth in place, release it all. The reservation is a function of max
 // alone, so growth and release recompute it.
 

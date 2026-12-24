@@ -529,7 +529,9 @@ if(SWASHM_TOOLS AND SWASHM_TESTS AND SWASHM_WAT2WASM)
     swashm_runtest(gc-null 0 "i32 1\ni32 1\n" ${w} isnull null null)
     swashm_runtest(gc-badarg 2 "swashm-run: argument \"5\" is not anyref\n"
                    ${w} isnull 5 null)
-    swashm_runtest(gc-list 0 "export \"tab\" table eqref 1\nexport \"glob\" global anyref\nexport \"abstract\" func [[][]] -> [[]anyref eqref i31ref structref arrayref[]]\nexport \"nulls\" func [[][]] -> [[]anyref nullref [(]ref null [$]0[)][]]\n(export [^\n]*\n)*"
+    swashm_runtest(list64 0 "export \"mem\" memory i64 1 10\nexport \"mem32\" memory 1 10\nexport \"tab64\" table funcref i64 1 10\n(export [^\n]*\n)*"
+                   -l ${w})
+    swashm_runtest(gc-list 0 "(export [^\n]*\n)*export \"tab\" table eqref 1\nexport \"glob\" global anyref\nexport \"abstract\" func [[][]] -> [[]anyref eqref i31ref structref arrayref[]]\nexport \"nulls\" func [[][]] -> [[]anyref nullref [(]ref null [$]0[)][]]\n(export [^\n]*\n)*"
                    -l ${w})
   else()
     message(STATUS "swashm: no wasm-tools, no run/refs-* or run/gc-* tests")

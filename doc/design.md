@@ -17022,3 +17022,5 @@ Additions from the review of this design, binding on implementers:
     host's payload, and took no `null` for a GC parameter. Now it prints
     what `swashm_gckind` says, and asks `swashm_moduletype` whether a
     concrete type is a function's. `run/gc-*`.
+  - **`swashm-run -l` listed an i64 memory or table as an i32 one**, since
+    M7: `memory 1 10` for `(memory i64 1 10)`. `run/list64`.
