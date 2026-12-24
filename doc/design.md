@@ -16779,3 +16779,10 @@ Additions from the review of this design, binding on implementers:
     since 0.3.0, as the system does, and took or sent the next bytes. So
     a program that tries `pread` to see whether its input can seek lost
     some of it. Now it's `ESPIPE`. `wasi-test/pipe-read`.
+  - **Windows: a pipe's other readers held up calls on it**, since 0.3.0:
+    a program beside swashm-wasi in a shell's pipeline shares its file
+    object, and Windows has that answer one call at a time. While the
+    other waited to read, `fd_filestat_get` hung and `poll_oneoff` missed
+    its deadline. Now `statof` asks only files, and `os_poll` sees by the
+    handle, signaled only between calls, when a thread has to ask.
+    `wasi-win32`: a spec's pipe has one reader.

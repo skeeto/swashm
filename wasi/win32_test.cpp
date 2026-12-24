@@ -1,6 +1,6 @@
 // wasi-win32: swashm-wasi's Windows layer, called directly, for what no
 // guest and no spec (spec.cmake) can set up: paths too long for the
-// system, and a call with no memory left
+// system, a call with no memory left, and a pipe with a second reader
 //
 // $ g++ -std=c++20 -g3 -o wasi-win32 wasi/win32_test.cpp libswashm.a
 //       -lkernel32 -lntdll -lbcrypt
@@ -11,6 +11,16 @@
 #undef mainCRTStartup
 
 #include <stdio.h>
+
+enum : u32 {
+    PIPE_ACCESS_INBOUND    = 1,
+    FLAG_OVERLAPPED        = 0x40000000,
+    GENERIC_WRITE          = 0x40000000,
+};
+
+W32(uz,     CreateNamedPipeW(c16 *, u32, u32, u32, u32, u32, u32, uz));
+W32(b32,    CreatePipe(uz *, uz *, uz, u32));
+W32(b32,    SetStdHandle(u32, uz));
 
 static i32 failures;
 
@@ -114,14 +124,106 @@ static void testlisting(Os *os, Arena a)
     os_close(os, h.h);
 }
 
+struct Pipe {
+    uz r;
+    uz w;
+    uz done;                        // an event: the reader may have its byte
+};
+
+static u32 __stdcall reader(void *arg)
+{
+    u8  c;
+    u32 n;
+    return !ReadFile(((Pipe *)arg)->r, &c, 1, &n, 0);
+}
+
+// Waits 5 seconds at most: a call that waits for the reader ends then.
+static u32 __stdcall writer(void *arg)
+{
+    Pipe *p = (Pipe *)arg;
+    u8    c = 0;
+    u32   n;
+    WaitForMultipleObjects(1, &p->done, 0, 5000);
+    return !WriteFile(p->w, &c, 1, &n, 0);
+}
+
+// What os_poll says of standard input: 1 with something to read, 2 at its
+// end, else 0.
+static i32 polled(Os *os, Arena a, i64 timeout)
+{
+    Poll p = {};
+    p.h = (iz)os->stdio[0];
+    CHECK(!os_poll(os, a, &p, 1, timeout));
+    return p.ready + p.hangup;
+}
+
+// As one byte comes and goes, and then the writer.
+static void testpolls(Os *os, Arena a, Pipe p)
+{
+    i64 sec = 1000000000;
+    u8  c   = 0;
+    u32 n;
+    CHECK(polled(os, a, 0) == 0);
+    CHECK(WriteFile(p.w, &c, 1, &n, 0) && polled(os, a, 5*sec)==1);
+    CHECK(ReadFile(p.r, &c, 1, &n, 0) && polled(os, a, 0)==0);
+    CloseHandle(p.w);
+    CHECK(polled(os, a, 5*sec) == 2);
+    CloseHandle(p.r);
+}
+
+// To stat or poll a pipe takes no time while something else waits to read
+// it, and the polls after that are right.
+static void testpipe(Os *os, Arena a)
+{
+    Pipe p = {};
+    CHECK(CreatePipe(&p.r, &p.w, 0, 0));
+    CHECK(SetStdHandle((u32)-10, p.r) && !os_stdio(os, 0).err);
+    p.done = CreateEventW(0, 1, 0, 0);
+    uz threads[] = {
+        CreateThread(0, 0, reader, &p, 0, 0),
+        CreateThread(0, 0, writer, &p, 0, 0),
+    };
+    CHECK(WaitForMultipleObjects(1, threads, 0, 200) == WAIT_TIMEOUT_);
+    i64  start = os_clock(os, CLK_MONOTONIC);
+    Stat s     = os_stat(os, a, (iz)p.r, {});
+    CHECK(!s.err && s.type==FT_UNKNOWN);
+    CHECK(polled(os, a, 100000000) == 0);
+    CHECK(os_clock(os, CLK_MONOTONIC)-start < 2000000000);
+    SetEvent(p.done);
+    CHECK(WaitForMultipleObjects(2, threads, 1, INFINITE_) == 0);
+    testpolls(os, a, p);
+}
+
+// A pipe with a handle for overlapped calls, as a parent may give, never
+// looks idle once asked.
+static void testoverlapped(Os *os, Arena a)
+{
+    c16 name[] = u"\\\\.\\pipe\\swashm-wasi-????????";
+    u8  rnd[8] = {};
+    os_random(os, rnd, countof(rnd));
+    for (iz i = 0; i < countof(rnd); i++) {
+        name[countof(name)-2-i] = (c16)('a' + rnd[i]%26);
+    }
+    Pipe p = {};
+    p.r = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND|FLAG_OVERLAPPED, 0, 1,
+                           4096, 4096, 0, 0);
+    p.w = CreateFileW(name, GENERIC_WRITE, 0, 0, OPEN_EXISTING, 0, 0);
+    CHECK(SetStdHandle((u32)-10, p.r) && !os_stdio(os, 0).err);
+    testpolls(os, a, p);
+}
+
 int main()
 {
     iz    cap = 1<<20;
     byte *mem = os_alloc(cap);
     Arena a   = {mem, mem+cap};
     Os    os  = {};
+    QueryPerformanceFrequency(&os.qpf);
+    interruptevent = CreateEventW(0, 1, 0, 0);
     testrename(&os, a, os_mount(&os, a, ".").h);
     testlisting(&os, a);
+    testpipe(&os, a);
+    testoverlapped(&os, a);
     puts(failures ? "failed" : "ok");
     return !!failures;
 }

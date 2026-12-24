@@ -230,6 +230,7 @@ W32(b32,    CancelSynchronousIo(uz));
 W32(b32,    CloseHandle(uz));
 W32(uz,     CreateEventW(uz, b32, b32, c16 *));
 W32(uz,     CreateFileW(c16 *, u32, u32, uz, u32, u32, uz));
+W32(uz,     CreateSemaphoreW(uz, i32, i32, c16 *));
 W32(uz,     CreateThread(uz, uz, u32 (__stdcall *)(void *), void *, u32,
                          u32 *));
 W32(u8,     CreateSymbolicLinkW(c16 *, c16 *, u32));
@@ -263,8 +264,10 @@ W32(i32,    NtSetInformationFile(uz, IoStatus *, void *, u32, u32));
 W32(b32,    PeekNamedPipe(uz, void *, u32, u32 *, u32 *, u32 *));
 W32(b32,    QueryPerformanceCounter(i64 *));
 W32(b32,    QueryPerformanceFrequency(i64 *));
+W32(b32,    QueueUserWorkItem(u32 (__stdcall *)(void *), void *, u32));
 W32(b32,    ReadConsoleW(uz, c16 *, u32, u32 *, void *));
 W32(b32,    ReadFile(uz, u8 *, u32, u32 *, Overlapped *));
+W32(b32,    ReleaseSemaphore(uz, i32, i32 *));
 W32(void,   ReleaseSRWLockExclusive(uz *));
 W32(u32,    RtlNtStatusToDosError(i32));
 W32(b32,    SetConsoleCtrlHandler(b32 (__stdcall *)(u32), b32));
@@ -571,10 +574,17 @@ static Str16 widepath(Arena *a, Str path)
 
 // Platform state, errors and names
 
+struct Peek {                       // a question to a pipe (askpipe)
+    Poll p;                         // and its answer
+    uz   sem;                       // released as it's asked, and as it's
+    b32  late;                      //   answered, which may come late
+};
+
 struct Os {
     uz  stdio[3];                   // as fds 0-2 began
     b32 stream[3];                  // not a file: a pipe, console, device
     b32 console[3];
+    Peek peeks[3];                  // for those that are pipes
     u8  pending[4];                 // console output: an incomplete
     i32 npending;                   //   UTF-8 sequence, held for more
     u8  input[4096];                // console input as UTF-8, unread
@@ -1246,10 +1256,12 @@ static i64 filetimeofns(u64 ns)
 // Stat an open handle, whatever its type.
 static Stat statof(uz h)
 {
-    Stat    r = {};
-    AttrTag t = attrtag(h);
-    if (t.err) {
-        // A console or pipe: only its type
+    Stat    r    = {};
+    b32     file = GetFileType(h) == FILE_TYPE_DISK;
+    AttrTag t    = file ? attrtag(h) : AttrTag{};
+    if (!file || t.err) {
+        // A console or pipe: only its type. The system would answer no
+        // question about a pipe while another process waits to read it
         r.type = filetypeof(h, {});
         return r;
     }
@@ -1829,6 +1841,9 @@ static Handle os_stdio(Os *os, i32 fd)
     os->stdio[fd]   = h;
     os->stream[fd]  = t != FILE_TYPE_DISK;
     os->console[fd] = r.tty;
+    if (t == FILE_TYPE_PIPE) {
+        os->peeks[fd].sem = CreateSemaphoreW(0, 0, 2, 0);
+    }
     return r;
 }
 
@@ -1905,6 +1920,42 @@ static i32 os_random(Os *, u8 *buf, iz len)
     return 0;
 }
 
+// Ask a pipe whether it has data or is at its end, perhaps on a thread.
+static u32 __stdcall peekmain(void *arg)
+{
+    Peek *q     = (Peek *)arg;
+    u32   avail = 0;
+    ReleaseSemaphore(q->sem, 1, 0);
+    q->p.hangup = !PeekNamedPipe((uz)q->p.h, 0, 0, 0, &avail, 0);
+    q->p.ready  = q->p.hangup || avail;
+    ReleaseSemaphore(q->sem, 1, 0);
+    return 0;
+}
+
+// Whether a pipe is ready to read. Programs that share it have handles to
+// one file object, which takes a call at a time: while another waits to
+// read, a question would wait too. The handle is signaled if no call is in
+// progress. If it's not, a thread asks, and with no answer at once the pipe
+// isn't ready. So only a read that starts just after this look can still
+// hold it up.
+static void askpipe(Peek *q, Poll *p)
+{
+    uz h = (uz)p->h;
+    if (q->late && WaitForMultipleObjects(1, &q->sem, 0, 10)!=0) {
+        return;                     // the last question still waits
+    }
+    q->p = *p;                      // else its answer is old: ask again
+    if (WaitForMultipleObjects(1, &h, 0, 0)==0 ||
+        !QueueUserWorkItem(peekmain, q, 0)) {
+        peekmain(q);
+    }
+    WaitForMultipleObjects(1, &q->sem, 0, INFINITE_);
+    q->late = WaitForMultipleObjects(1, &q->sem, 0, 10) != 0;
+    if (!q->late) {
+        *p = q->p;
+    }
+}
+
 // Wait for readiness: files always are, and so is anything to write.
 // Consoles signal input, and pipes are peeked at every 10 ms. That's once
 // for each standard stream, however many subscriptions it has.
@@ -1930,8 +1981,7 @@ static i32 os_poll(Os *os, Arena, Poll *p, i32 n, i64 timeout)
         u32 nwaits   = 1;
         b32 pipes    = 0;
         for (i32 s = 0; s < 3; s++) {
-            uz  h     = (uz)in[s].h;
-            u32 avail = 0;
+            uz h = (uz)in[s].h;
             if (!h) {
                 continue;
             } else if (os->console[s]) {
@@ -1942,11 +1992,9 @@ static i32 os_poll(Os *os, Arena, Poll *p, i32 n, i64 timeout)
                 }
             } else if (GetFileType(h) != FILE_TYPE_PIPE) {
                 in[s].ready = 1;    // NUL and the like
-            } else if (!PeekNamedPipe(h, 0, 0, 0, &avail, 0)) {
-                in[s].ready = in[s].hangup = 1;
             } else {
-                in[s].ready = avail > 0;
-                pipes |= !avail;
+                askpipe(os->peeks+s, in+s);
+                pipes |= !in[s].ready;
             }
             any |= in[s].ready;
         }
