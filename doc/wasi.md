@@ -105,6 +105,14 @@ What a mount does not protect against:
   handle's final path. Another process renaming that directory at the
   same moment could misplace the new link.
 - Opening a FIFO blocks, as it would for any program.
+- A mounted `/dev` or `/proc`, or a mount that holds one, leads to
+  swashm-wasi itself:
+  - On macOS, `/dev/fd` has its descriptors. A program can open a
+    standard stream there, and the flags it sets on that one are the
+    shell's too. If `/dev` isn't mounted read-only, it can also open the
+    directory of a `-r` mount there, and change what's in it.
+  - On Linux, `/proc/self` has its environment and its memory, which a
+    program can write to if `/proc` isn't mounted read-only.
 
 ## Exit status
 
@@ -296,8 +304,8 @@ The adapter's own exit status is 0 unless it couldn't start.
 - The descriptor limit is raised to the hard limit.
 - **Standard streams** are shared with the shell and its other programs,
   and so are the system's `O_APPEND` and `O_NONBLOCK` on them. Those are
-  never changed. What the program sets with `fd_fdstat_set_flags` is its
-  own:
+  never changed on descriptors 0 to 2. What the program sets there with
+  `fd_fdstat_set_flags` is its own:
   - With `NONBLOCK`, a read or write that would wait is `EAGAIN`, and a
     long write takes what there is room for.
   - Without `NONBLOCK` it waits, even on a stream that another program
