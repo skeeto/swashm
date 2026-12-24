@@ -1,5 +1,5 @@
 ;; fuelmove.wast: the fuel of values that branches on references carry
-;; (§6.6, SWASHM_FUELVERSION 2)
+;; (§6.6, SWASHM_FUELVERSION 3)
 ;;
 ;; runner: --level 3.0
 ;;

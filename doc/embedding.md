@@ -812,20 +812,18 @@ work at a time.
 The execs of a store share its heaps. If another one, or the host,
 allocates while a call is stopped, the room that a collection made for the
 call may be gone by its resume, and the grant goes to the next collection.
-A call can pay for one after the other like that and never get on; in a
-region with no room for more exceptions, two calls that throw can even do
-it to each other. So end each turn with a second grant, of just the call's
-new `need`, before anything else runs in the store. The room is still
-there then, so every turn gets on, whatever the quantum and the size of
-the heaps, even if the code means harm. Do that after every turn: nothing
-tells whether a call is where it was, and one that owes nothing pays only
-for its next step. Turns that `swashm_interrupt` ends (§6) need it as
-well, however much fuel there is: resume the call once more at once.
+A call can pay for one after the other like that and never get on. So end
+each turn with a second grant, of just the call's new `need`, before
+anything else runs in the store. The room is still there then, so every
+turn gets on, whatever the quantum and the size of the heaps, even if the
+code means harm. Do that after every turn: nothing tells whether a call is
+where it was, and one that owes nothing pays only for its next step. Turns
+that `swashm_interrupt` ends (§6) need it as well, however much fuel there
+is: resume the call once more at once.
 
 Without the second grant, a quantum has to cover a collection together
 with the step that needs it. A unit for every 4 bytes that the store may
-take does, or, if its code may mean harm, a unit for each byte, though
-above 16 MiB even that may not.
+take does.
 
 A host function pays for its own work with `swashm_charge`, which takes
 fuel or returns `SWASHM_OUTOFFUEL` for the host function to return at

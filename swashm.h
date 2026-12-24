@@ -62,7 +62,7 @@ extern "C" {
 #endif
 
 #define SWASHM_VERSION      "0.5.0"
-#define SWASHM_FUELVERSION  2                       // the fuel cost schedule
+#define SWASHM_FUELVERSION  3                       // the fuel cost schedule
 #define SWASHM_FUELMAX      0x4000000000000000LL    // 2^62, "unlimited" fuel
 
 // Signed size, as ptrdiff_t, without including a system header.

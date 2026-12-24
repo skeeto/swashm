@@ -4,7 +4,7 @@
 # Made from ref/spec-3.0's test/core at 9d36019, 258 files (gc/ from M11)
 # (0 of them skip stubs), converted by wast2json 1.0.42 with the 3.0
 # flags and, for SWASHM_WASM_TOOLS_FILES (design 9.2, M9), by wasm-tools
-# 1.264.0 json-from-wast, under SWASHM_FUELVERSION 2. Only the files
+# 1.264.0 json-from-wast, under SWASHM_FUELVERSION 3. Only the files
 # whose features tests/features.inc says have landed run and get a line,
 # so each milestone that adds a feature adds its files' lines here.
 # Each line hashes a file's outcomes: results, trap codes and messages,
@@ -52,6 +52,8 @@
 # Then a throw's search, a unit for a try_table without clauses or
 # already closed (design 11.7): exceptions/try_table, one command,
 # exceptions/throw_ref, seven uncaught ones, and the total.
+# Then SWASHM_FUELVERSION 3, for a mark whose stack is full and a throw
+# after one that stopped (design 6.6): no line moved.
 address: digest: ace9aeb0ff3cc2e8 commands 259
 align: digest: c35d6330714e4afb commands 119
 annotations: digest: 24222ce1f0c6d75e commands 10

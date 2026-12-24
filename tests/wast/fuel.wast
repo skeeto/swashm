@@ -1,4 +1,4 @@
-;; fuel.wast: exact fuel costs (§6.6, SWASHM_FUELVERSION 2)
+;; fuel.wast: exact fuel costs (§6.6, SWASHM_FUELVERSION 3)
 ;;
 ;; Each export measures one call. Its own body is a single region,
 ;; since calls do not end regions, so its entry prepays all of it

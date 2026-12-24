@@ -1,5 +1,5 @@
 ;; fuelmove.wast: the fuel that carried values cost (§6.6,
-;; SWASHM_FUELVERSION 2)
+;; SWASHM_FUELVERSION 3)
 ;;
 ;; runner: --level 3.0
 ;;
