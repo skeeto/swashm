@@ -573,10 +573,11 @@ static i64 gcgranule(GcMark *m, u64 w)
     return (i64)((w - m->lo)/GC_GRAIN) - 1;
 }
 
-// Could w be an object's word in m's part of the cage (lo, ext]?
+// Could w be an object's word in m's part of the cage (lo, ext]? Such a
+// word isn't null, and has no bits past ext's 32.
 static b32 gcinpart(GcMark *m, u64 w)
 {
-    return w && w<=0xffffffffu && !(w%GC_GRAIN) && w>m->lo && w<=m->ext;
+    return w>m->lo && w<=m->ext && !(w%GC_GRAIN);
 }
 
 static b32 gcbit(u64 *bits, i64 i)
@@ -718,78 +719,71 @@ static void gcmarkword(GcMark *m, u64 w)
     }
 }
 
-// The traced fields of o, by mode: marked (GW_MARK), rewritten
-// (GW_UPDATE) or checked (GW_VERIFY). A field is used only when it lies
-// within the object. An exnref among a struct's is only for a joint mark,
-// but any mark has to go past it, so each field is work.
+// The traced field of o at off, by MODE: marked (GW_MARK), rewritten
+// (GW_UPDATE) or checked (GW_VERIFY). It is used only when it lies within
+// the object, and an exnref only for a joint mark. gcinpart comes first,
+// though a mark and gcforward repeat it, so that a null costs no call.
+template<i32 MODE>
+static void gcfield(GcMark *m, GcObj *o, u64 off, u32 kind)
+{
+    u8 *p    = o->p + off;
+    u64 size = kind==GK_ANY ? 4 : 8;
+    if (off+size > o->b) {
+        return;
+    } else if (kind!=GK_ANY && kind!=GK_EXTERN) {
+        if (MODE==GW_MARK && kind==GK_EXN && m->exn) {
+            exnmarkword(m->s, gcload64(p));
+        }
+        return;
+    }
+    u64 w = size==4 ? gcload32(p) : gcload64(p);
+    if (MODE == GW_VERIFY) {
+        m->bad |= !gcvalid(m, w);
+        if (m->inold && gcyoungobj(m, w)) {         // the barrier's
+            u32 ext = size==8 ? GC_SBEXTERN : 0;
+            m->bad |= !gclogged(m, (u32)(o->w - off) | ext);
+        }
+    } else if (!gcinpart(m, w)) {
+    } else if (MODE == GW_MARK) {
+        gcmarkword(m, w);
+    } else if (u64 nw = gcforward(m, w); nw == w) {
+    } else if (size == 4) {
+        gcstore32(p, (u32)nw);
+    } else {
+        gcstore64(p, nw);
+    }
+}
+
+// The traced fields of o. A mark has to go past those that it leaves, so
+// each is work, but an array of another kind has none.
+template<i32 MODE>
 static void gcscan(GcMark *m, GcObj *o)
 {
-    if (!gctraces(o, m->exn)) {
-        return;                     // such as an array of another kind
-    }
-    u32 n    = o->rec.kind==GR_ARRAY ? o->len : o->rec.ntraced;
-    u32 ek   = o->rec.count;
-    u64 step = ek<=GK_EXN ? gksizes[ek] : 0;
-    for (u32 i = 0; i < n; i++) {
-        STEPS(1);
-        m->work++;
-        u64 off  = 0;
-        u32 kind = 0;
-        if (o->rec.kind == GR_ARRAY) {
-            off  = GC_ARRAYHEADER + i*step;
-            kind = ek;
-        } else {
-            off  = o->rec.traced[i]>>4;
-            kind = o->rec.traced[i] & 15;
+    if (o->rec.kind != GR_ARRAY) {
+        m->work += o->rec.ntraced;
+        for (u32 i = 0; i < o->rec.ntraced; i++) {
+            STEPS(1);
+            u32 f = o->rec.traced[i];
+            gcfield<MODE>(m, o, f>>4, f&15);
         }
-        if (kind==GK_EXN && m->exn) {
-            if (off+8 <= o->b) {
-                exnmarkword(m->s, gcload64(o->p + off));
-            }
-            continue;
-        } else if (kind!=GK_ANY && kind!=GK_EXTERN) {
-            continue;
-        }
-        u64 size = gksizes[kind];
-        if (off+size > o->b) {
-            if (o->rec.kind == GR_ARRAY) {
-                return;             // nor any later element
-            }
-            continue;
-        }
-        u8 *p = o->p + off;
-        u64 w = size==4 ? gcload32(p) : gcload64(p);
-        switch (m->mode) {
-        case GW_MARK:
-            gcmarkword(m, w);
-            break;
-        case GW_UPDATE: {
-            u64 nw = gcforward(m, w);
-            if (nw == w) {
-            } else if (size == 4) {
-                gcstore32(p, (u32)nw);
-            } else {
-                gcstore64(p, nw);
-            }
-        } break;
-        case GW_VERIFY:
-            m->bad |= !gcvalid(m, w);
-            if (m->inold && gcyoungobj(m, w)) {     // the barrier's
-                u32 kind = size==8 ? GC_SBEXTERN : 0;
-                m->bad |= !gclogged(m, (u32)(o->w - off) | kind);
-            }
-            break;
+    } else if (gctraces(o, m->exn)) {
+        u32 kind = o->rec.count;
+        m->work += o->len;
+        for (u32 i = 0; i < o->len; i++) {
+            STEPS(1);
+            gcfield<MODE>(m, o, GC_ARRAYHEADER + (u64)i*gksizes[kind], kind);
         }
     }
 }
 
 // Trace the object whose header is granule h (marked, so a candidate:
 // gcobjectt).
+template<i32 MODE>
 static void gctraceat(GcMark *m, i64 h)
 {
     GcObj o;
     gcobjectt(m->g, m->lo + GC_GRAIN*(u64)(h + 1), &o);
-    gcscan(m, &o);
+    gcscan<MODE>(m, &o);
 }
 
 // Passes over the pending bits, the finger at each, the stack drained
@@ -807,10 +801,10 @@ static void gctrace(GcMark *m)
                 i64 h = i*64 + __builtin_ctzll(bits);
                 m->marks[i] = bits & (bits - 1);
                 m->finger   = h;
-                gctraceat(m, h);
+                gctraceat<GW_MARK>(m, h);
                 while (m->sp) {
                     STEPS(1);
-                    gctraceat(m, m->stack[--m->sp]);
+                    gctraceat<GW_MARK>(m, m->stack[--m->sp]);
                 }
             }
         }
@@ -1076,7 +1070,11 @@ static void gcvisitold(GcMark *m)
     for (u64 w = m->g->view.old; w>(u64)GC_PAD && gcobject(m->g, w, &o);) {
         STEPS(1);
         m->work++;
-        gcscan(m, &o);
+        if (m->mode == GW_MARK) {
+            gcscan<GW_MARK>(m, &o);
+        } else {
+            gcscan<GW_UPDATE>(m, &o);
+        }
         w -= o.b;
     }
 }
@@ -1245,7 +1243,7 @@ static void gcslide(GcMark *m)
         for (i64 h = gcfind(m, m->starts, a, 1); h < e;
              h = gcfind(m, m->starts, h+1, 1)) {
             STEPS(1);
-            gctraceat(m, h);
+            gctraceat<GW_UPDATE>(m, h);
         }
         m->work++;
         if (kept != (u64)a) {
@@ -2067,7 +2065,7 @@ static b32 gcverifyheap(swashm_Store *s)
             GcObj o;
             gcobject(g, w, &o);
             m.inold = !g->sbover && w<=old;
-            gcscan(&m, &o);
+            gcscan<GW_VERIFY>(&m, &o);
             w -= o.b;
         }
         m.inold = 0;

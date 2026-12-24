@@ -17477,3 +17477,15 @@ Additions from the review of this design, binding on implementers:
     site: to go on from there to the next one takes all of the
     validator's state. And nothing allocates in the hook, so every exec
     would have to hold room for it from the start.
+  - **The collectors asked at each field what they were doing**, since
+    M11: `gcscan` marked, rewrote or checked in one loop, which switched
+    on the mode and tested the object's kind for every field. Now the
+    mode is a template's parameter (`gcfield`), structs and arrays have a
+    loop each, and a word that is no object's in the part being collected
+    costs no call. `gc_tree` runs 3% faster under clang on the M4, 8%
+    under GCC there and 4% under GCC on the i9, `gc_young` 5%, 9% and 6%,
+    and no GC kernel loses more than 1%. Every check stays, and so does
+    the work that fuel pays for. The template by itself gained nothing
+    under GCC, nor did forced inlining, and one loop for both kinds of
+    object cost it 2%. It mends no fault, so no test is new: the suites
+    under GC stress go through all three modes.
