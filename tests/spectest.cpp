@@ -72,6 +72,22 @@
 //                     of max(Q, need), resuming after each OUTOFFUEL stop
 //                     until the --fuel budget is spent: the results and
 //                     the fuel used must be those of one grant (§7.5)
+//   --gcstops N       test build only: run every action and start
+//                     function as --chunk does, but on grants of just
+//                     what each stopped step needs, so that it stops at
+//                     every charge, and force a collection at each stop,
+//                     the stopped call's frames or arguments among the
+//                     roots: N 1 a major one, exceptions first, as an
+//                     allocation's; 2 a minor one; 3 the exception
+//                     heap's alone. --gcstress collects at allocations,
+//                     so it never meets the map of a cell that only a
+//                     stop pauses at. A heap that then fails to verify
+//                     fails the file; results, traps and messages are
+//                     judged as ever, and fuel is not the default's,
+//                     since a collection moves later ones. Of stops in
+//                     a row at one place it passes every other by, and
+//                     more in an action with many of them over a large
+//                     heap or a deep stack (stopcollect)
 //   --reenter         call every action's function through a host
 //                     function, a trampoline of its type, that calls it
 //                     again with swashm_callraw, nested (§7.4); the
@@ -1773,6 +1789,8 @@ struct Runner {
     i64     steps;                  // the steps a unit of fuel may buy
     i64     gcmax;                  // --gcmax: swashm_Config.gcmax, or 0
     i64     gcyoung;                // --gcyoung: swashm_Config.gcyoung
+    i32     gcstops;                // --gcstops N: what to collect at
+                                    //   each OUTOFFUEL stop, or 0
     Counts  total;                  // summed over the files that ran
     u64     digestsum;              // the run's digest
 };
@@ -1856,6 +1874,12 @@ struct File {
     i32                   nested;       // nested calls running on exec
     DbgSaw                saw;          // the hook's latest views
     i64                   grants;   // --chunk: grants after the first
+    i64                   gcstops;  // --gcstops: stops that collected,
+    i64                   gcstopbad;    //   and those that then failed to
+                                    //   verify
+    i64                   stopcredit;   // units of work left to do there
+    i64                   stopdepth;    // frames at the last stop, or -1 if
+    swashm_Frame          stoptop;      //   it passed; and the innermost
 
     // The running action's (or start function's) fuel
     i64 budget;                     // --fuel
@@ -2242,8 +2266,9 @@ static b32 loaded(File *f, Cmd *c, Loaded *ld)
 
 
 // Fuel: one budget per action or start function, granted whole, or
-// under --chunk in grants of max(Q, need) (§7.5). The exec holds what
-// was granted and not used; the rest of the budget is unpaid.
+// under --chunk in grants of max(Q, need) (§7.5), or under --gcstops as
+// each step needs. The exec holds what was granted and not used; the
+// rest of the budget is unpaid.
 
 struct Grant {
     i64 fuel;                       // the exec's new fuel
@@ -2270,17 +2295,23 @@ static Grant regrant(i64 q, i64 rem, i64 unpaid, i64 need)
     return g;
 }
 
-// Start a budget of --fuel: all of it, or the first grant.
+// --gcstops: units of collection work an action starts with, and earns
+// at each stop (stopcollect).
+enum : i64 { STOPWORK = 1<<22, STOPRATE = 16 };
+
+// Start a budget of --fuel: all of it, or the first grant, or none.
 static void meterstart(File *f)
 {
     i64 q     = f->r->chunk;
-    i64 first = q && q<f->r->fuel ? q : f->r->fuel;
+    i64 first = f->r->gcstops ? 0 : q && q<f->r->fuel ? q : f->r->fuel;
     f->budget = f->r->fuel;
     f->unpaid = f->r->fuel - first;
     #ifdef SWASHM_TEST
     swashm_teststeps();             // from 0 (checksteps)
     #endif
     swashm_setfuel(f->exec, first);
+    f->stopcredit = STOPWORK;
+    f->stopdepth  = -1;
     if (f->r->debug) {              // from the first instruction
         swashm_debugstep(f->exec, SWASHM_STEP_INTO, 0);
     }
@@ -3216,6 +3247,49 @@ enum : i32 {
     MAXYIELDS = 1000,               // resumes per command
 };
 
+// --gcstops: collect at a stop for fuel, while the call waits, its frames,
+// or the arguments of a call stopped at entry, among the roots. What fuel
+// the exec has left goes back to the budget first, so that settle's grant
+// is what the step needs and no more. A collection costs what the heap and
+// the stack hold, so at every stop of a long loop over either it would
+// take minutes: each action has STOPWORK units to spend and gets STOPRATE
+// more at each stop, a frame counting as a unit, and so 8 live bytes, for
+// the verifier's walk. All but the longest scripts can pay for each. But
+// of stops in a row at one place every other passes: an allocation that
+// needs a collection of its own does it again after each of these, for
+// more debt than the grant, so it would never end.
+static void stopcollect(File *f)
+{
+    f->unpaid += swashm_fuel(f->exec);
+    swashm_setfuel(f->exec, 0);
+    #ifdef SWASHM_TEST
+    swashm_Frame top = {};
+    i64 depth = swashm_backtrace(f->exec, &top, 1);
+    b32 again = depth==f->stopdepth && top.func==f->stoptop.func &&
+                top.offset==f->stoptop.offset;
+    f->stopdepth   = -1;
+    f->stopcredit += STOPRATE;
+    if (again || f->stopcredit<0) {
+        return;
+    }
+    f->stopdepth = depth;
+    f->stoptop   = top;
+    b32 ok = 1;
+    f->stopcredit -= depth;
+    if (f->r->gcstops != 2) {
+        f->stopcredit -= swashm_testcollect(f->store).work;
+    }
+    if (f->r->gcstops != 3) {
+        swashm_TestGc t = f->r->gcstops==1 ? swashm_testgc(f->store)
+                                           : swashm_testgcminor(f->store);
+        f->stopcredit -= t.work + t.livebytes/8;
+        ok = t.verified;
+    }
+    f->gcstops++;
+    f->gcstopbad += !ok;
+    #endif
+}
+
 // Finish a call or instantiation: resume after the swashm module's
 // yields, under --debug-suspend at once after each DEBUGSTOP (M16),
 // viewing every stop first (dbgstopped), and under --chunk after each
@@ -3242,7 +3316,11 @@ static swashm_Result settle(File *f, swashm_Result r, Arena *a)
             // resumed past the site: not a yield, a grant, or a stall
         } else if (r.status==SWASHM_YIELDED && yields<MAXYIELDS) {
             yields++;
-        } else if (r.status==SWASHM_OUTOFFUEL && f->r->chunk) {
+        } else if (r.status==SWASHM_OUTOFFUEL &&
+                   (f->r->chunk || f->r->gcstops)) {
+            if (f->r->gcstops) {
+                stopcollect(f);
+            }
             i64 used = spent(f);
             if (used == last) {
                 f->stalls++;
@@ -4057,8 +4135,9 @@ static void summary(File *f)
     }
 }
 
-// After a file's last command: --chunk's stalls, --debug's mismatches
-// and --alloc's checks fail the file, and its digest ends.
+// After a file's last command: --chunk's stalls, --debug's mismatches,
+// --gcstops's failed verifications and --alloc's checks fail the file,
+// and its digest ends.
 static void endfile(File *f)
 {
     Output *o = f->out;
@@ -4087,6 +4166,17 @@ static void endfile(File *f)
         print(o, f->stalls);
         print(o, " resumes used no fuel\n");
         f->n.failed++;
+    }
+    if (f->gcstopbad || (f->r->gcstops && f->r->verbose)) {
+        print(o, f->path);
+        print(o, ": gcstops: ");
+        print(o, f->gcstopbad);
+        print(o, " of ");
+        print(o, f->gcstops);
+        print(o, " collections at ");
+        print(o, f->grants);
+        print(o, " stops failed to verify\n");
+        f->n.failed += f->gcstopbad != 0;
     }
     if (f->store && f->r->alloc) {
         swashm_release(f->store);
@@ -5118,6 +5208,7 @@ struct ModeRun {
     ModeAct trap;
     ModeAct yield2;
     i64     grants;
+    i64     collects;               // --gcstops's
     b32     ok;                     // setup, instance and release worked
 };
 
@@ -5164,7 +5255,8 @@ static ModeRun runmodes(Runner *xr, swashm_Module *m, Arena a)
         r.yield2   = testact(&f, "yield2", 8, &a);
         r.ok       = 1;
     }
-    r.grants = f.grants;
+    r.grants   = f.grants;
+    r.collects = f.gcstops;
     endfile(&f);
     r.ok &= !f.n.failed && !f.stalls;
     return r;
@@ -5227,6 +5319,20 @@ static void testmodes(Checks *k, Runner *sr, Arena a)
              sameoutcome(&lo.loop, &l1.loop),
           "modes: --chunk runs out where one grant does");
     xr.fuel = 100000;
+
+    #ifdef SWASHM_TEST
+    for (i32 n = 1; n <= 3; n++) {
+        xr.gcstops = n;             // no heap here, so the same fuel too
+        ModeRun g  = runmodes(&xr, m, a);
+        check(k, g.ok && sameoutcome(&g.loop, &base.loop) &&
+                 sameoutcome(&g.trap, &base.trap) &&
+                 sameoutcome(&g.yield2, &base.yield2),
+              "modes: --gcstops gives the same outcomes");
+        check(k, g.grants>=100 && g.collects>=g.grants/2,
+              "modes: --gcstops stops at every charge and collects");
+    }
+    xr.gcstops = 0;
+    #endif
 
     xr.reenter = 1;
     for (i64 q = 0; q < 2; q++) {
@@ -5401,6 +5507,8 @@ static Str usagetext =
 "  --stress         GC stress mode: collect at every allocation (test build)\n"
 "  --gcstress N     GC stress mode N: 1 major, 2 minor, 3 minor and every\n"
 "                   store buffer overflowing (test build)\n"
+"  --gcstops N      stop for fuel at every charge, and collect there: 1\n"
+"                   major, 2 minor, 3 the exception heap (test build)\n"
 "  --gcmax N        cap the GC heap at N bytes (swashm_Config.gcmax)\n"
 "  --gcyoung N      the GC heap's young generation (swashm_Config.gcyoung)\n"
 "  --canon          load with SWASHM_LOAD_CANONNAN: NaN results canonical\n"
@@ -5492,7 +5600,8 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
             }
             i++;
         } else if (a=="--fuel" || a=="--line" || a=="--chunk" ||
-                   a=="--census-work" || a=="--expect-commands" ||
+                   a=="--gcstops" || a=="--census-work" ||
+                   a=="--expect-commands" ||
                    a=="--expect-passed" || a=="--gcmax" ||
                    a=="--gcyoung" || a=="--gcstress" || a=="--steps" ||
                    a=="--debug-every" || a=="--debug-suspend") {
@@ -5501,7 +5610,7 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
                 (a=="--debug-every" && !n) ||
                 (a=="--debug-suspend" && !n) ||
                 (a=="--census-work" && n>100) ||
-                (a=="--gcstress" && (n<1 || n>3))) {
+                ((a=="--gcstress" || a=="--gcstops") && (n<1 || n>3))) {
                 return usage(err, "bad value for", a);
             }
             if (a == "--fuel") {
@@ -5524,6 +5633,8 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
                 r.gcyoung = n;
             } else if (a == "--gcstress") {
                 r.stress = (i32)n;
+            } else if (a == "--gcstops") {
+                r.gcstops = (i32)n;
             } else if (a == "--debug-every") {
                 r.debug    = 1;
                 r.dbgevery = n;
@@ -5585,9 +5696,9 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
     swashm_testset(&hooks);
     r.steps = r.stress ? (i64)SWASHM_STEPFUEL : r.steps;
     #else
-    if (r.census || r.plain || r.stress) {
-        return usage(err, "--census, --plain, --stress and --gcstress need "
-                     "swashm-spectest-test", {});
+    if (r.census || r.plain || r.stress || r.gcstops) {
+        return usage(err, "--census, --plain, --stress, --gcstress and "
+                     "--gcstops need swashm-spectest-test", {});
     }
     #endif
     r.alloc32 |= r.alloc && sizeof(void *)<8;

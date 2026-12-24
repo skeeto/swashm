@@ -60,6 +60,22 @@ function(swashm_runner_skips wast out)
   set(${out} "${skips}" PARENT_SCOPE)
 endfunction()
 
+# Whether a script of swashm's own sees how much fuel it has used, by
+# swashm.fuel or by running out, so that forced collections, which move
+# later ones, change its outcomes, or keep it from ending: it gets no
+# gcstops test. out is 1 or 0.
+function(swashm_runner_readsfuel wast out)
+  set(uses "")
+  if(EXISTS "${wast}")
+    file(STRINGS "${wast}" uses REGEX "\"swashm\" \"fuel\"|\"out of fuel\"")
+  endif()
+  set(r 0)
+  if(NOT uses STREQUAL "")
+    set(r 1)
+  endif()
+  set(${out} ${r} PARENT_SCOPE)
+endfunction()
+
 # Whether a script of swashm's own has its mode digests made by the
 # runner with the test hooks, swashm-spectest-test, in every mode, with
 # a line ";; runner digests: test" (M10): one whose swashm.collect

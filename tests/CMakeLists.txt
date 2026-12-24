@@ -45,10 +45,15 @@
 #                    and (M11) stress, which runs only the GC files,
 #                    spec3's gc/ and tests/wast/gc/, under GC stress
 #                    mode (M12: stress, stress2, and for tests/wast/gc/
-#                    stress3, swashm_Test.gcstress 1 to 3); a wast
-#                    script leaves modes out with ";; runner skips:
-#                    MODE..." lines (stress all three, stress2 or
-#                    stress3 one)
+#                    stress3, swashm_Test.gcstress 1 to 3), and gcstops,
+#                    which runs those and the exception files, spec3's
+#                    exceptions/ and tests/wast/eh/, with a collection
+#                    at every stop for fuel (--gcstops 1 to 3: gcstops,
+#                    gcstops2, gcstops3), but no script that reads its
+#                    fuel, which that changes; a wast script leaves
+#                    modes out with ";; runner skips: MODE..." lines
+#                    (stress all three, stress2 or stress3 one, and
+#                    gcstops likewise)
 #   spec2-strict-text, spec2-digest, spec2-digest-<mode>,
 #   spec2-canon-digest, spec2-canon-digest-plain, and spec3-... likewise
 #                    G-modes and G-det over all of spec2 or spec3 in one
@@ -520,6 +525,8 @@ swashm_m10default(SWASHM_WASM_TOOLS_FILES
 swashm_m10default(SWASHM_SPEC_EXCLUDE "^gc/")
 swashm_m10default(SWASHM_SPEC_MODES
   "plain;chunk1;chunk7;chunk1000;reenter;alloc;canon")
+swashm_m10default(SWASHM_SPEC_MODES             # and before gcstops
+  "plain;chunk1;chunk7;chunk1000;reenter;alloc;canon;stress")
 set(SWASHM_WASM_TOOLS_FILES
     "^(annotations|ref_null|type-canon|type-equivalence|type-rec|br_if|br_on_non_null|br_on_null|br_table|bulk-memory/table-sub|call_ref|elem|exports|func|imports|instance|linking|local_init|local_tee|ref|ref_as_non_null|ref_is_null|return_call_ref|select|table|unreached-invalid|unreached-valid)\\.wast$|^exceptions/|^gc/"
     CACHE STRING "Regex of spec3 .wast paths that wasm-tools converts (M9)")
@@ -541,9 +548,9 @@ set(SWASHM_WAST_JSON_DIR ""
 set(SWASHM_SPEC2_DIGESTS "${CMAKE_CURRENT_SOURCE_DIR}"
     CACHE PATH "Directory of the spec suites' reference digests (empty: none)")
 set(SWASHM_SPEC_MODES
-    "plain;chunk1;chunk7;chunk1000;reenter;alloc;canon;stress"
+    "plain;chunk1;chunk7;chunk1000;reenter;alloc;canon;stress;gcstops"
     CACHE STRING
-    "Runner modes, a suite each: plain chunkN reenter alloc canon census stress")
+    "Runner modes, a suite each: plain chunkN reenter alloc canon census stress gcstops")
 set(SWASHM_SPEC_ARGS ""
     CACHE STRING "Arguments for every spec test's runner (M1: --load)")
 separate_arguments(swashm_specargs UNIX_COMMAND "${SWASHM_SPEC_ARGS}")
@@ -629,7 +636,8 @@ endif()
 # file whose features have landed since M6, so in all three a swap or a
 # message mismatch fails (M4: zero --strict-text mismatches).
 # Arguments after ARGS go to the runner after SWASHM_SPEC_ARGS; modes
-# after SKIP get no test (a script's ";; runner skips:" lines).
+# after SKIP get no test (a script's ";; runner skips:" lines, and
+# gcstops for one that reads its fuel: swashm_runner_readsfuel).
 function(swashm_add_spec_test suite stem level json)
   cmake_parse_arguments(PARSE_ARGV 4 opt "" "" "ARGS;SKIP")
   set(specargs ${swashm_specargs})
@@ -679,6 +687,27 @@ function(swashm_add_spec_test suite stem level json)
         string(REGEX REPLACE "/.*" "" lab "${name}")
         set_tests_properties("${name}" PROPERTIES
           LABELS "spec;${lab}" SKIP_RETURN_CODE 77
+          TIMEOUT ${swashm_digesttimeout})
+      endforeach()
+      continue()
+    elseif(mode STREQUAL "gcstops")
+      # A stop at every charge, and a collection at every stop: a major
+      # one, as "gcstops"; a minor one, "gcstops2"; and the exception
+      # heap's, "gcstops3"; for the files with GC or exceptions
+      if(NOT stem MATCHES "^(gc|exceptions|eh)/")
+        continue()
+      endif()
+      foreach(n 1 2 3)
+        set(name "${suite}-gcstops${n}")
+        string(REGEX REPLACE "1$" "" name "${name}")
+        if("gcstops${n}" IN_LIST opt_SKIP)
+          continue()
+        endif()
+        add_test(NAME "${name}/${stem}"
+                 COMMAND swashm-spectest-test --level "${level}" ${specargs}
+                         --gcstops ${n} "${json}")
+        set_tests_properties("${name}/${stem}" PROPERTIES
+          LABELS "spec;${name}" SKIP_RETURN_CODE 77
           TIMEOUT ${swashm_digesttimeout})
       endforeach()
       continue()
@@ -1058,6 +1087,10 @@ function(swashm_add_spec_suite name dir level)
       set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                    "${dir}/${rel}")
       swashm_runner_skips("${dir}/${rel}" skips)
+      swashm_runner_readsfuel("${dir}/${rel}" readsfuel)
+      if(readsfuel)
+        list(APPEND skips gcstops)
+      endif()
       swashm_runner_testdigests("${dir}/${rel}" testlib)
       swashm_wast_entry(wastfiles "${stem}" "${json}" "${extra}" "${skips}"
                         ${testlib})
@@ -1114,6 +1147,10 @@ function(swashm_add_json_suite name dir level)
       endif()
       swashm_runner_args("${wast}" extra)
       swashm_runner_skips("${wast}" skips)
+      swashm_runner_readsfuel("${wast}" readsfuel)
+      if(readsfuel)
+        list(APPEND skips gcstops)
+      endif()
       swashm_runner_testdigests("${wast}" testlib)
       swashm_wast_entry(wastfiles "${stem}" "${dir}/${rel}" "${extra}"
                         "${skips}" ${testlib})

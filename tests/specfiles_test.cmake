@@ -60,6 +60,24 @@ if(NOT got STREQUAL "")
   math(EXPR failed "${failed} + 1")
 endif()
 
+# A script that reads its fuel, or runs out of it, says so by what it
+# imports or expects; a mention in a comment is no use
+file(WRITE "${dir}/reads.wast"
+  "(module (import \"swashm\" \"fuel\" (func $fuel (result i64))))\n")
+file(WRITE "${dir}/runsout.wast"
+  "(assert_trap (invoke \"f\") \"out of fuel\")\n")
+file(WRITE "${dir}/readsnot.wast"
+  ";; out of fuel, or swashm.fuel\n(import \"swashm\" \"gc\" (func))\n")
+foreach(c "reads;1" "runsout;1" "readsnot;0" "missing;0")
+  list(GET c 0 stem)
+  list(GET c 1 expect)
+  swashm_runner_readsfuel("${dir}/${stem}.wast" got)
+  if(NOT got STREQUAL expect)
+    message(STATUS "specfiles: ${stem} reads its fuel: got \"${got}\"")
+    math(EXPR failed "${failed} + 1")
+  endif()
+endforeach()
+
 # M10: ";; runner digests: test" puts a script's digests on the test
 # runner; neither other runner lines nor its absence do
 file(WRITE "${dir}/collect.wast"

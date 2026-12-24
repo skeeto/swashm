@@ -4609,6 +4609,8 @@ have landed; `tests/spec3.digest` is its reference):
 | `--canon` | `spec2-canon`, `wast-canon` | with `SWASHM_LOAD_CANONNAN`, every NaN assertion still passes |
 | `--debug`, `--debug-every N` | `spec2-digest-debug`, `spec3-digest-debug`, `wast-digest-debug` and the wast groups' (M14) | loads with `SWASHM_LOAD_DEBUG` and steps into every site, checking at each event (every Nth) the frames, locals, operand stack (its re-validated height against the probe's), site and payload; the digest is the default's. M16's suspend mode, `--debug-suspend N`, suspends the call at every Nth suspendable site, an instantiation's start function too, checks the suspended exec's views against the hook's and the backtrace, views the other resumable stops and refuses an idle exec's, then resumes at once: its digests equal the default's, since a suspension changes no result or fuel. The wast groups also run it under `--reenter` (`wast-STEM-digest-reenter-suspend`), whose trampoline passes its nested call's fuel stops on. The CTests inspect at every 3rd event, every 17th under an emulator: the views cost in proportion, and every event took 593 s of 600 for spec3 on the ubuntu VM in GCC Debug |
 | `--steps N` | `spec2-digest-paid`, `-paid-chunk1`, `-paid-reenter`, and `spec3-` and the wast groups' likewise | the work of every action and instantiation is within what its fuel pays for (§9.5). Every run of `swashm-spectest-test` checks it, whatever its mode, plain, debug, suspend and the GC stress modes included; these three add the default, sliced and nested runs, with the release runner's digest. N, in a script's `;; runner:` line, is a tighter bound than the default 32 steps a unit |
+| `--gcstress N`, N = 1, 2, 3 (M11, M12) | `spec3-stress`, `-stress2`, `wast-stress`, `-stress2`, `-stress3`: `gc/` alone | a collection at every allocation that can make one, the heap verified around it (§11.8): same results, not the same fuel |
+| `--gcstops N`, N = 1, 2, 3 | `spec3-gcstops`, `-gcstops2`, `-gcstops3`, and `wast-` likewise: `gc/`, `exceptions/` and `eh/` alone, and no script that reads its fuel (`swashm_runner_readsfuel`) | every action runs on grants of just what each stopped step needs, so it stops at every charge, and at each stop the runner collects: a major collection of both heaps, a minor one, or the exception heap's. Stress mode reads the maps of allocations and of waiting calls; this reads every charge's. The heap must verify after each, and the results are the same, but not the fuel. Of stops in a row at one place every other passes (`stopcollect`), and an action spends at most 2^22 units of collection work, plus 16 a stop, so files with long loops over large heaps or deep stacks skip more (13 of the first 41) |
 | `--strict-text` | `spec2-strict-text`, `spec3-strict-text`; `spec2/`, `spec3/` (M6) and `wast/` run with it and `--strict-swaps` | decode and validation messages match the reference's by prefix (M4) |
 | `--digest` | `spec2-digest`, `spec2-digest-MODE`, `spec2-canon-digest`, `spec2-canon-digest-plain` | prints one hash of every outcome and of each action's fuel; every mode but canon reproduces `spec2-digest`'s, compared by `tests/digest.cmake`, and G-det compares it between hosts |
 
@@ -7958,7 +7960,9 @@ and `tests/wast/gc/` (`<suite>-stress/`, `<suite>-stress2/`) and 3 over
 `stress3` skips one; `fuzz_gc` runs all three. Under `--chunk` the
 runner counts a stop that spent no fuel since a grant of its need as a
 stall, also at a bulk op that collects first: its rerun stops once more,
-but has paid for that as far as the grant went (§7.5).
+but has paid for that as far as the grant went (§7.5). What stress mode
+can't reach, the map of a cell that pauses only for a charge,
+`--gcstops` does (§9.2).
 
 **`gcverify`'s generational checks** (heap): `GC_PAD` ≤ old ≤ ext ≤
 limit ≤ claim, each 0 mod `GC_GRAIN` (contract: written), the region's
@@ -17256,3 +17260,16 @@ Additions from the review of this design, binding on implementers:
     before 1809 doesn't know that flag, so it's left out on a second try.
     Over SMB both calls are `EACCES` still. `wasi-test/rename`, for which
     a spec's `modes` set the attribute.
+  - **Collections at the stops.** The fused `br`'s wrong map shows at a
+    charge, where a call may stop and its host collect; stress mode
+    collects at allocations alone, and no test did so anywhere else. The
+    runner's `--gcstops` (§9.2) now stops a call at every charge and
+    collects there, over the GC and exception scripts but those that read
+    their fuel: 123 tests at first, 8 s in all. In
+    `tests/wast/gc/stops.wast` each kind of instruction that may stop,
+    but two, has references waiting that only the stack names: it fails
+    with one kind's maps short of them, and on 0.5.0 at 4 of its 139
+    stops, where it passes plain, sliced and stressed. Of stops in a row
+    at one place every other passes: an allocation that has to collect
+    does it again after each collection there, for a debt that the grant
+    didn't cover, and one in `storage.wast` went round 221,000 times.
