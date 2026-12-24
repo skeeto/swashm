@@ -6,16 +6,17 @@
 # Runs matrix.sh, stop.sh and report.sh against the "mac" profile (the
 # local one, with SWR_MACBASE pointing into SCRATCHDIR) and host.sh's
 # "stub" profile, whose runner is a shell script, from a tarball made
-# here: no host, compiler or spec tree is needed. Checks the PID that
-# is polled and stopped, BUSY, a stopped run and its children, a PID
-# reused by another process, a program that only seems to be under
-# host.sh, the DONE race in the poll, stderr noise
-# around the poll's status line, the deadline of a held start command
-# (biron's DETACH=0), a failed pack with an old tarball in a reused
-# DIR, report.sh's verdicts (spec2's and spec3's G-det each on its
-# own), and host.sh's own: its PID file, both suites' steps and modes,
-# a digest exit status of 77 and an unknown profile, both failures,
-# and hosts.sh's work directories (the ppc row's in /tmp, apart).
+# here: no host, compiler or spec tree is needed. Checks the PID that is
+# polled and stopped, BUSY, a stopped run and its children, two runs at
+# once, two starts that replace a dead one, the tarballs left behind, a
+# PID reused by another process, a program that only seems to be under
+# host.sh, the DONE race in the poll, stderr noise around the poll's
+# status line, the deadline of a held start command (biron's DETACH=0),
+# a failed pack with an old tarball in a reused DIR, report.sh's
+# verdicts (spec2's and spec3's G-det each on its own), and host.sh's
+# own: its PID file, both suites' steps and modes, a digest exit status
+# of 77 and an unknown profile, both failures, and hosts.sh's work
+# directories (the ppc row's in /tmp, apart).
 # Registered as the CTest remote/selftest (not on Windows). Exits 0
 # if every check passes.
 #
@@ -79,6 +80,11 @@ EOF
 chmod +x "$T/stub.sh"
 SWR_STUB=$T/stub.sh
 export SWR_STUB
+# For the tests where a copy or a host fails: no minute between tries
+mkdir -p "$T/quickbin"
+printf '#!/bin/sh\n[ "$1" = 60 ] || exec /bin/sleep "$@"\n' \
+    > "$T/quickbin/sleep"
+chmod +x "$T/quickbin/sleep"
 
 # The stub tarball: these scripts, two spec2 and two spec3 "files", a
 # STAMP
@@ -96,12 +102,14 @@ SWR_POLL=1
 export SWR_MACBASE SWR_POLL
 W=$SWR_MACBASE/swashm-remote
 
-# matrix OUT [ENV=VALUE...]: the stub matrix on "mac", quietly
+# matrix OUT [ENV=VALUE...]: the stub matrix on "mac", quietly, from
+# T/$tgz
+tgz=stub.tgz
 matrix() {
     local out=$1
     shift
     env SWR_PROFILE=stub SWR_TIMEOUT=60 "$@" \
-        sh "$HERE/matrix.sh" -k "$T/stub.tgz" -o "$T/$out" -e "" -E "" \
+        sh "$HERE/matrix.sh" -k "$T/$tgz" -o "$T/$out" -e "" -E "" \
         -b Release mac > "$T/$out.log" 2>&1
 }
 status() { cut -d' ' -f1 "$T/$1/mac/status" 2>/dev/null; }
@@ -177,11 +185,16 @@ rm -f "$T/pids.runner" "$T/pids.sleep"
 matrix run4a SWR_STUB_SLEEP=600 SWR_STUB_PIDS="$T/pids" &
 m4=$!
 i=0
-while [ ! -s "$T/pids.sleep" ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
+while [ ! -s "$T/pids.sleep" ] || [ -d "$W.start" ]; do
+    [ $i -lt 60 ] || break
+    sleep 1
+    i=$((i + 1))
+done
 hp=$(cat "$W/pid" 2>/dev/null)
 check "run4 host.sh up" alive "$hp"
 matrix run4b
 check "busy" [ "$(status run4b)" = busy ]
+check "busy, by its PID" grep -q "start: BUSY $hp\$" "$T/run4b/mac/driver.log"
 check "busy keeps the run" alive "$hp"
 out=$(sh "$HERE/stop.sh" mac)
 check "stop.sh stopped" [ "$out" = "mac: stopped $hp" ]
@@ -195,8 +208,135 @@ check "stopped child gone" \
 out=$(sh "$HERE/stop.sh" mac)
 check "stop.sh again" [ "$out" = "mac: not running" ]
 
-# 5. A PID reused by another process is neither polled nor killed
+# 4b. Two runs of two commits at once: the host tests one of them, and
+# only that run reports it
+printf 'commit other\nsubject selftest\n' > "$T/pk/STAMP"
+(cd "$T/pk" && tar czf "$T/other.tgz" remote json STAMP) || exit 2
+(matrix run4c SWR_STUB_SLEEP=0.3) &
+(tgz=other.tgz; matrix run4d SWR_STUB_SLEEP=0.3) &
+wait
+check "two at once" [ "$( (status run4c; status run4d) | sort | xargs)" = \
+    "busy done" ]
+for r in "run4c stub" "run4d other"; do
+    set -- $r
+    [ "$(status $1)" = done ] || continue
+    check "two at once, own commit" \
+        grep -q "^stamp: commit $2\$" "$T/$1/mac/results/env.txt"
+done
+# Another run takes the host as the first one copies its results back,
+# and is done before that copy: this cp runs all of it
+mkdir -p "$T/latebin"
+cat > "$T/latebin/cp" <<EOF
+#!/bin/sh
+case \$1 in
+*/swashm-remote/*)
+    mkdir "$T/late" 2>/dev/null && PATH="$PATH" sh "$HERE/matrix.sh" \\
+        -k "$T/other.tgz" -o "$T/run4other" -e "" -E "" -b Release mac \\
+        > "$T/run4other.log" 2>&1 ;;
+esac
+exec /bin/cp "\$@"
+EOF
+chmod +x "$T/latebin/cp"
+matrix run4late PATH="$T/latebin:$T/quickbin:$PATH"
+check "taken before the copy, by a run" [ "$(status run4other)" = done ]
+check "taken before the copy: lost" [ "$(status run4late)" = lost ]
+check "taken before the copy: nothing" [ ! -d "$T/run4late/mac/results" ]
+
+# 4c. Step by step. No run so far has left its tarball behind. One that
+# another run copies between a run's copy and its start isn't the one that
+# it starts. One a day old, whose start never came, goes at that start
+check "no tarball left" sh -c '! ls "$1"*.tgz 2>/dev/null' - "$W"
 . "$HERE/hosts.sh"
+(RUN=a; xput mac "$T/stub.tgz"; RUN=b; xput mac "$T/other.tgz")
+for r in 20200101-000000-1 20200101-000000-2; do
+    (RUN=$r; xput mac "$T/stub.tgz")
+done
+touch -t 202001010000 "$W-20200101-000000-1.tgz"
+out=$(RUN=a BUILDS=Release DIGEST=none SWR_PROFILE=stub
+      startscript mac | xsh mac 2>&1)
+check "own tarball starts" [ "${out%% *}" = STARTED ]
+check "own tarball" grep -q '^commit stub$' "$W/STAMP"
+check "tarballs, but a day old" [ "$(cd "$SWR_MACBASE" && echo *.tgz)" = \
+    "swashm-remote-20200101-000000-2.tgz swashm-remote-b.tgz" ]
+rm -f "$W-20200101-000000-2.tgz"
+i=0
+while [ ! -f "$W/DONE" ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
+# Once another run has the directory, the first one neither takes its
+# results nor stops it
+check "own run DONE" [ "$(RUN=a; pollscript mac | xsh mac)" = DONE ]
+out=$(RUN=b BUILDS=Release DIGEST=none SWR_PROFILE=stub SWR_STUB_SLEEP=600
+      export SWR_STUB_SLEEP
+      startscript mac | xsh mac 2>&1)
+hp=${out#STARTED }
+check "taken" [ "$(RUN=a; pollscript mac | xsh mac)" = \
+    "TAKEN by another run" ]
+check "taken not fetched" sh -c '. "$1/hosts.sh"; RUN=a
+    ! xfetch mac "$2"' - "$HERE" "$T/taken.tgz"
+check "taken not stopped" [ "$(RUN=a; stopscript mac | xsh mac)" = \
+    "not running" ]
+check "taken, the other goes on" alive "$hp"
+check "stopped by its own" [ "$(RUN=b; stopscript mac | xsh mac)" = \
+    "stopped $hp" ]
+# Another start under way is waited out, but not one that died
+mkdir "$W.start"
+echo junk > "$W.tgz"
+out=$(startscript mac | xsh mac 2>&1)
+check "BUSY starting" [ "$out" = "BUSY starting" ]
+check "BUSY keeps no tarball" [ ! -e "$W.tgz" ]
+touch -t 202001010000 "$W.start"
+echo junk > "$W.tgz"
+out=$(startscript mac | xsh mac 2>&1)
+check "dead start" [ "$out" = "UNPACK FAILED" ]
+check "bad tarball gone" [ ! -e "$W.tgz" ]
+check "start done" [ ! -d "$W.start" ]
+# Two starts that find a dead one's directory at once: only one gets it.
+# In this rm the first waits for the second, and the second until the
+# first has made its own directory
+mkdir -p "$T/takebin" "$T/x.start"
+touch -t 202001010000 "$T/x.start"
+cat > "$T/takebin/rm" <<EOF
+#!/bin/sh
+if mkdir "$T/take1" 2>/dev/null; then
+    i=0
+    while [ ! -d "$T/take2" ] && [ \$i -lt 10 ]; do
+        sleep 0.1
+        i=\$((i + 1))
+    done
+else
+    mkdir "$T/take2"
+    sleep 1
+fi
+exec "/bin/\${0##*/}" "\$@"
+EOF
+cp "$T/takebin/rm" "$T/takebin/rmdir"
+chmod +x "$T/takebin/rm" "$T/takebin/rmdir"
+for r in 1 2; do
+    (eval "$(procfuncs)"
+     PATH="$T/takebin:$PATH"
+     claim "$T/x" && : > "$T/took$r") &
+done
+wait
+check "a dead start replaced once" [ "$(ls "$T" | grep -c '^took')" -eq 1 ]
+# Another start may have replaced it since the first look: this mkdir
+# says so. And one may have died as it did
+mkdir -p "$T/lookbin" "$T/y.start" "$T/z.start" "$T/z.start.start"
+touch -t 202001010000 "$T/y.start" "$T/z.start" "$T/z.start.start"
+cat > "$T/lookbin/mkdir" <<EOF
+#!/bin/sh
+[ "\$1" = "$T/y.start.start" ] && touch "$T/y.start"
+exec /bin/mkdir "\$@"
+EOF
+chmod +x "$T/lookbin/mkdir"
+check "a start replaced meanwhile" sh -c '. "$1/hosts.sh"
+    eval "$(procfuncs)"
+    PATH="$2/lookbin:$PATH"
+    ! claim "$2/y"' - "$HERE" "$T"
+check "a start that died replacing one" sh -c '. "$1/hosts.sh"
+    eval "$(procfuncs)"
+    claim "$2/z" && starting "$2/z" && [ ! -d "$2/z.start.start" ]' - \
+    "$HERE" "$T"
+
+# 5. A PID reused by another process is neither polled nor killed
 sleep 600 &
 other=$!
 rm -f "$W/DONE"

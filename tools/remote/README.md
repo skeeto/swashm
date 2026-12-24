@@ -41,14 +41,18 @@ and digests copied back, and the digests compared (G-det, §9.7).
    digests compare like with like. macOS tar is told to store no
    extended attributes, so GNU and busybox tar extract it quietly.
 2. **Copy** with scp to the host's temporary directory
-   (`swashm-remote.tgz`; the `ppc` profile's name is
-   `swashm-remote-ppc`), then **start**: a short control script on
+   (`swashm-remote-RUN.tgz`, RUN naming this run; the `ppc` profile's
+   name is `swashm-remote-ppc`), then **start**: a short control script on
    the remote shell's stdin (never together with an archive) unpacks
    into `TMP/swashm-remote` (`ppc`: `TMP/swashm-remote-ppc`),
    deleting the previous run's tree, and starts `host.sh` detached.
    `host.sh` writes its own PID to `pid` first thing (busybox-w32's
    `$!` is a forkshell, not `host.sh`). A run still going there makes
-   the start refuse (`busy`).
+   the start refuse (`busy`), and so does another start under way, which
+   holds the directory `TMP/swashm-remote.start` until its `host.sh` is
+   up. One left by a start that died counts for 15 minutes. The start
+   deletes its tarball, and any that has lain there for a day because
+   its own start never came.
 3. **Poll** every 30 s (XP: 120 s) for `DONE`; a host whose `host.sh`
    is gone without `DONE` is `dead`. A PID counts only while it is
    still `host.sh` (below). Only the poll's status line is read, so a
@@ -56,7 +60,9 @@ and digests copied back, and the digests compared (G-det, §9.7).
    Failed polls are retried (Wi-Fi stalls), up to a limit (`lost`) and
    a deadline (`timeout`), at which the run is stopped as `stop.sh`
    would. biron's start command, which stays open until `host.sh`
-   ends, is held in the background under the same deadline.
+   ends, is held in the background under the same deadline. The file
+   `run` in the work directory holds RUN: once another run has started
+   there, this one is `lost`, rather than report the other's results.
 4. **Fetch** `results/` and `host.log` as one tarball, by scp; a run
    whose results can't be fetched is `lost`.
 5. **Report** (`report.sh`): every step of every host, the failures,

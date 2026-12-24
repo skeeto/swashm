@@ -16935,3 +16935,15 @@ Additions from the review of this design, binding on implementers:
     `stop.sh` or a run's deadline killed Explorer. Now a process older
     than its parent isn't its child. `tools/remote/selftest.sh`, 5c;
     only by a stub `ps`, not yet on a Windows host.
+  - **Of two matrix runs at once, one could report the other's commit**
+    as its own, since M4. Both copied their tarball to one name, so a run
+    could unpack what the other had just copied, and after two starts
+    within a second both polled the same `host.sh`. Of six such pairs,
+    two had a run that passed on the other's commit. A finished run could
+    also be replaced before its results were fetched. Now the tarballs
+    and the work directory carry the run's name, only one start at a time
+    gets the directory, and a run whose directory another took is `lost`.
+    What a dead start holds is replaced under a claim of its own: by
+    `rmdir` and `mkdir` alone, the later of two starts can remove what
+    the earlier has made. Tarballs whose start never came go after a day.
+    `tools/remote/selftest.sh`, 4b and 4c.

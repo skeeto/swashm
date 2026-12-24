@@ -6,9 +6,9 @@
 #   PREFIX    shell lines the scripts start with (biron's PATH)
 #   BASE      the host's temporary directory, as its shell spells it
 #   SCPDIR    the same directory as scp addresses it
-#   WORK      the run's name: the work directory is BASE/WORK and the
-#             tarball BASE/WORK.tgz; two profiles on one host (ubuntu,
-#             ppc) need different names
+#   WORK      the run's name: the work directory is BASE/WORK; two
+#             profiles on one host (ubuntu, ppc) need different names
+#   TARBALL   the tarball's name in BASE, WORK-RUN.tgz
 #   JOBS      parallel jobs for host.sh
 #   GROUP     "mac" for hosts on this Mac's cores (run in sequence)
 #   DETACH    1: the start command returns at once and host.sh runs on
@@ -24,7 +24,14 @@
 # Edit this file when a host's address or toolchain changes
 # (~/.claude/test-hosts.md is the authority).
 #
+# RUN names one run of matrix.sh, which sets it. Another run may want the
+# same host at any time, so each copies its tarball under a name of its
+# own, and the work directory's file "run" says whose it is. With RUN
+# empty (stop.sh), any run will do.
+#
 # This is free and unencumbered software released into the public domain.
+
+RUN=
 
 SSHOPTS="-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30
          -o ServerAliveCountMax=6"
@@ -107,6 +114,7 @@ hostinfo() {
     TIMEOUT=${SWR_TIMEOUT:-$TIMEOUT}
     DETACH=${SWR_DETACH:-$DETACH}
     WORK=$WORK${SWR_WORKSUFFIX-}
+    TARBALL=$WORK${RUN:+-$RUN}.tgz
 }
 
 # retry N CMD...: run CMD up to N times, a minute apart
@@ -138,31 +146,41 @@ xreach() {
     echo 'echo ok' | xsh "$1" | grep -q '^ok'
 }
 
-# xput HOST FILE: copy the tarball to BASE/WORK.tgz
+# xput HOST FILE: copy the tarball to BASE/TARBALL
 xput() {
     hostinfo "$1"
     if [ "$DEST" = local ]; then
-        mkdir -p "$SCPDIR" && cp "$2" "$SCPDIR/$WORK.tgz"
+        mkdir -p "$SCPDIR" && cp "$2" "$SCPDIR/$TARBALL"
     else
-        scp -q $SSHOPTS "$2" "$DEST:$SCPDIR/$WORK.tgz"
+        scp -q $SSHOPTS "$2" "$DEST:$SCPDIR/$TARBALL"
     fi
 }
 
-# xfetch HOST FILE: bundle the host's results and host.log, copy it here
+# xfetch HOST FILE: bundle this run's results and host.log, copy it here
 xfetch() {
     hostinfo "$1"
-    printf '%s\n' "$PREFIX" \
-        "cd \"$BASE/$WORK\" && tar czf fetch.tgz results host.log" |
-        xsh "$1" || return 1
+    { echo "$PREFIX"; procfuncs; cat <<EOF; } | xsh "$1" || return 1
+cd "$BASE/$WORK" && ours . "$RUN" && tar czf "$RUN.tgz" results host.log
+EOF
     if [ "$DEST" = local ]; then
-        cp "$SCPDIR/$WORK/fetch.tgz" "$2"
+        cp "$SCPDIR/$WORK/$RUN.tgz" "$2"
     else
-        scp -q $SSHOPTS "$DEST:$SCPDIR/$WORK/fetch.tgz" "$2"
+        scp -q $SSHOPTS "$DEST:$SCPDIR/$WORK/$RUN.tgz" "$2"
     fi
 }
 
 # procfuncs: shell functions for the control scripts, which run on the
 # hosts. Every host's ps (procps, macOS, busybox-w32) takes "-A -o".
+#   age FILE    prints how long ago FILE was last written, in seconds
+#   ours W RUN  succeeds if W is RUN's work directory, or RUN is empty
+#   starting W  succeeds if a start into W is under way: it holds the
+#               directory W.start. A start that died leaves that behind,
+#               so it counts for 15 minutes, longer than any start takes.
+#   claim W     makes W.start, or fails if a start is under way: only
+#               one of two starts at once gets W. If both find a dead
+#               one's W.start there, the later could remove what the
+#               earlier has just made in its place. So replacing it needs
+#               a claim too, on W.start itself, and a second look.
 #   hostpid W   prints the PID in W/pid if that process is still the
 #               run's host.sh, else fails. host.sh writes its own $$
 #               there first thing: busybox-w32's $! names the
@@ -202,12 +220,30 @@ SECS='
         for (i = 1; i <= n; i++) s = s*60 + b[i]
         return d*86400 + s
     }'
+age() {
+    t=$(date -r "$1" +%s 2>/dev/null || stat -f %m "$1" 2>/dev/null) &&
+        echo $(( $(date +%s) - t ))
+}
+ours() {
+    [ -z "$2" ] || [ "$(cat "$1/run" 2>/dev/null)" = "$2" ]
+}
+starting() {
+    a=$(age "$1.start") && [ "$a" -le 900 ]
+}
+claim() {
+    mkdir "$1.start" 2>/dev/null && return 0
+    starting "$1" && return 1
+    claim "$1.start" || return 1
+    ! starting "$1" && rm -rf "$1.start" && mkdir "$1.start" 2>/dev/null
+    set -- "$1" $?
+    rmdir "$1.start.start"
+    return $2
+}
 hostpid() {
     p=$(cat "$1/pid" 2>/dev/null) && [ -n "$p" ] || return 1
-    m=$(date -r "$1/pid" +%s 2>/dev/null || stat -f %m "$1/pid") ||
-        return 1
+    a=$(age "$1/pid") || return 1
     ps -A -o pid,etime,args 2>/dev/null |
-        awk -v p="$p" -v age=$(( $(date +%s) - m )) "$SECS"'
+        awk -v p="$p" -v age="$a" "$SECS"'
             $1 != p { next }
             / remote\/host\.sh( |$)/ { f = 1 }
             $3 == "sh.exe" && NF == 3 && secs($2) + 1 >= age { f = 1 }
@@ -240,7 +276,10 @@ EOF
 
 # startscript HOST: unpack the tarball in a fresh work directory and
 # start host.sh detached; prints STARTED and host.sh's own PID once
-# host.sh has recorded it. Refuses while a host.sh runs there (BUSY).
+# host.sh has recorded it. Refuses while a host.sh runs there, or
+# another start is under way (BUSY). Whatever happens it deletes its
+# tarball, and also any a day old: those whose start never came, since
+# the connection was lost or matrix.sh stopped after the copy.
 # Uses matrix.sh's JOBS, BUILDS, EXPECT, EXPECT3 and DIGEST.
 startscript() {
     hostinfo "$1"
@@ -249,14 +288,23 @@ startscript() {
     cat <<EOF
 B="$BASE"
 W="\$B/$WORK"
+T="\$B/$TARBALL"
+if ! claim "\$W"; then
+    rm -f "\$T"
+    echo "BUSY starting"
+    exit 3
+fi
 if [ ! -f "\$W/DONE" ] && p=\$(hostpid "\$W"); then
+    rm -rf "\$T" "\$W.start"
     echo "BUSY \$p"
     exit 3
 fi
-rm -rf "\$W" && mkdir -p "\$W" && cd "\$W" &&
-    tar xzf "\$B/$WORK.tgz" 2>unpack.log &&
-    rm -f "\$B/$WORK.tgz" ||
-    { echo "UNPACK FAILED"; exit 4; }
+for f in "\$B/$WORK"-[0-9]*.tgz; do
+    a=\$(age "\$f") && [ "\$a" -gt 86400 ] && rm -f "\$f"
+done
+rm -rf "\$W" && mkdir -p "\$W" && cd "\$W" && echo "$RUN" > run &&
+    tar xzf "\$T" 2>unpack.log && rm -f "\$T" ||
+    { rm -rf "\$T" "\$W.start"; echo "UNPACK FAILED"; exit 4; }
 sh remote/host.sh -j "$JOBS" -b "$BUILDS" -e "$EXPECT" -E "$EXPECT3" \\
     -d "$DIGEST" \\
     ${SWR_PROFILE:-$1} \\
@@ -266,6 +314,7 @@ while [ ! -s pid ] && [ \$i -lt 120 ]; do
     sleep 1
     i=\$((i + 1))
 done
+rm -rf "\$W.start"
 if [ -s pid ]; then
     echo "STARTED \$(cat pid)"
 else
@@ -278,16 +327,19 @@ EOF
     fi
 }
 
-# pollscript HOST: prints DONE, RUNNING and the last progress line, or
-# DEAD (no DONE and no host.sh) with the end of host.log. DONE is
-# checked again after the PID: host.sh may write it and exit between.
+# pollscript HOST: prints DONE, RUNNING and the last progress line,
+# DEAD (no DONE and no host.sh) with the end of host.log, or TAKEN when
+# the work directory is another run's by now. DONE is checked again
+# after the PID: host.sh may write it and exit between.
 pollscript() {
     hostinfo "$1"
     echo "$PREFIX"
     procfuncs
     cat <<EOF
 W="$BASE/$WORK"
-if [ -f "\$W/DONE" ]; then
+if ! ours "\$W" "$RUN"; then
+    echo "TAKEN by another run"
+elif [ -f "\$W/DONE" ]; then
     echo DONE
 elif hostpid "\$W" >/dev/null; then
     echo "RUNNING \$(tail -1 "\$W/results/progress" 2>/dev/null)"
@@ -307,7 +359,7 @@ stopscript() {
     procfuncs
     cat <<EOF
 W="$BASE/$WORK"
-if [ ! -f "\$W/DONE" ] && p=\$(hostpid "\$W"); then
+if ours "\$W" "$RUN" && [ ! -f "\$W/DONE" ] && p=\$(hostpid "\$W"); then
     killtree "\$p"
     echo "stopped \$p"
 else

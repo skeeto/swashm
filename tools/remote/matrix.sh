@@ -16,7 +16,8 @@
 #   xp      192.168.1.106              w64devkit GCC 16, i686, no CMake
 #
 # Options:
-#   -o DIR      results directory (default: $TMPDIR/swashm-matrix/STAMP)
+#   -o DIR      results directory (default: $TMPDIR/swashm-matrix/STAMP,
+#               a new one)
 #   -r REV      the commit to test (default HEAD)
 #   -w          test the working tree's tracked files instead of a commit
 #   -k TGZ      reuse a tarball from an earlier pack.sh, packing nothing
@@ -44,7 +45,9 @@
 # ignores a host left in a reused DIR by an earlier run. A run past
 # its host's TIMEOUT is stopped there (stop.sh's way), and its results
 # so far fetched; so is biron's, whose start command stays open. A
-# host whose results could not be fetched is "lost". The rules of
+# host whose results could not be fetched is "lost". Two runs may go at
+# once: a host takes one of them, the other finds it "busy", and a run
+# never reports what another one tested (RUN, hosts.sh). The rules of
 # ~/.claude/test-hosts.md hold throughout: scp only, never an archive
 # piped into a remote shell (only the small control scripts go on
 # stdin), work in each host's temporary directory, never touch a VM's
@@ -88,8 +91,11 @@ for h in $HOSTS; do
 done
 
 STAMP=$(date '+%Y%m%d-%H%M%S')
+RUN=$STAMP-$$
 if [ -z "$OUT" ]; then
     OUT=${TMPDIR:-/tmp}/swashm-matrix/$STAMP
+    mkdir -p "$(dirname "$OUT")"
+    mkdir "$OUT" 2>/dev/null || OUT=$OUT-$$     # a run of the same second
 fi
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -201,10 +207,11 @@ runhost() {
         else
             fails=$((fails + 1))
         fi
-        st=$(echo "$out" | grep -E '^(DONE|DEAD|RUNNING)' | tail -1)
+        st=$(echo "$out" | grep -E '^(DONE|DEAD|RUNNING|TAKEN)' | tail -1)
         case $st in
         DONE*) state="done"; break ;;
         DEAD*) state=dead; hlog "$st"; break ;;
+        TAKEN*) state=lost; hlog "$st"; break ;;
         RUNNING*)
             n=${st#RUNNING }
             [ "$n" != "$last" ] && hlog "$n"
@@ -222,6 +229,10 @@ runhost() {
         hlog "stopping: $(stopscript "$h" | xsh "$h" 2>/dev/null | tail -1)"
     fi
     endstart
+    if [ "${st#TAKEN}" != "$st" ]; then
+        finish "$state"
+        return
+    fi
     if retry "$TRIES" xfetch "$h" "$d/fetch.tgz" >> "$d/driver.log" 2>&1
     then
         tar -xzf "$d/fetch.tgz" -C "$d" && rm -f "$d/fetch.tgz"
