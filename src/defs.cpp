@@ -746,6 +746,16 @@ struct Code {                   // one translated function, shared by instances
     CodeGc  *gc;                        // M11: GC modules only (above)
 };
 
+// A debug module's function's declared locals, for the views: its runs of
+// one type but the empty ones, of which a body may have millions, and
+// how many locals they are in all.
+struct LocalRun { ValType type; i32 n; };
+struct DebugLocals {
+    LocalRun *runs;
+    i32       nruns;
+    i32       n;
+};
+
 // SWASHM_LOAD_DEBUG (M14): where the probes are. Each live instruction
 // has one PROBE, numbered in translation order, so by module offset: its
 // site. A function's sites are first[i] up to first[i+1], i the defined
@@ -759,6 +769,7 @@ struct ModuleDebug {
     u32 *cells;                 // per site: its PROBE's cell in its Code
     i32 *first;                 // [ndefined+1]
     u32 *body, *size, *start;   // [ndefined]
+    DebugLocals *locals;        // [ndefined]
     u8  *bytes;
     iz   len;
     iz   code;

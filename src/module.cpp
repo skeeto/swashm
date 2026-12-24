@@ -1996,8 +1996,33 @@ static void debugbegin(Decode *d, i32 n, iz bytes)
     g->body    = alloc<u32>(d, n);
     g->size    = alloc<u32>(d, n);
     g->start   = alloc<u32>(d, n);
+    g->locals  = alloc<DebugLocals>(d, n);
     ld->m->debug = g;
     ld->debug    = g;
+}
+
+// Defined function i's DebugLocals, from its valid body at r.
+static void debugruns(Decode *d, i32 i, Reader *r)
+{
+    DebugLocals l    = {};
+    i32         n    = (i32)readu32(r);
+    Reader      runs = *r;
+    for (i32 k = 0; k < n; k++) {
+        i32 count = (i32)readu32(r);
+        valtype(d, r);
+        l.nruns += count > 0;
+        l.n     += count;
+    }
+    l.runs = alloc<LocalRun>(d, l.nruns);
+    for (i32 k = 0; l.runs && k<l.nruns;) {
+        LocalRun run = {};
+        run.n    = (i32)readu32(&runs);
+        run.type = valtype(d, &runs);
+        if (run.n) {
+            l.runs[k++] = run;
+        }
+    }
+    d->ld.debug->locals[i] = l;
 }
 
 // The code section: each entry is framed, then its body validated and
@@ -2079,6 +2104,10 @@ static void codesection(Decode *d, Reader *r)
         validfunc(ld, func, &body, m->codes+i);
         if (ld->debug) {
             ld->debug->first[i+1] = ld->debug->nprobes;
+        }
+        if (ld->debug && !ld->err.status) {
+            Reader again = {b, b+blen, ld->base, &ld->err};
+            debugruns(d, (i32)i, &again);
         }
         ld->scratch->end = smark;
         if (ld->err.status == SWASHM_INVALID) {

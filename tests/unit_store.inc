@@ -1661,6 +1661,211 @@ static void unit_foreign()
     u.s->magic = M_STORE;
 }
 
+// A module to debug: f(d) declares 10 locals in 6 runs, among 705 that
+// are empty, sets some of them, and calls f(d-1), to trap at 0; then a
+// function without runs, and one with only an empty one.
+static swashm_Module *unit_runsmod()
+{
+    static char const *const sets =
+        "\x20\x00\x41\xe4\x00\x6a\x21\x02"      // local 2 = d + 100
+        "\x42\x7b\x21\x03"                      // local 3 = -5
+        "\xfd\x0c\x01\x02\x03\x04\x05\x06\x07\x08"
+        "\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x21\x06"
+        "\x20\x00\x21\x0a"                      // local 10 = d
+        "\x20\x00\x45\x04\x40\x00\x0b"
+        "\x20\x00\x41\x01\x6b\x10\x00\x0b";     // f(d - 1)
+    static u8 bodybuf[1<<11];
+    UnitMod   c = {bodybuf, 0, countof(bodybuf), 0};
+    umu32(&c, 6 + 705);
+    for (i32 i = 0; i < 300; i++) {
+        umbyte(&c, 0);
+        umbyte(&c, VT_I32);
+    }
+    umbyte(&c, 2);                              // locals 1 and 2
+    umbyte(&c, VT_I32);
+    for (i32 i = 0; i < 300; i++) {
+        umbyte(&c, 0);
+        umbyte(&c, i%3==0 ? (u32)VT_I64 : i%3==1 ? (u32)VT_V128
+                                                 : (u32)HT_EXTERN);
+    }
+    umbyte(&c, 1);                              // 3
+    umbyte(&c, VT_I64);
+    umbyte(&c, 3);                              // 4 to 6
+    umbyte(&c, VT_V128);
+    for (i32 i = 0; i < 5; i++) {
+        umbyte(&c, 0);
+        umbyte(&c, VT_F32);
+    }
+    umbyte(&c, 2);                              // 7 and 8
+    umbyte(&c, HT_EXTERN);
+    umbyte(&c, 1);                              // 9, a (ref null 0)
+    umbyte(&c, 0x63);
+    umbyte(&c, 0);
+    umbyte(&c, 1);                              // 10
+    umbyte(&c, VT_I32);
+    for (i32 i = 0; i < 100; i++) {
+        umbyte(&c, 0);
+        umbyte(&c, VT_I64);
+    }
+    for (i32 i = 0; i < 8+4+20+4+7+8; i++) {
+        umbyte(&c, (u8)sets[i]);
+    }
+
+    static u8 buf[1<<12];
+    UnitMod   b = {buf, 0, countof(buf), 0};
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&b, (u8)WASMHDR[i]);
+    }
+    umvec(&b, 1, 1, "\x60\x01\x7f\x00", 4);
+    umvec(&b, 3, 3, "\x00", 1);
+    umvec(&b, 7, 1, "\x01" "f\x00\x00", 4);
+    umbegin(&b, 10);
+    umu32(&b, 3);
+    umu32(&b, (u32)c.len);
+    for (iz i = 0; i < c.len; i++) {
+        umbyte(&b, bodybuf[i]);
+    }
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&b, (u8)"\x02\x00\x0b\x04\x01\x00\x7f\x0b"[i]);
+    }
+    umend(&b);
+    expect(c.len<c.cap && b.len<b.cap);
+    swashm_LoadConfig conf = {0, SWASHM_LOAD_DEBUG};
+    swashm_Arena      perm = {unitperm, unitperm + countof(unitperm)};
+    swashm_Load       r    = swashm_load(&perm, swashm_Arena{},
+                                         swashm_Str{buf, b.len}, &conf);
+    expect(unitverdict(r, SWASHM_OK, ""));
+    return r.module;
+}
+
+// At the trap, 5 frames of f: how many locals each has, and their types
+// and values, all of them or as many as there is room for.
+static i32 unit_runshook(void *ctx, swashm_DebugEvent *e)
+{
+    swashm_Instance  *inst = *(swashm_Instance **)ctx;
+    swashm_Module    *m    = inst->module;
+    swashm_DebugFrame f[8] = {};
+    expect(e->event==SWASHM_EV_FAULT);
+    expect(swashm_debugframes(e->exec, f, 8) == 5);
+    swashm_Type want[11] = {
+        SWASHM_I32, SWASHM_I32, SWASHM_I32, SWASHM_I64, SWASHM_V128,
+        SWASHM_V128, SWASHM_V128, SWASHM_EXTERNREF, SWASHM_EXTERNREF,
+        swashm_instancetype(inst, 0, 1), SWASHM_I32,
+    };
+    for (i32 k = 0; k < 5; k++) {
+        expect(f[k].debug && f[k].frame.funcidx==0 && f[k].nlocals==11);
+        for (i32 cap = 0; cap < 13; cap++) {
+            swashm_Val v[13] = {};
+            expect(swashm_debuglocals(e->exec, k, v, cap) == 11);
+            b32 ok = 1;
+            for (i32 i = 0; i < 13; i++) {
+                ok &= v[i].type == (i<cap && i<11 ? want[i] : 0);
+            }
+            expect(ok);
+            if (cap >= 11) {
+                expect(v[0].as.i32==k && !v[1].as.i32);
+                expect(v[2].as.i32==100+k && v[3].as.i64==-5);
+                expect(v[4].as.v128.bytes[0]==0 && !v[7].as.ref);
+                expect(v[6].as.v128.bytes[0]==1 &&
+                       v[6].as.v128.bytes[15]==16);
+                expect(!v[8].as.ref && !v[9].as.func && v[10].as.i32==k);
+            }
+        }
+    }
+    static i32 const nlocals[3] = {11, 1, 1};
+    for (i32 i = 0; i < 3; i++) {
+        expect(swashm_debugfunc(m, i).nlocals == nlocals[i]);
+    }
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+// The debug views know a function's locals without decoding its
+// declarations, which here are gone by then: a body may have millions of
+// empty runs, and a stack thousands of its frames.
+static void unit_debugruns()
+{
+    swashm_Module *m = unit_runsmod();
+    if (!m) {
+        return;
+    }
+    alignas(64) static byte mem[1<<16];
+    swashm_ExecConfig xc = {};
+    xc.stack  = 1<<13;
+    xc.frames = 16;
+    swashm_Arena     region = {mem, mem + countof(mem)};
+    swashm_Store    *s      = swashm_newstore(&region, 0);
+    swashm_Exec     *x      = swashm_newexec(s, &xc);
+    swashm_Instance *inst   = swashm_instantiate(x, m, 0, 0).instance;
+    expect(inst != 0);
+    if (!inst) {
+        return;
+    }
+    u8 *decls   = m->debug->bytes + m->debug->body[0];
+    u8  keep[2] = {decls[0], decls[1]};
+    expect(keep[0]==((711 & 0x7f) | 0x80) && keep[1]==711>>7);
+    decls[0] = 0x80;                // no runs, in as many bytes
+    decls[1] = 0x00;
+    swashm_debughook(x, unit_runshook, &inst);
+    swashm_Val    v = vali32(4);
+    swashm_Result r = swashm_call(x, swashm_export(inst, cstr("f")).as.func,
+                                  &v, 1, 0, 0);
+    expect(r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_UNREACHABLE);
+    decls[0] = keep[0];
+    decls[1] = keep[1];
+}
+
+// What a debug load keeps for that, and that the functions which cost the
+// most per byte stay within its bound: tiny ones with a traced parameter,
+// hence reference maps, and names kept.
+static void unit_debuglocals()
+{
+    swashm_Module *m = unit_runsmod();
+    if (!m) {
+        return;
+    }
+    static LocalRun const want[6] = {
+        {VT_I32, 2}, {VT_I64, 1}, {VT_V128, 3}, {VT_EXTERNREF, 2},
+        {VT_CONCRETE | (u32)VT_NULLABLE, 1}, {VT_I32, 1},
+    };
+    DebugLocals *l = m->debug->locals;
+    expect(l[0].n==10 && l[0].nruns==6);
+    for (i32 k = 0; k<6 && k<l[0].nruns; k++) {
+        expect(l[0].runs[k].type==want[k].type && l[0].runs[k].n==want[k].n);
+    }
+    for (i32 i = 1; i < 3; i++) {
+        expect(!l[i].n && !l[i].nruns && !l[i].runs);
+    }
+
+    static char const *const bodies[4] = {
+        "\x02\x00\x0b", "\x04\x01\x01\x7f\x0b", "\x04\x01\x01\x6f\x0b",
+        "\x04\x01\x00\x7f\x0b",
+    };
+    for (i32 i = 0; i < 4; i++) {
+        UnitMod b = {unitbuf, 0, countof(unitbuf), 0};
+        for (i32 k = 0; k < 8; k++) {
+            umbyte(&b, (u8)WASMHDR[k]);
+        }
+        umvec(&b, 1, 1, "\x60\x01\x6f\x00", 4);
+        umvec(&b, 3, 40000, "\x00", 1);
+        umvec(&b, 10, 40000, bodies[i], bodies[i][0]+1);
+        umbegin(&b, 0);
+        for (i32 k = 0; k < 10; k++) {
+            umbyte(&b, (u8)"\x04name\x01\x03\x01\x00\x00"[k]);
+        }
+        umend(&b);
+        expect(b.len < b.cap);
+        swashm_LoadConfig conf = {0, SWASHM_LOAD_DEBUG | SWASHM_LOAD_NAMES};
+        swashm_Arena      perm = {unitperm, unitperm + countof(unitperm)};
+        swashm_Load       r    = swashm_load(&perm, swashm_Arena{},
+                                             swashm_Str{b.buf, b.len}, &conf);
+        expect(unitverdict(r, SWASHM_OK, ""));
+        iz used = perm.beg - unitperm;
+        expect(r.module && r.module->funcnames);
+        expect(used <= 80*b.len + SWASHM_LOAD_PERM_FIXED);
+        expect(80 < SWASHM_LOAD_PERM_PER_BYTE_DEBUG);
+    }
+}
+
 static void unit_storeinit()
 {
     swashm_Arena   region = storeregion(4<<20);
@@ -3798,6 +4003,8 @@ static void unit_store()
     unit_typetwins();
     unit_moduletypeof();
     unit_foreign();
+    unit_debugruns();
+    unit_debuglocals();
     unit_storeinit();
     unit_storeoom();
     unit_storecall();

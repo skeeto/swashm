@@ -2888,10 +2888,13 @@ each function in test builds:
   From M16 each probe is a pause point (`SUSPENDS`, in `PAUSES`), where
   the hook may suspend the exec: it has an offset map entry, and in a
   Code with reference maps a `RefMap`, so the collectors scan a frame
-  suspended there exactly (§6.14, §11.8). The worst case, an
+  suspended there exactly (§6.14, §11.8). The worst case for these, an
   adversarial GC module of 20,000 `nop`s, measured 39 B per module byte
   against the 96: about 12 B per site for the probe's offset map entry,
-  `RefMap` and `mapwasm`. In scratch the same maps and entries, as
+  `RefMap` and `mapwasm`. Functions of 4 input bytes take more. The
+  densest have a traced parameter, and so reference maps: 282 B each, 16
+  of them the `DebugLocals`, which is 71 B per byte, or 75 with
+  `SWASHM_LOAD_NAMES`. In scratch the same maps and entries, as
   their arrays double, cost about 40 B per probe, so a debug load's
   scratch rate is its own, 192 B per byte of the largest body
   (`SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG`) against 160 (§5.5). Two
@@ -3962,8 +3965,11 @@ from M16 while the exec is suspended (below):
   or before the frame's cell, by binary search. The innermost frame
   names the site's instruction at a site, and the faulting, throwing or
   charging one at other events; callers name their calls.
-- **Locals**: the body's locals vector, decoded from the kept bytes,
-  gives each local's type; slots follow the widths, values through
+- **Locals**: the load keeps each function's runs of declared locals
+  but the empty ones, and their sum (`DebugLocals`, by `debugruns` in
+  `module.cpp`: 16 bytes a function, 8 a run). A body may declare 3.8
+  million empty runs, and a stack hold thousands of its frames, so no
+  view decodes them. Slots follow the widths, values through
   `cvpublic(cvfromvt(...))` and `fromslots`.
 - **The operand stack**: `vstackat` (`valid.cpp`) validates and
   translates the body again with a `Loader` on the caller's scratch,
@@ -4608,7 +4614,7 @@ contract).
 | `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected; M14's three `PROBE` cases |
 | `unit_fuel.inc` | charge sites, `FUEL` splits, `need`, slices, interrupts |
-| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks; 1,024 linker names of one 0.5.0 hash (`unit_linkcollide`); a module's types registered by a call per import (`unit_typeonce`, `unit_typemap`), two modules of types of one hash (`unit_typetwins`), and a type's index found again (`unit_moduletypeof`, `unit_foreign`) |
+| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks; 1,024 linker names of one 0.5.0 hash (`unit_linkcollide`); a module's types registered by a call per import (`unit_typeonce`, `unit_typemap`), two modules of types of one hash (`unit_typetwins`), and a type's index found again (`unit_moduletypeof`, `unit_foreign`); the debug views' locals (`unit_debugruns`, `unit_debuglocals`) |
 | `unit_memref.inc` | the memory, table, reference, global, select and copy handlers, and `bulk.cpp`, on hand-linked IR |
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
@@ -16140,3 +16146,13 @@ Additions from the review of this design, binding on implementers:
     store had from elsewhere (§7.10, with what else was weighed): 3 ns,
     or 0.3 µs where all 200,000 are such. `unit_moduletypeof`,
     `unit_foreign`.
+  - **The debug views decoded a function's declared locals for every
+    frame**, since M14: `swashm_debugframes` to count them, which took 1 s
+    for 200 frames of a body with 3.8 million empty runs,
+    `swashm_debuglocals` and `swashm_debugfunc`. Now a debug load keeps
+    the runs that aren't empty and their sum (§7.10), and the 200 frames
+    take under 0.1 ms. The densest module, of functions of 4 bytes with a
+    traced parameter, takes 71 B per byte (67 before), or 75 with names,
+    of the 96 that a debug load may. `swashm_debugstack` still goes through
+    the locals, as it validates the body again up to the frame's
+    instruction. `unit_debugruns`, `unit_debuglocals`.

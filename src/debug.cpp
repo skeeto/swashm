@@ -436,39 +436,6 @@ static iz dbgframeoffset(DbgFrame *f)
     return m->debug ? dbgoffset(m, f->code, cell) : offsetat(f->code, cell);
 }
 
-// A 2.0 or 3.0 value type, for a validated body's locals.
-static ValType dbgvaltype(swashm_Module *m, Reader *r)
-{
-    if (m->features & SWASHM_F_FUNCREFS) {
-        return readvaltype(r, m->features);
-    }
-    u32 b = readbyte(r);
-    return b==HT_FUNC || b==HT_EXTERN ? b|VT_NULLABLE : b;
-}
-
-// The declared locals' runs of a debug module's defined function i: a
-// reader at its count of runs.
-static Reader dbglocals(swashm_Module *m, i32 i, Err *err)
-{
-    ModuleDebug *g = m->debug;
-    u8          *b = g->bytes + g->body[i];
-    return Reader{b, b + g->size[i], g->bytes, err};
-}
-
-// The count of a debug module's defined function i's declared locals.
-static i64 dbgnlocals(swashm_Module *m, i32 i)
-{
-    Err    err  = {};
-    Reader r    = dbglocals(m, i, &err);
-    u32    runs = readu32(&r);
-    i64    n    = 0;
-    for (u32 k = 0; k<runs && !err.status; k++) {
-        n += readu32(&r);
-        dbgvaltype(m, &r);
-    }
-    return err.status ? 0 : n;
-}
-
 // A value of a debug frame's slots: its module's type t, through the
 // instance's canonical types.
 static swashm_Val dbgval(swashm_Instance *inst, ValType t, u64 *slots)
@@ -501,7 +468,7 @@ static void dbgpublic(DbgFrame *f, swashm_DebugFrame *d)
     d->debug = m->debug != 0;
     if (dbgmodule(f)) {
         d->nlocals = m->types[m->functypes[i]].nparams +
-                     (i32)dbgnlocals(m, i - m->nfuncimports);
+                     m->debug->locals[i-m->nfuncimports].n;
     }
 }
 
@@ -633,7 +600,7 @@ swashm_DebugFunc swashm_debugfunc(swashm_Module *m, int funcidx)
     r.size    = g->size[i];
     r.start   = g->start[i];
     r.nparams = m->types[t].nparams;
-    r.nlocals = r.nparams + (i32)dbgnlocals(m, i);
+    r.nlocals = r.nparams + g->locals[i].n;
     return r;
 }
 
@@ -721,20 +688,14 @@ swashm_Size swashm_debuglocals(swashm_Exec *x, swashm_Size frame,
         }
         slot += vtwidth(t->vals[k]);
     }
-    Err    err  = {};
-    Reader r    = dbglocals(m, i, &err);
-    u32    runs = readu32(&r);
-    for (u32 k = 0; k<runs && !err.status; k++) {
-        u32     count = readu32(&r);
-        ValType vt    = dbgvaltype(m, &r);
-        for (u32 j = 0; j<count && !err.status; j++, n++) {
-            if (n < cap) {
-                vals[n] = dbgval(inst, vt, a.f.fp+slot);
-            }
-            slot += vtwidth(vt);
+    DebugLocals l = m->debug->locals[i];
+    for (i32 k = 0; k<l.nruns && n<cap; k++) {
+        for (i32 j = 0; j<l.runs[k].n && n<cap; j++) {
+            vals[n++] = dbgval(inst, l.runs[k].type, a.f.fp+slot);
+            slot += vtwidth(l.runs[k].type);
         }
     }
-    return err.status ? -1 : n;
+    return t->nparams + l.n;
 }
 
 swashm_Size swashm_debugstack(swashm_Exec *x, swashm_Size frame,
