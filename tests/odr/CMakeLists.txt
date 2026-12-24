@@ -29,7 +29,7 @@ file(WRITE "${dir}/a.cpp" "struct Arena { char *beg, *end; };\n"
 file(WRITE "${dir}/b.cpp" "struct Arena { char *beg, *end; int n; };\n"
   "int len(Arena *);\n"
   "int main() { char b[4]; Arena a = {b, b+1, 2}; return len(&a) - 1 + a.n - 2; }\n")
-try_compile(canary
+try_compile(canary "${dir}/build"   # a directory: for CMake before 3.25
   SOURCES "${dir}/a.cpp" "${dir}/b.cpp"
   COMPILE_DEFINITIONS -flto -g
   LINK_OPTIONS -flto ${odrflags}

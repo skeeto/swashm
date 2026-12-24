@@ -17004,3 +17004,7 @@ Additions from the review of this design, binding on implementers:
     is true for a variable that isn't: the search began at `/`. Now an
     unset variable means the tree's own conversion, and the target fails
     if that isn't there. CTest `fuzz-seeds-missing`.
+  - **The `odr` test needed CMake 3.25**, where the project says 3.21:
+    its `try_compile` had no directory of its own. With one, 3.22.1
+    configures and builds it with GCC for Linux. On a Mac a CMake that
+    old can't do GCC's link-time optimization, so it skips the test.
