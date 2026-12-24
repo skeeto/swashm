@@ -30,9 +30,10 @@
 //   so altprologue gives the prologue the other ways too, so that the
 //   stack runs out on them: through a table, through the peer and back,
 //   and to a host function.
-// - The twin: return_call and return_call_indirect cost 1 and end their
-//   region (§6.6), as return does (smith.cpp's endsregion); the
-//   callee's entry pays its own region, as after a call.
+// - The twin: return_call and return_call_indirect cost 1 and what they
+//   carry, and end their region (§6.6), as return does (smith.cpp's
+//   regioncosts); the callee's entry pays its own region, as after a
+//   call.
 // - The peer (PEER, with tail calls): a fixed module, generated here and
 //   instantiated by the harness in the same store before a module that
 //   imports from "peer", so that calls and tail calls cross instances.

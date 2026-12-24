@@ -929,9 +929,10 @@ void swashm_abandon(swashm_Exec *);
 // exception in swashm_Result.exn, discarding the call's frames like a
 // trap; it is never resumable. Traps are never caught. Fuel: a throw
 // pays a unit for every frame it passes and every catch clause it
-// examines, the landing's cost, an exception object's bytes / 32 when
-// one is made (a catch_ref, catch_all_ref or uncaught throw), and the
-// collections it caused, work / 8; then it continues at the catch. One
+// examines, the landing's cost, with a unit for every 4 slots of values
+// caught, an exception object's bytes / 32 when one is made (a
+// catch_ref, catch_all_ref or uncaught throw), and the collections it
+// caused, work / 8; then it continues at the catch. One
 // fuel can't pay stops with SWASHM_OUTOFFUEL before anything changes,
 // resumable as any stop, except a rethrow at a host call site, which
 // can't rerun the host function and so ends the call, not resumable.

@@ -619,7 +619,7 @@ static i32 unit_xcall(XT *x, i32 f, u64 *args, i32 nargs, u64 limit)
 struct XRes {                   // one run's outcome
     i32 status;
     u64 fuel;
-    u64 vals[4];
+    u64 vals[8];
     u32 maxcharge;
 };
 

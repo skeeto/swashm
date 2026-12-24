@@ -7,7 +7,8 @@
 // the Wasm instructions it executes (§6.6), and plain against optimized
 // (§6.12). Covered: loops, branches taken and not, br_table, calls with
 // their zeroing, traps mid-chain (the chain is prepaid), FUEL splits at
-// the 65,535 boundary, loop labels near it, and stops at a fuel limit.
+// the 65,535 boundary, loop labels and carried values near it, and stops
+// at a fuel limit.
 // Owner: M2 xlat.
 //
 // This is free and unencumbered software released into the public domain.
@@ -268,7 +269,8 @@ static void unit_ftraps()
 
 // FUEL splits: a chain of up to 65,535 needs none; one more splits it.
 // A loop label bound near the boundary; a forward label's chain across
-// splits.
+// splits; instructions that cost more than a unit, for the values they
+// carry.
 static void unit_fsplits()
 {
     XT *x = &unit_xt;
@@ -348,6 +350,36 @@ static void unit_fsplits()
     XRes o = unit_xboth(x, 1, f, 1, 0, f, 1, 2 + 70000 + 1);
     expect(o.maxcharge <= 65535);
     expect(unit_xcount(x->codes + 1, IR_FUEL) == 1);
+
+    // 8 results at the boundary: carried by the function's end, 2 units,
+    // and before it by a br_if to the function's label, 3, taken or not.
+    // The split comes before the instruction whose units don't all fit
+    for (i32 m = 65520; m <= 65532; m++) {
+        for (i32 k = 0; k < 2; k++) {
+            b = {buf, 0, countof(buf)};
+            unit_xb(&b, 0x00);
+            unit_xnops(&b, m);
+            for (u8 v = 1; v <= 8; v++) {
+                unit_xb(&b, 0x41);
+                unit_xb(&b, v);
+            }
+            u8 br[] = {0x20, 0x00, 0x0d, 0x00};
+            unit_xbn(&b, br, k ? countof(br) : 0);
+            unit_xb(&b, 0x0b);
+            unit_xinit(x);
+            unit_vtype(&x->t, 0, "i:iiiiiiii");
+            x->bodies[1] = buf;
+            x->lens[1]   = b.len;
+            u64 want[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            i32 region  = m + 8 + (k ? 1 + 3 : 2);
+            for (u64 a = 0; a <= (u64)k; a++) {
+                i64 total = region + (k && !a ? 2 : 0);
+                o = unit_xboth(x, 1, &a, 1, 0, want, 8, total);
+                expect(o.maxcharge <= 65535);
+                expect(unit_xcount(x->codes+1, IR_FUEL) == (region>65535));
+            }
+        }
+    }
 }
 
 static void unit_fuel()

@@ -8,6 +8,8 @@
 # moves with the fuel schedule, a message or a result. An intended
 # change copies the build tree's spec2-canon.digest over this file,
 # keeping these comments, and says in its commit which lines moved and why.
+# After 0.5.0: carried values cost a unit per 4 slots (design 6.6): func
+# moved, whose large-sig returns 16, and the total.
 address: digest: ac39914ddda3d7b5 commands 259
 align: digest: b64ddcfbdc48d23c commands 116
 binary-leb128: digest: cc0c40be7bd00eb7 commands 91
@@ -39,7 +41,7 @@ float_literals: digest: e8babe979d0d82ab commands 101
 float_memory: digest: 44c6b4388c6c6cbd commands 90
 float_misc: digest: 5cbf465aef6043a1 commands 471
 forward: digest: 007872f092ff81c7 commands 5
-func: digest: f6fb7cb00b790f5d commands 149
+func: digest: 324092a557a757a9 commands 149
 func_ptrs: digest: 26289ed220a25422 commands 36
 global: digest: a25ef0333e66215b commands 107
 i32: digest: 824e71f665a7fc92 commands 458
@@ -156,4 +158,4 @@ utf8-custom-section-id: digest: c0b576a30c0422af commands 176
 utf8-import-field: digest: 2a769fdd8d7f40e6 commands 176
 utf8-import-module: digest: 30bdd943f58664fa commands 176
 utf8-invalid-encoding: digest: 4606e51fac5ac546 commands 0
-total: digest 89ef23981d16b0e7 files 148
+total: digest 2291231fe9627919 files 148

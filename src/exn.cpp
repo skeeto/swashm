@@ -975,8 +975,12 @@ static i32 unwind(swashm_Exec *x, i32 how)
         x->debt = 0;
         return SWASHM_OOM;
     }
-    i64 cost = l.work + (cl ? cl->br.br.cost : 0) + size/EXN_BYTEFUEL +
-               x->debt;
+    i32 n    = tag->type->pslots;
+    i32 vals = !cl                    ? 0 :         // as a branch's (§6.6)
+               cl->kind==CL_CATCH     ? n :
+               cl->kind==CL_CATCHREF  ? n + 1 : 0;
+    i64 cost = l.work + (cl ? cl->br.br.cost : 0) + vals/4 +
+               size/EXN_BYTEFUEL + x->debt;
     if (cost>x->fuel && x->dbghook && dbgfuel(x, cost)==SWASHM_INTERRUPTED) {
         x->debt = 0;                    // M14: aborted, the call ends
         return SWASHM_INTERRUPTED;
@@ -1010,7 +1014,6 @@ static i32 unwind(swashm_Exec *x, i32 how)
         x->exn = word;
         return SWASHM_EXCEPTION;
     }
-    i32  n  = tag->type->pslots;
     u64 *to = l.fp + cl->br.br.x;
     switch (cl->kind) {
     case CL_CATCH:

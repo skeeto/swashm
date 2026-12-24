@@ -7675,6 +7675,108 @@ static void m16loadbound(void)
     free(m.data);
 }
 
+// A region split (§6.6) where a function returns GC references: the
+// FUEL is a stop like any other, so other calls may collect there, which
+// moves the objects, before a resume. n nops put the split before each
+// of "pick"'s last instructions, and before its end, which costs a unit
+// for the 4 slots it carries. The module:
+//   (type $s (struct (field i32)))  (type $junk (array i32))
+//   "pick" v: a dead $junk, n nops, then its results: $s of v, $s of
+//   v + 1 (local.tee 1), and local 1 twice, pending when the end comes;
+//   "churn" and "get" as in ownrec.wat above
+static void test_fuelsplit(void)
+{
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    static unsigned char head[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x1d, 0x05,
+        0x5f, 0x01, 0x7f, 0x00, 0x5e, 0x7f, 0x00,
+        0x60, 0x01, 0x7f, 0x04, 0x63, 0x00, 0x63, 0x00, 0x63, 0x00, 0x63,
+        0x00, 0x60, 0x00, 0x00, 0x60, 0x01, 0x63, 0x00, 0x01, 0x7f,
+        0x03, 0x04, 0x03, 0x02, 0x03, 0x04,
+        0x07, 0x16, 0x03, 0x04, 0x70, 0x69, 0x63, 0x6b, 0x00, 0x00, 0x05,
+        0x63, 0x68, 0x75, 0x72, 0x6e, 0x00, 0x01, 0x03, 0x67, 0x65, 0x74,
+        0x00, 0x02,
+    };
+    static unsigned char pick1[] = {
+        0x01, 0x01, 0x63, 0x00, 0x41, 0xd5, 0xaa, 0x15, 0x41, 0xe4, 0x00,
+        0xfb, 0x06, 0x01, 0x1a,
+    };
+    static unsigned char pick2[] = {
+        0x20, 0x00, 0xfb, 0x00, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6a, 0xfb,
+        0x00, 0x00, 0x22, 0x01, 0x20, 0x01, 0x20, 0x01, 0x0b,
+    };
+    static unsigned char tail[] = {
+        0x1f, 0x01, 0x01, 0x7f, 0x03, 0x40, 0x41, 0xd5, 0xaa, 0x15, 0x41,
+        0xe8, 0x07, 0xfb, 0x06, 0x01, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x6a,
+        0x22, 0x00, 0x41, 0xc0, 0x02, 0x49, 0x0d, 0x00, 0x0b, 0x0b,
+        0x08, 0x00, 0x20, 0x00, 0xfb, 0x02, 0x00, 0x00, 0x0b,
+    };
+    enum { FIXED = 4 + 9 + 1 };         // pick's units but for the nops
+    M16Bytes m   = m16bytes(1<<17);
+    M16Bytes b   = m16bytes(1<<17);
+    M16Bytes mem = m16bytes(8<<20);     // each store's region in turn
+    for (int n = 65535 - FIXED; n <= 65535; n++) {
+        swashm_Size size = COUNT(pick1) + n + COUNT(pick2);
+        m.len = b.len = 0;
+        m16put(&b, 3, 1);
+        m16uleb(&b, size);
+        memcpy(b.data+b.len, pick1, sizeof(pick1));
+        b.len += COUNT(pick1);
+        m16put(&b, 0x01, n);
+        memcpy(b.data+b.len, pick2, sizeof(pick2));
+        b.len += COUNT(pick2);
+        memcpy(b.data+b.len, tail, sizeof(tail));
+        b.len += COUNT(tail);
+        memcpy(m.data, head, sizeof(head));
+        m.len = COUNT(head);
+        m16section(&m, 10, &b);
+
+        swashm_Module *mod = load(m.data, m.len);
+        swashm_Arena   r   = {(char *)mem.data, (char *)mem.data + mem.cap};
+        swashm_Store  *s   = swashm_newstore(&r, 0);
+        swashm_Exec   *x   = s ? swashm_newexec(s, 0) : 0;
+        swashm_Exec   *x2  = s ? swashm_newexec(s, 0) : 0;
+        EXPECT(mod && x && x2);
+        if (!mod || !x || !x2) {
+            break;
+        }
+        swashm_Result    res  = swashm_instantiate(x, mod, 0, 0);
+        swashm_Instance *inst = res.instance;
+        EXPECT(res.status == SWASHM_OK);
+
+        // It stops at its entry, at the $junk, which costs more than
+        // nothing as no $s does, and at the split if there is one
+        swashm_Val v      = i32v(1000 + n);
+        swashm_Val out[4] = {i32v(0), i32v(0), i32v(0), i32v(0)};
+        int        stops  = 0;
+        long long  spent  = 0;
+        swashm_setfuel(x, 0);
+        res = swashm_call(x, exportfunc(inst, "pick"), &v, 1, out, 4);
+        for (; res.status==SWASHM_OUTOFFUEL && stops<9; stops++) {
+            EXPECT(res.resumable && swashm_fuel(x)==0 && res.need<=65535);
+            swashm_Result c = swashm_call(x2, exportfunc(inst, "churn"),
+                                          0, 0, 0, 0);
+            EXPECT(c.status == SWASHM_OK);
+            spent += res.need;
+            swashm_setfuel(x, res.need);
+            res = swashm_resume(x);
+        }
+        EXPECT(res.status==SWASHM_OK && swashm_fuel(x)==0);
+        EXPECT(stops == 2 + (n+FIXED > 65535));
+        EXPECT(spent > n+FIXED);
+        for (int i = 0; i < 4; i++) {
+            swashm_Val f = i32v(0);
+            res = m9call(x2, inst, "get", out+i, 1, &f);
+            EXPECT(res.status==SWASHM_OK && f.as.i32==1000+n+!!i);
+        }
+    }
+    free(m.data);
+    free(b.data);
+    free(mem.data);
+}
+
 static void test_m16(void)
 {
     EXPECT(SWASHM_DEBUGSTOP==SWASHM_YIELDED+1 &&
@@ -7781,6 +7883,7 @@ int main(void)
     test_m13();
     test_m14();
     test_m16();
+    test_fuelsplit();
     test_exec();
     test_v128();
     test_nest();

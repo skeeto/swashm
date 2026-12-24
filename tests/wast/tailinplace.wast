@@ -184,7 +184,7 @@
 (assert_return (invoke "collatz" (i64.const 27) (i32.const 7) (i32.const 0)
                                  (i32.const 1))
                (i32.const 0xea49223e))
-(assert_return (invoke "collatz-fuel" (i64.const 27)) (i64.const 3757))
+(assert_return (invoke "collatz-fuel" (i64.const 27)) (i64.const 3979))
 (assert_return (invoke "vrec" (i32.const 0))
                (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4))
 (assert_return (invoke "vrec" (i32.const 3))

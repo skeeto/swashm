@@ -86,7 +86,9 @@
 //     global.set $count (i64.add (global.get $count) (i64.const k))
 // where k counts the original non-free instructions of the region (the
 // entry region also the locals zeroing, zcount/4, where zcount counts
-// slots: two per v128 local), computed from the Wasm structure alone:
+// slots: two per v128 local) and n/4 for the n slots of values that a
+// branch, a return, a tail call or the function's end carries
+// (regioncosts), computed from the Wasm structure alone:
 // regions end at if, br_if, br, br_table, return, unreachable, else and
 // the tail calls, and start at function entry, after if, br_if and else,
 // at a loop's start when some branch targets it, and after the end of a
@@ -1369,27 +1371,82 @@ static b32 endsregion(i32 op)
     return 0;
 }
 
-// The cost of the region starting at each active mark: its non-free
-// instructions up to the end of the region or the next active mark.
-static i64 *regioncosts(Func *f, Arena *a)
+static i32 seqslots(u8 *t, i32 n)
 {
-    i64 *cost = alloc<i64>(a, f->nmarks + 1);
-    i32  open = -1;
+    i32 r = 0;
+    for (i32 i = 0; i < n; i++) {
+        r += slots(t[i]);
+    }
+    return r;
+}
+
+// The slots that the label of a block, loop, if or try_table takes
+static i32 labelslots(Module *m, Ins *in)
+{
+    if (in->k >= 0) {
+        Type *t = m->types + in->k;
+        return in->op==0x03 ? seqslots(t->p, t->np) : seqslots(t->r, t->nr);
+    } else if (in->op==0x03 || in->k==-64) {
+        return 0;
+    }
+    return slots((u8)(in->k + 0x80));
+}
+
+// The cost of the region starting at each active mark: its non-free
+// instructions up to the end of the region or the next active mark, and
+// a unit for every 4 slots of the values that each carries: to a
+// branch's label, taken or not; a function's results, at a return or at
+// its end; a tail call's parameters or results, whichever are more.
+static i64 *regioncosts(Module *m, Func *f, Arena *a)
+{
+    i64  *cost = alloc<i64>(a, f->nmarks + 1);
+    i32   open = -1;
+    Type *ft   = m->types + f->type;
+    i32   ctl[MAXDEPTH+1];                  // the slots each label takes
+    i32   nctl = 0;
+    ctl[nctl++] = seqslots(ft->r, ft->nr);
     for (i32 i = 0; i < f->len; i++) {
-        Ins *in = f->code + i;
-        if (in->op == OP_MARK) {
+        Ins  *in    = f->code + i;
+        i32   moved = 0;
+        Type *t     = 0;
+        switch (in->op) {
+        case OP_MARK:
             if (f->active[in->a]) {
                 open = in->a;
             }
-        } else if (nonfree(in->op)) {
-            if (open >= 0) {
-                cost[open]++;
+            break;
+        case 0x02: case 0x03: case 0x04: case 0x1f:
+            affirm(nctl < countof(ctl));
+            ctl[nctl++] = labelslots(m, in);
+            break;
+        case 0x0b:
+            moved = --nctl ? 0 : ctl[0];
+            break;
+        case 0x0c: case 0x0d: case 0xd5: case 0xd6: case 0xfb18: case 0xfb19:
+            moved = ctl[nctl-1-in->a];
+            break;
+        case 0x0e:
+            moved = ctl[nctl-1-f->labels[in->k+in->a]];
+            break;
+        case 0x0f:
+            moved = ctl[0];
+            break;
+        case 0x12: case 0x13: case 0x15:
+            t     = in->op==0x12 ? functype(m, in->a) : m->types + in->a;
+            moved = seqslots(t->p, t->np);
+            if (moved < seqslots(t->r, t->nr)) {
+                moved = seqslots(t->r, t->nr);
             }
-            if (endsregion(in->op)) {
-                open = -1;
-            }
+            break;
+        }
+        if (open >= 0) {
+            cost[open] += nonfree(in->op) + moved/4;
+        }
+        if (nonfree(in->op) && endsregion(in->op)) {
+            open = -1;
         }
     }
+    affirm(!nctl);
     return cost;
 }
 
@@ -1480,7 +1537,7 @@ static void putbody(Buf *out, Module *m, Func *f, b32 twin, Arena scratch)
     for (i32 i = 0; i < f->nlocals; i++) {
         zcount += slots(f->locals[i]);
     }
-    i64 *cost = twin ? regioncosts(f, &scratch) : 0;
+    i64 *cost = twin ? regioncosts(m, f, &scratch) : 0;
     for (i32 i = 0; i < f->len; i++) {
         Ins *in = f->code + i;
         if (in->op == OP_MARK) {

@@ -653,8 +653,9 @@ region on 32-bit hosts (`-r`); its tests run both.
 ## 5. Fuel and slices
 
 Every exec has fuel, which Wasm spends at about one unit per
-instruction, by a fixed schedule (`SWASHM_FUELVERSION`): the same module
-and inputs always spend the same fuel, on every host. A new exec has
+instruction, and per 32 bytes that one moves, by a fixed schedule
+(`SWASHM_FUELVERSION`): the same module and inputs always spend the same
+fuel, on every host. A new exec has
 `SWASHM_FUELMAX`, 2^62, which is unlimited in practice.
 
 When the fuel can't pay for the next step, the call stops with

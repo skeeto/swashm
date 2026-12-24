@@ -2344,12 +2344,14 @@ release; what changed from 1, 0.5.0's, follows the table):
 | every Wasm instruction | 1 |
 | `block`, `loop`, `else`, `end`, `try_table` | 0 |
 | a call's locals zeroing | zcount / 4, folded into the callee's entry cost |
+| the values that a branch, `return`, `return_call*` or a function's `end` carries | + n / 4 slots, a `v128` two: what the label takes, whether or not the branch is taken; the function's results; the callee's parameters or its results, whichever are more |
 | `memory.fill`, `memory.copy`, `memory.init` | + n / 32 bytes, after the bounds checks and before any work |
 | `table.fill`, `table.copy`, `table.init` | + n / 4 elements, after the bounds checks and before any work |
 | `memory.grow` | + 2048 per page, after the limit check and before allocating; kept if the allocation fails (§3.5) |
 | `table.grow` | + n / 4, likewise |
 | a host function | the call instruction only; the host charges more with `swashm_charge` |
 | throw (3.0) | frames passed + clauses examined, before unwinding |
+| the values that a catch's label takes (3.0) | + n / 4 slots, in the throw's charge |
 | exception object (3.0) | + bytes / 32 when one is allocated |
 | collection (3.0) | its work / 8, as debt, paid in the charge of the throw that caused it (§11.7) |
 | GC object (M11) | + bytes / 32 when one is allocated, before it is written |
@@ -2364,7 +2366,9 @@ Divisions round down.
 **Version 2** changes only what these cost:
 - a collection: its root words count the GC references whose types lie in
   the rec group of the function or tag type that holds them. Version 1
-  left them out, and didn't trace them (§11.8).
+  left them out, and didn't trace them (§11.8);
+- the values that a branch, a return, a tail call or a catch carries,
+  from 4 slots on. In version 1 they were free, all 16 KB of them.
 
 **Regions are Wasm basic blocks.** A region is a maximal run of
 instructions entered only at its first instruction and left only at its
@@ -2375,9 +2379,10 @@ last. It ends:
   `unreachable`, `throw`, `return_call*`);
 - before a label that some branch targets.
 
-Calls do not end regions. `cost(R)` is its number of non-free
-instructions, and `chain(R)` is `cost(R)` plus, when R falls into a
-targeted label without branching, the chain from that label.
+Calls do not end regions. `cost(R)` is what its instructions cost, but
+for charges that depend on an operand, and `chain(R)` is `cost(R)` plus,
+when R falls into a targeted label without branching, the chain from that
+label.
 
 **Every edge into a chain carries its cost**:
 
@@ -2395,8 +2400,8 @@ both fall-through and branches needs no `FUEL` dispatch; this fixes
 safe's 12.2% overhead on fib.
 
 **Consequences:**
-- **Exactness.** A call that completes consumes exactly its non-free
-  Wasm instructions plus dynamic charges. A trap, exception or stop
+- **Exactness.** A call that completes consumes exactly what the table
+  says of the instructions it executes. A trap, exception or stop
   forfeits the prepaid rest of the chains it abandons.
 - **Version stability.** Regions are defined on Wasm, so fusion, imm
   forms and the plain mode don't change any charge. Both translations of
@@ -2409,11 +2414,11 @@ safe's 12.2% overhead on fib.
   trivially.
 
 **The translator's charge sites** (`xlat.cpp`) work as follows:
-- `acc` counts non-free instructions in translation order. `open` holds
-  the sites paying for the current chain, each with the `acc` at which it
-  opened.
-- **Each non-free instruction** increments `acc`. When `acc` minus the
-  oldest open base would reach 65,536, a `FUEL` is emitted: open sites
+- `acc` counts units in translation order. `open` holds the sites paying
+  for the current chain, each with the `acc` at which it opened.
+- **Each non-free instruction** adds 1 to `acc`, and a quarter of the
+  slots it carries, before it emits anything. When `acc` minus the oldest
+  open base would reach 65,536, a `FUEL` is emitted first: open sites
   close there, and the `FUEL` cell's site opens.
 - **Closing**, after a conditional branch or an unconditional transfer:
   each open site receives `acc - base`, and each loop label bound in this
@@ -4582,14 +4587,15 @@ so agents extend it in parallel) turns input bytes into a valid module:
   and it exports everything.
 - **The instrumented twin** is the same module with
   `global.set $count (i64.add (global.get $count) (k))` at the start of
-  every region, where k counts the region's original non-free
-  instructions under §6.6's rules. smith computes k from the Wasm
-  structure, sharing no code with `xlat.cpp`. For a completed call the
+  every region, where k is what the region's original instructions cost
+  under §6.6's rules. smith computes k from the Wasm structure, sharing
+  no code with `xlat.cpp`. For a completed call the
   twin's counter must equal the fuel the original consumed. When
   anything threw (3.0: the twin counts its throws in an exported
   `throws` global, the harness the host's), a throw's charge beyond
-  its landing's region (§11.7: frames passed, clauses examined, object
-  bytes, collection debt) is not the twin's to count, but each throw's
+  its landing's region (§11.7: frames passed, clauses examined, values
+  caught, object bytes, collection debt) is not the twin's to count, but
+  each throw's
   search costs at least a unit, so the counter plus the throws must be
   at most the fuel consumed.
 - smith also encodes modules for the hand-written binary tests (§9.2).
@@ -5863,8 +5869,9 @@ only the last changes program state:
    (`throw` creates none). Allocation may collect, which changes no
    program state and adds its work to `x->debt`. No room even then:
    `SWASHM_OOM`.
-3. **Charge** work + the clause's cost + (an object's bytes / 32 when
-   one is needed) + `x->debt`, all at once. If the fuel can't pay, the
+3. **Charge** work + the clause's cost + a unit for every 4 slots its
+   label takes + (an object's bytes / 32 when one is needed) + `x->debt`,
+   all at once. If the fuel can't pay, the
    exec stops with `SWASHM_OUTOFFUEL`, `need` set, and `ip` still at the
    throw. The stop keeps the search's result and the debt in the exec,
    so resuming charges without searching again (a failed attempt costs
@@ -15646,3 +15653,17 @@ Additions from the review of this design, binding on implementers:
     words count as roots, hence `SWASHM_FUELVERSION` 2, but no digest
     moved. `tests/wast/gc/recgroup.wast`, and `test_ownrec` in
     `tests/api.c`.
+  - **Values carried by a branch were free.** A branch, a return, a tail
+    call or a catch moves up to 2,000 slots, 1,000 `v128`s, for the one
+    unit of its instruction: 400 functions that each return so many ran
+    61 ns a unit, and a loop with as many parameters 32, so a slice of
+    2^20 units kept an interrupt waiting for 64 ms. n slots now cost
+    n / 4 more (§6.6), as `memory.copy` pays for 32 bytes, and the two
+    run 0.8 and 0.3 ns a unit. The types alone decide: whether values
+    move at all depends on the translation, which fuel must not show. So
+    a `br_if` pays when it isn't taken too, which no compiler's code
+    should notice: below 4 slots nothing changes. A function's `end` can
+    now split a region, a new place for a stop, with the results in hand.
+    `tests/wast/fuelmove.wast`, `gc/fuelmove.wast` and `eh/fuel.wast`,
+    `unit_fsplits`, `test_fuelsplit` in `tests/api.c`, and the twin
+    (§9.5), which counts it from the Wasm's own labels.

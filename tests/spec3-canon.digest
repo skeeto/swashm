@@ -44,6 +44,8 @@
 # never released as frozen).
 # After 0.5.0: SWASHM_FUELVERSION 2, since collections trace and count
 # references into a type's own rec group (design 11.8); no line moved.
+# Then carried values, a unit per 4 slots (design 6.6): func moved, and
+# gc/type-subtyping, for functions of 16, 8 and 4 results, and the total.
 address: digest: ace9aeb0ff3cc2e8 commands 259
 align: digest: c35d6330714e4afb commands 119
 annotations: digest: 24222ce1f0c6d75e commands 10
@@ -90,7 +92,7 @@ float_literals: digest: e8babe979d0d82ab commands 101
 float_memory: digest: 44c6b4388c6c6cbd commands 90
 float_misc: digest: 5cbf465aef6043a1 commands 471
 forward: digest: 007872f092ff81c7 commands 5
-func: digest: bd2543a89236a4ed commands 152
+func: digest: 85a36dcaebf35509 commands 152
 func_ptrs: digest: 26289ed220a25422 commands 36
 gc/array: digest: 78801483d4b221be commands 54
 gc/array_copy: digest: 9fa725e1352a72d9 commands 35
@@ -108,7 +110,7 @@ gc/ref_cast: digest: 73448aca92f928af commands 45
 gc/ref_eq: digest: a5d6291908b87da7 commands 89
 gc/ref_test: digest: 23dad3e8bc8ba7ec commands 71
 gc/struct: digest: 39df568429c0ece7 commands 29
-gc/type-subtyping: digest: 425256d017ec0139 commands 106
+gc/type-subtyping: digest: ce2d2cbaa1603c7a commands 106
 global: digest: 167f4a414e67fdeb commands 120
 i32: digest: 1283e0c8b8bdd32c commands 458
 i64: digest: 7e0a75c815df6b9f commands 414
@@ -302,4 +304,4 @@ utf8-custom-section-id: digest: c0b576a30c0422af commands 176
 utf8-import-field: digest: 2a769fdd8d7f40e6 commands 176
 utf8-import-module: digest: 30bdd943f58664fa commands 176
 utf8-invalid-encoding: digest: 4606e51fac5ac546 commands 0
-total: digest ce05446b5ffeaedc files 258
+total: digest e1fc7c6528404f10 files 258

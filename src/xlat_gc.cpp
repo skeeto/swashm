@@ -431,7 +431,7 @@ static void xbrcast(Xlat *x, i32 wop, Ctl *target, ValType from, ValType to)
         return;
     }
     xpeak(x, x->top);
-    xtick(x);
+    xtickn(x, xcarried(x, target, 0));
     b32      fail = wop == WOP_BRONCASTFAIL;
     b32      null = (to & VT_NULLABLE) != 0;
     b32      fits = xgcfits(x, from, to);

@@ -11,12 +11,13 @@
 // (x->plain) turns all of that off and charges the same fuel (§6.12).
 //
 // Fuel (§6.6). acc counts non-free instructions in translation order,
-// one per ticking hook. The open sites pay for the current chain: each
-// receives acc - base when the chain closes, at a conditional branch or
-// an unconditional transfer, or at a FUEL split when the chain would
-// pass 65,535. A loop label bound while the open chain is that full
-// splits first, so its chain, and so every backward edge, costs at
-// least 1.
+// one per ticking hook, and one for every 4 slots of values that a
+// branch, a return or a tail call carries. The open sites pay for the
+// current chain: each receives acc - base when the chain closes, at a
+// conditional branch or an unconditional transfer, or at a FUEL split
+// when the chain would pass 65,535. A loop label bound while the open
+// chain is that full splits first, so its chain, and so every backward
+// edge, costs at least 1.
 //
 // Translator-dead code: after an unconditional transfer, until a label
 // that some edge reaches binds, hooks emit nothing, and xblock marks the
@@ -60,7 +61,7 @@ struct Xstate {
     i32       last, prev;       // the last two instructions' cells, -1
                                 //   if a label bound after them
     b32       dead;             // translator-dead: emit nothing
-    u32       acc;              // non-free instructions so far (§6.6)
+    u32       acc;              // units so far (§6.6)
     Site     *open;             // the sites paying for the current chain
     u32       openbase;         // their oldest base
     Xframe   *loops;            // loop labels bound in the current chain
@@ -451,18 +452,32 @@ static void xsplit(Xlat *x)
     xopen(x, xsite(x, c+1, SITE_FUEL));
 }
 
-// Count one non-free instruction (§6.6), splitting the chain first if
-// it would pass the u16 costs.
-static void xtick(Xlat *x)
+// Add n units to the chain (§6.6), splitting it first if it would pass
+// the u16 costs: at a hook's start, before it emits anything.
+static void xcharge(Xlat *x, i32 n)
 {
     Xstate *t = x->t;
     if (t->dead) {
         return;
     }
-    if (t->acc+1 - t->openbase > 65535) {
+    if (t->acc+(u32)n - t->openbase > 65535) {
         xsplit(x);
     }
-    t->acc++;
+    t->acc += (u32)n;
+}
+
+// Count one non-free instruction.
+static void xtick(Xlat *x)
+{
+    xcharge(x, 1);
+}
+
+// Count one that carries n slots of values, for a unit per 4 more: by
+// what the types say, whether or not they are in place already or a
+// conditional branch is taken.
+static void xtickn(Xlat *x, i32 n)
+{
+    xcharge(x, 1 + n/4);
 }
 
 // Bind a forward label here if some edge targets it: its patches get
@@ -726,9 +741,20 @@ struct Xmove {                  // the values a branch carries
     u16 dst, src, n;            // slots
 };
 
-// Where a branch to c finds its values, the top entries above skip
-// others (the condition or index): a single value wherever it is, more
-// than one materialized into their home slots, contiguous.
+// The slots of the values a branch to c carries, the top entries above
+// skip others (the condition or index).
+static i32 xcarried(Xlat *x, Ctl *c, i32 skip)
+{
+    i32 n     = c->op==CTL_LOOP ? c->nparams : c->nresults;
+    i32 slots = 0;
+    for (i32 k = 0; k < n; k++) {
+        slots += vtwidth(xopd(x, skip+k)->type);
+    }
+    return slots;
+}
+
+// Where a branch to c finds those values: a single one wherever it is,
+// more than one materialized into their home slots, contiguous.
 static Xmove xcarry(Xlat *x, Ctl *c, i32 skip)
 {
     Xmove mv = {};
@@ -737,16 +763,13 @@ static Xmove xcarry(Xlat *x, Ctl *c, i32 skip)
     if (!n) {
         return mv;
     }
-    i32 slots = 0;
-    for (i32 k = 0; k < n; k++) {
-        Operand *e = xopd(x, skip+k);
-        slots += vtwidth(e->type);
-        if (n > 1) {
-            xmat(x, e);
+    if (n > 1) {
+        for (i32 k = 0; k < n; k++) {
+            xmat(x, xopd(x, skip+k));
         }
     }
     mv.src = xloc(x, xopd(x, skip+n-1));
-    mv.n   = (u16)slots;
+    mv.n   = (u16)xcarried(x, c, skip);
     return mv;
 }
 
@@ -1505,6 +1528,9 @@ static void xend(Xlat *x, Ctl *c)
     Xstate *t = x->t;
     Xframe *f = xframeof(x, c);
     xpeak(x, x->top);
+    if (c->op == CTL_FUNC) {                // free, but for its results
+        xcharge(x, x->code->rslots / 4);
+    }
     xrefgroup(x, c->base, c->bt==BT_TYPE ? (i32)c->type : -1, 1);
     if (c->op == CTL_TRY) {
         xexnend(x, c);                      // the range closes here
@@ -1606,7 +1632,8 @@ static void xbr(Xlat *x, i32 wasmop, Ctl *target)
         return;
     }
     xpeak(x, x->top);
-    xtick(x);
+    b32 above = wasmop!=WOP_BR && wasmop!=WOP_BRONNONNULL;
+    xtickn(x, xcarried(x, target, above));
     if (wasmop == WOP_BR) {
         if (target == x->ctl) {             // the function's label: return
             xreturnop(x);
@@ -1664,7 +1691,7 @@ static void xbrtable(Xlat *x, Ctl **targets, i32 n)
         return;
     }
     xpeak(x, x->top);
-    xtick(x);
+    xtickn(x, xcarried(x, targets[n-1], 1));
     Xmove    mv  = xcarry(x, targets[n-1], 1);
     Operand *idx = xopd(x, 0);
     u16      s   = xloc(x, idx);
@@ -1690,7 +1717,7 @@ static void xreturn(Xlat *x)
         return;
     }
     xpeak(x, x->top);
-    xtick(x);
+    xtickn(x, x->code->rslots);
     xreturnop(x);
 }
 
@@ -1731,7 +1758,6 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
         return;
     }
     xpeak(x, x->top);
-    xtick(x);
     swashm_Module *m        = x->m;
     i32            byref    = wasmop==WOP_CALLREF ||
                               wasmop==WOP_RETURNCALLREF;
@@ -1746,6 +1772,16 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
     i32            base     = np       ? xopd(x, indirect+np-1)->slot :
                               indirect ? xopd(x, 0)->slot : x->top;
     i32            home     = base;
+    i32            ps       = 0;
+    i32            rs       = 0;
+    for (i32 i = 0; i < d->nparams; i++) {
+        ps += vtwidth(d->vals[i]);
+    }
+    for (i32 i = 0; i < d->nresults; i++) {
+        rs += vtwidth(d->vals[d->nparams+i]);
+    }
+    // A tail call moves the arguments, or the results of a host callee
+    xtickn(x, !tail ? 0 : ps>rs ? ps : rs);
     if (tail && np && !indirect && index>=(u32)m->nfuncimports &&
         !x->plain && xinplace(x, np)) {
         for (i32 k = 0; k < np; k++) {
@@ -1777,14 +1813,6 @@ static void xcall(Xlat *x, i32 wasmop, u32 index, u32 table)
         c[1].r.d  = (u16)base;
         c[2].w.lo = index - (u32)m->nfuncimports;
         local = 1;
-    }
-    i32 ps = 0;
-    i32 rs = 0;
-    for (i32 i = 0; i < d->nparams; i++) {
-        ps += vtwidth(d->vals[i]);
-    }
-    for (i32 i = 0; i < d->nresults; i++) {
-        rs += vtwidth(d->vals[d->nparams+i]);
     }
     xpeak(x, home + (ps>rs ? ps : rs));
     xrefgroup(x, home, (i32)typeidx, 1);
