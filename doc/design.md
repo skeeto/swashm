@@ -16740,3 +16740,10 @@ Additions from the review of this design, binding on implementers:
     has the name, as on macOS, on Linux since 6.4 and in wasmtime. And
     `O_EXCL` on a directory's name is `EEXIST`, not `EISDIR`.
     `wasi-test/create`.
+  - **Windows: a rename onto an empty directory failed in clang builds**,
+    since 0.3.0. That directory moves aside first, and the new name for
+    it was made in an argument of a call that also takes the arena, by
+    value. Clang copies the arena first and GCC 16 last, so clang's
+    callee wrote over the name: `EINVAL`. No other call has the mistake.
+    The tests had run on Windows only in GCC's builds, and there
+    `wasi-test/files`, which fails in clang's, passed.

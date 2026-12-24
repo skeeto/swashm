@@ -1570,7 +1570,10 @@ static i32 os_rename(Os *, Arena a, iz dir, Str name, iz to, Str toname)
                     tmp[len++] = (u8)"0123456789abcdef"[rnd[i]>>4];
                     tmp[len++] = (u8)"0123456789abcdef"[rnd[i]&15];
                 }
-                e = renameopen(a, dst.h, to, towide(&a, {tmp, len}));
+                // Not within the call: it copies the arena, before or
+                // after the name takes its place there
+                Str16 wide = towide(&a, {tmp, len});
+                e = renameopen(a, dst.h, to, wide);
                 aside = !e;
             }
         }
