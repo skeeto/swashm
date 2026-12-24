@@ -13,7 +13,8 @@
 # tree's files, areas and targets, and fail one losing any of them, the
 # digest constants or §9.5, and a tree with no unit fragment.
 # designcode.cmake must pass a design agreeing with a small tree, and
-# fail each disagreement it checks (M10: a missing §6.13 item, a stale
+# fail each disagreement it checks (a script that states no CMake
+# version; M10: a missing §6.13 item, a stale
 # "until Mk", §7.4's status list, §11.7's classes, tail calls and pin
 # count; M12: an M11 layout phrase, a gate round record without
 # G-fuzz), a design without §7.4 and a tree without swashm.h.
@@ -21,6 +22,7 @@
 # identifier ending in harden, and a .h file outside the glob.
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT DIR OR NOT TOOLS)
   message(FATAL_ERROR
@@ -178,7 +180,9 @@ expect(designfiles.cmake "no tests/unit_.*inc under"
 set(croot "${DIR}/codetree")
 file(REMOVE_RECURSE "${croot}")
 file(WRITE "${croot}/swashm.h" "#define SWASHM_VERSION      \"1.2.3\"\n")
-file(WRITE "${croot}/CMakeLists.txt" "project(swashm VERSION 1.2.3 LANGUAGES CXX)\n")
+file(WRITE "${croot}/CMakeLists.txt" "cmake_minimum_required(VERSION 3.21)\n"
+  "project(swashm VERSION 1.2.3 LANGUAGES CXX)\n")
+file(WRITE "${croot}/tools/x.cmake" "# x\ncmake_minimum_required(VERSION 3.21)\n")
 file(WRITE "${croot}/doc/embedding.md" "  GIT_TAG        v1.2.3)\n")
 file(WRITE "${croot}/src/interp.cpp"
   "    #define OA        fp[ip[1].r.a]\n    #define NEXT(n)   goto *ip->h\n"
@@ -245,10 +249,13 @@ string(CONCAT c117 "### 11.7 Exceptions\n\n1. Search, past `TCALLX` or `TCALLR`.
         "2. Room.\n\n- **Size classes** run from 16 B.\n"
         "`callhostfn` saves the\n  pin count.\n\n")
 string(APPEND c12 "${c117}")
-set(c14 "### 1.4 CMake\n\nproject(swashm VERSION 1.2.3 LANGUAGES CXX)\n\n")
+string(CONCAT c14 "\n### 1.4 CMake\n\ncmake_minimum_required(VERSION 3.21)  # why\n"
+        "project(swashm VERSION 1.2.3 LANGUAGES CXX)\n\n")
 file(WRITE "${DIR}/cok.md" "${c14}${c613}${c71}${c74}${c95}${c12}")
 string(REPLACE "1.2.3" "1.2.4" cver "${c14}")
 file(WRITE "${DIR}/cver.md" "${cver}${c613}${c71}${c74}${c95}${c12}")
+string(REPLACE "3.21" "3.20" cmin "${c14}")
+file(WRITE "${DIR}/cmin.md" "${cmin}${c613}${c71}${c74}${c95}${c12}")
 string(REPLACE "`PUT` and " "" c71put "${c71}")
 file(WRITE "${DIR}/c71.md" "${c14}${c613}${c71put}${c74}${c95}${c12}")
 string(REPLACE "    ip = e;" "    ip = e;\n    ACCKILL;" c74k "${c74}")
@@ -304,6 +311,8 @@ set(cargs "-DROOT=${croot}")
 expect(designcode.cmake pass ${cargs} "-DDESIGN=${DIR}/cok.md")
 expect(designcode.cmake "disagrees: version:design:1.2.4\n"
        ${cargs} "-DDESIGN=${DIR}/cver.md")
+expect(designcode.cmake "disagrees: cmake:1.4:3.20\n"
+       ${cargs} "-DDESIGN=${DIR}/cmin.md")
 expect(designcode.cmake "disagrees: 7.1:PUT\n" ${cargs} "-DDESIGN=${DIR}/c71.md")
 expect(designcode.cmake "disagrees: 7.4:hostcall\n"
        ${cargs} "-DDESIGN=${DIR}/c74.md")
@@ -363,8 +372,9 @@ expect(designcode.cmake "disagrees: 11.1:tailhost\n"
 file(COPY "${croot}/" DESTINATION "${DIR}/codetree2")
 file(WRITE "${DIR}/codetree2/doc/embedding.md" "  GIT_TAG        v0.1.0)\n")
 file(WRITE "${DIR}/codetree2/bench/baseline.md" "clang 3 runs, worst 1.1x and 1.2x.\n")
+file(WRITE "${DIR}/codetree2/tests/a/y.cmake" "message(x)\n")
 expect(designcode.cmake
-       "disagrees: version:embedding.md:0.1.0[ \n]+baseline:3-runs-2-ratios\n"
+       "disagrees: version:embedding.md:0.1.0[ \n]+cmake:tests/a/y.cmake:none[ \n]+baseline:3-runs-2-ratios\n"
        "-DROOT=${DIR}/codetree2" "-DDESIGN=${DIR}/cok.md")
 expect(designcode.cmake "no swashm.h under"
        "-DROOT=${DIR}/designtree" "-DDESIGN=${DIR}/cok.md")

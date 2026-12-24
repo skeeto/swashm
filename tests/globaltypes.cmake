@@ -14,7 +14,7 @@
 # fails here whatever its name.
 #
 # This is free and unencumbered software released into the public domain.
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 
 file(GLOB files "${SRC}/src/*.cpp" "${SRC}/src/*.inc")
 set(names)

@@ -7,6 +7,9 @@
 #   - the version agrees in swashm.h's SWASHM_VERSION, CMakeLists.txt's
 #     and the design's project(swashm VERSION ...), and
 #     doc/embedding.md's GIT_TAG v<version>;
+#   - the least CMake agrees in CMakeLists.txt, §1.4 and every script
+#     under bench/, tests/, tools/ and wasi/. "cmake -P" gives a script
+#     that states none the rules of CMake 2, before CMake 4;
 #   - §7.1 names every macro run() defines from OA to its first handler
 #     fragment, the handler vocabulary §12.1 freezes;
 #   - §7.4's listing of the host call is interp.cpp's, statement for
@@ -49,6 +52,7 @@
 # it on fixtures.
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT ROOT OR NOT DESIGN)
   message(FATAL_ERROR
@@ -131,6 +135,33 @@ endif()
 if(NOT CMAKE_MATCH_1 STREQUAL version)
   list(APPEND missing "version:embedding.md:${CMAKE_MATCH_1}")
 endif()
+
+# The least CMake
+set(mre "\ncmake_minimum_required\\(VERSION ([0-9.]+)\\)")
+if(NOT "\n${cmakelists}" MATCHES "${mre}")
+  message(FATAL_ERROR "designcode: no cmake_minimum_required in CMakeLists.txt")
+endif()
+set(least "${CMAKE_MATCH_1}")
+section(cmakesec 1.4)
+file(GLOB_RECURSE scripts RELATIVE "${ROOT}"
+  "${ROOT}/bench/*.cmake" "${ROOT}/tests/*.cmake" "${ROOT}/tools/*.cmake"
+  "${ROOT}/wasi/*.cmake")
+if(NOT scripts)
+  message(FATAL_ERROR "designcode: no scripts under ${ROOT}")
+endif()
+foreach(f 1.4 ${scripts})
+  set(text "${cmakesec}")
+  if(NOT f STREQUAL "1.4")
+    file(READ "${ROOT}/${f}" text)
+  endif()
+  set(has none)
+  if("\n${text}" MATCHES "${mre}")
+    set(has "${CMAKE_MATCH_1}")
+  endif()
+  if(NOT has STREQUAL least)
+    list(APPEND missing "cmake:${f}:${has}")
+  endif()
+endforeach()
 
 # §7.1: run()'s vocabulary
 need(src/interp.cpp)

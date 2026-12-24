@@ -9,6 +9,7 @@
 # objdump -p, or otool -L where there is no objdump.
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 execute_process(COMMAND ${EMULATOR} "${APP}" RESULT_VARIABLE rc
                 OUTPUT_VARIABLE out ERROR_VARIABLE out)

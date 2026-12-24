@@ -188,6 +188,7 @@ else()
 endif()
 set(seedscript ${CMAKE_CURRENT_BINARY_DIR}/seeds.cmake)
 file(WRITE ${seedscript} [[
+cmake_minimum_required(VERSION 3.21)
 if(NOT IS_DIRECTORY "${SRC}")       # an empty SRC would be the root
   message(FATAL_ERROR "swashm: no converted spec2 tree \"${SRC}\": configure "
     "with SWASHM_TESTS and wast2json, or set SWASHM_SPEC2_JSON_DIR")

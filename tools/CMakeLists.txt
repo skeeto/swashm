@@ -59,7 +59,10 @@
 #                          name every test, gate and fuzz source, unit
 #                          fragment and fuzz target, and the design
 #                          gives spectest.cpp's digest constants
-#   gate-static-selftest   gateselftest.cmake: those four fail on
+#   gate-design-code       designcode.cmake: the versions, listings and
+#                          records that the design shares with the code,
+#                          and the CMake version of every script
+#   gate-static-selftest   gateselftest.cmake: those five fail on
 #                          fixtures past their limits
 #   gate-dispatch-selftest dispatchselftest.cmake: dispatch.cmake reads
 #                          canned objdump output of each toolchain right

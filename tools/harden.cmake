@@ -8,6 +8,7 @@
 # too, which errs on the strict side.
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT SRC OR "${MAX}" STREQUAL "")
   message(FATAL_ERROR "usage: cmake -DSRC=dir -DMAX=n -P harden.cmake")

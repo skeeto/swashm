@@ -11,6 +11,8 @@
 # every flag would seem refused.
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
+
 set(refused -ffast-math -ffinite-math-only -std=c++17)
 if(GNU)
   list(APPEND refused -funsafe-math-optimizations -fno-signed-zeros

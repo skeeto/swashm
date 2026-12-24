@@ -11,6 +11,8 @@
 # target prints "unable to create target", which the test skips.
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
+
 file(MAKE_DIRECTORY "${OUT}")
 foreach(opt -O2 -O3)
   set(asm "${OUT}/neonf32${opt}.s")

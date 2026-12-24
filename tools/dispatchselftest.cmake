@@ -17,6 +17,7 @@
 #               pass, beyond fails (ACCKILL undone), fewer pass
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 if(FAKE)
   # The canned objdump: the arguments follow the script on the command line.

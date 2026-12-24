@@ -20,6 +20,7 @@
 # Platform underscores (Darwin, i686 COFF) are accepted on every name.
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT NM OR NOT LIB OR NOT FORMAT)
   message(FATAL_ERROR

@@ -6,6 +6,7 @@
 # nonzero status, so it cannot tell a failure (1) from a skip (77).
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 execute_process(COMMAND ${CMD} RESULT_VARIABLE status)
 if(NOT "${status}" STREQUAL "${EXPECT}")

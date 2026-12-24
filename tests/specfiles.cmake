@@ -4,6 +4,7 @@
 # script mode (CTest runner/specfiles).
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 # The files under dir ending in ext (".wast", ".json"), relative to dir
 # and sorted, leaving out every path with a component that starts with a

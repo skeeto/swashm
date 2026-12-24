@@ -9,6 +9,7 @@
 # pass by losing track of the section.
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT FILE OR "${MAX}" STREQUAL "")
   message(FATAL_ERROR

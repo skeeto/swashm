@@ -12,6 +12,7 @@
 # for milestones not yet built.
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT DEFS OR NOT DESIGN)
   message(FATAL_ERROR

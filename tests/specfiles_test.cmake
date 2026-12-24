@@ -3,6 +3,7 @@
 #   cmake -DWORK=dir -P specfiles_test.cmake
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 include("${CMAKE_CURRENT_LIST_DIR}/specfiles.cmake")
 if(NOT WORK)

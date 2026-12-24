@@ -7,6 +7,7 @@
 # violation, and fails unless symcheck fails and names every one.
 #
 # This is free and unencumbered software released into the public domain.
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT NM OR NOT LIB OR NOT FORMAT OR NOT SYMCHECK)
   message(FATAL_ERROR "usage: cmake -DNM=nm -DLIB=x.o -DFORMAT=darwin|sysv"
