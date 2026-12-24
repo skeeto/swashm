@@ -1075,6 +1075,415 @@ static void unit_linkcollide()
     expect(unit_linkdepth(l->root) <= 33);
 }
 
+// A module of ngroups rec groups, for the two tests below, with an import
+// of every function type, in order: in turn a function type of its own,
+// told apart by i and seed; a group of three that name one another and
+// the type before the group; the first one again, so that it has its
+// canon; a struct that names the type before it; and one array type.
+static swashm_Module *unit_mapmod(swashm_Arena perm, i32 ngroups, i32 seed)
+{
+    static u8 buf[1<<16];
+    UnitMod   b = {buf, 0, countof(buf), 0};
+    for (i32 i = 0; i < 8; i++) {
+        umbyte(&b, (u8)WASMHDR[i]);
+    }
+    static i32 func[4096];
+    i32        nfunc = 0;
+    i32        ntype = 0;
+    umbegin(&b, 1);
+    umu32(&b, (u32)ngroups);
+    for (i32 i = 0; i < ngroups; i++) {
+        i32 own = i%5==2 ? i-2 : i;
+        switch (i % 5) {
+        case 0:
+        case 2:
+            func[nfunc++] = ntype++;
+            umbyte(&b, 0x60);
+            umbyte(&b, 7);
+            for (i32 k = 0; k < 6; k++) {
+                umbyte(&b, (u32)(0x7f - (own>>(2*k) & 3)));
+            }
+            umbyte(&b, (u32)(0x7f - seed));
+            umbyte(&b, 0);
+            break;
+        case 1:
+            umbyte(&b, 0x4e);
+            umbyte(&b, 3);
+            umbyte(&b, 0x60);               // (func (param (ref null +1)))
+            umbyte(&b, 1);
+            unit_colref(&b, ntype+1);
+            umbyte(&b, 0);
+            umbyte(&b, 0x5f);               // (struct (field (ref null +0)))
+            umbyte(&b, 1);
+            unit_colref(&b, ntype);
+            umbyte(&b, 0);
+            umbyte(&b, 0x60);               // (func (param (ref null -1)))
+            umbyte(&b, 1);
+            unit_colref(&b, ntype-1);
+            umbyte(&b, 0);
+            func[nfunc++] = ntype;
+            func[nfunc++] = ntype + 2;
+            ntype += 3;
+            break;
+        case 3:
+            umbyte(&b, 0x5f);
+            umbyte(&b, 2);
+            unit_colref(&b, ntype-1);
+            umbyte(&b, 1);
+            umbyte(&b, 0x7e);
+            umbyte(&b, 0);
+            ntype++;
+            break;
+        case 4:
+            umbyte(&b, 0x5e);
+            umbyte(&b, 0x77);
+            umbyte(&b, 1);
+            ntype++;
+            break;
+        }
+    }
+    umend(&b);
+    umbegin(&b, 2);
+    umu32(&b, (u32)nfunc);
+    for (i32 i = 0; i < nfunc; i++) {
+        umbyte(&b, 0);
+        umbyte(&b, 0);
+        umbyte(&b, 0);
+        umu32(&b, (u32)func[i]);
+    }
+    umend(&b);
+    expect(b.len<b.cap && ntype<=countof(func));
+    swashm_Load r = swashm_load(&perm, swashm_Arena{},
+                                swashm_Str{buf, b.len}, 0);
+    expect(r.status == SWASHM_OK);
+    return r.module;
+}
+
+// A host asks for every import's type (embedding.md's newimport), in any
+// order, of two modules in turn. Each of their groups is looked up once:
+// one looked up again would not be found, since its types' final bits are
+// flipped once it is registered, and would be registered anew. Nor does
+// any call but a module's first go through all of its types, tables,
+// memories or imports: their counts are huge meanwhile, so a walk would
+// run off their end. All of it fits in one swashm_instancebytes of each
+// module, and with the bits back the modules' own lookups find those very
+// types. At last the host makes a function of each, and both modules take
+// theirs, in as much as the sizing functions say.
+static void unit_typeonce()
+{
+    alignas(16) static byte perms[2][6<<20];
+    alignas(64) static byte mem[4<<20];
+    static CanonType    *map[2048];
+    static swashm_Extern got[2][1024];
+    for (i32 order = 0; order < 4; order++) {
+        swashm_ExecConfig xc = {};
+        xc.stack  = 1<<12;
+        xc.frames = 1;
+        swashm_Module *m[2]   = {};
+        i32            end[2] = {};
+        b32            whole  = order == 3;
+        swashm_Size    need   = swashm_storebytes() +
+                                (whole ? swashm_execbytes(&xc, 0) : 0);
+        for (i32 w = 0; w < 2; w++) {
+            swashm_Arena perm = {perms[w], perms[w] + countof(perms[w])};
+            m[w] = unit_mapmod(perm, 1000, w);
+            if (!m[w]) {
+                return;
+            }
+            need += (whole ? 2 : 1)*swashm_instancebytes(m[w], 0);
+            for (i32 i = 0; whole && i<m[w]->nimports; i++) {
+                swashm_ExternType t = swashm_importinfo(m[w], i).type;
+                need += swashm_externbytes(&t, 0);
+            }
+        }
+        i32 n = m[0]->nimports;
+        expect(need<=countof(mem) && n==800 && m[0]->ntypes<=countof(map));
+        swashm_Arena  region = {mem, mem + need};
+        swashm_Store *s      = swashm_newstore(&region, 0);
+        swashm_Exec  *x      = whole ? swashm_newexec(s, &xc) : 0;
+        b32           ok     = !x == !whole;
+        for (i32 i = 0; i < 2*n; i++) {
+            i32 k = order==0 ? i : order==1 ? 2*n-1-i : (i32)(i*997ll%(2*n));
+            i32 w = k & 1;
+            swashm_Module full = *m[w];
+            if (*typemapslot(s, m[w])) {
+                m[w]->ntypes = m[w]->ntables  = 0x7fffffff;
+                m[w]->nmems  = m[w]->nimports = 0x7fffffff;
+            }
+            swashm_FuncType *t = swashm_importtype(s, m[w], k/2);
+            swashm_Extern   *e = got[w] + k/2;
+            *m[w]     = full;
+            e->kind   = SWASHM_EXTERN_FUNC;
+            e->as.ptr = t;
+            if (whole) {
+                e->as.func = swashm_newfunc(s, t, unit_colhost, 0);
+            }
+            ok &= t && e->as.ptr;
+            DefType *d = m[w]->types + m[w]->imports[k/2].index;
+            for (; end[w] < d->group+d->ngroup; end[w]++) {
+                m[w]->types[end[w]].final ^= 1;
+            }
+        }
+        i32 want = -1;                  // they share the array type
+        for (i32 w = 0; w < 2; w++) {
+            for (i32 i = 0; i < end[w]; i++) {
+                m[w]->types[i].final ^= 1;
+                want += m[w]->types[i].canon == i;
+            }
+        }
+        expect(ok && s->ntypes==want);
+        for (i32 w = 0; w<2 && s->ntypes==want; w++) {
+            if (whole) {
+                swashm_Result r = swashm_instantiate(x, m[w], got[w], n);
+                expect(r.status == SWASHM_OK);
+                continue;
+            }
+            xset(map, 0, countof(map)*(iz)sizeof(*map));
+            for (i32 g = 0; g < end[w]; g = groupend(m[w], g)) {
+                planadd(s, m[w], g, map);
+            }
+            b32 same = s->ntypes == want;
+            for (i32 i = 0; i < n; i++) {
+                same &= got[w][i].as.ptr == map[m[w]->imports[i].index];
+            }
+            expect(same);
+        }
+    }
+}
+
+// What a store keeps of a module's types (TypeMap): made by the first
+// call that registers one, extended by a call for a later one and left
+// alone by any other, which takes nothing and can't fail, while a call
+// refused for want of room, at each of its allocations, in the region or
+// in the type table, or of budget changes nothing.
+static void unit_typemap()
+{
+    alignas(16) static byte perm[6<<20];
+    alignas(64) static byte mem[1<<20];
+    swashm_Arena   pa = {perm, perm + countof(perm)};
+    swashm_Module *m  = unit_mapmod(pa, 40, 0);
+    if (!m) {
+        return;
+    }
+    expect(m->ntypes==56 && m->types[50].group==50);
+
+    swashm_Arena  region = {mem, mem + countof(mem)};
+    swashm_Store *s      = swashm_newstore(&region, 0);
+    byte         *beg    = s->region.beg;
+    swashm_Test   hooks  = {};
+    i64           budget = 0;
+    i32 const     steps[4] = {1, 20, 3, 50};    // the types asked for
+    for (i32 k = 0; k < 4; k++) {
+        TypeMap *t    = s->typemaps;
+        i32      done = t ? t->done : 0;
+        i32      last = m->types[steps[k]].group + m->types[steps[k]].ngroup;
+        i32      n    = 1;
+        for (;; n++) {                          // the nth allocation fails
+            i32 ntypes = s->ntypes;
+            beg = s->region.beg;
+            hooks.failafter = n;
+            swashm_testset(&hooks);
+            swashm_Type st = swashm_storetype(s, m, steps[k], 0);
+            i32 left = failcountdown;
+            swashm_testset(0);
+            if (st) {
+                expect(left == 1);
+                break;
+            }
+            expect(!left && s->region.beg==beg && s->ntypes==ntypes);
+            expect(s->typemaps==t && (!t || t->done==done));
+            expect(!t || t->budget==budget);
+        }
+        expect(n == (k==0 ? 4 : k==2 ? 1 : 2));     // header, map, types
+        t = s->typemaps;
+        expect(t && t->done==(last>done ? last : done));
+        expect(t->module==(uptr)m && *typemapslot(s, m)==t);
+        expect(!k || (last>done ? t->budget<budget : t->budget==budget));
+        expect((s->region.beg==beg) == (last<=done));
+        budget = t->budget;
+        beg    = s->region.beg;
+        for (i32 i = 0; i < t->done; i++) {         // all there, for free
+            swashm_Type st = swashm_storetype(s, m, i, 1);
+            expect(st == cvpublic(VT_CONCRETE | VT_NULLABLE |
+                                  (u64)t->types[i]->id<<CV_INDEX));
+        }
+        expect(s->region.beg==beg && t->budget==budget);
+    }
+
+    // No room: every region too small for a call leaves the store as it
+    // was, a first call or a later one
+    TypeMap *t = s->typemaps;
+    for (i32 k = 0; k < 2; k++) {
+        region = swashm_Arena{mem, mem + countof(mem)};
+        s      = swashm_newstore(&region, 0);
+        if (k) {
+            expect(swashm_storetype(s, m, 0, 0));
+        }
+        t   = s->typemaps;
+        beg = s->region.beg;
+        byte *end = s->region.end;
+        iz    n   = 0;
+        for (;; n += 8) {
+            i32 ntypes = s->ntypes;
+            s->region.end = beg + n;
+            swashm_Type st = swashm_storetype(s, m, 50, 0);
+            s->region.end = end;
+            if (st) {
+                break;
+            }
+            b32 same = s->region.beg==beg && s->ntypes==ntypes &&
+                       s->typemaps==t && !s->gc.mode==!k;
+            if (!same) {
+                expect(same);
+                break;
+            }
+        }
+        expect(n>0 && s->region.beg-beg<=n && s->typemaps->done==53);
+        expect(n <= instancebound(m, 0));
+    }
+
+    // No budget: the same, until there is some
+    t = s->typemaps;
+    budget    = t->budget;
+    t->budget = 0;
+    beg       = s->region.beg;
+    expect(!swashm_storetype(s, m, 55, 0) && s->region.beg==beg);
+    expect(t->done==53 && t->budget==0 && s->typemaps==t);
+    expect(swashm_storetype(s, m, 50, 0) != 0);
+    t->budget = budget;
+
+    // The type table a word short for the last struct's record, however
+    // large the region: the same
+    i32   ntab  = s->gc.ntab;
+    byte *end   = s->region.end;
+    i32   words = (i32)canonrecwords(m->types+54, 0);
+    s->gc.ntab    = GC_TYPEMASK + 1 - (words - 1);
+    s->region.end = beg + ((uz)-1 >> 2);
+    expect(canontabfits(s, words-1) && !canontabfits(s, words));
+    expect(!swashm_storetype(s, m, 55, 0) && s->region.beg==beg);
+    s->gc.ntab    = ntab;
+    s->region.end = end;
+    expect(t->done==53 && t->budget==budget && s->typemaps==t);
+    expect(swashm_storetype(s, m, 55, 0) && t->done==56);
+
+    // All of a module's lookups together stay within instantiation's
+    // budget, at most 33 units a group and one per type and value (§4.3)
+    i64 most = 0;
+    for (i32 i = 0; i < m->ntypes; i++) {
+        DefType *d = m->types + i;
+        most += (d->group==i ? 33 : 0) + 1 + d->nparams + d->nresults;
+    }
+    expect(typebudget(m)-t->budget <= most);
+
+    // A module that no instance could follow, by its own memories and
+    // tables alone: an import of 9 pages, memories of 2, 7 and 1, an
+    // import of 90 elements, tables of 5, 30 and 4, and a type
+    swashm_Load fr = unitmod(0, 0, 1, "\x01\x60\x00\x00", 4,
+                             2, "\x02\x00\x00\x02\x00\x09"
+                                "\x00\x00\x01\x70\x00\x5a", 12,
+                             4, "\x03\x70\x00\x05\x70\x00\x1e"
+                                "\x70\x00\x04", 10,
+                             5, "\x03\x00\x02\x00\x07\x00\x01", 7, -1);
+    expect(unitverdict(fr, SWASHM_OK, ""));
+    static i32 const caps[4][3] = {{7, 30, 1}, {6, 30, 0}, {7, 29, 0}, {}};
+    for (i32 i = 0; fr.module && i<4; i++) {
+        s->conf.mempages   = (u64)caps[i][0];
+        s->conf.tableelems = (u64)caps[i][1];
+        expect(!swashm_storetype(s, fr.module, 0, 0) == !caps[i][2]);
+    }
+
+    // Another module in the first one's place is not taken for it, one
+    // that goes on after the same types neither, for which its map is too
+    // short, and one of the same types may as well be the same
+    swashm_Type      ti = SWASHM_I64;
+    swashm_FuncType *f0 = swashm_importtype(s, m, 0);
+    expect(swashm_signature(f0).params[6] == SWASHM_I32);
+    expect(unit_mapmod(pa, 40, 1) == m);
+    swashm_FuncType *f1 = swashm_importtype(s, m, 0);
+    expect(f1 && f1!=f0 && swashm_signature(f1).params[6]==ti);
+    expect(unit_mapmod(pa, 45, 0) == m);
+    f1 = swashm_importtype(s, m, m->nimports-1);
+    TypeMap *longer = *typemapslot(s, m);
+    expect(longer && longer!=t && longer->done==61);
+    expect(f1 && longer->types[60]==(CanonType *)f1 && !longer->types[61]);
+    expect(swashm_importtype(s, m, 0) == f0);
+    expect(s->typemaps==t && t->done==56);
+    beg = s->region.beg;
+    expect(unit_mapmod(pa, 40, 0) == m);
+    expect(swashm_importtype(s, m, 0)==f0 && s->region.beg==beg);
+
+    // Many modules, as far as the trie goes: made-up ones, all of these
+    // types, each with a map of its own, found again
+    static swashm_Module many[300];
+    region = swashm_Arena{mem, mem + countof(mem)};
+    s      = swashm_newstore(&region, 0);
+    b32 ok = 1;
+    for (i32 i = 0; i < countof(many); i++) {
+        many[i]  = *m;
+        many[i].typekey[0] += (u64)(i/3);
+        ok &= swashm_storetype(s, many+i, 0, 0) != 0;
+    }
+    beg = s->region.beg;
+    for (i32 i = 0; i < countof(many); i++) {
+        TypeMap *c = *typemapslot(s, many+i);
+        ok &= c && c->module==(uptr)(many+i) && c->done==1;
+        ok &= swashm_storetype(s, many+i, 0, 0) != 0;
+    }
+    expect(ok && s->ntypes==1 && s->region.beg==beg);
+    for (i32 i = 0; i < 128; i++) {         // every bit of a key counts
+        many[0].typekey[i/64] ^= (u64)1 << i%64;
+        ok &= !*typemapslot(s, many);
+        many[0].typekey[i/64] ^= (u64)1 << i%64;
+    }
+    expect(ok && *typemapslot(s, many));
+}
+
+// Two function types of one typehash, found by a search of some 2^32
+// tries: type z has 32 params, by z's digits in base 4. A host may take
+// each from a module of its own, one loaded in the other's place in one
+// store's life, so a module's key has to tell more than that hash does.
+// In one module they aren't merged either.
+static void unit_typetwins()
+{
+    static u64 const twins[2] = {0x149d15ee65a3a7eau, 0x20b7e7e0cdf78cdcu};
+    char secs[3][1 + 2*35] = {"\x01", "\x01", "\x02"};
+    for (i32 k = 0; k < 2; k++) {
+        char type[35] = {0x60, 32};
+        for (i32 i = 0; i < 32; i++) {
+            type[2+i] = (char)(0x7f - (twins[k]>>(2*i) & 3));
+        }
+        xcpy(secs[k]+1,      type, 35);
+        xcpy(secs[2]+1+35*k, type, 35);
+    }
+
+    alignas(16) static byte mem[1<<16];
+    swashm_Store  *s       = unitstore(mem, countof(mem));
+    swashm_Module *m[2]    = {};
+    CanonType     *c[2]    = {};
+    u64            hash[2] = {};
+    for (i32 k = 0; k < 2; k++) {
+        m[k] = unitmod(0, 0, 1, secs[k], 1+35, -1).module;
+        c[k] = m[k] ? registertype(s, m[k], 0) : 0;
+        expect(c[k] && c[k]->nparams==32);
+        if (!c[k]) {
+            return;
+        }
+        WordHash rest = {};
+        hash[k] = typehash(m[k], 0, &rest);
+        b32 own = 1;
+        for (i32 i = 0; i < 32; i++) {
+            own &= c[k]->vals[i] == 0x7f - (twins[k]>>(2*i) & 3);
+        }
+        expect(own);
+    }
+    expect(m[0]==m[1] && hash[0]==hash[1] && s->ntypes==2);
+
+    swashm_Module *both = unitmod(0, 0, 1, secs[2], 1+2*35, -1).module;
+    expect(both && both->types[1].canon==1);
+    expect(both && registertype(s, both, 1)==c[1]);
+    expect(both && registertype(s, both, 0)==c[0] && s->ntypes==2);
+}
+
 static void unit_storeinit()
 {
     swashm_Arena   region = storeregion(4<<20);
@@ -3207,6 +3616,9 @@ static void unit_store()
     unit_storestale();
     unit_storelink();
     unit_linkcollide();
+    unit_typeonce();
+    unit_typemap();
+    unit_typetwins();
     unit_storeinit();
     unit_storeoom();
     unit_storecall();

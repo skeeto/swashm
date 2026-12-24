@@ -299,21 +299,12 @@ static iz instancebound(swashm_Module *m, b32 hooked)
 }
 
 // Does a store of config c take m's own memories and tables, by plan's
-// SWASHM_LIMIT checks of their initial sizes? For swashm_instancebytes.
+// SWASHM_LIMIT checks of their initial sizes? For swashm_instancebytes
+// and registertype.
 static b32 instancefits(swashm_Module *m, swashm_Config *c)
 {
-    for (i32 i = m->nmemimports; i < m->nmems; i++) {
-        if (m->mems[i].min > c->mempages) {
-            return 0;
-        }
-    }
-    for (i32 i = m->ntableimports; i < m->ntables; i++) {
-        u64 min = m->tables[i].lim.min;
-        if (min>c->tableelems || min>0xffffffff) {
-            return 0;
-        }
-    }
-    return 1;
+    return m->mostpages<=c->mempages && m->mostelems<=c->tableelems &&
+           m->mostelems<=0xffffffff;
 }
 
 // Phase 1: every check that needs no change, and the temporary arrays
@@ -411,17 +402,42 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
     return p;
 }
 
+// The slot of m's TypeMap in s: the map, or the null child where it
+// would go.
+static TypeMap **typemapslot(swashm_Store *s, swashm_Module *m)
+{
+    WordHash h = hashinit(0x500);
+    hashword(&h, (uptr)m);
+    hashword(&h, m->typekey[0]);
+    TypeMap **t = &s->typemaps;
+    for (u64 key = hashdone(&h); *t; key <<= 2) {
+        if ((*t)->module==(uptr)m && (*t)->key[0]==m->typekey[0] &&
+            (*t)->key[1]==m->typekey[1]) {
+            break;
+        }
+        t = (*t)->child + (key>>62);
+    }
+    return t;
+}
+
+// The header and the map of a TypeMap fit in what one instancebound of
+// the module counts for an instance's (planfixed).
+static_assert(sizeof(TypeMap) <= sizeof(swashm_Instance));
+
 // Register m's rec groups through typeidx's in s, as instantiating m
 // would (plan's lookups and budget, build's additions and GC mode), for
 // swashm_storetype and swashm_importtype, and return typeidx's type: 0
 // on OOM, for a GC mode the store can't take, a module whose memories or
 // tables exceed the config's limits, or past the lookup budget
-// (LIMIT's "module too complex"), nothing registered then. Sized
-// exactly, unlike plan's canonbytes: a dry run of the lookups counts
-// only the groups new to s (a group that uses a new one is new itself),
-// so each type takes its space once however many calls register it, and
-// all of one module's calls fit in one swashm_instancebytes of it:
-// canonbound's share and the map.
+// (LIMIT's "module too complex"), nothing registered then. A module's
+// first call takes its TypeMap, for good, even if s has all of its types.
+// Each later one goes on from the last group that the calls registered,
+// so together they cost what one for the last type would, and one with
+// nothing to register takes nothing. Sized exactly, unlike plan's
+// canonbytes: a dry run of the lookups counts only the groups new to s (a
+// group that uses a new one is new itself), so each type takes its space
+// once, and all of one module's calls fit in one swashm_instancebytes of
+// it: canonbound's share, and an instance's own and its type map's.
 static CanonType *registertype(swashm_Store *s, swashm_Module *m, i32 typeidx)
 {
     i32 mode = gcmodeof(m);
@@ -429,21 +445,36 @@ static CanonType *registertype(swashm_Store *s, swashm_Module *m, i32 typeidx)
         !instancefits(m, &s->conf)) {
         return 0;                   // no instance could follow
     }
-    Arena      *a   = &s->region;
-    byte       *end = a->end;
-    CanonType **map = makeback<CanonType *>(a, m->ntypes);
-    if (!map) {
-        return 0;
+
+    // The first call's TypeMap: nothing links to it until the end, so a
+    // refusal gives its space back
+    Arena    *a    = &s->region;
+    byte     *mark = a->beg;
+    TypeMap **slot = typemapslot(s, m);
+    TypeMap  *t    = *slot ? *slot : make<TypeMap>(a);
+    if (!*slot) {
+        CanonType **types = t ? make<CanonType *>(a, m->ntypes) : 0;
+        if (!types) {
+            a->beg = mark;
+            return 0;
+        }
+        t->module = (uptr)m;
+        t->key[0] = m->typekey[0];
+        t->key[1] = m->typekey[1];
+        t->types  = types;
+        t->budget = typebudget(m);
     }
-    i64 budget = typebudget(m);
-    i32 last   = m->types[typeidx].group;
-    i64 nnew   = 0;
-    i64 words  = 0;
-    u64 need   = 0;
-    for (i32 g = 0; g <= last; g = groupend(m, g)) {
+
+    CanonType **map    = t->types;
+    i64         budget = t->budget;
+    i32         last   = m->types[typeidx].group;
+    i64         nnew   = 0;
+    i64         words  = 0;
+    u64         need   = 0;
+    for (i32 g = t->done; g <= last; g = groupend(m, g)) {
         CanonType *c = canonfind(s, m, g, map, &budget);
         if (budget < 0) {
-            a->end = end;
+            a->beg = mark;
             return 0;
         }
         for (i32 k = 0; g+k < groupend(m, g); k++) {
@@ -460,22 +491,23 @@ static CanonType *registertype(swashm_Store *s, swashm_Module *m, i32 typeidx)
     }
     need += (u64)canongrowth(s->ntypes, s->captypes, nnew) +
             canontabfor(s, words, gcmodule(m));
-    if (need>(u64)(a->end - a->beg) || failpoint()) {
-        a->end = end;
+    if (!canontabfits(s, words) ||
+        (need && (need>(u64)(a->end - a->beg) || failpoint()))) {
+        a->beg = mark;
         return 0;
     }
-    for (i32 g = 0; g <= last; g = groupend(m, g)) {
-        canonadd(s, m, g, map);     // found or new, the map filled
+    for (; t->done <= last; t->done = groupend(m, t->done)) {
+        canonadd(s, m, t->done, map);   // found or new, the map filled
     }
-    CanonType *t = map[typeidx];
-    a->end = end;
+    t->budget = budget;
+    *slot     = t;
     if (gcmodule(m)) {
         canontab(s);                // the box's record, at least
     }
     if (mode) {
         s->gc.mode = mode;
     }
-    return t;
+    return map[typeidx];
 }
 
 // Phase 2, after the sizing check and the hook: register the types and

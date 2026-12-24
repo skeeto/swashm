@@ -345,7 +345,8 @@ static void unit_canonmodule()
 // (seed, 0) over those bytes. Then the three hashes built on it, which
 // start at 0x100, 0x200 and 0x300: typehash's and canonhash's words for
 // (i32)->i32 are 1, 0x100, 0, 1 | 1<<32, 0x7f, 0x7f, and linkhash's for
-// "env" "f" are 3, 0x656e76, 1, 0x66.
+// "env" "f" are 3, 0x656e76, 1, 0x66. The key of a module of that type
+// starts at 0x400, and its words are 128 bits of typehash's.
 static void unit_wordhash()
 {
     static u64 const seeds[4] = {0x100, 0x200, 0x300, ~0ull};
@@ -391,8 +392,12 @@ static void unit_wordhash()
     expect(unitverdict(r, SWASHM_OK, ""));
     if (r.module) {
         CanonForm f = canonmodule(r.module, 0, 0);
-        expect(typehash(r.module, 0) == 0xfe17362472409c2cu);
+        WordHash  h = hashinit(0x400);
+        expect(typehash(r.module, 0, &h) == 0xfe17362472409c2cu);
         expect(canonhash(&f).hash == 0x362a030c7d61510fu);
+        expect(r.module->typekey[0] == 0x3dac6ff26ff9249eu);
+        expect(r.module->typekey[1] == 0xd197903d1846b8ffu);
+        expect(hashdone(&h) == r.module->typekey[0]);
     }
     expect(linkhash(cstr("env"), cstr("f")) == 0xa897194fcae0b357u);
     expect(linkhash(cstr(""), cstr("0123456789")) == 0x909d62c2fce0f8c3u);

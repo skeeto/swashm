@@ -578,7 +578,8 @@ static u64 typeat(swashm_Module *m, i32 g, DefType *t, i32 i)
     return typeform(m, g, f->type) | (f->mut ? (u64)CV_MUT : 0);
 }
 
-static u64 typehash(swashm_Module *m, i32 g)
+// The hash of m's group at g. *all gets 128 bits of it, for m->typekey.
+static u64 typehash(swashm_Module *m, i32 g, WordHash *all)
 {
     i32      n = m->types[g].ngroup;
     WordHash h = hashinit(0x100);
@@ -592,7 +593,10 @@ static u64 typehash(swashm_Module *m, i32 g)
             hashword(&h, typeat(m, g, t, i));
         }
     }
-    return hashdone(&h);
+    u64 r = hashdone(&h);
+    hashword(all, r);
+    hashword(all, hashmore(&h));
+    return r;
 }
 
 // Are the groups at a and b equivalent? Charges a work unit per type
@@ -631,7 +635,8 @@ struct TypeNode {               // the module trie: node i is group i's
 };
 
 // Give each type its canon: equivalent groups share them, the first
-// one's indexes. The trie is transient at perm's front.
+// one's indexes. The trie is transient at perm's front. m->typekey
+// hashes every group's hash, in order.
 static i32 typecanon(Loader *ld)
 {
     swashm_Module *m = ld->m;
@@ -645,9 +650,10 @@ static i32 typecanon(Loader *ld)
         fail(&ld->err, SWASHM_OOM, "out of memory");
         return 0;
     }
-    i32 root = 0;
+    i32      root = 0;
+    WordHash all  = hashinit(0x400);
     for (i32 g = 0; g < n; g += m->types[g].ngroup) {
-        u64  h     = typehash(m, g);
+        u64  h     = typehash(m, g, &all);
         i32 *slot  = &root;
         i32  found = -1;
         nodes[g].hash = h;
@@ -671,6 +677,8 @@ static i32 typecanon(Loader *ld)
             *slot = g + 1;
         }
     }
+    m->typekey[0] = hashdone(&all);
+    m->typekey[1] = hashmore(&all);
 #ifdef SWASHM_TEST
     // The peak: perm's bound (§5.5), measured from the Module, which is
     // perm's first allocation
@@ -1068,7 +1076,7 @@ static void *canontake(Arena *a, iz size)
 // canonbound count every allocation, sized for the deepest display a
 // declared supertype could give. A store past 2^28 words is LIMIT
 // "module too complex", which canonfind reports at a module's first
-// group (plan's first call).
+// group (plan's first call), and registertype where it goes on.
 enum { CANON_TABINIT = 64 };            // a new table's capacity, words
 
 static b32 gktraced(u8 kind)
@@ -1134,6 +1142,14 @@ static u64 canontabfor(swashm_Store *s, i64 words, b32 gc)
 static u64 canontabbytes(swashm_Store *s, swashm_Module *m)
 {
     return canontabfor(s, canontabwords(m), gcmodule(m));
+}
+
+// Does s's table take n more words of records, a header naming one by
+// its offset in 28 bits?
+static b32 canontabfits(swashm_Store *s, i64 n)
+{
+    i64 ntab = s->gc.captab ? s->gc.ntab : GC_FIRSTREC;
+    return ntab+n <= (i64)GC_TYPEMASK+1;
 }
 
 // canontabbytes' store-independent share (§3.8). A store's allocations
@@ -1425,12 +1441,9 @@ static CanonType **canonplace(swashm_Store *s, u64 hash)
 static CanonType *canonfind(swashm_Store *s, swashm_Module *m, i32 group,
                             CanonType **map, i64 *budget)
 {
-    if (!group && canontabwords(m)) {
-        i64 ntab = s->gc.captab ? s->gc.ntab : GC_FIRSTREC;
-        if (ntab+canontabwords(m) > (i64)GC_TYPEMASK+1) {
-            *budget = -1;               // LIMIT "module too complex"
-            return 0;
-        }
+    if (!group && !canontabfits(s, canontabwords(m))) {
+        *budget = -1;                   // LIMIT "module too complex"
+        return 0;
     }
     CanonForm f = canonmodule(m, group, map);
     CanonHash h = canonhash(&f);

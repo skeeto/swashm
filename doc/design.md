@@ -1153,19 +1153,19 @@ say) counts as a `SWASHM_EXTERN_FUNC` extern of its signature, and a
 type shared by several externs counts for each. All of a module's
 `swashm_storetype` and `swashm_importtype` calls (M13), however many,
 count together as one `instancebytes` of it, besides its
-instantiations: `registertype` (`instance.cpp`, §4.3) checks the free
-region against exactly what it will take, the groups new to the store
-(a dry run of the lookups) and their share of the registry's and type
-table's growth, plus the module's type map borrowed from the back as
-`plan()` does. Each type of the module is registered once in a store,
-so the calls' takings sum within `instancebytes`' `canonbound` share,
-the map within its map share, and the growth within
-`swashm_storebytes`' slack, as for instantiation; a call refused for
-the budget (`LIMIT`'s "module too complex") changes nothing. (Until
-the follow-up to M13 each call checked a whole `canonbytes`, so each
-counted as an `instancebytes`; `test_m13` registers a plain module of
-100 types three times in one `instancebytes`, which that check
-refused.) An
+instantiations: `registertype` (`instance.cpp`, §4.3) takes the
+module's `TypeMap` at the first of them, 8 bytes a type, which the store
+keeps, and checks the free region against exactly what each will take,
+the groups new to the store (a dry run of the lookups) and their share
+of the registry's and type table's growth. Each type of the module is
+registered once in a store, so the calls' takings sum within
+`instancebytes`' `canonbound` share, the `TypeMap` within the
+instance's own and its type map's, and the growth within
+`swashm_storebytes`' slack, as for instantiation; a refused call
+changes nothing. (Until the follow-up to M13 each call checked a whole
+`canonbytes`, so each counted as an `instancebytes`; `test_m13`
+registers a plain module of 100 types three times in one
+`instancebytes`, which that check refused.) An
 instantiation that
 returns no instance (`LINKERR`, a sizing `OOM`) takes nothing; one that
 does (`OK`, `TRAP` and the other outcomes of §8.4) keeps what its bound
@@ -1482,16 +1482,32 @@ register a module's types without instantiating it (`registertype`,
   their registration gives the type the canonical form instantiation
   computes; a later instantiation of the module then finds the same
   `CanonType`s, and the host's types are the module's.
-- **The same budget**: lookups charge the module's instantiation budget
-  (`typebudget`), and running out returns 0 (instantiation's `LIMIT`
-  "module too complex") with nothing registered: the lookups all run
-  first, as a dry run.
-- **Sized exactly**: the dry run fills the module's type map, borrowed
-  from the region's back (`makeback`) and released before returning,
-  with the groups the store has, and counts the rest as new (a group
-  that uses a new one can't be found, and is new itself): their
-  `canonsize`s, the registry's growth (`canongrowth`) and the type
-  table's (`canontabfor`, its first allocation for a GC module). That
+- **Each group once.** A host makes such a call per import, so a store
+  keeps, per module, the type map and how far it is filled (`TypeMap`):
+  a call goes on from there, and one for a type already registered only
+  reads it. All of a module's calls together cost what one for its last
+  type would. Only its first call goes through all of its types, for the
+  map, the budget and the type table's limit, and it takes the map even
+  if the store has the types. Its largest memory and table, for
+  `instancefits`, are found at load (`mostpages`, `mostelems`).
+- **Which module.** The maps are in a hash trie by the module's address
+  and its `typekey`, a hash of its types that `typecanon` makes at load.
+  The address alone won't do: a host can discard a module that no store
+  instantiated, such as one that failed to link, and load another in its
+  place, in the life of one store. If the second one got the first one's
+  map, its calls would return wrong types, or write past the map's end.
+  So `typekey` has 128 bits, made from 128 of each group's hash. The
+  hash's own key is no secret: with 64 bits, two modules of one `typekey`
+  take some 2^32 tries to find, minutes of one core; with 128, 2^64.
+- **The same budget**: all of a module's lookups in a store charge one
+  instantiation's budget (`typebudget`), and running out returns 0
+  (instantiation's `LIMIT` "module too complex") with nothing registered
+  and nothing charged: a call's lookups all run first, as a dry run.
+- **Sized exactly**: the dry run fills the map with the groups the
+  store has, and counts the rest as new (a group that uses a new one
+  can't be found, and is new itself): their `canonsize`s, the
+  registry's growth (`canongrowth`) and the type table's
+  (`canontabfor`, its first allocation for a GC module). That
   must fit the free region, or it returns 0 with nothing changed. A
   type takes its space once however many calls register it, so all of
   a module's calls count as one `swashm_instancebytes` of it (§3.8).
@@ -1555,6 +1571,9 @@ struct swashm_Module {
     i32         constdepth;                        // peak slots, any ConstExpr
     swashm_Str *funcnames;                         // SWASHM_LOAD_NAMES
     i32         ncustoms;   swashm_Custom *customs;
+    u64         typekey[2];                   // for a store's TypeMap (§4.3)
+    u64         mostpages,  mostelems;        // the largest initial size of
+                                              //   its own memories, tables
 };
 ```
 
@@ -1646,7 +1665,9 @@ struct swashm_Store {
     ExnHeap        exns;        // 3.0 (§11.7)
     swashm_Func  **funcs;       // every function made, by its id (funcword,
     i32            nfuncs, capfuncs;    // §4.7); last, so run()'s offsets
-};                                      //   stay as they were
+                                        //   stay as they were
+    TypeMap       *typemaps;    // the modules registertype has seen (§4.3)
+};
 ```
 
 The frame records live apart from the slots. So no slot index, however
@@ -4565,7 +4586,7 @@ contract).
 | `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected; M14's three `PROBE` cases |
 | `unit_fuel.inc` | charge sites, `FUEL` splits, `need`, slices, interrupts |
-| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks; 1,024 linker names of one 0.5.0 hash (`unit_linkcollide`) |
+| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks; 1,024 linker names of one 0.5.0 hash (`unit_linkcollide`); a module's types registered by a call per import (`unit_typeonce`, `unit_typemap`), and two modules of types of one hash (`unit_typetwins`) |
 | `unit_memref.inc` | the memory, table, reference, global, select and copy handlers, and `bulk.cpp`, on hand-linked IR |
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
@@ -16067,3 +16088,16 @@ Additions from the review of this design, binding on implementers:
     and 1.8 times as long. Every place that keeps a slot as it is must
     know of it, `xinplace` included, which the review's first version
     missed: the tests above came first.
+  - **A type for an import went through the whole module**, since M13.
+    `swashm_importtype` and `swashm_storetype` zeroed a map of the
+    module's types, summed their budget and looked up every group up to
+    the type's, each time. embedding.md's own recipe took 4.5 s for
+    10,000 imports: 50 million types hashed, 300 million entries passed.
+    Now the store keeps each module's map and how far it is filled
+    (`TypeMap`, §4.3): they take 0.0014 s, and 40,000 take 0.007,
+    whatever the types, in the same `swashm_instancebytes`. Registering
+    only the groups that an import needs isn't enough: each call still
+    sizes a map, and a chain of types needs them all. The map can't be in
+    the module, which stores and threads share, nor go by its address or
+    a 64-bit hash, which another module may have. `unit_typeonce`,
+    `unit_typemap`, `unit_typetwins`.

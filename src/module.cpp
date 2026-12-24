@@ -1579,6 +1579,8 @@ static void tablesection(Decode *d, Reader *r)
         }
         if (i < (u32)cap) {
             m->tables[m->ntableimports+i] = t;
+            u64 min = t.lim.min;
+            m->mostelems = min>m->mostelems ? min : m->mostelems;
         }
     }
 }
@@ -1612,6 +1614,7 @@ static void memorysection(Decode *d, Reader *r)
         }
         if (i < (u32)cap) {
             m->mems[m->nmemimports+i] = lim;
+            m->mostpages = lim.min>m->mostpages ? lim.min : m->mostpages;
         }
     }
 }

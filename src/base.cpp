@@ -271,6 +271,15 @@ static void hashround(WordHash *h)
     return h->a ^ h->b ^ h->c ^ h->d;
 }
 
+// After hashdone, 64 bits more, for a hash that stands for its input: two
+// inputs of one 64-bit hash take about 2^32 tries to find, of one of 128
+// bits 2^64.
+[[maybe_unused]] static u64 hashmore(WordHash *h)
+{
+    h->b ^= 0xdd;                   // from SipHash's 128-bit form
+    return hashdone(h);
+}
+
 
 // Sorting
 

@@ -312,7 +312,9 @@ it come:
   times its final size of region. The last memory that an instance
   defines comes last in it, and grows in place, taking just its size,
   until something else takes region: another instance, a table that
-  grows, a first exception.
+  grows, a first exception, a module's first `swashm_storetype` or
+  `swashm_importtype` call, even for a type that the store has. So make
+  that call before you instantiate, or use `swashm_instancetype` after.
 
 Running out of region is never unsafe: instantiation, growth or a host
 constructor fails with `OOM`, and `memory.grow` or `table.grow`
@@ -1364,7 +1366,9 @@ At the API:
 - **Sizing those.** Count all of a module's `swashm_storetype` and
   `swashm_importtype` calls, however many, as one more
   `swashm_instancebytes(m, conf)` of it (§3): each type is registered
-  once per store, and each call checks only what it adds.
+  once per store, and each call checks only what it adds. The store
+  remembers how far it has come with each module, so a call per import
+  costs no more in all than a call for the last type.
 - **Numeric arrays, in place.** `swashm_arrayview(s, word)` returns
   `{data, len, size, mut}` for an array of i8, i16, i32, i64, f32, f64
   or v128 elements: `len` elements, contiguous and `size` bytes apart

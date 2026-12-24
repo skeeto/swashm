@@ -620,7 +620,8 @@ swashm_Type swashm_reftype(swashm_FuncType *, int nullable);
 // a module the store can't instantiate (its GC mode, see "GC", or a
 // memory or table over the config's limits), or LIMIT's "module too
 // complex". It fixes the store's mode as instantiating the module
-// would, for any of its types (see "GC").
+// would, for any of its types (see "GC"). Calls for all of a module's
+// types and imports, in any order, cost about one instantiation's work.
 swashm_Type swashm_storetype(swashm_Store *, swashm_Module *,
                              swashm_Size typeidx, int nullable);
 

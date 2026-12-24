@@ -804,6 +804,11 @@ struct ModuleObj {
                                                    //   (0xfb prefix), in
                                                    //   code or a constant
                                                    //   expression
+    u64         typekey[2];                        // a hash of the types, for
+                                                   //   a store's TypeMap
+    u64         mostpages,  mostelems;             // the largest initial size
+                                                   //   of its own memories,
+                                                   //   tables (instancefits)
 };
 
 // Is m translated for GC (M11, §11.8): exact maps, traced extern and
@@ -1713,6 +1718,22 @@ struct swashm_Exec     : swashm_internal::ExecObj {};
 namespace swashm_internal {
 static_assert(alignof(swashm_Func) >= 8);
 
+// The types of a module that swashm_storetype and swashm_importtype have
+// registered in a store (registertype, M13). A host calls them once per
+// import, so the store keeps how far they came, and each type is looked
+// up once, however many calls want it. The module may be discarded and
+// another one loaded in its place, so its address, which nothing
+// follows, names it only together with its typekey: 128 bits, since a
+// map taken for another module's would be read and written out of bounds.
+struct TypeMap {
+    uptr        module;         // its address
+    u64         key[2];         //   and typekey
+    TypeMap    *child[4];       // StoreObj.typemaps, a hash trie by both
+    CanonType **types;          // per module type index, as inst->types
+    i32         done;           // types registered, whole groups
+    i64         budget;         // for the lookups of the rest (typebudget)
+};
+
 struct StoreObj {
     u32             magic;      // M_STORE
     Arena           region;     // objects from the front, temporary work
@@ -1734,7 +1755,9 @@ struct StoreObj {
     GcHeap          gc;         // M11 (§11.8)
     swashm_Func   **funcs;      // every function made, by FuncObj.id: the
     i32             nfuncs, capfuncs;   // membership funcword trusts; last,
-};                                      //   so run()'s offsets stay M15's
+                                        //   so run()'s offsets stay M15's
+    TypeMap        *typemaps;   // the modules registertype has seen
+};
 
 }   // namespace swashm_internal
 struct swashm_Store : swashm_internal::StoreObj {};
