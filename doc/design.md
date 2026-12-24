@@ -16695,3 +16695,9 @@ Additions from the review of this design, binding on implementers:
     `PATH_CREATE_FILE` gets that one too, if its parent can pass it on.
     Not to want it breaks preview 1's own `truncation_rights`.
     `wasi-test/goopen`, `wasi-unit`.
+  - **`path_open` without a free descriptor still changed files**, since
+    0.3.0. With 65,536 open it failed with `EMFILE`, but only once it had
+    made or truncated the file. Now it looks for one first (`newfd`), and
+    takes it when the file is open: a failed open must not use one up.
+    A call that finds none costs a single unit of fuel now, so a full
+    table isn't searched again (`lowfree`). `wasi-unit`'s `fds`.

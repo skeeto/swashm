@@ -1057,6 +1057,18 @@ static void closeall(Fixture *t)
 }
 
 
+// Start over with o's mounts. (The fuzzers have no use for it.)
+[[maybe_unused]] static void restart(Fixture *t, Options *o)
+{
+    closeall(t);
+    t->w->nfds    = 0;
+    t->w->lowfree = 0;
+    if (!openfds(t->w, o, t->w->scratch, 0)) {
+        __builtin_trap();
+    }
+}
+
+
 // run() with these arguments: its status, its diagnostics in errout.
 static i64 runargs(Fixture *t, Arena a, Str *argv, i32 argc)
 {
@@ -1286,6 +1298,23 @@ static i32 tryopen(Fixture *t, u32 dir, Str path, u32 lookup)
         wclose(t, fd);
     }
     return e;
+}
+
+// Opens that fail: there's no such file, or it's a directory.
+static void failopens(Fixture *t)
+{
+    u32 fd;
+    expect(wopen(t, 3, "nonesuch", 0, 0, R_FD_READ, 0, &fd), E_NOENT);
+    expect(wopen(t, 3, "dir", 0, 0, R_FD_WRITE, 0, &fd), E_ISDIR);
+}
+
+// Open files until no more go. How many, as the next descriptors.
+static i32 openall(Fixture *t)
+{
+    u32 fd;
+    i32 n = 0;
+    for (; !wopen(t, 3, "file", 0, 0, R_FD_READ, 0, &fd); n++) {}
+    return n;
 }
 
 static i32 trydir(Fixture *t, u32 dir, Str path, u32 lookup)
@@ -1675,10 +1704,12 @@ static void testfds(Fixture *t)
     u64 notpre[] = {0, OUT};
     expect(call(t, fdprestatget, notpre), E_BADF);
 
-    // The lowest free descriptor, renumbering, and closing preopens
+    // The lowest free descriptor, renumbering, and closing preopens. An
+    // open that fails takes none
     u32 a, b;
     expect(wopen(t, 3, "file", 0, 0, R_FD_READ, 0, &a), 0);
     expect(a, 5);
+    failopens(t);
     expect(wopen(t, 3, "file", 0, 0, R_FD_READ, 0, &b), 0);
     expect(b, 6);
     expect(wclose(t, a), 0);
@@ -1718,18 +1749,54 @@ static void testfds(Fixture *t)
     expect(wclose(t, 1), 0);
     expect(wclose(t, 1), E_BADF);
 
+    // A full table: nothing is made or truncated, and it isn't searched
+    // again until a descriptor is closed. An open that fails takes none
+    // between others either
+    Arena perm = t->w->perm;
+    t->w->perm.end = t->w->perm.beg;    // no room for a larger one
+    openall(t);
+    expect(wopen(t, 3, "file", 0, OF_TRUNC, R_FD_WRITE, 0, &a), E_MFILE);
+    expect(wopen(t, 3, "made", 0, OF_CREAT, R_FD_WRITE, 0, &a), E_MFILE);
+    expect(ptype(t, 3, "made", 0), 0x100+E_NOENT);
+    expect(wclose(t, 7), 0);
+    failopens(t);
+    expect(wopen(t, 3, "file", 0, 0, R_FD_READ, 0, &a), 0);
+    expect(a, 7);
+    expect(tryopen(t, 3, "file", 0), E_MFILE);
+    expect(t->w->lowfree, t->w->nfds);
+    t->w->perm = perm;
+    expect(readfile(t, 3, "file")==Str("hello"), 1);
+
     // Sockets: none exist
     u64 sock[] = {3, 0};
     expect(call(t, sockany, sock), E_NOTSOCK);
     sock[0] = 99;
     expect(call(t, sockany, sock), E_BADF);
+
+    // A standard stream that was closed at the start stays closed, and the
+    // others and the mounts keep their numbers
+    Mount   mount = {"/mount", "/", 0};
+    Options o     = {};
+    o.mounts  = &mount;
+    o.nmounts = 1;
+    for (i32 i = 0; i < 3; i++) {
+        Inode *node     = t->os->stdio[i];
+        t->os->stdio[i] = 0;
+        restart(t, &o);
+        t->os->stdio[i] = node;
+        for (i32 k = 0; k < 3; k++) {
+            Fd *f = getfd(t->w, (u32)k);
+            expect(f ? f->h : -1, k==i ? -1 : k);
+        }
+        expect(wopen(t, 3, "file", 0, 0, R_FD_READ, 0, &a), 0);
+        expect(a, i);
+    }
 }
 
 // Start over without mounts, on these standard streams, opened with
 // these flags. They're outside but for the nodes themselves.
 static void restream(Fixture *t, Inode **nodes, i32 *flags)
 {
-    closeall(t);
     for (i32 i = 0; i < 3; i++) {
         nodes[i]->outside     = 0;
         t->os->stdio[i]       = nodes[i];
@@ -1738,24 +1805,13 @@ static void restream(Fixture *t, Inode **nodes, i32 *flags)
         t->os->opens[i].flags = flags[i];
     }
     Options o = {};
-    t->w->nfds    = 0;
-    t->w->lowfree = 0;
-    openfds(t->w, &o, t->w->scratch, 0);
+    restart(t, &o);
 }
 
 static i32 simplefd(Fixture *t, Impl fn, u32 fd, u64 a, u64 b, u64 c)
 {
     u64 args[] = {fd, a, b, c, OUT};
     return call(t, fn, args);
-}
-
-// Open files until no more go. How many, as the next descriptors.
-static i32 openall(Fixture *t)
-{
-    u32 fd;
-    i32 n = 0;
-    for (; !wopen(t, 3, "file", 0, 0, R_FD_READ, 0, &fd); n++) {}
-    return n;
 }
 
 // A standard stream is to read and write. What else could be done to what

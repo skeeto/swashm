@@ -681,17 +681,19 @@ static Fd *getfd(Wasi *w, u32 fd)
     return w->fds + fd;
 }
 
-// The lowest closed slot, cleared, or -1 when the table is full. It may
-// move the table, so pointers from getfd are stale afterwards.
+// The lowest closed slot, cleared, or -1 when the table is full. It's
+// free until its open is set. It may move the table, so pointers from
+// getfd are stale afterwards.
 static i32 newfd(Wasi *w)
 {
     for (i32 i = w->lowfree; i < w->nfds; i++) {
         if (!w->fds[i].open) {
-            w->lowfree = i + 1;
+            w->lowfree = i;
             w->fds[i]  = Fd{};
             return i;
         }
     }
+    w->lowfree = w->nfds;           // so that a full table is searched once
     if (w->nfds == w->cap) {
         i32 cap = w->cap ? w->cap*2 : 16;
         if (cap>FDMAX || !fits<Fd>(&w->perm, cap)) {
@@ -702,7 +704,6 @@ static i32 newfd(Wasi *w)
         w->fds = fds;
         w->cap = cap;
     }
-    w->lowfree = w->nfds + 1;
     w->fds[w->nfds] = Fd{};
     return w->nfds++;
 }
@@ -1725,6 +1726,11 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
                fdflags&~FDF_ALL) {
         return E_INVAL;
     }
+    i32 fd = newfd(w);              // now, before a file is made or
+    if (fd < 0) {                   //   truncated for no descriptor
+        return E_MFILE;
+    }
+    d = getfd(w, (u32)args[0]);
 
     // Rights come from the directory's inheriting rights, and access
     // follows them. Only FD_WRITE and O_TRUNC ask to write: Go wants the
@@ -1794,13 +1800,11 @@ static i32 pathopen(Wasi *w, Mem m, Arena a, u64 *args)
         return e;
     }
 
-    b32 isdir = h.type==FT_DIR && write;
-    i32 fd    = isdir ? -1 : newfd(w);
-    if (fd < 0) {
+    if (h.type==FT_DIR && write) {
         os_close(w->os, h.h);
-        return isdir ? E_ISDIR : E_MFILE;
+        return E_ISDIR;
     }
-    Fd *f = w->fds + fd;            // d is stale: newfd may move the table
+    Fd *f = w->fds + fd;
     f->h       = h.h;
     f->type    = h.type;
     f->tty     = h.tty;
@@ -2759,8 +2763,8 @@ static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
                 f->flags = FDF_APPEND;
             }
         }
+        w->lowfree = i + 1;         // a closed one keeps its number
     }
-    w->lowfree = 3;
     for (i32 i = 0; i < o->nmounts; i++) {
         Mount *mt = o->mounts + i;
         Handle h  = os_mount(w->os, scratch, mt->host);
