@@ -2115,6 +2115,22 @@ static void unit_gcframes()
     }
     expect(work[1]==work[0]+2 && work[2]<work[0]);
     expect(enter[1]==enter[0] && enter[2]==enter[0]-1);
+
+    // Nor are they paid for once such a call has stopped (§9.5), however
+    // the collector gets past them
+    gu.mode = 3;
+    for (i32 k = 0; k < 3; k++) {
+        types[0].nparams = types[0].pslots = k ? 3 : 1;
+        types[0].ptraced = k<2;
+        vals[0][0] = k<2 ? HT_ANY | VT_NULLABLE : VT_I64;
+        i64 major = swashm_testgc(s).work;
+        i64 minor = swashm_testgcminor(s).work;
+        expect(eucall(host) == SWASHM_YIELDED);
+        expect(eu.x->state==EXEC_SUSPENDED && eu.x->r.ip==eu.x->stub);
+        expect(swashm_testgc(s).work == major+types[0].ptraced);
+        expect(swashm_testgcminor(s).work == minor+types[0].ptraced);
+        swashm_abandon(eu.x);
+    }
     gu.mode = 0;
 }
 

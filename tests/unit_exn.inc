@@ -408,6 +408,18 @@ static void unit_exnheap()
     eu.global.val[0] = 0;
     swashm_testcollect(s);
 
+    // A call that stops for fuel before its first frame: its traced
+    // parameters are work, and the others free (§9.5)
+    i32 stopped[2] = {eufunc(EU_TIJ, 4, 1), eufunc(EU_TX, 4, 1)};
+    i64 idle = swashm_testcollect(s).work;
+    for (i32 k = 0; k < 2; k++) {
+        eu.x->fuel = 0;
+        expect(eucall(stopped[k]) == SWASHM_OUTOFFUEL);
+        expect(eu.x->state==EXEC_SUSPENDED && eu.x->r.ip==eu.x->stub);
+        expect(swashm_testcollect(s).work == idle+k);
+        swashm_abandon(eu.x);
+    }
+
     // Roots: pins, the traced global, the table, x->exn with what it
     // displaced, and objects reachable through a traced payload; garbage
     // words harmless. The displaced are work, but no root words: as such

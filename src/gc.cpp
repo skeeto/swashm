@@ -1120,8 +1120,10 @@ static void gcvisitold(GcMark *m)
 // otherwise make long for nothing: GC_WORKFUEL per frame, and 1 for each
 // exec, table, segment (empty or dropped, too), slot of the exception
 // heap, payload value and parameter of a host call in progress. The
-// activations need no count: one of Wasm has a frame, and the others are
-// calls that the host makes, within its swashm_Config.reentry. A minor's
+// activations have no count: one of Wasm has a frame, and the others are
+// calls that the host makes, in progress, within its
+// swashm_Config.reentry, or stopped before a first frame, one to an exec.
+// So nobody pays for the untraced parameters of those (§9.5). A minor's
 // (m->minor) are the frames and the host's roots,
 // then the remembered set alone: the remembered globals and tables, the
 // spans since the last collection, the payloads when exnyoung (the

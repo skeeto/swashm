@@ -5160,6 +5160,14 @@ builds count the work itself, in steps, and hold it against the fuel:
   smallest of its class, its values for nothing. And a box may make the
   cage, for 2,048. `unit_exn.inc` derives both, and `gc/once.wast` has a
   call of 53 units that takes 8,210 steps.
+- **However often it collects**, since that holds for each collection by
+  itself, but for calls that the host has begun (below). With `gcyoung`
+  at 4 bytes, the least, every allocation has a minor one. It loses less
+  than a unit of its work to rounding, and the allocation costs one of
+  its own. Of 4, 64 and 4,096 bytes, the default and the most (4 GiB),
+  the most steps were found at 4: without the 8,192 and `refill`, 31.9 a
+  unit for references in a frame, none beside another, and 19.7 for
+  anything else, the tables above. `gc/youngsteps.wast` has such code.
 - **What no unit pays for** has a count of its own, or a bound:
   - **A call's last collection**, past what its fuel covers (`debt`).
     What one costs is known only once it is done: with 200,000 live
@@ -5185,7 +5193,23 @@ builds count the work itself, in steps, and hold it against the fuel:
     funcrefs on: with 1,000 they come to 520 steps a unit.
   - **Calls that the host makes of host functions.** A collection goes
     through their activations and parameters (§11.8). There are no more
-    than `swashm_Config.reentry`.
+    in progress than `swashm_Config.reentry`, but how often is up to
+    `gcyoung`: under 30 with 1,000 parameters each, one of them a
+    reference, a loop that drops structs gets 9 steps a unit with the
+    default, and 3,773 with 4 bytes. With one parameter each it is 10.
+  - **Calls stopped before their first frame**, at `ENTER`: of a Wasm
+    function whose entry the fuel didn't cover, or an interrupt stopped,
+    or of a host function that yielded. Only the host gets an exec there.
+    Every collection of either heap goes through all the parameters, but
+    counts the exec and the traced ones alone. Not `reentry` bounds
+    these, but how many execs the store has. With 999 `i32`s and a
+    reference each, that loop gets 223 steps a unit from one such exec
+    and 6,903 from 200 with 4 bytes, 55 from 200 with 4,096, and with the
+    default 0.9, or 8.6 from 2,000. Exceptions are collected every 64 KiB
+    whatever `gcyoung` is: throws of 8,000 bytes get 21 from 200, and 189
+    from 2,000. A collection could go past the untraced parameters
+    without a loop, here and in the calls above, for the same counts and
+    so the same fuel. `unit_gcframes` and `unit_exnheap` have those.
   - **Growth** (`grow`), which the region bounds (§6.6); an instantiation
     up to its start function (`types`, `init`), which its module and what
     it takes bound; and what comes once in a store (the 8,192).
@@ -5193,7 +5217,9 @@ builds count the work itself, in steps, and hold it against the fuel:
   instantiation (§9.2), and four fuzzers after every call.
   `tests/wast/steps.wast`, `eh/steps.wast`, `gc/steps.wast` and
   `gc/deadexn.wast` do at length what a unit may ask for, under bounds
-  of 2 to 5 (`--steps`). `eh/rootsteps.wast` and `gc/rootsteps.wast` make
+  of 2 to 5 (`--steps`), which suit the default `gcyoung`: with 64 bytes
+  collections are more of the work, and two of them come to 3.5 and 3.8,
+  over their 3. `eh/rootsteps.wast` and `gc/rootsteps.wast` make
   collections with as much to go through as code can arrange,
   `gc/jointsteps.wast` ones that go through both heaps, and
   `gc/fullroots.wast` and `gc/fullheap.wast` one at each allocation, with
@@ -7456,10 +7482,11 @@ one unit, per frame, and one per exec, table, span (a dropped one too),
 slot of the exception heap, value of each payload, traced or not, and
 parameter of a host call in progress if its copy holds a traced one,
 since a program can have a lot of each without a root word among them
-(activations are free: one of Wasm has a frame, which pays, and the
-others are the host's, so that with a count for them, or for the
-parameters of their calls, `--reenter`'s trampoline would change what a
-program costs); one per object marked; one per traced field scanned, in
+(activations are free: one of Wasm has a frame, which pays, once it is
+past its entry, and the others are the host's, so that with a count for
+them, or for the parameters of their calls, `--reenter`'s trampoline
+would change what a program costs; §9.5 has what that leaves free);
+one per object marked; one per traced field scanned, in
 the mark and again in the update, an exnref's too, which only a joint
 mark follows; one per bitmap word walked by any pass (the mark's, the
 expansion, the count, the update and slide; review S6), but none for the

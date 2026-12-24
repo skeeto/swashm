@@ -95,12 +95,14 @@ swashm_TestSteps swashm_teststeps(void);
 // brings when that is less than a throw needs. The next fuel pays it first,
 // until the exec's outermost call ends. Nobody pays what is left then: at
 // most a collection and a frame's search for each of the exec's calls that
-// was open when the fuel ran out. Only calls in a row of a host function
-// with dozens of parameters and results can break this, whose number is up
-// to the host (§9.5). The most that a unit buys is 8 of a collection's
-// work, each of up to 4 steps: a reference in a frame, with none beside it,
-// takes a round of two loops, over the frame's spans and over the
-// references in each, to mark and again to rewrite. The base is for what
+// was open when the fuel ran out. Only what is up to the host can break
+// this (§9.5): calls in a row of a host function with dozens of parameters
+// and results; and collections, if it has made calls with many parameters
+// that are stopped before their first frame, or are of host functions and
+// in progress. The most that a unit buys is 8 of a collection's work, each
+// of up to 4 steps: a reference in a frame, with none beside it, takes a
+// round of two loops, over the frame's spans and over the references in
+// each, to mark and again to rewrite. The base is for what
 // comes once in a store. The first exception of each size class takes a
 // block, clears it and fills it with free cells, at most 5,950 steps more
 // than all these throws pay for; and the first box makes the GC heap's
