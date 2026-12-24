@@ -3085,7 +3085,9 @@ verifier checks that, the cells below `len` and each LEB128 at most 10
 bytes; it only skips the offsets. A fused compare+branch takes the
 `br_if`'s offset. It costs about 2-3 bytes per entry, against safe's
 15-25% trap-map overhead. Traps and backtraces decode it linearly; they
-are rare. A debug module's backtraces search its sites instead (§7.10):
+are rare. A backtrace keeps the 16 offsets it found last, by cell, since
+the frames of a recursion return to few places. A debug module's
+backtraces search its sites instead (§7.10):
 from M16 every `PROBE` has an entry, and a debugger asks at every stop.
 
 **Finding a frame's function.** A frame's instance is known (`inst` for
@@ -15809,3 +15811,9 @@ Additions from the review of this design, binding on implementers:
     `gc_alloc` and `gc_listseq` the same. To remember the last frame's
     function and map as well, for recursions, gained 2 to 4% more and
     was left out.
+  - **A backtrace decoded a function's offset map for each frame**, since
+    M4, from its start: 1,000 frames of a recursion through a body of
+    7.5 MB took 1.9 s. It now keeps the last offsets it found (§6.14),
+    for 0.004 s. Checkpoints in the map would bound every case, at a
+    cost in perm that no host has needed. `test_tracesites` in
+    `tests/api.c`.

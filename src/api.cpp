@@ -1415,10 +1415,17 @@ namespace swashm_internal {
 
 // Diagnostics (M2 embed)
 
+// A backtrace being made, and the offsets it found lately: offsetat reads
+// a function's map from its start, and the frames of a recursion return
+// to few places.
 struct Trace {
     swashm_Frame *frames;
     iz            cap;
     iz            n;
+    struct {
+        Cell *at;
+        iz    offset;
+    } seen[16];
 };
 
 static void traceput(Trace *t, swashm_Frame f)
@@ -1482,9 +1489,16 @@ static b32 tracewasm(Trace *t, swashm_Instance *inst, Cell *ip, b32 ret,
     fr.func     = i<(u32)m->nfuncs ? inst->funcs[i] : 0;
     fr.instance = inst;
     fr.funcidx  = (i32)i;
-    fr.offset   = entry    ? -1 :
-                  m->debug ? dbgoffset(m, c, at - c->ir) :
-                             offsetat(c, at - c->ir);
+    fr.offset   = -1;
+    if (!entry) {
+        auto *seen = t->seen + (uptr)at/sizeof(Cell)%countof(t->seen);
+        if (seen->at != at) {
+            seen->at     = at;
+            seen->offset = m->debug ? dbgoffset(m, c, at - c->ir)
+                                    : offsetat(c, at - c->ir);
+        }
+        fr.offset = seen->offset;
+    }
     if (m->funcnames && i<(u32)m->nfuncs) {
         fr.name = m->funcnames[i];
     }
@@ -1500,7 +1514,7 @@ swashm_Size swashm_backtrace(swashm_Exec *x, swashm_Frame *frames,
     if (!isexec(x) || cap<0 || (cap && !frames)) {
         return 0;
     }
-    Trace t = {frames, cap, 0};
+    Trace t = {frames, cap, 0, {}};
     Regs  r = x->stop;
     for (i32 k = x->stopdepth; k > 0;) {
         // The host function whose status ended the innermost activation,

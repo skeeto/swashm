@@ -7862,6 +7862,74 @@ static void test_fuelsplit(void)
     free(mem.data);
 }
 
+// A backtrace of a recursion through more places than swashm_backtrace
+// keeps the offsets of, each frame's its own. sites.wat, for SITES sites:
+//   (func $f (export "f") (param i32)
+//     (if (i32.eq (local.get 0) (i32.const 1))
+//       (then (call $f (i32.sub (local.get 0) (i32.const 1)))))
+//     ... and so for 2 to SITES
+//     (unreachable))
+// so the innermost frame is f(0)'s, its caller's site is the first, ...
+static void test_tracesites(void)
+{
+    enum { SITES = 60, SITE = 15 };
+    static unsigned char const head[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01,
+        0x60, 0x01, 0x7f, 0x00, 0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01,
+        0x01, 0x66, 0x00, 0x00, 0x0a,
+    };
+    static unsigned char const site[SITE] = {
+        0x20, 0x00, 0x41, 0x00, 0x46, 0x04, 0x40,       // the constant at 3
+        0x20, 0x00, 0x41, 0x01, 0x6b, 0x10, 0x00, 0x0b, // the call at 12
+    };
+    unsigned char wasm[COUNT(head) + 6 + SITES*SITE + 2];
+    int body = 1 + SITES*SITE + 2;
+    int n    = COUNT(head);
+    memcpy(wasm, head, sizeof(head));
+    wasm[n++] = (unsigned char)((body + 3)&0x7f) | 0x80;    // section size
+    wasm[n++] = (unsigned char)((body + 3) >> 7);
+    wasm[n++] = 1;
+    wasm[n++] = (unsigned char)(body&0x7f) | 0x80;
+    wasm[n++] = (unsigned char)(body >> 7);
+    wasm[n++] = 0;
+    int first = n;
+    for (int i = 0; i < SITES; i++, n += SITE) {
+        memcpy(wasm+n, site, SITE);
+        wasm[n+3] = (unsigned char)(i + 1);
+    }
+    wasm[n++] = 0x00;
+    wasm[n++] = 0x0b;
+    EXPECT(n == COUNT(wasm));
+
+    swashm_Module *m = load(wasm, n);
+    if (!m) {
+        return;
+    }
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<16;
+    xc.frames = 256;
+    M16Bytes      mem = m16bytes(1<<18);
+    swashm_Arena  r   = {(char *)mem.data, (char *)mem.data + mem.cap};
+    swashm_Store *s   = swashm_newstore(&r, 0);
+    swashm_Exec  *x   = s ? swashm_newexec(s, &xc) : 0;
+    swashm_Result res = swashm_instantiate(x, m, 0, 0);
+    EXPECT(res.status == SWASHM_OK);
+    if (res.instance) {
+        swashm_Func *f = exportfunc(res.instance, "f");
+        swashm_Val   v = i32v(SITES);
+        res = swashm_call(x, f, &v, 1, 0, 0);
+        EXPECT(res.status==SWASHM_TRAP && res.trap==SWASHM_TRAP_UNREACHABLE);
+        swashm_Frame fr[SITES+1];
+        EXPECT(swashm_backtrace(x, fr, SITES+1) == SITES+1);
+        for (int i = 0; i <= SITES; i++) {
+            int want = i ? first+(i-1)*SITE+12 : first+SITES*SITE;
+            EXPECT(fr[i].func==f && fr[i].offset==want);
+        }
+    }
+    free(mem.data);
+}
+
 // An instance's last memory grows in place, whatever else the module
 // defines, so it takes no more region than its size. grow.wat:
 //   (memory (export "first") 1)  (memory (export "last") 17)
@@ -8224,6 +8292,7 @@ int main(void)
     test_m14();
     test_m16();
     test_fuelsplit();
+    test_tracesites();
     test_growlast();
     test_exnbound();
     test_gcbound();
