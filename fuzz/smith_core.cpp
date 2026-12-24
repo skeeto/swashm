@@ -83,6 +83,14 @@ static b32  gcexprok(Module *, u8 t);       // whether gengcexpr may make t
 static void gengcexpr(Gen *, u8 t, i32 d);  // t from GC operations
 static void gengc(Gen *, i32 d);            // a statement on GC objects
 
+// Function types that name GC types, from smith_rec.cpp (RECFUNCS)
+static void genrecnew(Gen *, u8 t);         // a default object of (ref $g)
+static void genrecarg(Gen *, u8 t, i32 d);  // an object to pass as t
+static void genrecexn(Gen *, i32 d);        // an exnref for a field
+static void genrecparams(Gen *);            // read the params, at entry
+static void genrec(Gen *, i32 d);           // a statement on such types
+static Type recblock(Module *, Src *);      // a declared block type, maybe
+
 struct Frame {
     Type bt;                        // a function's params are locals
     i32  kind;
@@ -328,6 +336,9 @@ static void genconst(Gen *g, u8 t)
     if (istyped(t)) {
         genrefconst(g, t);
         return;
+    } else if (isgcnn(t)) {
+        genrecnew(g, t);
+        return;
     }
     switch (t) {
     case T_I32:
@@ -373,6 +384,9 @@ static void genzero(Gen *g, u8 t)
 {
     if (istyped(t)) {
         genrefzero(g, t);
+        return;
+    } else if (isgcnn(t)) {
+        genrecnew(g, t);
         return;
     }
     switch (t) {
@@ -458,7 +472,11 @@ static void genmemarg(Gen *g, MemOp *op, i32 *align, i64 *offset)
 static void genargs(Gen *g, Type *t, i32 d)
 {
     for (i32 i = 0; i < t->np; i++) {
-        genexpr(g, t->p[i], d-1);
+        if (g->m->nrec && isgcconcrete(t->p[i]) && chance(g->s, 60)) {
+            genrecarg(g, t->p[i], d);
+        } else {
+            genexpr(g, t->p[i], d-1);
+        }
     }
 }
 
@@ -478,9 +496,11 @@ static void pushresults(Gen *g, Type *t)
 
 static i64 btcode(Gen *g, Type *bt)
 {
-    if (!bt->np && !bt->nr) {
+    if (bt->decl) {
+        return bt->decl - 1;
+    } else if (!bt->np && !bt->nr) {
         return -64;
-    } else if (!bt->np && bt->nr==1 && !istyped(bt->r[0])) {
+    } else if (!bt->np && bt->nr==1 && !needsindex(bt->r[0])) {
         return (i64)bt->r[0] - 0x80;
     }
     i32 i = addtype(g->m, *bt);
@@ -674,7 +694,8 @@ static void genexpr(Gen *g, u8 t, i32 d)
     }
     opts[n++] = X_TEE;
     opts[n++] = X_SELECT;
-    if (g->nctl<MAXDEPTH-1 && !isgcconcrete(t)) {   // no block type
+    if (g->nctl<MAXDEPTH-1 &&       // without RECFUNCS, no block type
+        (!isgcconcrete(t) || (m->features & SMITH_RECFUNCS))) {
         opts[n++] = X_BLOCK;
         opts[n++] = X_LOOP;
         opts[n++] = X_IF;
@@ -763,7 +784,7 @@ static void genexpr(Gen *g, u8 t, i32 d)
         }
     } return;
     case X_BLOCK: case X_LOOP: case X_IF:
-        if (istyped(t) && addtype(m, bt)<0) {
+        if (needsindex(t) && addtype(m, bt)<0) {
             genleaf(g, t);          // a typed result takes a type index
             return;
         }
@@ -1001,14 +1022,17 @@ static void structured(Gen *g, i32 kind, Type bt, i32 d)
 // A block type: often [] or [t], else a function type with params.
 static Type genbt(Gen *g)
 {
-    Type bt = {};
+    Type bt = recblock(g->m, g->s);
+    if (bt.decl) {
+        return bt;
+    }
     switch (choose(g->s, 4)) {
     case 0:
         break;
     case 1:
         bt.nr   = 1;
         bt.r[0] = valtype(g->m, g->s);
-        if (istyped(bt.r[0]) && addtype(g->m, bt)<0) {
+        if (needsindex(bt.r[0]) && addtype(g->m, bt)<0) {
             bt = {};                // a typed result takes a type index
         }
         break;
@@ -1161,7 +1185,7 @@ enum {
     S_MEMINIT, S_DATADROP, S_TABSET, S_TABFILL, S_TABCOPY, S_TABINIT,
     S_ELEMDROP, S_BLOCK, S_LOOP, S_IF, S_BR, S_BRIF, S_BRTABLE, S_RETURN,
     S_UNREACHABLE, S_CALL, S_CALLI, S_VSTORE, S_RETCALL, S_RETCALLI,
-    S_CALLREF, S_BRONNULL, S_BRONNONNULL, S_RETCALLREF, S_EXN, S_GC,
+    S_CALLREF, S_BRONNULL, S_BRONNONNULL, S_RETCALLREF, S_EXN, S_GC, S_REC,
 };
 
 static void dropresults(Gen *g, Type *t)
@@ -1221,7 +1245,7 @@ static void genstmt(Gen *g, i32 d)
         return;
     }
 
-    i32 opts[48];
+    i32 opts[64];
     i32 n = 0;
     opts[n++] = S_DROP;
     opts[n++] = S_SET;
@@ -1294,6 +1318,9 @@ static void genstmt(Gen *g, i32 d)
         opts[n++] = S_GC;
         opts[n++] = S_GC;
         opts[n++] = S_GC;
+    }
+    for (i32 i = 0; m->nrec && i < 4; i++) {
+        opts[n++] = S_REC;
     }
 
     i32 opt = opts[choose(s, n)];
@@ -1517,6 +1544,9 @@ static void genstmt(Gen *g, i32 d)
     case S_GC:
         gengc(g, d);
         break;
+    case S_REC:
+        genrec(g, d);
+        break;
     }
 }
 
@@ -1598,7 +1628,7 @@ static void entrysets(Gen *g)
     for (i32 i = 0; i<g->f->nuser && n>0; i++) {
         i32 l = g->ft->np + i;
         u8  t = localtype(g, l);
-        if (istyped(t)) {
+        if (istyped(t) || isgcnn(t)) {
             continue;                   // non-null, or no plain null
         }
         if (guard && t>=T_F64 && t<=T_I32) {
@@ -1645,6 +1675,7 @@ static void genfunc(Module *m, Src *s, i32 index)
     genprologue(&g, index);
     i32 live = g.f->len;            // with config.recurse, no body runs
     initlocals(&g);                 // the non-null ones (FUNCREFS)
+    genrecparams(&g);               // with RECFUNCS
     genbody(&g, 5, 24);
     emit(&g, 0x0b);
     g.f->live = m->cfg.recurse ? live : g.f->len;

@@ -10,9 +10,11 @@
 // relaxed SIMD; M9: typed function references; M10: exceptions,
 // smith_exn.cpp), the first choice is which of them the module may use,
 // 0 for none, M6's in its low two bits, M7's in the next two, M8's in
-// the fifth, M9's in the sixth and M10's in the seventh (the byte
-// modulo 128); the next choice (the first without) is whether
-// it may use SIMD (smith_simd.cpp). Without a
+// the fifth, M9's in the sixth, M10's in the seventh and M11's GC
+// (smith_gc.cpp) in the eighth; a byte before it, when there is one
+// (SMITH_LEADMORE), has smith's own later features, function types that
+// name the GC types (smith_rec.cpp). The next choice (the first without)
+// is whether it may use SIMD (smith_simd.cpp). Without a
 // feature, every later choice means what it meant before the feature,
 // so a 0 byte in front of an older input gives that input's module: 2.0
 // generation is unchanged with config.features 0 (bigwasm, the 2.0
@@ -118,9 +120,9 @@
 //
 // Built alone, smith writes modules for checking with other tools:
 //   $ c++ -std=c++20 -DSMITH_MAIN -o smith fuzz/smith.cpp
-//   $ ./smith [-t] [-r] [-d] [-3] [-x|-y|-z|-w|-v] <input >module.wasm  one
-//   $ ./smith [-r] [-d] [-3] [-x|-y|-z|-w|-v] -n 5000 DIR  DIR/N.wasm, N.twin.wasm
-//   $ ./smith [-r] [-d] [-3] [-x|-y|-z|-w|-v] -c 8 1500  each SIMD opcode 8+ times
+//   $ ./smith [-t] [-r] [-d] [-3] [-x|...|-g] <input >module.wasm  one
+//   $ ./smith [-r] [-d] [-3] [-x|...|-g] -n 5000 DIR  DIR/N.wasm, N.twin.wasm
+//   $ ./smith [-r] [-d] [-3] [-x|...|-g] -c 8 1500  each SIMD opcode 8+ times
 //   $ ./smith [-t] -p >peer.wasm                the peer, or its twin
 //   $ flags="--disable-exceptions --disable-tail-call --disable-memory64"
 //   $ flags="$flags --disable-multi-memory --disable-extended-const"
@@ -143,7 +145,9 @@
 // whose modules wabt does not validate: check them with wasm-tools
 // validate --features all instead, and its census items
 // (smith-census-m9). -v adds M10's, SMITH_M10 (wasm-tools too), and
-// smith_exn.cpp's census items (smith-census-m10).
+// smith_exn.cpp's census items (smith-census-m10), -u M11's, SMITH_M11,
+// and smith_gc.cpp's (smith-census-m11), and -g SMITH_MORE's, and
+// smith_rec.cpp's (smith-census-more).
 //
 // The targets on smith's modules, each documented in its own header:
 //   fuzz_run     plain, optimized and twin agree; fuel matches the twin
@@ -154,6 +158,8 @@
 //   fuzz_diff    swashm, wasm3 and wabt's interpreter agree
 //   fuzz_eh      exceptions: plain, optimized and sliced agree; the heap
 //                keeps no more than the roots reach (M10)
+//   fuzz_gc      GC: those, stressed, debug-loaded and more agree, and
+//                the heap verifies (M11)
 // Configure with -DSWASHM_FUZZ=ON (fuzz_diff's engines: SWASHM_FUZZ_WASM3
 // with SWASHM_WASM3_INCLUDE and SWASHM_WASM3_LIB, SWASHM_FUZZ_WABT), then
 // run a target on a corpus directory of its own:
@@ -169,7 +175,8 @@
 // (smith_tail.cpp) and extended constants, M6 smith; multi-memory and
 // memory64 (smith_mem.cpp), M7 smith; relaxed SIMD, M8 relaxed; typed
 // function references (smith_refs.cpp), M9 tests; exceptions
-// (smith_exn.cpp), M10 tests.
+// (smith_exn.cpp), M10 tests; GC (smith_gc.cpp), M11 tests; function
+// types that name GC's (smith_rec.cpp), the review of 2026-12-23.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -206,6 +213,7 @@ enum : u8 {
     T_GCREF     = 0x41,             //   T_GCREF + g (ref null $g) of the
     T_I8        = 0x78,             //   g-th GC type, and the packed
     T_I16       = 0x77,             //   storage types
+    T_GCNN      = 0x49,             //   T_GCNN + g (ref $g), RECFUNCS
 };
 
 enum {
@@ -219,20 +227,39 @@ static b32 istyped(u8 t)
     return t==T_FUNCNN || t>=T_REF;
 }
 
-// GC reference types (smith_gc.cpp): abstract, or (ref null $g)
+// GC reference types (smith_gc.cpp): abstract, or (ref null $g), or
+// with RECFUNCS (ref $g) (smith_rec.cpp)
 static b32 isgcabstract(u8 t)
 {
     return t>=T_ARRAYREF && t<=T_ANYREF;
 }
 
+static b32 isgcnn(u8 t)
+{
+    return t>=T_GCNN && t<T_GCNN+(i32)MAXGC;
+}
+
 static b32 isgcconcrete(u8 t)
 {
-    return t>=T_GCREF && t<T_GCREF+(i32)MAXGC;
+    return (t>=T_GCREF && t<T_GCREF+(i32)MAXGC) || isgcnn(t);
 }
 
 static b32 isgc(u8 t)
 {
     return isgcabstract(t) || isgcconcrete(t);
+}
+
+// A concrete one's GC type
+static i32 gcidx(u8 t)
+{
+    return isgcnn(t) ? t - T_GCNN : t - T_GCREF;
+}
+
+// Whether a block of the one result t needs a type index: a reference to
+// a concrete type or (ref func), whose encoding is no single byte
+static b32 needsindex(u8 t)
+{
+    return istyped(t) || isgcconcrete(t);
 }
 
 // The GC group's first type index, as encode writes the type section:
@@ -268,6 +295,17 @@ enum {
     MAXVPOOL   = 16*MAXINS,         // v128.const and shuffle bytes
 };
 
+// The type section's index of the i-th of Module.types: where encode puts
+// it (smith_rec.cpp's settypeindex), or for bench/bigwasm.cpp, which
+// writes types and renumbers them itself, i.
+static i32 typeindexes[MAXTYPES];
+static b32 hastypeindexes;
+
+static i32 typeindex(i32 i)
+{
+    return hastypeindexes ? typeindexes[i] : i;
+}
+
 // Pseudo-ops in the instruction lists, and the 0xfd prefix.
 enum {
     OP_MARK = -1,                   // a region may start here: a = mark id
@@ -294,7 +332,8 @@ enum {
 // SWASHM_F_* values; PEER is smith's own: imports from the harness's
 // peer instance, Wasm functions that tail call (smith_tail.cpp).
 // MULTIMEMORY and MEMORY64 (M7) are smith_mem.cpp's, RELAXEDSIMD (M8)
-// smith_simd.cpp's, FUNCREFS (M9) smith_refs.cpp's.
+// smith_simd.cpp's, FUNCREFS (M9) smith_refs.cpp's. The last ones are
+// no features of Wasm's but of smith's own (SMITH_LEADMORE).
 enum : u32 {
     SMITH_TAILCALL    = 1u<<3,
     SMITH_EXTCONST    = 1u<<4,
@@ -305,23 +344,37 @@ enum : u32 {
     SMITH_EXCEPTIONS  = 1u<<9,
     SMITH_GC          = 1u<<10,
     SMITH_PEER        = 1u<<16,
+    SMITH_RECFUNCS    = 1u<<17,     // smith_rec.cpp, implies GC, FUNCREFS
     SMITH_M6          = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_PEER,
     SMITH_M7          = SMITH_MULTIMEMORY | SMITH_MEMORY64,
     SMITH_M8          = SMITH_RELAXEDSIMD,
     SMITH_M9          = SMITH_FUNCREFS,
     SMITH_M10         = SMITH_EXCEPTIONS,
     SMITH_M11         = SMITH_GC,
+    SMITH_MORE        = SMITH_RECFUNCS,     // SMITH_LEADMORE's
 };
 
 // The low bits of smith's 3.0 lead byte that mean anything (genmodule):
 // M6's two, M7's two, M8's one, M9's one, M10's one (bit 6) and M11's
-// one (bit 7), the whole byte. A later feature takes a second byte's
-// choice, its bits reserved until then; fuzz/regress keeps the bits a
-// feature claims clear (corpusdigest -l), so that its inputs make the
-// same modules once a feature claims one.
+// one (bit 7), the whole byte. Later features have a byte before it: one
+// of SMITH_LEADMORE to SMITH_LEADMORE + 7, which no input made before
+// them starts with, has their bits in its low three (RECFUNCS's is the
+// first), and then comes the lead byte proper, any value. So older inputs
+// make the modules they made, and one of them behind SMITH_LEADMORE makes
+// its own too. Of the three bits the low SMITH_MOREBITS mean anything,
+// the others are reserved; fuzz/regress keeps the bits a feature claims
+// clear (corpusdigest -l), so that its inputs make the same modules once
+// a feature claims one.
 enum {
     SMITH_LEADBITS = 8,
+    SMITH_LEADMORE = 0xf0,
+    SMITH_MOREBITS = 1,
 };
+
+static b32 leadsmore(i32 k)
+{
+    return (k & ~7) == SMITH_LEADMORE;
+}
 
 enum {
     MAXCOPS = 15,                   // a constant expression's operations
@@ -476,7 +529,8 @@ struct Type {
     u8  r[MAXRESULTS];
     i32 np;
     i32 nr;
-};
+    i32 decl;                       // a block type's: 1 + the declared
+};                                  //   type it names (RECFUNCS), or 0
 
 // How a type is declared (FUNCREFS, smith_refs.cpp); all 0 for a plain
 // func type, which is final and its own rec group.
@@ -484,7 +538,13 @@ struct Decl {
     i32 super;                      // 1 + the declared supertype, or 0
     b32 open;                       // sub without final
     i32 rec;                        // an explicit rec group: its size at
-};                                  //   its first type, -1 at the others
+                                    //   its first type, -1 at the others
+    i32 place;                      // PL_*: where in the type section
+};
+
+// A function type is written before the GC group, but with RECFUNCS some
+// are in it, and those that name its types, or its function types, after
+enum { PL_BEFORE, PL_GROUP, PL_AFTER };
 
 struct Ins {
     i32 op;                         // a byte, 0xfc00|sub, or OP_*
@@ -638,10 +698,26 @@ static HostSpec exnhostspecs[NXHOSTS] = {
     {"newexn",  {T_I32},    1, {T_EXNREF}, 1},
 };
 
+// With RECFUNCS, host functions of the GC group's function types
+// (smith_rec.cpp), after the exception hosts in the catalog: each returns
+// its arguments, and may collect and yield first. A module imports them
+// at any type of the group whose results are its parameters, so the
+// spec's are none.
+enum { NECHOS = 2 };
+enum { EHBASE = (i32)XHBASE + NXHOSTS };
+
+static HostSpec echospecs[NECHOS] = {
+    {"echo0", {}, 0, {}, 0},
+    {"echo1", {}, 0, {}, 0},
+};
+
 // Function imports (hosts, then peers), one more, with M7 up to MAXMEMS
 // memory imports (smith_mem.cpp), and with M10 the exception hosts and
-// up to MAXTAGS tag imports (smith_exn.cpp's gentags)
-enum { MAXIMPORTS = (i32)NHOSTS + NPEERS + 1 + MAXMEMS + NXHOSTS + MAXTAGS };
+// up to MAXTAGS tag imports (smith_exn.cpp's gentags), and the echoes
+enum {
+    MAXIMPORTS = (i32)NHOSTS + NPEERS + 1 + MAXMEMS + NXHOSTS + MAXTAGS +
+                 NECHOS,
+};
 
 // With config.recurse, the ways a prologue calls (smith_tail.cpp's
 // altprologue): directly, through a table, through the peer, to a host
@@ -652,7 +728,9 @@ enum { PRO_DIRECT, PRO_INDIRECT, PRO_PEER, PRO_HOST, PRO_REF, PRO_THROW };
 // An import's spec by its catalog index: the hosts, then the peers.
 static HostSpec *importspec(i32 i)
 {
-    if (i >= XHBASE) {
+    if (i >= EHBASE) {
+        return echospecs + (i - EHBASE);
+    } else if (i >= XHBASE) {
         return exnhostspecs + (i - XHBASE);
     }
     return i<NHOSTS ? hostspecs+i : peerspecs+(i - NHOSTS);
@@ -725,6 +803,11 @@ struct Module {
     GcType      gctypes[MAXGC];     // with GC (smith_gc.cpp)
     i32         ngc;
     i32         fold;               //   1 + the reader function, or 0
+    i32         recbase;            // with RECFUNCS (smith_rec.cpp): the
+    i32         nrec;               //   first function type of the GC
+    i32         nlater;             //   group, how many, then how many
+                                    //   declared after it
+    b32         recfirst;           // they come first in the group
 };
 
 static b32 sametype(Type *a, Type *b)
@@ -743,8 +826,10 @@ static b32 sametype(Type *a, Type *b)
 
 static b32 plaindecl(Decl *d)
 {
-    return !d->super && !d->open && !d->rec;
+    return !d->super && !d->open && !d->rec && d->place!=PL_GROUP;
 }
+
+static i32 placeof(Module *, Type *);   // smith_rec.cpp
 
 // The index of the type, added if new, or -1 when the table is full.
 // A type declared otherwise than plainly (FUNCREFS) is a type apart.
@@ -756,7 +841,9 @@ static i32 addtype(Module *m, Type t)
     if (m->ntypes == MAXTYPES) {
         return -1;
     }
-    m->types[m->ntypes] = t;
+    t.decl = 0;
+    m->types[m->ntypes]       = t;
+    m->decls[m->ntypes].place = placeof(m, &t);
     return m->ntypes++;
 }
 
@@ -775,14 +862,19 @@ static i32 nallfuncs(Module *m)
 
 static u8 refvaltype(Module *, Src *);  // smith_refs.cpp
 static u8 gcvaltype(Module *, Src *);   // smith_gc.cpp
+static u8 recvaltype(Module *, Src *);  // smith_rec.cpp
 
 // Numbers twice as likely as references, and v128 when SIMD is allowed,
 // as often as a number (its 236 opcodes share the one type); without
 // SIMD, the same choice as before. With FUNCREFS, first whether to
 // make it a typed reference instead, and with GC first whether to make
-// it an abstract GC type.
+// it an abstract GC type. With RECFUNCS, before all of those, whether to
+// name one of the GC types, once they exist.
 static u8 valtype(Module *m, Src *s)
 {
+    if ((m->features & SMITH_RECFUNCS) && m->nrec && chance(s, 12)) {
+        return recvaltype(m, s);
+    }
     if ((m->features & SMITH_GC) && chance(s, 12)) {
         return gcvaltype(m, s);
     }
@@ -843,6 +935,7 @@ static void addimport(Module *m, i32 catalog)
 #include "smith_refs.cpp"
 #include "smith_exn.cpp"
 #include "smith_gc.cpp"
+#include "smith_rec.cpp"
 
 
 // Extended constant expressions (EXTCONST)
@@ -1036,7 +1129,12 @@ static void genmodule(Module *m, Src *s, Arena *a)
             SMITH_M7|SMITH_TAILCALL|SMITH_EXTCONST,
         };
         static_assert(16*countof(sets) == 1<<SMITH_LEADBITS);
-        i32 k = choose(s, 1<<SMITH_LEADBITS);
+        i32 k    = choose(s, 1<<SMITH_LEADBITS);
+        i32 more = 0;
+        if (leadsmore(k)) {
+            more = k & 7;
+            k    = choose(s, 1<<SMITH_LEADBITS);
+        }
         m->features  = sets[k % countof(sets)];
         m->features |= k & countof(sets)   ? (u32)SMITH_M8 : 0;
         m->features |= k & 2*countof(sets) ? (u32)SMITH_M9 : 0;
@@ -1044,6 +1142,9 @@ static void genmodule(Module *m, Src *s, Arena *a)
         m->features |= k & 8*countof(sets) ? (u32)SMITH_M11 : 0;
         if (m->features & SMITH_TAILCALL) {
             m->features |= SMITH_PEER;
+        }
+        if ((more & 1) && (m->cfg.features & SMITH_RECFUNCS)) {
+            m->features |= SMITH_RECFUNCS | SMITH_GC | SMITH_FUNCREFS;
         }
         m->features &= m->cfg.features;
         if (m->features & SMITH_M11) {
@@ -1056,7 +1157,9 @@ static void genmodule(Module *m, Src *s, Arena *a)
         gentags(m, s);              // smith_exn.cpp
     }
     if (m->features & SMITH_GC) {
-        gengctypes(m, s);           // smith_gc.cpp
+        genrecbase(m, s);           // smith_rec.cpp, with RECFUNCS, whose
+        gengctypes(m, s);           //   types the fields may name;
+        genrecfuncs(m, s);          //   smith_gc.cpp
     }
 
     if (!m->cfg.diff) {
@@ -1071,6 +1174,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
         if (m->features & SMITH_EXCEPTIONS) {
             genexnhosts(m, s);      // smith_exn.cpp
         }
+        genechos(m, s);             // with RECFUNCS, smith_rec.cpp
     }
 
     m->hasmem = !chance(s, 10);
@@ -1101,7 +1205,10 @@ static void genmodule(Module *m, Src *s, Arena *a)
 
     m->nfuncs = 1 + choose(s, MAXFUNCS - !!(m->features & SMITH_GC));
     for (i32 i = 0; i < m->nfuncs; i++) {
-        i32 type = pickdecl(m, s);  // with FUNCREFS, maybe a declared one
+        i32 type = pickrec(m, s);   // with RECFUNCS, maybe of the group
+        if (type < 0) {
+            type = pickdecl(m, s);  // with FUNCREFS, maybe a declared one
+        }
         if (type < 0) {
             Type t = randtype(m, s, MAXPARAMS, MAXRESULTS);
             if (m->features & SMITH_TAILCALL) {
@@ -1115,10 +1222,15 @@ static void genmodule(Module *m, Src *s, Arena *a)
     retypetables(m, s);             // with FUNCREFS, typed tables
 
     m->nusergl = choose(s, MAXGLOBALS+1);
+    m->nusergl += m->nrec && !m->nusergl;
     for (i32 i = 0; i < m->nusergl; i++) {
         Global *g = m->globals + i;
         g->type = valtype(m, s);
         g->mut  = chance(s, 60);
+        if (m->nrec && !i) {        // genrecread's sum (smith_rec.cpp)
+            g->type = T_I64;
+            g->mut  = 1;
+        }
         genconstinit(s, m, g);
         genextinit(m, s, i);
     }
@@ -1248,7 +1360,7 @@ static void putlimits(Buf *b, i32 flags, u64 min, u64 max)
 
 static void putblocktype(Buf *b, i64 k)
 {
-    putsleb(b, k);
+    putsleb(b, k<0 ? k : typeindex((i32)k));
 }
 
 static void putconst(Buf *b, i32 op, i64 k)
@@ -1299,9 +1411,13 @@ static void putins(Buf *b, Func *f, Ins *in)
         return;
     case 0x0c: case 0x0d: case 0x10: case 0x12: case 0x20: case 0x21:
     case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0xd2:
-    case 0x14: case 0x15: case 0xd5: case 0xd6:     // FUNCREFS
+    case 0xd5: case 0xd6:           // FUNCREFS
         putbyte(b, op);
         putuleb(b, (u32)in->a);
+        return;
+    case 0x14: case 0x15:           // likewise, a type
+        putbyte(b, op);
+        putuleb(b, (u32)typeindex(in->a));
         return;
     case 0x0e:
         putbyte(b, op);
@@ -1312,7 +1428,7 @@ static void putins(Buf *b, Func *f, Ins *in)
         return;
     case 0x11: case 0x13:
         putbyte(b, op);
-        putuleb(b, (u32)in->a);
+        putuleb(b, (u32)typeindex(in->a));
         putuleb(b, (u32)in->b);
         return;
     case 0x1c:
@@ -1579,6 +1695,34 @@ static void putinit(Buf *b, i32 op, i64 k)
     putbyte(b, 0x0b);
 }
 
+// The entries of the type section for m's function types in one place,
+// a rec group each, explicit or of one type (FUNCREFS), or in the GC
+// group none of its own
+static void putfunctypes(Buf *b, Module *m, i32 place)
+{
+    for (i32 i = 0; i < m->ntypes; i++) {
+        Type *t = m->types + i;
+        Decl *e = m->decls + i;
+        if (e->place != place) {
+            continue;
+        }
+        if (e->rec > 0) {
+            putbyte(b, 0x4e);
+            putuleb(b, (u64)e->rec);
+        }
+        if (e->super || e->open) {
+            putbyte(b, e->open ? 0x50 : 0x4f);
+            putuleb(b, e->super ? 1 : 0);
+            if (e->super) putuleb(b, (u64)typeindex(e->super-1));
+        }
+        putbyte(b, 0x60);
+        putuleb(b, (u64)t->np);
+        for (i32 k = 0; k < t->np; k++) putvaltype(b, t->p[k]);
+        putuleb(b, (u64)t->nr);
+        for (i32 k = 0; k < t->nr; k++) putvaltype(b, t->r[k]);
+    }
+}
+
 static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
 {
     Buf out = {dst, 0, MAXOUT};
@@ -1586,35 +1730,23 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
     static u8 header[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
     putbytes(&out, header, countof(header));
 
-    // One entry per rec group (FUNCREFS), explicit or of one type,
-    // and with GC its group last (smith_gc.cpp)
-    gcbase = m->ntypes;
+    // One entry per rec group: those before GC's, GC's (smith_gc.cpp),
+    // and those after it (smith_rec.cpp)
     i32 ngroups = m->ngc > 0;
     for (i32 i = 0; i < m->ntypes; i++) {
-        ngroups += m->decls[i].rec >= 0;
+        ngroups += m->decls[i].rec>=0 && m->decls[i].place!=PL_GROUP;
     }
+    settypeindex(m);
     putuleb(&sec, (u64)ngroups);
-    for (i32 i = 0; i < m->ntypes; i++) {
-        Type *t = m->types + i;
-        Decl *e = m->decls + i;
-        if (e->rec > 0) {
-            putbyte(&sec, 0x4e);
-            putuleb(&sec, (u64)e->rec);
-        }
-        if (e->super || e->open) {
-            putbyte(&sec, e->open ? 0x50 : 0x4f);
-            putuleb(&sec, e->super ? 1 : 0);
-            if (e->super) putuleb(&sec, (u64)(e->super - 1));
-        }
-        putbyte(&sec, 0x60);
-        putuleb(&sec, (u64)t->np);
-        for (i32 k = 0; k < t->np; k++) putvaltype(&sec, t->p[k]);
-        putuleb(&sec, (u64)t->nr);
-        for (i32 k = 0; k < t->nr; k++) putvaltype(&sec, t->r[k]);
-    }
+    putfunctypes(&sec, m, PL_BEFORE);
     if (m->ngc) {
+        putbyte(&sec, 0x4e);
+        putuleb(&sec, (u64)(m->ngc + m->nrec));
+        if (m->recfirst) putfunctypes(&sec, m, PL_GROUP);
         putgctypes(&sec, m);
+        if (!m->recfirst) putfunctypes(&sec, m, PL_GROUP);
     }
+    putfunctypes(&sec, m, PL_AFTER);
     putsection(&out, 1, &sec);
 
     if (m->nhosts || m->nmemimp || m->ntagimp) {
@@ -1623,7 +1755,7 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
             putname(&sec, ispeer(m->hosts[i]) ? "peer" : "host", -1);
             putname(&sec, importspec(m->hosts[i])->name, -1);
             putbyte(&sec, 0);
-            putuleb(&sec, (u64)m->hosttype[i]);
+            putuleb(&sec, (u64)typeindex(m->hosttype[i]));
         }
         putmemimports(&sec, m);
         puttagimports(&sec, m);     // smith_exn.cpp
@@ -1632,7 +1764,7 @@ static iz encode(u8 *dst, Module *m, b32 twin, Arena scratch)
 
     putuleb(&sec, (u64)m->nfuncs);
     for (i32 i = 0; i < m->nfuncs; i++) {
-        putuleb(&sec, (u64)m->funcs[i].type);
+        putuleb(&sec, (u64)typeindex(m->funcs[i].type));
     }
     putsection(&out, 3, &sec);
 
@@ -1870,13 +2002,25 @@ static u32 usesfeatures(Module *m)
     }
     r |= usesrefs(m) ? (u32)SMITH_FUNCREFS : 0;
     r |= usesgc(m) ? (u32)SMITH_GC : 0;
+    r |= m->nrec ? (u32)SMITH_RECFUNCS : 0;
     return r;
 }
 
-// The input byte that chose the 3.0 features (genmodule), or 0: the
-// harness's streams skip it (newstream).
+// The input bytes that chose the 3.0 features (genmodule), one, or two
+// with SMITH_LEADMORE, or 0 and none: the harness's streams skip them
+// (newstream).
 [[maybe_unused]]
 static u8 *smithlead;
+[[maybe_unused]]
+static iz  smithnlead;
+
+// How many of them lead an input for a target configured with any
+[[maybe_unused]]
+static iz leadbytes(u8 *data, iz len)
+{
+    iz n = len && leadsmore(data[0]) ? 2 : 1;
+    return n<len ? n : len;
+}
 
 // The arena needs about 5 MiB per call; results live there.
 static Smith smith(Arena *a, u8 *data, iz len, SmithConfig cfg)
@@ -1887,6 +2031,7 @@ static Smith smith(Arena *a, u8 *data, iz len, SmithConfig cfg)
     m->cfg = cfg;
     genmodule(m, &s, a);
     smithlead  = cfg.features && len ? data : 0;
+    smithnlead = smithlead ? leadbytes(data, len) : 0;
     r.used     = s.used;
     r.simd     = usessimd(m);
     r.features = usesfeatures(m);
@@ -1948,7 +2093,8 @@ static u64 mix64(u64 h, u64 v)
 // seeded from all of the input but smith's 3.0 choice (smithlead, when
 // the latest smith call made one) and the first byte besides, smith's
 // SIMD choice in most targets, so that an input from before SIMD or
-// 3.0, behind 0 bytes, makes the same choices as it did then.
+// 3.0, behind 0 bytes, makes the same choices as it did then, and so
+// does one behind SMITH_LEADMORE.
 struct Stream {
     u8 *data;
     iz  len;
@@ -1962,7 +2108,7 @@ static Stream newstream(u8 *data, iz len, iz used)
     b32    first = 1;
     s.rng = 0x100;
     for (iz i = 0; i < len; i++) {
-        if (data+i == smithlead) {
+        if (data+i>=smithlead && data+i<smithlead+smithnlead) {
             continue;
         } else if (first) {
             first = 0;
@@ -2071,6 +2217,8 @@ struct Host {
     b32          oom;               //   newarray ran out of room
     Cage        *cage;              //   the gcalloc hook's, or 0
     u8          *lo, *hi;           //   the store's region
+    i32         *give;              // RECFUNCS: roots whose words calls
+    i32          ngive;             //   may pass for GC params (gcarg)
 };
 
 // Note w as the exception x may still hold in x->exn (swashm.h: until
@@ -2319,9 +2467,10 @@ static b32 isexnval(swashm_Type t)
 }
 
 // A GC value's type (M11): an abstract one of the any hierarchy, the
-// only GC types smith puts in signatures, globals and tables
-// (smith_gc.cpp). With externref, whose words may hold an externalized
-// GC value, its words are compared by gcwordkey.
+// only GC types smith puts in signatures, globals and tables without
+// RECFUNCS (smith_gc.cpp; isgcconc, below, has the others). With
+// externref, whose words may hold an externalized GC value, its words are
+// compared by gcwordkey.
 static b32 isgcval(swashm_Type t)
 {
     u32 c = (u32)(t & 0xff);
@@ -2360,10 +2509,57 @@ static u64 v128key(swashm_V128 v)
 }
 
 // A function reference's type: funcref, or with FUNCREFS (ref func),
-// (ref $t) or (ref null $t), whose words are functions all the same.
+// (ref $t) or (ref null $t), whose words are functions all the same; or
+// with RECFUNCS a GC type's too, for the caller to have told apart.
 static b32 isfuncval(swashm_Type t)
 {
     return (t & 0xff)==SWASHM_FUNCREF || (t & SWASHM_CONCRETE);
+}
+
+// Whether word w, a GC value of the store of inst, may be passed as type
+// t of that store: by its kind, or its type's declared supertypes
+[[maybe_unused]]
+static b32 gcfits(Host *h, swashm_Instance *inst, swashm_Type t, u64 w)
+{
+    swashm_GcInfo g = swashm_gcinfo(h->store, w);
+    if (t & SWASHM_CONCRETE) {
+        swashm_Module *m    = swashm_moduleof(inst);
+        swashm_Size    want = swashm_moduletypeof(inst, t);
+        swashm_Size    i    = g.type ? swashm_moduletypeof(inst, g.type) : -1;
+        for (; i>=0 && i!=want; i = swashm_moduletype(m, i).super) {}
+        return i >= 0;
+    }
+    switch (t & 0xff) {
+    case SWASHM_ANYREF:    return 1;
+    case SWASHM_EQREF:     return g.kind != SWASHM_GC_HOST;
+    case SWASHM_I31REF:    return g.kind == SWASHM_GC_I31;
+    case SWASHM_STRUCTREF: return g.kind == SWASHM_GC_STRUCT;
+    case SWASHM_ARRAYREF:  return g.kind == SWASHM_GC_ARRAY;
+    }
+    return 0;
+}
+
+// RECFUNCS: an argument of GC type t of the store of inst, one of the
+// words the host may give or of the arrays it keeps (M13) that fits, the
+// first from the pick-th on; null if t allows that for a low pick, or if
+// none fits, which for a (ref $g) means no call. They are roots, so the
+// same objects in every run that a target compares, and with them a call
+// stopped at its entry has arguments for the collector to find by the
+// function's type.
+[[maybe_unused]]
+static u64 gcarg(Host *h, swashm_Instance *inst, swashm_Type t, i32 pick)
+{
+    i32 n    = h->ngive + HOSTKEPT;
+    b32 null = pick<=1 && !(t & SWASHM_NONNULL);
+    for (i32 k = 0; !null && k<n; k++) {
+        i32 i    = (pick + k) % n;
+        i32 root = i<h->ngive ? h->give[i] : h->kept[i-h->ngive].root;
+        u64 w    = root ? swashm_rootget(h->store, root) : 0;
+        if (w && gcfits(h, inst, t, w)) {
+            return w;
+        }
+    }
+    return 0;
 }
 
 // An exported function of the instance whose reference has type t
@@ -2455,11 +2651,17 @@ static int hostreenter(swashm_Call *c)
     swashm_Val args[MAXPARAMS]    = {};
     swashm_Val results[MAXRESULTS] = {};
     for (i32 i = 0; i < sig.nparams; i++) {
-        args[i].type = sig.params[i];
-        if (isfuncval(sig.params[i])) {     // null unless non-null
-            args[i].as.func = funcarg(inst, sig.params[i], -1);
+        swashm_Type t = sig.params[i];
+        args[i].type = t;
+        if (isgcconc(inst, t) || (h->give && isgcval(t))) {
+            args[i].as.ref = gcarg(h, inst, t, (i32)(arg >> 4*i & 7));
+            if (!args[i].as.ref && (t & SWASHM_NONNULL)) {
+                return SWASHM_OK;           // RECFUNCS: nothing to pass
+            }
+        } else if (isfuncval(t)) {          // null unless non-null
+            args[i].as.func = funcarg(inst, t, -1);
         }
-        switch (sig.params[i]) {
+        switch (t) {
         case SWASHM_I32: case SWASHM_F32:
             args[i].as.i32 = (i32)(arg + (u32)i);
             break;
@@ -2820,6 +3022,40 @@ static swashm_HostFunc exnhostfuncs[NXHOSTS] = {
     hostexnthrow, hostexnrethrow, hostexnnew,
 };
 
+// The echoes (echospecs, RECFUNCS), whose results are their arguments,
+// so the slots as they are. They collect like any host function, and as
+// for hostrefs, that moves what the arguments name: rooted across it,
+// they go back as they are now. But one that yields after it leaves null
+// in their slots instead. What the rerun finds there, and returns, is
+// then swashm's own doing: the copy it keeps of a call's arguments, which
+// the collector updates by the function's type.
+[[maybe_unused]]
+static int hostecho(swashm_Call *c)
+{
+    Host            *h   = (Host *)c->user;
+    swashm_Signature sig = swashm_signature(c->type);
+    i32              roots[2*MAXPARAMS] = {};
+    for (i32 i = 0, k = 0; i<sig.nparams && h->gc && !c->resumed; i++) {
+        swashm_Type t = sig.params[i];
+        if (isgcval(t) || isgcconc(c->caller, t) ||
+            (t & 0xff)==SWASHM_EXTERNREF) {
+            roots[k] = swashm_root(h->store, c->slots[k]);
+            check(roots[k] >= 1, "an echo's argument cannot be rooted");
+        }
+        k += t==SWASHM_V128 ? 2 : 1;
+    }
+    maybecollect(c);
+    maybeinterrupt(h);
+    b32 yield = h->yields && !h->depth && !c->resumed;
+    for (i32 k = 0; k < countof(roots); k++) {
+        if (roots[k]) {
+            c->slots[k] = yield ? 0 : swashm_rootget(h->store, roots[k]);
+            swashm_unroot(h->store, roots[k]);
+        }
+    }
+    return yield ? SWASHM_YIELDED : SWASHM_OK;
+}
+
 
 // Runs
 
@@ -2939,9 +3175,9 @@ static swashm_Instance *instantiatepeer(Run *r, swashm_Module *m)
 
 // M13, RunConfig.hostarrays: register the module's array types in r's
 // store ahead of instantiation (swashm_storetype, which instantiation
-// then finds), for newarray: smith puts its GC types in one rec group
-// after every function type, so a type's GC index, the reader's
-// (smith_gc.cpp's genfold), counts from the group's first. 0 on OOM.
+// then finds), for newarray: smith puts its GC types one after another,
+// so a type's GC index, the reader's (smith_gc.cpp's genfold), counts
+// from the first of them. 0 on OOM.
 static b32 registerarrays(Run *r)
 {
     Host *h     = &r->host;
@@ -2952,7 +3188,7 @@ static b32 registerarrays(Run *r)
         if (!ti.kind) {
             break;
         } else if (ti.kind == SWASHM_DEF_FUNC) {
-            check(first<0 && !ti.mut && !ti.elem && !ti.nfields,
+            check(!ti.mut && !ti.elem && !ti.nfields,
                   "a function type's info");
             check(swashm_modulesig(r->module, t).nparams >= 0, "a signature");
             continue;
@@ -2982,9 +3218,10 @@ static b32 registerarrays(Run *r)
     return 1;
 }
 
-// M13, RunConfig.hostarrays: function import i's type in r's store
-// (swashm_importtype), whose signature is the import's, but for its
-// concrete types, relative to the store rather than the module.
+// Function or tag import i's type in r's store (swashm_importtype), whose
+// signature is the import's, but for its concrete types, relative to the
+// store rather than the module: with RunConfig.hostarrays (M13), and
+// with RECFUNCS for a type swashm_newfunctype can't make (needsimport).
 static swashm_FuncType *importtype(Run *r, swashm_Size i)
 {
     swashm_FuncType *ft = swashm_importtype(r->store, r->module, i);
@@ -3001,6 +3238,16 @@ static swashm_FuncType *importtype(Run *r, swashm_Size i)
         }
     }
     return ft;
+}
+
+static b32 needsimport(swashm_Signature s)
+{
+    b32 r = 0;
+    for (i32 i = 0; i < s.nparams+s.nresults; i++) {
+        r |= !!((i<s.nparams ? s.params[i] : s.results[i-s.nparams]) &
+                SWASHM_CONCRETE);
+    }
+    return r;
 }
 
 // Set up a store in the block and instantiate the module, the start
@@ -3108,7 +3355,8 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
                 if (samestr(p.name, "tag")) {
                     t = hosttag(r);
                 } else {
-                    ft = swashm_newfunctype(r->store, s.params, s.nparams,
+                    ft = needsimport(s) ? importtype(r, i) :
+                         swashm_newfunctype(r->store, s.params, s.nparams,
                                             0, 0);
                     t  = ft ? swashm_newtag(r->store, ft) : 0;
                 }
@@ -3132,9 +3380,13 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
                 }
             }
         }
+        for (i32 h = 0; h<NECHOS && !fn; h++) {
+            fn = samestr(p.name, echospecs[h].name) ? hostecho : 0;
+        }
         check(fn && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
         swashm_Signature s  = p.type.sig;
-        swashm_FuncType *ft = rc->hostarrays ? importtype(r, i) :
+        swashm_FuncType *ft = rc->hostarrays || needsimport(s) ?
+                              importtype(r, i) :
                               swashm_newfunctype(r->store, s.params, s.nparams,
                                                  s.results, s.nresults);
         swashm_Func *f = ft ? swashm_newfunc(r->store, ft, fn, &r->host) : 0;
@@ -3198,7 +3450,9 @@ static i64 funcid(Run *r, swashm_Func *f)
 [[maybe_unused]]
 static u64 valkey(Run *r, swashm_Val v)
 {
-    if (isfuncval(v.type)) {
+    if (isgcconc(r->inst, v.type)) {
+        return gcwordkey(v.as.ref);
+    } else if (isfuncval(v.type)) {
         return (u64)funcid(r, v.as.func);
     } else if (isexnval(v.type)) {
         return !!v.as.ref;
@@ -3278,6 +3532,7 @@ static Exports exportsof(swashm_Module *m)
 struct Args {
     swashm_Val v[MAXPARAMS];
     i32        ref[MAXPARAMS];      // funcref: export index, or -1
+    i32        pick[MAXPARAMS];     // gcarg's
     i32        n;
     i32        func;                // into Exports
 };
@@ -3303,6 +3558,7 @@ static Args genargs(Stream *s, Exports *e)
         i32         k = below(s, 10);
         v->type   = sig.params[i];
         a.ref[i]  = -1;
+        a.pick[i] = k;
         if (v->type!=SWASHM_FUNCREF && isfuncval(v->type)) {
             i32 j = below(s, e->n + 1) - 1;     // FUNCREFS: as funcref
             a.ref[i] = j<0 ? -1 : e->index[j];
@@ -3402,9 +3658,26 @@ static void arm(Run *r, Exports *e, i64 fuel, i64 sidefuel)
     r->host.nestedstop = 0;
 }
 
+// Whether there is an object to pass for each (ref $g) param (RECFUNCS):
+// without, the call can't be made
+[[maybe_unused]]
+static b32 canstart(Run *r, Exports *e, Args *a)
+{
+    swashm_Func     *f   = r->funcs[e->index[a->func]];
+    swashm_Signature sig = swashm_signature(swashm_functypeof(f));
+    b32              ok  = 1;
+    for (i32 i = 0; i < a->n; i++) {
+        swashm_Type t = sig.params[i];
+        ok &= !isgcconc(r->inst, t) || !(t & SWASHM_NONNULL) ||
+              gcarg(&r->host, r->inst, t, a->pick[i]);
+    }
+    return ok;
+}
+
 // Start a call; results land in res when it completes, now or later.
 // A typed reference argument (FUNCREFS) takes the store-relative type of
-// the function's own signature, and a function of that type.
+// the function's own signature, and a function of that type, or a GC
+// value (RECFUNCS).
 [[maybe_unused]]
 static swashm_Result startcall(Run *r, Exports *e, Args *a, swashm_Val *res)
 {
@@ -3413,12 +3686,15 @@ static swashm_Result startcall(Run *r, Exports *e, Args *a, swashm_Val *res)
     swashm_Val args[MAXPARAMS];
     for (i32 i = 0; i < a->n; i++) {
         args[i] = a->v[i];
+        swashm_Type t = swashm_signature(swashm_functypeof(f)).params[i];
         if (args[i].type == SWASHM_FUNCREF) {
             args[i].as.func = a->ref[i]<0 ? 0 : r->funcs[a->ref[i]];
+        } else if (isgcconc(r->inst, t) || (r->host.give && isgcval(t))) {
+            args[i].type   = t;
+            args[i].as.ref = gcarg(&r->host, r->inst, t, a->pick[i]);
         } else if (isfuncval(args[i].type)) {
-            swashm_Signature ss = swashm_signature(swashm_functypeof(f));
-            args[i].type    = ss.params[i];
-            args[i].as.func = funcarg(r->inst, ss.params[i], a->ref[i]);
+            args[i].type    = t;
+            args[i].as.func = funcarg(r->inst, t, a->ref[i]);
         }
     }
     swashm_Signature sig = e->sig[a->func];
@@ -3445,6 +3721,8 @@ static void checktop(swashm_Exec *x, swashm_Result res)
 static Outcome outcome(Run *r, swashm_Result res, swashm_Val *vals, i32 n)
 {
     checktop(r->x, res);
+    check(res.status!=SWASHM_TRAP || res.trap!=SWASHM_TRAP_INTERNAL,
+          "a trap for a broken invariant of swashm's own");
     Outcome o   = {};
     o.status    = res.status;
     o.trap      = res.trap;
@@ -3942,6 +4220,20 @@ static void writefile(char const *path, u8 *p, iz len)
     }
 }
 
+// Input i of the pseudo-random ones that -n and -c take. With -g, three
+// in four have the byte for SMITH_MORE, which chance would give to one in
+// 32.
+static void randinput(u64 *rng, SmithConfig cfg, i32 i, u8 *in, iz len)
+{
+    for (iz k = 0; k < len; k++) {
+        *rng = *rng*0x3243f6a8885a308d + 1;
+        in[k] = (u8)(*rng >> 56);
+    }
+    if ((cfg.features & SMITH_MORE) && i%4) {
+        in[0] = (u8)(SMITH_LEADMORE | (in[0] & 7));
+    }
+}
+
 // The census (-c): how often each SIMD opcode appears in the modules,
 // before encoding, and functions with entry sets (entrysets: zeros, and
 // a nonzero first); reports and fails on every one below min. With 3.0
@@ -3955,11 +4247,13 @@ static void writefile(char const *path, u8 *p, iz len)
 // rec groups, non-null locals and non-null tables, and (-r) prologues
 // calling through call_ref; and never a peer prologue passing a
 // function of a declared type. With M10's (-v), also smith_exn.cpp's
-// exncensus items, and with M11's (-u) smith_gc.cpp's gccensus items.
+// exncensus items, with M11's (-u) smith_gc.cpp's gccensus items, and
+// with SMITH_MORE's (-g) smith_rec.cpp's reccensus items.
 static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
 {
     i64 m10[NEXNCENSUS] = {};
     i64 m11[NGCCENSUS] = {};
+    i64 mrec[NRECCENSUS] = {};
     static i64 counts[276];
     static i64 m7[NMEMCENSUS];
     i64 m9[10] = {};                // 0x14 0x15 0xd4 0xd5 0xd6, modules,
@@ -3972,10 +4266,7 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         Arena a   = perm;
         iz    len = 64 + (i32)(i % 4096);
         u8   *in  = alloc<u8>(&a, len);
-        for (iz k = 0; k < len; k++) {
-            rng = rng*0x3243f6a8885a308d + 1;
-            in[k] = (u8)(rng >> 56);
-        }
+        randinput(&rng, cfg, i, in, len);
         Src     s = {in, len, 0};
         Module *m = alloc<Module>(&a);
         m->cfg = cfg;
@@ -4029,6 +4320,7 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         m9[8] += tab;
         exncensus(m, m10);
         gccensus(m, m11);
+        reccensus(m, mrec);
     }
     i32 low = 0;
     static char const *whatentry[] = {
@@ -4097,6 +4389,13 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
             low++;
         }
     }
+    for (i32 i = 0; (cfg.features & SMITH_RECFUNCS) && i < NRECCENSUS; i++) {
+        if (mrec[i]<min && (!cfg.recurse || i>=RC_FUNCFIELD)) {
+            printf("smith: %s appear %lld times, below %d\n",
+                   reccensusname(i), (long long)mrec[i], min);
+            low++;
+        }
+    }
     Module *cm = alloc<Module>(&perm);  // vallowed's view of cfg
     cm->cfg      = cfg;
     cm->features = cfg.features;
@@ -4140,6 +4439,9 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "-u")) {
             cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 |
                            SMITH_M10 | SMITH_M11;
+        } else if (!strcmp(argv[i], "-g")) {
+            cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 |
+                           SMITH_M10 | SMITH_M11 | SMITH_MORE;
         } else if (!strcmp(argv[i], "-p")) {
             peer = 1;
         } else if (!strcmp(argv[i], "-r")) {
@@ -4156,8 +4458,8 @@ int main(int argc, char **argv)
             n   = atoi(argv[++i]);
         } else {
             fprintf(stderr, "usage: smith [-t] [-r] [-d] [-3] "
-                    "[-x | -y | -z | -w | -v | -u] [-p | -n N DIR | -c MIN N]"
-                    "\n");
+                    "[-x | -y | -z | -w | -v | -u | -g] "
+                    "[-p | -n N DIR | -c MIN N]\n");
             return 1;
         }
     }
@@ -4193,10 +4495,7 @@ int main(int argc, char **argv)
         Arena a   = perm;
         iz    len = 64 + (i32)(i % 4096);
         u8   *in  = alloc<u8>(&a, len);
-        for (iz k = 0; k < len; k++) {
-            rng = rng*0x3243f6a8885a308d + 1;
-            in[k] = (u8)(rng >> 56);
-        }
+        randinput(&rng, cfg, i, in, len);
         Smith r = smith(&a, in, len, cfg);
         char  path[4096];
         snprintf(path, sizeof(path), "%s/%d.wasm", dir, i);

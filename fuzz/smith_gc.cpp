@@ -17,7 +17,8 @@
 //     fields: function types never name a GC type, since they come
 //     first in the type section and may only refer back, so no block
 //     type or signature does either, and the harness meets only
-//     abstract GC types;
+//     abstract GC types (but with RECFUNCS: smith_rec.cpp, which also
+//     puts exnrefs in fields);
 //   - globals of the abstract types initialized by constant expressions
 //     that allocate (struct.new_default, array.new_default, ref.i31),
 //     and tables and element segments of them, whose items allocate too
@@ -47,9 +48,11 @@
 //     "f<n>", of type [anyref] -> [i64], which folds a value into an
 //     i64: -1 for null, an i31's value, a struct's or array's type and
 //     fields (an array's length and first element), -2 for anything
-//     else (an internalized host reference). fuzz_gc compares results
-//     through it, since object words differ between heaps that
-//     collected at other times.
+//     else (an internalized host reference). Of a reference it takes
+//     whether it is null, and throws an exnref, to catch it at once: one
+//     whose exception was freed traps. fuzz_gc compares results through
+//     it, since object words differ between heaps that collected at
+//     other times.
 // smith tracks types as smith_core does, exactly for what it asks for:
 // an allocation or cast yields a subtype of the type asked for, which
 // validation allows. A concrete GC type, T_GCREF + g, is never a block
@@ -73,11 +76,6 @@
 // then. Owner: M11 tests; the old-object stores, M12 tests.
 //
 // This is free and unencumbered software released into the public domain.
-
-static i32 gcidx(u8 t)
-{
-    return t - T_GCREF;
-}
 
 // The value type of a storage type: packed fields read as i32
 static u8 unpacked(u8 t)
@@ -113,9 +111,11 @@ static b32 gcsub(Module *m, i32 a, i32 b)
 }
 
 // Whether a value of heap type a (a GC code, T_I31REF for i31) is one
-// of heap type b
+// of heap type b, whatever their nullability
 static b32 heapsub(Module *m, u8 a, u8 b)
 {
+    a = nullableof(a);
+    b = nullableof(b);
     if (a == b || b == T_ANYREF) {
         return 1;
     } else if (b == T_EQREF) {
@@ -134,7 +134,7 @@ static b32 heapsub(Module *m, u8 a, u8 b)
 static b32 fieldfits(Module *m, u8 t, u8 want)
 {
     if (isgc(t) && isgc(want)) {
-        return heapsub(m, t, want);
+        return !nonnull(want) && heapsub(m, t, want);
     }
     return unpacked(t) == want;
 }
@@ -171,6 +171,12 @@ static u8 gcfieldtype(Module *m, Src *s)
         T_ANYREF, T_EQREF, T_I31REF, T_STRUCTREF, T_ARRAYREF,
         T_FUNCREF, T_EXTERNREF, T_V128,
     };
+    if (m->nrec && chance(s, 20)) {     // RECFUNCS: genrecfuncs' to come
+        return (u8)(T_REFNULL | (m->recbase + choose(s, m->nrec)));
+    }
+    if (m->nrec && (m->features & SMITH_EXCEPTIONS) && choose(s, 5)==1) {
+        return T_EXNREF;
+    }
     if (chance(s, 25)) {
         return (u8)(T_GCREF + choose(s, m->ngc));
     }
@@ -212,11 +218,9 @@ static void gengctypes(Module *m, Src *s)
     }
 }
 
-// The GC group, one rec entry of the type section
+// The GC types, in their rec group
 static void putgctypes(Buf *b, Module *m)
 {
-    putbyte(b, 0x4e);
-    putuleb(b, (u64)m->ngc);
     for (i32 i = 0; i < m->ngc; i++) {
         GcType *t = m->gctypes + i;
         if (t->super || t->open) {
@@ -237,7 +241,7 @@ static void putgctypes(Buf *b, Module *m)
 
 // A global's or element item's constant expression of GC type t
 // (GcInit): ref.i31, struct.new_default or array.new_default of a type
-// that fits, or else 0 for ref.null.
+// that fits, always one for a (ref $g), or else 0 for ref.null.
 static i64 gcinit(Module *m, Src *s, u8 t)
 {
     i32 cand[MAXGC];
@@ -246,7 +250,7 @@ static i64 gcinit(Module *m, Src *s, u8 t)
         if (heapsub(m, (u8)(T_GCREF + i), t)) cand[n++] = i;
     }
     b32 i31 = t==T_ANYREF || t==T_EQREF || t==T_I31REF;
-    switch (choose(s, 4)) {
+    switch (nonnull(t) ? 1 : choose(s, 4)) {
     case 1: case 2:
         if (n) {
             i32 h = cand[choose(s, n)];
@@ -341,6 +345,16 @@ static void gclength(Gen *g, i32 d)
 
 static void genobj(Gen *g, i32 h, i32 d);
 
+// A new object's field or element of type t
+static void gcfieldval(Gen *g, u8 t, i32 d)
+{
+    if (g->m->nrec && t==T_EXNREF) {
+        genrecexn(g, d);                // smith_rec.cpp
+    } else {
+        genexpr(g, t, d);
+    }
+}
+
 // Allocate an object of GC type h, leaving t, a type it fits.
 static void genalloc(Gen *g, i32 h, u8 t, i32 d)
 {
@@ -351,7 +365,7 @@ static void genalloc(Gen *g, i32 h, u8 t, i32 d)
             emit(g, 0xfb01, h);
         } else {
             for (i32 k = 0; k < ty->nf; k++) {
-                genexpr(g, unpacked(ty->f[k]), d-1);
+                gcfieldval(g, unpacked(ty->f[k]), d-1);
             }
             emit(g, 0xfb00, h);
             for (i32 k = ty->nf-1; k >= 0; k--) {
@@ -372,7 +386,7 @@ static void genalloc(Gen *g, i32 h, u8 t, i32 d)
     b32 numeric = !isref(vt);
     switch (choose(g->s, 6)) {
     case 0:
-        genexpr(g, vt, d-1);
+        gcfieldval(g, vt, d-1);
         gclength(g, d);
         emit(g, 0xfb06, h);
         pop(g, T_I32);
@@ -381,7 +395,7 @@ static void genalloc(Gen *g, i32 h, u8 t, i32 d)
     case 1: {
         i32 n = choose(g->s, 5);
         for (i32 i = 0; i < n; i++) {
-            genexpr(g, vt, d-1);
+            gcfieldval(g, vt, d-1);
         }
         emit(g, 0xfb08, h, n);
         for (i32 i = 0; i < n; i++) {
@@ -421,7 +435,11 @@ static void genalloc(Gen *g, i32 h, u8 t, i32 d)
 static void genobj(Gen *g, i32 h, i32 d)
 {
     u8 t = (u8)(T_GCREF + h);
-    if (d>0 && g->left>0 && g->sp<MAXSTACK-32 && chance(g->s, 60)) {
+    if (g->m->nrec && d>0 && chance(g->s, 25)) {
+        genexpr(g, nonnullof(t), d-1);  // RECFUNCS: (ref $h) will do
+        pop(g, nonnullof(t));
+        push(g, t);
+    } else if (d>0 && g->left>0 && g->sp<MAXSTACK-32 && chance(g->s, 60)) {
         genalloc(g, h, t, d);
     } else {
         genexpr(g, t, d-1);
@@ -557,12 +575,12 @@ static u8 pickheap(Gen *g)
     return abs[choose(g->s, countof(abs))];
 }
 
-// ref.cast null to t from an anyref expression, and now and then the
-// non-null form (a null traps then)
+// ref.cast null to t from an anyref expression, and now and then, or for
+// a non-null t, the non-null form (a null traps then)
 static void gencast(Gen *g, u8 t, i32 d)
 {
     genexpr(g, T_ANYREF, d-1);
-    emit(g, chance(g->s, 20) ? 0xfb16 : 0xfb17, t);
+    emit(g, nonnull(t) || chance(g->s, 20) ? 0xfb16 : 0xfb17, t);
     pop(g, T_ANYREF);
     push(g, t);
 }
@@ -585,7 +603,7 @@ static void genbrcast(Gen *g, u8 t, i32 d)
     openframe(g, K_BLOCK, bt, 0);
     genexpr(g, T_ANYREF, d-1);
     Ins *in = emit(g, fail ? 0xfb19 : 0xfb18, 0, T_ANYREF, to);
-    in->mem = 3;                    // both nullable
+    in->mem = nonnull(t) ? 1 : 3;   // from nullable, to nullable
     top(g)->targeted = 1;
     putmark(g, newmark(g, 1));
     emit(g, 0x1a);
@@ -630,12 +648,16 @@ static void gengcref(Gen *g, u8 t, i32 d)
             return;
         }
         break;
-    case 6:
-        if (isgcabstract(t) && g->nctl<MAXDEPTH-1) {
+    case 6: {
+        Type bt = {};
+        bt.nr   = 1;
+        bt.r[0] = t;
+        b32 ok  = isgcabstract(t) || (m->nrec && addtype(m, bt)>=0);
+        if (ok && g->nctl<MAXDEPTH-1) {
             genbrcast(g, t, d);
             return;
         }
-        break;
+    } break;
     }
     (void)m;
     genleaf(g, t);
@@ -721,7 +743,8 @@ static b32 gcexprok(Module *m, u8 t)
         return 0;
     }
     return isgc(t) || t==T_EXTERNREF || t==T_I32 ||
-           (m->ngc && (t==T_I64 || t==T_F32 || t==T_F64 || t==T_V128));
+           (m->ngc && (t==T_I64 || t==T_F32 || t==T_F64 || t==T_V128)) ||
+           (m->nrec && t==T_EXNREF);
 }
 
 // Where genold finds an object that is probably old (M12): a GC global,
@@ -1009,8 +1032,8 @@ static Ins *foldemit(Func *f, i32 op, i32 a = 0, i32 b = 0, i64 k = 0)
 }
 
 // Push the field's (or element 0's) value of the object in local 0,
-// of type $h, as an i64
-static void foldfield(Func *f, Module *m, i32 h, i32 k)
+// of type $h
+static void foldget(Func *f, Module *m, i32 h, i32 k)
 {
     GcType *ty = m->gctypes + h;
     u8      st = ty->f[k];
@@ -1022,6 +1045,44 @@ static void foldfield(Func *f, Module *m, i32 h, i32 k)
     } else {
         foldemit(f, ispacked(st) ? 0xfb04 : 0xfb02, h, k);
     }
+}
+
+// The same as an i64. An exnref is 0 for null, else 1 if it can be
+// thrown:
+//     block $x (result i64)
+//       block $live
+//         the exnref  ref.is_null
+//         if  i64.const 0  br $x  end
+//         try_table (catch_all $live)  the exnref  throw_ref  end
+//         unreachable
+//       end
+//       i64.const 1
+//     end
+static void foldfield(Func *f, Module *m, i32 h, i32 k)
+{
+    u8 st = m->gctypes[h].f[k];
+    if (st == T_EXNREF) {
+        foldemit(f, 0x02, 0, 0, (i64)T_I64 - 0x80);
+        foldemit(f, 0x02, 0, 0, -64);
+        foldget(f, m, h, k);
+        foldemit(f, 0xd1, st);
+        foldemit(f, 0x04, 0, 0, -64);
+        foldemit(f, 0x42, 0, 0, 0);
+        foldemit(f, 0x0c, 2);
+        foldemit(f, 0x0b);
+        f->nlabels   = 3;               // one clause, every such field's
+        f->labels[0] = CL_CATCHALL;
+        foldemit(f, 0x1f, 1, 0, -64);
+        foldget(f, m, h, k);
+        foldemit(f, 0x0a);
+        foldemit(f, 0x0b);
+        foldemit(f, 0x00);
+        foldemit(f, 0x0b);
+        foldemit(f, 0x42, 0, 0, 1);
+        foldemit(f, 0x0b);
+        return;
+    }
+    foldget(f, m, h, k);
     switch (st) {
     case T_I8: case T_I16: case T_I32: foldemit(f, 0xad);  break;
     case T_I64:                        break;
@@ -1053,7 +1114,7 @@ static void genfold(Module *m, Arena *a)
     Func *f = m->funcs + m->nfuncs;
     f->type      = type;
     f->code      = alloc<Ins>(a, MAXINS);
-    f->labels    = alloc<i32>(a, 1);
+    f->labels    = alloc<i32>(a, 3);
     f->active    = alloc<u8>(a, 1);
 
     foldemit(f, 0x20, 0);           // null: -1

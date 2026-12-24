@@ -62,16 +62,18 @@ static i32 heapidx(u8 t)
     return t & 0x3f;
 }
 
-// Non-nullable: (ref func) or (ref $t)
+// Non-nullable: (ref func), (ref $t) or, with RECFUNCS, (ref $g)
 static b32 nonnull(u8 t)
 {
-    return t==T_FUNCNN || (t & 0xc0)==T_REF;
+    return t==T_FUNCNN || (t & 0xc0)==T_REF || isgcnn(t);
 }
 
 static u8 nullableof(u8 t)
 {
     if (t == T_FUNCNN) {
         return T_FUNCREF;
+    } else if (isgcnn(t)) {
+        return (u8)(T_GCREF + gcidx(t));
     }
     return (t & 0xc0)==T_REF ? (u8)(T_REFNULL | heapidx(t)) : t;
 }
@@ -80,6 +82,8 @@ static u8 nonnullof(u8 t)
 {
     if (t == T_FUNCREF) {
         return T_FUNCNN;
+    } else if (isgcconcrete(t)) {
+        return (u8)(T_GCNN + gcidx(t));
     }
     return (t & 0xc0)==T_REFNULL ? (u8)(T_REF | heapidx(t)) : t;
 }
@@ -97,11 +101,11 @@ static void putvaltype(Buf *b, u8 t)
         putbyte(b, 0x64);
         putbyte(b, T_FUNCREF);
     } else if (isgcconcrete(t)) {   // smith_gc.cpp
-        putbyte(b, 0x63);
-        putsleb(b, gcbase + t - T_GCREF);
+        putbyte(b, nonnull(t) ? 0x64 : 0x63);
+        putsleb(b, gcbase + gcidx(t));
     } else if (isconcrete(t)) {
         putbyte(b, nonnull(t) ? 0x64 : 0x63);
-        putsleb(b, heapidx(t));
+        putsleb(b, typeindex(heapidx(t)));
     } else {
         putbyte(b, t);
     }
@@ -111,9 +115,9 @@ static void putvaltype(Buf *b, u8 t)
 static void putheaptype(Buf *b, u8 t)
 {
     if (isconcrete(t)) {
-        putsleb(b, heapidx(t));
+        putsleb(b, typeindex(heapidx(t)));
     } else if (isgcconcrete(t)) {   // smith_gc.cpp
-        putsleb(b, gcbase + t - T_GCREF);
+        putsleb(b, gcbase + gcidx(t));
     } else {
         putbyte(b, nullableof(t));
     }
@@ -183,12 +187,14 @@ static i32 declare(Module *m, Type t, i32 super, b32 open, i32 rec)
 static void vary(Src *s, Type *t)
 {
     for (i32 i = 0; i < t->nr; i++) {
-        if (isfuncfamily(t->r[i]) && chance(s, 30)) {
+        if ((isfuncfamily(t->r[i]) || isgcconcrete(t->r[i])) &&
+            chance(s, 30)) {
             t->r[i] = nonnullof(t->r[i]);
         }
     }
     for (i32 i = 0; i < t->np; i++) {
-        if (isfuncfamily(t->p[i]) && chance(s, 30)) {
+        if ((isfuncfamily(t->p[i]) || isgcconcrete(t->p[i])) &&
+            chance(s, 30)) {
             t->p[i] = nullableof(t->p[i]);
         }
     }

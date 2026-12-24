@@ -13,8 +13,8 @@
 ;; (all 0x55555, so a stale word reads that), and is thrown again: a
 ;; struct and an array of the group beside values that are not traced,
 ;; one a function of the group; young when a minor collection comes;
-;; held by a cycle through both heaps; and with a group's types in a
-;; frame's parameters and results.
+;; held by a cycle through both heaps; the only way to another exception;
+;; and with a group's types in a frame's parameters and results.
 ;;
 ;; This is free and unencumbered software released into the public domain.
 
@@ -118,6 +118,19 @@
       (unreachable))
     (global.set $kept)
     (struct.set $cell $e (local.get $c) (global.get $kept)))
+
+  ;; An exception that holds a cell that holds another. Nothing else
+  ;; leads there, so a collection of the exceptions has to go through the
+  ;; one's payload to the other heap, and through that to the other
+  (func $caught (param $c (ref $cell)) (result exnref)
+    (block $h (result exnref)
+      (try_table (catch_all_ref $h) (throw $loop (local.get $c)))
+      (unreachable)))
+  (func (export "chain") (param $v i32)
+    (call $dead)
+    (global.set $kept
+      (call $caught (struct.new $cell (i32.const 1)
+        (call $caught (struct.new $cell (local.get $v) (ref.null exn)))))))
   (func (export "collect") (param $major i32)
     (call $age (local.get $major))
     (call $collect)
@@ -127,7 +140,8 @@
       (try_table (catch $loop $c) (throw_ref (global.get $kept)))
       (unreachable)))
   (func (export "around") (result i32)
-    ;; Twice round the cycle: the cell, its exception, the cell
+    ;; Twice round the cycle: the cell, its exception, the cell; or down
+    ;; the chain
     (global.set $kept (struct.get $cell $e (call $open)))
     (struct.get $cell $v (call $open)))
 
@@ -158,4 +172,10 @@
 (assert_return (invoke "around") (i32.const 77))
 (assert_return (invoke "collect" (i32.const 0)))
 (assert_return (invoke "around") (i32.const 77))
+(assert_return (invoke "chain" (i32.const 78)))
+(assert_return (invoke "collect" (i32.const 1)))
+(assert_return (invoke "around") (i32.const 78))
+(assert_return (invoke "chain" (i32.const 79)))
+(assert_return (invoke "collect" (i32.const 0)))
+(assert_return (invoke "around") (i32.const 79))
 (assert_return (invoke "frames" (i32.const 100)) (i32.const 5050))

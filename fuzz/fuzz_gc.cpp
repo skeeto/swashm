@@ -1,7 +1,8 @@
 // fuzz_gc.cpp: GC and the GC heap (§9.5, §11.8)
 //
 // Input: smith's bytes (fuzz/smith.cpp) with every 3.0 feature but the
-// peer, SMITH_M11 included (smith_gc.cpp), then the harness's: whether
+// peer, SMITH_M11 included (smith_gc.cpp), and function types that name
+// GC's (smith_rec.cpp), then the harness's: whether
 // reentry uses the caller's exec, whether host functions collect, the
 // sliced run's slice and interrupt rate, and the calls. The peer is
 // left out since its module loads without SWASHM_F_GC, and a store
@@ -88,6 +89,10 @@
 //     words are rooted (swashm_root) before any reader runs, and each
 //     root, after later calls and collections, still names an object
 //     the reader accepts and reads as before;
+//   - an uncaught exception's values read alike in every run compared
+//     too, and as before once the heap was collected, while only the
+//     exception holds them: the reader runs on the side exec, so that
+//     the exception lasts; after that they are rooted, as results are;
 //   - after instantiation and each call, every run's heap is collected, its
 //     exceptions first, and verified (swashm_testgc), and the live bytes left
 //     are the same in every run compared: the live set is the reachable set,
@@ -104,6 +109,9 @@
 //   - no run's instantiation or call does work that its fuel doesn't pay
 //     for (smith.cpp's checksteps), T's collections included, which its
 //     fuel pays for as any;
+//   - no run ends a call, nor the reader, in SWASHM_TRAP_INTERNAL, which
+//     throwing an exception that was freed too soon does (smith.cpp's
+//     outcome);
 //   - M13: every array the host makes is zero, then reads back through
 //     its view as written, and costs its documented fuel; each kept
 //     one's view, after later calls and collections, has its length,
@@ -115,7 +123,22 @@
 //   - D's views hold together, every GC word in them a GC value of its
 //     store, before and after a collection at a stop, and a failure or a
 //     fuel stop in Wasm had its event (fuzz_run's oracles for its D).
-// Seeds: fuzz/corpus/fuzz_gc's have the lead byte's bit 7 (M11) set.
+// With RECFUNCS, params of GC types get objects: those that the harness
+// has rooted, results of earlier calls and its own arrays, where one fits
+// (smith.cpp's gcarg). A call that needs one for a (ref $g) param when
+// none fits is not made: the harness draws another, or up to three. Before
+// each call it drops its oldest array, so that the objects made since then
+// move at the next collection, which in S may be the one at the call's
+// entry, over its arguments. And T, Y, H and D yield in host functions as
+// S does: the call reruns, and reads the arguments that swashm kept
+// meanwhile.
+// Seeds: fuzz/corpus/fuzz_gc's have the lead byte's bit 7 (M11) set
+// (corpusdigest.cpp). fuzz/regress/fuzz_gc's rec-* find the collectors'
+// old mistake with a type's own rec group at each place where code can
+// see it: a payload, and a call's arguments at its entry, each also of a
+// non-null type alone; a host function's, while it runs and when it runs
+// again; a young value thrown; and an object that leads from a payload to
+// another exception, in the joint mark of both heaps.
 // Owner: M11 tests; M12's runs and oracles, M12 tests; M13's, M13 fuzz;
 // D and the collections at stops, the review of 2026-12-23.
 //
@@ -130,7 +153,7 @@
 
 enum : u32 {
     GCFEATURES = (SMITH_M6 & ~SMITH_PEER) | SMITH_M7 | SMITH_M8 | SMITH_M9 |
-                 SMITH_M10 | SMITH_M11,
+                 SMITH_M10 | SMITH_M11 | SMITH_RECFUNCS,
 };
 
 enum {
@@ -142,6 +165,11 @@ enum {
                                     //   default, 14 times took 40% of a
                                     //   small input's time
 };
+
+// T's fuel for all of its calls together: under a deep stack each of its
+// allocations pays for a walk of every frame, and the verifier does
+// three more for nothing, so 16 calls of CALLFUEL took 15 s.
+enum : i64 { TFUEL = CALLFUEL };
 
 // Stress mode, 1 to 3, around T's work alone (swashm_testset replaces
 // every hook); 0 clears it
@@ -218,6 +246,7 @@ struct GcRun {
     i32         roots[MAXROOTS];    // swashm_root's, 0 for none
     i32         nroots;
     i64         live;               // the latest collection's livebytes
+    u64         exn;                // the latest call's exception, or 0
 };
 
 static void differ(char const *what, Outcome *a, Outcome *b, i32 call)
@@ -305,17 +334,18 @@ static void checkcount(i64 delta, i64 consumed, i64 throws, i32 call)
 }
 
 // Whether the word is one the reader takes: a GC value, null aside
-static b32 foldable(swashm_Val v)
+static b32 foldable(Run *r, swashm_Val v)
 {
     u64 w = v.as.ref;
-    if (isgcval(v.type)) {
+    if (isgcval(v.type) || isgcconc(r->inst, v.type)) {
         return 1;
     }
     return (v.type & 0xff)==SWASHM_EXTERNREF && w && (w & 3)!=2;
 }
 
-// The reader's fold of word w in run g, or a key for a failed read
-static u64 fold(GcRun *g, swashm_Func *reader, u64 w)
+// The reader's fold of word w in run g, called on x, or a key for a
+// failed read
+static u64 foldon(GcRun *g, swashm_Exec *x, swashm_Func *reader, u64 w)
 {
     Run *r = &g->r;
     if (!reader) {
@@ -324,33 +354,58 @@ static u64 fold(GcRun *g, swashm_Func *reader, u64 w)
     swashm_Val arg = {SWASHM_ANYREF, {}};
     swashm_Val res = {};
     arg.as.ref = w;
-    i64 fuel = swashm_fuel(r->x);
-    swashm_setfuel(r->x, CALLFUEL);
+    i64 fuel = swashm_fuel(x);
+    swashm_setfuel(x, CALLFUEL);
     swashm_teststeps();
     stress(g->stress);
     b32 hooked = r==dfz.run;        // D's hook is for the module's calls
     if (hooked) {
-        swashm_debughook(r->x, 0, 0);
+        swashm_debughook(x, 0, 0);
     }
-    swashm_Result s = swashm_call(r->x, reader, &arg, 1, &res, 1);
+    swashm_Result s = swashm_call(x, reader, &arg, 1, &res, 1);
     while (s.status==SWASHM_INTERRUPTED && s.resumable) {
         // An interrupt S's call ended before taking (the slicer's or a
         // host function's, with no refill after it) stops the reader
         // at its first refill, as swashm_interrupt documents: take it,
         // as drive does, and read on.
-        rethrowstop(r->x, s);
-        s = swashm_resume(r->x);
+        rethrowstop(x, s);
+        s = swashm_resume(x);
     }
     stress(0);
-    checksteps(r, CALLFUEL - swashm_fuel(r->x));
+    check(s.status!=SWASHM_TRAP || s.trap!=SWASHM_TRAP_INTERNAL,
+          "the reader met a stale word");
+    checksteps(r, CALLFUEL - swashm_fuel(x));
     if (s.resumable) {
-        swashm_abandon(r->x);
+        swashm_abandon(x);
     }
     if (hooked) {
-        swashm_debughook(r->x, dhook, &dfz);
+        swashm_debughook(x, dhook, &dfz);
     }
-    swashm_setfuel(r->x, fuel);
+    swashm_setfuel(x, fuel);
     return s.status==SWASHM_OK ? (u64)res.as.i64 : 0xdead0000u + (u64)s.status;
+}
+
+static u64 fold(GcRun *g, swashm_Func *reader, u64 w)
+{
+    return foldon(g, g->r.x, reader, w);
+}
+
+// The values of the exception that ended run g's call, as the reader and
+// valkey see them, into key, and their number. The reader runs on the
+// side exec: the exception lasts until its own runs again. No root holds
+// its objects but the exception.
+static i32 readexn(GcRun *g, swashm_Func *reader, u64 *key)
+{
+    swashm_Val v[MAXRESULTS] = {};
+    i32 n = swashm_exnargs(g->r.store, g->exn, v, MAXRESULTS);
+    check(n>=0 && n<=MAXRESULTS, "an uncaught exception's values");
+    for (i32 k = 0; k < n; k++) {
+        swashm_exnargs(g->r.store, g->exn, v, MAXRESULTS);
+        key[k] = foldable(&g->r, v[k]) ?
+                 foldon(g, g->r.side, reader, v[k].as.ref) :
+                 valkey(&g->r, v[k]);
+    }
+    return n;
 }
 
 // Collect and verify run g's heap; its live bytes into g->live. Every
@@ -388,6 +443,22 @@ static void letgo(GcRun *g, swashm_Result res)
     }
     if (dbg) {
         didle(&g->r);
+    }
+}
+
+// Root the k-th of some words that the compared runs have alike, v[i] in
+// run cmp[i], if the reader takes it and there is room for more.
+static void rootword(GcRun **cmp, i32 ncmp, swashm_Val *v)
+{
+    i32 n = cmp[0]->nroots;
+    if (!foldable(&cmp[0]->r, v[0]) || n==MAXROOTS) {
+        return;
+    }
+    for (i32 i = 0; i < ncmp; i++) {
+        i32 root = swashm_root(cmp[i]->r.store, v[i].as.ref);
+        check(root >= 1, "a result word cannot be rooted");
+        cmp[i]->roots[n] = root;
+        cmp[i]->nroots   = n + 1;
     }
 }
 
@@ -556,11 +627,13 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     b32 hasS = !rc.sameexec;
     check(setup(&p.r, regionblock(0), mp, &rc)==SETUP_OK, "setup failed: P");
     check(setup(&o.r, regionblock(1), mo, &rc)==SETUP_OK, "setup failed: O");
+    RunConfig rt = rc;
+    rt.yields    = 1;
     stress(t.stress);
-    i32 ts = setup(&t.r, regionblock(2), mo, &rc);
+    i32 ts = setup(&t.r, regionblock(2), mo, &rt);
     stress(0);
     check(ts == SETUP_OK, "setup failed: T");
-    RunConfig ry = rc;
+    RunConfig ry = rt;
     ry.gcyoung   = stops.young ? 0 : YOUNG;
     check(setup(&y.r, sizedblock(4, REGION), mo, &ry)==SETUP_OK,
           "setup failed: Y");
@@ -572,7 +645,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     check(setup(&w.r, wblock, mw, &rw)==SETUP_OK, "setup failed: W");
     b32 hasH = m13.hooked;
     if (hasH) {
-        RunConfig rh = rc;
+        RunConfig rh = rt;
         rh.gcmax     = m13.gcmax;
         rh.cage      = &cage;
         cage.limit   = (iz)m13.limit;     // below 2^32: see m13of
@@ -585,7 +658,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (hasD) {
         swashm_Module *md = loadsmithf(&a, sm.wasm, sm.len, 0, SWASHM_F_GC,
                                        SWASHM_LOAD_DEBUG);
-        RunConfig rd = rc;
+        RunConfig rd = rt;
         rd.debughook = dhook;
         rd.debugctx  = &dfz;
         wasmlen      = sm.len;
@@ -697,9 +770,37 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     b32 live = swashm_instancestate(o.r.inst)==SWASHM_READY && e.n;
     i32 ncalls = live ? 1 + below(&st, MAXCALLS) : 0;
+    i64 tfuel  = TFUEL;
+    // In the order of runs, whether each is still compared, 0 for always
+    b32 *track[] = {0, 0, &strack, &ttrack, &wtrack, &ytrack, &htrack,
+                    &dtrack};
+    static_assert(countof(track) == NRUNS);
     for (i32 call = 0; call < ncalls; call++) {
+        // What calls may pass. The oldest array that the host keeps goes,
+        // so that what was made since moves at the next collection, which
+        // in S is the one at the call's entry, over its arguments
+        for (i32 i = 0; (sm.features&SMITH_RECFUNCS) && i<NRUNS; i++) {
+            GcRun *g = runs[i];
+            if (track[i] && !*track[i]) {
+                continue;
+            }
+            g->r.host.give  = g->roots;
+            g->r.host.ngive = g->nroots;
+            if (!betweencalls(g, ~call)) {
+                check(g == &h, "newarray before a call found no room");
+                htrack = 0;
+            }
+        }
+        // A function with a (ref $g) param needs an object that fits, which
+        // every run has or none
         Args args = genargs(&st, &e);
-        i32  nres = e.sig[args.func].nresults;
+        for (i32 i = 1; i<4 && !canstart(&p.r, &e, &args); i++) {
+            args = genargs(&st, &e);
+        }
+        if (!canstart(&p.r, &e, &args)) {
+            continue;
+        }
+        i32 nres = e.sig[args.func].nresults;
         Outcome       oc[NRUNS] = {};
         swashm_Result rr[NRUNS] = {};
         swashm_Val    vals[NRUNS][MAXRESULTS] = {};
@@ -711,14 +812,16 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         for (i32 i = 0; i < countof(runs); i++) {
             GcRun *g = runs[i];
             Run   *r = &g->r;
-            if ((g==&s && !strack) || (g==&t && !ttrack) ||
-                (g==&w && !wtrack) || (g==&y && !ytrack) ||
-                (g==&h && !htrack) || (g==&d && !dtrack)) {
+            if (track[i] && !*track[i]) {
                 continue;
             }
             Exports *ex   = g==&w ? &ew : &e;
             i64      fuel = g==&w ? (i64)TWINSCALE*CALLFUEL :
                             g==&s ? (i64)0 : (i64)CALLFUEL;
+            if (g == &t) {
+                fuel = tfuel<fuel ? tfuel : fuel;
+            }
+            check(canstart(r, ex, &args), "a run has no object to pass");
             arm(r, ex, fuel, g==&w ? (i64)TWINSCALE*SIDEFUEL : SIDEFUEL);
             i64 side = r->host.sidefuel;
             i64 thr  = r->host.throws;
@@ -736,12 +839,14 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
                 rr[i] = settle(r, startcall(r, ex, &args, vals[i]));
             }
             stress(0);
-            oc[i] = outcome(r, rr[i], vals[i], nres);
+            g->exn = rr[i].exn;
+            oc[i]  = outcome(r, rr[i], vals[i], nres);
             i64 given   = g==&s ? sl.given : fuel;
             consumed[i] = given - oc[i].fuel + r->host.sidefuel - side;
             charged[i]  = r->host.charged - chg;
             checksteps(r, consumed[i]);
             throws[i]   = r->host.throws - thr;
+            tfuel      -= g==&t ? fuel - oc[i].fuel : 0;
         }
         if (!sameoutcome(oc+0, oc+1) || oc[0].fuel!=oc[1].fuel) {
             differ("plain and optimized calls differ", oc+0, oc+1, call);
@@ -796,22 +901,24 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         for (i32 i = 0; i < ncmp; i++) {
             for (idx[i] = 0; runs[idx[i]] != cmp[i]; idx[i]++) {}
         }
-        if (rr[0].status == SWASHM_OK) {
-            for (i32 k = 0; k < nres; k++) {
-                if (!foldable(vals[0][k]) || p.nroots==MAXROOTS) {
-                    continue;
-                }
-                for (i32 i = 0; i < ncmp; i++) {
-                    GcRun *g = cmp[i];
-                    i32 root = swashm_root(g->r.store, vals[idx[i]][k].as.ref);
-                    check(root >= 1, "a result word cannot be rooted");
-                    g->roots[g->nroots] = root;
-                }
-                i32 n = p.nroots + 1;
-                for (i32 i = 0; i < ncmp; i++) {
-                    cmp[i]->nroots = n;
-                }
+        for (i32 k = 0; rr[0].status==SWASHM_OK && k<nres; k++) {
+            swashm_Val v[NRUNS];
+            for (i32 i = 0; i < ncmp; i++) {
+                v[i] = vals[idx[i]][k];
             }
+            rootword(cmp, ncmp, v);
+        }
+        b32 uncaught = rr[0].status == SWASHM_EXCEPTION;
+        i32 nexn     = 0;           // its values, unrooted until the
+        u64 xkey[MAXRESULTS] = {};  //   collections below are over
+        for (i32 i = 0; uncaught && i<ncmp; i++) {
+            u64 key[MAXRESULTS] = {};
+            nexn = readexn(cmp[i], readerof(cmp[i], sm.fold), key);
+            if (i == 0) {
+                memcpy(xkey, key, sizeof(key));
+            }
+            check(!memcmp(xkey, key, sizeof(key)),
+                  "an uncaught exception's values differ");
         }
         for (i32 i = 0; i < ncmp; i++) {
             letgo(cmp[i], rr[idx[i]]);
@@ -827,6 +934,21 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         }
         for (i32 i = 0; i < ncmp; i++) {
             gccheck(cmp[i], cmp[i]==&p);
+        }
+        for (i32 i = 0; uncaught && i<ncmp; i++) {
+            u64 key[MAXRESULTS] = {};
+            readexn(cmp[i], readerof(cmp[i], sm.fold), key);
+            check(!memcmp(xkey, key, sizeof(key)),
+                  "a collection changed an uncaught exception's values");
+        }
+        for (i32 k = 0; k < nexn; k++) {
+            swashm_Val v[NRUNS];
+            for (i32 i = 0; i < ncmp; i++) {
+                swashm_Val x[MAXRESULTS] = {};
+                swashm_exnargs(cmp[i]->r.store, cmp[i]->exn, x, MAXRESULTS);
+                v[i] = x[k];
+            }
+            rootword(cmp, ncmp, v);
         }
         for (i32 i = 1; i < ncmp; i++) {
             if (cmp[i]->live != p.live) {

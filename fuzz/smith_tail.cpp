@@ -433,13 +433,13 @@ static void peerstep(Gen *g, u8 t, i64 mask, i32 f)
 static void genpeer(Module *m, Arena *a)
 {
     static Type types[] = {
-        {{T_I32}, {T_I32}, 1, 1},
-        {{T_I64}, {T_I64}, 1, 1},
-        {{T_I32, T_I32}, {T_I32}, 2, 1},
+        {{T_I32}, {T_I32}, 1, 1, 0},
+        {{T_I64}, {T_I64}, 1, 1, 0},
+        {{T_I32, T_I32}, {T_I32}, 2, 1, 0},
         {{T_FUNCREF, T_EXTERNREF, T_V128, T_F64},
-         {T_V128, T_EXTERNREF, T_FUNCREF, T_F64}, 4, 4},
-        {{}, {}, 0, 0},
-        {{T_FUNCREF}, {}, 1, 0},
+         {T_V128, T_EXTERNREF, T_FUNCREF, T_F64}, 4, 4, 0},
+        {{}, {}, 0, 0, 0},
+        {{T_FUNCREF}, {}, 1, 0, 0},
     };
     Src s     = {};
     i32 tint  = addtype(m, types[0]);

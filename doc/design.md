@@ -248,7 +248,7 @@ tests/wast/gc/          swashm's GC scripts: fuel, collections, limits,
 
 fuzz/smith.cpp          generator of valid modules, with fuel twin;
 fuzz/smith_*.cpp          per-area fragments (core, simd, tail, mem,
-                          refs, exn, gc); smith_debug.cpp, the hook and
+                          refs, exn, gc, rec); smith_debug.cpp, the hook and
                           driver of fuzz_run's and fuzz_gc's debug runs
 fuzz/fuzz_*.cpp         targets (§9.5), fuzz_validdiff included;
                         fuzz/main_fuzz.cpp drives AFL++ and corpus replay
@@ -4812,6 +4812,7 @@ contract).
 | `smith-census-m10`, `smith-census-m10-recurse` | with M10's too (`-v`, M9's included), also `throw`, `throw_ref`, `try_table`, each clause kind and `ref.is_null` of an exnref in code that may run, and modules with exnref locals, globals, tables and params, defined tags, the host's tag and `tag<k>` imports, and each exception host (smith_exn.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone, since no body runs; no `-diff`, as for M9 |
 | `smith-census-m11`, `smith-census-m11-recurse` | with M11's GC too (`-u`, M10's included), also every 0xFB instruction and `ref.eq` in code that may run (the reader aside), and modules with declared GC subtypes, allocating GC globals, GC tables and segments with allocating items (smith_gc.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone; no `-diff`, as for M9 |
 | `v8diff` | `fuzz/v8diff.mjs` on 2,000 of smith's modules (§9.5): swashm and V8 agree on all that they do, the second engine for GC, exceptions and typed function references; where node is found at configure time and its V8 has all of 3.0 (`--probe`), else a message says why not |
+| `smith-census-more`, `smith-census-more-recurse` | with smith's own later features too (`-g`, M11's included), also calls, `call_indirect`, `call_ref`, tail calls, blocks, throws and catch clauses at function types that name the GC types, and modules with each way such a type comes to be there (smith_rec.cpp), each at least 8 times in 4000 modules; with `-r` the module items alone; no `-diff`, as for M9 |
 | `gate-oom/spec2`, `gate-oom/spec3`, `gate-oom/wast` | G-oom (§9.7, M4; spec3 M6): `fuzz_oom`'s sweep over the converted spec2 and spec3 trees and `tests/wast`; not under a cross-compiling emulator |
 | `fuzz-seeds/*`, `fuzz-seeds/spec3/*` | `fuzz_load` and `fuzz_json` replaying every module and script of the converted spec2 and spec3 trees (spec3 M6) |
 | `fuzz-corpus-digest` | `fuzz/corpusdigest.cpp`: the modules smith makes from `fuzz/corpus` for each target on smith, as `fuzz/corpus.digest` records, so the corpus keeps up with smith's input format (M6) |
@@ -4931,7 +4932,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_validdiff` (M1) | raw bytes | `swashm_load`'s verdict and category (malformed or invalid) equal libwabt's reader and validator cut back to 2.0; built only with `SWASHM_FUZZ_WABT` |
 | `fuzz_api` (M4) | a smith module and an API script | a region store and a hooked store driven through the linker and `swashm_callraw` agree; misuse gets its documented status, never a crash |
 | `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized |
-| `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three, dead exceptions collected first, as before every major (§11.8); fuel equal in the first two, and in the sliced one unless it collects at its stops (below), and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`); the review of 2026-12-23: for three inputs in four the sliced store collects at each of its stops (major, minor, or by turns with the exception heap), many of them at one charge after another; for half, a store with the debug load joins, its hook and driver `fuzz_run`'s, and collects where it suspends, at any site; and for half, the 4 KiB `gcyoung` is every store's but the fifth, so those that agree on fuel do so on that of many collections |
+| `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three, dead exceptions collected first, as before every major (§11.8); fuel equal in the first two, and in the sliced one unless it collects at its stops (below), and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`); the review of 2026-12-23: for three inputs in four the sliced store collects at each of its stops (major, minor, or by turns with the exception heap), many of them at one charge after another; for half, a store with the debug load joins, its hook and driver `fuzz_run`'s, and collects where it suspends, at any site; and for half, the 4 KiB `gcyoung` is every store's but the fifth, so those that agree on fuel do so on that of many collections; with `SMITH_RECFUNCS` calls get objects the harness has rooted as arguments, a `(ref $g)` param's always, and an uncaught exception's values read the same before and after the heap is collected with nothing else holding them |
 | `fuzz_dap` (M15; `wasi/`, with `SWASHM_WASI`) | a `--dap` session: requests from templates whose numbers, names, offsets and expressions the input picks, raw bodies and raw bytes, delivered in chunks of a size it picks, over main_test's programs but the endless one, and over a program it makes from one of those, with up to seven bytes changed and a name section of its own bytes; an allocation may fail | swashm-wasi's adapter on its in-memory platform, which traps on misuse of the lock, the condition variable and the threads (the reader alone reads, the program's thread alone writes); exit status 0, or 125 when a failed allocation kept the adapter from starting; output framed, every body JSON, seqs from 1 in order |
 | `fuzz_wasi` (`wasi/`, with `SWASHM_WASI`) | operations: guest memory writes and calls of the 46 WASI functions, with names from a dictionary of escapes and symlinks, and pipes or files as the standard streams | swashm-wasi's core on its in-memory platform (`wasi/main_test.cpp`), which traps on any misuse of the platform API (a name that isn't one component, a node outside the mounts, a closed handle); every errno in range; no handle left open at the end |
 
@@ -5100,6 +5101,19 @@ so agents extend it in parallel) turns input bytes into a valid module:
   collection debt) is not the twin's to count, but each throw's search
   costs at least a unit, so the counter plus the throws must be at most
   the fuel consumed.
+- **Which features a module may use** its first byte says, the lead byte:
+  M6's to M11's, 0 for none. Later ones have a byte before that,
+  0xf0 to 0xf7 (`SMITH_LEADMORE`), which no older input starts with; so
+  every older input still makes the module it made, which
+  `fuzz-corpus-digest` checks.
+- smith's GC function types came before the GC types, so named none.
+  With `SMITH_RECFUNCS` (`smith_rec.cpp`) some are in the GC types' rec
+  group, as compilers write them, some after it, with params and results
+  of (ref null $g) and (ref $g). Functions, blocks, tags and host
+  functions take them, and what comes back through one is read, field by
+  field, into a global. GC types then have exnref fields too, mostly
+  holding exceptions that nothing else does, so that a collection of the
+  exceptions has to go through both heaps (§11.8).
 - smith also encodes modules for the hand-written binary tests (§9.2).
 
 **Infrastructure:**
@@ -17281,8 +17295,21 @@ Additions from the review of this design, binding on implementers:
     store D now, driven as `fuzz_run`'s (`smith_debug.cpp`), which also
     checks every GC word in the views and collects where it suspends, so
     at any instruction. Each is compared with the others but for fuel.
-    That is no slower: execs' stacks are 256 KiB instead of 1 MiB,
+    That alone is no slower: execs' stacks are 256 KiB instead of 1 MiB,
     whose zeroing took 40% of a small input's time, so an input takes 4%
     fewer instructions over the corpus, and a third fewer from an empty
     one. A limit on what such collections cost an input (`STOPWORK`) also
     halves `fuzz_eh`'s time over its corpus.
+  - **Function types beside the GC types.** The own-rec-group bug needed a
+    function or tag type that names a type of its own rec group, and
+    `smith_gc.cpp` wrote its function types first. `smith_rec.cpp` puts
+    some into the GC group and after it (§9.5), and uses them in every
+    kind of call, throw, catch and host call. Of 2,500 random inputs, 128
+    find the bug put back in the collectors, and 71 with the heap verifier
+    fooled too, as in 0.5.0: what a stale word names changes a result.
+    That took objects that move, so garbage older than them. Each of six
+    places is found alone, too: a payload, a young one at its throw, a
+    call's arguments at its entry, a host function's while it runs and
+    when it runs again, and the joint mark of both heaps (§11.8), which
+    takes exnrefs in GC objects, and which `recgroup.wast` had missed.
+    `fuzz/regress/fuzz_gc/rec-*` has an input for each: all fail on 0.5.0.

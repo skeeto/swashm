@@ -10,8 +10,8 @@
 // SmithConfig (fuzz_oom: from the body after its 7 case bytes when the
 // mode byte is even and the input is no raw module). Each input's hash
 // covers that module's bytes and the input itself less smith's 3.0 lead
-// byte, which the harness's own choices skip too (newstream), so it
-// stands for what the target does with the input; inputs without a
+// (leadbytes), which the harness's own choices skip too (newstream), so
+// it stands for what the target does with the input; inputs without a
 // module hash their bytes alone. A target's digest is the count and the
 // wrapping sum of its inputs' hashes, so directory order is irrelevant.
 // Prints one line per target, "TARGET COUNT DIGEST", or with DIGESTS
@@ -19,7 +19,8 @@
 // With DIGESTS it also checks that each 3.0 feature a target configures
 // (tail calls, the peer, extended constants, multi-memory, memory64,
 // relaxed SIMD, typed function references, exceptions, GC) is used by
-// the modules of at least MINUSES of its inputs, and exits 1 if not: a
+// the modules of at least MINUSES of its inputs, or at least MINMORE for
+// smith's own later ones (SMITH_MORE), and exits 1 if not: a
 // campaign starts from these seeds, so a feature without them is left
 // to mutations of the lead byte (M7's corpus had none for its two
 // features). Using
@@ -66,16 +67,18 @@
 // allows). The same inputs are in fuzz/corpus, so a campaign starts
 // from them too.
 //
-// -l checks the lead byte of every input in REGRESS/<target>/: its
-// reserved bits (SMITH_LEADBITS up) are clear, and setting them changes
-// nothing in the module, so that a feature claiming the next bit leaves
-// every finding making the module it made (fuzz-regress-lead, label
-// fuzz-regress). A new finding with any set clears them first: smith
-// reads them as 0. Since M11's GC took bit 7, the last, none is
-// reserved, and the next feature needs a format of its own. With
+// -l checks the lead of every input in REGRESS/<target>/: its reserved
+// bits are clear, and setting them changes nothing in the module, so
+// that a feature claiming the next bit leaves every finding making the
+// module it made (fuzz-regress-lead, label fuzz-regress). A new finding
+// with any set clears them first: smith reads them as 0. Since M11's GC
+// took bit 7, the last, the lead byte has none; the byte that may come
+// before it (SMITH_LEADMORE) has those from SMITH_MOREBITS to 2. With
 // DIGESTS, the corpus's lead bytes must keep bit 7 clear in every
 // target configured without M11, so that its seeds make the modules
-// they make should the target take GC up; fuzz_gc's set it.
+// they make should the target take GC up; and in fuzz_gc's they have it
+// set, in fuzz_eh's bit 6 (M10), since a module without GC, or without
+// exceptions, is not what those targets are for.
 // Owner: M6 fuzz; -7, M7 smith; relaxed SIMD and -8, M8 relaxed; -l, M8
 // fuzz; exceptions (fuzz_eh's configuration, the M10 checks), M10 tests;
 // GC (fuzz_gc's), M11 tests.
@@ -95,6 +98,7 @@
 enum {
     MAXFILE = 1<<20,                // larger inputs are an error
     MINUSES = 32,                   // inputs using each 3.0 feature
+    MINMORE = 8,                    //   and each of SMITH_MORE's
     MINOPS  = 8,                    // inputs with each M9 instruction
 };
 
@@ -118,6 +122,7 @@ static struct {
     {SMITH_FUNCREFS,    "funcrefs"},
     {SMITH_EXCEPTIONS,  "exceptions"},
     {SMITH_GC,          "gc"},
+    {SMITH_RECFUNCS,    "recfuncs"},
 };
 
 static char const *exnopnames[] = {"throw", "throw_ref", "try_table"};
@@ -135,7 +140,10 @@ struct Target {
     b32         recurse;
     u32         features;
     b32         late;               // fuzz_eh, fuzz_gc, fuzz_debug: no -7
-};                                  //   and -8 inputs, -l once REGRESS has
+                                    //   and -8 inputs, -l once REGRESS has
+                                    //   some
+    u8          lead;               // bits its corpus's lead bytes have
+};
 
 // The targets on smith's modules and their configurations: every 3.0
 // feature, all but the peer (fuzz_api, whose store Q could not resolve
@@ -152,20 +160,20 @@ enum : u32 {
     API3   = NOPEER | SMITH_M9 | SMITH_M10,
     OOM3   = NOPEER | SMITH_M10 | SMITH_M11,
     CHAOS3 = ALL3 | SMITH_M11,
-    GC3    = (ALL3 & ~SMITH_PEER) | SMITH_M11,
+    GC3    = (ALL3 & ~SMITH_PEER) | SMITH_M11 | SMITH_RECFUNCS,
 };
 
 static Target targets[] = {
-    {"fuzz_api",    IN_SMITH, 0, 0, API3, 0},
-    {"fuzz_chaos",  IN_SMITH, 0, 0, CHAOS3, 0},
-    {"fuzz_debug",  IN_SMITH, 0, 0, CHAOS3, 1},
-    {"fuzz_diff",   IN_SMITH, 1, 0, NOPEER, 0},
-    {"fuzz_eh",     IN_SMITH, 0, 0, ALL3, 1},
-    {"fuzz_gc",     IN_SMITH, 0, 0, GC3, 1},
-    {"fuzz_oom",    IN_OOM,   0, 0, OOM3, 0},
-    {"fuzz_resume", IN_SMITH, 0, 0, ALL3, 0},
-    {"fuzz_run",    IN_SMITH, 0, 0, ALL3, 0},
-    {"fuzz_stack",  IN_SMITH, 0, 1, ALL3, 0},
+    {"fuzz_api",    IN_SMITH, 0, 0, API3, 0, 0},
+    {"fuzz_chaos",  IN_SMITH, 0, 0, CHAOS3, 0, 0},
+    {"fuzz_debug",  IN_SMITH, 0, 0, CHAOS3, 1, 0},
+    {"fuzz_diff",   IN_SMITH, 1, 0, NOPEER, 0, 0},
+    {"fuzz_eh",     IN_SMITH, 0, 0, ALL3, 1, 1<<6},
+    {"fuzz_gc",     IN_SMITH, 0, 0, GC3, 1, 1<<7},
+    {"fuzz_oom",    IN_OOM,   0, 0, OOM3, 0, 0},
+    {"fuzz_resume", IN_SMITH, 0, 0, ALL3, 0, 0},
+    {"fuzz_run",    IN_SMITH, 0, 0, ALL3, 0, 0},
+    {"fuzz_stack",  IN_SMITH, 0, 1, ALL3, 0, 0},
 };
 
 static u64 hashbytes(u64 h, u8 *p, iz len)
@@ -193,8 +201,8 @@ struct Hashed {
     u32 features;                   // SMITH_*: the 3.0 ones the module uses
     u32 refops;                     // Smith.refops
     u32 exnops;                     // smith_exn.cpp's liveexnops
-    b32 lead7;                      // the lead byte's bit 7 is set,
-                                    //   for a target without M11
+    b32 badlead;                    // the lead byte has bit 7 without
+                                    //   M11, or lacks one of t->lead
 };
 
 // One input's hash: smith's module from data[off..len), and the input
@@ -214,12 +222,15 @@ static Hashed hashinput(Arena a, Target *t, b32 legacy, u8 *data, iz len)
         r.features = sm.features;
         r.refops   = sm.refops;
         r.exnops   = sm.exnops;
-        r.lead7    = cfg.features && len>off && data[off]>>7 &&
-                     !(cfg.features & SMITH_M11);
+        iz n       = leadbytes(data+off, len-off);
+        u8 lead    = n ? data[off+n-1] : 0;
+        r.badlead  = cfg.features && n &&
+                     ((t->lead & ~lead) ||
+                      (lead>>7 && !(cfg.features & SMITH_M11)));
         h = hashbytes(h, sm.wasm, sm.len);
-        if (cfg.features && len>off) {
+        if (cfg.features && n) {
             h = hashbytes(h, data, off);
-            h = hashbytes(h, data+off+1, len-off-1);
+            h = hashbytes(h, data+off+n, len-off-n);
             r.hash = h ^ h>>32;
             return r;
         }
@@ -235,7 +246,7 @@ struct Digest {
     i64 uses[countof(checked)];     // inputs whose module uses each
     i64 ops[countof(refopcodes)];   // inputs whose module has each
     i64 exnops[countof(exnopnames)];
-    i64 lead7;                      // inputs with bit 7 set
+    i64 badlead;                    // inputs with Hashed.badlead
 };
 
 // A file's bytes into buf (MAXFILE+1 bytes), exiting on error.
@@ -288,7 +299,7 @@ static Digest digestdir(Arena a, Target *t, b32 legacy, char const *corpus)
         for (i32 i = 0; i < countof(exnopnames); i++) {
             r.exnops[i] += h.exnops>>i & 1;
         }
-        r.lead7 += h.lead7;
+        r.badlead += h.badlead;
     }
     closedir(dir);
     return r;
@@ -354,12 +365,10 @@ static i32 checkexec(Arena a, char const *regress, i32 m)
     return bad;
 }
 
-// -l: every input of each target's regress directory has its lead
-// byte's reserved bits clear, and smith ignores them. Returns the exit
-// status.
+// -l: every input of each target's regress directory has its lead's
+// reserved bits clear, and smith ignores them. Returns the exit status.
 static i32 checklead(Arena a, char const *regress)
 {
-    u8  reserved = (u8)(0xff << SMITH_LEADBITS);
     i32 bad      = 0;
     u8 *buf      = alloc<u8>(&a, MAXFILE+1);
     for (i32 i = 0; i < countof(targets); i++) {
@@ -389,6 +398,9 @@ static i32 checklead(Arena a, char const *regress)
                 continue;
             }
             count++;
+            u8 reserved = leadsmore(input[off]) ?
+                          (u8)(7 & (0xff << SMITH_MOREBITS)) :
+                          (u8)(0xff << SMITH_LEADBITS);
             if (input[off] & reserved) {
                 fprintf(stderr, "corpusdigest: %s: lead byte %02x has "
                         "reserved bits set (clear them)\n", path,
@@ -481,7 +493,8 @@ int main(int argc, char **argv)
             if (!(t->features & checked[k].bit)) {
                 continue;
             }
-            b32 few = d.uses[k] < MINUSES;
+            i32 min = checked[k].bit&SMITH_MORE ? MINMORE : MINUSES;
+            b32 few = d.uses[k] < min;
             fprintf(stderr, "corpusdigest: %s: %lld inputs use %s%s\n",
                     t->name, (long long)d.uses[k], checked[k].name,
                     few ? " (too few)" : "");
@@ -509,10 +522,10 @@ int main(int argc, char **argv)
                     exnopnames[k], few ? " (too few)" : "");
             lacking |= few;
         }
-        if (want && !legacy && d.lead7) {
-            fprintf(stderr, "corpusdigest: %s: %lld inputs have the lead "
-                    "byte's reserved bit 7 set\n", t->name,
-                    (long long)d.lead7);
+        if (want && !legacy && d.badlead) {
+            fprintf(stderr, "corpusdigest: %s: %lld inputs' lead bytes "
+                    "have bit 7 without M11, or lack %02x\n", t->name,
+                    (long long)d.badlead, t->lead);
             lacking = 1;
         }
     }
@@ -544,9 +557,9 @@ int main(int argc, char **argv)
     }
     if (lacking) {
         fprintf(stderr, "corpusdigest: a 3.0 feature has fewer than %d "
-                "inputs in its target's corpus, an M9 or M10 instruction "
-                "fewer than %d, or a lead byte has bit 7 set in a target "
-                "without M11\n",
+                "inputs in its target's corpus, one of smith's own or an "
+                "M9 or M10 instruction fewer than %d, or a lead byte is "
+                "not as its target's are\n",
                 (i32)MINUSES, (i32)MINOPS);
         return 1;
     }

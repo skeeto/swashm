@@ -3,7 +3,7 @@ fuzz_chaos 2385 0e9ffc9629301626
 fuzz_debug 325 a4969d6ad7e6587b
 fuzz_diff 1398 d0f5f67190cdcbb3
 fuzz_eh 192 700ce4128cabdcb3
-fuzz_gc 335 91a40904580b4220
+fuzz_gc 347 f48a1bf18b1985a0
 fuzz_oom 4764 c67fbd0455c91eda
 fuzz_resume 1586 40a5595281c875b2
 fuzz_run 1210 126a22b73265f215

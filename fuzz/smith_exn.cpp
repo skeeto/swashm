@@ -143,7 +143,7 @@ static void puttags(Module *m, Buf *out)
     putuleb(&sec, (u64)n);
     for (i32 i = m->ntagimp; i < m->ntags; i++) {
         putbyte(&sec, 0);           // attribute: exception
-        putuleb(&sec, (u64)m->tags[i].type);
+        putuleb(&sec, (u64)typeindex(m->tags[i].type));
     }
     putsection(out, 13, &sec);
 }
@@ -156,7 +156,7 @@ static void puttagimports(Buf *sec, Module *m)
         putname(sec, "tag", tg->import - 1);    // "tag", "tag0", "tag1"
         putbyte(sec, 4);
         putbyte(sec, 0);
-        putuleb(sec, (u64)tg->type);
+        putuleb(sec, (u64)typeindex(tg->type));
     }
 }
 
@@ -215,7 +215,7 @@ static b32 payload(Module *m, Clause *c, Type *out)
 // Whether the block type needs a type index, and got one.
 static b32 blocktypeok(Module *m, Type *bt)
 {
-    b32 index = bt->np || bt->nr>1 || (bt->nr==1 && istyped(bt->r[0]));
+    b32 index = bt->np || bt->nr>1 || (bt->nr==1 && needsindex(bt->r[0]));
     return !index || addtype(m, *bt)>=0;
 }
 
@@ -569,7 +569,7 @@ static void exncensus(Module *m, i64 *c)
     }
     for (i32 i = 0; i < m->nhosts; i++) {
         i32 h = m->hosts[i] - XHBASE;
-        if (h >= 0) {
+        if (h>=0 && h<NXHOSTS) {
             has[XC_XHTHROW + h] = 1;
         }
     }
