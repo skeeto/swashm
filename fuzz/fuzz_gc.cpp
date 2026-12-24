@@ -364,7 +364,7 @@ static u64 foldon(GcRun *g, swashm_Exec *x, swashm_Func *reader, u64 w)
     arg.as.ref = w;
     i64 fuel = swashm_fuel(x);
     swashm_setfuel(x, CALLFUEL);
-    swashm_teststeps();
+    startsteps(&r->host);
     stress(g->stress);
     b32 hooked = r==dfz.run;        // D's hook is for the module's calls
     if (hooked) {

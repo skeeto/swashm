@@ -2263,6 +2263,9 @@ struct Host {
     i64          sidescale;         // the run's side fuel per SIDEFUEL
     i32          sidedepth;         // side exec calls in progress
     b32          nestedstop;        // a nested call stopped
+    swashm_TestSteps steps;         // since startsteps, as far as read
+    i64          dropped;           //   of its debt, what the side exec's
+                                    //   calls ended without paying
     Stream      *interrupts;        // nonzero: interrupt main at random
     Stream      *throwints;         //   also as throw throws (fuzz_eh)
     i32          collect;           // collect on entry every collect-th
@@ -2287,6 +2290,26 @@ struct Host {
     i32         *give;              // RECFUNCS: roots whose words calls
     i32          ngive;             //   may pass for GC params (gcarg)
 };
+
+// The steps that checksteps judges: start over, and read on. The library
+// counts for all execs together, so hostreenter has to read in between to
+// tell the side's from the main exec's.
+[[maybe_unused]]
+static void startsteps(Host *h)
+{
+    swashm_teststeps();
+    h->steps   = {};
+    h->dropped = 0;
+}
+
+[[maybe_unused]]
+static void readsteps(Host *h)
+{
+    swashm_TestSteps s = swashm_teststeps();
+    h->steps.steps  += s.steps;
+    h->steps.debt   += s.debt;
+    h->steps.refill += s.refill;
+}
 
 // Note w as the exception x may still hold in x->exn (swashm.h: until
 // it runs again), 0 when it holds none. x->exn changes only as a call
@@ -2759,6 +2782,8 @@ static int hostreenter(swashm_Call *c)
         given -= held;
         swashm_setfuel(x, given);
     }
+    readsteps(h);
+    i64 debt = h->steps.debt;
     h->depth++;
     h->sidedepth += x == h->side;
     holds(h, x, 0);                         // a call clears x->exn
@@ -2787,6 +2812,10 @@ static int hostreenter(swashm_Call *c)
     h->sidedepth -= x == h->side;
     if (outer) {                            // the outermost counts all
         h->sidefuel += given - swashm_fuel(x);
+        readsteps(h);
+        if (!swashm_fuel(x)) {      // what it still owes, nobody pays (§7.5)
+            h->dropped += h->steps.debt - debt;
+        }
         swashm_setfuel(x, swashm_fuel(x) + held);
     }
     h->nestedstop |= stopped;
@@ -3169,23 +3198,27 @@ struct RunConfig {
     b32               debugpause;   //   and the main exec paused at once
 };
 
-// The oracle of unpaid work (§9.5): since the last read of the steps
-// (arm's, setup's) r's code used fuel, main and side, and the library did
-// no more for it than that can pay for, but for what throws had to do
-// again after collections that charged nobody. It owes something only if
-// it has used all there was: the main exec, or the side, which gets more
-// after a stop (hostreenter).
+// The oracle of unpaid work (§9.5): since startsteps (arm's, setup's) r's
+// code used fuel, main and side, and the library did no more for it than
+// that can pay for, but for what throws had to do again after collections
+// that charged nobody, and for what is never paid. An exec owes something
+// only if it has used all there was: the main one now, the side each time
+// that its outermost call ended (dropped).
 [[maybe_unused]]
 static void checksteps(Run *r, i64 fuel)
 {
-    swashm_TestSteps s = swashm_teststeps();
-    b32 spent = !swashm_fuel(r->x) || r->host.nestedstop;
-    i64 pays  = fuel + (spent ? s.debt : 0);
+    readsteps(&r->host);
+    swashm_TestSteps s = r->host.steps;
+    i64 dropped = r->host.dropped;
+    i64 debt    = s.debt - dropped;
+    b32 spent   = !swashm_fuel(r->x);
+    i64 pays    = fuel + dropped + (spent ? debt : 0);
     if (s.steps > SWASHM_STEPFUEL*pays + s.refill + SWASHM_STEPBASE ||
-        (!spent && s.debt>0)) {
+        (!spent && debt>0)) {
         fprintf(stderr, "%s: unpaid work: %lld steps for %lld fuel, %lld "
-                "debt, %lld refill\n", fuzzname, s.steps, (long long)fuel,
-                s.debt, s.refill);
+                "debt, %lld dropped, %lld refill\n", fuzzname, s.steps,
+                (long long)fuel, (long long)debt, (long long)dropped,
+                s.refill);
         __builtin_trap();
     }
 }
@@ -3471,7 +3504,7 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
 
     swashm_setfuel(r->x, rc->fuel);
     swashm_setfuel(r->side, rc->sidefuel);
-    swashm_teststeps();
+    startsteps(&r->host);
     r->init = swashm_instantiate(r->x, m, imports, n);
     r->inst = r->init.instance;
     checksteps(r, rc->fuel - swashm_fuel(r->x) + r->host.sidefuel);
@@ -3708,7 +3741,7 @@ static void sayoutcome(char const *name, Outcome *o)
 [[maybe_unused]]
 static void arm(Run *r, Exports *e, i64 fuel, i64 sidefuel)
 {
-    swashm_teststeps();
+    startsteps(&r->host);
     if (e->budget >= 0) {
         swashm_Val v = {SWASHM_I32, {}};
         v.as.i32 = budgetvalue;

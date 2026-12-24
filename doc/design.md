@@ -5045,7 +5045,9 @@ builds count the work itself, in steps, and hold it against the fuel:
     as the fuel ran out, 31 with the default `reentry`, since the code
     that each has paid for may still need one. And if the host gives
     each of many calls on another exec a little fuel, each can have a
-    whole collection.
+    whole collection. The fuzzers' side exec has such calls, so
+    `hostreenter` notes what each leaves unpaid, and the check adds that
+    to the fuel.
   - **Collections of the host's exceptions** (`host`, and `refill` for
     what they leave to do), which are free (§3.8), though they go through
     every frame. Under 16,000, an import that makes exceptions of 16 KiB
@@ -17400,3 +17402,15 @@ Additions from the review of this design, binding on implementers:
     keep each other back. That stays for now: the fix, to format a block
     only once a throw has paid for its object, changes what a throw costs.
     `test_starve`, `doc-embedding-run`.
+  - **The fuzzers' check of unpaid work could trap with nothing wrong**,
+    since it came with this review. It excused a debt only once the main
+    exec had no fuel left or a nested call had stopped. But a call within
+    one on the side exec can also fail for want of room, and nobody pays
+    what its collection cost past the fuel (§7.5). A small module with
+    smith's imports got 3.8 million steps for 655 units that way, while
+    main had a million left. Now `hostreenter` notes what each outermost
+    call on the side leaves unpaid, and the check counts just that; a
+    larger constant would have hidden real faults. So a nested stop no
+    longer excuses a debt of the main exec's. No regression input shows
+    it, since no fuzzer has found one: 5 checks of 161,822 over the
+    corpora have such a rest, of 32 units at most.
