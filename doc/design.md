@@ -3960,7 +3960,9 @@ from M16 while the exec is suspended (below):
   included; a host function's stop lists it innermost. After a stop a
   host function passed on from a nested call, the backtrace also keeps
   that call's frames, which have ended, before the host function's, and
-  the views, live, don't.
+  the views, live, don't. For one frame's view (`dbgframe`), it passes
+  over an activation's callers before that one at once, since each has
+  one record.
 - **Offsets** of debug frames come from the sites: the last `PROBE` at
   or before the frame's cell, by binary search. The innermost frame
   names the site's instruction at a site, and the faulting, throwing or
@@ -4614,7 +4616,7 @@ contract).
 | `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected; M14's three `PROBE` cases |
 | `unit_fuel.inc` | charge sites, `FUEL` splits, `need`, slices, interrupts |
-| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks; 1,024 linker names of one 0.5.0 hash (`unit_linkcollide`); a module's types registered by a call per import (`unit_typeonce`, `unit_typemap`), two modules of types of one hash (`unit_typetwins`), and a type's index found again (`unit_moduletypeof`, `unit_foreign`); the debug views' locals (`unit_debugruns`, `unit_debuglocals`) |
+| `unit_store.inc` | growth, abandoned blocks, the hook contract, reference checks; 1,024 linker names of one 0.5.0 hash (`unit_linkcollide`); a module's types registered by a call per import (`unit_typeonce`, `unit_typemap`), two modules of types of one hash (`unit_typetwins`), and a type's index found again (`unit_moduletypeof`, `unit_foreign`); the debug views' locals (`unit_debugruns`, `unit_debuglocals`) and way to a frame (`unit_debugwalk`) |
 | `unit_memref.inc` | the memory, table, reference, global, select and copy handlers, and `bulk.cpp`, on hand-linked IR |
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
@@ -16156,3 +16158,8 @@ Additions from the review of this design, binding on implementers:
     of the 96 that a debug load may. `swashm_debugstack` still goes through
     the locals, as it validates the body again up to the frame's
     instruction. `unit_debugruns`, `unit_debuglocals`.
+  - **The views of one frame walked to it from the innermost**, since
+    M14, and looked up the function of every frame on the way, so a
+    debugger that shows each frame's locals paid for the square of the
+    stack: 0.42 s for 16,000 frames. Now `dbgwalk` passes over the
+    records in between (§7.10), for 0.6 ms. `unit_debugwalk`.

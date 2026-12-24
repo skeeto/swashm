@@ -364,8 +364,21 @@ static void dbgwalk(swashm_Exec *x, DbgWalk *w)
             if (dbgputwasm(w, r.inst, r.ip, r.fp, above, 0)) {
                 return;
             }
-            u64 *callee = r.fp;
-            for (Frame *rec = r.rec; rec > x->recs;) {
+
+            // Its callers have a record each, above the one that the
+            // activation's ENTER pushed: those before the frames asked
+            // for are only counted
+            u64   *callee = r.fp;
+            Frame *rec    = r.rec;
+            Frame *low    = k>1 ? x->acts[k-2].outer.rec : x->recs;
+            iz     pass   = w->skip - w->n;
+            pass = pass<rec-low-1 ? pass : rec-low-1;
+            if (pass > 0) {
+                w->n  += pass;
+                rec   -= pass;
+                callee = rec->fp;
+            }
+            for (; rec > x->recs;) {
                 rec--;
                 if (rec->ret == x->stub+2) {
                     break;

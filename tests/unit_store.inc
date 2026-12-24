@@ -1866,6 +1866,106 @@ static void unit_debuglocals()
     }
 }
 
+// A debug view of one frame (dbgframe) finds it as the walk through all
+// of them does, in three activations of 41 frames each, the outer two in
+// a host call, but doesn't look at the callers that it passes: their
+// return addresses are gone while it looks for one in the innermost
+// activation.
+static i32 unit_walkhost(swashm_Call *c)
+{
+    swashm_Val   v = vali32(40);
+    swashm_Func *f = *(swashm_Func **)c->user;
+    return c->exec->depth<3 ? swashm_call(c->exec, f, &v, 1, 0, 0).status
+                            : swashm_trap(c, cstr("deep"));
+}
+
+static i32 unit_walkhook(void *ctx, swashm_DebugEvent *e)
+{
+    static DbgFrame all[200];
+    swashm_Exec    *x = e->exec;
+    DbgWalk         w = {all, 0, countof(all), 0, 0, 0};
+    dbgwalk(x, &w);
+    expect(w.n == 3*(41 + 1));
+    b32 same   = 1;
+    b32 direct = 1;
+    for (iz k = 0; k < w.n; k++) {
+        DbgAt     a    = dbgframe(x, k);
+        DbgFrame *want = all + k;
+        b32       ok   = a.ok && a.f.host==want->host &&
+                         a.f.inst==want->inst && a.f.code==want->code &&
+                         a.f.at==want->at && a.f.fp==want->fp &&
+                         a.f.above==want->above;
+        same &= ok;
+
+        // Frame 0 is the host function, 1 the innermost of Wasm's, and
+        // those after it, up to 41, have a record each, from the top
+        Frame *top = x->r.rec;
+        if (k>2 && k<42) {
+            Frame keep[41];
+            iz    n = k - 2;
+            xcpy(keep, top-n, n*(iz)sizeof(*top));
+            for (iz i = 1; i <= n; i++) {
+                top[-i].ret = 0;
+            }
+            a       = dbgframe(x, k);
+            direct &= a.ok && a.f.at==want->at && a.f.fp==want->fp &&
+                      a.f.above==want->above && a.f.code==want->code;
+            xcpy(top-n, keep, n*(iz)sizeof(*top));
+        }
+    }
+    expect(same);
+    expect(direct);
+    DbgAt none = dbgframe(x, w.n);
+    expect(!none.ok);
+    *(i32 *)ctx += 1;
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+static void unit_debugwalk()
+{
+    // (import "" "" (func (param i32)))
+    // (func (export "f") (param i32)
+    //   (if (local.get 0)
+    //     (then (call 1 (i32.sub (local.get 0) (i32.const 1))))
+    //     (else (call 0 (i32.const 0)))))
+    swashm_Load r = unitmod(0, SWASHM_LOAD_DEBUG,
+        1, "\x01\x60\x01\x7f\x00", 5,
+        2, "\x01\x00\x00\x00\x00", 5,
+        3, "\x01\x00", 2,
+        7, "\x01\x01" "f\x00\x01", 5,
+        10, "\x01\x13\x00\x20\x00\x04\x40\x20\x00\x41\x01\x6b\x10\x01\x05"
+            "\x41\x00\x10\x00\x0b\x0b", 21, -1);
+    expect(unitverdict(r, SWASHM_OK, ""));
+    if (!r.module) {
+        return;
+    }
+    alignas(64) static byte mem[1<<16];
+    swashm_ExecConfig xc = {};
+    xc.stack  = 1<<14;
+    xc.frames = 200;
+    swashm_Arena     region = {mem, mem + countof(mem)};
+    swashm_Store    *s      = swashm_newstore(&region, 0);
+    swashm_Exec     *x      = swashm_newexec(s, &xc);
+    swashm_Type      p      = SWASHM_I32;
+    swashm_Func     *f      = 0;
+    swashm_Extern    host   = {};
+    host.kind    = SWASHM_EXTERN_FUNC;
+    host.as.func = swashm_newfunc(s, swashm_newfunctype(s, &p, 1, 0, 0),
+                                  unit_walkhost, &f);
+    swashm_Instance *inst = swashm_instantiate(x, r.module, &host, 1).instance;
+    expect(inst != 0);
+    if (!inst) {
+        return;
+    }
+    f = swashm_export(inst, cstr("f")).as.func;
+    i32 hooked = 0;
+    swashm_debughook(x, unit_walkhook, &hooked);
+    swashm_Val    v   = vali32(40);
+    swashm_Result res = swashm_call(x, f, &v, 1, 0, 0);
+    expect(res.status==SWASHM_TRAP && streq(res.message, cstr("deep")));
+    expect(hooked == 1);
+}
+
 static void unit_storeinit()
 {
     swashm_Arena   region = storeregion(4<<20);
@@ -4005,6 +4105,7 @@ static void unit_store()
     unit_foreign();
     unit_debugruns();
     unit_debuglocals();
+    unit_debugwalk();
     unit_storeinit();
     unit_storeoom();
     unit_storecall();
