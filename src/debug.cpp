@@ -162,8 +162,10 @@ static void dbgfault(swashm_Exec *x, i32 status)
     e.event  = SWASHM_EV_FAULT;
     e.status = status;
     if (status == SWASHM_TRAP) {
-        e.trap    = x->trap;
-        e.message = swashm_Str{x->msg, x->msglen};
+        e.trap = x->trap;
+        if (e.trap == SWASHM_TRAP_HOST) {   // else a swallowed one's text
+            e.message = swashm_Str{x->msg, x->msglen};
+        }
     }
     dbgcall(x, &e, 0);              // this call fails anyway; an abort
                                     //   ends the outer ones too

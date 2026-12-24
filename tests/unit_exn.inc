@@ -277,8 +277,9 @@ static i32 euhost(swashm_Call *call)
 {
     swashm_Exec *x = call->exec;
     switch (eu.mode) {
-    case 1:                             // throw eu.word
-        x->exn = eu.word;
+    case 1:                             // throw eu.word, live or not
+        x->exn     = eu.word;
+        x->exnpend = 1;
         return SWASHM_EXCEPTION;
     case 2:                             // collect: which words survive?
         eu.collected = swashm_testcollect(eu.s);
@@ -292,7 +293,8 @@ static i32 euhost(swashm_Call *call)
         return eu.nested;
     case 4:                             // throw with an interrupt pending
         swashm_interrupt(x);
-        x->exn = eu.word;
+        x->exn     = eu.word;
+        x->exnpend = 1;
         return SWASHM_EXCEPTION;
     case 6:                             // raise an interrupt, return
         swashm_interrupt(x);

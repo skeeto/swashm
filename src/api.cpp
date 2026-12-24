@@ -90,6 +90,14 @@ static i32 enter(swashm_Exec *x, i32 d)
     if (st == SWASHM_OK) {
         x->stopdepth = 0;           // a nested failure some host swallowed
     }
+    if (st != SWASHM_TRAP) {        // and its trap, need or exception,
+        x->trap   = 0;              //   which a bare status from the host
+        x->msglen = 0;              //   function that made this call would
+    }                               //   pass on
+    if (st != SWASHM_OUTOFFUEL) {
+        x->need = 0;
+    }
+    x->exnpend = st == SWASHM_EXCEPTION;    // x->exn stays, as in forget
     if (!d && isstop(st) && !x->noresume && !x->dbgabort) {
         x->state = EXEC_SUSPENDED;
         x->depth = 0;
@@ -1041,14 +1049,17 @@ int swashm_throw(swashm_Call *call, unsigned long long exn)
     }
     swashm_Exec *x = call->exec;
     if (!exnget(&x->store->exns, exn)) {
-        swashm_trap(call, badthrowmsg());   // returned, BADCALL traps
-        return hostfailed(x, SWASHM_BADCALL);   //   with this (callhostfn)
+        swashm_trap(call, swashm_str("host function threw an invalid "
+                                     "exception"));
+        x->trap = TRAP_BADTHROW;    // returned, BADCALL traps (callhostfn)
+        return hostfailed(x, SWASHM_BADCALL);
     }
     if (x->exn != exn) {            // else the nested call's, passed on
         hostfailed(x, SWASHM_EXCEPTION);
     }
-    x->exn = exn;                   // a root until it is thrown, caught,
-    return SWASHM_EXCEPTION;        //   or the exec runs again
+    x->exn     = exn;               // a root until it is thrown, caught,
+    x->exnpend = 1;                 //   or the exec runs again
+    return SWASHM_EXCEPTION;
 }
 
 swashm_Tag *swashm_exntag(swashm_Store *s, unsigned long long exn)

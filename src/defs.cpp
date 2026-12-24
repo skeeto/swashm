@@ -1663,6 +1663,11 @@ struct ExecObj {
                                 //   rethrow at a host call (§16 question
                                 //   12), or the debug hook's abort. enter
                                 //   clears it
+    b32              exnpend;   // 3.0: a host function's bare EXCEPTION
+                                //   throws exn: swashm_throw set it, or
+                                //   the last nested call or instantiation
+                                //   ended with it. If that ended
+                                //   otherwise, exn is a root only (§7.6)
     // 3.0: unwind's search as far as it came, kept over a resumable stop
     // at the throw at landip (its frame at landfp and landrec), so that
     // the resume searches no frame again; landip 0 when none. execreset

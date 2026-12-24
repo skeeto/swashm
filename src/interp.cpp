@@ -1460,18 +1460,11 @@ static i32 hostfailed(swashm_Exec *x, i32 st)
     return st;
 }
 
-// swashm_throw's trap for a bad word (M10), which it records before
-// returning SWASHM_BADCALL: a host function returning that traps with it.
-static swashm_Str badthrowmsg()
-{
-    return swashm_str("host function threw an invalid exception");
-}
-
-static b32 badthrow(swashm_Exec *x)
-{
-    return x->trap==SWASHM_TRAP_HOST &&
-           streq(swashm_Str{x->msg, x->msglen}, badthrowmsg());
-}
+// swashm_throw's x->trap for a bad word (M10), its message recorded: the
+// host function traps, SWASHM_TRAP_HOST, if it returns the BADCALL it
+// got. A code of its own, since a nested call that ended so left
+// SWASHM_TRAP_HOST and the same message, and any other BADCALL passes on.
+enum : i32 { TRAP_BADTHROW = -1 };
 
 // May a host function return word w for a result of canonical type cv,
 // value of its type t? Null needs a nullable type. Function references
@@ -1779,17 +1772,21 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
         }
         return SWASHM_OK;
     case SWASHM_TRAP:           // swashm_trap's, or a nested call's
-        if (!x->trap) {
+        if (!x->trap || x->trap==TRAP_BADTHROW) {
             x->trap = SWASHM_TRAP_HOST;
         }
         return SWASHM_TRAP;
     case SWASHM_EXCEPTION:      // 3.0: swashm_throw's, or a nested call's
-        if (x->exn) {
+        if (x->exn && x->exnpend) {
             return status;
         }
         break;
     case SWASHM_BADCALL:        // swashm_throw's traps (M10); other
-        return badthrow(x) ? SWASHM_TRAP : status;  //   misuse passes on
+        if (x->trap == TRAP_BADTHROW) {         //   misuse passes on
+            x->trap = SWASHM_TRAP_HOST;
+            return SWASHM_TRAP;
+        }
+        return status;
     case SWASHM_MALFORMED:
     case SWASHM_INVALID:
     case SWASHM_LIMIT:

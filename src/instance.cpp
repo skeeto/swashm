@@ -1124,18 +1124,19 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
         affirm(ok);
     }
 
+    forget(x);                              // a trap has no frames
     i32 trap = initglobals(x, inst);        // phase 3: only GC's OOM
     if (!trap) {
-        trap = applysegments(x, inst);    // phase 4: visible
+        trap = applysegments(x, inst);      // phase 4: visible
     }
     if (trap) {
-        x->stopdepth = 0;                   // no frames: an empty backtrace
-        inst->state  = SWASHM_FAILED;
-        swashm_Str msg = trap==INIT_OOM
-                         ? swashm_str("out of memory in an initializer")
-                         : trapmsg(trap);
-        swashm_Result r = outcome(SWASHM_TRAP, msg);
-        r.trap     = trap==INIT_OOM ? SWASHM_TRAP_HOST : trap;
+        inst->state = SWASHM_FAILED;
+        x->trap     = trap;                 // a host may pass it on
+        if (trap == INIT_OOM) {
+            x->trap = SWASHM_TRAP_HOST;
+            hostmsg(x, cstr("out of memory in an initializer"));
+        }
+        swashm_Result r = runresult(x, SWASHM_TRAP);
         r.instance = inst;
         return r;
     }

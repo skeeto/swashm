@@ -2,11 +2,12 @@
 // instantiation, segments, globals, tables, the memory hook, calls,
 // v128 through host function slots and raw calls, backtraces (with
 // those after 3.0 tail calls, and of a host function's own failure after
-// a nested one), i64 memories and tables and memories by index (3.0,
-// M7), typed function references (3.0, M9), exceptions (3.0, M10),
-// region sizing (§3.8), debugging (M14) with suspension at debug stops
-// and the GC object readers (M16), the load scratch bound (M16), and
-// every function's misuse
+// a nested one), what a nested failure leaves for a host function to
+// pass on, i64 memories and tables and memories by index (3.0, M7),
+// typed function references (3.0, M9), exceptions (3.0, M10), region
+// sizing (§3.8), debugging (M14) with suspension at debug stops and the
+// GC object readers (M16), the load scratch bound (M16), and every
+// function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
@@ -2722,6 +2723,271 @@ static void test_own(void)
         EXPECT(swashm_backtrace(x, 0, 0) == 0);
         free(mem.beg);
     }
+}
+
+// What a failure leaves in its exec (§7.6). lefthost does what
+// leftscript's next characters say, and a nested call of go has it go on
+// with the characters after, so that each case is a line. From
+// wasm-tools 1.264 (parse, strip --all):
+//   (import "env" "h" (func $h))
+//   (func (export "go") (call $h))
+//   (func (export "trap") (call $h) (unreachable))
+static unsigned char leftwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+    0x00, 0x00, 0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x68, 0x00,
+    0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x07, 0x0d, 0x02, 0x02, 0x67, 0x6f,
+    0x00, 0x01, 0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x02, 0x0a, 0x0c, 0x02,
+    0x04, 0x00, 0x10, 0x00, 0x0b, 0x05, 0x00, 0x10, 0x00, 0x00, 0x0b,
+};
+
+// (func $f (unreachable)) (start $f)
+static unsigned char leftstartwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+    0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x08, 0x01, 0x00, 0x0a, 0x05, 0x01,
+    0x03, 0x00, 0x00, 0x0b,
+};
+
+// (type $a (array i8))
+// (global (ref $a) (array.new_default $a (i32.const 16000000)))
+static unsigned char leftinitwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x5e,
+    0x78, 0x00, 0x06, 0x0d, 0x01, 0x64, 0x00, 0x00, 0x41, 0x80, 0xc8, 0xd0,
+    0x07, 0xfb, 0x07, 0x00, 0x0b,
+};
+
+static char const        *leftscript;
+static swashm_Func       *leftgo;
+static swashm_Module     *leftmods[7];
+static swashm_Store      *leftstore;
+static swashm_Tag        *lefttag;
+static unsigned long long leftexn;              // the last nested call's
+static int                leftfaulttrap;        // the last FAULT event's
+static char               leftfaulttext[256];   //   trap and message
+
+static int lefthost(swashm_Call *call)
+{
+    swashm_Exec  *x = call->exec;
+    swashm_Extern none;
+    swashm_Result r;
+    memset(&none, 0, sizeof(none));
+    memset(&r, 0, sizeof(r));
+    for (;;) {
+        int c = *leftscript++;
+        switch (c) {
+        case '(':                           // a nested call
+            r = swashm_call(x, leftgo, 0, 0, 0, 0);
+            leftexn = r.exn;
+            break;
+        case 'M':                           //   misused
+            r = swashm_call(x, leftgo, 0, 1, 0, 0);
+            break;
+        case 'L':                           // a nested instantiation, its
+            r = swashm_instantiate(x, leftmods[6], &none, 1);   // import
+            break;                                              // missing
+        default:                            //   or with none, misuse for 6
+            r = swashm_instantiate(x, leftmods[c-'0'], 0, 0);
+            break;
+        case ')':                           // pass on how it ended
+            return r.status;
+        case '.':
+            return SWASHM_OK;
+        case 'T':                           // fail through the API
+            return swashm_trap(call, S("own"));
+        case 'E':
+            return swashm_throw(call, 0);
+        case 'e':                           //   with a status of its own
+            return swashm_throw(call, 0) ? SWASHM_TRAP : SWASHM_OK;
+        case 'X':
+            return swashm_throw(call, swashm_newexn(leftstore, lefttag, 0, 0));
+        case 'F':
+            return swashm_charge(call, 5000);
+        case 't':                           // fail with a bare status
+            return SWASHM_TRAP;
+        case 'x':
+            return SWASHM_EXCEPTION;
+        case 'f':
+            return SWASHM_OUTOFFUEL;
+        case 'b':
+            return SWASHM_BADCALL;
+        }
+    }
+}
+
+static int lefthook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    if (e->event==SWASHM_EV_FAULT && e->status==SWASHM_TRAP) {
+        leftfaulttrap = e->trap;
+        memset(leftfaulttext, 0, sizeof(leftfaulttext));
+        if (e->message.len) {
+            memcpy(leftfaulttext, e->message.data, (size_t)e->message.len);
+        }
+    }
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+static void test_left(void)
+{
+    static struct {
+        char const *script;
+        int         status, trap, need, frames;
+        char const *message;
+    } cases[] = {
+        // A nested instantiation's trap, passed on: a segment's, an
+        // initializer's, a start function's, alone and after an older
+        // trap, as a nested call's
+        {"0)",    SWASHM_TRAP, SWASHM_TRAP_TABLE, 0, 2,
+         "out of bounds table access"},
+        {"1)",    SWASHM_TRAP, SWASHM_TRAP_MEMORY, 0, 2,
+         "out of bounds memory access"},
+        {"2)",    SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "out of memory in an initializer"},
+        {"3)",    SWASHM_TRAP, SWASHM_TRAP_UNREACHABLE, 0, 3,
+         "unreachable"},
+        {"(T0)",  SWASHM_TRAP, SWASHM_TRAP_TABLE, 0, 2,
+         "out of bounds table access"},
+        {"(T1)",  SWASHM_TRAP, SWASHM_TRAP_MEMORY, 0, 2,
+         "out of bounds memory access"},
+        {"(T2)",  SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "out of memory in an initializer"},
+        {"(T3)",  SWASHM_TRAP, SWASHM_TRAP_UNREACHABLE, 0, 3,
+         "unreachable"},
+        {"(T)",   SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 4, "own"},
+        {"(F)",   SWASHM_OUTOFFUEL, 0, 5000, 4, "out of fuel"},
+        {"(E)",   SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 4,
+         "host function threw an invalid exception"},
+        {"(X)",   SWASHM_EXCEPTION, 0, 0, 4, "uncaught exception"},
+        {"(TMt",  SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 4, "own"},
+        {"(T6t",  SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 4, "own"},
+
+        // A bare status that the last nested call or instantiation didn't
+        // end with is the host function's own, whatever failed in there
+        // or before
+        {"((T.t", SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function trapped"},
+        {"(3.t",  SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function trapped"},
+        {"((TFt", SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function trapped"},
+        {"(T4t",  SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function trapped"},
+        {"(T5t",  SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function trapped"},
+        {"(TLt",  SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function trapped"},
+        {"((F.f", SWASHM_OUTOFFUEL, 0, 0, 2, "out of fuel"},
+        {"((FTf", SWASHM_OUTOFFUEL, 0, 0, 2, "out of fuel"},
+        {"(F4f",  SWASHM_OUTOFFUEL, 0, 0, 2, "out of fuel"},
+        {"((E.b", SWASHM_BADCALL, 0, 0, 2, "bad call"},
+        {"(Eb",   SWASHM_BADCALL, 0, 0, 2, "bad call"},
+        {"((XTx", SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function returned an invalid status"},
+        {"((XFx", SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function returned an invalid status"},
+        {"(X4x",  SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function returned an invalid status"},
+        {"(X5x",  SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function returned an invalid status"},
+        {"x",     SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function returned an invalid status"},
+        {"(X(x)", SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 4,
+         "host function returned an invalid status"},
+        {"E",     SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function threw an invalid exception"},
+        {"e",     SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 2,
+         "host function threw an invalid exception"},
+
+        // Through "trap": a swallowed host trap, then one of Wasm's own
+        {"(T.",   SWASHM_TRAP, SWASHM_TRAP_UNREACHABLE, 0, 1,
+         "unreachable"},
+    };
+    swashm_Arena  mem = heapregion(2<<20);
+    swashm_Arena  r   = mem;
+    swashm_Config c;
+    memset(&c, 0, sizeof(c));
+    c.gcmax = 256<<10;
+    swashm_Store     *s = swashm_newstore(&r, &c);
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 4<<10;
+    xc.frames = 16;
+    swashm_Exec     *x  = swashm_newexec(s, &xc);
+    swashm_Exec     *y  = swashm_newexec(s, &xc);
+    swashm_FuncType *vv = swashm_newfunctype(s, 0, 0, 0, 0);
+    swashm_Extern    h  = ext(SWASHM_EXTERN_FUNC,
+                              swashm_newfunc(s, vv, lefthost, 0));
+    leftmods[6] = LOAD(leftwasm);
+    swashm_Result res = swashm_instantiate(x, leftmods[6], &h, 1);
+    EXPECT(res.status == SWASHM_OK);
+    if (!res.instance) {
+        return;
+    }
+    static unsigned char emptywasm[8] = {0, 'a', 's', 'm', 1, 0, 0, 0};
+    leftmods[0] = LOAD(elemoob2wasm);
+    leftmods[1] = LOAD(dataoob2wasm);
+    leftmods[2] = LOAD(leftinitwasm);
+    leftmods[3] = LOAD(leftstartwasm);
+    leftmods[4] = LOAD(emptywasm);
+    leftmods[5] = LOAD(ownhugewasm);        // OOM
+    leftstore   = s;
+    lefttag     = swashm_newtag(s, vv);
+    leftgo      = exportfunc(res.instance, "go");
+    swashm_Func *trap = exportfunc(res.instance, "trap");
+
+    for (int i = 0; i < 2*(int)COUNT(cases); i++) {
+        int         before = failures;
+        int         k      = i/2;
+        int         hook   = i%2;
+        char const *end    = cases[k].script + strlen(cases[k].script);
+        swashm_debughook(x, hook ? lefthook : 0, 0);
+        swashm_setfuel(x, 1000);
+        leftscript = cases[k].script;
+        res = swashm_call(x, k==COUNT(cases)-1 ? trap : leftgo, 0, 0, 0, 0);
+        EXPECT(leftscript == end);
+        EXPECT(res.status==cases[k].status && res.trap==cases[k].trap);
+        EXPECT(res.need == cases[k].need);
+        EXPECT(streq(res.message, cases[k].message));
+        EXPECT(swashm_backtrace(x, 0, 0) == cases[k].frames);
+        if (hook && res.status==SWASHM_TRAP) {
+            int text = res.trap==SWASHM_TRAP_HOST &&
+                       strcmp(cases[k].message, "host function trapped");
+            EXPECT(leftfaulttrap == cases[k].trap);
+            EXPECT(!strcmp(leftfaulttext, text ? cases[k].message : ""));
+        }
+        if (failures != before) {
+            fprintf(stderr, "api: script %s, hook %d\n", cases[k].script,
+                    hook);
+        }
+        swashm_abandon(x);
+    }
+    swashm_debughook(x, 0, 0);
+
+    // Between calls too, an instantiation that succeeds leaves no
+    // backtrace, also when it has nothing to run
+    leftscript = "(T)";
+    res = swashm_call(x, leftgo, 0, 0, 0, 0);
+    EXPECT(res.status==SWASHM_TRAP && swashm_backtrace(x, 0, 0)==4);
+    res = swashm_instantiate(x, leftmods[4], 0, 0);
+    EXPECT(res.status==SWASHM_OK && swashm_backtrace(x, 0, 0)==0);
+
+    // An exception that no bare status throws any more is still good
+    // until its exec runs again, however much another exec collects
+    leftscript = "(X4T";
+    res = swashm_call(x, leftgo, 0, 0, 0, 0);
+    EXPECT(res.status == SWASHM_TRAP);
+    unsigned long long exn = leftexn;
+    for (int again = 0; again < 2; again++) {
+        for (int i = 0; i < 5000; i++) {
+            leftscript = "X";
+            res = swashm_call(y, leftgo, 0, 0, 0, 0);
+            EXPECT(res.status == SWASHM_EXCEPTION);
+        }
+        EXPECT(swashm_exntag(s, exn) == (again ? 0 : lefttag));
+        leftscript = ".";
+        res = swashm_call(x, leftgo, 0, 0, 0, 0);
+        EXPECT(res.status == SWASHM_OK);
+    }
+    free(mem.beg);
 }
 
 
@@ -9264,6 +9530,7 @@ int main(void)
     test_backtrace();
     test_tailbt();
     test_own();
+    test_left();
     test_misuse();
     test_suspendother();
     test_region();

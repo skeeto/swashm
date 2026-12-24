@@ -1467,13 +1467,25 @@ static swashm_Result runresult(swashm_Exec *x, i32 st)
     return r;
 }
 
+// Drop what x's last failure left for swashm_backtrace and for a host
+// function to pass on by its status (§7.6): a later failure would show
+// it. x->exn itself stays, a root until x runs again: swashm_Result.exn
+// is good until then.
+static void forget(swashm_Exec *x)
+{
+    x->trap      = 0;
+    x->msglen    = 0;
+    x->need      = 0;
+    x->exnpend   = 0;
+    x->stopdepth = 0;
+}
+
 // st, for a call or an instantiation that failed before anything ran on
 // x: no stack or reentry left for the call, an import missing, no room
-// for the instance. It is the exec's last failure, and has no frames, so
-// an earlier one's snapshot goes, for swashm_backtrace and for a host
-// function passing st on (§7.6). Not for BADCALL: misuse changes nothing.
+// for the instance. It is now the exec's last failure, and has no
+// frames. Not for BADCALL: misuse changes nothing.
 static i32 refused(swashm_Exec *x, i32 st)
 {
-    x->stopdepth = 0;
+    forget(x);
     return st;
 }

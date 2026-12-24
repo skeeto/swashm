@@ -671,10 +671,10 @@ typedef struct {
 // from a nested call may be passed through: SWASHM_EXCEPTION from an
 // uncaught nested call on this exec rethrows that exception at the call
 // site, where Wasm may catch it; from a call on another exec, pass it on
-// with swashm_throw(call, result.exn). SWASHM_EXCEPTION with no
-// exception pending, and other values, become traps. An exnref result
-// must be a live exception of this store, as with swashm_exntag, or the
-// call traps.
+// with swashm_throw(call, result.exn). SWASHM_EXCEPTION with none
+// pending, neither swashm_throw's nor the last nested call's, and other
+// values become traps. An exnref result must be a live exception of this
+// store, as with swashm_exntag, or the call traps.
 typedef int (*swashm_HostFunc)(swashm_Call *);
 
 // Create a host function. Returns 0 on OOM or a type from another store.
@@ -683,8 +683,9 @@ swashm_Func *swashm_newfunc(swashm_Store *, swashm_FuncType *,
 
 // Record a trap message, copied (up to 255 bytes), and return
 // SWASHM_TRAP for the host function to return. The trap is the host
-// function's own: to pass on a nested call's, with its trap code and its
-// frames in swashm_backtrace, return that call's status instead.
+// function's own: to pass on that of a nested call or instantiation on
+// this exec, with its trap code, message and frames in swashm_backtrace,
+// return its status instead.
 int swashm_trap(swashm_Call *, swashm_Str message);
 
 // Consume fuel for host work. Returns SWASHM_OK, or consumes nothing and
@@ -1195,9 +1196,9 @@ typedef struct {
 // status or throwing its exception on, keeps that call's frames above
 // its own; one that fails by itself is the innermost. But a status it
 // makes up, or gets for misuse (BADCALL), counts as passed on if that
-// call ended with the same. There are none after a call that succeeded,
-// or a call or instantiation that failed before it ran anything; misuse
-// leaves the last ones. Valid until the exec runs again.
+// call ended with the same. There are none after a call or instantiation
+// that succeeded, that failed before it ran anything, or whose segment
+// trapped; misuse leaves the last ones. Valid until the exec runs again.
 swashm_Size swashm_backtrace(swashm_Exec *, swashm_Frame *, swashm_Size cap);
 
 

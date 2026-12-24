@@ -3524,6 +3524,15 @@ or on another exec of the same store:
   and its stop's snapshot, and misuse changes nothing. So a bare status,
   one the host function makes up or misuse's `BADCALL`, counts as passed
   on if the last nested call ended with the same.
+- **Whose trap.** `x->trap`, its message, `x->need` and whether an
+  exception is pending (`x->exnpend`) follow the same rule: a host
+  function that returns a bare status passes on what its last nested
+  call or instantiation ended with. So an instantiation's own trap is
+  recorded there, and `enter` clears what doesn't belong to the status
+  it returns, which some host function in that call swallowed. An
+  instantiation that makes its instance clears it all first (`forget`),
+  as a call does (`invoke`), and so does a refused one. The word in
+  `x->exn` stays, as `Result.exn` is promised until the exec runs again.
 
 ### 7.7 Handler rules, and a usable -O0
 
@@ -3825,7 +3834,9 @@ status is `DBG_PROBE`:
   before the frames are dropped: not again as the status passes out
   through host functions (`dbgathost` with `stopdepth` deeper: a
   nested call's failure is that call's). An instantiation's segments
-  run no Wasm and raise none.
+  run no Wasm and raise none; a host function that passes their trap on
+  does, with that trap. The message is a host trap's (`x->trap`), since
+  `x->msg` may hold one that a host function swallowed.
 - **`THROW`** comes from `unwind` (`exn.cpp`) once per throw, when its
   search is done (one that resumes with a done search raises none),
   with `caught` from it. The search is paid by then, as far as the fuel
@@ -4508,7 +4519,7 @@ contract).
 | `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots; `catchat` and its count on random nests; a search stopped between frames going on from there |
 | `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, the mark stack's overflow and restart passes, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap; `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8); M12: the boundary after minor and major collections, promotion, the barrier's condition (old object, young value, previous word), the soft limit and overflow, the bulk ops' collect-first (its debt paid by the rerun on a call that then returns, and the rerun not collecting again), remembered globals, tables, spans and payloads, `gcverify` catching a missing entry, `swashm_gcbytes` with `young`, `swashm_testgcminor`'s livebytes (extent less `GC_PAD`) after a major then a promoting minor; duplicate entries (review S1): one old slot set young, then null (and i31), then young again in one nursery, and an `array.copy` over a logged slot, each with a dead young object below live ones, then a minor, the slot naming its own object; with `sbover` set as well; the remembered lists past their initial capacity (more globals and tables registered than it, each set young, then a minor, under ASan) and a failed second allocation in `gcroot` changing nothing; the elements that `array.new` and `array.fill` store, of every size, against `gcput`'s (`unit_gcsplat`) |
 | `unit_region.inc` | §3.8: the sizing functions' contracts, refusals and exact sizes; regions of exactly the bounds' sum at all 16 offsets, hooked and not; the shared lists' amortization; a fragmenting exception adversary; `exnroom`'s rewind; the entry collection. CTest `unit-steady` (`swashm-unit steady`): a million mixed calls of every outcome in an exact region, worker stores, the use settling, and an OOM replay at growth steps |
-| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); a host function's own failure after a nested one with the same status, its backtrace, message and `FAULT` (`test_own`); M13's host GC API (`test_m13`): `swashm_moduletype`'s shapes (packed elements, mutability, fields, finality, rec group size, supertype, out of range) and `swashm_Port.typeidx` for imports and exports, all of a module's `swashm_storetype` and `swashm_importtype` calls, repeated and in either order, within one `swashm_instancebytes` of it (with a plain module of 100 types, `m13types`, whose registry is most of that bound), store types nullable or not with one id per type, an import declared in a rec group that only `swashm_importtype` matches, views of Wasm's arrays filled by a host import and of the host's arrays read by Wasm, no view of a struct, a reference array or junk, `swashm_newarray` between calls (a `swashm_Call` with only `exec`) and its `BADCALL`s (a struct or abstract type, a negative len, a non-nullable element with len above 0, no call) and `OOM` for a huge len, a rooted host array moved by collections with its contents intact, `OUTOFFUEL` from a host function rerun on resume, the mode refusals both ways, and the `gcalloc` hook: no cage in the region, collections within `gcmax`, nothing written below the committed bytes, a refused reservation and refused commits as `OOM`, and `swashm_release` freeing the block; M14's debugging (`test_m14`): the perm bound, `swashm_debuginfo`, `debugfunc` and `debugsite` (dead code has no site), marks and break counts, the store locked in the hook, the views refused outside it, stepping into, over and out (through a host function's nested call too), FAULT and EXHAUSTED events with the frames `swashm_backtrace` lists after, THROW caught, uncaught and from the host with its payload, OUTOFFUEL refilled (in a nested call too) and declined, abort and its stickiness, pause, every value type in locals, stacks and globals, a non-debug frame among debug ones; M16's suspension and readers (`test_m16`): suspend and resume at each kind of site with a `CONTINUE` run's results and fuel, steps over and out while suspended, the views on every resumable stop and their refusal on idle and running execs, `SUSPEND` continuing where it can't suspend (nested, a side exec) as `suspendable` says, abandon, a refused resume and its retry, a hook cleared while suspended, a start function suspended in `swashm_instantiate`, a suspended frame's struct surviving another exec's collection, GC reads in the hook at a fault, the GC object readers across the storage types (packed, v128, references, i31, null, a box), the event's marks and `debugmark`'s read, `funcinfo`, `funcof`, `debuginfo`'s new fields and `debugfuncat`; a throw's search for its handler (`test_search`, §11.7): its cost, `need` and stops for every budget and in grants of every small size, given up halfway, interrupted before and during it, under the debug hook, and at a host function's own throw and in a nested call, whose stops end the call; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
+| `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); a host function's own failure after a nested one with the same status, its backtrace, message and `FAULT` (`test_own`); a nested instantiation's trap passed on, and bare statuses after swallowed failures (`test_left`); M13's host GC API (`test_m13`): `swashm_moduletype`'s shapes (packed elements, mutability, fields, finality, rec group size, supertype, out of range) and `swashm_Port.typeidx` for imports and exports, all of a module's `swashm_storetype` and `swashm_importtype` calls, repeated and in either order, within one `swashm_instancebytes` of it (with a plain module of 100 types, `m13types`, whose registry is most of that bound), store types nullable or not with one id per type, an import declared in a rec group that only `swashm_importtype` matches, views of Wasm's arrays filled by a host import and of the host's arrays read by Wasm, no view of a struct, a reference array or junk, `swashm_newarray` between calls (a `swashm_Call` with only `exec`) and its `BADCALL`s (a struct or abstract type, a negative len, a non-nullable element with len above 0, no call) and `OOM` for a huge len, a rooted host array moved by collections with its contents intact, `OUTOFFUEL` from a host function rerun on resume, the mode refusals both ways, and the `gcalloc` hook: no cage in the region, collections within `gcmax`, nothing written below the committed bytes, a refused reservation and refused commits as `OOM`, and `swashm_release` freeing the block; M14's debugging (`test_m14`): the perm bound, `swashm_debuginfo`, `debugfunc` and `debugsite` (dead code has no site), marks and break counts, the store locked in the hook, the views refused outside it, stepping into, over and out (through a host function's nested call too), FAULT and EXHAUSTED events with the frames `swashm_backtrace` lists after, THROW caught, uncaught and from the host with its payload, OUTOFFUEL refilled (in a nested call too) and declined, abort and its stickiness, pause, every value type in locals, stacks and globals, a non-debug frame among debug ones; M16's suspension and readers (`test_m16`): suspend and resume at each kind of site with a `CONTINUE` run's results and fuel, steps over and out while suspended, the views on every resumable stop and their refusal on idle and running execs, `SUSPEND` continuing where it can't suspend (nested, a side exec) as `suspendable` says, abandon, a refused resume and its retry, a hook cleared while suspended, a start function suspended in `swashm_instantiate`, a suspended frame's struct surviving another exec's collection, GC reads in the hook at a fault, the GC object readers across the storage types (packed, v128, references, i31, null, a box), the event's marks and `debugmark`'s read, `funcinfo`, `funcof`, `debuginfo`'s new fields and `debugfuncat`; a throw's search for its handler (`test_search`, §11.7): its cost, `need` and stops for every budget and in grants of every small size, given up halfway, interrupted before and during it, under the debug hook, and at a host function's own throw and in a nested call, whose stops end the call; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
 | `tests/interrupt.c` | CTest `interrupt` (M4, POSIX threads): `swashm_interrupt` from another thread, the TSan row below; M14: `swashm_debugpause` from another thread, every pause answered at a site, and random pauses during a run that ends on a normal run's fuel |
 | `doc-embedding`, `doc-embedding-win32` | `tests/embedding.cmake` compiles `doc/embedding.md`'s C blocks, the Win32 ones with a MinGW cross compiler when there is one (M4) |
 | `doc-embedding-run` | `tests/embedding_main.c` links the extracted blocks and runs them: `runonce`, the sandbox, `runquanta`, the host functions, the hook recipes, `report` (M4); the debugging recipes (M14); M16's event-loop debugger (suspending at breakpoints, a loop's per-iteration site, stepping over, across fuel slices), breakpoints in a start function, `siteinfunc` past dead code, and the GC printers between calls and in a fault's hook |
@@ -6064,16 +6075,21 @@ host-independent, so fuel stays deterministic.
 - **`swashm_throw(call, exn)`** checks the word, stores it in
   `x->exn` and returns `SWASHM_EXCEPTION`. A bad word returns
   `SWASHM_BADCALL`, which becomes a host trap if the host function
-  returns it: `swashm_throw` records `SWASHM_TRAP_HOST` "host function
-  threw an invalid exception", and `callhostfn` traps on a `BADCALL`
-  only when exactly that trap is pending (M10 embed; any other
-  `BADCALL` passes through as before).
+  returns it: `swashm_throw` records the message "host function threw an
+  invalid exception" with a trap code of its own, `TRAP_BADTHROW`, and
+  `callhostfn` turns a `BADCALL` into `SWASHM_TRAP_HOST` only when that
+  code is pending (any other `BADCALL` passes through). Until the review
+  of 2026-12-23 it compared the message, which a nested call that ended
+  so had left too.
 - **A host function returning `SWASHM_EXCEPTION`** rethrows `x->exn` at
-  its call site. After a nested call on the same exec ended uncaught,
-  `x->exn` already holds that exception, so passing the status through
-  works. An exception from a nested call on another exec is passed on
-  with `swashm_throw(call, r.exn)`. With nothing pending, it is
-  `SWASHM_TRAP_HOST` "host function returned an invalid status".
+  its call site if it is pending (`x->exnpend`): given to
+  `swashm_throw`, or what the last nested call or instantiation on the
+  same exec ended with, so passing the status through works. An
+  exception from a nested call on another exec is passed on with
+  `swashm_throw(call, r.exn)`. With nothing pending, it is
+  `SWASHM_TRAP_HOST` "host function returned an invalid status". Until
+  the review of 2026-12-23 any word in `x->exn` was thrown, also one that
+  a nested call had swallowed before it ended otherwise.
 - **Exnref results** from host functions are checked like funcrefs; a
   bad one is `SWASHM_TRAP_HOST`.
 - **`Result.exn`** is `x->exn`, a root until the exec runs again: a call
@@ -15939,3 +15955,16 @@ Additions from the review of this design, binding on implementers:
     probe, fail and still pass a nested failure on. An exception whose
     rethrow the fuel can't pay now stops at the host function, not where
     it was thrown. `tests/api.c`: `test_own`, `test_nest`.
+  - **A nested instantiation's trap got lost**, since M2: a segment's,
+    or since M11 an initializer's. `swashm_instantiate` returned it but
+    left `x->trap` alone, so a host function that passed the status on
+    trapped with "host function trapped", or with the code and message
+    of an older trap it had swallowed. Now it records its trap. The
+    opposite was wrong too: a trap, a `need` or an exception swallowed
+    inside a nested call that ended otherwise, or before an
+    instantiation with no start function, showed under the host
+    function's next bare status, so Wasm could catch the exception. A
+    `BADCALL` of its own after a nested bad `swashm_throw` became that
+    trap, and a swallowed host trap's text stood in the `FAULT` of a
+    later Wasm trap. `enter`, `forget`, `exnpend` and `TRAP_BADTHROW`
+    end those (§7.6, §11.7). `tests/api.c`: `test_left`.
