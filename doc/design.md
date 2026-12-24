@@ -16598,3 +16598,12 @@ Additions from the review of this design, binding on implementers:
     3.0 suite's 2,668 valid modules every instruction but `f64.const`
     lists as `wasm-tools print` has it, with default indexes written out.
     `wasi-unit`'s `dap`, "operand order".
+  - **The debug adapter listed `f64` constants as others**, since M15, by
+    their first 15 digits: 0.30000000000000004 as `0.3`, and the largest
+    as 1.79769313486232e+308, which reads as infinity. In values the bits
+    stand beside. Now `putfloat` says when the digits surely read back as
+    the same bits, and the listing adds the bits to any others, 64 of
+    the 124 in the 3.0 suite. Seventeen digits would need more than
+    double arithmetic to be right, and `putfloat`'s last is off by one for
+    1 in 17 random values. `wasi-unit`'s `dap`, "immediates", with every
+    kind of immediate.

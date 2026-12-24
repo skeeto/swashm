@@ -746,8 +746,10 @@ static void jhex(Out *o, u64 x)
 // f32, 15 for f64, shortest of them and of exponent form. The platform
 // layers have no C library to lean on, and every layer must print the
 // same; values carry their exact bits beside. A NaN shows its payload, as
-// the text format writes it, unless it's the canonical one.
-static void putfloat(Out *o, u64 bits, b32 f32)
+// the text format writes it, unless it's the canonical one. Returns
+// whether the text is known to read back as the same bits: for f32, whose
+// digits are enough, always.
+static b32 putfloat(Out *o, u64 bits, b32 f32)
 {
     i32 digits = f32 ? 9 : 15;
     i32 frac   = f32 ? 23 : 52;     // the fraction's bits
@@ -762,7 +764,7 @@ static void putfloat(Out *o, u64 bits, b32 f32)
             putbyte(o, ':');
             puthex(o, mant, 1);
         }
-        return;
+        return 1;
     }
     double x;
     if (f32) {
@@ -779,11 +781,12 @@ static void putfloat(Out *o, u64 bits, b32 f32)
     }
     if (x == 0) {
         putbyte(o, '0');
-        return;
+        return 1;
     }
 
     // Scale into [1, 10), then take the digits and round the last
-    i32 e10 = 0;
+    double value = x;
+    i32    e10   = 0;
     while (x >= 1e16) { x /= 1e16; e10 += 16; }
     while (x >= 10)   { x /= 10;   e10 += 1;  }
     while (x < 1e-16) { x *= 1e16; e10 -= 16; }
@@ -812,6 +815,22 @@ static void putfloat(Out *o, u64 bits, b32 f32)
         n--;
     }
 
+    // Read it back where that takes one rounding: the digits as an integer
+    // and powers of ten up to 1e22 are exact
+    b32 same = f32;
+    i32 k    = e10 - (n - 1);
+    if (k>=-22 && k<=22) {
+        u64    m = 0;
+        double p = 1;
+        for (i32 i = 0; i < n; i++) {
+            m = m*10 + d[i];
+        }
+        for (i32 i = k<0 ? -k : k; i > 0; i--) {
+            p *= 10;
+        }
+        same |= (k<0 ? (double)m/p : (double)m*p) == value;
+    }
+
     if (e10>=-5 && e10<digits) {
         if (e10 < 0) {
             put(o, "0.");
@@ -832,7 +851,7 @@ static void putfloat(Out *o, u64 bits, b32 f32)
                 }
             }
         }
-        return;
+        return same;
     }
     putbyte(o, (u8)('0' + d[0]));
     if (n > 1) {
@@ -844,6 +863,7 @@ static void putfloat(Out *o, u64 bits, b32 f32)
     putbyte(o, 'e');
     putbyte(o, e10<0 ? '-' : '+');
     putu64(o, (u64)(e10<0 ? -e10 : e10));
+    return same;
 }
 
 
@@ -1406,7 +1426,11 @@ static Shape disasm(Out *o, OpMap *map, Names *nm, iz func, Str code,
             bits |= (u64)rdbyte(&r) << 8*i;
         }
         putbyte(o, ' ');
-        putfloat(o, bits, n==4);
+        if (!putfloat(o, bits, n==4)) {
+            put(o, " (;");
+            puthex(o, bits, 16);
+            put(o, ";)");
+        }
     } break;
     case DI_V128:
         put(o, " i32x4");

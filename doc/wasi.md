@@ -129,7 +129,8 @@ What it gives:
   indentation by nesting. It is a virtual source named after the file
   (`prog.wasm.wat`), which the editor fetches from the adapter. Frames,
   breakpoints and steps address its lines. `disassemble` gives the same
-  text by instruction.
+  text by instruction. An `f64` constant shows 15 digits, and its bits
+  too when those may not be enough: `f64.const 0.3 (;0x3fd3333333333334;)`.
 - **Breakpoints** on a line of the listing, on a function (by its name
   in the name section, with or without `$`, an export's name, an index,
   or `func[N]`), and on an instruction by its module offset.

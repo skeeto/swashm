@@ -1116,6 +1116,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/sigs.wasm",   {dap_sigs,   countof(dap_sigs)}},
         {"prog/refs.wasm",   {dap_refs,   countof(dap_refs)}},
         {"prog/order.wasm",  {dap_order,  countof(dap_order)}},
+        {"prog/ops.wasm",    {dap_ops,    countof(dap_ops)}},
         {"prog/empty.wasm",  "\0asm\1\0\0\0"},
         {"prog/in.txt",      "in\xe2\x82"},
     };
@@ -2260,6 +2261,13 @@ static void testdap(Fixture *t)
 {"command":"variables","body":{"variables":[{"name":"$a","value":"-5 (0xfffffffb)","type":"i32"},{"name":"$b","value":"4886718345 (0x0000000123456789)","type":"i64"},{"name":"$c","value":"0.100000001 (0x3dcccccd)","type":"f32"},{"name":"$d","value":"-1e+300 (0xfe37e43c8800759c)","type":"f64"},{"name":"$e","value":"i32x4 0x00000001 0x00000002 0x00000003 0xffffffff","type":"v128"},{"name":"$f","value":"$show","type":"funcref"},{"name":"$g","value":"null","type":"externref"}]}}
 {"command":"variables","body":{"variables":[{"name":"$pi","value":"3.14159265358979 (0x400921fb54442d18)","type":"f64"},{"name":"$big","value":"-1 (0xffffffffffffffff)","type":"i64"},{"name":"memory 0"}]}}
 {"command":"variables","body":{"variables":[{"value":"nan (0x7fc00000)"},{"value":"inf (0x7ff0000000000000)"},{"value":"1e-7 (0x3e7ad7f29abcaf48)"},{"value":"123456.5 (0x40fe240800000000)"}]}}
+)J");
+
+    dap("immediates", "", R"J(
+{"command":"launch","arguments":{"program":"prog/ops.wasm"}}
+{"command":"source","arguments":{"sourceReference":1}}
+)J", R"J(
+{"command":"source","body":{"content":";; ops.wasm: its code, an instruction a line (swashm-wasi --dap)\n\n(func $g (;0;) (param i32) (result i64 f32)\n  unreachable\nend)\n\n(func $_start (;1;)\nend)\n\n(func $ops (;2;)\n  block (type 5)\n    unreachable\n  end\n  loop (result v128)\n    unreachable\n  end\n  unreachable\n  if (result (ref null 1))\n    unreachable\n  else\n    unreachable\n  end\n  block (result i32)\n    try_table (result (ref struct)) (catch 0 0) (catch_all 1)\n      unreachable\n    end\n    unreachable\n  end\n  block (result exnref)\n    try_table (catch_all_ref 0)\n    end\n    unreachable\n  end\n  unreachable\n  br_table 0 0 0\n  select (result exnref)\n  unreachable\n  global.set 0\n  ref.null extern\n  table.set 1\n  table.copy 0 0\n  i32.load\n  i32.load 1 offset=4 align=1\n  unreachable\n  v128.load64_lane 1 offset=16 1\n  i16x8.extract_lane_u 7\n  unreachable\n  i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 31\n  v128.const i32x4 0x00000001 0x00000002 0x00000003 0xffffffff\n  i64.const -9223372036854775808\n  unreachable\n  call_ref 0\n  unreachable\n  return_call $_start\nend)\n\n(func $more (;3;) (result f64)\n  unreachable\n  memory.copy 1 0\n  memory.fill 1\n  data.drop 0\n  elem.drop 0\n  struct.set 1 1\n  array.new_fixed 2 2\n  unreachable\n  array.new_data 2 0\n  unreachable\n  array.copy 2 2\n  br_on_null 0\n  unreachable\n  throw 0\n  f32.const 0.100000001\n  f32.const 3.40282347e+38\n  f64.const 0.1\n  f64.const -1e+22\n  f64.const 0.3 (;0x3fd3333333333334;)\n  f64.const 1.79769313486232e+308 (;0x7fefffffffffffff;)\n  f64.const 4.94065645841247e-324 (;0x0000000000000001;)\n  unreachable\nend)"}}
 )J");
 
     dap("operand order", "", R"J(
