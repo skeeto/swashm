@@ -16719,3 +16719,10 @@ Additions from the review of this design, binding on implementers:
   - **A walk on POSIX took an `fstat` per directory** on the way, to
     learn the type that `O_DIRECTORY` had vouched for. Without it,
     `path_filestat_get` of `d1/d2/d3/f` takes 18% less time.
+  - **A closed stdout didn't end for its reader** on POSIX, since 0.3.0,
+    until swashm-wasi exited. A native program's ends at once. The
+    descriptor was kept, so that no file of the program's got its number.
+    Now the number becomes stderr's too (`os_endstdio`), which takes no
+    new descriptor, and `reopen`'s one is closed. stderr stays, for
+    swashm-wasi's messages. wasmtime keeps all three, as does the Windows
+    layer. `wasi-stdio`.

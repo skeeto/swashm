@@ -22,6 +22,10 @@
 //                      alone and beside thousands of others
 //   stdio swap N       write N bytes while reading them back
 //   stdio copy         copy without touching a flag
+//   stdio close HOW    write "new" and close stdin and stdout, then wait
+//                      for stderr's end: after NONBLOCK if HOW is n, and by
+//                      moving other descriptors there if it's r
+//   stdio abort        close all three and trap
 //   stdio given        what takes a mount: list and change stdin, a
 //                      directory that holds "file", and change stdout, a
 //                      file opened to append, but by a write
@@ -39,6 +43,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include <wasi/api.h>
+#include <wasi/libc.h>
 
 #define CHECK(c) do if (!(c)) _exit(__LINE__); while (0)
 
@@ -201,6 +206,23 @@ int main(int argc, char **argv)
             }
         }
         CHECK(n == 0);
+    } else if (!strcmp(cmd, "close")) {
+        if (*arg == 'n') {
+            setflags(0, O_NONBLOCK);
+            setflags(1, O_NONBLOCK);
+        }
+        CHECK(write(1, "new\n", 4) == 4);
+        for (int fd = 0; fd < 2; fd++) {
+            int file = *arg=='r' ? open("/", O_RDONLY|O_DIRECTORY) : -1;
+            CHECK(file<0 ? !close(fd) : !__wasilibc_fd_renumber(file, fd));
+        }
+        CHECK(read(2, buf, 1) == 0);
+    } else if (!strcmp(cmd, "abort")) {
+        CHECK(!close(0) && !close(1) && !close(2));
+        for (int i = 0; i < 4; i++) {
+            CHECK(open("/", O_RDONLY|O_DIRECTORY) == i+(i>2));
+        }
+        __builtin_trap();
     } else if (!strcmp(cmd, "given")) {
         struct timespec t[2] = {{1, 0}, {1, 0}};
         struct stat st;

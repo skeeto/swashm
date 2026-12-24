@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -197,6 +198,14 @@ static void finish(int want)
            WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status), want);
 }
 
+static void expecttext(char const *got, char const *want)
+{
+    if (strcmp(got, want)) {
+        fprintf(stderr, "%s: got \"%s\", want \"%s\"\n", test, got, want);
+        failures++;
+    }
+}
+
 // Read what the guest wrote, until it's all there or no more comes.
 static void expectoutput(int fd, char const *want)
 {
@@ -208,10 +217,35 @@ static void expectoutput(int fd, char const *want)
         }
         len += (size_t)n;
     }
-    if (strcmp(got, want)) {
-        fprintf(stderr, "%s: got \"%s\", want \"%s\"\n", test, got, want);
-        failures++;
+    expecttext(got, want);
+}
+
+// Read text among zeros, up to want, to the end if there's no want, or
+// until nothing more came for 5 s. Whether that was the end.
+static bool collect(int fd, char const *want, char (&got)[64])
+{
+    memset(got, 0, sizeof(got));
+    size_t len = 0;
+    while (!want || !strstr(got, want)) {
+        struct timeval max = {5, 0};
+        fd_set         set;         // poll on macOS misses a FIFO's end
+        FD_ZERO(&set);
+        FD_SET(fd, &set);
+        if (select(fd+1, &set, 0, 0, &max) != 1) {
+            break;
+        }
+        static char buf[1<<16];
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) {
+            return true;
+        }
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] && len<sizeof(got)-1) {
+                got[len++] = buf[i];
+            }
+        }
     }
+    return false;
 }
 
 // A guest that failed reads no more.
@@ -522,6 +556,47 @@ static void testcopy(Kind k)
     close(out.test);
 }
 
+// The guest closes its stdin and stdout and goes on. Whoever has their
+// other ends must notice at once, as if a native program had.
+static void testclose(Kind k, char const *how)
+{
+    begin("close", k);
+    Stream in  = newstream(k, 0);
+    Stream out = newstream(k, 1);
+    Stream err = newstream(SOCKET, 1);      // it waits for this one to end
+    start(in.guest, out.guest, err.guest, "close", how);
+    close(in.guest);
+    close(out.guest);
+    close(err.guest);
+    char got[64];
+    expect("stdout's end seen", collect(out.test, 0, got), 1);
+    if (k != TERMINAL) {            // macOS drops what's unread at the last
+        expecttext(got, "new\n");   // close, and it takes input for others
+        expect("stdin's", write(in.test, "x", 1)<0 && errno==EPIPE, 1);
+    }
+    close(err.test);
+    finish(0);
+    close(in.test);
+    close(out.test);
+}
+
+// The guest closes everything, opens files, and traps. swashm-wasi must say
+// so on its stderr, and not in one of those files.
+static void testabort()
+{
+    begin("abort", PIPE);
+    Stream err = newstream(PIPE, 1);
+    start(0, 1, err.guest, "abort", "");
+    close(err.guest);
+    char buf[13] = {};
+    (void)!read(err.test, buf, 12);
+    expect("a message", strcmp(buf, "swashm-wasi:"), 0);
+    char rest[1<<10];
+    while (read(err.test, rest, sizeof(rest)) > 0) {}
+    finish(134);
+    close(err.test);
+}
+
 // A stderr that somebody else made non-blocking, and that has no room yet.
 // What swashm-wasi itself has to say must still get through.
 static void testmessage(Kind k)
@@ -530,7 +605,6 @@ static void testmessage(Kind k)
     Stream err = newstream(k, 1);
     must(fcntl(err.guest, F_SETFL, fcntl(err.guest, F_GETFL)|O_NONBLOCK));
     static char buf[1<<16];
-    memset(buf, 0, sizeof(buf));
     for (size_t n = sizeof(buf); n; n /= 2) {
         while (write(err.guest, buf, n) > 0) {}
     }
@@ -538,24 +612,13 @@ static void testmessage(Kind k)
     wasm = "/nonesuch";
     start(0, 1, err.guest, "", "");
     wasm = program;
-    close(err.guest);
     usleep(50000);                  // most likely it's stuck by now
-    char        got[64] = {};
-    char const *want    = "swashm-wasi: cannot read /nonesuch\n";
-    size_t      len     = 0;
-    for (ssize_t n; (n = read(err.test, buf, sizeof(buf))) > 0;) {
-        for (ssize_t i = 0; i < n; i++) {
-            if (buf[i] && len<sizeof(got)-1) {
-                got[len++] = buf[i];
-            }
-        }
-    }
-    if (strcmp(got, want)) {
-        fprintf(stderr, "%s: got \"%s\", want \"%s\"\n", test, got, want);
-        failures++;
-    }
+    char        got[64];
+    char const *want = "swashm-wasi: cannot read /nonesuch\n";
+    collect(err.test, want, got);
+    expecttext(got, want);
     finish(125);
-    close(err.test);
+    closestream(err);               // not before: see testclose
 }
 
 // A guest without a mount there can't list or change a directory that it
@@ -634,6 +697,7 @@ int main(int argc, char **argv)
     testreplaced();
     teststeal();
     testgiven();
+    testabort();
 
     for (int i = 0; i < 2; i++) {
         sealed = i;
@@ -657,6 +721,9 @@ int main(int argc, char **argv)
         testswap(SOCKET);
         testswap(SMALL);
         testswap(RAW);
+        testclose(PIPE, "n");
+        testclose(FIFO, "n");
+        testclose(TERMINAL, "n");
     }
     testfill(PIPE, PIPE_BUF);
     testfill(FIFO, PIPE_BUF);
@@ -666,6 +733,12 @@ int main(int argc, char **argv)
     testcopy(PIPE);
     testcopy(FIFO);
     testcopy(SOCKET);
+    testclose(PIPE, "");
+    testclose(PIPE, "r");
+    testclose(FIFO, "");
+    testclose(SOCKET, "");
+    testclose(SOCKET, "n");
+    testclose(TERMINAL, "");
     testmessage(PIPE);
     testmessage(FIFO);
     testmessage(SOCKET);

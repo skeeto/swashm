@@ -1783,6 +1783,9 @@ static Handle os_stdio(Os *os, i32 fd)
     return r;
 }
 
+// It ends for whoever has its other end when this process does.
+static void os_endstdio(Os *, iz) {}
+
 static Handle os_mount(Os *, Arena a, Str path)
 {
     Handle r = {};

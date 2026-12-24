@@ -777,6 +777,19 @@ static Handle os_stdio(Os *, i32 fd)
     return r;
 }
 
+// Let go of a stream, so that whoever has its other end sees it end. Its
+// number must not go to a file that the guest opens, so it becomes another
+// name for stderr. That one stays: diagnostics are still to come.
+static void os_endstdio(Os *os, iz h)
+{
+    Stream *s = os->stdio + h;
+    if (s->own > 0) {
+        close(s->own);
+    }
+    *s = {};
+    while (h!=2 && dup2(2, (i32)h)<0 && errno==EINTR) {}
+}
+
 static Handle os_mount(Os *, Arena a, Str path)
 {
     Handle r  = {};

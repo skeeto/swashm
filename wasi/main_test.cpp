@@ -54,6 +54,7 @@ struct Open {
     i64    pos;
     i32    flags;                   // OS_*
     b32    live;
+    b32    ended;                   // a standard stream, let go of
 };
 
 struct OsDir {
@@ -102,7 +103,7 @@ struct Os {
 
 static Open *gethandle(Os *os, iz h)
 {
-    if (h<0 || h>=os->nopens || !os->opens[h].live) {
+    if (h<0 || h>=os->nopens || !os->opens[h].live || os->opens[h].ended) {
         __builtin_trap();           // a handle never opened, or closed
     }
     return os->opens + h;
@@ -250,7 +251,7 @@ static void os_close(Os *os, iz h)
 {
     Open *o = gethandle(os, h);
     if (h < 3) {
-        __builtin_trap();           // the core must keep the stdio
+        __builtin_trap();           // os_endstdio's
     }
     o->live = 0;
     os->live--;
@@ -626,10 +627,19 @@ static Handle os_stdio(Os *os, i32 fd)
         r.err = E_BADF;
         return r;
     }
+    os->opens[fd].ended = 0;        // a new program has its own
     r.h      = fd;
     r.type   = os->stdio[fd]->type;
     r.append = !!(gethandle(os, fd)->flags & OS_APPEND);
     return r;
+}
+
+static void os_endstdio(Os *os, iz h)
+{
+    if (h > 2) {
+        __builtin_trap();
+    }
+    gethandle(os, h)->ended = 1;    // it stays live, so h isn't reused
 }
 
 // The host's own paths, from the top, unchecked.
@@ -1088,6 +1098,9 @@ static i64 runargs(Fixture *t, Arena a, Str *argv, i32 argc)
     allocs     = 0;
     os->errout = {};
     i64 r = run(os, a, argv, argc);
+    for (i32 h = 0; h < 3; h++) {
+        os->opens[h].ended = 0;     // the fixture's own weren't
+    }
     for (i32 h = 3; h < os->nopens; h++) {
         if (os->opens[h].live && (h>=nopens || !was[h])) {
             os_close(os, h);
@@ -1748,10 +1761,18 @@ static void testfds(Fixture *t)
     expect(setflags(t, b, 0), 0);
     expect(getflags(t, b), FDF_APPEND);
 
-    // The host's streams are closed for the guest alone
+    // Closing the host's streams lets go of them, under any number, and so
+    // does moving another descriptor there
     expect(wclose(t, b), 0);
+    expect(t->os->opens[2].ended, 1);
     expect(wclose(t, 1), 0);
+    expect(t->os->opens[1].ended, 1);
     expect(wclose(t, 1), E_BADF);
+    expect(t->os->opens[0].ended, 0);
+    renum[0] = a;
+    renum[1] = 0;
+    expect(call(t, fdrenumber, renum), 0);
+    expect(t->os->opens[0].ended, 1);
 
     // A full table: nothing is made or truncated, and it isn't searched
     // again until a descriptor is closed. An open that fails takes none
@@ -2064,7 +2085,7 @@ static i64 seekfuel(Fixture *t, b32 stops)
     }
     expect(r.status, SWASHM_OK);
     i64 left = swashm_fuel(p.exec);
-    closewasi(w);
+    closefd(w, 3);                  // not the streams, which it shares
     return given - left;
 }
 

@@ -382,6 +382,7 @@ static Dir    os_opendir(Os *, iz h);
 static Entry  os_readdir(Os *, Arena *, OsDir *);  // no "." or ".."
 static void   os_closedir(Os *, OsDir *);
 static Handle os_stdio(Os *, i32 fd);       // 0-2; err when closed
+static void   os_endstdio(Os *, iz h);      // the program closed it
 static Handle os_mount(Os *, Arena, Str path);   // a directory, by host
                                                  // rules
 static i64    os_clock(Os *, i32 id);       // ns, -1 if unknown
@@ -626,7 +627,7 @@ struct Fd {
     u8        open;
     u8        ro;                   // in a read-only mount
     u8        tty;                  // no seeking: ESPIPE, not ENOTCAPABLE
-    u8        keep;                 // the host's stdio: never closed
+    u8        keep;                 // the host's stdio: never os_close'd
     u8        virt;                 // --dap's stdio: 1 + its stream, 0-2
     u8        append;               // the host's stdio, opened to append:
                                     //   always does, so APPEND stays set
@@ -721,6 +722,8 @@ static void closefd(Wasi *w, i32 fd)
     }
     if (!f->keep) {
         os_close(w->os, f->h);
+    } else if (!f->virt) {
+        os_endstdio(w->os, f->h);
     }
     *f = Fd{};
     w->lowfree = fd<w->lowfree ? fd : w->lowfree;

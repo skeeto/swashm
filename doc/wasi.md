@@ -313,6 +313,9 @@ The adapter's own exit status is 0 unless it couldn't start.
   - With `APPEND`, a write to a file seeks to its end first, so another
     program's write can come between. A stream opened to append, as `>>`
     does, has no such gap, and its `APPEND` is always set.
+- When a program closes its standard input or output, whoever has the
+  other end sees it end at once. Standard error stays open until the end,
+  for swashm-wasi's own messages.
 - For `NONBLOCK`, swashm-wasi opens a terminal, FIFO or pipe a second
   time, to get a non-blocking mode that nobody shares. Some it can't:
   another user's stream, a pty's master, a pipe in packet mode, and on
@@ -357,6 +360,8 @@ The adapter's own exit status is 0 unless it couldn't start.
 - `NONBLOCK` is accepted and ignored.
 - A stream opened with `>>` is a file like any other to a program, which
   can seek back and write over what it held.
+- A standard stream that the program closes ends for others only when
+  swashm-wasi exits.
 - `poll_oneoff` counts files as always ready. It waits on the console
   for input, and checks pipes every 10 ms.
 
