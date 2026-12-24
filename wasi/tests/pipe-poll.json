@@ -1,0 +1,14 @@
+{
+  "host": "windows",
+  "wasm": "pipe.wasm",
+  "args": [
+    "poll"
+  ],
+  "pipe": [
+    "send"
+  ],
+  "files": {
+    "keep": ""
+  },
+  "stdout": "ok\n"
+}

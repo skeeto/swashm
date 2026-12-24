@@ -16768,3 +16768,10 @@ Additions from the review of this design, binding on implementers:
     characters that take three bytes each used up its 16 MiB. Now a
     listing has room for one name, good until the next. Such a directory
     takes seconds to make, so `wasi-win32` lists one with no arena left.
+  - **Windows: many subscriptions to a pipe kept a waiting `poll_oneoff`
+    busy**, since 0.3.0. Pipes can only be asked, so `os_poll` asks every
+    10 ms, and it did so for each subscription. To wait costs no fuel,
+    but 30,000 kept a CPU busy all the while, and 200,000 made the call
+    up to 1.4 s late. Only a standard stream can have anything to wait
+    for, so now each of the three is asked about once.
+    `wasi-test/pipe-poll`.

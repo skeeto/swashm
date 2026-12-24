@@ -110,10 +110,6 @@ enum : u32 {
     STATUS_CONTROL_C_EXIT  = 0xc000013a,
 };
 
-enum : i32 {
-    MAXIMUM_WAITS          = 64,    // WaitForMultipleObjects
-};
-
 enum : i32 {                        // NTSTATUS
     NT_NO_MORE_FILES       = (i32)0x80000006,
     NT_INVALID_INFO_CLASS  = (i32)0xc0000003,
@@ -1898,48 +1894,52 @@ static i32 os_random(Os *, u8 *buf, iz len)
 }
 
 // Wait for readiness: files always are, and so is anything to write.
-// Consoles signal input, and pipes are peeked at every 10 ms.
+// Consoles signal input, and pipes are peeked at every 10 ms. That's once
+// for each standard stream, however many subscriptions it has.
 static i32 os_poll(Os *os, Arena, Poll *p, i32 n, i64 timeout)
 {
-    i64 start = os_clock(os, CLK_MONOTONIC);
+    i64  start = os_clock(os, CLK_MONOTONIC);
+    b32  any   = 0;
+    Poll in[3] = {};                // the streams to read, h set if so
+    for (i32 i = 0; i < n; i++) {
+        i32 s = p[i].write ? -1 : streamof(os, p[i].h);
+        p[i].ready = s < 0;
+        any |= p[i].ready;
+        if (s >= 0) {
+            in[s].h = p[i].h;
+        }
+    }
+
     for (;;) {
         if (interrupted) {
             return E_INTR;
         }
-        uz  waits[MAXIMUM_WAITS] = {interruptevent};
-        u32 nwaits = 1;
-        b32 any    = 0;
-        b32 pipes  = 0;
-        for (i32 i = 0; i < n; i++) {
-            uz  h = (uz)p[i].h;
-            u32 t = GetFileType(h);
+        uz  waits[5] = {interruptevent};    // the consoles, the timer
+        u32 nwaits   = 1;
+        b32 pipes    = 0;
+        for (i32 s = 0; s < 3; s++) {
+            uz  h     = (uz)in[s].h;
             u32 avail = 0;
-            p[i].ready = p[i].hangup = 0;
-            if (p[i].write || t==FILE_TYPE_DISK) {
-                p[i].ready = 1;
-            } else if (isconsole(os, p[i].h)) {
-                if (os->inbeg < os->inend) {
-                    p[i].ready = 1;
-                } else if (WaitForMultipleObjects(1, &h, 0, 0) == 0) {
-                    p[i].ready = 1;
-                } else if (nwaits < MAXIMUM_WAITS) {
+            if (!h) {
+                continue;
+            } else if (os->console[s]) {
+                in[s].ready = os->inbeg<os->inend ||
+                              WaitForMultipleObjects(1, &h, 0, 0)==0;
+                if (!in[s].ready) {
                     waits[nwaits++] = h;
                 }
-            } else if (t == FILE_TYPE_PIPE) {
-                if (!PeekNamedPipe(h, 0, 0, 0, &avail, 0)) {
-                    p[i].ready = p[i].hangup = 1;
-                } else if (avail) {
-                    p[i].ready = 1;
-                } else {
-                    pipes = 1;
-                }
+            } else if (GetFileType(h) != FILE_TYPE_PIPE) {
+                in[s].ready = 1;    // NUL and the like
+            } else if (!PeekNamedPipe(h, 0, 0, 0, &avail, 0)) {
+                in[s].ready = in[s].hangup = 1;
             } else {
-                p[i].ready = 1;     // NUL and the like
+                in[s].ready = avail > 0;
+                pipes |= !avail;
             }
-            any |= p[i].ready;
+            any |= in[s].ready;
         }
         if (any) {
-            return 0;
+            break;
         }
 
         i64 left = INFINITE_;
@@ -1951,8 +1951,7 @@ static i32 os_poll(Os *os, Arena, Poll *p, i32 n, i64 timeout)
             // A high-resolution timer for the deadline, when it's sooner
             // than any other wake
             i64 due = -(left + 99)/100;
-            if (os->timer && nwaits<MAXIMUM_WAITS &&
-                SetWaitableTimer(os->timer, &due, 0, 0, 0, 0)) {
+            if (os->timer && SetWaitableTimer(os->timer, &due, 0, 0, 0, 0)) {
                 waits[nwaits++] = os->timer;
                 left = INFINITE_;
             } else {
@@ -1970,6 +1969,15 @@ static i32 os_poll(Os *os, Arena, Poll *p, i32 n, i64 timeout)
             return 0;               // a plain sleep
         }
     }
+
+    for (i32 i = 0; i < n; i++) {
+        i32 s = p[i].write ? -1 : streamof(os, p[i].h);
+        if (s >= 0) {
+            p[i].ready  = in[s].ready;
+            p[i].hangup = in[s].hangup;
+        }
+    }
+    return 0;
 }
 
 static void os_yield(Os *)
