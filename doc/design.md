@@ -17339,7 +17339,7 @@ Additions from the review of this design, binding on implementers:
     always says no, by the fuel of collections during a call, and 1 in 300
     a `br` fused with the copy of a `local.set` before it, which `xlocal`
     prevents and nothing tested. From none, a process finds each in 2,000
-    to 24,000 runs, at most 12 minutes; `fuzz/regress/*/shape-*`, the
-    digests of `tests/wast/gc/callmap.wast` and, for `local.tee`, inputs
-    in two corpora at once. These modules allocate more: a campaign's runs
-    of `fuzz_gc` cost 13% more than before these four changes.
+    to 24,000 runs, at most 12 minutes; `fuzz/regress/*/shape-*` and the
+    digests of `tests/wast/gc/callmap.wast` do at once. These modules
+    allocate more: a campaign's runs of `fuzz_gc` cost 13% more than before
+    these four changes.
