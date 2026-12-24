@@ -20,8 +20,8 @@ The result is `build/wasi/swashm-wasi`. On Windows it is CRT-free and
 imports only kernel32, ntdll and bcrypt. Without CMake, compile one
 platform layer against the library:
 
-    $ c++ -std=c++20 -O2 -fno-exceptions -fno-rtti -I. -o swashm-wasi \
-          wasi/main_posix.cpp src/swashm.cpp
+    $ c++ -std=c++20 -O2 -fno-exceptions -fno-rtti -fno-math-errno \
+          -pthread -o swashm-wasi wasi/main_posix.cpp src/swashm.cpp
 
 ## Usage
 
