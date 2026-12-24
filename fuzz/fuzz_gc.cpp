@@ -71,18 +71,17 @@
 //     words are rooted (swashm_root) before any reader runs, and each
 //     root, after later calls and collections, still names an object
 //     the reader accepts and reads as before;
-//   - after instantiation and each call, every run's heap is collected
-//     and verified (swashm_testgc), and the live bytes left are the
-//     same in every run compared: the live set is the reachable set,
-//     whatever the run's history of collections and stops. M12: every
-//     run but P first collects its young generation alone
-//     (swashm_testgcminor) in stress mode, so the heap verifier runs
-//     before it, while old objects, globals, tables and payloads may
-//     hold young words: it checks the remembered set's invariant (every
-//     such word logged or remembered), and after it, that nothing is
-//     young. P collects with majors alone, so a minor that freed a
-//     reachable object leaves its run fewer live bytes than P's, and
-//     its roots unreadable;
+//   - after instantiation and each call, every run's heap is collected, its
+//     exceptions first, and verified (swashm_testgc), and the live bytes left
+//     are the same in every run compared: the live set is the reachable set,
+//     whatever the run's history of collections and stops. M12: every run but
+//     P first collects its young generation alone (swashm_testgcminor) in
+//     stress mode, so the heap verifier runs before it, while old objects,
+//     globals, tables and payloads may hold young words: it checks the
+//     remembered set's invariant (every such word logged or remembered), and
+//     after it, that nothing is young. P collects with majors alone, so a
+//     minor that freed a reachable object leaves its run fewer live bytes than
+//     P's, and its roots unreadable;
 //   - the same globals after each call, and the same hash of memory,
 //     globals and tables at the end;
 //   - M13: every array the host makes is zero, then reads back through
@@ -281,7 +280,8 @@ static u64 fold(GcRun *g, swashm_Func *reader, u64 w)
 // Collect and verify run g's heap; its live bytes into g->live. Every
 // run but the reference, P, first collects its young generation alone,
 // in stress mode so that the verifier checks the remembered set before
-// it (see the header).
+// it (see the header). Dead exceptions go before the major, as in
+// gcmajor: a run that has had one has freed what they held.
 static void gccheck(GcRun *g, b32 reference)
 {
     if (!reference) {
@@ -291,6 +291,7 @@ static void gccheck(GcRun *g, b32 reference)
         check(!!m.verified, "the GC heap failed to verify after a minor");
     }
     stress(g->stress);
+    swashm_testcollect(g->r.store);
     swashm_TestGc t = swashm_testgc(g->r.store);
     stress(0);
     check(!!t.verified, "the GC heap failed to verify");
