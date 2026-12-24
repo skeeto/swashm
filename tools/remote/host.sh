@@ -36,7 +36,8 @@
 #
 # For each configuration (compiler and build type) the steps are:
 #   conf, build  CMake and Ninja; build counts "warning:" lines
-#   ctest        every CTest, with the JSON trees for the spec suites
+#   ctest        every CTest, with the JSON trees for the spec suites,
+#                and swashm-wasi's
 #   spec2        swashm-spectest over all of json/spec2, one process
 #   plain        the same, swashm-spectest-test --plain
 #   digest       the runner with DIGEST over the same files
@@ -221,6 +222,7 @@ cmakeconfig() {
     rm -rf "$b"
     t=$(now)
     cmake -G Ninja -S "$W/swashm" -B "$b" -DCMAKE_BUILD_TYPE="$bt" \
+          -DSWASHM_WASI=ON \
           -DSWASHM_SPEC2_JSON_DIR="$W/json/spec2" \
           -DSWASHM_SPEC3_JSON_DIR="$W/json/spec3" \
           -DSWASHM_WAST_JSON_DIR="$W/json/wast" \

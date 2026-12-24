@@ -5143,6 +5143,8 @@ Rules for `tools/remote/`:
 - Never start, stop or restart a VM; if one is down, ask the user.
 - On the XP laptop, stop only processes the scripts started, by PID.
 - The Windows hosts get pre-converted JSON (§9.2).
+- Every host builds `swashm-wasi` too and runs its tests, since the review
+  of 2026-12-23, but for the XP laptop, which has no CMake.
 
 ### 9.7 Gates
 
