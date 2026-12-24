@@ -16643,3 +16643,10 @@ Additions from the review of this design, binding on implementers:
     (`R_VIRT`), as a terminal's would but for `fd_filestat_set_times`,
     and are always ready, as `dapio` never waits. `wasi-unit`'s `dap`,
     "other calls on stdio".
+  - **A mount meant as read-only could be read-write** under the debugger,
+    since M15: `launch` took a `readOnly` of `"true"` or 1, or one
+    spelled `readonly`, for none, and the program could write there. A
+    mount's members must now be the three that it knows, of their types,
+    and `stopOnEntry` and `noDebug` be booleans. An unknown argument of
+    `launch` itself has to pass, since editors add their own.
+    `wasi-unit`'s `dap`, "launch errors" and "a read-only mount".

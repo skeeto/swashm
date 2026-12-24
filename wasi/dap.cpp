@@ -3385,16 +3385,20 @@ static Str launchoptions(Dap *d, Json *a, Options *o)
     static struct {
         Str key;
         u8  type;
+        u8  also;
         Str what;
     } types[] = {
-        {"program", JSON_STRING, " is not a string"},
-        {"stdin",   JSON_STRING, " is not a string"},
-        {"args",    JSON_ARRAY,  " is not an array"},
-        {"mounts",  JSON_ARRAY,  " is not an array"},
+        {"program",     JSON_STRING, JSON_NULL,  " is not a string"},
+        {"stdin",       JSON_STRING, JSON_NULL,  " is not a string"},
+        {"args",        JSON_ARRAY,  JSON_NULL,  " is not an array"},
+        {"mounts",      JSON_ARRAY,  JSON_NULL,  " is not an array"},
+        {"stopOnEntry", JSON_TRUE,   JSON_FALSE, " is not true or false"},
+        {"noDebug",     JSON_TRUE,   JSON_FALSE, " is not true or false"},
     };
     for (iz i = 0; i < countof(types); i++) {
         Json *j = jsonget(a, types[i].key);
-        if (j && j->type!=JSON_NULL && j->type!=types[i].type) {
+        if (j && j->type!=JSON_NULL && j->type!=types[i].type &&
+            j->type!=types[i].also) {
             Str r = concat(&d->scratch, "launch: ", types[i].key);
             return concat(&d->scratch, r, types[i].what);
         }
@@ -3429,6 +3433,18 @@ static Str launchoptions(Dap *d, Json *a, Options *o)
             if (j->type == JSON_STRING) {
                 *mt = parsemount(perm, j->str);
             } else {
+                // Not read-write for a readOnly misspelled or misset
+                for (Json *k = j->type==JSON_OBJECT ? j->child : 0; k;
+                     k = k->next) {
+                    b32 str = k->key==Str("host") || k->key==Str("guest");
+                    b32 ok  = k->type==JSON_STRING ? str :
+                              k->type==JSON_TRUE || k->type==JSON_FALSE ?
+                              k->key==Str("readOnly") : k->type==JSON_NULL;
+                    if (!ok) {
+                        return "launch: a mount takes host and guest, "
+                               "strings, and readOnly, true or false";
+                    }
+                }
                 mt->host  = jsonstr(j, "host");
                 mt->guest = jsonstr(j, "guest");
                 mt->guest = mt->guest.data ? mt->guest

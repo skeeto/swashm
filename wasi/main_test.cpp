@@ -1126,9 +1126,11 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/mounts.wasm", {dap_mounts, countof(dap_mounts)}},
         {"prog/deep.wasm",   {dap_deep,   countof(dap_deep)}},
         {"prog/stdio.wasm",  {dap_stdio,  countof(dap_stdio)}},
+        {"prog/create.wasm", {dap_create, countof(dap_create)}},
         {"prog/empty.wasm",  "\0asm\1\0\0\0"},
         {"prog/in.txt",      "in\xe2\x82"},
     };
+    mkmount(os, "prog");            // sessions mount it, too
     for (iz i = 0; i < countof(progs); i++) {
         if (!spin && (progs[i].name==Str("prog/spin.wasm") ||
                       progs[i].name==Str("prog/louder.wasm"))) {
@@ -2035,10 +2037,16 @@ static void testdap(Fixture *t)
 {"command":"launch","arguments":{"program":"prog/calc.wasm","args":"a b"}}
 {"command":"launch","arguments":{"program":"prog/calc.wasm","mounts":"prog"}}
 {"command":"launch","arguments":{"program":"prog/calc.wasm","env":"A=1"}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","noDebug":"false"}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","stopOnEntry":1}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","mounts":[{"host":"prog","readOnly":"true"}]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","mounts":[{"host":"prog","readOnly":1}]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","mounts":[{"host":"prog","readonly":true}]}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","mounts":[{"host":["prog"]}]}}
 {"command":"configurationDone"}
 {"command":"stackTrace"}
 {"command":"bogus"}
-{"command":"launch","arguments":{"program":"prog/calc.wasm","args":null,"mounts":null,"env":null,"stdin":null}}
+{"command":"launch","arguments":{"program":"prog/calc.wasm","args":null,"mounts":[{"host":"prog","guest":null,"readOnly":null},{"host":"prog","readOnly":true}],"env":null,"stdin":null,"stopOnEntry":false}}
 {"command":"launch","arguments":{"program":"prog/calc.wasm"}}
 )J", R"J(
 {"request_seq":1,"success":false,"message":"launch: no program"}
@@ -2059,12 +2067,18 @@ static void testdap(Fixture *t)
 {"request_seq":16,"success":false,"message":"launch: args is not an array"}
 {"request_seq":17,"success":false,"message":"launch: mounts is not an array"}
 {"request_seq":18,"success":false,"message":"launch: env is not an object"}
-{"request_seq":19,"success":false,"command":"configurationDone"}
-{"request_seq":20,"success":false,"message":"not stopped"}
-{"request_seq":21,"success":false,"message":"unsupported request"}
-{"request_seq":22,"success":true}
+{"request_seq":19,"success":false,"message":"launch: noDebug is not true or false"}
+{"request_seq":20,"success":false,"message":"launch: stopOnEntry is not true or false"}
+{"request_seq":21,"success":false,"message":"launch: a mount takes host and guest, *"}
+{"request_seq":22,"success":false,"message":"launch: a mount takes host and guest, *"}
+{"request_seq":23,"success":false,"message":"launch: a mount takes host and guest, *"}
+{"request_seq":24,"success":false,"message":"launch: a mount takes host and guest, *"}
+{"request_seq":25,"success":false,"command":"configurationDone"}
+{"request_seq":26,"success":false,"message":"not stopped"}
+{"request_seq":27,"success":false,"message":"unsupported request"}
+{"request_seq":28,"success":true}
 {"type":"event","event":"initialized"}
-{"request_seq":23,"success":false,"message":"launch: already launched"}
+{"request_seq":29,"success":false,"message":"launch: already launched"}
 )J");
 
     dap("run", "", R"J(
@@ -2680,6 +2694,20 @@ static void testdap(Fixture *t)
 {"event":"output","body":{"output":"a\\b\n"}}
 {"event":"output","body":{"output":"win/dir\n"}}
 {"event":"output","body":{"output":"c\\d\n"}}
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("a read-only mount", "", R"J(
+{"command":"launch","arguments":{"program":"prog/create.wasm","mounts":[{"host":"prog","readOnly":true}]}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"exited","body":{"exitCode":69}}
+)J");
+
+    dap("a read-write mount", "", R"J(
+{"command":"launch","arguments":{"program":"prog/create.wasm","mounts":[{"host":"prog","readOnly":false}]}}
+{"command":"configurationDone"}
+)J", R"J(
 {"event":"exited","body":{"exitCode":0}}
 )J");
 
