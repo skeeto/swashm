@@ -7777,6 +7777,78 @@ static void test_fuelsplit(void)
     free(mem.data);
 }
 
+// swashm_exnbytes against a deep stack where nearly every exception is
+// dead: each frame waits for the exnref result of a call, in whose slot
+// the callee left the word of an exception it dropped. stale.wat:
+//   (tag $t (param i64 i64 i64 i64 i64 i64 i64 i64))
+//   (global $d (mut i32) (i32.const 0))
+//   (func $deep (result exnref)
+//     (drop (call $make))        ;; a new one, to slot 0
+//     (i32.const 0)              ;; there too, but in no slot unless
+//     (if (global.get $d)        ;;   translated plainly
+//       (then (global.set $d (i32.sub (global.get $d) (i32.const 1)))
+//             (drop (call $deep))))
+//     (drop)
+//     (ref.null exn))
+//   "deep" d: $deep under d more frames
+// And a debug load runs on the same fuel, though it is a plain one.
+static void test_exnbound(void)
+{
+    static unsigned char wasm[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x14, 0x03,
+        0x60, 0x08, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x00,
+        0x60, 0x00, 0x01, 0x69, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x04, 0x03,
+        0x01, 0x01, 0x02, 0x0d, 0x03, 0x01, 0x00, 0x00, 0x06, 0x06, 0x01,
+        0x7f, 0x01, 0x41, 0x00, 0x0b, 0x07, 0x08, 0x01, 0x04, 0x64, 0x65,
+        0x65, 0x70, 0x00, 0x02, 0x0a, 0x44, 0x03, 0x1e, 0x00, 0x02, 0x69,
+        0x1f, 0x40, 0x01, 0x03, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00,
+        0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x08,
+        0x00, 0x0b, 0x00, 0x0b, 0x0b, 0x19, 0x00, 0x10, 0x00, 0x1a, 0x41,
+        0x00, 0x23, 0x00, 0x04, 0x40, 0x23, 0x00, 0x41, 0x01, 0x6b, 0x24,
+        0x00, 0x10, 0x01, 0x1a, 0x0b, 0x1a, 0xd0, 0x69, 0x0b, 0x09, 0x00,
+        0x20, 0x00, 0x24, 0x00, 0x10, 0x01, 0x1a, 0x0b,
+    };
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 1<<20;
+    xc.frames = 5000;
+    for (int gc = 0; gc < 2; gc++) {
+        unsigned  f       = gc ? SWASHM_F_V3 : SWASHM_F_V3 & ~SWASHM_F_GC;
+        long long fuel[2] = {0, 1};
+        for (int dbg = 0; dbg < 2; dbg++) {
+            swashm_Module *m = m16load(wasm, COUNT(wasm),
+                                       dbg ? SWASHM_LOAD_DEBUG : 0, f);
+            if (!m) {
+                return;
+            }
+            swashm_Size  n   = swashm_storebytes() +
+                               swashm_execbytes(&xc, 0) +
+                               swashm_instancebytes(m, 0) +
+                               swashm_exnbytes(2*(32 + 16*8), 8, 4);
+            M16Bytes     mem = m16bytes(n);
+            swashm_Arena r   = {(char *)mem.data, (char *)mem.data + n};
+            swashm_Store *s  = swashm_newstore(&r, 0);
+            swashm_Exec  *x  = s ? swashm_newexec(s, &xc) : 0;
+            swashm_Result res;
+            memset(&res, 0, sizeof(res));
+            if (x) {
+                res = swashm_instantiate(x, m, 0, 0);
+            }
+            EXPECT(x && res.status==SWASHM_OK);
+            if (x && res.instance) {
+                swashm_Val d = i32v(4500);
+                swashm_setfuel(x, 1<<20);
+                res = swashm_call(x, exportfunc(res.instance, "deep"), &d, 1,
+                                  0, 0);
+                EXPECT(res.status == SWASHM_OK);
+                fuel[dbg] = swashm_fuel(x);
+            }
+            free(mem.data);
+        }
+        EXPECT(fuel[0] == fuel[1]);
+    }
+}
+
 // The most bytes that a new store's GC heap commits, through the cage
 // hook, in a call of name(a, b), which must return.
 enum { PEAKYOUNG = 1<<16 };
@@ -8008,6 +8080,7 @@ int main(void)
     test_m14();
     test_m16();
     test_fuelsplit();
+    test_exnbound();
     test_gcbound();
     test_gcdeadexn();
     test_exec();

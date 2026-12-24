@@ -866,12 +866,6 @@ static b32 gcpatbit(swashm_Module *mod, i32 pat, i32 k)
     return pat<0 || (mod->refbits[pat + k/32]>>(k%32) & 1);
 }
 
-// How many of the n slots at slot lie below clip.
-static i32 gcclipped(u64 *slot, i32 n, u64 *clip)
-{
-    return !clip || n<=clip-slot ? n : clip>slot ? (i32)(clip - slot) : 0;
-}
-
 // A GC module's frame of c at fp paused at cell (§11.8's exact maps):
 // its traced locals and the traced temps of the map there, every slot
 // at or above clip (a call in progress's base, or 0) left alone. Root
@@ -889,7 +883,7 @@ static void gcvisitframe(GcMark *m, swashm_Module *mod, Code *c, u64 *fp,
     }
     for (i32 i = 0; i < c->nreflocals; i++) {
         RefSpan r  = c->reflocals[i];
-        i32     rn = gcclipped(fp + r.slot, r.n, clip);
+        i32     rn = clipped(fp + r.slot, r.n, clip);
         for (i32 j = 0; j < rn; j++) {
             u64 *slot = fp + r.slot + j;
             if (gcpatbit(mod, cg->spanpats[i], j)) {
@@ -900,7 +894,7 @@ static void gcvisitframe(GcMark *m, swashm_Module *mod, Code *c, u64 *fp,
     RefMap *map = c->nrefmaps ? refmapat(c, cell) : 0;
     for (i32 n = map ? map->top : -1; n >= 0; n = c->refnodes[n].up) {
         RefNode *r  = c->refnodes + n;
-        i32      rn = gcclipped(fp + r->slot, r->n, clip);
+        i32      rn = clipped(fp + r->slot, r->n, clip);
         for (i32 j = 0; j < rn; j++) {
             u64 *slot = fp + r->slot + j;
             if (gcpatbit(mod, cg->nodepats[n], j)) {
@@ -910,16 +904,6 @@ static void gcvisitframe(GcMark *m, swashm_Module *mod, Code *c, u64 *fp,
     }
     i64 w = cg->nlocals + (map ? cg->mapwasm[map - c->refmaps] : 0);
     m->roots += w>k ? w-k : 0;
-}
-
-// The function type of c in inst, or 0 (hand-built tests).
-static CanonType *gccodetype(swashm_Instance *inst, Code *c)
-{
-    swashm_Module *mod = inst->module;
-    if (!inst->types || c->typeidx>=(u32)mod->ntypes) {
-        return 0;
-    }
-    return inst->types[c->typeidx];
 }
 
 // Where callhostfn (interp.cpp) put the top of a call from Wasm, at ip
@@ -995,7 +979,7 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
         if (rec->ret == y->stub+2) {
             return;
         }
-        CanonType *t = c && inst ? gccodetype(inst, c) : 0;
+        CanonType *t = c && inst ? codetype(inst, c) : 0;
         k    = t ? t->rtraced : 0;
         clip = fp;
         ip   = rec->ret;

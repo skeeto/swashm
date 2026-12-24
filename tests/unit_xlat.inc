@@ -3108,7 +3108,8 @@ static void unit_xexn()
 
         // A call's traced results are one node, spanning an untraced
         // one; a pop into a node a map names shrinks a copy, and the
-        // next call's results start a node over it
+        // next call, whose map has fewer than the return cell's, gets
+        // another cell; its results start a node over the copy
         unit_xinit(x);
         unit_vexninit(&x->t);
         unit_vtype(&x->t, 26, ":xixx");
@@ -3117,14 +3118,16 @@ static void unit_xexn()
               0x1a, 0x1a, 0x1a, 0x1a, 0x0b);
         c = unit_xexnload(x, plain);
         if (c) {
-            expect(c->ir[0].op==IR_CALL && c->ir[3].op==IR_CALL);
+            expect(c->ir[0].op==IR_CALL && c->ir[3].op==IR_COPY &&
+                   c->ir[5].op==IR_CALL);
             expect(c->nrefnodes == 3);
             RefNode *n = c->refnodes;
             expect(n[0].slot==0 && n[0].n==4 && n[0].up==-1);
             expect(n[1].slot==0 && n[1].n==2 && n[1].up==-1);
             expect(n[2].slot==2 && n[2].n==4 && n[2].up==1);
-            expect(c->nrefmaps==3 && unit_xmapis(c, 0, 0, -1) &&
-                   unit_xmapis(c, 1, 3, 1) && unit_xmapis(c, 2, 6, 2));
+            expect(c->nrefmaps==4 && unit_xmapis(c, 0, 0, -1) &&
+                   unit_xmapis(c, 1, 3, 0) && unit_xmapis(c, 2, 5, 1) &&
+                   unit_xmapis(c, 3, 8, 2));
         }
 
         // ref.null exn gets a node, in both modes alike (M10 fix round
@@ -3175,6 +3178,94 @@ static void unit_xexn()
     }
     for (i32 i = 0; i < 3; i++) {
         expect(words[0][i] == words[1][i]);
+    }
+    unit_xinit(x);
+}
+
+// What a collection counts at cell, by c's map there: -1 without one.
+static i32 unit_xmapcount(Code *c, i32 cell)
+{
+    for (i32 i = 0; i < c->nrefmaps; i++) {
+        if (c->refmaps[i].cell == cell) {
+            i32 n = 0;
+            for (i32 j = c->refmaps[i].top; j >= 0; j = c->refnodes[j].up) {
+                n += c->refnodes[j].n;
+            }
+            return c->gc ? c->gc->mapwasm[i] : n;
+        }
+    }
+    return -1;
+}
+
+// The same at every pause point of c in IR order, into w: each CHARGES
+// or CALLS op's start, and each call's return cell. Returns how many.
+static i32 unit_xmapcounts(Code *c, i32 *w, i32 cap)
+{
+    i32 n = 0;
+    for (i32 i = 0; i<c->len && unit_xlen(c, i) && n+2<=cap;
+         i += unit_xlen(c, i)) {
+        u32 flags = irinfo[c->ir[i].op].flags;
+        if (flags & (CHARGES|CALLS)) {
+            w[n++] = unit_xmapcount(c, i);
+        }
+        if ((flags & CALLS) && !(flags & TERMINATOR)) {
+            w[n++] = unit_xmapcount(c, i + unit_xlen(c, i));
+        }
+    }
+    return n;
+}
+
+// An exnref waits below a call and is dropped after it. The return
+// cell's map must count it, for a collection while the callee runs,
+// whatever the next instruction puts there: each body goes on with one
+// that charges, or that fuses into an op before it, in the optimized
+// translation at the return cell (xrefsplit, xrefclash). Both
+// translations count the same at every pause point, with GC and without.
+static void unit_xexnret()
+{
+    static u8 const next[][10] = {      // after its length
+        {4, 0x20,0x00, 0x0d,0x00},                  // br_if on a local
+        {7, 0x20,0x00, 0x20,0x01, 0x48, 0x0d,0x00}, // a compare fuses
+        {8, 0x20,0x00, 0x20,0x01, 0x48, 0x45,       // under an eqz
+            0x0d,0x00},
+        {9, 0x20,0x00, 0x41,0x7f, 0x6a, 0x22,0x00,  // BRADDNEI: an add
+            0x0d,0x00},
+        {9, 0x02,0x40, 0x20,0x00, 0x21,0x01,        // BRCOPY: a copy
+            0x0c,0x00, 0x0b},
+        {2, 0x10,0x02},                             // a call
+        {2, 0x08,0x00},                             // a throw
+    };
+    XT *x = &unit_xt;
+    for (i32 i = 0; i < 2*countof(next); i++) {
+        u8 const *s = next[i/2];
+        i32 w[2][16];
+        i32 n[2] = {};
+        for (b32 plain = 0; plain < 2; plain++) {
+            unit_xinit(x);
+            unit_vexninit(&x->t);
+            x->t.m.features |= i&1 ? SWASHM_F_GC : 0;
+            x->t.functypes[1] = 0;
+            x->t.functypes[2] = 0;
+            u8  body[32] = {0x01,0x02,0x7f, 0xd0,0x69, 0x10,0x02, 0x1a};
+            i32 len      = 8;
+            for (i32 k = 1; k <= s[0]; k++) {
+                body[len++] = s[k];
+            }
+            body[len++] = 0x0b;
+            x->bodies[1] = body;
+            x->lens[1]   = len;
+            Code *c = unit_xexnload(x, plain);
+            if (c) {
+                i32 at = unit_xmfind(c, IR_CALL, 0);
+                expect(!c->gc == !(i&1));
+                expect(at>=0 && unit_xmapcount(c, at+unit_xlen(c, at))==1);
+                n[plain] = unit_xmapcounts(c, w[plain], countof(w[0]));
+            }
+        }
+        expect(n[0]>=3 && n[0]==n[1]);
+        for (i32 k = 0; k<n[0] && k<n[1]; k++) {
+            expect(w[0][k] == w[1][k]);
+        }
     }
     unit_xinit(x);
 }
@@ -3955,6 +4046,7 @@ static void unit_xlat()
     unit_xref();
     if (unit_vreaders()) {
         unit_xexn();
+        unit_xexnret();
         unit_xexnperm();
         unit_xgc();
     }

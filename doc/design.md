@@ -2373,6 +2373,10 @@ Divisions round down.
   the references in the exceptions (§11.7, §11.8);
 - a major GC collection, for the exception collection that now comes
   before it if the store has an exception (§11.8);
+- an exception collection, for a frame that waits for a call: the slots
+  of the results, the callee's until it returns, are no part of it any
+  more. In version 1 what they cost, and which exceptions they kept,
+  depended on the translation (§11.7);
 - the values that a branch, a return, a tail call or a catch carries,
   from 4 slots on. In version 1 they were free, all 16 KB of them.
 
@@ -5732,10 +5736,13 @@ struct RefMap  { i32 cell; i32 top; };  // a frame paused at cell: temps from to
   A map lists the traced temps live at that cell. Traced locals
   (`Code.reflocals`) are always scanned. Functions without exnrefs have
   no maps, which is almost all of them. A return cell's map includes the
-  call's traced results. While the callee runs, those slots belong to
-  the callee's frame and may hold anything. Scanning them can only keep
-  an object alive longer, never free one early, because every candidate
-  word goes through `exnget` (below).
+  call's traced results. While the callee runs, those slots are its own
+  and may hold anything, such as the word of an exception it dropped, so
+  a frame that waits for a Wasm callee is scanned only below the call's
+  base, the callee's `fp`. One whose host function runs is scanned with
+  the call's arguments, though the results may have overwritten them:
+  that can only keep an object alive longer, never free one early,
+  because every candidate word goes through `exnget` (below).
 - **Maps stay linear.** Traced temps form a persistent stack: each push
   of a traced temp adds a `RefNode` pointing at the one below, and a map
   is just the top node at its cell. To keep pushes at the top, a
@@ -5766,9 +5773,15 @@ struct RefMap  { i32 cell; i32 top; };  // a frame paused at cell: temps from to
   `reflocals` are `RefSpan`s, one covering every traced param and one
   per run of traced declared locals, ascending and disjoint. A span may
   cover untraced slots between traced ones; those words are scanned
-  conservatively, as a return cell's map already is. Spans depend only
-  on pushes and pops, never on where maps fall, so both translations
-  (§6.12) build the same ones and fuel agrees.
+  conservatively. Spans depend only on pushes and pops, never on where
+  maps fall, so both translations (§6.12) build the same ones and fuel
+  agrees.
+- **A return cell keeps its own map**, as in a GC module (§11.8). After a
+  `drop` of an exnref that waited below the call, which emits nothing, a
+  pause point could start at the same cell, with a map that no longer
+  counts it, and does so in one translation and not in another. It gets
+  a cell of its own (`xrefsplit`), and a fusion that would move one
+  there doesn't happen (`xrefclash`).
 - **Code fields**, §4.4: `catches`, `clauses`, `refmaps`, `refnodes` and
   `reflocals`, all built in scratch and copied to perm with the offset
   map.
@@ -5940,10 +5953,11 @@ free lists, and returns blocks with no live object to the empty list.
 Collection work is counted in words examined: root slots, table
 elements, the payload values of live objects, whatever their types, and
 objects and slots swept. A frame's root slots are the slots its spans
-cover (reflocals and the map's nodes); an activation's arguments not yet
-in a frame (one at `ENTER`) count traced slots only, so untraced
-arguments never change collection fuel (M10 round r1: `--reenter`'s
-trampoline activation had moved the debt). Besides its root slots, a
+cover (reflocals and the map's nodes, below the call's base if it waits
+for a callee); an activation's arguments not yet in a frame (one at
+`ENTER`) count traced slots only, so untraced arguments never change
+collection fuel (M10 round r1: `--reenter`'s trampoline activation had
+moved the debt). Besides its root slots, a
 frame is `EXN_WORKFUEL` of work, so one unit: finding its Code and map
 takes as long without a reference in it. That is no root word, though,
 and the threshold leaves it out, or a deep stack would take the heap
@@ -6569,8 +6583,9 @@ every traced type, plus:
   heap w2: a shared template cost `-O0` `hostcall` 1.22x master's
   time on the M4, clang; now 1.10x). The
   **exception collector**, which never writes a slot and checks every
-  candidate with `exnget`, keeps M10's conservative reading of those
-  slots and counts `nlocals + mapwasm`.
+  candidate with `exnget`, clips and counts a frame that waits for a
+  Wasm callee the same way (§11.7). A host call's arguments it reads in
+  their slots, whatever is there by then, and counts.
 - Allocating ops are `CHARGES`, so a map sits at their start naming
   their reference operands; handlers read references after allocating,
   and no allocating op has acc variants (§6.10), so `acc` never carries
@@ -14402,9 +14417,10 @@ Additions from the review of this design, binding on implementers:
   - A call in progress (S2): the GC collector traces no slot at or
     above the call's base while a callee or host function runs, and
     counts `nlocals + mapwasm - k`, k from the callee's type, so plain
-    and optimized agree. The exception collector keeps M10's
-    conservative reading there: it never writes a slot and checks with
-    `exnget`.
+    and optimized agree. The exception collector kept M10's
+    conservative reading there, since it never writes a slot and checks
+    with `exnget`; the review of 2026-12-23 ended that for a Wasm callee
+    (below).
   - Untrusted heaps (S3, safety S3, S4): handlers mask a header's record
     (`tabmask`, `GC_TABSLACK` zero words past a power-of-two capacity),
     branch-free; `gc.cpp` checks candidates exactly (cage, record start,
@@ -15718,3 +15734,16 @@ Additions from the review of this design, binding on implementers:
     since the last one: those alive then may have died, in a program that
     throws no more. `tests/wast/gc/deadexn.wast`, and `test_gcdeadexn` in
     `tests/api.c`.
+  - **Exception collections depended on the translation**, since M10. A
+    frame that waits for a call was read with the slots of the call's
+    exnref results, where the callee's values are. A dropped exnref left
+    there kept its exception, unless a constant pushed after it, which
+    only the plain translation writes, had replaced it. So the same call
+    cost 2,759 units, or 1,934 as a debug load, which embedding.md says
+    runs on the same fuel; and 4,500 frames, each with a dead exception,
+    ran out of memory in a region sized by `swashm_exnbytes`. Now a
+    waiting frame is read below the call's base, as the GC collector
+    reads it (§11.8). Without `GC` there was a second cause: the map at a
+    return cell was replaced by that of a pause point starting there
+    (§11.7). `tests/wast/eh/waitfuel.wast`, `unit_xexnret`, and
+    `test_exnbound` in `tests/api.c`.

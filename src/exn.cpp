@@ -478,56 +478,80 @@ static void exnmarktyped(ExnMark *m, CanonType *t, u64 *slots)
     exnmarkvals(m, t->cvs, t->nparams, slots);
 }
 
+// How many of the n slots at slot lie below clip, all if it is 0.
+static i32 clipped(u64 *slot, i32 n, u64 *clip)
+{
+    return !clip || n<=clip-slot ? n : clip>slot ? (i32)(clip - slot) : 0;
+}
+
+// The function type of c in inst, or 0 (hand-built tests).
+static CanonType *codetype(swashm_Instance *inst, Code *c)
+{
+    swashm_Module *mod = inst->module;
+    if (!inst->types || c->typeidx>=(u32)mod->ntypes) {
+        return 0;
+    }
+    return inst->types[c->typeidx];
+}
+
 // A GC module's frame (M11, §11.8): the slots of its exact maps whose
-// pattern bits are set, all of them, since this collector never writes
-// a slot and checks every candidate with exnget, so a call in progress
-// is read conservatively, as M10 does. Work in Wasm terms, nlocals +
-// mapwasm. A map is absent where no traced value is on the stack, and
-// present, nodes or not, where one is: a Code whose traced values are
-// all aliases of traced locals has maps and no nodes (§11.8).
+// pattern bits are set, below clip as in exnmarkframe. This collector
+// never writes a slot and checks every candidate with exnget, so it
+// reads the arguments of a host call in progress as M10 does. Work in
+// Wasm terms, nlocals + mapwasm - k, k the traced results of the call
+// that the frame waits for. A map is absent where no traced value is on
+// the stack, and present, nodes or not, where one is: a Code whose
+// traced values are all aliases of traced locals has maps and no nodes
+// (§11.8).
 static void exnmarkexact(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
-                         i32 cell)
+                         i32 cell, u64 *clip, i64 k)
 {
     CodeGc *cg = c->gc;
     for (i32 i = 0; i < c->nreflocals; i++) {
         RefSpan r = c->reflocals[i];
         i32     p = cg->spanpats[i];
-        for (i32 k = 0; k < r.n; k++) {
-            if (p<0 || (mod->refbits[p + k/32]>>(k%32) & 1)) {
-                exnmark(m, fp[r.slot+k]);
+        for (i32 j = 0; j < r.n; j++) {
+            if (p<0 || (mod->refbits[p + j/32]>>(j%32) & 1)) {
+                exnmark(m, fp[r.slot+j]);
             }
         }
     }
     RefMap *map = c->nrefmaps ? refmapat(c, cell) : 0;
     for (i32 n = map ? map->top : -1; n >= 0; n = c->refnodes[n].up) {
-        RefNode *r = c->refnodes + n;
-        i32      p = cg->nodepats[n];
-        for (i32 k = 0; k < r->n; k++) {
-            if (p<0 || (mod->refbits[p + k/32]>>(k%32) & 1)) {
-                exnmark(m, fp[r->slot+k]);
+        RefNode *r  = c->refnodes + n;
+        i32      rn = clipped(fp + r->slot, r->n, clip);
+        i32      p  = cg->nodepats[n];
+        for (i32 j = 0; j < rn; j++) {
+            if (p<0 || (mod->refbits[p + j/32]>>(j%32) & 1)) {
+                exnmark(m, fp[r->slot+j]);
             }
         }
     }
-    m->work += cg->nlocals + (map ? cg->mapwasm[map - c->refmaps] : 0);
+    i64 w = cg->nlocals + (map ? cg->mapwasm[map - c->refmaps] : 0);
+    m->work += w>k ? w-k : 0;
 }
 
 // A frame of c at fp paused at cell: its traced locals, and the traced
-// temps of the map there. A Code with refnodes has a map at every pause
-// point; a missing one is a translator bug, which test builds trap on
-// and release builds survive (§11.7: an early free, then INTERNAL). A
-// GC module's frame is exnmarkexact's, whose Code may have maps without
-// nodes.
+// temps of the map there below clip, the frame of the call it waits for
+// (0 for none). The map has the call's results above that, in slots
+// which are the callee's until it returns: a dead exnref in one would
+// keep its exception, and which are dead there depends on the callee's
+// translation. A Code with refnodes has a map at every pause point; a
+// missing one is a translator bug, which test builds trap on and
+// release builds survive (§11.7: an early free, then INTERNAL). A GC
+// module's frame is exnmarkexact's, whose Code may have maps without
+// nodes, k its count of the call's results.
 static void exnmarkframe(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
-                         i32 cell)
+                         i32 cell, u64 *clip, i64 k)
 {
     if (c->gc) {
-        exnmarkexact(m, mod, c, fp, cell);
+        exnmarkexact(m, mod, c, fp, cell, clip, k);
         return;
     }
     for (i32 i = 0; i < c->nreflocals; i++) {
         RefSpan r = c->reflocals[i];
-        for (i32 k = 0; k < r.n; k++) {
-            exnmark(m, fp[r.slot+k]);
+        for (i32 j = 0; j < r.n; j++) {
+            exnmark(m, fp[r.slot+j]);
         }
         m->work += r.n;
     }
@@ -541,24 +565,28 @@ static void exnmarkframe(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
     }
     #endif
     for (i32 n = map ? map->top : -1; n >= 0; n = c->refnodes[n].up) {
-        RefNode *r = c->refnodes + n;
-        for (i32 k = 0; k < r->n; k++) {
-            exnmark(m, fp[r->slot+k]);
+        RefNode *r  = c->refnodes + n;
+        i32      rn = clipped(fp + r->slot, r->n, clip);
+        for (i32 j = 0; j < rn; j++) {
+            exnmark(m, fp[r->slot+j]);
         }
-        m->work += r->n;
+        m->work += rn;
     }
 }
 
 // Every frame of the activation of x whose registers are r, from the
 // innermost, paused at r->ip, to the one returning to the stub's EXIT.
-// Callers are paused at their return cells. An activation still at
-// ENTER has no frame yet, only the target's arguments.
+// Callers are paused at their return cells, each waiting for a callee
+// whose frame starts at the call's base. An activation still at ENTER
+// has no frame yet, only the target's arguments.
 static void exnmarkregs(ExnMark *m, swashm_Exec *x, Regs *r)
 {
     Cell            *ip   = r->ip;
     u64             *fp   = r->fp;
     swashm_Instance *inst = r->inst;
     Frame           *rec  = r->rec;
+    u64             *clip = 0;
+    i64              k    = 0;
     if (ip == x->stub) {
         if (r->target) {
             exnmarktyped(m, r->target->type, fp);
@@ -568,7 +596,7 @@ static void exnmarkregs(ExnMark *m, swashm_Exec *x, Regs *r)
     for (;;) {
         Code *c = inst ? codeat(inst->module, ip) : 0;
         if (c) {
-            exnmarkframe(m, inst->module, c, fp, (i32)(ip - c->ir));
+            exnmarkframe(m, inst->module, c, fp, (i32)(ip - c->ir), clip, k);
         }
         m->walked += EXN_WORKFUEL;      // this frame, whatever it holds
         if (rec <= x->recs) {
@@ -578,6 +606,9 @@ static void exnmarkregs(ExnMark *m, swashm_Exec *x, Regs *r)
         if (rec->ret == x->stub+2) {
             return;
         }
+        CanonType *t = c && inst ? codetype(inst, c) : 0;
+        k    = t ? t->rtraced : 0;
+        clip = fp;
         ip   = rec->ret;
         fp   = rec->fp;
         inst = rec->inst;

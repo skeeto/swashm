@@ -42,9 +42,11 @@
 // offset map so far supplies the earlier pause points, which held none.
 // A map at a cell takes the latest state there: an op's start, at its
 // hook, after its operands; a call's return cell, at the next
-// instruction's step, after its results; any change between two states
-// at one cell emits nothing, so only drops dead values or pushes values
-// already in place.
+// instruction's step, after its results. A return cell's map keeps its
+// count: an op that would start there with another, since what changed
+// it emitted nothing, gets its own cell (xrefsplit), and fusions that
+// would move one there don't happen (xrefclash), so plain and optimized
+// translations have the same pause points with the same counts.
 //
 // In a GC module (M11, §11.8, owner M11 xlat) the maps are exact: every
 // vtgctraced type is traced, nodes and spans carry patterns (pats,
@@ -54,11 +56,7 @@
 // value in the local, with no node. When one such alias must go home,
 // all go, and the nodes above the deepest are rebuilt around them in
 // slot order (xrefmatall). Maps start at the first traced push, an
-// alias's included, so a function may have maps and no nodes. A return
-// cell's map keeps its count: an op that would start there with another
-// count gets its own cell (xrefsplit), and fusions that would move one
-// there don't happen (xrefclash), so plain and optimized translations
-// have the same pause points with the same counts.
+// alias's included, so a function may have maps and no nodes.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -431,18 +429,30 @@ static void xrefunmap(Xlat *x, i32 cell)
     }
 }
 
-// GC modules. A return cell's map counts its caller's values, results
-// included, for a collection while the callee runs (mapwasm - k,
-// §11.8); a pause point starting there with another count, as after a
-// drop or an alias's push that emit nothing, would overwrite it, and
-// plain mode, emitting more, keeps both. So such an op first gets a
-// cell of its own: a COPY of slot 0 to itself, fused with nothing.
+// Would a map made now cost a collection what map i does? In a GC module
+// if it counts as many values. Elsewhere every traced value has a node,
+// and nothing pushes one without emitting, so if the top node is i's.
+static b32 xrefsame(Xlat *x, i32 i)
+{
+    Xstate *t = x->t;
+    if (t->gc) {
+        return t->mapwasm[i] == xrefcount(x);
+    }
+    xrefsync(x, x->top);
+    return t->maps[i].top == t->reftop;
+}
+
+// A return cell's map counts its caller's values, results included, for
+// a collection while the callee runs (without the results, §11.8); a
+// pause point starting there with another count, as after a drop or an
+// alias's push that emit nothing, would overwrite it, and plain mode,
+// emitting more, keeps both. So such an op first gets a cell of its
+// own: a COPY of slot 0 to itself, fused with nothing.
 static void xrefsplit(Xlat *x)
 {
     Xstate *t = x->t;
     if (t->dead || x->err->status || !t->nmaps ||
-        t->maps[t->nmaps-1].cell!=xhere(x) ||
-        t->mapwasm[t->nmaps-1]==xrefcount(x)) {
+        t->maps[t->nmaps-1].cell!=xhere(x) || xrefsame(x, t->nmaps-1)) {
         return;
     }
     xemit(x, IR_COPY);                      // r.d = r.a = 0
@@ -451,18 +461,18 @@ static void xrefsplit(Xlat *x)
     t->prev = -1;
 }
 
-// GC modules: would a pause point moved to cell by a fusion meet a map
-// there with another count (xrefsplit)? Then the fusion is skipped. The
-// cell is one of the last instructions', so few maps lie at or above it.
+// Would a pause point moved to cell by a fusion meet a map there with
+// another count (xrefsplit)? Then the fusion is skipped. The cell is one
+// of the last instructions', so few maps lie at or above it.
 static b32 xrefclash(Xlat *x, i32 cell)
 {
     Xstate *t = x->t;
-    if (!t->gc || cell<0) {
+    if (cell < 0) {
         return 0;
     }
     for (i32 i = t->nmaps-1; i>=0 && t->maps[i].cell>=cell; i--) {
         if (t->maps[i].cell == cell) {
-            return t->mapwasm[i] != xrefcount(x);
+            return !xrefsame(x, i);
         }
     }
     return 0;

@@ -279,7 +279,7 @@ static Cell *xemit(Xlat *x, i32 irop)
 {
     Xstate *t    = x->t;
     IrInfo  info = irinfo[irop];
-    if (t->gc && (info.flags & PAUSES)) {
+    if (info.flags & PAUSES) {
         xrefsplit(x);                       // a return cell keeps its map
     }
     xaccpick(x);
