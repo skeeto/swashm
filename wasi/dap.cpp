@@ -1328,15 +1328,16 @@ static Shape disasm(Out *o, OpMap *map, Names *nm, iz func, Str code,
         putbyte(o, ' ');
         putref(o, f<(u64)nm->nfuncs ? nm->shows[f] : Str{}, f);
     } break;
-    case DI_CALLI: {
-        put(o, " (type ");
-        putu64(o, rduleb(&r));
-        putbyte(o, ')');
+    case DI_CALLI: {                // the table first, as in the text
+        u64 type  = rduleb(&r);
         u64 table = rduleb(&r);
         if (table) {
             putbyte(o, ' ');
             putu64(o, table);
         }
+        put(o, " (type ");
+        putu64(o, type);
+        putbyte(o, ')');
     } break;
     case DI_SELECTT: {
         u64 n = rduleb(&r);
@@ -1364,9 +1365,16 @@ static Shape disasm(Out *o, OpMap *map, Names *nm, iz func, Str code,
         putbyte(o, ' ');
         putu64(o, rduleb(&r));
         break;
-    case DI_MEMINIT: case DI_MEMCOPY: case DI_TABLEINIT: case DI_TABLECOPY:
-    case DI_FIELD: case DI_TYPENUM: case DI_TYPEDATA: case DI_TYPEELEM:
-    case DI_TYPETYPE:
+    case DI_MEMINIT:
+    case DI_TABLEINIT: {            // the memory or table first, likewise
+        u64 segment = rduleb(&r);
+        putbyte(o, ' ');
+        putu64(o, rduleb(&r));
+        putbyte(o, ' ');
+        putu64(o, segment);
+    } break;
+    case DI_MEMCOPY: case DI_TABLECOPY: case DI_FIELD: case DI_TYPENUM:
+    case DI_TYPEDATA: case DI_TYPEELEM: case DI_TYPETYPE:
         putbyte(o, ' ');
         putu64(o, rduleb(&r));
         putbyte(o, ' ');

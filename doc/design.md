@@ -16590,3 +16590,11 @@ Additions from the review of this design, binding on implementers:
     binding (`puthost`), in frames too, where one called by reference had
     none. `wasi-unit`'s `dap`, "references" and "references after a fuel
     stop".
+  - **The debug adapter listed some operands in the binary's order**,
+    since M15: `memory.init` with its segment before its memory,
+    `table.init` likewise, and `call_indirect` with its type before its
+    table, so in a module of two memories `memory.init 2 1` meant data 2
+    in memory 1. They now stand as the text format has them. Over the
+    3.0 suite's 2,668 valid modules every instruction but `f64.const`
+    lists as `wasm-tools print` has it, with default indexes written out.
+    `wasi-unit`'s `dap`, "operand order".

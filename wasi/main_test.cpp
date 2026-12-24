@@ -1115,6 +1115,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/nans.wasm",   {dap_nans,   countof(dap_nans)}},
         {"prog/sigs.wasm",   {dap_sigs,   countof(dap_sigs)}},
         {"prog/refs.wasm",   {dap_refs,   countof(dap_refs)}},
+        {"prog/order.wasm",  {dap_order,  countof(dap_order)}},
         {"prog/empty.wasm",  "\0asm\1\0\0\0"},
         {"prog/in.txt",      "in\xe2\x82"},
     };
@@ -2259,6 +2260,13 @@ static void testdap(Fixture *t)
 {"command":"variables","body":{"variables":[{"name":"$a","value":"-5 (0xfffffffb)","type":"i32"},{"name":"$b","value":"4886718345 (0x0000000123456789)","type":"i64"},{"name":"$c","value":"0.100000001 (0x3dcccccd)","type":"f32"},{"name":"$d","value":"-1e+300 (0xfe37e43c8800759c)","type":"f64"},{"name":"$e","value":"i32x4 0x00000001 0x00000002 0x00000003 0xffffffff","type":"v128"},{"name":"$f","value":"$show","type":"funcref"},{"name":"$g","value":"null","type":"externref"}]}}
 {"command":"variables","body":{"variables":[{"name":"$pi","value":"3.14159265358979 (0x400921fb54442d18)","type":"f64"},{"name":"$big","value":"-1 (0xffffffffffffffff)","type":"i64"},{"name":"memory 0"}]}}
 {"command":"variables","body":{"variables":[{"value":"nan (0x7fc00000)"},{"value":"inf (0x7ff0000000000000)"},{"value":"1e-7 (0x3e7ad7f29abcaf48)"},{"value":"123456.5 (0x40fe240800000000)"}]}}
+)J");
+
+    dap("operand order", "", R"J(
+{"command":"launch","arguments":{"program":"prog/order.wasm"}}
+{"command":"source","arguments":{"sourceReference":1}}
+)J", R"J(
+{"command":"source","body":{"content":";; order.wasm: its code, an instruction a line (swashm-wasi --dap)\n\n(func $_start (;0;)\n  i32.const 0\n  i32.const 0\n  i32.const 3\n  memory.init 1 2\n  i32.const 0\n  i32.const 0\n  i32.const 0\n  table.init 1 2\n  i32.const 0\n  call_indirect 1 (type 1)\n  drop\n  i32.const 0\n  return_call_indirect 1 (type 0)\nend)"}}
 )J");
 
     dap("long signatures", "", R"J(
