@@ -692,11 +692,13 @@ costs, its work / 8, is known only once it is done. It is then paid for
 at once, as far as the fuel goes. If the rest of the step can't be paid,
 the call stops, and `need` is what is still missing. So a bulk op that
 stores references into an old array (`array.fill`, `array.copy`,
-`array.init_elem`) may stop twice: for its own cost, then for the young
-objects it had to collect before it could start. The heap has changed
-then, but no word the host holds through a root, global or table is
-lost. After a grant of its `need`, a call that stops again has always
-spent some of it, so one that hasn't is a stall.
+`array.init_elem`) may stop twice, or more often if others allocate in the
+store in between (see below): for its own cost, then for the young objects
+it had to collect before it could start. The heap has changed then, but no
+word the host holds through a root, global or table is lost. After a grant
+of its `need`, a call that stops again has always spent some of it, so one
+that hasn't is a stall. One that has may still be where it was, if others
+allocated in between.
 
 A call that fails has paid for its collections as well. When an
 allocation or a throw finds no room even after one, and the fuel doesn't
@@ -708,7 +710,8 @@ handler as it goes, a frame at a time, so a stop in the search has spent
 the fuel there was, and `need` is what the search owes so far. The rest
 is then one step, paid whole or not at all, but for a collection. A
 resume goes on from where the throw stopped: the total is the same
-however the fuel is cut up.
+however the fuel is cut up, unless others allocate in the store in between
+(see below).
 
 A stop inside a host function's nested call (§7) does lose something,
 the nested progress: the resume runs the host function again from the
@@ -730,26 +733,32 @@ bulk memory operation needs fuel in proportion to its length), so the
 budget counts the fuel actually granted:
 
 ```c
-// Run a call in quanta of fuel, granting at most budget in all. Between
-// quanta a scheduler could run other work. Returns the final status; a
-// stop the rest of the budget can't pay for abandons the call. Quanta
-// must cover any one host function's nested work (see above).
+// Run a call in turns of a quantum of fuel, granting at most budget in all.
+// Between turns a scheduler could run other work. So that this can't keep
+// the call where it is, each turn ends with a second grant, of just what
+// the call needs by then (see below). Returns the final status; a stop the
+// rest of the budget can't pay for abandons the call. Quanta must cover any
+// one host function's nested work (see above).
 int runquanta(swashm_Exec *x, swashm_Func *f, swashm_Val *args, int nargs,
               swashm_Val *results, int nresults, long long quantum,
               long long budget)
 {
-    long long fuel = quantum<budget ? quantum : budget;
-    long long left = budget - fuel;
+    long long fuel   = quantum<budget ? quantum : budget;
+    long long left   = budget - fuel;
+    int       second = 0;               // was the last grant a turn's second?
     swashm_setfuel(x, fuel);
     swashm_Result r = swashm_call(x, f, args, nargs, results, nresults);
     while (r.status==SWASHM_OUTOFFUEL && r.resumable) {
-        fuel = quantum>r.need ? quantum : r.need;   // at least the step's
-        fuel = fuel<left ? fuel : left;
+        second = !second && r.need;     // at once, before other work
+        fuel   = second || quantum<r.need ? r.need : quantum;
+        fuel   = fuel<left ? fuel : left;
         if (!fuel || fuel<r.need) {     // need may be a host function's 0
             swashm_abandon(x);          // the exec is idle again
             break;
         }
-        // ... other work ...
+        if (!second) {
+            // ... other work ...
+        }
         left -= fuel;
         swashm_setfuel(x, fuel);        // replaces the last grant's rest
         r = swashm_resume(x);           // results are filled on success
@@ -757,6 +766,25 @@ int runquanta(swashm_Exec *x, swashm_Func *f, swashm_Val *args, int nargs,
     return r.status;
 }
 ```
+
+The execs of a store share its heaps. If another one, or the host,
+allocates while a call is stopped, the room that a collection made for the
+call may be gone by its resume, and the grant goes to the next collection.
+A call can pay for one after the other like that and never get on; in a
+region with no room for more exceptions, two calls that throw can even do
+it to each other. So end each turn with a second grant, of just the call's
+new `need`, before anything else runs in the store. The room is still
+there then, so every turn gets on, whatever the quantum and the size of
+the heaps, even if the code means harm. Do that after every turn: nothing
+tells whether a call is where it was, and one that owes nothing pays only
+for its next step. Turns that `swashm_interrupt` ends (§6) need it as
+well, however much fuel there is: resume the call once more at once.
+
+Without the second grant, a quantum has to cover a collection together
+with the step that needs it. A unit for every 4 bytes that the store may
+take does, or, if its code may mean harm, a unit for each byte, though
+above 16 MiB even that may not. What a host function's nested calls
+collect, quanta have to cover in any case, since those start over.
 
 A host function pays for its own work with `swashm_charge`, which takes
 fuel or returns `SWASHM_OUTOFFUEL` for the host function to return at
@@ -785,13 +813,14 @@ about one slice of instructions.
 
 An interrupt is a stop like running out of fuel: when `resumable`, the
 exec is suspended and `swashm_resume` continues it as if nothing had
-happened, spending exactly the fuel an uninterrupted run would. The
-interrupt stop clears the request; no other stop does. A request still
-pending when the exec stops for another reason (a yield, or out of
-fuel) or returns, or made while the exec is idle, stays pending and
-stops the next resume or call at its first refill, so a host that
-interrupts by timer, and can't be sure the call is still running,
-should expect a stale request and resume through it:
+happened, spending exactly the fuel an uninterrupted run would, unless
+others allocated in the store in between (§5). The interrupt stop clears
+the request; no other stop does. A request still pending when the exec
+stops for another reason (a yield, or out of fuel) or returns, or made
+while the exec is idle, stays pending and stops the next resume or call at
+its first refill, so a host that interrupts by timer, and can't be sure
+the call is still running, should expect a stale request and resume
+through it:
 
 ```c
 // POSIX
@@ -1352,7 +1381,7 @@ At the API:
   stores is lost to a minor collection.
 - **Fuel.** An allocation pays its object's bytes / 32, and the
   collections it causes their work / 8, even if they make no room. A bulk
-  op on an old array that collects first may stop twice (§5).
+  op on an old array that collects first may stop more than once (§5).
 - **A module's types, for checking.** `swashm_moduletype(m, typeidx)`
   says what a type of the module is: `SWASHM_DEF_FUNC`,
   `SWASHM_DEF_STRUCT` with its `nfields`, or `SWASHM_DEF_ARRAY` with

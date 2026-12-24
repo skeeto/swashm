@@ -7,8 +7,9 @@
 // memories by index (3.0, M7), typed function references (3.0, M9),
 // exceptions (3.0, M10), region sizing (§3.8), debugging (M14) with
 // suspension at debug stops and the GC object readers (M16), the load
-// scratch bound (M16), what collections cost a call that fails (debt),
-// i32s in raw slots (hostslots), and every function's misuse
+// scratch bound (M16), what collections cost a call that fails (debt)
+// and one whose room other execs take (starve), i32s in raw slots
+// (hostslots), and every function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
@@ -10983,6 +10984,319 @@ static void test_debt(void)
     }
 }
 
+// The room a collection makes for a stopped call isn't kept for it: another
+// exec of the store may take it before the resume, which then collects,
+// and owes, again (design §11.8). share.wat:
+//   (type $b (array (mut i8)))  (type $s (struct (field (ref null $s))))
+//   "keep" n: a list of n $s, held by a global
+//   "big" n: for ever a $b of n bytes, dropped, which global "n" counts
+//   "small": for ever an $s, dropped
+static unsigned char sharewasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x10, 0x04, 0x5e,
+    0x78, 0x01, 0x5f, 0x01, 0x63, 0x01, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x60,
+    0x00, 0x00, 0x03, 0x04, 0x03, 0x02, 0x02, 0x03, 0x06, 0x0c, 0x02, 0x63,
+    0x01, 0x01, 0xd0, 0x01, 0x0b, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x07, 0x1a,
+    0x04, 0x01, 0x6e, 0x03, 0x01, 0x04, 0x6b, 0x65, 0x65, 0x70, 0x00, 0x00,
+    0x03, 0x62, 0x69, 0x67, 0x00, 0x01, 0x05, 0x73, 0x6d, 0x61, 0x6c, 0x6c,
+    0x00, 0x02, 0x0a, 0x38, 0x03, 0x15, 0x00, 0x03, 0x40, 0x23, 0x00, 0xfb,
+    0x00, 0x01, 0x24, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d,
+    0x00, 0x0b, 0x0b, 0x14, 0x00, 0x03, 0x40, 0x20, 0x00, 0xfb, 0x07, 0x00,
+    0x1a, 0x23, 0x01, 0x41, 0x01, 0x6a, 0x24, 0x01, 0x0c, 0x00, 0x0b, 0x0b,
+    0x0b, 0x00, 0x03, 0x40, 0xfb, 0x01, 0x01, 0x1a, 0x0c, 0x00, 0x0b, 0x0b,
+};
+
+// The same for a bulk op and for throws. turn.wat:
+//   (type $s (struct))  (type $r (array (mut (ref null $s))))
+//   "young": fills an $r of 5,000, held by a global, with a new $s
+//   "copy": for ever copies that $r into another, which global "n" counts
+//   "one", "four": for ever a throw of so many i64s, caught with its
+//     exnref (catch_all_ref), which "n" counts
+static unsigned char turnwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x15, 0x05, 0x5f,
+    0x00, 0x5e, 0x63, 0x00, 0x01, 0x60, 0x01, 0x7e, 0x00, 0x60, 0x04, 0x7e,
+    0x7e, 0x7e, 0x7e, 0x00, 0x60, 0x00, 0x00, 0x03, 0x05, 0x04, 0x04, 0x04,
+    0x04, 0x04, 0x0d, 0x05, 0x02, 0x00, 0x02, 0x00, 0x03, 0x06, 0x1a, 0x03,
+    0x7f, 0x01, 0x41, 0x00, 0x0b, 0x64, 0x01, 0x00, 0x41, 0x88, 0x27, 0xfb,
+    0x07, 0x01, 0x0b, 0x64, 0x01, 0x00, 0x41, 0x88, 0x27, 0xfb, 0x07, 0x01,
+    0x0b, 0x07, 0x21, 0x05, 0x01, 0x6e, 0x03, 0x00, 0x05, 0x79, 0x6f, 0x75,
+    0x6e, 0x67, 0x00, 0x00, 0x04, 0x63, 0x6f, 0x70, 0x79, 0x00, 0x01, 0x03,
+    0x6f, 0x6e, 0x65, 0x00, 0x02, 0x04, 0x66, 0x6f, 0x75, 0x72, 0x00, 0x03,
+    0x0a, 0x71, 0x04, 0x0f, 0x00, 0x23, 0x02, 0x41, 0x00, 0xfb, 0x00, 0x00,
+    0x41, 0x88, 0x27, 0xfb, 0x10, 0x01, 0x0b, 0x1d, 0x00, 0x03, 0x40, 0x23,
+    0x01, 0x41, 0x00, 0x23, 0x02, 0x41, 0x00, 0x41, 0x88, 0x27, 0xfb, 0x11,
+    0x01, 0x01, 0x23, 0x00, 0x41, 0x01, 0x6a, 0x24, 0x00, 0x0c, 0x00, 0x0b,
+    0x0b, 0x1d, 0x00, 0x03, 0x40, 0x02, 0x69, 0x1f, 0x40, 0x01, 0x03, 0x00,
+    0x42, 0x00, 0x08, 0x00, 0x0b, 0x00, 0x0b, 0x1a, 0x23, 0x00, 0x41, 0x01,
+    0x6a, 0x24, 0x00, 0x0c, 0x00, 0x0b, 0x0b, 0x23, 0x00, 0x03, 0x40, 0x02,
+    0x69, 0x1f, 0x40, 0x01, 0x03, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00,
+    0x42, 0x00, 0x08, 0x01, 0x0b, 0x00, 0x0b, 0x1a, 0x23, 0x00, 0x41, 0x01,
+    0x6a, 0x24, 0x00, 0x0c, 0x00, 0x0b, 0x0b,
+};
+
+typedef struct {
+    swashm_Exec     *x;
+    swashm_Instance *inst;
+    int              status;        // at its latest stop, or end
+    int              on;            // did it get on with its last grant?
+    long long        need;
+    swashm_Size      at;            // where in the module it stopped
+} Sharer;
+
+// n execs in a store of len bytes that share an instance of m. Returns the
+// store's memory, or null if that doesn't hold them.
+static void *sharers(Sharer *e, int n, swashm_Module *m, swashm_Size len,
+                     swashm_Config *conf, swashm_ExecConfig *ec)
+{
+    swashm_Arena     mem  = heapregion(len);
+    swashm_Arena     reg  = mem;
+    swashm_Store    *s    = swashm_newstore(&reg, conf);
+    swashm_Instance *inst = 0;
+    memset(e, 0, (size_t)n*sizeof(*e));
+    for (int k = 0; s && k<n; k++) {
+        e[k].x = swashm_newexec(s, ec);
+        inst   = k ? inst : swashm_instantiate(e[k].x, m, 0, 0).instance;
+        e[k].inst = inst;
+    }
+    if (inst && e[n-1].x) {
+        return mem.beg;
+    }
+    free(mem.beg);
+    return 0;
+}
+
+static int sharecount(Sharer *e)
+{
+    return swashm_globalget(swashm_export(e->inst, S("n")).as.global).as.i32;
+}
+
+// Call name(arg), an arg of 0 being none, or without a name resume, on fuel
+// units. Returns what it has spent of them at its next stop or its end.
+static long long share(Sharer *e, char const *name, int arg, long long fuel)
+{
+    swashm_Val    a     = i32v(arg);
+    swashm_Frame  f     = {0};
+    int           count = sharecount(e);
+    swashm_setfuel(e->x, fuel);
+    swashm_Result r = name ? swashm_call(e->x, exportfunc(e->inst, name), &a,
+                                         arg!=0, 0, 0)
+                           : swashm_resume(e->x);
+    swashm_backtrace(e->x, &f, 1);
+    e->on     = !r.resumable || f.offset!=e->at || sharecount(e)!=count;
+    e->status = r.status;
+    e->need   = r.need;
+    e->at     = f.offset;
+    return fuel - swashm_fuel(e->x);
+}
+
+// A turn as runquanta in the guide (§5) gives one: a quantum, or what the
+// next step needs if that is more, and then at once just its new need.
+// Did it get on?
+static int shareturn(Sharer *e, long long quantum)
+{
+    share(e, 0, 0, quantum>e->need ? quantum : e->need);
+    int on = e->on;
+    if (e->need) {
+        share(e, 0, 0, e->need);
+    }
+    return on || e->on;
+}
+
+static void test_starve(void)
+{
+    static struct {
+        int                size;    // the large arrays'
+        int                live;    // structs
+        unsigned long long young;
+    } cases[] = {
+        {1<<20,  0,    0},          // a minor collection, for next to nothing
+        {100000, 7500, 4096},       // a major one, for more than the array
+    };
+    static int const quanta[] = {1, 1000, 100000};
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Module *m = M16LOAD(sharewasm, 0, 0);
+    swashm_Config  conf;
+    Sharer         e[5];
+    for (int i = 0; m && i<COUNT(cases); i++) {
+        memset(&conf, 0, sizeof(conf));
+        conf.gcyoung = cases[i].young;
+        void *mem = sharers(e, 5, m, 16<<20, &conf, 0);
+        EXPECT(mem);
+        if (!mem) {
+            return;
+        }
+        if (cases[i].live) {
+            share(e+0, "keep", cases[i].live, SWASHM_FUELMAX);
+            EXPECT(e[0].status == SWASHM_OK);
+        }
+
+        // With another that makes a struct before each of its resumes, a
+        // call that gets its need alone never gets its array. It pays for
+        // all it causes: a collection a grant, always the same
+        long long cost = 0;
+        share(e+1, "small", 0, 0);
+        share(e+0, "big", cases[i].size, 0);
+        for (int k = 0; k < 500; k++) {
+            long long need = e[0].need;
+            long long had  = e[1].need;
+            EXPECT(share(e+1, 0, 0, had) == had);
+            long long used = share(e+0, 0, 0, need);
+            EXPECT(e[0].on==!k && e[0].status==SWASHM_OUTOFFUEL);
+            EXPECT(k<3 || (used==cost && e[0].need==need));
+            cost = used;
+        }
+        EXPECT(cost > 0);
+        EXPECT((cost > cases[i].size/32) == (cases[i].live > 0));
+        EXPECT(sharecount(e) == 0);
+
+        // Nor does it with any amount of fuel, if swashm_interrupt asks it
+        // to stop before the collection is done. But then that is paid, so
+        // a resume at once has only the array to pay
+        for (int k = 0; k < 100; k++) {
+            share(e+1, 0, 0, e[1].need);
+            swashm_interrupt(e[0].x);
+            long long used = share(e+0, 0, 0, SWASHM_FUELMAX);
+            EXPECT(!e[0].on && e[0].status==SWASHM_INTERRUPTED);
+            EXPECT(k<1 || used==cost);
+        }
+        share(e+0, 0, 0, 0);
+        EXPECT(e[0].need == cases[i].size/32);
+        share(e+0, 0, 0, e[0].need);
+        EXPECT(sharecount(e)==1 && !swashm_fuel(e[0].x));
+
+        // A grant for one more collection besides is enough, to the unit
+        share(e+0, 0, 0, e[0].need);                // to the next array
+        for (int less = 1; less >= 0; less--) {
+            share(e+1, 0, 0, e[1].need);
+            share(e+0, 0, 0, e[0].need+cost-less);
+            EXPECT(sharecount(e) == 2-less);
+        }
+        EXPECT(!swashm_fuel(e[0].x));
+
+        // So is a fixed quantum of a collection and the array, once it has
+        // paid what the call owes. A unit less never is
+        share(e+0, 0, 0, e[0].need);
+        for (int k = 0; k < 50; k++) {
+            share(e+1, 0, 0, e[1].need);
+            share(e+0, 0, 0, cost + cases[i].size/32 - (k<49));
+            EXPECT(sharecount(e) == (k<49 ? 2 : 3));
+        }
+
+        // So is its need, if the other doesn't run in between: each turn
+        // that ends with that gets an array, whatever the quantum
+        for (int k = 0; k < 60; k++) {
+            int count = sharecount(e);
+            share(e+1, 0, 0, e[1].need);
+            EXPECT(shareturn(e+0, quanta[k%COUNT(quanta)]));
+            EXPECT(sharecount(e) > count);
+        }
+        free(mem);
+    }
+
+    // Calls that each get just their need, in turn, can't keep one another
+    // from getting on. The room made for one does for a smaller one too, so
+    // after others took it all, each of n collects once, here for a larger
+    // array each time, and then the first gets its own
+    memset(&conf, 0, sizeof(conf));
+    conf.gcyoung = 4096;
+    conf.gcmax   = 4<<20;
+    void *mem = m ? sharers(e, 4, m, 16<<20, &conf, 0) : 0;
+    EXPECT(mem);
+    if (!mem) {
+        return;
+    }
+    for (int k = 0; k < 3; k++) {
+        share(e+k, "big", 100000 + 100000*k, 0);
+        share(e+k, 0, 0, e[k].need);                // to the array
+    }
+    swashm_Size array = e[0].at;
+    share(e+3, "small", 0, 0);
+    for (int round = 0; round < 20; round++) {
+        if (e[0].at != array) {
+            share(e+0, 0, 0, e[0].need);
+        }
+        share(e+3, 0, 0, 150000);
+        for (int k = 0; k < 4; k++) {
+            share(e+k%3, 0, 0, e[k%3].need);
+            EXPECT(e[k%3].on == (k==3));
+        }
+        EXPECT(sharecount(e) == round+1);
+    }
+
+    // An allocation that finds no room even after its collection takes back
+    // what the others had, but its next resume ends its call. So one of n
+    // gets on, or ends, at the 2n-th resume at the latest
+    for (int k = 0; k < 3; k++) {
+        swashm_abandon(e[k].x);
+    }
+    for (int k = 0; k < 2; k++) {
+        share(e+k, "big", k ? 2700000 : 2400000, 0);
+        share(e+k, 0, 0, e[k].need);                // there is room yet
+        EXPECT(e[k].at==array && e[k].status==SWASHM_OUTOFFUEL);
+    }
+    share(e+2, "keep", 200000, SWASHM_FUELMAX);     // none for the second
+    for (int k = 0; k < 5; k++) {
+        share(e+k%2, 0, 0, e[k%2].need);
+        EXPECT(e[k%2].on == (k>=3));
+        EXPECT(e[k%2].status == (k==3 ? SWASHM_OOM : SWASHM_OUTOFFUEL));
+    }
+    EXPECT(sharecount(e) == 21);
+    free(mem);
+
+    // A bulk op whose source the other fills with young objects. It has to
+    // collect them first, since the store buffer can't take the 5,000 slots
+    // of either array. A quantum that covers the copy alone never gets it
+    // on, and with a second grant each turn does
+    m = M16LOAD(turnwasm, 0, 0);
+    conf.gcyoung = 64;
+    mem = m ? sharers(e, 2, m, 4<<20, &conf, 0) : 0;
+    EXPECT(mem);
+    if (!mem) {
+        return;
+    }
+    for (int k = 0; k < 20; k++) {                  // makes both arrays old
+        share(e+1, "young", 0, SWASHM_FUELMAX);
+    }
+    share(e+0, "copy", 0, 0);
+    for (int k = 0; k < 200; k++) {
+        share(e+1, "young", 0, SWASHM_FUELMAX);
+        EXPECT(e[1].status == SWASHM_OK);
+        if (k < 100) {
+            share(e+0, 0, 0, 1000>e[0].need ? 1000 : e[0].need);
+        } else {
+            EXPECT(shareturn(e+0, 1000));
+        }
+        EXPECT(sharecount(e) == (k<100 ? 0 : k-99));
+    }
+    free(mem);
+
+    // Two throws whose exceptions differ in size, so that they can't share a
+    // block, in regions with room for none, for one and for more. With a
+    // second grant each turn gets on, also where the two have one block
+    swashm_ExecConfig ec;
+    memset(&ec, 0, sizeof(ec));
+    ec.stack  = 1<<14;
+    ec.frames = 16;
+    swashm_Size least  = swashm_storebytes() + 2*swashm_execbytes(&ec, 0) +
+                         swashm_instancebytes(m, 0);
+    int         ends[2] = {0, 0};
+    for (int kib = 0; kib < 160; kib += 4) {
+        mem = sharers(e, 2, m, least + 1024*kib, 0, &ec);
+        if (!mem) {
+            continue;                               // not even the module's
+        }
+        share(e+0, "one", 0, 0);
+        share(e+1, "four", 0, 0);
+        for (int k = 0; k<100 && e[0].need && e[1].need; k++) {
+            EXPECT(shareturn(e+k%2, 1));
+        }
+        ends[sharecount(e) > 0]++;
+        free(mem);
+    }
+    EXPECT(ends[0]>0 && ends[1]>4);
+}
+
 // i32s and f32s in raw slots. Wasm made each from an i64 whose upper half
 // isn't zero, by i32.wrap_i64, and nothing of that half may show where
 // the host reads a whole slot: a host function's arguments, by any kind
@@ -11846,6 +12160,7 @@ int main(void)
     test_gcbound();
     test_gcdeadexn();
     test_debt();
+    test_starve();
     test_hostslots();
     test_gcroots();
     test_exec();

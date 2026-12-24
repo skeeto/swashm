@@ -756,12 +756,13 @@ typedef struct {
                                     //   costs is known once it is done:
                                     //   then the fuel there is goes to
                                     //   that, and need has the rest, so a
-                                    //   GC bulk op may stop twice; a
-                                    //   throw may stop often: in its
-                                    //   search, with nothing left, for
-                                    //   what that owes so far, then for
-                                    //   its landing, which is paid whole
-                                    //   or not at all)
+                                    //   GC bulk op may stop twice, or more
+                                    //   if others allocate in the store in
+                                    //   between; a throw may stop often:
+                                    //   in its search, with nothing left,
+                                    //   for what that owes so far, then
+                                    //   for its landing, which is paid
+                                    //   whole or not at all)
     swashm_Str         message;     // static, or a host's trap text that
                                     //   lives until the exec runs again
     swashm_Instance   *instance;    // instantiate: the instance, also when

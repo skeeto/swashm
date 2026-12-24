@@ -5,7 +5,8 @@
 // this file includes. Each recipe then runs on a small module, built
 // with wat2wasm and the 2.0 flags from the wat beside its bytes:
 // runonce, loadsized and the sandbox, sizedstore, runquanta against a
-// bulk operation larger than its budget, hostprint and report, hostforeach,
+// bulk operation larger than its budget and beside an exec that takes the
+// room its call needs, hostprint and report, hostforeach,
 // the memory hooks (mmap or VirtualAlloc, and the buffer pool), on
 // POSIX calltimed, loaddebug, tracehook, tracecall and breakat (M14),
 // and M16's siteinfunc, suspendhook, showstop, debugrun, starthook,
@@ -36,6 +37,22 @@ static unsigned char squarewasm[] = {
     0x66, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x00,
     0x6c, 0x0b, 0x00, 0x0a, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x02, 0x03, 0x01,
     0x00, 0x00,
+};
+
+// (type $b (array (mut i8)))  (type $s (struct))
+// (func (export "arrays") (param $n i32)      ;; n of 1 MiB, each dropped
+//   (loop
+//     (drop (array.new_default $b (i32.const 1048576)))
+//     (br_if 0 (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+// (func (export "struct") (drop (struct.new $s))), by wasm-tools parse
+static unsigned char sharewasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x04, 0x5e,
+    0x78, 0x01, 0x5f, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x00, 0x00, 0x03,
+    0x03, 0x02, 0x02, 0x03, 0x07, 0x13, 0x02, 0x06, 0x61, 0x72, 0x72, 0x61,
+    0x79, 0x73, 0x00, 0x00, 0x06, 0x73, 0x74, 0x72, 0x75, 0x63, 0x74, 0x00,
+    0x01, 0x0a, 0x20, 0x02, 0x17, 0x00, 0x03, 0x40, 0x41, 0x80, 0x80, 0xc0,
+    0x00, 0xfb, 0x07, 0x00, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00,
+    0x0d, 0x00, 0x0b, 0x0b, 0x06, 0x00, 0xfb, 0x00, 0x01, 0x1a, 0x0b,
 };
 
 // (import "env" "print" (func (param i32 i32)))
@@ -290,6 +307,50 @@ static void testrunquanta(void)
                        hoststall, &calls);
     EXPECT(runquanta(x, f, 0, 0, 0, 0, 1000, 10000) == SWASHM_OUTOFFUEL);
     EXPECT(calls == 10);
+    freesandbox(&sb);
+    free(ld.mem);
+}
+
+// What runquanta runs between two turns: embedding.cmake puts a call of
+// this in its comment's place
+static struct {
+    swashm_Exec *x;
+    swashm_Func *f;
+    int          runs;
+} other;
+
+void otherwork(void)
+{
+    if (other.x) {
+        EXPECT(swashm_call(other.x, other.f, 0, 0, 0, 0).status==SWASHM_OK);
+        other.runs++;
+    }
+}
+
+// Each turn of runquanta gets on, though before it another exec takes the
+// room that the call needs: 20 arrays at 2^15 units each, in as many turns
+// of a quantum and that much
+static void testshare(void)
+{
+    Loaded  ld = loadsized(WASM(sharewasm));
+    Sandbox sb = newsandbox(16<<20, 16);
+    EXPECT(ld.module && sb.store);
+    if (!ld.module || !sb.store) {
+        return;
+    }
+    swashm_Exec  *x = swashm_newexec(sb.store, 0);
+    swashm_Result r = swashm_instantiate(x, ld.module, 0, 0);
+    EXPECT(r.status == SWASHM_OK);
+    if (!r.instance) {
+        return;
+    }
+    swashm_Val a = i32val(20);
+    other.x = swashm_newexec(sb.store, 0);
+    other.f = exportfn(r.instance, "struct");
+    EXPECT(runquanta(x, exportfn(r.instance, "arrays"), &a, 1, 0, 0, 1000,
+                     20*(1000 + (1<<15))) == SWASHM_OK);
+    EXPECT(other.runs == 19);           // between the turns
+    other.x = 0;
     freesandbox(&sb);
     free(ld.mem);
 }
@@ -662,6 +723,7 @@ int main(void)
     testrunonce();
     testsized();
     testrunquanta();
+    testshare();
     testhost();
     testhooks();
     #ifndef _WIN32

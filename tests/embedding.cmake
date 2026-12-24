@@ -10,7 +10,8 @@
 # lost its blocks. The doc-embedding CTests run this with the host
 # compiler and, when there is one, a MinGW cross compiler. Without CC
 # it only extracts, for the build to compile with embedding_main.c,
-# which runs the blocks (doc-embedding-run).
+# which runs the blocks (doc-embedding-run). There runquanta's comment
+# "... other work ..." is a call of that file's otherwork.
 #
 # This is free and unencumbered software released into the public domain.
 cmake_minimum_required(VERSION 3.21)
@@ -24,7 +25,14 @@ if(nblocks LESS 10)
   message(FATAL_ERROR "${DOC}: only ${nblocks} C blocks")
 endif()
 
+string(REPLACE "// ... other work ..." "otherwork()@SEMI@" worked "${blocks}")
+if(worked STREQUAL blocks)
+  message(FATAL_ERROR "${DOC}: runquanta has lost its other work")
+endif()
+set(blocks "${worked}")
+
 set(out "// Generated from ${DOC} by tests/embedding.cmake\n")
+string(APPEND out "void otherwork(void);\n")
 set(i 0)
 foreach(block IN LISTS blocks)
   math(EXPR i "${i} + 1")
