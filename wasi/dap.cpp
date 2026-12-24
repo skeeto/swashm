@@ -2185,9 +2185,10 @@ static b32 needstop(Str command)
 }
 
 
-// Exports from the binary: the API lists names, not indexes.
+// Exports from the binary, n of them: the API lists names, not indexes.
 static Export *parseexports(Arena *a, Str wasm, iz *n)
 {
+    *n = 0;
     Rd r = {wasm, 8, 0};
     while (!r.bad && r.at<wasm.len) {
         u8  id   = rdbyte(&r);
@@ -3481,10 +3482,8 @@ static Str dolaunch(Dap *d, Req *r)
     err->sink    = capturesink;
     err->sinkctx = cap;
     // Taken once, so that a failed launch leaves them for the next
-    if (!d->wperm) {
-        d->wperm    = os_alloc(WASIPERM);
-        d->wscratch = os_alloc(WASISCRATCH);
-    }
+    d->wperm    = d->wperm    ? d->wperm    : os_alloc(WASIPERM);
+    d->wscratch = d->wscratch ? d->wscratch : os_alloc(WASISCRATCH);
     byte *wperm    = d->wperm;
     byte *wscratch = d->wscratch;
     if (!wperm || !wscratch) {

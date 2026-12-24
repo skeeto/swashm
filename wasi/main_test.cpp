@@ -726,7 +726,7 @@ static Str os_readfile(Os *os, Arena, Str path)
             }
             Str r  = {};
             r.data = (u8 *)os_alloc(e->node->len + 1);
-            r.len  = e->node->len;
+            r.len  = r.data ? e->node->len : 0;
             copybytes(r.data, e->node->data, r.len);
             return r;
         }
@@ -753,10 +753,12 @@ extern "C" void __asan_unpoison_memory_region(void const volatile *, uz);
 // block is unpoisoned first.
 static byte pool[1<<27];
 static iz   pooluse;
+static i32  allocs;                 // os_alloc's calls in this run, and
+static i32  allocfail;              //   the one that fails, if not 0
 
 static byte *os_alloc(iz len)
 {
-    if (len > countof(pool)-pooluse) {
+    if (++allocs==allocfail || len>countof(pool)-pooluse) {
         return 0;
     }
     byte *r   = pool + pooluse;
@@ -1057,6 +1059,7 @@ static i64 runargs(Fixture *t, Arena a, Str *argv, i32 argc)
         was[h] = os->opens[h].live;
     }
     pooluse    = 0;
+    allocs     = 0;
     os->errout = {};
     i64 r = run(os, a, argv, argc);
     for (i32 h = 3; h < os->nopens; h++) {
@@ -1111,6 +1114,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/casts.wasm",  {dap_casts,  countof(dap_casts)}},
         {"prog/nans.wasm",   {dap_nans,   countof(dap_nans)}},
         {"prog/sigs.wasm",   {dap_sigs,   countof(dap_sigs)}},
+        {"prog/empty.wasm",  "\0asm\1\0\0\0"},
         {"prog/in.txt",      "in\xe2\x82"},
     };
     for (iz i = 0; i < countof(progs); i++) {
@@ -2805,6 +2809,41 @@ static void testdap(Fixture *t)
         expect(startswith(os->errout, "swashm-wasi: --dap: a message "
                                       "header without"), 1);
     }
+
+    // Each allocation failing in turn: a launch fails, and leaves nothing
+    // that the next, of a program without exports, would trip on
+    i32 failed = 0;
+    for (allocfail = 1;; allocfail++) {
+        r = rundap(t, &a, "", framescript(&a, R"J(
+{"command":"launch","arguments":{"program":"prog/calc.wasm","stdin":"prog/in.txt","mounts":["prog"]}}
+{"command":"launch","arguments":{"program":"prog/empty.wasm"}}
+{"command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"total"}]}}
+{"command":"source","arguments":{"sourceReference":1}}
+{"command":"configurationDone"}
+)J"));
+        if (r->status) {            // the adapter's own, before any request
+            expect(r->status, STATUS_FAIL);
+            expect(r->nmsgs, 0);
+            continue;
+        } else if (jsonbool(r->msgs[0], "success", 0)) {
+            break;
+        }
+        failed++;
+        dapexpect(t, a, r, "a failed allocation", R"J(
+{"request_seq":1,"success":false}
+{"request_seq":2,"success":true}
+{"event":"initialized"}
+{"request_seq":3,"body":{"breakpoints":[{"verified":false,"message":"no such function"}]}}
+{"request_seq":4,"body":{"content":";; empty.wasm: its code, an instruction a line (swashm-wasi --dap)"}}
+{"event":"exited","body":{"exitCode":125}}
+)J", __LINE__);
+    }
+    allocfail = 0;
+    expect(failed, 10);
+    dapexpect(t, a, r, "a failed source", R"J(
+{"request_seq":4,"success":false,"message":"out of memory for the listing"}
+{"event":"exited","body":{"exitCode":0}}
+)J", __LINE__);
 
     // A client gone as the program runs: it's aborted, debugged or not
     for (iz i = 0; i < countof(nodebug); i++) {

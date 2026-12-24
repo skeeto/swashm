@@ -16558,3 +16558,12 @@ Additions from the review of this design, binding on implementers:
     `putsig` stops after 128 bytes of parameters and of results
     (`SIGMAX`), for 6 MB: less for a byte than calls of long names take.
     `wasi-unit`'s `dap`, "long signatures".
+  - **A launch after one that ran out of memory** could crash the debug
+    adapter or never work, since M15. A client may launch again when
+    a launch fails, and one that fails at the listing, the last step,
+    left its count of exports: a second program without an export
+    section then had that many at a null pointer. That needs a listing
+    of 64 MB on a 32-bit host. And when only the second of the two
+    blocks for the guest's WASI state could not be had, no later launch
+    tried again. `wasi-unit`'s `dap` fails each allocation of a launch
+    in turn ("a failed allocation").
