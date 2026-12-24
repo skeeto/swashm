@@ -227,7 +227,7 @@ static b32 exnisyoung(swashm_Store *s, CanonType *t, u64 *payload)
         return 0;                   // no GC object yet
     }
     for (i32 i = 0, k = 0; i < t->nparams; i++) {
-        u64 cv = t->vals[i];
+        u64 cv = t->cvs[i];
         if (cvgctraced(s, cv) && gcisyoung(&s->gc, payload[k])) {
             return 1;
         }
@@ -420,7 +420,7 @@ static void exntrace(ExnMark *m, Exn *o)
     CanonType *t     = o->tag->type;
     u64       *slots = exnpayload(o);
     for (i32 i = 0, k = 0; i < t->nparams; i++) {
-        u64 cv = t->vals[i];
+        u64 cv = t->cvs[i];
         if (cvtraced(cv)) {
             exnmark(m, slots[k]);
             m->work++;
@@ -472,7 +472,7 @@ static void exnmarkvals(ExnMark *m, u64 *vals, i32 n, u64 *slots)
 
 static void exnmarktyped(ExnMark *m, CanonType *t, u64 *slots)
 {
-    exnmarkvals(m, t->vals, t->nparams, slots);
+    exnmarkvals(m, t->cvs, t->nparams, slots);
 }
 
 // A GC module's frame (M11, §11.8): the slots of its exact maps whose
@@ -618,7 +618,7 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
         }
     }
     if (t && results) {
-        exnmarkvals(&m, t->vals+t->nparams, t->nresults, extra);
+        exnmarkvals(&m, t->cvs+t->nparams, t->nresults, extra);
     } else if (t) {
         exnmarktyped(&m, t, extra);
     }

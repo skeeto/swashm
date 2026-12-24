@@ -821,12 +821,35 @@ static void gcvisit(GcMark *m, u64 *p)
     }
 }
 
-// The values among n of types vals in slots that cvgctraced accepts.
-static void gcvisitvals(GcMark *m, u64 *vals, i32 n, u64 *slots)
+// Is value i of t traced? The verifier's own answer, from the kind of
+// the type that the registry's form names, so that a fault in cvs or
+// cvgctraced can't hide the words it makes the collectors skip.
+static b32 gcverifytraced(swashm_Store *s, CanonType *t, i32 i)
 {
-    for (i32 i = 0, k = 0; i < n; i++) {
-        u64 cv = vals[i];
-        if (cvgctraced(m->s, cv)) {
+    u64 cv = t->vals[i];
+    u64 at = cv >> CV_INDEX;
+    switch (cv & 0xff) {
+    case HT_EXN:
+    case HT_ANY:
+    case HT_EQ:
+    case HT_STRUCT:
+    case HT_ARRAY:
+    case HT_EXTERN:
+        return 1;
+    case VT_CONCRETE:
+        return (cv & CV_REC ? t->group + at : s->byid[at])->kind != DT_FUNC;
+    }
+    return 0;
+}
+
+// The traced values in slots among t's n values from first on: its
+// parameters, or its results.
+static void gcvisitvals(GcMark *m, CanonType *t, i32 first, i32 n, u64 *slots)
+{
+    for (i32 i = first, k = 0; i < first+n; i++) {
+        u64 cv = t->cvs[i];
+        if (m->mode==GW_VERIFY ? gcverifytraced(m->s, t, i)
+                               : cvgctraced(m->s, cv)) {
             gcvisit(m, slots + k);
             m->roots++;
         }
@@ -839,12 +862,12 @@ static b32 gcpatbit(swashm_Module *mod, i32 pat, i32 k)
     return pat<0 || (mod->refbits[pat + k/32]>>(k%32) & 1);
 }
 
-// The values among n of types vals that cvgctraced accepts.
-static i64 gctracedcount(swashm_Store *s, u64 *vals, i32 n)
+// The number of the same.
+static i64 gctracedcount(swashm_Store *s, CanonType *t, i32 first, i32 n)
 {
     i64 k = 0;
-    for (i32 i = 0; i < n; i++) {
-        k += cvgctraced(s, vals[i]);
+    for (i32 i = first; i < first+n; i++) {
+        k += cvgctraced(s, t->cvs[i]);
     }
     return k;
 }
@@ -945,14 +968,14 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
         u64       *plain  = ip==y->stub ? fp + nslots
                                         : gchostcalltop(y, ip, fp, t);
         if (t->pslots && r->top==plain+t->pslots) {
-            gcvisitvals(m, t->vals, t->nparams, r->top - t->pslots);
+            gcvisitvals(m, t, 0, t->nparams, r->top - t->pslots);
         }
-        k = gctracedcount(m->s, t->vals, t->nparams);
+        k = gctracedcount(m->s, t, 0, t->nparams);
     }
     if (ip == y->stub) {
         if (!inprog && r->target) {
             CanonType *t = r->target->type;
-            gcvisitvals(m, t->vals, t->nparams, fp);
+            gcvisitvals(m, t, 0, t->nparams, fp);
         }
         return;
     }
@@ -970,7 +993,7 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
             return;
         }
         CanonType *t = c && inst ? gccodetype(inst, c) : 0;
-        k    = t ? gctracedcount(m->s, t->vals + t->nparams, t->nresults) : 0;
+        k    = t ? gctracedcount(m->s, t, t->nparams, t->nresults) : 0;
         clip = fp;
         ip   = rec->ret;
         fp   = rec->fp;
@@ -1109,7 +1132,7 @@ static void gcvisitroots(GcMark *m)
             Exn *o = h->slots[i].obj;
             if (o) {
                 CanonType *t = o->tag->type;
-                gcvisitvals(m, t->vals, t->nparams, exnpayload(o));
+                gcvisitvals(m, t, 0, t->nparams, exnpayload(o));
             }
         }
     }
@@ -1686,9 +1709,9 @@ static i64 gcexntrace(swashm_Store *s)
     gcvisitroots(&m);               // payloads excluded
     if (e->t && e->results) {
         CanonType *t = e->t;
-        gcvisitvals(&m, t->vals+t->nparams, t->nresults, e->extra);
+        gcvisitvals(&m, t, t->nparams, t->nresults, e->extra);
     } else if (e->t) {
-        gcvisitvals(&m, e->t->vals, e->t->nparams, e->extra);
+        gcvisitvals(&m, e->t, 0, e->t->nparams, e->extra);
     }
     e->gc = &m;
     exnmarkword(s, 0);              // trace the exceptions marked so far
@@ -1815,9 +1838,8 @@ static b32 gcverifyremembered(GcMark *m)
             CanonType *t = o->tag->type;
             u64       *p = exnpayload(o);
             for (i32 j = 0, k = 0; j < t->nparams; j++) {
-                u64 cv = t->vals[j];
-                ok &= !cvgctraced(s, cv) || !gcyoungobj(m, p[k]);
-                k += (cv & 0xff)==VT_V128 ? 2 : 1;
+                ok &= !gcverifytraced(s, t, j) || !gcyoungobj(m, p[k]);
+                k  += (t->vals[j] & 0xff)==VT_V128 ? 2 : 1;
             }
         }
     }

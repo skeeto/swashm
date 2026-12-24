@@ -135,6 +135,7 @@ static void coretype(i32 i, i32 np, i32 nr, u64 a, u64 b, u64 c)
     t->pslots   = np;
     t->rslots   = nr;
     t->vals     = core.tvals[i];
+    t->cvs      = t->vals;
     t->vals[0]  = a;
     t->vals[1]  = b;
     t->vals[2]  = c;

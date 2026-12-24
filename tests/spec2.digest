@@ -1,7 +1,7 @@
 # tests/spec2.digest: spec2's digests from swashm-spectest --digest
 # (format 1), the reference for spec2-digest-ref (tests/CMakeLists.txt).
 # Made from ref/spec-2.0's test/core at fffc6e1, 148 files, converted
-# by wast2json 1.0.42 with the 2.0 flags, under SWASHM_FUELVERSION 1.
+# by wast2json 1.0.42 with the 2.0 flags, under SWASHM_FUELVERSION 2.
 # Each line hashes a file's outcomes: results, trap codes and messages,
 # load and link messages, and every action's fuel exactly, so a line
 # moves with the fuel schedule, a message or a result. An intended

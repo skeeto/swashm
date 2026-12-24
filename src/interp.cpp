@@ -1574,7 +1574,7 @@ struct HostCall {
 static void gchostback(swashm_Store *s, CanonType *t, u64 *args, u64 *saved)
 {
     for (i32 i = 0, k = 0; i < t->nparams; i++) {
-        u64 cv = t->vals[i];
+        u64 cv = t->cvs[i];
         if (cvgctraced(s, cv)) {
             args[k] = saved[k];
         }

@@ -1414,6 +1414,7 @@ struct CanonType {              // one canonical defined type, per store
     i32           nparams, nresults;
     i32           pslots, rslots;   // slot counts, v128 counted twice
     u64          *vals;         // canonical value types, params then results
+    u64          *cvs;          // the same as types of the store
     u64           hash;         // of the whole rec group
     CanonType    *child[4];     // registry hash trie
     swashm_Store *store;
@@ -1423,6 +1424,11 @@ struct CanonType {              // one canonical defined type, per store
 - **Canonical value types** are u64: the ValType's low bits, and for a
   concrete reference either the referenced type's canonical id (outside
   the group) or a group-relative index with a `CV_REC` flag (inside).
+  That is `vals`, the form that equal groups share: the registry hashes
+  and compares it. A relative index names no type of the store, so
+  whatever asks what a value is reads `cvs`, where `canonnew` puts the
+  ids: every collector by `cvgctraced`, which affirms that it gets no
+  `CV_REC`. Only `hostref` still resolves for itself (§7.4).
 - **The registry** is a 4-ary hash trie of rec groups keyed by a 64-bit
   hash of that form. Equal hashes compare structurally.
   - Lookups and inserts charge probes to an instantiation work budget:
@@ -2330,7 +2336,8 @@ struct Label {
 
 ### 6.6 Fuel regions and edge costs
 
-**The fuel schedule** (`SWASHM_FUELVERSION` 1, frozen):
+**The fuel schedule** (`SWASHM_FUELVERSION` 2, frozen by the next
+release; what changed from 1, 0.5.0's, follows the table):
 
 | What | Units |
 |---|---|
@@ -2353,6 +2360,11 @@ struct Label {
 
 The default fuel is `SWASHM_FUELMAX` (2^62), effectively unlimited.
 Divisions round down.
+
+**Version 2** changes only what these cost:
+- a collection: its root words count the GC references whose types lie in
+  the rec group of the function or tag type that holds them. Version 1
+  left them out, and didn't trace them (§11.8).
 
 **Regions are Wasm basic blocks.** A region is a maximal run of
 instructions entered only at its first instruction and left only at its
@@ -6499,7 +6511,8 @@ every traced type, plus:
   callee's fp), and nothing of an `ENTER` activation whose host function
   runs. Such a frame's root work is `nlocals + mapwasm - k`, k the
   call's traced results (at a return cell) or traced params (at a call
-  start), counted from the callee's type with `cvgctraced` (the frame
+  start), counted from the callee's type, its `cvs` (§4.3), with
+  `cvgctraced` (the frame
   above's function type, or the host function's): Wasm terms, so plain
   and optimized still agree. Never the node slots past the base: their
   layout is the translation's, and a return cell's map may be a later
@@ -6570,7 +6583,8 @@ store at a pause point:
   entry for those types);
 - eager element segments' words (`gcspan`), until `elem.drop`;
 - every allocated exception's traced payload slots, by tag type
-  (`cvgctraced`), whether or not the exception is reachable: the
+  (`cvgctraced` of its `cvs`), whether or not the exception is
+  reachable: the
   exception collector frees the dead ones independently (below), and
   the next GC collection their objects.
 
@@ -6669,8 +6683,8 @@ it. `gcnew` (constant expressions, eager segments, and since M13
 `swashm_newarray`) never collects: it claims what its object needs, or
 returns 0.
 
-**Fuel** (§6.6's rows; `SWASHM_FUELVERSION` stays 1, since every row
-is new and charged only by GC instructions):
+**Fuel** (§6.6's rows; `SWASHM_FUELVERSION` stayed 1 in M11, since
+every row was new and charged only by GC instructions):
 - every GC instruction costs 1, as any instruction;
 - an allocation: + its bytes / 32, charged before it writes;
 - `array.fill`, `array.copy`, `array.init_data`, `array.init_elem`:
@@ -6692,7 +6706,10 @@ rules: every header names a record start, every object fits, the walk
 ends exactly at `ext`; every traced field, root, global, table element,
 span word and exception payload slot of a traced type is null, an i31,
 a host word, a box's or an object start (a bitmap of starts built in the
-reserve); the region's end is the claim's. The reserve holds nothing
+reserve); the region's end is the claim's. Which payload slots and
+waiting arguments are of a traced type it works out from the types' `vals`
+(`gcverifytraced`), not with the collectors' `cvgctraced`, whose mistakes
+it is there to find. The reserve holds nothing
 between marks (each mark rebuilds it; ASan builds poison it then), and
 the freed space past `ext` holds old bytes no word reaches, which the
 handlers' bump overwrites: neither has anything to check (review
@@ -7286,8 +7303,8 @@ young, a payload holding one has `exnyoung`. Each store form:
   allocated exception's traced payload, as a major does. Exceptions are
   few and short-lived; a per-exception list would be unbounded.
 
-**Fuel** (§6.6's rows; `SWASHM_FUELVERSION` stays 1: GC fuel was never
-released as frozen, and only GC modules pay any of it): a barrier
+**Fuel** (§6.6's rows; `SWASHM_FUELVERSION` stayed 1 in M12: GC fuel was
+never released as frozen, and only GC modules pay any of it): a barrier
 costs nothing beyond its instruction's 1; a minor collection's work /
 8 is debt, as a major's, paid by the allocating instruction's debt path,
 or, after a bulk op's request, by that op's rerun, whose charge
@@ -15614,3 +15631,18 @@ Additions from the review of this design, binding on implementers:
     clearing `t->last` in `xrefmatall` (a `nullref` alias as a block's
     result gets there too) nor copying before the charge (the call's
     collections come first) is enough. `tests/wast/gc/brmap.wast`.
+  - **References into a type's own rec group weren't traced**, since M11.
+    The registry keeps them by position (`CV_REC`, §4.3), and the
+    collectors asked `cvgctraced` about that form, which said no. So
+    these kept their old words when their objects moved: an exception's
+    payload, when its tag's type is in a rec group with the payload's
+    types, as compilers write them; the arguments of a call stopped at a
+    function's entry; and those of a host function that yields after a
+    nested call has collected. A module could turn that into an
+    `externref` of its choice. Now `CanonType.cvs` has the ids, for 8
+    bytes a value, and the collectors read only that. The heap verifier
+    shared the mistake, so no stress mode noticed; it now reads `vals`
+    its own way (`gcverifytraced`), and fails on the old collectors. The
+    words count as roots, hence `SWASHM_FUELVERSION` 2, but no digest
+    moved. `tests/wast/gc/recgroup.wast`, and `test_ownrec` in
+    `tests/api.c`.

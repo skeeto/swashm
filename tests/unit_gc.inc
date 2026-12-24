@@ -1276,7 +1276,7 @@ static void unit_gcremembered()
     static CanonType *self;
     static swashm_Tag tag;
     type.magic = M_TYPE;  type.kind = DT_FUNC;  type.nparams = 1;
-    type.pslots = 1;  type.vals = vals;  type.store = s;
+    type.pslots = 1;  type.vals = type.cvs = vals;  type.store = s;
     self = &type;  type.supers = &self;
     tag.magic = M_TAG;  tag.type = &type;  tag.store = s;
     u64 d = gcnew(s, gu.node, 0);
@@ -1703,6 +1703,7 @@ static void unit_gcframes()
         t->magic  = M_TYPE;
         t->kind   = DT_FUNC;
         t->vals   = vals[i];
+        t->cvs    = vals[i];
         t->sig    = sigs[i];
         t->store  = s;
         self[i]   = t;
@@ -1923,6 +1924,7 @@ static void unit_gcexn()
     type.nparams = 1;
     type.pslots  = 1;
     type.vals    = vals;
+    type.cvs     = vals;
     type.store   = s;
     self         = &type;
     type.supers  = &self;

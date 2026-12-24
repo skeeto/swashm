@@ -62,7 +62,7 @@ extern "C" {
 #endif
 
 #define SWASHM_VERSION      "0.5.0"
-#define SWASHM_FUELVERSION  1                       // the fuel cost schedule
+#define SWASHM_FUELVERSION  2                       // the fuel cost schedule
 #define SWASHM_FUELMAX      0x4000000000000000LL    // 2^62, "unlimited" fuel
 
 // Signed size, as ptrdiff_t, without including a system header.
@@ -639,7 +639,8 @@ swashm_FuncType *swashm_importtype(swashm_Store *, swashm_Module *,
 //   v128       two slots holding the 16-byte LE image: copy with memcpy
 //   funcref    a swashm_Func pointer converted to an integer, or 0;
 //              also nullfuncref (always 0) and concrete (ref null? $t)
-//   externref  an externref word (swashm_externref)
+//   externref  an externref word (swashm_externref), whose payload is
+//              a handle from a module: check it, don't just follow it
 //   exnref     an exnref word (3.0)
 //   GC types   a GC word (see "GC"), valid until Wasm next runs in the
 //              store unless rooted

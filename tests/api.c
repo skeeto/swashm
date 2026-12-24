@@ -368,9 +368,9 @@ static int failures;
 #define COUNT(a)  ((swashm_Size)(sizeof(a) / sizeof(*(a))))
 
 static char permmem[1<<21];
-// 112 MiB (M11, M13, M16): a store whose modules have a struct or array
+// 120 MiB (M11, M13, M16): a store whose modules have a struct or array
 // type claims a cage's pad and reserve (about 87 KB) at instantiation.
-static char poolmem[112<<20];
+static char poolmem[120<<20];
 static swashm_Size poolused;
 
 static swashm_Arena region(swashm_Size len)
@@ -3942,6 +3942,126 @@ static void test_m12need(void)
     res = m9call(x, inst, "first", &arg, 1, &out);
     EXPECT(res.status==SWASHM_OK && out.as.i32==5);
     swashm_unroot(s, root);
+}
+
+// Values of a function type that refers to its own rec group (the review
+// of 2026-12-23): GC references that wait in a call stopped at its
+// entry, in a host call that yields, and in an exception the host made,
+// while other calls collect. ownrec.wat:
+//   (rec (type $s (struct (field i32)))
+//        (type $f (func (param (ref null $s)) (result i32)))
+//        (type $e (func (param (ref null $s)))))
+//   (type $junk (array i32))
+//   (import "env" "h" (func $h (type $f)))  (tag (export "e") (type $e))
+//   "make" v: a dead $junk, then struct.new $s v; "churn": 1.25 MiB of
+//   $junk, every element 0x55555, so that a stale word reads that;
+//   "get" (type $f): its argument's field; "via": $h of its argument.
+static unsigned char ownrecwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x24, 0x05, 0x4e,
+    0x03, 0x5f, 0x01, 0x7f, 0x00, 0x60, 0x01, 0x63, 0x00, 0x01, 0x7f, 0x60,
+    0x01, 0x63, 0x00, 0x00, 0x5e, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x63,
+    0x00, 0x60, 0x00, 0x00, 0x60, 0x01, 0x63, 0x00, 0x01, 0x7f, 0x02, 0x09,
+    0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x68, 0x00, 0x01, 0x03, 0x05, 0x04,
+    0x04, 0x05, 0x01, 0x06, 0x0d, 0x03, 0x01, 0x00, 0x02, 0x07, 0x20, 0x05,
+    0x01, 0x65, 0x04, 0x00, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x00, 0x01, 0x05,
+    0x63, 0x68, 0x75, 0x72, 0x6e, 0x00, 0x02, 0x03, 0x67, 0x65, 0x74, 0x00,
+    0x03, 0x03, 0x76, 0x69, 0x61, 0x00, 0x04, 0x0a, 0x44, 0x04, 0x12, 0x00,
+    0x41, 0xd5, 0xaa, 0x15, 0x41, 0xe4, 0x00, 0xfb, 0x06, 0x03, 0x1a, 0x20,
+    0x00, 0xfb, 0x00, 0x00, 0x0b, 0x1f, 0x01, 0x01, 0x7f, 0x03, 0x40, 0x41,
+    0xd5, 0xaa, 0x15, 0x41, 0xe8, 0x07, 0xfb, 0x06, 0x03, 0x1a, 0x20, 0x00,
+    0x41, 0x01, 0x6a, 0x22, 0x00, 0x41, 0xc0, 0x02, 0x49, 0x0d, 0x00, 0x0b,
+    0x0b, 0x08, 0x00, 0x20, 0x00, 0xfb, 0x02, 0x00, 0x00, 0x0b, 0x06, 0x00,
+    0x20, 0x00, 0x10, 0x00, 0x0b,
+};
+
+static swashm_Store    *ownrecstore;
+static swashm_Exec     *ownrecx2;       // another exec
+static swashm_Instance *ownrecinst;
+static swashm_Tag      *ownrectag;
+static swashm_Val       ownrecarg;      // $h's argument when called
+static int              ownrecwant;     // and its field
+
+static int ownrecget(swashm_Exec *x, swashm_Val v)
+{
+    swashm_Val    out = i32v(0);
+    swashm_Result r   = m9call(x, ownrecinst, "get", &v, 1, &out);
+    EXPECT(r.status == SWASHM_OK);
+    return out.as.i32;
+}
+
+static void ownrecchurn(swashm_Exec *x)
+{
+    swashm_Result r = swashm_call(x, exportfunc(ownrecinst, "churn"),
+                                  0, 0, 0, 0);
+    EXPECT(r.status == SWASHM_OK);
+}
+
+// Collects under its argument and an exception that holds it, yields,
+// and when resumed returns the argument's field.
+static int ownrechost(swashm_Call *call)
+{
+    swashm_Val v = ownrecarg;
+    if (call->resumed) {
+        v.as.ref = call->slots[0];
+        call->slots[0] = (unsigned)ownrecget(call->exec, v);
+        return SWASHM_OK;
+    }
+    unsigned long long e = swashm_newexn(ownrecstore, ownrectag, &v, 1);
+    ownrecchurn(call->exec);
+    EXPECT(e && swashm_exnargs(ownrecstore, e, &v, 1)==1);
+    EXPECT(ownrecget(call->exec, v) == ownrecwant);
+    return SWASHM_YIELDED;
+}
+
+static void test_ownrec(void)
+{
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Module *m = load(ownrecwasm, COUNT(ownrecwasm));
+    if (!m) {
+        return;
+    }
+    swashm_Arena  r = region(8<<20);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = s ? swashm_newexec(s, 0) : 0;
+    ownrecstore = s;
+    ownrecx2    = s ? swashm_newexec(s, 0) : 0;
+    EXPECT(x && ownrecx2);
+    if (!x || !ownrecx2) {
+        return;
+    }
+    swashm_FuncType *t   = swashm_importtype(s, m, 0);
+    swashm_Func     *h   = swashm_newfunc(s, t, ownrechost, 0);
+    swashm_Extern    imp = ext(SWASHM_EXTERN_FUNC, h);
+    swashm_Result    res = swashm_instantiate(x, m, &imp, 1);
+    EXPECT(h && res.status==SWASHM_OK && res.instance);
+    if (!res.instance) {
+        return;
+    }
+    ownrecinst = res.instance;
+    ownrectag  = swashm_export(ownrecinst, S("e")).as.tag;
+
+    // Three calls that stop with the argument in their hands: at the
+    // entry of a Wasm function, and in $h, called by Wasm and by us
+    swashm_Func *funcs[3] = {
+        exportfunc(ownrecinst, "get"), exportfunc(ownrecinst, "via"), h,
+    };
+    for (int i = 0; i < 3; i++) {
+        ownrecwant = 42 + i;
+        swashm_Val v   = i32v(ownrecwant);
+        swashm_Val out = i32v(0);
+        res = m9call(x, ownrecinst, "make", &v, 1, &ownrecarg);
+        EXPECT(res.status == SWASHM_OK);
+        swashm_setfuel(x, i ? SWASHM_FUELMAX : 0);
+        res = swashm_call(x, funcs[i], &ownrecarg, 1, &out, 1);
+        EXPECT(res.status == (i ? SWASHM_YIELDED : SWASHM_OUTOFFUEL));
+        EXPECT(res.resumable);
+        ownrecchurn(ownrecx2);
+        swashm_setfuel(x, SWASHM_FUELMAX);
+        res = swashm_resume(x);
+        EXPECT(res.status==SWASHM_OK && out.as.i32==ownrecwant);
+    }
 }
 
 // Only a module that can make GC words fixes a store's mode (fix design
@@ -7657,6 +7777,7 @@ int main(void)
     test_m11mix();
     test_m12();
     test_m12need();
+    test_ownrec();
     test_m13();
     test_m14();
     test_m16();

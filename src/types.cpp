@@ -233,6 +233,7 @@ static CanonType *cvtype(swashm_Store *s, u64 cv)
 // vtgctraced for a canonical value type in s (M11).
 static b32 cvgctraced(swashm_Store *s, u64 cv)
 {
+    affirm(!(cv & CV_REC));
     if ((cv & 0xff) == VT_CONCRETE) {
         CanonType *c = cvtype(s, cv);
         return c && (c->kind==DT_STRUCT || c->kind==DT_ARRAY);
@@ -1418,7 +1419,7 @@ static iz canonsize(i32 ntypes, i32 nvals, i32 displays)
 {
     return ntypes*((iz)sizeof(CanonType) + 8) +
            displays*(iz)sizeof(CanonType *) + ntypes*8 +
-           2*nvals*(iz)sizeof(u64) + 2*ntypes*8;
+           3*nvals*(iz)sizeof(u64) + 3*ntypes*8;
 }
 
 // byid's growth when n more types arrive: canonnew's doubling, every
@@ -1524,6 +1525,7 @@ static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
         t->supers[t->depth] = t;
 
         t->vals = (u64 *)canontake(a, nv*(iz)sizeof(u64));
+        t->cvs  = (u64 *)canontake(a, nv*(iz)sizeof(u64));
         t->sig  = (swashm_Type *)canontake(a, nv*(iz)sizeof(swashm_Type));
         for (i32 i = 0; i < nv; i++) {
             u64 cv = canonval(f, k, i);
@@ -1532,7 +1534,8 @@ static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
                 cv = (cv & ~(u64)CV_REC & 0xffffffff) |
                      (u64)(first + (u32)(cv>>CV_INDEX))<<CV_INDEX;
             }
-            t->sig[i] = cvpublic(cv & ~(u64)CV_MUT);
+            t->cvs[i] = cv & ~(u64)CV_MUT;
+            t->sig[i] = cvpublic(t->cvs[i]);
             i32 width = vtwidth((u32)cv);
             u32 code  = (u32)(cv & 0xff);
             if (t->kind != DT_FUNC) {

@@ -996,7 +996,13 @@ struct CanonType {              // one canonical defined type, per store
     i32           pslots, rslots;   // slot counts, v128 counted twice
     u64          *vals;         // canonical value types, params then
                                 //   results; the fields' storage types
-                                //   with CV_MUT for DT_STRUCT, DT_ARRAY
+                                //   with CV_MUT for DT_STRUCT, DT_ARRAY.
+                                //   A reference into the group is by
+                                //   position (CV_REC): compared, never
+                                //   resolved
+    u64          *cvs;          // the same as types of the store, for
+                                //   cvgctraced and the like: the
+                                //   group's own by id, no CV_MUT
     swashm_Type  *sig;          // the same in the public encoding, ids
                                 //   store-relative: swashm_signature's
     u64           hash;         // of the whole rec group
@@ -2477,10 +2483,13 @@ enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
 // translator's exact maps (CodeGc), the verifier and m->typepats.
 // cvgctraced likewise for a canonical value type in s, for the
 // collectors (exception payloads by tag type, globals, tables) and the
-// registration of globals and tables (gcroot). vtbarrier (M12): may a
-// value of type t be a young object's word, so that a store of it into
-// an object, a global or a table needs the write barrier? vtgctraced's
-// types but exn's; the translator picks the barrier forms by it.
+// registration of globals and tables (gcroot). Of a CanonType it takes
+// one of the cvs, never of the vals: a position names no type of s, and
+// a value taken for untraced keeps its old word when its object moves.
+// vtbarrier (M12): may a value of type t be a young object's word, so
+// that a store of it into an object, a global or a table needs the write
+// barrier? vtgctraced's types but exn's; the translator picks the
+// barrier forms by it.
 [[maybe_unused]] static b32 vtgctraced(swashm_Module *, ValType t);
 [[maybe_unused]] static b32 cvgctraced(swashm_Store *, u64 cv);
 [[maybe_unused]] static b32 vtbarrier(swashm_Module *, ValType t);

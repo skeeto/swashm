@@ -889,6 +889,14 @@ for a v128), and results go back in the same slots. The encoding is in
 f64 in all 64, functions as pointers, externrefs as
 `swashm_externref` words.
 
+Treat an externref's payload as an untrusted handle, such as an index
+into a table of yours that you check, not as a pointer to follow. Wasm
+can keep one past the life of what it named, or pass it where you expect
+another kind. And should a bug in swashm ever let a module make up a
+word, a checked handle limits the damage to what that module may use
+anyway. (Through 0.5.0 a module could: two faults in the garbage
+collector.)
+
 A host function reaches its caller's memory through the caller's
 instance. Treat every address from Wasm as untrusted, and check it
 against the memory's current size:

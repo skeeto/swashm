@@ -80,6 +80,7 @@ static void eutype(i32 i, i32 np, i32 nr, u64 *vals)
     t->nparams  = np;
     t->nresults = nr;
     t->vals     = eu.tvals[i];
+    t->cvs      = t->vals;
     t->sig      = eu.tsigs[i];
     t->store    = eu.s;
     t->supers   = eu.tptrs + i;
@@ -428,6 +429,7 @@ static void unit_exnheap()
         static swashm_Tag widetag;
         wide = eu.types[EU_T0];
         wide.vals    = widevals;
+        wide.cvs     = widevals;
         wide.nparams = SWASHM_MAXPARAMS;
         wide.pslots  = 2*SWASHM_MAXPARAMS;
         for (i32 j = 0; j < SWASHM_MAXPARAMS; j++) {

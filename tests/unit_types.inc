@@ -782,6 +782,7 @@ static void unit_cvsub()
     expect(map[1]->supers[0]==map[0] && map[4]->supers[1]==map[1]);
     swashm_Type pc = (u64)VT_CONCRETE | SWASHM_CONCRETE;
     expect(map[1]->vals[0] == ((u64)VT_CONCRETE | CV_REC | 1ull<<CV_INDEX));
+    expect(map[1]->cvs[0] == (VT_CONCRETE | (u64)map[2]->id<<CV_INDEX));
     expect(map[1]->sig[0] == (pc | SWASHM_NONNULL | (u64)map[2]->id<<32));
     expect(map[4]->vals[0] == (VT_CONCRETE | (u64)map[2]->id<<CV_INDEX));
     expect(canonsub(map[4], map[0]) && canonsub(map[4], map[1]));

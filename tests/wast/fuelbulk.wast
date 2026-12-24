@@ -1,5 +1,5 @@
 ;; fuelbulk.wast: every bulk operation's dynamic charge (§6.6,
-;; SWASHM_FUELVERSION 1)
+;; SWASHM_FUELVERSION 2)
 ;;
 ;; As in fuel.wast, each export measures one callee by two swashm.fuel
 ;; reads around it. A callee is its instructions, 4: three operands and
