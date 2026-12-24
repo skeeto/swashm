@@ -1119,6 +1119,7 @@ struct Regs {                   // an activation's saved state
 struct Activation {             // one nested run() activation
     Regs             outer;     // the outer activation at its host call
     swashm_Func     *host;      // the host function in between
+    u64              had;       //   and its ExecObj.had
     u64              kept;      // 3.0: an exnref word, no part of this
                                 //   activation (ExecObj.nkept)
 };
@@ -1794,6 +1795,12 @@ struct ExecObj {
                                 //   until the outermost call ends. While
                                 //   the exec runs, 0 if there is any fuel
                                 //   (payowed)
+    u64              had;       // the fuel there would be if the host
+                                //   function now running had cost nothing
+                                //   yet, mod 2^64: what there was at its
+                                //   call, what the debug hook has brought
+                                //   since, and what its nested calls owe.
+                                //   For need (callhostfn)
 };
 
 }   // namespace swashm_internal

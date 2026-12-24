@@ -680,6 +680,14 @@ static void execreset(swashm_Exec *x)
     x->owed     = 0;
 }
 
+// Add n to x->had, that of the bottom activation's host function: the only
+// one that a resume runs again.
+static void addhad(swashm_Exec *x, i64 n)
+{
+    u64 *had = x->depth>1 ? &x->acts[0].had : &x->had;
+    *had += (u64)n;
+}
+
 // Pay what x owes for nested calls (x->owed, runpay in api.cpp), as far as
 // the fuel goes. Fuel comes in by swashm_setfuel alone, so that calls this
 // while x runs, for the host functions and the debug hook, and
@@ -691,6 +699,7 @@ static void payowed(swashm_Exec *x)
     i64 n = x->owed<x->fuel ? x->owed : x->fuel;
     x->fuel -= n;
     x->owed -= n;
+    addhad(x, -n);
     STEPADD(debt, -n);
 }
 
@@ -1503,7 +1512,7 @@ static swashm_Result runresult(swashm_Exec *x, i32 st)
         }
         break;
     case SWASHM_OUTOFFUEL:
-        r.need = x->need + x->owed;
+        r.need = satfuel(x->need, x->owed);
         [[fallthrough]];
     case SWASHM_INTERRUPTED:
     case SWASHM_YIELDED:

@@ -3222,6 +3222,7 @@ static int unit_hostm10(swashm_Call *call)
     case 4:
         x->noresume = 1;
         x->fuel     = 0;
+        x->had      = 0;                    // no rerun to pay for
         x->need     = 1;
         return SWASHM_OUTOFFUEL;
     case 5:

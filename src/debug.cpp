@@ -73,6 +73,7 @@ static i32 dbgcall(swashm_Exec *x, swashm_DebugEvent *e, u64 *payload)
     x->dbgev  = e;
     x->dbgpay = payload;
     u32 lock  = s->magic;
+    i64 net   = x->fuel - x->owed;
     gcleave(x);
     s->magic  = M_DEBUGLOCK;
     STEPLEAVE;
@@ -80,6 +81,7 @@ static i32 dbgcall(swashm_Exec *x, swashm_DebugEvent *e, u64 *payload)
     STEPENTER;
     s->magic  = lock;
     gcenter(x);
+    addhad(x, x->fuel - x->owed - net);     // what it brought
     x->dbgev  = 0;
     x->dbgpay = 0;
     if (r == SWASHM_DEBUG_SUSPEND) {

@@ -7,6 +7,6 @@
     "1000"
   ],
   "trap": true,
-  "stderr": "swashm-wasi: out of fuel (the next step needs 400)\n",
+  "stderr": "swashm-wasi: out of fuel (the next step needs 402)\n",
   "wasmtime": false
 }

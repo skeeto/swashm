@@ -699,8 +699,9 @@ int swashm_trap(swashm_Call *, swashm_Str message);
 
 // Consume fuel for host work. Returns SWASHM_OK, or consumes nothing and
 // returns SWASHM_OUTOFFUEL, which the host function should return at
-// once; it is called again after a refuel and resume, so it should
-// charge before doing anything with effects.
+// once; it is called again after a refuel and resume, and pays again from
+// its start (swashm_Result.need), so it should charge before doing
+// anything with effects.
 int swashm_charge(swashm_Call *, long long fuel);
 
 
@@ -762,7 +763,15 @@ typedef struct {
                                     //   in its search, with nothing left,
                                     //   for what that owes so far, then
                                     //   for its landing, which is paid
-                                    //   whole or not at all)
+                                    //   whole or not at all). A resumable
+                                    //   stop in a host function needs what
+                                    //   that has spent, too, as it runs
+                                    //   again from its start: with need it
+                                    //   gets past the step if it does the
+                                    //   same again (doc/embedding.md has
+                                    //   more on one that sets the fuel). 0
+                                    //   if it stopped by itself, with
+                                    //   nothing to pay
     swashm_Str         message;     // static, or a host's trap text that
                                     //   lives until the exec runs again
     swashm_Instance   *instance;    // instantiate: the instance, also when

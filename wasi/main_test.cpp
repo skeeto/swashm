@@ -70,7 +70,8 @@ struct Os {
     Inode *stdio[3];
     Open  *opens;
     i32    nopens;
-    i32    live;                    // handles open, stdio aside
+    i32    live;                    // handles open, stdio aside,
+    i32    streams;                 //   and of those, directory streams
     u64    lastino;
     u64    clock;                   // monotonic ns
     u64    rng;
@@ -607,6 +608,7 @@ static Dir os_opendir(Os *os, iz h)
         s->ents[i++] = e;
     }
     os->live++;                     // a stream counts as a handle
+    os->streams++;
     r.d = s;
     return r;
 }
@@ -633,6 +635,7 @@ static void os_closedir(Os *os, OsDir *s)
     }
     s->next = -1;
     os->live--;
+    os->streams--;
 }
 
 static Handle os_stdio(Os *os, i32 fd)
@@ -1127,10 +1130,12 @@ static void closeall(Fixture *t)
 static i64 runargs(Fixture *t, Arena a, Str *argv, i32 argc)
 {
     // On failure run() leaves to the process exit what it opened: close
-    // those handles here, all of them past the fixture's own
-    Os  *os     = t->os;
-    i32  nopens = os->nopens;
-    b32 *was    = alloc<b32>(&a, OPENMAX+8);
+    // those handles here, all of them past the fixture's own, and count
+    // the directory streams as closed
+    Os  *os      = t->os;
+    i32  nopens  = os->nopens;
+    i32  streams = os->streams;
+    b32 *was     = alloc<b32>(&a, OPENMAX+8);
     for (i32 h = 0; h < nopens; h++) {
         was[h] = os->opens[h].live;
     }
@@ -1146,6 +1151,8 @@ static i64 runargs(Fixture *t, Arena a, Str *argv, i32 argc)
             os_close(os, h);
         }
     }
+    os->live   -= os->streams - streams;
+    os->streams = streams;
     return r;
 }
 
@@ -1202,6 +1209,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/ops.wasm",    {dap_ops,    countof(dap_ops)}},
         {"prog/mounts.wasm", {dap_mounts, countof(dap_mounts)}},
         {"prog/deep.wasm",   {dap_deep,   countof(dap_deep)}},
+        {"prog/walk.wasm",   {dap_walk,   countof(dap_walk)}},
         {"prog/stdio.wasm",  {dap_stdio,  countof(dap_stdio)}},
         {"prog/create.wasm", {dap_create, countof(dap_create)}},
         {"prog/args.wasm",   {dap_args,   countof(dap_args)}},
@@ -2125,7 +2133,8 @@ struct Run {
 };
 
 // Run a program on /mount/many, begun with this much fuel, and then at each
-// stop given as much as the next step needs.
+// stop given what the next step needs, no more. What it had left counts, and
+// so does the refund of a call that runs again.
 static Run runfuel(Fixture *t, Str wasm, i64 fuel)
 {
     Run     run   = {};
@@ -2155,9 +2164,9 @@ static Run runfuel(Fixture *t, Str wasm, i64 fuel)
     run.fuel  = o.fuel;
     r = runslices(&p, swashm_call(p.exec, start.as.func, 0, 0, 0, 0));
     while (r.status==SWASHM_OUTOFFUEL && r.resumable && run.stops<10000) {
-        run.fuel += r.need;
+        run.fuel += r.need - swashm_fuel(p.exec);
         run.stops++;
-        swashm_setfuel(p.exec, swashm_fuel(p.exec) + r.need);
+        swashm_setfuel(p.exec, r.need);
         r = runslices(&p, swashm_resume(p.exec));
     }
     expect(r.status, SWASHM_OK);
@@ -3365,7 +3374,7 @@ static void testdap(Fixture *t)
 {"command":"launch","arguments":{"program":"prog/grow.wasm","mounts":["prog"],"noDebug":true,"fuel":1000}}
 {"command":"configurationDone"}
 )J", R"J(
-{"event":"output","body":{"output":"swashm-wasi: out of fuel (the next step needs 400)\n*"}}
+{"event":"output","body":{"output":"swashm-wasi: out of fuel (the next step needs 402)\n*"}}
 {"event":"exited","body":{"exitCode":134}}
 )J");
 
@@ -3657,7 +3666,25 @@ static void testdap(Fixture *t)
 {"command":"launch","arguments":{"program":"prog/reads.wasm","noDebug":true,"fuel":6556805}}
 {"command":"configurationDone"}
 )J", R"J(
-{"event":"output","body":{"category":"stderr","output":"swashm-wasi: out of fuel (the next step needs 32768)*"}}
+{"event":"output","body":{"category":"stderr","output":"swashm-wasi: out of fuel (the next step needs 32770)*"}}
+{"event":"exited","body":{"exitCode":134}}
+)J");
+
+    // A slice that ends on the way to a cookie: the entries counted by then
+    // aren't paid for again, so what the call needs is without them
+    mkmany(t, "mount/many/", 1000, 4);
+    dap("noDebug, a slice ends in a walk, fuel exact", "", R"J(
+{"command":"launch","arguments":{"program":"prog/walk.wasm","mounts":["/mount/many"],"noDebug":true,"fuel":4194754}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    dap("noDebug, out of fuel in a walk", "", R"J(
+{"command":"launch","arguments":{"program":"prog/walk.wasm","mounts":["/mount/many"],"noDebug":true,"fuel":4194554}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"output","body":{"category":"stderr","output":"swashm-wasi: out of fuel (the next step needs 4)*"}}
 {"event":"exited","body":{"exitCode":134}}
 )J");
 
@@ -3716,7 +3743,7 @@ static void testdap(Fixture *t)
 {"event":"stopped","body":{"reason":"exception","description":"out of fuel: the next step needs 2050"}}
 {"command":"continue","success":true}
 !{"event":"stopped"}
-{"event":"output","body":{"category":"stderr","output":"swashm-wasi: out of fuel (the next step needs 2048)*"}}
+{"event":"output","body":{"category":"stderr","output":"swashm-wasi: out of fuel (the next step needs 2050)*"}}
 {"event":"exited","body":{"exitCode":134}}
 )J");
 

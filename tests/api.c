@@ -8,8 +8,9 @@
 // exceptions (3.0, M10), region sizing (§3.8), debugging (M14) with
 // suspension at debug stops and the GC object readers (M16), the load
 // scratch bound (M16), what collections cost a call that fails (debt)
-// and one whose room other execs take (starve), i32s in raw slots
-// (hostslots), and every function's misuse
+// and one whose room other execs take (starve), what a stop in a host
+// function needs (need), i32s in raw slots (hostslots), and every
+// function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
@@ -2459,6 +2460,7 @@ enum { OWNBIG = 600 };              // more slots than x's stack has
 static int                ownact;
 static int                ownkind;      // fail's argument
 static int                ownstatus;    //   and the status it ends with
+static long long          ownhad;       // the fuel ownhost began with
 static swashm_Store      *ownstore;
 static swashm_Module     *ownmod;
 static swashm_Module     *ownhuge;      // more memory than the region
@@ -2547,6 +2549,7 @@ static int ownhost(swashm_Call *call)
     swashm_Exec  *x   = call->exec;
     swashm_Val    arg = i32v(ownkind);
     swashm_Result r;
+    ownhad = swashm_fuel(x);
     if (ownact==OWN_SWALLOW && call->nresults) {
         call->slots[0] = 1;                 // no function
         return SWASHM_OK;
@@ -2676,7 +2679,8 @@ static void test_own(void)
             EXPECT(n==2 && fr[0].func==(f==ref ? hr : h) && fr[1].func==f);
             EXPECT(streq(res.message, cases[k].message));
             EXPECT(want!=SWASHM_TRAP || res.trap==SWASHM_TRAP_HOST);
-            EXPECT(want!=SWASHM_OUTOFFUEL || res.need==5000);
+            EXPECT(want!=SWASHM_OUTOFFUEL ||
+                   res.need==5000+ownhad-swashm_fuel(x));   // fail's, too
         } else {
             EXPECT(n>2 && n<=COUNT(fr) && fr[0].func!=h);
             EXPECT(n>2 && fr[n-2].func==h && fr[n-1].func==f);
@@ -2974,7 +2978,8 @@ static void test_left(void)
         {"(T3)",  SWASHM_TRAP, SWASHM_TRAP_UNREACHABLE, 0, 3,
          "unreachable"},
         {"(T)",   SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 4, "own"},
-        {"(F)",   SWASHM_OUTOFFUEL, 0, 5000, 4, "out of fuel"},
+        // (a charge of 5000, and 1 for the nested go's call of h again)
+        {"(F)",   SWASHM_OUTOFFUEL, 0, 5001, 4, "out of fuel"},
         {"(E)",   SWASHM_TRAP, SWASHM_TRAP_HOST, 0, 4,
          "host function threw an invalid exception"},
         {"(X)",   SWASHM_EXCEPTION, 0, 0, 4, "uncaught exception"},
@@ -5655,8 +5660,9 @@ static void test_search(void)
 
     // A nested call's throw pays the same. Its stop is final, so if the
     // host function passes it on, the resume runs all of that call again,
-    // and if it doesn't, its caller goes on with what is left, nothing.
-    // The resume first pays for what was searched, and wasn't paid
+    // and needs what it cost, too, and if it doesn't, its caller goes on
+    // with what is left, nothing. The resume first pays for what was
+    // searched, and wasn't paid
     long long above = XS_RUN(0) + XS_HOST;
     long long after = XS_CATCH(0) + XS_ID;
     xs.n = 4;
@@ -5667,7 +5673,8 @@ static void test_search(void)
         xsreset(XS_PASS);
         res = xscall(x, 0, 1, above + XS_RUN(4)+k);
         EXPECT(res.status==SWASHM_OUTOFFUEL && res.resumable);
-        EXPECT(res.need==need && swashm_fuel(x)==left && xs.calls==1);
+        EXPECT(res.need == need + XS_RUN(4)+k-left + owed);
+        EXPECT(swashm_fuel(x)==left && xs.calls==1);
         EXPECT(xs.nested.status==SWASHM_OUTOFFUEL && !xs.nested.resumable);
         EXPECT(xs.nested.need==need && xs.fuel==left);
         swashm_setfuel(x, 1000);
@@ -11018,6 +11025,367 @@ static void test_debt(void)
     }
 }
 
+// A stop in a host function: the resume runs the function again from its
+// start, so the stop's need is also what that has cost until then. With
+// just its need each time, the call gets past where it stopped if the
+// function does the same again, and nothing is left there (design §7.5).
+// Up to 0.5.0 need was the step's alone, and a host function that charged
+// twice stopped at the second charge for ever. The module is test_debt's,
+// whose "loop" n i calls h(i), h(i+8) and so on: here only h(0) to h(2) do
+// something, so "loop" n 3 is Wasm that runs for a while.
+enum {                              // what they do, with a number n:
+    ND_END,
+    ND_CHARGE,                      // swashm_charge of n
+    ND_NEVER,                       // ... of more than there can be
+    ND_ARRAY,                       // swashm_newarray of n bytes
+    ND_WASM,                        // a nested call: "loop" n 3
+    ND_NEST,                        // ... "loop" 1 n, that is h(n)
+    ND_BIG,                         // ... "big" n
+    ND_THROW,                       // ... test_search's f(n), which throws
+    ND_OWN,                         // ... "loop" 3 3 on n units of its own
+    ND_SIDE,                        // ... "loop" n 3 on an exec without fuel
+    ND_ADD,                         // n more units, or -n fewer
+    ND_SET,                         // n units, whatever it had
+    ND_STOP,                        // a bare SWASHM_OUTOFFUEL
+    ND_MAY  = 64                    // flag: goes on if it fails
+};
+
+typedef struct {
+    int kind;
+    int n;
+} NdStep;
+
+enum {                              // what to expect of a case:
+    ND_EXACT = 1,                   // each need is just enough, at least
+                                    //   once h(0) has all that it takes off
+    ND_OWES  = 2,                   //   but may shrink: a debt counts twice,
+                                    //   to pay it and to run into it again
+    ND_LIVE  = 4,                   // it collects, with 20,000 structs live
+    ND_TAKEN = 8,                   //   each time, since side takes the room
+    ND_NOEND = 16                   // h(0) stops on its own account
+};
+
+static struct {
+    NdStep       steps[3][4];       // h(i)'s are steps[i], and h()'s steps[0]
+    int          how;
+    swashm_Func *loop;
+    swashm_Func *big;
+    swashm_Func *f;                 // test_search's
+    swashm_Type  bytes;             // (ref null $b)
+    swashm_Exec *side;
+    int          stopped;           // is it h(0) that stopped?
+    long long    want;              //   and if at a charge of its own, what
+                                    //   it needs by the fuel it saw, unless
+                                    //   it owes any
+    int          nofuel;            // the debug hook's events
+} nd;
+
+static int ndcall(swashm_Exec *x, swashm_Func *f, int n, int arg)
+{
+    swashm_Val    args[2] = {i32v(n), i32v(arg)};
+    swashm_Result r       = swashm_call(x, f, args, f==nd.big ? 1 : 2, 0, 0);
+    if (r.resumable) {
+        swashm_abandon(x);
+    }
+    return r.status;
+}
+
+static int ndstep(swashm_Call *call, NdStep s)
+{
+    swashm_Exec *x   = call->exec;
+    long long    had = swashm_fuel(x);
+    swashm_Val   args[3];
+    int          status;
+    switch (s.kind & ~ND_MAY) {
+    case ND_CHARGE:
+        return swashm_charge(call, s.n);
+    case ND_NEVER:
+        return swashm_charge(call, LLONG_MAX);
+    case ND_ARRAY:
+        return swashm_newarray(call, nd.bytes, s.n).status;
+    case ND_WASM:
+        return ndcall(x, nd.loop, s.n, 3);
+    case ND_NEST:
+        return ndcall(x, nd.loop, 1, s.n);
+    case ND_BIG:
+        return ndcall(x, nd.big, s.n, 0);
+    case ND_THROW:
+        args[0] = i32v(s.n);
+        args[1] = i32v(0);
+        args[2] = i32v(0);
+        return swashm_call(x, nd.f, args, 3, args, 1).status;
+    case ND_OWN:
+        swashm_setfuel(x, s.n);
+        status = ndcall(x, nd.loop, 3, 3);
+        swashm_setfuel(x, had);
+        return status;
+    case ND_SIDE:
+        swashm_setfuel(nd.side, 0);
+        return ndcall(nd.side, nd.loop, s.n, 3);
+    case ND_ADD:
+        swashm_setfuel(x, had + s.n);
+        return SWASHM_OK;
+    case ND_SET:
+        swashm_setfuel(x, s.n);
+        return SWASHM_OK;
+    }
+    return SWASHM_OUTOFFUEL;
+}
+
+static int ndhost(swashm_Call *call)
+{
+    int       i   = call->nparams ? (int)call->slots[0] : 0;
+    long long had = swashm_fuel(call->exec);
+    nd.stopped |= !i;
+    for (int k = 0; i<3 && k<4 && nd.steps[i][k].kind; k++) {
+        NdStep s      = nd.steps[i][k];
+        int    status = ndstep(call, s);
+        if (status && !(s.kind & ND_MAY)) {
+            long long cost = had - swashm_fuel(call->exec);
+            nd.want = s.kind!=ND_CHARGE ? 0 : cost>0 ? s.n+cost : s.n;
+            return status;
+        }
+    }
+    nd.stopped &= !!i;
+    return SWASHM_OK;
+}
+
+static int ndhook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    if (e->event == SWASHM_EV_OUTOFFUEL) {
+        nd.nofuel++;
+        swashm_setfuel(e->exec, e->need);
+    }
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+// Resume x with just its need, each time, until it ends or needs nothing.
+// It gets on: where h(0) stops again it needs more, since it does and pays
+// for all that it did before, and then gets further. Returns the last
+// result, but with h(0)'s last need.
+static swashm_Result ndresume(swashm_Exec *x, swashm_Result r)
+{
+    long long need = 0;
+    for (int i = 0; r.resumable && r.need && i<200; i++) {
+        EXPECT(r.status==SWASHM_OUTOFFUEL && r.need>swashm_fuel(x));
+        if (nd.how & ND_TAKEN) {
+            swashm_setfuel(nd.side, DT_FUEL);
+            EXPECT(ndcall(nd.side, nd.big, 600000, 0) == SWASHM_OK);
+        }
+        if (nd.stopped) {
+            int more = r.need>need || (nd.how & (ND_OWES | ND_TAKEN));
+            EXPECT(more);
+            EXPECT(!(nd.how&ND_EXACT) || !nd.want || r.need==nd.want);
+            if (!more) {
+                break;                  // it never will
+            }
+            need = r.need;
+        }
+        swashm_setfuel(x, r.need);
+        r = swashm_resume(x);
+    }
+    EXPECT(!r.resumable || !r.need);    // it took 200 resumes at most
+    r.need = need;
+    return r;
+}
+
+// Did r, ndresume's, end as the case should, whose h(0) costs whole?
+static int ndended(swashm_Exec *x, swashm_Result r, long long whole)
+{
+    int ok = nd.how&ND_NOEND ? r.status==SWASHM_OUTOFFUEL && r.resumable
+                             : r.status==SWASHM_OK;
+    ok &= !(nd.how&ND_EXACT) || (r.need==whole && !swashm_fuel(x));
+    swashm_abandon(x);
+    return ok;
+}
+
+// f(1, 0) on fuel units, then as ndresume. The host calls h(0) with that,
+// and "loop" does.
+static swashm_Result ndrun(swashm_Exec *x, swashm_Func *f, long long fuel)
+{
+    swashm_Val args[2] = {i32v(f==nd.loop), i32v(0)};
+    nd.stopped = 0;
+    swashm_setfuel(x, fuel);
+    return ndresume(x, swashm_call(x, f, args, f==nd.loop ? 2 : 1, 0, 0));
+}
+
+static void test_need(void)
+{
+    static struct {
+        int    how;
+        NdStep steps[3][4];
+    } cases[] = {
+        {ND_EXACT, {{{ND_CHARGE, 10}, {ND_CHARGE, 20}}}},
+        {ND_EXACT, {{{ND_ARRAY, 320}, {ND_CHARGE, 20}}}},
+        {ND_EXACT, {{{ND_CHARGE, 5}, {ND_ARRAY, 320}, {ND_ARRAY, 640}}}},
+        {ND_EXACT, {{{ND_WASM, 3}, {ND_CHARGE, 20}}}},
+        {ND_EXACT, {{{ND_WASM, 2}, {ND_ARRAY, 320}, {ND_WASM, 2}}}},
+        {ND_EXACT, {{{ND_CHARGE, 5}, {ND_NEST, 1}, {ND_CHARGE, 5}},
+                    {{ND_CHARGE, 7}, {ND_NEST, 2}, {ND_ARRAY, 320}},
+                    {{ND_WASM, 2}, {ND_CHARGE, 9}}}},
+        // A failure that it goes on from, further each time
+        {ND_EXACT, {{{ND_WASM|ND_MAY, 3}, {ND_CHARGE, 20}}}},
+        // It sets the fuel: a budget for a nested call, and then its own
+        // back; some taken away, but at first more than it has, so that it
+        // stops there twice; some added, and more than it costs
+        {ND_EXACT, {{{ND_CHARGE, 10}, {ND_OWN, 500}, {ND_CHARGE, 20}}}},
+        {ND_EXACT, {{{ND_CHARGE, 10}, {ND_ADD, -6}, {ND_CHARGE, 20}}}},
+        {ND_EXACT, {{{ND_ADD, 4}, {ND_CHARGE, 10}, {ND_CHARGE, 20}}}},
+        {0,        {{{ND_ADD, 50}, {ND_CHARGE, 10}, {ND_CHARGE, 100}}}},
+        // It passes on what stopped a call on another exec or a budget of
+        // its own, or nothing. No fuel helps
+        {ND_NOEND, {{{ND_CHARGE, 10}, {ND_SIDE, 1}}}},
+        {ND_NOEND, {{{ND_CHARGE, 10}, {ND_OWN, 1}}}},
+        {ND_NOEND, {{{ND_CHARGE, 10}, {ND_STOP, 0}}}},
+        // Its nested call throws, and what the search costs past the fuel
+        // is owed, until the resume, or the fuel that h(0) adds (20 less
+        // than it then needs, which no failed call leaves)
+        {ND_EXACT|ND_OWES, {{{ND_THROW, 9}, {ND_CHARGE, 20}}}},
+        {ND_EXACT, {{{ND_THROW|ND_MAY, 9}, {ND_ADD, 40}, {ND_CHARGE, 60}}}},
+        // It collects, and can't pay for that at first
+        {ND_LIVE,  {{{ND_BIG, 600000}, {ND_CHARGE, 20}}}},
+        {ND_LIVE,  {{{ND_BIG|ND_MAY, 600000}, {ND_CHARGE, 20}}}},
+        {ND_LIVE,  {{{ND_CHARGE, 9}, {ND_NEST, 1}, {ND_CHARGE, 9}},
+                    {{ND_BIG, 600000}, {ND_CHARGE, 9}}}},
+    };
+    if (swashm_gcbytes(0, 0, 0) <= 0) {
+        return;
+    }
+    swashm_Module *m      = M16LOAD(debtwasm, 0, 0);
+    swashm_Module *search = LOAD(searchwasm);
+    swashm_Module *start  = LOAD(hoststartwasm);
+    swashm_Type    ti     = SWASHM_I32;
+    swashm_Config  conf;
+    memset(&conf, 0, sizeof(conf));
+    conf.gcmax = 1<<20;
+    swashm_Arena  mem = heapregion(12<<20);
+    swashm_Arena  reg = mem;
+    swashm_Store *s   = swashm_newstore(&reg, &conf);
+    swashm_Exec  *x   = s ? swashm_newexec(s, 0) : 0;
+    memset(&nd, 0, sizeof(nd));
+    nd.side = x ? swashm_newexec(s, 0) : 0;
+    EXPECT(m && search && start && nd.side);
+    if (!m || !search || !start || !nd.side) {
+        free(mem.beg);
+        return;
+    }
+    swashm_FuncType *th = swashm_newfunctype(s, &ti, 1, 0, 0);
+    swashm_FuncType *t0 = swashm_newfunctype(s, 0, 0, 0, 0);
+    swashm_Extern    h0 = ext(SWASHM_EXTERN_FUNC,
+                              swashm_newfunc(s, t0, ndhost, 0));
+    swashm_Extern    imports[2];
+    imports[0] = ext(SWASHM_EXTERN_FUNC, swashm_newfunc(s, th, ndhost, 0));
+    imports[1] = ext(SWASHM_EXTERN_TAG, swashm_newtag(s, th));
+    swashm_Func  *h = imports[0].as.func;
+    swashm_Result r = swashm_instantiate(x, search, imports, 2);
+    EXPECT(r.status == SWASHM_OK);
+    nd.f = exportfunc(r.instance, "f");
+    r = swashm_instantiate(x, m, imports, 1);
+    EXPECT(r.status == SWASHM_OK);
+    nd.loop  = exportfunc(r.instance, "loop");
+    nd.big   = exportfunc(r.instance, "big");
+    nd.bytes = swashm_storetype(s, m, 2, 1);
+    swashm_Val   a    = i32v(20000);
+    swashm_Func *keep = exportfunc(r.instance, "keep");
+    for (int i = 0; i < COUNT(cases); i++) {
+        int before = failures;
+        nd.how = cases[i].how;
+        memcpy(nd.steps, cases[i].steps, sizeof(nd.steps));
+        if (nd.how & ND_LIVE) {
+            swashm_setfuel(x, SWASHM_FUELMAX);
+            EXPECT(swashm_call(x, keep, &a, 1, 0, 0).status == SWASHM_OK);
+        }
+        r = ndrun(x, h, DT_FUEL);
+        long long whole = DT_FUEL - swashm_fuel(x);
+        EXPECT(!r.need);                // it had enough
+        swashm_abandon(x);
+
+        // Begun on nothing, on half of what h(0) costs, and on a unit less,
+        // then called by Wasm, and by a start function
+        EXPECT(ndended(x, ndrun(x, h, 0), whole));
+        EXPECT(ndended(x, ndrun(x, h, whole/2), whole));
+        EXPECT(ndended(x, ndrun(x, h, whole-1), whole));
+        EXPECT(ndended(x, ndrun(x, nd.loop, 0), whole));
+        nd.stopped = 0;
+        swashm_setfuel(x, 0);
+        r = ndresume(x, swashm_instantiate(x, start, &h0, 1));
+        EXPECT(ndended(x, r, whole));
+
+        // Though another exec takes the room that a nested call has made,
+        // each time, so that it has to collect again
+        if (nd.how & ND_LIVE) {
+            nd.how |= ND_TAKEN;
+            EXPECT(ndended(x, ndrun(x, h, 0), whole));
+        }
+        if (failures != before) {
+            fprintf(stderr, "api: need: case %d\n", i);
+        }
+    }
+
+    // What a debug hook brings to a nested call, a resume has to bring
+    // itself: here all of it at once. The second function first goes on
+    // from a call that found no room and couldn't pay for its collection,
+    // so the hook's first fuel for the next call goes there
+    NdStep hooked[][4] = {
+        {{ND_WASM, 3}, {ND_CHARGE, 20}},
+        {{ND_BIG|ND_MAY, 2000000}, {ND_WASM, 3}, {ND_CHARGE, 20}},
+    };
+    a = i32v(0);
+    for (int i = 0; i < COUNT(hooked); i++) {
+        memcpy(nd.steps[0], hooked[i], sizeof(hooked[i]));
+        long long whole = 0;
+        for (int k = 0; k < 3; k++) {   // then every object is old
+            swashm_setfuel(x, DT_FUEL);
+            r = swashm_call(x, h, &a, 1, 0, 0);
+            EXPECT(r.status == SWASHM_OK);
+            whole = DT_FUEL - swashm_fuel(x);
+        }
+        EXPECT(!i || whole>10000);
+        for (int less = 0; less < 2; less++) {
+            nd.nofuel = 0;
+            swashm_debughook(x, ndhook, 0);
+            swashm_setfuel(x, 0);
+            r = swashm_call(x, h, &a, 1, 0, 0);
+            EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable);
+            EXPECT(nd.nofuel>3 && r.need==whole && !swashm_fuel(x));
+            swashm_debughook(x, 0, 0);
+            swashm_setfuel(x, r.need - less);
+            r = swashm_resume(x);
+            EXPECT(r.status == (less ? SWASHM_OUTOFFUEL : SWASHM_OK));
+            EXPECT(less || !swashm_fuel(x));
+            swashm_abandon(x);
+        }
+    }
+
+    // No grant helps if it leaves itself too little, and need is always
+    // more than the last one, which it takes to have been spent
+    NdStep little[] = {{ND_SET, 10}, {ND_CHARGE, 20}, {ND_END, 0}};
+    memcpy(nd.steps, little, sizeof(little));
+    swashm_setfuel(x, 100);
+    r = swashm_call(x, h, &a, 1, 0, 0);
+    for (int i = 1; i < 5; i++) {
+        EXPECT(r.status==SWASHM_OUTOFFUEL && r.need==100+10*i);
+        swashm_setfuel(x, r.need);
+        r = swashm_resume(x);
+    }
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    r = swashm_resume(x);
+    EXPECT(r.status==SWASHM_OUTOFFUEL && r.need==SWASHM_FUELMAX+10);
+    swashm_abandon(x);
+
+    // need stays at the most it can say, though what a nested call has
+    // spent, and what it owes for its collection, come on top
+    NdStep never[] = {{ND_BIG|ND_MAY, 600000}, {ND_NEVER, 0}};
+    memcpy(nd.steps, never, sizeof(never));
+    swashm_setfuel(x, 1000);
+    r = swashm_call(x, h, &a, 1, 0, 0);
+    EXPECT(r.status==SWASHM_OUTOFFUEL && r.need==LLONG_MAX);
+    EXPECT(!swashm_fuel(x));
+    swashm_abandon(x);
+    free(mem.beg);
+}
+
 // The room a collection makes for a stopped call isn't kept for it: another
 // exec of the store may take it before the resume, which then collects,
 // and owes, again (design §11.8). share.wat:
@@ -11122,9 +11490,9 @@ static long long share(Sharer *e, char const *name, int arg, long long fuel)
     return fuel - swashm_fuel(e->x);
 }
 
-// A turn as runquanta in the guide (§5) gives one: a quantum, or what the
-// next step needs if that is more, and then at once just its new need.
-// Did it get on?
+// A turn of a quantum, or what the next step needs if that is more, and
+// then at once just its new need, as runquanta in the guide (§5) ends
+// each of its turns. Did it get on?
 static int shareturn(Sharer *e, long long quantum)
 {
     share(e, 0, 0, quantum>e->need ? quantum : e->need);
@@ -12194,6 +12562,7 @@ int main(void)
     test_gcbound();
     test_gcdeadexn();
     test_debt();
+    test_need();
     test_starve();
     test_hostslots();
     test_gcroots();

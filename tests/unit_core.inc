@@ -1176,8 +1176,9 @@ static void unit_corererun()
         }
 
         // need belongs to the stop it's reported with: a nested stop's
-        // need, swallowed, never shows under the host's own OUTOFFUEL,
-        // and one passed on keeps it
+        // need, swallowed, never shows under the host's own OUTOFFUEL, and
+        // one passed on is a part of it, beside what h cost, here all the
+        // fuel, which it took away
         swashm_Val in  = {};
         swashm_Val out = {};
         in.type   = SWASHM_I32;
@@ -1195,7 +1196,7 @@ static void unit_corererun()
         h->calls = h->resumed = 0;
         r = swashm_call(x, hf, &in, 1, &out, 1);
         expect(h->nested == SWASHM_OUTOFFUEL);
-        expect(r.status==SWASHM_OUTOFFUEL && r.need==h->need);
+        expect(r.status==SWASHM_OUTOFFUEL && r.need==h->need+keep);
         swashm_setfuel(x, keep);
         r = swashm_resume(x);
         expect(r.status==SWASHM_OK && out.as.i32==6 && h->resumed==1);

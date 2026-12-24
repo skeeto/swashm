@@ -271,6 +271,20 @@ static int hoststall(swashm_Call *call)
     return ++*(int *)call->user<1000 ? SWASHM_OUTOFFUEL : SWASHM_OK;
 }
 
+// One with user[0] pieces of work, 100 units each, that goes on from where
+// it was, user[1], and so needs less than its stop's need
+static int hostpieces(swashm_Call *call)
+{
+    int *user = call->user;
+    for (; user[1] < user[0]; user[1]++) {
+        int status = swashm_charge(call, 100);
+        if (status) {
+            return status;
+        }
+    }
+    return SWASHM_OK;
+}
+
 // runquanta keeps to its budget even when one step needs more than a
 // quantum, or doesn't say what it needs, and finishes the call when the
 // budget allows
@@ -307,6 +321,20 @@ static void testrunquanta(void)
                        hoststall, &calls);
     EXPECT(runquanta(x, f, 0, 0, 0, 0, 1000, 10000) == SWASHM_OUTOFFUEL);
     EXPECT(calls == 10);
+    calls = 0;                          // a quantum of nothing ends it, too
+    EXPECT(runquanta(x, f, 0, 0, 0, 0, 0, 10000) == SWASHM_OUTOFFUEL);
+    EXPECT(calls == 1);
+
+    // need may be more than the rest of the budget, though the work isn't.
+    // So the call goes on until that is used up
+    int user[2] = {10000, 0};
+    f = swashm_newfunc(sb.store, swashm_newfunctype(sb.store, 0, 0, 0, 0),
+                       hostpieces, user);
+    EXPECT(runquanta(x, f, 0, 0, 0, 0, 10000, 1250000) == SWASHM_OK);
+    EXPECT(user[1] == 10000);
+    user[1] = 0;
+    EXPECT(runquanta(x, f, 0, 0, 0, 0, 10000, 900000) == SWASHM_OUTOFFUEL);
+    EXPECT(user[1]>8900 && user[1]<=9000);
     freesandbox(&sb);
     free(ld.mem);
 }
@@ -391,8 +419,9 @@ static void testhost(void)
     swashm_abandon(x);
     swashm_setfuel(x, SWASHM_FUELMAX);
 
-    // foreach: done when a quantum covers all the visits, and abandoned
-    // within budget when it can't, as §5 warns
+    // foreach: done in one quantum that covers all the visits, and in a
+    // few times the fuel if quanta don't, as each turn pays for the visits
+    // before it again (§5); abandoned within budget if that is too small
     swashm_Type      i32  = SWASHM_I32;
     swashm_FuncType *t    = swashm_newfunctype(sb.store, &i32, 1, 0, 0);
     swashm_Extern    fe;
@@ -407,7 +436,14 @@ static void testhost(void)
     a = i32val(10);
     EXPECT(runquanta(x, run, &a, 1, &v, 1, 1<<16, 1<<20) == SWASHM_OK);
     EXPECT(v.as.i32 == 45);
-    EXPECT(runquanta(x, run, &a, 1, &v, 1, 30, 100000) == SWASHM_OUTOFFUEL);
+    a = i32val(1000);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    EXPECT(swashm_call(x, run, &a, 1, &v, 1).status == SWASHM_OK);
+    long long whole = SWASHM_FUELMAX - swashm_fuel(x);
+    EXPECT(v.as.i32 == 499500);
+    EXPECT(runquanta(x, run, &a, 1, &v, 1, 30, 8*whole) == SWASHM_OK);
+    EXPECT(v.as.i32 > 499500);          // each rerun adds to the same sum
+    EXPECT(runquanta(x, run, &a, 1, &v, 1, 30, whole-1) == SWASHM_OUTOFFUEL);
     freesandbox(&sb);
     free(lp.mem);
     free(lf.mem);

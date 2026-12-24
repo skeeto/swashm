@@ -2958,7 +2958,8 @@ enum : i64 {
 // fuel added at a host function's charge, until the fuel is gone or a
 // callback ends it. A host function stopped out of fuel runs again from
 // its start, so what it had charged is refunded first: the total is the
-// same as unsliced.
+// same as unsliced. The refund counts toward r.need, as any fuel does, but
+// what the call kept isn't charged again, so r.need is left without it.
 static swashm_Result runslices(Program *p, swashm_Result r)
 {
     swashm_Exec *x = p->exec;
@@ -2972,9 +2973,9 @@ static swashm_Result runslices(Program *p, swashm_Result r)
         w->refund     = 0;
         if (refund) {
             swashm_setfuel(x, swashm_fuel(x) + refund);
+            r.need -= w->kept;
         }
-        // The call runs again: what it charged before, then the charge
-        i64 need = r.need>0 ? r.need + refund : 0;
+        i64 need = r.need;
         i64 left = p->fuelleft + swashm_fuel(x);
         if (sliceend || (p->onslice && need && left>=need)) {
             if (!p->onslice(p->ctx)) {

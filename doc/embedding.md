@@ -679,13 +679,14 @@ allocation starts a collection pays for it. A new exec has
 `SWASHM_FUELMAX`, 2^62, which is unlimited in practice.
 
 When the fuel can't pay for the next step, the call stops with
-`SWASHM_OUTOFFUEL` before that step, and `need` says what the step
-costs. Nothing is lost: if the stop is `resumable`, the exec is
-suspended, and the host adds fuel and continues with `swashm_resume`, or
-gives up with `swashm_abandon`. While an exec is suspended,
-`swashm_call`, `swashm_callraw` and `swashm_instantiate` on it are
-`BADCALL`; `swashm_setfuel`, `swashm_fuel`, `swashm_interrupt` and
-`swashm_backtrace` still work.
+`SWASHM_OUTOFFUEL` before that step, and `need` says how much the exec has
+to have to get past it: what the step costs and, if a host function
+stopped, what that must pay again (see below). Nothing else is lost: if
+the stop is `resumable`, the exec is suspended, and the host adds fuel and
+continues with `swashm_resume`, or gives up with `swashm_abandon`. While
+an exec is suspended, `swashm_call`, `swashm_callraw` and
+`swashm_instantiate` on it are `BADCALL`; `swashm_setfuel`, `swashm_fuel`,
+`swashm_interrupt` and `swashm_backtrace` still work.
 
 Some steps need a collection first (GC and exceptions, §7), and what one
 costs, its work / 8, is known only once it is done. It is then paid for
@@ -695,10 +696,11 @@ stores references into an old array (`array.fill`, `array.copy`,
 `array.init_elem`) may stop twice, or more often if others allocate in the
 store in between (see below): for its own cost, then for the young objects
 it had to collect before it could start. The heap has changed then, but no
-word the host holds through a root, global or table is lost. After a grant
-of its `need`, a call that stops again has always spent some of it, so one
-that hasn't is a stall. One that has may still be where it was, if others
-allocated in between.
+word the host holds through a root, global or table is lost. A call that
+stops again after a grant of its `need` may still be where it was, though
+it has spent some of that, if others allocated in between. Nor is one that
+has spent nothing at a standstill: a host function, say, may have found no
+room for its array when it ran again, and gone on without it.
 
 A call that fails has paid for its collections as well. When an
 allocation or a throw finds no room even after one, and the fuel doesn't
@@ -713,32 +715,60 @@ resume goes on from where the throw stopped: the total is the same
 however the fuel is cut up, unless others allocate in the store in between
 (see below).
 
-A stop inside a host function's nested call (§7) does lose something,
-the nested progress: the resume runs the host function again from the
-start. Its nested work must fit in the fuel of one resume, or it never
-finishes. What a nested call spent is gone, however it ended, and its
-collections are a part of that. If the fuel couldn't cover one, none is
-left, and the exec owes the rest: whatever fuel it gets next, from a
-resume, the host function or a debug hook, goes there first, and `need`
-includes it. So a host function may swallow such a status, and Wasm go
-on, but not without paying, however small the quanta. Only what is still
-owed when the outermost call ends or is abandoned is forgotten. A host
-function that gives each of several nested calls a budget of its own
-should set the exec's own fuel back after each one: what the call still
-owes is then paid from that, and not from the next call's budget.
+A stop inside a host function (§7), at a charge of its own, at an array or
+in a nested call, does lose something: the resume runs the function again
+from its start, so it pays again for all that it does before that step.
+`need` includes what that took: its charges, arrays and nested calls, with
+their collections. So a grant of `need` gets the function past the step if
+it does the same again. If it does less, since it kept what it had done,
+or needs no collection this time, it has fuel left, and might have got on
+with less than `need`. If it does more, it may stop before that step, with
+a larger `need`. A stop with `need` 0 is the function's own, and fuel may
+not help: it returned `SWASHM_OUTOFFUEL` with nothing to pay on this exec,
+such as for a call on another exec.
+
+A host function that sets the exec's fuel itself does that again, too, and
+`need` counts on it. It is still enough if the function sets a budget for
+a part of its work and then puts its own fuel back, all of it or less what
+that work took, and if it adds some or takes some off. If it takes off
+more than there is, `need` is too small, but it grows with each resume
+until it is enough. No grant helps a function whose budget is too small
+for the work. If it puts its own fuel back before it returns the status,
+`need` is 0 once that is enough for the step. If it leaves the budget's
+rest in place, `need` is never 0, but more than the last grant each time,
+even if that was `SWASHM_FUELMAX`. So a host whose functions may do that
+needs a limit on what it grants in all, as below.
+
+With just its `need` each time, a nested call gets on by one step for each
+resume, and pays for all the steps before it again. So give it more where
+you can: with twice its `need`, all resumes together cost a few times what
+one would.
+
+What a nested call spent is gone, however it ended, and its collections
+are a part of that. If the fuel couldn't cover one, none is left, and the
+exec owes the rest: whatever fuel it gets next, from a resume, the host
+function or a debug hook, goes there first, and `need` includes it. So a
+host function may swallow such a status, and Wasm go on, but not without
+paying, however small the quanta. Only what is still owed when the
+outermost call ends or is abandoned is forgotten. A host function that
+gives each of several nested calls a budget of its own should set the
+exec's own fuel back after each one: what the call still owes is then paid
+from that, and not from the next call's budget.
 
 That makes cooperative scheduling straightforward: run each guest for a
 quantum of fuel, then switch. A step may need more than a quantum (a
-bulk memory operation needs fuel in proportion to its length), so the
-budget counts the fuel actually granted:
+bulk memory operation needs fuel in proportion to its length, and a host
+function that runs again all that it had spent), so the budget counts the
+fuel actually granted:
 
 ```c
 // Run a call in turns of a quantum of fuel, granting at most budget in all.
 // Between turns a scheduler could run other work. So that this can't keep
 // the call where it is, each turn ends with a second grant, of just what
-// the call needs by then (see below). Returns the final status; a stop the
-// rest of the budget can't pay for abandons the call. Quanta must cover any
-// one host function's nested work (see above).
+// the call needs by then (see below). A call that needs more than a quantum
+// gets twice that for its turn, since that may be a host function's nested
+// work, which starts over (see above). Returns the final status; a call
+// that has used up the budget is abandoned.
 int runquanta(swashm_Exec *x, swashm_Func *f, swashm_Val *args, int nargs,
               swashm_Val *results, int nresults, long long quantum,
               long long budget)
@@ -750,14 +780,19 @@ int runquanta(swashm_Exec *x, swashm_Func *f, swashm_Val *args, int nargs,
     swashm_Result r = swashm_call(x, f, args, nargs, results, nresults);
     while (r.status==SWASHM_OUTOFFUEL && r.resumable) {
         second = !second && r.need;     // at once, before other work
-        fuel   = second || quantum<r.need ? r.need : quantum;
-        fuel   = fuel<left ? fuel : left;
-        if (!fuel || fuel<r.need) {     // need may be a host function's 0
+        if (second) {
+            fuel = r.need;
+        } else {
+            // ... other work ...
+            fuel = quantum;
+            if (r.need > quantum) {
+                fuel = r.need<left/2 ? 2*r.need : left;
+            }
+        }
+        fuel = fuel<left ? fuel : left;
+        if (!fuel) {                    // or no quantum, and need is 0
             swashm_abandon(x);          // the exec is idle again
             break;
-        }
-        if (!second) {
-            // ... other work ...
         }
         left -= fuel;
         swashm_setfuel(x, fuel);        // replaces the last grant's rest
@@ -766,6 +801,13 @@ int runquanta(swashm_Exec *x, swashm_Func *f, swashm_Val *args, int nargs,
     return r.status;
 }
 ```
+
+The last grant may be less than `need`, but the call may still get on: a
+host function that goes on from where it was doesn't pay again for what it
+has done, while its `need` has all that its last run took. For the same
+reason the turns of such a function double, far past the quantum if its
+work is long. Where that matters, let the guest call it for a part of the
+work at a time.
 
 The execs of a store share its heaps. If another one, or the host,
 allocates while a call is stopped, the room that a collection made for the
@@ -783,8 +825,7 @@ well, however much fuel there is: resume the call once more at once.
 Without the second grant, a quantum has to cover a collection together
 with the step that needs it. A unit for every 4 bytes that the store may
 take does, or, if its code may mean harm, a unit for each byte, though
-above 16 MiB even that may not. What a host function's nested calls
-collect, quanta have to cover in any case, since those start over.
+above 16 MiB even that may not.
 
 A host function pays for its own work with `swashm_charge`, which takes
 fuel or returns `SWASHM_OUTOFFUEL` for the host function to return at
@@ -1073,8 +1114,8 @@ function again with `resumed` set:
 // env.foreach(n: i32): call the caller's export "visit" for 0..n-1.
 // A stop or trap in a visit passes through; after a resume the loop
 // starts over, so visits must be idempotent (or progress kept in user
-// state), and a resume must bring fuel for all n visits: with less,
-// as from runquanta (§5) with a small quantum, it stops again forever.
+// state), and those made again are paid for again. The stop's need counts
+// all that were made (§5).
 int hostforeach(swashm_Call *call)
 {
     swashm_Extern visit = swashm_export(call->caller, swashm_str("visit"));
@@ -1452,16 +1493,19 @@ At the API:
   global or table, or root it. The exec pays the array's bytes / 32 in
   fuel; with too little, nothing is made and the status is
   `SWASHM_OUTOFFUEL`. A host function returns that status to stop the
-  call, and the exec calls it again on resume (`call->resumed` set),
-  so make arrays before anything that must not happen twice; between
-  calls, add fuel and retry. `SWASHM_OOM` past `gcmax` or the heap's
-  room, or when the cage hook refuses; `SWASHM_BADCALL` in a store
-  not yet of the GC kind, for a type that is no array type of the store,
-  for a negative `len`, or for an array of non-nullable references
-  with `len` above 0, which has no zero element. For
-  `swashm_gcbytes`, count as `live`, besides the reachable objects,
-  what you make between two allocations by Wasm: 8 bytes per array plus
-  its elements, rounded up to 4.
+  call, and the exec calls it again on resume (`call->resumed` set). It
+  then pays for its arrays again (§5), and makes them again, while the
+  first ones stay in the heap until Wasm next collects. So charge for
+  other work first, then make the arrays, and do what must not happen
+  twice last. Between calls, add fuel and retry. `SWASHM_OOM` past
+  `gcmax` or the heap's room, or when the cage hook refuses;
+  `SWASHM_BADCALL` in a store not yet of the GC kind, for a type that is
+  no array type of the store, for a negative `len`, or for an array of
+  non-nullable references with `len` above 0, which has no zero element.
+  For `swashm_gcbytes`, count as `live`, besides the reachable objects,
+  what you make between two allocations by Wasm, those of a host function
+  that ran again included: 8 bytes per array plus its elements, rounded up
+  to 4.
 - **The cage hook.** By default the heap takes the back of the store
   region, which a store that lives long may rather keep for instances
   and memories. `swashm_Config.gcalloc`, with `gcallocctx`, puts it in

@@ -61,6 +61,7 @@ static i32 runpay(swashm_Exec *x)
     if (x->depth > 1) {
         x->need -= x->debt;                 // a part of it, if st has one
         x->owed += x->debt;
+        addhad(x, x->debt);
         x->debt  = 0;
         payowed(x);
         return st;
@@ -152,6 +153,7 @@ static i32 enter(swashm_Exec *x, i32 d)
         x->depth = 0;
     } else if (d) {
         x->r          = x->acts[d-1].outer;
+        x->had        = x->acts[d-1].had;
         x->gc.ext     = 0;          // M12: no view: callhostfn enters
         x->depth      = d;
         x->resumehost = 0;
@@ -190,6 +192,7 @@ static i32 invoke(swashm_Exec *x, swashm_Func *f, u64 *args)
     if (d) {
         x->acts[d-1].outer = x->r;
         x->acts[d-1].host  = x->r.target;   // callhost's f (§7.4)
+        x->acts[d-1].had   = x->had;
     }
     x->r.ip       = x->stub;
     x->r.fp       = args;

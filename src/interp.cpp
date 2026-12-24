@@ -891,10 +891,12 @@ static void gcxlog(swashm_Exec *x, u8 *p, u64 n, i32 lg, u32 kind, i64 cap)
 // stores could overflow the buffer, it counts the young words they
 // store (gcisyoungin, stopping past the room left), and if they would,
 // moves the charge into the debt, unpaid, and asks for a minor, after
-// which old == ext and the rerun counts nothing. Otherwise it pays the
-// charge and the debt, clearing it, writes (§11.8), and logs every
-// destination slot then holding a young word. Nothing is written on a
-// failure.
+// which old == ext and the rerun counts nothing. (But if the call stops
+// before it can pay, and another exec or the host allocates before the
+// resume, the rerun may count again, and ask for another.) Otherwise it
+// pays the charge and the debt, clearing it, writes (§11.8), and logs
+// every destination slot then holding a young word. Nothing is written
+// on a failure.
 enum : i64 { GCX_COLLECT = -0x7fffffffffffffff - 1 };
 [[gnu::noinline]]
 static i64 gcxop(swashm_Instance *inst, swashm_Exec *x, Cell *ip, u64 *fp,
@@ -1741,6 +1743,7 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->msglen     = 0;
     x->why        = 0;          //   and a bare LINKERR or LIMIT
     x->need       = 0;          //   and a bare SWASHM_OUTOFFUEL
+    x->had        = (u64)x->fuel;
 
     // A nested call that fails takes a fresh stop snapshot, and one that
     // succeeds drops it. If f passes the failure on, returning the same
@@ -1784,9 +1787,21 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
         x->stopdepth = 0;
     }
     // need is what the stopped step costs: if the total covers it, it
-    // came from a nested stop f swallowed, and f stopped on its own
-    if (status==SWASHM_OUTOFFUEL && x->fuel>=x->need) {
-        x->need = 0;
+    // came from a nested stop f swallowed, and f stopped on its own.
+    // Else a resume, which only the bottom activation has, first runs f
+    // up to that step again, so need is what f has cost so far, too. With
+    // that much, f gets past the step if it does the same again. What f
+    // brings or takes itself (swashm_setfuel) counts for or against its
+    // cost, though need is never less than the step's: that is right if f
+    // puts its own fuel back after a budget and has all that it takes off
+    // (design §7.5)
+    if (status == SWASHM_OUTOFFUEL) {
+        i64 cost = (i64)(x->had - (u64)x->fuel);
+        if (x->fuel>=x->need && !x->owed) {
+            x->need = 0;
+        } else if (x->depth==1 && cost>0) {
+            x->need = satfuel(x->need, cost);
+        }
     }
     switch (status) {
     case SWASHM_OK:

@@ -234,6 +234,15 @@ static T *makeback(Arena *a, iz count = 1)
 }
 
 
+// a + b, neither negative, saturating at the most an i64 holds: what a
+// step needs may be all of that (swashm_charge).
+[[maybe_unused]] static i64 satfuel(i64 a, i64 b)
+{
+    i64 max = 0x7fffffffffffffff;
+    return b>max-a ? max : a+b;
+}
+
+
 // Strings: swashm_Str, never the house Str
 
 // A null-terminated string, such as a static message, as a swashm_Str.
