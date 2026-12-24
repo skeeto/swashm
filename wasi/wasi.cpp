@@ -229,6 +229,10 @@ enum : u64 {
              R_FD_SYNC | R_FD_TELL | R_FD_WRITE | R_FD_ADVISE |
              R_FD_ALLOCATE | R_FD_FILESTAT_GET | R_FD_FILESTAT_SET_SIZE |
              R_FD_FILESTAT_SET_TIMES | R_POLL_FD_READWRITE,
+    R_STDIO = R_FD_DATASYNC | R_FD_READ | R_FD_SEEK | R_FD_FDSTAT_SET_FLAGS |
+              R_FD_SYNC | R_FD_TELL | R_FD_WRITE | R_FD_ADVISE |
+              R_FD_FILESTAT_GET | R_POLL_FD_READWRITE,  // of any kind: a
+                                    // directory's list and change nothing
     R_TTY  = R_FD_READ | R_FD_WRITE | R_FD_FDSTAT_SET_FLAGS |
              R_FD_FILESTAT_GET | R_FD_FILESTAT_SET_TIMES |
              R_POLL_FD_READWRITE,   // wasi-libc's isatty: no seek, no tell
@@ -1287,6 +1291,8 @@ static i32 fdio(Wasi *w, Mem m, Arena a, u64 *args, b32 put, b32 at)
         return E_BADF;
     } else if ((f->base & need) != need) {
         return f->tty && at ? E_SPIPE : E_NOTCAPABLE;
+    } else if (at && put && f->append) {
+        return E_SPIPE;             // on macOS it would write at off
     } else if (at && off>(u64)-1>>1) {
         return E_INVAL;
     }
@@ -2676,8 +2682,6 @@ static void fail(Buf *err, Str a, Str b)
     flush(err);
 }
 
-// The descriptor table: the host's standard streams at 0-2, a closed
-// one closed here too, then the mounts from 3.
 // Close every descriptor: the guest's state, given up.
 static void closewasi(Wasi *w)
 {
@@ -2688,6 +2692,9 @@ static void closewasi(Wasi *w)
     }
 }
 
+// The descriptor table: the host's standard streams at 0-2, a closed
+// one closed here too, then the mounts from 3. No mount gives the guest
+// what is behind a stream, so its rights are R_STDIO's at most.
 static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
 {
     for (i32 i = 0; i < 3; i++) {
@@ -2707,7 +2714,7 @@ static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
             f->h      = s.h;
             f->type   = s.type;
             f->tty    = s.tty;
-            f->base   = typerights(s.type, s.tty);
+            f->base   = typerights(s.type, s.tty) & R_STDIO;
             f->append = s.append;
             f->keep   = 1;
             f->open   = 1;

@@ -20,15 +20,20 @@
 //   stdio many         wait for a descriptor past select's FD_SETSIZE
 //   stdio swap N       write N bytes while reading them back
 //   stdio copy         copy without touching a flag
+//   stdio given        what takes a mount: list and change stdin, a
+//                      directory that holds "file", and change stdout, a
+//                      file opened to append, but by a write
 //
 // The streams may be anything, so a failed check only shows in the exit
 // status: its line number.
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -172,6 +177,25 @@ int main(int argc, char **argv)
             }
         }
         CHECK(n == 0);
+    } else if (!strcmp(cmd, "given")) {
+        struct timespec t[2] = {{1, 0}, {1, 0}};
+        struct stat st;
+        CHECK(!fstat(0, &st) && S_ISDIR(st.st_mode));
+        CHECK(!fdopendir(0));
+        CHECK(fstatat(0, "file", &st, 0));
+        CHECK(openat(0, "file", O_RDONLY) < 0);
+        CHECK(openat(0, "file", O_WRONLY|O_TRUNC) < 0);
+        CHECK(openat(0, "new", O_WRONLY|O_CREAT, 0666) < 0);
+        CHECK(mkdirat(0, "new", 0777));
+        CHECK(symlinkat("file", 0, "new"));
+        CHECK(renameat(0, "file", 0, "new"));
+        CHECK(unlinkat(0, "file", 0));
+        CHECK(futimens(0, t));
+        CHECK(futimens(1, t));
+        CHECK(ftruncate(1, 0));
+        CHECK(posix_fallocate(1, 0, 100));
+        CHECK(pwrite(1, "new", 3, 0)<0 && errno==ESPIPE);
+        CHECK(write(1, "new\n", 4) == 4);
     } else {
         CHECK(!"a command");
     }

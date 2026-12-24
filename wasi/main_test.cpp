@@ -1696,6 +1696,90 @@ static void testfds(Fixture *t)
     expect(call(t, sockany, sock), E_BADF);
 }
 
+// Start over without mounts, on these standard streams, opened with
+// these flags. They're outside but for the nodes themselves.
+static void restream(Fixture *t, Inode **nodes, i32 *flags)
+{
+    closeall(t);
+    for (i32 i = 0; i < 3; i++) {
+        nodes[i]->outside     = 0;
+        t->os->stdio[i]       = nodes[i];
+        t->os->opens[i].node  = nodes[i];
+        t->os->opens[i].pos   = 0;
+        t->os->opens[i].flags = flags[i];
+    }
+    Options o = {};
+    t->w->nfds    = 0;
+    t->w->lowfree = 0;
+    openfds(t->w, &o, t->w->scratch, 0);
+}
+
+static i32 simplefd(Fixture *t, Impl fn, u32 fd, u64 a, u64 b, u64 c)
+{
+    u64 args[] = {fd, a, b, c, OUT};
+    return call(t, fn, args);
+}
+
+// A standard stream is to read and write. What else could be done to what
+// is behind it takes a mount.
+static void teststreams(Fixture *t)
+{
+    Os    *os      = t->os;
+    Inode *nodes[] = {
+        mknode(os, "given", FT_DIR, {}),
+        mknode(os, "out", FT_REG, "written"),
+        mknode(os, "log", FT_REG, "logged\n"),
+    };
+    i32 flags[] = {OS_READ, OS_READ|OS_WRITE, OS_WRITE|OS_APPEND};
+    mknode(os, "given/file", FT_REG, "");
+    mknode(os, "given/dir", FT_DIR, {});
+    restream(t, nodes, flags);
+
+    // A directory: its attributes alone
+    u32 fd;
+    expect(getrights(t, 0), R_FD_FILESTAT_GET|R_FD_SYNC|R_FD_DATASYNC);
+    expect(simplefd(t, fdfilestatget, 0, BUF, 0, 0), 0);
+    expect(t->m.base[BUF+16], FT_DIR);
+    expect(simplefd(t, fdreaddir, 0, BUF, 100, 0), E_NOTCAPABLE);
+    expect(simplefd(t, fdfilestatsettimes, 0, 1, 1, FST_MTIM), E_NOTCAPABLE);
+    expect(ptype(t, 0, "file", 0), 0x100+E_NOTCAPABLE);
+    expect(tryopen(t, 0, "file", 0), E_NOTCAPABLE);
+    expect(wopen(t, 0, "new", 0, OF_CREAT, 0, 0, &fd), E_NOTCAPABLE);
+    expect(wopen(t, 0, "file", 0, OF_TRUNC, 0, 0, &fd), E_NOTCAPABLE);
+    expect(simple(t, pathcreatedirectory, 0, "new"), E_NOTCAPABLE);
+    expect(simple(t, pathunlinkfile, 0, "file"), E_NOTCAPABLE);
+    expect(simple(t, pathremovedirectory, 0, "dir"), E_NOTCAPABLE);
+    expect(twopath(t, pathrename, 0, "file", 0, "new"), E_NOTCAPABLE);
+
+    // Files: as a program with any other gets them, at any place but for
+    // the one opened to append
+    st32(t->m.base+IOV+0, BUF);
+    st32(t->m.base+IOV+4, putstr(t, BUF, "W"));
+    expect(simplefd(t, fdpwrite, 1, IOV, 1, 0), 0);
+    expect(Str(nodes[1]->data, nodes[1]->len)==Str("Written"), 1);
+    expect(simplefd(t, fdpwrite, 2, IOV, 1, 0), E_SPIPE);
+    u64 write[] = {2, IOV, 1, OUT};
+    expect(call(t, fdwrite, write), 0);
+    expect(Str(nodes[2]->data, nodes[2]->len)==Str("logged\nW"), 1);
+
+    // Not their size or times, under another number either
+    u64 more       = R_FD_ALLOCATE | R_FD_FILESTAT_SET_SIZE |
+                     R_FD_FILESTAT_SET_TIMES;
+    u64 renumber[] = {1, 0};
+    for (i32 i = 0; i < 2; i++) {
+        for (u32 k = 1; k < 3; k++) {
+            fd = k==1 && i ? 0 : k;
+            expect(getrights(t, fd) & more, 0);
+            expect(simplefd(t, fdfilestatsetsize, fd, 0, 0, 0), E_NOTCAPABLE);
+            expect(simplefd(t, fdallocate, fd, 0, 99, 0), E_NOTCAPABLE);
+            expect(simplefd(t, fdfilestatsettimes, fd, 1, 1, FST_MTIM),
+                   E_NOTCAPABLE);
+            expect(nodes[k]->mtim != 1, 1);
+        }
+        expect(call(t, fdrenumber, renumber), i ? E_BADF : 0);
+    }
+}
+
 static void testreaddir(Fixture *t)
 {
     u32 dir;
@@ -3229,6 +3313,7 @@ int main()
         {"readonly", testreadonly},
         {"rights",   testrights},
         {"fds",      testfds},
+        {"streams",  teststreams},
         {"readdir",  testreaddir},
         {"misc",     testmisc},
         {"options",  testoptions},

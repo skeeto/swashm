@@ -505,6 +505,38 @@ static void testcopy(Kind k)
     close(out.test);
 }
 
+// A guest without a mount there can't list or change a directory that it
+// has for its stdin, nor what a file held that it's to append to.
+static void testgiven()
+{
+    begin("given", APPENDED);
+    char given[4096], file[4096], other[4096];
+    snprintf(given, sizeof(given), "%s/given", dir);
+    snprintf(file, sizeof(file), "%s/given/file", dir);
+    snprintf(other, sizeof(other), "%s/given/new", dir);
+    unlink(file);
+    remove(other);                  // an earlier run's, that failed
+    rmdir(given);
+    must(mkdir(given, 0700));
+    int old = must(open(file, O_WRONLY|O_CREAT|O_EXCL, 0600));
+    put(old, "old");
+    close(old);
+
+    int    in  = must(open(given, O_RDONLY));
+    Stream out = newstream(APPENDED, 1);
+    start(in, out.guest, 2, "given", "");
+    finish(0);
+    expectoutput(out.test, "old\nnew\n");
+    struct stat st;
+    expect("the file's time kept", !fstat(out.guest, &st) && st.st_mtime!=1,
+           1);
+    expect("the directory's", !fstat(in, &st) && st.st_mtime!=1, 1);
+    expect("its file's size", stat(file, &st) ? -1 : (long)st.st_size, 3);
+    expect("nothing made there", access(other, F_OK), -1);
+    close(in);
+    closestream(out);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -544,6 +576,7 @@ int main(int argc, char **argv)
     testswap(MASTER);
     testreplaced();
     teststeal();
+    testgiven();
 
     for (int i = 0; i < 2; i++) {
         sealed = i;

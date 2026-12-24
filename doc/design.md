@@ -16654,3 +16654,10 @@ Additions from the review of this design, binding on implementers:
     for the program on the command line, they were ignored, and it ran
     with the command line's ARGs. They now replace those. `wasi-unit`'s
     `dap`, "arguments, launch's".
+  - **A guest without mounts could change what is behind its standard
+    streams**, since 0.3.0: empty a `>> log`, re-date `< in.txt`, and
+    list, make and delete files in a directory given as input. On macOS
+    `fd_pwrite` overwrote a `>> log` too: `pwrite` there ignores
+    `O_APPEND`. Now `R_STDIO` bounds a stream's rights, which leaves of a
+    directory's only its attributes, and a positioned write to a stream
+    opened to append is `ESPIPE`. `wasi-stdio`, `wasi-unit`.

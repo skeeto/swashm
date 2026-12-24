@@ -87,6 +87,11 @@ mount by any path:
   only ever narrow. A file is opened for writing only if the program asks
   for `FD_WRITE` or truncates it. If not, it gets no right to allocate
   space or set the size, though Go asks for the latter even to read.
+- **Standard streams** are for reading and writing, and no way around
+  the mounts. A program can seek in one that is a file, as any program
+  can, but not set its size or times. One opened to append, as `>>`
+  does, takes writes only at its end: `fd_pwrite` is `ESPIPE`. One that
+  is a directory gives its attributes, and can't be listed or changed.
 
 What a mount does not protect against:
 - Another process changing the host directories at the same time.
@@ -333,6 +338,8 @@ The adapter's own exit status is 0 unless it couldn't start.
   and input lines end in LF rather than CRLF. A line beginning with
   Ctrl-Z is the end of input. Files and pipes are raw bytes.
 - `NONBLOCK` is accepted and ignored.
+- A stream opened with `>>` is a file like any other to a program, which
+  can seek back and write over what it held.
 - `poll_oneoff` counts files as always ready. It waits on the console
   for input, and checks pipes every 10 ms.
 
@@ -356,7 +363,7 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 | Test | What |
 |---|---|
 | `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, `fd_readdir`, options, DAP sessions |
-| `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, their ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
+| `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, rights, ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
 | `wasi-test/NAME` | `wasi/tests/NAME.json`: our own programs, in C and WAT, built by `wasi/tests/build.sh`, with the `.wasm` committed |
 | `wasi-wasmtime/NAME` | the same programs under wasmtime, when it is installed (not on Windows), for the same results |
 | `wasi-dap/NAME` | `wasi/tests/dap/NAME.dap`: a DAP session played to `swashm-wasi --dap` through a real pipe, by `wasi/dap.cmake` |
