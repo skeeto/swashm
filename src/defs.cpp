@@ -1308,8 +1308,9 @@ struct ExnLanding {
 //
 // The type table (GcHeap.tab) holds a record per canonical struct or
 // array type, u32 words at offset r: GT_INFO, the kind (GR_*), final
-// (bit 7), depth (bits 8-15, at most SWASHM_MAXSUBDEPTH) and an array's
-// mutability (GR_MUT, bit 16, for swashm_arrayview only); GT_SIZE,
+// (bit 7), depth (bits 8-15, at most SWASHM_MAXSUBDEPTH), an array's
+// mutability (GR_MUT, bit 16, for swashm_arrayview only) and GR_START
+// (bit 31), which no other word of the table reaches; GT_SIZE,
 // a struct's object bytes or an array's element bytes; GT_COUNT, a
 // struct's field count or an array element's GK_ kind; GT_NTRACED, its
 // traced fields' count; then GT_DISPLAY, depth + 1 record offsets, its
@@ -1327,9 +1328,8 @@ struct ExnLanding {
 // fuzz_chaos): the table's capacity is a power of two with GC_TABSLACK
 // zero words past it, and handlers index tab[(r & tabmask) + k], k at
 // most GT_DISPLAY + SWASHM_MAXSUBDEPTH, so no read leaves the table.
-// gc.cpp, gcword and gckind check a record start exactly instead: r and
-// r + GT_DISPLAY + depth(r) below ntab, tab[r + GT_DISPLAY + depth(r)]
-// == r.
+// gc.cpp and the host's readers (gckind) check a record start exactly
+// instead: r below ntab, and GR_START in tab[r].
 enum : i32 {
     GC_HEADER     = 4,          // a struct's header, GcHeader: its first
                                 //   field's offset
@@ -1366,7 +1366,10 @@ enum : i32 {
 enum : u32 { GR_STRUCT = 1, GR_ARRAY = 2, GR_BOX = 3 };
 enum : u32 { GR_MUT = 1u<<16 };     // in GT_INFO: an array's elements are
                                     //   mutable (swashm_arrayview)
+enum : u32 { GR_START = 1u<<31 };   // in GT_INFO: a record starts here
 enum : i32 { GT_INFO, GT_SIZE, GT_COUNT, GT_NTRACED, GT_DISPLAY };
+static_assert(((u32)GC_MAXSTRUCT<<4 | 15)<GR_START &&
+              (u32)GC_TYPEMASK<GR_START, "GR_START is GT_INFO's alone");
 static_assert(GC_MAXSTRUCT <= GC_PAD, "every field check is sound");
 static_assert(GC_NOCAGE >= 2*GC_ARRAYHEADER && GC_NOCAGE < GC_PAD);
 static_assert(GC_TABSLACK == GT_DISPLAY + SWASHM_MAXSUBDEPTH + 1);

@@ -451,7 +451,7 @@ static b32 gcrecord(GcHeap *g, u32 r, GcRec *out)
     u32 kind  = info & 0x7f;
     u32 depth = info>>8 & 0xff;
     u64 at    = (u64)r + GT_DISPLAY + depth;
-    if (depth>SWASHM_MAXSUBDEPTH || at>=ntab || tab[at]!=r ||
+    if (!(info & GR_START) || depth>SWASHM_MAXSUBDEPTH || at>=ntab ||
         kind<GR_STRUCT || kind>GR_BOX) {
         return 0;
     }

@@ -62,7 +62,7 @@ static u32 gurecord(swashm_Store *s, u32 kind, u32 *supers, u32 depth,
     GcHeap *g = &s->gc;
     u32     r = (u32)g->ntab;
     u32    *t = g->view.tab + r;
-    t[GT_INFO]    = kind | depth<<8;
+    t[GT_INFO]    = GR_START | kind | depth<<8;
     t[GT_SIZE]    = size;
     t[GT_COUNT]   = count;
     t[GT_NTRACED] = ntraced;

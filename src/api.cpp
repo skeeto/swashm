@@ -1179,9 +1179,9 @@ namespace swashm_internal {
 
 // The record of the object w names in s's cage, or 0 when w names none:
 // nonzero, below 2^32 and 0 mod GC_GRAIN, inside the cage's extent, its
-// header naming a record start of the table (the record's own display
-// entry is itself), and its size, from the record and an array's
-// length, at least a header and fitting between the word and the pad.
+// header naming a record start of the table (GR_START), and its size,
+// from the record and an array's length, at least a header and fitting
+// between the word and the pad.
 // An array's length is read only once the word leaves room for its
 // GcArrayHeader (M12: a struct's header, GC_HEADER, may be shorter).
 static u32 gcobject(swashm_Store *s, u64 w)
@@ -1196,12 +1196,8 @@ static u32 gcobject(swashm_Store *s, u64 w)
     u64  r    = h.type & GC_TYPEMASK;
     u64  ntab = s->gc.ntab>0 ? (u64)s->gc.ntab : 0;
     u32 *tab  = v->tab;
-    if (!r || r+GT_DISPLAY>=ntab) {
-        return 0;
-    }
-    u32 info = tab[r+GT_INFO];
-    u64 last = r + GT_DISPLAY + (info>>8 & 0xff);
-    if (last>=ntab || tab[last]!=r) {
+    u32  info = r<ntab ? tab[r+GT_INFO] : 0;
+    if (!(info & GR_START)) {
         return 0;
     }
     u64 size = 0;
@@ -1343,9 +1339,8 @@ int swashm_gckind(swashm_Store *s, unsigned long long word)
 namespace swashm_internal {
 
 // The canonical type of record rec in s's type table, or 0 (the box,
-// or no record): the id at the record's end names it. A stale word can
-// make any part of the table look like a record (gcobject), so the type
-// must name rec back.
+// or no record): the id at the record's end names it, if the type names
+// rec back. The box's record has no id.
 static CanonType *gccanon(swashm_Store *s, u32 rec)
 {
     u32 *p    = s->gc.view.tab + rec;

@@ -1593,7 +1593,8 @@ static void unit_gcrecords()
         expect(!tab[i]);
     }
     u32 *box = tab + GC_BOXREC;
-    expect(box[GT_INFO]==(GR_BOX | 1u<<7) && box[GT_SIZE]==GC_HEADER+8u);
+    expect(box[GT_INFO] == ((u32)GR_START | GR_BOX | 1u<<7));
+    expect(box[GT_SIZE] == GC_HEADER+8u);
     expect(box[GT_SIZE] == (G4 ? 12u : 16u));
     expect(box[GT_DISPLAY] == GC_BOXREC);
     expect(box[GT_DISPLAY+1] == ((u32)GC_HEADER<<4 | GK_I64));
@@ -1609,14 +1610,14 @@ static void unit_gcrecords()
     u32 *p  = tab + r0;
     u32  ho = GC_HEADER;            // anyref at ho, i32 at ho+4, exnref at
     u32  xo = G4 ? 12 : 16;         //   xo, sizes 12 and 20, or 16 and 24
-    expect(p[GT_INFO]==GR_STRUCT && p[GT_SIZE]==ho+8);
+    expect(p[GT_INFO]==((u32)GR_START | GR_STRUCT) && p[GT_SIZE]==ho+8);
     expect(p[GT_COUNT]==2 && p[GT_NTRACED]==1 && p[GT_DISPLAY]==r0);
     expect(p[GT_DISPLAY+1]==(ho<<4 | GK_ANY));
     expect(p[GT_DISPLAY+2]==((ho+4)<<4 | GK_I32));
     expect(p[GT_DISPLAY+3]==(ho<<4 | GK_ANY));
     expect(p[GT_DISPLAY+4]==map[0]->id && r1==r0+GT_DISPLAY+5);
     p = tab + r1;
-    expect(p[GT_INFO]==(GR_STRUCT | 1u<<7 | 1u<<8));
+    expect(p[GT_INFO] == ((u32)GR_START | GR_STRUCT | 1u<<7 | 1u<<8));
     expect(p[GT_SIZE] == (G4 ? 20u : 24u));
     expect(p[GT_COUNT]==3 && p[GT_NTRACED]==2);
     expect(p[GT_DISPLAY]==r0 && p[GT_DISPLAY+1]==r1);
@@ -1625,14 +1626,16 @@ static void unit_gcrecords()
     expect(p[GT_DISPLAY+6]==(xo<<4 | GK_EXN));
     expect(p[GT_DISPLAY+7]==map[1]->id && r2==r1+GT_DISPLAY+8);
     p = tab + r2;
-    expect(p[GT_INFO]==(GR_ARRAY | 1u<<7 | GR_MUT) && p[GT_SIZE]==8);
+    expect(p[GT_INFO] == ((u32)GR_START | GR_ARRAY | 1u<<7 | GR_MUT));
+    expect(p[GT_SIZE] == 8);
     expect(p[GT_COUNT]==GK_EXTERN && p[GT_NTRACED]==1);
     expect(p[GT_DISPLAY] == r2);
     expect(p[GT_DISPLAY+1] == ((u32)GC_ARRAYHEADER<<4 | GK_EXTERN));
     expect(p[GT_DISPLAY+2]==map[2]->id && r3==r2+GT_DISPLAY+3);
     p = tab + r3;
     expect(p[GT_COUNT]==GK_I64 && !p[GT_NTRACED]);
-    expect(p[GT_INFO] == (GR_ARRAY | 1u<<7));      // immutable: no GR_MUT
+    expect(p[GT_INFO] == ((u32)GR_START | GR_ARRAY | 1u<<7));  // immutable:
+                                                    //   no GR_MUT
     expect(p[GT_DISPLAY+1]==map[3]->id && (i32)h->ntab==(i32)r3+GT_DISPLAY+2);
     expect(map[1]->vals[2] == VT_EXNREF);
     expect(map[0]->vals[0] == (u64)(HT_ANY | VT_NULLABLE | CV_MUT));
@@ -1698,7 +1701,8 @@ static void unit_gcrecords()
         canontab(s2);
         expect(s2->region.beg-beg<=need && need<=canonbound(r.module));
         expect(s2->gc.captab==64 && s2->gc.ntab==GC_FIRSTREC);
-        expect(s2->gc.view.tab[GC_BOXREC+(i32)GT_INFO] == (GR_BOX | 1u<<7));
+        expect(s2->gc.view.tab[GC_BOXREC+(i32)GT_INFO] ==
+               ((u32)GR_START | GR_BOX | 1u<<7));
     }
     r = MOD3(SEC(1, "\x01\x60\x00\x00"));
     expect(r.module && !canontabbytes(0, r.module));
@@ -1803,6 +1807,81 @@ static void unit_gccanon()
     expect(ok && found==3);
 }
 
+// A header names a record only by its first cell (GR_START), though a
+// module's types can make another one look like it. A struct's i32 fields
+// at 4, 8, 12 and on are the words 66, 130, 194 and on. Behind another of
+// some 358 fields, the second one's cell is 386, and reads as an array's
+// GT_INFO at depth 0, whose display would then hold the sixth one's word:
+// 386. An object with that header is none to the collector, which leaves
+// a word that names it alone, nor to the host's readers.
+static void unit_gcstart()
+{
+    alignas(64) static byte mem[1<<20];
+    static u8 types[1024];
+    i32 looks = 0;
+    for (i32 n = 350; n < 366; n++) {
+        i32 nfields[] = {n, 8};
+        iz  len       = 0;
+        types[len++] = 3;
+        for (i32 t = 0; t < 2; t++) {
+            types[len++] = 0x5f;
+            types[len++] = (u8)(0x80 | (nfields[t] & 0x7f));
+            types[len++] = (u8)(nfields[t] >> 7);
+            for (i32 i = 0; i < nfields[t]; i++) {
+                types[len++] = 0x7f;
+                types[len++] = 0;
+            }
+        }
+        types[len++] = 0x5e;                    // (array (mut i32))
+        types[len++] = 0x7f;
+        types[len++] = 1;
+        swashm_Load r = unitmod(FG, 0, 1, types, (i32)len, -1);
+        expect(unitverdict(r, SWASHM_OK, ""));
+        swashm_Arena  region = {mem, mem + countof(mem)};
+        swashm_Store *s      = swashm_newstore(&region, 0);
+        CanonType    *map[3] = {};
+        for (i32 t = 0; r.module && t<3; t++) {
+            planadd(s, r.module, t, map);
+        }
+        if (!map[2] || !gcinit(s)) {
+            expect(0);
+            return;
+        }
+
+        // Every cell as the header of an object in an array's elements
+        GcHeap *g    = &s->gc;
+        u32    *tab  = g->view.tab;
+        u32     ntab = (u32)g->ntab;
+        u32     fake = 0;
+        b32     ok   = 1;
+        u64     w    = gcnew(s, map[2]->gcrec, 1024) - GC_ARRAYHEADER;
+        for (u32 rec = 0; rec < ntab+4; rec++) {
+            b32 start = rec == (u32)GC_BOXREC;
+            for (i32 t = 0; t < 3; t++) {
+                start |= rec == map[t]->gcrec;
+            }
+            GcRec c;
+            GcObj o;
+            gcstore32(g->view.top - w, rec);
+            ok &= !gcrecord(g, rec, &c) == !start;
+            ok &= !gcobject(g, w, &o) == !start;
+            ok &= (swashm_gckind(s, w) >= 0) == start;
+            u32 own = rec + GT_DISPLAY + (tab[rec]>>8 & 0xff);
+            if (!start && rec && own<ntab && tab[own]==rec) {
+                fake = rec;
+                looks++;
+            }
+        }
+        expect(ok);
+        if (fake) {
+            gcstore32(g->view.top - w, fake);
+            i32 root = gchold(s, w);
+            expect(!swashm_testgc(s).livebytes && gcheld(s, root)==w);
+        }
+    }
+    expect(looks);
+}
+
 // GR_MUT in GT_INFO (M13, swashm_arrayview): set for an array of mutable
 // elements, packed, numeric or reference, final or not, a subtype's
 // too; never for an immutable array or a struct, mutable fields or not
@@ -1841,7 +1920,7 @@ static void unit_gcmut()
     expect(tab != 0);
     for (i32 i = 0; tab && i < 7; i++) {
         expect(map[i] && map[i]->gcrec);
-        expect(tab[map[i]->gcrec+GT_INFO] == want[i]);
+        expect(tab[map[i]->gcrec+GT_INFO] == (GR_START | want[i]));
     }
     if (tab) {
         expect(tab[map[0]->gcrec+GT_COUNT]==GK_I8 &&
@@ -1862,6 +1941,7 @@ static void unit_gctypes()
     unit_gclimits();
     unit_gcrecords();
     unit_gccanon();
+    unit_gcstart();
     unit_gcmut();
 }
 

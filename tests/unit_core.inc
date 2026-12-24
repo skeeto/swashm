@@ -2550,7 +2550,7 @@ static void coregcrec(u32 r, u32 kind, u32 depth, u32 size, u32 count,
                       u32 super)
 {
     u32 *t = coregcst.tab + r;
-    t[GT_INFO]  = kind | depth<<8;
+    t[GT_INFO]  = GR_START | kind | depth<<8;
     t[GT_SIZE]  = size;
     t[GT_COUNT] = count;
     if (depth) {

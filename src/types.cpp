@@ -1120,23 +1120,23 @@ static void *canontake(Arena *a, iz size)
 }
 
 // The store's GC type table (M11, §11.8). Records are made with their
-// types in canonnew, at offsets from GC_FIRSTREC: GT_INFO (GR_STRUCT or
-// GR_ARRAY, final in bit 7, depth in bits 8-15), GT_SIZE (DefType.size: a
-// struct's bytes, an array element's), GT_COUNT (a struct's fields, an
-// array element's GK_ kind), GT_NTRACED, the display (each ancestor's
-// record, its own last), then a struct's fields and the traced ones,
-// each off << 4 | kind. An array whose element kind is traced (GK_ANY,
-// GK_EXTERN, GK_EXN) has one traced entry, its first element's,
-// GC_ARRAYHEADER << 4 | kind, and no field list. A record ends with its
-// type's id (gccanon). The table is made with
-// the box's record at GC_BOXREC (GC_HEADER + 8 bytes, its word at
-// GC_HEADER), by the first record or canontab, and grows by doubling
-// its power-of-two capacity, GC_TABSLACK zero words always past it (the
-// handlers' masked reads). Old tables stay in the region: canonbytes and
-// canonbound count every allocation, sized for the deepest display a
-// declared supertype could give. A store past 2^28 words is LIMIT
-// "module too complex", which canonfind reports at a module's first
-// group (plan's first call), and registertype where it goes on.
+// types in canonnew, at offsets from GC_FIRSTREC: GT_INFO (GR_START,
+// GR_STRUCT or GR_ARRAY, final in bit 7, depth in bits 8-15, GR_MUT),
+// GT_SIZE (DefType.size: a struct's bytes, an array element's), GT_COUNT
+// (a struct's fields, an array element's GK_ kind), GT_NTRACED, the
+// display (each ancestor's record, its own last), then a struct's fields
+// and the traced ones, each off << 4 | kind. An array whose element kind
+// is traced (GK_ANY, GK_EXTERN, GK_EXN) has one traced entry, its first
+// element's, GC_ARRAYHEADER << 4 | kind, and no field list. A record ends
+// with its type's id (gccanon). The table is made with the box's record
+// at GC_BOXREC (GC_HEADER + 8 bytes, its word at GC_HEADER), by the first
+// record or canontab, and grows by doubling its power-of-two capacity,
+// GC_TABSLACK zero words always past it (the handlers' masked reads). Old
+// tables stay in the region: canonbytes and canonbound count every
+// allocation, sized for the deepest display a declared supertype could
+// give. A store past 2^28 words is LIMIT "module too complex", which
+// canonfind reports at a module's first group (plan's first call), and
+// registertype where it goes on.
 enum { CANON_TABINIT = 64 };            // a new table's capacity, words
 
 static b32 gktraced(u8 kind)
@@ -1251,7 +1251,7 @@ static void canontabroom(swashm_Store *s, i64 n)
     u32 *tab = (u32 *)canontake(&s->region, (iz)(canontabsize(cap) - 8));
     if (fresh) {
         u32 *box = tab + GC_BOXREC;     // one untraced 8-byte host word
-        box[GT_INFO]    = GR_BOX | 1u<<7;
+        box[GT_INFO]    = (u32)GR_START | GR_BOX | 1u<<7;
         box[GT_SIZE]    = GC_HEADER + 8;
         box[GT_COUNT]   = 1;
         box[GT_NTRACED] = 0;
@@ -1282,7 +1282,8 @@ static u32 canonrecord(swashm_Store *s, CanonType *t, DefType *d)
     u32     r = (u32)h->ntab;
     u32    *p = h->view.tab + r;
     i32     n = d->nparams;
-    p[GT_INFO]    = (d->kind==DT_STRUCT ? GR_STRUCT : GR_ARRAY) |
+    p[GT_INFO]    = (u32)GR_START |
+                    (d->kind==DT_STRUCT ? GR_STRUCT : GR_ARRAY) |
                     (u32)t->final<<7 | (u32)t->depth<<8 |
                     (d->kind==DT_ARRAY && d->fields[0].mut ? (u32)GR_MUT : 0u);
     p[GT_SIZE]    = d->size;

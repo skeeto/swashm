@@ -4234,10 +4234,10 @@ read. `swashm.h`'s "Debugging" governs; §13 record 54 has the choices.
   kind (as `gckind`), and for a struct or array its exact type and
   length. A record ends with its type's id, for these readers alone (4
   bytes a struct or array type), and `gccanon` checks it against the
-  type's `gcrec`, since a stale word can make any part of the table look
-  like a record. (Until the review of 2026-12-23 it was a binary search
-  over `s->byid`, whose ids and records rise together, but it stepped
-  over function types, which have none, one by one.) `swashm_gcget`
+  type's `gcrec`, since the box's record ends without one. (Until the
+  review of 2026-12-23 it was a binary search over `s->byid`, whose ids
+  and records rise together, but it stepped over function types, which
+  have none, one by one.) `swashm_gcget`
   reads a field or element with width-exact copies (big-endian safe), a
   v128 in two slots, a packed one zero-extended as i32, each read bounded
   by the record's size. `swashm_typefield` and `swashm_modulefield` give a
@@ -4780,7 +4780,7 @@ contract).
 | `unit_valid.inc` | every instruction class, control frames and unreachable code, branch typing, the work budget, the frame bound, error order and messages |
 | `unit_simdv.inc` | the 0xFD prefix's immediates, lane indexes, memargs and operand types |
 | `unit_numeric.inc` | conversions and rounding against EX §1's tables; a nightly exhaustive run over all 2^32 f32 inputs |
-| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13) and their types (`unit_gccanon`); the word hash against vectors (`unit_wordhash`), chains of one hash (`unit_registrychain`), and 2,048 function types of one 0.5.0 hash (`unit_collisions`), the steps of their lookups (§9.5) included; the search of a GC module's patterns for the next and the last traced slot, against a loop's (`unit_patterns`) |
+| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13), their starts (`unit_gcstart`) and their types (`unit_gccanon`); the word hash against vectors (`unit_wordhash`), chains of one hash (`unit_registrychain`), and 2,048 function types of one 0.5.0 hash (`unit_collisions`), the steps of their lookups (§9.5) included; the search of a GC module's patterns for the next and the last traced slot, against a loop's (`unit_patterns`) |
 | `unit_xlat.inc` | golden IR: §6.11's examples, disassembled and compared as text; M14: `unit_xboth`'s third run, the debug translation, against the plain one (status, fuel, values, ops but `PROBE`), and `unit_xprobe`'s sites and operand tops, none in dead code |
 | `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected; M14's three `PROBE` cases |
@@ -6919,9 +6919,10 @@ tagged words, so a plain store keeps M10's verdicts on odd words.
 words, its layout in `defs.cpp`) holds a record per canonical struct or
 array type: kind, final, depth (`GT_INFO`, which since M13 also holds
 `GR_MUT`, bit 16, for an array of mutable elements, read only by
-`swashm_arrayview`), size, field count or element kind, traced
-count, the display (depth + 1 record offsets, its own last), the
-fields and the traced fields, each `off << 4 | kind`; an array's
+`swashm_arrayview`, and since the review of 2026-12-23 `GR_START`, bit
+31, below), size, field count or element kind, traced count, the display
+(depth + 1 record offsets, its own last), the fields and the traced
+fields, each `off << 4 | kind`; an array's
 `GT_COUNT` is its element's kind, and a traced element kind gives it one
 traced entry, `GC_ARRAYHEADER << 4 | kind` (its first element; M12's
 types, which equals M11's `GC_HEADER << 4` at granule 8), and no field
@@ -6950,10 +6951,11 @@ two, `GcView.tabmask` is `captab - 1`, and the table always has
 (at most `SWASHM_MAXSUBDEPTH`), so no handler read leaves the table,
 branch-free; a garbage record gives a wrong answer, never an access
 outside. The collectors, `gcword`, `gckind` and `gcverify` check
-records exactly instead: r below `ntab`, `r + GT_DISPLAY + depth(r)`
-below `ntab`, and `tab[r + GT_DISPLAY + depth(r)] == r` (a record
-start; offset 0 never is), and read a record's field lists only within
-`ntab`.
+records exactly instead: r below `ntab`, and `GR_START` in `tab[r]`,
+which the first word of every record has. No other word of the table
+reaches bit 31: sizes, counts, record offsets and type ids are below
+2^31, a field's `off << 4 | kind` below 2^21. They read a record's field
+lists only within `ntab`.
 
 A cast of word w, its hierarchy known from validation:
 
@@ -17443,3 +17445,15 @@ Additions from the review of this design, binding on implementers:
     `gc/cycles` and `gc/midcall` with one or two faults more. A bound on
     what is live alone would have changed scripts that take no time:
     `gc/deadexn` keeps 440 KB, in few objects. `unit_gcstressmajor`.
+  - **A header could name the middle of a record**, since M11. A record's
+    start was known by its display's last entry, its own offset, which
+    §11.8 called exact. But a module's types can make a cell in the
+    middle look the same: behind a struct of 358 i32 fields, the second
+    field's word in the next struct's record. A forged or stale word was
+    then an array of 194-byte elements, to `swashm_gckind` and to the
+    collectors, which kept and moved it. That reached nothing outside the
+    cage, and a forged header can name any true record too. Now a
+    record's first word has a bit that no other word reaches
+    (`GR_START`). To ask the type that the id at its end names is as
+    exact, but `gc_tree` took 0.7% more instructions and `gc_young` 1.3%;
+    the bit takes none. `unit_gcstart`.

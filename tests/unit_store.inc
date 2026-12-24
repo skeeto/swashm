@@ -3628,16 +3628,17 @@ static void unit_storem11()
     i32    ntab  = s->gc.ntab;
     u32 bx = GC_BOXREC, st = GC_FIRSTREC, ar = GC_FIRSTREC + 8;
     u32 em = GC_FIRSTREC + 16;
-    tab[bx+GT_INFO]    = GR_BOX;
+    tab[bx+GT_INFO]    = (u32)GR_START | GR_BOX;
     tab[bx+GT_SIZE]    = GC_HEADER + 8;     // a host word after its header
     tab[bx+GT_DISPLAY] = bx;
-    tab[em+GT_INFO]    = GR_STRUCT;
+    tab[em+GT_INFO]    = (u32)GR_START | GR_STRUCT;
     tab[em+GT_SIZE]    = GC_HEADER;
     tab[em+GT_DISPLAY] = em;
-    tab[st+GT_INFO]    = GR_STRUCT;
+    tab[st+GT_INFO]    = (u32)GR_START | GR_STRUCT;
     tab[st+GT_SIZE]    = 24;
     tab[st+GT_DISPLAY] = st;
-    tab[ar+GT_INFO]    = GR_ARRAY | 1<<8;   // depth 1, under the struct
+    tab[ar+GT_INFO]    = (u32)GR_START | GR_ARRAY | 1<<8;  // depth 1,
+                                            //   under the struct
     tab[ar+GT_SIZE]    = 2;
     tab[ar+GT_DISPLAY] = st;
     tab[ar+GT_DISPLAY+1] = ar;
