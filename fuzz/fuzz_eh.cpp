@@ -1,12 +1,13 @@
 // fuzz_eh.cpp: exceptions and the exception heap (§9.5, §11.7)
 //
 // Input: smith's bytes (fuzz/smith.cpp) with every 3.0 feature,
-// SMITH_M10 included, and SHAPES (smith_shape.cpp), then the harness's:
-// whether reentry uses the caller's exec, the sliced run's slice and
-// interrupt rate, and the calls. The module loads plainly
-// (swashm_testset) and optimized, both without SWASHM_F_GC, so that
-// exnref locals are translated as such modules have them (§11.7), and
-// runs up to four times, each in its own store, reentering on a side exec:
+// SMITH_M10 included, SHAPES (smith_shape.cpp) and WRAPS
+// (smith_wrap.cpp), then the harness's: whether reentry uses the
+// caller's exec, the sliced run's slice and interrupt rate, and the
+// calls. The module loads plainly (swashm_testset) and optimized, both
+// without SWASHM_F_GC, so that exnref locals are translated as such
+// modules have them (§11.7), and runs up to four times, each in its own
+// store, reentering on a side exec:
 //   P  plain, each of instantiation and the calls under CALLFUEL;
 //   O  optimized, the same;
 //   S  optimized and sliced, as fuzz_resume's B: yields that stop,
@@ -335,7 +336,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     SmithConfig cfg = {};
     cfg.features = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10 |
-                   SMITH_SHAPES;
+                   SMITH_SHAPES | SMITH_WRAPS;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *mp = loadsmith(&a, sm.wasm, sm.len, 1);

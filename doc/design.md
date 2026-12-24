@@ -248,9 +248,9 @@ tests/wast/gc/          swashm's GC scripts: fuel, collections, limits,
 
 fuzz/smith.cpp          generator of valid modules, with fuel twin;
 fuzz/smith_*.cpp          per-area fragments (core, simd, tail, mem,
-                          refs, exn, gc, rec, shape); smith_debug.cpp,
-                          the hook and driver of fuzz_run's and
-                          fuzz_gc's debug runs
+                          refs, exn, gc, rec, shape, wrap);
+                          smith_debug.cpp, the hook and driver of
+                          fuzz_run's and fuzz_gc's debug runs
 fuzz/fuzz_*.cpp         targets (§9.5), fuzz_validdiff included;
                         fuzz/main_fuzz.cpp drives AFL++ and corpus replay
 fuzz/slowverify.cpp     independent IR checker for fuzz_verify
@@ -4614,7 +4614,7 @@ There are three parties:
 | I9 | a reference word is followed only after a check: funcrefs where they enter from slots or the API, exnref handles on every use (§4.7); a funcref word passes only as a function the store registered (`funcs[id] == word`, never the bytes at the word), and one that fails leaves for the host only as null, by any path (values, raw results, host function arguments) | handlers, API, `funcadd` at every function's making | `fuzz_chaos` (forged function images in linear memory); API tests (`forgefunc`) |
 | I10 | every cycle consumes fuel: backward edges cost ≥ 1, calling functions have entry cost ≥ 1, `FUEL` costs ≥ 1 | translator | verifier |
 | I11 | a handler reads all its operands before writing its destination | handlers | review; plain-vs-optimized differential |
-| I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates, which an `i32.wrap_i64` left out relies on (§6.4, rule 9) | handlers | `SWASHM_TEST` slot checks; differential; `unit_numeric.inc`'s and `unit_simd.inc`'s dirty inputs; the `wrap.wast` scripts (§9.2) and `test_hostslots` (§9.3) |
+| I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates, which an `i32.wrap_i64` left out relies on (§6.4, rule 9) | handlers | `SWASHM_TEST` slot checks; differential; `unit_numeric.inc`'s and `unit_simd.inc`'s dirty inputs; the `wrap.wast` scripts (§9.2) and `test_hostslots` (§9.3); smith's wraps (§9.5) |
 | I13 | a GC object word is followed only after the cage check against `x->gc` (`w - fe <= ext - fe`, fe ≤ `GC_PAD` ≤ ext; without a cage the stand-in's 16 bytes, fe ≤ 16, no struct field op), an array element also after the index and element-end checks, a bulk range with the one element size it moves (from the op's static type); a header's record is used by handlers only masked (`tabmask`, `GC_TABSLACK`), by `gc.cpp` only after the exact record-start check; a host word becomes an array view (`swashm_arrayview`, M13) only after `gcobject`'s candidate checks and only for a numeric array record (`GR_ARRAY`, element kind at most `GK_V128`), so the view spans the object's own elements and never a traced word; the collector marks, rewrites and moves only candidate objects (cage, record start, overflow-checked size within the cage), fields within their object within one run, bitmap indexes within ext / `GC_GRAIN`; the region's end stays at the claim, `top - claim - gcreserve(claim)` (`GcHeap.claim`, at or above `limit`; M11's claim was `limit`), so no front allocation lies where the bump writes, or, with a `swashm_Config.gcalloc` hook (M13), the hook's committed bytes at the block's end cover the claim and its reserve (`gcneed`), checked by `gcverifyview`; the GC collector reads no slot at or above a call in progress's base (§11.8); M12: candidates 0 mod `GC_GRAIN` and sized in granules, a header's record read at fe `GC_HEADER` (4) and an array's length only at fe `GC_ARRAYHEADER` (8), a 4-byte object read at fe 8 still inside the cage (w ≥ `GC_PAD` + its size), a minor's bitmap indexes within the young range, a set's barrier logs only the slot it wrote, of an object that passed the check (sw = w - fe + s, or w - `GC_ARRAYHEADER` - i × s), and a bulk op only its checked destination range's slots, store buffer entries used only as slot words within the old range (`GC_PAD` + 4 ≤ sw ≤ old), each slot rewritten once per minor (two phases through the scratch), the store buffer and its scratch within the pad (`8 × GC_SBCAP` ≤ `GC_PAD`); a bulk op counts and logs only words in (old, ext] (`gcisyoungin`), so its collect-first rerun never collects again | handlers, `gc.cpp`, translator (maps) | verifier (fe between size and `GC_MAXSTRUCT`, struct field ops only in a module with records, layout immediates, cast depth); `affirm`s on the claim; `gcverify` under stress mode; `fuzz_gc`, `fuzz_chaos` (header and field scribbles with forced collections) |
 
 The bounds that hold for any input:
@@ -4681,7 +4681,7 @@ have landed; `tests/spec3.digest` is its reference):
 |---|---|---|
 | `--plain` | `spec2-plain`, `wast-plain` | the plain translation (§6.12) agrees on every command |
 | `--chunk Q`, Q = 1, 7, 1000 | `spec2-chunk1`, `-chunk7`, `-chunk1000`, and `wast-` likewise | every action runs on fuel grants of max(Q, `need`), resuming until done or out of its budget, whose rest is the last grant even if short of `need` (a throw's search spends it, §11.7): same results and the same total fuel as one grant |
-| `--reenter` | `spec2-reenter`, `wast-reenter` | every action goes through a host function that makes a nested `swashm_call`: nesting, status and trap propagation |
+| `--reenter` | `spec2-reenter`, `wast-reenter` | every action goes through a host function that makes a nested `swashm_call`: nesting, status and trap propagation; the review of 2026-12-23: and that nothing is above an i32 or f32 in the slots of its arguments and results (I12), which no other mode sees |
 | `--alloc` | `spec2-alloc`, `wast-alloc` | memories come from a reserve-and-commit hook (`mmap` or `VirtualAlloc`): the fixed-base path |
 | `--canon` | `spec2-canon`, `wast-canon` | with `SWASHM_LOAD_CANONNAN`, every NaN assertion still passes |
 | `--debug`, `--debug-every N` | `spec2-digest-debug`, `spec3-digest-debug`, `wast-digest-debug` and the wast groups' (M14) | loads with `SWASHM_LOAD_DEBUG` and steps into every site, checking at each event (every Nth) the frames, locals, operand stack (its re-validated height against the probe's), site and payload; the digest is the default's. M16's suspend mode, `--debug-suspend N`, suspends the call at every Nth suspendable site, an instantiation's start function too, checks the suspended exec's views against the hook's and the backtrace, views the other resumable stops and refuses an idle exec's, then resumes at once: its digests equal the default's, since a suspension changes no result or fuel. The wast groups also run it under `--reenter` (`wast-STEM-digest-reenter-suspend`), whose trampoline passes its nested call's fuel stops on. The CTests inspect at every 3rd event, every 17th under an emulator: the views cost in proportion, and every event took 593 s of 600 for spec3 on the ubuntu VM in GCC Debug |
@@ -4888,7 +4888,7 @@ contract).
 | `smith-census-m10`, `smith-census-m10-recurse` | with M10's too (`-v`, M9's included), also `throw`, `throw_ref`, `try_table`, each clause kind and `ref.is_null` of an exnref in code that may run, and modules with exnref locals, globals, tables and params, defined tags, the host's tag and `tag<k>` imports, and each exception host (smith_exn.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone, since no body runs; no `-diff`, as for M9 |
 | `smith-census-m11`, `smith-census-m11-recurse` | with M11's GC too (`-u`, M10's included), also every 0xFB instruction and `ref.eq` in code that may run (the reader aside), and modules with declared GC subtypes, allocating GC globals, GC tables and segments with allocating items (smith_gc.cpp), each at least 8 times in 3000 modules; with `-r` the module items alone; no `-diff`, as for M9 |
 | `v8diff` | `fuzz/v8diff.mjs` on 1,700 of smith's modules (§9.5): swashm and V8 agree on all that they do, the second engine for GC, exceptions and typed function references; where node is found at configure time and its V8 has all of 3.0 (`--probe`), else a message says why not |
-| `smith-census-more`, `smith-census-more-recurse` | with smith's own later features too (`-g`, M11's included), also calls, `call_indirect`, `call_ref`, tail calls, blocks, throws and catch clauses at function types that name the GC types, and modules with each way such a type comes to be there (smith_rec.cpp), and each of the shapes of smith_shape.cpp, each at least 8 times in 4000 modules; with `-r` the module items and the shapes; no `-diff`, as for M9 |
+| `smith-census-more`, `smith-census-more-recurse` | with smith's own later features too (`-g`, M11's included), also calls, `call_indirect`, `call_ref`, tail calls, blocks, throws and catch clauses at function types that name the GC types, and modules with each way such a type comes to be there (smith_rec.cpp), and each of the shapes of smith_shape.cpp and of the wraps of smith_wrap.cpp, each at least 8 times in 4000 modules; with `-r` the module items, the shapes and the wraps; no `-diff`, as for M9 |
 | `gate-oom/spec2`, `gate-oom/spec3`, `gate-oom/wast` | G-oom (§9.7, M4; spec3 M6): `fuzz_oom`'s sweep over the converted spec2 and spec3 trees and `tests/wast`; not under a cross-compiling emulator |
 | `fuzz-seeds/*`, `fuzz-seeds/spec3/*` | `fuzz_load` and `fuzz_json` replaying every module and script of the converted spec2 and spec3 trees (spec3 M6) |
 | `fuzz-corpus-digest` | `fuzz/corpusdigest.cpp`: the modules smith makes from `fuzz/corpus` for each target on smith, as `fuzz/corpus.digest` records, so the corpus keeps up with smith's input format (M6) |
@@ -5006,7 +5006,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_diff` | a smith module | results equal wasm3's (2.0 without SIMD, with multi-memory, memory64, table64, extended constants and two of the tail calls; built out of tree) and libwabt's interpreter (in process, linked from `/opt/homebrew/opt/wabt/lib`), NaNs compared by class |
 | `fuzz_json` | raw bytes | the runner's JSON parser: no crash |
 | `fuzz_validdiff` (M1) | raw bytes | `swashm_load`'s verdict and category (malformed or invalid) equal libwabt's reader and validator cut back to 2.0; built only with `SWASHM_FUZZ_WABT` |
-| `fuzz_api` (M4) | a smith module and an API script | a region store and a hooked store driven through the linker and `swashm_callraw` agree; misuse gets its documented status, never a crash |
+| `fuzz_api` (M4) | a smith module and an API script | a region store and a hooked store driven through the linker and `swashm_callraw` agree; misuse gets its documented status, never a crash; the review of 2026-12-23: nothing is above an i32 or f32 in a raw result, and junk above a raw argument changes nothing (I12) |
 | `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized; the review of 2026-12-23: with `SMITH_SHAPES` the sliced store that collects at its stops has many of them at one charge after another, as `fuzz_gc`'s |
 | `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three, dead exceptions collected first, as before every major (§11.8); fuel equal in the first two, and in the sliced one unless it collects at its stops (below), and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`); the review of 2026-12-23: for three inputs in four the sliced store collects at each of its stops (major, minor, or by turns with the exception heap), many of them at one charge after another; for half, a store with the debug load joins, its hook and driver `fuzz_run`'s, and collects where it suspends, at any site; and for half, the 4 KiB `gcyoung` is every store's but the fifth, so those that agree on fuel do so on that of many collections; with `SMITH_RECFUNCS` calls get objects the harness has rooted as arguments, a `(ref $g)` param's always, and an uncaught exception's values read the same before and after the heap is collected with nothing else holding them |
 | `fuzz_dap` (M15; `wasi/`, with `SWASHM_WASI`) | a `--dap` session: requests from templates whose numbers, names, offsets and expressions the input picks, raw bodies and raw bytes, delivered in chunks of a size it picks, over main_test's programs but the endless one, and over a program it makes from one of those, with up to seven bytes changed and a name section of its own bytes; an allocation may fail | swashm-wasi's adapter on its in-memory platform, which traps on misuse of the lock, the condition variable and the threads (the reader alone reads, the program's thread alone writes); exit status 0, or 125 when a failed allocation kept the adapter from starting; output framed, every body JSON, seqs from 1 in order |
@@ -5202,7 +5202,12 @@ so agents extend it in parallel) turns input bytes into a valid module:
 - It builds typed code on a type stack, so every module validates.
   Loops count down from small bounds, so most runs terminate.
 - It imports host functions that trap, yield, reenter or grow memory,
-  and it exports everything.
+  and it exports everything. Each host function checks that nothing is
+  above the i32s and f32s among its arguments, and they leave junk above
+  the i32s that they return, which must be cut (I12). In some targets
+  they collect first: in the first 1,024 calls and then ever more
+  seldom, but no more once these collections have found 1 MiB of live
+  bytes, since no fuel pays for them.
 - **The instrumented twin** is the same module with
   `global.set $count (i64.add (global.get $count) (k))` at the start of
   every region, where k is what the region's original instructions cost
@@ -5238,10 +5243,21 @@ so agents extend it in parallel) turns input bytes into a valid module:
   `return_call` to the same function with its parameters in place; and
   values of a subtype, by `local.get`, `local.tee` and a `br_if` that
   retypes one, with locals of the four bottom types.
+- With `SMITH_WRAPS` (`smith_wrap.cpp`; those four and `fuzz_api`) i32s
+  and f32s come from an `i32.wrap_i64` of an i64 with something in its
+  upper half: a local as it is, a load, a product. That is so anywhere,
+  but mostly where one goes somewhere whole: an argument, a result, a
+  block's parameter, what a branch carries, a local, a global, `select`,
+  a payload, a tail call with its arguments in place. What masks keep in
+  bounds gets junk above it again. What comes out is read with
+  `i64.extend_i32_u`, which is no code where the translator takes the
+  upper half for zeros (§6.4, rule 9), into a global: so a wrap left out
+  where the slot is seen whole makes the optimized run differ from the
+  plain one, which has them all.
 - **libFuzzer's mutations** seldom write one of eight values to an
   input's first byte, so in one of eight smith sets it itself
   (`LLVMFuzzerCustomMutator`, for the targets with `SMITH_MUTATOR`: those
-  four): without that, 1% of what fuzzing from nothing kept had shapes
+  five): without that, 1% of what fuzzing from nothing kept had shapes
   and GC, and 43,000 runs found neither fault that it now finds in
   minutes. With it libFuzzer also drops its length control, so inputs
   are long from the start.
@@ -17732,3 +17748,17 @@ Additions from the review of this design, binding on implementers:
     enough, and leaving collections out would starve a function that needs
     one in each run. The guide's `runquanta` (§5) grants long nested work
     twice its `need`. `test_need`, `doc-embedding-run`, `wasi-unit`.
+  - **No fuzzer noticed junk above an i32 either.** smith made an
+    `i32.wrap_i64` in 2 of 400 modules, and no target looked above one.
+    With none written out, the corpora of six targets passed, and so did
+    20 minutes of fuzzing. `smith_wrap.cpp` makes them now, and the host
+    looks at whole slots (§9.5): of random inputs 1 in 5 finds that, and
+    1 in 10 to 700 each of 21 single places forgotten. From none, two
+    runs of `fuzz_run` each found all 17 such faults tried, most within
+    3 minutes, a `global.set`'s once after 8, and `fuzz/regress/*/wrap-*`
+    do at once. A table index, a struct's field and a bulk length show
+    none: their handlers cut what they read.
+    `--reenter` (§9.2) finds it in 9 of the spec's assertions, which had
+    all passed. smith's host functions also collected at nobody's cost,
+    however large the heap was: 25 s for one input of `fuzz_gc`. Now
+    they stop after 1 MiB of live bytes, and it takes 3 s.

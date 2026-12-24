@@ -495,6 +495,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     rc.sidefuel  = SIDEFUEL;
     rc.collect   = sm.features & (SMITH_EXCEPTIONS|SMITH_GC) ? 16 : 0;
     rc.gc        = gc ? 2 : 0;
+    rc.scribbled = 1;
     static Run r;
     swashm_testset(&t);
     check(setup(&r, regionblock(0), m, &rc) == SETUP_OK, "setup failed");

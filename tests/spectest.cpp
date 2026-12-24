@@ -95,8 +95,10 @@
 //                     again with swashm_callraw, nested (§7.4); the
 //                     nested outcome must come back as §7.4 says (a trap
 //                     as a host trap with its message, any other status
-//                     as itself), and is then judged as usual. The store
-//                     allows one more reentry, the trampoline's
+//                     as itself), and is then judged as usual. In the
+//                     slots of its arguments and results there must be
+//                     nothing above an i32 or f32. The store allows one
+//                     more reentry, the trampoline's
 //   --alloc           POSIX and Win32 only: memories come from the
 //                     store's swashm_Alloc hook, a reserve-and-commit
 //                     hook on the platform's pages (§3.5's fixed base);
@@ -1895,6 +1897,7 @@ struct File {
     Tramp        *tramps;
     swashm_Func  *target;           // the trampoline's callee
     i32           ncalls;           // trampoline calls this action
+    b32           dirty;            // they saw junk above an i32 or f32
     swashm_Result inner;            // the latest nested call's outcome
     Arena        *tmp;              // the action's temporaries
 
@@ -2394,6 +2397,21 @@ static void checksteps(File *f, i64 fuel, swashm_Module *m)
 
 // Host modules (§8.5, §9.2)
 
+// Whether every i32 and f32 in the slots of n values of these types has
+// zeros above it, as swashm promises a host function of its arguments and
+// swashm_callraw's caller of the results.
+static b32 cleanslots(swashm_Type const *types, i32 n, u64 *slots)
+{
+    for (i32 i = 0, k = 0; i < n; i++) {
+        swashm_Type t = types[i];
+        if ((t==SWASHM_I32 || t==SWASHM_F32) && slots[k]>>32) {
+            return 0;
+        }
+        k += t==SWASHM_V128 ? 2 : 1;
+    }
+    return 1;
+}
+
 // A value from host function slots, advancing *i past it.
 static swashm_Val slotval(swashm_Type t, u64 *slots, i32 *i)
 {
@@ -2667,13 +2685,17 @@ static i32 hostunhold(swashm_Call *call)
 // through swashm_callraw on its own slots, records the outcome, and
 // passes it on as §7.4 says. A nested stop can't resume, so the yields
 // it reaches return OK at once (hostyield), and before the call the exec
-// gets the whole budget (--chunk).
+// gets the whole budget (--chunk). The API's calls and the runner's other
+// host functions read the low half of an i32's slot, so only this shows
+// what is above the arguments and results of an action.
 static i32 hosttramp(swashm_Call *call)
 {
     File *f = (File *)call->user;
     f->ncalls++;
     unpool(f, call->exec);
     i32 n = call->nparams>call->nresults ? call->nparams : call->nresults;
+    swashm_Signature sig = swashm_signature(call->type);
+    f->dirty  |= !cleanslots(sig.params, sig.nparams, call->slots);
     f->intramp = 1;
     f->nested++;
     swashm_Result r = swashm_callraw(call->exec, f->target, call->slots, n);
@@ -2683,6 +2705,7 @@ static i32 hosttramp(swashm_Call *call)
     f->inner  = r;
     switch (r.status) {
     case SWASHM_OK:
+        f->dirty |= !cleanslots(sig.results, sig.nresults, call->slots);
         return SWASHM_OK;
     case SWASHM_TRAP:
         return swashm_trap(call, r.message);
@@ -3512,6 +3535,7 @@ static Outcome perform(File *f, Cmd *c, Arena *a)
         }
         f->target = e.as.func;
         f->ncalls = 0;
+        f->dirty  = 0;
         f->inner  = {};
     }
     f->tmp = a;
@@ -3523,7 +3547,10 @@ static Outcome perform(File *f, Cmd *c, Arena *a)
     checksteps(f, o.fuel, 0);
     if (f->r->reenter) {
         o.error = passedon(o.r, f->inner, f->ncalls);
-        o.r     = f->ncalls ? f->inner : o.r;
+        if (f->dirty && !o.error.data) {
+            o.error = "--reenter: an i32 or f32 has something above it";
+        }
+        o.r = f->ncalls ? f->inner : o.r;
     }
     return o;
 }
@@ -5108,6 +5135,21 @@ static void testpassedon(Checks *k)
           "passedon: a nested stop is never resumable");
 }
 
+static void testcleanslots(Checks *k)
+{
+    u64         junk    = (u64)1 << 32;
+    swashm_Type types[] = {SWASHM_I64, SWASHM_V128, SWASHM_I32, SWASHM_F32};
+    u64         slots[] = {junk, junk, junk, 0xffffffff, 0x80000000};
+    check(k, cleanslots(types, 0, slots), "cleanslots: none");
+    check(k, cleanslots(types, 4, slots), "cleanslots: other types");
+    slots[3] |= junk;
+    check(k, !cleanslots(types, 4, slots), "cleanslots: an i32");
+    slots[3] = 0;
+    slots[4] = (u64)1 << 63;
+    check(k, !cleanslots(types, 4, slots), "cleanslots: an f32");
+    check(k, cleanslots(types, 3, slots), "cleanslots: past the values");
+}
+
 #ifdef SPECTEST_PAGES
 // The hook's own checks, on real pages.
 static void testhook(Checks *k, Runner *sr, Arena a)
@@ -5457,6 +5499,7 @@ static void testnoexec(Checks *k, Runner *sr)
     testgrants(&k);
     testdigests(&k, sr.scratch);
     testpassedon(&k);
+    testcleanslots(&k);
     #ifdef SPECTEST_PAGES
     testhook(&k, &sr, sr.scratch);
     #endif

@@ -1,12 +1,12 @@
 // fuzz_api.cpp: the embedding API two ways, and its misuse (§2, §9.5)
 //
 // Input: smith's bytes (fuzz/smith.cpp; tail calls, extended constants,
-// multi-memory, memory64, relaxed SIMD, typed function references and
-// exceptions on, no peer imports, which Q could not resolve), then the
-// harness's:
-// reentry on the caller's exec or a side exec, whether yields stop, and
-// a sequence of API operations. The module loads once, optimized, and
-// instantiates in three stores, each with smith's host functions:
+// multi-memory, memory64, relaxed SIMD, typed function references,
+// exceptions and WRAPS on, no peer imports, which Q could not resolve),
+// then the harness's: reentry on the caller's exec or a side exec,
+// whether yields stop, and a sequence of API operations. The module
+// loads once, optimized, and instantiates in three stores, each with
+// smith's host functions:
 //   P  smith's setup: memories in the store region (its own PREGION),
 //      imports passed directly, calls through swashm_call;
 //   Q  memories from a swashm_Alloc hook (calloc'd reservations, never
@@ -55,6 +55,9 @@
 //     or type 0) and changes no state; a call, resume or instantiation
 //     made correctly never does, and is resumable exactly for a stop
 //     (smith's checktop);
+//   - what swashm_callraw returns, and what Wasm passes to a host
+//     function, has zeros above each i32 and f32; the junk above its
+//     arguments and a host function's results changes nothing;
 //   - a reference is accepted where it fits its slot's type and refused
 //     where it cannot (null in a non-null slot, a function of another
 //     arity in a (ref $t), any invalid host result, which traps); only
@@ -76,6 +79,7 @@
 #include <string.h>
 #include "../swashm.h"
 #include "../swashm_test.h"
+#define SMITH_MUTATOR               // smith.cpp's LLVMFuzzerCustomMutator
 #include "smith.cpp"
 
 enum {
@@ -412,12 +416,13 @@ static b32 isfunctype(swashm_Type t)
     return isfuncval(t) || (t & 0xff)==SWASHM_NULLFUNCREF;
 }
 
+// Arguments for swashm_callraw, which ignores what is above an i32 or f32
 static void toraw(swashm_Val *v, i32 n, u64 *slots)
 {
     for (i32 i = 0, k = 0; i < n; i++) {
         switch (v[i].type) {
         case SWASHM_I32: case SWASHM_F32:
-            slots[k++] = (u32)v[i].as.i32;
+            slots[k++] = (u64)0x9e3779b9<<32 | (u32)v[i].as.i32;
             break;
         case SWASHM_V128:
             memcpy(slots+k, v[i].as.v128.bytes, 16);
@@ -765,6 +770,8 @@ enum {
 static void sameresults(Pair *pr)
 {
     swashm_Signature sig = pr->sig;
+    check(cleanslots(pr->qsig.results, sig.nresults, pr->qslots),
+          "a raw i32 or f32 result has something above it");
     for (i32 i = 0, k = 0; i < sig.nresults; i++) {
         swashm_Val qv = fromraw(pr->qsig.results[i], pr->qslots+k);
         k += sig.results[i]==SWASHM_V128 ? 2 : 1;
@@ -1565,12 +1572,15 @@ static void opexn(Pair *pr, Stream *st)
 // any type; 3, a forged word, the store's address for a function and
 // low bits 01 for an externref. It records whether the answer holds an
 // invalid reference, which must trap, or one only subtyping decides.
-// Numbers are the result's index.
+// Numbers are the result's index, i32s and f32s with junk above it, which
+// is ignored; its arguments have none.
 static int hostanswer(swashm_Call *c)
 {
     HostRef         *h   = (HostRef *)c->user;
     Run             *r   = h->run;
     swashm_Signature sig = swashm_signature(c->type);
+    check(cleanslots(sig.params, sig.nparams, c->slots),
+          "a host function's i32 or f32 has something above it");
     h->bad = h->unsure = 0;
     for (i32 i = 0, k = 0; i < sig.nresults; i++) {
         swashm_Type t    = sig.results[i];
@@ -1578,7 +1588,8 @@ static int hostanswer(swashm_Call *c)
         u64        *slot = c->slots + k;
         k += t==SWASHM_V128 ? 2 : 1;
         if (!isreftype(t)) {
-            slot[0] = (u64)i;
+            b32 half = t==SWASHM_I32 || t==SWASHM_F32;
+            slot[0] = (half ? ~(u64)0 << 32 : 0) | (u64)i;
             if (t == SWASHM_V128) {
                 slot[1] = 0;
             }
@@ -1808,7 +1819,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
 
     SmithConfig    cfg = {};
     cfg.features = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 |  // no peer
-                   SMITH_M8 | SMITH_M9 | SMITH_M10;
+                   SMITH_M8 | SMITH_M9 | SMITH_M10 | SMITH_WRAPS;
     Smith          sm = smith(&a, input, len, cfg);
     Stream         st = newstream(input, len, sm.used);
     swashm_Module *m  = loadsmith(&a, sm.wasm, sm.len, 0);

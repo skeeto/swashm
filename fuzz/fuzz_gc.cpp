@@ -1,14 +1,14 @@
 // fuzz_gc.cpp: GC and the GC heap (§9.5, §11.8)
 //
 // Input: smith's bytes (fuzz/smith.cpp) with every 3.0 feature but the
-// peer, SMITH_M11 included (smith_gc.cpp), function types that name
-// GC's (smith_rec.cpp) and SHAPES (smith_shape.cpp), then the harness's:
-// whether reentry uses the caller's exec, whether host functions
-// collect, the sliced run's slice and interrupt rate, and the calls. The
-// peer is left out since its module loads without SWASHM_F_GC, and a
-// store takes modules of one kind (§11.8): with the lead byte's bit 7
-// clear smith makes a module without GC, which still loads and runs as
-// one.
+// peer, SMITH_M11 included (smith_gc.cpp), function types that name GC's
+// (smith_rec.cpp), SHAPES (smith_shape.cpp) and WRAPS (smith_wrap.cpp),
+// then the harness's: whether reentry uses the caller's exec, whether
+// host functions collect, the sliced run's slice and interrupt rate, and
+// the calls. The peer is left out since its module loads without
+// SWASHM_F_GC, and a store takes modules of one kind (§11.8): with the
+// lead byte's bit 7 clear smith makes a module without GC, which still
+// loads and runs as one.
 // The module and its twin load with SWASHM_F_GC, the module plainly,
 // optimized and for debugging, and up to seven runs follow (D or H, not
 // both), each in its own store, reentering on a side exec:

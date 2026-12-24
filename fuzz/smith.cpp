@@ -13,16 +13,17 @@
 // the fifth, M9's in the sixth, M10's in the seventh and M11's GC
 // (smith_gc.cpp) in the eighth; a byte before it, when there is one
 // (SMITH_LEADMORE), has smith's own later features: function types that
-// name the GC types (smith_rec.cpp), and code that the translator turns
-// into little or nothing (smith_shape.cpp). The next choice (the first
-// without) is whether it may use SIMD (smith_simd.cpp). Without a
-// feature, every later choice means what it meant before the feature,
-// so a 0 byte in front of an older input gives that input's module: 2.0
-// generation is unchanged with config.features 0 (bigwasm, the 2.0
-// census), and in front of every regress input of the smith targets,
-// one 0 byte for SIMD (M3) and one for 3.0 (M6), whose bits 2-3 M7
-// cleared where they were set, and bits 4-7 M8 (SMITH_LEADBITS). The
-// module:
+// name the GC types (smith_rec.cpp), code that the translator turns
+// into little or nothing (smith_shape.cpp), and i32s that come from
+// i64s with something in the upper half (smith_wrap.cpp). The next
+// choice (the first without) is whether it may use SIMD
+// (smith_simd.cpp). Without a feature, every later choice means what it
+// meant before the feature, so a 0 byte in front of an older input gives
+// that input's module: 2.0 generation is unchanged with config.features
+// 0 (bigwasm, the 2.0 census), and in front of every regress input of
+// the smith targets, one 0 byte for SIMD (M3) and one for 3.0 (M6),
+// whose bits 2-3 M7 cleared where they were set, and bits 4-7 M8
+// (SMITH_LEADBITS). The module:
 //   - imports host functions from "host" (unless config.diff): trap,
 //     yield, reenter, grow, charge, mix and refs, implemented by the host
 //     side below on swashm.h; with tail calls and SMITH_PEER, Wasm
@@ -118,6 +119,9 @@
 // at the top level, hostreenter for reentrant calls), but for M10's
 // rethrow stop: a stop at the rethrow of a host function's exception at
 // its call site ends the call, not resumable (§11.7, rethrowstop).
+// The host functions check that nothing is above the i32s and f32s in
+// the slots of their arguments (maybecollect), and leave something above
+// those that they return, which swashm ignores.
 //
 // Built alone, smith writes modules for checking with other tools:
 //   $ c++ -std=c++20 -DSMITH_MAIN -o smith fuzz/smith.cpp
@@ -148,7 +152,8 @@
 // (smith-census-m9). -v adds M10's, SMITH_M10 (wasm-tools too), and
 // smith_exn.cpp's census items (smith-census-m10), -u M11's, SMITH_M11,
 // and smith_gc.cpp's (smith-census-m11), and -g SMITH_MORE's, and
-// smith_rec.cpp's and smith_shape.cpp's (smith-census-more).
+// smith_rec.cpp's, smith_shape.cpp's and smith_wrap.cpp's
+// (smith-census-more).
 //
 // The targets on smith's modules, each documented in its own header:
 //   fuzz_run     plain, optimized and twin agree; fuel matches the twin
@@ -177,8 +182,8 @@
 // memory64 (smith_mem.cpp), M7 smith; relaxed SIMD, M8 relaxed; typed
 // function references (smith_refs.cpp), M9 tests; exceptions
 // (smith_exn.cpp), M10 tests; GC (smith_gc.cpp), M11 tests; function
-// types that name GC's (smith_rec.cpp) and the shapes (smith_shape.cpp),
-// the review of 2026-12-23.
+// types that name GC's (smith_rec.cpp), the shapes (smith_shape.cpp) and
+// the wraps (smith_wrap.cpp), the review of 2026-12-23.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -357,30 +362,31 @@ enum : u32 {
     SMITH_PEER        = 1u<<16,
     SMITH_RECFUNCS    = 1u<<17,     // smith_rec.cpp, implies GC, FUNCREFS
     SMITH_SHAPES      = 1u<<18,     // smith_shape.cpp
+    SMITH_WRAPS       = 1u<<19,     // smith_wrap.cpp
     SMITH_M6          = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_PEER,
     SMITH_M7          = SMITH_MULTIMEMORY | SMITH_MEMORY64,
     SMITH_M8          = SMITH_RELAXEDSIMD,
     SMITH_M9          = SMITH_FUNCREFS,
     SMITH_M10         = SMITH_EXCEPTIONS,
     SMITH_M11         = SMITH_GC,
-    SMITH_MORE        = SMITH_RECFUNCS | SMITH_SHAPES,  // LEADMORE's
-};
+    SMITH_MORE        = SMITH_RECFUNCS | SMITH_SHAPES | SMITH_WRAPS,
+};                                  //   SMITH_LEADMORE's
 
 // The low bits of smith's 3.0 lead byte that mean anything (genmodule):
 // M6's two, M7's two, M8's one, M9's one, M10's one (bit 6) and M11's
 // one (bit 7), the whole byte. Later features have a byte before it: one
 // of SMITH_LEADMORE to SMITH_LEADMORE + 7, which no input made before
-// them starts with, has their bits in its low three (RECFUNCS, SHAPES),
-// and then comes the lead byte proper, any value. So older inputs make
-// the modules they made, and one of them behind SMITH_LEADMORE makes its
-// own too. Of the three bits the low SMITH_MOREBITS mean anything, the
-// others are reserved; fuzz/regress keeps the bits a feature claims clear
-// (corpusdigest -l), so that its inputs make the same modules once a
-// feature claims one.
+// them starts with, has their bits in its low three (RECFUNCS, SHAPES,
+// WRAPS), and then comes the lead byte proper, any value. So older inputs
+// make the modules they made, and one of them behind SMITH_LEADMORE makes
+// its own too. The low SMITH_MOREBITS of the three mean anything. While
+// that was fewer, the others were reserved, and clear in fuzz/regress
+// (corpusdigest -l), so that its inputs still made the same modules when
+// a feature claimed one. Now the next feature needs another byte.
 enum {
     SMITH_LEADBITS = 8,
     SMITH_LEADMORE = 0xf0,
-    SMITH_MOREBITS = 2,
+    SMITH_MOREBITS = 3,
 };
 
 static b32 leadsmore(i32 k)
@@ -393,6 +399,7 @@ enum {
     MAXMEMS = 4,                    // with M7, imported ones included
     MAXTAGS = 4,                    // with M10, imported ones included
     MAXSHAPES = 14,                 // smith_shape.cpp's census
+    MAXWRAPS  = 21,                 // smith_wrap.cpp's
 };
 
 
@@ -822,6 +829,7 @@ struct Module {
                                     //   declared after it
     b32         recfirst;           // they come first in the group
     i32         shapes[MAXSHAPES];  // with SHAPES, how often each was made
+    i32         wraps[MAXWRAPS];    // with WRAPS too
 };
 
 static b32 sametype(Type *a, Type *b)
@@ -959,6 +967,7 @@ static void addimport(Module *m, i32 catalog)
 #include "smith_gc.cpp"
 #include "smith_rec.cpp"
 #include "smith_shape.cpp"
+#include "smith_wrap.cpp"
 
 
 // Extended constant expressions (EXTCONST)
@@ -1170,6 +1179,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
             m->features |= SMITH_RECFUNCS | SMITH_GC | SMITH_FUNCREFS;
         }
         m->features |= more&2 ? (u32)SMITH_SHAPES : 0;
+        m->features |= more&4 ? (u32)SMITH_WRAPS : 0;
         m->features &= m->cfg.features;
         if (m->features & SMITH_M11) {
             m->features &= ~(u32)SMITH_PEER;
@@ -1239,6 +1249,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
             if (m->features & SMITH_TAILCALL) {
                 t = tailtype(m, s, t, i);
             }
+            t = wraptype(m, s, t, i);   // with WRAPS, smith_wrap.cpp
             type = addtype(m, t);
         }
         m->funcs[i].type = type<0 ? 0 : type;
@@ -1247,7 +1258,7 @@ static void genmodule(Module *m, Src *s, Arena *a)
     retypetables(m, s);             // with FUNCREFS, typed tables
 
     m->nusergl = choose(s, MAXGLOBALS+1);
-    b32 sum = m->nrec || (m->features & SMITH_SHAPES);
+    b32 sum = m->nrec || (m->features & (SMITH_SHAPES|SMITH_WRAPS));
     m->nusergl += sum && !m->nusergl;
     for (i32 i = 0; i < m->nusergl; i++) {
         Global *g = m->globals + i;
@@ -1349,7 +1360,8 @@ static void genmodule(Module *m, Src *s, Arena *a)
         i32 nuser = choose(s, MAXLOCALS+1);
         for (i32 k = 0; k < nuser; k++) {
             u8 t = gclocaltype(m, s, valtype(m, s));
-            f->locals[k] = shapelocal(m, s, t, k ? f->locals[k-1] : (u8)0);
+            t = shapelocal(m, s, t, k ? f->locals[k-1] : (u8)0);
+            f->locals[k] = wraplocal(m, s, t);
         }
         for (i32 k = 0; k < MAXLOOPS; k++) {
             f->locals[nuser+k] = T_I32;
@@ -2033,6 +2045,9 @@ static u32 usesfeatures(Module *m)
     for (i32 i = 0; i < MAXSHAPES; i++) {
         r |= m->shapes[i] ? (u32)SMITH_SHAPES : 0;
     }
+    for (i32 i = 0; i < MAXWRAPS; i++) {
+        r |= m->wraps[i] ? (u32)SMITH_WRAPS : 0;
+    }
     return r;
 }
 
@@ -2068,6 +2083,7 @@ static Smith smith(Arena *a, u8 *data, iz len, SmithConfig cfg)
     smithlead  = cfg.features && len ? data : 0;
     smithnlead = smithlead ? leadbytes(data, len) : 0;
     static_assert(SMITH_SHAPES == 2*SMITH_RECFUNCS);
+    static_assert(SMITH_WRAPS == 4*SMITH_RECFUNCS);
     smithmore  = (i32)((cfg.features & SMITH_MORE) / SMITH_RECFUNCS);
     r.used     = s.used;
     r.simd     = usessimd(m);
@@ -2116,6 +2132,21 @@ static b32 samestr(swashm_Str a, char const *s)
 {
     iz len = (iz)strlen(s);
     return a.len==len && (!len || !memcmp(a.data, s, (uz)len));
+}
+
+// Whether each i32 and f32 of the types has zeros in the upper half of its
+// slot, as swashm.h says of a host function's arguments and of what
+// swashm_callraw returns
+[[maybe_unused]]
+static b32 cleanslots(swashm_Type const *types, i32 n, u64 *slots)
+{
+    for (i32 i = 0, k = 0; i < n; i++) {
+        if ((types[i]==SWASHM_I32 || types[i]==SWASHM_F32) && slots[k]>>32) {
+            return 0;
+        }
+        k += types[i]==SWASHM_V128 ? 2 : 1;
+    }
+    return 1;
 }
 
 [[maybe_unused]]
@@ -2275,7 +2306,8 @@ struct Host {
     i32          gc;                //   with the GC heap's too (M11):
                                     //   1 verified (fuzz_gc), 2 not
                                     //   (fuzz_chaos's scribbled heaps)
-    i64          gclive;            //   live bytes those have found
+    i64          live;              //   live bytes those have found
+    b32          scribbled;         // slots hold anything (fuzz_chaos)
     u64          held[2];           // main's, side's x->exn, maybe: see
                                     //   holds
     ArrayType    atypes[MAXGC];     // M13: with RunConfig.hostarrays, the
@@ -2479,29 +2511,36 @@ static b32 rethrowstop(swashm_Exec *x, swashm_Result res)
 // thousands of frames deep made slow units of 19-60 s at region's g2
 // and the speed review's G-fuzz). Resumed calls don't count, so a run
 // that stops in the host function collects when one that doesn't does
-// (nothing ran in between), and the schedule follows the entry count
-// alone, alike in every run a target compares. With Host.gc (M11),
-// each such collection collects the GC heap as well (swashm_testgc),
-// until the live bytes those collections found reach GCLIVE, and then
-// only at the powers of two: a heap that grows by kilobytes a call to
-// megabytes made 1,024 collections cost a minute (M12 gate v1's
-// fuzz_gc timeout-9a31...). Live bytes are the reachable set's, alike
-// in every run compared, so the schedule is too.
+// (nothing ran in between). With Host.gc (M11), each such collection
+// collects the GC heap as well (swashm_testgc). A heap that grows by
+// kilobytes a call to megabytes makes them slow, and no fuel pays for
+// that either: 1,024 took a minute, and 64 MiB of live bytes 10 s. So
+// once a run's collections have found HOSTLIVE live bytes, in both heaps
+// together, it makes no more. Of 8,776 inputs that a campaign of fuzz_gc
+// kept, 26 get there. The live bytes are what the roots reach, alike in
+// every run that a target compares, so the schedule is too; what the
+// collector counts as its work also depends on the garbage it finds.
+//
+// Every host function of smith's calls this before it writes a result, so
+// the arguments' slots are looked at here too.
 [[maybe_unused]]
 static void maybecollect(swashm_Call *c)
 {
-    enum { COLLECTS = 64, EVERY = 1024, GCLIVE = 64<<20 };
+    enum { COLLECTS = 64, EVERY = 1024, HOSTLIVE = 1<<20 };
     Host *h = (Host *)c->user;
     forgetrethrow(c->exec);         // a host function runs on it now
+    swashm_Signature sig = swashm_signature(c->type);
+    check(h->scribbled || cleanslots(sig.params, sig.nparams, c->slots),
+          "a host function's i32 or f32 has something above it");
     if (h->collect && !c->resumed && !(h->entries++ % h->collect)) {
         i64 k = (h->entries - 1) / h->collect;
         i64 n = h->collect==1 ? EVERY : COLLECTS;
-        if (k<n || !(k & (k-1))) {
-            swashm_testcollect(h->store);
-            if (h->gc && (h->gclive<GCLIVE || !(k & (k-1)))) {
+        if (h->live<HOSTLIVE && (k<n || !(k & (k-1)))) {
+            h->live += swashm_testcollect(h->store).livebytes;
+            if (h->gc) {
                 swashm_TestGc t = swashm_testgc(h->store);
                 check(h->gc==2 || t.verified, "the GC heap failed to verify");
-                h->gclive += t.livebytes;
+                h->live += t.livebytes;
             }
             h->collected++;
         }
@@ -2847,7 +2886,7 @@ static int hostreenter(swashm_Call *c)
     for (i32 i = 0; i < sig.nresults; i++) {
         hash = mix64(hash, valbits(results[i]));
     }
-    c->slots[0] = (u32)hash;
+    c->slots[0] = hash;             // an i32: what is above it is ignored
     return SWASHM_OK;
 }
 
@@ -2858,7 +2897,7 @@ static int hostgrow(swashm_Call *c)
     maybeinterrupt((Host *)c->user);
     swashm_Memory *mem = c->caller ? swashm_memoryof(c->caller, 0) : 0;
     i64 r = mem ? swashm_memgrow(mem, c->slots[0] & 3) : -1;
-    c->slots[0] = (u32)r;
+    c->slots[0] = (u64)r;           // an i32, as hostreenter's
     return SWASHM_OK;
 }
 
@@ -2885,7 +2924,7 @@ static int hostmix(swashm_Call *c)
     u32 f  = (u32)c->slots[2];
     u32 i  = (u32)c->slots[3];
     c->slots[0] = b + a;
-    c->slots[1] = f ^ i;
+    c->slots[1] = ~a<<32 | (f ^ i); // an i32, as hostreenter's
     c->slots[2] = a + i;
     return SWASHM_OK;
 }
@@ -3186,6 +3225,7 @@ struct RunConfig {
     i64               region;       // bytes, or REGION
     i32               collect;      // Host.collect: see maybecollect
     i32               gc;           // Host.gc (M11)
+    b32               scribbled;    // Host.scribbled
     u64               gcyoung;      // swashm_Config.gcyoung (M12), or 0
     u64               gcmax;        // swashm_Config.gcmax (M13), or 0
     Cage             *cage;         // the gcalloc hook's (M13), or 0
@@ -3398,6 +3438,7 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     r->host.sidescale = rc->sidefuel / SIDEFUEL;
     r->host.collect   = rc->collect;
     r->host.gc        = rc->gc;
+    r->host.scribbled = rc->scribbled;
     r->host.cage      = rc->cage;
     r->host.lo        = block;
     r->host.hi        = block + size;
@@ -4348,14 +4389,15 @@ static void randinput(u64 *rng, SmithConfig cfg, i32 i, u8 *in, iz len)
 // calling through call_ref; and never a peer prologue passing a
 // function of a declared type. With M10's (-v), also smith_exn.cpp's
 // exncensus items, with M11's (-u) smith_gc.cpp's gccensus items, and
-// with SMITH_MORE's (-g) smith_rec.cpp's reccensus items and
-// smith_shape.cpp's (Module.shapes).
+// with SMITH_MORE's (-g) smith_rec.cpp's reccensus items, and
+// smith_shape.cpp's and smith_wrap.cpp's (Module.shapes, Module.wraps).
 static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
 {
     i64 m10[NEXNCENSUS] = {};
     i64 m11[NGCCENSUS] = {};
     i64 mrec[NRECCENSUS] = {};
     i64 shapes[MAXSHAPES] = {};
+    i64 wraps[MAXWRAPS] = {};
     static i64 counts[276];
     static i64 m7[NMEMCENSUS];
     i64 m9[10] = {};                // 0x14 0x15 0xd4 0xd5 0xd6, modules,
@@ -4425,6 +4467,9 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         reccensus(m, mrec);
         for (i32 k = 0; k < MAXSHAPES; k++) {
             shapes[k] += m->shapes[k];
+        }
+        for (i32 k = 0; k < MAXWRAPS; k++) {
+            wraps[k] += m->wraps[k];
         }
     }
     i32 low = 0;
@@ -4505,6 +4550,13 @@ static i32 census(Arena perm, SmithConfig cfg, i32 n, i32 min)
         if (shapes[i] < min) {
             printf("smith: %s appear %lld times, below %d\n",
                    shapecensusname(i), (long long)shapes[i], min);
+            low++;
+        }
+    }
+    for (i32 i = 0; (cfg.features & SMITH_WRAPS) && i < MAXWRAPS; i++) {
+        if (wraps[i] < min) {
+            printf("smith: %s appear %lld times, below %d\n",
+                   wrapcensusname(i), (long long)wraps[i], min);
             low++;
         }
     }

@@ -99,6 +99,15 @@ static void genshapeentry(Gen *);           // garbage, at entry
 static i32  burntype(Module *);             //   and its type
 static Type recblock(Module *, Src *);      // a declared block type, maybe
 
+// i32s with something above them, from smith_wrap.cpp (WRAPS)
+static b32  genwrapped(Gen *, u8 t, i32 d); // t by way of a wrap, or not
+static void genwrapval(Gen *, u8 t, i32 d); //   the same, or genexpr's
+static void gendirty(Gen *);                // junk above an i32, or not
+static b32  genseetop(Gen *);               // look at a whole slot, or not
+static b32  genseeresults(Gen *, Type *);   //   at the results of a call
+static void genwrapstmt(Gen *, i32 d);      // a statement
+static void genwrapentry(Gen *);            // params and locals, at entry
+
 struct Frame {
     Type bt;                        // a function's params are locals
     i32  kind;
@@ -445,6 +454,7 @@ static void genmask(Gen *g, u32 *masks, i32 n, i32 rawpct)
         emit(g, 0x71);
         pop(g, T_I32);
     }
+    gendirty(g);                    // with WRAPS
 }
 
 static void genaddr(Gen *g, i32 d)
@@ -486,7 +496,7 @@ static void genargs(Gen *g, Type *t, i32 d)
         if (g->m->nrec && isgcconcrete(t->p[i]) && chance(g->s, 60)) {
             genrecarg(g, t->p[i], d);
         } else {
-            genexpr(g, t->p[i], d-1);
+            genwrapval(g, t->p[i], d);
         }
     }
 }
@@ -686,7 +696,9 @@ enum {
 
 static void genexpr(Gen *g, u8 t, i32 d)
 {
-    if (d<=0 || g->left<=0 || g->sp>MAXSTACK-32) {
+    if (genwrapped(g, t, d)) {
+        return;                     // with WRAPS
+    } else if (d<=0 || g->left<=0 || g->sp>MAXSTACK-32) {
         genleaf(g, t);
         return;
     }
@@ -936,7 +948,7 @@ static void fixup(Gen *g)
         g->sp--;
     }
     for (i32 i = keep; i < bt->nr; i++) {
-        genexpr(g, bt->r[i], 1);
+        genwrapval(g, bt->r[i], 2);
     }
 }
 
@@ -1102,7 +1114,7 @@ static Types labeltypes(Frame *fr)
 static void genvalues(Gen *g, Types ts, i32 d)
 {
     for (i32 i = 0; i < ts.n; i++) {
-        genexpr(g, ts.t[i], d-1);
+        genwrapval(g, ts.t[i], d);
     }
 }
 
@@ -1206,12 +1218,14 @@ enum {
     S_ELEMDROP, S_BLOCK, S_LOOP, S_IF, S_BR, S_BRIF, S_BRTABLE, S_RETURN,
     S_UNREACHABLE, S_CALL, S_CALLI, S_VSTORE, S_RETCALL, S_RETCALLI,
     S_CALLREF, S_BRONNULL, S_BRONNONNULL, S_RETCALLREF, S_EXN, S_GC, S_REC,
-    S_SHAPE,
+    S_SHAPE, S_WRAP,
 };
 
 static void dropresults(Gen *g, Type *t)
 {
-    if (g->sp - top(g)->height > 16) {
+    if (genseeresults(g, t)) {
+        return;                     // with WRAPS
+    } else if (g->sp - top(g)->height > 16) {
         for (i32 i = t->nr-1; i >= 0; i--) {
             emit(g, 0x1a);
             pop(g, t->r[i]);
@@ -1224,7 +1238,9 @@ static void dropresults(Gen *g, Type *t)
 static void genusetop(Gen *g, i32 d)
 {
     u8 t = g->stack[g->sp-1];
-    if (t == T_V128) {
+    if (genseetop(g)) {
+        return;                     // with WRAPS
+    } else if (t == T_V128) {
         if (chance(g->s, 60)) {
             genvusetop(g, d);
             return;
@@ -1266,7 +1282,7 @@ static void genstmt(Gen *g, i32 d)
         return;
     }
 
-    i32 opts[64];
+    i32 opts[80];
     i32 n = 0;
     opts[n++] = S_DROP;
     opts[n++] = S_SET;
@@ -1345,6 +1361,9 @@ static void genstmt(Gen *g, i32 d)
     }
     for (i32 i = 0; (m->features & SMITH_SHAPES) && i < 8; i++) {
         opts[n++] = S_SHAPE;
+    }
+    for (i32 i = 0; (m->features & SMITH_WRAPS) && i < 12; i++) {
+        opts[n++] = S_WRAP;
     }
 
     i32 opt = opts[choose(s, n)];
@@ -1509,7 +1528,7 @@ static void genstmt(Gen *g, i32 d)
         break;
     case S_RETURN:
         for (i32 i = 0; i < g->ft->nr; i++) {
-            genexpr(g, g->ft->r[i], d-1);
+            genwrapval(g, g->ft->r[i], d);
         }
         emit(g, 0x0f);
         terminate(g);
@@ -1573,6 +1592,9 @@ static void genstmt(Gen *g, i32 d)
         break;
     case S_SHAPE:
         genshape(g, d);
+        break;
+    case S_WRAP:
+        genwrapstmt(g, d);
         break;
     }
 }
@@ -1704,6 +1726,7 @@ static void genfunc(Module *m, Src *s, i32 index)
     initlocals(&g);                 // the non-null ones (FUNCREFS)
     genrecparams(&g);               // with RECFUNCS
     genshapeentry(&g);              // with SHAPES
+    genwrapentry(&g);               // with WRAPS
     genbody(&g, 5, 24);
     emit(&g, 0x0b);
     g.f->live = m->cfg.recurse ? live : g.f->len;

@@ -72,8 +72,8 @@
 // that a feature claiming the next bit leaves every finding making the
 // module it made (fuzz-regress-lead, label fuzz-regress). A new finding
 // with any set clears them first: smith reads them as 0. Since M11's GC
-// took bit 7, the last, the lead byte has none; the byte that may come
-// before it (SMITH_LEADMORE) has those from SMITH_MOREBITS to 2. With
+// took bit 7, the last, the lead byte has none, nor has the byte that may
+// come before it (SMITH_LEADMORE) since SMITH_WRAPS took bit 2. With
 // DIGESTS, the corpus's lead bytes must keep bit 7 clear in every
 // target configured without M11, so that its seeds make the modules
 // they make should the target take GC up; and in fuzz_gc's they have it
@@ -124,6 +124,7 @@ static struct {
     {SMITH_GC,          "gc"},
     {SMITH_RECFUNCS,    "recfuncs"},
     {SMITH_SHAPES,      "shapes"},
+    {SMITH_WRAPS,       "wraps"},
 };
 
 static char const *exnopnames[] = {"throw", "throw_ref", "try_table"};
@@ -158,11 +159,11 @@ struct Target {
 enum : u32 {
     ALL3   = SMITH_M6 | SMITH_M7 | SMITH_M8 | SMITH_M9 | SMITH_M10,
     NOPEER = SMITH_TAILCALL | SMITH_EXTCONST | SMITH_M7 | SMITH_M8,
-    API3   = NOPEER | SMITH_M9 | SMITH_M10,
+    API3   = NOPEER | SMITH_M9 | SMITH_M10 | SMITH_WRAPS,
     OOM3   = NOPEER | SMITH_M10 | SMITH_M11,
     CHAOS3 = ALL3 | SMITH_M11,
     GC3    = (ALL3 & ~SMITH_PEER) | SMITH_M11 | SMITH_MORE,
-    SHAPE3 = ALL3 | SMITH_SHAPES,
+    SHAPE3 = ALL3 | SMITH_SHAPES | SMITH_WRAPS,
 };
 
 static Target targets[] = {
