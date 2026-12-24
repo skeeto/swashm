@@ -10,16 +10,16 @@
 # polled and stopped, BUSY, a stopped run and its children, matrix.sh
 # interrupted, two runs at once, two starts that replace a dead one, the
 # tarballs left behind, stop.sh without an answer or during a start, an
-# option's value with a command in it, a PID reused by another process,
-# a program that only seems to be under host.sh, the DONE race in the
-# poll, stderr noise around the poll's status line, the deadline of a
-# held start command (biron's DETACH=0), a start or a fetch that fails,
-# a failed pack with an old tarball in a reused DIR, report.sh's
-# verdicts (spec2's and spec3's G-det each on its own), and host.sh's
-# own: its PID file, both suites' steps and modes, a digest exit status
-# of 77 and an unknown profile, both failures, its XP flags against
-# CMakeLists.txt's, and hosts.sh's work directories (the ppc row's in
-# /tmp, apart).
+# option's value with a command in it, a results directory that can't be
+# made, a PID reused by another process, a program that only seems to be
+# under host.sh, the DONE race in the poll, stderr noise around the
+# poll's status line, the deadline of a held start command (biron's
+# DETACH=0), a start or a fetch that fails, a failed pack with an old
+# tarball in a reused DIR, report.sh's verdicts (spec2's and spec3's
+# G-det each on its own), and host.sh's own: its PID file, both suites'
+# steps and modes, a digest exit status of 77 and an unknown profile,
+# both failures, its XP flags against CMakeLists.txt's, and hosts.sh's
+# work directories (the ppc row's in /tmp, apart).
 # Registered as the CTest remote/selftest (not on Windows). Exits 0
 # if every check passes.
 #
@@ -403,6 +403,17 @@ for v in "--digest \$(touch '$T/oops')" '`id`' 'a"b' 'a\b'; do
     check "matrix.sh -d $v: usage" [ $? -eq 2 ]
 done
 check "matrix.sh -d runs nothing" [ ! -e "$T/oops" ]
+
+# 4f. A results directory that can't be made: nothing is deleted, as
+# "$OUT/run" and "$OUT/mac" would be with an empty OUT
+mkdir -p "$T/rmbin"
+printf '#!/bin/sh\necho "$@" >> "%s"\n' "$T/removed" > "$T/rmbin/rm"
+chmod +x "$T/rmbin/rm"
+env PATH="$T/rmbin:$PATH" SWR_PROFILE=stub SWR_TIMEOUT=60 \
+    sh "$HERE/matrix.sh" -k "$T/stub.tgz" -o /dev/null/x mac \
+    > "$T/run4f.log" 2>&1
+check "matrix.sh -o, not to be made: status" [ $? -eq 2 ]
+check "matrix.sh -o, not to be made" [ ! -e "$T/removed" ]
 
 # 5. A PID reused by another process is neither polled nor killed
 sleep 600 &

@@ -105,7 +105,7 @@ if [ -z "$OUT" ]; then
     mkdir "$OUT" 2>/dev/null || OUT=$OUT-$$     # a run of the same second
 fi
 mkdir -p "$OUT"
-OUT=$(cd "$OUT" && pwd)
+OUT=$(cd "$OUT" && pwd) || exit 2
 
 log() { echo "$(date '+%H:%M:%S') $*" | tee -a "$OUT/matrix.log"; }
 

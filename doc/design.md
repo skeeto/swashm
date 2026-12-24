@@ -17189,3 +17189,7 @@ Additions from the review of this design, binding on implementers:
     the project's version. The library and the consumer tests were fine.
     No tree of ours has a CMake that old, so `gate-design-code` compares
     the versions.
+  - **`matrix.sh` with a results directory that it couldn't make** went on
+    with an empty name, since M4: it ran `rm -rf /mac`, and so on for
+    each host, wrote to `/run`, and called the hosts `unreachable`. Now
+    it stops, status 2. `tools/remote/selftest.sh`, 4f.
