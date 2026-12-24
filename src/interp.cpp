@@ -852,7 +852,12 @@ static void gcxlog(swashm_Exec *x, u8 *p, u64 n, i32 lg, u32 kind, i64 cap)
     for (u64 j = 0; j < n; j++) {
         STEPS(1);
         u8 *q = p + (j<<lg);
-        u64 w = lg==2 ? *(GcField32 *)q : *(GcField64 *)q;
+        u64 w;                              // no ?: here: its value has
+        if (lg == 2) {                      //   GcField64's alignment, and
+            w = *(GcField32 *)q;            //   GCC 14 for AArch64 breaks
+        } else {                            //   on passing that at -Og
+            w = *(GcField64 *)q;
+        }
         if (!gcisyoungin(g, w)) {
             continue;
         } else if (h->nsb == GC_SBCAP) {

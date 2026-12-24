@@ -42,6 +42,10 @@
 #   gate-dispatch-pe32     when x86_64- and i686-w64-mingw32-g++ exist
 #   gate-dispatch-x64      the same, clang only, cross-compiled for
 #                          x86_64-linux-gnu (its spill count)
+#   gate-debug-arm64       the library compiles with the Debug flags for
+#                          AArch64, when aarch64-linux-gnu-g++ or
+#                          aarch64-linux-musl-g++ exists: the latter, GCC
+#                          14 from Homebrew, is older than our own trees'
 #   gate-apple-debug       tests/api.c on the library, both compiled by
 #   gate-apple-release     Apple clang with the Debug and Release flags,
 #                          on a Mac whose tree uses another compiler
@@ -353,6 +357,21 @@ int main(void) { return 0; }
     set_tests_properties(gate-arm32probe PROPERTIES LABELS gate)
   else()
     message(STATUS "swashm: no armhf GCC, no gate-frames-armhf")
+  endif()
+
+  # An older GCC than our trees use, at -Og: 14.2 had an internal error
+  # there, on AArch64 alone, from M12 to 0.5.0 (gcxlog, interp.cpp).
+  find_program(SWASHM_ARM64_CXX
+               NAMES aarch64-linux-gnu-g++ aarch64-linux-musl-g++)
+  if(SWASHM_ARM64_CXX)
+    set(arm64flags ${crossflags})
+    list(REMOVE_ITEM arm64flags -msse2 -mfpmath=sse)
+    add_test(NAME gate-debug-arm64
+      COMMAND ${SWASHM_ARM64_CXX} -std=c++20 ${arm64flags} -Og
+              -DSWASHM_CHECKED ${SWASHM_DEBUG}
+              -c ${PROJECT_SOURCE_DIR}/src/swashm.cpp
+              -o ${CMAKE_CURRENT_BINARY_DIR}/gate-debug-arm64.o)
+    set_tests_properties(gate-debug-arm64 PROPERTIES LABELS gate)
   endif()
 
   # Apple clang, a Mac's default compiler, which no tree of ours uses:

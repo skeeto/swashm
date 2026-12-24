@@ -4846,7 +4846,9 @@ whose own compiler is 32-bit ARM GCC (it defines `__arm__`), native or
 cross, `gate-frames-O0` takes that 8 KiB too; `gate-arm32probe` checks
 that the probe deciding this accepts the armhf GCC, and
 `gate-arm32probe-native` that a GNU tree's own compiler passes it
-exactly when the tree took the armhf limit. On a Mac whose tree uses
+exactly when the tree took the armhf limit. `gate-debug-arm64` compiles
+the library with the Debug flags for AArch64 where a cross GCC for it
+exists, as Homebrew's GCC 14 does. On a Mac whose tree uses
 another compiler, `gate-apple-debug` and `gate-apple-release` compile
 the library with Apple clang, Debug and Release flags, and run
 `tests/api.c` on it: it is a Mac's default compiler, and our own trees
@@ -17160,3 +17162,10 @@ Additions from the review of this design, binding on implementers:
     their inner ctests were told which configuration, and `odr` built
     Debug for the Release it means. All else passes in Debug with `Ninja
     Multi-Config`.
+  - **GCC 14.2 couldn't compile the Debug library for AArch64**, since
+    M12: "internal compiler error" in `gcxlog`, at `-Og` alone. That is
+    the compiler of Debian 13. It gives the value of `lg==2 ?
+    *(GcField32 *)q : *(GcField64 *)q` the alignment of `GcField64`, 4,
+    and stops when it passes that to a function. An `if` gives a plain
+    `u64`, and the same `-O2` code on eight targets. No other old GCC was
+    at hand. `gate-debug-arm64`.
