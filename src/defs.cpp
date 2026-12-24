@@ -2613,7 +2613,9 @@ enum : i32 { UW_THROW, UW_THROWREF, UW_HOST };
 // M12 (§11.8's generations). gcalloc runs a minor collection when it
 // is reached with anything young (ext > old), and a major one, M11's
 // whole collection, when old then passes the trigger (GC_PAD + live +
-// threshold), or when the allocation still does not fit; gcalloc(x, 0)
+// threshold), or when the allocation still does not fit, after a
+// collection of the exceptions, if any, whose payloads are its roots,
+// dead or not (gcmajor: more work, in the same debt); gcalloc(x, 0)
 // is a bulk op's request for a minor (gcxop: its barrier entries would
 // not fit the store buffer). gcminor is a minor collection alone, with
 // gccollect's preconditions, returning its work (swashm_testgcminor);

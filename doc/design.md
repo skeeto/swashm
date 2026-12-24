@@ -2353,7 +2353,7 @@ release; what changed from 1, 0.5.0's, follows the table):
 | throw (3.0) | frames passed + clauses examined, before unwinding |
 | the values that a catch's label takes (3.0) | + n / 4 slots, in the throw's charge |
 | exception object (3.0) | + bytes / 32 when one is allocated |
-| collection (3.0) | its work / 8, as debt, paid in the charge of the throw that caused it (§11.7) |
+| collection (3.0) | its work / 8, as debt, paid in the charge of the throw that caused it (§11.7), or of the allocation, before a major GC collection (§11.8) |
 | GC object (M11) | + bytes / 32 when one is allocated, before it is written |
 | `array.fill`, `array.copy`, `array.init_data`, `array.init_elem` (M11) | + n × element bytes / 32, after the bounds checks and before any work; from M12 + `x->debt` in the same charge, which clears it |
 | GC collection (M11) | its work / 8, as debt, paid in the charge of the allocation that caused it; the work counts root words, the frames, exceptions and payload values gone through to find them, objects, fields, bitmap words walked, runs and granules moved (§11.8) |
@@ -2371,6 +2371,8 @@ Divisions round down.
   unit per frame, an eighth per slot of the exception heap and per value
   of a payload. In version 1 the frames were free, and so was all but
   the references in the exceptions (§11.7, §11.8);
+- a major GC collection, for the exception collection that now comes
+  before it if the store has an exception (§11.8);
 - the values that a branch, a return, a tail call or a catch carries,
   from 4 slots on. In version 1 they were free, all 16 KB of them.
 
@@ -6599,9 +6601,15 @@ store at a pause point:
 - eager element segments' words (`gcspan`), until `elem.drop`;
 - every allocated exception's traced payload slots, by tag type
   (`cvgctraced` of its `cvs`), whether or not the exception is
-  reachable: the
-  exception collector frees the dead ones independently (below), and
-  the next GC collection their objects.
+  reachable, which only the exception collector knows. Throws run that
+  after 64 KiB of exceptions, so 2,048 dead ones with a reference each
+  could keep as many object graphs alive. A major collection therefore
+  runs it first (`gcmajor`, in `gcalloc`), if the store has any
+  exception, alive at the last collection or made since: the payloads
+  left are those of live exceptions, and `swashm_gcbytes` can take
+  `live` for the bytes a program can reach. A minor collection doesn't:
+  it may promote what a dead exception holds, as it may any object that
+  dies later.
 
 The work, each term a function of the heap, the set of root objects and
 Wasm-level counts only: one per root word (Wasm terms, as above; a
@@ -6711,8 +6719,8 @@ every row was new and charged only by GC instructions):
 - `array.fill`, `array.copy`, `array.init_data`, `array.init_elem`:
   + n × element bytes / 32, after the bounds checks and before any work;
 - a collection: its work / 8 (the terms above, moved granules
-  included), as `x->debt`, paid by the allocating instruction's charge
-  (or a throw's, for an exception collection), and kept over a
+  included), as `x->debt`, paid by the allocating instruction's charge,
+  with the exception collection before a major one, and kept over a
   resumable stop as M10's debt is.
 smith's fuel twin cannot model collections, so the fuel oracle for a
 module that allocates is `counter <= fuel` (fuzz_gc's, §9.5); plain,
@@ -6741,8 +6749,8 @@ collector-4). `swashm_testgc` collects, verifies and reports.
 may be any traced type) and objects hold exnrefs (`GK_EXN` fields):
 - A **GC collection** (moving) treats every allocated exception's traced
   payload slots as roots and updates them (above): exact, by tag type.
-  That is safe because the exception collector decides independently
-  which exceptions die.
+  Which exceptions die only the exception collector decides, after 64
+  KiB of them and before a major collection (`gcmajor`).
 - An **exception collection** in a store whose table has a `GK_EXN`
   field (`GcHeap.exnfields`) runs one joint mark to a fixpoint (review
   S4), no compaction, in the GC reserve with the candidate rules: after
@@ -7150,7 +7158,8 @@ collections only.
   > T + Y (so a large object never carries the extent past the bound
   below) and none ran yet; (3) the claim and limit recomputed; (4) if
   ext + b does not fit the region and no major ran in this call, a
-  major and (3) again; else `SWASHM_OOM`, M11's. The work of all of
+  major and (3) again; else `SWASHM_OOM`, M11's. Every major here frees
+  dead exceptions first (`gcmajor`, above). The work of all of
   them goes to `x->debt` / `GC_WORKFUEL`.
 - `gcnew` never collects (M11's), bumps ext past limit when it must and
   claims exactly what it needs; its objects are young, so the next
@@ -15699,3 +15708,13 @@ Additions from the review of this design, binding on implementers:
     in frames and the references in live exceptions; the header names
     them now. `tests/wast/gc/walkfuel.wast` and `eh/walkfuel.wast`,
     `unit_exnthrow`, and `test_gcbound` in `tests/api.c`.
+  - **Dead exceptions kept GC objects alive**, since M11, until 64 KiB of
+    exceptions had been made. A loop that threw errors with messages of
+    4,000 bytes, caught and dropped them ran out of memory under a
+    `gcmax` of 4 MiB, or with none committed 18.2 MB, where
+    `swashm_gcbytes` said 0.65. A major collection now starts with an
+    exception collection (`gcmajor`, §11.8), and that loop stays at 0.46
+    MB. It isn't enough to do so only when exceptions have been made
+    since the last one: those alive then may have died, in a program that
+    throws no more. `tests/wast/gc/deadexn.wast`, and `test_gcdeadexn` in
+    `tests/api.c`.

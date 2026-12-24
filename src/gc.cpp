@@ -1414,6 +1414,15 @@ static void gcremember(swashm_Store *s, swashm_Global *gl, swashm_Table *t)
     }
 }
 
+// A major collection from an allocation. The payloads of exceptions
+// nothing can reach are roots until an exception collection frees them,
+// so one runs first if the store has any exceptions.
+static i64 gcmajor(swashm_Store *s)
+{
+    i64 work = s->exns.allocated || s->exns.live ? collect(s) : 0;
+    return work + gcrun(s);
+}
+
 // run()'s collecting exit (§11.8's triggers): a minor when anything is
 // young or for a bulk op's request (size 0), a major when the old part
 // passes T, or T + Y with this object, then the claim and limit; if the
@@ -1434,19 +1443,19 @@ static i32 gcalloc(swashm_Exec *x, u64 size)
     i64 work   = 0;
     b32 major  = 0;
     if (stress == GS_MAJOR) {
-        work += gcrun(s);
+        work += gcmajor(s);
         major = 1;
     } else if (stress || g->view.ext>g->view.old || !size) {
         work += gcminorrun(s);
     }
     u64 t = gctrigger(g);
     if (!major && (g->view.old>t || g->view.old+size>t+gcyoungbytes(g))) {
-        work += gcrun(s);
+        work += gcmajor(s);
         major = 1;
     }
     b32 ok = gclimits(s, size);
     if (!ok && !major) {
-        work += gcrun(s);
+        work += gcmajor(s);
         ok    = gclimits(s, size);
     }
     if (ok) {
