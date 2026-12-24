@@ -2735,8 +2735,9 @@ static iz nframes(Dap *d)
                       : swashm_debugframes(d->exec, 0, 0);
 }
 
-// The frames, up to cap of them in scratch: the count, all. Outside the
-// hook, the stop's, as for modules not for debugging: no locals.
+// The frames, up to cap of them in scratch, where all fit: an exec has
+// 16,384 frame records by default. The count, all. Outside the hook, the
+// stop's, as for modules not for debugging: no locals.
 static swashm_DebugFrame *frames(Dap *d, iz cap, iz *n)
 {
     iz all = nframes(d);
@@ -2933,7 +2934,7 @@ static void scopes(Dap *d, Req *r)
 {
     iz id = clampiz(jsonint(r->args, "frameId", 0));
     iz n  = 0;
-    swashm_DebugFrame *f = id>0 && id<=LISTMAX ? frames(d, id, &n) : 0;
+    swashm_DebugFrame *f = id>0 ? frames(d, id, &n) : 0;
     if (!f || id>n) {
         refuse(d, r, "no such frame");
         return;
@@ -2995,8 +2996,7 @@ static void variables(Dap *d, Req *r)
     iz frame = (ref - 1) / V_KINDS;
     i32 kind  = (i32)((ref - 1) % V_KINDS) + 1;
     iz n     = 0;
-    swashm_DebugFrame *f = ref>0 && frame<LISTMAX ? frames(d, frame+1, &n)
-                                                  : 0;
+    swashm_DebugFrame *f = ref>0 ? frames(d, frame+1, &n) : 0;
     if (!f || frame>=n) {
         refuse(d, r, "no such variables");
         return;

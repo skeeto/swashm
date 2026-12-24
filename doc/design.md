@@ -16613,3 +16613,9 @@ Additions from the review of this design, binding on implementers:
     the debugger, where wasi-libc finds no file in it by a path with
     slashes. Both now go through `parsemount` and `guestname`
     (`wasi.cpp`). `wasi-unit`'s `dap`, "mounts".
+  - **Frames past the 4,096th had no scopes** in the debug adapter, since
+    M15: `stackTrace` listed them, from a `startFrame`, but `scopes` and
+    `variables` said "no such frame", so after a runaway recursion the
+    first calls, at the far end, could not be looked at. Only the
+    replies' lists need that limit (`LISTMAX`): the frames of the whole
+    stack fit the scratch. `wasi-unit`'s `dap`, "a deep stack".

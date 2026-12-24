@@ -1118,6 +1118,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/order.wasm",  {dap_order,  countof(dap_order)}},
         {"prog/ops.wasm",    {dap_ops,    countof(dap_ops)}},
         {"prog/mounts.wasm", {dap_mounts, countof(dap_mounts)}},
+        {"prog/deep.wasm",   {dap_deep,   countof(dap_deep)}},
         {"prog/empty.wasm",  "\0asm\1\0\0\0"},
         {"prog/in.txt",      "in\xe2\x82"},
     };
@@ -2344,6 +2345,33 @@ static void testdap(Fixture *t)
 {"event":"output","body":{"category":"stderr","output":"swashm-wasi: trap: integer divide by zero\n  #0 func 0 \"inner\" at offset 0x40\n*"}}
 {"event":"exited","body":{"exitCode":134}}
 {"event":"terminated"}
+)J");
+
+    dap("a deep stack", "", R"J(
+{"command":"launch","arguments":{"program":"prog/deep.wasm"}}
+{"command":"configurationDone"}
+{"command":"stackTrace"}
+{"command":"stackTrace","arguments":{"startFrame":16382,"levels":9}}
+{"command":"scopes","arguments":{"frameId":16383}}
+{"command":"variables","arguments":{"variablesReference":65529}}
+{"command":"variables","arguments":{"variablesReference":65530}}
+{"command":"scopes","arguments":{"frameId":16384}}
+{"command":"scopes","arguments":{"frameId":16385}}
+{"command":"variables","arguments":{"variablesReference":65537}}
+{"command":"scopes","arguments":{"frameId":4611686018427387904}}
+{"command":"variables","arguments":{"variablesReference":9223372036854775807}}
+)J", R"J(
+{"event":"stopped","body":{"description":"call stack exhausted"}}
+{"command":"stackTrace","body":{"totalFrames":16384}}
+{"command":"stackTrace","body":{"stackFrames":[{"id":16383,"name":"$down"},{"id":16384,"name":"$_start"}],"totalFrames":16384}}
+{"command":"scopes","body":{"scopes":[{"name":"Locals","variablesReference":65529},{"name":"Stack"},{"name":"Globals"},{"name":"Fuel"}]}}
+{"command":"variables","body":{"variables":[{"name":"$n","value":"0 (0x00000000)"}]}}
+{"command":"variables","body":{"variables":[]}}
+{"command":"scopes","success":true}
+{"command":"scopes","success":false,"message":"no such frame"}
+{"command":"variables","success":false,"message":"no such variables"}
+{"command":"scopes","success":false,"message":"no such frame"}
+{"command":"variables","success":false,"message":"no such variables"}
 )J");
 
     dap("trap unfiltered", "", R"J(
