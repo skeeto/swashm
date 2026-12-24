@@ -386,9 +386,10 @@ the 46 functions on the in-memory platform. Its arguments are often names
 from a dictionary of escapes, symlinks and loops. It runs under ASan and
 UBSan and checks every errno, and it checks that no handle leaks.
 `fuzz_dap` plays random DAP sessions on the same platform: requests from
-templates with random arguments, and raw bodies and bytes. The platform
-checks the adapter's locking and which thread does what, and the output
-must be well-framed JSON in order.
+templates with random arguments, and raw bodies and bytes. The programs
+are the tests', or one of them with some bytes changed and random names,
+and an allocation may fail. The platform checks the adapter's locking and
+which thread does what, and the output must be well-framed JSON in order.
 
 `wasi-unit`'s DAP tests run scripted sessions over the programs in
 `wasi/tests/dap`, and match the messages sent against expected ones.

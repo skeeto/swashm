@@ -961,6 +961,17 @@ enum {
     MEMLEN = 1<<16,
 };
 
+// An arena of cap zeroed bytes from a. Not by alloc, whose loop over them
+// is most of a session's time in fuzz_dap, where it is instrumented.
+static Arena newarena(Arena *a, iz cap)
+{
+    assert(fits<byte>(a, cap));
+    Arena r = {a->beg, a->beg+cap};
+    a->beg += cap;
+    __builtin_memset(r.beg, 0, (uz)cap);
+    return r;
+}
+
 // The file system the tests and the fuzzer share, with arenas of cap
 // bytes. Guest descriptors: 3 is /mount as "/", read-write; 4 is /ro as
 // "/ro", read-only.
@@ -968,8 +979,7 @@ static Fixture *newfixture(Arena *a, u8 *mem, iz cap)
 {
     Fixture *t = alloc<Fixture>(a);
     Os      *os = t->os = alloc<Os>(a);
-    os->arena.beg = alloc<byte>(a, 4*cap);
-    os->arena.end = os->arena.beg + 4*cap;
+    os->arena     = newarena(a, 4*cap);
     os->opens     = alloc<Open>(&os->arena, OPENMAX+8);
     os->root      = newnode(os, FT_DIR, 0);
     os->rng       = 1;
@@ -1017,12 +1027,8 @@ static Fixture *newfixture(Arena *a, u8 *mem, iz cap)
     o.args[0] = "prog.wasm";
     o.args[1] = "arg";
     o.nargs   = 2;
-    Arena scratch = {};
-    scratch.beg = alloc<byte>(a, cap);
-    scratch.end = scratch.beg + cap;
-    Arena perm = {};
-    perm.beg = alloc<byte>(a, cap);
-    perm.end = perm.beg + cap;
+    Arena scratch = newarena(a, cap);
+    Arena perm    = newarena(a, cap);
     Buf *err = newbuf(a, os, 256);
     t->w = newwasi(os, perm, &o, scratch, err, 0);
     t->m = {mem, MEMLEN};
