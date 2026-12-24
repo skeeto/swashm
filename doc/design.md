@@ -16927,3 +16927,11 @@ Additions from the review of this design, binding on implementers:
     its deadline. Now `statof` asks only files, and `os_poll` sees by the
     handle, signaled only between calls, when a thread has to ask.
     `wasi-win32`: a spec's pipe has one reader.
+  - **Stopping a matrix run could kill the user's own programs** on the
+    Windows hosts, since M4. `killtree` (`tools/remote/hosts.sh`) kills
+    `host.sh` and what `ps` lists under it, but Windows keeps the PID of
+    a parent that has exited and soon gives it to a new process. If
+    `host.sh`, or anything under it, got the PID that started Explorer,
+    `stop.sh` or a run's deadline killed Explorer. Now a process older
+    than its parent isn't its child. `tools/remote/selftest.sh`, 5c;
+    only by a stub `ps`, not yet on a Windows host.

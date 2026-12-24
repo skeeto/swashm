@@ -178,31 +178,36 @@ xfetch() {
 #               most it may mean.
 #   killtree P  kills P, then every process under it, as listed before
 #               the kill: on XP, kill -9 ends one process, not its
-#               children.
+#               children. A process older than its parent is not its
+#               child: Windows keeps the PID of a parent that has
+#               exited, and gives that PID to a new process, so any
+#               program whose parent is gone (Explorer, always) may
+#               seem to be under P.
 procfuncs() {
     cat <<'EOF'
+SECS='
+    function secs(e,  a, b, n, i, s, d) {
+        if (e ~ /d/) {
+            split(e, a, "d")
+            return a[1]*86400 + a[2]*3600 + 3599
+        }
+        if (e ~ /h/) {
+            split(e, a, "h")
+            return a[1]*3600 + a[2]*60 + 59
+        }
+        d = 0
+        if (split(e, a, "-") == 2) { d = a[1]; e = a[2] }
+        n = split(e, b, ":")
+        s = 0
+        for (i = 1; i <= n; i++) s = s*60 + b[i]
+        return d*86400 + s
+    }'
 hostpid() {
     p=$(cat "$1/pid" 2>/dev/null) && [ -n "$p" ] || return 1
     m=$(date -r "$1/pid" +%s 2>/dev/null || stat -f %m "$1/pid") ||
         return 1
     ps -A -o pid,etime,args 2>/dev/null |
-        awk -v p="$p" -v age=$(( $(date +%s) - m )) '
-            function secs(e,  a, b, n, i, s, d) {
-                if (e ~ /d/) {
-                    split(e, a, "d")
-                    return a[1]*86400 + a[2]*3600 + 3599
-                }
-                if (e ~ /h/) {
-                    split(e, a, "h")
-                    return a[1]*3600 + a[2]*60 + 59
-                }
-                d = 0
-                if (split(e, a, "-") == 2) { d = a[1]; e = a[2] }
-                n = split(e, b, ":")
-                s = 0
-                for (i = 1; i <= n; i++) s = s*60 + b[i]
-                return d*86400 + s
-            }
+        awk -v p="$p" -v age=$(( $(date +%s) - m )) "$SECS"'
             $1 != p { next }
             / remote\/host\.sh( |$)/ { f = 1 }
             $3 == "sh.exe" && NF == 3 && secs($2) + 1 >= age { f = 1 }
@@ -210,8 +215,11 @@ hostpid() {
     echo "$p"
 }
 killtree() {
-    kill -9 $(ps -A -o pid,ppid 2>/dev/null | awk -v r="$1" '
-        NR > 1 && $1 != $2 { kid[$2] = kid[$2] " " $1 }
+    kill -9 $(ps -A -o pid,ppid,etime 2>/dev/null | awk -v r="$1" "$SECS"'
+        NR > 1 && $1 != $2 {
+            kid[$2] = kid[$2] " " $1
+            age[$1] = secs($3)
+        }
         END {
             q = r
             while (q != "") {
@@ -220,7 +228,9 @@ killtree() {
                 for (i = 1; i <= n; i++) {
                     if (seen[a[i]]++) continue
                     print a[i]
-                    q = q " " kid[a[i]]
+                    m = split(kid[a[i]], k, " ")
+                    for (j = 1; j <= m; j++)
+                        if (age[k[j]] <= age[a[i]] + 1) q = q " " k[j]
                 }
             }
         }') 2>/dev/null

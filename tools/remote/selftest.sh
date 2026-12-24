@@ -8,7 +8,8 @@
 # "stub" profile, whose runner is a shell script, from a tarball made
 # here: no host, compiler or spec tree is needed. Checks the PID that
 # is polled and stopped, BUSY, a stopped run and its children, a PID
-# reused by another process, the DONE race in the poll, stderr noise
+# reused by another process, a program that only seems to be under
+# host.sh, the DONE race in the poll, stderr noise
 # around the poll's status line, the deadline of a held start command
 # (biron's DETACH=0), a failed pack with an old tarball in a reused
 # DIR, report.sh's verdicts (spec2's and spec3's G-det each on its
@@ -229,6 +230,36 @@ for e in 0:00 0:02 0:30 1h00 2d03; do
     *) check "old sh.exe $e" [ "${out%% *}" = RUNNING ] ;;
     esac
 done
+
+# 5c. Windows keeps a dead parent's PID in its child, and gives it to a
+# new process, here host.sh: such a child is older than host.sh, and
+# stopping the run must leave it alone
+run=$(sleep 600 > /dev/null 2>&1 & echo $!)
+kid=$(sleep 600 > /dev/null 2>&1 & echo $!)
+other=$(sleep 600 > /dev/null 2>&1 & echo $!)
+mkdir -p "$T/treebin"
+cat > "$T/treebin/ps" <<EOF
+#!/bin/sh
+case "\$*" in
+*args*)
+    echo "  PID ELAPSED COMMAND"
+    echo " $run 0:40 sh remote/host.sh" ;;
+*)
+    echo "  PID  PPID ELAPSED"
+    echo " $other $run 2d03"
+    echo " $run 1 0:40"
+    echo " $kid $run 0:39" ;;
+esac
+EOF
+chmod +x "$T/treebin/ps"
+echo $run > "$W/pid"
+out=$(stopscript mac | PATH="$T/treebin:$PATH" xsh mac)
+sleep 1
+check "tree stopped" [ "$out" = "stopped $run" ]
+check "tree host.sh gone" sh -c '! kill -0 "$1" 2>/dev/null' - $run
+check "tree child gone" sh -c '! kill -0 "$1" 2>/dev/null' - $kid
+check "tree older program alive" alive $other
+kill $other 2>/dev/null
 
 # 6. host.sh writes DONE and exits between the poll's two checks: a
 # ps that writes DONE as it lists no host.sh

@@ -106,7 +106,10 @@ arguments (the win VM's and biron's `sh.exe` is "unabashed", a bash),
 it is an `sh.exe` at least as old as the `pid` file, which a process
 that took a dead `host.sh`'s PID can't be. `stop.sh` kills `host.sh`
 and then every process under it as listed just before: on XP, `kill
--9` ends one process, and its children run on.
+-9` ends one process, and its children run on. Windows also keeps the
+PID of a parent that has exited, so an old program, such as Explorer,
+can seem to be a child of whatever has that PID now. A process older
+than its parent is therefore not counted as under it.
 
 **Scheduling.** The Mac and its two VMs share the Mac's cores with the
 fuzz campaigns, so `mac`, `ubuntu`, `ppc` and `win` run one after another
