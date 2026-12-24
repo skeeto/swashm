@@ -283,7 +283,8 @@ wasi/                   swashm-wasi, a WASI preview 1 host on the public
                         portable core, main_posix.cpp and main_win32.cpp
                         its platforms, main_test.cpp an in-memory one for
                         wasi-unit, fuzz_wasi.cpp and fuzz_dap.cpp,
-                        dap.cpp the --dap debug adapter (M15),
+                        stdio_test.cpp the other ends of its standard
+                        streams, dap.cpp the --dap debug adapter (M15),
                         spec.cmake and dap.cmake the test drivers, tests/
                         its own programs (doc/wasi.md)
 doc/design.md           this document
@@ -16398,3 +16399,16 @@ Additions from the review of this design, binding on implementers:
     was, and both loads of each take the same work. Real programs load
     in the cycles they took before, within 2%. `test_loadwork` in
     `tests/api.c`, and `fuzz_load`, which now compares the work.
+  - **`swashm-wasi` changed the shell's streams** on POSIX, since 0.3.0:
+    `fd_fdstat_set_flags` on a standard stream was an `fcntl` on a file
+    description that other programs share. Go sets `NONBLOCK` on all
+    three as it starts, and lost their `O_APPEND` by it, so it overwrote
+    a `>> log`, and the shell's next read failed with `EAGAIN`. Now
+    `main_posix.cpp` keeps the guest's flags to itself (`Stream`). For
+    `NONBLOCK`, a socket's calls take `MSG_DONTWAIT`, and a pipe, FIFO or
+    terminal is opened again, for a description of its own, but never
+    another FIFO that took its name: who waits there would get through.
+    For a pipe or a send on macOS, or if the open fails, it asks what's
+    ready and writes only what a ready stream has room for: all at once
+    would wait for the last byte's room, while the peer waits for the
+    guest to read. macOS calls a pipe full at 16, not 64 KiB. `wasi-stdio`.

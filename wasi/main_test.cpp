@@ -618,8 +618,9 @@ static Handle os_stdio(Os *os, i32 fd)
         r.err = E_BADF;
         return r;
     }
-    r.h    = fd;
-    r.type = os->stdio[fd]->type;
+    r.h      = fd;
+    r.type   = os->stdio[fd]->type;
+    r.append = !!(gethandle(os, fd)->flags & OS_APPEND);
     return r;
 }
 
@@ -937,12 +938,13 @@ static Fixture *newfixture(Arena *a, u8 *mem, iz cap)
     os->root      = newnode(os, FT_DIR, 0);
     os->rng       = 1;
 
-    // The standard streams are handles 0-2, pipes
+    // The standard streams are handles 0-2, pipes, the last opened to
+    // append
     for (i32 i = 0; i < 3; i++) {
         Inode *n = os->stdio[i] = newnode(os, FT_UNKNOWN, 0);
         n->pipe    = 1;
         n->outside = 0;
-        newopen(os, n, i ? OS_WRITE : OS_READ);
+        newopen(os, n, i==0 ? OS_READ : i==1 ? OS_WRITE : OS_WRITE|OS_APPEND);
     }
     os->live = 0;
     Str in = "stdin text\n";
@@ -1512,6 +1514,20 @@ static void testrights(Fixture *t)
     expect(wopen(t, 3, ".", 0, OF_TRUNC, R_FD_READ, 0, &dir), E_ISDIR);
 }
 
+static i32 setflags(Fixture *t, u32 fd, u32 flags)
+{
+    u64 args[] = {fd, flags};
+    return call(t, fdfdstatsetflags, args);
+}
+
+// A descriptor's flags, or 0x100 + errno.
+static i32 getflags(Fixture *t, u32 fd)
+{
+    u64 args[] = {fd, OUT};
+    i32 e      = call(t, fdfdstatget, args);
+    return e ? 0x100+e : ld16(t->m.base+OUT+2);
+}
+
 static void testfds(Fixture *t)
 {
     // Preopens report as such, others are EBADF, which ends the scan
@@ -1545,6 +1561,27 @@ static void testfds(Fixture *t)
     expect(wclose(t, 4), 0);
     expect(wopen(t, 3, "file", 0, 0, R_FD_READ, 0, &b), 0);
     expect(b, 4);
+    // Flags read back as set. A standard stream opened to append always
+    // does, and says so, under another number too
+    expect(getflags(t, 1), 0);
+    expect(setflags(t, 1, FDF_ALL), 0);
+    expect(setflags(t, 1, FDF_ALL+1), E_INVAL);
+    expect(getflags(t, 1), FDF_ALL);
+    expect(setflags(t, 1, 0), 0);
+    expect(getflags(t, 1), 0);
+    expect(getflags(t, 2), FDF_APPEND);
+    expect(setflags(t, 2, FDF_NONBLOCK), 0);
+    expect(getflags(t, 2), FDF_APPEND|FDF_NONBLOCK);
+    renum[0] = 2;
+    renum[1] = b;
+    expect(call(t, fdrenumber, renum), 0);
+    expect(getflags(t, 2), 0x100+E_BADF);
+    expect(getflags(t, b), FDF_APPEND|FDF_NONBLOCK);
+    expect(setflags(t, b, 0), 0);
+    expect(getflags(t, b), FDF_APPEND);
+
+    // The host's streams are closed for the guest alone
+    expect(wclose(t, b), 0);
     expect(wclose(t, 1), 0);
     expect(wclose(t, 1), E_BADF);
 

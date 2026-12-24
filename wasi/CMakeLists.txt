@@ -6,6 +6,9 @@
 #   wasi-unit             main_test.cpp: the core on an in-memory
 #                         platform that checks the core's use of it
 #                         (label wasi)
+#   wasi-stdio            stdio_test.cpp: the standard streams, whose
+#                         other ends it holds, not on Windows (label
+#                         wasi)
 #   wasi-test/NAME        each tests/NAME.json, this repository's own
 #                         end-to-end tests, run by spec.cmake (label wasi)
 #   wasi-wasmtime/NAME    the same under wasmtime, when it is found and
@@ -51,6 +54,16 @@ if(SWASHM_TESTS)
   target_link_libraries(wasi-unit PRIVATE swashm::swashm)
   add_test(NAME wasi-unit COMMAND wasi-unit)
   set_tests_properties(wasi-unit PROPERTIES LABELS wasi)
+
+  if(NOT WIN32)
+    add_executable(wasi-stdio stdio_test.cpp)
+    swashm_flags(wasi-stdio)
+    add_test(NAME wasi-stdio
+      COMMAND wasi-stdio $<TARGET_FILE:swashm-wasi>
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/stdio.wasm
+              ${CMAKE_CURRENT_BINARY_DIR}/stdio)
+    set_tests_properties(wasi-stdio PROPERTIES LABELS wasi)
+  endif()
 
   file(GLOB specs ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.json)
   if(NOT WIN32)

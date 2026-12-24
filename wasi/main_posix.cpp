@@ -22,19 +22,43 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>                  // renameat
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 #if __APPLE__
+#  include <stdlib.h>               // ptsname
 #  include <sys/random.h>
+#  include <sys/select.h>
 #endif
 
 extern char **environ;
 
+// The guest's flags for a standard stream, which os_read and os_write
+// carry out. Its own O_APPEND and O_NONBLOCK are left alone: they belong
+// to a file description that the shell and its other programs share.
+struct Stream {
+    b32 append;                     // a file: seek to the end first
+    i32 how[2];                     // HOW_*, to read and to write
+    i32 own;                        // reopen's descriptor, or -1
+    uz  chunk;                      // HOW_ASK: the room when it's ready
+    b32 fifo;                       //   a pipe or FIFO,
+    b32 ended;                      //   whose end was read
+};
+
+enum {                              // how a standard stream transfers
+    HOW_WAIT,                       // without NONBLOCK, and any file
+    HOW_CALL,                       // a socket: each call says not to wait
+    HOW_OWN,                        // through a file description of our own
+    HOW_ASK,                        // only what the system says is ready
+};
+
 struct Os {
+    Stream          stdio[3];
     pthread_mutex_t lock;           // --dap's mailbox
     pthread_cond_t  cond;
     b32           (*threadfn)(void *);
@@ -222,35 +246,216 @@ static struct iovec *sysiov(Arena *a, Iov *v, i32 n)
     return r;
 }
 
-static Count os_read(Os *, Arena a, iz h, Iov *v, i32 n, i64 off)
+// Whether a standard stream is ready for events, POLLIN or POLLOUT. With
+// wait, wait until it is or a signal comes.
+static b32 isready(i32 fd, i32 events, b32 wait)
+{
+    #if __APPLE__
+    // poll there says nothing when a FIFO ends, and knows no device but a
+    // terminal, and that not by the name /dev/tty
+    fd_set         set;
+    struct timeval zero = {};
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    return select(fd+1, events==POLLIN ? &set : 0, events==POLLIN ? 0 : &set,
+                  0, wait ? 0 : &zero) > 0;
+    #else
+    pollfd p = {};
+    p.fd     = fd;
+    p.events = (short)events;
+    return poll(&p, 1, wait ? -1 : 0) > 0;
+    #endif
+}
+
+// Wait for fd to be ready, if a parent made it non-blocking: the flag is
+// the file description's, shared, so it stays. Whether to try again.
+static b32 waitready(i32 fd, i32 events)
+{
+    if (errno==EAGAIN || errno==EWOULDBLOCK) {
+        return isready(fd, events, 1) || errno==EINTR;
+    }
+    return errno == EINTR;
+}
+
+static b32 samefile(struct stat *a, struct stat *b)
+{
+    return a->st_dev==b->st_dev && a->st_ino==b->st_ino &&
+           a->st_rdev==b->st_rdev;
+}
+
+// A standard stream's pipe, FIFO or terminal opened again, for a file
+// description whose O_NONBLOCK is ours alone. -1 if the system won't: it
+// may be another user's, and on macOS a pipe has no name.
+static i32 reopen(i32 fd)
+{
+    i32 mode = O_ACCMODE;
+    #if __linux__
+    char path[] = "/proc/self/fd/0";
+    path[countof(path)-2] = (char)('0' + fd);
+    mode |= O_DIRECT;               // fails if it's a pipe in packet mode:
+                                    // without it, packets would merge
+    #elif defined(F_GETPATH)
+    char path[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, path)) {
+        return -1;
+    }
+    #else
+    char path[] = "";
+    #endif
+
+    // Another FIFO may have the name by now. Look first: to open that one
+    // would let through a program that waits there for its other end, and
+    // to close it would leave that program with nobody.
+    struct stat a, b;
+    if (fstat(fd, &a) || stat(path, &b) || !samefile(&a, &b)) {
+        return -1;
+    }
+    mode &= fcntl(fd, F_GETFL);
+    i32 r = open(path, mode|O_NONBLOCK|O_NOCTTY|O_CLOEXEC);
+    if (r < 0) {
+        return -1;
+    }
+
+    // The name can still have changed. A pty's master opened again is
+    // another pty, and /dev/tty is whatever terminal is ours.
+    b32 same = !fstat(r, &b) && samefile(&a, &b);
+    #if __linux__
+    u32 tty[2] = {};                // the numbers of the terminals behind
+    same = same && (!isatty(fd) || (!ioctl(fd, TIOCGDEV, tty+0) &&
+                                    !ioctl(r, TIOCGDEV, tty+1) &&
+                                    tty[0]==tty[1]));
+    #endif
+    if (!same) {
+        close(r);
+        r = -1;
+    }
+    return r;
+}
+
+// readv, or writev if put, as the stream needs it.
+static iz transfer(Stream *s, i32 fd, struct iovec *v, i32 n, b32 put)
+{
+    if (s->how[put] == HOW_CALL) {
+        struct msghdr m = {};
+        m.msg_iov    = v;
+        m.msg_iovlen = (decltype(m.msg_iovlen))n;
+        return put ? sendmsg(fd, &m, MSG_DONTWAIT) :
+                     recvmsg(fd, &m, MSG_DONTWAIT);
+    }
+    fd = s->how[put]==HOW_OWN ? s->own : fd;
+    return put ? writev(fd, v, n) : readv(fd, v, n);
+}
+
+// How much a HOW_ASK stream takes without waiting.
+static uz room(Stream *s, i32 fd)
+{
+    #if __APPLE__
+    // A pipe says how full it is. select calls it full at 16 KiB, but the
+    // next write makes it larger, up to 64.
+    struct stat st;
+    if (s->fifo && !fstat(fd, &st) && !st.st_dev) {
+        uz cap = st.st_blksize>1<<16 ? (uz)st.st_blksize : (uz)1<<16;
+        return cap - (uz)st.st_size;
+    }
+    #endif
+    return isready(fd, POLLOUT, 0) ? s->chunk : 0;
+}
+
+// Write what a HOW_ASK stream takes. The system's write waits until all of
+// it went, so each is cut to what there's room for. As with O_NONBLOCK, a
+// pipe gets up to PIPE_BUF bytes, a chunk, together or not at all.
+static Count writeready(Stream *s, i32 fd, struct iovec *v, i32 n)
+{
+    Count r   = {};
+    uz    len = 0;
+    for (i32 i = 0; i < n; i++) {
+        len += v[i].iov_len;
+    }
+    uz least = len<=s->chunk ? len : 1;
+    while (len) {
+        uz most = interrupted ? 0 : room(s, fd);
+        if (most < least) {
+            r.err = r.n ? 0 : interrupted ? E_INTR : E_AGAIN;
+            break;
+        }
+        i32 k   = 0;
+        uz  sum = 0;
+        while (k<n && sum<most) {
+            sum += v[k++].iov_len;
+        }
+        uz cut = sum>most ? sum-most : 0;
+        v[k-1].iov_len -= cut;
+        iz c = writev(fd, v, k);
+        v[k-1].iov_len += cut;
+        if (c<0 && !(r.err = lasterr())) {
+            continue;
+        } else if (c <= 0) {
+            r.err = r.n ? 0 : r.err;
+            break;
+        }
+        r.n += c;
+        len -= (uz)c;
+        for (; n && (uz)c>=v->iov_len; v++, n--) {
+            c -= (iz)v->iov_len;
+        }
+        if (n) {
+            v->iov_base = (byte *)v->iov_base + c;
+            v->iov_len -= (uz)c;
+        }
+    }
+    return r;
+}
+
+static Count os_read(Os *os, Arena a, iz h, Iov *v, i32 n, i64 off)
 {
     Count         r   = {};
     struct iovec *iov = sysiov(&a, v, n);
+    Stream       *s   = h<3 && off<0 ? os->stdio+h : 0;
     for (;;) {
         if (interrupted) {
             r.err = E_INTR;
             return r;
+        } else if (s && s->how[0]==HOW_ASK && !isready((i32)h, POLLIN, 0)) {
+            // macOS calls a FIFO ready for its end only until it's read
+            r.err = s->ended ? 0 : E_AGAIN;
+            return r;
         }
-        iz c = off<0 ? readv((i32)h, iov, n) : preadv((i32)h, iov, n, off);
+        iz c = s     ? transfer(s, (i32)h, iov, n, 0) :
+               off<0 ? readv((i32)h, iov, n) : preadv((i32)h, iov, n, off);
         if (c >= 0) {
+            if (s) {
+                s->ended = s->fifo && !c;
+            }
             r.n = c;
             return r;
+        } else if (s && s->how[0]==HOW_WAIT && waitready((i32)h, POLLIN)) {
+            continue;
         } else if ((r.err = lasterr())) {
             return r;
         }
     }
 }
 
-static Count os_write(Os *, Arena a, iz h, Iov *v, i32 n, i64 off)
+static Count os_write(Os *os, Arena a, iz h, Iov *v, i32 n, i64 off)
 {
     Count         r   = {};
     struct iovec *iov = sysiov(&a, v, n);
+    Stream       *s   = h<3 && off<0 ? os->stdio+h : 0;
+    if (s && s->how[1]==HOW_ASK) {
+        return writeready(s, (i32)h, iov, n);
+    } else if (s && s->append) {
+        lseek((i32)h, 0, SEEK_END);
+    }
     for (;;) {
-        // -2 is an append: the descriptor's O_APPEND does it
-        iz c = off<0 ? writev((i32)h, iov, n) : pwritev((i32)h, iov, n, off);
+        // -2 is an append: the seek or the descriptor's O_APPEND does it
+        iz c = s     ? transfer(s, (i32)h, iov, n, 1) :
+               off<0 ? writev((i32)h, iov, n) : pwritev((i32)h, iov, n, off);
         if (c >= 0) {
             r.n = c;
             return r;
+        } else if (s && s->how[1]==HOW_WAIT && waitready((i32)h, POLLOUT) &&
+                   !interrupted) {
+            continue;
         } else if ((r.err = lasterr())) {
             return r;
         }
@@ -289,8 +494,60 @@ static i32 os_truncate(Os *, iz h, i64 size)
     return e ? wasierr(errno) : 0;
 }
 
-static i32 os_setflags(Os *, iz h, i32 flags)
+static void setstream(Stream *s, i32 fd, i32 flags)
 {
+    struct stat st = {};
+    fstat(fd, &st);
+    i32 fl    = fcntl(fd, F_GETFL);
+    b32 file  = S_ISREG(st.st_mode);
+    b32 tty   = isatty(fd);
+    s->fifo   = S_ISFIFO(st.st_mode);
+    s->append = file && flags&OS_APPEND && !(fl&O_APPEND);
+    s->how[0] = HOW_WAIT;
+    s->how[1] = HOW_WAIT;
+    if (file || !(flags&OS_NONBLOCK)) {
+        return;
+    } else if (!s->own) {
+        s->own = s->fifo || tty ? reopen(fd) : -1;
+    }
+
+    // The system may never call a stream ready for what it isn't open for.
+    // Don't ask then: the transfer fails at once.
+    i32 how   = s->own>0 ? HOW_OWN : HOW_ASK;
+    s->how[0] = (fl&O_ACCMODE)==O_WRONLY ? HOW_WAIT : how;
+    s->how[1] = (fl&O_ACCMODE)==O_RDONLY ? HOW_WAIT : how;
+
+    // A ready terminal has room for 256 bytes, though a newline may take
+    // more on Linux, and on macOS a pty's master is ready with room for
+    // one. To others, such as a tape or a datagram socket, the size of
+    // each write matters.
+    s->chunk = s->fifo ? PIPE_BUF : tty ? 256 : (uz)-1;
+    #if __APPLE__
+    s->chunk = tty && ptsname(fd) ? 1 : s->chunk;
+    #endif
+    if (S_ISSOCK(st.st_mode)) {
+        s->how[0] = HOW_CALL;
+        #if __APPLE__
+        // A send there ignores MSG_DONTWAIT. A ready stream socket has
+        // room for its low-water mark.
+        i32       type = 0;
+        i32       low  = 0;
+        socklen_t len  = sizeof(i32);
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len);
+        getsockopt(fd, SOL_SOCKET, SO_SNDLOWAT, &low, &len);
+        s->chunk = type==SOCK_STREAM && low>0 ? (uz)low : s->chunk;
+        #else
+        s->how[1] = HOW_CALL;
+        #endif
+    }
+}
+
+static i32 os_setflags(Os *os, iz h, i32 flags)
+{
+    if (h < 3) {
+        setstream(os->stdio+h, (i32)h, flags);
+        return 0;
+    }
     i32 fl = fcntl((i32)h, F_GETFL);
     if (fl < 0) {
         return wasierr(errno);
@@ -505,9 +762,11 @@ static Handle os_stdio(Os *, i32 fd)
         r.err = E_BADF;
         return r;
     }
-    r.h    = fd;
-    r.type = filetype(st.st_mode);
-    r.tty  = r.type==FT_CHAR && isatty(fd);
+    i32 fl   = fcntl(fd, F_GETFL);
+    r.h      = fd;
+    r.type   = filetype(st.st_mode);
+    r.tty    = r.type==FT_CHAR && isatty(fd);
+    r.append = fl>=0 && fl&O_APPEND;
     return r;
 }
 
@@ -737,27 +996,6 @@ static i32 os_exitcode(i64 status)
 {
     return status==STATUS_TRAP      ? 134 :
            status==STATUS_INTERRUPT ? 130 : (i32)status;
-}
-
-// Wait for fd to be ready, if a parent made it non-blocking: the flag is
-// the file description's, shared, so it stays. Whether to try again.
-static b32 waitready(i32 fd, i32 events)
-{
-    if (errno==EINTR) {
-        return 1;
-    } else if (errno!=EAGAIN && errno!=EWOULDBLOCK) {
-        return 0;
-    }
-    pollfd p = {};
-    p.fd     = fd;
-    p.events = (short)events;
-    for (;;) {
-        if (poll(&p, 1, -1) >= 0) {
-            return 1;
-        } else if (errno != EINTR) {
-            return 0;
-        }
-    }
 }
 
 static iz os_recv(Os *, u8 *buf, iz cap)

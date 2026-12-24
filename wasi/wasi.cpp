@@ -293,6 +293,7 @@ struct Handle {
     i32 err;
     u8  type;                       // FT_*
     u8  tty;                        // a terminal or console
+    u8  append;                     // os_stdio: opened to append, as >> does
 };
 
 struct Stat {
@@ -355,7 +356,9 @@ static Count  os_write(Os *, Arena, iz h, Iov *, i32 n, i64 off); // at the
 static Count  os_seek(Os *, iz h, i64 off, i32 whence);
 static i32    os_sync(Os *, iz h, b32 dataonly);
 static i32    os_truncate(Os *, iz h, i64 size);
-static i32    os_setflags(Os *, iz h, i32 flags);    // OS_APPEND, NONBLOCK
+static i32    os_setflags(Os *, iz h, i32 flags);    // OS_APPEND, NONBLOCK,
+                                    // for this program alone: others share
+                                    // the standard streams
 static Stat   os_stat(Os *, Arena, iz dir, Str name);        // empty
 static i32    os_utimes(Os *, Arena, iz dir, Str name,       // empty
                         u64 atim, u64 mtim, u32 fstflags);
@@ -618,6 +621,8 @@ struct Fd {
     u8        tty;                  // no seeking: ESPIPE, not ENOTCAPABLE
     u8        keep;                 // the host's stdio: never closed
     u8        virt;                 // --dap's stdio: 1 + its stream, 0-2
+    u8        append;               // the host's stdio, opened to append:
+                                    //   always does, so APPEND stays set
 };
 
 struct Import;
@@ -1126,6 +1131,9 @@ static i32 fdfdstatsetflags(Wasi *w, Mem, Arena, u64 *a)
         return E_NOTCAPABLE;
     } else if (flags & ~FDF_ALL) {
         return E_INVAL;
+    }
+    if (f->append) {
+        flags |= FDF_APPEND;
     }
     i32 os = (flags&FDF_APPEND   ? OS_APPEND   : 0) |
              (flags&FDF_NONBLOCK ? OS_NONBLOCK : 0);
@@ -2666,13 +2674,17 @@ static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
             f->virt = (u8)(1 + i);  // its stream, wherever fd_renumber
             f->open = 1;            // moves it
         } else if (!s.err) {
-            Fd *f   = w->fds + fd;
-            f->h    = s.h;
-            f->type = s.type;
-            f->tty  = s.tty;
-            f->base = typerights(s.type, s.tty);
-            f->keep = 1;
-            f->open = 1;
+            Fd *f     = w->fds + fd;
+            f->h      = s.h;
+            f->type   = s.type;
+            f->tty    = s.tty;
+            f->base   = typerights(s.type, s.tty);
+            f->append = s.append;
+            f->keep   = 1;
+            f->open   = 1;
+            if (s.append) {
+                f->flags = FDF_APPEND;
+            }
         }
     }
     w->lowfree = 3;

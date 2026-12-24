@@ -269,8 +269,33 @@ The adapter's own exit status is 0 unless it couldn't start.
 **POSIX:**
 - SIGPIPE is ignored, so a write to a closed pipe is `EPIPE`.
 - The descriptor limit is raised to the hard limit.
-- `fd_fdstat_set_flags` with `NONBLOCK` on a standard stream also
-  changes it for the parent process, as it would for a native program.
+- **Standard streams** are shared with the shell and its other programs,
+  and so are the system's `O_APPEND` and `O_NONBLOCK` on them. Those are
+  never changed. What the program sets with `fd_fdstat_set_flags` is its
+  own:
+  - With `NONBLOCK`, a read or write that would wait is `EAGAIN`, and a
+    long write takes what there is room for.
+  - Without `NONBLOCK` it waits, even on a stream that another program
+    left non-blocking.
+  - With `APPEND`, a write to a file seeks to its end first, so another
+    program's write can come between. A stream opened to append, as `>>`
+    does, has no such gap, and its `APPEND` is always set.
+- For `NONBLOCK`, swashm-wasi opens a terminal, FIFO or pipe a second
+  time, to get a non-blocking mode that nobody shares. Some it can't:
+  another user's stream, a pty's master, a pipe in packet mode, and on
+  macOS any pipe and a FIFO whose name is gone. For those, and to write
+  to a socket on macOS, it asks before each transfer whether the stream
+  is ready. Then:
+  - If another program takes the input or the room in the same moment,
+    the transfer waits after all.
+  - The stream can count as full up to 4 KiB early. On Linux, a pipe
+    that gets longer writes than that can hold up to a third less.
+  - On Linux, lines written to a terminal that is nearly full can wait.
+  - On macOS, a pipe holds 16 KiB until a write makes it grow, to 64 at
+    most. If the system has no memory left for that, the write waits.
+  - On macOS, a FIFO's end isn't seen if another program read it before.
+  - On macOS, a Unix socket never has room if its other end was shut down
+    for reading but not closed, or has a receive buffer under 2 KiB.
 
 **Windows:**
 - **Names** are WTF-8 in the guest and UTF-16 to the system, so
@@ -320,14 +345,15 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 | Test | What |
 |---|---|
 | `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, `fd_readdir`, options, DAP sessions |
+| `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, their ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
 | `wasi-test/NAME` | `wasi/tests/NAME.json`: our own programs, in C and WAT, built by `wasi/tests/build.sh`, with the `.wasm` committed |
 | `wasi-wasmtime/NAME` | the same programs under wasmtime, when it is installed (not on Windows), for the same results |
 | `wasi-dap/NAME` | `wasi/tests/dap/NAME.dap`: a DAP session played to `swashm-wasi --dap` through a real pipe, by `wasi/dap.cmake` |
 | `wasi-suite/LANG/NAME` | the official [wasi-testsuite][] programs |
 
-All of them have the label `wasi` except the last two, which have
-`wasi-wasmtime` and `wasi-suite`. `wasi/spec.cmake` runs one program as
-its JSON spec says. Each test gets a fresh copy of its files, so `ctest
+All of them have the label `wasi`, except that `wasi-wasmtime` and
+`wasi-suite` have labels of their own. `wasi/spec.cmake` runs one program
+as its JSON spec says. Each test gets a fresh copy of its files, so `ctest
 -j` is safe.
 
 The official suite is not vendored. Fetch its wasip1 programs from the
