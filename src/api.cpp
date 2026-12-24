@@ -63,6 +63,7 @@ static b32 isstop(i32 st)
 static i32 enter(swashm_Exec *x, i32 d)
 {
     swashm_Store *s = x->store;
+    STEPENTER;
     x->state = EXEC_RUNNING;
     x->depth = d + 1;
     s->depth++;
@@ -122,6 +123,7 @@ static i32 enter(swashm_Exec *x, i32 d)
     if (x->dbgabort | x->dbgbound) {
         dbgsettle(x, d);
     }
+    STEPLEAVE;
     return st;
 }
 

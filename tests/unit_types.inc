@@ -616,11 +616,13 @@ static void unit_collisions()
     swashm_Arena  region = {mem, mem + countof(mem)};
     swashm_Store *s      = swashm_newstore(&region, 0);
     swashm_Exec  *x      = swashm_newexec(s, 0);
+    swashm_teststeps();
     swashm_Result res    = swashm_instantiate(x, m, 0, 0);
     expect(res.status == SWASHM_OK);
     if (!res.instance) {
         return;
     }
+    expect(swashm_teststeps().types < 4*b.len);     // 0.5.0: 38 million
     CanonType **map  = res.instance->types;
     CanonForm   form = canonmodule(sr.module, 0, 0);
     u64         want = unit_oldcanonhash(&form);

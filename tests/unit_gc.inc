@@ -1344,6 +1344,67 @@ static void unit_gcremembered()
     expect(gcrootbytes(t, 17, 0, 0) == 2*(64*(iz)sizeof(swashm_Global *)+15));
 }
 
+// The most steps that one of work, an eighth of a unit, pays for, which
+// SWASHM_STEPFUEL allows (§9.5): 5, for a root word that is alone in its
+// table. A collection goes through the tables, and through each one's
+// elements, to mark and again to rewrite; and once more through those
+// written, or made, since the last collection, to forget them
+static void unit_gcsteps()
+{
+    enum { N = 5000 };
+    i64 most = SWASHM_STEPFUEL / (i64)GC_WORKFUEL;
+    swashm_Store *s = gureset();
+    static swashm_Table tabs[N];
+    static u64          words[2*N];
+    for (i32 i = 0; i < N; i++) {
+        tabs[i] = {};
+        tabs[i].magic = M_TABLE;
+        tabs[i].type  = HT_ANY | VT_NULLABLE;
+        tabs[i].store = s;
+        tabs[i].elems = words + i;
+        tabs[i].size  = 1;
+        expect(gcroot(s, 0, tabs+i));
+    }
+    swashm_teststeps();
+    i64 work  = gcminorrun(s);
+    i64 steps = swashm_teststeps().host;        // no Wasm runs
+    expect(work>=N && steps>=most*N && steps<=most*work);
+
+    // Then segments of one item, which are never forgotten
+    for (i32 i = 0; i < N; i++) {
+        expect(gcspan(s, words+N+i, 1, 0, 0));
+    }
+    swashm_teststeps();
+    work  = gcrun(s);
+    steps = swashm_teststeps().host;
+    expect(work>=2*N && steps>=(most-1)*2*N && steps<=most*work);
+}
+
+// A major collection's work (§11.8), term by term, for what the heap may
+// hold in the 256 bytes of a bitmap word, or not: an array of 4 words'
+// bytes; 64 of 16 bytes in their place; and these with garbage between
+static void unit_gcwork()
+{
+    i64 work[3];
+    for (i32 k = 0; k < 3; k++) {
+        swashm_Store *s = gureset();
+        for (i32 i = 0; i < (k ? 64 : 1); i++) {
+            u64 w = k ? gcnew(s, gu.ai64, 1) : gcnew(s, gu.ai8, 1016);
+            expect(w && gchold(s, w));
+            expect(k<2 || gcnew(s, gu.ai64, 1));
+        }
+        work[k] = gcrun(s);
+        expect(s->gc.live == 1024);
+    }
+    // Words to clear; roots; objects marked; words gone through to trace,
+    // to expand, with the objects' in them, and to count; words left to
+    // find a run's end, an object in it and the next run; runs; granules
+    // moved
+    expect(work[0] == 4 +  1 +  1 + 4 + 4+ 4 + 4 + 4+3+0 +  1 + 0);
+    expect(work[1] == 4 + 64 + 64 + 4 + 4+64 + 4 + 4+0+0 +  1 + 0);
+    expect(work[2] == 8 + 64 + 64 + 8 + 8+64 + 8 + 0+8+8 + 64 + 63*4);
+}
+
 // The triggers (§11.8): run()'s exit with the nursery full, the bump
 // stop within old + Y and the claim within T + Y; old growing by
 // promotion until it passes T, then a major; a bulk op's request (size
@@ -3024,6 +3085,8 @@ static void unit_gc()
     unit_gcminor();
     unit_gcxlog();
     unit_gcremembered();
+    unit_gcsteps();
+    unit_gcwork();
     unit_gctriggers();
     unit_gcgen();
     unit_gchostileminor();

@@ -180,6 +180,7 @@ static b32 badref(swashm_Store *store, swashm_Table *t, u64 w)
 static void tablefill(swashm_Table *t, u64 i, u64 w, u64 n)
 {
     for (u64 k = 0; k < n; k++) {
+        STEPS(1);
         t->elems[i+k] = w;
     }
     swashm_Store *s = t->store;                 // 0 in hand-made units
@@ -224,6 +225,7 @@ static b32 tableinitseg(swashm_Instance *inst, swashm_Table *t, u64 d,
         return 1;
     }
     for (u64 k = 0; k < n; k++) {
+        STEPS(1);
         ElemItem item = seg->items[s+k];
         u64 w = 0;
         switch (item.op) {

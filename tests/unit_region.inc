@@ -3,11 +3,14 @@
 // exactly their sum holding a store and everything made in it, at every
 // base alignment, in any order, hooked or not; the shared lists'
 // amortization; the exception heap's bound against a fragmenting
-// adversary; exnroom giving back a partial doubling; the collection at
-// an outermost call's entry. unit_steady is the long run, its own CTest
-// (unit-steady): a million mixed calls of every outcome reach a fixed
-// point in a region sized exactly, and replaying up to each growth with
-// the region then full gives a clean SWASHM_OOM or a success.
+// adversary; exnroom giving back a partial doubling; a throw's fuel in a
+// full region, against the work it does (§9.5); the collection at an
+// outermost call's entry; what throws have to do again after the
+// collections of the host's exceptions, and what an instantiation does,
+// against what it takes (§9.5). unit_steady is the long run, its own
+// CTest (unit-steady): a million mixed calls of every outcome reach a
+// fixed point in a region sized exactly, and replaying up to each growth
+// with the region then full gives a clean SWASHM_OOM or a success.
 //
 // Included by unit.cpp after unit_store.inc, whose storeload, storetype
 // and vali32 it uses. Owner: the lead. The modules are wasm-tools
@@ -267,6 +270,39 @@ static u8 rimports[] = {
 
 
 // (module
+//   (tag (param i64 ...30))
+//   (table (export "kept") 4000 exnref)
+//   (func (result exnref) (local i64)
+//     (block (result exnref)
+//       (try_table (catch_all_ref 0) (throw 0 (local.get 0) ...30))
+//       (unreachable)))
+//   (func (export "keep") (param i32)
+//     (table.set (local.get 0) (call 0)))
+//   (func (export "drop") (param i32)
+//     (loop
+//       (drop (call 0))
+//       (br_if 0 (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))))
+static u8 rfull[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x2a, 0x03, 0x60,
+    0x1e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e,
+    0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e,
+    0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x00, 0x60, 0x00, 0x01, 0x69,
+    0x60, 0x01, 0x7f, 0x00, 0x03, 0x04, 0x03, 0x01, 0x02, 0x02, 0x04, 0x05,
+    0x01, 0x69, 0x00, 0xa0, 0x1f, 0x0d, 0x03, 0x01, 0x00, 0x00, 0x07, 0x16,
+    0x03, 0x04, 0x6b, 0x65, 0x70, 0x74, 0x01, 0x00, 0x04, 0x6b, 0x65, 0x65,
+    0x70, 0x00, 0x01, 0x04, 0x64, 0x72, 0x6f, 0x70, 0x00, 0x02, 0x0a, 0x69,
+    0x03, 0x4c, 0x01, 0x01, 0x7e, 0x02, 0x69, 0x1f, 0x40, 0x01, 0x03, 0x00,
+    0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00,
+    0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00,
+    0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00,
+    0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00,
+    0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00,
+    0x08, 0x00, 0x0b, 0x00, 0x0b, 0x0b, 0x08, 0x00, 0x20, 0x00, 0x10, 0x00,
+    0x26, 0x00, 0x0b, 0x11, 0x00, 0x03, 0x40, 0x10, 0x00, 0x1a, 0x20, 0x00,
+    0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b,
+};
+
+// (module
 //   (import "env" "mk" (func $mk (param i32) (result exnref)))
 //   (func (export "loop") (param $n i32) (result exnref) (local $e exnref)
 //     (loop $l
@@ -284,6 +320,37 @@ static u8 rhostloop[] = {
     0x00, 0x1f, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01, 0x05, 0x01, 0x00, 0x02,
     0x6d, 0x6b, 0x02, 0x09, 0x01, 0x01, 0x02, 0x00, 0x01, 0x6e, 0x01, 0x01,
     0x65, 0x03, 0x06, 0x01, 0x01, 0x01, 0x00, 0x01, 0x6c,
+};
+
+// (module
+//   (import "env" "make" (func $make))
+//   (tag $e (export "e"))
+//   (func (export "throws") (param $n i32)
+//     (loop $l
+//       (call $make)
+//       (block $h (result exnref)
+//         (try_table (catch_all_ref $h) (throw $e))
+//         (unreachable))
+//       (drop)
+//       (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))
+static u8 rthrows[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60,
+    0x00, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x02, 0x0c, 0x01, 0x03, 0x65, 0x6e,
+    0x76, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01,
+    0x0d, 0x03, 0x01, 0x00, 0x00, 0x07, 0x0e, 0x02, 0x01, 0x65, 0x04, 0x00,
+    0x06, 0x74, 0x68, 0x72, 0x6f, 0x77, 0x73, 0x00, 0x01, 0x0a, 0x1f, 0x01,
+    0x1d, 0x00, 0x03, 0x40, 0x10, 0x00, 0x02, 0x69, 0x1f, 0x40, 0x01, 0x03,
+    0x00, 0x08, 0x00, 0x0b, 0x00, 0x0b, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x6b,
+    0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b,
+};
+
+// (module
+//   (type $a (array i64))
+//   (global (ref $a) (array.new $a (i64.const 1) (i32.const 100000))))
+static u8 rinit[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x5e,
+    0x7e, 0x00, 0x06, 0x0e, 0x01, 0x64, 0x00, 0x00, 0x42, 0x01, 0x41, 0xa0,
+    0x8d, 0x06, 0xfb, 0x06, 0x00, 0x0b,
 };
 
 // Regions from one pool, each at off past a 64-byte boundary, so that a
@@ -891,6 +958,63 @@ static void regionrewind(swashm_Module *steady)
     expect(h->capblocks==16 && h->nblocks==1);
 }
 
+// A region full of live exceptions: each throw finds room only by a
+// collection, which frees the last one, so a throw costs as much as the
+// heap takes to go through, payloads and all. The count of steps (§9.5)
+// says whether the fuel pays for that, and the debt what it still owes.
+static void regionfull(swashm_Module *m)
+{
+    unit_regionused = 0;
+    swashm_ExecConfig xc = regionxc();
+    swashm_Arena  r = regionat(1<<20, 0);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = s ? swashm_newexec(s, &xc) : 0;
+    swashm_Result o = x ? swashm_instantiate(x, m, 0, 0) : swashm_Result{};
+    expect(o.status == SWASHM_OK);
+    if (o.status) {
+        return;
+    }
+    swashm_Instance *in   = o.instance;
+    swashm_Func     *keep = swashm_export(in, swashm_str("keep")).as.func;
+    swashm_Func     *drop = swashm_export(in, swashm_str("drop")).as.func;
+    swashm_Table    *kept = swashm_export(in, swashm_str("kept")).as.table;
+    i32 live = -1;
+    for (; !o.status && live<4000; live++) {
+        swashm_Val i = vali32(live + 1);
+        o = swashm_call(x, keep, &i, 1, 0, 0);
+    }
+    expect(o.status==SWASHM_OOM && live>1000);
+    swashm_Val null = {};
+    null.type = SWASHM_EXNREF;
+    expect(swashm_tableset(kept, 0, null) == SWASHM_OK);
+
+    ExnHeap   *h = &s->exns;
+    swashm_Val n = vali32(20);
+    i64        c = h->ncollect;
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    swashm_teststeps();
+    o = swashm_call(x, drop, &n, 1, 0, 0);
+    swashm_TestSteps t    = swashm_teststeps();
+    i64              fuel = SWASHM_FUELMAX - swashm_fuel(x);
+    expect(o.status==SWASHM_OK && h->ncollect>=c+20);
+    expect(t.steps>20*30*(live - 1) && !t.debt && !t.types && !t.init);
+    expect(t.steps <= SWASHM_STEPFUEL*fuel + SWASHM_STEPBASE);
+
+    // Stopped with a collection made and not paid, then resumed
+    n = vali32(1);
+    swashm_setfuel(x, 1000);
+    o = swashm_call(x, drop, &n, 1, 0, 0);
+    t = swashm_teststeps();
+    expect(o.status==SWASHM_OUTOFFUEL && o.resumable);
+    expect(t.debt==x->debt && t.debt>30*(live - 1)/EXN_WORKFUEL);
+    expect(t.steps <= SWASHM_STEPFUEL*(1000 + t.debt) + SWASHM_STEPBASE);
+    fuel = t.debt;
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    expect(swashm_resume(x).status == SWASHM_OK);
+    t = swashm_teststeps();
+    expect(t.debt==-fuel && t.steps<100);
+}
+
 // An outermost call first collects what the host made and dropped, once
 // past the threshold, charging nothing; stale and forged words are
 // refused after a collection.
@@ -1030,18 +1154,110 @@ static void regionhostloop(swashm_Module *m)
         swashm_Val   a    = vali32(n);
         swashm_Val   res  = {};
         swashm_setfuel(x, SWASHM_FUELMAX);
+        swashm_teststeps();
         o = swashm_call(x, loop, &a, 1, &res, 1);
         for (i32 i = 0; o.status==SWASHM_YIELDED && i<n; i++) {
             o = swashm_resume(x);
         }
+        swashm_TestSteps t = swashm_teststeps();
         expect(o.status == SWASHM_OK);
         expect(h->ncollect > n0);
+        expect(t.steps==1 && t.host>n);     // its local cleared: the rest
+                                            //   is the host's (§9.5)
         // At most four of 48 bytes: the local, the result, the dropped
         // one and the new one, in two exec and pin roots
         expect(s->region.beg-beg <= swashm_exnbytes(4*48, 1, 4));
         swashm_Val arg = {};
         expect(swashm_exntag(s, res.as.ref) == hl.tag);
         expect(swashm_exnargs(s, res.as.ref, &arg, 1)==1 && arg.as.i32==1);
+    }
+}
+
+// The host import of rthrows: more exceptions, all dropped, than the
+// heap's threshold allows.
+struct HostMake {
+    swashm_Store *s;
+    swashm_Tag   *tag;
+};
+
+static b32 makegarbage(HostMake *hm)
+{
+    b32 ok = 1;
+    for (i32 i = 0; ok && i<=EXN_MINTHRESH/EXN_HEADER; i++) {
+        ok = swashm_newexn(hm->s, hm->tag, 0, 0) != 0;
+    }
+    return ok;
+}
+
+static i32 hostmake(swashm_Call *c)
+{
+    return makegarbage((HostMake *)c->user)
+           ? SWASHM_OK : swashm_trap(c, swashm_str("full"));
+}
+
+// Nobody pays for the collections of the host's garbage, where a host
+// function returns and at an outermost call. They empty the blocks, which
+// throws then have to fill with free cells again: more than the throws
+// here could pay for, so it is counted apart (§9.5's refill).
+static void regionrefill(swashm_Module *m)
+{
+    unit_regionused = 0;
+    swashm_Arena     r  = regionat(4<<20, 0);
+    swashm_Store    *s  = swashm_newstore(&r, 0);
+    swashm_Exec     *x  = s ? swashm_newexec(s, 0) : 0;
+    swashm_FuncType *ft = x ? swashm_newfunctype(s, 0, 0, 0, 0) : 0;
+    HostMake         hm = {s, 0};
+    swashm_Extern    mk = {};
+    mk.kind    = SWASHM_EXTERN_FUNC;
+    mk.as.func = ft ? swashm_newfunc(s, ft, hostmake, &hm) : 0;
+    swashm_Result o = mk.as.func ? swashm_instantiate(x, m, &mk, 1)
+                                 : swashm_Result{};
+    expect(o.status == SWASHM_OK);
+    if (o.status) {
+        return;
+    }
+    hm.tag = swashm_export(o.instance, swashm_str("e")).as.tag;
+    swashm_Func *throws = swashm_export(o.instance,
+                                        swashm_str("throws")).as.func;
+    ExnHeap    *h = &s->exns;
+    swashm_Val  n = vali32(100);
+    swashm_setfuel(x, SWASHM_FUELMAX);
+    swashm_teststeps();
+    o = swashm_call(x, throws, &n, 1, 0, 0);
+    swashm_TestSteps t    = swashm_teststeps();
+    i64              fuel = SWASHM_FUELMAX - swashm_fuel(x);
+    expect(o.status==SWASHM_OK && h->ncollect==100);
+    expect(t.refill==100*exnrefill() && !t.debt);
+    expect(t.steps>100*1024 && t.steps<=SWASHM_STEPFUEL*fuel+t.refill);
+    expect(t.steps > SWASHM_STEPFUEL*fuel + SWASHM_STEPBASE);
+
+    expect(makegarbage(&hm));
+    n = vali32(1);
+    swashm_teststeps();
+    expect(swashm_call(x, throws, &n, 1, 0, 0).status == SWASHM_OK);
+    expect(h->ncollect==102 && swashm_teststeps().refill==2*exnrefill());
+}
+
+// The region bounds the objects that an initializer makes, not the
+// module's size: the steps of an instantiation, which nobody pays for,
+// against what it took (§9.5). First the cage has to grow for them, then
+// it has room, since the first ones are dead.
+static void regioninit(swashm_Module *m)
+{
+    unit_regionused = 0;
+    swashm_Arena  r = regionat(4<<20, 0);
+    swashm_Store *s = swashm_newstore(&r, 0);
+    swashm_Exec  *x = s ? swashm_newexec(s, 0) : 0;
+    expect(x);
+    for (i32 i = 0; x && i<2; i++) {
+        swashm_teststeps();
+        expect(swashm_instantiate(x, m, 0, 0).status == SWASHM_OK);
+        swashm_TestSteps t = swashm_teststeps();
+        expect(!t.steps && t.init>8*countof(rinit)+SWASHM_STEPBASE);
+        expect(t.took>800000 && t.took<1000000);
+        expect(t.init <= 8*countof(rinit) + 2*t.took + SWASHM_STEPBASE);
+        s->gc.nglobals = 0;
+        expect(swashm_testgc(s).livebytes == 0);
     }
 }
 
@@ -1419,6 +1635,9 @@ static void unit_region()
     swashm_Module *mem     = storeload(rmem, countof(rmem));
     swashm_Module *imports = storeload(rimports, countof(rimports));
     swashm_Module *hostloop = storeload(rhostloop, countof(rhostloop));
+    swashm_Module *full    = storeload(rfull, countof(rfull));
+    swashm_Module *throws  = storeload(rthrows, countof(rthrows));
+    swashm_Module *init    = storeload(rinit, countof(rinit));
 
     regionapi(mem, sub, table);
     regionexnbound();
@@ -1433,8 +1652,11 @@ static void unit_region()
     regionamortize(sub, exn);
     regionfrag(frag);
     regionrewind(steady);
+    regionfull(full);
     regionsettle(steady);
     regionhostloop(hostloop);
+    regionrefill(throws);
+    regioninit(init);
     steadyall(steady, 20000, 0);
 }
 

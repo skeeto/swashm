@@ -23,6 +23,12 @@
 #undef RETURN
 
 // base.cpp
+#undef STEPS
+#undef STEPADD
+#undef STEPMARK
+#undef STEPMOVE
+#undef STEPENTER
+#undef STEPLEAVE
 #undef harden
 #ifdef SWASHM_AFFIRM
 #  undef affirm

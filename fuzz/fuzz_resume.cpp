@@ -17,7 +17,9 @@
 //   - fuel never increases across a stop, and an OUTOFFUEL stop's need
 //     exceeds the fuel left;
 //   - the same globals after each call, and the same hash of memory,
-//     globals and tables at the end.
+//     globals and tables at the end;
+//   - neither does work that its fuel doesn't pay for, in a call or its
+//     instantiation (smith.cpp's checksteps).
 // Smith's 3.0 features are on (config.features: tail calls, extended
 // constants, peer imports, multi-memory, memory64, relaxed SIMD, typed
 // function references, exceptions). A host function that throws, or
@@ -151,6 +153,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             swashm_abandon(ua.x);
         }
         ca = CALLFUEL - oa.fuel + ua.host.sidefuel - side;
+        checksteps(ca);
 
         arm(&sb, &e, 0, SIDEFUEL);
         side = sb.host.sidefuel;
@@ -158,13 +161,14 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         swashm_Val    vb[MAXRESULTS] = {};
         swashm_Result rb2 = drive(&sl, &sb, startcall(&sb, &e, &args, vb));
         ob = outcome(&sb, rb2, vb, nres);
+        i64 cb = sl.given - ob.fuel + sb.host.sidefuel - side;
+        checksteps(cb);
         if (interruptended(rb2)) {
             return 0;
         }
         if (rb2.resumable) {
             swashm_abandon(sb.x);
         }
-        i64 cb = sl.given - ob.fuel + sb.host.sidefuel - side;
         compare(&oa, ca, &ob, cb, call);
 
         swashm_Size ne = swashm_exportcount(m);

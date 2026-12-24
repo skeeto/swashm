@@ -48,6 +48,7 @@ static Catch *catchat(Code *c, i32 cell, i64 *passed)
         }
     }
     for (i32 i = lo - 1; i >= 0; i = c->catches[i].parent) {
+        STEPS(1);
         if (cell < c->catches[i].end) {
             return c->catches + i;
         }
@@ -110,6 +111,7 @@ static b32 exnreserve(swashm_Store *s, T **p, i32 n, i32 *cap)
     } else if (*cap > EXN_MAXSLOT) {
         return 0;
     }
+    STEPMARK(steps);
     i32 want = exndouble(*cap);
     T  *q    = (T *)exntake(s, want*(i64)sizeof(T), 0);
     if (!q) {
@@ -122,6 +124,7 @@ static b32 exnreserve(swashm_Store *s, T **p, i32 n, i32 *cap)
     xset(q+n, 0, (want - n)*(iz)sizeof(T));
     *p   = q;
     *cap = want;
+    STEPMOVE(steps, grow);
     return 1;
 }
 
@@ -157,6 +160,7 @@ static b32 exnroom(swashm_Store *s, i32 k)
         if (h->capslots > EXN_MAXSLOT) {
             return 0;                       // index EXN_MAXSLOT reached
         }
+        STEPMARK(steps);
         byte    *at    = s->region.beg;
         i32      want  = exndouble(h->capslots);
         ExnSlot *slots = (ExnSlot *)exntake(s, want*(i64)sizeof(ExnSlot), 0);
@@ -174,6 +178,7 @@ static b32 exnroom(swashm_Store *s, i32 k)
         h->slots    = slots;                    //   collections
         h->mark     = marks;
         h->capslots = want;
+        STEPMOVE(steps, grow);
     }
     if (h->free[k]) {
         return 1;
@@ -184,6 +189,7 @@ static b32 exnroom(swashm_Store *s, i32 k)
         b = h->empty[--h->nempty];
     } else {
         if (h->nblocks == h->capblocks) {
+            STEPMARK(steps);
             byte *at    = s->region.beg;
             i32  want   = exndouble(h->capblocks);
             iz   n      = h->nblocks;
@@ -205,6 +211,7 @@ static b32 exnroom(swashm_Store *s, i32 k)
             h->class_    = cls;
             h->empty     = empty;           // nempty is 0 here
             h->capblocks = want;
+            STEPMOVE(steps, grow);
         }
         byte *p = exntake(s, EXN_BLOCK, 1);
         if (!p) {
@@ -217,6 +224,7 @@ static b32 exnroom(swashm_Store *s, i32 k)
     iz size = exnclasses[k];
     h->class_[b] = (u8)(k + 1);
     for (iz off = EXN_BLOCK - size; off >= 0; off -= size) {
+        STEPS(1);
         exnpush(h->free+k, (Exn *)(h->blocks[b] + off));
     }
     return 1;
@@ -230,6 +238,7 @@ static b32 exnisyoung(swashm_Store *s, CanonType *t, u64 *payload)
         return 0;                   // no GC object yet
     }
     for (i32 i = 0, k = 0; i < t->nparams; i++) {
+        STEPS(1);
         u64 cv = t->cvs[i];
         if (cvgctraced(s, cv) && gcisyoung(&s->gc, payload[k])) {
             return 1;
@@ -428,6 +437,7 @@ static void exntrace(ExnMark *m, Exn *o)
     u64       *slots = exnpayload(o);
     m->work += t->nparams;
     for (i32 i = 0, k = 0; i < t->nparams; i++) {
+        STEPS(1);
         u64 cv = t->cvs[i];
         if (cvtraced(cv)) {
             exnmark(m, slots[k]);
@@ -441,6 +451,7 @@ static void exntrace(ExnMark *m, Exn *o)
 static void exndrain(ExnMark *m)
 {
     while (m->gray >= 0) {
+        STEPS(1);
         i32 i   = m->gray;
         m->gray = (i32)m->h->mark[i] - 2;
         exntrace(m, m->h->slots[i].obj);
@@ -467,6 +478,7 @@ static void exnmarkword(swashm_Store *s, u64 w)
 static void exnmarkvals(ExnMark *m, u64 *vals, i32 n, u64 *slots)
 {
     for (i32 i = 0, k = 0; i < n; i++) {
+        STEPS(1);
         u64 cv = vals[i];
         if (cvtraced(cv)) {
             exnmark(m, slots[k]);
@@ -511,9 +523,11 @@ static void exnmarkexact(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
 {
     CodeGc *cg = c->gc;
     for (i32 i = 0; i < c->nreflocals; i++) {
+        STEPS(1);
         RefSpan r = c->reflocals[i];
         i32     p = cg->spanpats[i];
         for (i32 j = 0; j < r.n; j++) {
+            STEPS(1);
             if (p<0 || (mod->refbits[p + j/32]>>(j%32) & 1)) {
                 exnmark(m, fp[r.slot+j]);
             }
@@ -521,10 +535,12 @@ static void exnmarkexact(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
     }
     RefMap *map = c->nrefmaps ? refmapat(c, cell) : 0;
     for (i32 n = map ? map->top : -1; n >= 0; n = c->refnodes[n].up) {
+        STEPS(1);
         RefNode *r  = c->refnodes + n;
         i32      rn = clipped(fp + r->slot, r->n, clip);
         i32      p  = cg->nodepats[n];
         for (i32 j = 0; j < rn; j++) {
+            STEPS(1);
             if (p<0 || (mod->refbits[p + j/32]>>(j%32) & 1)) {
                 exnmark(m, fp[r->slot+j]);
             }
@@ -552,8 +568,10 @@ static void exnmarkframe(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
         return;
     }
     for (i32 i = 0; i < c->nreflocals; i++) {
+        STEPS(1);
         RefSpan r = c->reflocals[i];
         for (i32 j = 0; j < r.n; j++) {
+            STEPS(1);
             exnmark(m, fp[r.slot+j]);
         }
         m->work += r.n;
@@ -568,9 +586,11 @@ static void exnmarkframe(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
     }
     #endif
     for (i32 n = map ? map->top : -1; n >= 0; n = c->refnodes[n].up) {
+        STEPS(1);
         RefNode *r  = c->refnodes + n;
         i32      rn = clipped(fp + r->slot, r->n, clip);
         for (i32 j = 0; j < rn; j++) {
+            STEPS(1);
             exnmark(m, fp[r->slot+j]);
         }
         m->work += rn;
@@ -597,6 +617,7 @@ static void exnmarkregs(ExnMark *m, swashm_Exec *x, Regs *r)
         return;
     }
     for (;;) {
+        STEPS(1);
         Code *c = inst ? codeat(inst->module, ip) : 0;
         if (c) {
             exnmarkframe(m, inst->module, c, fp, (i32)(ip - c->ir), clip, k);
@@ -645,9 +666,11 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
 
     // Roots
     for (swashm_Exec *x = s->execs; x; x = x->next) {
+        STEPS(1);
         exnmark(&m, x->exn);
         m.work++;
         for (i32 i = 0; x->exn && i<x->nkept; i++) {
+            STEPS(1);
             exnmark(&m, x->acts[i].kept);   // the host's doing: uncounted
         }
         if (x->state == EXEC_IDLE) {
@@ -655,6 +678,7 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
         }
         exnmarkregs(&m, x, &x->r);
         for (i32 d = 0; d < x->depth-1; d++) {
+            STEPS(1);
             exnmarkregs(&m, x, &x->acts[d].outer);
         }
     }
@@ -665,16 +689,20 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
     }
     exnmark(&m, keep);
     for (i32 i = 0; i < h->npins; i++) {
+        STEPS(1);
         exnmark(&m, h->pins[i]);
     }
     m.work += h->npins;
     for (i32 i = 0; i < h->nglobals; i++) {
+        STEPS(1);
         exnmark(&m, h->globals[i]->val[0]);
     }
     m.work += h->nglobals;
     for (i32 i = 0; i < h->ntables; i++) {
+        STEPS(1);
         swashm_Table *tab = h->tables[i];
         for (u64 e = 0; e < tab->size; e++) {
+            STEPS(1);
             exnmark(&m, tab->elems[e]);
         }
         m.work += (i64)tab->size;
@@ -696,6 +724,7 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
     // generation would wrap, and clear every mark
     i64 live = 0;
     for (i32 i = 0; i < h->nslots; i++) {
+        STEPS(1);
         ExnSlot *sl = h->slots + i;
         Exn     *o  = sl->obj;
         if (o && !h->mark[i]) {
@@ -721,6 +750,7 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
     }
     h->nempty = 0;
     for (i32 b = 0; b < h->nblocks; b++) {
+        STEPS(1);
         if (!h->class_[b]) {
             h->empty[h->nempty++] = b;
             continue;
@@ -731,6 +761,7 @@ static ExnCollected exncollect(swashm_Store *s, CanonType *t, u64 *extra,
         Exn *tail  = 0;
         b32  inuse = 0;
         for (iz off = EXN_BLOCK - size; off >= 0; off -= size) {
+            STEPS(1);
             Exn *o = (Exn *)(h->blocks[b] + off);
             if (o->nslots == EXN_FREECELL) {
                 tail = tail ? tail : o;
@@ -764,6 +795,19 @@ static i64 collect(swashm_Store *s)
     return exncollect(s, 0, 0, 0).work;
 }
 
+// The steps that throws may take because a collection has emptied the
+// blocks: one of each class to fill with free cells again. It is work of
+// the collection's to go through those cells, so one that is charged for
+// has paid for this too. The host's and a test's haven't (§9.5's refill).
+[[maybe_unused]] static constexpr i64 exnrefill()
+{
+    i64 n = 0;
+    for (i32 k = 0; k < EXN_NCLASS; k++) {
+        n += EXN_BLOCK / exnclasses[k];
+    }
+    return n;
+}
+
 // At an outermost call's entry, with nothing running in s: collect when
 // allocated has passed the threshold, which only swashm_newexn's
 // objects can do, since every throw collects before passing it. The
@@ -776,6 +820,7 @@ static void exnsettle(swashm_Store *s, CanonType *t, u64 *args)
     i64      threshold = h->threshold ? h->threshold : (i64)EXN_MINTHRESH;
     if (h->allocated > threshold) {
         exncollect(s, t, args, 0);
+        STEPADD(refill, exnrefill());
     }
 }
 
@@ -794,7 +839,10 @@ static void exnhostret(swashm_Exec *x, CanonType *t, u64 *args, i32 status)
     ExnHeap      *h         = &s->exns;
     i64           threshold = h->threshold ? h->threshold : (i64)EXN_MINTHRESH;
     if (x->r.ip!=x->stub && h->allocated>threshold) {
+        STEPMARK(steps);
         exncollect(s, status==SWASHM_OK ? t : 0, args, 0, 1);
+        STEPMOVE(steps, host);
+        STEPADD(refill, exnrefill());
     }
 }
 
@@ -807,7 +855,10 @@ swashm_TestExn swashm_testcollect(swashm_Store *s)
     if (!isstore(s)) {
         return r;
     }
+    STEPMARK(steps);
     ExnCollected c = exncollect(s, 0, 0, 0);
+    STEPMOVE(steps, host);
+    STEPADD(refill, exnrefill());
     r.live        = c.live;
     r.livebytes   = s->exns.live;
     r.work        = c.work;
@@ -848,14 +899,17 @@ static void exnsearch(swashm_Exec *x, swashm_Tag *tag, ExnLanding *r)
 {
     ExnLanding l = *r;              // in registers
     do {
+        STEPS(1);
         Code *c = l.inst ? codeat(l.inst->module, l.ip) : 0;
         if (c && c->ncatches && !l.skip) {
             i32 cell = (i32)(l.ip - c->ir) - l.back;
             i64 passed = 0;
             for (Catch *k = catchat(c, cell, &passed); k;
                  k = k->parent<0 ? 0 : c->catches+k->parent) {
+                STEPS(1);
                 l.work += !k->nclauses;
                 for (i32 i = 0; i < k->nclauses; i++) {
+                    STEPS(1);
                     Clause *cl = c->clauses + k->clause + i;
                     l.work++;
                     if (cl->kind==CL_CATCHALL || cl->kind==CL_CATCHALLREF ||
@@ -949,6 +1003,7 @@ static i32 exnshort(swashm_Exec *x, ExnLanding *l, i64 due)
 // nobody pays the debt.
 static i32 exnstop(swashm_Exec *x, ExnLanding *l, b32 bottom, i32 status)
 {
+    STEPADD(debt, l->work);
     if (bottom && !x->noresume) {   // (else the debug hook aborted)
         x->landing = *l;
         x->landip  = x->r.ip;
@@ -1058,6 +1113,7 @@ static i32 unwind(swashm_Exec *x, i32 how)
     b32        kept = x->landip==ip && x->landfp==x->r.fp &&
                       x->landrec==x->r.rec;
     ExnLanding l    = kept ? x->landing : exnsearchstart(x, tail);
+    STEPADD(debt, -l.work);
     b32        told = kept && l.done;   // the debug hook knows this throw
     while (!l.done) {
         i32 status = l.work>x->fuel ? exnshort(x, &l, 0) : SWASHM_OK;
@@ -1093,10 +1149,13 @@ static i32 unwind(swashm_Exec *x, i32 how)
     iz      size = made ? exnsize(tag->type->pslots) : 0;
     i32     k    = made ? exnclass(size) : -1;
     gcleave(x);                     // a joint mark reads the GC heap
+    STEPADD(debt, -x->debt);
     b32     room = exnmakeroom(x, k, tag->type, payload, word);
+    STEPADD(debt, x->debt);         // so what it added
     gcenter(x);
     if (!room) {
         exnpay(x, &l);
+        STEPADD(debt, l.work);
         x->debt = 0;
         return SWASHM_OOM;
     }
@@ -1115,6 +1174,7 @@ static i32 unwind(swashm_Exec *x, i32 how)
 
     // Commit
     x->fuel -= l.work + due;
+    STEPADD(debt, -x->debt);
     x->debt  = 0;
     if (intr) {
         x->intwait += due;          // a host throw, interrupt pending

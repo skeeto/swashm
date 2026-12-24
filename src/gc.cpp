@@ -726,6 +726,7 @@ static void gcscan(GcMark *m, GcObj *o)
     u32 ek   = o->rec.count;
     u64 step = ek<=GK_EXN ? gksizes[ek] : 0;
     for (u32 i = 0; i < n; i++) {
+        STEPS(1);
         u64 off  = 0;
         u32 kind = 0;
         if (o->rec.kind == GR_ARRAY) {
@@ -799,13 +800,16 @@ static void gctrace(GcMark *m)
         m->restart = m->ng;
         m->finger  = from - 1;
         for (i64 i = from>>6; i < m->nw; i++) {
+            STEPS(1);
             m->work++;
             for (u64 bits; (bits = m->marks[i]);) {
+                STEPS(1);
                 i64 h = i*64 + __builtin_ctzll(bits);
                 m->marks[i] = bits & (bits - 1);
                 m->finger   = h;
                 gctraceat(m, h);
                 while (m->sp) {
+                    STEPS(1);
                     gctraceat(m, m->stack[--m->sp]);
                 }
             }
@@ -857,6 +861,7 @@ static b32 gcverifytraced(swashm_Store *s, CanonType *t, i32 i)
 static void gcvisitvals(GcMark *m, CanonType *t, i32 first, i32 n, u64 *slots)
 {
     for (i32 i = first, k = 0; i < first+n; i++) {
+        STEPS(1);
         u64 cv = t->cvs[i];
         if (m->mode==GW_VERIFY ? gcverifytraced(m->s, t, i)
                                : cvgctraced(m->s, cv)) {
@@ -888,9 +893,11 @@ static void gcvisitframe(GcMark *m, swashm_Module *mod, Code *c, u64 *fp,
         return;                     // no exact map: never in a GC store
     }
     for (i32 i = 0; i < c->nreflocals; i++) {
+        STEPS(1);
         RefSpan r  = c->reflocals[i];
         i32     rn = clipped(fp + r.slot, r.n, clip);
         for (i32 j = 0; j < rn; j++) {
+            STEPS(1);
             u64 *slot = fp + r.slot + j;
             if (gcpatbit(mod, cg->spanpats[i], j)) {
                 gcvisit(m, slot);
@@ -899,9 +906,11 @@ static void gcvisitframe(GcMark *m, swashm_Module *mod, Code *c, u64 *fp,
     }
     RefMap *map = c->nrefmaps ? refmapat(c, cell) : 0;
     for (i32 n = map ? map->top : -1; n >= 0; n = c->refnodes[n].up) {
+        STEPS(1);
         RefNode *r  = c->refnodes + n;
         i32      rn = clipped(fp + r->slot, r->n, clip);
         for (i32 j = 0; j < rn; j++) {
+            STEPS(1);
             u64 *slot = fp + r->slot + j;
             if (gcpatbit(mod, cg->nodepats[n], j)) {
                 gcvisit(m, slot);
@@ -973,6 +982,7 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
     }
     clip = inprog ? fp + ip[1].r.d : 0;
     for (;;) {
+        STEPS(1);
         i32 at = (i32)(rec - y->recs);
         if (m->mode==GW_UPDATE && at<y->gcdeep) {
             return;                     // nothing to rewrite from here down
@@ -1025,6 +1035,7 @@ static void gcvisitbuffer(GcMark *m)
     GcHeap *g = m->g;
     i32     n = g->nsb;
     for (i32 i = 0; i < n; i++) {
+        STEPS(1);
         u32 e = gcload32(gcsbentry(g, i));
         u8 *p = gcsbslot(g, e);
         u64 v = !p ? 0 : e&GC_SBEXTERN ? gcload64(p) : gcload32(p);
@@ -1043,6 +1054,7 @@ static void gcvisitbuffer(GcMark *m)
         return;
     }
     for (i32 i = 0; i < n; i++) {
+        STEPS(1);
         u32 nv = gcload32(gcsbscratch(g, i));
         if (nv) {
             u32 e = gcload32(gcsbentry(g, i));
@@ -1064,6 +1076,7 @@ static void gcvisitold(GcMark *m)
 {
     GcObj o;
     for (u64 w = m->g->view.old; w>(u64)GC_PAD && gcobject(m->g, w, &o);) {
+        STEPS(1);
         m->work++;
         gcscan(m, &o);
         w -= o.b;
@@ -1090,6 +1103,7 @@ static void gcvisitroots(GcMark *m)
     GcHeap       *g = m->g;
     i64           w = 0;
     for (swashm_Exec *y = s->execs; y; y = y->next) {
+        STEPS(1);
         if (y->state == EXEC_IDLE) {
             continue;
         }
@@ -1100,35 +1114,42 @@ static void gcvisitroots(GcMark *m)
                      y->r.target->host;
         gcvisitregs(m, y, &y->r, inprog);
         for (i32 d = 0; d < y->depth-1; d++) {
+            STEPS(1);
             gcvisitregs(m, y, &y->acts[d].outer, 1);
         }
     }
     for (i32 i = 0; i < g->nroots; i++) {
+        STEPS(1);
         gcvisit(m, g->roots + i);
     }
     w += g->nroots;
     swashm_Global **globals  = m->minor ? g->remglobals  : g->globals;
     i32             nglobals = m->minor ? g->nremglobals : g->nglobals;
     for (i32 i = 0; i < nglobals; i++) {
+        STEPS(1);
         gcvisit(m, globals[i]->val);
     }
     w += nglobals;
     swashm_Table **tables  = m->minor ? g->remtables  : g->tables;
     i32            ntables = m->minor ? g->nremtables : g->ntables;
     for (i32 i = 0; i < ntables; i++) {
+        STEPS(1);
         swashm_Table *t = tables[i];
         for (u64 e = 0; e < t->size; e++) {
+            STEPS(1);
             gcvisit(m, t->elems + e);
         }
         w += (i64)t->size;
     }
     for (i32 i = m->minor ? g->youngspans : 0; i < g->nspans; i++) {
+        STEPS(1);
         GcSpan *sp = g->spans + i;
         i64     n  = sp->n;
         if (sp->dropped && sp->dropped[sp->seg>>3]>>(sp->seg&7) & 1) {
             n = 0;                      // elem.drop'd: unrooted, no work
         }
         for (i64 k = 0; k < n; k++) {
+            STEPS(1);
             gcvisit(m, sp->words + k);
         }
         w += n;
@@ -1136,6 +1157,7 @@ static void gcvisitroots(GcMark *m)
     if (m->payloads) {
         ExnHeap *h = &s->exns;
         for (i32 i = 0; i < h->nslots; i++) {
+            STEPS(1);
             Exn *o = h->slots[i].obj;
             if (o) {
                 CanonType *t = o->tag->type;
@@ -1161,13 +1183,16 @@ static void gcvisitroots(GcMark *m)
 static i64 gcexpand(GcMark *m)
 {
     for (i64 i = 0; i < m->nw; i++) {
+        STEPS(1);
         m->work++;
         for (u64 bits = m->starts[i]; bits; bits &= bits - 1) {
+            STEPS(1);
             i64   h = i*64 + __builtin_ctzll(bits);
             GcObj o;
             gcobjectt(m->g, m->lo + GC_GRAIN*(u64)(h + 1), &o);
             i64 lo = h + 1 - (i64)(o.b/GC_GRAIN);
             for (i64 j = lo>>6; j <= h>>6; j++) {
+                STEPS(1);
                 i64 a = j*64>lo ? j*64 : lo;
                 i64 e = j*64+63<h ? j*64+63 : h;
                 u64 n = (u64)(e - a + 1);
@@ -1179,6 +1204,7 @@ static i64 gcexpand(GcMark *m)
     }
     u64 c = 0;
     for (i64 i = 0; i < m->nw; i++) {
+        STEPS(1);
         m->counts[i] = (u32)c;
         c += (u64)__builtin_popcountll(m->marks[i]);
     }
@@ -1190,6 +1216,7 @@ static i64 gcexpand(GcMark *m)
 static i64 gcfind(GcMark *m, u64 *bits, i64 i, b32 v)
 {
     while (i < m->ng) {
+        STEPS(1);
         u64 word = bits[i>>6] ^ (v ? 0 : ~(u64)0);
         word &= ~(u64)0<<(i & 63);
         if (word) {
@@ -1209,9 +1236,11 @@ static void gcslide(GcMark *m)
     m->mode = GW_UPDATE;
     u64 kept = 0;                   // live granules before the run
     for (i64 a = gcfind(m, m->marks, 0, 1); a < m->ng;) {
+        STEPS(1);
         i64 e = gcfind(m, m->marks, a, 0);
         for (i64 h = gcfind(m, m->starts, a, 1); h < e;
              h = gcfind(m, m->starts, h+1, 1)) {
+            STEPS(1);
             gctraceat(m, h);
         }
         m->work++;
@@ -1235,9 +1264,11 @@ static b32 gcverifyyoung(swashm_Store *s, u64 lo);
 static void gcforget(GcHeap *g)
 {
     for (i32 i = 0; i < g->nremglobals; i++) {
+        STEPS(1);
         g->remglobals[i]->remembered = 0;
     }
     for (i32 i = 0; i < g->nremtables; i++) {
+        STEPS(1);
         g->remtables[i]->flags &= ~TABLE_REMEMBERED;
     }
     g->nremglobals = 0;
@@ -1284,7 +1315,9 @@ static i64 gcrun(swashm_Store *s)
         return 0;
     }
     if (gcstressed()) {
+        STEPMARK(steps);
         harden(gcverifyheap(s));
+        STEPMOVE(steps, host);
     }
     GcMark m;
     gcmarkinit(&m, s, GW_MARK, GC_PAD);
@@ -1311,7 +1344,9 @@ static i64 gcrun(swashm_Store *s)
     gcpoison(s, 1);
     gclimits(s, 0);
     if (gcstressed()) {
+        STEPMARK(steps);
         harden(gcsettled(s) && gcverifyheap(s));
+        STEPMOVE(steps, host);
     }
     return m.work + rootwork;
 }
@@ -1335,7 +1370,9 @@ static i64 gcminorrun(swashm_Store *s)
     b32 full   = stress && gcstressfull(g);
     u64 lo     = g->view.old;
     if (stress) {
+        STEPMARK(steps);
         harden(full ? gcverifyheap(s) : gcverifyyoung(s, lo));
+        STEPMOVE(steps, host);
     }
     GcMark m;
     gcmarkinit(&m, s, GW_MARK, g->view.old);
@@ -1358,8 +1395,10 @@ static i64 gcminorrun(swashm_Store *s)
     gcpoison(s, 1);
     gclimits(s, 0);
     if (stress) {
+        STEPMARK(steps);
         harden(gcsettled(s) && (full ? gcverifyheap(s) :
                                        gcverifyyoung(s, lo)));
+        STEPMOVE(steps, host);
     }
     return m.work + rootwork;
 }
@@ -1459,6 +1498,7 @@ static i32 gcalloc(swashm_Exec *x, u64 size)
         work += gcmajor(s);
         ok    = gclimits(s, size);
     }
+    STEPADD(debt, work / GC_WORKFUEL);
     if (ok) {
         x->debt += work / GC_WORKFUEL;
     } else {
@@ -1516,6 +1556,7 @@ static b32 gcreserve2(swashm_Store *s, T **reg, i32 n, i32 *cap, T **rem,
     } else if (*cap > EXN_MAXSLOT) {
         return 0;
     }
+    STEPMARK(steps);
     i32   want = exndouble(*cap);
     byte *save = s->region.beg;
     T    *q    = (T *)exntake(s, want*(i64)sizeof(T), 0);
@@ -1538,6 +1579,7 @@ static b32 gcreserve2(swashm_Store *s, T **reg, i32 n, i32 *cap, T **rem,
     *rem    = r;
     *cap    = want;
     *caprem = want;
+    STEPMOVE(steps, grow);
     return 1;
 }
 
@@ -2007,11 +2049,13 @@ swashm_TestGc swashm_testgc(swashm_Store *s)
     if (!isstore(s)) {
         return r;
     }
+    STEPMARK(steps);
     r.work        = gccollect(s);
     r.collections = s->gc.ncollect;
     r.livebytes   = (long long)s->gc.live;
     r.extent      = (long long)s->gc.view.ext;
     r.verified    = gcverify(s);
+    STEPMOVE(steps, host);
     r.top         = gccaged(&s->gc) ? s->gc.view.top : 0;
     r.minors      = s->gc.nminor;
     r.overflows   = s->gc.nsbover;
@@ -2026,12 +2070,14 @@ swashm_TestGc swashm_testgcminor(swashm_Store *s)
     if (!isstore(s)) {
         return r;
     }
+    STEPMARK(steps);
     r.work        = gcminor(s);
     r.collections = s->gc.ncollect;
     // Nothing is young after a minor: every object below ext is old
     r.livebytes   = gccaged(&s->gc) ? (long long)(s->gc.view.ext - GC_PAD) : 0;
     r.extent      = (long long)s->gc.view.ext;
     r.verified    = gcverify(s);
+    STEPMOVE(steps, host);
     r.top         = gccaged(&s->gc) ? s->gc.view.top : 0;
     r.minors      = s->gc.nminor;
     r.overflows   = s->gc.nsbover;

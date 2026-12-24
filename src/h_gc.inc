@@ -108,6 +108,7 @@
     if (x->gc.ext + t0 > x->gc.limit) goto collecting;                      \
     if (GCDEBT) {                                                           \
         CHARGE((i64)(t0 / GC_BYTEFUEL) + x->debt);                          \
+        STEPADD(debt, -x->debt);                                            \
         x->debt = 0;                                                        \
     } else {                                                                \
         CHARGE((i64)(t0 / GC_BYTEFUEL));                                    \
@@ -117,6 +118,7 @@
 #  define GCALLOC       /* one CHARGE, the debt's add out of line */        \
     if (gcfull(x, t0)) goto collecting;                                     \
     CHARGE(gccost(x, t0));                                                  \
+    STEPADD(debt, -x->debt);                                                \
     x->debt = 0;                                                            \
     t0 = gcbump(x, t0)
 #endif

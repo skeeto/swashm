@@ -75,7 +75,9 @@ static i32 dbgcall(swashm_Exec *x, swashm_DebugEvent *e, u64 *payload)
     u32 lock  = s->magic;
     gcleave(x);
     s->magic  = M_DEBUGLOCK;
+    STEPLEAVE;
     i32 r = x->dbghook(x->dbgctx, e);
+    STEPENTER;
     s->magic  = lock;
     gcenter(x);
     x->dbgev  = 0;

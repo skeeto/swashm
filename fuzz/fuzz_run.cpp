@@ -58,7 +58,9 @@
 //     closed, object bytes, collection debt), but each search costs at
 //     least a unit (a clause examined or a frame passed), so the count
 //     plus the throws is at most the fuel consumed, and a throw that
-//     charges nothing for its search fails.
+//     charges nothing for its search fails;
+//   - no run's instantiation or call does work that its fuel doesn't pay
+//     for (smith.cpp's checksteps).
 // With config.features, smith adds the 3.0 features (tail calls,
 // extended constants, multi-memory, memory64, relaxed SIMD, typed
 // function references, exceptions) and imports from the peer instance; the twin
@@ -411,6 +413,7 @@ static Outcome docall(Run *r, Exports *e, Args *a, i64 fuel, Delta *d)
     d->side       = r->host.sidefuel - side;
     d->charged    = r->host.charged - charged;
     d->consumed   = fuel - o.fuel + d->side - d->charged;
+    checksteps(fuel - o.fuel + d->side);
     d->nestedstop = r->host.nestedstop;
     d->throws     = r->host.throws - throws;
     return o;

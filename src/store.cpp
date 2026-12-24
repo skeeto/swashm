@@ -172,6 +172,7 @@ static T *take(Arena *a, iz count)
     affirm(count>=0 && pad<=avail && count<=(avail - pad)/(iz)sizeof(T));
     T *r = (T *)(a->beg + pad);
     a->beg += pad + count*(iz)sizeof(T);
+    STEPS(count*(iz)sizeof(T)/32);
     for (iz i = 0; i < count; i++) {
         new (r+i) T();
     }
@@ -521,6 +522,7 @@ static swashm_Val fromslots(swashm_Store *s, swashm_Type t, u64 *slots)
 static void funcclean(swashm_Store *s, swashm_Type *sig, i32 n, u64 *slots)
 {
     for (i32 i = 0; i < n; i++) {
+        STEPS(1);
         if (typeisfunc(s, sig[i]) && !funcword(s, *slots)) {
             *slots = 0;
         }
@@ -1024,6 +1026,7 @@ static i64 memgrow(swashm_Store *s, swashm_Memory *m, u64 pages)
         } else {
             u64 want = 2*m->cap>size ? 2*m->cap : size;
             want = want<m->max ? want : m->max;
+            STEPMARK(steps);
             u8 *p = takebytes(a, want, 0);
             if (!p) {
                 want = size;
@@ -1033,6 +1036,7 @@ static i64 memgrow(swashm_Store *s, swashm_Memory *m, u64 pages)
                 return -1;
             }
             xcpy(p, m->base, (iz)old);
+            STEPMOVE(steps, grow);
             abandon(m->base, m->cap);       // never freed, never reused
             m->base = p;
             m->cap  = want;
@@ -1072,6 +1076,7 @@ static void tableinit(swashm_Store *s, swashm_Table *t, u64 type, Limits lim,
     t->lim   = lim;
     t->store = s;
     for (u64 i = 0; i < lim.min; i++) {
+        STEPS(1);
         elems[i] = init;
     }
 }
@@ -1166,14 +1171,17 @@ static i64 tablegrow(swashm_Store *s, swashm_Table *t, u64 n, u64 init)
             if (!p) {
                 return -1;
             }
+            STEPMARK(steps);
             xcpy(p, t->elems, (iz)(old*8));
             xset(p+size*8, 0, (iz)((want - size)*8));   // no stale bytes
+            STEPMOVE(steps, grow);
             abandon(t->elems, t->cap*8);                //   below the front
             t->elems = (u64 *)p;
             t->cap   = want;
         }
     }
     for (u64 i = old; i < size; i++) {
+        STEPS(1);
         t->elems[i] = init;
     }
     t->size = size;

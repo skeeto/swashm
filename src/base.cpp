@@ -53,13 +53,15 @@ using uptr = decltype((uz)0);
 // Allocation
 
 // Test hooks (swashm_test.h). In SWASHM_TEST builds, and only there,
-// the library keeps static state: the hooks, the latest load's work, and
-// the OOM injection countdown (§9.5), where a positive count makes the
-// allocation that brings it to zero fail, once.
+// the library keeps static state: the hooks, the latest load's work, the
+// steps counted (below), and the OOM injection countdown (§9.5), where a
+// positive count makes the allocation that brings it to zero fail, once.
 #ifdef SWASHM_TEST
-static swashm_Test     testhooks;
-static swashm_TestWork testwork;    // set by loadmodule at every load
-static i32             failcountdown;
+static swashm_Test      testhooks;
+static swashm_TestWork  testwork;   // set by loadmodule at every load
+static swashm_TestSteps teststeps;
+static i64              stepmark;   // STEPLEAVE's: teststeps.steps then
+static i32              failcountdown;
 
 static b32 failpoint()
 {
@@ -79,6 +81,17 @@ swashm_TestWork swashm_testwork()
     using namespace swashm_internal;
     return testwork;
 }
+
+swashm_TestSteps swashm_teststeps()
+{
+    using namespace swashm_internal;
+    swashm_TestSteps r = teststeps;
+    r.host   += r.steps - stepmark;     // since STEPLEAVE
+    r.steps   = stepmark;
+    teststeps = {};
+    stepmark  = 0;
+    return r;
+}
 namespace swashm_internal {
 #else
 static b32 failpoint()
@@ -86,6 +99,37 @@ static b32 failpoint()
     return 0;
 }
 #endif
+
+// Steps (§9.5, swashm_test.h). What code outside the handlers does for a
+// running program has to be paid in fuel, and a charge that is missing
+// shows in no result. So SWASHM_TEST builds count that work where it is
+// done, for the runner and the fuzzers to hold against the fuel: STEPS(1)
+// goes first in every loop that a program can make longer, STEPS(len/32)
+// with bytes moved or cleared in one call. It goes there whoever pays,
+// and never beside a charge instead: a loop nobody thought of charging
+// for is what it is there to find. Binary searches go without, and loops
+// over a constant count or over a module's parts, whose bytes count.
+//
+// STEPENTER and STEPLEAVE are where Wasm starts and stops running: what
+// comes between a LEAVE and the next ENTER is the host's. STEPMARK and
+// STEPMOVE set apart what comes between them, in another field of
+// swashm_TestSteps.
+#ifdef SWASHM_TEST
+#  define STEPADD(field, n)     (void)(teststeps.field += (i64)(n))
+#  define STEPMARK(k)           i64 k = teststeps.steps
+#  define STEPMOVE(k, field)                                                \
+    do { teststeps.field += teststeps.steps - (k);                          \
+         teststeps.steps  = (k); } while (0)
+#  define STEPENTER             STEPMOVE(stepmark, host)
+#  define STEPLEAVE             (void)(stepmark = teststeps.steps)
+#else
+#  define STEPADD(field, n)     (void)0
+#  define STEPMARK(k)           (void)0
+#  define STEPMOVE(k, field)    (void)0
+#  define STEPENTER             (void)0
+#  define STEPLEAVE             (void)0
+#endif
+#define STEPS(n)                STEPADD(steps, n)
 
 // Front allocation, zeroed, for objects that live as long as the arena.
 // Returns null instead of aborting; the caller reports SWASHM_OOM.
@@ -101,6 +145,7 @@ static T *make(Arena *a, iz count = 1)
     T *r = (T *)(a->beg + pad);
     affirm(r || !count);            // no arena holds address zero; GCC's
     a->beg += pad + count*size;     // -Warray-bounds needs telling
+    STEPS(count*size/32);
     for (iz i = 0; i < count; i++) {
         new (r+i) T();              // becomes memset for trivial types
     }
@@ -125,6 +170,7 @@ static T *makeback(Arena *a, iz count = 1)
     a->end = a->beg + off;
     T *r = (T *)a->end;
     affirm(r || !count);                        // as in make
+    STEPS(count*size/32);
     for (iz i = 0; i < count; i++) {
         new (r+i) T();
     }
@@ -149,16 +195,19 @@ static T *makeback(Arena *a, iz count = 1)
 // zero is undefined behavior in the libc functions they may become.
 [[maybe_unused]] static void xcpy(void *dst, void *src, iz len)
 {
+    STEPS(len/32);
     if (len) __builtin_memcpy(dst, src, (uz)len);
 }
 
 [[maybe_unused]] static void xmov(void *dst, void *src, iz len)
 {
+    STEPS(len/32);
     if (len) __builtin_memmove(dst, src, (uz)len);
 }
 
 [[maybe_unused]] static void xset(void *dst, i32 c, iz len)
 {
+    STEPS(len/32);
     if (len) __builtin_memset(dst, c, (uz)len);
 }
 

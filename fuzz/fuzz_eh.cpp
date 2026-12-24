@@ -43,6 +43,8 @@
 //     the same fuel consumed, main and side;
 //   - the same globals after each call, and the same hash of memory,
 //     globals and tables at the end;
+//   - no run's instantiation or call does work that its fuel doesn't pay
+//     for (smith.cpp's checksteps): a throw's search, a collection;
 //   - Result.exn names a live exception (smith.cpp's outcome), and so
 //     does every non-null exnref result;
 //   - with collections in host functions: as many in each run, and a
@@ -475,6 +477,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             i64 given   = x ? x->given : (i64)CALLFUEL;
             consumed[i] = given - oc[i].fuel + r->host.sidefuel - side;
             throws[i]   = hostthrows(r) - thr;
+            checksteps(consumed[i]);
         }
         if (!sameoutcome(oc+0, oc+1) || oc[0].fuel!=oc[1].fuel ||
             throws[0]!=throws[1]) {

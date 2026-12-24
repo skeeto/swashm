@@ -543,6 +543,7 @@ static void gcput(u8 *p, i32 k, u64 *slot)
 static void gcfields(u8 *p, DefType *d, u64 *slots)
 {
     for (i32 i = 0; i < d->nparams; i++) {
+        STEPS(1);
         FieldType f = d->fields[i];
         if (f.off + gksizes[f.kind] <= d->size) {   // as the layout says
             gcput(p + f.off, f.kind, slots);
@@ -560,6 +561,7 @@ static void gcfields(u8 *p, DefType *d, u64 *slots)
 static void gcfields4(u8 *p, u64 *slots, i32 n)
 {
     for (i32 i = 0; i < n; i++) {
+        STEPS(1);
         *(GcField32 *)(p + 4*i) = (u32)slots[i];
     }
 }
@@ -568,6 +570,7 @@ static void gcfields4(u8 *p, u64 *slots, i32 n)
 static void gcfields8(u8 *p, u64 *slots, i32 n)
 {
     for (i32 i = 0; i < n; i++) {
+        STEPS(1);
         *(GcField64 *)(p + 8*i) = slots[i];
     }
 }
@@ -597,6 +600,7 @@ static void gcsplat(u8 *p, u64 n, i32 lg, u64 *v)
     u64 hi  = lg==4 ? v[1] : lo;
     u64 len = n << lg;
     u64 i   = 0;
+    STEPS(len/32);
     for (; len-i >= 16; i += 16) {
         xcpy(p+i, &lo, 8);
         xcpy(p+i+8, &hi, 8);
@@ -620,6 +624,7 @@ static void gcsplat(u8 *p, u64 n, i32 lg, u64 *v)
 static void gcslots(u8 *p, u64 *slots, u64 n, i32 lg)
 {
     for (u64 i = 0; i < n; i++) {
+        STEPS(1);
         gcput(p + (i<<lg), gclgkinds[lg&7], slots + (lg==4 ? 2*i : i));
     }
 }
@@ -635,6 +640,7 @@ static void gcdata(u8 *p, u8 *src, u64 n, i32 lg)
     #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     i32 w = lg>3 ? 0 : lg;                  // bytes per swapped unit, log2
     for (u64 i = 0; w && i < n<<lg>>w; i++) {
+        STEPS(1);
         u8 *q = p + (i<<w);
         switch (w) {
         case 1: *(GcField16 *)q = __builtin_bswap16(*(GcField16 *)q); break;
@@ -658,6 +664,7 @@ static b32 gcelems(swashm_Instance *inst, u32 seg, u64 s, u64 n, u8 *p,
 {
     u64 *words = inst->elemwords ? inst->elemwords[seg] : 0;
     for (u64 k = 0; k < n; k++) {
+        STEPS(1);
         u64 w[2] = {};
         if (words) {
             w[0] = words[s+k];
@@ -787,6 +794,7 @@ static i64 gcxyoung(GcView *g, u8 *p, u64 n, i32 lg, b32 any, i64 room)
 {
     i64 k = 0;
     for (u64 j = 0; j<n && k<=room; j++) {
+        STEPS(1);
         u64 w = lg==2 ? *(GcField32 *)(p + 4*j) : *(GcField64 *)(p + 8*j);
         k += gcisyoungin(g, any ? (u32)w : w);
     }
@@ -805,6 +813,7 @@ static b32 gcxanyyoung(GcView *g, u8 *p, u64 n, i32 lg)
     u64 lo   = g->old + 1;
     u64 span = g->ext - g->old;             // ext > old (gcxop's bar)
     u32 hit  = 0;                           // some lo <= w < lo + span
+    STEPS((n<<lg)/32);                      // it vectorizes
     if (lg == 2) {                          // ext <= GC_MAXEXT: 32 bits
         u32 lo32   = (u32)lo;
         u32 span32 = (u32)span;
@@ -832,6 +841,7 @@ static void gcxlog(swashm_Exec *x, u8 *p, u64 n, i32 lg, u32 kind, i64 cap)
         return;                             // nothing to log
     }
     for (u64 j = 0; j < n; j++) {
+        STEPS(1);
         u8 *q = p + (j<<lg);
         u64 w = lg==2 ? *(GcField32 *)q : *(GcField64 *)q;
         if (!gcisyoungin(g, w)) {
@@ -966,11 +976,13 @@ static i64 gcxop(swashm_Instance *inst, swashm_Exec *x, Cell *ip, u64 *fp,
         }                                   // a lazy segment: no words
         if (k > room) {
             x->debt += cost;                // the rerun pays it
+            STEPADD(debt, cost);
             return GCX_COLLECT;
         }
     }
     #ifndef SWASHM_BENCH_NOFUEL
     fuel    -= cost + x->debt;
+    STEPADD(debt, -x->debt);
     x->debt  = 0;
     #endif
 
@@ -1516,6 +1528,7 @@ static i32 hostresults(swashm_Exec *x, CanonType *t, u64 *args,
                        i32 i, i32 slot)
 {
     for (; i < t->nresults; i++) {
+        STEPADD(host, 1);           // its function, so its results
         u64 cv   = t->vals[t->nparams+i];
         u32 code = (u32)(cv & 0xff);
         if (code==VT_I32 || code==VT_F32) {
@@ -1605,6 +1618,7 @@ struct HostCall {
 static void gchostback(swashm_Store *s, CanonType *t, u64 *args, u64 *saved)
 {
     for (i32 i = 0, k = 0; i < t->nparams; i++) {
+        STEPS(1);
         u64 cv = t->cvs[i];
         if (cvgctraced(s, cv)) {
             args[k] = saved[k];
@@ -1735,7 +1749,9 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     if (GC) {
         gchostleave(x);
     }
+    STEPLEAVE;
     i32 status = f->fn(&hc.call);
+    STEPENTER;
     gchostenter<GC>(x);
     s->exns.npins = hc.npins;
     x->r.target = target;
@@ -1762,6 +1778,7 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     case SWASHM_OK:
         x->exn = 0;
         for (i32 i = 0, slot = 0; i < t->nresults; i++) {
+            STEPADD(host, 1);       // its function, so its results
             u64 cv   = t->vals[t->nparams+i];
             u32 code = (u32)(cv & 0xff);
             if (vtisref(code)) {
@@ -1936,12 +1953,14 @@ static void tailentry(u64 *fp, u64 *src, Code *c)
 {
     if (src != fp) {
         for (i32 i = 0; i < c->pslots; i++) {
+            STEPS(1);
             fp[i] = src[i];
             asm ("" : "+r"(fp));
         }
     }
     u64 *p = fp + c->zfrom;
     for (i32 i = 0; i < c->zcount; i++) {
+        STEPS(1);
         p[i] = 0;
         asm ("" : "+r"(p));
     }
@@ -1954,6 +1973,7 @@ static void tailentry(u64 *fp, u64 *src, Code *c)
 static void zeroslots(u64 *p, i32 n)
 {
     for (i32 i = 0; i < n; i++) {
+        STEPS(1);
         p[i] = 0;
         asm ("" : "+r"(p));
     }

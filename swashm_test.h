@@ -2,11 +2,11 @@
 //
 // The runner, fuzzers and benchmarks reach the library through swashm.h
 // alone (design §12.3). Their oracles need a little more: the plain
-// translation (§6.12), OOM injection (§9.5), the chaos hook (§9.5) and
-// each load's work (§5.5), and from M10 a forced collection of the
-// exception heap (§11.7) and an instance's roots of it in any state,
-// from M11 the GC heap's (§11.8): a forced, verified collection and
-// stress mode.
+// translation (§6.12), OOM injection (§9.5), the chaos hook (§9.5),
+// each load's work (§5.5) and the work that fuel should pay for (§9.5),
+// and from M10 a forced collection of the exception heap (§11.7) and an
+// instance's roots of it in any state, from M11 the GC heap's (§11.8): a
+// forced, verified collection and stress mode.
 // These functions exist only in a library built with SWASHM_TEST
 // (CMake's swashm-testlib), which, unlike a normal build, keeps this
 // process-wide state. Owner: the lead.
@@ -47,6 +47,59 @@ typedef struct {
 
 // The work of the latest swashm_load, whatever its status.
 swashm_TestWork swashm_testwork(void);
+
+typedef struct {            // work done outside the handlers (§9.5), in
+                            //   steps: a round of a loop, or 32 bytes
+                            //   moved or cleared at once. Counted where
+                            //   it is done, whatever is charged for it
+    long long steps;        // for running Wasm code, which has to pay
+    long long debt;         // fuel charged for some of that and not yet
+                            //   paid, or never: a collection's, a
+                            //   search's. Negative when paid since
+    long long refill;       // steps that throws may take for nothing: to
+                            //   fill blocks with free cells again, after
+                            //   a collection that charged nobody, of the
+                            //   host's exceptions (§3.8) or a test's, has
+                            //   emptied them
+    long long grow;         // moving a memory, a table or a heap's list
+                            //   that grows, and clearing its spare room:
+                            //   no fuel pays, but each move takes more of
+                            //   the region than it moves
+    long long types;        // instantiation: finding its types, which has
+                            //   a budget (§4.3), and registering them
+    long long init;         //   and the rest of it, up to the start
+                            //   function. Nobody pays: what bounds it is
+                            //   the module's size, and took
+    long long took;         //   the bytes (not steps) that it took of the
+                            //   region and the GC heap: a small module's
+                            //   initializers can make large objects
+    long long host;         // for the host, and free: its own calls, its
+                            //   functions' results, the collections of
+                            //   its exceptions, a test's own and the heap
+                            //   verifier
+} swashm_TestSteps;
+
+// The steps counted since the last read, which this one ends.
+swashm_TestSteps swashm_teststeps(void);
+
+// What should hold for whatever Wasm code runs, in one piece or many,
+// from its call's start:
+//   steps <= SWASHM_STEPFUEL * (fuel used + debt) + refill +
+//            SWASHM_STEPBASE
+// and does, but for the work that no fuel pays for yet (§9.5 lists it).
+// The most that a unit buys is 8 of a collection's work, each of up to 5
+// steps: a root word that is alone in its table takes a round of two
+// loops, over the tables and over their words, to mark and again to
+// rewrite, and one more to forget a table written since the last
+// collection. The base is for what comes once in a store. The first
+// exception of each size class takes a block, clears it and fills it with
+// free cells, at most 5,510 steps more than all these throws pay for; and
+// the first box makes the GC heap's cage, 2,048, if no module of the
+// store has a GC type. unit_gc.inc and unit_exn.inc derive them.
+enum {
+    SWASHM_STEPFUEL = 40,
+    SWASHM_STEPBASE = 8192
+};
 
 struct swashm_Store;        // swashm.h's swashm_Store
 

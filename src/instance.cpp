@@ -66,6 +66,7 @@ static i64 typebudget(swashm_Module *m)
 {
     i64 bytes = 0;
     for (i32 i = 0; i < m->ntypes; i++) {
+        STEPS(1);
         bytes += 3 + m->types[i].nparams + m->types[i].nresults;
     }
     return 16*bytes + (1<<16);
@@ -346,16 +347,19 @@ static Plan plan(swashm_Exec *x, swashm_Module *m, swashm_Extern *imports,
         p.r = outcome(SWASHM_OOM);
         return p;
     }
+    STEPMARK(steps);
     i64 budget = typebudget(m);
     for (i32 g = 0; g < m->ntypes; g = groupend(m, g)) {
         CanonType *c = canonfind(s, m, g, p.map, &budget);
         if (budget < 0) {
+            STEPMOVE(steps, types);
             return planrefuse(p, WHY_COMPLEX);
         }
         for (i32 k = 0; c && g+k<groupend(m, g); k++) {
             p.map[g+k] = s->byid[c->id+(u32)k];
         }
     }
+    STEPMOVE(steps, types);
 
     for (iz i = 0; i < n; i++) {
         Import       *imp = m->imports + i;
@@ -554,9 +558,11 @@ static swashm_Instance *build(swashm_Store *s, swashm_Module *m,
                               swashm_Extern *imports, Plan *p)
 {
     Arena *a = &s->region;
+    STEPMARK(steps);
     for (i32 g = 0; g < m->ntypes; g = groupend(m, g)) {
         canonadd(s, m, g, p->map);
     }
+    STEPMOVE(steps, types);
     if (gcmodule(m)) {
         canontab(s);                        // the box's record, at least
     }
@@ -811,6 +817,7 @@ static iz evalgc(swashm_Instance *inst, Reader *r, u64 *sp, iz n, iz cap)
         if (d->kind != DT_STRUCT) return 0;
         iz need = 0;
         for (i32 i = 0; op==0x00 && i<d->nparams; i++) {
+            STEPS(1);
             need += gkslots(d->fields[i].kind);
         }
         if (n<need || cap-(n-need)<1) return 0;
@@ -818,6 +825,7 @@ static iz evalgc(swashm_Instance *inst, Reader *r, u64 *sp, iz n, iz cap)
         if (!w) return INIT_OOM;
         u64 *v = sp + n - need;
         for (i32 i = 0; op==0x00 && i<d->nparams; i++) {
+            STEPS(1);
             FieldType *f = d->fields + i;
             gcput(s->gc.view.top - w + f->off, f->kind, v);
             v += gkslots(f->kind);
@@ -850,6 +858,7 @@ static iz evalgc(swashm_Instance *inst, Reader *r, u64 *sp, iz n, iz cap)
         u8  *p = s->gc.view.top - w + GC_ARRAYHEADER;
         u64 *v = sp + n - need;
         for (u32 i = 0; op!=0x07 && i<len; i++) {
+            STEPS(1);
             gcput(p + (iz)i*es, k, op==0x06 ? v : v+(iz)i*vs);
         }
         n -= need;
@@ -873,6 +882,7 @@ static iz evalconst(swashm_Instance *inst, ConstExpr e, u64 *sp, iz cap)
     Reader         r   = {e.beg, e.beg+e.len, e.beg, &err};
     iz             n   = 0;
     while (!err.status && r.beg<r.end) {
+        STEPS(1);
         u8 op   = readbyte(&r);
         iz room = cap - n;
         u64 v   = 0;
@@ -1007,6 +1017,7 @@ static i32 initglobals(swashm_Exec *x, swashm_Instance *inst)
     u64           *sp  = x->r.top;
     iz             cap = x->stackend - sp;
     for (i32 i = m->nglobalimports; i < m->nglobals; i++) {
+        STEPS(1);
         swashm_Global *g = inst->globals[i];
         iz             k = evalconst(inst, m->globals[i].init, sp, cap);
         if (k == INIT_OOM) {
@@ -1019,6 +1030,7 @@ static i32 initglobals(swashm_Exec *x, swashm_Instance *inst)
         }
     }
     for (i32 i = m->ntableimports; i < m->ntables; i++) {
+        STEPS(1);
         TableDef *d = m->tables + i;
         if (d->init.len) {
             swashm_Table *t = inst->tables[i];
@@ -1028,6 +1040,7 @@ static i32 initglobals(swashm_Exec *x, swashm_Instance *inst)
             }
             u64 w = k ? sp[0] : 0;
             for (u64 j = 0; j < t->size; j++) {
+                STEPS(1);
                 t->elems[j] = w;
             }
             if (t->size && gcisyoung(&inst->store->gc, w)) {
@@ -1051,8 +1064,10 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
     u64           *sp  = x->r.top;
     iz             cap = x->stackend - sp;
     for (i32 i = 0; inst->elemwords && i<m->nelems; i++) {
+        STEPS(1);
         u64 *words = inst->elemwords[i];
         for (i32 k = 0; words && k<m->elems[i].count; k++) {
+            STEPS(1);
             ItemWord w = evalitem(inst, m->elems+i, k, sp, cap);
             if (!w.ok) {
                 return INIT_OOM;
@@ -1062,6 +1077,7 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
     }
 
     for (i32 i = 0; i < m->nelems; i++) {
+        STEPS(1);
         ElemSeg *e     = m->elems + i;
         u64     *words = inst->elemwords ? inst->elemwords[i] : 0;
         if (e->mode != SEG_ACTIVE) {
@@ -1075,6 +1091,7 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
         }
         b32 young = 0;
         for (i32 k = 0; k < e->count; k++) {
+            STEPS(1);
             u64 w = words ? words[k] : itemword(inst, e->items[k]);
             t->elems[off+(u64)k] = w;
             young |= gcisyoung(&inst->store->gc, w);
@@ -1085,12 +1102,14 @@ static i32 applysegments(swashm_Exec *x, swashm_Instance *inst)
         dropbit(inst->elemdropped, i);          // unroots its span too
     }
     for (i32 i = 0; i < m->nelems; i++) {
+        STEPS(1);
         if (m->elems[i].mode == SEG_DECLARATIVE) {
             dropbit(inst->elemdropped, i);
         }
     }
 
     for (i32 i = 0; i < m->ndatas; i++) {
+        STEPS(1);
         DataSeg *d = m->datas + i;
         if (d->mode != SEG_ACTIVE) {
             continue;
@@ -1172,6 +1191,13 @@ static swashm_Result runstart(swashm_Exec *x, swashm_Instance *inst)
     return r;
 }
 
+// How far the front of s's region and its GC heap reach, summed: what
+// this grows by was taken (§9.5's took).
+[[maybe_unused]] static i64 instancetaken(swashm_Store *s)
+{
+    return (i64)(uptr)s->region.beg + (i64)s->gc.view.ext;
+}
+
 static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
                                  swashm_Extern *imports, iz n)
 {
@@ -1181,7 +1207,9 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
     swashm_Store *s   = x->store;
     Arena        *a   = &s->region;
     byte         *end = a->end;             // plan borrows the back
+    STEPMARK(steps);                        // no fuel pays for this (§9.5)
     Plan p = plan(x, m, imports, n);        // phase 1: read-only
+    STEPMOVE(steps, init);
     if (p.r.status) {
         a->end = end;
         if (p.r.status != SWASHM_BADCALL) {     // misuse changes nothing
@@ -1215,6 +1243,7 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
         a->end = end;
         return outcome(refused(x, SWASHM_OOM));
     }
+    STEPADD(took, -instancetaken(s));
     swashm_Instance *inst = build(s, m, imports, &p);
     a->end = end;
     if (m->gcrecords) {                     // M11: the back borrow closed
@@ -1227,6 +1256,8 @@ static swashm_Result instantiate(swashm_Exec *x, swashm_Module *m,
     if (!trap) {
         trap = applysegments(x, inst);      // phase 4: visible
     }
+    STEPMOVE(steps, init);
+    STEPADD(took, instancetaken(s));
     if (trap) {
         inst->state = SWASHM_FAILED;
         x->trap     = trap;                 // a host may pass it on

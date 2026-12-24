@@ -61,7 +61,8 @@ else()
       set(total "${line}")
     elseif(line MATCHES "^[^ ]+: digest: ")
       list(APPEND digests "${line}")
-    elseif(line MATCHES ": (failed|swap|text|alloc|chunk|error|skipped): " OR
+    elseif(line MATCHES
+           ": (failed|swap|text|unpaid|alloc|chunk|error|skipped): " OR
            line MATCHES ": setup failed: " OR line MATCHES "^total: ")
       string(APPEND why "${line}\n")
     endif()

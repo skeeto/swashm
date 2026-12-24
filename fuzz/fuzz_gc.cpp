@@ -84,6 +84,9 @@
 //     P's, and its roots unreadable;
 //   - the same globals after each call, and the same hash of memory,
 //     globals and tables at the end;
+//   - no run's instantiation or call does work that its fuel doesn't pay
+//     for (smith.cpp's checksteps), T's collections included, which its
+//     fuel pays for as any;
 //   - M13: every array the host makes is zero, then reads back through
 //     its view as written, and costs its documented fuel; each kept
 //     one's view, after later calls and collections, has its length,
@@ -259,6 +262,7 @@ static u64 fold(GcRun *g, swashm_Func *reader, u64 w)
     arg.as.ref = w;
     i64 fuel = swashm_fuel(r->x);
     swashm_setfuel(r->x, CALLFUEL);
+    swashm_teststeps();
     stress(g->stress);
     swashm_Result s = swashm_call(r->x, reader, &arg, 1, &res, 1);
     while (s.status==SWASHM_INTERRUPTED && s.resumable) {
@@ -270,6 +274,7 @@ static u64 fold(GcRun *g, swashm_Func *reader, u64 w)
         s = swashm_resume(r->x);
     }
     stress(0);
+    checksteps(CALLFUEL - swashm_fuel(r->x));
     if (s.resumable) {
         swashm_abandon(r->x);
     }
@@ -612,6 +617,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             i64 given   = g==&s ? sl.given : fuel;
             consumed[i] = given - oc[i].fuel + r->host.sidefuel - side;
             charged[i]  = r->host.charged - chg;
+            checksteps(consumed[i]);
             throws[i]   = r->host.throws - thr;
         }
         if (!sameoutcome(oc+0, oc+1) || oc[0].fuel!=oc[1].fuel) {

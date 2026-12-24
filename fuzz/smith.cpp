@@ -2855,6 +2855,21 @@ struct RunConfig {
     b32               debugpause;   //   and the main exec paused at once
 };
 
+// The oracle of unpaid work (§9.5): since the last read of the steps
+// (arm's, setup's) code used fuel, main and side, and the library did no
+// more for it than that can pay for.
+[[maybe_unused]]
+static void checksteps(i64 fuel)
+{
+    swashm_TestSteps s = swashm_teststeps();
+    if (s.steps > SWASHM_STEPFUEL*(fuel + s.debt) + s.refill +
+                  SWASHM_STEPBASE) {
+        fprintf(stderr, "%s: unpaid work: %lld steps for %lld fuel, %lld "
+                "debt\n", fuzzname, s.steps, (long long)fuel, s.debt);
+        __builtin_trap();
+    }
+}
+
 static void *cagehook(void *, void *, swashm_Size, swashm_Size, swashm_Size);
 
 [[maybe_unused]]
@@ -3120,8 +3135,10 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
 
     swashm_setfuel(r->x, rc->fuel);
     swashm_setfuel(r->side, rc->sidefuel);
+    swashm_teststeps();
     r->init = swashm_instantiate(r->x, m, imports, n);
     r->inst = r->init.instance;
+    checksteps(rc->fuel - swashm_fuel(r->x) + r->host.sidefuel);
     return SETUP_OK;
 }
 
@@ -3351,6 +3368,7 @@ static void sayoutcome(char const *name, Outcome *o)
 [[maybe_unused]]
 static void arm(Run *r, Exports *e, i64 fuel, i64 sidefuel)
 {
+    swashm_teststeps();
     if (e->budget >= 0) {
         swashm_Val v = {SWASHM_I32, {}};
         v.as.i32 = budgetvalue;

@@ -1089,6 +1089,7 @@ static i32 canontraced(DefType *d)
 {
     i32 n = 0;
     for (i32 i = 0; i < d->nparams; i++) {
+        STEPS(1);
         n += gktraced(d->fields[i].kind);
     }
     return n;
@@ -1106,6 +1107,7 @@ static i64 canontabwords(swashm_Module *m)
 {
     i64 words = 0;
     for (i32 i = 0; i < m->ntypes; i++) {
+        STEPS(1);
         DefType *d = m->types + i;
         if (d->kind != DT_FUNC) {
             words += canonrecwords(d, d->super<0 ? 0 : SWASHM_MAXSUBDEPTH);
@@ -1233,9 +1235,11 @@ static u32 canonrecord(swashm_Store *s, CanonType *t, DefType *d)
     }
     *p++ = r;
     for (i32 i = 0; d->kind==DT_STRUCT && i<n; i++) {
+        STEPS(1);
         *p++ = d->fields[i].off<<4 | d->fields[i].kind;
     }
     for (i32 i = 0; i < n; i++) {
+        STEPS(1);
         FieldType *f = d->fields + i;
         if (gktraced(f->kind)) {
             u32 off = d->kind==DT_STRUCT ? f->off : (u32)GC_ARRAYHEADER;
@@ -1344,6 +1348,7 @@ static CanonHash canonhash(CanonForm *f)
     WordHash  h = hashinit(0x200);
     hashword(&h, (u64)f->n);
     for (i32 k = 0; k < f->n; k++) {
+        STEPS(1);
         DefType *d = canondef(f, k);
         u64      s = canonsuperof(f, k);
         if (s == ~0ull) {
@@ -1353,6 +1358,7 @@ static CanonHash canonhash(CanonForm *f)
         hashword(&h, s);
         hashword(&h, (u32)d->nparams | (u64)(u32)d->nresults<<32);
         for (i32 i = 0; i < d->nparams+d->nresults; i++) {
+            STEPS(1);
             u64 cv = canonval(f, k, i);
             if (!cv) {
                 return r;
@@ -1372,6 +1378,7 @@ static b32 canonequal(swashm_Store *s, CanonType *c, CanonForm *f,
                       i64 *budget)
 {
     for (i32 k = 0;; k++) {
+        STEPS(1);
         u32  id   = c->id + (u32)k;
         b32  more = id<(u32)s->ntypes && s->byid[id]->group==c;
         if (k == f->n) {
@@ -1390,6 +1397,7 @@ static b32 canonequal(swashm_Store *s, CanonType *c, CanonForm *f,
             return 0;
         }
         for (i32 i = 0; i < t->nparams+t->nresults; i++) {
+            STEPS(1);
             *budget -= 1;
             if (t->vals[i] != canonval(f, k, i)) {
                 return 0;
@@ -1408,6 +1416,7 @@ static CanonType **canonslot(swashm_Store *s, CanonForm *f, u64 hash,
 {
     CanonType **slot = &s->registry;
     for (u64 key = hash; *slot;) {
+        STEPS(1);
         if (--*budget < 0) {
             return 0;
         }
@@ -1432,6 +1441,7 @@ static CanonType **canonplace(swashm_Store *s, u64 hash)
 {
     CanonType **slot = &s->registry;
     for (u64 key = hash; *slot; key <<= 2) {
+        STEPS(1);
         if ((*slot)->hash == hash) {
             return &(*slot)->same;
         }
@@ -1482,6 +1492,7 @@ static i64 canonsizes(swashm_Module *m)
 {
     i64 bytes = 0;
     for (i32 i = 0; i < m->ntypes; i++) {
+        STEPS(1);
         DefType *t = m->types + i;
         i32 displays = t->super<0 ? 1 : SWASHM_MAXSUBDEPTH+1;
         bytes += canonsize(1, t->nparams+t->nresults, displays);
@@ -1571,6 +1582,7 @@ static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
         t->cvs  = (u64 *)canontake(a, nv*(iz)sizeof(u64));
         t->sig  = (swashm_Type *)canontake(a, nv*(iz)sizeof(swashm_Type));
         for (i32 i = 0; i < nv; i++) {
+            STEPS(1);
             u64 cv = canonval(f, k, i);
             t->vals[i] = cv;
             if (cv & CV_REC) {              // in the group: its id
@@ -1602,6 +1614,7 @@ static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
         t->ptraced = 0;
         t->rtraced = 0;
         for (i32 i = 0; t->kind==DT_FUNC && i < t->nparams+t->nresults; i++) {
+            STEPS(1);
             i32 *count = i<t->nparams ? &t->ptraced : &t->rtraced;
             *count += cvgctraced(s, t->cvs[i]);
         }
@@ -1630,9 +1643,11 @@ static CanonType *canonadd(swashm_Store *s, swashm_Module *m, i32 group,
     CanonHash h = canonhash(&f);
     affirm(h.ok);
 #ifdef SWASHM_TEST
+    STEPMARK(steps);
     i64         budget = 1<<30;
     CanonType **found  = canonslot(s, &f, h.hash, &budget);
     affirm(found && !*found);           // canonfind looked first
+    STEPMOVE(steps, host);
 #endif
     CanonType *c = canonnew(s, &f, h.hash, canonplace(s, h.hash));
     for (i32 k = 0; k < n; k++) {

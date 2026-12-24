@@ -64,6 +64,13 @@
 #                    spec2.digest and spec2-canon.digest against the
 #                    committed tests/spec2.digest and spec2-canon.digest
 #                    (spec3.digest, spec3-canon.digest)
+#   <suite>-digest-paid, -paid-chunk1, -paid-reenter
+#                    the default, sliced and nested runs again on the
+#                    test runner, which counts the work that the library
+#                    does and fails what its fuel can't have paid for
+#                    (§9.5), as it does in every other mode it runs:
+#                    plain, stress, debug and suspend. The digest must be
+#                    the release runner's here too
 #   wast-digest, wast-digest-<mode>, wast-fuelout-digest[-<mode>]
 #                    the same mode digests over tests/wast's scripts,
 #                    every mode on the test runner for a script with
@@ -85,6 +92,9 @@
 #   runner/specfiles specfiles.cmake's file and runner-line helpers
 #   runner/census-overbound, runner/census-overbound-report
 #                    the census fails and reports an overbound load
+#   runner/steps-unpaid, runner/steps-unpaid-report
+#                    the test runner fails and reports a command that did
+#                    more than --steps allows
 #   fuzz-regress/<target>
 #                    fuzz/regress/<target>/, the findings, replayed
 #                    through the target's oracles (§9.5), when the
@@ -802,12 +812,16 @@ function(swashm_add_spec_digests name level jsons)
     list(APPEND modes reenter-suspend)
     list(APPEND margs "--reenter --debug-suspend ${swashm_debugsuspend}")
   endif()
+  if(NOT opt_TESTLIB)               # else the modes above count them
+    list(APPEND modes paid paid-chunk1 paid-reenter)
+    list(APPEND margs " " "--chunk 1" "--reenter")
+  endif()
   foreach(mode IN LISTS modes)
     list(FIND modes ${mode} i)
     list(GET margs ${i} marg)
     set(runner ${base})
-    if(mode MATCHES "^(plain|debug|suspend|reenter-suspend)$")  # the stack's check
-      set(runner swashm-spectest-test)
+    if(mode MATCHES "^(plain|debug|suspend|reenter-suspend|paid.*)$")
+      set(runner swashm-spectest-test)      # the stack's check, the steps'
     endif()
     add_test(NAME ${name}-digest-${mode}
       COMMAND ${CMAKE_COMMAND} -DRUNNER=$<TARGET_FILE:${runner}>
@@ -1105,6 +1119,19 @@ function(swashm_add_wast_runner_tests jsondir)
   set_tests_properties(runner/census-overbound-report PROPERTIES
     LABELS runner
     PASS_REGULAR_EXPRESSION ": census: loads [0-9]+ .* overbound [1-9]")
+
+  # The test runner fails a command that did more work than its fuel can
+  # have paid for (§9.5): with 0 steps a unit, any that does much.
+  set(json "${jsondir}/steps.json")
+  set(args --level 3.0 --steps 0 "${json}")
+  add_test(NAME runner/steps-unpaid COMMAND swashm-spectest-test ${args})
+  set_tests_properties(runner/steps-unpaid PROPERTIES
+    LABELS runner WILL_FAIL TRUE)
+  add_test(NAME runner/steps-unpaid-report
+           COMMAND swashm-spectest-test ${args})
+  set_tests_properties(runner/steps-unpaid-report PROPERTIES
+    LABELS runner
+    PASS_REGULAR_EXPRESSION ": unpaid: steps [0-9]+ of 8192, fuel [0-9]+")
 endfunction()
 
 # Every file unrunnable, a swashm_skip stub (wast2json.cmake's), so 0

@@ -31,6 +31,12 @@
 //                     after a success, scratch always) or over 25% of
 //                     its work budget (§5.5's census) fails the file
 //   --census-work P   the census's work limit, P% of the budget (25)
+//   --steps N         the test build holds the work of every action and
+//                     instantiation to what it paid (§9.5, checksteps):
+//                     at most N steps a unit of fuel here, not
+//                     SWASHM_STEPFUEL (which --gcstress keeps, since it
+//                     collects more). Nothing to other builds, so that a
+//                     script's runner line may have it
 //   --plain           test build only: plain translation (§6.12)
 //   --debug           load with SWASHM_LOAD_DEBUG (M14), with a debug
 //                     hook on every exec that steps into every
@@ -202,6 +208,13 @@
 //         overbound --census: the same, for a load over a bound or
 //                   over the work limit: counted under overbound, apart
 //                   from the command's own outcome
+//         paid      test build, with -v: "steps N of MOST, types N of
+//                   MOST, init N of MOST, fuel F debt D grow G", the
+//                   counts of swashm_TestSteps, three with their bounds,
+//                   for an action (no types or init) or an instantiation
+//                   that used F
+//         unpaid    test build: the same, for one over a bound: it fails
+//                   the file, apart from the command's own outcome
 //       Values print as TYPE:BITS in hex, a v128 as v128:LANE[...], and
 //       strings in DETAIL quoted, with \" \\ and \xNN escapes.
 //
@@ -302,13 +315,13 @@
 //
 // Exit status: 0 when every file passed (skips allowed); 1 if a command
 // failed, under --strict-swaps one swapped, under --census a load was
-// overbound, or an --expect option did not hold; 77 if every file was
-// unrunnable (a swashm_skip stub, or a feature features.inc says is
-// missing); 2 for a usage, I/O or JSON error. Several files take the
-// worst, in the order 2, 1, 0, 77, except that an --expect option that
-// did not hold fails even a run in which every file was unrunnable. A
-// file whose store cannot be made (from M2 on, never a skip) fails, as
-// do its commands.
+// overbound, in the test build one did unpaid work, or an --expect option
+// did not hold; 77 if every file was unrunnable (a swashm_skip stub, or a
+// feature features.inc says is missing); 2 for a usage, I/O or JSON
+// error. Several files take the worst, in the order 2, 1, 0, 77, except
+// that an --expect option that did not hold fails even a run in which
+// every file was unrunnable. A file whose store cannot be made (from M2
+// on, never a skip) fails, as do its commands.
 //
 // Owner: M1 runner, then M2 and M4 runner.
 //
@@ -1757,6 +1770,7 @@ struct Runner {
     i64     line;                   // stop after this line, or 0
     i32     stress;                 // --stress (1) or --gcstress N: GC
                                     //   stress mode (M11, M12), or 0
+    i64     steps;                  // the steps a unit of fuel may buy
     i64     gcmax;                  // --gcmax: swashm_Config.gcmax, or 0
     i64     gcyoung;                // --gcyoung: swashm_Config.gcyoung
     Counts  total;                  // summed over the files that ran
@@ -1846,6 +1860,9 @@ struct File {
     // The running action's (or start function's) fuel
     i64 budget;                     // --fuel
     i64 unpaid;                     // --chunk: not yet granted to the exec
+    Cmd *cmd;                       // its command, or null (self-tests)
+    i64  modbytes;                  // the largest module's
+    i64  nunpaid;                   // commands that did unpaid work
 
     // --reenter
     b32           intramp;          // in the trampoline's nested call
@@ -2130,6 +2147,7 @@ static Loaded loadbytes(File *f, Cmd *c, Arena *perm, Arena *tmp, Loaded r)
 {
     (void)c;                        // census only
     i64 len          = r.wasm.len;
+    f->modbytes      = len>f->modbytes ? len : f->modbytes;
     i64 body         = largestbody(r.wasm);
     i64 perbyte      = f->r->debug ? SWASHM_LOAD_PERM_PER_BYTE_DEBUG :
                                      SWASHM_LOAD_PERM_PER_BYTE;
@@ -2259,6 +2277,9 @@ static void meterstart(File *f)
     i64 first = q && q<f->r->fuel ? q : f->r->fuel;
     f->budget = f->r->fuel;
     f->unpaid = f->r->fuel - first;
+    #ifdef SWASHM_TEST
+    swashm_teststeps();             // from 0 (checksteps)
+    #endif
     swashm_setfuel(f->exec, first);
     if (f->r->debug) {              // from the first instruction
         swashm_debugstep(f->exec, SWASHM_STEP_INTO, 0);
@@ -2282,6 +2303,59 @@ static void unpool(File *f, swashm_Exec *x)
 {
     swashm_setfuel(x, swashm_fuel(x) + f->unpaid);
     f->unpaid = 0;
+}
+
+// The oracle of unpaid work, in the test build (§9.5): what the library
+// did for the action or instantiation just ended with status, which used
+// fuel, against what may pay for it. Fuel pays for all that running code
+// does, and so does what is still owed, unless the call returned: then
+// nobody will pay it.
+// Nobody pays for an instantiation, of m, up to its start function: its
+// type lookups have the budget of §4.3, 16 for each byte of the type
+// section, here of the module, and 2^16. The rest is linear in the module
+// and in what it takes of the region and the GC heap: an array.new in an
+// initializer writes an i8 a step, besides clearing it.
+static void checksteps(File *f, i64 fuel, i32 status, swashm_Module *m)
+{
+    #ifdef SWASHM_TEST
+    swashm_TestSteps s = swashm_teststeps();
+    i64 pays = fuel + (status==SWASHM_OK ? 0 : s.debt);
+    struct {
+        Str name;
+        i64 n, most;
+    } c[] = {
+        {": steps ", s.steps, f->r->steps*pays + s.refill + SWASHM_STEPBASE},
+        {", types ", s.types, 16*f->modbytes + (1<<16)},
+        {", init ",  s.init,  8*f->modbytes + 2*s.took + SWASHM_STEPBASE},
+    };
+    i32 n    = m ? 3 : 1;
+    b32 over = 0;
+    for (i32 i = 0; i < n; i++) {
+        over |= c[i].n > c[i].most;
+    }
+    f->nunpaid += over;
+    if (f->cmd && (over || f->r->verbose)) {
+        Output *o = report(f, f->cmd, over ? Str{"unpaid"} : Str{"paid"});
+        for (i32 i = 0; i < n; i++) {
+            print(o, c[i].name);
+            print(o, c[i].n);
+            print(o, " of ");
+            print(o, c[i].most);
+        }
+        print(o, ", fuel ");
+        print(o, fuel);
+        print(o, " debt ");
+        print(o, (i64)s.debt);
+        print(o, " grow ");
+        print(o, (i64)s.grow);
+        print(o, "\n");
+    }
+    #else
+    (void)f;
+    (void)fuel;
+    (void)status;
+    (void)m;
+    #endif
 }
 
 
@@ -3217,6 +3291,7 @@ static swashm_Result makeinstance(File *f, swashm_Module *m, Arena *a)
         f->dbgbadviews += r.status==SWASHM_DEBUGSTOP && !r.instance;
         r    = settle(f, r, a);
         used = spent(f);
+        checksteps(f, used, r.status, m);
     }
     u64 h = digbyte(f->digest, DIG_INST);
     h = digu64(h, (u64)r.status);
@@ -3368,6 +3443,7 @@ static Outcome perform(File *f, Cmd *c, Arena *a)
                                   o.results, o.nresults);
     o.r    = settle(f, r, a);
     o.fuel = spent(f);
+    checksteps(f, o.fuel, o.r.status, 0);
     if (f->r->reenter) {
         o.error = passedon(o.r, f->inner, f->ncalls);
         o.r     = f->ncalls ? f->inner : o.r;
@@ -3875,6 +3951,7 @@ static void rununinstantiable(File *f, Cmd *c, Arena tmp)
 
 static void runcmd(File *f, Cmd *c, Arena tmp)
 {
+    f->cmd = c;
     if (c->bad.data) {
         Output *o = failed(f, c);
         print(o, ": bad command: ");
@@ -4142,7 +4219,8 @@ static i32 runjson(Runner *r, Str path, Str json, Arena perm)
     summary(&f);
     addcounts(&r->total, &f.n);
     r->digestsum += digfile(f.spath, f.digest);
-    return f.n.failed || f.overbound || (r->strictswaps && f.n.swaps) ? 1 : 0;
+    return f.n.failed || f.overbound || f.nunpaid ||
+           (r->strictswaps && f.n.swaps) ? 1 : 0;
 }
 
 [[maybe_unused]] static i32 runfile(Runner *r, Str path)
@@ -5316,6 +5394,7 @@ static Str usagetext =
 "  --census         work, perm and scratch use per load (test build);\n"
 "                   a load over a bound fails\n"
 "  --census-work P  the census's work limit, P% of the budget (25)\n"
+"  --steps N        the steps of work a unit of fuel may buy (test build)\n"
 "  --plain          plain translation (test build)\n"
 "  --debug          load for debugging; step and inspect every instruction\n"
 "  --debug-every N  --debug, inspecting at every Nth event\n"
@@ -5390,6 +5469,9 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
     r.level      = 20;
     r.fuel       = (i64)1 << 34;
     r.censuswork = 25;
+    #ifdef SWASHM_TEST
+    r.steps      = SWASHM_STEPFUEL;
+    #endif
     i64  expectcommands = -1;
     i64  expectpassed   = -1;
     b32  self   = 0;
@@ -5415,7 +5497,7 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
         } else if (a=="--fuel" || a=="--line" || a=="--chunk" ||
                    a=="--census-work" || a=="--expect-commands" ||
                    a=="--expect-passed" || a=="--gcmax" ||
-                   a=="--gcyoung" || a=="--gcstress" ||
+                   a=="--gcyoung" || a=="--gcstress" || a=="--steps" ||
                    a=="--debug-every" || a=="--debug-suspend") {
             i64 n = parsecount(value);
             if (n<0 || (a=="--chunk" && !n) ||
@@ -5437,6 +5519,8 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
                 expectcommands = n;
             } else if (a == "--expect-passed") {
                 expectpassed = n;
+            } else if (a == "--steps") {
+                r.steps = n;
             } else if (a == "--gcmax") {
                 r.gcmax = n;
             } else if (a == "--gcyoung") {
@@ -5502,6 +5586,7 @@ static i32 spectest(Os *os, Arena mem, Str *args, i32 nargs)
     hooks.plain    = r.plain;
     hooks.gcstress = r.stress;
     swashm_testset(&hooks);
+    r.steps = r.stress ? (i64)SWASHM_STEPFUEL : r.steps;
     #else
     if (r.census || r.plain || r.stress) {
         return usage(err, "--census, --plain, --stress and --gcstress need "

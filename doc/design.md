@@ -836,11 +836,14 @@ static byte *makebytes(Arena *a, iz len, iz align);
 
 - `failpoint()` is `0` in normal builds. In `SWASHM_TEST` builds it
   decrements a test-only counter and fails the allocation that reaches
-  zero (OOM injection, §9.5). That counter is the library's only static
-  variable, and it exists only in test builds.
+  zero (OOM injection, §9.5). The library's only static variables are
+  that counter and the other test hooks' (`swashm_test.h`), and they
+  exist only in test builds.
 - `xcpy`, `xmov` and `xset` wrap `__builtin_memcpy`/`memmove`/`memset`
   and skip zero lengths, since a null pointer with length zero is UB in
-  the libc functions.
+  the libc functions. In test builds they, `make`, and every loop
+  outside the handlers that a program can make longer count their steps
+  (`STEPS`, §9.5), so that work without a charge is seen.
 - Growable scratch stacks double into fresh back space. The old copy is
   garbage until the scratch mark is restored, at most 2x the live size.
 
@@ -4506,6 +4509,7 @@ have landed; `tests/spec3.digest` is its reference):
 | `--alloc` | `spec2-alloc`, `wast-alloc` | memories come from a reserve-and-commit hook (`mmap` or `VirtualAlloc`): the fixed-base path |
 | `--canon` | `spec2-canon`, `wast-canon` | with `SWASHM_LOAD_CANONNAN`, every NaN assertion still passes |
 | `--debug`, `--debug-every N` | `spec2-digest-debug`, `spec3-digest-debug`, `wast-digest-debug` and the wast groups' (M14) | loads with `SWASHM_LOAD_DEBUG` and steps into every site, checking at each event (every Nth) the frames, locals, operand stack (its re-validated height against the probe's), site and payload; the digest is the default's. M16's suspend mode, `--debug-suspend N`, suspends the call at every Nth suspendable site, an instantiation's start function too, checks the suspended exec's views against the hook's and the backtrace, views the other resumable stops and refuses an idle exec's, then resumes at once: its digests equal the default's, since a suspension changes no result or fuel. The wast groups also run it under `--reenter` (`wast-STEM-digest-reenter-suspend`), whose trampoline passes its nested call's fuel stops on. The CTests inspect at every 3rd event, every 17th under an emulator: the views cost in proportion, and every event took 593 s of 600 for spec3 on the ubuntu VM in GCC Debug |
+| `--steps N` | `spec2-digest-paid`, `-paid-chunk1`, `-paid-reenter`, and `spec3-` and the wast groups' likewise | the work of every action and instantiation is within what its fuel pays for (§9.5). Every run of `swashm-spectest-test` checks it, whatever its mode, plain, debug, suspend and the GC stress modes included; these three add the default, sliced and nested runs, with the release runner's digest. N, in a script's `;; runner:` line, is a tighter bound than the default 40 steps a unit |
 | `--strict-text` | `spec2-strict-text`, `spec3-strict-text`; `spec2/`, `spec3/` (M6) and `wast/` run with it and `--strict-swaps` | decode and validation messages match the reference's by prefix (M4) |
 | `--digest` | `spec2-digest`, `spec2-digest-MODE`, `spec2-canon-digest`, `spec2-canon-digest-plain` | prints one hash of every outcome and of each action's fuel; every mode but canon reproduces `spec2-digest`'s, compared by `tests/digest.cmake`, and G-det compares it between hosts |
 
@@ -4673,7 +4677,7 @@ contract).
 | `unit_valid.inc` | every instruction class, control frames and unreachable code, branch typing, the work budget, the frame bound, error order and messages |
 | `unit_simdv.inc` | the 0xFD prefix's immediates, lane indexes, memargs and operand types |
 | `unit_numeric.inc` | conversions and rounding against EX §1's tables; a nightly exhaustive run over all 2^32 f32 inputs |
-| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13) and their types (`unit_gccanon`); the word hash against vectors (`unit_wordhash`), chains of one hash (`unit_registrychain`), and 2,048 function types of one 0.5.0 hash (`unit_collisions`) |
+| `unit_types.inc` | canonicalization, rec groups, the display, the registry budget; the GC type table's records (`unit_gcrecords`, with `GR_MUT` on a mutable array only, M13) and their types (`unit_gccanon`); the word hash against vectors (`unit_wordhash`), chains of one hash (`unit_registrychain`), and 2,048 function types of one 0.5.0 hash (`unit_collisions`), the steps of their lookups (§9.5) included |
 | `unit_xlat.inc` | golden IR: §6.11's examples, disassembled and compared as text; M14: `unit_xboth`'s third run, the debug translation, against the plain one (status, fuel, values, ops but `PROBE`), and `unit_xprobe`'s sites and operand tops, none in dead code |
 | `unit_xlat_simd.inc` | the 0xFD hook's IR for every row, aliases through v128 locals, retargeting, NaN canonicalization, fuel, the IR bound, plain against optimized |
 | `unit_verify.inc` | every verifier rule, each with a corrupted IR that must be rejected; M14's three `PROBE` cases |
@@ -4682,9 +4686,9 @@ contract).
 | `unit_memref.inc` | the memory, table, reference, global, select and copy handlers, and `bulk.cpp`, on hand-linked IR |
 | `unit_simd.inc` | `simd.cpp` and the `h_simd.inc` handlers: big-endian swaps, lane helpers, every handler |
 | `unit_core.inc` | `run()`'s control handlers, host calls, reentry, stops and fuel exactness, on hand-linked IR |
-| `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots; `catchat` and its count on random nests; a search stopped between frames going on from there |
-| `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, the mark stack's overflow and restart passes, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap; `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8); M12: the boundary after minor and major collections, promotion, the barrier's condition (old object, young value, previous word), the soft limit and overflow, the bulk ops' collect-first (its debt paid by the rerun on a call that then returns, and the rerun not collecting again), remembered globals, tables, spans and payloads, `gcverify` catching a missing entry, `swashm_gcbytes` with `young`, `swashm_testgcminor`'s livebytes (extent less `GC_PAD`) after a major then a promoting minor; duplicate entries (review S1): one old slot set young, then null (and i31), then young again in one nursery, and an `array.copy` over a logged slot, each with a dead young object below live ones, then a minor, the slot naming its own object; with `sbover` set as well; the remembered lists past their initial capacity (more globals and tables registered than it, each set young, then a minor, under ASan) and a failed second allocation in `gcroot` changing nothing; the elements that `array.new` and `array.fill` store, of every size, against `gcput`'s (`unit_gcsplat`) |
-| `unit_region.inc` | §3.8: the sizing functions' contracts, refusals and exact sizes; regions of exactly the bounds' sum at all 16 offsets, hooked and not; the shared lists' amortization; a fragmenting exception adversary; `exnroom`'s rewind; the entry collection. CTest `unit-steady` (`swashm-unit steady`): a million mixed calls of every outcome in an exact region, worker stores, the use settling, and an OOM replay at growth steps |
+| `unit_exn.inc` (3.0) | 10^7 rounds of throw, `catch_ref` and drop without region growth after warm-up; generation retirement; collection roots, and a collection's work exactly; what comes once in a store, against `SWASHM_STEPBASE` (§9.5); `catchat` and its count on random nests; a search stopped between frames going on from there |
+| `unit_gc.inc` (M11) | the cage's constants and check sequences at the boundaries (null, fe, ext, `GC_PAD`); allocation's bump and `gcalloc`; the claim: an allocation below `limit`, a `memory.grow` that must stay below the claim, another allocation, then `gcverify` (and ASan clean); each collector phase on hand-built heaps (root marking O(1), the finger rule tracing each object once, the mark stack's overflow and restart passes, expansion, prefix counts, fused update and slide, oldest run first, zero-displacement runs skipped, moved granules counted); hostile heaps: a stale mid-object root, a size-0 header, a huge len, an out-of-range record, all without a write outside the cage; roots of every kind, the host roots' free list; a call in progress: a Wasm callee whose i64 local overlaps the caller's anyref result slot and a host function that writes a word-like i64 result and then makes a nested allocating call, neither rewritten; a host function whose nested call grows the cage and that returns TRAP or a stop, then `gcverify`; the box; `gcnew`'s refusal; fuel and debt of collections; stress mode and `gcverify` catching a corrupted heap; `swashm_gcbytes` against measured use; the exception cross-trace, and a cycle through both heaps freed by one exception collection then one GC collection (§11.8); M12: the boundary after minor and major collections, promotion, the barrier's condition (old object, young value, previous word), the soft limit and overflow, the bulk ops' collect-first (its debt paid by the rerun on a call that then returns, and the rerun not collecting again), remembered globals, tables, spans and payloads, `gcverify` catching a missing entry, `swashm_gcbytes` with `young`, `swashm_testgcminor`'s livebytes (extent less `GC_PAD`) after a major then a promoting minor; duplicate entries (review S1): one old slot set young, then null (and i31), then young again in one nursery, and an `array.copy` over a logged slot, each with a dead young object below live ones, then a minor, the slot naming its own object; with `sbover` set as well; the remembered lists past their initial capacity (more globals and tables registered than it, each set young, then a minor, under ASan) and a failed second allocation in `gcroot` changing nothing; a major collection's work, term by term (`unit_gcwork`), and the most steps that one of it takes (`unit_gcsteps`, §9.5); the elements that `array.new` and `array.fill` store, of every size, against `gcput`'s (`unit_gcsplat`) |
+| `unit_region.inc` | §3.8: the sizing functions' contracts, refusals and exact sizes; regions of exactly the bounds' sum at all 16 offsets, hooked and not; the shared lists' amortization; a fragmenting exception adversary; `exnroom`'s rewind; throws in a region full of live exceptions, their steps against their fuel (`regionfull`, §9.5); the entry collection; what throws do again after the collections of the host's exceptions (`regionrefill`), and an instantiation's steps against what it takes (`regioninit`, §9.5). CTest `unit-steady` (`swashm-unit steady`): a million mixed calls of every outcome in an exact region, worker stores, the use settling, and an OOM replay at growth steps |
 | `tests/api.c` | every API function from C99 with `-pedantic -Werror`, including each documented `BADCALL`, and the sizing recipe (`test_region`, §3.8); a host function's own failure after a nested one with the same status, its backtrace, message and `FAULT` (`test_own`); a nested instantiation's trap passed on, and bare statuses after swallowed failures (`test_left`); a cast's scratch slot and a catch's values at the frame limit, and one past it, for debugging or not (`test_framelimit`); M13's host GC API (`test_m13`): `swashm_moduletype`'s shapes (packed elements, mutability, fields, finality, rec group size, supertype, out of range) and `swashm_Port.typeidx` for imports and exports, all of a module's `swashm_storetype` and `swashm_importtype` calls, repeated and in either order, within one `swashm_instancebytes` of it (with a plain module of 100 types, `m13types`, whose registry is most of that bound), store types nullable or not with one id per type, an import declared in a rec group that only `swashm_importtype` matches, views of Wasm's arrays filled by a host import and of the host's arrays read by Wasm, no view of a struct, a reference array or junk, `swashm_newarray` between calls (a `swashm_Call` with only `exec`) and its `BADCALL`s (a struct or abstract type, a negative len, a non-nullable element with len above 0, no call) and `OOM` for a huge len, a rooted host array moved by collections with its contents intact, `OUTOFFUEL` from a host function rerun on resume, the mode refusals both ways, and the `gcalloc` hook: no cage in the region, collections within `gcmax`, nothing written below the committed bytes, a refused reservation and refused commits as `OOM`, and `swashm_release` freeing the block; M14's debugging (`test_m14`): the perm bound, `swashm_debuginfo`, `debugfunc` and `debugsite` (dead code has no site), marks and break counts, the store locked in the hook, the views refused outside it, stepping into, over and out (through a host function's nested call too), FAULT and EXHAUSTED events with the frames `swashm_backtrace` lists after, THROW caught, uncaught and from the host with its payload, OUTOFFUEL refilled (in a nested call too) and declined, abort and its stickiness, pause, every value type in locals, stacks and globals, a non-debug frame among debug ones; M16's suspension and readers (`test_m16`): suspend and resume at each kind of site with a `CONTINUE` run's results and fuel, steps over and out while suspended, the views on every resumable stop and their refusal on idle and running execs, `SUSPEND` continuing where it can't suspend (nested, a side exec) as `suspendable` says, abandon, a refused resume and its retry, a hook cleared while suspended, a start function suspended in `swashm_instantiate`, a suspended frame's struct surviving another exec's collection, GC reads in the hook at a fault, the GC object readers across the storage types (packed, v128, references, i31, null, a box), the event's marks and `debugmark`'s read, `funcinfo`, `funcof`, `debuginfo`'s new fields and `debugfuncat`; `test_hostslots`, i32s and f32s that Wasm made by `i32.wrap_i64` from i64s with a nonzero upper half: whole and clean in the raw slots of a host function, by every kind of call, and in `swashm_callraw`'s and `swashm_resume`'s results, by every way out of a function (the `br_on_*` branches and a `try_table`'s clause too), right in globals, exceptions, GC objects and the debug views, a stopped `call_indirect`'s wrapped index finding its callee again, a negative i32 from the host zero-extended, and so the i32s that Wasm makes of signed constants, of loads with a fused address or from memory 1, and of grows that fail; a throw's search for its handler (`test_search`, §11.7): its cost, `need` and stops for every budget and in grants of every small size, given up halfway, interrupted before and during it, under the debug hook (its events, the fuel it sees, its aborts), and at a host function's own throw and in a nested call, whose stops end the call; CTests `api`, `api-c99` and, on the plain translation with the same results, fuel and backtraces, `api-plain` (M4) |
 | `tests/interrupt.c` | CTest `interrupt` (M4, POSIX threads): `swashm_interrupt` from another thread, the TSan row below; M14: `swashm_debugpause` from another thread, every pause answered at a site, and random pauses during a run that ends on a normal run's fuel |
 | `doc-embedding`, `doc-embedding-win32` | `tests/embedding.cmake` compiles `doc/embedding.md`'s C blocks, the Win32 ones with a MinGW cross compiler when there is one (M4) |
@@ -4696,7 +4700,7 @@ contract).
 | `tests/odr/` | GCC where LTO links: a C++ program with its own `Arena`, `Patch`, `Code`, ... linked with swashm under `-Werror=odr`, after a canary (§1.3, §17) |
 | `globaltypes` | every compiler: `swashm.cpp`, then a global struct named after each type `src/` defines, `-fsyntax-only`; none may clash (§1.3) |
 | `cross-syntax/*`, `cross-neonf32`, `cross-beasm` | clang only: `swashm.cpp` for armv7a and mips with `-fsyntax-only`; no f32 NEON instruction for armv7a, and no asm on vectors for big-endian AArch64 (§7.9) |
-| `runner/*` | the runner's self-tests, `tests/specfiles.cmake`'s helpers, and the failure paths of `--expect`, the census and an empty replay |
+| `runner/*` | the runner's self-tests, `tests/specfiles.cmake`'s helpers, and the failure paths of `--expect`, the census, `--steps` and an empty replay |
 | `smith-census`, `smith-census-diff` | every SIMD opcode at least 8 times in smith's 1500 modules, plain and with `config.diff`; in every census, also functions with entry sets of zero before the prologue, and with a nonzero set first (`entrysets`, §6.4 rule 7) |
 | `smith-census-m6`, `smith-census-m6-diff`, `smith-census-m6-recurse` | with M6's features (`-x`), also `return_call`, `return_call_indirect`, extended constants and peer imports, and with `-r` tail-call prologues, each at least 8 times in 1500 modules: the CTest proof that smith generates M6's features (§11) |
 | `smith-census-m7`, `smith-census-m7-diff`, `smith-census-m7-recurse` | with M7's features too (`-y`), also each scalar and SIMD memory access naming a memory 1+ and on an i64 memory, `memory.*` with indexes and i64 operands, table64's operations, data and element segments with indexes and i64 offsets, memories of 0 pages and memory imports, each at least 8 times in 3000 modules: the CTest proof that smith generates M7's features (§11) |
@@ -4810,7 +4814,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | Target | Input | Oracle |
 |---|---|---|
 | `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error"; M16: `SWASHM_LOAD_DEBUG` among the flags it picks and flips, which changes neither the verdict nor the work, and inputs padded with custom sections, against the custom rate |
-| `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), the counter plus the throws is at most it; M14's D run, the debug translation with a hook that marks, steps, pauses and reads every view at random but never refuels or aborts, agrees with the plain run on all of it and on backtraces, and a fault or fuel stop in Wasm (not a host function's own `swashm_charge`) had its event with the backtrace's frames; M16: the D run also suspends at random suspendable sites and resumes, still agreeing |
+| `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), the counter plus the throws is at most it; M14's D run, the debug translation with a hook that marks, steps, pauses and reads every view at random but never refuels or aborts, agrees with the plain run on all of it and on backtraces, and a fault or fuel stop in Wasm (not a host function's own `swashm_charge`) had its event with the backtrace's frames; M16: the D run also suspends at random suspendable sites and resumes, still agreeing; no call does unpaid work (below), in this target and in `fuzz_resume`, `fuzz_eh` and `fuzz_gc` |
 | `fuzz_debug` (M14) | a smith module, calls and a seed | a trace run that stops at every site records every event; a replay with random marks, pauses and steps (into, over, out, wanting marks) stops exactly where the trace and the rules predict (§7.10), with the same kinds, and misses none; outcomes equal; M16: the replay suspends at random where `suspendable` allows, steps and views while suspended, and checks each event's marks, the model predicting the same stops; since the review of 2026-12-23 GC modules too, by the lead byte: the views show the same in both runs, a reference by what it leads to, read with the readers of GC objects and exceptions, in the hook; while suspended the replay collects (minor, major or the exceptions), after which each reference in the views must be the word that a root of its object holds; if a run collected of itself, the two may differ in fuel, and in anything once either has run out of it |
 | `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run; fuel never increases |
 | `fuzz_stack` | a recursion-heavy smith module | exhaustion at the same depth under any slicing; `EXHAUSTED` and `OUTOFFUEL` never stand in for each other |
@@ -4874,6 +4878,83 @@ function and offset.
   another, which would have to agree on its type.
 - **Relaxed SIMD** is compared on arm64 alone, where V8 gives what swashm
   defines, and without `madd`, `nmadd` and the dot products.
+
+**The oracle of unpaid work** (the review of 2026-12-23). A loop that
+does something for running code and charges nothing gives every result
+right, and time tells nothing on a shared machine. So `SWASHM_TEST`
+builds count the work itself, in steps, and hold it against the fuel:
+- **A step** is one round of a loop, or 32 bytes that one call moves or
+  clears. `STEPS` (`base.cpp`) stands in every loop outside the
+  handlers that a program can make longer, whoever pays for it and never
+  beside the charge instead, so a loop without one counts too. Binary
+  searches go without. A new loop of that kind needs its `STEPS`.
+- **The counts** (`swashm_teststeps`, which also starts them over):
+
+  | Count | Work | Bound |
+  |---|---|---|
+  | `steps` | for running code | 40 × (fuel used + `debt`) + `refill` + 8,192 |
+  | `grow` | moving a memory, a table or a heap's list that grows, and clearing its spare room | none in fuel: each move takes more of the region than it moves |
+  | `types` | an instantiation's type lookups, and registering its types | 16 × module bytes + 2^16, as the lookups' budget (§4.3) |
+  | `init` | the rest of an instantiation, up to the start function | 8 × module bytes + 2 × `took` + 8,192: nobody pays |
+  | `host` | the host's calls into the library, its functions' results, the collections of its exceptions (§3.8), a test's own, the heap verifier | none |
+
+  `debt` is what has been charged but not paid, or never will be, as in
+  a call that ran out of fuel or room: a collection's, or a search's. In
+  a call that returned it is no excuse, and the runner doesn't allow it.
+  `refill` is 2,724 steps for each collection of exceptions that charges
+  nobody, the host's or a test's. It empties blocks, so throws have to
+  fill one of each size class with free cells again; a collection that
+  the program causes has paid for as much. `took` is the bytes that an
+  instantiation took of the region and the GC heap, which bound the
+  objects its initializers make: a module of 49 bytes can make an array
+  of 8 MB there, a step for each element.
+- **40** is 5 steps for each of a collection's work, 8 to a unit: what a
+  root word takes that is alone in its table. That is a round of two
+  loops, over the tables and over each one's elements, to mark and again
+  to rewrite, and one more to forget the table if it was written since
+  the last collection (`unit_gcsteps`). Paid work gets there: the first
+  collection with 99,990 such tables comes to 39.5 a unit, and those with
+  200,000 segments of one item to 32. The suites, without the scripts
+  named below, come to 4, and to 14 under GC stress. The **8,192** are
+  for what comes once in a store. The first exception of a size class
+  takes a block, clears it and fills it with free cells: at most 5,510
+  steps more than all these pay for, each the smallest of its class, its
+  values for nothing. And a box may make the cage, for 2,048.
+  `unit_exn.inc` derives both, and `gc/once.wast` has a call of 53 units
+  that takes 8,210 steps.
+- **What nobody pays for yet.** The counts found this too. Each needs a
+  fix of its own, and until then a program can get more for a unit than
+  the bound allows, most of all in a heap that is all but full, where
+  each allocation collects. In parentheses, the steps a unit that one got:
+  - in a GC module's frame, the slots without a reference among the
+    parameters, up to the last reference, and likewise in what one call or
+    block left on the stack: the collector goes through each (57 with 61
+    frames of 998 `v128` between two `anyref`; 1,310 in a full heap);
+  - tables and element segments without a word in them: empty ones, and
+    segments that were dropped, as by applying them (47 with 300,000;
+    7,700 with 100,000 in a full heap);
+  - the `exnref` fields of structs, which a GC collection goes past (147);
+  - the arguments, but for references, of a host function that calls back
+    into Wasm (870 in a full heap, 30 calls deep with 1,000 each);
+  - the store's execs, idle ones too, whose number is the host's (223 in a
+    full heap with 1,000);
+  - the collections of a nested call that failed, when the host function
+    that made it goes on, since their debt ended with the call (139,000).
+- **Who checks**: the runner's test build, after every action and
+  instantiation (§9.2), and four fuzzers after every call.
+  `tests/wast/steps.wast`, `eh/steps.wast`, `gc/steps.wast` and
+  `gc/deadexn.wast` do at length what a unit may ask for, under bounds
+  of 2 to 5 (`--steps`). `eh/rootsteps.wast` and `gc/rootsteps.wast` make
+  collections with as much to go through as code can arrange,
+  `gc/jointsteps.wast` ones that go through both heaps, and
+  `gc/fullroots.wast` and `gc/fullheap.wast` one at each allocation, with
+  a lot of one kind of root or object after the other, under 5 to 20.
+  Undoing any one charge, of a throw, a collection, a value carried or a
+  bulk operation, fails one of these or a test of exact fuel or work.
+- **What it can't see**: a charge too small for the work to pass the
+  bound, which is for the tests of exact fuel, or of a collection's exact
+  work (`unit_gcwork`, `unit_exn.inc`), and the handlers' own constant
+  work.
 
 **smith** (`fuzz/smith.cpp`, with one `fuzz/smith_*.cpp` per feature area
 so agents extend it in parallel) turns input bytes into a valid module:
@@ -10662,10 +10743,11 @@ Additions from the review of this design, binding on implementers:
     owns it, then M7 memh. `swashm_test.h`, the lead's: test hooks
     beside §12.3's "`swashm.h` only" for the runner and fuzzers.
     `swashm_testset` sets plain translation, the failing allocation and
-    the chaos hook, and `swashm_testwork` reads the latest load's work.
-    They exist only in `SWASHM_TEST` builds (CMake's `swashm-testlib`,
-    which the runner links as `swashm-spectest-test` for the plain
-    mode), whose statics are now three, not §3.1's one.
+    the chaos hook, `swashm_testwork` reads the latest load's work, and
+    `swashm_teststeps` (since the review of 2026-12-23) the steps done
+    for running code (§9.5). They exist only in `SWASHM_TEST` builds
+    (CMake's `swashm-testlib`, which the runner links as
+    `swashm-spectest-test` for the plain mode), with a few statics.
     `tools/symfixture.cpp` and `tools/symselftest.cmake` test the
     symbol gate.
   - Types (§4.1-§4.3). `DefType.sig` and `CanonType.sig` hold params
@@ -16428,3 +16510,16 @@ Additions from the review of this design, binding on implementers:
     a Go program waiting on `< /dev/tty` spun. `select` knows them all.
     Its sets are as long as the highest descriptor needs, past
     `FD_SETSIZE`, and `poll` is asked only who hung up. `wasi-stdio`.
+  - **Nothing noticed work that no fuel paid for**, though carried
+    values, a throw's search, the frames and exceptions that collections
+    went through and the hash chains were all that one fault: every
+    result is right, and time tells nothing on a shared machine. Now
+    test builds count the steps of every loop outside the handlers, apart
+    from the charges, and the runner and four fuzzers hold them to 40 a
+    unit of fuel, the most that paid work takes (§9.5). With the counters,
+    0.5.0 fails 14 commands of the new scripts, the worst at 958 a unit.
+    They also found what nobody pays for yet: in collections, the slots
+    between a frame's references, tables and segments without a word,
+    exnref fields, execs and host calls' arguments, and all that a failed
+    nested call leaves; and what a memory or a table moves as it grows.
+    The scripts `*steps.wast` and `gc/full*.wast`, and `unit_gcsteps`.

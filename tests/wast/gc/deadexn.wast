@@ -1,6 +1,6 @@
 ;; deadexn.wast: exceptions nothing can reach keep no GC object alive
 ;;
-;; runner: --level 3.0 --gcmax 1048576
+;; runner: --level 3.0 --steps 3 --gcmax 1048576
 ;;
 ;; The payload of an exception is a root of every GC collection until an
 ;; exception collection frees it. Throws alone start one only after 64

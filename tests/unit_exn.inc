@@ -273,6 +273,17 @@ static u64 euslot(u32 i)
     return 0;
 }
 
+// The cells of the blocks in use, which a collection goes through.
+static i64 eucells()
+{
+    ExnHeap *h = &eu.s->exns;
+    i64      n = 0;
+    for (i32 b = 0; b < h->nblocks; b++) {
+        n += h->class_[b] ? EXN_BLOCK/exnclasses[h->class_[b]-1] : 0;
+    }
+    return n;
+}
+
 static i32 euhost(swashm_Call *call)
 {
     swashm_Exec *x = call->exec;
@@ -310,6 +321,27 @@ static i32 euhost(swashm_Call *call)
     return SWASHM_OK;
 }
 
+
+// What comes once in a store for more steps than it pays for, which
+// SWASHM_STEPBASE allows any call (§9.5). The first exception of each
+// class takes a block, clears it and fills it with free cells. At the
+// least it pays for its throw, its search and its bytes / 32, here the
+// class's smallest, and not for its values, which a host function may
+// have left on the stack.
+static constexpr i64 euonce()
+{
+    i64 r = 0;
+    for (i32 k = 0; k < EXN_NCLASS; k++) {
+        i64 size  = k ? exnclasses[k-1] + 8 : EXN_HEADER;
+        i64 steps = EXN_BLOCK/32 + EXN_BLOCK/exnclasses[k];
+        i64 paid  = SWASHM_STEPFUEL * (1 + 1 + size/EXN_BYTEFUEL);
+        r += steps>paid ? steps-paid : 0;
+    }
+    return r;
+}
+static_assert(euonce() == 5510);
+// The first box clears the cage's pad, if no module has a GC type
+static_assert(euonce() + GC_PAD/32 <= SWASHM_STEPBASE);
 
 // The heap alone: handles, generations, roots and the threshold
 static void unit_exnheap()
@@ -383,6 +415,7 @@ static void unit_exnheap()
     eu.x->exn        = g;
     r = swashm_testcollect(s);
     expect(r.live==5 && r.livebytes==4*16+32);
+    expect(r.work == 1 + 1 + 16 + 1 + 1 + h->nslots + 1024 + 512);
     expect(euget(c) && euget(d) && euget(e) && euget(f) && euget(g));
     expect(!euget(b));
     h->npins         = 0;
@@ -893,7 +926,11 @@ static void unit_exnthrow()
         eu.mode    = mode;
         eu.nested  = fn;
         x->fuel    = 1000;
+        i64 swept  = s->exns.nslots + eucells();
         expect(eucall(fr, wa, wb, wc) == SWASHM_OK);
+        // The two roots, the others, and the frames: fr's and fn's
+        expect(eu.collected.work == 2 + 1+1+16 + (mode-1)*EXN_WORKFUEL +
+                                    swept);
         expect(eu.seen[0]==wa && eu.seen[1]==0 && eu.seen[2]==wc);
         expect(mode==2 || eu.nested==SWASHM_OK);
         swashm_testcollect(s);          // idle: all garbage
@@ -930,10 +967,10 @@ static void unit_exnthrow()
     x->fuel = 0;
     expect(eucall(fq, wd) == SWASHM_OUTOFFUEL);
     expect(x->state==EXEC_SUSPENDED && x->r.ip==x->stub);
-    swashm_testcollect(s);
+    i64 held = swashm_testcollect(s).work;
     expect(euget(wd) != 0);
     swashm_abandon(x);
-    swashm_testcollect(s);
+    expect(swashm_testcollect(s).work == held-1);
     expect(!euget(wd));
     eu.mode = 0;
 }
