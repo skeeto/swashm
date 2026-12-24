@@ -374,7 +374,7 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 | `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, `fd_readdir`, options, DAP sessions |
 | `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, rights, ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
 | `wasi-test/NAME` | `wasi/tests/NAME.json`: our own programs, in C and WAT, built by `wasi/tests/build.sh`, with the `.wasm` committed |
-| `wasi-wasmtime/NAME` | the same programs under wasmtime, when it is installed (not on Windows), for the same results |
+| `wasi-wasmtime/NAME` | the same programs under wasmtime, when it is installed (not on Windows), for the same results. Those it can't run, such as on a `-r` mount, pass at once |
 | `wasi-dap/NAME` | `wasi/tests/dap/NAME.dap`: a DAP session played to `swashm-wasi --dap` through a real pipe, by `wasi/dap.cmake` |
 | `wasi-suite/LANG/NAME` | the official [wasi-testsuite][] programs |
 

@@ -13,8 +13,9 @@
 #                         end-to-end tests, run by spec.cmake (label wasi)
 #   wasi-wasmtime/NAME    the same under wasmtime, when it is found and
 #                         not on Windows, where it differs from itself
-#                         elsewhere, for the same results (label
-#                         wasi-wasmtime)
+#                         elsewhere, for the same results. Those that it
+#                         can't give, as with -r, pass without a run
+#                         (label wasi-wasmtime)
 #   wasi-dap/NAME         each tests/dap/NAME.dap, a DAP session played
 #                         to swashm-wasi --dap in a real process by
 #                         dap.cmake (label wasi)

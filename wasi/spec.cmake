@@ -33,9 +33,10 @@
 # program may reach. WORK is emptied first, so each test needs its own.
 #
 # With RUNNER=wasmtime, wasmtime runs the program instead, its options
-# translated (-d and -r as --dir, -e as --env, -E as --inherit-env),
-# for the same results; a spec with wasmtime false, or options it can't
-# translate, passes at once.
+# translated (-d as --dir, -e as --env, -E as --inherit-env), for the same
+# results. A spec with wasmtime false, or with an option that wasmtime has
+# nothing like, passes at once and runs nothing. One such is -r: programs
+# can write to all of wasmtime's mounts.
 #
 # This is free and unencumbered software released into the public domain.
 cmake_minimum_required(VERSION 3.21)
