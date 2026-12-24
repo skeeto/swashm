@@ -3,11 +3,11 @@
 // v128 through host function slots and raw calls, backtraces (with
 // those after 3.0 tail calls, and of a host function's own failure after
 // a nested one), what a nested failure leaves for a host function to
-// pass on, i64 memories and tables and memories by index (3.0, M7),
-// typed function references (3.0, M9), exceptions (3.0, M10), region
-// sizing (§3.8), debugging (M14) with suspension at debug stops and the
-// GC object readers (M16), the load scratch bound (M16), and every
-// function's misuse
+// pass on, functions at the frame limit, i64 memories and tables and
+// memories by index (3.0, M7), typed function references (3.0, M9),
+// exceptions (3.0, M10), region sizing (§3.8), debugging (M14) with
+// suspension at debug stops and the GC object readers (M16), the load
+// scratch bound (M16), and every function's misuse
 //
 // Built as C with the C driver against the library, through swashm.h
 // alone. The modules come from wat2wasm with the 2.0 flags, except
@@ -2988,6 +2988,152 @@ static void test_left(void)
         EXPECT(res.status == SWASHM_OK);
     }
     free(mem.beg);
+}
+
+// Functions at the frame limit, 65,535 slots (§6.3), whose translation
+// takes slots that no push has checked: past them the load fails with
+// LIMIT at the instruction, for debugging or not, and one local fewer
+// still runs. The scratch slot of a br_on_cast that moves values, above
+// the operands:
+//   (func (export "f") (param i32) (result i32)
+//     (local v128 x32765) (local i32)
+//     (block $l (result i32 (ref i31))
+//       (i32.const 35)
+//       (i32.const 7)
+//       (ref.i31 (local.get 0))
+//       (br_on_cast $l anyref (ref i31))
+//       (unreachable))
+//     (i31.get_s)
+//     (i32.add))
+static unsigned char limitcastwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x02, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x02, 0x7f, 0x64, 0x6c, 0x03, 0x02,
+    0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00, 0x0a, 0x1f, 0x01,
+    0x1d, 0x02, 0xfd, 0xff, 0x01, 0x7b, 0x01, 0x7f, 0x02, 0x01, 0x41, 0x23,
+    0x41, 0x07, 0x20, 0x00, 0xfb, 0x1c, 0xfb, 0x18, 0x01, 0x00, 0x6e, 0x6c,
+    0x00, 0x0b, 0xfb, 0x1d, 0x6a, 0x0b,
+};
+
+// A cast of a single value, a local's. The optimized translation moves it
+// out of the local, through the scratch slot; a debug module has it in
+// its home slot, already the label's, and takes none. But the flag must
+// change no verdict:
+//   (func (export "f") (param i32) (result i32)
+//     (local v128 x32765) (local $r anyref) (local i32)
+//     (local.set $r (ref.i31 (local.get 0)))
+//     (block $l (result (ref i31))
+//       (local.get $r)
+//       (br_on_cast $l anyref (ref i31))
+//       (unreachable))
+//     (i31.get_s))
+static unsigned char limitaliaswasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01,
+    0x66, 0x00, 0x00, 0x0a, 0x25, 0x01, 0x23, 0x03, 0xfd, 0xff, 0x01, 0x7b,
+    0x01, 0x6e, 0x01, 0x7f, 0x20, 0x00, 0xfb, 0x1c, 0x21, 0xfe, 0xff, 0x01,
+    0x02, 0x64, 0x6c, 0x20, 0xfe, 0xff, 0x01, 0xfb, 0x18, 0x01, 0x00, 0x6e,
+    0x6c, 0x00, 0x0b, 0xfb, 0x1d, 0x0b,
+};
+
+// The same with (block $l (result anyref)), (br_on_cast_fail $l anyref
+// (ref i31)), (return (i31.get_s)) in it and (unreachable) after
+static unsigned char limitaliasfailwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01,
+    0x66, 0x00, 0x00, 0x0a, 0x25, 0x01, 0x23, 0x03, 0xfd, 0xff, 0x01, 0x7b,
+    0x01, 0x6e, 0x01, 0x7f, 0x20, 0x00, 0xfb, 0x1c, 0x21, 0xfe, 0xff, 0x01,
+    0x02, 0x6e, 0x20, 0xfe, 0xff, 0x01, 0xfb, 0x19, 0x01, 0x00, 0x6e, 0x6c,
+    0xfb, 0x1d, 0x0f, 0x0b, 0x00, 0x0b,
+};
+
+// A catch's values at the function's label:
+//   (tag $e (param i32 i32))
+//   (func $throw (param i32)
+//     (throw $e (local.get 0) (i32.const 7)))
+//   (func (export "f") (param i32) (result i32 i32)
+//     (local v128 x32766) (local i32)
+//     (try_table (catch $e 0)
+//       (call $throw (local.get 0)))
+//     (unreachable))
+static unsigned char limitcatchwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x10, 0x03, 0x60,
+    0x02, 0x7f, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x02,
+    0x7f, 0x7f, 0x03, 0x03, 0x02, 0x01, 0x02, 0x0d, 0x03, 0x01, 0x00, 0x00,
+    0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x01, 0x0a, 0x1f, 0x02, 0x08, 0x00,
+    0x20, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0b, 0x14, 0x02, 0xfe, 0xff, 0x01,
+    0x7b, 0x01, 0x7f, 0x1f, 0x40, 0x01, 0x00, 0x00, 0x00, 0x20, 0x00, 0x10,
+    0x00, 0x0b, 0x00, 0x0b,
+};
+
+// The same with (result i32 i32 exnref), (local v128 x32765) and
+// (catch_ref $e 0)
+static unsigned char limitcatchrefwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x11, 0x03, 0x60,
+    0x02, 0x7f, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x03,
+    0x7f, 0x7f, 0x69, 0x03, 0x03, 0x02, 0x01, 0x02, 0x0d, 0x03, 0x01, 0x00,
+    0x00, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x01, 0x0a, 0x1f, 0x02, 0x08,
+    0x00, 0x20, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0b, 0x14, 0x02, 0xfd, 0xff,
+    0x01, 0x7b, 0x01, 0x7f, 0x1f, 0x40, 0x01, 0x01, 0x00, 0x00, 0x20, 0x00,
+    0x10, 0x00, 0x0b, 0x00, 0x0b,
+};
+
+static void test_framelimit(void)
+{
+    static struct {
+        unsigned char *wasm;
+        int            len;
+        int            nlocals;     // offset of the i32 locals' count,
+        int            most;        //   and the most that fit
+        int            offset;      // of the instruction, one past that,
+        int            func;        //   and its function
+        int            nresults;
+        int            want;        // the first result
+    } cases[] = {
+        {limitcastwasm,      COUNT(limitcastwasm),      42, 0, 54, 0, 1, 12},
+        {limitaliaswasm,     COUNT(limitaliaswasm),     38, 1, 55, 0, 1, 5},
+        {limitaliasfailwasm, COUNT(limitaliasfailwasm), 38, 1, 54, 0, 1, 5},
+        {limitcatchwasm,     COUNT(limitcatchwasm),     61, 0, 63, 1, 2, 5},
+        {limitcatchrefwasm,  COUNT(limitcatchrefwasm),  62, 1, 64, 1, 3, 5},
+    };
+    swashm_Arena      code  = heapregion(2<<20);
+    swashm_Arena      store = heapregion(1<<20);
+    swashm_ExecConfig xc;
+    memset(&xc, 0, sizeof(xc));
+    xc.stack  = 600<<10;
+    xc.frames = 16;
+    for (int i = 0; i < 2*(int)COUNT(cases); i++) {
+        int               k       = i/2;
+        swashm_LoadConfig lc      = {0, i%2 ? SWASHM_LOAD_DEBUG : 0};
+        swashm_Str        wasm    = {cases[k].wasm, cases[k].len};
+        swashm_Arena      scratch = {0, 0};
+        swashm_Arena      p       = code;
+
+        cases[k].wasm[cases[k].nlocals] = (unsigned char)(cases[k].most + 1);
+        swashm_Load ld = swashm_load(&p, scratch, wasm, &lc);
+        EXPECT(!ld.module && ld.status==SWASHM_LIMIT);
+        EXPECT(streq(ld.message, "function frame too large"));
+        EXPECT(ld.offset==cases[k].offset && ld.func==cases[k].func);
+
+        cases[k].wasm[cases[k].nlocals] = (unsigned char)cases[k].most;
+        ld = swashm_load(&p, scratch, wasm, &lc);
+        EXPECT(ld.module != 0);
+        swashm_Arena  r   = store;
+        swashm_Store *s   = swashm_newstore(&r, 0);
+        swashm_Exec  *x   = swashm_newexec(s, &xc);
+        swashm_Result res = swashm_instantiate(x, ld.module, 0, 0);
+        EXPECT(res.status == SWASHM_OK);
+        if (!res.instance) {
+            return;
+        }
+        swashm_Val arg = i32v(5);
+        swashm_Val out[3];
+        res = swashm_call(x, exportfunc(res.instance, "f"), &arg, 1, out,
+                          cases[k].nresults);
+        EXPECT(res.status==SWASHM_OK && out[0].as.i32==cases[k].want);
+        EXPECT(cases[k].nresults<2 || out[1].as.i32==7);
+    }
+    free(code.beg);
+    free(store.beg);
 }
 
 
@@ -9531,6 +9677,7 @@ int main(void)
     test_tailbt();
     test_own();
     test_left();
+    test_framelimit();
     test_misuse();
     test_suspendother();
     test_region();

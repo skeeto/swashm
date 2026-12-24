@@ -165,7 +165,10 @@ static void vgccast(Xlat *x, i32 wop, ValType to)
 // br_on_cast, br_on_cast_fail l rt1 rt2: [ts rt1] -> [ts rt1'], the
 // label's types ending in what the branch carries, rt2 for br_on_cast
 // and rt1 minus rt2 for br_on_cast_fail; the fall-through has the other.
-// The entries are retyped in place, as br_on_null's.
+// The entries are retyped in place, as br_on_null's. The translation may
+// take a scratch slot just above them (xbrcast), and in fewer cases with
+// SWASHM_LOAD_DEBUG than without. So it counts against SWASHM_MAXFRAME
+// taken or not, live or not, and the verdict doesn't depend on that.
 static void vgcbrcast(Xlat *x, i32 wop, u32 l, ValType from, ValType to)
 {
     if (!vtypeok(x, from) || !vtypeok(x, to)) {
@@ -189,6 +192,10 @@ static void vgcbrcast(Xlat *x, i32 wop, u32 l, ValType from, ValType to)
         return;
     }
     if (!vcheck(x, &from, 1, 0) || !vcheck(x, lb.types, lb.n-1, 1)) {
+        return;
+    }
+    if (x->top+1 > SWASHM_MAXFRAME) {
+        vframelimit(x);
         return;
     }
     if (vhook(x, wop)) {

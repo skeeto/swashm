@@ -351,10 +351,18 @@ static void xconstto(Xlat *x, i32 dst, u64 imm)
     }
 }
 
+// The instruction needs a frame of this many slots. The validator bounds
+// what pushes and scratch slots take, but not a catch's values at the
+// function's label, which no push has reached (xtry).
 static void xpeak(Xlat *x, i32 slots)
 {
     Xstate *t = x->t;
-    t->peak = slots>t->peak ? slots : t->peak;
+    if (slots > t->peak) {
+        t->peak = slots;
+        if (slots > SWASHM_MAXFRAME) {
+            failat(x->err, x->at, SWASHM_LIMIT, "function frame too large");
+        }
+    }
 }
 
 
@@ -2034,8 +2042,8 @@ static u16 xread(Xlat *x, i32 k)
     return xloc(x, xopd(x, k));
 }
 
-// Finish the Code: the frame covers every slot the IR touches, the
-// locals padded to zfrom + 4 (§6.7), and the results; the entry cost
+// Finish the Code: the frame covers every slot the IR touches (xpeak),
+// the locals padded to zfrom + 4 (§6.7), and the results; the entry cost
 // adds the zeroing (§6.6); the offset map follows the IR in perm. Then
 // the verifier, which must accept it (§6.13).
 static iz vfneed(i32);                  // verify.cpp

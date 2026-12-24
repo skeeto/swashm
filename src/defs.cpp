@@ -2083,8 +2083,12 @@ struct Memarg { u64 offset; u32 mem; };
 //   or a stack height.
 // - The frame bound: the validator records LIMIT "function frame too
 //   large" when a push would take top past SWASHM_MAXFRAME, live or not,
-//   so every slot, base and height fits a u16. The translator checks the
-//   slots it adds beyond the pushes, such as frame padding, the same way.
+//   so every slot, base and height fits a u16; likewise for the scratch
+//   slots above top that an instruction's translation may take, taken or
+//   not (the dot products, br_on_cast), so that the verdict is the same
+//   however it's translated. The translator checks what else it adds
+//   beyond the pushes the same way: frame padding (xbegin) and a catch's
+//   values (xpeak).
 //
 // When hooks run
 // - Only in live code: no error is pending, the innermost frame is
@@ -2322,8 +2326,8 @@ struct TryClause {
 // Also for xsimd (M3 simdx, additive): xrelease drops operand e's alias,
 // if it is one, once the instruction consuming it is emitted, since the
 // validator pops it after the hook; xpeak records that the IR touches
-// the slots below n, for frameslots: xsimd calls it with x->top before
-// reading, then with its result's end.
+// the slots below n, for frameslots, LIMIT past SWASHM_MAXFRAME: xsimd
+// calls it with x->top before reading, then with its result's end.
 [[maybe_unused]] static void  xrelease(Xlat *, Operand *e);
 [[maybe_unused]] static void  xpeak(Xlat *, i32 n);
 

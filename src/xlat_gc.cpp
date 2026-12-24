@@ -445,6 +445,7 @@ static void xbrcast(Xlat *x, i32 wop, Ctl *target, ValType from, ValType to)
     if (mv.n && mv.src!=mv.dst) {
         i32   tmp = x->top;
         Cell *c   = 0;
+        affirm(tmp+1 <= SWASHM_MAXFRAME);       // valid_gc.cpp checked
         xpeak(x, tmp + 1);
         if (conc) {
             c = xemit(x, null ? IR_REFTESTTN : IR_REFTESTT);
