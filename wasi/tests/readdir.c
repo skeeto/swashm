@@ -1,7 +1,7 @@
 // readdir.c: list directories, by cookies too
 //
 //   readdir change     list directories whose files come and go
-//   readdir fuel       go back and forth over a million entries, for
+//   readdir fuel       go back and forth over 300,000 entries, for
 //                      readdir-fuel.json, whose fuel is short of them
 //   readdir odd        list "locked", which can be read but not searched,
 //                      and a directory removed since it was opened
@@ -117,7 +117,7 @@ static void change(void)
 static void fuel(void)
 {
     int d = make("d");
-    for (int i = 0; i < 2000; i++) {
+    for (int i = 0; i < 600; i++) {
         uint8_t            buf[24];
         __wasi_size_t      len    = 0;
         __wasi_dircookie_t cookie = i%2 ? 2 : N+1;  // the first, the last

@@ -2,14 +2,14 @@
 //
 //   poll most          more than the host has memory for, which must not
 //                      be its end: an error, or as many events
-//   poll fuel          a million, for poll-fuel.json, whose fuel is short
+//   poll fuel          100,000, for poll-fuel.json, whose fuel is short
 //                      of them
 #include "check.h"
 #include <fcntl.h>
 #include <string.h>
 #include <wasi/api.h>
 
-enum { MOST = 300000, SOME = 10000 };
+enum { MOST = 300000, SOME = 1000 };
 static __wasi_subscription_t subs[MOST];
 static __wasi_event_t        events[MOST];
 

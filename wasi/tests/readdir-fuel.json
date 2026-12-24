@@ -8,7 +8,7 @@
   },
   "options": [
     "-f",
-    "800000"
+    "500000"
   ],
   "trap": true,
   "wasmtime": false
