@@ -1475,7 +1475,10 @@ swashm_Size swashm_debuglocals(swashm_Exec *, swashm_Size frame,
 // in its hook nor suspended, or if scratch can't hold the work: at most
 // (SWASHM_LOAD_PERM_PER_BYTE_DEBUG + SWASHM_LOAD_SCRATCH_PER_BYTE) bytes
 // per byte of the function's body, plus SWASHM_LOAD_SCRATCH_FIXED. A
-// caller's are those its call leaves.
+// caller's are those its call leaves. Every call validates the body
+// again up to the frame's instruction, some 11 to 15 ms a MB on an M4,
+// so pass room for the values at once rather than ask for their count
+// first.
 swashm_Size swashm_debugstack(swashm_Exec *, swashm_Size frame,
                               swashm_Val *, swashm_Size cap,
                               swashm_Arena scratch);

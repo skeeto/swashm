@@ -17470,3 +17470,10 @@ Additions from the review of this design, binding on implementers:
     module with a passive segment now gets what 1.0 makes of its bytes,
     which can be either: `(data "")` is still MALFORMED, its offset
     without an end. `unit_segments`, `test_features`.
+  - **What `swashm_debugstack` takes wasn't said**, since M14. Every call
+    validates the body again up to the frame's instruction, 85 to 115 ms
+    for 7.6 MB on the M4. `swashm.h` and embedding.md say so now. To keep
+    what the last call found would help only a second look at the same
+    site: to go on from there to the next one takes all of the
+    validator's state. And nothing allocates in the hook, so every exec
+    would have to hold room for it from the start.

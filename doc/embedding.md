@@ -2006,8 +2006,11 @@ for the next call or resume, or in a host function for the call that is
 running it; on a suspended exec (below) `OVER` and `OUT` do too.
 
 A tracer steps into every site and prints where it is and how deep its
-operand stack is. The stack view validates the function's body again up
-to the instruction, in scratch the host lends it: at most
+operand stack is. Every call of the stack view validates the function's
+body again up to the instruction, some 11 to 15 ms a MB on an M4. Once a
+stop, nobody notices that; at every site, as here, it takes time in the
+square of a function's length. It works in scratch that the host lends
+it, at most
 `(SWASHM_LOAD_PERM_PER_BYTE_DEBUG + SWASHM_LOAD_SCRATCH_PER_BYTE)`
 bytes per byte of the body, plus `SWASHM_LOAD_SCRATCH_FIXED`:
 
