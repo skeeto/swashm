@@ -18260,7 +18260,7 @@ Additions from the review of this design, binding on implementers:
     one digest for spec2 (1da85a39) and one for spec3 (db0b59dd). ASan and
     UBSan, on 17f66478, fail only the seven gates that read machine code.
     G-fuzz: 15 of 16 targets clean on 88dfaf46, 2 CPU-hours each, while
-    `fuzz_verify` stopped at a fault of its own; then the nine that later
+    `fuzz_verify` stopped at a fault of its own; then the twelve that later
     changes touch most, that one among them, clean on 01881623.
     G-perf (§10.3, three sessions each, best of 11, against 0.5.0): biron's
     geomean is 0.964x, 0.963x, 0.964x; the M4's with clang 1.001x, 1.002x,
@@ -18269,8 +18269,8 @@ Additions from the review of this design, binding on implementers:
     items: biron's `throw` 1.062x and `hostcall` 1.052x, GCC's `throw` on
     the M4 1.052x; clang's `vm` is at 1.050x.
     **GCC's `hostcall` on the M4 fails**: 1.145x, 1.077x and 1.197x, a
-    median of 1.145x against the limit of 1.10x. Whether a release goes out
-    with that is the owner's to decide.
+    median of 1.145x against the limit of 1.10x. The owner accepted
+    that for the release (2026-12-25), as a known miss.
     What is known of it: 0.5.0's binaries have a fast and a slow mode too,
     0.155 s and 0.29 s, 7 ns a call apart, and one binary changes between
     them from run to run, even without address randomization. Over 64 places

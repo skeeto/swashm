@@ -1446,3 +1446,6 @@ M5).
 | 2026-12-25 | fuzz_debug | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 01881623, exit 0, 1 rounds, the review's release candidate | 2.03 | 499455 | cov 11737, ft 71363, corpus 6578 | none |
 | 2026-12-25 | fuzz_verify | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 01881623, exit 0, 1 rounds, the review's release candidate | 2.02 | 5402292 | cov 11150, ft 58806, corpus 13962 | none |
 | 2026-12-25 | fuzz_load | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 01881623, exit 0, 1 rounds, the review's release candidate | 2.00 | 22339737 | cov 4784, ft 22139, corpus 4708 | none |
+| 2026-12-25 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 01881623, exit 0, 1 rounds, the review's release candidate | 2.00 | 204815 | cov 7183, ft 39124, corpus 4121 | none |
+| 2026-12-25 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 01881623, exit 0, 1 rounds, the review's release candidate | 1.98 | 475402 | cov 13436, ft 76592, corpus 11483 | none |
+| 2026-12-25 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 01881623, exit 0, 1 rounds, the review's release candidate | 2.02 | 1121965 | cov 7743, ft 47119, corpus 8035 | none |
