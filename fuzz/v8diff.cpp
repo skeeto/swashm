@@ -106,11 +106,12 @@
 // modules declare, whole rec groups, must be the same or not in swashm as
 // in V8. Driver, host module and maker declare smith's types as it does.
 //
-// Two things of smith's harness would show as differences:
-//   - an echo function or a tag whose type is in the GC types' rec group,
-//     or otherwise declared, gets a plain type from it, unless the
-//     signature names a type of the module's. That must fail to link, and
-//     then the import gets its own type (relink);
+// An echo function or a tag whose type is in the GC types' rec group, or
+// otherwise declared, first gets a plain type (RunConfig.plaintypes), unless
+// the signature names a type of the module's. That must fail to link, and
+// then the import gets its own type (relink).
+//
+// One thing of smith's harness would show as a difference:
 //   - an echo that yields leaves null where its arguments were. swashm puts
 //     back what a collection can move, and promises no more, so no i31ref.
 //     A module that imports an echo of one runs without yields (echoesi31).
@@ -2342,10 +2343,10 @@ static b32 isapart(Module *m, i32 type)
     return r;
 }
 
-// Smith's harness gives an import of such a type, an echo or a tag, one of
-// a type of its own (needsimport), so that the module must not link. Then
-// make those of the types that the module has, and link it again. False
-// when it linked though it must not.
+// Setup has made what such an import gets, an echo or a tag, of a plain
+// type (plaintypes), so that the module must not link. Then make those of
+// the types that the module has, and link it again. False when it linked
+// though it must not.
 static b32 relink(Run *r, Module *m)
 {
     b32 apart = 0;
@@ -2581,6 +2582,7 @@ static b32 runmode(Text *t, Module *m, Plan *plan, Bytes wasm, Bytes maker,
     rc.sidefuel = fuel;
     rc.gc       = mode->gc && m->ngc;
     rc.gcyoung  = mode->young;
+    rc.plaintypes = 1;
     Slicer sl = {};
     if (mode->stops) {                      // fuzz_gc's S run, whose nested
         rc.sameexec = 0;                    //   calls can't stop either

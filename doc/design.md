@@ -5232,13 +5232,13 @@ function and offset.
   reference in a box (§11.8) from another until it is an `externref`.
   V8 has no fuel, so a fault in what a collection costs shows in
   `fuzz_gc` alone, such as an `xrefclash` that always says no.
-- **smith's harness** gives some imports a type that isn't theirs, an echo
-  or a tag in the GC types' rec group whose signature names none of the
-  module's types. That must fail to link, and then they get their own.
-  And its echo functions leave null in place of their arguments when they
-  yield. swashm puts back only what a collection can move, and promises
-  nothing (`swashm_Call`), so a module that imports an echo of an
-  `i31ref` runs without yields.
+- **Plain types for imports.** An echo or a tag in the GC types' rec group
+  whose signature names none of the module's types first gets a type that
+  isn't its own (`RunConfig.plaintypes`). That must fail to link, and then
+  it gets its own. smith's echo functions leave null in place of their
+  arguments when they yield. swashm puts back only what a collection can
+  move, and promises nothing (`swashm_Call`), so a module that imports an
+  echo of an `i31ref` runs without yields.
 - **V8's optimizing compiler** runs only when asked for (`--no-liftoff`),
   and then alone. It misplaces a `throw_ref` of null and a host function's
   call, so their places aren't compared. And in 14.6, on arm64, it has a
@@ -18412,3 +18412,12 @@ Additions from the review of this design, binding on implementers:
     `host.sh` in one directory. Now the shell also makes a file in it under
     `set -C`, which only one can: none of 2,500 pairs of starts there got
     through together, where 192 had. `tools/remote/selftest.sh`, 4c.
+  - **Some of smith's modules never ran**, since it has function types in
+    the GC types' rec group. An echo or a tag there whose signature names
+    none of the module's types got a type from `swashm_newfunctype`, which
+    is another one, so the module didn't link: 31 of 1,139 random ones with
+    `SMITH_RECFUNCS`, and `fuzz_gc` took that for an outcome like any
+    other. Now `swashm_moduletype` tells the harness which types it has to
+    get from `swashm_importtype`, all 1,139 link, and one that doesn't is
+    a fault. `v8diff` still offers the wrong type first, which must not
+    link.

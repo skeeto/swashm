@@ -3088,6 +3088,9 @@ struct RunConfig {
                                     //   types (swashm_storetype), host
                                     //   functions of swashm_importtype,
                                     //   and hostrefs makes arrays
+    b32               plaintypes;   // RECFUNCS: imports get a plain type
+                                    //   unless theirs names the module's
+                                    //   (needsimport)
     swashm_DebugHook  debughook;    // M14: both execs', before anything
     void             *debugctx;     //   runs, or 0
     b32               debugpause;   //   and the main exec paused at once
@@ -3235,14 +3238,22 @@ static swashm_FuncType *importtype(Run *r, swashm_Size i)
     return ft;
 }
 
-static b32 needsimport(swashm_Signature s)
+// Whether swashm_newfunctype can't make function or tag import i's type
+// (swashm_moduletype): with RECFUNCS that may name the module's types, and
+// it may be in a rec group with others, open or a declared subtype, though
+// its signature names none. With named, only the first counts, and the
+// module may fail to link.
+static b32 needsimport(Run *r, swashm_Size i, b32 named)
 {
-    b32 r = 0;
-    for (i32 i = 0; i < s.nparams+s.nresults; i++) {
-        r |= !!((i<s.nparams ? s.params[i] : s.results[i-s.nparams]) &
+    swashm_Port      p = swashm_importinfo(r->module, i);
+    swashm_Signature s = p.type.sig;
+    swashm_TypeInfo  t = swashm_moduletype(r->module, p.typeidx);
+    b32              n = !named && (!t.final || t.ngroup!=1 || t.super>=0);
+    for (i32 k = 0; k < s.nparams+s.nresults; k++) {
+        n |= !!((k<s.nparams ? s.params[k] : s.results[k-s.nparams]) &
                 SWASHM_CONCRETE);
     }
-    return r;
+    return n;
 }
 
 // Set up a store in the block and instantiate the module, the start
@@ -3348,7 +3359,7 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
                 if (samestr(p.name, "tag")) {
                     t = hosttag(r);
                 } else {
-                    ft = needsimport(s) ? importtype(r, i) :
+                    ft = needsimport(r, i, rc->plaintypes) ? importtype(r, i) :
                          swashm_newfunctype(r->store, s.params, s.nparams,
                                             0, 0);
                     t  = ft ? swashm_newtag(r->store, ft) : 0;
@@ -3378,7 +3389,8 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
         }
         check(fn && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
         swashm_Signature s  = p.type.sig;
-        swashm_FuncType *ft = rc->hostarrays || needsimport(s) ?
+        swashm_FuncType *ft = rc->hostarrays ||
+                              needsimport(r, i, rc->plaintypes) ?
                               importtype(r, i) :
                               swashm_newfunctype(r->store, s.params, s.nparams,
                                                  s.results, s.nresults);
@@ -3401,6 +3413,8 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     r->init = swashm_instantiate(r->x, m, imports, n);
     r->inst = r->init.instance;
     checksteps(r, rc->fuel - swashm_fuel(r->x) + r->host.sidefuel);
+    check(rc->plaintypes || r->init.status!=SWASHM_LINKERR,
+          "the module doesn't link");
     return SETUP_OK;
 }
 
