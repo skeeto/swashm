@@ -1709,9 +1709,9 @@ struct ExecObj {
     void            *calli;     // run()'s CALLI label (callhostfn)
     void            *tcalli;    // run()'s TCALLI label (callhostfn)
     void            *calli64;   // run()'s CALLI64 and TCALLI64 labels
-    void            *tcalli64;  //   (M7): their index slots likewise
+    void            *tcalli64;  //   (M7): their index likewise
     void            *callr;     // run()'s CALLR and TCALLR labels (M9):
-    void            *tcallr;    //   the reference slot r.a likewise
+    void            *tcallr;    //   the reference in r.a likewise
     // swashm_Call.resumed: hoststatus records the host function whose
     // status ended or stopped the activation, and its call instruction.
     // The next callhost reports resumed if both match, then clears them,

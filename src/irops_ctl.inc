@@ -9,7 +9,7 @@
 //   CALLR, TCALLR    call_ref and return_call_ref: CALLI's format and
 //                    fuel, r.d the base, r.a the reference's slot above
 //                    the arguments (a stop reruns the call, so callhostfn
-//                    keeps it above nested calls, as CALLI's index);
+//                    keeps its word over that, as CALLI's index);
 //                    cell 2 w.lo the type index, w.hi 0 (no table). Null
 //                    traps SWASHM_TRAP_NULLFUNC, then the word is checked
 //                    as a funcref from a slot (§4.7). TCALLR is followed

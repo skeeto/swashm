@@ -1686,29 +1686,26 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     }
     u64 *top   = args + nslots;
     Cell *ip   = x->r.ip;
-    // CALLI's index sits above its arguments (xlat), and a stop reruns
-    // CALLI, which reads it again: nested calls go above it. TCALLI's
-    // likewise, when its callee is a host function, the i64 table forms'
-    // (M7), and CALLR's and TCALLR's reference (M9). The slot is compared
-    // before the labels: a CALLX has r.a 0, so it passes only at base 0
-    // with no slots, and a host call through CALLX skips the label loads.
-    // The four labels tested first, where master tested two, cost the
-    // hostcall kernel 4-6% on the M4 under both compilers (§10.3; memh,
-    // M7 round 3). With more result slots than argument slots the index
-    // lies among the slots, at base + P, where the host may write a
-    // result before it stops: keep its word, restored on any failure, so
-    // the rerun finds the same callee. A CALLX at base 0 tests the
-    // labels here too, and only then.
+    // A stop reruns the call, which reads its callee again: CALLI's and
+    // TCALLI's index, the i64 table forms' (M7), CALLR's and TCALLR's
+    // reference (M9). Plain code has that in the slot after the arguments,
+    // at base + P. Optimized code may read a local instead, so were nested
+    // calls to start past the slot read, they would have more room in one
+    // than in the other. So they start at the same place whatever is read,
+    // over that slot, and so does the arguments' copy. With more result
+    // slots than argument slots, the host may write a result there, too.
+    // Nothing else reads the slot during a call, as a Wasm callee's frame
+    // covers it as well: keep its word, restored on any failure, so that
+    // the rerun finds the same callee.
+    // The slot is compared before the labels: a CALLX has r.a 0, so it
+    // passes only at base 0, and any other host call through CALLX skips
+    // the label loads. The four labels tested first, where master tested
+    // two, cost the hostcall kernel 4-6% on the M4 under both compilers
+    // (§10.3; memh, M7 round 3).
     HostCall hc;
     hc.keep = 0;                // hc.call is filled in below
     uptr index = (uptr)x->r.fp + ((uptr)ip[1].r.a + 1)*sizeof(u64);
-    if (index > (uptr)top) {
-        if (ip->h==x->calli || ip->h==x->tcalli ||
-            ip->h==x->calli64 || ip->h==x->tcalli64 ||
-            ip->h==x->callr || ip->h==x->tcallr) {
-            top = (u64 *)index;
-        }
-    } else if (index > (uptr)args) {
+    if (index > (uptr)args) {
         if (ip->h==x->calli || ip->h==x->tcalli ||
             ip->h==x->calli64 || ip->h==x->tcalli64 ||
             ip->h==x->callr || ip->h==x->tcallr) {
@@ -1777,11 +1774,11 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     gchostenter<GC>(x);
     s->exns.npins = hc.npins;
     x->r.target = target;
-    if (status!=SWASHM_OK && hc.keep) {
-        *hc.keep = hc.kept;
-    }
     if (GC && status!=SWASHM_OK && hc.saved) {
         gchostback(s, t, args, hc.saved);
+    }
+    if (status!=SWASHM_OK && hc.keep) {
+        *hc.keep = hc.kept;     // last: the copy may start at its slot
     }
     if (status==SWASHM_OK && !x->stopdepth) {
         x->stopdepth = stopdepth;
@@ -1862,8 +1859,8 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
 // callhostfn, and the marker would outlive it, telling a later fresh
 // call at the same instruction it was resumed (§7.4). swashm_resume
 // drops it here, before run() reruns the call, so no handler pays. A
-// rerun CALLR or TCALLR (M9) reads its reference slot again, which
-// callhostfn kept from nested calls: it must still hold the function.
+// rerun CALLR or TCALLR (M9) reads its reference slot again, whose word
+// callhostfn put back: it must still hold the function.
 static void resumecheck(swashm_Exec *x)
 {
     Cell        *ip = x->resumeip;

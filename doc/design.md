@@ -2639,7 +2639,12 @@ so the region bounds all those of a store's life together (§3.5).
   `br_on_cast_fail` where its operands take the most slots: its frame has
   one more slot, whether the cast needs it or not. In version 2 it had it
   in optimized code more often than in plain and debug code, so there the
-  stack could run out a call earlier (§6.3).
+  stack could run out a call earlier (§6.3);
+- what a host function calls, if that runs out of stack, and
+  `call_indirect` or `call_ref`, or one of these as a tail call, called
+  the host function: it has a slot more, unless the host function has more
+  result slots than argument slots. In version 2 it had it only where
+  optimized code read the index or reference from a local (§7.4).
 
 **Regions are Wasm basic blocks.** A region is a maximal run of
 instructions entered only at its first instruction and left only at its
@@ -3674,20 +3679,23 @@ L_EXIT:
    did through the API, and the schedule is unchanged (M5, §17): before
    M5 run() folded the register and every charge after a host call
    failed into refuel and ran its handler twice.
-2. Sets `x->r.top = args + max(P, R)`, or for `CALLI` and `TCALLI`
-   past the index slot if that is higher (xlat puts the index above the
-   arguments, and a stop's rerun reads it again; `TCALLI` from M6,
-   §11.1; `CALLI64` and `TCALLI64` from M7, §11.4, whose resumed check
-   reads the index as u64; `CALLR` and `TCALLR` from M9, §11.6, whose
-   reference slot a rerun reads again, and whose resumed check compares
-   that word with the marked host function), so nested calls start
-   above everything live. When R > P the index or reference slot lies
-   among the host's slots instead, at base + P, where the host may
-   write a result before it stops: `callhostfn` keeps its word and
-   puts it back on any failure, so the rerun finds the same callee
-   (M9 fix refx v1). It also traps `SWASHM_TRAP_INTERNAL` if
-   `max(P, R)` slots from the base would pass the stack's end, which
-   only a mistyped release `CALLR` could reach (§11.6).
+2. Sets `x->r.top = args + max(P, R)`, where nested calls start, or in a
+   GC store P more, past a copy of the arguments (§11.8). A stop's rerun
+   reads the callee again: the index of `CALLI` and `TCALLI` (M6, §11.1),
+   and of `CALLI64` and `TCALLI64` (M7, §11.4), whose resumed check reads
+   it as u64, or the reference of `CALLR` and `TCALLR` (M9, §11.6), whose
+   resumed check compares it with the marked host function. xlat puts that
+   word right after the arguments, at base + P, unless optimized code reads
+   it from a local. So it lies where nested calls or the copy go, or the
+   host's results if R > P: `callhostfn` keeps the word and puts it back
+   on any failure, after the arguments. Up to 0.5.0 nested calls started
+   past it instead, if it was there, so where they ran out of stack
+   depended on the translation. Nothing else reads the slot during the
+   call: a Wasm callee's frame covers it too, no map of the call names it
+   but as a result's (§11.7, §11.8), and a debugger's views stop at the
+   base. It also traps `SWASHM_TRAP_INTERNAL` if `max(P, R)` slots from
+   the base would pass the stack's end, which only a mistyped release
+   `CALLR` could reach (§11.6).
 3. Builds a `swashm_Call` on the native stack and calls the function.
 4. Validates reference results with `hostref` (§4.7): funcrefs against
    the store, and concrete (M9, §11.6) and exnref (M10, §11.7) results
@@ -5950,10 +5958,10 @@ compiles the shared path, as before.
   span, that the callee's result slot count is the caller's (it tracks
   no types; `valid.cpp` checks those), and the trailing `RETN base, R`.
   `slowverify` mirrors the rules.
-- **A host callee of `TCALLI`** keeps the index slot safe the way
-  `CALLI`'s does (§7.4 step 2): `callhostfn` puts nested calls above it
-  when the stopped instruction is either (`swashm_Exec.tcalli`, run()'s
-  label, beside `calli`).
+- **A host callee of `TCALLI`** keeps the index safe the way `CALLI`'s
+  does (§7.4 step 2): `callhostfn` puts its word back when the stopped
+  instruction is either (`swashm_Exec.tcalli`, run()'s label, beside
+  `calli`).
 
 ### 11.2 Extended constant expressions
 
@@ -6105,9 +6113,8 @@ compiles the shared path, as before.
   charges the same.
 - **Host calls.** `swashm_Exec.calli64` and `tcalli64` hold run()'s
   `CALLI64` and `TCALLI64` labels (`swashm_newexec`, store.cpp), and
-  `callhostfn` treats them as `CALLI` and `TCALLI` (§7.4 step 2): the
-  index slot stays above nested calls, and the resumed check reads the
-  index as u64.
+  `callhostfn` treats them as `CALLI` and `TCALLI` (§7.4 step 2): it
+  keeps the index over a stop, and the resumed check reads that as u64.
 - **The verifier** checks `MEMX` and `LANEMEMX` as their roles say,
   cell 3's `w.lo` below `m->nmems` and its `w.hi` 0; the M and 64 ops
   in `DX` and `BULK` like their 2.0 ops; `CALLI64` and `TCALLI64` like
@@ -6164,7 +6171,7 @@ compiles the shared path, as before.
   carry none of it. `CALLI64` sits in `h_ref.inc` after the `TABLE*64`
   entries (not `h_ctl.inc`) and `TCALLI64` in `h_tail.inc`, and every
   2.0 handler keeps its source and its one entry. `callhostfn`
-  compares the index slot with the top before it loads the four call
+  compares the index slot with the call's base before it loads the
   labels (M7 gate round 3):
   a `CALLX`'s `r.a` is 0, so a host call through `CALLX` skips the
   label loads, which had cost the hostcall kernel 4-6% (§17). The
@@ -6440,9 +6447,9 @@ X-lists and the wasmops rows hold it):
   `CALLI64` and `TCALLI64` trap only if `!canonsub(f->type, want)` too:
   the slow path of a mismatch, so 2.0's hit path is unchanged.
 - **Host calls** (§7.4). `swashm_Exec.callr` and `tcallr` hold run()'s
-  labels (`swashm_newexec`). `callhostfn` keeps a `CALLR` or `TCALLR`
-  reference slot above nested calls as `CALLI`'s index, and
-  `resumecheck` compares the word in it with the marked host function.
+  labels (`swashm_newexec`). `callhostfn` keeps a `CALLR`'s or
+  `TCALLR`'s reference over a stop as `CALLI`'s index, and
+  `resumecheck` compares that word with the marked host function.
   `hostref`'s concrete case checks the function's type with `canonsub`
   (`cvword`).
 - **Instantiation and the API** (§8.2): functions match by `canonsub`,
@@ -7539,13 +7546,10 @@ every traced type, plus:
   its traced words back into the slots, so the rerun, and a suspended
   frame's whole map, hold current words. A host call that began before
   the store became `GCM_GC` (a host function's nested instantiation may
-  make it one) has no copy, told by its top (fix heap w2): an `ENTER`
-  activation's is `fp + max(P, R)`, a call from Wasm's is its base
-  `+ max(P, R)` or, for a `CALLI`, `TCALLI`, their i64 forms, `CALLR`
-  or `TCALLR` whose index or reference slot lies above that, just past
-  that slot, as `callhostfn` sets it, not `+ P` more. Its arguments were
-  made in a store with no GC object, so hold none. No room for the copy
-  is `SWASHM_EXHAUSTED`, as a call's own slots. The copy and its
+  make it one) has no copy, told by its top (fix heap w2): that is its
+  base, for an `ENTER` activation `fp`, `+ max(P, R)`, as `callhostfn`
+  sets it, not `+ P` more. Its arguments were made in a store with no GC
+  object, so hold none. No room for the copy is `SWASHM_EXHAUSTED`, as a call's own slots. The copy and its
   restore live in `callhostfn`'s GC form, `callhostfn<1>` (through
   `callhostgc`, out of line), which `callhost` picks by the mode before
   the call, before anything else (fix heap w1): inline, in every
@@ -18117,3 +18121,16 @@ Additions from the review of this design, binding on implementers:
     Never to count it won't do, since optimized code writes it. No other
     slot depends on aliases. `unit_gccastframe`; and `fuzz_load`,
     `fuzz_run` and `fuzz_gc` now compare the frames (`swashm_testframes`).
+  - **A host function's nested call had more stack in optimized code**,
+    since 0.1.0: a slot, 8 bytes, if `call_indirect` or `call_ref` called
+    the host function with an index or a reference from a local. A stop
+    runs that instruction again, so nested calls started past the slot it
+    reads, which is the local's in optimized code and one above the
+    arguments in plain and debug code. So a call that ran out of stack got
+    a frame further in one than in the other, for other fuel, or didn't
+    run out at all. Now they start right after the arguments, whatever is
+    read, and `callhostfn` puts the word back after a stop, as it did when
+    it lay among the results (§7.4). To always leave a slot for it would
+    have kept plain code's numbers, but takes six more tests at each direct
+    host call, which cost the `hostcall` kernel 4-6% once. This way it runs
+    as fast as before. `test_hosttop`, `unit_coreref`.

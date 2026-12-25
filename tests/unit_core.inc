@@ -58,6 +58,7 @@ struct CoreProbe {
     i32              yields;        // return YIELDED this many times first
     b32              interrupt;     // request an interrupt while running
 };
+static constexpr u64 COREJUNK = 0x0badc0de0badc0de;
 
 static Core          core;
 static CoreProbe     coreprobe;
@@ -91,6 +92,9 @@ static i32 coreprobefn(swashm_Call *call)
     }
     if (p->yields > 0) {
         p->yields--;
+        if (p->top < call->exec->stackend) {
+            *p->top = COREJUNK;     // as a nested call would
+        }
         return SWASHM_YIELDED;
     }
     call->slots[0] = p->result;
@@ -1056,10 +1060,11 @@ static void unit_corehostapi()
 // A stop in a host function reruns its call on resume, and CALLI reads
 // its table index again, from the slot above the arguments where xlat
 // put it (computed, or in plain translation any operand). Nested calls
-// from the host start above that slot (callhostfn), so the rerun calls
-// the host again, resumed. Before, a nested g(arg) wrote over the index:
-// the rerun called table[1] = g (arg 1) or trapped UNDEFINED (arg 77).
-// With a local.get index only plain translation failed.
+// from the host start at that slot, whose word callhostfn puts back, so
+// the rerun calls the host again, resumed. Before, a nested g(arg) wrote
+// over the index: the rerun called table[1] = g (arg 1) or trapped
+// UNDEFINED (arg 77). With a local.get index only plain translation
+// failed.
 static u8 unit_corecalliwasm[] = {  // wat2wasm of:
     // (type $ii (func (param i32) (result i32)))
     // (import "h" "h" (func $h (type $ii)))
@@ -1607,7 +1612,7 @@ static void unit_coretail(void *const *labels)
         }
     }
 
-    // TCALLI to a host function: nested calls start past the index slot,
+    // TCALLI to a host function: nested calls start at the index slot,
     // which a rerun after a stop reads again (§7.4, callhostfn)
     corereset(labels);
     x->tcalli = labels[IR_TCALLI];
@@ -1622,10 +1627,10 @@ static void unit_coretail(void *const *labels)
     coreprobe.yields = 1;
     core.stack[3] = 3;
     expect(corerun(0, 0, 40, 41) == SWASHM_YIELDED);
-    expect(x->r.ip==ti && coreprobe.top==core.stack+4);
+    expect(x->r.ip==ti && coreprobe.top==core.stack+3);
     expect(core.stack[1]==40 && core.stack[2]==41 && core.stack[3]==3);
     expect(run(x, 0)==SWASHM_OK && coreprobe.calls==2);
-    expect(coreprobe.last.resumed && coreprobe.top==core.stack+4);
+    expect(coreprobe.last.resumed && coreprobe.top==core.stack+3);
     expect(core.stack[0] == 0);
 }
 
@@ -2182,7 +2187,7 @@ static void unit_coretable64(void *const *labels)
         }
     }
 
-    // A host callee through CALLI64 and TCALLI64: nested calls start past
+    // A host callee through CALLI64 and TCALLI64: nested calls start at
     // the index slot, which a rerun after a stop reads again, all 64
     // bits of it (callhostfn, resumecheck)
     for (i32 tail = 0; tail < 2; tail++) {
@@ -2200,7 +2205,7 @@ static void unit_coretable64(void *const *labels)
         coreprobe.yields = 1;
         core.stack[3] = 3;
         expect(corerun(0, 0, 40, 41) == SWASHM_YIELDED);
-        expect(x->r.ip==ci && coreprobe.top==core.stack+4);
+        expect(x->r.ip==ci && coreprobe.top==core.stack+3);
         expect(core.stack[1]==40 && core.stack[2]==41 && core.stack[3]==3);
         resumecheck(x);
         expect(x->resumehost == core.funcs+CF_PROBE);
@@ -2209,13 +2214,13 @@ static void unit_coretable64(void *const *labels)
         expect(!x->resumehost && !x->resumeip);
         core.stack[3] = 3;
         expect(run(x, 0)==SWASHM_OK && coreprobe.calls==2);
-        expect(!coreprobe.last.resumed && coreprobe.top==core.stack+4);
+        expect(!coreprobe.last.resumed && coreprobe.top==core.stack+3);
     }
 
     // callhostfn tests the index slot before the labels: a CALLX at base
     // 0 to a () -> () host function passes the slot test (its r.a is 0,
-    // so fp + 1 is past top), but it has no index, so nested calls still
-    // start at its base
+    // so fp + 1 is past its base), but it has no index, so what a nested
+    // call leaves there stays
     coretablereset(labels);
     x->calli64  = labels[IR_CALLI64];
     x->tcalli64 = labels[IR_TCALLI64];
@@ -2224,8 +2229,10 @@ static void unit_coretable64(void *const *labels)
     corecode(1, 1, 4, 1, 0, 1);
     corecallx(0, CF_PROBE);
     coreret1(0);
-    expect(corerun(0, 7, 0, 0) == SWASHM_OK);
-    expect(coreprobe.calls==1 && coreprobe.top==core.stack);
+    coreprobe.yields = 1;
+    expect(corerun(0, 7, 0, 0) == SWASHM_YIELDED);
+    expect(coreprobe.top==core.stack && core.stack[0]==COREJUNK);
+    expect(run(x, 0)==SWASHM_OK && coreprobe.calls==2);
 }
 
 // M9: typed function references (§11.6)
@@ -2255,7 +2262,7 @@ static Cell *corecallr(i32 op)
 // entered as CALLX does, Wasm or host. A callee of another type traps
 // INTERNAL: TCALLR's check is in every build (h_ctl.inc), CALLR's in
 // test builds only, standing in for validation. The host
-// path keeps the reference slot from nested calls (callhostfn), and
+// path keeps the reference's word over a stop (callhostfn), and
 // resumecheck drops a resume mark once the slot changes. br_on_null and
 // br_on_non_null test all 64 bits and charge as br_if does;
 // ref.as_non_null traps NULLREF. call_indirect passes a declared
@@ -2320,10 +2327,10 @@ static void unit_coreref(void *const *labels)
             }
         }
 
-        // A host callee: nested calls start past the reference slot,
-        // above the arguments, which a rerun reads again; resumecheck
+        // A host callee: nested calls start right after the arguments, at
+        // the reference slot, which a rerun reads again; resumecheck
         // keeps the mark while the slot holds the host function. Without
-        // the label, callhostfn would put them right after the arguments
+        // the label, callhostfn would not keep its word
         for (i32 label = 0; label < 2; label++) {
             for (i32 moved = 0; moved < 2; moved++) {
                 corereset(labels);
@@ -2350,7 +2357,8 @@ static void unit_coreref(void *const *labels)
                 core.stack[3] = (u64)(uptr)(core.funcs + CF_PROBE);
                 expect(corerun(0, 0, 40, 41) == SWASHM_YIELDED);
                 expect(x->r.ip==cr && x->fuel==999);
-                expect(coreprobe.top == core.stack+(label ? 4 : 3));
+                expect(coreprobe.top == core.stack+3);
+                expect((core.stack[3]==COREJUNK) == !label);
                 expect(x->resumeip==cr);
                 expect(x->resumehost==core.funcs+CF_PROBE);
                 if (!label) {

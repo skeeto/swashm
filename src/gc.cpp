@@ -941,24 +941,6 @@ static void gcvisitframe(GcMark *m, swashm_Module *mod, Code *c, u64 *fp,
     m->roots += w>k ? w-k : 0;
 }
 
-// Where callhostfn (interp.cpp) put the top of a call from Wasm, at ip
-// in the frame fp, to the host function of type t, before any argument
-// copy: past the call's slots, or past the index (or reference) slot of
-// a CALLI, TCALLI, their i64 forms, CALLR or TCALLR that lies above
-// them, by callhostfn's own test. The argument copy, if made, adds P.
-static u64 *gchostcalltop(swashm_Exec *y, Cell *ip, u64 *fp, CanonType *t)
-{
-    i32  nslots = t->pslots>t->rslots ? t->pslots : t->rslots;
-    u64 *top    = fp + ip[1].r.d + nslots;
-    u64 *index  = fp + ip[1].r.a + 1;
-    if (index>top && (ip->h==y->calli || ip->h==y->tcalli ||
-                      ip->h==y->calli64 || ip->h==y->tcalli64 ||
-                      ip->h==y->callr || ip->h==y->tcallr)) {
-        top = index;
-    }
-    return top;
-}
-
 // Every frame of the activation of y with registers r, as exn.cpp's
 // exnmarkregs walks them. With inprog, a host function, r->target, is
 // in progress at the innermost frame (a CALLS start) or as an ENTER
@@ -969,15 +951,16 @@ static u64 *gchostcalltop(swashm_Exec *y, Cell *ip, u64 *fp, CanonType *t)
 // when the store was GCM_GC at the call: a call from Wasm or an ENTER
 // activation may have begun before a nested instantiation first made
 // the store GCM_GC (a host function that instantiates), and has the
-// copy only if its top is past where callhostfn would put it without
-// one by its params (fix heap w2: a CALLI's index word, read as a
-// root, failed the heap's verification). Such a call's arguments were
-// made in a store with no GC object, so hold none. A copy without a
-// traced value isn't gone through, and another's untraced values count
-// in m->walked, but not an ENTER activation's: that call is the host's,
-// and its work would tell a program's fuel who called it. Callers at
-// their return cells wait on a callee whose frame starts at the call's
-// base, their callee's fp, k its traced results by the callee's type.
+// copy only if its top is past where callhostfn puts it without one, the
+// end of the call's slots, by its params (fix heap w2: what lies there
+// otherwise, such as a CALLI's index, read as a root, failed the heap's
+// verification). Such a call's arguments were made in a store with no GC
+// object, so hold none. A copy without a traced value isn't gone through,
+// and another's untraced values count in m->walked, but not an ENTER
+// activation's: that call is the host's, and its work would tell a
+// program's fuel who called it. Callers at their return cells wait on a
+// callee whose frame starts at the call's base, their callee's fp, k its
+// traced results by the callee's type.
 static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
 {
     Cell            *ip   = r->ip;
@@ -989,9 +972,8 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
     if (inprog && r->target) {
         CanonType *t      = r->target->type;
         i32        nslots = t->pslots>t->rslots ? t->pslots : t->rslots;
-        u64       *plain  = ip==y->stub ? fp + nslots
-                                        : gchostcalltop(y, ip, fp, t);
-        if (t->pslots && r->top==plain+t->pslots &&
+        u64       *args   = ip==y->stub ? fp : fp + ip[1].r.d;
+        if (t->pslots && r->top==args+nslots+t->pslots &&
             (t->ptraced || m->mode==GW_VERIFY)) {
             gcvisitvals(m, t, 0, t->nparams, r->top - t->pslots);
             m->walked += ip==y->stub ? 0 : t->nparams;

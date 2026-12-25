@@ -230,7 +230,7 @@ L_TABLEINIT64:      t0 = IR_TABLEINIT64;        goto memx;
 
 // call_indirect on an i64 table: CALLI (h_ctl.inc) for an index below
 // 2^32, and "undefined element" for any other. callhostfn keeps its
-// index slot above nested calls, and resumecheck reads it, as for CALLI.
+// index over a stop, and resumecheck reads it, as for CALLI.
 L_CALLI64:                                  // r.d base, r.a index slot;
     if (OA > 0xffffffff) TRAP(SWASHM_TRAP_UNDEFINED);  // cell 2 as CALLI's
     goto L_CALLI;
