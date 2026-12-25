@@ -18404,3 +18404,11 @@ Additions from the review of this design, binding on implementers:
     of it, and now isn't.) That is `swashm-wasi`'s own price, no part of
     `SWASHM_FUELVERSION`.
     `wasi-test/append`, `wasi-posix`, `wasi-win32`, `wasi-unit`'s `append`.
+  - **Two matrix runs could share a host after all**, on Ubuntu 26.04,
+    whose `mkdir` is uutils' (0.10): of two at once on one name both may
+    be told that they made it, 265 times in 4,000 there, and never GNU's,
+    busybox's or macOS's. `claim` in `tools/remote/hosts.sh` took a host by
+    `mkdir` alone, and `remote/selftest` failed in one matrix run, with two
+    `host.sh` in one directory. Now the shell also makes a file in it under
+    `set -C`, which only one can: none of 2,500 pairs of starts there got
+    through together, where 192 had. `tools/remote/selftest.sh`, 4c.

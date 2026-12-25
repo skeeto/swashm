@@ -8,18 +8,19 @@
 # "stub" profile, whose runner is a shell script, from a tarball made
 # here: no host, compiler or spec tree is needed. Checks the PID that is
 # polled and stopped, BUSY, a stopped run and its children, matrix.sh
-# interrupted, two runs at once, two starts that replace a dead one, the
-# tarballs left behind, stop.sh without an answer or during a start, an
-# option's value with a command in it, a results directory that can't be
-# made, a PID reused by another process, a program that only seems to be
-# under host.sh, the DONE race in the poll, stderr noise around the
-# poll's status line, the deadline of a held start command (biron's
-# DETACH=0), a start or a fetch that fails, a failed pack with an old
-# tarball in a reused DIR, report.sh's verdicts (spec2's and spec3's
-# G-det each on its own), and host.sh's own: its PID file, both suites'
-# steps and modes, a digest exit status of 77 and an unknown profile,
-# both failures, its XP flags against CMakeLists.txt's, and hosts.sh's
-# work directories (the ppc row's in /tmp, apart).
+# interrupted, two runs at once, two starts that replace a dead one or
+# whose mkdir both succeed, the tarballs left behind, stop.sh without an
+# answer or during a start, an option's value with a command in it, a
+# results directory that can't be made, a PID reused by another process,
+# a program that only seems to be under host.sh, the DONE race in the
+# poll, stderr noise around the poll's status line, the deadline of a
+# held start command (biron's DETACH=0), a start or a fetch that fails,
+# a failed pack with an old tarball in a reused DIR, report.sh's
+# verdicts (spec2's and spec3's G-det each on its own), and host.sh's
+# own: its PID file, both suites' steps and modes, a digest exit status
+# of 77 and an unknown profile, both failures, its XP flags against
+# CMakeLists.txt's, and hosts.sh's work directories (the ppc row's in
+# /tmp, apart).
 # Registered as the CTest remote/selftest (not on Windows). Exits 0
 # if every check passes.
 #
@@ -380,6 +381,15 @@ check "a start that died replacing one" sh -c '. "$1/hosts.sh"
     eval "$(procfuncs)"
     claim "$2/z" && starting "$2/z" && [ ! -d "$2/z.start.start" ]' - \
     "$HERE" "$T"
+
+# A mkdir that says it made what another did, as uutils' may
+mkdir -p "$T/twobin"
+printf '#!/bin/sh\n/bin/mkdir "$@" 2>/dev/null\nexit 0\n' > "$T/twobin/mkdir"
+chmod +x "$T/twobin/mkdir"
+check "one start of two, whatever mkdir says" sh -c '. "$1/hosts.sh"
+    eval "$(procfuncs)"
+    PATH="$2/twobin:$PATH"
+    claim "$2/v" && ! claim "$2/v"' - "$HERE" "$T"
 
 # 4d. stop.sh says so when it could not reach a host
 mkdir -p "$T/deadbin"

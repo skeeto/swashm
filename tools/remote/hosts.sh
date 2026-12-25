@@ -178,7 +178,11 @@ EOF
 #   starting W  succeeds if a start into W is under way: it holds the
 #               directory W.start. A start that died leaves that behind,
 #               so it counts for 15 minutes, longer than any start takes.
-#   claim W     makes W.start, or fails if a start is under way: only
+#   take D      makes the directory D, for one of two at once. mkdir
+#               alone doesn't do: uutils' (0.10, Ubuntu 26.04) may tell
+#               both that they made it. So the shell makes a file in it,
+#               which only one can under set -C.
+#   claim W     takes W.start, or fails if a start is under way: only
 #               one of two starts at once gets W. If both find a dead
 #               one's W.start there, the later could remove what the
 #               earlier has just made in its place. So replacing it needs
@@ -232,13 +236,16 @@ ours() {
 starting() {
     a=$(age "$1.start") && [ "$a" -le 900 ]
 }
+take() {
+    mkdir "$1" 2>/dev/null && (set -C; : > "$1/taken") 2>/dev/null
+}
 claim() {
-    mkdir "$1.start" 2>/dev/null && return 0
+    take "$1.start" && return 0
     starting "$1" && return 1
     claim "$1.start" || return 1
-    ! starting "$1" && rm -rf "$1.start" && mkdir "$1.start" 2>/dev/null
+    ! starting "$1" && rm -rf "$1.start" && take "$1.start"
     set -- "$1" $?
-    rmdir "$1.start.start"
+    rm -rf "$1.start.start"
     return $2
 }
 hostpid() {
