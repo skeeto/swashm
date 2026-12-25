@@ -324,6 +324,19 @@ The adapter's own exit status is 0 unless it couldn't start.
 
 ## Platform notes
 
+**Where systems differ:**
+- `fd_pwrite` to a file that the program opened with `FDFLAGS_APPEND`, or
+  gave that flag, does what the system's own call does. Linux ignores the
+  offset and appends. macOS and Windows write at the offset, over what is
+  there. Preview 1 doesn't say which is right. `fd_write` appends on all.
+  - The call pays for a gap from the file's end to its offset (`-f`,
+    [above](#exit-status)), though Linux leaves none. The file isn't longer
+    for it there, so the next such call pays again: a program that makes
+    many needs more fuel on Linux.
+  - On a standard stream, a flag that the program set changes nothing for
+    `fd_pwrite`, on Linux too. On POSIX, a stream that was opened to append
+    refuses the call with `ESPIPE` ([above](#mounts-are-airtight)).
+
 **POSIX:**
 - SIGPIPE is ignored, so a write to a closed pipe is `EPIPE`.
 - The descriptor limit is raised to the hard limit.
