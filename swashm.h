@@ -1260,6 +1260,10 @@ swashm_Size swashm_backtrace(swashm_Exec *, swashm_Frame *, swashm_Size cap);
 // failure is the host function's to handle). Results, fuel and every
 // outcome are those of a normal load, suspended or not: debugging only
 // observes, and what the host writes between calls is its own doing.
+// One thing differs: each instance takes debuginfo's nsites bytes more
+// of the region. If that leaves the heap too little room to grow in, it
+// is collected at other points, for other fuel, or runs out earlier, so
+// to compare with a normal load give the region that much more.
 // Modules loaded without the flag pay nothing for this.
 //
 // Where an exec reaches sites. A branch lands after its target's site,

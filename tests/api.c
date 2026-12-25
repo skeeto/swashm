@@ -11005,6 +11005,142 @@ static void test_fuelsplit(void)
     free(mem.data);
 }
 
+// A loop at a region's limit (§6.6): a label bound with no room left for
+// what comes next must split the chain first, or a branch back to it
+// would cost nothing, and a function that ends right after such a split
+// has a FUEL of 0. Both failed to load, "IR verification failed", the
+// second in 0.5.0. units is what the function's start costs, up to the
+// loop. "f" v with np > 0, whose br_if comes first and carries np values:
+//   (block $out (result i32*np)
+//     np+1 local.get 0, nops
+//     (loop $l (param i32*np i32) (result i32*np)
+//       (br_if $out) (local.set $n (i32.add (local.get $n) (i32.const 1)))
+//       (i32.const 0) (br_if $l (i32.lt_u (local.get $n) (i32.const 5)))
+//       (drop)))
+//   np drops (local.get $n)
+// and with np = 0: (local.get 0) nops (loop)
+static void looplimit(M16Bytes *m, M16Bytes *b, M16Bytes *f, int np,
+                      int units)
+{
+    static unsigned char loop[] = {
+        0x0d, 0x01, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x21, 0x01, 0x41, 0x00,
+        0x20, 0x01, 0x41, 0x05, 0x49, 0x0d, 0x00, 0x1a, 0x0b, 0x0b,
+    };
+    static unsigned char head[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    };
+    static unsigned char tail[] = {
+        0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
+    };
+    m->len = b->len = f->len = 0;
+    memcpy(m->data, head, sizeof(head));
+    m->len = COUNT(head);
+    m16uleb(b, 3);
+    int np3[] = {1, np+1, 0};
+    int nr3[] = {1, np,   np};
+    for (int i = 0; i < 3; i++) {
+        m16put(b, 0x60, 1);
+        m16uleb(b, np3[i]);
+        m16put(b, 0x7f, np3[i]);
+        m16uleb(b, nr3[i]);
+        m16put(b, 0x7f, nr3[i]);
+    }
+    m16section(m, 1, b);
+    memcpy(m->data+m->len, tail, sizeof(tail));
+    m->len += COUNT(tail);
+
+    m16put(f, 0x01, 2);             // a local, $n
+    m16put(f, 0x7f, 1);
+    if (np) {
+        m16put(f, 0x02, 2);         // (block (type 2))
+    }
+    for (int i = 0; i < np+1; i++) {
+        m16put(f, 0x20, 1);
+        m16put(f, 0x00, 1);
+    }
+    m16put(f, 0x01, units-(np+1));
+    m16put(f, 0x03, 1);
+    if (np) {
+        m16put(f, 0x01, 1);         // (loop (type 1))
+        memcpy(f->data+f->len, loop, sizeof(loop));
+        f->len += COUNT(loop);
+        m16put(f, 0x1a, np);
+        m16put(f, 0x20, 1);
+        m16put(f, 0x01, 1);
+        m16put(f, 0x0b, 1);
+    } else {
+        m16put(f, 0x40, 1);
+        m16put(f, 0x0b, 2);
+    }
+    b->len = 0;
+    m16uleb(b, 1);
+    m16uleb(b, f->len);
+    m16cat(b, f);
+    m16section(m, 10, b);
+}
+
+static void test_looplimit(void)
+{
+    enum { CHAIN = 65535 };
+    static int nps[]  = {0, 8, 999};
+    static int left[] = {           // what the limit leaves the loop
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 249, 250, 251, 252, 499, 500, 501,
+        502, 503,
+    };
+    M16Bytes m    = m16bytes(1<<17);
+    M16Bytes b    = m16bytes(1<<17);
+    M16Bytes f    = m16bytes(1<<17);
+    M16Bytes mem  = m16bytes(8<<20);            // each store's region
+    M16Bytes room = m16bytes(32<<20);           //   and each load's, in turn
+    swashm_Arena save = m16perm;
+    for (int i = 0; i < 2*COUNT(nps)*COUNT(left); i++) {
+        int       np    = nps[i/2/COUNT(left)];
+        int       units = CHAIN - left[i/2%COUNT(left)];
+        long long cost  = units + (np ? 5*(8 + np/4 + 1 + (np+1)/4 + 1) +
+                                        np + 2 : 0);
+        looplimit(&m, &b, &f, np, units);
+        m16perm.beg = (char *)room.data;
+        m16perm.end = (char *)room.data + room.cap;
+        swashm_Module *mod = m16load(m.data, m.len,
+                                     i&1 ? SWASHM_LOAD_DEBUG : 0, 0);
+        swashm_Arena   r   = {(char *)mem.data, (char *)mem.data + mem.cap};
+        swashm_Store  *s   = swashm_newstore(&r, 0);
+        swashm_Exec   *x   = s ? swashm_newexec(s, 0) : 0;
+        EXPECT(mod && x);
+        if (!mod || !x) {
+            fprintf(stderr, "api: looplimit: %d values after %d units\n", np,
+                    units);
+            continue;
+        }
+        swashm_Result res = swashm_instantiate(x, mod, 0, 0);
+        EXPECT(res.status == SWASHM_OK);
+        swashm_Func *fn  = exportfunc(res.instance, "f");
+        swashm_Val   v   = i32v(0);
+        swashm_Val   out = i32v(9);
+        swashm_setfuel(x, 1000000);
+        res = swashm_call(x, fn, &v, 1, &out, 1);
+        EXPECT(res.status==SWASHM_OK && out.as.i32==(np ? 5 : 0));
+        EXPECT(1000000 - swashm_fuel(x) == cost);
+
+        long long spent = 0;        // the same, for just what it needs
+        swashm_setfuel(x, 0);
+        res = swashm_call(x, fn, &v, 1, &out, 1);
+        while (res.status==SWASHM_OUTOFFUEL && spent<=cost) {
+            EXPECT(res.need>0 && res.need<=CHAIN && !swashm_fuel(x));
+            spent += res.need;
+            swashm_setfuel(x, res.need);
+            res = swashm_resume(x);
+        }
+        EXPECT(res.status==SWASHM_OK && spent==cost && !swashm_fuel(x));
+    }
+    m16perm = save;
+    free(m.data);
+    free(b.data);
+    free(f.data);
+    free(mem.data);
+    free(room.data);
+}
+
 // A backtrace of a recursion through many places of one function, each
 // frame's offset its own. sites.wat, for SITES sites, with pad truncations
 // after each, which could trap, to make the offset map longer:
@@ -14054,6 +14190,7 @@ int main(void)
     test_debugscratch();
     test_loadwork();
     test_fuelsplit();
+    test_looplimit();
     test_tracesites();
     test_growlast();
     test_exnbound();

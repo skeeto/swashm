@@ -2271,7 +2271,7 @@ last column says:
 | `CALLX` | 2 | `ri.d` base, `ri.i` function index | index < functions; span |
 | `CALLI` | 3 | `r.d` base, `r.a` index slot; `w.lo` type, `w.hi` table | indexes; span; `CALLR` and `TCALLR` (M9): `r.a` the reference, `w.hi` = 0 |
 | `RET1`, `RETN` | 2 | `r.a` src, `r.b` n | span |
-| `FUEL` | 2 | `w.lo` cost | cost ≥ 1 |
+| `FUEL` | 2 | `w.lo` cost | cost < 2^31 |
 | `BULK` | 3 | `r.a`, `r.b`, `r.c` slots; `w.lo`, `w.hi` indexes | slots; indexes |
 | `MEMX` | 4 | `r.d` value, `r.a` address; cell 2 = u64 offset; cell 3 `w.lo` memory | slots; index; `w.hi` = 0 (M7, §6.8) |
 | `LANEMEMX` | 4 | `LANEMEM`'s cell 1; cells 2-3 as `MEMX` | as `LANEMEM` and `MEMX` (M7) |
@@ -2708,6 +2708,11 @@ safe's 12.2% overhead on fib.
   slots it carries, before it emits anything. When `acc` minus the oldest
   open base would reach 65,536, a `FUEL` is emitted first: open sites
   close there, and the `FUEL` cell's site opens.
+- **A loop's label** needs a chain of at least 1, which a branch back to
+  it costs. So if the open chain has no room for the most that one
+  instruction adds, 501 units (1,000 `v128`s carried), the `FUEL` comes
+  before the label, not between it and the loop's first instruction. If
+  the function ends without another unit, that `FUEL` costs 0.
 - **Closing**, after a conditional branch or an unconditional transfer:
   each open site receives `acc - base`, and each loop label bound in this
   chain records `chain = acc - label.base`. After a conditional branch,
@@ -3213,8 +3218,9 @@ What it guarantees, independently of the translator:
 - **I3**: every op is known and no stub, every instruction ends inside
   the function, and the last one is a terminator.
 - **I4**: every index immediate is below the module's count for its kind.
-- **I10**: every backward edge costs at least 1, a function containing a
-  call has an entry cost of at least 1, and every `FUEL` costs at least 1.
+- **I10**: every backward edge costs at least 1, and a function
+  containing a call has an entry cost of at least 1. A `FUEL` lies on no
+  cycle without one of these, so it may cost 0.
 
 Together these mean every cycle in the IR, through loops or recursion,
 consumes fuel. The verifier also checks the catch tables and reference
@@ -4161,7 +4167,9 @@ it gets exactly the IR it got before: the digests, `unit_xlat`'s
 listings and the dispatch gate check that. Each instance holds a byte of
 marks per site (`InstanceObj.dbgsites`, zeroed, in `instancebound` and
 `planbytes`, so `swashm_instancebytes` covers it), so the module stays
-immutable and shared.
+immutable and shared. The marks lie in the region's front, so when that is
+nearly full, collections come at other points than in a normal load, for
+other fuel, as `swashm.h` says.
 
 **Translation.**
 - `vstep` calls `xprobe` (`xlat.cpp`) right after `xrefstep`, with
@@ -4739,7 +4747,7 @@ There are three parties:
 | I7 | `(mem, memsize)` is one Memory's pair at one moment (§3.5) | handlers | ASan poisoning of abandoned blocks; differential fuzzing |
 | I8 | every linear-memory and table access is bounds-checked in u64 before a pointer is formed | handlers | unit tests; `fuzz_chaos` |
 | I9 | a reference word is followed only after a check: funcrefs where they enter from slots or the API, exnref handles on every use (§4.7); a funcref word passes only as a function the store registered (`funcs[id] == word`, never the bytes at the word), and one that fails leaves for the host only as null, by any path (values, raw results, host function arguments) | handlers, API, `funcadd` at every function's making | `fuzz_chaos` (forged function images in linear memory); API tests (`forgefunc`) |
-| I10 | every cycle consumes fuel: backward edges cost ≥ 1, calling functions have entry cost ≥ 1, `FUEL` costs ≥ 1 | translator | verifier |
+| I10 | every cycle consumes fuel: backward edges cost ≥ 1, calling functions have entry cost ≥ 1 | translator | verifier |
 | I11 | a handler reads all its operands before writing its destination, a `LINKED` op's (§6.13) those of each of its two instructions in turn | handlers | review; plain-vs-optimized differential |
 | I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates, which an `i32.wrap_i64` left out relies on (§6.4, rule 9) | handlers | `SWASHM_TEST` slot checks; differential; `unit_numeric.inc`'s and `unit_simd.inc`'s dirty inputs; the `wrap.wast` scripts (§9.2) and `test_hostslots` (§9.3); smith's wraps (§9.5) |
 | I13 | a GC object word is followed only after the cage check against `x->gc` (`w - fe <= ext - fe`, fe ≤ `GC_PAD` ≤ ext; without a cage the stand-in's 16 bytes, fe ≤ 16, no struct field op), an array element also after the index and element-end checks, a bulk range with the one element size it moves (from the op's static type); a header's record is used by handlers only masked (`tabmask`, `GC_TABSLACK`), by `gc.cpp` only after the exact record-start check; a host word becomes an array view (`swashm_arrayview`, M13) only after `gcobject`'s candidate checks and only for a numeric array record (`GR_ARRAY`, element kind at most `GK_V128`), so the view spans the object's own elements and never a traced word; the collector marks, rewrites and moves only candidate objects (cage, record start, overflow-checked size within the cage), fields within their object within one run, bitmap indexes within ext / `GC_GRAIN`; the region's end stays at the claim, `top - claim - gcreserve(claim)` (`GcHeap.claim`, at or above `limit`; M11's claim was `limit`), so no front allocation lies where the bump writes, or, with a `swashm_Config.gcalloc` hook (M13), the hook's committed bytes at the block's end cover the claim and its reserve (`gcneed`), checked by `gcverifyview`; the GC collector reads no slot at or above a call in progress's base (§11.8); M12: candidates 0 mod `GC_GRAIN` and sized in granules, a header's record read at fe `GC_HEADER` (4) and an array's length only at fe `GC_ARRAYHEADER` (8), a 4-byte object read at fe 8 still inside the cage (w ≥ `GC_PAD` + its size), a minor's bitmap indexes within the young range, a set's barrier logs only the slot it wrote, of an object that passed the check (sw = w - fe + s, or w - `GC_ARRAYHEADER` - i × s), and a bulk op only its checked destination range's slots, store buffer entries used only as slot words within the old range (`GC_PAD` + 4 ≤ sw ≤ old), each slot rewritten once per minor (two phases through the scratch), the store buffer and its scratch within the pad (`8 × GC_SBCAP` ≤ `GC_PAD`); a bulk op counts and logs only words in (old, ext] (`gcisyoungin`), so its collect-first rerun never collects again | handlers, `gc.cpp`, translator (maps) | verifier (fe between size and `GC_MAXSTRUCT`, struct field ops only in a module with records, layout immediates, cast depth); `affirm`s on the claim; `gcverify` under stress mode; `fuzz_gc`, `fuzz_chaos` (header and field scribbles with forced collections) |
@@ -7202,7 +7210,8 @@ tagged words, so a plain store keeps M10's verdicts on odd words.
   follows. So the front loses at most a threshold and its reserve to
   the cage, which `swashm_gcbytes` already counts, and the choice is
   deterministic: it depends on the heap and the front, never on the
-  translation. `gcnew` claims exactly what its object needs. A
+  translation, but for a debug instance's marks (§7.10), which the front
+  holds. `gcnew` claims exactly what its object needs. A
   collection lowers the claim to the new `limit` and gives the rest
   back. (That is M11's rule, where claim and `limit` were one. Since
   M12 the claim is min(T + Y, the room, `gcmax`, `GC_MAXEXT`) and
@@ -18186,3 +18195,23 @@ Additions from the review of this design, binding on implementers:
     1.08x; `target` and `stopdepth` beside `hc.npins` in memory, 1.09x; the
     rare parts out of line but the statuses' switch, no gain; `callhost`
     aligned to 64 bytes, none.
+  - **A loop near a region's limit could fail to load**, "IR verification
+    failed", in two ways. A loop's label split a chain that had no unit
+    left, but since carried values cost (above, never released) the loop's
+    first instruction can take up to 501. If those didn't fit, the split
+    came between the two, and a branch back cost 0. So a `br_if` that
+    carries 8 values, first in a loop that starts 65,533 units into a
+    region, was enough. And since 0.1.0, a function that ended right after a
+    split, as `(loop)` and nothing else after 65,535 units, had a `FUEL` of
+    0, which the verifier refused. Now a loop's label splits a chain without
+    room for 501, and a `FUEL` may cost 0 (I10): no cycle relies on it. The
+    first change alone would have made the second fault 500 times as
+    likely. To charge a unit for such a branch back instead won't do, since
+    then the cost isn't the sum that §6.6 states. Found by the search for
+    programs whose fuel differs between translations. `test_looplimit`,
+    `unit_fsplits`.
+  - **Not a fault, but unsaid**: in a region that is nearly full, a debug
+    load can pay other fuel than a normal one, since its instances' marks
+    take room from the heap (§7.10). `swashm.h` and `doc/embedding.md` say
+    so now. With that many bytes more, none of 396 pairs of region and live
+    data differed; without, 104 did.

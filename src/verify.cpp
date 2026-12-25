@@ -406,7 +406,7 @@ static b32 vfinsn(Vf *v, i32 i, i32 len, u32 pk)
         case FMT_N:
             return ok;
         case FMT_FUEL:
-            ok &= ip[1].w.lo-1u<(u32)VF_MAXCOST && !ip[1].w.hi;
+            ok &= ip[1].w.lo<=(u32)VF_MAXCOST && !ip[1].w.hi;
             break;
         case FMT_TRAP:
             ok &= ip[1].w.lo>=SWASHM_TRAP_UNREACHABLE && !ip[1].w.hi &&

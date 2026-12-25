@@ -332,6 +332,44 @@ static void unit_fsplits()
         }
     }
 
+    // m nops, then a loop that starts with a br_if carrying 8 values, 3
+    // units. If they don't all fit, the split comes before the label, or
+    // the branch back to it would cost nothing (xedgeat's affirm). a is
+    // how often the loop goes around: 3 + 9 units, once more at the end
+    for (i32 m = 65515; m <= 65537; m++) {
+        XB b = {buf, 0, countof(buf)};
+        unit_xb(&b, 0x00);
+        u8 head[] = {0x02, 0x03};
+        unit_xbn(&b, head, countof(head));
+        for (u8 v = 1; v <= 8; v++) {
+            unit_xb(&b, 0x41);
+            unit_xb(&b, v);
+        }
+        u8 zero[] = {0x41, 0x00};
+        unit_xbn(&b, zero, countof(zero));
+        unit_xnops(&b, m);
+        u8 loop[] = {
+            0x03, 0x02, 0x0d, 0x01,                 // br_if $out
+            0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00,
+            0x1a, 0x41, 0x00,
+            0x20, 0x00, 0x0d, 0x00,                 // br_if $loop
+            0x1a, 0x0b, 0x0b, 0x0b,
+        };
+        unit_xbn(&b, loop, countof(loop));
+        unit_xinit(x);
+        unit_vtype(&x->t, 0, "i:iiiiiiii");
+        unit_vtype(&x->t, 2, "iiiiiiiii:iiiiiiii");
+        unit_vtype(&x->t, 3, ":iiiiiiii");
+        x->bodies[1] = buf;
+        x->lens[1]   = b.len;
+        for (u64 a = 1; a < 4; a++) {
+            u64  want[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            i64  total   = 9 + m + 13*(i64)a + 1 + 2;
+            XRes o       = unit_xboth(x, 1, &a, 1, 0, want, 8, total);
+            expect(o.maxcharge <= 65535);
+        }
+    }
+
     // A forward label 70,000 instructions on: taken and fall-through
     XB b = {buf, 0, countof(buf)};
     unit_xb(&b, 0x00);

@@ -16,8 +16,9 @@
 // current chain: each receives acc - base when the chain closes, at a
 // conditional branch or an unconditional transfer, or at a FUEL split
 // when the chain would pass 65,535. A loop label bound while the open
-// chain is that full splits first, so its chain, and so every backward
-// edge, costs at least 1.
+// chain has no room left for whatever comes next splits first, so its
+// chain, and so every backward edge, costs at least 1. A FUEL may cost
+// nothing: the function may end there.
 //
 // Translator-dead code: after an unconditional transfer, until a label
 // that some edge reaches binds, hooks emit nothing, and xblock marks the
@@ -525,11 +526,18 @@ static b32 xbind(Xlat *x, Label *l)
     return 1;
 }
 
-// Bind a loop's label at its start.
+// Bind a loop's label at its start. The chain must have room for the
+// most that one instruction adds: if the first in the loop split it, it
+// would end at the label, whose chain, a branch back's cost, would be 0.
 static void xbindloop(Xlat *x, Xframe *f)
 {
+    enum {
+        VALS = SWASHM_MAXPARAMS>SWASHM_MAXRESULTS ? SWASHM_MAXPARAMS
+                                                  : SWASHM_MAXRESULTS,
+        MOST = 1 + 2*VALS/4,    // xtickn, for v128s
+    };
     Xstate *t = x->t;
-    if (t->acc+1 - t->openbase > 65535) {
+    if (t->acc+MOST - t->openbase > 65535) {
         xsplit(x);
     }
     xaccpick(x);

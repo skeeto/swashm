@@ -891,7 +891,7 @@ static void fvgen(Rd *r, swashm_Module *m, i32 k, Code *c, Cell *ir,
             ip[2].w.lo = (u32)k1;
             break;
         case FMT_FUEL:
-            ip[1].w.lo = (u32)rdbelow(r, 70000) + 1;
+            ip[1].w.lo = (u32)rdbelow(r, 70000);
             break;
         case FMT_TRAP:
             ip[1].w.lo = (u32)rdbelow(r, SWASHM_TRAP_INTERNAL) + 1;

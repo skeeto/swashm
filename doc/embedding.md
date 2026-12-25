@@ -686,7 +686,9 @@ on every host if these are the same, too:
 - The region's size, with room to spare. A heap that has no more room to
   grow, for its region or `gcmax`, is collected more often, which costs
   more. When a region gets that full depends on the host's pointer size,
-  and with a `gcalloc` hook 32-bit hosts cap `gcmax` at 1 GiB.
+  and on whether a module is loaded for debugging, since its instances
+  take `swashm_debuginfo`'s `nsites` bytes more each. With a `gcalloc`
+  hook 32-bit hosts cap `gcmax` at 1 GiB.
 
 One call made twice may still differ, if the module throws exceptions or
 makes GC objects: whichever allocation starts a collection pays for it.
@@ -2008,9 +2010,9 @@ and views of the live stack's frames, locals and operand stacks, from
 a hook the exec calls where things happen. Modules loaded without the
 flag pay nothing. A debug module runs without optimizations and with a
 probe before each instruction, so it is several times slower, on the
-same fuel; its perm takes up to `SWASHM_LOAD_PERM_PER_BYTE_DEBUG`
-bytes per input byte, and its scratch up to
-`SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG` per byte of the largest body:
+same fuel if its region has room to spare (§5); its perm takes up to
+`SWASHM_LOAD_PERM_PER_BYTE_DEBUG` bytes per input byte, and its scratch
+up to `SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG` per byte of the largest body:
 
 ```c
 // Load a module for debugging, with its names, sized as loadsized is.

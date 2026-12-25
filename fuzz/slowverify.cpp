@@ -516,7 +516,7 @@ static b32 slowinsn(SlowState *s, i64 at, i64 len)
     case FMT_RETN:
         return d==0 && slowspan(s, a, b) && cc==0;
     case FMT_FUEL:
-        return ip[1].w.lo>=1 && ip[1].w.lo<=0x7fffffff && ip[1].w.hi==0;
+        return ip[1].w.lo<=0x7fffffff && ip[1].w.hi==0;
     case FMT_PROBE:                     // M14: a site of a debug module, at
         return m->debug && (i64)ip[1].w.lo<m->debug->nprobes &&  // most
                (i64)ip[1].w.hi<=s->frame;                     // the frame

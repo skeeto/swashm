@@ -244,7 +244,7 @@ enum : i32 { IR_GCFIRST = IR_STRUCTNEW };
     F(CALLI,   3, 0, "bs..")    /* r.a index slot; cell 2: w.lo type    */  \
                                 /*   (X1), w.hi table (X2) */               \
     F(RETN,    2, 0, ".dn.")    /* r.a src, r.b n */                        \
-    F(FUEL,    2, 0, "....")    /* w.lo cost >= 1 */                        \
+    F(FUEL,    2, 0, "....")    /* w.lo cost */                             \
     F(BULK,    3, 0, "ssss")    /* r.d result (PRODUCES ops); cell 2:   */  \
                                 /*   w.lo (X1), w.hi (X2) */                \
     F(TRAP,    2, 0, "....")    /* w.lo trap code */                        \

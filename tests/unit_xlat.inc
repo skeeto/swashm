@@ -244,7 +244,7 @@ static b32 unit_xcheck(Code *c)
             }
         }
         if (info.format == FMT_FUEL) {
-            ok &= c1.w.lo>=1 && c1.w.lo<=65535;
+            ok &= c1.w.lo <= 65535;
         }
         i += n;
     }

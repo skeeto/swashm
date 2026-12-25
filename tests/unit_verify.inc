@@ -576,7 +576,7 @@ static void unit_verify_indexes()
     ip[2].w = {1, 5};                           UVOK;
     ip[2].w = {2, 5};                           UVBAD;
 
-    // TRAP: a code; FUEL: a cost in [1, 2^31)
+    // TRAP: a code; FUEL: a cost in [0, 2^31)
     ip = uvone(IR_TRAP);
     ip[1].w = {SWASHM_TRAP_UNREACHABLE, 0};     UVOK;
     ip[1].w = {SWASHM_TRAP_INTERNAL, 0};        UVOK;
@@ -586,8 +586,9 @@ static void unit_verify_indexes()
     ip = uvone(IR_FUEL);
     ip[1].w = {1, 0};                           UVOK;
     ip[1].w = {0x7fffffff, 0};                  UVOK;
-    ip[1].w = {0, 0};                           UVBAD;
+    ip[1].w = {0, 0};                           UVOK;
     ip[1].w = {0x80000000, 0};                  UVBAD;
+    ip[1].w = {0xffffffff, 0};                  UVBAD;
     ip[1].w = {1, 1};                           UVBAD;
 
     // PROBE (M14): only in a debug module, a site below its count, an
