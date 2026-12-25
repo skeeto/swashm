@@ -24,8 +24,8 @@
 #   - §7.3 names every other host-call block in src/h_*.inc (a label
 #     ending in "host:", M6's tailhost), and §7.4's step 2 every op
 #     whose label callhostfn() tests for the index slot (M6: TCALLI),
-#     and its hoststatus list every status but OK that callhostfn()'s
-#     switch handles with a case of its own (M10: BADCALL);
+#     and its hoststatus list every status that callhostfell()'s switch
+#     handles with a case of its own (M10: BADCALL);
 #   - §11.7's size classes start at exnclasses[0], its step 1 names
 #     every op exntailcall() tests, and the function it says saves the
 #     pin count is an interp.cpp function touching npins (M10);
@@ -319,14 +319,17 @@ foreach(op IN LISTS slotops)
   endif()
 endforeach()
 
-# §7.4: each status callhostfn() handles on its own; a case followed by
+# §7.4: each status callhostfell() handles on its own; a case followed by
 # a statement ends its group
-between(chs "${chf}" "switch (status) {" "\n    }\n" "callhostfn()'s switch")
+between(chl "${interp}" "\nstatic i32 callhostfell(" "\n}\n"
+        "callhostfell() in interp.cpp")
+between(chs "${chl}" "switch (status) {" "\n    }\n"
+        "callhostfell()'s switch")
 string(REPLACE ";" "," chs "${chs}")
 string(REGEX MATCHALL "case SWASHM_[A-Z]+:[^\n]*\n +[^c \n][^\n]*" own
        "${chs}")
 if(NOT own)
-  message(FATAL_ERROR "designcode: no status cases in callhostfn()")
+  message(FATAL_ERROR "designcode: no status cases in callhostfell()")
 endif()
 between(s74s "${s74}\n" "At `hoststatus`" "\n\n" "the hoststatus list in 7.4")
 foreach(c IN LISTS own)

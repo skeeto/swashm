@@ -1811,7 +1811,7 @@ struct ExecObj {
                                 //   yet, mod 2^64: what there was at its
                                 //   call, what the debug hook has brought
                                 //   since, and what its nested calls owe.
-                                //   For need (callhostfn)
+                                //   For need (callhostfell)
 };
 
 }   // namespace swashm_internal

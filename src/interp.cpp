@@ -1648,6 +1648,79 @@ static void gchostback(swashm_Store *s, CanonType *t, u64 *args, u64 *saved)
     }
 }
 
+// The end of callhostfn for a host function that returned status, not OK:
+// puts back what a rerun reads, sets need for a stop, and returns what
+// callhostfn does. Out of line, since beside the code for OK it cost GCC
+// registers there: it spilled x and three more around the host function,
+// and biron's hostcall ran 1.12x 0.5.0's time, with this and had's store
+// in callhost 1.05x (§10.3).
+template<b32 GC>
+[[gnu::noinline]]
+static i32 callhostfell(swashm_Exec *x, CanonType *t, u64 *args, HostCall *hc,
+                        i32 status)
+{
+    if (GC && hc->saved) {
+        gchostback(x->store, t, args, hc->saved);
+    }
+    if (hc->keep) {
+        *hc->keep = hc->kept;   // last: the copy may start at its slot
+    }
+    if (status != x->stopstatus) {
+        x->stopdepth = 0;       // f failed alone (callhostfn)
+    }
+    // need is what the stopped step costs: if the total covers it, it
+    // came from a nested stop f swallowed, and f stopped on its own.
+    // Else a resume, which only the bottom activation has, first runs f
+    // up to that step again, so need is what f has cost so far, too. With
+    // that much, f gets past the step if it does the same again. What f
+    // brings or takes itself (swashm_setfuel) counts for or against its
+    // cost, though need is never less than the step's: that is right if f
+    // puts its own fuel back after a budget and has all that it takes off
+    // (design §7.5)
+    if (status == SWASHM_OUTOFFUEL) {
+        i64 cost = (i64)(x->had - (u64)x->fuel);
+        if (x->fuel>=x->need && !x->owed) {
+            x->need = 0;
+        } else if (x->depth==1 && cost>0) {
+            x->need = satfuel(x->need, cost);
+        }
+    }
+    if (x->store->exns.allocated > EXN_MINTHRESH) {
+        exnhostret(x, t, args, status);         // pays apart from need
+    }
+    switch (status) {
+    case SWASHM_TRAP:           // swashm_trap's, or a nested call's
+        if (!x->trap || x->trap==TRAP_BADTHROW) {
+            x->trap = SWASHM_TRAP_HOST;
+        }
+        return SWASHM_TRAP;
+    case SWASHM_EXCEPTION:      // 3.0: swashm_throw's, or a nested call's
+        if (x->exn && x->exnpend) {
+            return status;
+        }
+        break;
+    case SWASHM_BADCALL:        // swashm_throw's traps (M10); other
+        if (x->trap == TRAP_BADTHROW) {         //   misuse passes on
+            x->trap = SWASHM_TRAP_HOST;
+            return SWASHM_TRAP;
+        }
+        return status;
+    case SWASHM_MALFORMED:
+    case SWASHM_INVALID:
+    case SWASHM_LIMIT:
+    case SWASHM_OOM:
+    case SWASHM_LINKERR:
+    case SWASHM_EXHAUSTED:
+    case SWASHM_OUTOFFUEL:
+    case SWASHM_INTERRUPTED:
+    case SWASHM_YIELDED:
+        return status;
+    }
+    x->trap = SWASHM_TRAP_HOST;
+    hostmsg(x, cstr("host function returned an invalid status"));
+    return SWASHM_TRAP;
+}
+
 // A host function call from run() (§7.4): x->r is synced and the fuel
 // folded, args points at the arguments on the value stack, and the
 // results come back in the same slots. Nested calls start above them.
@@ -1745,7 +1818,6 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     x->msglen     = 0;
     x->why        = 0;          //   and a bare LINKERR or LIMIT
     x->need       = 0;          //   and a bare SWASHM_OUTOFFUEL
-    x->had        = (u64)x->fuel;
 
     // A nested call that fails takes a fresh stop snapshot, and one that
     // succeeds drops it. If f passes the failure on, returning the same
@@ -1774,84 +1846,30 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     gchostenter<GC>(x);
     s->exns.npins = hc.npins;
     x->r.target = target;
-    if (GC && status!=SWASHM_OK && hc.saved) {
-        gchostback(s, t, args, hc.saved);
-    }
-    if (status!=SWASHM_OK && hc.keep) {
-        *hc.keep = hc.kept;     // last: the copy may start at its slot
+    if (status != SWASHM_OK) {
+        return callhostfell<GC>(x, t, args, &hc, status);
     }
     // Most calls have none to put back: with no look at it then, hostcall's
     // median on the M4 (GCC) is 0.56 s, not 0.79.
-    if (stopdepth && status==SWASHM_OK && !x->stopdepth) {
+    if (stopdepth && !x->stopdepth) {
         x->stopdepth = stopdepth;
-    } else if (status!=SWASHM_OK && status!=x->stopstatus) {
-        x->stopdepth = 0;
-    }
-    // need is what the stopped step costs: if the total covers it, it
-    // came from a nested stop f swallowed, and f stopped on its own.
-    // Else a resume, which only the bottom activation has, first runs f
-    // up to that step again, so need is what f has cost so far, too. With
-    // that much, f gets past the step if it does the same again. What f
-    // brings or takes itself (swashm_setfuel) counts for or against its
-    // cost, though need is never less than the step's: that is right if f
-    // puts its own fuel back after a budget and has all that it takes off
-    // (design §7.5)
-    if (status == SWASHM_OUTOFFUEL) {
-        i64 cost = (i64)(x->had - (u64)x->fuel);
-        if (x->fuel>=x->need && !x->owed) {
-            x->need = 0;
-        } else if (x->depth==1 && cost>0) {
-            x->need = satfuel(x->need, cost);
-        }
     }
     if (s->exns.allocated > EXN_MINTHRESH) {    // every threshold's floor
-        exnhostret(x, t, args, status);         // pays apart from need
+        exnhostret(x, t, args, status);
     }
-    switch (status) {
-    case SWASHM_OK:
-        x->exn = 0;
-        for (i32 i = 0, slot = 0; i < t->nresults; i++) {
-            STEPADD(host, 1);       // its function, so its results
-            u64 cv   = t->vals[t->nparams+i];
-            u32 code = (u32)(cv & 0xff);
-            if (vtisref(code)) {
-                return hostresults(x, t, args, i, slot);
-            } else if (code==VT_I32 || code==VT_F32) {
-                hostzext(args + slot);
-            }
-            slot += code==VT_V128 ? 2 : 1;
+    x->exn = 0;
+    for (i32 i = 0, slot = 0; i < t->nresults; i++) {
+        STEPADD(host, 1);       // its function, so its results
+        u64 cv   = t->vals[t->nparams+i];
+        u32 code = (u32)(cv & 0xff);
+        if (vtisref(code)) {
+            return hostresults(x, t, args, i, slot);
+        } else if (code==VT_I32 || code==VT_F32) {
+            hostzext(args + slot);
         }
-        return SWASHM_OK;
-    case SWASHM_TRAP:           // swashm_trap's, or a nested call's
-        if (!x->trap || x->trap==TRAP_BADTHROW) {
-            x->trap = SWASHM_TRAP_HOST;
-        }
-        return SWASHM_TRAP;
-    case SWASHM_EXCEPTION:      // 3.0: swashm_throw's, or a nested call's
-        if (x->exn && x->exnpend) {
-            return status;
-        }
-        break;
-    case SWASHM_BADCALL:        // swashm_throw's traps (M10); other
-        if (x->trap == TRAP_BADTHROW) {         //   misuse passes on
-            x->trap = SWASHM_TRAP_HOST;
-            return SWASHM_TRAP;
-        }
-        return status;
-    case SWASHM_MALFORMED:
-    case SWASHM_INVALID:
-    case SWASHM_LIMIT:
-    case SWASHM_OOM:
-    case SWASHM_LINKERR:
-    case SWASHM_EXHAUSTED:
-    case SWASHM_OUTOFFUEL:
-    case SWASHM_INTERRUPTED:
-    case SWASHM_YIELDED:
-        return status;
+        slot += code==VT_V128 ? 2 : 1;
     }
-    x->trap = SWASHM_TRAP_HOST;
-    hostmsg(x, cstr("host function returned an invalid status"));
-    return SWASHM_TRAP;
+    return SWASHM_OK;
 }
 
 // The resume marker belongs to the rerun of the stopped call alone. A
@@ -1987,7 +2005,9 @@ static i64 hostowed(swashm_Exec *x, swashm_Func *f, u64 *args)
 [[gnu::noinline]]
 static i64 callhost(swashm_Exec *x, swashm_Func *f, u64 *args, i64 fuel)
 {
-    x->fuel += fuel;
+    fuel   += x->fuel;
+    x->fuel = fuel;
+    x->had  = (u64)fuel;        // here, from its register
     if (hostowes(x)) {
         return hostowed(x, f, args);
     }

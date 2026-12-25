@@ -3707,7 +3707,8 @@ L_EXIT:
 4. Validates reference results with `hostref` (§4.7): funcrefs against
    the store, and concrete (M9, §11.6) and exnref (M10, §11.7) results
    as their types require. A bad one traps `SWASHM_TRAP_HOST`.
-5. Maps the return value.
+5. Maps the return value: `callhostfell` does what a status other than
+   `OK` needs, out of line.
 
 At `hoststatus`:
 - `TRAP` carries the message from `swashm_trap`.
@@ -3835,11 +3836,11 @@ or on another exec of the same store:
 - **A host function pays again when it runs again**, from its start, so the
   `need` of a resumable stop in one also has what it has spent until then:
   on its own charges, arrays and nested calls, and their collections
-  (`callhostfn`). With exactly that it gets past the step if it does the
+  (`callhostfell`). With exactly that it gets past the step if it does the
   same again. The step alone would get it no further than before.
   - `x->had` tells what it has spent. It is the fuel there would be if the
     function had cost nothing yet: what there was at its call (one store in
-    `callhostfn`), what the debug hook brings to its nested calls (which a
+    `callhost`), what the debug hook brings to its nested calls (which a
     resume has to pay itself), and what those owe, until it is paid
     (`addhad`). The difference to the fuel there is is the cost. Only the
     bottom activation's host function is run again; `Activation.had` keeps
@@ -18173,3 +18174,15 @@ Additions from the review of this design, binding on implementers:
     tail call from `callhost` nothing. GCC's best there is 1.08x with this
     and the fix above. `test_unpaid`, `test_debt`,
     `doc-embedding-run`.
+  - **Host calls had become 12% slower on biron**, 1.12x 0.5.0's time in
+    `hostcall`, past §10.3's limit: 1.075x before the two fixes above, with
+    the store of `x->had` and the look at what the exec owes at 3% each. The
+    rest was GCC's registers. It kept `x`, the store, the type and the
+    arguments in ones that a call clobbers, and read them back after the
+    host function. Now what a status other than `OK` needs is out of line
+    (`callhostfell`), and `callhost` writes `x->had` from the fuel it has at
+    hand: 1.05x, best and median of 21, a watch item. No behavior changes.
+    Measured and left out, on biron: marked cold, or with a branch expected,
+    1.08x; `target` and `stopdepth` beside `hc.npins` in memory, 1.09x; the
+    rare parts out of line but the statuses' switch, no gain; `callhost`
+    aligned to 64 bytes, none.
