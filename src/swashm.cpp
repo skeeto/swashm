@@ -66,6 +66,13 @@ static_assert(sizeof(1.0)==8,
 // linker's -dead_strip then drops or moves it unseen.
 #    pragma GCC optimize("no-section-anchors")
 #  endif
+#  if defined(__SEH__) && defined(__AVX__)
+// GCC aligns no stack past 16 bytes for Win64, yet copies 32 or 64 bytes
+// to it with moves that fault unless the address is a multiple of that
+// (GCC's bug 54412). 128-bit vectors need no more than 16 (gate-avx-pe64).
+// A host's -mmove-max=256 overrides this, and no pragma can set that.
+#    pragma GCC target("prefer-vector-width=128")
+#  endif
 #endif
 #pragma push_macro("countof")
 #undef countof

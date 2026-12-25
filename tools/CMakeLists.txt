@@ -40,6 +40,8 @@
 #                          where run() dispatches on its own at -O0
 #   gate-dispatch-pe64     the same on mingw GCC cross-compiled objects,
 #   gate-dispatch-pe32     when x86_64- and i686-w64-mingw32-g++ exist
+#   gate-avx-pe64          widevec.cmake: the same GCC with AVX stores no
+#                          32-byte vector on its 16-byte aligned stack
 #   gate-dispatch-x64      the same, clang only, cross-compiled for
 #                          x86_64-linux-gnu (its spill count)
 #   gate-debug-arm64       the library compiles with the Debug flags for
@@ -333,6 +335,21 @@ int swashm_arm64;" SWASHM_ARM64)
               "-DBASELINES=${CMAKE_CURRENT_SOURCE_DIR}/dispatch-baselines.txt"
               -P ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.cmake)
     set_tests_properties(gate-dispatch-${name} PROPERTIES LABELS gate)
+    # The flags of swashm.cpp alone: not those that CMakeLists.txt gives
+    # our own programs in a tree with AVX
+    if(name STREQUAL "pe64")
+      set(obj ${CMAKE_CURRENT_BINARY_DIR}/gate-avx-pe64.o)
+      add_custom_command(OUTPUT ${obj}
+        COMMAND ${SWASHM_pe64_CXX} -std=c++20 ${crossflags} -O2
+                -march=x86-64-v3 -c ${PROJECT_SOURCE_DIR}/src/swashm.cpp
+                -o ${obj}
+        DEPENDS ${gatedeps} VERBATIM)
+      add_custom_target(swashm-gate-avx-pe64 ALL DEPENDS ${obj})
+      add_test(NAME gate-avx-pe64
+        COMMAND ${CMAKE_COMMAND} "-DOBJDUMP=${SWASHM_pe64_OBJDUMP}"
+                -DOBJ=${obj} -P ${CMAKE_CURRENT_SOURCE_DIR}/widevec.cmake)
+      set_tests_properties(gate-avx-pe64 PROPERTIES LABELS gate)
+    endif()
   endforeach()
 
   # armhf GCC gives every 64-bit temporary its own stack slot at -O0,

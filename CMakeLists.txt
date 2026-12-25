@@ -50,7 +50,20 @@ check_cxx_source_compiles("
 #  error not AArch64 GCC
 #endif
 int swashm_gccarm64;" SWASHM_GCCARM64)
+check_cxx_source_compiles("
+#if !defined(__SEH__) || !defined(__AVX__) || defined(__clang__)
+#  error not Win64 GCC with AVX
+#endif
+int swashm_win64avx;" SWASHM_WIN64AVX)
 set(CMAKE_TRY_COMPILE_TARGET_TYPE "${swashm_trytype}")
+
+# GCC with AVX for Win64 stores 32-byte vectors on a stack aligned to 16,
+# as if it were to 32, and the program faults (w64devkit's is patched not
+# to). swashm.cpp avoids that for itself. This does for swashm's own
+# programs; a host must see to its own.
+if(SWASHM_WIN64AVX AND PROJECT_IS_TOP_LEVEL)
+  add_compile_options(-mprefer-vector-width=128)
+endif()
 
 # Every translation unit that compiles swashm.cpp needs these (§1.5): no
 # C++ runtime references, no stack protector, and Wasm float semantics.
