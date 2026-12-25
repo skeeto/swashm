@@ -96,6 +96,7 @@ static void eutype(i32 i, i32 np, i32 nr, u64 *vals)
         }
     }
     eu.tptrs[i] = t;
+    canontraced(eu.s, t);
 }
 
 // A fresh store and exec, and around them an instance with no functions

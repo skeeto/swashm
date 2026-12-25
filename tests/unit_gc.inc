@@ -2134,6 +2134,115 @@ static void unit_gcframes()
     gu.mode = 0;
 }
 
+// Collections of all three kinds while a host function of many parameters
+// runs, or has yielded, with no frame yet: the traced parameters alone are
+// steps, but the work is as without a list of them (CV_SLOT), and each has
+// its object moved and its exception kept
+struct GuParams {
+    b32 yields;
+    i64 work;                   // the three collections'
+    i64 steps;
+};
+static GuParams gup;
+
+static void guparamcollect(swashm_Store *s)
+{
+    i64 before = teststeps.steps;
+    gup.work   = gccollect(s) + 1000*gcminor(s) + 1000000*collect(s);
+    gup.steps  = teststeps.steps - before;
+}
+
+static i32 guparamhost(swashm_Call *call)
+{
+    if (gup.yields) {
+        return SWASHM_YIELDED;
+    }
+    guparamcollect(call->exec->store);
+    return SWASHM_OK;
+}
+
+static void unit_gcparams()
+{
+    static swashm_Type types[SWASHM_MAXPARAMS];
+    static swashm_Val  args[SWASHM_MAXPARAMS];
+    i64 work[2][2]  = {};
+    i64 steps[2][2] = {};
+    for (i32 k = 0; k < 4; k++) {
+        b32 wide = k & 1;
+        gup = GuParams{};
+        gup.yields = k>>1;
+        eureset();
+        swashm_Store *s = eu.s;
+        s->gc.mode = GCM_GC;
+        gutable(s);
+        expect(gcinit(s));
+
+        // Three of each, all there are or far apart
+        i32 n = wide ? SWASHM_MAXPARAMS : 6;
+        for (i32 i = 0; i < n; i++) {
+            types[i] = i%3 ? SWASHM_I64 : SWASHM_V128;
+        }
+        for (i32 i = 0; i < 6; i++) {
+            types[wide ? 199*i + 1 : i] = i%2 ? SWASHM_ANYREF : SWASHM_EXNREF;
+        }
+        swashm_FuncType *t = swashm_newfunctype(s, types, n, 0, 0);
+        swashm_Func     *f = swashm_newfunc(s, t, guparamhost, 0);
+        expect(f);
+        i32 want = gup.yields ? SWASHM_YIELDED : SWASHM_OK;
+
+        // Null or not, a GC collection counts all six, and one of
+        // exceptions the three exnrefs
+        for (i32 i = 0; i < n; i++) {
+            args[i] = swashm_Val{};
+            args[i].type = types[i];
+        }
+        guparamcollect(s);
+        i64 idle = gup.work;
+        gup.work = 0;
+        expect(swashm_call(eu.x, f, args, n, 0, 0).status == want);
+        if (gup.yields) {
+            guparamcollect(s);
+            swashm_abandon(eu.x);
+        }
+        expect(gup.work == idle + 6 + 1000*6 + 1000000*3);
+
+        expect(gunode(s, 0, 0));                    // garbage: others move
+        u64 any = 0;
+        u64 exn = 0;
+        for (i32 i = 0; i < n; i++) {
+            if (types[i] == SWASHM_ANYREF) {
+                any = args[i].as.ref = gunode(s, (u32)i, 0);
+            } else if (types[i] == SWASHM_EXNREF) {
+                exn = args[i].as.ref = exnnew(s, eu.tags+EU_TAG0, 0);
+            }
+        }
+        expect(any && exn);
+        expect(swashm_call(eu.x, f, args, n, 0, 0).status == want);
+        if (gup.yields) {
+            guparamcollect(s);
+            u64 *slot = eu.x->r.fp;
+            i32  bad  = 0;
+            for (i32 i = 0; i < n; i++) {
+                if (types[i] == SWASHM_ANYREF) {
+                    bad += *slot != args[i].as.ref-GU_NODE;
+                    bad += guget32(s, *slot, GU_VAL) != (u32)i;
+                } else if (types[i] == SWASHM_EXNREF) {
+                    bad += !exnget(&s->exns, *slot);
+                }
+                slot += types[i]==SWASHM_V128 ? 2 : 1;
+            }
+            expect(!bad);
+        }
+        expect(gcverify(s));
+        work[gup.yields][wide]  = gup.work;
+        steps[gup.yields][wide] = gup.steps;
+    }
+    for (i32 k = 0; k < 2; k++) {
+        expect(work[k][0] == work[k][1]);
+        expect(steps[k][0]==steps[k][1] && steps[k][0]>0);
+    }
+}
+
 // callhostfn's view exchange (gchostleave, gchostenter): a host function
 // that changes one field of the store's view (ext, limit, tab, or
 // nothing), and the next host call of the same activation, which finds
@@ -3504,6 +3613,7 @@ static void unit_gc()
     unit_gchostileminor();
     unit_gcword();
     unit_gcframes();
+    unit_gcparams();
     unit_gchostview();
     unit_gcexn();
     unit_gcspill();

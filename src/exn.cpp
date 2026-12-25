@@ -484,9 +484,8 @@ static void exnmarkword(swashm_Store *s, u64 w)
     }
 }
 
-// Mark the traced words among t's parameters in slots. Work counts the
-// traced slots only (§11.7), so untraced arguments, such as those of an
-// activation still at ENTER, never change collection fuel.
+// Mark the traced words among n values in slots. Work counts the traced
+// slots only (§11.7), as in exnmarkparams.
 static void exnmarkvals(ExnMark *m, u64 *vals, i32 n, u64 *slots)
 {
     for (i32 i = 0, k = 0; i < n; i++) {
@@ -605,6 +604,21 @@ static void exnmarkframe(ExnMark *m, swashm_Module *mod, Code *c, u64 *fp,
     }
 }
 
+// The arguments in slots of a call of type t that has no frame yet, or of
+// a host function that the host called. Work counts the traced slots only
+// (§11.7), so untraced ones never change collection fuel. Nobody pays for
+// those (§9.5), and only the host makes such calls, one stopped before a
+// first frame to an exec and up to swashm_Config.reentry in progress, so
+// they take no loop either.
+static void exnmarkparams(ExnMark *m, CanonType *t, u64 *slots)
+{
+    for (i32 j = 0; j < t->pexns; j++) {
+        STEPS(1);
+        exnmark(m, slots[cvslot(t->cvs[j])]);
+    }
+    m->work += t->pexns;
+}
+
 // Every frame of the activation of x whose registers are r, from the
 // innermost, paused at r->ip, to the one returning to the stub's EXIT.
 // Callers are paused at their return cells, each waiting for a callee
@@ -620,7 +634,7 @@ static void exnmarkregs(ExnMark *m, swashm_Exec *x, Regs *r)
     i64              k    = 0;
     if (ip == x->stub) {
         if (r->target) {
-            exnmarktyped(m, r->target->type, fp);
+            exnmarkparams(m, r->target->type, fp);
         }
         return;
     }

@@ -1519,6 +1519,65 @@ static void unit_patterns()
     expect(patlen(&m, -1, 9) == 9);
 }
 
+// A function type lists the slots of its traced parameters in its cvs, the
+// exnrefs' first (canontraced), as many as it counts, and they are what a
+// look at each parameter finds. The cvs are what they were but for that
+static void unit_paramslots()
+{
+    static swashm_Type sig[2*SWASHM_MAXPARAMS];
+    static u8 kind[2*SWASHM_MAXPARAMS];         // by slot: 1 traced, 2 exn
+    alignas(64) static byte mem[8<<20];
+    swashm_Arena  region = {mem, mem + countof(mem)};
+    swashm_Store *s      = swashm_newstore(&region, 0);
+    swashm_Type   some[] = {
+        SWASHM_I32, SWASHM_V128, SWASHM_FUNCREF, SWASHM_I31REF,
+        SWASHM_NULLEXTERNREF, SWASHM_ANYREF, SWASHM_EXTERNREF, SWASHM_EQREF,
+        SWASHM_STRUCTREF|SWASHM_NONNULL, SWASHM_EXNREF, SWASHM_EXNREF,
+    };
+    u64 rng = 1;
+    auto rand = [&rng](i32 n) {
+        rng = rng*0x5851f42d4c957f2dull + 0x14057b7ef767814full;
+        return (i32)((rng>>33) % (u64)n);
+    };
+    i32 bad  = 0;
+    i32 both = 0;
+    for (i32 round = 0; round < 300; round++) {
+        i32 np    = round ? rand(rand(2) ? 9 : SWASHM_MAXPARAMS+1)
+                          : SWASHM_MAXPARAMS;
+        i32 nr    = rand(9);
+        i32 few   = rand(3) ? countof(some) : 5 + rand(2);
+        i32 count[3] = {};
+        xset(kind, 0, sizeof(kind));
+        for (i32 i = 0, k = 0; i < np+nr; i++) {
+            i32 j = round ? rand(few) : i%2 ? 1 : countof(some)-1;
+            sig[i] = some[j];
+            if (i < np) {
+                kind[k] = (u8)(j>=9 ? 2 : j>=5);
+                count[kind[k]]++;
+                k += sig[i]==SWASHM_V128 ? 2 : 1;
+            }
+        }
+        CanonType *t = canonhost(s, sig, np, sig+np, nr);
+        if (!t) {
+            bad++;
+            break;
+        }
+        bad  += t->pexns!=count[2] || t->ptraced!=count[1]+count[2];
+        both += count[1] && count[2];
+        for (i32 j = 0; j < t->ptraced; j++) {
+            i32 slot = cvslot(t->cvs[j]);
+            bad += kind[slot] != (j<t->pexns ? 2 : 1);
+            kind[slot] = 0;                     // each once
+        }
+        for (i32 i = 0; i < np+nr; i++) {
+            u64 cv = t->cvs[i];
+            cvsetslot(&cv, 0);
+            bad += cv!=t->vals[i] || cvpublic(t->cvs[i])!=sig[i];
+        }
+    }
+    expect(!bad && both>50);
+}
+
 // Struct field limits: SWASHM_MAXFIELDS fields, GC_MAXSTRUCT bytes.
 static void unit_gclimits()
 {
@@ -1938,6 +1997,7 @@ static void unit_gctypes()
 {
     unit_gcdecode();
     unit_patterns();
+    unit_paramslots();
     unit_gclimits();
     unit_gcrecords();
     unit_gccanon();

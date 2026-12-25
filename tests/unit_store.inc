@@ -148,7 +148,7 @@ static u8 wextconst[] = {
 // tests together take 65 MiB of it in a Debug build (M9 merge of
 // master), so it has room to grow.
 
-static byte  unit_storepool[96<<20];
+static byte  unit_storepool[100<<20];
 static iz    unit_storeused;
 static byte  unit_storeperm[2<<20];
 static Arena unit_storepermarena;

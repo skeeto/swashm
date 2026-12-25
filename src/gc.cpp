@@ -900,6 +900,23 @@ static void gcvisitvals(GcMark *m, CanonType *t, i32 first, i32 n, u64 *slots)
     }
 }
 
+// The traced ones among t's parameters in slots, those of a call that has
+// no frame yet or of a host function. The others take no loop, since they
+// come again in every collection, and in a call that the host makes no
+// fuel pays for them (§9.5). The verifier does look at each.
+static void gcvisitparams(GcMark *m, CanonType *t, u64 *slots)
+{
+    if (m->mode == GW_VERIFY) {
+        gcvisitvals(m, t, 0, t->nparams, slots);
+        return;
+    }
+    for (i32 j = 0; j < t->ptraced; j++) {
+        STEPS(1);
+        gcvisit(m, slots + cvslot(t->cvs[j]));
+    }
+    m->roots += t->ptraced;
+}
+
 // The traced ones by pattern pat of n slots of a frame.
 static void gcvisitslots(GcMark *m, swashm_Module *mod, i32 pat, u64 *slots,
                          i32 n)
@@ -955,12 +972,12 @@ static void gcvisitframe(GcMark *m, swashm_Module *mod, Code *c, u64 *fp,
 // end of the call's slots, by its params (fix heap w2: what lies there
 // otherwise, such as a CALLI's index, read as a root, failed the heap's
 // verification). Such a call's arguments were made in a store with no GC
-// object, so hold none. A copy without a traced value isn't gone through,
-// and another's untraced values count in m->walked, but not an ENTER
-// activation's: that call is the host's, and its work would tell a
-// program's fuel who called it. Callers at their return cells wait on a
-// callee whose frame starts at the call's base, their callee's fp, k its
-// traced results by the callee's type.
+// object, so hold none. If a copy has a traced value, all of its values
+// count in m->walked, as they have since fuel version 2, though nothing
+// looks at the others now. Not an ENTER activation's: that call is the
+// host's, and its work would tell a program's fuel who called it. Callers
+// at their return cells wait on a callee whose frame starts at the call's
+// base, their callee's fp, k its traced results by the callee's type.
 static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
 {
     Cell            *ip   = r->ip;
@@ -975,7 +992,7 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
         u64       *args   = ip==y->stub ? fp : fp + ip[1].r.d;
         if (t->pslots && r->top==args+nslots+t->pslots &&
             (t->ptraced || m->mode==GW_VERIFY)) {
-            gcvisitvals(m, t, 0, t->nparams, r->top - t->pslots);
+            gcvisitparams(m, t, r->top - t->pslots);
             m->walked += ip==y->stub ? 0 : t->nparams;
         }
         k = t->ptraced;
@@ -983,7 +1000,7 @@ static void gcvisitregs(GcMark *m, swashm_Exec *y, Regs *r, b32 inprog)
     if (ip == y->stub) {
         if (!inprog && r->target) {
             CanonType *t = r->target->type;
-            gcvisitvals(m, t, 0, t->nparams, fp);
+            gcvisitparams(m, t, fp);
         }
         return;
     }
@@ -1104,7 +1121,7 @@ static void gcvisitold(GcMark *m)
 // activations have no count: one of Wasm has a frame, and the others are
 // calls that the host makes, in progress, within its
 // swashm_Config.reentry, or stopped before a first frame, one to an exec.
-// So nobody pays for the untraced parameters of those (§9.5). A minor's
+// Nor have the untraced parameters of those, which take no time. A minor's
 // (m->minor) are the frames and the host's roots,
 // then the remembered set alone: the remembered globals and tables, the
 // spans since the last collection, the payloads when exnyoung (the

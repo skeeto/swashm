@@ -1589,6 +1589,29 @@ static iz canonhostbytes(i32 nvals)
            nvals*(iz)sizeof(u64) + 8;
 }
 
+// Count a function type's traced values, and list its traced parameters'
+// slots (CV_SLOT), the exnrefs' first: one that comes after others takes
+// the place of the first of them, which goes to the end.
+static void canontraced(swashm_Store *s, CanonType *t)
+{
+    t->ptraced = t->pexns = 0;
+    t->rtraced = 0;
+    for (i32 i = 0, k = 0; t->kind==DT_FUNC && i<t->nparams+t->nresults; i++) {
+        STEPS(1);
+        u64 cv     = t->cvs[i];
+        b32 traced = cvgctraced(s, cv);
+        if (i >= t->nparams) {
+            t->rtraced += traced;
+        } else if (traced && cvtraced(cv)) {
+            cvsetslot(t->cvs + t->ptraced++, cvslot(t->cvs[t->pexns]));
+            cvsetslot(t->cvs + t->pexns++, k);
+        } else if (traced) {
+            cvsetslot(t->cvs + t->ptraced++, k);
+        }
+        k += (cv & 0xff)==VT_V128 ? 2 : 1;
+    }
+}
+
 // Register the form's group at slot, an empty one from canonslot or one
 // from canonplace, with ids from s->ntypes. The space is there.
 static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
@@ -1670,14 +1693,7 @@ static CanonType *canonnew(swashm_Store *s, CanonForm *f, u64 hash,
     }
     s->ntypes += n;
     for (i32 k = 0; k < n; k++) {       // now that byid has the whole group
-        CanonType *t = c + k;
-        t->ptraced = 0;
-        t->rtraced = 0;
-        for (i32 i = 0; t->kind==DT_FUNC && i < t->nparams+t->nresults; i++) {
-            STEPS(1);
-            i32 *count = i<t->nparams ? &t->ptraced : &t->rtraced;
-            *count += cvgctraced(s, t->cvs[i]);
-        }
+        canontraced(s, c + k);
     }
     c->same = *slot;
     *slot = c;

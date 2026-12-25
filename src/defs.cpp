@@ -1037,9 +1037,15 @@ enum : u32 {                    // object magic: "s" and three letters, LE
 //   bit 10      CV_MUT: a mutable field (M11: only in the vals of a
 //               struct or array type, whose low byte may also be a
 //               packed storage type, ST_I8 or ST_I16)
+//   bits 11-31  CV_SLOT: only in a function type's cvs, whose jth has the
+//               slot of its jth traced parameter there (canontraced),
+//               whatever type it is itself: the collectors go through
+//               those alone, and the list takes no memory, since more of
+//               it for a type would leave a nearly full region less, and
+//               a program there might then pay other fuel
 // It never mixes with swashm_Type, whose bit 9 is SWASHM_CONCRETE:
 // convert with cvpublic, cvcheck and cvfromvt (types.cpp).
-enum : u32 { CV_REC = 1u<<9, CV_MUT = 1u<<10, CV_INDEX = 32 };
+enum : u32 { CV_REC = 1u<<9, CV_MUT = 1u<<10, CV_SLOT = 11, CV_INDEX = 32 };
 
 struct CanonType {              // one canonical defined type, per store
     u32           magic;        // M_TYPE
@@ -1054,7 +1060,10 @@ struct CanonType {              // one canonical defined type, per store
     i32           nparams, nresults;    // DT_STRUCT, DT_ARRAY: the
                                         //   fields, 1 for an array; 0
     i32           pslots, rslots;   // slot counts, v128 counted twice
-    i32           ptraced, rtraced; // DT_FUNC: GC-traced params, results
+    i16           ptraced;      // DT_FUNC: GC-traced params, whose slots
+    i16           pexns;        //   the cvs list (CV_SLOT): first those
+                                //   of the pexns that are exnrefs
+    i32           rtraced;      // DT_FUNC: GC-traced results
     i32           index;        // its type index in the module that
                                 //   registered it, -1 for a host's type:
                                 //   where typeindex looks first
@@ -1066,7 +1075,8 @@ struct CanonType {              // one canonical defined type, per store
                                 //   resolved
     u64          *cvs;          // the same as types of the store, for
                                 //   cvgctraced and the like: the
-                                //   group's own by id, no CV_MUT
+                                //   group's own by id, no CV_MUT, and a
+                                //   function's traced slots (CV_SLOT)
     swashm_Type  *sig;          // the same in the public encoding, ids
                                 //   store-relative: swashm_signature's
     u64           hash;         // of the whole rec group
@@ -1094,6 +1104,18 @@ struct CanonType {              // one canonical defined type, per store
 [[maybe_unused]] static b32 cvtraced(u64 cv)
 {
     return (cv & 0xff) == HT_EXN;
+}
+
+// The slot that a cv lists (CV_SLOT), and its change.
+[[maybe_unused]] static i32 cvslot(u64 cv)
+{
+    return (i32)((u32)cv >> CV_SLOT);
+}
+
+[[maybe_unused]] static void cvsetslot(u64 *cv, i32 slot)
+{
+    u64 mask = (1ull<<CV_INDEX) - (1ull<<CV_SLOT);
+    *cv = (*cv & ~mask) | (u64)slot<<CV_SLOT;
 }
 
 struct Frame {                  // one per active Wasm call: 24 B, 12 on 32-bit
