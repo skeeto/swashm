@@ -520,6 +520,10 @@ static b32 xrefreads(Xlat *x, i32 d)
 // sorted: each node is copied at most once in its entry's life, since
 // no alias remains below it after, and the scan stops at the last
 // traced alias, so translation stays linear, as with xunalias's scan.
+// One gets a node only if its push was counted, which is when plain mode
+// made its own. Neither its local nor its type now tells: an anyref that
+// br_on_cast_fail retyped to i31ref was, and what a ref.as_non_null then
+// pushed again, still in the same local, was not.
 static void xrefmatall(Xlat *x)
 {
     Xstate *t    = x->t;
@@ -561,6 +565,10 @@ static void xrefmatall(Xlat *x)
         }
         xcopy(x, e->slot, e->local, 1);
         xrelease(x, e);
+        i32 i = x->nopd - 1 - k;
+        if (t->cnt[i+1] == (i ? t->cnt[i] : 0)) {
+            continue;
+        }
         RefNode *r = t->reftop>=0 ? t->nodes+t->reftop : 0;
         if (r && t->refnew==t->reftop && t->pats[t->reftop]<0 &&
             r->slot+r->n==e->slot) {

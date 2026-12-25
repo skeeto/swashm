@@ -2631,7 +2631,10 @@ so the region bounds all those of a store's life together (§3.5).
   cast which can't fail has made an `anyref` or `eqref` is on the stack:
   if its word looks like the handle of an exception, that stays alive. In
   version 2 it did so in plain and debug code, but not always in
-  optimized code (§11.8).
+  optimized code (§11.8);
+- the same collection, while the value of an `anyref` or `eqref` local is
+  on the stack as an `i31ref`: such a word keeps nothing alive. In version
+  2 it could in optimized code, once the local had changed (§11.8).
 
 **Regions are Wasm basic blocks.** A region is a maximal run of
 instructions entered only at its first instruction and left only at its
@@ -7447,7 +7450,12 @@ every traced type, plus:
   its value can't stay there once a cast that can't fail has made it an
   `anyref` or `eqref`: the exception collector, which may take its word
   for a handle, would see it in plain code alone. It goes to its home
-  slot and gets a node (`xrefpush`).
+  slot and gets a node (`xrefpush`). The other way round, an alias of an
+  `anyref` local gets a node when it goes home only if its push was
+  counted, by its type then (`cnt`, `xrefmatall`). A `br_on_cast_fail` to
+  `(ref i31)` retypes a value where it is, and it still counts; pushed
+  again by `ref.as_non_null` or a cast that can't fail, it is an `i31ref`
+  that never did, and plain code has no node for it.
 - **A map names no slot its own op has yet to write.** A `CHARGES` op
   stops before it writes, and the cell it starts at may be a return
   cell, whose map holds for the whole call. `BRCOPY` alone charges and
@@ -18076,3 +18084,15 @@ Additions from the review of this design, binding on implementers:
     kernels, the spec's modules or the other scripts of `tests/wast`. The
     collector can't tell by the word, and a frame's nodes don't say which
     slots are of the `exn` hierarchy. `gc/i31word.wast`, by its digests.
+  - **An `i31ref` could keep an exception alive in optimized code alone**,
+    since M11: the last one's other direction. A `br_on_cast_fail` makes
+    the value of an `anyref` local an `i31ref`, and a `ref.as_non_null` or
+    a cast that can't fail pushes it again, which plain code doesn't count
+    or give a node. In optimized code it was still an alias of the local,
+    and when the local changed it went to its slot with a node, since
+    `xrefmatall` went by the local. If its word looked like a handle, that
+    exception and all it held lived on: 312,913 units instead of 313,163
+    for a list of 500 in version 1. Now the count at the push decides. The
+    value's type when it goes home won't do: one that `br_on_cast_fail`
+    retyped and nothing pushed again counts, and has a node in plain code.
+    The `COPY` is there either way. `gc/i31alias.wast`, by its digests.
