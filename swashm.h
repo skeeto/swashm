@@ -5,10 +5,10 @@
 // a configured limit, and it can never touch host memory outside what
 // swashm was given. swashm allocates only from arenas the host hands it,
 // keeps no global state, does no I/O, and needs nothing from libc but
-// memcpy, memmove and memset (and bzero on Darwin), which compilers may
-// emit. It implements Wasm 2.0, and Wasm 3.0 features as they land,
-// each behind its own feature bit (see SWASHM_F_*). The default load
-// enables every implemented feature; SWASHM_F_V2 gives 2.0 verdicts.
+// memcpy, memmove and memset (and bzero on Darwin, __bzero for x86), which
+// compilers may emit. It implements Wasm 2.0, and Wasm 3.0 features as
+// they land, each behind its own feature bit (see SWASHM_F_*). The default
+// load enables every implemented feature; SWASHM_F_V2 gives 2.0 verdicts.
 //
 // Loading, instantiating and calling:
 //

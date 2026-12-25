@@ -76,8 +76,16 @@ link the object into the host:
 
 On i686 add `-msse2 -mfpmath=sse`, and for a shared library on ELF
 systems `-fPIC`. Never use `-ffast-math`, not even for the program
-around it: on Linux, GCC then links code that turns on flush to zero. A
-host in the house style can include `src/swashm.cpp` into its own unity
+around it: on Linux, GCC then links code that turns on flush to zero.
+
+For Windows on x86-64, some GCC builds, such as Homebrew's MinGW, make
+programs that crash if compiled for AVX, as with `-march=x86-64-v3`: they
+store 32 bytes at once on a stack aligned to 16 (GCC's bug 54412).
+swashm avoids it for itself, unless `-mmove-max` is given, but not for
+the host's own code. For that add `-mprefer-vector-width=128`. The GCC in
+w64devkit is patched, and doesn't need it.
+
+A host in the house style can include `src/swashm.cpp` into its own unity
 build (`doc/design.md` §1.3). Either way, only `swashm.h`'s names are
 global: everything else is in `namespace swashm_internal`. A host that
 links swashm may have its own types named like swashm's (an `Arena`, a
