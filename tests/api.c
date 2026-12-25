@@ -5811,6 +5811,7 @@ enum {
     RT_NEW,                         // h throws a new exception of $t
     RT_PASS,                        // calls "throw", passes on its status
     RT_SIDE,                        //   on another exec, by swashm_throw
+    RT_OVER,                        // calls "throw", throws one of $t instead
 };
 
 static struct {
@@ -5823,7 +5824,8 @@ static struct {
     int                interrupt;   // also request one before throwing
     int                rivals;      // collect both heaps at each stop
     int                calls;       // of h
-    unsigned long long exn;         // the last that h threw
+    unsigned long long exn;         // the last that h threw, or for
+                                    //   RT_OVER the nested call's
     int                stops;       // once h had returned
     long long          used;        // by the call and its resumes
 } rt;
@@ -5842,6 +5844,9 @@ static int rthost(swashm_Call *call)
     swashm_Exec  *y = rt.mode==RT_SIDE ? rt.side : call->exec;
     swashm_Result r = swashm_call(y, rt.inner, &x, 1, 0, 0);
     rt.exn = r.exn;
+    if (rt.mode == RT_OVER) {
+        return swashm_throw(call, swashm_newexn(rt.s, rt.tag, &x, 1));
+    }
     return rt.mode==RT_SIDE && r.exn ? swashm_throw(call, r.exn) : r.status;
 }
 
@@ -6051,11 +6056,11 @@ static void rethrows(unsigned flags)
     rt.interrupt = 0;
 
     // Abandoned: the exception is garbage, though not a nested call's,
-    // which is promised until the exec runs again, and the next call
-    // neither pays for the throw nor sees it
+    // which is promised until the exec runs again, even if h threw another
+    // instead, and the next call neither pays for the throw nor sees it
     r = rtcall(x, f, 6, 100000, 0, &v);
     long long whole = rt.used;
-    for (int mode = RT_NEW; mode <= RT_SIDE; mode++) {
+    for (int mode = RT_NEW; mode <= RT_OVER; mode++) {
         swashm_Val args[2] = {i32v(7), i32v(6)};
         rt.mode  = mode;
         rt.calls = 0;
@@ -6070,7 +6075,8 @@ static void rethrows(unsigned flags)
         swashm_abandon(x);
         EXPECT(swashm_resume(x).status == SWASHM_BADCALL);
         rtcollect();
-        EXPECT(!swashm_exntag(s, rt.exn) == (mode!=RT_PASS));
+        EXPECT(!swashm_exntag(s, rt.exn) ==
+               (mode!=RT_PASS && mode!=RT_OVER));
         rt.mode = RT_NEW;
         r = rtcall(x, f, 6, 100000, 0, &v);
         EXPECT(r.status==SWASHM_OK && v.as.i32==7 && rt.used==whole);

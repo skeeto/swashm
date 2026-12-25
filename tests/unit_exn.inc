@@ -317,6 +317,15 @@ static i32 euhost(swashm_Call *call)
         eu.nested  = invoke(x, eu.fptrs[eu.nested], x->r.top);
         eu.intwait = x->intwait;
         return SWASHM_OK;
+    case 10:                            // the same, but yields, once
+        if (call->resumed) {
+            eu.nested = SWASHM_OK;
+            return SWASHM_OK;
+        }
+        eu.mode   = 7;
+        eu.nested = invoke(x, eu.fptrs[eu.nested], x->r.top);
+        eu.mode   = 10;
+        return SWASHM_YIELDED;
     case 8:                             // a nested call, swallowed
         eu.nested = invoke(x, eu.fptrs[eu.nested], x->r.top);
         return SWASHM_OK;
@@ -900,6 +909,15 @@ static void unit_exnthrow()
         expect(!x->interrupt && x->intwait==0 && !x->rethrow);
         expect(x->fuel == 100000-1-1-1000);     // 500 rounds of 2
     }
+
+    // The throw that the interrupt stopped is gone with the nested call:
+    // when the host function yields, it is what the resume runs
+    eu.mode   = 10;
+    eu.nested = fu;
+    x->fuel   = 100000;
+    expect(eucall(fnest)==SWASHM_YIELDED && eu.nested==SWASHM_INTERRUPTED);
+    expect(x->state==EXEC_SUSPENDED && !x->rethrow);
+    expect(swashm_resume(x).status==SWASHM_OK && eu.nested==SWASHM_OK);
     x->slice = slice;
 
     // A rethrow at a host call that fuel can't pay stops there, its
