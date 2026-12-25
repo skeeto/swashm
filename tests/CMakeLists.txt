@@ -234,8 +234,9 @@ set_tests_properties(header-c99 header-c11 header-cxx11 header-cxx20
 
 # A C-only consumer through FetchContent (§1.6). The inner build targets
 # what this one does: a cross build passes on its toolchain file, or else
-# its system name and processor, and any flags and emulator. A native
-# build passes no system name, which would make CMake cross-compile.
+# its system name and processor, and any flags, emulator and, on macOS,
+# architectures. A native build passes no system name, which would make
+# CMake cross-compile.
 
 set(cconsumer_options
   "-DSWASHM_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
@@ -251,7 +252,7 @@ elseif(CMAKE_CROSSCOMPILING)
     "-DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}")
 endif()
 foreach(v CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS
-          CMAKE_CROSSCOMPILING_EMULATOR)
+          CMAKE_CROSSCOMPILING_EMULATOR CMAKE_OSX_ARCHITECTURES)
   if(NOT "${${v}}" STREQUAL "")
     string(REPLACE ";" "$<SEMICOLON>" value "${${v}}")
     list(APPEND cconsumer_options "-D${v}=${value}")
