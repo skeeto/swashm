@@ -18389,15 +18389,18 @@ Additions from the review of this design, binding on implementers:
     grant that `runquanta` makes in each turn isn't there: a comment tells
     who needs it, since the example is about the stops.
     `doc-embedding-run`.
-  - **`fd_pwrite` with `FDFLAGS_APPEND` depends on the system**, since
-    0.3.0, and still does: Linux's `pwrite` appends, but macOS's and
-    Windows' writes are at the offset, over what is there. Preview 1 doesn't
-    say, and the wasi-testsuite takes either; wasmtime (52, run on macOS)
-    appends. To append everywhere can be done without a race for a file that
-    the guest opened, since its position is its own. But that changes fuel
-    on macOS and Windows: such a call past the end no longer makes the file
-    reach its offset, so the next pays for the whole gap again, as on Linux.
-    Ten calls at 3,200,000 in an empty file need 1,002,564 units on Linux
-    and 102,573 on the others. With costs frozen at `SWASHM_FUELVERSION` 3,
-    it is left for a version 4 to change, and doc/wasi.md tells the
-    difference.
+  - **`fd_pwrite` with `FDFLAGS_APPEND` depended on the system**, since
+    0.3.0: Linux's `pwrite` appends, but macOS's and Windows' writes are at
+    the offset, over what is there. Preview 1 says of the flag that data is
+    "always appended to the file's end", and wasmtime and wasmer append.
+    Node, WAMR and WasmEdge leave it to the system, and wazero fails. Now it
+    appends everywhere: `os_write` got an append that keeps the position,
+    -3. A file that the guest opened has its own to put back, and on POSIX
+    a standard stream's never moves: the write goes to where `fstat` has the
+    end. Such a call no longer pays for the bytes up to its offset, since
+    it leaves none out: ten at 3,200,000 in an empty file took 1,002,564
+    units on Linux and 102,573 elsewhere, and now pay for no gap. (Elsewhere
+    the first made the file that long, so a plain write there later was free
+    of it, and now isn't.) That is `swashm-wasi`'s own price, no part of
+    `SWASHM_FUELVERSION`.
+    `wasi-test/append`, `wasi-posix`, `wasi-win32`, `wasi-unit`'s `append`.

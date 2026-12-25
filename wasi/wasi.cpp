@@ -358,7 +358,8 @@ static Handle os_open(Os *, Arena, iz dir, Str name, i32 flags);  // empty
 static void   os_close(Os *, iz h);
 static Count  os_read(Os *, Arena, iz h, Iov *, i32 n, i64 off);  // -1
 static Count  os_write(Os *, Arena, iz h, Iov *, i32 n, i64 off); // at the
-                                    // position, -2 at the end (append)
+                                    // position, -2 at the end (append), -3
+                                    // the same, but the position stays
 static Count  os_seek(Os *, iz h, i64 off, i32 whence);
 static i32    os_sync(Os *, iz h, b32 dataonly);     // EINVAL if h can't
                                     // be synced: a pipe, a file in /proc
@@ -1413,15 +1414,17 @@ static i32 fdio(Wasi *w, Mem m, Arena a, u64 *args, b32 put, b32 at)
     } else if (f->virt) {
         c = dapio(w->dap, f->virt-1, v.v, v.n, put);
     } else if (put) {
+        // APPEND ignores an offset: such a write leaves no gap to pay for
         b32 append = f->flags & FDF_APPEND;
-        i64 where  = at ? (i64)off : append ? -2 : -1;
-        e = where==-2 ? 0 : paygap(w, a, f, where);
+        i64 where  = !at ? (append ? -2 : -1)
+                   : append && f->type==FT_REG ? -3 : (i64)off;
+        e = where<-1 ? 0 : paygap(w, a, f, where);
         if (e) {
             return e;
         }
         c = os_write(w->os, a, f->h, v.v, v.n, where);
         if (c.n) {
-            // Appended, it's anywhere: Linux does that at an offset, too
+            // Appended, it's anywhere
             u64 beg = append ? 0 : at ? off : (u64)f->pos;
             u64 end = beg + (u64)c.n;
             f->end = end>f->end ? end : f->end;

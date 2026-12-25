@@ -1166,8 +1166,9 @@ static Count os_write(Os *os, Arena a, iz h, Iov *v, i32 n, i64 off)
         return r;
     }
 
-    i64 pos = 0;
-    if (off>=0 && !SetFilePointerEx((uz)h, 0, &pos, 1)) {
+    i64 pos  = 0;
+    b32 keep = off>=0 || off==-3;
+    if (keep && !SetFilePointerEx((uz)h, 0, &pos, 1)) {
         r.err = lasterr();
         return r;
     }
@@ -1175,7 +1176,7 @@ static Count os_write(Os *os, Arena a, iz h, Iov *v, i32 n, i64 off)
         for (iz done = 0; done < v[i].len;) {
             Overlapped  ov = {};
             Overlapped *at = 0;
-            if (off == -2) {
+            if (off < -1) {
                 ov.offset = ov.offsethigh = 0xffffffff;     // the end
                 at = &ov;
             } else if (off >= 0) {
@@ -1197,7 +1198,7 @@ static Count os_write(Os *os, Arena a, iz h, Iov *v, i32 n, i64 off)
         }
     }
     out:
-    if (off >= 0) {
+    if (keep) {
         SetFilePointerEx((uz)h, pos, 0, 0);
     }
     return r;

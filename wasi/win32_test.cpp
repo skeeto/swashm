@@ -301,6 +301,30 @@ static void testreplace(Os *os, Arena a, iz top, Str name)
     CHECK(!os_rmdir(os, a, top, name));
 }
 
+// Append to a file open twice, wherever the position is: it moves (-2), or
+// stays (-3).
+static void testappend(Os *os, Arena a, iz dir)
+{
+    u8  text[] = "abcdef";
+    Iov v[]    = {{text, 1}, {text+1, 2}, {text+3, 3}};
+    iz  f      = os_open(os, a, dir, "append",
+                         OS_CREAT|OS_TRUNC|OS_READ|OS_WRITE).h;
+    iz  g      = os_open(os, a, dir, "append", OS_READ|OS_WRITE).h;
+    CHECK(os_write(os, a, g, v+1, 1, -1).n == 2);
+    CHECK(os_write(os, a, f, v, 1, -2).n==1);
+    CHECK(os_seek(os, f, 0, WH_CUR).n == 3);
+    CHECK(os_seek(os, f, 1, WH_SET).n == 1);
+    CHECK(os_write(os, a, f, v, 3, -3).n == 6);
+    CHECK(os_seek(os, f, 0, WH_CUR).n == 1);
+    u8  got[16] = {};
+    Iov all     = {got, countof(got)};
+    CHECK(os_read(os, a, g, &all, 1, 0).n == 9);
+    CHECK(!memcmp(got, "bcaabcdef", 9));
+    os_close(os, f);
+    os_close(os, g);
+    CHECK(!os_unlink(os, a, dir, "append"));
+}
+
 // Remove one of a file's two names while the file is open, marked read-only
 // or not. With POSIX semantics the name is free at once.
 static void testremove(Os *os, Arena a, iz dir)
@@ -433,6 +457,7 @@ int main(int argc, char **argv)
     } else {
         iz dir = os_mount(&os, a, ".").h;
         testrename(&os, a, dir);
+        testappend(&os, a, dir);
         testreplace(&os, a, dir, "replace");
         testremove(&os, a, dir);
         for (like = LIKE_1803; like <= LIKE_FAT; like++) {

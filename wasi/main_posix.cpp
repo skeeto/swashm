@@ -442,7 +442,27 @@ static Count os_read(Os *os, Arena a, iz h, Iov *v, i32 n, i64 off)
 
 static Count os_write(Os *os, Arena a, iz h, Iov *v, i32 n, i64 off)
 {
-    Count         r   = {};
+    Count r = {};
+    if (off==-3 && h<3) {
+        // Others share a stream's position: never move it, even for a
+        // moment. As for -2, one may write between the two calls
+        struct stat st;
+        if (fstat((i32)h, &st)) {
+            r.err = wasierr(errno);
+            return r;
+        }
+        off = st.st_size;
+    } else if (off == -3) {
+        // Only Linux has pwrite heed O_APPEND, against POSIX
+        off_t pos = lseek((i32)h, 0, SEEK_CUR);
+        if (pos < 0) {
+            r.err = wasierr(errno);
+            return r;
+        }
+        r = os_write(os, a, h, v, n, -2);
+        lseek((i32)h, pos, SEEK_SET);
+        return r;
+    }
     struct iovec *iov = sysiov(&a, v, n);
     Stream       *s   = h<3 && off<0 ? os->stdio+h : 0;
     if (s && s->how[1]==HOW_ASK) {

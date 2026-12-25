@@ -96,7 +96,6 @@ struct Os {
     i32    syncerr;                 // os_sync's result, but for a pipe
     i32    nsyncs;                  // calls of it, and whether the last was
     b32    dataonly;                //   for the data alone
-    b32    linuxappend;             // OS_APPEND appends at an offset, too
     i32    nasked;                  // calls of os_stat and os_seek
     i64    wrote;                   // what os_write and os_truncate did, in
                                     //   fuel: a unit per iovec and per 32
@@ -331,9 +330,14 @@ static Count os_write(Os *os, Arena, iz h, Iov *v, i32 n, i64 off)
         r.err = E_BADF;
         return r;
     }
-    b32 append = o->flags&OS_APPEND && (off<0 || os->linuxappend);
-    i64 pos    = f->pipe || off==-2 || append ? f->len
-               : off<0 ? o->pos : off;
+    b32 append = o->flags & OS_APPEND;
+    if (append && off>=0 && f->type==FT_REG && !f->pipe) {
+        __builtin_trap();           // systems differ on where that goes
+    } else if (off==-3 && (!append || f->type!=FT_REG)) {
+        __builtin_trap();           // a device may well mind its offset
+    }
+    i64 pos   = f->pipe || off<-1 || append ? f->len
+              : off<0 ? o->pos : off;
     i64 total = 0;
     for (i32 i = 0; i < n; i++) {
         total += v[i].len;
@@ -349,7 +353,7 @@ static Count os_write(Os *os, Arena, iz h, Iov *v, i32 n, i64 off)
     }
     f->len  = pos>f->len ? (iz)pos : f->len;   // at most FILEMAX
     f->mtim = os->clock;
-    if (off < 0) {
+    if (off==-1 || off==-2) {
         o->pos = pos;
     }
     r.n = total;
@@ -2468,10 +2472,9 @@ static void testgrowth(Fixture *t)
 
     // Any calls in any order, through both: the same as if each asked for
     // the file's size and its own position. Half the time a debugger has
-    // made the fuel unlimited. The second time, appending is as on Linux
+    // made the fuel unlimited
     u64 rng = 1;
     for (i32 i = 0; i < 100000; i++) {
-        os->linuxappend = i >= 50000;
         Fd   *d      = t->w->fds + (roll(&rng, 2) ? a : b);
         Open *h      = gethandle(os, d->h);
         u32   fd     = (u32)(d - t->w->fds);
@@ -2495,7 +2498,7 @@ static void testgrowth(Fixture *t)
         case 3: case 4:
             fn     = fdpwrite;
             x[2]   = off;
-            to     = off;
+            to     = d->flags&FDF_APPEND ? 0 : off;
             iovecs = 1;
             break;
         case 5: case 6: case 7:
@@ -2591,6 +2594,45 @@ static void testgrowth(Fixture *t)
     s[2].pos = s[1].pos;
     expect(price(t, fdwrite, 2, IOV, 1, OUT), 101);
     expect(os->stdio[1]->len, 3207+2+3200+1);
+}
+
+// With APPEND, a write at an offset goes to the end too and leaves the
+// position as it was. It leaves no gap, so pays for none.
+static void testappend(Fixture *t)
+{
+    Mount   mounts[] = {{"/mount", "/", 0}};
+    Options o        = {};
+    o.mounts  = mounts;
+    o.nmounts = countof(mounts);
+    filestreams(t, &o);
+    st32(t->m.base+IOV+0, BUF);
+    st32(t->m.base+IOV+4, putstr(t, BUF, "text"));
+    u32 fds[] = {1, 0};
+    expect(wopen(t, 3, "file", 0, 0, R_FILE, 0, fds+1), 0);
+    for (iz i = 0; i < countof(fds); i++) {
+        u32   fd = fds[i];
+        Open *h  = gethandle(t->os, t->w->fds[fd].h);
+        expect(simplefd(t, fdfilestatsetsize, fds[1], 0, 0, 0), 0);
+        h->node->len = 0;
+        h->pos       = 1;
+        expect(setflags(t, fd, FDF_APPEND), 0);
+        expect(price(t, fdpwrite, fd, IOV, 1, 0), 1);
+        expect(price(t, fdpwrite, fd, IOV, 1, 2), 1);
+        expect(price(t, fdpwrite, fd, IOV, 1, 8+320), 1);
+        expect(h->node->len, 12);
+        expect(h->pos, 1);
+        expect(setflags(t, fd, 0), 0);
+        expect(price(t, fdpwrite, fd, IOV, 1, 0), 1);
+        expect(h->node->len, 12);
+        expect(price(t, fdpwrite, fd, IOV, 1, 12+320), 1+10);
+        expect(h->node->len, 12+320+4);
+    }
+
+    // Not so a device, where the system decides
+    u32 null;
+    mknode(t->os, "mount/null", FT_CHAR, {});
+    expect(wopen(t, 3, "null", 0, 0, R_FILE, FDF_APPEND, &null), 0);
+    expect(price(t, fdpwrite, null, IOV, 1, 320), 1);
 }
 
 static void testmisc(Fixture *t)
@@ -4179,6 +4221,7 @@ int main()
         {"iovs",     testiovs},
         {"bytes",    testbytes},
         {"growth",   testgrowth},
+        {"append",   testappend},
         {"misc",     testmisc},
         {"options",  testoptions},
         {"dap",      testdap},

@@ -68,7 +68,6 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         o.nmounts = countof(mounts);
         filestreams(t, &o);
     }
-    t->os->linuxappend = !!(size & 2);
     u32 p = DICT;
     for (iz i = 0; i < countof(dictionary); i++) {
         offsets[i] = p;

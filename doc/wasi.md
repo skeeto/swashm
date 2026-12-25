@@ -111,9 +111,10 @@ What a mount does not protect against:
     standard stream there, and the flags it sets on that one are the
     shell's too. If `/dev` isn't mounted read-only, it can also open the
     directory of a `-r` mount there, and change what's in it. What it
-    opens there also shares its position with the original. So a seek in
-    one and a write to the other let a file grow without fuel (`-f`)
-    paying for it.
+    opens there also shares its position with the original, and doesn't
+    append though opened with `FDFLAGS_APPEND`. So a seek in one and a
+    write to the other, or a seek and an appending write in one, let a file
+    grow without fuel (`-f`) paying for it.
   - On Linux, `/proc/self` has its environment and its memory, which a
     program can write to if `/proc` isn't mounted read-only.
 
@@ -324,18 +325,14 @@ The adapter's own exit status is 0 unless it couldn't start.
 
 ## Platform notes
 
-**Where systems differ:**
-- `fd_pwrite` to a file that the program opened with `FDFLAGS_APPEND`, or
-  gave that flag, does what the system's own call does. Linux ignores the
-  offset and appends. macOS and Windows write at the offset, over what is
-  there. Preview 1 doesn't say which is right. `fd_write` appends on all.
-  - The call pays for a gap from the file's end to its offset (`-f`,
-    [above](#exit-status)), though Linux leaves none. The file isn't longer
-    for it there, so the next such call pays again: a program that makes
-    many needs more fuel on Linux.
-  - On a standard stream, a flag that the program set changes nothing for
-    `fd_pwrite`, on Linux too. On POSIX, a stream that was opened to append
-    refuses the call with `ESPIPE` ([above](#mounts-are-airtight)).
+**Everywhere:**
+- A file's descriptor with `FDFLAGS_APPEND` appends whichever call writes,
+  as preview 1 defines the flag ("always appended to the file's end"):
+  `fd_pwrite` ignores its offset and leaves the position alone. Linux's
+  `pwrite` and wasmtime do the same, but some hosts write at the offset,
+  as on macOS. Two exceptions, both [above](#mounts-are-airtight): files
+  opened in macOS's `/dev/fd`, and on POSIX a standard stream that was
+  opened to append, which refuses `fd_pwrite` with `ESPIPE`.
 
 **POSIX:**
 - SIGPIPE is ignored, so a write to a closed pipe is `EPIPE`.
@@ -355,7 +352,7 @@ The adapter's own exit status is 0 unless it couldn't start.
     long write takes what there is room for.
   - Without `NONBLOCK` it waits, even on a stream that another program
     left non-blocking.
-  - With `APPEND`, a write to a file seeks to its end first, so another
+  - With `APPEND`, a write to a file finds its end first, so another
     program's write can come between. A stream opened to append, as `>>`
     does, has no such gap, and its `APPEND` is always set.
 - When a program closes its standard input or output, whoever has the
@@ -453,7 +450,7 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 |---|---|
 | `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, standard streams, `fd_readdir`, the fuel for calls, options, DAP sessions |
 | `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, rights, ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
-| `wasi-posix` | `wasi/posix_test.cpp`: the POSIX layer called directly, on a system whose syncs can fail (not on Windows) |
+| `wasi-posix` | `wasi/posix_test.cpp`: the POSIX layer called directly, on a system whose syncs can fail, and whose seeks are counted (not on Windows) |
 | `wasi-win32` | `wasi/win32_test.cpp`: the Windows layer called directly, for what no program can set up (only on Windows) |
 | `wasi-win32-share` | the renames of that test on a network share, `\\localhost\C$` for drive C. It is skipped where that can't be opened, as without an administrator's rights |
 | `wasi-test/NAME` | `wasi/tests/NAME.json`: our own programs, in C and WAT, built by `wasi/tests/build.sh`, with the `.wasm` committed |
