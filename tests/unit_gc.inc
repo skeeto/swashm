@@ -1877,8 +1877,9 @@ static void unit_gchostileminor()
             expect(words[i]);
         }
         u64 ext = g->view.ext;
+        u64 ng  = (ext - GC_PAD)/GC_GRAIN;
         g->view.old = gurand(2) ? words[gurand((u64)n)]     // an edge
-                                : GC_PAD + GC_GRAIN*gurand((ext-GC_PAD)/GC_GRAIN);
+                                : GC_PAD + GC_GRAIN*gurand(ng);
         for (i32 k = (i32)gurand(20); k > 0; k--) {
             u64 at = GC_PAD + 4 + 4*gurand((ext - GC_PAD)/4);
             u32 v  = 0;
