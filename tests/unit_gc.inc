@@ -1326,8 +1326,9 @@ static void unit_gcxlog()
 
 // The remembered set beyond the buffer (§11.8): globals and tables by
 // flag and list, young spans, exception payloads; gcverify's barrier
-// invariant on each; the lists' growth with their registries, and a
-// failed second allocation in gcroot
+// invariant on each, and on an old object's fields, which are in the
+// buffer; the lists' growth with their registries, and a failed second
+// allocation in gcroot
 static void unit_gcremembered()
 {
     swashm_Exec  *x = guexec();
@@ -1361,6 +1362,41 @@ static void unit_gcremembered()
     guminor(x);
     expect(!g->nremglobals && !g->nremtables);
     expect(!gls[0]->remembered && !(tbs[0]->flags & TABLE_REMEMBERED));
+
+    // A young word in an old object's field, stored without the barrier,
+    // needs the field's entry, and as the kind that it is, unless the
+    // buffer has overflowed
+    i32 ro = gchold(s, gubumpnode(x, 1, 0));
+    guminor(x);
+    u64 o = gcheld(s, ro);
+    u64 y = gubumpnode(x, 2, 0);
+    gcleave(x);
+    expect(gcverify(s) && !g->nsb);
+    for (u32 ext = 0; ext < 2; ext++) {
+        u64 off   = ext ? GU_EXT : GU_NEXT;
+        u32 entry = (u32)(o - off) | (ext ? GC_SBEXTERN : 0);
+        if (ext) {
+            guset64(s, o, off, y);
+        } else {
+            guset32(s, o, off, (u32)y);
+        }
+        expect(!gcverify(s));
+        g->nsb = 1;
+        gcstore32(gcsbentry(g, 0), entry ^ GC_SBEXTERN);
+        expect(!gcverify(s));
+        gcstore32(gcsbentry(g, 0), entry);
+        expect(gcverify(s));
+        g->nsb    = 0;
+        g->sbover = 1;
+        expect(gcverify(s));
+        g->sbover = 0;
+        guset64(s, o, GU_EXT, 0);
+        guset32(s, o, GU_NEXT, 0);
+        expect(gcverify(s));
+    }
+    gcdrop(s, ro);
+    gcenter(x);
+    guminor(x);
 
     // A young word in a global or table needs remembering
     expect(gubumpnode(x, 1, 0));            // dies
