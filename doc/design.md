@@ -2626,7 +2626,12 @@ so the region bounds all those of a store's life together (§3.5).
   translation (§11.8);
 - a collection of exceptions, loaded without `SWASHM_F_GC`, while a call
   is stopped at a branch: in version 2 optimized code could keep alive
-  there what plain code had let go (§11.8).
+  there what plain code had let go (§11.8);
+- a collection of exceptions, in a GC module, while an `i31ref` that a
+  cast which can't fail has made an `anyref` or `eqref` is on the stack:
+  if its word looks like the handle of an exception, that stays alive. In
+  version 2 it did so in plain and debug code, but not always in
+  optimized code (§11.8).
 
 **Regions are Wasm basic blocks.** A region is a maximal run of
 instructions entered only at its first instruction and left only at its
@@ -7220,8 +7225,9 @@ tagged words, so a plain store keeps M10's verdicts on odd words.
   words, extern words and exnref handles in the same span, and the GC
   collector never touches a function or exception. The exception
   collector's `exnget` may accept an i31 word as a handle and keep an
-  exception alive one collection longer: harmless, as M10's
-  conservative spans.
+  exception alive while it is there, as M10's conservative spans may.
+  The program can't tell, but a collection pays for what it finds alive,
+  so both translations must show it the same i31 words (aliases, below).
 
 **Objects and layouts.**
 - A header: the type's record offset in the store's table (bits 0-27;
@@ -7437,7 +7443,11 @@ every traced type, plus:
   materialized (a `local.set` or `local.tee` of it, a block boundary,
   a call's arguments), every pending alias of a traced local is
   materialized with it, so the node stack is rebuilt once, from the
-  deepest, and stays in operand order.
+  deepest, and stays in operand order. An `i31ref` local isn't traced, so
+  its value can't stay there once a cast that can't fail has made it an
+  `anyref` or `eqref`: the exception collector, which may take its word
+  for a handle, would see it in plain code alone. It goes to its home
+  slot and gets a node (`xrefpush`).
 - **A map names no slot its own op has yet to write.** A `CHARGES` op
   stops before it writes, and the cell it starts at may be a return
   cell, whose map holds for the whole call. `BRCOPY` alone charges and
@@ -18054,3 +18064,15 @@ Additions from the review of this design, binding on implementers:
     costs a compiler's code with exnrefs isn't measured. Writing before
     the charge won't do: a resume runs the instruction again, and would
     add twice. `test_stopkeep`.
+  - **An `i31ref` could keep an exception alive in plain code alone**,
+    since M11. Its word may look like the handle of an exception, 999's
+    like the 500th's, and once it is an `anyref` a collection of
+    exceptions looks at it. After a cast that can't fail, optimized code
+    left the value in its `i31ref` local as if that were traced, with no
+    node, so the exception and all it held died there, and the fuel
+    differed: 320,798 units instead of 325,627 for two lists of 500 in
+    version 1. Now only an alias of a traced local goes without a node
+    (`xrefpush`), at a `COPY` for each such cast: none in the bench
+    kernels, the spec's modules or the other scripts of `tests/wast`. The
+    collector can't tell by the word, and a frame's nodes don't say which
+    slots are of the `exn` hierarchy. `gc/i31word.wast`, by its digests.

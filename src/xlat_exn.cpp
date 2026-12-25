@@ -277,7 +277,9 @@ static void xrefgroup(Xlat *x, i32 base, i32 type, b32 results)
 // first, as in plain mode, where it is already a temp, so both modes
 // build the same nodes. In a GC module an alias of a traced local gets
 // none: its value lives in the local, which reflocals traces, and the
-// count says it is there.
+// count says it is there. An alias of another goes home too: an elided
+// cast made its i31ref an anyref, whose word the exception collector may
+// take for a handle, so both modes must show it that word.
 static void xrefpush(Xlat *x, Operand *e)
 {
     Xstate *t = x->t;
@@ -301,7 +303,7 @@ static void xrefpush(Xlat *x, Operand *e)
     if (!traced || t->dead || c->unreachable || c->dead || x->err->status) {
         return;
     }
-    if (t->gc && e->kind==E_LOCAL) {
+    if (t->gc && e->kind==E_LOCAL && t->tslot && t->tslot[e->local]) {
         if (!t->mapping) {
             xrefbackfill(x);
         }
