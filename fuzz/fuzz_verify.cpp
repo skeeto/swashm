@@ -33,7 +33,8 @@
 //     rejects a longer function with none (xfinish reports OOM first);
 //   - verify changes nothing it reads.
 // Accepted variants, linked into the module in place of the function's
-// IR (every Code's IR copied, in order, so codeat still works), then run:
+// IR (every Code's IR copied, in order, and codeat's index made anew),
+// then run:
 // instantiated in a fresh store and every exported function called with
 // zero arguments, little fuel, and the chaos hook scribbling on slots.
 // Any outcome but a crash or a sanitizer report passes. Inputs over 64 KiB
@@ -1482,7 +1483,7 @@ static void fvchaos(void *ctx, unsigned long long *slots, int nslots)
 
 // Link variant v of code k into the module, every Code's IR copied in
 // order, instantiate it and call each exported function. Restores the
-// module's Codes afterwards.
+// module's Codes, and codeat's index of them, afterwards.
 static void fvrun(swashm_Module *m, i32 k, Code *v, u64 seed)
 {
     i32   ncodes = m->nfuncs - m->nfuncimports;
@@ -1491,6 +1492,8 @@ static void fvrun(swashm_Module *m, i32 k, Code *v, u64 seed)
         return;
     }
     memcpy(saved, m->codes, (uz)ncodes*sizeof(Code));
+    u32 *codeidx   = m->codeidx;
+    i32  codeshift = m->codeshift;
 
     Arena a   = {fv.region, fv.region + fv.nregion};
     b32   fit = 1;
@@ -1504,7 +1507,8 @@ static void fvrun(swashm_Module *m, i32 k, Code *v, u64 seed)
             m->codes[i].ir = ir;
         }
     }
-    if (fit) {
+    m->codeidx = 0;                         // it knew the IR as loaded
+    if (fit && codeindex(m, &a)) {
         void *const *labels = 0;
         run(0, &labels);
         linkcode(m, m->codes+k, labels, 0);
@@ -1549,6 +1553,8 @@ static void fvrun(swashm_Module *m, i32 k, Code *v, u64 seed)
         }
     }
     memcpy(m->codes, saved, (uz)ncodes*sizeof(Code));
+    m->codeidx   = codeidx;
+    m->codeshift = codeshift;
 }
 
 
