@@ -6438,6 +6438,142 @@ static void test_hostret(void)
         hostrets(SWASHM_LOAD_DEBUG);
     }
 }
+
+// A collection of the exceptions that the host made and dropped comes as
+// a host function returns and as an outermost call starts, when what the
+// function returns or the call is passed is in no frame yet. Each is a
+// root by its type there, here an exnref and an object whose exnref field
+// alone holds the exception, of a type in the function type's own rec
+// group. exnroots.wat, from wasm-tools 1.264 (parse, strip --all):
+//  (rec
+//    (type $g (struct (field (mut exnref))))
+//    (type $f (func (result (ref null $g) v128 exnref)))
+//    (type $p (func (param (ref null $g) v128 exnref) (result i32))))
+//  (import "env" "h" (func $h (type $f)))
+//  (tag $t (export "t") (param i32))
+//  (func $code (param exnref) (result i32)
+//    (block $c (result i32)
+//      (try_table (catch $t $c) (throw_ref (local.get 0)))
+//      (unreachable)))
+//  (func $sum (export "sum") (type $p)
+//    (i32.add (call $code (struct.get $g 0 (local.get 0)))
+//             (call $code (local.get 2))))
+//  (func (export "run") (result i32)
+//    (call $sum (call $h)))
+//  (func (export "make") (param i32) (result (ref null $g))
+//    (struct.new $g
+//      (block $c (result exnref)
+//        (try_table (catch_all_ref $c) (throw $t (local.get 0)))
+//        (unreachable))))
+static unsigned char exnrootswasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x29, 0x05, 0x4e,
+    0x03, 0x5f, 0x01, 0x69, 0x01, 0x60, 0x00, 0x03, 0x63, 0x00, 0x7b, 0x69,
+    0x60, 0x03, 0x63, 0x00, 0x7b, 0x69, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00,
+    0x60, 0x01, 0x69, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x7f,
+    0x01, 0x63, 0x00, 0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x68,
+    0x00, 0x01, 0x03, 0x05, 0x04, 0x04, 0x02, 0x05, 0x06, 0x0d, 0x03, 0x01,
+    0x00, 0x03, 0x07, 0x18, 0x04, 0x01, 0x74, 0x04, 0x00, 0x03, 0x73, 0x75,
+    0x6d, 0x00, 0x02, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x03, 0x04, 0x6d, 0x61,
+    0x6b, 0x65, 0x00, 0x04, 0x0a, 0x3d, 0x04, 0x10, 0x00, 0x02, 0x7f, 0x1f,
+    0x40, 0x01, 0x00, 0x00, 0x00, 0x20, 0x00, 0x0a, 0x0b, 0x00, 0x0b, 0x0b,
+    0x0f, 0x00, 0x20, 0x00, 0xfb, 0x02, 0x00, 0x00, 0x10, 0x01, 0x20, 0x02,
+    0x10, 0x01, 0x6a, 0x0b, 0x06, 0x00, 0x10, 0x00, 0x10, 0x02, 0x0b, 0x13,
+    0x00, 0x02, 0x69, 0x1f, 0x40, 0x01, 0x03, 0x00, 0x20, 0x00, 0x08, 0x00,
+    0x0b, 0x00, 0x0b, 0xfb, 0x00, 0x00, 0x0b,
+};
+
+static struct {
+    swashm_Store      *s;
+    swashm_Tag        *tag;
+    swashm_Func       *make;
+    unsigned long long dropped;     // the last of them
+    int                drops;
+} er;
+
+// An object that holds an exception of 7, a v128, and an exception of 9,
+// then er.drops exceptions that nothing keeps.
+static void ermake(swashm_Exec *x, swashm_Val *vals)
+{
+    swashm_Val seven = i32v(7);
+    swashm_Val nine  = i32v(9);
+    EXPECT(swashm_call(x, er.make, &seven, 1, vals, 1).status == SWASHM_OK);
+    vals[1] = typed(SWASHM_V128);
+    vals[2] = typed(SWASHM_EXNREF);
+    vals[2].as.ref = swashm_newexn(er.s, er.tag, &nine, 1);
+    EXPECT(vals[0].as.ref && vals[2].as.ref);
+    for (int i = 0; i < er.drops; i++) {
+        er.dropped = swashm_newexn(er.s, er.tag, &nine, 1);
+        EXPECT(er.dropped);
+    }
+}
+
+static int erhost(swashm_Call *call)
+{
+    swashm_Val vals[3];
+    ermake(call->exec, vals);
+    call->slots[0] = vals[0].as.ref;
+    call->slots[1] = 0;
+    call->slots[2] = 0;
+    call->slots[3] = vals[2].as.ref;
+    return SWASHM_OK;
+}
+
+static void exnroots(unsigned flags)
+{
+    swashm_Arena      scratch = {0, 0};
+    swashm_Str        input   = {exnrootswasm, COUNT(exnrootswasm)};
+    swashm_LoadConfig lconf;
+    memset(&lconf, 0, sizeof(lconf));
+    lconf.flags = flags;
+    swashm_Module *m   = swashm_load(&perm, scratch, input, &lconf).module;
+    swashm_Arena   mem = heapregion(8<<20);
+    swashm_Arena   reg = mem;
+    swashm_Store  *s   = swashm_newstore(&reg, 0);
+    swashm_Exec   *x   = s ? swashm_newexec(s, 0) : 0;
+    EXPECT(m && x);
+    if (!m || !x) {
+        free(mem.beg);
+        return;
+    }
+    swashm_Extern h = ext(SWASHM_EXTERN_FUNC,
+                          swashm_newfunc(s, swashm_importtype(s, m, 0),
+                                         erhost, 0));
+    swashm_Result r = swashm_instantiate(x, m, &h, 1);
+    EXPECT(r.status == SWASHM_OK);
+    if (r.status) {
+        free(mem.beg);
+        return;
+    }
+    memset(&er, 0, sizeof(er));
+    er.s    = s;
+    er.tag  = swashm_export(r.instance, S("t")).as.tag;
+    er.make = exportfunc(r.instance, "make");
+    swashm_Func *run = exportfunc(r.instance, "run");
+    swashm_Func *sum = exportfunc(r.instance, "sum");
+    for (int k = 0; k < 4; k++) {
+        swashm_Val vals[3];
+        swashm_Val v = i32v(0);
+        er.drops = k&1 ? 2500 : 1;      // enough to collect, or not
+        if (k < 2) {
+            r = swashm_call(x, run, 0, 0, &v, 1);
+        } else {
+            ermake(x, vals);
+            vals[0].type = swashm_signature(swashm_functypeof(sum)).params[0];
+            r = swashm_call(x, sum, vals, 3, &v, 1);
+        }
+        EXPECT(r.status==SWASHM_OK && v.as.i32==7+9);
+        EXPECT((swashm_exntag(s, er.dropped) == 0) == (k&1));
+    }
+    free(mem.beg);
+}
+
+static void test_exnroots(void)
+{
+    if (swashm_gcbytes(0, 0, 0) > 0) {
+        exnroots(0);
+        exnroots(SWASHM_LOAD_DEBUG);
+    }
+}
 #endif
 
 #if SWASHM_API_EXEC
@@ -14182,6 +14318,7 @@ int main(void)
     test_search();
     test_rethrow();
     test_hostret();
+    test_exnroots();
     test_m11();
     test_m11cage();
     test_m11mix();
