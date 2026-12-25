@@ -2596,6 +2596,14 @@ static u64 valbits(swashm_Val v)
     return (u64)v.as.i64;
 }
 
+// hostreenter's result when it makes no call
+[[maybe_unused]]
+static int nocall(swashm_Call *c)
+{
+    c->slots[0] = 0xffffffff;
+    return SWASHM_OK;
+}
+
 // Call the export picked by the argument, on the side exec or the
 // caller's, with arguments made from it; return a hash of the results.
 // §2.2: a stop suspends an exec only in its bottom activation, so the
@@ -2606,7 +2614,8 @@ static u64 valbits(swashm_Val v)
 // so (swashm_resume while the caller's exec runs, §2.2). Any other
 // stop on the side becomes a trap, the side abandoned first when
 // suspended, or every later reentry on it would be BADCALL; other
-// failures pass through.
+// failures pass through, a stop on the caller's exec too, so the argument
+// stays in its slot until the call has completed (swashm_Call).
 [[maybe_unused]]
 static int hostreenter(swashm_Call *c)
 {
@@ -2614,10 +2623,9 @@ static int hostreenter(swashm_Call *c)
     enum { RESUMES = 2, REFUEL = SIDEFUEL/4 };
     Host *h   = (Host *)c->user;
     u32   arg = (u32)c->slots[0];
-    c->slots[0] = 0xffffffff;
     swashm_Instance *inst = c->caller;
     if (!inst || swashm_instancestate(inst)!=SWASHM_READY) {
-        return SWASHM_OK;
+        return nocall(c);
     }
     swashm_Module *m  = swashm_moduleof(inst);
     swashm_Size    ne = swashm_exportcount(m);
@@ -2626,7 +2634,7 @@ static int hostreenter(swashm_Call *c)
         nf += swashm_exportinfo(m, i).type.kind == SWASHM_EXTERN_FUNC;
     }
     if (!nf) {
-        return SWASHM_OK;
+        return nocall(c);
     }
     i32 k = (i32)(arg % (u32)nf);
     swashm_Func *f = 0;
@@ -2644,7 +2652,7 @@ static int hostreenter(swashm_Call *c)
         if (isgcconc(inst, t) || (h->give && isgcval(t))) {
             args[i].as.ref = gcarg(h, inst, t, (i32)(arg >> 4*i & 7));
             if (!args[i].as.ref && (t & SWASHM_NONNULL)) {
-                return SWASHM_OK;           // RECFUNCS: nothing to pass
+                return nocall(c);           // RECFUNCS: nothing to pass
             }
         } else if (isfuncval(t)) {          // null unless non-null
             args[i].as.func = funcarg(inst, t, -1);
@@ -3015,10 +3023,11 @@ static swashm_HostFunc exnhostfuncs[NXHOSTS] = {
 // The echoes (echospecs, RECFUNCS), whose results are their arguments,
 // so the slots as they are. They collect like any host function, and as
 // for hostrefs, that moves what the arguments name: rooted across it,
-// they go back as they are now. But one that yields after it leaves null
-// in their slots instead. What the rerun finds there, and returns, is
-// then swashm's own doing: the copy it keeps of a call's arguments, which
-// the collector updates by the function's type.
+// they go back as they are now. But one that yields after it leaves its
+// slots alone, as a host function that stops must (swashm_Call), stale
+// words and all. What the rerun finds there, and returns, is then swashm's
+// own doing: the copy it keeps of a call's arguments, which the collector
+// updates by the function's type.
 [[maybe_unused]]
 static int hostecho(swashm_Call *c)
 {
@@ -3039,7 +3048,9 @@ static int hostecho(swashm_Call *c)
     b32 yield = h->yields && !h->depth && !c->resumed;
     for (i32 k = 0; k < countof(roots); k++) {
         if (roots[k]) {
-            c->slots[k] = yield ? 0 : swashm_rootget(h->store, roots[k]);
+            if (!yield) {
+                c->slots[k] = swashm_rootget(h->store, roots[k]);
+            }
             swashm_unroot(h->store, roots[k]);
         }
     }

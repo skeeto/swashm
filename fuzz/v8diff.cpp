@@ -111,11 +111,6 @@
 // the signature names a type of the module's. That must fail to link, and
 // then the import gets its own type (relink).
 //
-// One thing of smith's harness would show as a difference:
-//   - an echo that yields leaves null where its arguments were. swashm puts
-//     back what a collection can move, and promises no more, so no i31ref.
-//     A module that imports an echo of one runs without yields (echoesi31).
-//
 // What the modules lack: fields of GC types that aren't nullable, which
 // smith never makes; v128 operands and host references in constant
 // expressions; functions of the maker's among its values; and host
@@ -2542,22 +2537,6 @@ static void saystate(Text *t, Run *r, Module *m, b32 ok)
     }
 }
 
-// Whether an echo has an i31ref parameter. When smith's (hostecho) yields,
-// it leaves null in its arguments' slots, for the rerun to find what
-// swashm puts back. But that is only what a collection may have moved,
-// never an i31: the host may not write one and then stop (swashm_Call).
-static b32 echoesi31(Module *m)
-{
-    b32 r = 0;
-    for (i32 i = 0; i < m->nhosts; i++) {
-        Type *t = m->types + m->hosttype[i];
-        for (i32 k = 0; m->hosts[i]>=EHBASE && k<t->np; k++) {
-            r |= t->p[k] == T_I31REF;
-        }
-    }
-    return r;
-}
-
 // Run the module's calls in one mode, on region block slot, and say what
 // came of them, as v8diff.mjs reads it: JSON, but for the mode's name.
 // False when it ran out of something, and then the rest is missing.
@@ -2577,7 +2556,7 @@ static b32 runmode(Text *t, Module *m, Plan *plan, Bytes wasm, Bytes maker,
     RunConfig rc   = {};
     rc.sameexec = below(&s, 2) ^ slot;      // the modes differ in these too
     rc.collect  = below(&s, 2) ^ slot;
-    rc.yields   = !echoesi31(m);
+    rc.yields   = 1;
     rc.fuel     = fuel;
     rc.sidefuel = fuel;
     rc.gc       = mode->gc && m->ngc;

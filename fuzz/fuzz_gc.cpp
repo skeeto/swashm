@@ -141,7 +141,8 @@
 // see it: a payload, and a call's arguments at its entry, each also of a
 // non-null type alone; a host function's, while it runs and when it runs
 // again; a young value thrown; and an object that leads from a payload to
-// another exception, in the joint mark of both heaps. shape-brcopy* find
+// another exception, in the joint mark of both heaps. echo-i31 has an echo
+// of an i31ref that yields, once a false alarm. shape-brcopy* find
 // a fused br whose map names a slot too early, the second by fuel alone;
 // shape-set a br fused with the copy of a local.set before it, whose map
 // lacks the slot copied from; and shape-clash-* each of the fusions that

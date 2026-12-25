@@ -5235,10 +5235,7 @@ function and offset.
 - **Plain types for imports.** An echo or a tag in the GC types' rec group
   whose signature names none of the module's types first gets a type that
   isn't its own (`RunConfig.plaintypes`). That must fail to link, and then
-  it gets its own. smith's echo functions leave null in place of their
-  arguments when they yield. swashm puts back only what a collection can
-  move, and promises nothing (`swashm_Call`), so a module that imports an
-  echo of an `i31ref` runs without yields.
+  it gets its own.
 - **V8's optimizing compiler** runs only when asked for (`--no-liftoff`),
   and then alone. It misplaces a `throw_ref` of null and a host function's
   call, so their places aren't compared. And in 14.6, on arm64, it has a
@@ -18421,3 +18418,13 @@ Additions from the review of this design, binding on implementers:
     get from `swashm_importtype`, all 1,139 link, and one that doesn't is
     a fault. `v8diff` still offers the wrong type first, which must not
     link.
+  - **A false alarm of `fuzz_gc`**: smith's echo functions wrote null over
+    their arguments and then yielded, so that the rerun would show what
+    swashm puts back. A host function that stops must not do that
+    (`swashm_Call`), and swashm puts back only what a collection can move,
+    so an `i31ref` stayed null in the stores that yield. Now they leave
+    their slots alone, stale words and all: with nothing put back 6 of
+    1,200 random inputs still fail, where 8 did. `hostreenter` had written
+    its result ahead of a nested call whose stop it may pass on, which no
+    target resumes. Now it writes it last. `v8diff` lets echoes of an
+    `i31ref` yield too. `fuzz/regress/fuzz_gc/echo-i31`.
