@@ -1335,6 +1335,8 @@ enum {                              // a debug hook's return
 // An event, valid while the hook runs. At a site the innermost frame's
 // offset is the instruction about to run; at FAULT, THROW and
 // OUTOFFUEL it is the instruction that faulted, threw, charges or calls.
+// At an OUTOFFUEL before a host function runs again, after a stop, that
+// function is the innermost frame, and its caller's offset is the call.
 typedef struct {
     swashm_Exec *exec;
     int          event;             // SWASHM_EV_*

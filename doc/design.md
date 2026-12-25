@@ -2539,7 +2539,7 @@ table):
 | the values that a catch's label takes (3.0) | + n / 4 slots, in the throw's charge |
 | exception object (3.0) | + bytes / 32 when one is allocated |
 | collection (3.0) | its work / 8, as debt, paid in the charge of the throw that caused it (§11.7), or of the allocation, before a major GC collection (§11.8); or, when that op can't go on, from the fuel there is (§7.5) |
-| collection where a host function returns (3.0) | its work / 8 likewise, at once as far as the fuel goes, and the rest before the next charge (§3.8) |
+| collection where a host function returns (3.0) | its work / 8 likewise, at once as far as the fuel goes, and the rest before the next charge or host call (§3.8) |
 | GC object (M11) | + bytes / 32 when one is allocated, before it is written |
 | `array.fill`, `array.copy`, `array.init_data`, `array.init_elem` (M11) | + n × element bytes / 32, after the bounds checks and before any work; from M12 + `x->debt` in the same charge, which clears it |
 | GC collection (M11) | its work / 8, as debt, paid in the charge of the allocation that caused it; the work counts root words, what is gone through to find them (frames, execs, tables, element segments, exceptions and the values in them, the parameters of host calls), objects, fields, bitmap words walked, runs and granules moved (§11.8) |
@@ -2686,7 +2686,7 @@ safe's 12.2% overhead on fib.
   says of the instructions it executes. A trap, exception or stop
   forfeits the prepaid rest of the chains it abandons. Only one that
   runs out of fuel for a collection where a host function returned, and
-  ends before its next charge, consumes less (§7.5).
+  ends before its next charge or host call, consumes less (§7.5).
 - **Version stability.** Regions are defined on Wasm, so fusion, imm
   forms and the plain mode don't change any charge. Both translations of
   a module consume identical fuel (§6.12), if loaded with the same
@@ -5122,7 +5122,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | Target | Input | Oracle |
 |---|---|---|
 | `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error"; M16: `SWASHM_LOAD_DEBUG` among the flags it picks and flips, which changes neither the verdict nor the work nor a function's frame and entry cost, and inputs padded with custom sections, against the custom rate |
-| `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), or the host made an exception, whose collection the twin doesn't count (§3.8), the counter plus the throws is at most it; M14's D run, the debug translation with a hook that marks, steps, pauses and reads every view at random but never refuels or aborts, agrees with the plain run on all of it and on backtraces, and a fault or fuel stop in Wasm (not a host function's own `swashm_charge`) had its event with the backtrace's frames; M16: the D run also suspends at random suspendable sites and resumes, still agreeing; no call does unpaid work (below), in this target and in `fuzz_resume`, `fuzz_eh` and `fuzz_gc` |
+| `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel, and the same frames and entry costs (`swashm_testframes`), the debug translation's too; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), or the host made an exception, whose collection the twin doesn't count (§3.8), the counter plus the throws is at most it; M14's D run, the debug translation with a hook that marks, steps, pauses and reads every view at random but never refuels or aborts, agrees with the plain run on all of it and on backtraces, and a fault or fuel stop in Wasm (not a host function's own `swashm_charge`) had its event with the backtrace's frames; M16: the D run also suspends at random suspendable sites and resumes, still agreeing; no call does unpaid work (below), in this target and in `fuzz_resume`, `fuzz_eh` and `fuzz_gc` |
 | `fuzz_debug` (M14) | a smith module, calls and a seed | a trace run that stops at every site records every event; a replay with random marks, pauses and steps (into, over, out, wanting marks) stops exactly where the trace and the rules predict (§7.10), with the same kinds, and misses none; outcomes equal; M16: the replay suspends at random where `suspendable` allows, steps and views while suspended, and checks each event's marks, the model predicting the same stops; since the review of 2026-12-23 GC modules too, by the lead byte: the views show the same in both runs, a reference by what it leads to, read with the readers of GC objects and exceptions, in the hook; while suspended the replay collects (minor, major or the exceptions), after which each reference in the views must be the word that a root of its object holds; if a run collected of itself, the two may differ in fuel, and in anything once either has run out of it |
 | `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run, through a host function's throws too since the review of 2026-12-23; fuel never increases |
 | `fuzz_stack` | a recursion-heavy smith module | exhaustion at the same depth under any slicing; `EXHAUSTED` and `OUTOFFUEL` never stand in for each other |
@@ -5134,7 +5134,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_validdiff` (M1) | raw bytes | `swashm_load`'s verdict and category (malformed or invalid) equal libwabt's reader and validator cut back to 2.0; built only with `SWASHM_FUZZ_WABT` |
 | `fuzz_api` (M4) | a smith module and an API script | a region store and a hooked store driven through the linker and `swashm_callraw` agree; misuse gets its documented status, never a crash; the review of 2026-12-23: nothing is above an i32 or f32 in a raw result, and junk above a raw argument changes nothing (I12) |
 | `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized; the review of 2026-12-23: with `SMITH_SHAPES` the sliced store that collects at its stops has many of them at one charge after another, as `fuzz_gc`'s |
-| `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; equal live bytes in the first three, dead exceptions collected first, as before every major (§11.8); fuel equal in the first two, and in the sliced one unless it collects at its stops (below), and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`); the review of 2026-12-23: for three inputs in four the sliced store collects at each of its stops (major, minor, or by turns with the exception heap), many of them at one charge after another; for half, a store with the debug load joins, its hook and driver `fuzz_run`'s, and collects where it suspends, at any site; and for half, the 4 KiB `gcyoung` is every store's but the fifth, so those that agree on fuel do so on that of many collections; with `SMITH_RECFUNCS` calls get objects the harness has rooted as arguments, a `(ref $g)` param's always, and an uncaught exception's values read the same before and after the heap is collected with nothing else holding them |
+| `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; the same frames and entry costs in the plain, optimized and debug translations (`swashm_testframes`); equal live bytes in the first three, dead exceptions collected first, as before every major (§11.8); fuel equal in the first two, and in the sliced one unless it collects at its stops (below), and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`); the review of 2026-12-23: for three inputs in four the sliced store collects at each of its stops (major, minor, or by turns with the exception heap), many of them at one charge after another; for half, a store with the debug load joins, its hook and driver `fuzz_run`'s, and collects where it suspends, at any site; and for half, the 4 KiB `gcyoung` is every store's but the fifth, so those that agree on fuel do so on that of many collections; with `SMITH_RECFUNCS` calls get objects the harness has rooted as arguments, a `(ref $g)` param's always, and an uncaught exception's values read the same before and after the heap is collected with nothing else holding them |
 | `fuzz_dap` (M15; `wasi/`, with `SWASHM_WASI`) | a `--dap` session: requests from templates whose numbers, names, offsets and expressions the input picks, raw bodies and raw bytes, delivered in chunks of a size it picks, over main_test's programs but the endless one, and over a program it makes from one of those, with up to seven bytes changed and a name section of its own bytes; an allocation may fail | swashm-wasi's adapter on its in-memory platform, which traps on misuse of the lock, the condition variable and the threads (the reader alone reads, the program's thread alone writes); exit status 0, or 125 when a failed allocation kept the adapter from starting; output framed, every body JSON, seqs from 1 in order |
 | `fuzz_wasi` (`wasi/`, with `SWASHM_WASI`) | operations: guest memory writes and calls of the 46 WASI functions, with names from a dictionary of escapes and symlinks, and pipes or files as the standard streams | swashm-wasi's core on its in-memory platform (`wasi/main_test.cpp`), which traps on any misuse of the platform API (a name that isn't one component, a node outside the mounts, a closed handle); every errno in range; all bytes that files got from a call paid for by it; no handle left open at the end |
 
@@ -7576,11 +7576,11 @@ every traced type, plus:
   make it one) has no copy, told by its top (fix heap w2): that is its
   base, for an `ENTER` activation `fp`, `+ max(P, R)`, as `callhostfn`
   sets it, not `+ P` more. Its arguments were made in a store with no GC
-  object, so hold none. No room for the copy is `SWASHM_EXHAUSTED`, as a call's own slots. The copy and its
-  restore live in `callhostfn`'s GC form, `callhostfn<1>` (through
-  `callhostgc`, out of line), which `callhost` picks by the mode before
-  the call, before anything else (fix heap w1): inline, in every
-  store's host calls, they cost `hostcall` 1.14-1.21x master on the M4
+  object, so hold none. No room for the copy is `SWASHM_EXHAUSTED`, as a
+  call's own slots. The copy and its restore live in `callhostfn`'s GC
+  form, `callhostfn<1>` (through `callhostgc`, out of line), which
+  `callhost` picks by the mode before the call, before anything else (fix
+  heap w1): inline, in every store's host calls, they cost `hostcall` 1.14-1.21x master on the M4
   (clang) and 1.29x on biron (GCC), gate v1. A host function whose
   nested instantiation first makes the store `GCM_GC` returns through
   the other form, without a copy. Each form spells out the fuel fold
@@ -18143,10 +18143,10 @@ Additions from the review of this design, binding on implementers:
     lone value that is still in its local moves, but in plain and debug
     code it is in place already. So their frames could be a slot smaller,
     and the same call `EXHAUSTED` in optimized code alone, with the
-    default stack too: a function of 9 slots, 14,562 deep. Now `xbrcast`
-    always counts the slot, as the validator did, so no verdict changes.
-    Never to count it won't do, since optimized code writes it. No other
-    slot depends on aliases. `unit_gccastframe`; and `fuzz_load`,
+    default stack too: a function that takes 9 slots a call, 14,562 deep.
+    Now `xbrcast` always counts the slot, as the validator did, so no
+    verdict changes. Never to count it won't do, since optimized code
+    writes it. No other slot depends on aliases. `unit_gccastframe`; and `fuzz_load`,
     `fuzz_run` and `fuzz_gc` now compare the frames (`swashm_testframes`).
   - **A host function's nested call had more stack in optimized code**,
     since 0.1.0: a slot, 8 bytes, if `call_indirect` or `call_ref` called
