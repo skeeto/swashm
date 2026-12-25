@@ -1439,24 +1439,31 @@ static void setattrs(uz h, u32 attrs)
 // moment, and back on for the file's other links.
 static i32 removeopen(uz h)
 {
-    IoStatus io = {};
-    u32 flags = DISPOSE_DELETE | DISPOSE_POSIX | DISPOSE_IGNORE_RO;
-    i32 s = NtSetInformationFile(h, &io, &flags, sizeof(flags),
-                                 CLASS_DISPOSITION_EX);
+    IoStatus io    = {};
+    u32      flags = DISPOSE_DELETE | DISPOSE_POSIX | DISPOSE_IGNORE_RO;
+    u32      size  = sizeof(flags);
+    u32      how   = CLASS_DISPOSITION_EX;
+    i32 s = NtSetInformationFile(h, &io, &flags, size, how);
+    if (s == NT_INVALID_PARAMETER) {
+        flags &= ~(u32)DISPOSE_IGNORE_RO;   // from Windows 10 1809
+        s = NtSetInformationFile(h, &io, &flags, size, how);
+    }
     if (s==NT_INVALID_PARAMETER || s==NT_INVALID_INFO_CLASS ||
         s==NT_NOT_SUPPORTED) {
-        u8 del = 1;
-        s = NtSetInformationFile(h, &io, &del, sizeof(del),
-                                 CLASS_DISPOSITION);
-        AttrTag t    = s==NT_CANNOT_DELETE ? attrtag(h) : AttrTag{};
+        flags = DISPOSE_DELETE;     // a byte here, without POSIX
+        size  = 1;
+        how   = CLASS_DISPOSITION;
+        s = NtSetInformationFile(h, &io, &flags, size, how);
+    }
+    if (s==NT_CANNOT_DELETE && !(flags & DISPOSE_IGNORE_RO)) {
+        AttrTag t    = attrtag(h);
         uz      w    = 0;
         c16     none = 0;
         Str16   self = {&none, 0};
         if (t.attrs&ATTR_READONLY &&
             !ntopen(&w, h, self, FILE_WRITE_ATTRIBUTES, FILE_OPEN, 0)) {
             setattrs(w, t.attrs & ~(u32)ATTR_READONLY);
-            s = NtSetInformationFile(h, &io, &del, sizeof(del),
-                                     CLASS_DISPOSITION);
+            s = NtSetInformationFile(h, &io, &flags, size, how);
             setattrs(w, t.attrs);
             CloseHandle(w);
         }

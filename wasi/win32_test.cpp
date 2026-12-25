@@ -301,6 +301,31 @@ static void testreplace(Os *os, Arena a, iz top, Str name)
     CHECK(!os_rmdir(os, a, top, name));
 }
 
+// Remove one of a file's two names while the file is open, marked read-only
+// or not. With POSIX semantics the name is free at once.
+static void testremove(Os *os, Arena a, iz dir)
+{
+    os_unlink(os, a, dir, "gone");
+    os_unlink(os, a, dir, "link");
+    for (b32 ro = 0; ro < 2; ro++) {
+        put(os, a, dir, "gone", 'g');
+        CHECK(!os_link(os, a, dir, "gone", dir, "link"));
+        CHECK(!ro || readonly(a, dir, "gone", 1));
+        iz h = os_open(os, a, dir, "gone", OS_READ).h;
+        CHECK(!os_unlink(os, a, dir, "gone"));
+        CHECK(lists(os, dir, "gone") == (like>=LIKE_SMB));
+        if (like < LIKE_SMB) {
+            put(os, a, dir, "gone", 'n');
+            CHECK(!os_unlink(os, a, dir, "gone"));
+        }
+        os_close(os, h);
+        CHECK(lists(os, dir, "gone") == 0);
+        CHECK(!!readonly(a, dir, "link", 0) == ro);
+        CHECK(get(os, a, dir, "link") == 'g');
+        CHECK(!os_unlink(os, a, dir, "link"));
+    }
+}
+
 struct Pipe {
     uz r;
     uz w;
@@ -409,7 +434,9 @@ int main(int argc, char **argv)
         iz dir = os_mount(&os, a, ".").h;
         testrename(&os, a, dir);
         testreplace(&os, a, dir, "replace");
+        testremove(&os, a, dir);
         for (like = LIKE_1803; like <= LIKE_FAT; like++) {
+            testremove(&os, a, dir);
             testreplace(&os, a, dir, "replace");
         }
         like = LIKE_ITSELF;

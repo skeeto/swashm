@@ -18371,3 +18371,12 @@ Additions from the review of this design, binding on implementers:
     that can't be read leaves the 0. No other call shows a link's size: to
     open one is `ELOOP`, and `fd_readdir` gives only types.
     `wasi-test/links`, `wasi-test/links-junction`.
+  - **Before Windows 10 1809 a delete left an open file's name taken**,
+    since 0.3.0. `removeopen` asks in one call for POSIX semantics and for
+    the read-only mark to be ignored. Systems that know only the first
+    refuse both, and it went on without either: the name stayed until the
+    last handle closed, against doc/wasi.md, and to use it again was
+    `ENOENT`. Now it leaves out the second flag alone first, as `os_rename`
+    does, and takes a mark off for the moment as it did for file systems
+    without POSIX semantics. No such system was at hand: `wasi-win32`'s
+    `testremove` runs with one that refuses what they are documented to.
