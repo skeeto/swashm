@@ -2570,6 +2570,16 @@ and region size:
   that a heap has no more room to grow in. How full a region is depends on
   the host's pointer size too, so near its end two hosts may differ, and
   with a `gcalloc` hook a 32-bit host has a `gcmax` of 1 GiB at most.
+- **Byte order**, in one case. A `v128` in a slot keeps its little-endian
+  image (§1.6), so a big-endian host reads other words there. A collection
+  of exceptions reads one without knowing its type if it lies between
+  exnrefs in a module without `SWASHM_F_GC`, or if a host function returned
+  it where its exnref argument was. If a half then looks like the handle of
+  a live exception, a small number such as 799, that exception is kept on
+  hosts of one byte order only, and the collections cost other fuel. To
+  try the swapped word as well on every host won't do: 1.0 and NaNs then
+  look like handles, and a NaN's sign differs between ARM and x86. It takes
+  maps that tell a `v128` apart, for another version.
 
 What a memory, a table or a heap's list held before it grew may have to
 move, and that is free. Each move takes more of the region than it moves,
@@ -18219,3 +18229,12 @@ Additions from the review of this design, binding on implementers:
     out, since the marks also move what is aligned after them: with
     `nsites` more, or that rounded up to 16, a few pairs of region and live
     data in 400 still differed.
+  - **What the search for fuel differences ended with.** Each of its three
+    last rounds had new generators, which had to notice known faults put
+    back. The last found no difference between the translations, or between
+    one go and slices, in 64 million functions, all valid sequences of up to
+    5 instructions out of eight sets of about 30, nor in 2.3 million random
+    modules, in modules at each limit, against 0.5.0's verdicts too, or in
+    500,000 trees of host functions. Traces of GCC's and clang's builds, and
+    of aarch64, x86-64, i686 and ppc32, agree but for the `v128` on
+    big-endian hosts that §6.6 names, which stays.

@@ -690,6 +690,9 @@ on every host if these are the same, too:
   loaded for debugging, since its instances take `swashm_debuginfo`'s
   `nsites` bytes more each. With a `gcalloc` hook 32-bit hosts cap `gcmax`
   at 1 GiB.
+- The byte order, if the module throws exceptions and holds exnrefs and
+  `v128`s in the same function: a `v128` made to look like an exnref can
+  keep a dead exception alive on hosts of one byte order and not the other.
 
 One call made twice may still differ, if the module throws exceptions or
 makes GC objects: whichever allocation starts a collection pays for it.
