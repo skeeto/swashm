@@ -18362,3 +18362,12 @@ Additions from the review of this design, binding on implementers:
     since a request may ask for any number: that walks the stack without
     looking up an offset, and a request for 20 of 16,384 takes 0.2 ms in
     all. `wasi-unit`'s "a full operand stack".
+  - **A symlink's size was 0 on Windows**, since 0.3.0: `path_filestat_get`
+    gave what NTFS says, where other systems give the target's length, and
+    programs size their `readlink` buffer by it. Now `os_stat` reads the
+    target through the handle it has (`targetof`, which `os_readlink`
+    shares), so it is what `path_readlink` gives, a junction's too. That is
+    one system call more for a link, and none for anything else. A target
+    that can't be read leaves the 0. No other call shows a link's size: to
+    open one is `ELOOP`, and `fd_readdir` gives only types.
+    `wasi-test/links`, `wasi-test/links-junction`.

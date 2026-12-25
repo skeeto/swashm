@@ -1301,6 +1301,8 @@ static Stat statof(uz h)
     return r;
 }
 
+static Link targetof(Arena *, uz h);
+
 static Stat os_stat(Os *, Arena a, iz dir, Str name)
 {
     if (!name.len) {
@@ -1313,6 +1315,10 @@ static Stat os_stat(Os *, Arena a, iz dir, Str name)
         return r;
     }
     r = statof(o.h);
+    if (!r.err && r.type==FT_SYMLINK) {
+        // The system says 0. That stays for a target that can't be read
+        r.size = (u64)targetof(&a, o.h).target.len;
+    }
     CloseHandle(o.h);
     return r;
 }
@@ -1337,27 +1343,16 @@ static i32 os_utimes(Os *, Arena a, iz dir, Str name, u64 atim, u64 mtim,
     return e;
 }
 
-static Link os_readlink(Os *, Arena *a, iz dir, Str name)
+// An open symlink's target, or a junction's, as the guest reads it. The
+// caller knows h for a reparse point.
+static Link targetof(Arena *a, uz h)
 {
-    Link   r = {};
-    Opened o = openname(*a, dir, name, FILE_READ_ATTRIBUTES, FILE_OPEN, 0);
-    if (o.err) {
-        r.err = o.err;
-        return r;
-    }
-    AttrTag t = attrtag(o.h);
-    if (t.err || !(t.attrs&ATTR_REPARSE)) {
-        r.err = t.err ? t.err : E_INVAL;
-        CloseHandle(o.h);
-        return r;
-    }
+    Link r = {};
     u32 cap = 1<<14;                // the largest reparse data
     u8 *buf = (u8 *)alloc<u64>(a, cap/8);     // aligned for the system
     u32 len = 0;
-    b32 ok  = DeviceIoControl(o.h, FSCTL_GET_REPARSE, 0, 0, buf, cap, &len,
-                              0);
+    b32 ok  = DeviceIoControl(h, FSCTL_GET_REPARSE, 0, 0, buf, cap, &len, 0);
     r.err = ok ? 0 : lasterr();
-    CloseHandle(o.h);
     if (r.err) {
         return r;
     }
@@ -1399,6 +1394,24 @@ static Link os_readlink(Os *, Arena *a, iz dir, Str name)
         return r;
     }
     r.target = s;
+    return r;
+}
+
+static Link os_readlink(Os *, Arena *a, iz dir, Str name)
+{
+    Link   r = {};
+    Opened o = openname(*a, dir, name, FILE_READ_ATTRIBUTES, FILE_OPEN, 0);
+    if (o.err) {
+        r.err = o.err;
+        return r;
+    }
+    AttrTag t = attrtag(o.h);
+    if (t.err || !(t.attrs&ATTR_REPARSE)) {
+        r.err = t.err ? t.err : E_INVAL;
+    } else {
+        r = targetof(a, o.h);
+    }
+    CloseHandle(o.h);
     return r;
 }
 

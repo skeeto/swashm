@@ -1,0 +1,9 @@
+{
+  "wasm": "links.wasm",
+  "host": "windows",
+  "args": ["jout"],
+  "junctions": {
+    "jout": "@WORK@"
+  },
+  "stdout": "ok\n"
+}

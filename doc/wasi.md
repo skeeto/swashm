@@ -402,6 +402,8 @@ The adapter's own exit status is 0 unless it couldn't start.
   Creating one needs Developer Mode or the "Create symbolic links"
   privilege; without either it is `EPERM`. Junctions read as symlinks
   with absolute targets, so they are never followed.
+  - The size of either is the length of the target as `path_readlink`
+    gives it, in UTF-8, as on other systems. NTFS says 0.
 - **Other reparse points** are opened through their drivers only when
   they stand for their own data: cloud files (OneDrive), deduplication,
   WOF compression, HSM and SIS. Any other kind, such as a container or
