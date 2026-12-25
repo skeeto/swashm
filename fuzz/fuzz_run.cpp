@@ -13,7 +13,8 @@
 // makes up to MAXCALLS export calls, the same in each run, each under
 // CALLFUEL with the call budget reset; a YIELDED call is resumed until
 // it ends, and in D a DEBUGSTOP (M16), any other resumable stop
-// abandoned.
+// abandoned. For some inputs the host drops exceptions, so that throws
+// collect (smith.cpp's dropexns).
 // Oracles, each a trap after a message on stderr:
 //   - D agrees with P on every outcome, backtrace, host effect, global
 //     and the final state: its hook, at each event, at random marks or
@@ -63,7 +64,8 @@
 //     least a unit (a clause examined or a frame passed), so the count
 //     plus the throws is at most the fuel consumed, and a throw that
 //     charges nothing for its search fails. The twin misses, too, what
-//     a collection costs where newexn returns;
+//     a collection costs where newexn returns, or a host function that
+//     dropped exceptions;
 //   - no run's instantiation or call does work that its fuel doesn't pay
 //     for (smith.cpp's checksteps).
 // With config.features, smith adds the 3.0 features (tail calls,
@@ -139,7 +141,8 @@ static void compare(char const *what, Outcome *a, Outcome *b, i32 call)
 
 // throws: W's throws, the twin's and the host's, each a search costing
 // at least a unit; with any, only delta + throws <= consumed holds. So it
-// does once O has called newexn, where collections are paid for
+// does once O has called newexn, or a host function has dropped exceptions
+// (smith.cpp's dropping), where collections are paid for
 static void checkcount(Run *o, i64 delta, i64 consumed, i64 throws, i32 call)
 {
     b32 more = throws || o->host.newexns;
@@ -197,6 +200,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     rc.yields    = below(&st, 2);
     rc.fuel      = CALLFUEL;
     rc.sidefuel  = SIDEFUEL;
+    rc.drops     = dropsof(input, len, sm.features, 2);
     RunConfig rw = rc;
     rw.fuel      = TWINSCALE*CALLFUEL;
     rw.sidefuel  = TWINSCALE*SIDEFUEL;

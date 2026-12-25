@@ -34,6 +34,9 @@
 // (smith.cpp's maybecollect), with Wasm frames live below it: their
 // reference maps, the call's arguments and x->exn are then the roots
 // (Host.collect 1: every entry for the first 1024, then powers of two).
+// For some the host drops exceptions, in every run, so that a throw, a
+// call's entry or a host function's return collects (smith.cpp's
+// dropexns).
 // Oracles, each a trap after a message on stderr:
 //   - C ends each instantiation and call as S does, but for fuel, with
 //     the same globals and state, while it tracks S (tracks);
@@ -335,6 +338,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     rc.sameexec  = below(&st, 2);
     rc.fuel      = CALLFUEL;
     rc.sidefuel  = SIDEFUEL;
+    rc.drops     = dropsof(input, len, sm.features, 5);
     RunConfig rs = rc;
     rs.yields     = 1;
     rs.exec.slice = slices[below(&st, countof(slices))];

@@ -2275,6 +2275,7 @@ struct HostArray {
 };
 
 enum { HOSTKEPT = 4 };              // host arrays kept rooted per run
+enum { NDROPSIZES = 8 };            // dropexns's
 
 struct Host {
     swashm_Store *store;
@@ -2311,13 +2312,20 @@ struct Host {
                                     //   hostrefs and the harness make
     HostArray    kept[HOSTKEPT];    //   arrays made, rooted, a ring
     i64          made;              //   of the latest made so far
-    i64          newexns;           // newexn's calls so far
+    i64          newexns;           // newexn's calls so far, and dropping's
     i64          refcalls;          //   hostrefs entries, not resumed
     b32          oom;               //   newarray ran out of room
     Cage        *cage;              //   the gcalloc hook's, or 0
     u8          *lo, *hi;           //   the store's region
     i32         *give;              // RECFUNCS: roots whose words calls
     i32          ngive;             //   may pass for GC params (gcarg)
+    u64          drops;             // drop exceptions, as this says: see
+                                    //   dropexns; 0 never
+    i64          dropcalls;         //   calls armed so far
+    i32          dropat;            //   which host function to return in
+                                    //   this one drops, from 1, or 0,
+    i32          dropto;            //   and dropexns's room then
+    swashm_Tag  *droptags[NDROPSIZES];
 };
 
 // The steps that checksteps judges: start over, and read on. The library
@@ -2408,6 +2416,72 @@ static void maybecollect(swashm_Call *c)
                 h->live += t.livebytes;
             }
             h->collected++;
+        }
+    }
+}
+
+// Make exceptions that nothing keeps, of DROPFULL bytes less room, where
+// the exception heap collects once a throw passes that (EXN_MINTHRESH, the
+// least threshold). What smith's modules throw themselves seldom gets
+// there, and hardly ever within one call, which it takes if the harness
+// collects after each. swashm_newexn checks and copies every value, so
+// these are of the fewest v128s that take their size class, which is what
+// counts (exnclasses): 16 bytes more than the one before. A store without
+// room gets fewer.
+enum { DROPFULL = 1<<16, DROPUNIT = 32, DROPMOST = 512 };
+
+struct DropSize {
+    i32 bytes;
+    i32 values;
+};
+static DropSize dropsizes[NDROPSIZES] = {
+    {12288, DROPMOST}, {4096, 192}, {3072, 128}, {768, 32}, {512, 24},
+    {192, 8}, {128, 6}, {DROPUNIT, 1},
+};
+
+[[maybe_unused]]
+static void dropexns(Host *h, i32 room)
+{
+    static swashm_Type types[DROPMOST];
+    static swashm_Val  zeros[DROPMOST];
+    for (i32 i = 0; !types[DROPMOST-1] && i<DROPMOST; i++) {
+        types[i]      = SWASHM_V128;
+        zeros[i].type = SWASHM_V128;
+    }
+    i32 left = DROPFULL - room;
+    for (i32 k = 0; k < NDROPSIZES; k++) {
+        i32          n = dropsizes[k].values;
+        swashm_Tag **t = h->droptags + k;
+        for (; left >= dropsizes[k].bytes; left -= dropsizes[k].bytes) {
+            if (!*t) {
+                swashm_FuncType *ft = swashm_newfunctype(h->store, types, n,
+                                                         0, 0);
+                *t = ft ? swashm_newtag(h->store, ft) : 0;
+            }
+            if (!*t || !swashm_newexn(h->store, *t, zeros, n)) {
+                return;
+            }
+        }
+    }
+}
+
+// With Host.drops, before the first call and one in eight after it: the
+// heap collected, so that nothing counts toward the next collection yet,
+// then all but full, so that the first exceptions that the calls
+// allocate, until something else collects, do it at a throw; or past
+// full, for the collection at the call's entry (§3.8). Charges nothing.
+[[maybe_unused]]
+static void dropfirst(Host *h)
+{
+    if (h->drops) {
+        u64 bits  = mix64(h->drops, (u64)h->dropcalls);
+        h->dropat = bits&3 ? 0 : 1 + (i32)(bits>>2 & 3);
+        h->dropto = bits>>4 & 1 ? -DROPUNIT : 0;
+        if (!h->dropcalls++ || !(bits>>5 & 7)) {
+            static i32 rooms[] = {-DROPUNIT, 0, 0, 0, 0, DROPUNIT,
+                                  2*DROPUNIT, 3*DROPUNIT};
+            swashm_testcollect(h->store);
+            dropexns(h, rooms[bits>>8 & 7]);
         }
     }
 }
@@ -2953,8 +3027,39 @@ static int hostrefs(swashm_Call *c)
     return SWASHM_OK;
 }
 
+// Host function F, which with Host.drops, in one call in four, drops
+// exceptions once as it returns, at the first that returns a GC,
+// exception or typed reference if no other did before: the heap then
+// collects as Wasm gets the results or what F threw (§3.8), for which the
+// Wasm pays, or at a throw later. Not where F stops, for it runs again,
+// and only runs that stop would pay.
+template<swashm_HostFunc F>
+static int dropping(swashm_Call *c)
+{
+    int   s = F(c);
+    Host *h = (Host *)c->user;
+    if (h->dropat && (s==SWASHM_OK || s==SWASHM_EXCEPTION)) {
+        swashm_Signature sig = swashm_signature(c->type);
+        h->dropat--;
+        for (i32 i = 0; s==SWASHM_OK && i<sig.nresults; i++) {
+            swashm_Type t = sig.results[i];
+            if (isexnval(t) || isgcval(t) || (t & SWASHM_CONCRETE)) {
+                h->dropat = 0;
+            }
+        }
+        if (h->dropat) {
+            return s;
+        }
+        h->newexns++;
+        dropexns(h, h->dropto);
+    }
+    return s;
+}
+
 static swashm_HostFunc hostfuncs[NHOSTS] = {
-    hosttrap, hostyield, hostreenter, hostgrow, hostcharge, hostmix, hostrefs,
+    dropping<hosttrap>, dropping<hostyield>, dropping<hostreenter>,
+    dropping<hostgrow>, dropping<hostcharge>, dropping<hostmix>,
+    dropping<hostrefs>,
 };
 
 // The exception hosts (exnhostspecs). throw: an exception of the
@@ -3017,7 +3122,7 @@ static int hostexnnew(swashm_Call *c)
 }
 
 static swashm_HostFunc exnhostfuncs[NXHOSTS] = {
-    hostexnthrow, hostexnrethrow, hostexnnew,
+    dropping<hostexnthrow>, dropping<hostexnrethrow>, dropping<hostexnnew>,
 };
 
 // The echoes (echospecs, RECFUNCS), whose results are their arguments,
@@ -3078,6 +3183,20 @@ struct Run {
 
 enum { SETUP_OK, SETUP_FAIL };
 
+// RunConfig.drops for an input whose module has features: for one in rate
+// with exceptions, by an FNV-1a hash of its bytes, which consumes nothing
+// from the harness's stream.
+[[maybe_unused]]
+static u64 dropsof(u8 const *p, iz len, u32 features, u32 rate)
+{
+    u64 h = 0xcbf29ce484222325;
+    for (iz i = 0; i < len; i++) {
+        h = (h ^ p[i]) * 0x100000001b3;
+    }
+    h = mix64(h, 0x64726f70);
+    return features&SMITH_EXCEPTIONS && !(h%rate) ? h : 0;
+}
+
 // The harness's tag, of type [i32], made on first use; 0 if no room.
 static swashm_Tag *hosttag(Run *r);
 
@@ -3102,6 +3221,7 @@ struct RunConfig {
     b32               plaintypes;   // RECFUNCS: imports get a plain type
                                     //   unless theirs names the module's
                                     //   (needsimport)
+    u64               drops;        // Host.drops: see dropsof
     swashm_DebugHook  debughook;    // M14: both execs', before anything
     void             *debugctx;     //   runs, or 0
     b32               debugpause;   //   and the main exec paused at once
@@ -3313,6 +3433,7 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
     r->host.collect   = rc->collect;
     r->host.gc        = rc->gc;
     r->host.scribbled = rc->scribbled;
+    r->host.drops     = rc->drops;
     r->host.cage      = rc->cage;
     r->host.lo        = block;
     r->host.hi        = block + size;
@@ -3396,7 +3517,7 @@ static i32 setup(Run *r, u8 *block, swashm_Module *m, RunConfig *rc)
             }
         }
         for (i32 h = 0; h<NECHOS && !fn; h++) {
-            fn = samestr(p.name, echospecs[h].name) ? hostecho : 0;
+            fn = samestr(p.name, echospecs[h].name) ? dropping<hostecho> : 0;
         }
         check(fn && p.type.kind==SWASHM_EXTERN_FUNC, "unknown import");
         swashm_Signature s  = p.type.sig;
@@ -3655,7 +3776,7 @@ static void sayoutcome(char const *name, Outcome *o)
 }
 
 // Prepare a run for a call: the budget back to full, the side exec's
-// fuel, the main exec's fuel.
+// fuel, the main exec's fuel, the exceptions to drop.
 [[maybe_unused]]
 static void arm(Run *r, Exports *e, i64 fuel, i64 sidefuel)
 {
@@ -3674,6 +3795,7 @@ static void arm(Run *r, Exports *e, i64 fuel, i64 sidefuel)
     swashm_setfuel(r->side, sidefuel);
     swashm_setfuel(r->x, fuel);
     r->host.nestedstop = 0;
+    dropfirst(&r->host);
 }
 
 // Whether there is an object to pass for each (ref $g) param (RECFUNCS):

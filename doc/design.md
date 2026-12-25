@@ -5387,6 +5387,18 @@ so agents extend it in parallel) turns input bytes into a valid module:
   they collect first: in the first 1,024 calls and then ever more
   seldom, but no more once these collections have found 1 MiB of live
   bytes, since no fuel pays for them.
+- **Dropped exceptions.** smith's modules seldom throw the 64 KiB after
+  which a throw collects (§11.7), and hardly ever within one call, which
+  it takes where the harness collects after each. So for some inputs whose
+  module has exceptions, one in 5 in `fuzz_gc` and `fuzz_eh`, one in 2 in
+  `fuzz_run` and `fuzz_resume`, by a hash of the bytes, the host makes that
+  much itself and drops it (`RunConfig.drops`, `dropexns`): before the
+  first call and one in eight later ones, to the brink, where the next few
+  throws collect, or past it, for the call's entry; and in one call in four
+  as a host function returns, a reference if there is one, for the
+  collection there. Every store of an input does the same, so the fuel must
+  agree. That costs 1 to 4% of the time. More calls, or exceptions of more
+  values (`swashm_newexn` goes through each), cost up to 22%.
 - **The instrumented twin** is the same module with
   `global.set $count (i64.add (global.get $count) (k))` at the start of
   every region, where k is what the region's original instructions cost
@@ -18436,3 +18448,15 @@ Additions from the review of this design, binding on implementers:
     test passed: only a plain `exnref` result had one. The library was
     right. `api`'s `test_exnroots` has an object, a `v128` and an `exnref`
     in both places, and fails with any of these left out.
+  - **No throw collected in the fuzzers, or hardly ever**, a gap and not a
+    fault. A throw collects after 64 KiB of exceptions, but smith's modules
+    throw a few, and `fuzz_gc` and `fuzz_eh` collect after every call: of
+    3,000 random inputs none got there, and 4 in each of `fuzz_run` and
+    `fuzz_resume`. Now the host makes the 64 KiB for some (`RunConfig.drops`,
+    §9.5), and a throw collects in 11 with `fuzz_eh`, 16 with `fuzz_gc` and
+    78 with each of the others, a call's entry in 60 to 175 and a host
+    function's return in 7 to 31. With such a function's results no roots,
+    `fuzz_gc` fails within minutes, where it didn't before
+    (`fuzz/regress/fuzz_gc/drop-result`). Other known faults that take a
+    rarer shape, or show by a unit of fuel, still take longer than 5: a
+    free `exnhostret`, no `hostowes`, or no clip at a waiting call's frame.

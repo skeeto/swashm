@@ -63,7 +63,9 @@
 // kept rooted in a ring of HOSTKEPT (smith.cpp's hostarray).
 // For half the inputs every host function collects on entry, both
 // heaps, the GC heap through swashm_testgc (smith.cpp's maybecollect
-// with Host.gc), while Wasm frames below it hold references.
+// with Host.gc), while Wasm frames below it hold references. For some the
+// host drops exceptions in every run, so that a throw, a call's entry or a
+// host function's return collects (smith.cpp's dropexns).
 // Oracles, each a trap after a message on stderr:
 //   - P's, O's and D's modules have functions with the same frames, entry
 //     costs and numbers of reference locals (swashm_testframes);
@@ -142,12 +144,14 @@
 // non-null type alone; a host function's, while it runs and when it runs
 // again; a young value thrown; and an object that leads from a payload to
 // another exception, in the joint mark of both heaps. echo-i31 has an echo
-// of an i31ref that yields, once a false alarm. shape-brcopy* find
-// a fused br whose map names a slot too early, the second by fuel alone;
-// shape-set a br fused with the copy of a local.set before it, whose map
-// lacks the slot copied from; and shape-clash-* each of the fusions that
-// would take a call's map (xlat_exn.cpp's xrefclash), but for the eqz one,
-// which the next check covers.
+// of an i31ref that yields, once a false alarm. drop-result has a host
+// function's result that is all that holds an exception, as the heap
+// collects at its return. shape-brcopy* find a fused br whose map names a
+// slot too early, the second by fuel alone; shape-set a br fused with the
+// copy of a local.set before it, whose map lacks the slot copied from; and
+// shape-clash-* each of the fusions that would take a call's map
+// (xlat_exn.cpp's xrefclash), but for the eqz one, which the next check
+// covers.
 // Owner: M11 tests; M12's runs and oracles, M12 tests; M13's, M13 fuzz;
 // D and the collections at stops, the review of 2026-12-23.
 //
@@ -601,6 +605,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     rc.gc        = 1;
     rc.hostarrays = m13.hostarrays;
     rc.gcyoung    = stops.young ? YOUNG : 0;
+    rc.drops      = dropsof(input, len, sm.features, 5);
     rc.exec.stack = STACK;
     rc.side.stack = STACK;
     RunConfig rs = rc;

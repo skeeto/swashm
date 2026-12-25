@@ -15,7 +15,9 @@
 //      another (smith.cpp's Slicer.fine), so that few places where a
 //      call can stop are left out, a host function's throw among them.
 // Both make the same calls with the same arguments, and abandon a final
-// OUTOFFUEL stop. Oracles, each a trap after a message on stderr:
+// OUTOFFUEL stop. For some inputs the host drops exceptions, so that
+// throws collect (smith.cpp's dropexns). Oracles, each a trap after a
+// message on stderr:
 //   - B ends each instantiation and call as A does: status, trap code,
 //     need, results; and consumes the same total fuel, main and side;
 //   - fuel never increases across a stop, and an OUTOFFUEL stop's need
@@ -81,6 +83,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     RunConfig ra = {};
     ra.fuel      = CALLFUEL;
     ra.sidefuel  = SIDEFUEL;
+    ra.drops     = dropsof(input, len, sm.features, 2);
     RunConfig rb = ra;
     rb.yields     = 1;
     rb.exec.slice = slices[below(&st, countof(slices))];
