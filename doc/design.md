@@ -18238,3 +18238,46 @@ Additions from the review of this design, binding on implementers:
     500,000 trees of host functions. Traces of GCC's and clang's builds, and
     of aarch64, x86-64, i686 and ppc32, agree but for the `v128` on
     big-endian hosts that §6.6 names, which stays.
+  - **Five ideas of the review were measured and left out**, so nobody
+    need try them again without a new reason. A `br_table` that takes its
+    base constant gives Go programs about 5%, but the handler alone cost
+    the C, C++ and Rust sha256 programs 9 to 13% on the i9, by where it
+    put the others. A new exec's stack left unzeroed makes
+    `swashm_newexec` 0.1 µs instead of 6.2, but a host function that
+    returns OK without a result would then hand the guest old bytes, host
+    addresses among them, where it gives 0 now; a smaller exec gets most
+    of the gain. Scalar rounding, minimum and maximum as instructions in
+    `run()` are 2 to 6 times as fast, but a real loop of `f64.floor`
+    gained 6%, and `matmul` and `vm` lost 6 to 8, by placement again.
+    Catch ranges split into pieces, for a throw's search not to pass
+    closed `try_table`s, refused valid code with three nested ones
+    (`eh/nested.wast` has the shape since). And one system call for a run
+    of path components in `swashm-wasi` is three times as fast on deep
+    paths, but the prototype resolved a symlink wrongly, at a security
+    boundary.
+  - **The gate round** (2026-12-25, code 3f069b0a; 01881623 changes words
+    only). The six-host matrix (§9.6) is clean in every configuration, with
+    one digest for spec2 (1da85a39) and one for spec3 (db0b59dd). ASan and
+    UBSan, on 17f66478, fail only the seven gates that read machine code.
+    G-fuzz: 15 of 16 targets clean on 88dfaf46, 2 CPU-hours each, while
+    `fuzz_verify` stopped at a fault of its own; then the nine that later
+    changes touch most, that one among them, clean on 01881623.
+    G-perf (§10.3, three sessions each, best of 11, against 0.5.0): biron's
+    geomean is 0.964x, 0.963x, 0.964x; the M4's with clang 1.001x, 1.002x,
+    0.999x and with GCC 0.983x, 0.993x, 0.986x, which pass. Medians:
+    `simdmix` 0.48x, 0.14x and 0.31x, `sha256` 0.88x, 0.93x and 0.91x. Watch
+    items: biron's `throw` 1.062x and `hostcall` 1.052x, GCC's `throw` on
+    the M4 1.052x; clang's `vm` is at 1.050x.
+    **GCC's `hostcall` on the M4 fails**: 1.145x, 1.077x and 1.197x, a
+    median of 1.145x against the limit of 1.10x. Whether a release goes out
+    with that is the owner's to decide.
+    What is known of it: 0.5.0's binaries have a fast and a slow mode too,
+    0.155 s and 0.29 s, 7 ns a call apart, and one binary changes between
+    them from run to run, even without address randomization. Over 64 places
+    in the program the least times are alike (0.161 s, now 0.158 s), but 49%
+    of the runs are slow, and 4% of 0.5.0's; over 16 and 24 other places
+    49% and 44%, and 34% and 24%. Nine variants of `callhost` and
+    `callhostfn` left 34% to 86% slow: `x->had` written at another place,
+    behind a barrier or never, no `ldp` of fuel and slice, and
+    `resumehost`, `stopdepth` and `npins` written only when they change,
+    each alone and together. The cause isn't known.
