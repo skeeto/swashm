@@ -5481,7 +5481,7 @@ so agents extend it in parallel) turns input bytes into a valid module:
 | Linux aarch64 (the Ubuntu VM) | GCC, clang | MSan, TSan, `-O0`, frame gates, fuzzing |
 | the Ubuntu VM (`ppc` row) | GCC 15 cross, QEMU | big-endian ppc32; x86-64 Linux under QEMU (rat.local is retired) |
 | Windows 11 ARM64 (the UTM VM) | w64devkit GCC 16 | mingw, CRT-free consumer |
-| biron.local, Windows 11 x86-64 | w64devkit GCC 16 | real x86, benchmarks on a pinned P-core |
+| biron.local, Windows 11 x86-64 | w64devkit GCC 16 | real x86, its vector extensions, benchmarks on a pinned P-core |
 | the XP laptop, i686 | w64devkit GCC 16 | 32-bit, x87-free floats, `-lgcc` helpers, old Windows |
 
 Rules for `tools/remote/`:
@@ -5493,6 +5493,11 @@ Rules for `tools/remote/`:
 - The Windows hosts get pre-converted JSON (§9.2).
 - Every host builds `swashm-wasi` too and runs its tests, since the review
   of 2026-12-23, but for the XP laptop, which has no CMake.
+- biron also builds for `x86-64-v2` and `x86-64-v3` (`vecconfigs` in
+  `host.sh`), since a plain x86-64 build has none of the code that asks
+  for `__SSSE3__`, `__SSE4_1__` or `__AVX__` (§7.8, §7.9). To stay cheap
+  it is Release alone, of the unit tests and the runner, whose digests
+  join G-det: two minutes, of biron's seventeen.
 
 ### 9.7 Gates
 
@@ -18016,7 +18021,8 @@ Additions from the review of this design, binding on implementers:
     shuffles, runs 1.2 to 1.4 times as fast. A default x86-64 build gains
     nothing. `i8x16.relaxed_swizzle` is the same op, and gives what it did
     for every index. `unit_simd_exact` tries each in each lane, but a
-    build without SSSE3 tests the loops: no regular run has it.
+    build without SSSE3 tests the loops: biron's v2 and v3 builds have it
+    (§9.6).
   - **Windows: a rename over SMB couldn't replace a file**, since 0.3.0,
     but was `EACCES`, where `mv` works. Without POSIX semantics, which a
     share doesn't have, Windows replaces no file that is open, and
@@ -18338,3 +18344,10 @@ Additions from the review of this design, binding on implementers:
     What is left out: 8 bytes at a time by shifts, a little faster with
     clang and twice as slow on i686. `unit_simd_exact` has every index in
     every lane.
+  - **No regular run had the code for SSSE3, SSE4.1 or AVX**: `pshufb`
+    and the rounding since 0.6.0, the float ops' AVX forms since M3. The
+    matrix builds for plain x86-64, and Macs by default for arm64. biron
+    builds for `x86-64-v2` and `-v3` too now (§9.6). With a `pshufb` index
+    and a rounding mode broken by hand, the unit tests, both suites and
+    both digests fail in each. They can't show the stack stores above,
+    which w64devkit's patched GCC never makes: `gate-avx-pe64` does.

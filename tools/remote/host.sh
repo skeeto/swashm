@@ -17,7 +17,8 @@
 #   ubuntu   the system gcc and clang
 #   win      w64devkit GCC 16 (the Windows 11 ARM64 VM: x86-64 code
 #            under emulation)
-#   biron    w64devkit GCC 16 (Windows 11 x86-64)
+#   biron    w64devkit GCC 16 (Windows 11 x86-64), and vecconfigs' two
+#            builds for its vector extensions
 #   ppc      powerpc-linux-gnu-gcc, static, run by qemu-ppc
 #   xp       w64devkit GCC 16 (i686, Windows XP), no CMake: compiles
 #            unit, api, api-plain and the two runners directly, with
@@ -45,6 +46,8 @@
 #                the same three over json/spec3, with --level 3.0: the
 #                files whose features have landed run, and the rest
 #                exit 77 and print no digest line (tests/features.inc)
+# vecconfigs (biron) has conf, build, unit, spec2, digest, spec3 and
+# spec3-digest.
 # xp replaces conf, build and ctest with build, unit, api, api-plain
 # and selftest, and adds modes and spec3-modes (xpmodes).
 #
@@ -248,6 +251,68 @@ cmakeconfig() {
               "$b/tests/swashm-spectest-test"
 }
 
+# vecconfigs CMAKEARGS...: Release builds for x86-64-v2 and -v3, whose
+# code a plain build leaves out: v2 is SSSE3's pshufb and SSE4.1's
+# rounding, v3 their AVX forms and those of the float ops (§9.6). Only
+# the unit tests and the runner, which reach all of it, and the digests,
+# which must be the plain builds'. unit.cpp is most of each build, so the
+# two go at once, and both record the time of the longer.
+vecconfigs() {
+    local lv cfg b t rc nw
+    for lv in v2 v3; do
+        cfg=gcc-$lv b=$W/build/gcc-$lv
+        rm -rf "$b"
+        t=$(now)
+        cmake -G Ninja -S "$W/swashm" -B "$b" -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_FLAGS="-march=x86-64-$lv" -DSWASHM_TOOLS=OFF \
+              -DSWASHM_SPEC2_JSON_DIR="$W/json/spec2" \
+              -DSWASHM_SPEC3_JSON_DIR="$W/json/spec3" \
+              -DSWASHM_WAST_JSON_DIR="$W/json/wast" \
+              "$@" > "$R/$cfg.conf.log" 2>&1
+        rc=$?
+        if [ $rc -eq 0 ]; then
+            record "$cfg" conf ok "$t" ""
+        else
+            record "$cfg" conf FAIL "$t" "rc=$rc"
+        fi
+    done
+    t=$(now)
+    for lv in v2 v3; do
+        (ninja -C "$W/build/gcc-$lv" -j "$JOBS" swashm-unit swashm-spectest
+         echo $? > "$W/build/gcc-$lv.rc") > "$R/gcc-$lv.build.log" 2>&1 &
+    done
+    wait
+    for lv in v2 v3; do
+        cfg=gcc-$lv b=$W/build/gcc-$lv
+        rc=$(cat "$b.rc")
+        nw=$(grep -c 'warning:' "$R/$cfg.build.log")
+        if [ "$rc" = 0 ] && [ "$nw" -eq 0 ]; then
+            record "$cfg" build ok "$t" "warnings=0"
+        else
+            record "$cfg" build FAIL "$t" "rc=$rc warnings=$nw"
+        fi
+    done
+    for lv in v2 v3; do
+        cfg=gcc-$lv b=$W/build/gcc-$lv
+        [ "$(cat "$b.rc")" = 0 ] || continue
+        t=$(now)
+        "$b/tests/swashm-unit" > "$R/$cfg.unit.log" 2>&1
+        rc=$?
+        if [ $rc -eq 0 ]; then
+            record "$cfg" unit ok "$t" "$(tail -1 "$R/$cfg.unit.log")"
+        else
+            record "$cfg" unit FAIL "$t" \
+                   "rc=$rc $(tail -1 "$R/$cfg.unit.log")"
+        fi
+        spec "$cfg" spec2 spec2 "$b/tests/swashm-spectest" $SPECARGS
+        digest "$cfg" digest spec2 "$b/tests/swashm-spectest"
+        spec "$cfg" spec3 spec3 "$b/tests/swashm-spectest" --level 3.0 \
+             $SPECARGS3
+        digest "$cfg" spec3-digest spec3 "$b/tests/swashm-spectest" \
+               --level 3.0
+    done
+}
+
 # specsteps CONFIG RUNNER TESTRUNNER: the spec, plain and digest steps
 # of spec2 and spec3
 specsteps() {
@@ -443,6 +508,10 @@ win|biron)
         cmakeconfig gcc "$bt" -DSWASHM_BENCH=ON \
             -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
     done
+    case "$PROFILE $BUILDS" in
+    biron*Release*)
+        vecconfigs -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ ;;
+    esac
     ;;
 ppc)
     powerpc-linux-gnu-g++ --version | head -1 >> "$R/env.txt"

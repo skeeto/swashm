@@ -96,12 +96,18 @@ Release`), `host.sh` runs:
 | digest | `swashm-spectest $DIGEST` over the same files: the SHA-256 of its whole output |
 | spec3, spec3-plain, spec3-digest | the same three over spec3's 258 files with `--level 3.0`, `-E` (default 63887; gc/ included from M11) |
 
+`biron` has two configurations more, `gcc-v2` and `gcc-v3`, when the
+build types include Release (`vecconfigs`): `-march=x86-64-v2` and `-v3`,
+for the code that a plain x86-64 build leaves out (`pshufb`, SSE4.1's
+rounding, AVX). They build only `swashm-unit` and `swashm-spectest`, and
+run conf, build, unit, spec2, digest, spec3 and spec3-digest.
+
 | Host | Profile | Configurations | Jobs | Notes |
 |---|---|---|---|---|
 | this Mac | `mac` | clang 23, GCC 16 (Homebrew) | 6 | runs in `$SWR_MACBASE` (default `$TMPDIR`) |
 | Ubuntu VM 192.168.64.11 | `ubuntu` | gcc 15, clang 21 | 6 | |
 | Windows 11 ARM64 VM 192.168.64.6 | `win` | w64devkit GCC 16 | 6 | x86-64 code under emulation |
-| biron.local | `biron` | w64devkit GCC 16 | 12 | cmd.exe login: control scripts go to `w64devkit\bin\sh.exe -l -s` with w64devkit/bin first on PATH; the start command stays connected until host.sh ends |
+| biron.local | `biron` | w64devkit GCC 16; its v2 and v3 builds | 12 | cmd.exe login: control scripts go to `w64devkit\bin\sh.exe -l -s` with w64devkit/bin first on PATH; the start command stays connected until host.sh ends |
 | Ubuntu VM 192.168.64.11 | `ppc` | ppc32 GCC 15 cross, static | 6 | runners and CTests run under qemu-ppc; works in `/tmp/swashm-remote-ppc`, apart from the `ubuntu` row's `/tmp/swashm-remote`. rat.local is retired (M7): the same toolchain on the VM is about six times faster |
 | XP laptop 192.168.1.106 | `xp` | w64devkit GCC 16, i686 | 1 | no CMake: compiles only the library, the test library, `unit`, `api`, `api-plain` and the two runners, with the flags of CMakeLists.txt and tests/CMakeLists.txt, and runs unit, api, api-plain, the runner self-test, the spec, plain and digest steps of both suites, and modes and spec3-modes (what CTest's spec2-strict-text, spec2-digest-MODE and their spec3 tests check elsewhere) |
 
