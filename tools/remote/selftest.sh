@@ -265,7 +265,7 @@ mkdir -p "$T/latebin"
 cat > "$T/latebin/cp" <<EOF
 #!/bin/sh
 case \$1 in
-*/swashm-remote/*)
+"$W"/*)
     mkdir "$T/late" 2>/dev/null && PATH="$PATH" sh "$HERE/matrix.sh" \\
         -k "$T/other.tgz" -o "$T/run4other" -e "" -E "" -b Release mac \\
         > "$T/run4other.log" 2>&1 ;;
@@ -539,10 +539,10 @@ check "lost answer polled" grep -q 'mac: its start$' "$T/run7b/mac/driver.log"
 # 7c. Results that cannot be copied back, or be unpacked, are not
 # reported as a pass
 mkdir -p "$T/cpbin" "$T/tarbin"
-cat > "$T/cpbin/cp" <<'EOF'
+cat > "$T/cpbin/cp" <<EOF
 #!/bin/sh
-case $1 in */swashm-remote/*.tgz) exit 1 ;; esac
-exec /bin/cp "$@"
+case \$1 in "$W"/*.tgz) exit 1 ;; esac
+exec /bin/cp "\$@"
 EOF
 cat > "$T/tarbin/tar" <<'EOF'
 #!/bin/sh
