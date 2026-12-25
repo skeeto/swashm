@@ -1710,6 +1710,8 @@ enum : iz {
     WASISCRATCH = 1<<24,            //   and its calls' scratch
     CHUNK      = 1<<16,             // guest output per output event
     LISTMAX    = 1<<12,             // frames, instructions, variables
+    OPERANDMAX = 65535,             // a frame's: it has no more slots, and
+                                    //   each operand takes one or two
     READMAX    = 1<<20,             // bytes readMemory reads at once
     INSTMAX    = 1<<8,              // disassemble's text per instruction
     BYTESMAX   = 1<<6,              //   and its bytes
@@ -3003,20 +3005,17 @@ static void variables(Dap *d, Req *r)
     swashm_Val *vals = 0;
     iz         nv   = 0;
     if (kind==V_LOCALS || kind==V_STACK) {
-        Arena views = d->views;
+        // Room for what is asked for, or for all there can be: to ask for
+        // the count first would validate a long function twice
+        iz room = kind==V_LOCALS ? f[frame].nlocals : (iz)OPERANDMAX;
+        room = room>0 ? room : 0;
+        room = room<start+count ? room : start+count;
+        vals = alloc<swashm_Val>(&d->scratch, room);
         nv = kind==V_LOCALS
-           ? swashm_debuglocals(d->exec, frame, 0, 0)
-           : swashm_debugstack(d->exec, frame, 0, 0,
+           ? swashm_debuglocals(d->exec, frame, vals, room)
+           : swashm_debugstack(d->exec, frame, vals, room,
                                {d->views.beg, d->views.end});
-        nv = nv<0 ? 0 : nv;
-        nv = nv<start+count ? nv : start+count;
-        vals = alloc<swashm_Val>(&d->scratch, nv);
-        if (kind == V_LOCALS) {
-            swashm_debuglocals(d->exec, frame, vals, nv);
-        } else {
-            swashm_debugstack(d->exec, frame, vals, nv,
-                              {views.beg, views.end});
-        }
+        nv = nv<room ? nv : room;   // -1 for a frame that has none
         for (iz i = start; i < nv; i++) {
             Arena tmp  = d->scratch;
             Out  *name = newout(&tmp, 64);

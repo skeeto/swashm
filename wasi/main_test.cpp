@@ -14,7 +14,22 @@
 // defined, for the platform without the tests.
 //
 // This is free and unencumbered software released into the public domain.
+#include "../swashm.h"
+
+// The adapter's calls of this come here, to count them
+static int nstackviews;
+
+static swashm_Size countstack(swashm_Exec *x, swashm_Size frame,
+                              swashm_Val *vals, swashm_Size cap,
+                              swashm_Arena scratch)
+{
+    nstackviews++;
+    return swashm_debugstack(x, frame, vals, cap, scratch);
+}
+
+#define swashm_debugstack countstack
 #include "wasi.cpp"
+#undef swashm_debugstack
 
 
 // The in-memory platform
@@ -2842,6 +2857,31 @@ static void dapcheck(Fixture *t, Str name, Str opts, Str script, Str want,
 #define dap(name, opts, script, want) \
     dapcheck(t, name, opts, script, want, 0, __LINE__)
 
+// A program that traps with 65,535 operands, which fill the frame:
+//   (func $many (result i32 ... x255) i32.const 0 ... i32.const 254)
+//   (func (export "_start") call $many ... x257 unreachable)
+// but that each constant is less the 64s in it, for a byte each.
+static Str fullwasm(Arena *a)
+{
+    Out *o = newout(a, 1<<11);
+    put(o, "\0asm\1\0\0\0" "\x01\x87\x02\x02" "\x60\0\xff\x01");
+    for (i32 i = 0; i < 255; i++) {
+        putbyte(o, 0x7f);
+    }
+    put(o, "\x60\0\0" "\x03\x03\x02\0\x01" "\x07\x0a\x01\x06_start\0\x01");
+    put(o, "\x0a\x8a\x08\x02" "\x80\x04\0");
+    for (i32 i = 0; i < 255; i++) {
+        putbyte(o, 0x41);
+        putbyte(o, (u8)(i%64));
+    }
+    put(o, "\x0b" "\x85\x04\0");
+    for (i32 i = 0; i < 257; i++) {
+        put(o, "\x10\0");
+    }
+    put(o, "\0\x0b");
+    return outstr(o);
+}
+
 static void testdap(Fixture *t)
 {
     dap("initialize", "",
@@ -3269,6 +3309,30 @@ static void testdap(Fixture *t)
 {"command":"scopes","success":false,"message":"no such frame"}
 {"command":"variables","success":false,"message":"no such variables"}
 )J");
+
+    // Each view of a stack validates the function again, so one is enough
+    Arena keep = t->w->scratch;
+    mkmount(t->os, "prog");
+    mknode(t->os, "prog/full.wasm", FT_REG, fullwasm(&t->w->scratch));
+    nstackviews = 0;
+    dap("a full operand stack", "", R"J(
+{"command":"launch","arguments":{"program":"prog/full.wasm"}}
+{"command":"configurationDone"}
+{"command":"variables","arguments":{"variablesReference":2,"count":2}}
+{"command":"variables","arguments":{"variablesReference":2,"start":65533,"count":9}}
+{"command":"variables","arguments":{"variablesReference":2,"start":65535}}
+{"command":"variables","arguments":{"variablesReference":2,"start":9223372036854775807,"count":9223372036854775807}}
+{"command":"variables","arguments":{"variablesReference":1}}
+)J", R"J(
+{"event":"stopped","body":{"description":"unreachable"}}
+{"command":"variables","body":{"variables":[{"name":"0","value":"0 (0x00000000)"},{"name":"1","value":"1 (0x00000001)"}]}}
+{"command":"variables","body":{"variables":[{"name":"65533","value":"61 (0x0000003d)"},{"name":"65534","value":"62 (0x0000003e)","type":"i32"}]}}
+{"command":"variables","body":{"variables":[]}}
+{"command":"variables","body":{"variables":[]}}
+{"command":"variables","body":{"variables":[]}}
+)J");
+    expect(nstackviews, 4);
+    t->w->scratch = keep;
 
     dap("trap unfiltered", "", R"J(
 {"command":"launch","arguments":{"program":"prog/trap.wasm"}}

@@ -18351,3 +18351,14 @@ Additions from the review of this design, binding on implementers:
     and a rounding mode broken by hand, the unit tests, both suites and
     both digests fail in each. They can't show the stack stores above,
     which w64devkit's patched GCC never makes: `gate-avx-pe64` does.
+  - **`swashm-wasi --dap` asked for an operand stack twice**, since M15:
+    for the count, then for the values, and `swashm_debugstack` validates
+    the function each time. With a body of 6 MB each look at a stack took
+    118 ms on the M4, and now takes 54. An editor looks at every stop. Now
+    the adapter makes room for all that the request asks for, or for
+    65,535 values, which no frame passes: it has no more slots, and each
+    operand takes one or two. The replies are the same. The locals' count
+    comes with the frame. The frames themselves are still counted first,
+    since a request may ask for any number: that walks the stack without
+    looking up an offset, and a request for 20 of 16,384 takes 0.2 ms in
+    all. `wasi-unit`'s "a full operand stack".
