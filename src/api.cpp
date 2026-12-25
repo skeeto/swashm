@@ -46,6 +46,7 @@ static b32 isstop(i32 st)
 // the next fuel goes there first (payowed). It owes a collection where a
 // host function returns too, from the start (exnhostret). The outermost
 // call's end drops what is owed then, since no other call ought to pay it.
+// Before that no host function is called while x owes (hostowes).
 //
 // One that finds no room has nothing to resume, yet it may have to stop
 // too: if it paid only what one of several small grants has left, fuel
@@ -69,6 +70,11 @@ static i32 runpay(swashm_Exec *x)
     }
     if (st == SWASHM_OK) {
         st = run(x, 0);
+    }
+    if (x->uncalled) {                      // as at a charge: no host
+        x->uncalled   = 0;                  //   function ran, so none is
+        x->resumehost = 0;                  //   innermost, nor told that
+        x->resumeip   = 0;                  //   it is resumed
     }
     if (st==SWASHM_OK || !x->debt) {
         return st;

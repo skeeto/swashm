@@ -6,13 +6,14 @@
 // with wat2wasm and the 2.0 flags from the wat beside its bytes:
 // runonce, loadsized and the sandbox, sizedstore, runquanta against a
 // bulk operation larger than its budget and beside an exec that takes the
-// room its call needs, hostprint and report, hostforeach, hostfail
-// (under runquanta, too), the memory hooks (mmap or VirtualAlloc, and the
-// buffer pool), on POSIX calltimed, loaddebug, tracehook, tracecall and
-// breakat (M14), and M16's siteinfunc, suspendhook, showstop, debugrun,
-// starthook, instantiatebreaking, printval, printgc and faulthook
-// (dbgwasm, and gcwasm from wasm-tools parse). Prints what the recipes
-// print, then a count of the checks; exits nonzero if any failed.
+// room its call needs, hostpair in one grant of fuel and in small ones,
+// hostprint and report, hostforeach, hostfail (under runquanta, too), the
+// memory hooks (mmap or VirtualAlloc, and the buffer pool), on POSIX
+// calltimed, loaddebug, tracehook, tracecall and breakat (M14), and M16's
+// siteinfunc, suspendhook, showstop, debugrun, starthook,
+// instantiatebreaking, printval, printgc and faulthook (dbgwasm, and
+// gcwasm from wasm-tools parse). Prints what the recipes print, then a
+// count of the checks; exits nonzero if any failed.
 //
 // This is free and unencumbered software released into the public domain.
 #include "embedding.c"
@@ -89,6 +90,33 @@ static unsigned char sharewasm[] = {
     0x01, 0x0a, 0x20, 0x02, 0x17, 0x00, 0x03, 0x40, 0x41, 0x80, 0x80, 0xc0,
     0x00, 0xfb, 0x07, 0x00, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00,
     0x0d, 0x00, 0x0b, 0x0b, 0x06, 0x00, 0xfb, 0x00, 0x01, 0x1a, 0x0b,
+};
+
+// (import "env" "pair" (func $pair))
+// (import "env" "make" (func $make (param i32)))
+// (tag (export "tag") (param i64 i64))
+// (func $spin (param $n i32)
+//   (loop (br_if 0 (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+// (func (export "a")
+//   (call $spin (i32.const 19985)) (call $make (i32.const 2500)))
+// (func (export "b")
+//   (call $spin (i32.const 19985)) (call $make (i32.const 0)))
+// (func (export "run")
+//   (call $pair) (call $pair) (block (br_if 0 (i32.const 0)))), by
+// wasm-tools parse and strip -a. a and b each need nearly 100,000 units
+static unsigned char pairwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x03, 0x60,
+    0x00, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x02, 0x7e, 0x7e, 0x00, 0x02,
+    0x17, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x04, 0x70, 0x61, 0x69, 0x72, 0x00,
+    0x00, 0x03, 0x65, 0x6e, 0x76, 0x04, 0x6d, 0x61, 0x6b, 0x65, 0x00, 0x01,
+    0x03, 0x05, 0x04, 0x01, 0x00, 0x00, 0x00, 0x0d, 0x03, 0x01, 0x00, 0x02,
+    0x07, 0x15, 0x04, 0x03, 0x74, 0x61, 0x67, 0x04, 0x00, 0x01, 0x61, 0x00,
+    0x03, 0x01, 0x62, 0x00, 0x04, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x05, 0x0a,
+    0x39, 0x04, 0x0e, 0x00, 0x03, 0x40, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22,
+    0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x0d, 0x00, 0x41, 0x91, 0x9c, 0x01, 0x10,
+    0x02, 0x41, 0xc4, 0x13, 0x10, 0x01, 0x0b, 0x0c, 0x00, 0x41, 0x91, 0x9c,
+    0x01, 0x10, 0x02, 0x41, 0x00, 0x10, 0x01, 0x0b, 0x0d, 0x00, 0x10, 0x00,
+    0x10, 0x00, 0x02, 0x40, 0x41, 0x00, 0x0d, 0x00, 0x0b, 0x0b,
 };
 
 // (import "env" "print" (func (param i32 i32)))
@@ -415,6 +443,94 @@ static void testshare(void)
                      20*(1000 + (1<<15))) == SWASHM_OK);
     EXPECT(other.runs == 19);           // between the turns
     other.x = 0;
+    freesandbox(&sb);
+    free(ld.mem);
+}
+
+typedef struct {
+    swashm_Store *store;
+    int           pairs;                // hostpair's calls that had fuel
+    int           ends[2];              // calls that a and b got to make
+} PairCount;
+
+static int countpair(swashm_Call *call)
+{
+    PairCount *c = call->user;
+    c->pairs += swashm_fuel(call->exec) > 0;
+    return hostpair(call);
+}
+
+// make(n): n exceptions, garbage at once, whose collections the exec pays
+// for when this returns. a asks for some, b for none
+static int hostmake(swashm_Call *call)
+{
+    PairCount    *c   = call->user;
+    int           n   = (int)call->slots[0];
+    swashm_Extern tag = swashm_export(call->caller, swashm_str("tag"));
+    swashm_Val    v[2];
+    memset(v, 0, sizeof(v));
+    v[0].type = v[1].type = SWASHM_I64;
+    c->ends[!n]++;
+    for (int i = 0; i < n; i++) {
+        if (!swashm_newexn(c->store, tag.as.tag, v, 2)) {
+            return SWASHM_OOM;
+        }
+    }
+    return SWASHM_OK;
+}
+
+// hostpair's nested calls each have their whole budget, so both get to
+// their end whenever they run, though a leaves more to pay than the fuel
+// that hostpair puts back, if the grants are small
+static void testpair(void)
+{
+    Loaded  ld = loadsized(WASM(pairwasm));
+    Sandbox sb = newsandbox(16<<20, 64);
+    EXPECT(ld.module && sb.store);
+    if (!ld.module || !sb.store) {
+        return;
+    }
+    swashm_Exec  *x   = swashm_newexec(sb.store, 0);
+    swashm_Type   i32 = SWASHM_I32;
+    PairCount     c;
+    swashm_Extern imports[2];
+    memset(&c, 0, sizeof(c));
+    c.store = sb.store;
+    imports[0].kind    = SWASHM_EXTERN_FUNC;
+    imports[0].as.func = swashm_newfunc(
+        sb.store, swashm_newfunctype(sb.store, 0, 0, 0, 0), countpair, &c);
+    imports[1].kind    = SWASHM_EXTERN_FUNC;
+    imports[1].as.func = swashm_newfunc(
+        sb.store, swashm_newfunctype(sb.store, &i32, 1, 0, 0), hostmake, &c);
+    swashm_Result r = swashm_instantiate(x, ld.module, imports, 2);
+    EXPECT(r.status == SWASHM_OK);
+    if (!r.instance) {
+        return;
+    }
+    swashm_Func *run = exportfn(r.instance, "run");
+    static long long grants[] = {SWASHM_FUELMAX, 0, 1000};
+    for (int i = 0; i < 3; i++) {       // 0: just need, each time
+        int stops = 0;
+        c.pairs = c.ends[0] = c.ends[1] = 0;
+        swashm_setfuel(x, grants[i]);
+        r = swashm_call(x, run, 0, 0, 0, 0);
+        for (; r.status==SWASHM_OUTOFFUEL && stops<10000; stops++) {
+            swashm_setfuel(x, grants[i] ? swashm_fuel(x)+grants[i] : r.need);
+            r = swashm_resume(x);
+        }
+        EXPECT(r.status == SWASHM_OK);
+        EXPECT(i ? stops>0 : !stops);
+        EXPECT(c.ends[0]==c.pairs && c.ends[1]==2);
+        if (r.resumable) {
+            swashm_abandon(x);
+        }
+    }
+
+    // Grants of 100 alone would never cover what each run pays for a's
+    // garbage, but runquanta gives need, too
+    c.pairs = c.ends[0] = c.ends[1] = 0;
+    EXPECT(runquanta(x, run, 0, 0, 0, 0, 100, 100000) == SWASHM_OK);
+    EXPECT(c.pairs>2 && c.ends[0]==c.pairs && c.ends[1]==2);
     freesandbox(&sb);
     free(ld.mem);
 }
@@ -843,6 +959,7 @@ int main(void)
     testsized();
     testrunquanta();
     testshare();
+    testpair();
     testhost();
     testfail();
     testhooks();

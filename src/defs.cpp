@@ -1777,10 +1777,13 @@ struct ExecObj {
     i32              dbgwant;
     i32              dbgpause;  // swashm_debugpause's, atomically
     b32              dbgabort;  // the hook aborted: every call ends
-    b32              dbgfueled; // dbgfuel declined a throw's charge,
-                                //   for dbgrun: its stop is reported
+    b32              dbgfueled; // the hook declined a dbgfuel out of
+                                //   dbgrun, for that: it's reported
     b32              dbgpast;   // M16: suspended by the hook at the
                                 //   PROBE at r.ip: resume runs on after it
+    b32              uncalled;  // 3.0: x owes, so callhost stopped before
+                                //   a host function that hadn't run yet:
+                                //   runpay drops hoststatus's resumehost
     swashm_DebugEvent *dbgev;   // the hook's event while it runs, else 0
     u64             *dbgpay;    //   THROW: the payload's slots
     swashm_Exec     *next;      // the store's list
@@ -1801,7 +1804,8 @@ struct ExecObj {
                                 //   function returned (exnhostret), until
                                 //   the outermost call ends. While
                                 //   the exec runs, 0 if there is any fuel
-                                //   (payowed)
+                                //   (payowed), and no host function is
+                                //   called until it is 0 (hostowes)
     u64              had;       // the fuel there would be if the host
                                 //   function now running had cost nothing
                                 //   yet, mod 2^64: what there was at its
@@ -2507,8 +2511,9 @@ static void zeroslots(u64 *, i32 n);    // never a libc call (§6.7)
 // an exec with a hook, or a PROBE's stop, DBG_PROBE (h_debug.inc): it
 // serves the stops and failures run() returned, the probes, fuel stops
 // and faults, and runs on while the hook lets it, returning the status
-// to settle. dbgfuel serves a throw that x->fuel can't pay (in unwind):
-// OK once the hook brought need and what x owes, else OUTOFFUEL. dbgthrow
+// to settle. dbgfuel serves what x->fuel can't pay outside run(), a throw
+// (unwind) or what x owes before a host call (hostowed): OK once the
+// hook brought need and what x owes, else OUTOFFUEL. dbgthrow
 // precedes an exception's unwinding. Both return SWASHM_OK to go on, else
 // SWASHM_INTERRUPTED: an abort (dbgabort), the call to end.
 // dbgsettle settles x's debug state as activation d ends (enter).

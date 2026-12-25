@@ -725,12 +725,17 @@ took 114 ms on an Apple M4 Max.
 Where a host function returns, a collection of the exceptions that it
 made (§7) is paid for in the same way. The function has done its work and
 isn't called again for that. What the fuel doesn't cover then is a part of
-the `need` of the call's next stop. A call that ends before it has to pay
-for another step doesn't stop just for this: the rest is dropped, so in
-small grants such a call may cost less than in one. A function that stops itself,
-though, makes its exceptions again in each run, and pays for their
-collection each time. `need` covers that, but a host that adds a small
-fixed amount at each stop instead may never get the call past it.
+the `need` of the call's next stop. That comes before the Wasm calls
+another host function, at the latest: none is called while the exec owes
+for a collection. The call stops at that instruction, and as the function
+hasn't run, `call->resumed` is 0 when it does. A call that ends before it
+has to pay for another step or to call a host function doesn't stop just
+for this: the rest is dropped, so in small grants such a call may cost less
+than in one. A function that stops itself, though, makes its exceptions
+again in each run, and pays for their collection each time. So does one
+that passes on the stop of a nested call that made them. `need` covers
+that, but a host that adds a small fixed amount at each stop instead may
+never get the call past it.
 
 A call that fails has paid for its collections as well. When an
 allocation or a throw finds no room even after one, and the fuel doesn't
@@ -782,10 +787,43 @@ exec owes the rest: whatever fuel it gets next, from a resume, the host
 function or a debug hook, goes there first, and `need` includes it. So a
 host function may swallow such a status, and Wasm go on, but not without
 paying, however small the quanta. Only what is still owed when the
-outermost call ends or is abandoned is forgotten. A host function that
-gives each of several nested calls a budget of its own should set the
-exec's own fuel back after each one: what the call still owes is then paid
-from that, and not from the next call's budget.
+outermost call ends or is abandoned is forgotten.
+
+Wasm calls no host function while the exec owes, so what a function finds
+there is its own to use: a budget that it sets for a nested call doesn't
+pay for what others did before. In turn, a nested call that owes and gets
+to a host function ends there, with `SWASHM_OUTOFFUEL`. A host function
+that gives each of several nested calls a budget of its own should set the
+exec's own fuel back after each one. What that call still owes is then paid
+from that, and not from the next call's budget, if there is enough. If
+there isn't, `swashm_fuel` is 0 and the exec may still owe the rest, which
+the next budget would pay. So charge a unit before you set that, and return
+the status if it fails, as below. `swashm_charge` of 0 always succeeds. Or
+give the nested calls an exec of their own.
+
+```c
+// env.pair(): call "a" and then "b", each on a budget of its own. A resume
+// runs both again.
+int hostpair(swashm_Call *call)
+{
+    swashm_Str names[] = {swashm_str("a"), swashm_str("b")};
+    for (int i = 0; i < 2; i++) {
+        swashm_Extern f = swashm_export(call->caller, names[i]);
+        if (f.kind != SWASHM_EXTERN_FUNC) {
+            return swashm_trap(call, swashm_str("pair: no such export"));
+        }
+        int status = swashm_charge(call, 1);    // fails if anything is owed
+        if (status) {
+            return status;
+        }
+        long long own = swashm_fuel(call->exec);
+        swashm_setfuel(call->exec, 100000);
+        swashm_call(call->exec, f.as.func, 0, 0, 0, 0);     // may fail
+        swashm_setfuel(call->exec, own);
+    }
+    return SWASHM_OK;
+}
+```
 
 That makes cooperative scheduling straightforward: run each guest for a
 quantum of fuel, then switch. A step may need more than a quantum (a
@@ -1332,10 +1370,10 @@ may declare, import and export tags, and throw and catch exceptions
   function starts. In the first two the Wasm pays, as for a collection of
   its own (§5): one goes through the whole GC heap too, if a struct or
   array type of the store has an exnref field. What it can't pay as your
-  function returns it owes, and it stops for that at its next step. A
-  throw that finds no room even after collecting ends the call with
-  `SWASHM_OOM`, not resumable, once it has paid for that (§5); the exec
-  is idle and the store usable.
+  function returns it owes, and it stops for that at its next step or
+  before the next host function it calls. A throw that finds no room even
+  after collecting ends the call with `SWASHM_OOM`, not resumable, once it
+  has paid for that (§5); the exec is idle and the store usable.
 
 ```c
 typedef struct {
@@ -2066,7 +2104,8 @@ call, with every frame intact, at:
   the search for a handler is done, and paid for as far as the fuel
   goes, with whether one awaits it in Wasm (`caught`) and its values
   (`swashm_debugpayload`);
-- a charge the fuel can't pay (`OUTOFFUEL`): fuel the hook adds with
+- a charge the fuel can't pay, or a host function that can't be called
+  while the exec owes `need` (§5) (`OUTOFFUEL`): fuel the hook adds with
   `swashm_setfuel`, if it covers `need`, pays the charge and the call
   goes on, even in a nested call, where a stop could not resume. A
   throw's search may raise it several times, before the `THROW`. If the

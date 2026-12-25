@@ -522,7 +522,8 @@ swashm_Exec *swashm_newexec(swashm_Store *, swashm_ExecConfig *);
 // owes until its outermost call ends or is abandoned, and so for one where
 // a host function returns (see swashm_exnbytes). The next fuel set
 // goes there first: at once if the exec is running (swashm_fuel then tells
-// less), and if it is suspended, as it resumes.
+// less), and if it is suspended, as it resumes. Until all is paid Wasm
+// calls no host function, but stops with SWASHM_OUTOFFUEL before it.
 void swashm_setfuel(swashm_Exec *, long long fuel);
 
 // The exec's remaining fuel.
@@ -1254,7 +1255,8 @@ swashm_Size swashm_backtrace(swashm_Exec *, swashm_Frame *, swashm_Size cap);
 // stack or a collection fails (FAULT; not in an instantiation's segments,
 // which run no Wasm), when an exception is thrown or rethrown, before it
 // unwinds (THROW), and when a charge of Wasm's or a throw's finds too
-// little fuel (OUTOFFUEL; not a host function's swashm_charge, whose
+// little fuel, or a host function isn't called since the exec owes for a
+// collection (OUTOFFUEL; not a host function's swashm_charge, whose
 // failure is the host function's to handle). Results, fuel and every
 // outcome are those of a normal load, suspended or not: debugging only
 // observes, and what the host writes between calls is its own doing.
@@ -1320,7 +1322,8 @@ enum {
     SWASHM_EV_PAUSE,                // the first site after a pause
     SWASHM_EV_FAULT,                // a trap, stack exhaustion or OOM
     SWASHM_EV_THROW,                // an exception, before it unwinds
-    SWASHM_EV_OUTOFFUEL,            // a charge the fuel can't pay
+    SWASHM_EV_OUTOFFUEL,            // a charge the fuel can't pay, or a
+                                    //   host call while the exec owes
 };
 
 enum {                              // a debug hook's return
@@ -1331,7 +1334,7 @@ enum {                              // a debug hook's return
 
 // An event, valid while the hook runs. At a site the innermost frame's
 // offset is the instruction about to run; at FAULT, THROW and
-// OUTOFFUEL it is the instruction that faulted, threw or charges.
+// OUTOFFUEL it is the instruction that faulted, threw, charges or calls.
 typedef struct {
     swashm_Exec *exec;
     int          event;             // SWASHM_EV_*

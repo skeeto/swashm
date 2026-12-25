@@ -1780,7 +1780,9 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     if (status!=SWASHM_OK && hc.keep) {
         *hc.keep = hc.kept;     // last: the copy may start at its slot
     }
-    if (status==SWASHM_OK && !x->stopdepth) {
+    // Most calls have none to put back: with no look at it then, hostcall's
+    // median on the M4 (GCC) is 0.56 s, not 0.79.
+    if (stopdepth && status==SWASHM_OK && !x->stopdepth) {
         x->stopdepth = stopdepth;
     } else if (status!=SWASHM_OK && status!=x->stopstatus) {
         x->stopdepth = 0;
@@ -1914,7 +1916,7 @@ static void resumecheck(swashm_Exec *x)
 // Two forms (fix heap w1): callhostgc serves a GC store (GCM_GC), its
 // callhostfn<1> with the argument copy and its restore (gchostback),
 // and callhost every other store. callhost passes a GC store's calls
-// on in tail position, before anything else, once f is a host function
+// on in tail position, first after the fuel, once f is a host function
 // made by the API (callhostfn checks that before it reads the store;
 // without the test here GCC's -O2 hostcall ran 1.18x on the M4, fix
 // heap w2). With the copy's branches inline, every store's host calls
@@ -1941,9 +1943,8 @@ static void resumecheck(swashm_Exec *x)
 #endif
 
 [[gnu::noinline]]
-static i64 callhostgc(swashm_Exec *x, swashm_Func *f, u64 *args, i64 fuel)
+static i64 callhostgc(swashm_Exec *x, swashm_Func *f, u64 *args)
 {
-    x->fuel += fuel;
     i32 status = callhostfn<1>(x, f, args);
     if (status != SWASHM_OK) {
         return ~(i64)status;
@@ -1953,14 +1954,47 @@ static i64 callhostgc(swashm_Exec *x, swashm_Func *f, u64 *args, i64 fuel)
     return r;
 }
 
+// Before f is called x must have paid what it owes for collections
+// (x->owed, runpay in api.cpp), which takes the next fuel. f may set that
+// itself, as a budget for a nested call, and this one would pay for what
+// others did before f, but only in small grants. So the call stops before
+// f, as at a charge, and the resume pays first. This is so for f's rerun
+// after a stop, too, whether Wasm called f or the host (the stub's ENTER).
+// Not if f is what a host function calls itself, a nested activation's
+// ENTER: that is a part of its caller's work, runs no Wasm and is free,
+// and nothing could resume it.
+static b32 hostowes(swashm_Exec *x)
+{
+    return __builtin_expect(!x->fuel, 0) && x->owed &&  // no fuel if it owes
+           (x->r.ip!=x->stub || x->depth==1);
+}
+
+// f's call when hostowes: it stops, unless a debug hook pays. callhost
+// leaves by a tail call, since a test of a status in callhostfn, never
+// taken, cost the hostcall kernel 5-9% on the M4 (clang).
+[[gnu::noinline]]
+static i64 hostowed(swashm_Exec *x, swashm_Func *f, u64 *args)
+{
+    i32 status = x->dbghook ? dbgfuel(x, 0) : SWASHM_OUTOFFUEL;
+    if (status == SWASHM_OK) {
+        return callhost(x, f, args, 0);
+    }
+    x->uncalled  = x->resumehost!=f || x->resumeip!=x->r.ip;
+    x->need      = 0;           // but for x->owed
+    return ~(i64)status;
+}
+
 [[gnu::noinline]]
 static i64 callhost(swashm_Exec *x, swashm_Func *f, u64 *args, i64 fuel)
 {
+    x->fuel += fuel;
+    if (hostowes(x)) {
+        return hostowed(x, f, args);
+    }
     if (f->fn && f->type &&
         __builtin_expect(x->store->gc.mode==GCM_GC, 0)) {
-        return callhostgc(x, f, args, fuel);
+        return callhostgc(x, f, args);
     }
-    x->fuel += fuel;
     i32 status = callhostfn<0>(x, f, args);
     if (status != SWASHM_OK) {
         return ~(i64)status;

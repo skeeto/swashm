@@ -694,7 +694,8 @@ static void addhad(swashm_Exec *x, i64 n)
 // comes in by swashm_setfuel alone, so that calls this while x runs, for
 // the host functions and the debug hook, and swashm_resume does for what x
 // got while suspended. So no Wasm has fuel while x owes any: it gets as far
-// as its next charge, like any that has run out.
+// as its next charge, like any that has run out, or the next host function
+// it calls (hostowes).
 static void payowed(swashm_Exec *x)
 {
     i64 n = x->owed<x->fuel ? x->owed : x->fuel;
