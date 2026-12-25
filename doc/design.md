@@ -4154,9 +4154,10 @@ The recipes are EX §1, verified there. Summary:
 - **Byte lookups.** `i8x16.shuffle` and `i8x16.swizzle` are `tbl` and
   `tbx` on little-endian AArch64, and `pshufb` on x86 where the compiler
   may use SSSE3: with `-mssse3` or `-march=x86-64-v2`, and on Macs by
-  default. Elsewhere they are loops over 16 bytes. x86-64 by itself lacks
-  SSSE3, so a default build for Linux or Windows gains nothing. There a
-  swizzle takes 44 cycles on the i9 with GCC and 317 with clang, against 7
+  default. Elsewhere, as x86-64 by itself lacks SSSE3, so in a default
+  build for Linux or Windows, both are `pick`: 16 lookups in one vector
+  expression, their indexes made valid beforehand. There a swizzle takes
+  33 cycles on the i9 with GCC and 32 with clang, against 7
   (`bench/baseline.md`).
 - **Builtins.** `__builtin_shufflevector` needs GCC 12. Clang-only
   elementwise builtins sit behind `__has_builtin` with portable
@@ -18328,3 +18329,12 @@ Additions from the review of this design, binding on implementers:
     the frame would mend `dbgwalk` alone, and `-muse-unaligned-vector-move`
     is a flag that a host's own build wouldn't have. A host's own code has
     the same trouble. `gate-avx-pe64` checks it.
+  - **clang's default x86-64 build took 317 cycles for a swizzle**, since
+    M3, where GCC took 44 for the same loop: with a condition in each lane
+    clang tested and inserted every byte on its own. Now the indexes are
+    masked as a vector before the lookups and the result after them, and
+    `i8x16.shuffle` and the relaxed swizzle share the lookups (`pick`,
+    §7.9): 32 cycles, and 33 with GCC, whose loop had gone through memory.
+    What is left out: 8 bytes at a time by shifts, a little faster with
+    clang and twice as slow on i686. `unit_simd_exact` has every index in
+    every lane.

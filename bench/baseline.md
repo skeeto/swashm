@@ -1324,6 +1324,20 @@ in a chain of 16, and 16 bytes of a hex encoder, which has two of each. A
 
 `simdmix*` has no such instruction and stays the same.
 
+**Without SSSE3 (after 0.6.0).** Both ops have been one vector expression
+of 16 lookups since (`pick`). The helpers alone, called in a chain, on
+biron, pinned to a P-core, best of 7, in cycles; the old ones' times are
+those before the arrows above:
+
+| build | swizzle | shuffle |
+|---|---:|---:|
+| GCC 16 x86-64 | 44 → 33 | 41 → 30 |
+| clang 23 x86-64 | 317 → 32 | 27 → 27 |
+| GCC 16 i686 | 42 → 33 | 40 → 33 |
+
+Eight-byte halves built by shifts take 34 and 30 with GCC and 27 and 24
+with clang, but 87 and 86 on i686.
+
 
 ## The selfload kernel (after 0.5.0)
 
