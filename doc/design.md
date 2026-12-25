@@ -18380,3 +18380,12 @@ Additions from the review of this design, binding on implementers:
     does, and takes a mark off for the moment as it did for file systems
     without POSIX semantics. No such system was at hand: `wasi-win32`'s
     `testremove` runs with one that refuses what they are documented to.
+  - **The guide's event-loop debugger crept through a host function's
+    nested calls**, since M16: `debugrun` granted a call that needs more
+    than its slice just the `need`, so each resume ran the function again
+    for one step more. Now it grants twice that, as `runquanta` does since
+    this review. The guide's `hostforeach` over 1,000 elements, 4,005 units
+    in one go, takes 8 turns with a slice of 30, and took 994. The second
+    grant that `runquanta` makes in each turn isn't there: a comment tells
+    who needs it, since the example is about the stops.
+    `doc-embedding-run`.

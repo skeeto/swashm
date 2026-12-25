@@ -596,6 +596,15 @@ static void testhost(void)
     EXPECT(runquanta(x, run, &a, 1, &v, 1, 30, 8*whole) == SWASHM_OK);
     EXPECT(v.as.i32 > 499500);          // each rerun adds to the same sum
     EXPECT(runquanta(x, run, &a, 1, &v, 1, 30, whole-1) == SWASHM_OUTOFFUEL);
+
+    // The same in the debugger's loop: turns that double, not one a visit
+    Debuggee d;
+    memset(&d, 0, sizeof(d));
+    d.exec = x;
+    r = debugrun(&d, run, &a, 1, &v, 1, 30);
+    EXPECT(r.status==SWASHM_OK && v.as.i32>499500);
+    EXPECT(!d.stops && d.slices>1 && d.slices<20);
+    swashm_setfuel(x, SWASHM_FUELMAX);
     freesandbox(&sb);
     free(lp.mem);
     free(lf.mem);

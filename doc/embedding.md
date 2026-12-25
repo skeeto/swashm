@@ -2328,7 +2328,9 @@ swashm_Size showstop(swashm_Exec *x)
 
 // Run a call to its end a slice of fuel at a time, as the loop would
 // between its other guests, showing each debug stop and taking the
-// user's command there. A step that needs more than a slice gets it.
+// user's command there. As in runquanta (§5), a call that needs more than a
+// slice gets twice that. If its guests share a store, end each turn with a
+// second grant, too, as there.
 swashm_Result debugrun(Debuggee *d, swashm_Func *f,
                        swashm_Val *args, int nargs,
                        swashm_Val *results, int nresults, long long slice)
@@ -2347,7 +2349,11 @@ swashm_Result debugrun(Debuggee *d, swashm_Func *f,
             d->slices++;        // the guest's turn is over
         }
         // ... the loop's other guests and the user's input run here
-        swashm_setfuel(x, r.need>slice ? r.need : slice);   // §5
+        long long fuel = slice;
+        if (r.need > slice) {
+            fuel = r.need<SWASHM_FUELMAX/2 ? 2*r.need : SWASHM_FUELMAX;
+        }
+        swashm_setfuel(x, fuel);
         r = swashm_resume(x);
     }
     swashm_debughook(x, 0, 0);
