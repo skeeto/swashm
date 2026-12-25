@@ -7566,7 +7566,11 @@ every traced type, plus:
   after `(drop (call $f))`, a `local.get` of a reference that waits below
   the next pause costs a `COPY`, or a compare its fusion with a `br_if`.
   Comparing only the nodes below the call's base would save that, and no
-  fuel would change.
+  fuel would change, but there is next to nothing to save (measured
+  2026-12-25, so left out): of the 7,223 modules on one disk, copies
+  counted, only two had fewer cells, `eh/loops.wast`'s 220 for 222 and
+  `big-test`'s 2 fewer of 2.6 million, and that one loaded no faster. No
+  real program had one, MoonBit's with its GC among them.
 - **A call in progress** (review S2). M10's maps are conservative where
   a callee owns the slots: a return cell's map includes the call's
   results, and a `CALLS` start's map its arguments. While a Wasm callee
