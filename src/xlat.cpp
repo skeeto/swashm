@@ -131,7 +131,8 @@ struct Xstate {
 // clause edges, and the tables' copy to perm; for GC modules (M11) the
 // exact maps' rules: a pushing instruction's type pattern, the cell a
 // return cell's map keeps (xrefsplit, xrefclash), and the traced
-// aliases' materialization.
+// aliases' materialization. xrefreads: which slots a fused branch may
+// not write.
 static void xrefop(Xlat *, i32 cell);
 static void xrefunmap(Xlat *, i32 cell);
 static void xrefstep(Xlat *);
@@ -142,6 +143,7 @@ static b32  xexnfinish(Xlat *);
 static void xrefgroup(Xlat *, i32 base, i32 type, b32 results);
 static void xrefsplit(Xlat *);
 static b32  xrefclash(Xlat *, i32 cell);
+static b32  xrefreads(Xlat *, i32 d);
 static void xrefmatall(Xlat *);
 
 
@@ -909,6 +911,9 @@ static Cell *xaddbr(Xlat *x, Cell *br, XmapAt m)
     if (accops.base[c[0].op]!=IR_I32ADDI || xrefclash(x, t->prev)) {
         return br;                          // its acc variant reads a slot
     }
+    if (d<x->ctl[0].base && xrefreads(x, d)) {
+        return br;                          // a temp's is popped: no node's
+    }
     if (op==IR_BRNZ || op==IR_BRNEI) {
         fo = a==d ? IR_BRADDNEI : -1;
         b  = op==IR_BRNZ ? 0 : b;
@@ -1649,9 +1654,8 @@ static Cell *xbrcopy(Xlat *x)
         return 0;
     }
     // The br's map may name the slot the COPY writes, and BRCOPY charges,
-    // so may stop, before it writes. Without GC, the only collector reads
-    // each slot as a handle it checks, so the fusion stays.
-    if (t->gc && t->ir[t->last+1].r.d>=x->ctl[0].base) {
+    // so may stop, before it writes
+    if (xrefreads(x, t->ir[t->last+1].r.d)) {
         return 0;
     }
     Cell *c = t->ir + t->last;

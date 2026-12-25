@@ -12604,6 +12604,115 @@ static void test_starve(void)
     EXPECT(ends[0]>0 && ends[1]>4);
 }
 
+// A call stopped at a branch keeps no exception alive that it has let go
+// of, though optimized code writes the slot which that was in, or whose
+// number looks like its handle, only once the branch is paid for (§11.7).
+// Without GC only, where a map says less. stopkeep.wat, where $new makes
+// an exception that holds its argument and three i64s:
+//   (global $g (mut exnref) (ref.null exn))
+//   "list" n: a list of n exceptions, held by $g
+//   "garbage" n: n exceptions, each dropped
+//   (func (export "temp") (param $n i32)
+//     (local $null exnref)
+//     (block $b
+//       (global.get $g)
+//       (global.set $g (ref.null exn))
+//       drop
+//       (local.get $null)
+//       (br $b))
+//     (global.set $g (local.get $null)))
+//   (func $set (param exnref) (param $n i32) (param exnref) (result i32)
+//     (local $zero i32)
+//     (global.set $g (ref.null exn))
+//     (block $b
+//       (local.set $n (local.get $zero))
+//       (br $b))
+//     (local.get $n))
+//   (func $step (param exnref) (param $n i32) (param exnref) (result i32)
+//     (global.set $g (ref.null exn))
+//     (block $b
+//       (br_if $b (local.tee $n (i32.add (local.get $n) (i32.const 1))))
+//       (unreachable))
+//     (local.get $n))
+//   "set" n, "step" n: call these with n between two nulls
+static unsigned char stopkeepwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x20, 0x05, 0x60,
+    0x04, 0x7e, 0x7e, 0x7e, 0x69, 0x00, 0x60, 0x01, 0x69, 0x01, 0x69, 0x60,
+    0x00, 0x05, 0x7e, 0x7e, 0x7e, 0x69, 0x69, 0x60, 0x01, 0x7f, 0x00, 0x60,
+    0x03, 0x69, 0x7f, 0x69, 0x01, 0x7f, 0x03, 0x09, 0x08, 0x01, 0x03, 0x03,
+    0x03, 0x04, 0x04, 0x03, 0x03, 0x0d, 0x03, 0x01, 0x00, 0x00, 0x06, 0x0b,
+    0x02, 0x69, 0x01, 0xd0, 0x69, 0x0b, 0x7f, 0x00, 0x41, 0x00, 0x0b, 0x07,
+    0x2e, 0x07, 0x04, 0x6c, 0x69, 0x73, 0x74, 0x00, 0x01, 0x07, 0x67, 0x61,
+    0x72, 0x62, 0x61, 0x67, 0x65, 0x00, 0x02, 0x04, 0x74, 0x65, 0x6d, 0x70,
+    0x00, 0x03, 0x03, 0x73, 0x65, 0x74, 0x00, 0x06, 0x04, 0x73, 0x74, 0x65,
+    0x70, 0x00, 0x07, 0x01, 0x6e, 0x03, 0x01, 0x01, 0x67, 0x03, 0x00, 0x0a,
+    0x9c, 0x01, 0x08, 0x18, 0x00, 0x02, 0x02, 0x1f, 0x40, 0x01, 0x01, 0x00,
+    0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x20, 0x00, 0x08, 0x00, 0x0b,
+    0x00, 0x0b, 0x0f, 0x0b, 0x14, 0x00, 0x03, 0x40, 0x23, 0x00, 0x10, 0x00,
+    0x24, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b,
+    0x0b, 0x13, 0x00, 0x03, 0x40, 0xd0, 0x69, 0x10, 0x00, 0x1a, 0x20, 0x00,
+    0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x16, 0x01, 0x01,
+    0x69, 0x02, 0x40, 0x23, 0x00, 0xd0, 0x69, 0x24, 0x00, 0x1a, 0x20, 0x01,
+    0x0c, 0x00, 0x0b, 0x20, 0x01, 0x24, 0x00, 0x0b, 0x13, 0x01, 0x01, 0x7f,
+    0xd0, 0x69, 0x24, 0x00, 0x02, 0x40, 0x20, 0x03, 0x21, 0x01, 0x0c, 0x00,
+    0x0b, 0x20, 0x01, 0x0b, 0x15, 0x00, 0xd0, 0x69, 0x24, 0x00, 0x02, 0x40,
+    0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x0d, 0x00, 0x00, 0x0b, 0x20,
+    0x01, 0x0b, 0x0b, 0x00, 0xd0, 0x69, 0x20, 0x00, 0xd0, 0x69, 0x10, 0x04,
+    0x1a, 0x0b, 0x0b, 0x00, 0xd0, 0x69, 0x20, 0x00, 0xd0, 0x69, 0x10, 0x05,
+    0x1a, 0x0b,
+};
+
+static void test_stopkeep(void)
+{
+    enum { LIST = 500, HANDLE = (LIST-1)*4 + 3 };   // its last, held by $g
+    static struct {
+        char const *name;
+        swashm_Size at;     // the branch
+    } cases[] = {{"temp", 0xcc}, {"set", 0xe2}, {"step", 0xf7}};
+    swashm_Module *m = loadf(stopkeepwasm, COUNT(stopkeepwasm),
+                             SWASHM_F_V3 & ~SWASHM_F_GC);
+    swashm_ExecConfig ec;
+    memset(&ec, 0, sizeof(ec));
+    ec.stack  = 1<<14;
+    ec.frames = 16;
+    for (int i = 0; m && i<COUNT(cases); i++) {
+        long long used[2];
+        for (int k = 0; k < 2; k++) {
+            Sharer e[2];
+            void  *mem = sharers(e, 2, m, 256<<10, 0, &ec);
+            EXPECT(mem);
+            if (!mem) {
+                return;
+            }
+            swashm_Global *g = swashm_export(e->inst, S("g")).as.global;
+            share(e+1, "list", LIST, SWASHM_FUELMAX);
+            EXPECT(e[1].status == SWASHM_OK);
+            EXPECT((swashm_globalget(g).as.ref & 0xffffffff) == HANDLE);
+
+            // Only in the second round does the call see the list at all
+            if (!k) {
+                EXPECT(!swashm_globalset(g, typed(SWASHM_EXNREF)));
+            }
+            share(e+0, cases[i].name, k ? HANDLE : 1, 0);
+            for (int j = 0; j<5 && e[0].at!=cases[i].at; j++) {
+                share(e+0, 0, 0, e[0].need);
+            }
+            EXPECT(e[0].at==cases[i].at && e[0].status==SWASHM_OUTOFFUEL);
+            EXPECT(!swashm_globalget(g).as.ref);
+            used[k] = share(e+1, "garbage", 20000, SWASHM_FUELMAX);
+            EXPECT(e[1].status == SWASHM_OK);
+            share(e+0, 0, 0, SWASHM_FUELMAX);
+            EXPECT(e[0].status == SWASHM_OK);
+            free(mem);
+        }
+        EXPECT(used[0] == used[1]);
+        if (used[0] != used[1]) {
+            fprintf(stderr, "api: stopkeep: %s: %lld, %lld\n", cases[i].name,
+                    used[0], used[1]);
+        }
+    }
+}
+
 // i32s and f32s in raw slots. Wasm made each from an i64 whose upper half
 // isn't zero, by i32.wrap_i64, and nothing of that half may show where
 // the host reads a whole slot: a host function's arguments, by any kind
@@ -13473,6 +13582,7 @@ int main(void)
     test_debt();
     test_need();
     test_starve();
+    test_stopkeep();
     test_hostslots();
     test_gcroots();
     test_exec();

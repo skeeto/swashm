@@ -493,6 +493,25 @@ static b32 xrefclash(Xlat *x, i32 cell)
     return 0;
 }
 
+// Would a collection at a branch look at slot d, which the branch writes
+// itself, once it is paid for (BRCOPY, BRADDNE)? A stop there comes before
+// that write, where plain code, whose COPY or add is an instruction of
+// its own, has made it. So what the slot held would live on, or in a GC
+// module be taken for a reference. An operand slot may have a node, if
+// there are any. A traced local is never one that such a branch writes
+// (xlocal), but outside GC modules the parameters' span takes in the
+// untraced ones between two traced ones, and any number there may be a
+// handle's: 3 is the first exception's.
+static b32 xrefreads(Xlat *x, i32 d)
+{
+    Xstate *t = x->t;
+    if (d >= x->ctl[0].base) {
+        return t->gc || t->mapping;
+    }
+    RefSpan *r = t->reflocals;
+    return !t->gc && t->nreflocals && d>=r->slot && d<r->slot+r->n;
+}
+
 // GC modules: an alias of a traced local must be materialized. Every
 // one on the stack goes home with it, and the nodes above the deepest
 // are rebuilt in slot order around the new ones, so the stack stays

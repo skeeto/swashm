@@ -2623,7 +2623,10 @@ so the region bounds all those of a store's life together (§3.5).
 - a collection of either heap during a call, in a GC module, for a
   reference that the caller drops once the call is over: it stays alive
   until then. In version 2 it didn't always, and that depended on the
-  translation (§11.8).
+  translation (§11.8);
+- a collection of exceptions, loaded without `SWASHM_F_GC`, while a call
+  is stopped at a branch: in version 2 optimized code could keep alive
+  there what plain code had let go (§11.8).
 
 **Regions are Wasm basic blocks.** A region is a maximal run of
 instructions entered only at its first instruction and left only at its
@@ -2794,10 +2797,10 @@ These are fused by in-place rewrite of the last instruction, under rule
 | 8b | `eqz` of a compare + branch: the compare fuses, inverted, and the `eqz` goes | M2 (G-perf) |
 | 8c | integer shift by a constant + `add`/`and`/`or`/`xor` (`I32XORSHLI` etc., `DABI`) | M2 (G-perf) |
 | 8d | f64 `add`/`sub`/`mul` + another, temp on either side (`F64MULADD`, `F64MULADDR` etc., `DABC`), each step rounded | M2 (G-perf) |
-| 8e | `i32.add k` + `local.tee` + `br_if` on it, a loop counter (`BRADDNEI`, `BRADDNE`; `BRAI`, `BRAS`) | M2 (G-perf) |
+| 8e | `i32.add k` + `local.tee` + `br_if` on it, a loop counter (`BRADDNEI`, `BRADDNE`; `BRAI`, `BRAS`), but in a local that a collector may look at (`xrefreads`, §11.8) | M2 (G-perf) |
 | 8f | write-through accumulator: a consumer reads a field from `acc`, which the instruction just before it wrote with its slot (`<op>_A<field>`, `irops_acc.inc`) | M5 (E1) |
 | 8g | two `i64.store`s of one value off one base, the second 8 bytes below the first (`I64STORE2`, `SAI`), as clang lowers a small memset: one check of 16 bytes fails exactly when the first store's does, so it keeps the first's offset map entry | M5 (E11) |
-| 8h | `local.set` (a `COPY`) + an unconditional `br` that moves nothing (`BRCOPY`, `BRDA`): copies, then branches, charging what `BR` does, since `COPY` is free; it takes the `br`'s offset map entry. In a GC module only a copy into an untraced local (§11.8's exact maps) | M5 (E8) |
+| 8h | `local.set` (a `COPY`) + an unconditional `br` that moves nothing (`BRCOPY`, `BRDA`): copies, then branches, charging what `BR` does, since `COPY` is free; it takes the `br`'s offset map entry. Only a copy into a slot that no collector looks at (`xrefreads`, §11.8) | M5 (E8) |
 | 9 | a frame constant pool | after M5, if measured |
 
 Rows 5 and 6 are in M2 at the judges' request: without them every float
@@ -7442,6 +7445,12 @@ every traced type, plus:
   an alias or of a block's result. So `xbrcopy` doesn't fuse a copy into
   an operand slot in a GC module. A copy into an untraced local still
   fuses; one into a traced local never did (`xlocal` clears `t->last`).
+  Without GC (§11.7) the collector checks each word that it reads, so an
+  old one there does no harm, but it can keep an exception alive that
+  plain code has let go. There a copy into an operand slot stays apart
+  if the function has any map so far, and so does one into an untraced
+  parameter in the parameters' span, which `BRADDNE` can write too: 3,
+  say, is a handle (`xrefreads`).
 - **Maps** sit where M10 puts them (every `PAUSES` start: `CHARGES`,
   `CALLS` and, in debug modules from M16, the `SUSPENDS` `PROBE`; every
   `CALLS` return cell) in every function that has a traced value
@@ -18032,3 +18041,16 @@ Additions from the review of this design, binding on implementers:
     `COPY` each (§11.8): none in the bench kernels, which have 146 maps,
     and one in the other scripts of `tests/wast`. For a GC compiler's code
     the cost isn't measured. `gc/livemap.wast`, by its digests.
+  - **A call stopped at a branch could keep exceptions alive**, in
+    optimized code loaded without `SWASHM_F_GC`, since M10. `BRCOPY` and
+    `BRADDNE` charge before they write a slot, so at a stop there it had
+    its old word: a dropped exnref's, or an untraced parameter's between
+    two exnrefs, where any number may be a handle, 3 the first one's. In
+    plain code a separate `COPY` or `add` had written it by then. If
+    another exec, or the host, then collected, the exception and all it
+    held stayed alive in optimized code alone, and the fuel differed. Now
+    these pairs aren't fused (`xrefreads`), as `BRCOPY` wasn't with GC. No
+    bench kernel loses one. Code without references can't, and what it
+    costs a compiler's code with exnrefs isn't measured. Writing before
+    the charge won't do: a resume runs the instruction again, and would
+    add twice. `test_stopkeep`.
