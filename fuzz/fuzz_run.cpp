@@ -40,6 +40,8 @@
 //     exec refuses the views and steps over or out;
 //   - D's events: suspendable as just said, and with the marks that
 //     swashm_debugmark reads (-1) at a site event, 0 at any other;
+//   - P's, O's and D's modules have functions with the same frames and
+//     entry costs (swashm_testframes);
 //   - P and O agree on every outcome: status, trap code, resumability,
 //     need, results (bits, NaN payloads included; funcrefs by export),
 //     the remaining fuel, the side exec's fuel and the host's charges,
@@ -183,6 +185,10 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     swashm_Module *mw = loadsmith(&a, sm.twin, sm.twinlen, 0);
     swashm_Module *md = loadsmithf(&a, sm.wasm, sm.len, 0, 0,
                                    SWASHM_LOAD_DEBUG);
+    check(swashm_testframes(mp) == swashm_testframes(mo),
+          "plain and optimized frames differ");
+    check(swashm_testframes(mp) == swashm_testframes(md),
+          "plain and debug frames differ");
     static Run p, o, w, d;
     dstart(&d, input, len, 1000, SC_NONE);
 

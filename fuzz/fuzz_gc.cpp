@@ -65,6 +65,8 @@
 // heaps, the GC heap through swashm_testgc (smith.cpp's maybecollect
 // with Host.gc), while Wasm frames below it hold references.
 // Oracles, each a trap after a message on stderr:
+//   - P's, O's and D's modules have functions with the same frames, entry
+//     costs and numbers of reference locals (swashm_testframes);
 //   - P and O, and S if it collects nothing at its stops, end each
 //     instantiation and call alike: status, trap code, need, results (GC
 //     words by smith.cpp's gcwordkey: null, i31 and host words exactly,
@@ -584,6 +586,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     swashm_Module *mp = loadsmithf(&a, sm.wasm, sm.len, 1, SWASHM_F_GC);
     swashm_Module *mo = loadsmithf(&a, sm.wasm, sm.len, 0, SWASHM_F_GC);
     swashm_Module *mw = loadsmithf(&a, sm.twin, sm.twinlen, 0, SWASHM_F_GC);
+    check(swashm_testframes(mp) == swashm_testframes(mo),
+          "plain and optimized frames differ");
 
     static long long slices[] = {0, 1, 2, 3, 7, 64, 1000, 1<<16};
     M13   m13   = m13of(input, len);    // these consume nothing from st
@@ -665,6 +669,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (hasD) {
         swashm_Module *md = loadsmithf(&a, sm.wasm, sm.len, 0, SWASHM_F_GC,
                                        SWASHM_LOAD_DEBUG);
+        check(swashm_testframes(mp) == swashm_testframes(md),
+              "plain and debug frames differ");
         RunConfig rd = rt;
         rd.debughook = dhook;
         rd.debugctx  = &dfz;

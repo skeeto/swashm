@@ -167,8 +167,9 @@ static void vgccast(Xlat *x, i32 wop, ValType to)
 // and rt1 minus rt2 for br_on_cast_fail; the fall-through has the other.
 // The entries are retyped in place, as br_on_null's. The translation may
 // take a scratch slot just above them (xbrcast), and in fewer cases with
-// SWASHM_LOAD_DEBUG than without. So it counts against SWASHM_MAXFRAME
-// taken or not, live or not, and the verdict doesn't depend on that.
+// SWASHM_LOAD_DEBUG than without. So it counts in every frame, and here
+// against SWASHM_MAXFRAME, taken or not, live or not, and neither the
+// verdict nor a recursion's depth depends on that.
 static void vgcbrcast(Xlat *x, i32 wop, u32 l, ValType from, ValType to)
 {
     if (!vtypeok(x, from) || !vtypeok(x, to)) {

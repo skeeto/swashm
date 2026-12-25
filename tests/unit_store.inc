@@ -166,7 +166,7 @@ static swashm_Arena storeregion(iz len)
 }
 
 // Load with features f, 0 for everything implemented (GC included).
-static swashm_Module *storeloadf(u8 *wasm, iz len, u32 f)
+static swashm_Module *storeloadf(u8 *wasm, iz len, u32 f, u32 flags = 0)
 {
     if (!unit_storepermarena.beg) {
         unit_storepermarena.beg = unit_storeperm;
@@ -174,6 +174,7 @@ static swashm_Module *storeloadf(u8 *wasm, iz len, u32 f)
     }
     swashm_LoadConfig conf = {};
     conf.features = f;
+    conf.flags    = flags;
     swashm_Arena p  = {unit_storepermarena.beg, unit_storepermarena.end};
     swashm_Load  ld = swashm_load(&p, swashm_Arena{}, swashm_Str{wasm, len},
                                   &conf);

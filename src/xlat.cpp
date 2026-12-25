@@ -2177,3 +2177,21 @@ static void xfinish(Xlat *x)
                "internal error: IR verification failed");
     }
 }
+
+#ifdef SWASHM_TEST
+}   // namespace swashm_internal
+unsigned long long swashm_testframes(swashm_Module *m)
+{
+    using namespace swashm_internal;
+    u64 h = 0x100;
+    for (i32 i = 0; i < m->nfuncs-m->nfuncimports; i++) {
+        Code *c   = m->codes + i;
+        u32   k[] = {c->frameslots, c->cost, c->gc ? (u32)c->gc->nlocals : 0};
+        for (i32 j = 0; j < countof(k); j++) {
+            h = (h ^ k[j]) * 1111111111111111111u;
+        }
+    }
+    return h;
+}
+namespace swashm_internal {
+#endif

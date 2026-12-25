@@ -2323,14 +2323,14 @@ fp[P+L .. frame)    operand stack: an entry's home slot is P + L + the
   stack's peak width, and, for every call site, base + max(P′, R′) of the
   callee. It also covers R, the padding to `zfrom + 4` (§6.7), scratch
   slots above the operands (a relaxed dot product's, §11.5, and that of
-  a `br_on_cast` with values to move, §11.8) and a catch's values at its
-  label's base. Past `SWASHM_MAXFRAME`, 65,535, the load fails with
-  `LIMIT` "function frame too large" at the instruction. The validator
-  checks what pushes and scratch slots take, live or not, a
-  `br_on_cast`'s also when it moves nothing: that depends on aliases
-  (§6.4), so on `SWASHM_LOAD_DEBUG`, which must change no verdict. The
-  translator checks the rest, in live code: the padding (`xbegin`) and a
-  catch's values (`xpeak`).
+  a `br_on_cast`, §11.8) and a catch's values at its label's base. Past
+  `SWASHM_MAXFRAME`, 65,535, the load fails with `LIMIT` "function frame
+  too large" at the instruction. The validator checks what pushes and
+  scratch slots take, live or not. A `br_on_cast`'s counts there and in
+  the frame also when it moves nothing and needs none: that depends on
+  aliases (§6.4), so on `SWASHM_LOAD_DEBUG`, which must change neither a
+  verdict nor how deep a recursion gets. The translator checks the rest,
+  in live code: the padding (`xbegin`) and a catch's values (`xpeak`).
 - **Caller and callee overlap.** The arguments are the top entries,
   materialized in their home slots. The callee's frame starts at the
   first argument (`fp' = fp + base`), so its parameters are the caller's
@@ -2634,7 +2634,12 @@ so the region bounds all those of a store's life together (§3.5).
   optimized code (§11.8);
 - the same collection, while the value of an `anyref` or `eqref` local is
   on the stack as an `i31ref`: such a word keeps nothing alive. In version
-  2 it could in optimized code, once the local had changed (§11.8).
+  2 it could in optimized code, once the local had changed (§11.8);
+- a call that runs out of stack, if a function in it has a `br_on_cast` or
+  `br_on_cast_fail` where its operands take the most slots: its frame has
+  one more slot, whether the cast needs it or not. In version 2 it had it
+  in optimized code more often than in plain and debug code, so there the
+  stack could run out a call earlier (§6.3).
 
 **Regions are Wasm basic blocks.** A region is a maximal run of
 instructions entered only at its first instruction and left only at its
@@ -3037,7 +3042,9 @@ slots unconditionally, and the verifier checks it (§6.13).
   `CONST*`, every `local.set` `COPY`, and a compare followed by `br_if`
   emits the compare then `BRNZ`.
 - Regions and costs come from the same code, so fuel is identical by
-  construction.
+  construction. A function's frame must have the same size too, or a
+  recursion would run out of stack at another depth. The fuzzers compare
+  both, and the number of reference locals (`swashm_testframes`).
 - `fuzz_run` executes every generated module in both modes and requires
   bit-identical results, including NaN payloads on the same host, plus
   identical traps, memory hashes, globals and remaining fuel. The whole
@@ -5079,7 +5086,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 
 | Target | Input | Oracle |
 |---|---|---|
-| `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error"; M16: `SWASHM_LOAD_DEBUG` among the flags it picks and flips, which changes neither the verdict nor the work, and inputs padded with custom sections, against the custom rate |
+| `fuzz_load` | raw bytes, seeded with the suites' `.wasm` | no crash or sanitizer report; loading twice gives the same status, offset and message; work and memory within §5.5's bounds; never the verifier's "internal error"; M16: `SWASHM_LOAD_DEBUG` among the flags it picks and flips, which changes neither the verdict nor the work nor a function's frame and entry cost, and inputs padded with custom sections, against the custom rate |
 | `fuzz_run` | a smith module | plain vs optimized translation: identical results, NaN payloads, traps, memory hashes, globals and remaining fuel; the instrumented twin's counter equals the fuel consumed, or when anything threw (3.0), or the host made an exception, whose collection the twin doesn't count (§3.8), the counter plus the throws is at most it; M14's D run, the debug translation with a hook that marks, steps, pauses and reads every view at random but never refuels or aborts, agrees with the plain run on all of it and on backtraces, and a fault or fuel stop in Wasm (not a host function's own `swashm_charge`) had its event with the backtrace's frames; M16: the D run also suspends at random suspendable sites and resumes, still agreeing; no call does unpaid work (below), in this target and in `fuzz_resume`, `fuzz_eh` and `fuzz_gc` |
 | `fuzz_debug` (M14) | a smith module, calls and a seed | a trace run that stops at every site records every event; a replay with random marks, pauses and steps (into, over, out, wanting marks) stops exactly where the trace and the rules predict (§7.10), with the same kinds, and misses none; outcomes equal; M16: the replay suspends at random where `suspendable` allows, steps and views while suspended, and checks each event's marks, the model predicting the same stops; since the review of 2026-12-23 GC modules too, by the lead byte: the views show the same in both runs, a reference by what it leads to, read with the readers of GC objects and exceptions, in the hook; while suspended the replay collects (minor, major or the exceptions), after which each reference in the views must be the word that a root of its object holds; if a run collected of itself, the two may differ in fuel, and in anything once either has run out of it |
 | `fuzz_resume` | a smith module and a slicing schedule | random slices, interrupts and yields give the results and total fuel of an unsliced run, through a host function's throws too since the review of 2026-12-23; fuel never increases |
@@ -7353,7 +7360,7 @@ changes.
 | `ref.i31`, `i31.get_s`, `i31.get_u`, `ref.eq` | `REFI31`, `I31GETS`, `I31GETU`, `REFEQ` |
 | `any.convert_extern`, `extern.convert_any` | `ANYCONVERT`, `EXTCONVERT` |
 | `ref.test`, `ref.cast` | `REFTEST`/`REFCAST d, ref, class` (abstract); `REFTESTT(N)`/`REFCASTT(N) d, ref, t, depth \| final` (concrete, N nullable) |
-| `br_on_cast(_fail)` | `BRONCAST(F)` (abstract), `BRONCASTT`, `BRONCASTFT` (concrete, with depth and final); with values to move, `REFTEST` into a scratch slot (§6.3) then `BRCM` (taken) or `BRNULL` (fail) |
+| `br_on_cast(_fail)` | `BRONCAST(F)` (abstract), `BRONCASTT`, `BRONCASTFT` (concrete, with depth and final); with values to move, `REFTEST` into a scratch slot, which the frame has either way (§6.3), then `BRCM` (taken) or `BRNULL` (fail) |
 
 Acc variants (`irops_gcacc.inc`, §6.10, review P1): `STRUCTGET32`,
 `STRUCTGET64`, `ARRAYGET32` and `ARRAYGET64` are `ACCPUT`, and
@@ -11408,9 +11415,11 @@ Additions from the review of this design, binding on implementers:
     `swashm_testset` sets plain translation, the failing allocation and
     the chaos hook, `swashm_testwork` reads the latest load's work, and
     `swashm_teststeps` (since the review of 2026-12-23) the steps done
-    for running code (§9.5). They exist only in `SWASHM_TEST` builds
-    (CMake's `swashm-testlib`, which the runner links as
-    `swashm-spectest-test` for the plain mode), with a few statics.
+    for running code (§9.5), and `swashm_testframes` (likewise) hashes
+    what every translation of a module must have in common (§6.12). They
+    exist only in `SWASHM_TEST` builds (CMake's `swashm-testlib`, which
+    the runner links as `swashm-spectest-test` for the plain mode), with
+    a few statics.
     `tools/symfixture.cpp` and `tools/symselftest.cmake` test the
     symbol gate.
   - Types (§4.1-§4.3). `DefType.sig` and `CanonType.sig` hold params
@@ -16964,8 +16973,9 @@ Additions from the review of this design, binding on implementers:
     verifier refused it: no such function ever ran. Now `xpeak` fails
     the load for the first, with `LIMIT` "function frame too large", and
     the validator for any cast whose operands fill 65,535 slots, moving
-    or not. A check in `xpeak` alone would let `SWASHM_LOAD_DEBUG`, where
-    a lone aliased local doesn't move, change the verdict. Of 9,086
+    or not. A check in `xpeak` alone would have let `SWASHM_LOAD_DEBUG`
+    change the verdict, since a lone aliased local doesn't move there,
+    and until a later fix (below) only a move took the slot. Of 9,086
     functions of the suite, the bench and the tests, padded to the
     limit, no other verdict changed. `tests/api.c`: `test_framelimit`.
   - **`swashm_callraw` was slower than `swashm_call`**, though it is the
@@ -18096,3 +18106,14 @@ Additions from the review of this design, binding on implementers:
     value's type when it goes home won't do: one that `br_on_cast_fail`
     retyped and nothing pushed again counts, and has a node in plain code.
     The `COPY` is there either way. `gc/i31alias.wast`, by its digests.
+  - **A recursion with a `br_on_cast` could end a call earlier in
+    optimized code**, since M11. The cast tests into a scratch slot if it
+    has a value to move, and only then did the frame have that slot. A
+    lone value that is still in its local moves, but in plain and debug
+    code it is in place already. So their frames could be a slot smaller,
+    and the same call `EXHAUSTED` in optimized code alone, with the
+    default stack too: a function of 9 slots, 14,562 deep. Now `xbrcast`
+    always counts the slot, as the validator did, so no verdict changes.
+    Never to count it won't do, since optimized code writes it. No other
+    slot depends on aliases. `unit_gccastframe`; and `fuzz_load`,
+    `fuzz_run` and `fuzz_gc` now compare the frames (`swashm_testframes`).

@@ -32,6 +32,9 @@
 //     work used within it, but for LIMIT "module too complex";
 //   - B and C repeat A's status, function, offset, message and work, so
 //     DEBUG changes no verdict, at the budget's limit or below;
+//   - after a success, A's and C's functions, one of the two for
+//     debugging, have frames of the same size, cost the same to enter and
+//     have as many reference locals (swashm_testframes);
 //   - after a success, imports, exports and custom sections have valid
 //     UTF-8 names, and swashm_exportindex finds each export.
 // M0's stub (LIMIT "not implemented") skips the work checks. A
@@ -497,6 +500,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     check(work.used == workc.used, S("the load flags changed the work"));
     if (c.module) {
         checkmodule(c.module);
+        check(swashm_testframes(a.module) == swashm_testframes(c.module),
+              S("the load flags changed a frame or its cost"));
     }
 
     check(!len || !memcmp(input, src, (uz)len), S("the input changed"));

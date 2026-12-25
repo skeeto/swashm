@@ -52,6 +52,16 @@ typedef struct {
 // The work of the latest swashm_load, whatever its status.
 swashm_TestWork swashm_testwork(void);
 
+struct swashm_Module;       // swashm.h's swashm_Module
+
+// A hash of what a call of each of the module's functions takes before
+// its first instruction: its frame's slots, and the fuel that it pays;
+// and of its references among the locals, which a collection pays for.
+// Every translation of a module, plain, optimized or for debugging, must
+// have the same, or the fuel used, and the depth at which the stack runs
+// out, would depend on it (§6.12).
+unsigned long long swashm_testframes(struct swashm_Module *);
+
 typedef struct {            // work done outside the handlers (§9.5), in
                             //   steps: a round of a loop, or 32 bytes
                             //   moved or cleared at once. Counted where

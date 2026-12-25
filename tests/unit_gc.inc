@@ -2495,6 +2495,74 @@ static void unit_gcwasmroots()
     }
 }
 
+// A recursion runs out of stack at the same depth, for the same fuel, in
+// every translation, though its br_on_cast's lone value moves, by a
+// scratch slot above it, only where it is still in its local: in
+// optimized code (xbrcast, §6.3). That slot is the frame's last. From
+// wasm-tools:
+//   (type $s (struct))
+//   (func $cast (export "cast") (param $n i32)
+//     (local $x anyref) (local i32 i32 i32 i32 i32 i32 i32)
+//     (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4)
+//     (block $l (result anyref)
+//       (br_on_cast $l anyref i31ref (local.get $x)))
+//     (drop) (drop) (drop) (drop) (drop)
+//     (if (local.get $n)
+//       (then (call $cast (i32.sub (local.get $n) (i32.const 1))))))
+//   "fail" (n): the same with br_on_cast_fail to (ref $s)
+// Each call takes 9 slots, so a slot more or less in the frame shows for
+// one size of the stack in 9, and for the default one at 14,562 calls.
+static u8 gucastframe[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x02, 0x5f,
+    0x00, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x03, 0x02, 0x01, 0x01, 0x07, 0x0f,
+    0x02, 0x04, 0x63, 0x61, 0x73, 0x74, 0x00, 0x00, 0x04, 0x66, 0x61, 0x69,
+    0x6c, 0x00, 0x01, 0x0a, 0x57, 0x02, 0x2a, 0x02, 0x01, 0x6e, 0x07, 0x7f,
+    0x41, 0x01, 0x41, 0x02, 0x41, 0x03, 0x41, 0x04, 0x02, 0x6e, 0x20, 0x01,
+    0xfb, 0x18, 0x03, 0x00, 0x6e, 0x6c, 0x0b, 0x1a, 0x1a, 0x1a, 0x1a, 0x1a,
+    0x20, 0x00, 0x04, 0x40, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x10, 0x00, 0x0b,
+    0x0b, 0x2a, 0x02, 0x01, 0x6e, 0x07, 0x7f, 0x41, 0x01, 0x41, 0x02, 0x41,
+    0x03, 0x41, 0x04, 0x02, 0x6e, 0x20, 0x01, 0xfb, 0x19, 0x01, 0x00, 0x6e,
+    0x00, 0x0b, 0x1a, 0x1a, 0x1a, 0x1a, 0x1a, 0x20, 0x00, 0x04, 0x40, 0x20,
+    0x00, 0x41, 0x01, 0x6b, 0x10, 0x01, 0x0b, 0x0b,
+};
+
+static void unit_gccastframe()
+{
+    gureset();                      // gu.region
+    swashm_Module *mods[3];         // optimized, plain, for debugging
+    for (i32 m = 0; m < 3; m++) {
+        testhooks.plain = m == 1;
+        mods[m] = storeloadf(gucastframe, countof(gucastframe), 0,
+                             m==2 ? SWASHM_LOAD_DEBUG : 0);
+        testhooks.plain = 0;
+        expect(swashm_testframes(mods[m]) == swashm_testframes(mods[0]));
+    }
+    for (i32 i = 0; i < 2*(9+3); i++) {
+        i32 status[3];
+        i64 fuel[3];
+        for (i32 m = 0; m < 3; m++) {
+            swashm_Arena      region = gu.region;
+            swashm_Store     *s      = swashm_newstore(&region, 0);
+            swashm_ExecConfig conf   = {};
+            conf.stack = i/2<9 ? 4096 + i/2*8 : 0;
+            swashm_Exec  *x = swashm_newexec(s, &conf);
+            swashm_Result r = swashm_instantiate(x, mods[m], 0, 0);
+            expect(r.status == SWASHM_OK);
+            swashm_Val n = {};
+            n.type   = SWASHM_I32;
+            n.as.i32 = i/2<9 ? 1000 : 14561 + i/2-9;
+            swashm_setfuel(x, 1<<30);
+            r = swashm_call(x, swashm_exportat(r.instance, i%2).as.func,
+                            &n, 1, 0, 0);
+            status[m] = r.status;
+            fuel[m]   = swashm_fuel(x);
+        }
+        expect(status[0] == (i/2==9 ? SWASHM_OK : SWASHM_EXHAUSTED));
+        expect(status[1]==status[0] && status[2]==status[0]);
+        expect(fuel[1]==fuel[0] && fuel[2]==fuel[0]);
+    }
+}
+
 // A host function that stops after a nested call collected is rerun
 // with its arguments as they are now (§11.8): callhostfn keeps a copy
 // the collector updates, and a stop puts it back. The host function
@@ -3440,6 +3508,7 @@ static void unit_gc()
     unit_gcexn();
     unit_gcspill();
     unit_gcwasmroots();
+    unit_gccastframe();
     unit_gcstop();
     unit_gchostform();
     unit_gchostplain();

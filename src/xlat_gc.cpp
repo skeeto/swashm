@@ -422,15 +422,18 @@ static void xcast(Xlat *x, i32 wop, ValType from, ValType to)
 // last value, and stays for the fall-through, retyped. Without values
 // to move, BRONCAST(F) or, to a concrete type, BRONCAST(F)T, whose fall
 // cost is r.c; else a REFTEST into the slot above the stack, then BRCM
-// on it (taken on a pass) or BRNULL (on a failure), which move them. An
-// elided test is CK_TOP's, with CK_NULL when null passes.
+// on it (taken on a pass) or BRNULL (on a failure), which move them. The
+// frame has that slot either way: whether a lone value moves depends on
+// aliases, and how deep a recursion gets must not. An elided test is
+// CK_TOP's, with CK_NULL when null passes.
 static void xbrcast(Xlat *x, i32 wop, Ctl *target, ValType from, ValType to)
 {
     Xstate *t = x->t;
     if (t->dead) {
         return;
     }
-    xpeak(x, x->top);
+    affirm(x->top+1 <= SWASHM_MAXFRAME);        // valid_gc.cpp checked
+    xpeak(x, x->top + 1);
     xtickn(x, xcarried(x, target, 0));
     b32      fail = wop == WOP_BRONCASTFAIL;
     b32      null = (to & VT_NULLABLE) != 0;
@@ -445,8 +448,6 @@ static void xbrcast(Xlat *x, i32 wop, Ctl *target, ValType from, ValType to)
     if (mv.n && mv.src!=mv.dst) {
         i32   tmp = x->top;
         Cell *c   = 0;
-        affirm(tmp+1 <= SWASHM_MAXFRAME);       // valid_gc.cpp checked
-        xpeak(x, tmp + 1);
         if (conc) {
             c = xemit(x, null ? IR_REFTESTTN : IR_REFTESTT);
             c[1].ri.i = vtindex(to);
