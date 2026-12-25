@@ -21,7 +21,7 @@
 #
 # This is free and unencumbered software released into the public domain.
 cmake_minimum_required(VERSION 3.21)
-project(swashm VERSION 0.5.0 LANGUAGES CXX)
+project(swashm VERSION 0.6.0 LANGUAGES CXX)
 
 option(SWASHM_TESTS  "Build tests and spec suites" ${PROJECT_IS_TOP_LEVEL})
 option(SWASHM_TOOLS  "Build swashm-run" ${PROJECT_IS_TOP_LEVEL})
