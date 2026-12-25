@@ -6,10 +6,12 @@
 # sysv reads `nm -f sysv` (ELF and COFF). Fails, listing every offender,
 # when LIB:
 # - references an undefined symbol outside the allowlist: memcpy, memmove
-#   and memset, bzero on Darwin, and compiler-runtime helpers (64-bit
-#   division and shifts, bit counts, float conversions on 32-bit hosts,
-#   __aeabi_*, the GOT symbol of i686 PIC). Never __stack_chk_fail,
-#   ___chkstk_ms, __cxa_*, _Unwind_*, operator new or libm;
+#   and memset, on Darwin also bzero and __bzero, which clang calls for
+#   a memset of zeros (the latter on x86), and compiler-runtime helpers
+#   (64-bit division and shifts, bit counts, float conversions on 32-bit
+#   hosts, __aeabi_*, the GOT symbol of i686 PIC). Never
+#   __stack_chk_fail, ___chkstk_ms, __cxa_*, _Unwind_*, operator new or
+#   libm;
 # - defines a symbol with external linkage other than swashm_*. The
 #   exceptions: the placement new template's instantiations, _ZnwI*,
 #   which -O0 emits with vague linkage, since a global operator new
@@ -36,7 +38,7 @@ set(undef_ok
   "__aeabi_[a-z0-9_]+"
   "_GLOBAL_OFFSET_TABLE_")
 if(FORMAT STREQUAL "darwin")
-  list(APPEND undef_ok "bzero")
+  list(APPEND undef_ok "(__)?bzero")
 endif()
 list(JOIN undef_ok "|" undef_ok)
 set(undef_ok "^_?(${undef_ok})$")

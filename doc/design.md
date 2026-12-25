@@ -5091,7 +5091,7 @@ don't use it.
 
 | Gate | Tool | Rule |
 |---|---|---|
-| symbols | `tools/symcheck.cmake` (`nm` over `libswashm.a`, and over the `-O0` object, where vague linkage shows) | undefined symbols: only `memcpy`, `memmove`, `memset` (plus `bzero` on Darwin) and compiler-runtime helpers from an allowlist (`__udivdi3`, `__popcountdi2`, `__aeabi_*` ...); never `__stack_chk_fail`, `___chkstk_ms`, `__cxa_*`, `_Unwind_*`, `operator new` or any libm name. Defined symbols with external linkage: only `swashm_*`, plus the placement-new instantiations `_ZnwI*` and i686 PIC's `__x86.get_pc_thunk.*`. No writable data outside `SWASHM_TEST` builds. A self-test runs it on `tools/symfixture.cpp`, which holds one of each violation |
+| symbols | `tools/symcheck.cmake` (`nm` over `libswashm.a`, and over the `-O0` object, where vague linkage shows) | undefined symbols: only `memcpy`, `memmove`, `memset` (plus `bzero` on Darwin, `__bzero` on x86) and compiler-runtime helpers from an allowlist (`__udivdi3`, `__popcountdi2`, `__aeabi_*` ...); never `__stack_chk_fail`, `___chkstk_ms`, `__cxa_*`, `_Unwind_*`, `operator new` or any libm name. Defined symbols with external linkage: only `swashm_*`, plus the placement-new instantiations `_ZnwI*` and i686 PIC's `__x86.get_pc_thunk.*`. No writable data outside `SWASHM_TEST` builds. A self-test runs it on `tools/symfixture.cpp`, which holds one of each violation |
 | frames | `tools/stackusage.cmake` | `run()` ≤ 512 B at `-O2` and ≤ 3840 B at `-O0` (§7.7); every function ≤ 3840 B at either level, so Windows needs no stack probes; and `run()` ≤ 16 KiB in an `-O0` `SWASHM_TEST` object (`gate-frames-test-O0`), whose checked slots cost frame, so 32 reentries fit Windows' 1 MiB main stack |
 | dispatch | `tools/dispatch.cmake` (`objdump`) | the indirect-branch count in `run()` at `-O2` stays within 2% of its baseline in `tools/dispatch-baselines.txt`; its stack-pointer operands at most a tenth (at least 4) above their `spills COUNT KEY` baseline there, which catches a compiler undoing `ACCKILL` (M5), and neither `zeroslots()` nor `tailentry()` (M6) calls anything. On AArch64 the same of the `-O0` object (`gate-dispatch-O0`, keys `COMPILER-O0`), whose operands show a frame out of clang's reach (§7.7) |
 | harden | `tools/harden.cmake` | at most 10 uses of `harden(` in `src/*.cpp` and `src/*.inc`, comments included |
@@ -18307,3 +18307,10 @@ Additions from the review of this design, binding on implementers:
     behind a barrier or never, no `ldp` of fuel and slice, and
     `resumehost`, `stopdepth` and `npins` written only when they change,
     each alone and together. The cause isn't known.
+  - **An x86-64 build on macOS failed two gates**, and the library was
+    right in both. clang calls `__bzero` for a `memset` of zeros on x86,
+    where it calls `bzero` on arm64, and both are libSystem's:
+    `gate-symbols` allows it now. And `gate-dispatch-O0`, which is for
+    AArch64 (§7.7), was there because it asked `CMAKE_SYSTEM_PROCESSOR`,
+    the Mac's own processor whatever `CMAKE_OSX_ARCHITECTURES` says. Now
+    it asks the compiler. That tree is no part of the matrix (§9.6).

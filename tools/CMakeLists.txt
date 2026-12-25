@@ -275,8 +275,16 @@ int main(void) { return 0; }
     # Its stack-pointer operands show whether clang still reaches run()'s
     # locals from the frame pointer. From M14 to 0.5.0 it didn't, for one
     # slot too many, and every kernel took 1.6 times the cycles at -O0.
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND
-       CMAKE_SIZEOF_VOID_P EQUAL 8)
+    # On x86 run() has one dispatch branch at -O0. The compiler says what
+    # it targets: CMAKE_SYSTEM_PROCESSOR is the Mac's own processor also
+    # where CMAKE_OSX_ARCHITECTURES is x86_64.
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    check_cxx_source_compiles("
+#if !defined(__aarch64__) || __SIZEOF_POINTER__ != 8
+#  error not 64-bit AArch64
+#endif
+int swashm_arm64;" SWASHM_ARM64)
+    if(SWASHM_ARM64)
       add_test(NAME gate-dispatch-O0
         COMMAND ${CMAKE_COMMAND} "-DOBJDUMP=${CMAKE_OBJDUMP}"
                 "-DOBJ=$<TARGET_OBJECTS:swashm-gate-O0>"
