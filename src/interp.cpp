@@ -1783,9 +1783,6 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     if (GC && status!=SWASHM_OK && hc.saved) {
         gchostback(s, t, args, hc.saved);
     }
-    if (s->exns.allocated > EXN_MINTHRESH) {    // every threshold's floor
-        exnhostret(x, t, args, status);
-    }
     if (status==SWASHM_OK && !x->stopdepth) {
         x->stopdepth = stopdepth;
     } else if (status!=SWASHM_OK && status!=x->stopstatus) {
@@ -1807,6 +1804,9 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
         } else if (x->depth==1 && cost>0) {
             x->need = satfuel(x->need, cost);
         }
+    }
+    if (s->exns.allocated > EXN_MINTHRESH) {    // every threshold's floor
+        exnhostret(x, t, args, status);         // pays apart from need
     }
     switch (status) {
     case SWASHM_OK:

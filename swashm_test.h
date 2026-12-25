@@ -63,9 +63,9 @@ typedef struct {            // work done outside the handlers (§9.5), in
                             //   paid since
     long long refill;       // steps that throws may take for nothing: to
                             //   fill blocks with free cells again, after
-                            //   a collection that charged nobody, of the
-                            //   host's exceptions (§3.8) or a test's, has
-                            //   emptied them
+                            //   a collection that charged nobody, at an
+                            //   outermost call's entry (§3.8) or a
+                            //   test's, has emptied them
     long long grow;         // moving a memory, a table or a heap's list
                             //   that grows, and clearing its spare room:
                             //   no fuel pays, but each move takes more of
@@ -79,8 +79,10 @@ typedef struct {            // work done outside the handlers (§9.5), in
                             //   region and the GC heap: a small module's
                             //   initializers can make large objects
     long long host;         // for the host, and free: its own calls, its
-                            //   functions' results, the collections of
-                            //   its exceptions, a test's own and the heap
+                            //   functions' results, the collection of its
+                            //   exceptions at an outermost call's entry
+                            //   (steps has those where a host function
+                            //   returns), a test's own and the heap
                             //   verifier
 } swashm_TestSteps;
 

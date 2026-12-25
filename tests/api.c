@@ -6148,6 +6148,290 @@ static void test_rethrow(void)
         rethrows(SWASHM_LOAD_DEBUG);
     }
 }
+
+
+// A collection where a host function returns is paid for by the Wasm that
+// called it, on whatever exec that runs, and what the fuel can't pay is
+// owed, for the host function has returned and isn't run again. It goes
+// through the GC heap too, since $s has an exnref field. hostret.wat:
+//   (type $s (struct (field (ref null $s)) (field exnref)))
+//   (import "env" "h" (func $h (param i32)))
+//   (global $list (mut (ref null $s)) (ref.null $s))
+//   (func (export "keep") (param $n i32)
+//     (loop $l
+//       (global.set $list (struct.new $s (global.get $list) (ref.null exn)))
+//       (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+//   (func (export "loop") (param $x i32) (param $n i32)
+//     (loop $l
+//       (call $h (local.get $x))
+//       (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+//     (nop) (nop) (nop))
+//   (func (export "catch") (param $x i32) (param $n i32)
+//     (loop $l
+//       (block $c
+//         (try_table (catch_all $c) (call $h (local.get $x)))
+//         (unreachable))
+//       (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+//     (nop) (nop) (nop))
+//   (func (export "last") (param $x i32) (param $n i32)
+//     (call $h (local.get $x)))
+//   (func (export "trap") (param $x i32) (param $n i32)
+//     (call $h (local.get $x))
+//     (unreachable))
+static unsigned char hostretwasm[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x11, 0x03, 0x5f,
+    0x02, 0x63, 0x00, 0x00, 0x69, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x02,
+    0x7f, 0x7f, 0x00, 0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x68,
+    0x00, 0x01, 0x03, 0x06, 0x05, 0x01, 0x02, 0x02, 0x02, 0x02, 0x06, 0x07,
+    0x01, 0x63, 0x00, 0x01, 0xd0, 0x00, 0x0b, 0x07, 0x25, 0x05, 0x04, 0x6b,
+    0x65, 0x65, 0x70, 0x00, 0x01, 0x04, 0x6c, 0x6f, 0x6f, 0x70, 0x00, 0x02,
+    0x05, 0x63, 0x61, 0x74, 0x63, 0x68, 0x00, 0x03, 0x04, 0x6c, 0x61, 0x73,
+    0x74, 0x00, 0x04, 0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x05, 0x0a, 0x5e,
+    0x05, 0x17, 0x00, 0x03, 0x40, 0x23, 0x00, 0xd0, 0x69, 0xfb, 0x00, 0x00,
+    0x24, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b,
+    0x0b, 0x15, 0x00, 0x03, 0x40, 0x20, 0x00, 0x10, 0x00, 0x20, 0x01, 0x41,
+    0x01, 0x6b, 0x22, 0x01, 0x0d, 0x00, 0x0b, 0x01, 0x01, 0x01, 0x0b, 0x1f,
+    0x00, 0x03, 0x40, 0x02, 0x40, 0x1f, 0x40, 0x01, 0x02, 0x00, 0x20, 0x00,
+    0x10, 0x00, 0x0b, 0x00, 0x0b, 0x20, 0x01, 0x41, 0x01, 0x6b, 0x22, 0x01,
+    0x0d, 0x00, 0x0b, 0x01, 0x01, 0x01, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x10,
+    0x00, 0x0b, 0x07, 0x00, 0x20, 0x00, 0x10, 0x00, 0x00, 0x0b, 0x00, 0x57,
+    0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01, 0x04, 0x01, 0x00, 0x01, 0x68, 0x02,
+    0x26, 0x05, 0x01, 0x01, 0x00, 0x01, 0x6e, 0x02, 0x02, 0x00, 0x01, 0x78,
+    0x01, 0x01, 0x6e, 0x03, 0x02, 0x00, 0x01, 0x78, 0x01, 0x01, 0x6e, 0x04,
+    0x02, 0x00, 0x01, 0x78, 0x01, 0x01, 0x6e, 0x05, 0x02, 0x00, 0x01, 0x78,
+    0x01, 0x01, 0x6e, 0x03, 0x13, 0x03, 0x01, 0x01, 0x00, 0x01, 0x6c, 0x02,
+    0x01, 0x00, 0x01, 0x6c, 0x03, 0x02, 0x00, 0x01, 0x6c, 0x01, 0x01, 0x63,
+    0x04, 0x04, 0x01, 0x00, 0x01, 0x73, 0x07, 0x07, 0x01, 0x00, 0x04, 0x6c,
+    0x69, 0x73, 0x74,
+};
+
+enum {
+    HR_NONE,                        // h does nothing
+    HR_DROP,                        // makes enough exceptions to collect
+    HR_THROW,                       //   and throws one
+    HR_NEST,                        // calls "last" to have it make them
+    HR_SIDE,                        //   on another exec
+    HR_CHARGE,                      // makes them, then charges HR_WORK
+    HR_OWE,                         // HR_NEST, then charges HR_WORK
+    HR_WORK  = 50,
+    HR_KEEP  = 20000,               // structs
+    HR_ALONE = 635,                 // a collection's price
+    HR_FULL  = 8447,                //   with those structs
+    HR_OUTER = 2,                   //   and for the outer call's frame
+};
+
+static struct {
+    swashm_Store *s;
+    swashm_Exec  *side;
+    swashm_Tag   *tag;
+    swashm_Func  *last;
+    int           calls;            // of h
+    long long     used;             // by the call, its resumes and its hook
+} hr;
+
+static int hrhost(swashm_Call *call)
+{
+    int        how = (int)call->slots[0];
+    swashm_Val v   = i32v(how);
+    hr.calls++;
+    if (how==HR_NEST || how==HR_SIDE || how==HR_OWE) {
+        swashm_Exec *y       = how==HR_SIDE ? hr.side : call->exec;
+        swashm_Val   args[2] = {i32v(HR_DROP), i32v(1)};
+        int          status  = swashm_call(y, hr.last, args, 2, 0, 0).status;
+        return status || how!=HR_OWE ? status : swashm_charge(call, HR_WORK);
+    }
+    unsigned long long exn = 0;
+    for (int i = 0; how && i<2500; i++) {
+        exn = swashm_newexn(hr.s, hr.tag, &v, 1);
+        EXPECT(exn);
+    }
+    return how==HR_THROW  ? swashm_throw(call, exn) :
+           how==HR_CHARGE ? swashm_charge(call, HR_WORK) : SWASHM_OK;
+}
+
+static int hrhook(void *ctx, swashm_DebugEvent *e)
+{
+    (void)ctx;
+    if (e->event == SWASHM_EV_OUTOFFUEL) {
+        hr.used += e->need - swashm_fuel(e->exec);
+        swashm_setfuel(e->exec, e->need);
+    }
+    return SWASHM_DEBUG_CONTINUE;
+}
+
+// f(how, n) on fuel units, resumed with its need as fuel if q is 0, else
+// with q units more, until it ends.
+static swashm_Result hrcall(swashm_Exec *x, swashm_Func *f, int how, int n,
+                            long long fuel, long long q)
+{
+    swashm_Val args[2] = {i32v(how), i32v(n)};
+    hr.calls = 0;
+    hr.used  = fuel;
+    swashm_setfuel(x, fuel);
+    swashm_Result r = swashm_call(x, f, args, 2, 0, 0);
+    while (r.status==SWASHM_OUTOFFUEL && r.resumable && q>=0) {
+        long long left = swashm_fuel(x);
+        EXPECT(r.need > left);
+        swashm_setfuel(x, q ? left+q : r.need);
+        hr.used += swashm_fuel(x) - left;
+        r        = swashm_resume(x);
+    }
+    hr.used -= swashm_fuel(x);
+    return r;
+}
+
+static void hostrets(unsigned flags)
+{
+    swashm_Arena      scratch = {0, 0};
+    swashm_Str        input   = {hostretwasm, COUNT(hostretwasm)};
+    swashm_LoadConfig lconf;
+    memset(&lconf, 0, sizeof(lconf));
+    lconf.flags = flags;
+    swashm_Module *m   = swashm_load(&perm, scratch, input, &lconf).module;
+    swashm_Arena   mem = heapregion(8<<20);
+    swashm_Arena   reg = mem;
+    swashm_Store  *s   = swashm_newstore(&reg, 0);
+    swashm_Exec   *x   = s ? swashm_newexec(s, 0) : 0;
+    memset(&hr, 0, sizeof(hr));
+    hr.s    = s;
+    hr.side = x ? swashm_newexec(s, 0) : 0;
+    EXPECT(m && hr.side);
+    if (!m || !hr.side) {
+        free(mem.beg);
+        return;
+    }
+    swashm_Type      ti = SWASHM_I32;
+    swashm_FuncType *t  = swashm_newfunctype(s, &ti, 1, 0, 0);
+    swashm_Extern    h  = ext(SWASHM_EXTERN_FUNC,
+                              swashm_newfunc(s, t, hrhost, 0));
+    hr.tag = swashm_newtag(s, t);
+    swashm_Result r = swashm_instantiate(x, m, &h, 1);
+    EXPECT(r.status == SWASHM_OK);
+    if (r.status) {
+        free(mem.beg);
+        return;
+    }
+    swashm_Func *keep = exportfunc(r.instance, "keep");
+    swashm_Func *loop = exportfunc(r.instance, "loop");
+    swashm_Func *fcat = exportfunc(r.instance, "catch");
+    swashm_Func *trap = exportfunc(r.instance, "trap");
+    hr.last = exportfunc(r.instance, "last");
+    long long plenty = 1000000;
+
+    // The price goes with the heap, and is the same with plain
+    // translation and for a debugger
+    long long due = 0;
+    for (int full = 0; full < 2; full++) {
+        swashm_Val n = i32v(HR_KEEP);
+        swashm_setfuel(x, SWASHM_FUELMAX);
+        if (full) {
+            r = swashm_call(x, keep, &n, 1, 0, 0);
+            EXPECT(r.status == SWASHM_OK);
+        }
+        due = full ? HR_FULL : HR_ALONE;
+        r   = hrcall(x, loop, HR_NONE, 3, plenty, 0);
+        long long none = hr.used;
+        r   = hrcall(x, loop, HR_DROP, 3, plenty, 0);
+        EXPECT(r.status==SWASHM_OK && hr.calls==3);
+        EXPECT(hr.used == none+3*due);
+        r   = hrcall(x, hr.last, HR_NONE, 1, plenty, 0);
+        long long nested = hr.used + due + HR_OUTER;
+        r   = hrcall(x, loop, HR_NEST, 3, plenty, 0);
+        EXPECT(r.status==SWASHM_OK && hr.used==none+3*nested);
+
+        // The exec that runs the Wasm pays
+        swashm_setfuel(hr.side, plenty);
+        r = hrcall(x, loop, HR_SIDE, 3, plenty, 0);
+        EXPECT(r.status==SWASHM_OK && hr.used==none);
+        EXPECT(plenty-swashm_fuel(hr.side) == 3*nested);
+    }
+
+    // In slices it costs what it does at once, and h isn't run again
+    static int hows[] = {HR_DROP, HR_THROW, HR_NEST};
+    static long long quanta[] = {0, 1, 7, 1000};
+    for (int i = 0; i < COUNT(hows); i++) {
+        swashm_Func *f = hows[i]==HR_THROW ? fcat : loop;
+        r = hrcall(x, f, hows[i], 3, plenty, 0);
+        long long whole = hr.used;
+        EXPECT(r.status==SWASHM_OK && whole>3*due);
+        for (int q = 0; q < COUNT(quanta); q++) {
+            long long step = 1 + (quanta[q]==1 ? whole/2 : whole/60);
+            for (long long k = 0; k < whole; k += step) {
+                r = hrcall(x, f, hows[i], 3, k, quanta[q]);
+                EXPECT(r.status==SWASHM_OK && hr.used==whole);
+                EXPECT(hows[i]==HR_NEST || hr.calls==3);
+            }
+        }
+        swashm_debughook(x, hrhook, 0);
+        r = hrcall(x, f, hows[i], 3, 0, 0);
+        EXPECT(r.status==SWASHM_OK && hr.used==whole);
+        EXPECT(hows[i]==HR_NEST || hr.calls==3);
+        swashm_debughook(x, 0, 0);
+    }
+
+    // A call that is over doesn't stop for what it owes, and no later one
+    // pays that
+    for (int i = 0; i < 2; i++) {
+        swashm_Func *f    = i ? trap : hr.last;
+        int          want = i ? SWASHM_TRAP : SWASHM_OK;
+        EXPECT(hrcall(x, f, HR_NONE, 1, plenty, 0).status == want);
+        long long none = hr.used;
+        EXPECT(hrcall(x, f, HR_DROP, 1, plenty, 0).status == want);
+        EXPECT(hr.used == none+due);
+        EXPECT(hrcall(x, f, HR_DROP, 1, none+due-1, 0).status == want);
+        EXPECT(hr.used == none+due-1);
+        EXPECT(hrcall(x, f, HR_DROP, 1, none, 0).status == want);
+        EXPECT(hr.used==none && hr.calls==1);
+        EXPECT(hrcall(x, f, HR_NONE, 1, plenty, 0).status == want);
+        EXPECT(hr.used == none);
+    }
+
+    // A host function that stops after making them has had them collected,
+    // too, and need has the rest of that, then what lets it go on
+    r = hrcall(x, loop, HR_NONE, 1, plenty, 0);
+    long long entry = hr.used - 3;          // the last three units are past
+    r = hrcall(x, loop, HR_CHARGE, 1, entry+20, -1);    //   the loop
+    EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable && !swashm_fuel(x));
+    EXPECT(r.need==due-20+HR_WORK && hr.calls==1);
+    swashm_setfuel(x, r.need-1);
+    r = swashm_resume(x);
+    EXPECT(r.status==SWASHM_OUTOFFUEL && !swashm_fuel(x) && hr.calls==2);
+    EXPECT(r.need == due-(HR_WORK-1)+HR_WORK);
+    swashm_setfuel(x, r.need);
+    r = swashm_resume(x);
+    EXPECT(r.status==SWASHM_OUTOFFUEL && !swashm_fuel(x) && hr.calls==3);
+    EXPECT(r.need == due+3);
+    swashm_setfuel(x, r.need);
+    r = swashm_resume(x);
+    EXPECT(r.status==SWASHM_OK && !swashm_fuel(x) && hr.calls==3);
+    swashm_abandon(x);
+
+    // So it has when a nested call's host function made them: the function
+    // that a resume runs again is the outer one, and need has the whole
+    // nested call, though that didn't stop
+    r = hrcall(x, hr.last, HR_NONE, 1, plenty, 0);
+    long long again = hr.used + HR_OUTER + due + HR_WORK;
+    r = hrcall(x, loop, HR_OWE, 1, entry+20, -1);
+    EXPECT(r.status==SWASHM_OUTOFFUEL && r.resumable && !swashm_fuel(x));
+    EXPECT(r.need==again-20+again-HR_WORK && hr.calls==2);
+    swashm_setfuel(x, r.need);
+    r = swashm_resume(x);
+    EXPECT(r.status==SWASHM_OUTOFFUEL && !swashm_fuel(x) && hr.calls==4);
+    EXPECT(r.need == 3);
+    swashm_setfuel(x, r.need);
+    r = swashm_resume(x);
+    EXPECT(r.status==SWASHM_OK && !swashm_fuel(x) && hr.calls==4);
+    swashm_abandon(x);
+    free(mem.beg);
+}
+
+static void test_hostret(void)
+{
+    if (swashm_gcbytes(0, 0, 0) > 0) {
+        hostrets(0);
+        hostrets(SWASHM_LOAD_DEBUG);
+    }
+}
 #endif
 
 #if SWASHM_API_EXEC
@@ -13165,6 +13449,7 @@ int main(void)
     test_m10tee();
     test_search();
     test_rethrow();
+    test_hostret();
     test_m11();
     test_m11cage();
     test_m11mix();

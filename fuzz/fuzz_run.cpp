@@ -60,7 +60,8 @@
 //     closed, object bytes, collection debt), but each search costs at
 //     least a unit (a clause examined or a frame passed), so the count
 //     plus the throws is at most the fuel consumed, and a throw that
-//     charges nothing for its search fails;
+//     charges nothing for its search fails. The twin misses, too, what
+//     a collection costs where newexn returns;
 //   - no run's instantiation or call does work that its fuel doesn't pay
 //     for (smith.cpp's checksteps).
 // With config.features, smith adds the 3.0 features (tail calls,
@@ -135,10 +136,12 @@ static void compare(char const *what, Outcome *a, Outcome *b, i32 call)
 }
 
 // throws: W's throws, the twin's and the host's, each a search costing
-// at least a unit; with any, only delta + throws <= consumed holds
-static void checkcount(i64 delta, i64 consumed, i64 throws, i32 call)
+// at least a unit; with any, only delta + throws <= consumed holds. So it
+// does once O has called newexn, where collections are paid for
+static void checkcount(Run *o, i64 delta, i64 consumed, i64 throws, i32 call)
 {
-    if (throws ? delta+throws>consumed : delta!=consumed) {
+    b32 more = throws || o->host.newexns;
+    if (more ? delta+throws>consumed : delta!=consumed) {
         fprintf(stderr, "fuzz_run: twin counted %lld, fuel consumed %lld,"
                 " %lld throws, at call %d (-1: instantiate)\n",
                 (long long)delta, (long long)consumed, (long long)throws,
@@ -231,7 +234,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             i64 consumed = CALLFUEL - oo.fuel + o.host.sidefuel -
                            o.host.charged;
             i64 throws = (i64)twinthrows(&w, &ew) + w.host.throws;
-            checkcount((i64)twincount(&w, &ew), consumed, throws, -1);
+            checkcount(&o, (i64)twincount(&w, &ew), consumed, throws, -1);
         }
     }
     if (swashm_instancestate(o.inst) != SWASHM_READY || !e.n) {
@@ -283,7 +286,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         if (tracking) {
             compare("module and twin calls", &ro, &rw2, call);
             if (ro.status == SWASHM_OK) {
-                checkcount(delta, dop.consumed, throws, call);
+                checkcount(&o, delta, dop.consumed, throws, call);
             }
         }
     }

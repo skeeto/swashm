@@ -43,8 +43,9 @@ static b32 isstop(i32 st)
 // fuel goes. Past that a stop keeps it for its resume, but nothing resumes
 // a nested call, and Wasm may go on below it with fuel that the host
 // brings later. So what a nested call can't pay, the exec owes (x->owed):
-// the next fuel goes there first (payowed). The outermost call's end drops
-// what is owed then, since no other call ought to pay it.
+// the next fuel goes there first (payowed). It owes a collection where a
+// host function returns too, from the start (exnhostret). The outermost
+// call's end drops what is owed then, since no other call ought to pay it.
 //
 // One that finds no room has nothing to resume, yet it may have to stop
 // too: if it paid only what one of several small grants has left, fuel

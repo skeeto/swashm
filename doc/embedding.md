@@ -722,6 +722,16 @@ them little fuel should therefore set `gcmax` as well (§6 has times): with
 8,000,000 live structs, calls of 1,000 units that each needed a collection
 took 114 ms on an Apple M4 Max.
 
+Where a host function returns, a collection of the exceptions that it
+made (§7) is paid for in the same way. The function has done its work and
+isn't called again for that. What the fuel doesn't cover then is a part of
+the `need` of the call's next stop. A call that ends before it has to pay
+for another step doesn't stop just for this: the rest is dropped, so in
+small grants such a call may cost less than in one. A function that stops itself,
+though, makes its exceptions again in each run, and pays for their
+collection each time. `need` covers that, but a host that adds a small
+fixed amount at each stop instead may never get the call past it.
+
 A call that fails has paid for its collections as well. When an
 allocation or a throw finds no room even after one, and the fuel doesn't
 cover that, the call stops like any other, resumable, with no fuel left.
@@ -1316,9 +1326,13 @@ may declare, import and export tags, and throw and catch exceptions
 - **Region.** The heap takes 16 KiB blocks from the store region and
   reuses them, so its use is a high-water mark within
   `swashm_exnbytes(live, slots, roots)` (§3, "Sizing a store exactly").
-  Exceptions you make with `swashm_newexn` and drop are collected by a
-  later throw or, free of fuel, when a host function called from Wasm
-  returns or the next outermost call of a Wasm function starts. A
+  Exceptions you make with `swashm_newexn` and drop are collected, past a
+  threshold, by a later throw, when a host function called from Wasm
+  returns, or, free of fuel, when the next outermost call of a Wasm
+  function starts. In the first two the Wasm pays, as for a collection of
+  its own (§5): one goes through the whole GC heap too, if a struct or
+  array type of the store has an exnref field. What it can't pay as your
+  function returns it owes, and it stops for that at its next step. A
   throw that finds no room even after collecting ends the call with
   `SWASHM_OOM`, not resumable, once it has paid for that (§5); the exec
   is idle and the store usable.

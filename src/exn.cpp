@@ -808,7 +808,8 @@ static i64 collect(swashm_Store *s)
 // The steps that throws may take because a collection has emptied the
 // blocks: one of each class to fill with free cells again. It is work of
 // the collection's to go through those cells, so one that is charged for
-// has paid for this too. The host's and a test's haven't (§9.5's refill).
+// has paid for this too. An outermost call's (exnsettle) and a test's
+// haven't (§9.5's refill).
 [[maybe_unused]] static constexpr i64 exnrefill()
 {
     i64 n = 0;
@@ -839,20 +840,26 @@ static void exnsettle(swashm_Store *s, CanonType *t, u64 *args)
 // objects can do, so that a call looping over a host function that
 // makes exceptions keeps the heap within peak live exceptions plus the
 // threshold (§3.8). The results, with OK, are roots, and the caller's
-// frame, paused at the call, holds the rest. Charges no fuel, as
-// exnsettle. Not where a host function runs as an activation's target
-// (the stub's ENTER): no Wasm runs there, and the host's words live
-// until it does (swashm.h).
+// frame, paused at the call, holds the rest. The Wasm that calls it so
+// often pays, on whatever exec made the exceptions: a collection may go
+// through the whole GC heap too, which the threshold doesn't know of. The
+// host function is over, and may not run again for this. So what the fuel
+// can't pay is owed, as for a nested call (runpay). Not where a host
+// function runs as an activation's target (the stub's ENTER): no Wasm runs
+// there, and the host's words live until it does (swashm.h).
 static void exnhostret(swashm_Exec *x, CanonType *t, u64 *args, i32 status)
 {
     swashm_Store *s         = x->store;
     ExnHeap      *h         = &s->exns;
     i64           threshold = h->threshold ? h->threshold : (i64)EXN_MINTHRESH;
     if (x->r.ip!=x->stub && h->allocated>threshold) {
-        STEPMARK(steps);
-        exncollect(s, status==SWASHM_OK ? t : 0, args, 0, 1);
-        STEPMOVE(steps, host);
-        STEPADD(refill, exnrefill());
+        CanonType *results = status==SWASHM_OK ? t : 0;
+        i64        due     = exncollect(s, results, args, 0, 1).work /
+                             EXN_WORKFUEL;
+        STEPADD(debt, due);
+        x->owed += due;
+        addhad(x, due);
+        payowed(x);
     }
 }
 

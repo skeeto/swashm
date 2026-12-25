@@ -519,7 +519,8 @@ swashm_Exec *swashm_newexec(swashm_Store *, swashm_ExecConfig *);
 // or stop forfeits what was prepaid for the code it skips. A collection
 // (3.0) is paid for by the call that needed it, however that call ends.
 // What a nested call can't pay for one, or for a throw's search, the exec
-// owes until its outermost call ends or is abandoned. The next fuel set
+// owes until its outermost call ends or is abandoned, and so for one where
+// a host function returns (see swashm_exnbytes). The next fuel set
 // goes there first: at once if the exec is running (swashm_fuel then tells
 // less), and if it is suspended, as it resumes.
 void swashm_setfuel(swashm_Exec *, long long fuel);
@@ -1029,12 +1030,12 @@ int swashm_exnargs(swashm_Store *, unsigned long long exn,
 // them, and reuses them after collections, so its use is a high-water
 // mark that grows only while live exceptions and the garbage since the
 // last collection exceed what it holds. Exceptions swashm_newexn made
-// and dropped are collected, once past a threshold, by a throw or, free
-// of fuel, where a host function called from Wasm returns and at the
-// next outermost call of a Wasm function. Beyond the bound the heap grows
-// about 40 bytes per 2^32 exceptions made, as slots whose generations
-// are spent retire. -1 for a negative argument, or slots over twice the
-// parameter limit (2000 by default).
+// and dropped are collected, once past a threshold, by a throw, where a
+// host function called from Wasm returns, or at the next outermost call of
+// a Wasm function. Only the last is free of fuel. Beyond the bound the
+// heap grows about 40 bytes per 2^32 exceptions made, as slots whose
+// generations are spent retire. -1 for a negative argument, or slots over
+// twice the parameter limit (2000 by default).
 swashm_Size swashm_exnbytes(swashm_Size live, int slots, swashm_Size roots);
 
 

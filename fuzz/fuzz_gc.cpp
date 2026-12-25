@@ -741,6 +741,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         s.r.inst = s.r.init.instance ? s.r.init.instance : s.r.inst;
         i64 co = CALLFUEL - oo.fuel + o.r.host.sidefuel;
         i64 cs = sl.given - os.fuel + s.r.host.sidefuel;
+        co += unpaid(&o.r, &oo);
+        cs += unpaid(&s.r, &os);
         if (sl.collect) {
             strack = ttracks(&o, &oo, &s, &os, -1);
         } else if (!sameoutcome(&oo, &os) || co!=cs) {
@@ -849,6 +851,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             consumed[i] = given - oc[i].fuel + r->host.sidefuel - side;
             charged[i]  = r->host.charged - chg;
             checksteps(r, consumed[i]);
+            consumed[i] += unpaid(r, oc+i);
             throws[i]   = r->host.throws - thr;
             tfuel      -= g==&t ? fuel - oc[i].fuel : 0;
         }

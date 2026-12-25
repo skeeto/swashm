@@ -2311,6 +2311,7 @@ struct Host {
                                     //   hostrefs and the harness make
     HostArray    kept[HOSTKEPT];    //   arrays made, rooted, a ring
     i64          made;              //   of the latest made so far
+    i64          newexns;           // newexn's calls so far
     i64          refcalls;          //   hostrefs entries, not resumed
     b32          oom;               //   newarray ran out of room
     Cage        *cage;              //   the gcalloc hook's, or 0
@@ -3000,6 +3001,7 @@ static int hostexnnew(swashm_Call *c)
 {
     maybecollect(c);
     Host *h = (Host *)c->user;
+    h->newexns++;
     swashm_Val v = {SWASHM_I32, {}};
     v.as.i32 = (i32)c->slots[0];
     c->slots[0] = swashm_newexn(h->store, h->tag, &v, 1);
@@ -3739,6 +3741,19 @@ static Outcome outcome(Run *r, swashm_Result res, swashm_Val *vals, i32 n)
         }
     }
     return o;
+}
+
+// What r's main exec owed as its call or instantiation ended with o, for a
+// collection where a host function returned. The call doesn't stop for that
+// and nobody pays it (§7.5), so in slices it can have cost that much less.
+[[maybe_unused]]
+static i64 unpaid(Run *r, Outcome *o)
+{
+    if (isstop(o->status) || o->fuel) {
+        return 0;
+    }
+    readsteps(&r->host);
+    return r->host.steps.debt - r->host.dropped;
 }
 
 // A global's value as a key, or 0 for none.

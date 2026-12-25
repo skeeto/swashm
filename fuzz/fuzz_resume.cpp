@@ -110,6 +110,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     }
     ready(&ua);
     i64 ca = CALLFUEL - oa.fuel + ua.host.sidefuel;
+    ca += unpaid(&ua, &oa);
 
     sl.given = 0;
     sl.last  = 0;
@@ -117,12 +118,14 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     sl.burst = BURST;
     swashm_Result rbi = drive(&sl, &sb, sb.init);
     Outcome ob = outcome(&sb, rbi, 0, 0);
+    i64     cb = sl.given - ob.fuel + sb.host.sidefuel;
+    cb += unpaid(&sb, &ob);
     if (rbi.resumable) {
         swashm_abandon(sb.x);
     }
     sb.inst = rbi.instance ? rbi.instance : sb.inst;
     ready(&sb);
-    compare(&oa, ca, &ob, sl.given - ob.fuel + sb.host.sidefuel, -1);
+    compare(&oa, ca, &ob, cb, -1);
 
     Exports e = exportsof(m);
     if (swashm_instancestate(ua.inst)!=SWASHM_READY || !e.n) {
@@ -145,6 +148,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         }
         ca = CALLFUEL - oa.fuel + ua.host.sidefuel - side;
         checksteps(&ua, ca);
+        ca += unpaid(&ua, &oa);
 
         arm(&sb, &e, 0, SIDEFUEL);
         side = sb.host.sidefuel;
@@ -152,8 +156,9 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
         swashm_Val    vb[MAXRESULTS] = {};
         swashm_Result rb2 = drive(&sl, &sb, startcall(&sb, &e, &args, vb));
         ob = outcome(&sb, rb2, vb, nres);
-        i64 cb = sl.given - ob.fuel + sb.host.sidefuel - side;
+        cb = sl.given - ob.fuel + sb.host.sidefuel - side;
         checksteps(&sb, cb);
+        cb += unpaid(&sb, &ob);
         if (rb2.resumable) {
             swashm_abandon(sb.x);
         }

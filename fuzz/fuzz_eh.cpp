@@ -41,7 +41,7 @@
 //     code, need, results (exnrefs by nullness), and for an uncaught
 //     exception its tag (by export, or the harness's) and arguments;
 //     P and O with the same fuel left and the same host throws, S with
-//     the same fuel consumed, main and side;
+//     the same fuel consumed or owed at its end, main and side;
 //   - the same globals after each call, and the same hash of memory,
 //     globals and tables at the end;
 //   - no run's instantiation or call does work that its fuel doesn't pay
@@ -419,6 +419,8 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
     if (nruns == 4) {
         i64 co = CALLFUEL - oo.fuel + o.r.host.sidefuel;
         i64 cs = sl.given - is[2].fuel + s.r.host.sidefuel;
+        co += unpaid(&o.r, &oo);
+        cs += unpaid(&s.r, is+2);
         if (!sameoutcome(&oo, is+2) || co!=cs) {
             differ("unsliced and sliced instantiations differ", &oo, is+2,
                    -1);
@@ -471,6 +473,7 @@ extern "C" int LLVMFuzzerTestOneInput(u8 const *data, uz size)
             consumed[i] = given - oc[i].fuel + r->host.sidefuel - side;
             throws[i]   = hostthrows(r) - thr;
             checksteps(r, consumed[i]);
+            consumed[i] += unpaid(r, oc+i);
         }
         if (!sameoutcome(oc+0, oc+1) || oc[0].fuel!=oc[1].fuel ||
             throws[0]!=throws[1]) {

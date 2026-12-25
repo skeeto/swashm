@@ -1797,7 +1797,9 @@ struct ExecObj {
                                     //   starting's start function
     i64              owed;      // 3.0: what nested calls that are over
                                 //   couldn't pay of their debt (runpay),
-                                //   until the outermost call ends. While
+                                //   nor Wasm of a collection where a host
+                                //   function returned (exnhostret), until
+                                //   the outermost call ends. While
                                 //   the exec runs, 0 if there is any fuel
                                 //   (payowed)
     u64              had;       // the fuel there would be if the host
@@ -2627,9 +2629,10 @@ static swashm_Result instantiate(swashm_Exec *, swashm_Module *,
 // argument. exnsettle collects, charging nothing, when allocated has
 // passed the threshold; api.cpp's invoke calls it at an outermost call
 // of a Wasm function with nothing running in the store, the call's
-// arguments typed by t. exnhostret likewise, where a host function
+// arguments typed by t. exnhostret collects where a host function
 // called from Wasm returns with status (interp.cpp's callhostfn), its
-// results at args, typed by t, roots when status is OK.
+// results at args, typed by t, roots when status is OK, and has the exec
+// pay.
 // catchat is the innermost Catch of c holding cell, or 0, adding the
 // closed ones it passes to *passed; refmapat the map of c at cell, or 0
 // (§11.7's tables, above). swashm_testcollect (swashm_test.h) is

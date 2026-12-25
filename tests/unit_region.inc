@@ -1163,8 +1163,11 @@ static void regionhostloop(swashm_Module *m)
         swashm_TestSteps t = swashm_teststeps();
         expect(o.status == SWASHM_OK);
         expect(h->ncollect > n0);
-        expect(t.steps==1 && t.host>n);     // its local cleared: the rest
-                                            //   is the host's (§9.5)
+        // What h does is the host's, but its collections are paid for
+        i64 fuel = SWASHM_FUELMAX - swashm_fuel(x);
+        expect(t.host>n && !t.refill && !t.debt);
+        expect(t.steps > 1024*(h->ncollect - n0));
+        expect(t.steps <= SWASHM_STEPFUEL*fuel + SWASHM_STEPBASE);
         // At most four of 48 bytes: the local, the result, the dropped
         // one and the new one, in two exec and pin roots
         expect(s->region.beg-beg <= swashm_exnbytes(4*48, 1, 4));
@@ -1196,10 +1199,11 @@ static i32 hostmake(swashm_Call *c)
            ? SWASHM_OK : swashm_trap(c, swashm_str("full"));
 }
 
-// Nobody pays for the collections of the host's garbage, where a host
-// function returns and at an outermost call. They empty the blocks, which
-// throws then have to fill with free cells again: more than the throws
-// here could pay for, so it is counted apart (§9.5's refill).
+// The host's garbage is collected where a host function returns, which its
+// caller pays for, and at an outermost call, where nobody does. That
+// empties the blocks, which throws then have to fill with free cells
+// again: more than a throw could pay for, so what follows a collection
+// that nobody paid for is counted apart (§9.5's refill).
 static void regionrefill(swashm_Module *m)
 {
     unit_regionused = 0;
@@ -1228,15 +1232,14 @@ static void regionrefill(swashm_Module *m)
     swashm_TestSteps t    = swashm_teststeps();
     i64              fuel = SWASHM_FUELMAX - swashm_fuel(x);
     expect(o.status==SWASHM_OK && h->ncollect==100);
-    expect(t.refill==100*exnrefill() && !t.debt);
-    expect(t.steps>100*1024 && t.steps<=SWASHM_STEPFUEL*fuel+t.refill);
-    expect(t.steps > SWASHM_STEPFUEL*fuel + SWASHM_STEPBASE);
+    expect(!t.refill && !t.debt);
+    expect(t.steps>100*1024 && t.steps<=SWASHM_STEPFUEL*fuel);
 
     expect(makegarbage(&hm));
     n = vali32(1);
     swashm_teststeps();
     expect(swashm_call(x, throws, &n, 1, 0, 0).status == SWASHM_OK);
-    expect(h->ncollect==102 && swashm_teststeps().refill==2*exnrefill());
+    expect(h->ncollect==102 && swashm_teststeps().refill==exnrefill());
 }
 
 // The region bounds the objects that an initializer makes, not the
