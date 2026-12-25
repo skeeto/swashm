@@ -4167,9 +4167,10 @@ it gets exactly the IR it got before: the digests, `unit_xlat`'s
 listings and the dispatch gate check that. Each instance holds a byte of
 marks per site (`InstanceObj.dbgsites`, zeroed, in `instancebound` and
 `planbytes`, so `swashm_instancebytes` covers it), so the module stays
-immutable and shared. The marks lie in the region's front, so when that is
-nearly full, collections come at other points than in a normal load, for
-other fuel, as `swashm.h` says.
+immutable and shared. The marks lie in the region's front, so a region
+that gets full does so earlier than in a normal load: `memory.grow` and
+`table.grow` return -1, collections come and instantiation fails at other
+points, for other results and fuel, as `swashm.h` says.
 
 **Translation.**
 - `vstep` calls `xprobe` (`xlat.cpp`) right after `xrefstep`, with
@@ -18211,7 +18212,10 @@ Additions from the review of this design, binding on implementers:
     programs whose fuel differs between translations. `test_looplimit`,
     `unit_fsplits`.
   - **Not a fault, but unsaid**: in a region that is nearly full, a debug
-    load can pay other fuel than a normal one, since its instances' marks
-    take room from the heap (§7.10). `swashm.h` and `doc/embedding.md` say
-    so now. With that many bytes more, none of 396 pairs of region and live
-    data differed; without, 104 did.
+    load can have other fuel and results than a normal one, since its
+    instances' marks take room (§7.10): collections of GC objects and
+    exceptions, `memory.grow`, `table.grow` and instantiation. `swashm.h`
+    and `doc/embedding.md` say so now. No exact number of bytes evens it
+    out, since the marks also move what is aligned after them: with
+    `nsites` more, or that rounded up to 16, a few pairs of region and live
+    data in 400 still differed.

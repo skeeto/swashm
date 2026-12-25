@@ -685,10 +685,11 @@ on every host if these are the same, too:
   wants equal fuel everywhere sets `mempages` itself.
 - The region's size, with room to spare. A heap that has no more room to
   grow, for its region or `gcmax`, is collected more often, which costs
-  more. When a region gets that full depends on the host's pointer size,
-  and on whether a module is loaded for debugging, since its instances
-  take `swashm_debuginfo`'s `nsites` bytes more each. With a `gcalloc`
-  hook 32-bit hosts cap `gcmax` at 1 GiB.
+  more, and `memory.grow` and `table.grow` fail. When a region gets that
+  full depends on the host's pointer size, and on whether a module is
+  loaded for debugging, since its instances take `swashm_debuginfo`'s
+  `nsites` bytes more each. With a `gcalloc` hook 32-bit hosts cap `gcmax`
+  at 1 GiB.
 
 One call made twice may still differ, if the module throws exceptions or
 makes GC objects: whichever allocation starts a collection pays for it.
