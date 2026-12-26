@@ -47,7 +47,8 @@
 //      which checks that nothing touches what it hasn't committed) with
 //      a small gcmax, 128 KiB to 4 MiB, the hook now and then refusing
 //      commits past 256 KiB or the reservation itself; compared as T
-//      is, and no longer once it ran out of room anywhere (OOM);
+//      is, and no longer once it ran out of room anywhere (OOM, or the
+//      trap that says so of an initializer or the start function);
 //   D  for the other half: loaded with SWASHM_LOAD_DEBUG, its hook and
 //      driver fuzz_run's (smith_debug.cpp), which step, mark, pause,
 //      suspend and read every view at random at its first DEVENTS events,
@@ -143,13 +144,14 @@
 // see it: a payload, and a call's arguments at its entry, each also of a
 // non-null type alone; a host function's, while it runs and when it runs
 // again; a young value thrown; and an object that leads from a payload to
-// another exception, in the joint mark of both heaps. echo-i31 has an echo
-// of an i31ref that yields, once a false alarm. drop-result has a host
+// another exception, in the joint mark of both heaps. echo-i31 has an
+// echo of an i31ref that yields, and start-oom a start function that H
+// has no room for, each once a false alarm. drop-result has a host
 // function's result that is all that holds an exception, as the heap
 // collects at its return. shape-brcopy* find a fused br whose map names a
 // slot too early, the second by fuel alone; shape-set a br fused with the
-// copy of a local.set before it, whose map lacks the slot copied from; and
-// shape-clash-* each of the fusions that would take a call's map
+// copy of a local.set before it, whose map lacks the slot copied from;
+// and shape-clash-* each of the fusions that would take a call's map
 // (xlat_exn.cpp's xrefclash), but for the eqz one, which the next check
 // covers.
 // Owner: M11 tests; M12's runs and oracles, M12 tests; M13's, M13 fuzz;
@@ -303,12 +305,14 @@ static b32 ttracks(GcRun *o, Outcome *oo, GcRun *t, Outcome *ot, i32 call)
 }
 
 // Whether H, with its small hooked cage (M13), still tracks O: as T
-// does, and not once it ran out of room, in a result or a host function.
+// does, and not once it ran out of room, in a result, an instantiation's
+// trap or a host function.
 static b32 htracks(GcRun *o, Outcome *oo, GcRun *h, Outcome *oh, i32 call)
 {
     if (isstop(oo->status) || isstop(oh->status) ||
         o->r.host.nestedstop || h->r.host.nestedstop ||
-        oh->status==SWASHM_OOM || h->r.host.oom) {
+        oh->status==SWASHM_OOM || h->r.host.oom ||
+        (call<0 && initoom(h->r.init))) {
         return 0;
     } else if (!sameoutcome(oo, oh)) {
         differ(call<0 ? "a hooked cage changed an instantiation" :

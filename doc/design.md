@@ -18460,3 +18460,10 @@ Additions from the review of this design, binding on implementers:
     (`fuzz/regress/fuzz_gc/drop-result`). Other known faults that take a
     rarer shape, or show by a unit of fuel, still take longer than 5: a
     free `exnhostret`, no `hostowes`, or no clip at a waiting call's frame.
+  - **Another false alarm of `fuzz_gc`**, from the campaign after those
+    changes: H, whose cage is small, had no room for what a start function
+    allocates. That is a trap (§8.4), since `OOM` means that nothing was
+    created, but H's comparison knew only `OOM`. The input's start needs
+    245,000 bytes of cage, and the hook's limit left 228,000. Now
+    `initoom`, which `fuzz_oom` had for initializers, tells both traps in
+    either fuzzer. `fuzz/regress/fuzz_gc/start-oom`.

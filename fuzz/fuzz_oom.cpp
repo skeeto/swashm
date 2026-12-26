@@ -359,17 +359,6 @@ static Inst rawinstantiate(Raw *r, swashm_Module *m, i32 failafter,
     return i;
 }
 
-// A GC module's constant expression that found no room (M11, §11.8):
-// the instance failed with a trap, as a start function's may, since
-// phase 4 had written before it.
-static b32 initoom(swashm_Result r)
-{
-    static char const msg[] = "out of memory in an initializer";
-    return r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST &&
-           r.message.len==(swashm_Size)sizeof(msg)-1 &&
-           !memcmp(r.message.data, msg, sizeof(msg)-1);
-}
-
 // The oracle for an instantiation with an injected failure, when the
 // store it ran in may instantiate again.
 static void judgeinst(Raw *r, swashm_Module *m, b32 start, Inst want,

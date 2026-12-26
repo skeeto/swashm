@@ -3387,6 +3387,17 @@ static b32 needsimport(Run *r, swashm_Size i, b32 named)
     return n;
 }
 
+// An instantiation that found no room in a constant expression (GC,
+// §11.8) or in the start function: phase 4 had written by then, so the
+// instance failed, with a trap instead of OOM (swashm_instantiate).
+[[maybe_unused]]
+static b32 initoom(swashm_Result r)
+{
+    return r.status==SWASHM_TRAP && r.trap==SWASHM_TRAP_HOST &&
+           (samestr(r.message, "out of memory in an initializer") ||
+            samestr(r.message, "out of memory in the start function"));
+}
+
 // Set up a store in the block and instantiate the module, the start
 // function under rc->fuel. SETUP_FAIL means a store, exec or host
 // function didn't fit (or an injected allocation failed): with the full
