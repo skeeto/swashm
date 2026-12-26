@@ -1449,3 +1449,11 @@ M5).
 | 2026-12-25 | fuzz_stack | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 01881623, exit 0, 1 rounds, the review's release candidate | 2.00 | 204815 | cov 7183, ft 39124, corpus 4121 | none |
 | 2026-12-25 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 01881623, exit 0, 1 rounds, the review's release candidate | 1.98 | 475402 | cov 13436, ft 76592, corpus 11483 | none |
 | 2026-12-25 | fuzz_diff | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 01881623, exit 0, 1 rounds, the review's release candidate | 2.02 | 1121965 | cov 7743, ft 47119, corpus 8035 | none |
+| 2026-12-25 | fuzz_gc | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 00858663, exit 0, 1 rounds, the review's follow-ups | 1.37 | 72381 | cov 14923, ft 85129, corpus 8105 | 1 crash, a fault of the harness, fixed in ed1a82e0 |
+| 2026-12-25 | fuzz_eh | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 00858663, exit 0, 1 rounds, the review's follow-ups | 2.01 | 513555 | cov 10938, ft 63910, corpus 9667 | none |
+| 2026-12-25 | fuzz_run | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 00858663, exit 0, 1 rounds, the review's follow-ups | 1.99 | 316800 | cov 11049, ft 64399, corpus 9004 | none |
+| 2026-12-25 | fuzz_resume | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 00858663, exit 0, 3 rounds, the review's follow-ups | 2.00 | 901494 | cov 10754, ft 63054, corpus 7843 | none |
+| 2026-12-25 | fuzz_wasi | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 00858663, exit 0, 2 rounds, the review's follow-ups | 1.99 | 67266645 | cov 1242, ft 8097, corpus 2251 | none |
+| 2026-12-25 | fuzz_dap | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 00858663, exit 0, 2 rounds, the review's follow-ups | 1.99 | 2878382 | cov 8562, ft 39822, corpus 5063 | none |
+| 2026-12-25 | fuzz_gc | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, ed1a82e0, exit 0, 2 rounds, the review's follow-ups | 2.12 | 62216 | cov 14987, ft 88682, corpus 7621 | none |
+| 2026-12-25 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, ed1a82e0, exit 0, 1 rounds, the review's follow-ups | 1.99 | 516174 | cov 13489, ft 76686, corpus 11631 | none |
