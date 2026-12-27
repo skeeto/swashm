@@ -1509,7 +1509,7 @@ enum : i32 { TRAP_BADTHROW = -1 };
 // as exnget finds them (M10). No word is a bottom type's. cvword
 // decides, once a reference into t's own rec group (CV_REC, a type the
 // host took from a module) has its id: the group's ids are contiguous
-// from its first type's.
+// from its first type's. hostargs asks the same of a call's arguments.
 static b32 hostref(swashm_Store *s, CanonType *t, u64 cv, u64 w)
 {
     if ((cv & CV_REC) && (cv & 0xff)==VT_CONCRETE) {
@@ -1519,7 +1519,8 @@ static b32 hostref(swashm_Store *s, CanonType *t, u64 cv, u64 w)
     return cvword(s, cv, w);
 }
 
-// Zero-extend an i32 or f32 host result in its slot (I12). The empty asm
+// Zero-extend an i32 or f32 in its slot (I12): a host result, or an
+// argument that a stopped host function left (hostargs). The empty asm
 // makes the load the whole 8-byte slot, as the host function just
 // stored it. Otherwise clang 23 and GCC 16 load only its low half, a
 // load narrower than that store, which the M4 forwards slowly: clang's
@@ -1634,7 +1635,8 @@ struct HostCall {
 // host writes results there, and updates the copy instead, by the param
 // types (gc.cpp's gcvisitregs). A stop puts the copy's traced words
 // back, so the rerun reads its arguments as they are now, not as the
-// words they were before a nested call collected.
+// words they were before a nested call collected. The others stay as the
+// host function left them, for its own rerun.
 [[gnu::noinline]]
 static void gchostback(swashm_Store *s, CanonType *t, u64 *args, u64 *saved)
 {
@@ -1872,15 +1874,36 @@ static i32 callhostfn(swashm_Exec *x, swashm_Func *f, u64 *args)
     return SWASHM_OK;
 }
 
+// Make what a stopped host function left in args, the arguments of a call
+// of type t, fit for another callee: zeros above each i32 and f32 (I12),
+// and null for a word that is no reference of its type (I9). The
+// function's own type won't do for t: a declared subtype of the call's
+// may have wider parameters (M9).
+static void hostargs(swashm_Store *s, CanonType *t, u64 *args)
+{
+    for (i32 i = 0, slot = 0; i < t->nparams; i++) {
+        STEPS(1);
+        u64 cv   = t->vals[i];
+        u32 code = (u32)(cv & 0xff);
+        if (code==VT_I32 || code==VT_F32) {
+            hostzext(args + slot);
+        } else if (!hostref(s, t, cv, args[slot])) {
+            args[slot] = 0;
+        }
+        slot += code==VT_V128 ? 2 : 1;
+    }
+}
+
 // The resume marker belongs to the rerun of the stopped call alone. A
 // rerun CALLI or TCALLI reads its callee from the table again, which the
 // host may have changed while suspended: if it no longer finds the
 // marked host function, the rerun goes elsewhere and never reaches
 // callhostfn, and the marker would outlive it, telling a later fresh
 // call at the same instruction it was resumed (§7.4). swashm_resume
-// drops it here, before run() reruns the call, so no handler pays. A
-// rerun CALLR or TCALLR (M9) reads its reference slot again, whose word
-// callhostfn put back: it must still hold the function.
+// drops it here, before run() reruns the call, so no handler pays, and
+// makes the arguments fit for the other callee (hostargs). A rerun CALLR
+// or TCALLR (M9) reads its reference slot again, whose word callhostfn
+// put back: it must still hold the function.
 static void resumecheck(swashm_Exec *x)
 {
     Cell        *ip = x->resumeip;
@@ -1898,6 +1921,8 @@ static void resumecheck(swashm_Exec *x)
             i = (u32)i;         // the i64 table forms (M7) read all 64
         }
         if (i>=tab->size || (swashm_Func *)(uptr)tab->elems[(uz)i]!=f) {
+            hostargs(x->store, x->r.inst->types[ip[2].w.lo],
+                     x->r.fp + ip[1].r.d);
             f = 0;
         }
     } else if (ip->h==x->callr || ip->h==x->tcallr) {

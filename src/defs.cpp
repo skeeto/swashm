@@ -2563,9 +2563,10 @@ static void tailentry(u64 *, u64 *, Code *);    // nor this (§11.1);
 // a funcref word of a function whose type is a subtype of a concrete cv
 // (canonsub), an externref in its encoding, and from M10 an exnref or
 // (ref exn) word that exnget accepts in s's heap (noexn: null only); for
-// callhostfn's results (interp.cpp's hostref) and the API's values.
-// funcclean nulls the function words of n values of types sig in slots
-// that funcword rejects, for the raw paths to the host.
+// callhostfn's results and a stopped call's arguments (interp.cpp's
+// hostref), and for the API's values. funcclean nulls the function words
+// of n values of types sig in slots that funcword rejects, for the raw
+// paths to the host.
 [[maybe_unused]] static i64 memgrow(swashm_Store *, swashm_Memory *, u64 pages);
 [[maybe_unused]] static i64 tablegrow(swashm_Store *, swashm_Table *, u64 n,
                                       u64 init);

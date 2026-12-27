@@ -1451,6 +1451,177 @@ static void unit_corescribble()
     }
 }
 
+// What a stopped host function leaves in its argument slots is for its own
+// rerun. If call_indirect finds another function in the table by then, that
+// one gets zeros above each i32 and f32 (I12), null for a word that is no
+// reference of the parameter's type (I9), and the rest as h left it
+// (hostargs). The type is the call's, $f: h's own, $h, takes any function
+// where $f takes only one like itself. Before, a host function found h's
+// junk there, and w's optimized code added it up.
+static u8 unit_coreleftwasm[] = {   // Binaryen's wasm-as of:
+    // (type $f (sub (func (param i32 v128 i64 f32 i32 funcref funcref
+    //                        (ref null $f) (ref null $f) externref)
+    //                 (result i64))))
+    // (type $h (sub $f (func (param i32 v128 i64 f32 i32 funcref funcref
+    //                           funcref (ref null $f) externref)
+    //                    (result i64))))
+    // (import "h" "h" (func (type $h)))
+    // (import "h" "see" (func (type $f)))
+    // (table $t (export "t") 1 funcref)
+    // (table $u (export "u") i64 1 funcref)
+    // (func (export "w") (type $f)
+    //   (i64.add (i64.extend_i32_u (local.get 0))
+    //     (i64.add (i64.extend_i32_u (i32.reinterpret_f32 (local.get 3)))
+    //       (i64.add (i64.extend_i32_u (local.get 4))
+    //         (i64.extend_i32_u (i32.add (ref.is_null (local.get 5))
+    //           (i32.add (ref.is_null (local.get 6))
+    //             (i32.add (ref.is_null (local.get 7))
+    //               (i32.add (ref.is_null (local.get 8))
+    //                        (ref.is_null (local.get 9)))))))))))
+    // and "c", "tc", "c64" and "tc64", of type $f too, which pass their
+    // arguments on: call_indirect and return_call_indirect in $t, at the
+    // last i32, 0, then in $u, at the i64, 0. Optimized code reads that
+    // index from the parameter, plain code from above the arguments
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x25, 0x02, 0x50,
+    0x00, 0x60, 0x0a, 0x7f, 0x7b, 0x7e, 0x7d, 0x7f, 0x70, 0x70, 0x63, 0x00,
+    0x63, 0x00, 0x6f, 0x01, 0x7e, 0x50, 0x01, 0x00, 0x60, 0x0a, 0x7f, 0x7b,
+    0x7e, 0x7d, 0x7f, 0x70, 0x70, 0x70, 0x63, 0x00, 0x6f, 0x01, 0x7e, 0x02,
+    0x0f, 0x02, 0x01, 0x68, 0x01, 0x68, 0x00, 0x01, 0x01, 0x68, 0x03, 0x73,
+    0x65, 0x65, 0x00, 0x00, 0x03, 0x06, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x04, 0x07, 0x02, 0x70, 0x00, 0x01, 0x70, 0x04, 0x01, 0x07, 0x23, 0x07,
+    0x01, 0x74, 0x01, 0x00, 0x01, 0x75, 0x01, 0x01, 0x01, 0x77, 0x00, 0x02,
+    0x01, 0x63, 0x00, 0x03, 0x02, 0x74, 0x63, 0x00, 0x04, 0x03, 0x63, 0x36,
+    0x34, 0x00, 0x05, 0x04, 0x74, 0x63, 0x36, 0x34, 0x00, 0x06, 0x0a, 0x95,
+    0x01, 0x05, 0x23, 0x00, 0x20, 0x00, 0xad, 0x20, 0x03, 0xbc, 0xad, 0x20,
+    0x04, 0xad, 0x20, 0x05, 0xd1, 0x20, 0x06, 0xd1, 0x20, 0x07, 0xd1, 0x20,
+    0x08, 0xd1, 0x20, 0x09, 0xd1, 0x6a, 0x6a, 0x6a, 0x6a, 0xad, 0x7c, 0x7c,
+    0x7c, 0x0b, 0x1b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x03,
+    0x20, 0x04, 0x20, 0x05, 0x20, 0x06, 0x20, 0x07, 0x20, 0x08, 0x20, 0x09,
+    0x20, 0x04, 0x11, 0x00, 0x00, 0x0b, 0x1b, 0x00, 0x20, 0x00, 0x20, 0x01,
+    0x20, 0x02, 0x20, 0x03, 0x20, 0x04, 0x20, 0x05, 0x20, 0x06, 0x20, 0x07,
+    0x20, 0x08, 0x20, 0x09, 0x20, 0x04, 0x13, 0x00, 0x00, 0x0b, 0x1b, 0x00,
+    0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x03, 0x20, 0x04, 0x20, 0x05,
+    0x20, 0x06, 0x20, 0x07, 0x20, 0x08, 0x20, 0x09, 0x20, 0x02, 0x11, 0x00,
+    0x01, 0x0b, 0x1b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x03,
+    0x20, 0x04, 0x20, 0x05, 0x20, 0x06, 0x20, 0x07, 0x20, 0x08, 0x20, 0x09,
+    0x20, 0x02, 0x13, 0x00, 0x01, 0x0b,
+};
+
+struct CoreLeft {
+    u64 left[11];       // what h leaves in its slots when it stops
+    u64 seen[11];       // what the rerun's host function finds there
+    i32 resumed;        //   and whether it is told so
+};
+static CoreLeft coreleft;
+
+static i32 coreleftsee(swashm_Call *call)
+{
+    CoreLeft *h = &coreleft;
+    __builtin_memcpy(h->seen, call->slots, sizeof(h->seen));
+    h->resumed = call->resumed;
+    return SWASHM_OK;
+}
+
+static i32 corelefth(swashm_Call *call)
+{
+    CoreLeft *h = &coreleft;
+    if (call->resumed) {
+        return coreleftsee(call);
+    }
+    __builtin_memcpy(call->slots, h->left, sizeof(h->left));
+    return SWASHM_YIELDED;
+}
+
+static void unit_coreleft()
+{
+    CoreLeft         *h      = &coreleft;
+    swashm_Arena      region = storeregion(1<<18);
+    swashm_Store     *s      = swashm_newstore(&region, 0);
+    swashm_ExecConfig xc     = {};
+    xc.stack  = 64<<10;
+    xc.frames = 64;
+    swashm_Exec      *x      = s ? swashm_newexec(s, &xc) : 0;
+    expect(x != 0);
+    if (!x) {
+        return;
+    }
+    // No $f, but its type's id is 0, and so is $f's place in its rec group:
+    // hostref tells them apart (CV_REC)
+    swashm_Func *o = swashm_newfunc(s, storetype(s, ""), coreleftsee, 0);
+    for (i32 plain = 0; plain < 2; plain++) {
+        s->gc.mode      = plain ? GCM_GC : GCM_NONE;    // callhostfn's forms
+        testhooks.plain = plain;
+        swashm_Module *m = storeload(unit_coreleftwasm,
+                                     countof(unit_coreleftwasm));
+        testhooks.plain = 0;
+        expect(m != 0);
+        if (!m) {
+            return;
+        }
+        swashm_FuncType *ht    = swashm_importtype(s, m, 0);
+        swashm_FuncType *t     = swashm_importtype(s, m, 1);
+        swashm_Func     *hf    = swashm_newfunc(s, ht, corelefth, 0);
+        swashm_Func     *see   = swashm_newfunc(s, t, coreleftsee, 0);
+        swashm_Extern    imp[] = {extfunc(hf), extfunc(see)};
+        swashm_Result    r     = swashm_instantiate(x, m, imp, 2);
+        expect(r.status == SWASHM_OK);
+        if (r.status != SWASHM_OK) {
+            return;
+        }
+        swashm_Instance *inst    = r.instance;
+        swashm_Func     *w       = swashm_export(inst, cstr("w")).as.func;
+        swashm_Func     *next[]  = {hf, see, w, 0};
+        char const      *calls[] = {"c", "tc", "c64", "tc64"};
+        for (i32 n = 0; n < countof(calls)*countof(next); n++) {
+            i32         call = n / countof(next);
+            i32         k    = n % countof(next);
+            char const *name = call<2 ? "t" : "u";
+            swashm_Table *tab = swashm_export(inst, cstr(name)).as.table;
+            swashm_Func  *f   = swashm_export(inst, cstr(calls[call])).as.func;
+            swashm_Val v = {};
+            v.type    = SWASHM_FUNCREF;
+            v.as.func = hf;
+            expect(swashm_tableset(tab, 0, v) == SWASHM_OK);
+
+            *h = CoreLeft{};
+            u64 want[11];       // $f's i32, v128 in two slots, i64, f32,
+                                //   i32, funcref twice, (ref null $f)
+                                //   twice, externref
+            for (i32 i = 0; i < countof(want); i++) {
+                h->left[i] = COREJUNK + (u64)i;
+                want[i]    = i<1 || i>3 ? (u32)h->left[i] : h->left[i];
+            }
+            h->left[7] = h->left[8] = (u64)(uptr)o;     // no $f
+            h->left[9] = (u64)(uptr)hf;                 // an $f, too
+            want[6] = want[8] = want[10] = 0;
+            want[7] = h->left[7];
+            want[9] = h->left[9];
+            u64 slots[11] = {};
+            r = swashm_callraw(x, f, slots, countof(slots));
+            expect(r.status==SWASHM_YIELDED && r.resumable);
+            v.as.func = next[k];
+            expect(swashm_tableset(tab, 0, v) == SWASHM_OK);
+            r = swashm_resume(x);
+            if (!next[k]) {
+                expect(r.trap == SWASHM_TRAP_UNINITIALIZED);
+                continue;
+            }
+            expect(r.status == SWASHM_OK);
+            if (plain) {
+                h->left[6] = 0;     // callhostfn<1> cleans that for h, too,
+                h->left[10] = 0;    //   and has put this back (gchostback)
+            }
+            u64 *found = k ? want : h->left;
+            if (next[k] == w) {
+                expect(slots[0] == want[0] + want[4] + want[5] + 3);
+            } else {
+                expect(!__builtin_memcmp(h->seen, found, sizeof(want)));
+                expect(slots[0]==found[0] && h->resumed==!k);
+            }
+        }
+    }
+}
+
 // Tail calls (§11.1): the frame and its record are reused, so depth is
 // unbounded; the stack check is at fp and comes before the charge, and a
 // stop leaves the arguments in place; TCALLX and TCALLI switch instances,
@@ -3151,6 +3322,7 @@ static void unit_core()
     unit_corererun();
     unit_corestale();
     unit_corescribble();
+    unit_coreleft();
     unit_corememx(labels);
     unit_coretable64(labels);
     unit_coreref(labels);

@@ -756,7 +756,11 @@ the stop point.
   so: a `call_indirect` or `return_call_indirect` whose table entry the
   host changed while suspended reruns into the new callee, and the
   marker is dropped (`resumecheck`), so a later fresh call at the same
-  instruction is not taken for the rerun.
+  instruction is not taken for the rerun. The new callee finds the
+  arguments as that rerun would, but made good (`hostargs`): zeros above
+  each `i32` and `f32` (I12), and null for a word that is no reference of
+  the parameter's type (I9). What the host function left there is for its
+  own rerun alone.
 - A stop in the throw of a host function, which has returned, is
   resumable too, in the bottom activation: the resume goes on with the
   throw, and doesn't call the host function again (§11.7).
@@ -1905,6 +1909,12 @@ slot:
   argument slots (`callhostfn<1>`, for a type with a function-typed
   parameter, `CanonType.funcparams`). A word that fails is null to the
   host.
+- **What a stopped host function left in its slots** may be anything,
+  too, such as a result that it wrote before it stopped. If the rerun
+  finds another callee, that one gets null for a word that is no
+  reference of the parameter's type, by the call's type (`hostargs`,
+  §2.2): the stopped function's may be a declared subtype with wider
+  parameters. So Wasm code never has such a word to pass on.
 - Tables therefore hold only checked words. `call_indirect`, the hot
   path, does no extra work.
 - **exnref handles** are checked on every use (§11.7). Externref words are
@@ -4769,10 +4779,10 @@ There are three parties:
 | I6 | frame records live apart from slots; a push checks `recend`, a pop checks `recs` | call and return handlers | compares; `harden` on the pop |
 | I7 | `(mem, memsize)` is one Memory's pair at one moment (§3.5) | handlers | ASan poisoning of abandoned blocks; differential fuzzing |
 | I8 | every linear-memory and table access is bounds-checked in u64 before a pointer is formed | handlers | unit tests; `fuzz_chaos` |
-| I9 | a reference word is followed only after a check: funcrefs where they enter from slots or the API, exnref handles on every use (§4.7); a funcref word passes only as a function the store registered (`funcs[id] == word`, never the bytes at the word), and one that fails leaves for the host only as null, by any path (values, raw results, host function arguments) | handlers, API, `funcadd` at every function's making | `fuzz_chaos` (forged function images in linear memory); API tests (`forgefunc`) |
+| I9 | a reference word is followed only after a check: funcrefs where they enter from slots or the API, exnref handles on every use (§4.7); a funcref word passes only as a function the store registered (`funcs[id] == word`, never the bytes at the word), and one that fails leaves for the host only as null, by any path (values, raw results, host function arguments) | handlers, API, `funcadd` at every function's making | `fuzz_chaos` (forged function images in linear memory); API tests (`forgefunc`); `unit_core.inc`'s `unit_coreleft`, for a stopped call's arguments |
 | I10 | every cycle consumes fuel: backward edges cost ≥ 1, calling functions have entry cost ≥ 1 | translator | verifier |
 | I11 | a handler reads all its operands before writing its destination, a `LINKED` op's (§6.13) those of each of its two instructions in turn | handlers | review; plain-vs-optimized differential |
-| I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates, which an `i32.wrap_i64` left out relies on (§6.4, rule 9) | handlers | `SWASHM_TEST` slot checks; differential; `unit_numeric.inc`'s and `unit_simd.inc`'s dirty inputs; the `wrap.wast` scripts (§9.2) and `test_hostslots` (§9.3); smith's wraps (§9.5) |
+| I12 | every slot write is 64 bits, i32 and f32 zero-extended; every read truncates, which an `i32.wrap_i64` left out relies on (§6.4, rule 9) | handlers | `SWASHM_TEST` slot checks; differential; `unit_numeric.inc`'s and `unit_simd.inc`'s dirty inputs; the `wrap.wast` scripts (§9.2) and `test_hostslots` (§9.3); `unit_core.inc`'s `unit_coreleft`, for a stopped call's arguments; smith's wraps (§9.5) |
 | I13 | a GC object word is followed only after the cage check against `x->gc` (`w - fe <= ext - fe`, fe ≤ `GC_PAD` ≤ ext; without a cage the stand-in's 16 bytes, fe ≤ 16, no struct field op), an array element also after the index and element-end checks, a bulk range with the one element size it moves (from the op's static type); a header's record is used by handlers only masked (`tabmask`, `GC_TABSLACK`), by `gc.cpp` only after the exact record-start check; a host word becomes an array view (`swashm_arrayview`, M13) only after `gcobject`'s candidate checks and only for a numeric array record (`GR_ARRAY`, element kind at most `GK_V128`), so the view spans the object's own elements and never a traced word; the collector marks, rewrites and moves only candidate objects (cage, record start, overflow-checked size within the cage), fields within their object within one run, bitmap indexes within ext / `GC_GRAIN`; the region's end stays at the claim, `top - claim - gcreserve(claim)` (`GcHeap.claim`, at or above `limit`; M11's claim was `limit`), so no front allocation lies where the bump writes, or, with a `swashm_Config.gcalloc` hook (M13), the hook's committed bytes at the block's end cover the claim and its reserve (`gcneed`), checked by `gcverifyview`; the GC collector reads no slot at or above a call in progress's base (§11.8); M12: candidates 0 mod `GC_GRAIN` and sized in granules, a header's record read at fe `GC_HEADER` (4) and an array's length only at fe `GC_ARRAYHEADER` (8), a 4-byte object read at fe 8 still inside the cage (w ≥ `GC_PAD` + its size), a minor's bitmap indexes within the young range, a set's barrier logs only the slot it wrote, of an object that passed the check (sw = w - fe + s, or w - `GC_ARRAYHEADER` - i × s), and a bulk op only its checked destination range's slots, store buffer entries used only as slot words within the old range (`GC_PAD` + 4 ≤ sw ≤ old), each slot rewritten once per minor (two phases through the scratch), the store buffer and its scratch within the pad (`8 × GC_SBCAP` ≤ `GC_PAD`); a bulk op counts and logs only words in (old, ext] (`gcisyoungin`), so its collect-first rerun never collects again | handlers, `gc.cpp`, translator (maps) | verifier (fe between size and `GC_MAXSTRUCT`, struct field ops only in a module with records, layout immediates, cast depth); `affirm`s on the claim; `gcverify` under stress mode; `fuzz_gc`, `fuzz_chaos` (header and field scribbles with forced collections) |
 
 The bounds that hold for any input:
@@ -18516,3 +18526,19 @@ Additions from the review of this design, binding on implementers:
     for a program that frees one to show another module's. `--dap` writes
     the same bytes as before for the 103 modules in the tree that load.
     `wasi-unit`'s `listing` and `dap`, `wasi-dap/*`, `fuzz_dap`.
+  - **A function in a stopped one's place saw what that one had left**,
+    since 0.1.0. A `call_indirect` that stopped in a host function takes
+    what the table has when it is made again. If that was another function
+    by then, it found its numbers as the first had left them. What is above
+    an `i32` or `f32` may be anything, and `poll_oneoff` keeps its time
+    there now. A host function read it, and since 0.6.0
+    `i64.extend_i32_u`, which emits nothing in optimized code (§6.4,
+    rule 9), made it a part of the number. A result that the first had
+    written before it stopped could also lie where the other takes a
+    function: in a store without GC, a host function got that as a
+    pointer. Now another function finds zeros above each `i32` and `f32`,
+    and null for a word that is no reference of the parameter's type
+    (`hostargs`). A rerun of the same one still finds what it left above
+    its `i32`s and `f32`s. `swashm-wasi` has one exec and never changes a
+    table, so none of its guests could meet this. `tests/unit_core.inc`:
+    `unit_coreleft`.
