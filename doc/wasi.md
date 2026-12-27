@@ -442,13 +442,69 @@ The adapter's own exit status is 0 unless it couldn't start.
 
 A bad guest pointer is `EFAULT`, where wasmtime traps instead.
 
+## Embedding
+
+Another program can embed the host. It includes a platform layer in one
+of its files, with the entry point renamed, as `wasi/win32_test.cpp` and
+`wasi/posix_test.cpp` do:
+
+    #define mainCRTStartup hostmain         // main, for main_posix.cpp
+    #include "wasi/main_win32.cpp"
+    #undef mainCRTStartup
+
+It then has all of `wasi/wasi.cpp`, whose comments are the reference.
+None of it is an interface that stays the same from version to version.
+The program makes an `Os` as the layer's entry point does. `newwasi`
+makes a guest's state and opens its mounts, from an `Options`, which
+`parseargs` makes of a command line. `definewasi` defines the WASI
+functions in a linker, and `closewasi` closes what the guest left open.
+In between, the program loads, links and calls as with any other host
+functions (see [embedding.md](embedding.md)). Besides:
+
+- The entry point sets up more than the `Os`. On Windows it makes
+  `interruptevent`, without which a guest that sleeps in the system keeps a
+  processor busy. On POSIX it ignores `SIGPIPE`, which otherwise ends the
+  program when a guest writes to a FIFO that nobody reads any more.
+- `newwasi` takes both its arenas for good, and doesn't copy what the
+  `Options` point to, such as the arguments. `--dap` gives it 16 MiB of
+  each. A call that runs out of scratch, as one with a long path can with
+  less, ends the program.
+- Before the program calls `_start`, it sets the `Wasi`'s `memory` to the
+  instance's export `memory`.
+- When the guest calls `proc_exit`, `swashm_call` returns `SWASHM_TRAP`,
+  after a `SWASHM_EV_FAULT` for a debug hook. The `Wasi` has `exited` set
+  then, and the status in `exitcode`. Before another call, clear `exited`.
+
+`setup` and `start` do this for `swashm-wasi`, whose process runs one
+program, so they keep no track of the memory they take.
+
+The guest's standard streams are the process's, or the program's own if
+`newwasi` is given a `Stdio`: one function that reads, writes and waits,
+and that must not call the guest. The guest sees terminals then, and sleeps
+in that function too. So the program can end any of these waits, with
+`E_INTR`, which stops the exec where a debugger can show the guest at its
+call. `swashm_resume` then makes the call again, which costs its fuel
+again, and `swashm_abandon` ends it. A sleep that is resumed ends when it
+was to, however long the guest was stopped. A call that opens, reads or
+writes a FIFO in a mount still waits in the system. Without a `Stdio`, on
+POSIX, the program's standard input or output becomes another name for
+standard error once a guest closes it, and a stream that a guest sets to
+`NONBLOCK` or `APPEND` stays so for the next one.
+
+The host's types, such as `Str` and `Arena`, are global. If another file of
+the program has others by those names, rename the host's as well. On
+Windows the layer needs `ntdll` and `bcrypt` to link. It declares the
+system's functions itself, so it can't be in one file with `windows.h`. It
+also defines `memcpy`, `memmove`, `memset` and `memcmp`, which take the
+place of a C runtime's unless they are renamed.
+
 ## Tests
 
 With `SWASHM_TESTS` on (the default at top level) as well:
 
 | Test | What |
 |---|---|
-| `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, standard streams, `fd_readdir`, the fuel for calls, options, DAP sessions |
+| `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, standard streams (the host's and a `Stdio`'s), `fd_readdir`, the fuel for calls, options, DAP sessions |
 | `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, rights, ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
 | `wasi-posix` | `wasi/posix_test.cpp`: the POSIX layer called directly, on a system whose syncs can fail, and whose seeks are counted (not on Windows) |
 | `wasi-win32` | `wasi/win32_test.cpp`: the Windows layer called directly, for what no program can set up (only on Windows) |
@@ -482,8 +538,8 @@ Developer Mode or the privilege.
 `fuzz_wasi`, built when `SWASHM_FUZZ` is also on, makes random calls of
 the 46 functions on the in-memory platform. Its arguments are often names
 from a dictionary of escapes, symlinks and loops. The standard streams are
-pipes, or for inputs of odd length a directory and two files. It runs
-under ASan and UBSan and checks every errno. It also checks that a call
+pipes, a directory and two files, or a `Stdio`'s, by the input's length. It
+runs under ASan and UBSan and checks every errno. It also checks that a call
 has paid for all bytes that files got by it, and that no handle leaks.
 `fuzz_dap` plays random DAP sessions on the same platform: requests from
 templates with random arguments, and raw bodies and bytes. The programs

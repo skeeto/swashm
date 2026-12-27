@@ -417,6 +417,8 @@ static void testpipe(Os *os, Arena a)
     CHECK(os_clock(os, CLK_MONOTONIC)-start < 2000000000);
     SetEvent(p.done);
     CHECK(WaitForMultipleObjects(2, threads, 1, INFINITE_) == 0);
+    CHECK(!os_poll(os, a, 0, 0, 100000000));    // the answer comes, late
+    CHECK(!os_stdio(os, 0).err);                // as for the next guest
     testpolls(os, a, p);
 }
 

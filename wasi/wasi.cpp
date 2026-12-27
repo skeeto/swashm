@@ -46,7 +46,9 @@
 //
 // This file is the portable core. main_posix.cpp (Linux, macOS) and
 // main_win32.cpp include it and implement the platform API, and
-// main_test.cpp implements it in memory for tests and fuzzing.
+// main_test.cpp implements it in memory for tests and fuzzing. Another
+// program can include any of these, and give the guest its standard
+// streams (doc/wasi.md's Embedding).
 //
 // This is free and unencumbered software released into the public domain.
 #include "../swashm.h"
@@ -237,7 +239,7 @@ enum : u64 {
              R_FD_FILESTAT_GET | R_FD_FILESTAT_SET_TIMES |
              R_POLL_FD_READWRITE,   // wasi-libc's isatty: no seek, no tell
     R_VIRT = R_FD_FDSTAT_SET_FLAGS | R_FD_FILESTAT_GET |
-             R_POLL_FD_READWRITE,   // --dap's stdio, and to read or write
+             R_POLL_FD_READWRITE,   // a Stdio's, and to read or write
 };
 
 enum : u8 {
@@ -630,7 +632,7 @@ struct Fd {
     u8        ro;                   // in a read-only mount
     u8        tty;                  // no seeking: ESPIPE, not ENOTCAPABLE
     u8        keep;                 // the host's stdio: never os_close'd
-    u8        virt;                 // --dap's stdio: 1 + its stream, 0-2
+    u8        virt;                 // a Stdio's: 1 + its stream, 0-2
     u8        append;               // the host's stdio, opened to append:
                                     //   always does, so APPEND stays set
     // What paygap knows of a file, as long as Wasi.epoch stays the same
@@ -642,10 +644,31 @@ struct Fd {
 
 struct Import;
 struct Wasi;
-struct Dap;
 
-// --dap's guest stdio, fds 0-2 (dap.cpp): bytes moved, or an errno
-static Count dapio(Dap *, i32 fd, Iov *, i32 n, b32 put);
+// The guest's standard streams where they aren't the host's: --dap's, or
+// those of a program that includes this file. To the guest each is a
+// terminal. io runs on the guest's thread, within the guest's call, to
+// read, write, wait for input or sleep. It must not call the guest, which
+// would take that call's scratch. It gives how many bytes it moved, or an
+// errno. It waits up to timeout ns, at most 2^62, and then gives E_AGAIN,
+// or, if timeout is -1, for as long as it takes. By stream:
+//   0     Into v, what stdin has, or 0 bytes at its end. It waits while
+//         there is nothing. With no v (n is 0), it only waits.
+//   1, 2  From v, to stdout or stderr. It waits while there is no room, and
+//         if timeout is -1 it should until all of v is out, as a pipe does:
+//         not every guest looks at how much went. poll_oneoff takes both
+//         for ready.
+//   -1    Nothing: the guest sleeps, so it only waits.
+// While the guest polls files, alone (-1) or with stdin (0), io is asked
+// every 10 ms, with a timeout of 0.
+// E_INTR stops the exec as Ctrl-C does during a wait, and a resume makes
+// the guest's call again, with the same v. If bytes had moved, io goes on
+// from there, and counts them with the rest, or forgets them if the exec
+// is abandoned. A sleep still ends when it was to.
+struct Stdio {
+    Count (*io)(void *ctx, i32 stream, Iov *v, i32 n, i64 timeout);
+    void   *ctx;
+};
 
 struct Bind {
     Wasi        *w;
@@ -694,7 +717,7 @@ struct Wasi {
     Bind          *binds;
     u32            exitcode;
     b32            exited;
-    Dap           *dap;             // --dap: the guest's stdio is its
+    Stdio          stdio;           // the guest's streams, if io is set
 };
 
 static Fd *getfd(Wasi *w, u32 fd)
@@ -1412,7 +1435,8 @@ static i32 fdio(Wasi *w, Mem m, Arena a, u64 *args, b32 put, b32 at)
     if (!v.n) {
         // nothing to move
     } else if (f->virt) {
-        c = dapio(w->dap, f->virt-1, v.v, v.n, put);
+        c = w->stdio.io(w->stdio.ctx, f->virt-1, v.v, v.n,
+                        f->flags&FDF_NONBLOCK ? 0 : -1);
     } else if (put) {
         // APPEND ignores an offset: such a write leaves no gap to pay for
         b32 append = f->flags & FDF_APPEND;
@@ -2134,13 +2158,16 @@ static i64 addsat(i64 a, u64 b)
 
 enum {
     POLLFUEL = 2,                   // fuel per subscription: a file's takes
-};                                  //   two system calls
+                                    //   two system calls
+    POLLSTEP = 10000000,            // ns to wait for handles before asking
+};                                  //   a Stdio again
 
 struct Sub {
     u64 userdata;
     i64 deadline;                   // monotonic ns
     u64 nbytes;
     i32 poll;                       // index in the Poll array, or -1
+    b32 input;                      // to read a Stdio's stdin
     b32 now;                        // ready without asking the system
     u16 err;
     u8  type;
@@ -2173,6 +2200,15 @@ static i32 polloneoff(Wasi *w, Mem m, Arena a, u64 *args)
     i64   now   = os_clock(w->os, CLK_MONOTONIC);
     i64   until = -1;               // the first deadline
     b32   ready = 0;                // an event is ready already
+    b32   input = 0;                // some wait for a Stdio's stdin
+
+    // When the call was first made: kept in the high halves of two i32
+    // arguments, which the rerun of a stopped call finds as it left them
+    // (swashm_Call.slots)
+    i64 beg = (i64)(args[0]>>32 | args[1]>>32<<32);
+    beg     = beg ? beg : now;
+    args[0] = in  | (u64)beg<<32;
+    args[1] = out | (u64)beg>>32<<32;
 
     for (u32 i = 0; i < n; i++) {
         u8  *p = m.base + in + 48*(u64)i;
@@ -2190,7 +2226,7 @@ static i32 polloneoff(Wasi *w, Mem m, Arena a, u64 *args)
                 (id!=CLK_REALTIME && id!=CLK_MONOTONIC)) {
                 s->err = E_INVAL;
             } else if (!(flags & SUBCLOCK_ABSTIME)) {
-                dl = addsat(now, t);
+                dl = addsat(beg, t);
             } else if (id == CLK_MONOTONIC) {
                 dl = t>(u64)-1>>1 ? (i64)((u64)-1>>1) : (i64)t;
             } else {
@@ -2209,7 +2245,9 @@ static i32 polloneoff(Wasi *w, Mem m, Arena a, u64 *args)
             } else if (!(f->base & R_POLL_FD_READWRITE)) {
                 s->err = E_NOTCAPABLE;
             } else if (f->virt) {
-                s->now = 1;         // --dap's stdio never waits
+                s->input = f->virt==1 && s->type==EVT_FD_READ;
+                s->now   = !s->input;
+                input   |= s->input;
             } else {
                 s->poll = npoll;
                 Poll *q = polls + npoll++;
@@ -2236,10 +2274,28 @@ static i32 polloneoff(Wasi *w, Mem m, Arena a, u64 *args)
         if (!ready && until<0) {
             timeout = -1;
         } else if (!ready && until>now) {
+            // At most 146 years, so that io can add it to a clock
             u64 d   = (u64)until - (u64)now;    // no overflow, unlike i64
-            timeout = d>(u64)-1>>1 ? (i64)((u64)-1>>1) : (i64)d;
+            timeout = d>(u64)-1>>2 ? (i64)((u64)-1>>2) : (i64)d;
         }
-        if (npoll || timeout) {
+        if (w->stdio.io && (input || timeout)) {
+            // io's wait doesn't end for the system's events, nor os_poll's
+            // for input or a stop, so with handles they take turns
+            e = w->stdio.io(w->stdio.ctx, input ? 0 : -1, 0, 0,
+                            npoll ? 0 : timeout).err;
+            if (e == E_INTR) {
+                return e;
+            } else if (input && e!=E_AGAIN) {   // ready, if only to fail
+                for (u32 i = 0; i < n; i++) {
+                    subs[i].now |= subs[i].input;
+                }
+                ready   = 1;
+                timeout = 0;
+            } else if (timeout<0 || timeout>POLLSTEP) {
+                timeout = POLLSTEP;
+            }
+        }
+        if (npoll || (timeout && !w->stdio.io)) {
             e = os_poll(w->os, a, polls, npoll, timeout);
             if (e) {
                 return e;           // E_INTR stops the exec
@@ -2422,7 +2478,7 @@ static int hostcall(swashm_Call *c)
         w->outoffuel = 1;
         return SWASHM_OUTOFFUEL;
     } else if (e == E_INTR) {
-        return SWASHM_INTERRUPTED;  // Ctrl-C during a wait
+        return SWASHM_INTERRUPTED;  // Ctrl-C during a wait, or a Stdio's
     }
     if (b->imp->results) {
         c->slots[0] = (u32)e;
@@ -2846,25 +2902,26 @@ static void fail(Buf *err, Str a, Str b)
     flush(err);
 }
 
-// Close every descriptor: the guest's state, given up.
+// Close what the guest has open, but not the host's streams: its state,
+// given up.
 static void closewasi(Wasi *w)
 {
     for (i32 fd = 0; fd < w->nfds; fd++) {
-        if (w->fds[fd].open) {
+        if (w->fds[fd].open && !w->fds[fd].keep) {
             closefd(w, fd);
         }
     }
 }
 
-// The descriptor table: the host's standard streams at 0-2, a closed
-// one closed here too, then the mounts from 3. No mount gives the guest
-// what is behind a stream, so its rights are R_STDIO's at most.
+// The descriptor table: the Stdio's streams at 0-2, or else the host's, a
+// closed one closed here too, then the mounts from 3. No mount gives the
+// guest what is behind a stream, so its rights are R_STDIO's at most.
 static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
 {
     for (i32 i = 0; i < 3; i++) {
         i32    fd = newfd(w);
-        Handle s  = w->dap ? Handle{} : os_stdio(w->os, i);
-        if (w->dap) {               // dapio's: no handle
+        Handle s  = w->stdio.io ? Handle{} : os_stdio(w->os, i);
+        if (w->stdio.io) {          // no handle
             Fd *f   = w->fds + fd;
             f->h    = -1;
             f->type = FT_CHAR;
@@ -2911,17 +2968,18 @@ static b32 openfds(Wasi *w, Options *o, Arena scratch, Buf *err)
     return 1;
 }
 
-// The guest's WASI state, kept in perm: its arguments, environment and
-// descriptors, and scratch for each call. Returns 0, having said why on
-// err, when a mount fails. With a dap, it has the guest's stdio.
+// The guest's WASI state, with all of perm to grow in, and all of scratch
+// for each call. What o points to isn't copied, so it must last as long.
+// Returns 0, having said why on err, when a mount fails. An empty stdio
+// stands for the host's streams.
 static Wasi *newwasi(Os *os, Arena perm, Options *o, Arena scratch, Buf *err,
-                     Dap *dap)
+                     Stdio stdio)
 {
     Wasi *w      = alloc<Wasi>(&perm);
     i32   nenv   = 0;
     Str  *env    = buildenv(os, &perm, o, &nenv);
     w->os        = os;
-    w->dap       = dap;
+    w->stdio     = stdio;
     w->scratch   = scratch;
     w->args      = newstrs(o->args, o->nargs);
     w->env       = newstrs(env, nenv);
@@ -3209,7 +3267,7 @@ static i64 run(Os *os, Arena a, Str *argv, i32 argc)
         return STATUS_FAIL;
     }
     Arena scratch = {scratchmem, scratchmem+scratchcap};
-    Wasi *w       = newwasi(os, a, o, scratch, err, 0);
+    Wasi *w       = newwasi(os, a, o, scratch, err, {});
     if (!w) {
         return STATUS_FAIL;
     }

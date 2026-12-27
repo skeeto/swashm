@@ -1922,7 +1922,7 @@ static Handle os_stdio(Os *os, i32 fd)
     os->stdio[fd]   = h;
     os->stream[fd]  = t != FILE_TYPE_DISK;
     os->console[fd] = r.tty;
-    if (t == FILE_TYPE_PIPE) {
+    if (t==FILE_TYPE_PIPE && !os->peeks[fd].sem) {
         os->peeks[fd].sem = CreateSemaphoreW(0, 0, 2, 0);
     }
     return r;

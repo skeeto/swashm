@@ -3521,6 +3521,8 @@ static void dropstdin(Dap *d)
     d->stdinbytes = {};
 }
 
+static Count dapio(void *, i32 stream, Iov *, i32 n, i64 timeout);
+
 // Launch, or say why not. A failed launch gives back what it took, but
 // for a listing out of memory: the program set up is kept.
 static Str dolaunch(Dap *d, Req *r)
@@ -3560,7 +3562,8 @@ static Str dolaunch(Dap *d, Req *r)
         return "launch: out of memory";
     }
     Wasi *w = newwasi(d->os, {wperm, wperm+WASIPERM},
-                      &d->opt, {wscratch, wscratch+WASISCRATCH}, err, d);
+                      &d->opt, {wscratch, wscratch+WASISCRATCH}, err,
+                      {dapio, d});
     Str wasm = w ? os_readfile(d->os, d->scratch, d->opt.path) : Str{};
     if (w && !wasm.data) {
         fail(err, "cannot read ", d->opt.path);
@@ -3972,12 +3975,17 @@ static iz splittail(u8 *p, iz len)
     return 0;
 }
 
-// The guest's I/O on stream 0 (stdin), 1 (stdout) or 2 (stderr), the
-// stream an fd was made for, wherever fd_renumber has moved it.
-static Count dapio(Dap *d, i32 stream, Iov *v, i32 n, b32 put)
+// The io of the guest's Stdio. Only a sleep waits: stdin is all there, or
+// empty.
+static Count dapio(void *ctx, i32 stream, Iov *v, i32 n, i64 timeout)
 {
+    Dap  *d = (Dap *)ctx;
     Count c = {};
-    if (!put) {
+    if (stream < 0) {
+        c.err = os_poll(d->os, d->scratch, 0, 0, timeout);
+        c.err = c.err ? c.err : (i32)E_AGAIN;
+        return c;
+    } else if (!stream) {
         for (i32 i = 0; i < n; i++) {
             iz left = d->stdinbytes.len - d->stdinpos;
             iz take = v[i].len<left ? v[i].len : left;
@@ -3994,7 +4002,6 @@ static Count dapio(Dap *d, i32 stream, Iov *v, i32 n, b32 put)
     // Chunks of the bytes, after any sequence the last write split, each
     // up to its own last sequence if that one is split: those bytes
     // begin the next chunk, or wait for the next write
-    assert(stream==1 || stream==2);     // rights: stdin can't be written
     Str  category = stream==1 ? Str("stdout") : Str("stderr");
     u8  *pend     = d->pend[stream];
     i32 *npend    = d->npend + stream;

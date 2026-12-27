@@ -89,6 +89,7 @@ struct Os {
     i32    streams;                 //   and of those, directory streams
     u64    lastino;
     u64    clock;                   // monotonic ns
+    u64    readyat;                 // when polled handles get ready
     u64    rng;
     Str    errout;                  // os_print's text
     iz     readfail;                // os_readdir fails after so many
@@ -97,6 +98,7 @@ struct Os {
     i32    nsyncs;                  // calls of it, and whether the last was
     b32    dataonly;                //   for the data alone
     i32    nasked;                  // calls of os_stat and os_seek
+    i32    npolls;                  // calls of os_poll
     i64    wrote;                   // what os_write and os_truncate did, in
                                     //   fuel: a unit per iovec and per 32
                                     //   bytes, with those left out
@@ -736,16 +738,21 @@ static i32 os_random(Os *os, u8 *buf, iz len)
     return 0;
 }
 
-// Everything is always ready, and a sleep passes at once.
+// Every handle is ready from os->readyat on, which is always unless a test
+// sets it, and a wait passes at once.
 static i32 os_poll(Os *os, Arena, Poll *p, i32 n, i64 timeout)
 {
+    u64 left  = os->readyat>os->clock ? os->readyat-os->clock : 0;
+    b32 ready = n && (timeout<0 || left<=(u64)timeout);
     for (i32 i = 0; i < n; i++) {
         gethandle(os, p[i].h);
-        p[i].ready = 1;
+        p[i].ready = (u8)ready;
     }
-    if (!n) {
-        advance(os, (u64)timeout);
+    if (!n && timeout<0) {
+        __builtin_trap();           // a wait for nothing
     }
+    advance(os, ready ? left : (u64)timeout);
+    os->npolls++;
     return 0;
 }
 
@@ -1085,7 +1092,7 @@ static Fixture *newfixture(Arena *a, u8 *mem, iz cap)
     Arena scratch = newarena(a, cap);
     Arena perm    = newarena(a, cap);
     Buf *err = newbuf(a, os, 256);
-    t->w = newwasi(os, perm, &o, scratch, err, 0);
+    t->w = newwasi(os, perm, &o, scratch, err, {});
     t->m = {mem, MEMLEN};
     if (!t->w) {
         __builtin_trap();
@@ -1108,7 +1115,8 @@ static void closeall(Fixture *t)
 }
 
 
-// Start over with o's mounts. (fuzz_dap has no use for this or the next.)
+// Start over with o's mounts. (fuzz_dap has no use for this, nor for the
+// next two.)
 [[maybe_unused]] static void restart(Fixture *t, Options *o)
 {
     closeall(t);
@@ -1142,6 +1150,76 @@ static void closeall(Fixture *t)
         os->opens[i].flags = flags[i];
     }
     restart(t, o);
+}
+
+
+enum : i64 {
+    MS = 1000000,
+};
+
+// A Stdio like that of a program with a console of its own: text is typed
+// there at one time, and what the guest writes is read at another. A wait
+// passes at once, as os_poll's do.
+struct Term {
+    Os  *os;
+    Str  in;                        // typed, not yet read. Empty: the end
+    u64  typedat;                   // when, on os->clock
+    u64  readat;                    // when a stream that is full is read
+    i32  err;                       // what stdin fails with, if not 0
+    i32  calls;                     // of termio
+    i32  stops;                     // how many waits to stop
+    i32  waits;                     // how many there were, ready or not,
+    i64  timeout;                   //   and the last one's
+    u8   out[3][64];
+    iz   len[3];
+};
+
+[[maybe_unused]] static Count termio(void *ctx, i32 stream, Iov *v, i32 n,
+                                     i64 timeout)
+{
+    Term *term = (Term *)ctx;
+    Os   *os   = term->os;
+    Count c    = {};
+    b32   full = stream>0 && term->len[stream]==countof(term->out[0]);
+    assert(stream<0 ? !n && timeout>=0 : !stream || n);
+    term->calls++;
+    if (!stream && term->err) {
+        c.err = term->err;
+        return c;
+    }
+    if (stream<=0 || full) {
+        u64 when = stream<0 ? (u64)-1 : full ? term->readat : term->typedat;
+        u64 left = when>os->clock ? when-os->clock : 0;
+        term->waits++;
+        term->timeout = timeout;
+        if (term->stops) {
+            term->stops--;
+            c.err = E_INTR;
+            return c;
+        } else if (timeout>=0 && left>(u64)timeout) {
+            advance(os, (u64)timeout);
+            c.err = E_AGAIN;
+            return c;
+        }
+        advance(os, left);
+    }
+    if (full) {
+        term->len[stream] = 0;
+    }
+    for (i32 i = 0; i < n; i++) {
+        iz *used = term->len + stream;
+        iz  have = stream ? countof(term->out[0])-*used : term->in.len;
+        iz  len  = v[i].len<have ? v[i].len : have;
+        if (stream) {
+            copybytes(term->out[stream]+*used, v[i].buf, len);
+            *used += len;
+        } else {
+            copybytes(v[i].buf, term->in.data, len);
+            term->in = cuthead(term->in, len);
+        }
+        c.n += len;
+    }
+    return c;
 }
 
 
@@ -1232,6 +1310,7 @@ static DapRun *rundap(Fixture *t, Arena *a, Str opts, Str input,
         {"prog/stdio.wasm",  {dap_stdio,  countof(dap_stdio)}},
         {"prog/create.wasm", {dap_create, countof(dap_create)}},
         {"prog/args.wasm",   {dap_args,   countof(dap_args)}},
+        {"prog/nap.wasm",    {dap_nap,    countof(dap_nap)}},
         {"prog/empty.wasm",  "\0asm\1\0\0\0"},
         {"prog/in.txt",      "in\xe2\x82"},
     };
@@ -1979,6 +2058,336 @@ static void teststreams(Fixture *t)
     }
 }
 
+// Text to be typed so many milliseconds from now. The time now, for since.
+static u64 typein(Term *term, Str s, i64 ms)
+{
+    u64 now = term->os->clock;
+    term->in      = s;
+    term->typedat = now + (u64)(ms*MS);
+    term->waits   = 0;
+    return now;
+}
+
+// Whole milliseconds since then: each look at the clock takes it further.
+static i64 since(Os *os, u64 then)
+{
+    return (i64)(os->clock-then) / MS;
+}
+
+// What a stream was given since the last time.
+static Str typedout(Term *term, i32 stream)
+{
+    Str r = {term->out[stream], term->len[stream]};
+    term->len[stream] = 0;
+    return r;
+}
+
+// Whether a read of up to len bytes gives this text, or the errno below 0.
+static i32 reads(Fixture *t, u32 fd, u32 len, Str want)
+{
+    st32(t->m.base+IOV+0, BUF);
+    st32(t->m.base+IOV+4, len);
+    i32 e = simplefd(t, fdread, fd, IOV, 1, OUT);
+    return e ? -e : Str(t->m.base+BUF, (iz)ld32(t->m.base+OUT)) == want;
+}
+
+// Make poll_oneoff's subscription i one to an fd, or to the clock so many
+// milliseconds from now.
+static void subscribe(Fixture *t, u32 i, u8 type, i64 arg)
+{
+    u8 *s = t->m.base + BUF + 48*i;
+    __builtin_memset(s, 0, 48);
+    st64(s, i);
+    s[8] = type;
+    if (type == EVT_CLOCK) {
+        st32(s+16, CLK_MONOTONIC);
+        st64(s+24, (u64)(arg*MS));
+    } else {
+        st32(s+16, (u32)arg);
+    }
+}
+
+// Poll the first n: a bit for each with an event, or the errno below 0.
+static i32 polled(Fixture *t, u32 n)
+{
+    i32 e = simplefd(t, polloneoff, BUF, BUF+0x200, n, OUT);
+    i32 r = -e;
+    for (u32 i = 0; !e && i<ld32(t->m.base+OUT); i++) {
+        u8 *p = t->m.base + BUF + 0x200 + 32*i;
+        expect(ld16(p+8), 0);
+        r |= 1 << ld64(p);
+    }
+    return r;
+}
+
+// Set a program up to run with the terminal, and start it: its status.
+static i64 startprogram(Program *p, Term *term, Options *o, Fixture *t,
+                        Str wasm)
+{
+    pooluse    = 0;
+    o->fuel    = 1 << 20;
+    o->region  = (iz)8 << 20;
+    o->path    = "a.wasm";
+    Arena a    = t->w->perm;
+    Buf  *err  = newbuf(&a, t->os, 256);
+    *p   = {};
+    p->w = newwasi(t->os, a, o, t->w->scratch, err, {termio, term});
+    expect(setup(p, o, wasm, 0, err), -1);
+    return start(p, o, err);
+}
+
+// Go on from where it was stopped: its status, as start gives it.
+static i64 resumeprogram(Program *p)
+{
+    swashm_Result r = swashm_resume(p->exec);
+    return r.status==SWASHM_INTERRUPTED && r.resumable
+         ? (i64)STATUS_INTERRUPT
+         : p->w->exited ? (i64)p->w->exitcode : -1;
+}
+
+// Call the host's sched_yield on another exec: its status.
+static i32 sideyield(Program *p)
+{
+    swashm_ExecConfig config = {1<<12, 16, 0};
+    swashm_Exec      *x      = swashm_newexec(p->store, &config);
+    Bind             *b      = p->w->binds;
+    swashm_Val        r;
+    for (; b->imp->fn != schedyield; b++) {}
+    return swashm_call(x, b->func, 0, 0, &r, 1).status;
+}
+
+// A program that includes this one has the guest's streams.
+static void teststdio(Fixture *t)
+{
+    Os     *os    = t->os;
+    Mount   mount = {"/mount", "/", 0};
+    Options o     = {};
+    Term    term  = {};
+    o.mounts  = &mount;
+    o.nmounts = 1;
+    term.os   = os;
+
+    // Without a Stdio they are the host's, for the next guest as well
+    closewasi(newwasi(os, t->w->perm, &o, t->w->scratch, 0, {}));
+    for (i32 fd = 0; fd < 3; fd++) {
+        expect(os->opens[fd].ended, 0);
+    }
+
+    t->w->stdio = {termio, &term};
+    restart(t, &o);
+
+    // They are terminals, one to read and two to write
+    for (u32 fd = 0; fd < 3; fd++) {
+        expect(getrights(t, fd), R_VIRT | (fd ? R_FD_WRITE : R_FD_READ));
+        expect(t->m.base[OUT], FT_CHAR);
+        expect(simplefd(t, fdseek, fd, 0, WH_CUR, OUT), E_SPIPE);
+    }
+    expect(reads(t, 1, 4, ""), -E_NOTCAPABLE);
+    expect(simplefd(t, fdwrite, 0, IOV, 1, OUT), E_NOTCAPABLE);
+
+    // A read waits for input, then takes what there is, up to its end
+    u64 then = typein(&term, "a line\n", 5);
+    expect(reads(t, 0, 0, ""), 1);  // one of no bytes doesn't
+    expect(term.calls, 0);
+    expect(reads(t, 0, 4, "a li"), 1);
+    expect(term.timeout, -1);
+    expect(since(os, then), 5);
+    expect(reads(t, 0, 64, "ne\n"), 1);
+    expect(reads(t, 0, 64, ""), 1);
+
+    // Or it doesn't, with NONBLOCK, which goes with the stream to another
+    // number
+    u32 fd;
+    expect(wopen(t, 3, "file", 0, 0, R_FD_READ, 0, &fd), 0);
+    u64 renumber[] = {0, fd};
+    expect(setflags(t, 0, FDF_NONBLOCK), 0);
+    expect(call(t, fdrenumber, renumber), 0);
+    typein(&term, "more", 5);
+    expect(reads(t, fd, 64, ""), -E_AGAIN);
+    expect(term.timeout, 0);
+    advance(os, 5*MS);
+    expect(reads(t, fd, 64, "more"), 1);
+    expect(reads(t, 0, 64, ""), -E_BADF);
+    restart(t, &o);
+
+    // A write is one call, for its stream
+    st32(t->m.base+IOV+0,  BUF);
+    st32(t->m.base+IOV+4,  putstr(t, BUF, "out"));
+    st32(t->m.base+IOV+8,  BUF+8);
+    st32(t->m.base+IOV+12, putstr(t, BUF+8, "put"));
+    term.calls = 0;
+    expect(simplefd(t, fdwrite, 1, IOV, 2, OUT), 0);
+    expect(term.calls, 1);
+    expect(ld32(t->m.base+OUT), 6);
+    expect(simplefd(t, fdwrite, 2, IOV, 1, OUT), 0);
+    expect(typedout(&term, 1)==Str("output"), 1);
+    expect(typedout(&term, 2)==Str("out"), 1);
+
+    // Of as much as there is room for. It waits while there is none, or
+    // doesn't, with NONBLOCK
+    st32(t->m.base+IOV+4, 50);
+    st32(t->m.base+IOV+12, 50);
+    term.waits = 0;
+    expect(simplefd(t, fdwrite, 1, IOV, 2, OUT), 0);
+    expect(ld32(t->m.base+OUT), 64);
+    expect(term.waits, 0);
+    then        = os->clock;
+    term.readat = then + 5*MS;
+    expect(setflags(t, 1, FDF_NONBLOCK), 0);
+    expect(simplefd(t, fdwrite, 1, IOV, 1, OUT), E_AGAIN);
+    expect(term.timeout, 0);
+    expect(setflags(t, 1, 0), 0);
+    expect(simplefd(t, fdwrite, 1, IOV, 1, OUT), 0);
+    expect(ld32(t->m.base+OUT), 50);
+    expect(term.timeout, -1);
+    expect(since(os, then), 5);
+    typedout(&term, 1);
+
+    // Input or a time, whichever comes first. A poll for output as well
+    // doesn't wait, but does see what is there
+    subscribe(t, 0, EVT_FD_READ, 0);
+    subscribe(t, 1, EVT_CLOCK, 7);
+    subscribe(t, 2, EVT_FD_WRITE, 1);
+    then = typein(&term, "x", 5);
+    expect(polled(t, 3), 4);
+    expect(since(os, then), 0);
+    expect(polled(t, 2), 1);
+    expect(since(os, then), 5);
+    expect(polled(t, 3), 1|4);
+    then = typein(&term, "x", 9);
+    expect(polled(t, 2), 2);
+    expect(since(os, then), 7);
+    expect(polled(t, 1), 1);
+    expect(term.timeout, -1);
+    expect(reads(t, 0, 64, "x"), 1);
+    subscribe(t, 0, EVT_FD_READ, 0);
+    expect(polled(t, 1), 1);        // the end is an event too,
+    term.err = E_IO;                //   and so is a failure
+    expect(polled(t, 1), 1);
+    expect(reads(t, 0, 64, ""), -E_IO);
+    term.err = 0;
+
+    // And a file, by turns: it's an event at once, input within a step
+    expect(wopen(t, 3, "file", 0, 0, R_FILE, 0, &fd), 0);
+    subscribe(t, 1, EVT_FD_READ, fd);
+    subscribe(t, 2, EVT_CLOCK, 90);
+    then = typein(&term, "x", 50);
+    os->readyat = then + 35*MS;
+    expect(polled(t, 3), 2);
+    expect(since(os, then), 35);
+    expect(term.waits, 4);
+    os->readyat = (u64)-1;
+    expect(polled(t, 3), 1);
+    expect(os->clock-term.typedat <= POLLSTEP, 1);
+    then = typein(&term, "x", 99);
+    expect(polled(t, 3), 4);
+    expect(since(os, then), 90);
+    typein(&term, "x", 0);
+    os->readyat = 0;
+    expect(polled(t, 3), 1|2);      // or both, if both are there
+
+    // It does the sleeps as well, which input doesn't end, and takes turns
+    // even if the poll is for a file alone
+    subscribe(t, 0, EVT_CLOCK, 7);
+    then = typein(&term, "x", 5);
+    expect(polled(t, 1), 1);
+    expect(since(os, then), 7);
+    expect(term.waits, 1);
+    then = typein(&term, "x", 5);
+    os->readyat = then + 35*MS;
+    subscribe(t, 0, EVT_FD_READ, fd);
+    expect(polled(t, 1), 1);
+    expect(since(os, then), 35);
+    expect(term.waits, 4);
+
+    // Waits that are stopped
+    term.stops  = 5;
+    os->readyat = (u64)-1;
+    expect(polled(t, 1), -E_INTR);
+    os->readyat = 0;
+    subscribe(t, 0, EVT_CLOCK, 7);
+    expect(polled(t, 1), -E_INTR);
+    expect(reads(t, 0, 64, ""), -E_INTR);
+    expect(simplefd(t, fdwrite, 1, IOV, 1, OUT), 0);    // all the room
+    expect(simplefd(t, fdwrite, 1, IOV, 1, OUT), E_INTR);
+    expect(typedout(&term, 1).len, 64);
+    subscribe(t, 0, EVT_FD_READ, 0);
+    expect(polled(t, 1), -E_INTR);
+    expect(term.stops, 0);
+
+    // A sleep for good, whose time can still be added to any clock
+    term.stops = 1;
+    subscribe(t, 0, EVT_CLOCK, 0);
+    st64(t->m.base+BUF+24, (u64)-1);
+    expect(polled(t, 1), -E_INTR);
+    expect(term.timeout, (i64)((u64)-1>>2));
+
+    // There a program can be looked at. Resumed, it makes its call again
+    for (i32 stops = 0; stops < 3; stops++) {
+        typein(&term, "input", 5);
+        term.stops  = stops;
+        Program p   = {};
+        Str     mod = {dap_echo, countof(dap_echo)};
+        i64  status = startprogram(&p, &term, &o, t, mod);
+        for (i32 i = 0; i < stops; i++) {
+            swashm_DebugFrame f[4];
+            expect(status, STATUS_INTERRUPT);
+            expect(swashm_debugframes(p.exec, f, countof(f)), 2);
+            expect(f[0].frame.funcidx, -1);     // fd_read, for _start
+            expect(f[1].frame.funcidx, 4);
+            expect(term.len[1], 0);
+            status = resumeprogram(&p);
+        }
+        expect(status, 3);
+        expect(term.waits, stops+1);
+        expect(typedout(&term, 1)==Str("caf\xc3\xa9 \xff\ninput"), 1);
+        expect(typedout(&term, 2)==Str(" \xff\n"), 1);
+        closewasi(p.w);
+    }
+
+    // A sleep of 50 ms, stopped for 20 each time, ends when it was to, or
+    // at once if that has passed, whatever other execs do meanwhile. Each
+    // time its call is paid for again
+    advance(os, (u64)1<<40);        // a host that has been up for a while
+    i64 once = 0;
+    for (i32 stops = 0; stops < 4; stops++) {
+        then = typein(&term, "", 0);
+        term.stops  = stops;
+        Program p   = {};
+        Str     mod = {dap_nap, countof(dap_nap)};
+        i64  status = startprogram(&p, &term, &o, t, mod);
+        for (i32 i = 0; i < stops; i++) {
+            expect(status, STATUS_INTERRUPT);
+            advance(os, 20*MS);
+            expect(sideyield(&p), SWASHM_OK);
+            status = resumeprogram(&p);
+        }
+        expect(status, 1);
+        expect(since(os, then), stops<3 ? 50 : 60);
+        i64 fuel = o.fuel - swashm_fuel(p.exec);
+        once     = stops ? once : fuel;
+        expect(fuel-once, 3*stops);
+        closewasi(p.w);
+    }
+
+    // One that is given up doesn't count for the next, even if that is
+    // stopped before it begins
+    term.stops = 1;
+    Program p = {};
+    expect(startprogram(&p, &term, &o, t, {dap_nap, countof(dap_nap)}),
+           STATUS_INTERRUPT);
+    swashm_abandon(p.exec);
+    advance(os, 20*MS);
+    p.w->slicecalls = 1;
+    swashm_Extern f = swashm_export(p.instance, swashm_str("_start"));
+    swashm_Result r = swashm_call(p.exec, f.as.func, 0, 0, 0, 0);
+    expect(r.status, SWASHM_OUTOFFUEL);
+    then = os->clock;
+    expect(resumeprogram(&p), 1);
+    expect(since(os, then), 50);
+    closewasi(p.w);
+}
+
 // Writes with the flags SYNC and DSYNC are on the disk when they return,
 // or fail. A pipe has no disk, nor has a file in /proc.
 static void testsync(Fixture *t)
@@ -2167,7 +2576,7 @@ static Run runfuel(Fixture *t, Str wasm, i64 fuel)
     pooluse   = 0;
     Arena a   = t->w->perm;
     Buf  *err = newbuf(&a, t->os, 256);
-    Wasi *w   = newwasi(t->os, a, &o, t->w->scratch, err, 0);
+    Wasi *w   = newwasi(t->os, a, &o, t->w->scratch, err, {});
     Program p = {};
     p.w = w;
     expect(setup(&p, &o, wasm, 0, err), -1);
@@ -2685,6 +3094,8 @@ static void testmisc(Fixture *t)
     expect(call(t, polloneoff, poll), 0);
     expect(ld32(t->m.base+OUT), 1);
     expect(ld64(t->m.base+BUF+0x200), 7);
+    poll[0] = BUF;                  // it keeps its beginning there
+    poll[1] = BUF + 0x200;
     poll[2] = 2;
     expect(call(t, polloneoff, poll), 0);
     expect(ld32(t->m.base+OUT), 1);
@@ -3551,6 +3962,25 @@ static void testdap(Fixture *t)
 {"event":"exited","body":{"exitCode":0}}
 )J");
 
+    // The same without a stdin, which is at its end then, so ready
+    dap("other calls on no stdin", "", R"J(
+{"command":"launch","arguments":{"program":"prog/stdio.wasm"}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"exited","body":{"exitCode":0}}
+)J");
+
+    t->os->npolls = 0;
+    u64 then      = t->os->clock;
+    dap("a sleep", "", R"J(
+{"command":"launch","arguments":{"program":"prog/nap.wasm"}}
+{"command":"configurationDone"}
+)J", R"J(
+{"event":"exited","body":{"exitCode":1}}
+)J");
+    expect(since(t->os, then), 50);
+    expect(t->os->npolls, 1);       // in one wait
+
     dap("no stdin", "", R"J(
 {"command":"launch","arguments":{"program":"prog/echo.wasm","stdin":"prog/none"}}
 {"command":"launch","arguments":{"program":"prog/echo.wasm"}}
@@ -4215,6 +4645,7 @@ int main()
         {"rights",   testrights},
         {"fds",      testfds},
         {"streams",  teststreams},
+        {"stdio",    teststdio},
         {"sync",     testsync},
         {"readdir",  testreaddir},
         {"cookies",  testcookies},

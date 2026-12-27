@@ -298,7 +298,7 @@ wasi/                   swashm-wasi, a WASI preview 1 host on the public
 doc/design.md           this document
 doc/embedding.md        host guide: arenas, the hook recipes, fuel (M4)
 doc/wasi.md             swashm-wasi: usage, mounts, debugging, platforms,
-                        tests
+                        embedding, tests
 ```
 
 Why this split:
@@ -4522,9 +4522,11 @@ drawn from `src/wasmops.inc` as data; breakpoints, frames and steps
 address the listing's lines and the module's offsets. It runs the DAP
 loop inside the hook, on the program's thread, while a second thread
 only reads the input and pauses the program when some comes (§13
-record 55). Its platform layers grow a thread, a lock and a condition
-variable: pthreads, and on Windows SRW locks and condition variables,
-declared by hand as the rest of `main_win32.cpp`'s calls are.
+record 55). The guest's streams go through a `Stdio`, as they can for
+another program that embeds the host (`doc/wasi.md`'s Embedding). The
+platform layers grow a thread, a lock and a condition variable: pthreads,
+and on Windows SRW locks and condition variables, declared by hand as the
+rest of `main_win32.cpp`'s calls are.
 
 
 ## 8. Instantiation
@@ -5166,7 +5168,7 @@ persistent loop through `fuzz/main_fuzz.cpp`):
 | `fuzz_eh` (3.0) | a smith module with exceptions | live objects never exceed the reachable set after a forced collection; stale handles are rejected; plain vs optimized; the review of 2026-12-23: with `SMITH_SHAPES` the sliced store that collects at its stops has many of them at one charge after another, as `fuzz_gc`'s |
 | `fuzz_gc` (M11) | a smith module with GC (`SMITH_GC`) | four stores (plain; optimized; optimized and sliced; optimized under stress mode) agree on every status, trap, result (GC values through the module's own reader exports, not words), global and final heap hash; `gcverify` passes after every call; the same frames and entry costs in the plain, optimized and debug translations (`swashm_testframes`); equal live bytes in the first three, dead exceptions collected first, as before every major (§11.8); fuel equal in the first two, and in the sliced one unless it collects at its stops (below), and the twin's counter at most the fuel; rooted results stay readable across later calls (§11.8); M12: the stress store rotates `gcstress` 1, 2 and 3 by input, a fifth store runs with a 4 KiB `gcyoung`, and the smith's GC functions store into old objects, traced globals and tables (`smith_gc.cpp`); the review of 2026-12-23: for three inputs in four the sliced store collects at each of its stops (major, minor, or by turns with the exception heap), many of them at one charge after another; for half, a store with the debug load joins, its hook and driver `fuzz_run`'s, and collects where it suspends, at any site; and for half, the 4 KiB `gcyoung` is every store's but the fifth, so those that agree on fuel do so on that of many collections; with `SMITH_RECFUNCS` calls get objects the harness has rooted as arguments, a `(ref $g)` param's always, and an uncaught exception's values read the same before and after the heap is collected with nothing else holding them |
 | `fuzz_dap` (M15; `wasi/`, with `SWASHM_WASI`) | a `--dap` session: requests from templates whose numbers, names, offsets and expressions the input picks, raw bodies and raw bytes, delivered in chunks of a size it picks, over main_test's programs but the endless one, and over a program it makes from one of those, with up to seven bytes changed and a name section of its own bytes; an allocation may fail | swashm-wasi's adapter on its in-memory platform, which traps on misuse of the lock, the condition variable and the threads (the reader alone reads, the program's thread alone writes); exit status 0, or 125 when a failed allocation kept the adapter from starting; output framed, every body JSON, seqs from 1 in order |
-| `fuzz_wasi` (`wasi/`, with `SWASHM_WASI`) | operations: guest memory writes and calls of the 46 WASI functions, with names from a dictionary of escapes and symlinks, and pipes or files as the standard streams | swashm-wasi's core on its in-memory platform (`wasi/main_test.cpp`), which traps on any misuse of the platform API (a name that isn't one component, a node outside the mounts, a closed handle); every errno in range; all bytes that files got from a call paid for by it; no handle left open at the end |
+| `fuzz_wasi` (`wasi/`, with `SWASHM_WASI`) | operations: guest memory writes and calls of the 46 WASI functions, with names from a dictionary of escapes and symlinks, and pipes, files or a `Stdio` as the standard streams | swashm-wasi's core on its in-memory platform (`wasi/main_test.cpp`), which traps on any misuse of the platform API (a name that isn't one component, a node outside the mounts, a closed handle); every errno in range; all bytes that files got from a call paid for by it; no handle left open at the end |
 
 **V8 as a second engine** (`fuzz/v8diff.cpp` and `fuzz/v8diff.mjs`, CTest
 `v8diff`). `fuzz_diff`'s engines have no GC, no exceptions and no typed
@@ -18467,3 +18469,41 @@ Additions from the review of this design, binding on implementers:
     245,000 bytes of cage, and the hook's limit left 228,000. Now
     `initoom`, which `fuzz_oom` had for initializers, tells both traps in
     either fuzzer. `fuzz/regress/fuzz_gc/start-oom`.
+- **The WASI host in a debugger (2026-12-27)**, on master after 0.6.1.
+  wasmdevkit's `wasm-debug`, a source-level debugger with a console of its
+  own, includes a platform layer of `swashm-wasi`, and runs the guest on a
+  thread of its own:
+  - **The guest's streams could only be the process's or `--dap`'s.** The
+    core called `dapio` by name, and took its stdin for always ready, as a
+    file read beforehand is. But what is typed at a console comes later, and
+    the user may want to look at, or end, a program that waits for it or
+    sleeps. Now `newwasi` takes a `Stdio`: one function, `io`, which reads,
+    writes, waits for input and sleeps, up to a timeout. With `E_INTR` it
+    stops the exec, as Ctrl-C does, to be resumed or abandoned. It is one
+    function because all of these are one wait to a program that runs the
+    guest on a thread: for something to change, up to a time. `--dap`'s is
+    `dapio`. A poll of files, with stdin or without, asks `io` and the
+    system by turns, every 10 ms, so under `--dap` it wakes now where it
+    only waited. A call that opens, reads or writes a FIFO still waits in
+    the system. `poll_oneoff` takes output for ready whatever room there is,
+    so a guest that writes to a full console with `NONBLOCK` asks in a loop.
+    `wasi-unit`'s `stdio`, and `fuzz_wasi`, which has a `Stdio` for a
+    quarter of the lengths, and for that three inputs in `fuzz/regress`
+    that are written by hand.
+  - **A resumed sleep began anew.** The call is made again, and its time
+    ran from then: after a look at a program that sleeps for ten seconds, it
+    slept for ten more. So far only Ctrl-C stopped a sleep, and for good.
+    Now the time runs from when the call was first made. The call keeps
+    that in the high halves of two arguments that are `i32`s, as a rerun
+    finds its arguments the way they were left (`swashm_Call.slots`). So
+    another exec's calls in between don't matter, and a call that was given
+    up leaves nothing behind. `wasi-unit`'s `stdio`.
+  - **`closewasi` ended the process's streams** as well. On POSIX another
+    name for stderr then has their numbers, which was right as long as the
+    process was about to end. Now only a guest that closes one does that.
+    `wasi-unit`'s `stdio`.
+  - **On Windows each guest made another semaphore** for a stream that is a
+    pipe, on which `askpipe` waits for the pipe's answer. One that came
+    between two guests went to the old semaphore, so the next guest waited
+    for it on the new one, and never saw input. Now a stream has one for all
+    guests. `wasi-win32`.
