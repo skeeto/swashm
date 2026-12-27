@@ -3244,6 +3244,7 @@ static i64 start(Program *p, Options *o, Buf *err)
     return 0;
 }
 
+#include "listing.cpp"
 #include "dap.cpp"
 
 static i64 run(Os *os, Arena a, Str *argv, i32 argc)

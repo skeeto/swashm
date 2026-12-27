@@ -491,6 +491,11 @@ POSIX, the program's standard input or output becomes another name for
 standard error once a guest closes it, and a stream that a guest sets to
 `NONBLOCK` or `APPEND` stays so for the next one.
 
+`wasi/listing.cpp` makes the listing that `--dap` shows, with the offset,
+line and function of each instruction. It takes any module loaded with
+`SWASHM_LOAD_DEBUG`, and with `SWASHM_LOAD_NAMES` for the functions' names,
+whether or not that is a WASI program.
+
 The host's types, such as `Str` and `Arena`, are global. If another file of
 the program has others by those names, rename the host's as well. On
 Windows the layer needs `ntdll` and `bcrypt` to link. It declares the
@@ -504,7 +509,7 @@ With `SWASHM_TESTS` on (the default at top level) as well:
 
 | Test | What |
 |---|---|
-| `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, standard streams (the host's and a `Stdio`'s), `fd_readdir`, the fuel for calls, options, DAP sessions |
+| `wasi-unit` | the core on an in-memory platform that traps on any misuse: escapes, symlinks, paths, read-only mounts, rights, descriptors, standard streams (the host's and a `Stdio`'s), `fd_readdir`, the fuel for calls, options, DAP sessions, a listing |
 | `wasi-stdio` | `wasi/stdio_test.cpp`: the standard streams' flags, rights, ends, waiting and Ctrl-C in a real process, over files, pipes, FIFOs, sockets and terminals whose other ends the test holds (not on Windows) |
 | `wasi-posix` | `wasi/posix_test.cpp`: the POSIX layer called directly, on a system whose syncs can fail, and whose seeks are counted (not on Windows) |
 | `wasi-win32` | `wasi/win32_test.cpp`: the Windows layer called directly, for what no program can set up (only on Windows) |

@@ -293,8 +293,9 @@ wasi/                   swashm-wasi, a WASI preview 1 host on the public
                         stdio_test.cpp the other ends of its standard
                         streams, posix_test.cpp and win32_test.cpp calls
                         of its platform layers, dap.cpp the --dap debug
-                        adapter (M15), spec.cmake and dap.cmake the test
-                        drivers, tests/ its own programs (doc/wasi.md)
+                        adapter (M15), listing.cpp the code it shows as
+                        text, spec.cmake and dap.cmake the test drivers,
+                        tests/ its own programs (doc/wasi.md)
 doc/design.md           this document
 doc/embedding.md        host guide: arenas, the hook recipes, fuel (M4)
 doc/wasi.md             swashm-wasi: usage, mounts, debugging, platforms,
@@ -4517,16 +4518,16 @@ read. `swashm.h`'s "Debugging" governs; §13 record 54 has the choices.
 **M15: the DAP adapter.** `swashm-wasi --dap` (`wasi/dap.cpp`,
 `doc/wasi.md`'s Debugging) is this layer's first host, a program on
 the public API like the rest of swashm-wasi: the library didn't change
-for it. Its source is a listing of the module, an instruction a line,
-drawn from `src/wasmops.inc` as data; breakpoints, frames and steps
-address the listing's lines and the module's offsets. It runs the DAP
-loop inside the hook, on the program's thread, while a second thread
-only reads the input and pauses the program when some comes (§13
-record 55). The guest's streams go through a `Stdio`, as they can for
-another program that embeds the host (`doc/wasi.md`'s Embedding). The
-platform layers grow a thread, a lock and a condition variable: pthreads,
-and on Windows SRW locks and condition variables, declared by hand as the
-rest of `main_win32.cpp`'s calls are.
+for it. Its source is a listing of the module (`wasi/listing.cpp`), an
+instruction a line, drawn from `src/wasmops.inc` as data; breakpoints,
+frames and steps address the listing's lines and the module's offsets.
+It runs the DAP loop inside the hook, on the program's thread, while a
+second thread only reads the input and pauses the program when some
+comes (§13 record 55). The guest's streams go through a `Stdio`. Another
+program that embeds the host can use that, and the listing too
+(`doc/wasi.md`'s Embedding). The platform layers grow a thread, a lock and
+a condition variable: pthreads, and on Windows SRW locks and condition
+variables, declared by hand as the rest of `main_win32.cpp`'s calls are.
 
 
 ## 8. Instantiation
@@ -18507,3 +18508,11 @@ Additions from the review of this design, binding on implementers:
     between two guests went to the old semaphore, so the next guest waited
     for it on the new one, and never saw input. Now a stream has one for all
     guests. `wasi-win32`.
+  - **The listing was part of `--dap`.** Another debugger needs the same
+    text, lines and offsets, and none of the protocol. Now they are in
+    `wasi/listing.cpp`, with `Out`, the growing text that they are written
+    to. The code moved as it was, but its caller gives the first line, which
+    said `swashm-wasi --dap`, and a `Listing` knows the size of its block,
+    for a program that frees one to show another module's. `--dap` writes
+    the same bytes as before for the 103 modules in the tree that load.
+    `wasi-unit`'s `listing` and `dap`, `wasi-dap/*`, `fuzz_dap`.

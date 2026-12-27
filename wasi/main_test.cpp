@@ -4580,6 +4580,32 @@ static i32 indexsteps(FuncIndex *x, Str name, i32 want)
     return n;
 }
 
+// A listing that isn't --dap's: a first line of its caller's, and a block
+// for it to free.
+static void testlisting(Fixture *t)
+{
+    Str     wasm = {dap_calc, countof(dap_calc)};
+    Options o    = {};
+    Program p    = {};
+    pooluse  = 0;
+    o.region = (iz)8 << 20;
+    o.path   = "calc.wasm";
+    p.w      = t->w;
+    Buf *err = newbuf(&t->w->perm, t->os, 256);
+    expect(setup(&p, &o, wasm, SWASHM_LOAD_DEBUG, err), -1);
+
+    Arena    a   = t->w->scratch;
+    OpMap   *map = newopmap(&a);
+    Names   *nm  = newnames(&a, p.module, wasm);
+    byte    *beg = pool + pooluse;
+    Listing *l   = newlisting(p.module, map, wasm, "title", nm);
+    byte    *end = (byte *)(l->text.data + l->text.len);
+    expect(l->lines[0]==Str(";; title"), 1);
+    expect((byte *)l==beg && end<=beg+l->size, 1);
+    expect((l->size+4095) & -4096, pool+pooluse-beg);
+    os_free(beg, l->size);
+}
+
 // The index of functions by name, on export names that 0.5.0's hash, with
 // the step (h ^ byte) * 1111111111111111111, gave one value: each takes a
 // block of every pair. A search of 4,096 names in twice as many slots
@@ -4656,6 +4682,7 @@ int main()
         {"misc",     testmisc},
         {"options",  testoptions},
         {"dap",      testdap},
+        {"listing",  testlisting},
         {"index",    testindex},
     };
     for (iz i = 0; i < countof(tests); i++) {
