@@ -1457,3 +1457,10 @@ M5).
 | 2026-12-25 | fuzz_dap | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, 00858663, exit 0, 2 rounds, the review's follow-ups | 1.99 | 2878382 | cov 8562, ft 39822, corpus 5063 | none |
 | 2026-12-25 | fuzz_gc | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, ed1a82e0, exit 0, 2 rounds, the review's follow-ups | 2.12 | 62216 | cov 14987, ft 88682, corpus 7621 | none |
 | 2026-12-25 | fuzz_oom | Darwin arm64, clang++ 23 libFuzzer -O1 ASan+UBSan, -fork=2, nice 19, ed1a82e0, exit 0, 1 rounds, the review's follow-ups | 1.99 | 516174 | cov 13489, ft 76686, corpus 11631 | none |
+| 2026-12-27 | fuzz_wasi | Linux x86_64, clang++ 21 libFuzzer -O1 ASan+UBSan, -fork=7, nice 19, 2be6b272, exit 0, 2 rounds, the guest's streams through a Stdio | 2.00 | 19908922 | cov 1333, ft 7233, corpus 1842 | none |
+| 2026-12-27 | fuzz_dap | Linux x86_64, clang++ 21 libFuzzer -O1 ASan+UBSan, -fork=7, nice 19, 2be6b272, exit 0, 3 rounds, the guest's streams through a Stdio | 1.98 | 345824 | cov 7798, ft 33758, corpus 2726 | none |
+| 2026-12-27 | fuzz_wasi | Linux x86_64, clang++ 21 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, 1440446f, exit 0, 1 rounds, a stopped call's arguments cleaned | 2.00 | 47941919 | cov 1337, ft 8412, corpus 2780 | none |
+| 2026-12-27 | fuzz_dap | Linux x86_64, clang++ 21 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, 1440446f, exit 0, 1 rounds, a stopped call's arguments cleaned | 2.03 | 746107 | cov 8241, ft 36600, corpus 4745 | none |
+| 2026-12-27 | fuzz_resume | Linux x86_64, clang++ 21 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, 1440446f, exit 0, 1 rounds, a stopped call's arguments cleaned | 1.99 | 417546 | cov 11600, ft 66731, corpus 9364 | none |
+| 2026-12-27 | fuzz_chaos | Linux x86_64, clang++ 21 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, 1440446f, exit 0, 1 rounds, a stopped call's arguments cleaned | 2.00 | 636499 | cov 13478, ft 84275, corpus 11945 | none |
+| 2026-12-27 | fuzz_gc | Linux x86_64, clang++ 21 libFuzzer -O1 ASan+UBSan, -fork=4, nice 19, 1440446f, exit 0, 2 rounds, a stopped call's arguments cleaned | 2.22 | 67375 | cov 15770, ft 89564, corpus 6554 | none |
