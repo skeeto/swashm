@@ -659,9 +659,7 @@ struct FuncIndex {
 struct Dap {
     Os           *os;
     Options      *defaults;         // the command line's
-    Buf          *err;              // the adapter's own diagnostics
     Buf          *progerr;          // the program's, as output events
-    Out          *captured;         // launch's diagnostics, its reply
     Arena         perm;             // the session's
     Arena         scratch;          // each request's, afresh
     byte         *wperm;            // launch's for Wasi, once
@@ -3118,7 +3116,6 @@ static i64 dapmain(Os *os, Arena a, Options *o, Buf *err)
     Dap *d      = alloc<Dap>(&a);
     d->os       = os;
     d->defaults = o;
-    d->err      = err;
     d->tail     = &d->head;
     d->line1    = d->col1 = 1;
     d->ftrap    = d->funcaught = d->ffuel = 1;
