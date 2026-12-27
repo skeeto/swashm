@@ -5491,9 +5491,11 @@ so agents extend it in parallel) turns input bytes into a valid module:
 - Campaigns run on the Mac and the Linux VM. A milestone's G-fuzz gate
   requires 2 CPU-hours per relevant target since its last change, with
   no open findings; `fuzz/campaign.sh -O 2` checks that from the ledger
-  and git, and `-t owed` runs just the targets it finds owing. Longer
-  campaigns (24 CPU-hours or more) run later, when the Mac is otherwise
-  idle; their findings are fixed like any other.
+  and git, and `-t owed` runs just the targets it finds owing. Both look
+  at the library's targets alone: for the WASI host's, give `-O` also
+  `-t fuzz_wasi,fuzz_dap`. Longer campaigns (24 CPU-hours or more) run
+  later, when the Mac is otherwise idle; their findings are fixed like
+  any other.
 
 ### 9.6 The host matrix
 
@@ -18542,3 +18544,8 @@ Additions from the review of this design, binding on implementers:
     its `i32`s and `f32`s. `swashm-wasi` has one exec and never changes a
     table, so none of its guests could meet this. `tests/unit_core.inc`:
     `unit_coreleft`.
+  - **`campaign.sh -O` took no note of `wasi/`.** For the two targets there
+    it counted `fuzz/smith.cpp`, which they don't use, and none of their own
+    files, so a change in `wasi/` alone, as most of these are, left them
+    clean. Now it follows their `#include` lines. As before, it checks the
+    two only where `-t` names them. `campaign.sh -T`.
