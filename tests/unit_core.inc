@@ -1573,8 +1573,8 @@ static void unit_coreleft()
         swashm_Func     *next[]  = {hf, see, w, 0};
         char const      *calls[] = {"c", "tc", "c64", "tc64"};
         for (i32 n = 0; n < countof(calls)*countof(next); n++) {
-            i32         call = n / countof(next);
-            i32         k    = n % countof(next);
+            i32         call = (i32)(n / countof(next));
+            i32         k    = (i32)(n % countof(next));
             char const *name = call<2 ? "t" : "u";
             swashm_Table *tab = swashm_export(inst, cstr(name)).as.table;
             swashm_Func  *f   = swashm_export(inst, cstr(calls[call])).as.func;
